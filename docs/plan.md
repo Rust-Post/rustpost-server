@@ -1,276 +1,276 @@
-# RustMail: plan del proyecto
+# RustMail: project plan
 
-## Contexto
-Proyecto nuevo, libre y gratuito: una suite de correo al estilo de Zimbra o mailcow con el núcleo en Rust. Debe instalarse fácilmente, poder escalar, traer panel web y un webmail moderno, ofrecer GAL y funcionar con Outlook y otros clientes.
+## Context
+A new, free and open project: a mail suite in the style of Zimbra or mailcow with a core in Rust. It must be easy to install, able to scale, ship with a web admin panel and a modern webmail, offer a GAL, and work with Outlook and other clients.
 
-`/Users/duke/projects/rustmail` está vacío y no es un repositorio git. "RustMail" es un nombre provisional.
+`/Users/duke/projects/rustmail` is empty and is not a git repository. "RustMail" is a provisional name.
 
-**Posicionamiento.** Stalwart (Rust, AGPL más licencia empresarial de pago) publicó su v1.0 el 26-oct-2026 y es muy sólido en protocolos. No conviene competir ahí el primer año. El hueco está en lo que nadie da gratis y completo:
-- GAL real
-- la mejor experiencia posible con Outlook
-- webmail completo incluido
-- instalación de un solo comando, al nivel de mox
-- migraciones de esquema estables
-- nada de versión de pago: sin open core, sin límites de usuarios y sin claves de licencia
+**Positioning.** Stalwart (Rust, AGPL plus a paid enterprise license) released its v1.0 on 26 Oct 2026 and is very solid on protocols. It is not worth competing there in the first year. The gap is in what nobody offers for free and complete:
+- a real GAL
+- the best possible experience with Outlook
+- a complete webmail included
+- one-command installation, on par with mox
+- stable schema migrations
+- no paid version: no open core, no user limits and no license keys
 
-## Decisiones cerradas
-| Tema | Decisión |
+## Closed decisions
+| Topic | Decision |
 |---|---|
-| Base | Núcleo propio en Rust sobre crates publicados. No se copia código de Stalwart, aunque AGPL lo permita |
-| Licencia | AGPL con DCO. Propuesta: `AGPL-3.0-or-later` |
-| Público de la v1 | Pymes y organizaciones: un servidor, varios dominios, de decenas a miles de usuarios |
-| Alcance de la v1 | Correo completo + GAL. Calendario, ActiveSync y el importador quedan para después |
-| Frontend | React + MUI v9 + Vite, como SPA incrustadas en el binario. Node.js solo para desarrollo y build |
-| Escalado | Obligatorio: la v1 ya cumple el contrato de escalado de la sección 3 |
-| Idiomas | N idiomas en webmail y panel, incluido RTL |
-| Interfaz | Tipo Outlook, moderna y completa, con diseño propio |
-| Login | Local o SSO, con una sola capa de identidad |
+| Base | Own core in Rust on top of published crates. No Stalwart code is copied, even though AGPL would allow it |
+| License | AGPL with DCO. Proposal: `AGPL-3.0-or-later` |
+| v1 audience | Small and medium businesses and organizations: one server, several domains, from tens to thousands of users |
+| v1 scope | Full mail + GAL. Calendar, ActiveSync and the importer come later |
+| Frontend | React + MUI v9 + Vite, as SPAs embedded in the binary. Node.js only for development and build |
+| Scaling | Mandatory: v1 already meets the scaling contract in section 3 |
+| Languages | N languages in webmail and admin panel, including RTL |
+| Interface | Outlook-style, modern and complete, with its own design |
+| Login | Local or SSO, with a single identity layer |
 
-**Aclaración sobre Material.** MUI v9 implementa Material Design 2. El aspecto Material 3 se consigue con un tema propio.
+**Note on Material.** MUI v9 implements Material Design 2. The Material 3 look is achieved with a custom theme.
 
-## 1. Arquitectura
-Un solo binario Tokio ejecuta todos los roles: `smtp-in`, `submission`, `imap`, `pop3`, `http`, `ldap`, `queue`, `indexer` y `scheduler`. Cada rol es una opción de configuración, así que el multinodo usa el mismo binario.
+## 1. Architecture
+A single Tokio binary runs all roles: `smtp-in`, `submission`, `imap`, `pop3`, `http`, `ldap`, `queue`, `indexer` and `scheduler`. Each role is a configuration option, so multi-node deployments use the same binary.
 
-Subcomandos: `quickstart`, `serve`, `doctor`, `dns`, `backup`, `restore`, `store migrate` y `admin recover`.
+Subcommands: `quickstart`, `serve`, `doctor`, `dns`, `backup`, `restore`, `store migrate` and `admin recover`.
 
 **Monorepo**
-- `crates/`: workspace de Cargo
+- `crates/`: Cargo workspace
   - Base: `rm-core`, `rm-i18n`, `rm-bus`
-  - Almacenamiento: `rm-store` (traits y suite de conformidad), `rm-store-sqlite`, `rm-store-postgres`, `rm-blob`, `rm-search`
-  - Dominio: `rm-mail` (única API de mutación), `rm-directory`, `rm-identity`
-  - Envoltorios de terceros: `rm-smtp-wire`, `rm-imap-wire`, `rm-mime`, `rm-mailauth`, `rm-sieve`. Ningún otro crate importa esas librerías, lo que aísla la dependencia de crates mantenidos por Stalwart
-  - Protocolos: `rm-smtp`, `rm-queue`, `rm-filter`, `rm-imap`, `rm-pop3`, `rm-jmap`, `rm-ldap`, `rm-dav`, `rm-autoconfig`
-  - Borde y operación: `rm-http`, `rm-admin-api`, `rm-acme`, `rm-ops`, binario `rustmail`
+  - Storage: `rm-store` (traits and conformance suite), `rm-store-sqlite`, `rm-store-postgres`, `rm-blob`, `rm-search`
+  - Domain: `rm-mail` (the only mutation API), `rm-directory`, `rm-identity`
+  - Third-party wrappers: `rm-smtp-wire`, `rm-imap-wire`, `rm-mime`, `rm-mailauth`, `rm-sieve`. No other crate imports those libraries, which isolates the dependency on crates maintained by Stalwart
+  - Protocols: `rm-smtp`, `rm-queue`, `rm-filter`, `rm-imap`, `rm-pop3`, `rm-jmap`, `rm-ldap`, `rm-dav`, `rm-autoconfig`
+  - Edge and operations: `rm-http`, `rm-admin-api`, `rm-acme`, `rm-ops`, `rustmail` binary
 - `apps/webmail`, `apps/admin`
 - `packages/{ui,jmap-client,api-types,i18n}`
 - `locales/`, `e2e/`, `interop/`, `deploy/`, `docs/`
 
-**Tecnología clave**
-- Rust 1.98 o superior, fijado en `rust-toolchain.toml` (el 1.87 instalado no compila este stack)
-- `sqlx` con un crate por backend, sin `sqlx::Any`
-- `tantivy` para búsqueda, detrás de un trait
-- `aws-lc-rs` como pila criptográfica
-- `imap-codec` y `imap-types` con versión exacta en un fork propio, sin `imap-next` y con bucle de sesión propio
-- `smtp-proto =0.2.5` detrás de envoltorio
-- `sieve-rs 0.7.3`; asumimos sus correcciones porque el repositorio está archivado
-- `cargo-deny` desde el primer commit
+**Key technology**
+- Rust 1.98 or later, pinned in `rust-toolchain.toml` (the installed 1.87 does not compile this stack)
+- `sqlx` with one crate per backend, no `sqlx::Any`
+- `tantivy` for search, behind a trait
+- `aws-lc-rs` as the cryptographic stack
+- `imap-codec` and `imap-types` pinned to an exact version in our own fork, without `imap-next` and with our own session loop
+- `smtp-proto =0.2.5` behind a wrapper
+- `sieve-rs 0.7.3`; we take on its fixes because the repository is archived
+- `cargo-deny` from the first commit
 
-**Protocolo interno.** El webmail habla un subconjunto de JMAP con push por EventSource. El panel usa REST + OpenAPI (`utoipa`). Rust hace de BFF: cookie de sesión `__Host-`, nonces CSP y adjuntos.
+**Internal protocol.** The webmail speaks a subset of JMAP with push over EventSource. The admin panel uses REST + OpenAPI (`utoipa`). Rust acts as the BFF: `__Host-` session cookie, CSP nonces and attachments.
 
-## 2. Compatibilidad con clientes
-Prioridad de la v1:
-- **IMAP:** IMAP4rev1 con IDLE, UIDPLUS, MOVE, SPECIAL-USE, CONDSTORE/QRESYNC, QUOTA, etc. IMAP4rev2 solo se anuncia cuando exista ESEARCH. UIDONLY no se anuncia en la v1, porque el servicio de Microsoft lo usa mal
-- **SMTP:** puertos 465 y 587 con TLS 1.2 o superior, AUTH PLAIN y LOGIN
-- **POP3:** en el 995, baja prioridad
-- **Autoconfiguración:** Autodiscover POX v1 (la v2 no transporta IMAP/SMTP), Mozilla autoconfig, registros SRV y perfil `.mobileconfig` de Apple
+## 2. Client compatibility
+v1 priorities:
+- **IMAP:** IMAP4rev1 with IDLE, UIDPLUS, MOVE, SPECIAL-USE, CONDSTORE/QRESYNC, QUOTA, etc. IMAP4rev2 is only advertised once ESEARCH exists. UIDONLY is not advertised in v1, because the Microsoft service misuses it
+- **SMTP:** ports 465 and 587 with TLS 1.2 or later, AUTH PLAIN and LOGIN
+- **POP3:** on 995, low priority
+- **Autoconfiguration:** Autodiscover POX v1 (v2 does not carry IMAP/SMTP), Mozilla autoconfig, SRV records and Apple `.mobileconfig` profile
 
-| Cliente | Correo | GAL | Calendario y contactos |
+| Client | Mail | GAL | Calendar and contacts |
 |---|---|---|---|
-| Outlook clásico | IMAP directo | LDAP | Fase posterior, con complemento CalDav Synchronizer |
-| Outlook nuevo (Windows) | IMAP a través de la nube de Microsoft | LDAP cuando Microsoft lo publique | No disponible por IMAP |
-| Outlook Mac | IMAP | Directory Services (LDAP) | Sin solución en la v1 |
-| Outlook iOS/Android | IMAP a través de la nube de Microsoft | Sin solución en la v1 | Requeriría ActiveSync |
-| Apple Mail/iOS | IMAP, sin push fiable | LDAP o CardDAV | Fase posterior |
-| Thunderbird | IMAP | LDAP o CardDAV | Fase posterior |
-| Android | IMAP | DAVx5 con CardDAV | Fase posterior |
+| Classic Outlook | Direct IMAP | LDAP | Later phase, with the CalDav Synchronizer add-in |
+| New Outlook (Windows) | IMAP through the Microsoft cloud | LDAP when Microsoft publishes it | Not available over IMAP |
+| Outlook Mac | IMAP | Directory Services (LDAP) | No solution in v1 |
+| Outlook iOS/Android | IMAP through the Microsoft cloud | No solution in v1 | Would require ActiveSync |
+| Apple Mail/iOS | IMAP, no reliable push | LDAP or CardDAV | Later phase |
+| Thunderbird | IMAP | LDAP or CardDAV | Later phase |
+| Android | IMAP | DAVx5 with CardDAV | Later phase |
 
-**Requisitos por la nube de Microsoft**
-- Servidor accesible desde Internet
-- Lista de permitidos para que el antiabuso no bloquee rangos de Microsoft
-- Límites por cuenta, además de por IP
-- Capa de "quirks" según el comando IMAP ID, actualizable sin esperar a una versión grande
-- Aviso claro al administrador: esos clientes copian datos y credenciales a la nube de Microsoft
-- Opción por dominio para bloquear ese relé
+**Requirements due to the Microsoft cloud**
+- Server reachable from the Internet
+- Allowlist so that anti-abuse does not block Microsoft ranges
+- Limits per account, in addition to per IP
+- "Quirks" layer keyed on the IMAP ID command, updatable without waiting for a major release
+- Clear warning to the administrator: those clients copy data and credentials to the Microsoft cloud
+- Per-domain option to block that relay
 
-**Fuera del núcleo.** MAPI y EWS quedan fuera porque el coste es enorme y Outlook nuevo tampoco los usaría con servidores propios. ActiveSync solo llegaría como paquete aparte, desactivado por defecto, y tras una opinión legal por escrito sobre las patentes de Microsoft.
+**Outside the core.** MAPI and EWS are out of scope because the cost is enormous and new Outlook would not use them with self-hosted servers either. ActiveSync would only arrive as a separate package, disabled by default, and after a written legal opinion on Microsoft's patents.
 
-## 3. Almacenamiento y escalado
-**Backends.** SQLite y PostgreSQL existen desde el día uno, porque SQLite no se comparte entre nodos. Los blobs van por un trait: sistema de archivos propio con fsync, o S3 mediante `object_store`. La referencia S3 será Garage (a validar, porque la edición comunitaria de MinIO está archivada), y SeaweedFS también pasará la suite de conformidad.
+## 3. Storage and scaling
+**Backends.** SQLite and PostgreSQL exist from day one, because SQLite is not shared across nodes. Blobs go through a trait: own filesystem with fsync, or S3 through `object_store`. The S3 reference will be Garage (to be validated, because the MinIO community edition is archived), and SeaweedFS will also pass the conformance suite.
 
-**Seguimiento de cambios (el punto central del diseño).** Cada cuenta tiene una secuencia propia. Cada transacción de `rm-mail` reserva un rango en la fila de la cuenta, de modo que el orden de commit coincide con el de secuencia. Esa secuencia alimenta MODSEQ de IMAP y los `state` de JMAP.
+**Change tracking (the central point of the design).** Each account has its own sequence. Each `rm-mail` transaction reserves a range in the account row, so that commit order matches sequence order. That sequence feeds IMAP MODSEQ and JMAP `state` values.
 
-Tablas: `account`, `account_state`, `mailbox`, `email`, `email_keyword`, `mailbox_message`, `mailbox_tombstone`, `change_log` y `blob`.
+Tables: `account`, `account_state`, `mailbox`, `email`, `email_keyword`, `mailbox_message`, `mailbox_tombstone`, `change_log` and `blob`.
 
-Reglas:
-- Todas las tablas de correo empiezan por `account_id`, y los blobs por `org_id`
-- UIDVALIDITY nunca cambia y los UID no se reutilizan
-- El bus solo lleva avisos para despertar sesiones; nunca lleva datos
+Rules:
+- All mail tables start with `account_id`, and blobs with `org_id`
+- UIDVALIDITY never changes and UIDs are not reused
+- The bus only carries notices to wake up sessions; it never carries data
 
-**Contrato de escalado que la v1.0 debe cumplir**
-1. El estado durable vive solo en la base de metadatos y en el almacén de blobs
-2. No hay rutas locales en la base de datos; los blobs se direccionan por `org_id` y hash
-3. Sesiones, CSRF, bloqueos y subidas están en base de datos o blob, nunca en memoria
-4. Configuración, certificados y datos ACME están en la base de datos, cifrados. En el archivo solo van los valores de arranque
-5. La cola usa leases desde el principio, y las tareas programadas usan `job_lease`
-6. Los límites de velocidad están detrás de un trait
-7. Los índices tantivy son derivados y reconstruibles, con `search_shard` asignado desde la v1
-8. Las migraciones son expand-then-contract, y un nodo rechaza un esquema más nuevo que el suyo
-9. Soporte de PROXY protocol
+**Scaling contract that v1.0 must meet**
+1. Durable state lives only in the metadata database and the blob store
+2. No local paths in the database; blobs are addressed by `org_id` and hash
+3. Sessions, CSRF, locks and uploads are in the database or blob store, never in memory
+4. Configuration, certificates and ACME data are in the database, encrypted. Only bootstrap values go in the file
+5. The queue uses leases from the start, and scheduled tasks use `job_lease`
+6. Rate limits are behind a trait
+7. tantivy indexes are derived and rebuildable, with `search_shard` assigned from v1
+8. Migrations are expand-then-contract, and a node rejects a schema newer than its own
+9. PROXY protocol support
 
-`rustmail store migrate` copia las filas tal cual, para que los clientes no tengan que resincronizar.
+`rustmail store migrate` copies rows as they are, so clients do not have to resync.
 
-| Etapa | Backends | Objetivo de diseño (sin medir) | Cuándo |
+| Stage | Backends | Design target (unmeasured) | When |
 |---|---|---|---|
-| S0 | SQLite + archivos, un nodo | 2.000 buzones | v1.0, por defecto |
-| S1 | PostgreSQL + S3, un nodo activo | 10.000 buzones | v1.0 |
-| S2 | 3 a 6 nodos sin estado | 10.000 a 50.000 buzones | v1.2 |
-| S3 | PostgreSQL por organización | 100.000 o más, sin promesa | Las claves lo permiten |
+| S0 | SQLite + files, one node | 2,000 mailboxes | v1.0, default |
+| S1 | PostgreSQL + S3, one active node | 10,000 mailboxes | v1.0 |
+| S2 | 3 to 6 stateless nodes | 10,000 to 50,000 mailboxes | v1.2 |
+| S3 | PostgreSQL per organization | 100,000 or more, no promise | The keys allow it |
 
-Una prueba con dos procesos sobre PostgreSQL y S3 compartidos corre en CI desde M11. Los objetivos se miden antes de la 1.0, o se rebajan.
+A test with two processes on shared PostgreSQL and S3 runs in CI from M11. Targets are measured before 1.0, or lowered.
 
-## 4. Correo entrante y saliente
-**Entrada**
-1. Límites, DNSBL y SPF
-2. Rechazo de destinatarios desconocidos en RCPT, y rechazo de LF sueltos contra el smuggling
-3. DKIM, DMARC y ARC
-4. Veredicto de spam y ClamAV opcional, rechazando en DATA para evitar backscatter
-5. Sieve por destinatario
-6. Se escribe el blob con fsync, se confirman los metadatos y solo entonces se responde 250
+## 4. Inbound and outbound mail
+**Inbound**
+1. Limits, DNSBL and SPF
+2. Rejection of unknown recipients at RCPT, and rejection of bare LFs against smuggling
+3. DKIM, DMARC and ARC
+4. Spam verdict and optional ClamAV, rejecting at DATA to avoid backscatter
+5. Per-recipient Sieve
+6. The blob is written with fsync, the metadata is committed and only then is 250 returned
 
-**Antispam.** Filtro integrado por defecto: reputación, Bayes por usuario, DNSBL/URIBL, greylisting y reglas de adjuntos. rspamd es un adaptador opcional, recomendado por encima de unos 50 buzones. Si cae, se vuelve al filtro integrado con una alerta.
+**Anti-spam.** Built-in filter by default: reputation, per-user Bayes, DNSBL/URIBL, greylisting and attachment rules. rspamd is an optional adapter, recommended above roughly 50 mailboxes. If it goes down, it falls back to the built-in filter with an alert.
 
-**Salida.** Cola durable con reintentos durante 5 días y DSN localizados. Límites por MX y por remitente, calentamiento de IP, DKIM, MTA-STS, TLS-RPT y DANE propios. `doctor` comprueba el puerto 25 y hay smarthost por dominio.
+**Outbound.** Durable queue with retries for 5 days and localized DSNs. Limits per MX and per sender, IP warm-up, and our own DKIM, MTA-STS, TLS-RPT and DANE. `doctor` checks port 25 and there is a smarthost per domain.
 
-**Operación**
-- ACME automático
-- `quickstart` imprime todos los DNS y `dns check` los verifica
-- Copias de seguridad
-- Prometheus y OpenTelemetry gratis
-- Panel y traza de mensajes
-- Builds musl x86_64 y aarch64, imagen Docker, deb y rpm, versiones firmadas y SBOM
+**Operations**
+- Automatic ACME
+- `quickstart` prints all the DNS records and `dns check` verifies them
+- Backups
+- Prometheus and OpenTelemetry for free
+- Admin panel and message trace
+- musl builds for x86_64 and aarch64, Docker image, deb and rpm, signed releases and SBOM
 
 ## 5. GAL
-Un modelo único, `directory_entry`, y una sola función `search(view, query, limit)` para todos los protocolos:
-- **LDAP:** LDAPS en 636 con `ldap3_proto`, resultados paginados y límites estrictos. Sin StartTLS en 389: el crate no lo soporta y ningún cliente de la matriz lo exige
-- **CardDAV:** colección de solo lectura escrita a mano, con `vcard4`
-- **JMAP:** una cuenta de directorio compartida `dir-<org>` de solo lectura. La GAL no se duplica en cada usuario
-- **Webmail:** autocompletado y selector de destinatarios sobre esa búsqueda
+A single model, `directory_entry`, and a single `search(view, query, limit)` function for all protocols:
+- **LDAP:** LDAPS on 636 with `ldap3_proto`, paged results and strict limits. No StartTLS on 389: the crate does not support it and no client in the matrix requires it
+- **CardDAV:** hand-written read-only collection, with `vcard4`
+- **JMAP:** a shared read-only directory account `dir-<org>`. The GAL is not duplicated in each user
+- **Webmail:** autocomplete and recipient picker on top of that search
 
-**Vistas.** `Authenticated` da la GAL completa. `PublicRestricted` es opcional por organización: consulta anónima por dirección exacta, un resultado y límites de velocidad. Existe porque Outlook nuevo podría necesitar LDAP anónimo, y hay que evitar la recolección de direcciones.
+**Views.** `Authenticated` gives the full GAL. `PublicRestricted` is optional per organization: anonymous lookup by exact address, one result and rate limits. It exists because new Outlook might need anonymous LDAP, and address harvesting must be prevented.
 
-**Población.** Panel, CSV, REST, sincronización LDAP/AD, provisión al primer login por OIDC y, desde la v1.1, SCIM. Provisionar solo al primer login no basta: un usuario que nunca entró rebotaría correo y faltaría en la GAL. Por eso la carga masiva crea principales `pending`.
+**Population.** Admin panel, CSV, REST, LDAP/AD sync, provisioning at first login via OIDC and, from v1.1, SCIM. Provisioning only at first login is not enough: a user who has never logged in would bounce mail and be missing from the GAL. That is why bulk loading creates `pending` principals.
 
-## 6. Identidad: login local o SSO
-Una sola función `authenticate(method)` para todos los protocolos.
+## 6. Identity: local login or SSO
+A single `authenticate(method)` function for all protocols.
 
-| Capacidad | Versión | Crate |
+| Capability | Version | Crate |
 |---|---|---|
-| Contraseña local, TOTP, passkeys | v1.0 | `argon2`, `totp-rs`, `webauthn-rs` |
+| Local password, TOTP, passkeys | v1.0 | `argon2`, `totp-rs`, `webauthn-rs` |
 | OIDC | v1.0 | `openidconnect` |
-| LDAP/Active Directory (bind y sincronización) | v1.0 | `ldap3` |
-| SCIM, SAML 2.0, OAUTHBEARER/XOAUTH2 | v1.1 | SAML tras revisión externa de seguridad |
+| LDAP/Active Directory (bind and sync) | v1.0 | `ldap3` |
+| SCIM, SAML 2.0, OAUTHBEARER/XOAUTH2 | v1.1 | SAML after an external security review |
 
-SAML espera porque los crates puros de Rust son muy nuevos y las firmas XML son una fuente clásica de fallos de autenticación. Hasta entonces, Keycloak o Authentik pueden hacer de puente SAML a OIDC.
+SAML waits because the pure-Rust crates are very new and XML signatures are a classic source of authentication bugs. Until then, Keycloak or Authentik can act as a SAML-to-OIDC bridge.
 
-**SSO y clientes de correo.** Outlook, Apple Mail y Thunderbird no pueden usar SSO contra un servidor propio. Los usuarios SSO crean contraseñas de aplicación por dispositivo en la web: se muestran una vez, se limitan por protocolo y se pueden revocar.
+**SSO and mail clients.** Outlook, Apple Mail and Thunderbird cannot use SSO against a self-hosted server. SSO users create app passwords per device on the web: they are shown once, limited per protocol and can be revoked.
 
-**Bajas de usuarios.** La política `sso_freshness_days` (30 por defecto) corta las contraseñas de aplicación si no hay actividad reciente en el IdP. Deshabilitar un usuario revoca sesiones y contraseñas de inmediato.
+**User offboarding.** The `sso_freshness_days` policy (30 by default) cuts off app passwords if there is no recent activity at the IdP. Disabling a user revokes sessions and passwords immediately.
 
-**Roles.** `server_admin`, `org_admin`, `domain_admin`, `helpdesk`, `auditor` y `user`, mapeados desde grupos del IdP. Si falta el claim de grupos, no se concede acceso. `server_admin` nunca se mapea sin activarlo explícitamente.
+**Roles.** `server_admin`, `org_admin`, `domain_admin`, `helpdesk`, `auditor` and `user`, mapped from IdP groups. If the groups claim is missing, no access is granted. `server_admin` is never mapped without explicitly enabling it.
 
-**Administrador de emergencia.** `quickstart` crea un admin local con passkey o TOTP obligatorio, que funciona aunque el IdP caiga. Cada uso genera alerta y auditoría. "Forzar SSO" no se activa hasta completar un login de prueba.
+**Emergency administrator.** `quickstart` creates a local admin with mandatory passkey or TOTP, which works even if the IdP goes down. Every use generates an alert and an audit entry. "Force SSO" is not enabled until a test login completes.
 
-## 7. Webmail tipo Outlook e idiomas
-Diseño original inspirado en ese patrón, sin logos, iconos ni tipografías de Microsoft. Usa barra de comandos contextual, no cinta con pestañas.
+## 7. Outlook-style webmail and languages
+Original design inspired by that pattern, without Microsoft logos, icons or typefaces. It uses a contextual command bar, not a tabbed ribbon.
 
-**Incluido en la v1**
-- Riel lateral, árbol de carpetas redimensionable, lista y panel de lectura (derecha, abajo u oculto), adaptado a móvil
-- Menús contextuales accesibles por teclado
-- Vista de conversación, selección múltiple y arrastrar y soltar
-- Búsqueda con filtros (remitente, fecha, carpeta, adjuntos, no leídos)
-- Editor visual de reglas, que genera Sieve, y fuera de oficina
-- Redacción con TipTap, selector GAL, varias firmas, autoguardado, deshacer envío y envío programado
-- Adjuntos grandes reanudables y vista previa de imagen y PDF
-- Densidad, tema claro/oscuro/sistema, color de acento y atajos con ayuda en `?`
-- Seguridad: DOMPurify, iframe sandbox y CSP, imágenes remotas bloqueadas por defecto
+**Included in v1**
+- Left rail, resizable folder tree, list and reading pane (right, bottom or hidden), adapted to mobile
+- Context menus accessible by keyboard
+- Conversation view, multi-select and drag and drop
+- Search with filters (sender, date, folder, attachments, unread)
+- Visual rule editor, which generates Sieve, and out-of-office
+- Compose with TipTap, GAL picker, multiple signatures, autosave, undo send and scheduled send
+- Resumable large attachments and image and PDF preview
+- Density, light/dark/system theme, accent color and shortcuts with help on `?`
+- Security: DOMPurify, sandboxed iframe and CSP, remote images blocked by default
 
-**Después.** El riel se alimenta de un registro de módulos, así que Calendario, Contactos personales y Tareas se añadirán sin rediseñar la interfaz. La v1 muestra Correo y Personas.
+**Later.** The rail is fed from a module registry, so Calendar, personal Contacts and Tasks will be added without redesigning the interface. v1 shows Mail and People.
 
-**Idiomas**
-- Lingui con catálogos por idioma cargados bajo demanda. CI bloquea textos sin externalizar
-- Preferencia del usuario → organización → `Accept-Language` → `en`, con cadena `es-MX` → `es` → `en`
-- `Intl` para fechas, números y plurales, y paquetes de idioma de MUI
-- RTL con `@mui/stylis-plugin-rtl`, propiedades CSS lógicas y capturas en árabe en CI
-- Servidor: Fluent e ICU para DSN, avisos de vacaciones y resúmenes. Errores RFC 9457 con código estable, localizados en la interfaz
-- Búsqueda sin distinguir mayúsculas ni acentos, con soporte CJK
-- Traducción abierta en Hosted Weblate, a confirmar en M0
-- La 1.0 se compromete con inglés, español y árabe revisado por una persona
+**Languages**
+- Lingui with per-language catalogs loaded on demand. CI blocks non-externalized strings
+- User preference → organization → `Accept-Language` → `en`, with the chain `es-MX` → `es` → `en`
+- `Intl` for dates, numbers and plurals, and MUI language packs
+- RTL with `@mui/stylis-plugin-rtl`, CSS logical properties and Arabic screenshots in CI
+- Server: Fluent and ICU for DSNs, vacation notices and digests. RFC 9457 errors with a stable code, localized in the interface
+- Case- and accent-insensitive search, with CJK support
+- Open translation on Hosted Weblate, to be confirmed in M0
+- 1.0 commits to English, Spanish and Arabic reviewed by a person
 
 ## 8. Roadmap
-| Hito | Alcance | Criterio de salida |
+| Milestone | Scope | Exit criterion |
 |---|---|---|
-| **M0** Cimientos | Repo, DCO, `cargo-deny`, ambos backends, lint i18n, política de procedencia | CI bloquea textos fijos, licencias no permitidas y crates `stalwart*` |
-| **M1** Corte vertical | SMTP entrante → almacén → IMAP | Thunderbird lee correo en un VPS; `kill -9` no pierde nada confirmado, en ambos backends |
-| **M2** Sincronización | IDLE, CONDSTORE, QRESYNC, JMAP lectura y `/changes` | imaptest básico pasa; IMAP y JMAP convergen con operaciones aleatorias |
-| **M3** Salida | Submission, cola, DKIM, DSN, DANE, MTA-STS, smarthost | Llega a la bandeja de Gmail y Outlook.com; un fallo forzado da un DSN correcto |
-| **M4** Confianza de entrada | Filtro, Sieve, rspamd, vacaciones | Precisión acordada en corpus; una caída de rspamd degrada con seguridad |
-| **M5** Alfa instalable | ACME, DNS, doctor, POP3, autoconfiguración, lista de Microsoft | De VPS limpio a correo funcionando en menos de 15 minutos; Outlook nuevo sincroniza |
-| **M6** Identidad | Local, TOTP, passkeys, contraseñas de app, OIDC, roles, AD, emergencia | Entra, Keycloak y AD funcionan; un usuario SSO envía desde Outlook; con el IdP caído entra el admin de emergencia |
-| **M7** GAL | Pendientes, LDAP, CardDAV, directorio JMAP, vista pública | Mismo resultado en Outlook, Thunderbird, iPhone y webmail |
-| **M8** Panel (paralelo) | REST, dominios, usuarios, roles, cola, traza, dashboard | Organización nueva sin usar la CLI, en inglés y árabe |
-| **M9** Webmail base (paralelo desde M2) | Interfaz, módulos, lista, lector, redacción, i18n, RTL | Correo diario solo con teclado, en LTR y RTL |
-| **M10** Webmail completo | Conversaciones, reglas, búsqueda, firmas, selector GAL | Alcance de la sección 7 pasa Playwright y axe |
-| **M11** Preparación de escala | `store migrate`, PostgreSQL y S3, prueba de dos procesos, carga | Migración S0→S1 sin resincronizar; objetivos medidos o rebajados |
-| **M12** Cierre de la 1.0 | Auditoría de seguridad, actualizaciones, restauración, traducciones | Actualización desde cada beta, simulacro de restauración y fallos de auditoría resueltos |
+| **M0** Foundations | Repo, DCO, `cargo-deny`, both backends, i18n lint, provenance policy | CI blocks hardcoded strings, disallowed licenses and `stalwart*` crates |
+| **M1** Vertical slice | Inbound SMTP → store → IMAP | Thunderbird reads mail on a VPS; `kill -9` loses nothing that was acknowledged, on both backends |
+| **M2** Sync | IDLE, CONDSTORE, QRESYNC, JMAP read and `/changes` | Basic imaptest passes; IMAP and JMAP converge under random operations |
+| **M3** Outbound | Submission, queue, DKIM, DSN, DANE, MTA-STS, smarthost | Lands in the Gmail and Outlook.com inbox; a forced failure yields a correct DSN |
+| **M4** Inbound trust | Filter, Sieve, rspamd, vacation | Agreed accuracy on a corpus; an rspamd outage degrades safely |
+| **M5** Installable alpha | ACME, DNS, doctor, POP3, autoconfiguration, Microsoft allowlist | From a clean VPS to working mail in under 15 minutes; new Outlook syncs |
+| **M6** Identity | Local, TOTP, passkeys, app passwords, OIDC, roles, AD, emergency | Entra, Keycloak and AD work; an SSO user sends from Outlook; with the IdP down the emergency admin gets in |
+| **M7** GAL | Pending, LDAP, CardDAV, JMAP directory, public view | Same result in Outlook, Thunderbird, iPhone and webmail |
+| **M8** Admin panel (parallel) | REST, domains, users, roles, queue, trace, dashboard | New organization without using the CLI, in English and Arabic |
+| **M9** Base webmail (parallel from M2) | Interface, modules, list, reader, compose, i18n, RTL | Daily mail using only the keyboard, in LTR and RTL |
+| **M10** Full webmail | Conversations, rules, search, signatures, GAL picker | Scope of section 7 passes Playwright and axe |
+| **M11** Scale readiness | `store migrate`, PostgreSQL and S3, two-process test, load | S0→S1 migration without resync; targets measured or lowered |
+| **M12** 1.0 close-out | Security audit, upgrades, restore, translations | Upgrade from each beta, restore drill and audit findings resolved |
 
-**Después de la 1.0**
-- v1.1: importador, SCIM, SAML, OAUTHBEARER
-- v1.2: clúster (S2)
-- v1.3: CalDAV, CardDAV completo, calendario, contactos y tareas
+**After 1.0**
+- v1.1: importer, SCIM, SAML, OAUTHBEARER
+- v1.2: cluster (S2)
+- v1.3: CalDAV, full CardDAV, calendar, contacts and tasks
 - v1.4: multi-tenant
-- ActiveSync opcional, solo con opinión legal
+- Optional ActiveSync, only with a legal opinion
 
-**Tamaño estimado (juicio, no medición).** Unas 120.000 líneas de Rust y 60.000 de TypeScript, entre 55 y 75 personas-mes. Con cuatro ingenieros: alfa hacia el mes 9, beta hacia el 15 y 1.0 entre los meses 18 y 21. Con dos, más de 30 meses. Una sola persona debería ir primero a M1–M5 sin prometer fechas.
+**Estimated size (judgment, not measurement).** About 120,000 lines of Rust and 60,000 of TypeScript, between 55 and 75 person-months. With four engineers: alpha around month 9, beta around month 15 and 1.0 between months 18 and 21. With two, more than 30 months. A single person should go first to M1–M5 without promising dates.
 
-## 9. Riesgos principales
-| Riesgo | Mitigación |
+## 9. Main risks
+| Risk | Mitigation |
 |---|---|
-| IMAP y JMAP divergen | Una sola API de mutación y pruebas basadas en modelos desde M2 |
-| Dos backends frenan el desarrollo | Trait a nivel de dominio y suite de conformidad común |
-| El escalado resulta falso | Prueba de dos procesos y objetivos medidos antes de la 1.0 |
-| `imap-codec` sigue en alfa | Versión exacta, fork propio, envoltorio y corpus de trazas |
-| Crates de Stalwart cambian | Envoltorios y fork de la última versión permisiva |
-| Microsoft cambia su relé sin aviso | Capa de quirks y pruebas continuas contra una cuenta real |
-| XSS en el webmail | Render aislado, corpus de ataques y pentest externo |
-| Acusación de clonar Stalwart | Política de procedencia: sin usar su código ni sus tests |
-| Entregabilidad pobre | `doctor`, calentamiento y smarthost |
+| IMAP and JMAP diverge | A single mutation API and model-based tests from M2 |
+| Two backends slow down development | Domain-level trait and a common conformance suite |
+| Scaling turns out to be false | Two-process test and targets measured before 1.0 |
+| `imap-codec` is still in alpha | Exact version, own fork, wrapper and trace corpus |
+| Stalwart crates change | Wrappers and a fork of the last permissively licensed version |
+| Microsoft changes its relay without notice | Quirks layer and continuous tests against a real account |
+| XSS in the webmail | Isolated rendering, attack corpus and external pentest |
+| Accusation of cloning Stalwart | Provenance policy: no use of its code or its tests |
+| Poor deliverability | `doctor`, warm-up and smarthost |
 
-## 10. Verificación
-- **IMAP:** imaptest en ambos backends y trazas por cada quirk
-- **Sincronización:** pruebas basadas en modelos cruzando IMAP y JMAP (la suite más importante)
-- **JMAP:** suite de caja negra contra nuestro servidor y un binario local de Stalwart, solo como oráculo externo
-- **Durabilidad:** bucles de crash e inyección de fallos de fsync
-- **Actualizaciones:** datos de cada versión y migración SQLite→PostgreSQL con clientes reales
-- **Autoconfiguración:** Microsoft Remote Connectivity Analyzer, Thunderbird y perfiles Apple reales
-- **Clientes:** Outlook clásico, nuevo, Mac y móvil, Apple Mail, Thunderbird, K-9, DAVx5
-- **Identidad:** Entra, Okta, Google, Keycloak, Authentik, AD y escenarios de baja y bloqueo
-- **Entregabilidad:** mail-tester, herramientas de Gmail y Microsoft, internet.nl
-- **Web:** Playwright, axe, corpus XSS y capturas en árabe y pseudolocale
+## 10. Verification
+- **IMAP:** imaptest on both backends and traces for each quirk
+- **Sync:** model-based tests crossing IMAP and JMAP (the most important suite)
+- **JMAP:** black-box suite against our server and a local Stalwart binary, only as an external oracle
+- **Durability:** crash loops and fsync fault injection
+- **Upgrades:** data from each version and SQLite→PostgreSQL migration with real clients
+- **Autoconfiguration:** Microsoft Remote Connectivity Analyzer, Thunderbird and real Apple profiles
+- **Clients:** Classic, new, Mac and mobile Outlook, Apple Mail, Thunderbird, K-9, DAVx5
+- **Identity:** Entra, Okta, Google, Keycloak, Authentik, AD and offboarding and lockout scenarios
+- **Deliverability:** mail-tester, Gmail and Microsoft tools, internet.nl
+- **Web:** Playwright, axe, XSS corpus and screenshots in Arabic and pseudolocale
 
-## 11. Sugerencias
-1. Verificar pronto el nombre: "RustMail" puede tener colisiones y problemas de marca
-2. Solicitar financiación a NLnet, que apoyó a `imap-codec` y mox
-3. Publicar una carta de principios: sin open core, sin límites y sin claves
-4. Dar gratis lo que Stalwart reserva a Enterprise: traza de mensajes, recuperación de borrados y paneles completos
-5. Publicar una política para contribuciones asistidas por IA
-6. Crear un canal de avisos de seguridad y un notificador de versiones antes de la alfa
-7. Enlace visible al código fuente en ambas apps, por la sección 13 de AGPL
+## 11. Suggestions
+1. Verify the name early: "RustMail" may have collisions and trademark problems
+2. Apply for funding from NLnet, which supported `imap-codec` and mox
+3. Publish a charter of principles: no open core, no limits and no keys
+4. Give away for free what Stalwart reserves for Enterprise: message trace, deleted-item recovery and full dashboards
+5. Publish a policy for AI-assisted contributions
+6. Create a security advisories channel and a release notifier before the alpha
+7. Visible link to the source code in both apps, per section 13 of the AGPL
 
-## 12. Sin verificar
-- Objetivos de escala y tamaños de hardware: estimaciones, no benchmarks
-- Si Outlook nuevo consulta LDAP desde el PC o desde la nube de Microsoft, y si funciona con cuentas IMAP
-- Estado actual de Garage
-- Seguridad de los crates de SAML (solo se revisaron sus metadatos)
-- Alcance real de la cobertura de patentes de ActiveSync: necesita revisión legal
-- Licencia de la interfaz de Office: solo hay información de 2006-2007, y conviene revisión legal
+## 12. Unverified
+- Scale targets and hardware sizes: estimates, not benchmarks
+- Whether new Outlook queries LDAP from the PC or from the Microsoft cloud, and whether it works with IMAP accounts
+- Current state of Garage
+- Security of the SAML crates (only their metadata was reviewed)
+- Real extent of the ActiveSync patent coverage: needs legal review
+- Office interface license: there is only information from 2006-2007, and legal review is advisable
 
-## Primer paso al aprobar
-Ejecutar M0 y empezar M1:
-1. `git init` en `/Users/duke/projects/rustmail`
-2. Instalar Rust 1.98 o superior con rustup (requiere permiso) y fijarlo en `rust-toolchain.toml`
-3. Crear el monorepo: workspace de Cargo, workspaces de npm, `LICENSE`, DCO y `README`
-4. Configurar `cargo-deny`, CI y el lint de i18n
-5. Implementar `rm-store` con ambos backends, las tablas de la sección 3 y las primeras pruebas de conformidad
-6. Construir el corte vertical SMTP → almacén → IMAP
+## First step after approval
+Execute M0 and start M1:
+1. `git init` in `/Users/duke/projects/rustmail`
+2. Install Rust 1.98 or later with rustup (requires permission) and pin it in `rust-toolchain.toml`
+3. Create the monorepo: Cargo workspace, npm workspaces, `LICENSE`, DCO and `README`
+4. Set up `cargo-deny`, CI and the i18n lint
+5. Implement `rm-store` with both backends, the tables from section 3 and the first conformance tests
+6. Build the SMTP → store → IMAP vertical slice
 
-Docker, pnpm y PostgreSQL no están instalados en local. Las pruebas de PostgreSQL correrán en CI, salvo que prefieras instalarlos.
+Docker, pnpm and PostgreSQL are not installed locally. The PostgreSQL tests will run in CI, unless you prefer to install them.

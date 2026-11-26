@@ -24,7 +24,7 @@ What works today:
 - A message is acknowledged only after it is durable
 
 The next steps are IDLE, CONDSTORE/QRESYNC, COPY/MOVE and folder management.
-The full design and roadmap are in [docs/plan.md](docs/plan.md) (in Spanish).
+The full design and roadmap are in [docs/plan.md](docs/plan.md).
 
 ## Try it
 
