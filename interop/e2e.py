@@ -2,7 +2,8 @@
 """End-to-end test of the running binary, using independent clients.
 
 Exercises M1's exit criterion: mail sent over real SMTP and TLS is readable
-over real IMAP, and `kill -9` loses nothing the server acknowledged.
+over real IMAP, and `kill -9` loses nothing the server acknowledged. Also
+checks the webmail's login and session API over HTTPS.
 
 Usage: interop/e2e.py path/to/rustmail [--postgres URL]
 Standard library only, plus the `openssl` command for a throwaway certificate.
@@ -10,7 +11,9 @@ Standard library only, plus the `openssl` command for a throwaway certificate.
 
 import argparse
 import email
+import http.client
 import imaplib
+import json
 import os
 import signal
 import smtplib
@@ -42,6 +45,7 @@ class Server:
         self.smtp_port = free_port()
         self.imap_port = free_port()
         self.imaps_port = free_port()
+        self.http_port = free_port()
         self.process = None
         self.log = open(self.workdir / "server.log", "ab")
         self.config = self.workdir / "rustmail.toml"
@@ -70,6 +74,8 @@ listen = "{HOST}:{self.smtp_port}"
 [imap]
 listen = "{HOST}:{self.imap_port}"
 tls_listen = "{HOST}:{self.imaps_port}"
+[http]
+listen = "{HOST}:{self.http_port}"
 """)
 
     def admin(self, *args, env=None):
@@ -86,7 +92,8 @@ tls_listen = "{HOST}:{self.imaps_port}"
         deadline = time.time() + 15
         while time.time() < deadline:
             try:
-                socket.create_connection((HOST, self.smtp_port), 0.2).close()
+                for port in (self.smtp_port, self.http_port):
+                    socket.create_connection((HOST, port), 0.2).close()
                 return
             except OSError:
                 time.sleep(0.05)
@@ -199,6 +206,61 @@ def test_bad_password(server):
         print("  ok: wrong password refused")
 
 
+def https(server, method, path, body=None, cookie=None):
+    connection = http.client.HTTPSConnection(
+        HOST, server.http_port, context=tls_context(), timeout=10
+    )
+    headers = {}
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+        headers["X-RustMail-Request"] = "1"
+    if cookie:
+        headers["Cookie"] = cookie
+    payload = json.dumps(body) if body is not None else None
+    connection.request(method, path, body=payload, headers=headers)
+    response = connection.getresponse()
+    data = response.read()
+    connection.close()
+    return response, data
+
+
+def test_webmail_api(server):
+    print("webmail API over HTTPS")
+    credentials = {"username": USER, "password": PASSWORD}
+    response, data = https(server, "POST", "/api/auth/login", credentials)
+    check(response.status == 200, "login")
+    set_cookie = response.getheader("Set-Cookie") or ""
+    attributes = set_cookie.split("; ")[1:]
+    check(
+        set_cookie.startswith("__Host-rm_session=")
+        and attributes == ["Path=/", "HttpOnly", "Secure", "SameSite=Strict"],
+        "session cookie is host-only, Secure, HttpOnly and SameSite=Strict",
+    )
+    check(
+        response.getheader("Strict-Transport-Security") == "max-age=31536000",
+        "HSTS is sent",
+    )
+    cookie = set_cookie.split(";")[0]
+
+    response, data = https(server, "GET", "/api/auth/me", cookie=cookie)
+    check(response.status == 200 and json.loads(data)["username"] == USER, "me")
+    response, _ = https(server, "GET", "/jmap/session", cookie=cookie)
+    check(response.status == 200, "JMAP session resource")
+
+    response, _ = https(server, "POST", "/api/auth/logout", {}, cookie=cookie)
+    check(response.status == 204, "logout")
+    response, data = https(server, "GET", "/api/auth/me", cookie=cookie)
+    check(
+        response.status == 401 and json.loads(data)["code"] == "auth.required",
+        "the old cookie no longer works",
+    )
+
+    response, _ = https(
+        server, "POST", "/api/auth/login", {"username": USER, "password": "wrong"}
+    )
+    check(response.status == 401, "wrong web password refused")
+
+
 def test_restart_keeps_data(server):
     print("clean restart")
     before = set(subjects(server))
@@ -266,6 +328,7 @@ def main():
             test_round_trip(server)
             test_starttls(server)
             test_bad_password(server)
+            test_webmail_api(server)
             test_restart_keeps_data(server)
             test_kill9(server, args.rounds, args.senders)
         except Exception:

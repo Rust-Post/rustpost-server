@@ -68,6 +68,12 @@ where
     shared_blob_keeps_refs_until_last_email(make().await).await;
     change_log_is_gapless_for_consumers(make().await).await;
     credentials_upsert(make().await).await;
+    web_session_expires_absolutely(make().await).await;
+    web_session_idle_timeout(make().await).await;
+    web_session_touch_extends_idle(make().await).await;
+    web_session_delete(make().await).await;
+    web_session_unknown_token(make().await).await;
+    web_session_purge_expired(make().await).await;
 }
 
 async fn lookups_ignore_case(store: Arc<dyn Store>) {
@@ -346,5 +352,155 @@ async fn credentials_upsert(store: Arc<dyn Store>) {
             .unwrap()
             .as_deref(),
         Some("two")
+    );
+}
+
+/// PostgreSQL runs every check against one database, so hashes must not
+/// collide between runs.
+fn token_hash() -> String {
+    format!("{:0>64}", uuid::Uuid::now_v7().simple())
+}
+
+const DAY: i64 = 86_400;
+
+async fn web_session_expires_absolutely(store: Arc<dyn Store>) {
+    let (account, _) = fixture(&*store).await;
+    let hash = token_hash();
+    store
+        .create_web_session(&hash, account.id, 1_000, 2_000)
+        .await
+        .unwrap();
+    let found = store.web_session(&hash, 1_999, 0).await.unwrap();
+    assert_eq!(found, Some(account));
+    assert_eq!(store.web_session(&hash, 2_000, 0).await.unwrap(), None);
+}
+
+async fn web_session_idle_timeout(store: Arc<dyn Store>) {
+    let (account, _) = fixture(&*store).await;
+    let hash = token_hash();
+    store
+        .create_web_session(&hash, account.id, 1_000, 1_000 + DAY)
+        .await
+        .unwrap();
+    // Within the touch interval, so this lookup does not move last use.
+    assert!(
+        store
+            .web_session(&hash, 1_050, 950)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .web_session(&hash, 1_101, 1_001)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+async fn web_session_touch_extends_idle(store: Arc<dyn Store>) {
+    let (account, _) = fixture(&*store).await;
+    let hash = token_hash();
+    store
+        .create_web_session(&hash, account.id, 1_000, 1_000 + DAY)
+        .await
+        .unwrap();
+    let touch = 1_000 + crate::WEB_SESSION_TOUCH_SECS + 20;
+    assert!(
+        store
+            .web_session(&hash, touch, touch - 100)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    // Idle since creation, but not since the touch.
+    let later = touch + 70;
+    assert!(
+        store
+            .web_session(&hash, later, later - 100)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+async fn web_session_delete(store: Arc<dyn Store>) {
+    let (account, _) = fixture(&*store).await;
+    let (kept, gone) = (token_hash(), token_hash());
+    for hash in [&kept, &gone] {
+        store
+            .create_web_session(hash, account.id, 1_000, 1_000 + DAY)
+            .await
+            .unwrap();
+    }
+    store.delete_web_session(&gone).await.unwrap();
+    assert!(store.web_session(&gone, 1_001, 0).await.unwrap().is_none());
+    assert!(store.web_session(&kept, 1_001, 0).await.unwrap().is_some());
+    store.delete_web_session(&gone).await.unwrap();
+}
+
+async fn web_session_unknown_token(store: Arc<dyn Store>) {
+    let (account, _) = fixture(&*store).await;
+    store
+        .create_web_session(&token_hash(), account.id, 1_000, 1_000 + DAY)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .web_session(&token_hash(), 1_001, 0)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let hash = token_hash();
+    store
+        .create_web_session(&hash, account.id, 1_000, 1_000 + DAY)
+        .await
+        .unwrap();
+    let again = store
+        .create_web_session(&hash, account.id, 1_000, 1_000 + DAY)
+        .await;
+    assert!(matches!(again, Err(StoreError::Conflict(_))), "{again:?}");
+}
+
+async fn web_session_purge_expired(store: Arc<dyn Store>) {
+    let (account, _) = fixture(&*store).await;
+    let (absolute, idle, live) = (token_hash(), token_hash(), token_hash());
+    let now = 10 * DAY;
+    store
+        .create_web_session(&absolute, account.id, now - 100, now)
+        .await
+        .unwrap();
+    store
+        .create_web_session(&idle, account.id, now - DAY, now + DAY)
+        .await
+        .unwrap();
+    store
+        .create_web_session(&live, account.id, now - 100, now + DAY)
+        .await
+        .unwrap();
+    let removed = store
+        .delete_expired_web_sessions(now, now - 1_000)
+        .await
+        .unwrap();
+    // Other checks may share the database, so only a lower bound holds.
+    assert!(removed >= 2, "removed {removed}");
+    let cutoff = now - 10 * DAY;
+    for hash in [&absolute, &idle] {
+        assert!(
+            store
+                .web_session(hash, now - 200, cutoff)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert!(
+        store
+            .web_session(&live, now, cutoff)
+            .await
+            .unwrap()
+            .is_some()
     );
 }

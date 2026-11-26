@@ -11,6 +11,7 @@ anyhow.workspace = true
 clap.workspace = true
 rm-blob.workspace = true
 rm-core.workspace = true
+rm-http.workspace = true
 rm-imap.workspace = true
 rm-mail.workspace = true
 rm-net.workspace = true

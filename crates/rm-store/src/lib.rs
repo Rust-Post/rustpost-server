@@ -100,6 +100,11 @@ pub struct Change {
     pub op: String,
 }
 
+/// How stale a web session's `last_seen_at` may get before a lookup
+/// rewrites it. Idle expiry is measured in hours, so a minute of slack costs
+/// nothing and saves a write per request.
+pub const WEB_SESSION_TOUCH_SECS: i64 = 60;
+
 #[async_trait]
 pub trait Store: Send + Sync + 'static {
     async fn create_org(&self, name: &str) -> Result<OrgId>;
@@ -120,6 +125,29 @@ pub trait Store: Send + Sync + 'static {
 
     async fn set_credential(&self, account: AccountId, kind: &str, secret: &str) -> Result<()>;
     async fn credential(&self, account: AccountId, kind: &str) -> Result<Option<String>>;
+    /// Stores a web login session under the hash of its token, never the
+    /// token itself. Times are Unix seconds.
+    async fn create_web_session(
+        &self,
+        token_hash: &str,
+        account: AccountId,
+        now: i64,
+        expires_at: i64,
+    ) -> Result<()>;
+    /// Returns the session's account if `now` is before its absolute expiry
+    /// and it was last used after `idle_cutoff`, and records the use. The
+    /// use is written at most every [`WEB_SESSION_TOUCH_SECS`], so ordinary
+    /// requests stay reads.
+    async fn web_session(
+        &self,
+        token_hash: &str,
+        now: i64,
+        idle_cutoff: i64,
+    ) -> Result<Option<Account>>;
+    /// Deletes one session. Unknown hashes are not an error.
+    async fn delete_web_session(&self, token_hash: &str) -> Result<()>;
+    /// Deletes sessions past either expiry and returns how many.
+    async fn delete_expired_web_sessions(&self, now: i64, idle_cutoff: i64) -> Result<u64>;
 
     async fn mailboxes(&self, account: AccountId) -> Result<Vec<Mailbox>>;
     async fn mailbox_by_name(&self, account: AccountId, name: &str) -> Result<Option<Mailbox>>;

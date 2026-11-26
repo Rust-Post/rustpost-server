@@ -113,6 +113,49 @@ impl Store for PostgresStore {
         read!(self, |c| ops::credential(c, account, kind))
     }
 
+    async fn create_web_session(
+        &self,
+        token_hash: &str,
+        account: AccountId,
+        now: i64,
+        expires_at: i64,
+    ) -> Result<()> {
+        let token_hash = token_hash.to_owned();
+        write!(self, |c| ops::create_web_session(
+            c, token_hash, account, now, expires_at
+        ))
+    }
+
+    async fn web_session(
+        &self,
+        token_hash: &str,
+        now: i64,
+        idle_cutoff: i64,
+    ) -> Result<Option<Account>> {
+        let found = read!(self, |c| ops::web_session(c, token_hash, now, idle_cutoff))?;
+        let Some((account, last_seen)) = found else {
+            return Ok(None);
+        };
+        if now - last_seen >= rm_store::WEB_SESSION_TOUCH_SECS {
+            let token_hash = token_hash.to_owned();
+            write!(self, |c| ops::touch_web_session(c, token_hash, now))?;
+        }
+        Ok(Some(account))
+    }
+
+    async fn delete_web_session(&self, token_hash: &str) -> Result<()> {
+        let token_hash = token_hash.to_owned();
+        write!(self, |c| ops::delete_web_session(c, token_hash))
+    }
+
+    async fn delete_expired_web_sessions(&self, now: i64, idle_cutoff: i64) -> Result<u64> {
+        write!(self, |c| ops::delete_expired_web_sessions(
+            c,
+            now,
+            idle_cutoff
+        ))
+    }
+
     async fn mailboxes(&self, account: AccountId) -> Result<Vec<Mailbox>> {
         read!(self, |c| ops::mailboxes(c, account))
     }

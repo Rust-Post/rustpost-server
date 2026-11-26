@@ -1,0 +1,223 @@
+//! The webmail's built files. Paths from the request never reach the
+//! filesystem as they are: each segment is decoded and checked on its own,
+//! and the resolved file must still be inside the root after symlinks.
+
+use crate::problem::Problem;
+use axum::body::Body;
+use axum::http::{HeaderValue, Method, StatusCode, Uri, header};
+use axum::response::{IntoResponse, Response};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use percent_encoding::percent_decode_str;
+use std::path::{Component, Path, PathBuf};
+
+const NONCE_MARK: &str = "__CSP_NONCE__";
+
+/// Prefixes that belong to the API. A typo there must be a 404, not the
+/// webmail's page.
+const RESERVED: [&str; 3] = ["api", "jmap", ".well-known"];
+
+pub fn csp(nonce: &str) -> String {
+    format!(
+        "default-src 'self'; script-src 'self' 'nonce-{nonce}'; style-src 'self' 'nonce-{nonce}'; \
+         style-src-attr 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; \
+         connect-src 'self'; frame-src 'self' blob:; object-src 'none'; base-uri 'none'; \
+         frame-ancestors 'none'; form-action 'self'"
+    )
+}
+
+/// Splits and decodes a request path. Fails on anything that could name
+/// something other than a plain entry below the root: `.` and `..`,
+/// encoded separators, NUL, drive prefixes and invalid UTF-8.
+pub fn segments(path: &str) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    for raw in path.split('/').filter(|s| !s.is_empty()) {
+        let decoded = percent_decode_str(raw).decode_utf8().ok()?;
+        if decoded.contains(['/', '\\', '\0']) {
+            return None;
+        }
+        let mut components = Path::new(decoded.as_ref()).components();
+        match (components.next(), components.next()) {
+            (Some(Component::Normal(_)), None) => out.push(decoded.into_owned()),
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+pub async fn serve(root: Option<&Path>, method: &Method, uri: &Uri) -> Response {
+    if method != Method::GET && method != Method::HEAD {
+        return Problem::method_not_allowed().into_response();
+    }
+    let Some(segments) = segments(uri.path()) else {
+        return Problem::invalid("Invalid path").into_response();
+    };
+    if segments
+        .first()
+        .is_some_and(|first| RESERVED.contains(&first.as_str()))
+    {
+        return Problem::not_found().into_response();
+    }
+    // Dotfiles in the build are never meant to be public.
+    if segments.iter().any(|s| s.starts_with('.')) {
+        return Problem::not_found().into_response();
+    }
+    let extension = segments
+        .last()
+        .and_then(|last| Path::new(last).extension())
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    let is_index = match &extension {
+        None => true,
+        Some(_) => segments == ["index.html"],
+    };
+
+    let Some(root) = root else {
+        return if is_index {
+            not_installed()
+        } else {
+            Problem::not_found().into_response()
+        };
+    };
+    if is_index {
+        return index(root).await;
+    }
+
+    let mut path = root.to_path_buf();
+    path.extend(&segments);
+    let Some(bytes) = read_inside(root, &path).await else {
+        return Problem::not_found().into_response();
+    };
+    let cache = if segments[0] == "assets" {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    };
+    let content_type = content_type(extension.as_deref().unwrap_or(""));
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static(content_type)),
+            (header::CACHE_CONTROL, HeaderValue::from_static(cache)),
+        ],
+        Body::from(bytes),
+    )
+        .into_response()
+}
+
+/// Reads `path` only if, with every symlink resolved, it is a regular file
+/// inside `root` (which is already canonical).
+async fn read_inside(root: &Path, path: &PathBuf) -> Option<Vec<u8>> {
+    let real = tokio::fs::canonicalize(path).await.ok()?;
+    if !real.starts_with(root) {
+        tracing::warn!(path = %path.display(), "refused a file outside the web root");
+        return None;
+    }
+    if !tokio::fs::metadata(&real).await.ok()?.is_file() {
+        return None;
+    }
+    tokio::fs::read(&real).await.ok()
+}
+
+async fn index(root: &Path) -> Response {
+    let Some(bytes) = read_inside(root, &root.join("index.html")).await else {
+        return not_installed();
+    };
+    let Ok(html) = String::from_utf8(bytes) else {
+        return Problem::server_error("index.html is not UTF-8").into_response();
+    };
+    let mut random = [0u8; 16];
+    if let Err(error) = getrandom::fill(&mut random) {
+        return Problem::server_error(error).into_response();
+    }
+    let nonce = URL_SAFE_NO_PAD.encode(random);
+    let Ok(policy) = HeaderValue::from_str(&csp(&nonce)) else {
+        return Problem::server_error("invalid CSP header").into_response();
+    };
+    (
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/html; charset=utf-8"),
+            ),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            (header::CONTENT_SECURITY_POLICY, policy),
+        ],
+        html.replace(NONCE_MARK, &nonce),
+    )
+        .into_response()
+}
+
+fn not_installed() -> Response {
+    (
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/plain; charset=utf-8"),
+            ),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static("default-src 'none'"),
+            ),
+        ],
+        "RustMail is running, but the webmail is not installed on this server.\n",
+    )
+        .into_response()
+}
+
+/// Covers what a Vite build emits. Anything else is served as opaque bytes,
+/// which `nosniff` keeps the browser from reinterpreting.
+fn content_type(extension: &str) -> &'static str {
+    match extension {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" | "map" => "application/json",
+        "webmanifest" => "application/manifest+json",
+        "txt" => "text/plain; charset=utf-8",
+        "xml" => "application/xml",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
+        "ico" => "image/x-icon",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "ttf" => "font/ttf",
+        "otf" => "font/otf",
+        "wasm" => "application/wasm",
+        _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn segments_refuse_traversal() {
+        assert_eq!(segments("/assets/a.js").unwrap(), ["assets", "a.js"]);
+        assert_eq!(segments("/").unwrap(), Vec::<String>::new());
+        assert_eq!(segments("//x//y/").unwrap(), ["x", "y"]);
+        assert_eq!(segments("/a%20b.txt").unwrap(), ["a b.txt"]);
+        for bad in [
+            "/../etc/passwd",
+            "/assets/../../x",
+            "/%2e%2e/x",
+            "/%2E%2E/x",
+            "/.%2e/x",
+            "/./x",
+            "/%2fetc%2fpasswd",
+            "/a%5c..%5cb",
+            "/a%00b",
+            "/%ff",
+        ] {
+            assert!(segments(bad).is_none(), "{bad}");
+        }
+    }
+}

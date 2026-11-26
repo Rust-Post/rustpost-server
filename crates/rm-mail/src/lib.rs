@@ -2,11 +2,14 @@
 //! mail. Keeping every mutation here is what stops IMAP and JMAP from
 //! drifting apart.
 
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rm_blob::{BlobError, BlobStore};
 use rm_core::{AccountId, MailboxId, OrgId, Uid, domain_of};
 use rm_store::{Delivered, NewEmail, Store, StoreError};
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
 pub use rm_mime::{BodyNode, Envelope, MessageMeta, filter_headers, header_block};
@@ -22,9 +25,32 @@ pub enum MailError {
     Hash(String),
     #[error("corrupt message metadata")]
     CorruptMeta,
+    #[error("no secure random numbers: {0}")]
+    Random(String),
 }
 
 pub type Result<T> = std::result::Result<T, MailError>;
+
+/// Length of a base64url-encoded 32-byte session token.
+const TOKEN_LEN: usize = 43;
+
+fn token_hash(token: &str) -> String {
+    Sha256::digest(token.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn secs(duration: Duration) -> i64 {
+    i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
+}
 
 #[derive(Clone)]
 pub struct Mail {
@@ -79,6 +105,47 @@ impl Mail {
         Ok(rm_identity::verify_password(password, stored)
             .await
             .then_some(account))
+    }
+
+    /// Starts a web session and returns its token: 32 random bytes,
+    /// base64url. Only the token's hash reaches the store.
+    pub async fn open_web_session(&self, account: &Account, lifetime: Duration) -> Result<String> {
+        let mut bytes = [0u8; 32];
+        getrandom::fill(&mut bytes).map_err(|e| MailError::Random(e.to_string()))?;
+        let token = URL_SAFE_NO_PAD.encode(bytes);
+        let now = unix_now();
+        let expires_at = now.saturating_add(secs(lifetime));
+        self.store
+            .create_web_session(&token_hash(&token), account.id, now, expires_at)
+            .await?;
+        Ok(token)
+    }
+
+    /// Returns the session's account unless it expired or sat idle longer
+    /// than `idle`.
+    pub async fn web_session(&self, token: &str, idle: Duration) -> Result<Option<Account>> {
+        // Anything else cannot be one of ours; skip the database.
+        if token.len() != TOKEN_LEN {
+            return Ok(None);
+        }
+        let now = unix_now();
+        Ok(self
+            .store
+            .web_session(&token_hash(token), now, now.saturating_sub(secs(idle)))
+            .await?)
+    }
+
+    pub async fn close_web_session(&self, token: &str) -> Result<()> {
+        Ok(self.store.delete_web_session(&token_hash(token)).await?)
+    }
+
+    /// Deletes expired sessions and returns how many.
+    pub async fn purge_web_sessions(&self, idle: Duration) -> Result<u64> {
+        let now = unix_now();
+        Ok(self
+            .store
+            .delete_expired_web_sessions(now, now.saturating_sub(secs(idle)))
+            .await?)
     }
 
     pub async fn lookup_recipient(&self, address: &str) -> Result<Option<Account>> {
@@ -217,6 +284,47 @@ mod tests {
         assert!(wrong.unwrap().is_none());
         let unknown = mail.authenticate("eva@example.org", "x".into()).await;
         assert!(unknown.unwrap().is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn web_session_round_trip() {
+        let (_dir, mail) = mail().await;
+        let org = mail.create_org("o").await.unwrap();
+        mail.add_domain(org, "example.org").await.unwrap();
+        let account = mail
+            .create_user(org, "ana@example.org", "Ana", "x".into())
+            .await
+            .unwrap();
+        let idle = Duration::from_secs(3600);
+
+        let token = mail
+            .open_web_session(&account, Duration::from_secs(60))
+            .await
+            .unwrap();
+        assert_eq!(token.len(), TOKEN_LEN);
+        let other = mail
+            .open_web_session(&account, Duration::from_secs(60))
+            .await
+            .unwrap();
+        assert_ne!(token, other);
+        assert_eq!(mail.web_session(&token, idle).await.unwrap(), Some(account));
+        assert_eq!(mail.web_session("short", idle).await.unwrap(), None);
+
+        mail.close_web_session(&token).await.unwrap();
+        assert_eq!(mail.web_session(&token, idle).await.unwrap(), None);
+        assert!(mail.web_session(&other, idle).await.unwrap().is_some());
+
+        let expired = mail
+            .open_web_session(&account_of(&mail, &other).await, Duration::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(mail.web_session(&expired, idle).await.unwrap(), None);
+        assert_eq!(mail.purge_web_sessions(idle).await.unwrap(), 1);
+    }
+
+    async fn account_of(mail: &Mail, token: &str) -> Account {
+        let idle = Duration::from_secs(3600);
+        mail.web_session(token, idle).await.unwrap().unwrap()
     }
 
     #[tokio::test(flavor = "multi_thread")]

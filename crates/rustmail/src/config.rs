@@ -15,6 +15,8 @@ pub struct Config {
     pub smtp: SmtpConfig,
     #[serde(default)]
     pub imap: ImapConfig,
+    /// The webmail and its API. Absent means no web server.
+    pub http: Option<HttpConfig>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -53,6 +55,18 @@ pub struct ImapConfig {
     pub allow_plaintext_auth: bool,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HttpConfig {
+    pub listen: String,
+    /// The webmail build (the directory with `index.html`).
+    pub web_root: Option<PathBuf>,
+    /// Serves plain HTTP when there is no [tls]. For local development
+    /// only: passwords and session cookies would cross the network in clear.
+    #[serde(default)]
+    pub allow_insecure_http: bool,
+}
+
 impl Config {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let text =
@@ -66,12 +80,30 @@ mod tests {
     use super::*;
 
     const SAMPLE: &str = include_str!("../../../deploy/rustmail.example.toml");
+    const DOCKER: &str = include_str!("../../../deploy/rustmail.docker.toml");
 
     #[test]
     fn example_config_parses() {
         let config: Config = toml::from_str(SAMPLE).unwrap();
         assert_eq!(config.hostname, "mail.example.org");
         assert!(!config.imap.allow_plaintext_auth);
+        let http = config.http.unwrap();
+        assert_eq!(http.listen, "0.0.0.0:443");
+        assert!(!http.allow_insecure_http);
+    }
+
+    #[test]
+    fn docker_config_parses() {
+        let config: Config = toml::from_str(DOCKER).unwrap();
+        let http = config.http.unwrap();
+        assert_eq!(http.listen, "0.0.0.0:1443");
+        assert_eq!(http.web_root.unwrap(), Path::new("/srv/webmail"));
+    }
+
+    #[test]
+    fn http_section_is_optional() {
+        let without = SAMPLE.split("[http]").next().unwrap();
+        assert!(toml::from_str::<Config>(without).unwrap().http.is_none());
     }
 
     #[test]
