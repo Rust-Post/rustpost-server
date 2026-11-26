@@ -1,0 +1,27 @@
+[package]
+name = "rm-smtp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+rm-core.workspace = true
+rm-mail.workspace = true
+rm-net.workspace = true
+rm-smtp-wire.workspace = true
+time.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+rm-blob.workspace = true
+rm-store.workspace = true
+rm-store-sqlite.workspace = true
+tempfile.workspace = true

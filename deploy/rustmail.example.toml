@@ -1,0 +1,24 @@
+# Bootstrap configuration for one RustMail node.
+hostname = "mail.example.org"
+
+# Single node. For PostgreSQL use:
+#   [store]
+#   kind = "postgres"
+#   url = "postgres://rustmail@db/rustmail"
+[store]
+kind = "sqlite"
+path = "/var/lib/rustmail/rustmail.db"
+
+[blobs]
+path = "/var/lib/rustmail/blobs"
+
+[tls]
+cert = "/etc/rustmail/fullchain.pem"
+key = "/etc/rustmail/privkey.pem"
+
+[smtp]
+listen = "0.0.0.0:25"
+
+[imap]
+listen = "0.0.0.0:143"
+tls_listen = "0.0.0.0:993"

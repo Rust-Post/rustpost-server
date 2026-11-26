@@ -1,0 +1,162 @@
+//! The `rustmail` binary. Every role runs in this one process.
+
+mod config;
+
+use anyhow::{Context, bail};
+use clap::{Parser, Subcommand};
+use config::{Config, StoreConfig};
+use rm_blob::FsBlobStore;
+use rm_mail::Mail;
+use rm_store::Store;
+use rm_store_postgres::PostgresStore;
+use rm_store_sqlite::SqliteStore;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tokio::net::TcpListener;
+use tokio::task::JoinSet;
+use tracing_subscriber::EnvFilter;
+
+#[derive(Parser)]
+#[command(version, about = "RustMail mail server")]
+struct Cli {
+    /// Path to the configuration file
+    #[arg(long, short, env = "RUSTMAIL_CONFIG", default_value = "rustmail.toml")]
+    config: PathBuf,
+    #[command(subcommand)]
+    command: Top,
+}
+
+#[derive(Subcommand)]
+enum Top {
+    /// Run the mail server
+    Serve,
+    /// Manage mail domains
+    #[command(subcommand)]
+    Domain(DomainCommand),
+    /// Manage users
+    #[command(subcommand)]
+    User(UserCommand),
+}
+
+#[derive(Subcommand)]
+enum DomainCommand {
+    /// Add a domain, creating an organization for it
+    Add { domain: String },
+}
+
+#[derive(Subcommand)]
+enum UserCommand {
+    /// Add a user. The password is read from RUSTMAIL_PASSWORD
+    Add {
+        address: String,
+        #[arg(long)]
+        name: Option<String>,
+    },
+}
+
+async fn open_mail(config: &Config) -> anyhow::Result<Mail> {
+    let store: Arc<dyn Store> = match &config.store {
+        StoreConfig::Sqlite { path } => {
+            create_parent(path)?;
+            Arc::new(SqliteStore::open(path).await?)
+        }
+        StoreConfig::Postgres { url } => Arc::new(PostgresStore::open(url).await?),
+    };
+    let blobs = FsBlobStore::new(&config.blobs.path);
+    Ok(Mail::new(store, Arc::new(blobs)))
+}
+
+fn create_parent(path: &Path) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    Ok(())
+}
+
+async fn serve(config: Config) -> anyhow::Result<()> {
+    let mail = open_mail(&config).await?;
+    let tls = config
+        .tls
+        .as_ref()
+        .map(|tls| rm_net::load_tls(&tls.cert, &tls.key))
+        .transpose()?;
+    if tls.is_none() {
+        tracing::warn!("no [tls] configured: IMAP logins will be refused");
+    }
+
+    let mut tasks = JoinSet::new();
+    let mut smtp = rm_smtp::Config::new(config.hostname.clone());
+    smtp.tls = tls.clone();
+    let listener = TcpListener::bind(&config.smtp.listen)
+        .await
+        .with_context(|| format!("binding SMTP on {}", config.smtp.listen))?;
+    tracing::info!(addr = %config.smtp.listen, "smtp listening");
+    tasks.spawn(rm_smtp::serve(listener, mail.clone(), smtp));
+
+    let mut imap = rm_imap::Config::new();
+    imap.tls = tls.clone();
+    imap.allow_plaintext_auth = config.imap.allow_plaintext_auth;
+    if let Some(addr) = &config.imap.listen {
+        let listener = TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("binding IMAP on {addr}"))?;
+        tracing::info!(%addr, "imap listening");
+        tasks.spawn(rm_imap::serve(listener, mail.clone(), imap.clone(), false));
+    }
+    if let Some(addr) = &config.imap.tls_listen {
+        if tls.is_none() {
+            bail!("imap.tls_listen needs a [tls] section");
+        }
+        let listener = TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("binding IMAPS on {addr}"))?;
+        tracing::info!(%addr, "imaps listening");
+        tasks.spawn(rm_imap::serve(listener, mail.clone(), imap.clone(), true));
+    }
+
+    tokio::select! {
+        finished = tasks.join_next() => match finished {
+            Some(result) => result?.context("server stopped"),
+            None => bail!("nothing to serve"),
+        },
+        _ = tokio::signal::ctrl_c() => {
+            tracing::info!("shutting down");
+            Ok(())
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .init();
+    let cli = Cli::parse();
+    let config = Config::load(&cli.config)?;
+
+    match cli.command {
+        Top::Serve => serve(config).await,
+        Top::Domain(DomainCommand::Add { domain }) => {
+            let mail = open_mail(&config).await?;
+            let org = mail.create_org(&domain).await?;
+            mail.add_domain(org, &domain).await?;
+            println!("added {domain}");
+            Ok(())
+        }
+        Top::User(UserCommand::Add { address, name }) => {
+            let password = std::env::var("RUSTMAIL_PASSWORD")
+                .context("set RUSTMAIL_PASSWORD to the new user's password")?;
+            let domain = rm_core::domain_of(&address).context("expected user@domain")?;
+            let mail = open_mail(&config).await?;
+            let org = mail
+                .org_of_domain(domain)
+                .await?
+                .with_context(|| format!("unknown domain {domain}; add it first"))?;
+            let name = name.unwrap_or_else(|| address.clone());
+            mail.create_user(org, &address, &name, password).await?;
+            println!("added {address}");
+            Ok(())
+        }
+    }
+}

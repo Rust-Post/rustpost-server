@@ -1,0 +1,746 @@
+/// Generates a module of SQL operations for one sqlx backend.
+///
+/// Every statement here is valid on both SQLite and PostgreSQL, and `$N`
+/// placeholders bind by number on both.
+///
+/// Change tracking rule: a transaction first reserves a range from
+/// `account.change_seq`. That UPDATE takes the account row lock, so commit
+/// order equals sequence order and a reader can never miss an earlier
+/// transaction that commits late, which a global sequence cannot guarantee.
+#[macro_export]
+macro_rules! define_sql_ops {
+    ($conn:ty, $row:ty) => {
+        pub(crate) mod ops {
+            use super::map_err;
+            use rm_core::{
+                AccountId, BlobHash, EmailId, MailboxId, OrgId, Seq, Uid, flags, normalize_address,
+            };
+            use rm_store::{
+                Account, Change, Delivered, FlagChange, FlagOp, Mailbox, MessageRow, NewEmail,
+                Result, StoreError,
+            };
+            use sqlx::Row;
+
+            type Conn = $conn;
+
+            const DEFAULT_MAILBOXES: [(&str, Option<&str>); 6] = [
+                ("INBOX", Some("inbox")),
+                ("Archive", Some("archive")),
+                ("Drafts", Some("drafts")),
+                ("Junk", Some("junk")),
+                ("Sent", Some("sent")),
+                ("Trash", Some("trash")),
+            ];
+
+            fn id_err(_: uuid::Error) -> StoreError {
+                StoreError::Backend("malformed id in database".into())
+            }
+
+            fn now() -> i64 {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0)
+            }
+
+            /// Reserves `n` sequence numbers and returns the first.
+            async fn reserve(conn: &mut Conn, account: AccountId, n: i64) -> Result<Seq> {
+                let last: i64 = sqlx::query_scalar(
+                    "UPDATE account SET change_seq = change_seq + $1 WHERE id = $2 \
+                     RETURNING change_seq",
+                )
+                .bind(n)
+                .bind(account.to_string())
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(map_err)?
+                .ok_or(StoreError::NotFound("account"))?;
+                Ok(last - n + 1)
+            }
+
+            async fn log_change(
+                conn: &mut Conn,
+                account: AccountId,
+                seq: Seq,
+                kind: &str,
+                object_id: i64,
+                op: &str,
+            ) -> Result<()> {
+                sqlx::query(
+                    "INSERT INTO change_log (account_id, seq, kind, object_id, op) \
+                     VALUES ($1, $2, $3, $4, $5)",
+                )
+                .bind(account.to_string())
+                .bind(seq)
+                .bind(kind)
+                .bind(object_id)
+                .bind(op)
+                .execute(&mut *conn)
+                .await
+                .map_err(map_err)?;
+                sqlx::query(
+                    "INSERT INTO account_state (account_id, kind, state_seq, floor_seq) \
+                     VALUES ($1, $2, $3, 0) \
+                     ON CONFLICT (account_id, kind) DO UPDATE SET state_seq = $3",
+                )
+                .bind(account.to_string())
+                .bind(kind)
+                .bind(seq)
+                .execute(&mut *conn)
+                .await
+                .map_err(map_err)?;
+                Ok(())
+            }
+
+            fn account_from(row: &$row) -> Result<Account> {
+                Ok(Account {
+                    id: row
+                        .try_get::<String, _>("id")
+                        .map_err(map_err)?
+                        .parse()
+                        .map_err(id_err)?,
+                    org_id: row
+                        .try_get::<String, _>("org_id")
+                        .map_err(map_err)?
+                        .parse()
+                        .map_err(id_err)?,
+                    login: row.try_get("login").map_err(map_err)?,
+                    display_name: row.try_get("display_name").map_err(map_err)?,
+                })
+            }
+
+            fn mailbox_from(row: &$row) -> Result<Mailbox> {
+                Ok(Mailbox {
+                    id: row.try_get("id").map_err(map_err)?,
+                    name: row.try_get("name").map_err(map_err)?,
+                    role: row.try_get("role").map_err(map_err)?,
+                    uidvalidity: row.try_get::<i64, _>("uidvalidity").map_err(map_err)? as u32,
+                    uid_next: row.try_get::<i64, _>("uid_next").map_err(map_err)? as u32,
+                    highest_modseq: row.try_get("highest_modseq").map_err(map_err)?,
+                    total: row.try_get::<i64, _>("total").map_err(map_err)? as u32,
+                    unseen: row.try_get::<i64, _>("unseen").map_err(map_err)? as u32,
+                })
+            }
+
+            fn message_from(row: &$row) -> Result<MessageRow> {
+                Ok(MessageRow {
+                    uid: row.try_get::<i64, _>("uid").map_err(map_err)? as u32,
+                    email_id: row.try_get("email_id").map_err(map_err)?,
+                    modseq: row.try_get("modseq").map_err(map_err)?,
+                    sys_flags: row.try_get("sys_flags").map_err(map_err)?,
+                    deleted: row.try_get::<i64, _>("deleted").map_err(map_err)? != 0,
+                    internal_date: row.try_get("internal_date").map_err(map_err)?,
+                    size: row.try_get::<i64, _>("size").map_err(map_err)? as u64,
+                    blob_hash: BlobHash(row.try_get("blob_hash").map_err(map_err)?),
+                })
+            }
+
+            pub async fn create_org(conn: &mut Conn, name: String) -> Result<OrgId> {
+                let id = OrgId::generate();
+                sqlx::query("INSERT INTO org (id, name, created_at) VALUES ($1, $2, $3)")
+                    .bind(id.to_string())
+                    .bind(name)
+                    .bind(now())
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(map_err)?;
+                Ok(id)
+            }
+
+            pub async fn add_domain(conn: &mut Conn, org: OrgId, domain: String) -> Result<()> {
+                sqlx::query("INSERT INTO domain (name, org_id) VALUES ($1, $2)")
+                    .bind(normalize_address(&domain))
+                    .bind(org.to_string())
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(map_err)?;
+                Ok(())
+            }
+
+            pub async fn domain_exists(conn: &mut Conn, domain: &str) -> Result<bool> {
+                let found: Option<String> =
+                    sqlx::query_scalar("SELECT name FROM domain WHERE name = $1")
+                        .bind(normalize_address(domain))
+                        .fetch_optional(&mut *conn)
+                        .await
+                        .map_err(map_err)?;
+                Ok(found.is_some())
+            }
+
+            pub async fn org_of_domain(conn: &mut Conn, domain: &str) -> Result<Option<OrgId>> {
+                let org: Option<String> =
+                    sqlx::query_scalar("SELECT org_id FROM domain WHERE name = $1")
+                        .bind(normalize_address(domain))
+                        .fetch_optional(&mut *conn)
+                        .await
+                        .map_err(map_err)?;
+                org.map(|id| id.parse().map_err(id_err)).transpose()
+            }
+
+            pub async fn add_address(
+                conn: &mut Conn,
+                account: AccountId,
+                address: String,
+            ) -> Result<()> {
+                sqlx::query("INSERT INTO address (address, account_id) VALUES ($1, $2)")
+                    .bind(normalize_address(&address))
+                    .bind(account.to_string())
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(map_err)?;
+                Ok(())
+            }
+
+            pub async fn create_account(
+                conn: &mut Conn,
+                org: OrgId,
+                address: String,
+                display_name: String,
+            ) -> Result<Account> {
+                let id = AccountId::generate();
+                let login = normalize_address(&address);
+                sqlx::query(
+                    "INSERT INTO account (id, org_id, login, display_name, search_shard, \
+                     change_seq, quota_used) VALUES ($1, $2, $3, $4, 0, 0, 0)",
+                )
+                .bind(id.to_string())
+                .bind(org.to_string())
+                .bind(&login)
+                .bind(&display_name)
+                .execute(&mut *conn)
+                .await
+                .map_err(map_err)?;
+                add_address(conn, id, login.clone()).await?;
+
+                let first = reserve(conn, id, DEFAULT_MAILBOXES.len() as i64).await?;
+                // UIDVALIDITY never changes, so any stable non-zero value works.
+                let uidvalidity = (now() as u32).max(1);
+                for (i, (name, role)) in DEFAULT_MAILBOXES.into_iter().enumerate() {
+                    let seq = first + i as i64;
+                    sqlx::query(
+                        "INSERT INTO mailbox (account_id, id, name, role, uidvalidity, uid_next, \
+                         highest_modseq, tombstone_floor, total, unseen) \
+                         VALUES ($1, $2, $3, $4, $5, 1, $6, 0, 0, 0)",
+                    )
+                    .bind(id.to_string())
+                    .bind(seq)
+                    .bind(name)
+                    .bind(role)
+                    .bind(uidvalidity as i64)
+                    .bind(seq)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(map_err)?;
+                    log_change(conn, id, seq, "mailbox", seq, "c").await?;
+                }
+                Ok(Account {
+                    id,
+                    org_id: org,
+                    login,
+                    display_name,
+                })
+            }
+
+            pub async fn account_by_login(conn: &mut Conn, login: &str) -> Result<Option<Account>> {
+                sqlx::query("SELECT id, org_id, login, display_name FROM account WHERE login = $1")
+                    .bind(normalize_address(login))
+                    .fetch_optional(&mut *conn)
+                    .await
+                    .map_err(map_err)?
+                    .map(|row| account_from(&row))
+                    .transpose()
+            }
+
+            pub async fn account_by_address(
+                conn: &mut Conn,
+                address: &str,
+            ) -> Result<Option<Account>> {
+                sqlx::query(
+                    "SELECT a.id, a.org_id, a.login, a.display_name FROM address d \
+                     JOIN account a ON a.id = d.account_id WHERE d.address = $1",
+                )
+                .bind(normalize_address(address))
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(map_err)?
+                .map(|row| account_from(&row))
+                .transpose()
+            }
+
+            pub async fn set_credential(
+                conn: &mut Conn,
+                account: AccountId,
+                kind: String,
+                secret: String,
+            ) -> Result<()> {
+                sqlx::query(
+                    "INSERT INTO credential (account_id, kind, secret) VALUES ($1, $2, $3) \
+                     ON CONFLICT (account_id, kind) DO UPDATE SET secret = $3",
+                )
+                .bind(account.to_string())
+                .bind(kind)
+                .bind(secret)
+                .execute(&mut *conn)
+                .await
+                .map_err(map_err)?;
+                Ok(())
+            }
+
+            pub async fn credential(
+                conn: &mut Conn,
+                account: AccountId,
+                kind: &str,
+            ) -> Result<Option<String>> {
+                sqlx::query_scalar(
+                    "SELECT secret FROM credential WHERE account_id = $1 AND kind = $2",
+                )
+                .bind(account.to_string())
+                .bind(kind)
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(map_err)
+            }
+
+            pub async fn mailboxes(conn: &mut Conn, account: AccountId) -> Result<Vec<Mailbox>> {
+                sqlx::query(
+                    "SELECT id, name, role, uidvalidity, uid_next, highest_modseq, total, unseen \
+                     FROM mailbox WHERE account_id = $1 ORDER BY id",
+                )
+                .bind(account.to_string())
+                .fetch_all(&mut *conn)
+                .await
+                .map_err(map_err)?
+                .iter()
+                .map(mailbox_from)
+                .collect()
+            }
+
+            pub async fn mailbox_by_name(
+                conn: &mut Conn,
+                account: AccountId,
+                name: &str,
+            ) -> Result<Option<Mailbox>> {
+                sqlx::query(
+                    "SELECT id, name, role, uidvalidity, uid_next, highest_modseq, total, unseen \
+                     FROM mailbox WHERE account_id = $1 AND name = $2",
+                )
+                .bind(account.to_string())
+                .bind(name)
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(map_err)?
+                .map(|row| mailbox_from(&row))
+                .transpose()
+            }
+
+            pub async fn messages(
+                conn: &mut Conn,
+                account: AccountId,
+                mailbox: MailboxId,
+            ) -> Result<Vec<MessageRow>> {
+                sqlx::query(
+                    "SELECT m.uid, m.email_id, m.modseq, m.deleted, e.sys_flags, \
+                     e.internal_date, e.size, e.blob_hash \
+                     FROM mailbox_message m JOIN email e \
+                     ON e.account_id = m.account_id AND e.id = m.email_id \
+                     WHERE m.account_id = $1 AND m.mailbox_id = $2 ORDER BY m.uid",
+                )
+                .bind(account.to_string())
+                .bind(mailbox)
+                .fetch_all(&mut *conn)
+                .await
+                .map_err(map_err)?
+                .iter()
+                .map(message_from)
+                .collect()
+            }
+
+            pub async fn email_meta(
+                conn: &mut Conn,
+                account: AccountId,
+                email: EmailId,
+            ) -> Result<String> {
+                sqlx::query_scalar("SELECT meta FROM email WHERE account_id = $1 AND id = $2")
+                    .bind(account.to_string())
+                    .bind(email)
+                    .fetch_optional(&mut *conn)
+                    .await
+                    .map_err(map_err)?
+                    .ok_or(StoreError::NotFound("email"))
+            }
+
+            pub async fn deliver(conn: &mut Conn, email: NewEmail) -> Result<Delivered> {
+                let account = email.account_id;
+                let first = reserve(conn, account, 2).await?;
+                let (email_id, modseq) = (first, first + 1);
+                let unseen = i64::from(email.sys_flags & flags::SEEN == 0);
+
+                let uid: i64 = sqlx::query_scalar(
+                    "UPDATE mailbox SET uid_next = uid_next + 1, highest_modseq = $1, \
+                     total = total + 1, unseen = unseen + $2 \
+                     WHERE account_id = $3 AND id = $4 RETURNING uid_next - 1",
+                )
+                .bind(modseq)
+                .bind(unseen)
+                .bind(account.to_string())
+                .bind(email.mailbox_id)
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(map_err)?
+                .ok_or(StoreError::NotFound("mailbox"))?;
+
+                sqlx::query(
+                    "INSERT INTO email (account_id, id, org_id, blob_hash, thread_id, \
+                     internal_date, size, sys_flags, meta) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                )
+                .bind(account.to_string())
+                .bind(email_id)
+                .bind(email.org_id.to_string())
+                .bind(&email.blob_hash.0)
+                .bind(email_id)
+                .bind(email.internal_date)
+                .bind(email.size as i64)
+                .bind(email.sys_flags)
+                .bind(&email.meta)
+                .execute(&mut *conn)
+                .await
+                .map_err(map_err)?;
+
+                sqlx::query(
+                    "INSERT INTO mailbox_message (account_id, mailbox_id, uid, email_id, modseq, \
+                     deleted) VALUES ($1, $2, $3, $4, $5, 0)",
+                )
+                .bind(account.to_string())
+                .bind(email.mailbox_id)
+                .bind(uid)
+                .bind(email_id)
+                .bind(modseq)
+                .execute(&mut *conn)
+                .await
+                .map_err(map_err)?;
+
+                sqlx::query(
+                    "INSERT INTO blob (org_id, hash, size, refs, codec, gc_after) \
+                     VALUES ($1, $2, $3, 1, 'raw', NULL) \
+                     ON CONFLICT (org_id, hash) \
+                     DO UPDATE SET refs = blob.refs + 1, gc_after = NULL",
+                )
+                .bind(email.org_id.to_string())
+                .bind(&email.blob_hash.0)
+                .bind(email.size as i64)
+                .execute(&mut *conn)
+                .await
+                .map_err(map_err)?;
+
+                sqlx::query("UPDATE account SET quota_used = quota_used + $1 WHERE id = $2")
+                    .bind(email.size as i64)
+                    .bind(account.to_string())
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(map_err)?;
+
+                log_change(conn, account, email_id, "email", email_id, "c").await?;
+                log_change(conn, account, modseq, "mailbox", email.mailbox_id, "u").await?;
+                Ok(Delivered {
+                    email_id,
+                    uid: uid as u32,
+                    modseq,
+                })
+            }
+
+            async fn message_by_uid(
+                conn: &mut Conn,
+                account: AccountId,
+                mailbox: MailboxId,
+                uid: Uid,
+            ) -> Result<Option<MessageRow>> {
+                sqlx::query(
+                    "SELECT m.uid, m.email_id, m.modseq, m.deleted, e.sys_flags, \
+                     e.internal_date, e.size, e.blob_hash \
+                     FROM mailbox_message m JOIN email e \
+                     ON e.account_id = m.account_id AND e.id = m.email_id \
+                     WHERE m.account_id = $1 AND m.mailbox_id = $2 AND m.uid = $3",
+                )
+                .bind(account.to_string())
+                .bind(mailbox)
+                .bind(uid as i64)
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(map_err)?
+                .map(|row| message_from(&row))
+                .transpose()
+            }
+
+            pub async fn store_flags(
+                conn: &mut Conn,
+                account: AccountId,
+                mailbox: MailboxId,
+                uids: Vec<Uid>,
+                change: FlagChange,
+            ) -> Result<Vec<MessageRow>> {
+                let mut changes = Vec::new();
+                for uid in uids {
+                    let Some(row) = message_by_uid(conn, account, mailbox, uid).await? else {
+                        continue;
+                    };
+                    let (sys_flags, deleted) = match change.op {
+                        FlagOp::Add => (
+                            row.sys_flags | change.sys_flags,
+                            row.deleted || change.deleted,
+                        ),
+                        FlagOp::Remove => (
+                            row.sys_flags & !change.sys_flags,
+                            row.deleted && !change.deleted,
+                        ),
+                        FlagOp::Replace => (change.sys_flags, change.deleted),
+                    };
+                    if sys_flags != row.sys_flags || deleted != row.deleted {
+                        changes.push((row, sys_flags, deleted));
+                    }
+                }
+                if changes.is_empty() {
+                    return Ok(Vec::new());
+                }
+
+                let mut seq = reserve(conn, account, changes.len() as i64).await?;
+                let mut result = Vec::with_capacity(changes.len());
+                for (row, sys_flags, deleted) in changes {
+                    let seen_delta = (row.sys_flags & flags::SEEN != 0) as i64
+                        - (sys_flags & flags::SEEN != 0) as i64;
+                    let flags_changed = sys_flags != row.sys_flags;
+
+                    if flags_changed {
+                        sqlx::query(
+                            "UPDATE email SET sys_flags = $1 WHERE account_id = $2 AND id = $3",
+                        )
+                        .bind(sys_flags)
+                        .bind(account.to_string())
+                        .bind(row.email_id)
+                        .execute(&mut *conn)
+                        .await
+                        .map_err(map_err)?;
+                        // Flags live on the email, so every mailbox holding it
+                        // must see a new modseq.
+                        sqlx::query(
+                            "UPDATE mailbox_message SET modseq = $1 \
+                             WHERE account_id = $2 AND email_id = $3",
+                        )
+                        .bind(seq)
+                        .bind(account.to_string())
+                        .bind(row.email_id)
+                        .execute(&mut *conn)
+                        .await
+                        .map_err(map_err)?;
+                        sqlx::query(
+                            "UPDATE mailbox SET unseen = unseen + $1, highest_modseq = $2 \
+                             WHERE account_id = $3 AND id IN (SELECT mailbox_id \
+                             FROM mailbox_message WHERE account_id = $3 AND email_id = $4)",
+                        )
+                        .bind(seen_delta)
+                        .bind(seq)
+                        .bind(account.to_string())
+                        .bind(row.email_id)
+                        .execute(&mut *conn)
+                        .await
+                        .map_err(map_err)?;
+                    }
+
+                    sqlx::query(
+                        "UPDATE mailbox_message SET deleted = $1, modseq = $2 \
+                         WHERE account_id = $3 AND mailbox_id = $4 AND uid = $5",
+                    )
+                    .bind(i64::from(deleted))
+                    .bind(seq)
+                    .bind(account.to_string())
+                    .bind(mailbox)
+                    .bind(row.uid as i64)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(map_err)?;
+                    sqlx::query(
+                        "UPDATE mailbox SET highest_modseq = $1 WHERE account_id = $2 AND id = $3",
+                    )
+                    .bind(seq)
+                    .bind(account.to_string())
+                    .bind(mailbox)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(map_err)?;
+
+                    log_change(conn, account, seq, "email", row.email_id, "u").await?;
+                    result.push(MessageRow {
+                        sys_flags,
+                        deleted,
+                        modseq: seq,
+                        ..row
+                    });
+                    seq += 1;
+                }
+                Ok(result)
+            }
+
+            pub async fn expunge(
+                conn: &mut Conn,
+                account: AccountId,
+                mailbox: MailboxId,
+                only: Option<Vec<Uid>>,
+            ) -> Result<Vec<Uid>> {
+                let mut targets: Vec<MessageRow> = sqlx::query(
+                    "SELECT m.uid, m.email_id, m.modseq, m.deleted, e.sys_flags, \
+                     e.internal_date, e.size, e.blob_hash \
+                     FROM mailbox_message m JOIN email e \
+                     ON e.account_id = m.account_id AND e.id = m.email_id \
+                     WHERE m.account_id = $1 AND m.mailbox_id = $2 AND m.deleted = 1 \
+                     ORDER BY m.uid",
+                )
+                .bind(account.to_string())
+                .bind(mailbox)
+                .fetch_all(&mut *conn)
+                .await
+                .map_err(map_err)?
+                .iter()
+                .map(message_from)
+                .collect::<Result<_>>()?;
+                if let Some(only) = only {
+                    targets.retain(|row| only.contains(&row.uid));
+                }
+                if targets.is_empty() {
+                    return Ok(Vec::new());
+                }
+
+                let mut seq = reserve(conn, account, targets.len() as i64).await?;
+                let mut expunged = Vec::with_capacity(targets.len());
+                for row in targets {
+                    sqlx::query(
+                        "DELETE FROM mailbox_message \
+                         WHERE account_id = $1 AND mailbox_id = $2 AND uid = $3",
+                    )
+                    .bind(account.to_string())
+                    .bind(mailbox)
+                    .bind(row.uid as i64)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(map_err)?;
+                    sqlx::query(
+                        "INSERT INTO mailbox_tombstone (account_id, mailbox_id, uid, modseq) \
+                         VALUES ($1, $2, $3, $4)",
+                    )
+                    .bind(account.to_string())
+                    .bind(mailbox)
+                    .bind(row.uid as i64)
+                    .bind(seq)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(map_err)?;
+                    sqlx::query(
+                        "UPDATE mailbox SET total = total - 1, unseen = unseen - $1, \
+                         highest_modseq = $2 WHERE account_id = $3 AND id = $4",
+                    )
+                    .bind(i64::from(row.sys_flags & flags::SEEN == 0))
+                    .bind(seq)
+                    .bind(account.to_string())
+                    .bind(mailbox)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(map_err)?;
+
+                    let remaining: i64 = sqlx::query_scalar(
+                        "SELECT COUNT(*) FROM mailbox_message \
+                         WHERE account_id = $1 AND email_id = $2",
+                    )
+                    .bind(account.to_string())
+                    .bind(row.email_id)
+                    .fetch_one(&mut *conn)
+                    .await
+                    .map_err(map_err)?;
+                    if remaining == 0 {
+                        let org: String = sqlx::query_scalar(
+                            "DELETE FROM email WHERE account_id = $1 AND id = $2 RETURNING org_id",
+                        )
+                        .bind(account.to_string())
+                        .bind(row.email_id)
+                        .fetch_one(&mut *conn)
+                        .await
+                        .map_err(map_err)?;
+                        sqlx::query(
+                            "DELETE FROM email_keyword WHERE account_id = $1 AND email_id = $2",
+                        )
+                        .bind(account.to_string())
+                        .bind(row.email_id)
+                        .execute(&mut *conn)
+                        .await
+                        .map_err(map_err)?;
+                        // The blob is only marked: a backup may still need it,
+                        // so collection waits out a grace period.
+                        sqlx::query(
+                            "UPDATE blob SET refs = refs - 1, gc_after = CASE \
+                             WHEN refs - 1 <= 0 THEN $1 ELSE gc_after END \
+                             WHERE org_id = $2 AND hash = $3",
+                        )
+                        .bind(now())
+                        .bind(org)
+                        .bind(&row.blob_hash.0)
+                        .execute(&mut *conn)
+                        .await
+                        .map_err(map_err)?;
+                        sqlx::query(
+                            "UPDATE account SET quota_used = quota_used - $1 WHERE id = $2",
+                        )
+                        .bind(row.size as i64)
+                        .bind(account.to_string())
+                        .execute(&mut *conn)
+                        .await
+                        .map_err(map_err)?;
+                        log_change(conn, account, seq, "email", row.email_id, "d").await?;
+                    } else {
+                        log_change(conn, account, seq, "email", row.email_id, "u").await?;
+                    }
+                    expunged.push(row.uid);
+                    seq += 1;
+                }
+                Ok(expunged)
+            }
+
+            pub async fn changes_since(
+                conn: &mut Conn,
+                account: AccountId,
+                after: Seq,
+                limit: i64,
+            ) -> Result<Vec<Change>> {
+                sqlx::query(
+                    "SELECT seq, kind, object_id, op FROM change_log \
+                     WHERE account_id = $1 AND seq > $2 ORDER BY seq LIMIT $3",
+                )
+                .bind(account.to_string())
+                .bind(after)
+                .bind(limit)
+                .fetch_all(&mut *conn)
+                .await
+                .map_err(map_err)?
+                .iter()
+                .map(|row| {
+                    Ok(Change {
+                        seq: row.try_get("seq").map_err(map_err)?,
+                        kind: row.try_get("kind").map_err(map_err)?,
+                        object_id: row.try_get("object_id").map_err(map_err)?,
+                        op: row.try_get("op").map_err(map_err)?,
+                    })
+                })
+                .collect()
+            }
+
+            pub async fn blob_refs(conn: &mut Conn, org: OrgId, hash: &BlobHash) -> Result<i64> {
+                Ok(
+                    sqlx::query_scalar("SELECT refs FROM blob WHERE org_id = $1 AND hash = $2")
+                        .bind(org.to_string())
+                        .bind(&hash.0)
+                        .fetch_optional(&mut *conn)
+                        .await
+                        .map_err(map_err)?
+                        .unwrap_or(0),
+                )
+            }
+        }
+    };
+}

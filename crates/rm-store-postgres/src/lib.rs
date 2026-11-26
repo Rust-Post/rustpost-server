@@ -1,0 +1,194 @@
+//! PostgreSQL backend, the path to stateless multi-node operation.
+
+use async_trait::async_trait;
+use rm_core::{AccountId, BlobHash, EmailId, MailboxId, OrgId, Seq, Uid};
+use rm_store::{
+    Account, Change, Delivered, FlagChange, Mailbox, MessageRow, NewEmail, Result, Store,
+    StoreError,
+};
+use sqlx::PgPool;
+use sqlx::postgres::PgPoolOptions;
+
+fn map_err(error: sqlx::Error) -> StoreError {
+    if let sqlx::Error::Database(db) = &error
+        && db.is_unique_violation()
+    {
+        return StoreError::Conflict("unique constraint");
+    }
+    StoreError::Backend(error.to_string())
+}
+
+rm_store::define_sql_ops!(sqlx::PgConnection, sqlx::postgres::PgRow);
+
+pub struct PostgresStore {
+    pool: PgPool,
+}
+
+impl PostgresStore {
+    /// Connects and applies pending migrations. Fails if the database was
+    /// migrated by a newer version of RustMail.
+    pub async fn open(url: &str) -> Result<Self> {
+        let pool = PgPoolOptions::new()
+            .max_connections(32)
+            .connect(url)
+            .await
+            .map_err(map_err)?;
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+        Ok(Self { pool })
+    }
+}
+
+macro_rules! write {
+    ($self:ident, |$c:ident| $op:expr) => {{
+        let mut tx = $self.pool.begin().await.map_err(map_err)?;
+        let result = {
+            let $c = &mut *tx;
+            $op.await?
+        };
+        tx.commit().await.map_err(map_err)?;
+        Ok(result)
+    }};
+}
+
+macro_rules! read {
+    ($self:ident, |$c:ident| $op:expr) => {{
+        let mut guard = $self.pool.acquire().await.map_err(map_err)?;
+        let $c = &mut *guard;
+        $op.await
+    }};
+}
+
+#[async_trait]
+impl Store for PostgresStore {
+    async fn create_org(&self, name: &str) -> Result<OrgId> {
+        let name = name.to_owned();
+        write!(self, |c| ops::create_org(c, name))
+    }
+
+    async fn add_domain(&self, org: OrgId, domain: &str) -> Result<()> {
+        let domain = domain.to_owned();
+        write!(self, |c| ops::add_domain(c, org, domain))
+    }
+
+    async fn domain_exists(&self, domain: &str) -> Result<bool> {
+        read!(self, |c| ops::domain_exists(c, domain))
+    }
+
+    async fn org_of_domain(&self, domain: &str) -> Result<Option<OrgId>> {
+        read!(self, |c| ops::org_of_domain(c, domain))
+    }
+
+    async fn create_account(
+        &self,
+        org: OrgId,
+        address: &str,
+        display_name: &str,
+    ) -> Result<Account> {
+        let (address, display_name) = (address.to_owned(), display_name.to_owned());
+        write!(self, |c| ops::create_account(c, org, address, display_name))
+    }
+
+    async fn add_address(&self, account: AccountId, address: &str) -> Result<()> {
+        let address = address.to_owned();
+        write!(self, |c| ops::add_address(c, account, address))
+    }
+
+    async fn account_by_login(&self, login: &str) -> Result<Option<Account>> {
+        read!(self, |c| ops::account_by_login(c, login))
+    }
+
+    async fn account_by_address(&self, address: &str) -> Result<Option<Account>> {
+        read!(self, |c| ops::account_by_address(c, address))
+    }
+
+    async fn set_credential(&self, account: AccountId, kind: &str, secret: &str) -> Result<()> {
+        let (kind, secret) = (kind.to_owned(), secret.to_owned());
+        write!(self, |c| ops::set_credential(c, account, kind, secret))
+    }
+
+    async fn credential(&self, account: AccountId, kind: &str) -> Result<Option<String>> {
+        read!(self, |c| ops::credential(c, account, kind))
+    }
+
+    async fn mailboxes(&self, account: AccountId) -> Result<Vec<Mailbox>> {
+        read!(self, |c| ops::mailboxes(c, account))
+    }
+
+    async fn mailbox_by_name(&self, account: AccountId, name: &str) -> Result<Option<Mailbox>> {
+        read!(self, |c| ops::mailbox_by_name(c, account, name))
+    }
+
+    async fn messages(&self, account: AccountId, mailbox: MailboxId) -> Result<Vec<MessageRow>> {
+        read!(self, |c| ops::messages(c, account, mailbox))
+    }
+
+    async fn email_meta(&self, account: AccountId, email: EmailId) -> Result<String> {
+        read!(self, |c| ops::email_meta(c, account, email))
+    }
+
+    async fn deliver(&self, email: NewEmail) -> Result<Delivered> {
+        write!(self, |c| ops::deliver(c, email))
+    }
+
+    async fn store_flags(
+        &self,
+        account: AccountId,
+        mailbox: MailboxId,
+        uids: Vec<Uid>,
+        change: FlagChange,
+    ) -> Result<Vec<MessageRow>> {
+        write!(self, |c| ops::store_flags(
+            c, account, mailbox, uids, change
+        ))
+    }
+
+    async fn expunge(
+        &self,
+        account: AccountId,
+        mailbox: MailboxId,
+        only: Option<Vec<Uid>>,
+    ) -> Result<Vec<Uid>> {
+        write!(self, |c| ops::expunge(c, account, mailbox, only))
+    }
+
+    async fn changes_since(
+        &self,
+        account: AccountId,
+        after: Seq,
+        limit: i64,
+    ) -> Result<Vec<Change>> {
+        read!(self, |c| ops::changes_since(c, account, after, limit))
+    }
+
+    async fn blob_refs(&self, org: OrgId, hash: &BlobHash) -> Result<i64> {
+        read!(self, |c| ops::blob_refs(c, org, hash))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    /// Needs a disposable database: set RUSTMAIL_TEST_POSTGRES_URL. CI always
+    /// sets it, so a skip here can only happen on a developer machine.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn conformance() {
+        let Ok(url) = std::env::var("RUSTMAIL_TEST_POSTGRES_URL") else {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "CI must provide RUSTMAIL_TEST_POSTGRES_URL"
+            );
+            eprintln!("skipped: RUSTMAIL_TEST_POSTGRES_URL is not set");
+            return;
+        };
+        rm_store::conformance::run_all(|| {
+            let url = url.clone();
+            async move { Arc::new(PostgresStore::open(&url).await.unwrap()) as Arc<dyn Store> }
+        })
+        .await;
+    }
+}

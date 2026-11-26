@@ -1,0 +1,282 @@
+#!/usr/bin/env python3
+"""End-to-end test of the running binary, using independent clients.
+
+Exercises M1's exit criterion: mail sent over real SMTP and TLS is readable
+over real IMAP, and `kill -9` loses nothing the server acknowledged.
+
+Usage: interop/e2e.py path/to/rustmail [--postgres URL]
+Standard library only, plus the `openssl` command for a throwaway certificate.
+"""
+
+import argparse
+import email
+import imaplib
+import os
+import signal
+import smtplib
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+DOMAIN = "example.test"
+USER = f"ana@{DOMAIN}"
+PASSWORD = "e2e-password"
+HOST = "127.0.0.1"
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind((HOST, 0))
+        return s.getsockname()[1]
+
+
+class Server:
+    def __init__(self, binary, workdir, postgres):
+        self.binary = binary
+        self.workdir = Path(workdir)
+        self.smtp_port = free_port()
+        self.imap_port = free_port()
+        self.imaps_port = free_port()
+        self.process = None
+        self.log = open(self.workdir / "server.log", "ab")
+        self.config = self.workdir / "rustmail.toml"
+        cert, key = self.workdir / "cert.pem", self.workdir / "key.pem"
+        subprocess.run(
+            ["openssl", "req", "-x509", "-newkey", "ec",
+             "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+             "-keyout", key, "-out", cert, "-days", "1", "-subj", "/CN=localhost"],
+            check=True, capture_output=True,
+        )
+        if postgres:
+            store = f'kind = "postgres"\nurl = "{postgres}"'
+        else:
+            store = f'kind = "sqlite"\npath = "{self.workdir}/rustmail.db"'
+        self.config.write_text(f"""
+hostname = "mail.{DOMAIN}"
+[store]
+{store}
+[blobs]
+path = "{self.workdir}/blobs"
+[tls]
+cert = "{cert}"
+key = "{key}"
+[smtp]
+listen = "{HOST}:{self.smtp_port}"
+[imap]
+listen = "{HOST}:{self.imap_port}"
+tls_listen = "{HOST}:{self.imaps_port}"
+""")
+
+    def admin(self, *args, env=None):
+        subprocess.run(
+            [self.binary, "--config", self.config, *args],
+            check=True, stdout=subprocess.DEVNULL, env={**os.environ, **(env or {})},
+        )
+
+    def start(self):
+        self.process = subprocess.Popen(
+            [self.binary, "--config", self.config, "serve"],
+            stdout=self.log, stderr=self.log,
+        )
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            try:
+                socket.create_connection((HOST, self.smtp_port), 0.2).close()
+                return
+            except OSError:
+                time.sleep(0.05)
+        raise RuntimeError(f"server did not start, see {self.log.name}")
+
+    def kill9(self):
+        self.process.send_signal(signal.SIGKILL)
+        self.process.wait()
+
+    def stop(self):
+        if self.process and self.process.poll() is None:
+            self.process.terminate()
+            self.process.wait()
+
+
+def tls_context():
+    context = ssl.create_default_context()
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    return context
+
+
+def send(server, subject, body="hola", timeout=10):
+    message = (
+        f"From: Eva <eva@remote.test>\r\nTo: {USER}\r\nSubject: {subject}\r\n"
+        f"Message-ID: <{subject}@remote.test>\r\n\r\n{body}\r\n"
+    )
+    # local_hostname avoids a reverse DNS lookup that can take many seconds.
+    with smtplib.SMTP(
+        HOST, server.smtp_port, local_hostname="client.test", timeout=timeout
+    ) as smtp:
+        smtp.ehlo("client.test")
+        smtp.starttls(context=tls_context())
+        smtp.ehlo("client.test")
+        smtp.sendmail("eva@remote.test", [USER], message.encode())
+
+
+def imap(server):
+    client = imaplib.IMAP4_SSL(HOST, server.imaps_port, ssl_context=tls_context())
+    client.login(USER, PASSWORD)
+    return client
+
+
+def subjects(server):
+    client = imap(server)
+    client.select("INBOX", readonly=True)
+    _, data = client.uid("SEARCH", None, "ALL")
+    found = []
+    uids = data[0].split()
+    if uids:
+        _, parts = client.uid(
+            "FETCH", b",".join(uids).decode(), "(BODY.PEEK[HEADER.FIELDS (SUBJECT)])"
+        )
+        for part in parts:
+            if isinstance(part, tuple):
+                found.append(email.message_from_bytes(part[1])["Subject"])
+    client.logout()
+    return found
+
+
+def check(condition, message):
+    if not condition:
+        raise AssertionError(message)
+    print(f"  ok: {message}")
+
+
+def test_round_trip(server):
+    print("round trip over TLS")
+    body = "Cuerpo con acentos: canción\r\n..línea con punto"
+    send(server, "round-trip", body=body)
+
+    client = imap(server)
+    status, _ = client.select("INBOX")
+    check(status == "OK", "IMAPS login and SELECT")
+    _, data = client.uid("FETCH", "1:*", "(BODY.PEEK[] FLAGS)")
+    raw = data[0][1]
+    parsed = email.message_from_bytes(raw)
+    check(parsed["Subject"] == "round-trip", "subject survives")
+    check(parsed["Received"] is not None, "server added a Received header")
+    check(body.encode() in raw, "body is byte-exact")
+
+    client.uid("STORE", "1", "+FLAGS", r"(\Seen)")
+    _, data = client.uid("FETCH", "1", "(FLAGS)")
+    check(b"\\Seen" in data[0], "STORE persists flags")
+    client.logout()
+
+
+def test_starttls(server):
+    print("STARTTLS on the plain port")
+    client = imaplib.IMAP4(HOST, server.imap_port)
+    check("LOGINDISABLED" in client.capabilities, "no password before TLS")
+    try:
+        client.login(USER, PASSWORD)
+        raise AssertionError("login succeeded without TLS")
+    except imaplib.IMAP4.error:
+        print("  ok: plaintext login refused")
+    client.starttls(ssl_context=tls_context())
+    client.login(USER, PASSWORD)
+    check(client.state == "AUTH", "login works after STARTTLS")
+    client.logout()
+
+
+def test_bad_password(server):
+    print("authentication")
+    try:
+        client = imaplib.IMAP4_SSL(HOST, server.imaps_port, ssl_context=tls_context())
+        client.login(USER, "wrong")
+        raise AssertionError("wrong password accepted")
+    except imaplib.IMAP4.error:
+        print("  ok: wrong password refused")
+
+
+def test_restart_keeps_data(server):
+    print("clean restart")
+    before = set(subjects(server))
+    server.stop()
+    server.start()
+    check(set(subjects(server)) == before, "mailbox unchanged after restart")
+
+
+def test_kill9(server, rounds, senders):
+    print(f"kill -9 durability: {rounds} rounds, {senders} concurrent senders")
+    acknowledged = []
+    lock = threading.Lock()
+    counter = iter(range(10**9))
+    total_failed = 0
+
+    for round_number in range(rounds):
+        stop = threading.Event()
+
+        def sender(worker):
+            nonlocal total_failed
+            while not stop.is_set():
+                with lock:
+                    subject = f"k9-{round_number}-{worker}-{next(counter)}"
+                try:
+                    send(server, subject, timeout=3)
+                except (OSError, smtplib.SMTPException):
+                    # Not acknowledged, so it may legitimately be missing.
+                    with lock:
+                        total_failed += 1
+                    continue
+                with lock:
+                    acknowledged.append(subject)
+
+        threads = [threading.Thread(target=sender, args=(i,)) for i in range(senders)]
+        for thread in threads:
+            thread.start()
+        time.sleep(0.6)
+        server.kill9()
+        stop.set()
+        for thread in threads:
+            thread.join()
+        server.start()
+
+    found = subjects(server)
+    missing = sorted(set(acknowledged) - set(found))
+    print(f"  acknowledged {len(acknowledged)}, interrupted {total_failed}, stored {len(found)}")
+    check(len(acknowledged) > 0, "some mail was acknowledged during the crashes")
+    check(not missing, f"no acknowledged message lost (missing: {missing[:5]})")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("binary")
+    parser.add_argument("--postgres")
+    parser.add_argument("--rounds", type=int, default=5)
+    parser.add_argument("--senders", type=int, default=4)
+    args = parser.parse_args()
+
+    with tempfile.TemporaryDirectory() as workdir:
+        server = Server(os.path.abspath(args.binary), workdir, args.postgres)
+        try:
+            server.admin("domain", "add", DOMAIN)
+            server.admin("user", "add", USER, env={"RUSTMAIL_PASSWORD": PASSWORD})
+            server.start()
+            test_round_trip(server)
+            test_starttls(server)
+            test_bad_password(server)
+            test_restart_keeps_data(server)
+            test_kill9(server, args.rounds, args.senders)
+        except Exception:
+            log = Path(workdir) / "server.log"
+            if log.exists():
+                print(log.read_text()[-2000:], file=sys.stderr)
+            raise
+        finally:
+            server.stop()
+    print("e2e passed")
+
+
+if __name__ == "__main__":
+    main()
