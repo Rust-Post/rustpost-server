@@ -1,0 +1,16 @@
+# Runs one RustMail node with SQLite. Put rustmail.toml, fullchain.pem and
+# privkey.pem in ./config before starting; see rustmail.docker.toml.
+services:
+  rustmail:
+    build: ..
+    restart: unless-stopped
+    ports:
+      - "25:2525"
+      - "143:1143"
+      - "993:1993"
+    volumes:
+      - ./config:/etc/rustmail:ro
+      - data:/var/lib/rustmail
+
+volumes:
+  data:

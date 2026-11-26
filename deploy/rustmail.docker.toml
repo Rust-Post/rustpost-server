@@ -1,0 +1,21 @@
+# Configuration for deploy/compose.yaml. The container listens on high ports
+# so it can run as an unprivileged user; compose maps them to 25, 143 and 993.
+hostname = "mail.example.org"
+
+[store]
+kind = "sqlite"
+path = "/var/lib/rustmail/rustmail.db"
+
+[blobs]
+path = "/var/lib/rustmail/blobs"
+
+[tls]
+cert = "/etc/rustmail/fullchain.pem"
+key = "/etc/rustmail/privkey.pem"
+
+[smtp]
+listen = "0.0.0.0:2525"
+
+[imap]
+listen = "0.0.0.0:1143"
+tls_listen = "0.0.0.0:1993"
