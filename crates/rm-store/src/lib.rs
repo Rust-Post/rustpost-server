@@ -58,6 +58,26 @@ pub struct MessageRow {
     pub blob_hash: BlobHash,
 }
 
+/// One email, independent of the mailboxes that hold it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EmailRecord {
+    pub id: EmailId,
+    pub blob_hash: BlobHash,
+    pub size: u64,
+    pub internal_date: i64,
+    pub sys_flags: i64,
+    /// Every mailbox holding the email, by mailbox id.
+    pub mailboxes: Vec<InMailbox>,
+}
+
+/// Where an email sits in one mailbox.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InMailbox {
+    pub mailbox_id: MailboxId,
+    pub uid: Uid,
+    pub deleted: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct NewEmail {
     pub org_id: OrgId,
@@ -153,6 +173,10 @@ pub trait Store: Send + Sync + 'static {
     async fn mailbox_by_name(&self, account: AccountId, name: &str) -> Result<Option<Mailbox>>;
     async fn messages(&self, account: AccountId, mailbox: MailboxId) -> Result<Vec<MessageRow>>;
     async fn email_meta(&self, account: AccountId, email: EmailId) -> Result<String>;
+    async fn email(&self, account: AccountId, email: EmailId) -> Result<Option<EmailRecord>>;
+    /// The last change sequence logged for `kind` (`"mailbox"`, `"email"`),
+    /// or 0 if nothing was ever logged.
+    async fn state(&self, account: AccountId, kind: &str) -> Result<Seq>;
 
     async fn deliver(&self, email: NewEmail) -> Result<Delivered>;
     /// Applies `change` to `uids` and returns the rows that actually changed.

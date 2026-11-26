@@ -74,6 +74,8 @@ where
     web_session_delete(make().await).await;
     web_session_unknown_token(make().await).await;
     web_session_purge_expired(make().await).await;
+    email_record_lists_its_mailboxes(make().await).await;
+    state_follows_the_change_log(make().await).await;
 }
 
 async fn lookups_ignore_case(store: Arc<dyn Store>) {
@@ -502,5 +504,52 @@ async fn web_session_purge_expired(store: Arc<dyn Store>) {
             .await
             .unwrap()
             .is_some()
+    );
+}
+
+async fn email_record_lists_its_mailboxes(store: Arc<dyn Store>) {
+    let (account, inbox) = fixture(&*store).await;
+    let d = store.deliver(email(&account, inbox.id, "a")).await.unwrap();
+    store
+        .store_flags(account.id, inbox.id, vec![d.uid], seen(FlagOp::Add))
+        .await
+        .unwrap();
+
+    let record = store.email(account.id, d.email_id).await.unwrap().unwrap();
+    assert_eq!(record.id, d.email_id);
+    assert_eq!(record.blob_hash, email(&account, inbox.id, "a").blob_hash);
+    assert_eq!((record.size, record.internal_date), (100, 1_700_000_000));
+    assert_eq!(record.sys_flags, flags::SEEN);
+    assert_eq!(
+        record.mailboxes,
+        vec![crate::InMailbox {
+            mailbox_id: inbox.id,
+            uid: d.uid,
+            deleted: false,
+        }]
+    );
+    assert!(store.email(account.id, 999_999).await.unwrap().is_none());
+
+    // Ids are per account, so another account must not see this one's email.
+    let (other, _) = fixture(&*store).await;
+    assert!(store.email(other.id, d.email_id).await.unwrap().is_none());
+}
+
+async fn state_follows_the_change_log(store: Arc<dyn Store>) {
+    let (account, inbox) = fixture(&*store).await;
+    assert_eq!(store.state(account.id, "nothing").await.unwrap(), 0);
+    assert!(store.state(account.id, "mailbox").await.unwrap() > 0);
+
+    let d = store.deliver(email(&account, inbox.id, "a")).await.unwrap();
+    assert_eq!(store.state(account.id, "email").await.unwrap(), d.email_id);
+    assert_eq!(store.state(account.id, "mailbox").await.unwrap(), d.modseq);
+
+    let changed = store
+        .store_flags(account.id, inbox.id, vec![d.uid], seen(FlagOp::Add))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.state(account.id, "email").await.unwrap(),
+        changed[0].modseq
     );
 }

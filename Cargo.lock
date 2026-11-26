@@ -1611,10 +1611,15 @@ dependencies = [
 name = "rm-jmap"
 version = "0.1.0"
 dependencies = [
+ "rm-blob",
  "rm-core",
  "rm-mail",
- "serde",
+ "rm-mime",
+ "rm-store-sqlite",
  "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

@@ -459,6 +459,63 @@ macro_rules! define_sql_ops {
                     .ok_or(StoreError::NotFound("email"))
             }
 
+            pub async fn email(
+                conn: &mut Conn,
+                account: AccountId,
+                email: EmailId,
+            ) -> Result<Option<rm_store::EmailRecord>> {
+                let Some(row) = sqlx::query(
+                    "SELECT blob_hash, size, internal_date, sys_flags FROM email \
+                     WHERE account_id = $1 AND id = $2",
+                )
+                .bind(account.to_string())
+                .bind(email)
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(map_err)?
+                else {
+                    return Ok(None);
+                };
+                let mailboxes = sqlx::query(
+                    "SELECT mailbox_id, uid, deleted FROM mailbox_message \
+                     WHERE account_id = $1 AND email_id = $2 ORDER BY mailbox_id",
+                )
+                .bind(account.to_string())
+                .bind(email)
+                .fetch_all(&mut *conn)
+                .await
+                .map_err(map_err)?
+                .iter()
+                .map(|m| {
+                    Ok(rm_store::InMailbox {
+                        mailbox_id: m.try_get("mailbox_id").map_err(map_err)?,
+                        uid: m.try_get::<i64, _>("uid").map_err(map_err)? as u32,
+                        deleted: m.try_get::<i64, _>("deleted").map_err(map_err)? != 0,
+                    })
+                })
+                .collect::<Result<_>>()?;
+                Ok(Some(rm_store::EmailRecord {
+                    id: email,
+                    blob_hash: BlobHash(row.try_get("blob_hash").map_err(map_err)?),
+                    size: row.try_get::<i64, _>("size").map_err(map_err)? as u64,
+                    internal_date: row.try_get("internal_date").map_err(map_err)?,
+                    sys_flags: row.try_get("sys_flags").map_err(map_err)?,
+                    mailboxes,
+                }))
+            }
+
+            pub async fn state(conn: &mut Conn, account: AccountId, kind: &str) -> Result<Seq> {
+                let seq: Option<i64> = sqlx::query_scalar(
+                    "SELECT state_seq FROM account_state WHERE account_id = $1 AND kind = $2",
+                )
+                .bind(account.to_string())
+                .bind(kind)
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(map_err)?;
+                Ok(seq.unwrap_or(0))
+            }
+
             pub async fn deliver(conn: &mut Conn, email: NewEmail) -> Result<Delivered> {
                 let account = email.account_id;
                 let first = reserve(conn, account, 2).await?;
