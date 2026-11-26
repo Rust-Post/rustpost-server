@@ -15,6 +15,7 @@ rm-core = { path = "crates/rm-core" }
 rm-identity = { path = "crates/rm-identity" }
 rm-imap = { path = "crates/rm-imap" }
 rm-imap-wire = { path = "crates/rm-imap-wire" }
+rm-jmap = { path = "crates/rm-jmap" }
 rm-mail = { path = "crates/rm-mail" }
 rm-mime = { path = "crates/rm-mime" }
 rm-net = { path = "crates/rm-net" }

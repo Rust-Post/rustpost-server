@@ -1284,6 +1284,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rm-jmap"
+version = "0.1.0"
+dependencies = [
+ "rm-core",
+ "rm-mail",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "rm-mail"
 version = "0.1.0"
 dependencies = [
