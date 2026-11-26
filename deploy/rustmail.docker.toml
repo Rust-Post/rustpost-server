@@ -1,5 +1,6 @@
 # Configuration for deploy/compose.yaml. The container listens on high ports
-# so it can run as an unprivileged user; compose maps them to 25, 143 and 993.
+# so it can run as an unprivileged user; compose maps them to 25, 143, 993
+# and 8443.
 hostname = "mail.example.org"
 
 [store]
@@ -19,3 +20,8 @@ listen = "0.0.0.0:2525"
 [imap]
 listen = "0.0.0.0:1143"
 tls_listen = "0.0.0.0:1993"
+
+# The webmail build is mounted from ./webmail by compose.
+[http]
+listen = "0.0.0.0:1443"
+web_root = "/srv/webmail"

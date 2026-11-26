@@ -12,9 +12,14 @@ use rm_store_postgres::PostgresStore;
 use rm_store_sqlite::SqliteStore;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 use tracing_subscriber::EnvFilter;
+
+/// Expired rows are harmless (lookups check both expiries), so cleanup
+/// only has to keep the table from growing.
+const SESSION_CLEANUP_EVERY: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Parser)]
 #[command(version, about = "RustMail mail server")]
@@ -113,6 +118,34 @@ async fn serve(config: Config) -> anyhow::Result<()> {
             .with_context(|| format!("binding IMAPS on {addr}"))?;
         tracing::info!(%addr, "imaps listening");
         tasks.spawn(rm_imap::serve(listener, mail.clone(), imap.clone(), true));
+    }
+
+    if let Some(http) = &config.http {
+        let mut web = rm_http::Config::new();
+        // A separate acceptor, because only HTTP offers h2 through ALPN.
+        web.tls = config
+            .tls
+            .as_ref()
+            .map(|tls| {
+                let alpn = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+                rm_net::load_tls_alpn(&tls.cert, &tls.key, alpn)
+            })
+            .transpose()?;
+        web.web_root = http.web_root.clone();
+        web.allow_insecure_http = http.allow_insecure_http;
+        if web.tls.is_none() && !web.allow_insecure_http {
+            bail!("[http] needs a [tls] section (or allow_insecure_http for development)");
+        }
+        let listener = TcpListener::bind(&http.listen)
+            .await
+            .with_context(|| format!("binding HTTP on {}", http.listen))?;
+        tracing::info!(addr = %http.listen, tls = web.tls.is_some(), "http listening");
+        tasks.spawn(rm_http::expire_sessions(
+            mail.clone(),
+            web.clone(),
+            SESSION_CLEANUP_EVERY,
+        ));
+        tasks.spawn(rm_http::serve(listener, mail.clone(), web));
     }
 
     tokio::select! {

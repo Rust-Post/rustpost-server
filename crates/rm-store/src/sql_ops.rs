@@ -301,6 +301,96 @@ macro_rules! define_sql_ops {
                 .map_err(map_err)
             }
 
+            pub async fn create_web_session(
+                conn: &mut Conn,
+                token_hash: String,
+                account: AccountId,
+                now: i64,
+                expires_at: i64,
+            ) -> Result<()> {
+                sqlx::query(
+                    "INSERT INTO web_session (token_hash, account_id, created_at, \
+                     last_seen_at, expires_at) VALUES ($1, $2, $3, $3, $4)",
+                )
+                .bind(token_hash)
+                .bind(account.to_string())
+                .bind(now)
+                .bind(expires_at)
+                .execute(&mut *conn)
+                .await
+                .map_err(map_err)?;
+                Ok(())
+            }
+
+            /// Returns the live session's account and when it was last used.
+            pub async fn web_session(
+                conn: &mut Conn,
+                token_hash: &str,
+                now: i64,
+                idle_cutoff: i64,
+            ) -> Result<Option<(Account, i64)>> {
+                sqlx::query(
+                    "SELECT a.id, a.org_id, a.login, a.display_name, s.last_seen_at \
+                     FROM web_session s JOIN account a ON a.id = s.account_id \
+                     WHERE s.token_hash = $1 AND s.expires_at > $2 AND s.last_seen_at > $3",
+                )
+                .bind(token_hash)
+                .bind(now)
+                .bind(idle_cutoff)
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(map_err)?
+                .map(|row| {
+                    let last_seen: i64 = row.try_get("last_seen_at").map_err(map_err)?;
+                    Ok((account_from(&row)?, last_seen))
+                })
+                .transpose()
+            }
+
+            /// Never moves `last_seen_at` backwards, so concurrent touches
+            /// from several nodes can land in any order.
+            pub async fn touch_web_session(
+                conn: &mut Conn,
+                token_hash: String,
+                now: i64,
+            ) -> Result<()> {
+                sqlx::query(
+                    "UPDATE web_session SET last_seen_at = $1 \
+                     WHERE token_hash = $2 AND last_seen_at < $1",
+                )
+                .bind(now)
+                .bind(token_hash)
+                .execute(&mut *conn)
+                .await
+                .map_err(map_err)?;
+                Ok(())
+            }
+
+            pub async fn delete_web_session(conn: &mut Conn, token_hash: String) -> Result<()> {
+                sqlx::query("DELETE FROM web_session WHERE token_hash = $1")
+                    .bind(token_hash)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(map_err)?;
+                Ok(())
+            }
+
+            pub async fn delete_expired_web_sessions(
+                conn: &mut Conn,
+                now: i64,
+                idle_cutoff: i64,
+            ) -> Result<u64> {
+                Ok(sqlx::query(
+                    "DELETE FROM web_session WHERE expires_at <= $1 OR last_seen_at <= $2",
+                )
+                .bind(now)
+                .bind(idle_cutoff)
+                .execute(&mut *conn)
+                .await
+                .map_err(map_err)?
+                .rows_affected())
+            }
+
             pub async fn mailboxes(conn: &mut Conn, account: AccountId) -> Result<Vec<Mailbox>> {
                 sqlx::query(
                     "SELECT id, name, role, uidvalidity, uid_next, highest_modseq, total, unseen \

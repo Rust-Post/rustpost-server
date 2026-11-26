@@ -75,17 +75,28 @@ impl AsyncWrite for Stream {
 
 /// Loads a PEM certificate chain and key. ACME replaces this at M5.
 pub fn load_tls(cert: &Path, key: &Path) -> anyhow::Result<TlsAcceptor> {
+    load_tls_alpn(cert, key, Vec::new())
+}
+
+/// Like [`load_tls`], offering `protocols` through ALPN. HTTP needs this:
+/// browsers only speak HTTP/2 when the handshake offers `h2`.
+pub fn load_tls_alpn(
+    cert: &Path,
+    key: &Path,
+    protocols: Vec<Vec<u8>>,
+) -> anyhow::Result<TlsAcceptor> {
     let chain = CertificateDer::pem_file_iter(cert)
         .with_context(|| format!("reading {}", cert.display()))?
         .collect::<Result<Vec<_>, _>>()
         .with_context(|| format!("parsing {}", cert.display()))?;
     let key =
         PrivateKeyDer::from_pem_file(key).with_context(|| format!("reading {}", key.display()))?;
-    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()?
     .with_no_client_auth()
     .with_single_cert(chain, key)?;
+    config.alpn_protocols = protocols;
     Ok(TlsAcceptor::from(Arc::new(config)))
 }

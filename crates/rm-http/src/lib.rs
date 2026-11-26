@@ -1,0 +1,326 @@
+//! HTTPS for the webmail: its static files, login sessions and the JMAP
+//! transport. JMAP semantics live in `rm-jmap`; this crate owns everything
+//! the browser touches directly: cookies, CSRF, headers and paths.
+//!
+//! The browser never holds a token it can read. Sessions are server-side
+//! rows keyed by the hash of an HttpOnly cookie (docs/web-api.md).
+
+mod files;
+mod limit;
+mod problem;
+mod routes;
+#[cfg(test)]
+mod tests;
+
+pub use limit::{LoginLimiter, LoginLimits, MemoryLimiter};
+
+use anyhow::{Context, bail};
+use axum::Router;
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use hyper::body::Incoming;
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::server::conn::auto;
+use problem::Problem;
+use rm_mail::Mail;
+use rm_net::Stream;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
+use tokio::time::timeout;
+use tokio_rustls::TlsAcceptor;
+use tower::ServiceExt;
+
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
+const CSRF_HEADER: &str = "x-rustmail-request";
+
+#[derive(Clone)]
+pub struct Config {
+    pub tls: Option<TlsAcceptor>,
+    /// The webmail build. Without it, `/` says the webmail is not installed.
+    pub web_root: Option<PathBuf>,
+    /// Serves plain HTTP with a cookie that lacks `Secure`. Only for local
+    /// development: on a network this hands sessions to anyone listening.
+    pub allow_insecure_http: bool,
+    pub session_idle: Duration,
+    pub session_lifetime: Duration,
+    /// Largest JMAP request body accepted.
+    pub max_request_size: usize,
+    pub max_connections: usize,
+    pub limiter: Arc<dyn LoginLimiter>,
+}
+
+impl Config {
+    pub fn new() -> Self {
+        Self {
+            tls: None,
+            web_root: None,
+            allow_insecure_http: false,
+            session_idle: Duration::from_secs(12 * 3600),
+            session_lifetime: Duration::from_secs(7 * 24 * 3600),
+            max_request_size: 10 * 1024 * 1024,
+            max_connections: 4096,
+            limiter: Arc::new(MemoryLimiter::new(LoginLimits::default())),
+        }
+    }
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The client's address, attached to each request by the connection that
+/// carried it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Peer(pub SocketAddr);
+
+#[derive(Clone)]
+pub(crate) struct App {
+    pub mail: Mail,
+    pub inner: Arc<Inner>,
+}
+
+pub(crate) struct Inner {
+    /// Over TLS: the cookie gets `Secure` and the `__Host-` prefix.
+    pub secure: bool,
+    /// Canonical, so a resolved file can be checked against it.
+    pub web_root: Option<PathBuf>,
+    pub session_idle: Duration,
+    pub session_lifetime: Duration,
+    pub max_request_size: usize,
+    pub limiter: Arc<dyn LoginLimiter>,
+}
+
+impl App {
+    fn new(mail: Mail, config: &Config) -> anyhow::Result<Self> {
+        if config.tls.is_none() && !config.allow_insecure_http {
+            bail!("the web server needs a [tls] section (or allow_insecure_http for development)");
+        }
+        let web_root = config
+            .web_root
+            .as_ref()
+            .map(|root| {
+                std::fs::canonicalize(root)
+                    .with_context(|| format!("opening web_root {}", root.display()))
+            })
+            .transpose()?;
+        Ok(Self {
+            mail,
+            inner: Arc::new(Inner {
+                secure: config.tls.is_some(),
+                web_root,
+                session_idle: config.session_idle,
+                session_lifetime: config.session_lifetime,
+                max_request_size: config.max_request_size,
+                limiter: config.limiter.clone(),
+            }),
+        })
+    }
+
+    pub fn cookie_name(&self) -> &'static str {
+        if self.inner.secure {
+            "__Host-rm_session"
+        } else {
+            "rm_session"
+        }
+    }
+
+    fn cookie_attributes(&self) -> &'static str {
+        if self.inner.secure {
+            "Path=/; HttpOnly; Secure; SameSite=Strict"
+        } else {
+            "Path=/; HttpOnly; SameSite=Strict"
+        }
+    }
+
+    /// No `Max-Age`: the contract asks for a browser-session cookie, and
+    /// the server enforces both lifetimes anyway.
+    pub fn session_cookie(&self, token: &str) -> String {
+        format!(
+            "{}={token}; {}",
+            self.cookie_name(),
+            self.cookie_attributes()
+        )
+    }
+
+    pub fn cleared_cookie(&self) -> String {
+        format!(
+            "{}=; {}; Max-Age=0",
+            self.cookie_name(),
+            self.cookie_attributes()
+        )
+    }
+
+    /// The session token from the request's cookies, if any.
+    pub fn session_token(&self, headers: &HeaderMap) -> Option<String> {
+        let name = self.cookie_name();
+        headers
+            .get_all(header::COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| value.split(';'))
+            .filter_map(|pair| pair.trim().split_once('='))
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| value.to_owned())
+            .filter(|value| !value.is_empty())
+    }
+}
+
+pub(crate) fn router(mail: Mail, config: &Config) -> anyhow::Result<Router> {
+    let app = App::new(mail, config)?;
+    Ok(routes::routes()
+        .layer(middleware::from_fn_with_state(app.clone(), csrf))
+        .layer(middleware::from_fn(common_headers))
+        .with_state(app))
+}
+
+/// Accepts connections until the listener fails. HTTP/1.1 and HTTP/2 are
+/// both served; over TLS, ALPN picks (see `rm_net::load_tls_alpn`).
+pub async fn serve(listener: TcpListener, mail: Mail, config: Config) -> anyhow::Result<()> {
+    let router = router(mail, &config)?;
+    if config.tls.is_none() {
+        tracing::warn!(
+            "!!! HTTP WITHOUT TLS: passwords and session cookies cross the network in clear. \
+             allow_insecure_http is for local development only !!!"
+        );
+    }
+    let slots = Arc::new(Semaphore::new(config.max_connections));
+    loop {
+        let (tcp, peer) = listener.accept().await.context("accepting HTTP")?;
+        let Ok(permit) = slots.clone().try_acquire_owned() else {
+            drop(tcp);
+            continue;
+        };
+        let (router, tls) = (router.clone(), config.tls.clone());
+        tokio::spawn(async move {
+            let _permit = permit;
+            let mut stream = Stream::Plain(tcp);
+            if let Some(acceptor) = tls {
+                stream = match timeout(HANDSHAKE_TIMEOUT, stream.upgrade(&acceptor)).await {
+                    Ok(Ok(stream)) => stream,
+                    Ok(Err(error)) => {
+                        tracing::debug!(%peer, %error, "https handshake failed");
+                        return;
+                    }
+                    Err(_) => {
+                        tracing::debug!(%peer, "https handshake timed out");
+                        return;
+                    }
+                };
+            }
+            let service = hyper::service::service_fn(move |mut request: Request<Incoming>| {
+                request.extensions_mut().insert(Peer(peer));
+                router.clone().oneshot(request)
+            });
+            let mut builder = auto::Builder::new(TokioExecutor::new());
+            builder
+                .http1()
+                .timer(TokioTimer::new())
+                .header_read_timeout(HEADER_TIMEOUT);
+            builder.http2().timer(TokioTimer::new());
+            if let Err(error) = builder
+                .serve_connection(TokioIo::new(stream), service)
+                .await
+            {
+                tracing::debug!(%peer, %error, "http connection ended with error");
+            }
+        });
+    }
+}
+
+/// Deletes expired sessions every `every`. Every node may run this: the
+/// delete is idempotent.
+pub async fn expire_sessions(mail: Mail, config: Config, every: Duration) -> anyhow::Result<()> {
+    let mut tick = tokio::time::interval(every);
+    loop {
+        tick.tick().await;
+        match mail.purge_web_sessions(config.session_idle).await {
+            Ok(0) => {}
+            Ok(removed) => tracing::info!(removed, "expired web sessions deleted"),
+            Err(error) => tracing::warn!(%error, "could not delete expired web sessions"),
+        }
+    }
+}
+
+/// CSRF defence for every state-changing request: a custom header, which a
+/// cross-site form cannot send and a cross-site script cannot send without
+/// a CORS preflight we never approve, and a matching `Origin` when present.
+async fn csrf(State(app): State<App>, request: Request, next: Next) -> Response {
+    let safe = matches!(
+        *request.method(),
+        Method::GET | Method::HEAD | Method::OPTIONS
+    );
+    if !safe {
+        let headers = request.headers();
+        if headers.get(CSRF_HEADER).map(HeaderValue::as_bytes) != Some(b"1") {
+            return Problem::missing_csrf_header().into_response();
+        }
+        if !origin_matches(headers, request.uri(), app.inner.secure) {
+            return Problem::bad_origin().into_response();
+        }
+    }
+    next.run(request).await
+}
+
+/// Our own origin is the scheme we serve plus the host the browser asked
+/// for. A cross-site page cannot choose that `Host`, so comparing against it
+/// needs no configured public name.
+fn origin_matches(headers: &HeaderMap, uri: &axum::http::Uri, secure: bool) -> bool {
+    let Some(origin) = headers.get(header::ORIGIN) else {
+        return true;
+    };
+    let Ok(origin) = origin.to_str() else {
+        return false;
+    };
+    let host = headers
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .or_else(|| uri.authority().map(|a| a.as_str()));
+    let Some(host) = host else {
+        return false;
+    };
+    let scheme = if secure { "https" } else { "http" };
+    normalize_origin(origin) == normalize_origin(&format!("{scheme}://{host}"))
+}
+
+fn normalize_origin(origin: &str) -> String {
+    let origin = origin.trim().to_ascii_lowercase();
+    for default in ["https://", "http://"] {
+        let port = if default == "https://" { ":443" } else { ":80" };
+        if origin.starts_with(default)
+            && let Some(stripped) = origin.strip_suffix(port)
+        {
+            return stripped.to_owned();
+        }
+    }
+    origin
+}
+
+/// Headers every response carries. API answers are personal, so no cache
+/// may keep them.
+async fn common_headers(request: Request, next: Next) -> Response {
+    let path = request.uri().path();
+    let personal = path.starts_with("/api/") || path.starts_with("/jmap/");
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    let fixed: [(HeaderName, &'static str); 3] = [
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (header::REFERRER_POLICY, "no-referrer"),
+        (header::STRICT_TRANSPORT_SECURITY, "max-age=31536000"),
+    ];
+    for (name, value) in fixed {
+        headers.insert(name, HeaderValue::from_static(value));
+    }
+    if personal && !headers.contains_key(header::CACHE_CONTROL) {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    response
+}
