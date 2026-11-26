@@ -129,6 +129,18 @@ impl Store for PostgresStore {
         read!(self, |c| ops::email_meta(c, account, email))
     }
 
+    async fn email(
+        &self,
+        account: AccountId,
+        email: EmailId,
+    ) -> Result<Option<rm_store::EmailRecord>> {
+        read!(self, |c| ops::email(c, account, email))
+    }
+
+    async fn state(&self, account: AccountId, kind: &str) -> Result<Seq> {
+        read!(self, |c| ops::state(c, account, kind))
+    }
+
     async fn deliver(&self, email: NewEmail) -> Result<Delivered> {
         write!(self, |c| ops::deliver(c, email))
     }

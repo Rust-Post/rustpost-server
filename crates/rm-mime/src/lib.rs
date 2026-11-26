@@ -3,6 +3,13 @@
 //! [`parse`] produces [`MessageMeta`], the cached form of a message that both
 //! IMAP and JMAP read without touching the blob.
 
+mod decode;
+
+pub use decode::{
+    DecodedText, charset, date_rfc3339, decoded_size, html_to_text, message_ids, part_bytes,
+    part_name, part_text, preview, references, timestamp_rfc3339,
+};
+
 use mail_parser::{AddressList, HeaderName, MessageParser, MessagePart, MessageRef};
 use serde::{Deserialize, Serialize};
 

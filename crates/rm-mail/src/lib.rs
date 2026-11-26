@@ -3,14 +3,14 @@
 //! drifting apart.
 
 use rm_blob::{BlobError, BlobStore};
-use rm_core::{AccountId, MailboxId, OrgId, Uid, domain_of};
+use rm_core::{AccountId, EmailId, MailboxId, OrgId, Seq, Uid, domain_of};
 use rm_store::{Delivered, NewEmail, Store, StoreError};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
 pub use rm_mime::{BodyNode, Envelope, MessageMeta, filter_headers, header_block};
-pub use rm_store::{Account, FlagChange, FlagOp, Mailbox, MessageRow};
+pub use rm_store::{Account, EmailRecord, FlagChange, FlagOp, InMailbox, Mailbox, MessageRow};
 
 #[derive(Debug, Error)]
 pub enum MailError {
@@ -164,6 +164,27 @@ impl Mail {
 
     pub async fn raw(&self, org: OrgId, row: &MessageRow) -> Result<Vec<u8>> {
         Ok(self.blobs.get(org, &row.blob_hash).await?)
+    }
+
+    /// Looks an email up by id, for protocols that do not address mail by
+    /// mailbox and UID.
+    pub async fn email(&self, account: AccountId, email: EmailId) -> Result<Option<EmailRecord>> {
+        Ok(self.store.email(account, email).await?)
+    }
+
+    pub async fn email_meta(&self, account: AccountId, email: EmailId) -> Result<MessageMeta> {
+        let json = self.store.email_meta(account, email).await?;
+        rm_mime::decode_meta(&json).ok_or(MailError::CorruptMeta)
+    }
+
+    pub async fn email_raw(&self, org: OrgId, email: &EmailRecord) -> Result<Vec<u8>> {
+        Ok(self.blobs.get(org, &email.blob_hash).await?)
+    }
+
+    /// The account's change sequence for one kind of object; it moves
+    /// whenever an object of that kind changes.
+    pub async fn state(&self, account: AccountId, kind: &str) -> Result<Seq> {
+        Ok(self.store.state(account, kind).await?)
     }
 
     pub async fn store_flags(
