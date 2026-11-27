@@ -4,6 +4,7 @@
 
 pub mod decode;
 pub mod encode;
+pub mod mutf7;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Bound {
@@ -73,10 +74,12 @@ pub enum StatusItem {
     Unseen,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Flags {
     pub sys: i64,
     pub deleted: bool,
+    /// Lowercase: keywords are case-insensitive.
+    pub keywords: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,6 +102,9 @@ pub enum SearchKey {
     Undraft,
     Unflagged,
     Unseen,
+    /// Lowercase, like stored keywords.
+    Keyword(String),
+    Unkeyword(String),
     Larger(u32),
     Smaller(u32),
     Seq(NumSet),
@@ -167,7 +173,31 @@ pub enum Command {
     },
     Id,
     Namespace,
-    Subscribe,
+    Subscribe {
+        mailbox: String,
+        subscribe: bool,
+    },
+    Copy {
+        set: NumSet,
+        mailbox: String,
+        uid: bool,
+    },
+    Move {
+        set: NumSet,
+        mailbox: String,
+        uid: bool,
+    },
+    Create {
+        mailbox: String,
+    },
+    Delete {
+        mailbox: String,
+    },
+    Rename {
+        from: String,
+        to: String,
+    },
+    Idle,
     Unsupported,
 }
 

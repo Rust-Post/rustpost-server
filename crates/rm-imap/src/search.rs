@@ -13,6 +13,14 @@ fn has(row: &MessageRow, flag: i64) -> bool {
     row.sys_flags & flag != 0
 }
 
+/// `$seen` and the other system names are flags here too, as in STORE.
+fn has_keyword(row: &MessageRow, keyword: &str) -> bool {
+    match rm_mail::keyword::system_flag(keyword) {
+        Some(flag) => has(row, flag),
+        None => row.keywords.iter().any(|k| k == keyword),
+    }
+}
+
 fn matches(key: &SearchKey, row: &MessageRow, ctx: &Context) -> bool {
     match key {
         SearchKey::All | SearchKey::Unsupported => true,
@@ -26,6 +34,8 @@ fn matches(key: &SearchKey, row: &MessageRow, ctx: &Context) -> bool {
         SearchKey::Undraft => !has(row, flags::DRAFT),
         SearchKey::Unflagged => !has(row, flags::FLAGGED),
         SearchKey::Unseen => !has(row, flags::SEEN),
+        SearchKey::Keyword(keyword) => has_keyword(row, keyword),
+        SearchKey::Unkeyword(keyword) => !has_keyword(row, keyword),
         SearchKey::Larger(size) => row.size > u64::from(*size),
         SearchKey::Smaller(size) => row.size < u64::from(*size),
         SearchKey::Seq(set) => set.contains(ctx.seq, ctx.largest_seq),

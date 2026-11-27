@@ -1,5 +1,6 @@
 use super::*;
-use rm_blob::FsBlobStore;
+use rm_blob::{BlobStore, FsBlobStore};
+use rm_store::Store;
 use rm_store_sqlite::SqliteStore;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::TcpStream;
@@ -22,15 +23,22 @@ const MESSAGE: &[u8] = b"From: Eva <eva@example.net>\r\n\
 struct Server {
     _dir: tempfile::TempDir,
     mail: Mail,
+    store: Arc<dyn Store>,
+    blobs: Arc<dyn BlobStore>,
     addr: SocketAddr,
     account: Account,
 }
 
 async fn start(plaintext: bool) -> Server {
+    start_with(plaintext, |_| {}).await
+}
+
+async fn start_with(plaintext: bool, configure: impl FnOnce(&mut Config)) -> Server {
     let dir = tempfile::tempdir().unwrap();
-    let store = SqliteStore::open(&dir.path().join("t.db")).await.unwrap();
-    let blobs = FsBlobStore::new(dir.path().join("blobs"));
-    let mail = Mail::new(Arc::new(store), Arc::new(blobs));
+    let store: Arc<dyn Store> =
+        Arc::new(SqliteStore::open(&dir.path().join("t.db")).await.unwrap());
+    let blobs: Arc<dyn BlobStore> = Arc::new(FsBlobStore::new(dir.path().join("blobs")));
+    let mail = Mail::new(store.clone(), blobs.clone());
     let org = mail.create_org("o").await.unwrap();
     mail.add_domain(org, "example.org").await.unwrap();
     let account = mail
@@ -41,10 +49,13 @@ async fn start(plaintext: bool) -> Server {
     let addr = listener.local_addr().unwrap();
     let mut config = Config::new();
     config.allow_plaintext_auth = plaintext;
+    configure(&mut config);
     tokio::spawn(serve(listener, mail.clone(), config, false));
     Server {
         _dir: dir,
         mail,
+        store,
+        blobs,
         addr,
         account,
     }
@@ -403,6 +414,347 @@ async fn accounts_cannot_see_each_other() {
     client.run("LOGIN eva@example.org otra").await;
     let reply = client.run("SELECT INBOX").await;
     assert!(reply.contains("* 0 EXISTS"), "{reply}");
+}
+
+impl Client {
+    /// Sends a line without waiting for a reply.
+    async fn send_line(&mut self, line: &str) {
+        let line = format!("{line}\r\n");
+        self.io.get_mut().write_all(line.as_bytes()).await.unwrap();
+    }
+
+    /// Reads lines until one contains `needle`, failing after `wait`.
+    async fn expect(&mut self, needle: &str, wait: Duration) -> String {
+        let mut all = String::new();
+        let found = timeout(wait, async {
+            loop {
+                let mut line = String::new();
+                let n = self.io.read_line(&mut line).await.unwrap();
+                assert!(n > 0, "connection closed; so far: {all}");
+                all.push_str(&line);
+                if line.contains(needle) {
+                    return;
+                }
+            }
+        })
+        .await;
+        assert!(found.is_ok(), "no {needle:?} within {wait:?}; got: {all}");
+        all
+    }
+}
+
+async fn deliver(server: &Server, n: usize) {
+    for _ in 0..n {
+        server
+            .mail
+            .deliver(&server.account, Arc::new(MESSAGE.to_vec()))
+            .await
+            .unwrap();
+    }
+}
+
+async fn uidvalidity(server: &Server, name: &str) -> u32 {
+    let mailbox = server.mail.mailbox(server.account.id, name).await.unwrap();
+    mailbox.unwrap().uidvalidity
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn capabilities_list_the_organizing_extensions() {
+    let server = start(true).await;
+    let (_, greeting) = Client::connect(server.addr).await;
+    for capability in [" CHILDREN", " IDLE", " MOVE", " UIDPLUS", " SPECIAL-USE"] {
+        assert!(greeting.contains(capability), "{greeting}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn copy_and_move_answer_with_copyuid() {
+    let server = start(true).await;
+    deliver(&server, 3).await;
+    let mut client = Client::login(server.addr).await;
+    client.run("SELECT INBOX").await;
+
+    let archive = uidvalidity(&server, "Archive").await;
+    let reply = client.run("UID COPY 1:2 Archive").await;
+    assert!(
+        reply.contains(&format!("OK [COPYUID {archive} 1:2 1:2] COPY completed")),
+        "{reply}"
+    );
+    let reply = client.run("STATUS Archive (MESSAGES UNSEEN)").await;
+    assert!(reply.contains("MESSAGES 2 UNSEEN 2"), "{reply}");
+
+    // Flags are shared: reading the copy marks the original too.
+    client.run("SELECT Archive").await;
+    client.run("STORE 1 +FLAGS (\\Seen)").await;
+    client.run("SELECT INBOX").await;
+    let reply = client.run("FETCH 1 FLAGS").await;
+    assert!(reply.contains("FLAGS (\\Seen)"), "{reply}");
+
+    let trash = uidvalidity(&server, "Trash").await;
+    let reply = client.run("UID MOVE 3 Trash").await;
+    let copyuid = reply.find(&format!("* OK [COPYUID {trash} 3 1]")).unwrap();
+    let expunge = reply.find("* 3 EXPUNGE").unwrap();
+    assert!(copyuid < expunge, "COPYUID comes first: {reply}");
+    assert!(reply.contains("OK MOVE completed"), "{reply}");
+
+    let reply = client.run("MOVE 1 Archive").await;
+    assert!(
+        reply.contains(&format!("COPYUID {archive} 1 1]")),
+        "{reply}"
+    );
+    assert!(reply.contains("* 1 EXPUNGE"), "{reply}");
+    let reply = client.run("STATUS Archive (MESSAGES)").await;
+    assert!(reply.contains("MESSAGES 2"), "already there: {reply}");
+
+    let reply = client.run("COPY 1 Nowhere").await;
+    assert!(reply.contains("NO [TRYCREATE]"), "{reply}");
+    let reply = client.run("UID COPY 99 Archive").await;
+    assert!(reply.contains("OK COPY completed"), "{reply}");
+    let reply = client.run("UID SEARCH ALL").await;
+    assert!(reply.contains("* SEARCH 2\r\n"), "{reply}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn append_answers_with_appenduid_and_keeps_keywords() {
+    let server = start(true).await;
+    let mut client = Client::login(server.addr).await;
+    let body = "Subject: x\r\n\r\nhola\r\n";
+    client
+        .send_line(&format!(
+            "a APPEND Drafts (\\Draft $Forwarded) {{{}}}",
+            body.len()
+        ))
+        .await;
+    client.expect("+", Duration::from_secs(5)).await;
+    client.send_line(body).await;
+    let reply = client.expect("a OK", Duration::from_secs(5)).await;
+    let drafts = uidvalidity(&server, "Drafts").await;
+    assert!(
+        reply.contains(&format!("[APPENDUID {drafts} 1]")),
+        "{reply}"
+    );
+
+    client.run("SELECT Drafts").await;
+    let reply = client.run("FETCH 1 FLAGS").await;
+    assert!(reply.contains("FLAGS (\\Draft $forwarded)"), "{reply}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn folders_nest_rename_and_delete() {
+    let server = start(true).await;
+    let mut client = Client::login(server.addr).await;
+    let reply = client.run("CREATE Work/2026/Q1").await;
+    assert!(reply.contains("OK CREATE"), "{reply}");
+    let reply = client.run("LIST \"\" \"*\"").await;
+    assert!(reply.contains("(\\HasChildren) \"/\" \"Work\""), "{reply}");
+    assert!(
+        reply.contains("(\\HasChildren) \"/\" \"Work/2026\""),
+        "{reply}"
+    );
+    assert!(
+        reply.contains("(\\HasNoChildren) \"/\" \"Work/2026/Q1\""),
+        "{reply}"
+    );
+    let reply = client.run("LIST \"\" \"Work/%\"").await;
+    assert!(reply.contains("\"Work/2026\""), "{reply}");
+    assert!(!reply.contains("Q1"), "{reply}");
+    let reply = client.run("LIST Work/ %").await;
+    assert!(reply.contains("\"Work/2026\""), "{reply}");
+
+    let reply = client.run("CREATE Work").await;
+    assert!(reply.contains("NO [ALREADYEXISTS]"), "{reply}");
+    let reply = client.run("CREATE inbox").await;
+    assert!(reply.contains("NO [ALREADYEXISTS]"), "{reply}");
+
+    deliver(&server, 1).await;
+    client.run("SELECT INBOX").await;
+    client.run("COPY 1 Work/2026/Q1").await;
+    let reply = client.run("RENAME Work Job").await;
+    assert!(reply.contains("OK RENAME"), "{reply}");
+    let reply = client.run("STATUS Job/2026/Q1 (MESSAGES)").await;
+    assert!(reply.contains("\"Job/2026/Q1\" (MESSAGES 1)"), "{reply}");
+    let reply = client.run("LIST \"\" Work*").await;
+    assert!(!reply.contains("* LIST"), "{reply}");
+    // Renaming into a new parent creates it.
+    let reply = client.run("RENAME Job/2026 Archive2/2026").await;
+    assert!(reply.contains("OK RENAME"), "{reply}");
+    let reply = client.run("LIST \"\" \"*\"").await;
+    assert!(reply.contains("\"Archive2/2026/Q1\""), "{reply}");
+    assert!(reply.contains("(\\HasNoChildren) \"/\" \"Job\""), "{reply}");
+
+    for (command, code) in [
+        ("RENAME INBOX Old", "NO [CANNOT]"),
+        ("RENAME Trash Bin", "NO [CANNOT]"),
+        ("RENAME Job Job/Sub", "NO [CANNOT]"),
+        ("RENAME Nope Other", "NO [NONEXISTENT]"),
+        ("RENAME Job Sent", "NO [ALREADYEXISTS]"),
+        ("DELETE Trash", "NO [CANNOT]"),
+        ("DELETE Archive2", "NO [CANNOT]"),
+        ("DELETE Nope", "NO [NONEXISTENT]"),
+    ] {
+        let reply = client.run(command).await;
+        assert!(reply.contains(code), "{command}: {reply}");
+    }
+
+    // Deleting a folder deletes what only it held; the inbox keeps its copy.
+    let reply = client.run("DELETE Archive2/2026/Q1").await;
+    assert!(reply.contains("OK DELETE"), "{reply}");
+    let reply = client.run("STATUS INBOX (MESSAGES)").await;
+    assert!(reply.contains("MESSAGES 1"), "{reply}");
+
+    // Non-ASCII names travel as modified UTF-7 and are stored as Unicode.
+    let reply = client.run("CREATE \"A&APE-o\"").await;
+    assert!(reply.contains("OK CREATE"), "{reply}");
+    let reply = client.run("LIST \"\" \"A*\"").await;
+    assert!(reply.contains("\"A&APE-o\""), "{reply}");
+    let names: Vec<String> = server
+        .mail
+        .mailboxes(server.account.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|m| m.name)
+        .collect();
+    assert!(names.contains(&"Año".to_owned()), "{names:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn subscriptions_persist_and_lsub_honours_them() {
+    let server = start(true).await;
+    let mut client = Client::login(server.addr).await;
+    let reply = client.run("UNSUBSCRIBE Sent").await;
+    assert!(reply.contains("OK UNSUBSCRIBE"), "{reply}");
+    let reply = client.run("LSUB \"\" \"*\"").await;
+    assert!(!reply.contains("\"Sent\""), "{reply}");
+    assert!(reply.contains("\"INBOX\""), "{reply}");
+    // LIST still shows it.
+    let reply = client.run("LIST \"\" \"*\"").await;
+    assert!(reply.contains("\"Sent\""), "{reply}");
+
+    let mut other = Client::login(server.addr).await;
+    let reply = other.run("LSUB \"\" \"*\"").await;
+    assert!(!reply.contains("\"Sent\""), "persisted: {reply}");
+    other.run("SUBSCRIBE Sent").await;
+    let reply = client.run("LSUB \"\" \"*\"").await;
+    assert!(reply.contains("\"Sent\""), "{reply}");
+    let reply = client.run("SUBSCRIBE Nope").await;
+    assert!(reply.contains("NO [NONEXISTENT]"), "{reply}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn keywords_show_in_flags_store_and_search() {
+    let server = start(true).await;
+    deliver(&server, 2).await;
+    let mut client = Client::login(server.addr).await;
+    let reply = client.run("SELECT INBOX").await;
+    assert!(reply.contains("[PERMANENTFLAGS ("), "{reply}");
+    assert!(reply.contains("\\*)]"), "{reply}");
+    let mut watcher = Client::login(server.addr).await;
+    watcher.run("SELECT INBOX").await;
+
+    let reply = client.run("STORE 1 +FLAGS ($Forwarded Work)").await;
+    assert!(
+        reply.contains("* FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft $forwarded work)"),
+        "new keywords are announced: {reply}"
+    );
+    assert!(
+        reply.contains("* 1 FETCH (FLAGS ($forwarded work))"),
+        "{reply}"
+    );
+    let reply = client.run("SEARCH KEYWORD WORK").await;
+    assert!(reply.contains("* SEARCH 1\r\n"), "{reply}");
+    let reply = client.run("SEARCH UNKEYWORD work").await;
+    assert!(reply.contains("* SEARCH 2\r\n"), "{reply}");
+    // The four system names are the system flags.
+    client.run("STORE 2 +FLAGS ($seen)").await;
+    let reply = client.run("FETCH 2 FLAGS").await;
+    assert!(reply.contains("FLAGS (\\Seen)"), "{reply}");
+    let reply = client.run("SEARCH KEYWORD $Seen").await;
+    assert!(reply.contains("* SEARCH 2\r\n"), "{reply}");
+
+    let reply = watcher.run("NOOP").await;
+    assert!(reply.contains("* FLAGS ("), "{reply}");
+    assert!(
+        reply.contains("* 1 FETCH (FLAGS ($forwarded work))"),
+        "{reply}"
+    );
+
+    let reply = client.run("STORE 1 FLAGS (\\Flagged)").await;
+    assert!(reply.contains("* 1 FETCH (FLAGS (\\Flagged))"), "{reply}");
+    let many: Vec<String> = (0..=rm_mail::MAX_KEYWORDS)
+        .map(|i| format!("k{i}"))
+        .collect();
+    let reply = client
+        .run(&format!("STORE 1 +FLAGS ({})", many.join(" ")))
+        .await;
+    assert!(reply.contains("NO [LIMIT]"), "{reply}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_pushes_changes_from_other_sessions() {
+    let server = start(true).await;
+    deliver(&server, 1).await;
+    let mut idler = Client::login(server.addr).await;
+    idler.run("SELECT INBOX").await;
+    let mut other = Client::login(server.addr).await;
+    other.run("SELECT INBOX").await;
+
+    idler.send_line("i1 IDLE").await;
+    idler.expect("+ idling", Duration::from_secs(5)).await;
+    let soon = Duration::from_secs(1);
+
+    deliver(&server, 1).await;
+    idler.expect("* 2 EXISTS", soon).await;
+    other.run("STORE 1 +FLAGS (\\Flagged)").await;
+    idler.expect("* 1 FETCH (FLAGS (\\Flagged))", soon).await;
+    other.run("MOVE 1 Trash").await;
+    idler.expect("* 1 EXPUNGE", soon).await;
+
+    idler.send_line("DONE").await;
+    idler.expect("i1 OK IDLE completed", soon).await;
+    let reply = idler.run("UID SEARCH ALL").await;
+    assert!(reply.contains("* SEARCH 2\r\n"), "{reply}");
+
+    // Anything but DONE ends the IDLE as a client error.
+    idler.send_line("i2 IDLE").await;
+    idler.expect("+ idling", soon).await;
+    idler.send_line("i3 NOOP").await;
+    idler.expect("i2 BAD", soon).await;
+    let reply = idler.run("NOOP").await;
+    assert!(reply.contains("OK"), "{reply}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_polls_when_no_notice_comes() {
+    // A store without a bus shared with the sessions: only polling sees it.
+    let server = start_with(true, |config| config.idle_poll = Duration::from_millis(200)).await;
+    let mut idler = Client::login(server.addr).await;
+    idler.run("SELECT INBOX").await;
+    idler.send_line("i IDLE").await;
+    idler.expect("+ idling", Duration::from_secs(5)).await;
+    let detached = Mail::new(server.store.clone(), server.blobs.clone());
+    detached
+        .deliver(&server.account, Arc::new(MESSAGE.to_vec()))
+        .await
+        .unwrap();
+    idler.expect("* 1 EXISTS", Duration::from_secs(2)).await;
+    idler.send_line("DONE").await;
+    idler.expect("i OK", Duration::from_secs(1)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn read_only_mailboxes_allow_copy_but_not_move() {
+    let server = start(true).await;
+    deliver(&server, 1).await;
+    let mut client = Client::login(server.addr).await;
+    let reply = client.run("EXAMINE INBOX").await;
+    assert!(reply.contains("[PERMANENTFLAGS ()]"), "{reply}");
+    let reply = client.run("MOVE 1 Trash").await;
+    assert!(reply.contains("NO mailbox is read-only"), "{reply}");
+    let reply = client.run("COPY 1 Trash").await;
+    assert!(reply.contains("OK [COPYUID"), "{reply}");
+    let reply = client.run("STATUS INBOX (MESSAGES)").await;
+    assert!(reply.contains("MESSAGES 1"), "{reply}");
 }
 
 #[test]

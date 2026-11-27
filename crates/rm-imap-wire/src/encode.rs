@@ -212,7 +212,12 @@ fn write_num(out: &mut Vec<u8>, value: u32) {
     out.extend_from_slice(format!(" {value}").as_bytes());
 }
 
-pub fn flag_list(value: Flags) -> String {
+/// A mailbox name, in modified UTF-7 as IMAP4rev1 clients expect.
+pub fn mailbox(out: &mut Vec<u8>, name: &str) {
+    string(out, &crate::mutf7::encode(name));
+}
+
+pub fn flag_list(value: &Flags) -> String {
     let names = [
         (flags::ANSWERED, "\\Answered"),
         (flags::FLAGGED, "\\Flagged"),
@@ -227,6 +232,7 @@ pub fn flag_list(value: Flags) -> String {
     if value.deleted {
         list.push("\\Deleted");
     }
+    list.extend(value.keywords.iter().map(String::as_str));
     format!("({})", list.join(" "))
 }
 
@@ -330,9 +336,13 @@ mod tests {
         let value = Flags {
             sys: flags::SEEN | flags::FLAGGED,
             deleted: true,
+            keywords: vec!["$junk".into()],
         };
-        assert_eq!(flag_list(value), "(\\Flagged \\Seen \\Deleted)");
-        assert_eq!(flag_list(Flags::default()), "()");
+        assert_eq!(flag_list(&value), "(\\Flagged \\Seen \\Deleted $junk)");
+        assert_eq!(flag_list(&Flags::default()), "()");
+        let mut out = Vec::new();
+        mailbox(&mut out, "Año");
+        assert_eq!(text(out), "\"A&APE-o\"");
         assert_eq!(internal_date(0), "\"01-Jan-1970 00:00:00 +0000\"");
     }
 
