@@ -1,11 +1,17 @@
-//! Inbound SMTP. A 250 after DATA means the message is durable: the session
-//! answers only once blob and metadata have both committed.
+//! SMTP: inbound on port 25 and authenticated submission on 587 and 465.
+//!
+//! Inbound, a 250 after DATA means the message is durable: the session
+//! answers only once blob and metadata have both committed. Submission
+//! hands the message to [`Mail::submit`], which queues it durably before
+//! the 250; the queue then delivers local and remote recipients alike.
 
 use anyhow::Context;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use rm_core::normalize_address;
-use rm_mail::{Account, Mail};
+use rm_mail::{Account, Mail, MailError, SubmitEnvelope};
 use rm_net::Stream;
-use rm_smtp_wire::{Command, DataDecoder, DataEvent, ParseError, parse_command};
+use rm_smtp_wire::{AuthMechanism, Command, DataDecoder, DataEvent, ParseError, parse_command};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,10 +25,24 @@ use tokio_rustls::TlsAcceptor;
 
 const MAX_LINE: usize = 4096;
 const READ_CHUNK: usize = 16 * 1024;
+/// Failed logins before a submission session is closed.
+const MAX_AUTH_FAILURES: u32 = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// Port 25: mail for local users only, no authentication.
+    Inbound,
+    /// Ports 587 and 465 (RFC 6409, RFC 8314): authenticated users send to
+    /// anyone. AUTH is only offered over TLS.
+    Submission,
+}
 
 #[derive(Clone)]
 pub struct Config {
     pub hostname: String,
+    pub mode: Mode,
+    /// TLS from the first byte (port 465) instead of STARTTLS.
+    pub implicit_tls: bool,
     pub max_message_size: usize,
     pub max_recipients: usize,
     pub max_connections: usize,
@@ -34,6 +54,8 @@ impl Config {
     pub fn new(hostname: impl Into<String>) -> Self {
         Self {
             hostname: hostname.into(),
+            mode: Mode::Inbound,
+            implicit_tls: false,
             max_message_size: 25 * 1024 * 1024,
             max_recipients: 100,
             max_connections: 512,
@@ -41,10 +63,22 @@ impl Config {
             tls: None,
         }
     }
+
+    /// Submission with STARTTLS (port 587); set `implicit_tls` for 465.
+    pub fn submission(hostname: impl Into<String>, tls: TlsAcceptor) -> Self {
+        Self {
+            mode: Mode::Submission,
+            tls: Some(tls),
+            ..Self::new(hostname)
+        }
+    }
 }
 
 /// Accepts connections until the listener fails.
 pub async fn serve(listener: TcpListener, mail: Mail, config: Config) -> anyhow::Result<()> {
+    if config.implicit_tls && config.tls.is_none() {
+        anyhow::bail!("implicit TLS needs a certificate");
+    }
     let slots = Arc::new(Semaphore::new(config.max_connections));
     loop {
         let (tcp, peer) = listener.accept().await.context("accepting SMTP")?;
@@ -56,7 +90,17 @@ pub async fn serve(listener: TcpListener, mail: Mail, config: Config) -> anyhow:
         let (mail, config) = (mail.clone(), config.clone());
         tokio::spawn(async move {
             let _permit = permit;
-            let mut session = Session::new(Stream::Plain(tcp), peer, mail, config);
+            let mut stream = Stream::Plain(tcp);
+            if let (true, Some(acceptor)) = (config.implicit_tls, config.tls.as_ref()) {
+                match timeout(config.idle_timeout, stream.upgrade(acceptor)).await {
+                    Ok(Ok(tls)) => stream = tls,
+                    _ => {
+                        tracing::debug!(%peer, "TLS handshake failed");
+                        return;
+                    }
+                }
+            }
+            let mut session = Session::new(stream, peer, mail, config);
             if let Err(error) = session.run().await {
                 tracing::debug!(%peer, %error, "smtp session ended with error");
             }
@@ -66,7 +110,10 @@ pub async fn serve(listener: TcpListener, mail: Mail, config: Config) -> anyhow:
 
 struct Envelope {
     from: String,
+    /// Inbound: the local accounts to deliver to.
     recipients: Vec<Account>,
+    /// Submission: the addresses as given.
+    rcpt_to: Vec<String>,
 }
 
 struct Session {
@@ -77,6 +124,9 @@ struct Session {
     buf: Vec<u8>,
     helo: Option<String>,
     envelope: Option<Envelope>,
+    /// Submission: who logged in.
+    account: Option<Account>,
+    auth_failures: u32,
 }
 
 enum Flow {
@@ -94,7 +144,13 @@ impl Session {
             buf: Vec::new(),
             helo: None,
             envelope: None,
+            account: None,
+            auth_failures: 0,
         }
+    }
+
+    fn submission(&self) -> bool {
+        self.config.mode == Mode::Submission
     }
 
     fn stream(&mut self) -> anyhow::Result<&mut Stream> {
@@ -188,6 +244,13 @@ impl Session {
                 return Ok(Flow::Close);
             }
             Command::StartTls => return self.start_tls().await,
+            Command::Auth { mechanism, initial } if self.submission() => {
+                return self.auth(mechanism, initial).await;
+            }
+            Command::Auth { .. } => {
+                // Port 25 takes no logins.
+                self.reply("502 5.5.1 command not implemented").await?;
+            }
             Command::NotImplemented(name) => {
                 tracing::debug!(%name, "unsupported smtp command");
                 self.reply("502 5.5.1 command not implemented").await?;
@@ -208,6 +271,11 @@ impl Session {
         if tls_available {
             lines.push("STARTTLS".to_owned());
         }
+        // Not advertised before TLS, so no client is tempted to send a
+        // password in the clear.
+        if self.submission() && self.stream()?.is_tls() && self.account.is_none() {
+            lines.push("AUTH PLAIN LOGIN".to_owned());
+        }
         let last = lines.len() - 1;
         Ok(lines
             .iter()
@@ -227,19 +295,47 @@ impl Session {
         if size > self.config.max_message_size {
             return self.reply("552 5.3.4 message too large").await;
         }
+        if self.submission() {
+            let Some(account) = self.account.clone() else {
+                return self.reply("530 5.7.0 authentication required").await;
+            };
+            // The envelope sender must be one of the user's addresses.
+            let owner = match self.mail.lookup_recipient(&normalize_address(&from)).await {
+                Ok(owner) => owner,
+                Err(error) => {
+                    tracing::error!(%error, "sender lookup failed");
+                    return self.reply("451 4.3.0 temporary failure").await;
+                }
+            };
+            if from.is_empty() || owner.is_none_or(|o| o.id != account.id) {
+                tracing::info!(peer = %self.peer, login = %account.login, %from,
+                    "refused sender not owned by the user");
+                return self
+                    .reply("553 5.7.1 sender address not owned by you")
+                    .await;
+            }
+        }
         self.envelope = Some(Envelope {
             from,
             recipients: Vec::new(),
+            rcpt_to: Vec::new(),
         });
         self.reply("250 2.1.0 OK").await
     }
 
     async fn rcpt_to(&mut self, to: String) -> anyhow::Result<()> {
-        let Some(count) = self.envelope.as_ref().map(|e| e.recipients.len()) else {
+        let Some(count) = self
+            .envelope
+            .as_ref()
+            .map(|e| e.recipients.len().max(e.rcpt_to.len()))
+        else {
             return self.reply("503 5.5.1 send MAIL first").await;
         };
         if count >= self.config.max_recipients {
             return self.reply("452 4.5.3 too many recipients").await;
+        }
+        if self.submission() {
+            return self.submission_rcpt(to).await;
         }
         let address = normalize_address(&to);
         let local = match self.mail.is_local_domain(&address).await {
@@ -274,7 +370,7 @@ impl Session {
         let ready = self
             .envelope
             .as_ref()
-            .is_some_and(|e| !e.recipients.is_empty());
+            .is_some_and(|e| !e.recipients.is_empty() || !e.rcpt_to.is_empty());
         if !ready {
             self.reply("503 5.5.1 send RCPT first").await?;
             return Ok(Flow::Continue);
@@ -315,6 +411,9 @@ impl Session {
     }
 
     async fn finish_message(&mut self, envelope: Envelope, body: Vec<u8>) -> anyhow::Result<()> {
+        if self.submission() {
+            return self.finish_submission(envelope, body).await;
+        }
         let raw = Arc::new(self.with_trace_headers(&envelope.from, body)?);
         for account in &envelope.recipients {
             // A retry after this may duplicate mail for earlier recipients.
@@ -373,8 +472,255 @@ impl Session {
         self.stream = Some(stream.upgrade(&acceptor).await?);
         self.helo = None;
         self.envelope = None;
+        self.account = None;
         Ok(Flow::Continue)
     }
+
+    async fn submission_rcpt(&mut self, to: String) -> anyhow::Result<()> {
+        let to = to.trim().to_owned();
+        if !rm_mail::valid_address(&to) {
+            return self.reply("553 5.1.3 invalid recipient address").await;
+        }
+        let address = normalize_address(&to);
+        // Local recipients must exist; telling the user now beats a bounce.
+        match self.mail.is_local_domain(&address).await {
+            Ok(true) => match self.mail.lookup_recipient(&address).await {
+                Ok(Some(_)) => {}
+                Ok(None) => return self.reply("550 5.1.1 unknown recipient").await,
+                Err(error) => {
+                    tracing::error!(%error, "recipient lookup failed");
+                    return self.reply("451 4.3.0 temporary failure").await;
+                }
+            },
+            Ok(false) => {}
+            Err(error) => {
+                tracing::error!(%error, "recipient domain lookup failed");
+                return self.reply("451 4.3.0 temporary failure").await;
+            }
+        }
+        if let Some(envelope) = self.envelope.as_mut()
+            && !envelope.rcpt_to.iter().any(|r| r.eq_ignore_ascii_case(&to))
+        {
+            envelope.rcpt_to.push(to);
+        }
+        self.reply("250 2.1.5 OK").await
+    }
+
+    /// Reads one SASL response line. `None` if the client gave up (`*`) or
+    /// left; the reply for that has been sent.
+    async fn sasl_line(&mut self, challenge: &str) -> anyhow::Result<Option<Vec<u8>>> {
+        self.reply(&format!("334 {challenge}")).await?;
+        let Some(line) = self.read_line().await? else {
+            return Ok(None);
+        };
+        let text = String::from_utf8_lossy(&line).trim_end().to_owned();
+        if text == "*" {
+            self.reply("501 5.0.0 authentication cancelled").await?;
+            return Ok(None);
+        }
+        self.decode_sasl(&text).await
+    }
+
+    async fn decode_sasl(&mut self, text: &str) -> anyhow::Result<Option<Vec<u8>>> {
+        if text == "=" {
+            return Ok(Some(Vec::new()));
+        }
+        match STANDARD.decode(text) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(_) => {
+                self.reply("501 5.5.2 invalid base64").await?;
+                Ok(None)
+            }
+        }
+    }
+
+    /// AUTH PLAIN (RFC 4616) and LOGIN, only over TLS.
+    async fn auth(
+        &mut self,
+        mechanism: AuthMechanism,
+        initial: Option<String>,
+    ) -> anyhow::Result<Flow> {
+        if !self.stream()?.is_tls() {
+            self.reply("538 5.7.11 encryption required for authentication")
+                .await?;
+            return Ok(Flow::Continue);
+        }
+        if self.account.is_some() {
+            self.reply("503 5.5.1 already authenticated").await?;
+            return Ok(Flow::Continue);
+        }
+        if self.helo.is_none() || self.envelope.is_some() {
+            self.reply("503 5.5.1 bad sequence of commands").await?;
+            return Ok(Flow::Continue);
+        }
+        let credentials = match mechanism {
+            AuthMechanism::Plain => {
+                let response = match initial {
+                    Some(text) => self.decode_sasl(&text).await?,
+                    None => self.sasl_line("").await?,
+                };
+                let Some(response) = response else {
+                    return Ok(Flow::Continue);
+                };
+                // authzid NUL authcid NUL password. Acting for someone else
+                // is not supported.
+                let parts: Vec<&[u8]> = response.split(|&b| b == 0).collect();
+                match parts.as_slice() {
+                    [authz, user, pass] if authz.is_empty() || authz == user => {
+                        Some((user.to_vec(), pass.to_vec()))
+                    }
+                    _ => None,
+                }
+            }
+            AuthMechanism::Login => {
+                let user = match initial {
+                    Some(text) => self.decode_sasl(&text).await?,
+                    None => self.sasl_line("VXNlcm5hbWU6").await?,
+                };
+                let Some(user) = user else {
+                    return Ok(Flow::Continue);
+                };
+                let Some(pass) = self.sasl_line("UGFzc3dvcmQ6").await? else {
+                    return Ok(Flow::Continue);
+                };
+                Some((user, pass))
+            }
+            AuthMechanism::Other => {
+                self.reply("504 5.5.4 mechanism not supported").await?;
+                return Ok(Flow::Continue);
+            }
+        };
+        let account = match credentials {
+            Some((user, pass)) => {
+                let (user, pass) = (
+                    String::from_utf8_lossy(&user).into_owned(),
+                    String::from_utf8_lossy(&pass).into_owned(),
+                );
+                match self.mail.authenticate(&user, pass).await {
+                    Ok(account) => account,
+                    Err(error) => {
+                        tracing::error!(%error, "authentication failed to run");
+                        self.reply("454 4.7.0 temporary authentication failure")
+                            .await?;
+                        return Ok(Flow::Continue);
+                    }
+                }
+            }
+            None => None,
+        };
+        match account {
+            Some(account) => {
+                tracing::info!(peer = %self.peer, login = %account.login, "smtp login");
+                self.account = Some(account);
+                self.reply("235 2.7.0 authentication successful").await?;
+                Ok(Flow::Continue)
+            }
+            None => {
+                self.auth_failures += 1;
+                tracing::info!(peer = %self.peer, failures = self.auth_failures,
+                    "smtp login failed");
+                if self.auth_failures >= MAX_AUTH_FAILURES {
+                    self.reply("421 4.7.0 too many failed logins").await?;
+                    return Ok(Flow::Close);
+                }
+                self.reply("535 5.7.8 authentication credentials invalid")
+                    .await?;
+                Ok(Flow::Continue)
+            }
+        }
+    }
+
+    async fn finish_submission(&mut self, envelope: Envelope, body: Vec<u8>) -> anyhow::Result<()> {
+        let Some(account) = self.account.clone() else {
+            return self.reply("530 5.7.0 authentication required").await;
+        };
+        let raw = Arc::new(self.prepare_submission(body)?);
+        let size = raw.len();
+        let submit = SubmitEnvelope {
+            mail_from: envelope.from,
+            rcpt_to: envelope.rcpt_to,
+        };
+        match self.mail.submit(&account, submit, raw).await {
+            Ok(submitted) => {
+                tracing::info!(peer = %self.peer, login = %account.login, id = %submitted.id,
+                    recipients = submitted.recipients, size, "message submitted");
+                let text = format!("250 2.0.0 queued as {}", submitted.id);
+                self.reply(&text).await
+            }
+            Err(MailError::RateLimited) => {
+                tracing::warn!(login = %account.login, "sending rate exceeded");
+                self.reply("450 4.7.0 sending rate exceeded, try again later")
+                    .await
+            }
+            Err(MailError::Submission(why)) => {
+                let text = format!("554 5.7.1 {}", header_safe_spaces(&why));
+                self.reply(&text).await
+            }
+            Err(error) => {
+                tracing::error!(%error, "submission failed");
+                self.reply("451 4.3.0 temporary failure").await
+            }
+        }
+    }
+
+    /// What an MSA adds (RFC 6409, section 8): a trace field, and Date and
+    /// Message-ID when the client left them out. `Bcc` is removed, so blind
+    /// recipients stay blind whatever the client does. The client's
+    /// address is left out of the trace field on purpose.
+    fn prepare_submission(&mut self, body: Vec<u8>) -> anyhow::Result<Vec<u8>> {
+        let now = OffsetDateTime::now_utc();
+        let date = now.format(&Rfc2822)?;
+        let end = if body.starts_with(b"\r\n") {
+            0
+        } else {
+            body.windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .map_or(body.len(), |i| i + 2)
+        };
+        let header = &body[..end];
+        let has = |name: &str| {
+            header.split(|&b| b == b'\n').any(|line| {
+                line.len() > name.len()
+                    && line[..name.len()].eq_ignore_ascii_case(name.as_bytes())
+                    && line[name.len()] == b':'
+            })
+        };
+        let helo = header_safe(self.helo.as_deref().unwrap_or("unknown"));
+        let mut out = format!(
+            "Received: from {helo}\r\n\tby {} with ESMTPSA; {date}\r\n",
+            self.config.hostname
+        );
+        if !has("Date") {
+            out.push_str(&format!("Date: {date}\r\n"));
+        }
+        if !has("Message-ID") {
+            out.push_str(&format!(
+                "Message-ID: <{}@{}>\r\n",
+                uuid::Uuid::now_v7().simple(),
+                self.config.hostname
+            ));
+        }
+        let mut raw = out.into_bytes();
+        // Ends with the blank line, which the body then must not repeat.
+        raw.extend_from_slice(&rm_mail::filter_headers(header, &["Bcc".into()], false));
+        let rest = body.get(end..).unwrap_or_default();
+        raw.extend_from_slice(rest.strip_prefix(b"\r\n").unwrap_or(rest));
+        Ok(raw)
+    }
+}
+
+/// Like [`header_safe`], keeping spaces, for reply text.
+fn header_safe_spaces(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| {
+            if c.is_ascii_graphic() || c == ' ' {
+                c
+            } else {
+                '?'
+            }
+        })
+        .collect()
 }
 
 /// HELO and the sender come from the client and end up in header fields, so
@@ -385,6 +731,9 @@ fn header_safe(value: &str) -> String {
         .map(|c| if c.is_ascii_graphic() { c } else { '?' })
         .collect()
 }
+
+#[cfg(test)]
+mod submission_tests;
 
 #[cfg(test)]
 mod tests {
@@ -524,6 +873,11 @@ mod tests {
                 .starts_with("550 5.1.1")
         );
         assert!(c.send("DATA\r\n").await.starts_with("503"));
+        // Port 25 never takes a login, so it can never relay.
+        let reply = c.send("AUTH PLAIN AGFuYQB4\r\n").await;
+        assert!(reply.starts_with("502"), "{reply}");
+        let ehlo = c.send("EHLO client.test\r\n").await;
+        assert!(!ehlo.contains("AUTH"), "{ehlo}");
     }
 
     #[tokio::test(flavor = "multi_thread")]

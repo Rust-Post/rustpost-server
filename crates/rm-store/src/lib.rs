@@ -120,6 +120,126 @@ pub struct Change {
     pub op: String,
 }
 
+/// A message handed to the outbound queue.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewQueuedMessage {
+    pub id: String,
+    pub org_id: OrgId,
+    /// The account that submitted it, which receives its DSNs.
+    pub account_id: AccountId,
+    pub blob_hash: BlobHash,
+    pub size: u64,
+    /// The envelope sender; never empty for submitted mail.
+    pub mail_from: String,
+    pub created_at: i64,
+    /// After this, recipients still pending fail for good.
+    pub expires_at: i64,
+    /// `(address, domain)` pairs, all due at `created_at`. The domain is
+    /// what delivery routes on, lowercased.
+    pub recipients: Vec<(String, String)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueuedMessage {
+    pub id: String,
+    pub org_id: OrgId,
+    pub account_id: AccountId,
+    pub blob_hash: BlobHash,
+    pub size: u64,
+    pub mail_from: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+    /// Set once no recipient is pending; the blob reference is released then.
+    pub done_at: Option<i64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RcptStatus {
+    Pending,
+    Delivered,
+    Failed,
+}
+
+impl RcptStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Delivered => "delivered",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "pending" => Some(Self::Pending),
+            "delivered" => Some(Self::Delivered),
+            "failed" => Some(Self::Failed),
+            _ => None,
+        }
+    }
+}
+
+/// One recipient of a queued message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueuedRcpt {
+    pub message_id: String,
+    pub rcpt: String,
+    pub domain: String,
+    pub status: RcptStatus,
+    /// Attempts that finished, successful or not.
+    pub attempts: u32,
+    /// When the recipient is next due. While leased this is the lease end,
+    /// so a lease that runs out makes the recipient due again by itself.
+    pub next_attempt_at: i64,
+    pub lease_owner: Option<String>,
+    pub lease_expires_at: Option<i64>,
+    pub last_reply: Option<String>,
+    /// A delay DSN was sent for this recipient.
+    pub delay_notified: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeliveryResult {
+    Delivered,
+    Deferred { next_attempt_at: i64 },
+    Failed,
+}
+
+/// The outcome of one delivery attempt for one recipient.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeliveryUpdate {
+    pub message_id: String,
+    pub rcpt: String,
+    pub result: DeliveryResult,
+    /// The remote reply or our own reason, kept as `last_reply` and traced.
+    pub reply: String,
+    pub now: i64,
+    /// Marks that a delay DSN went out. Never cleared once set.
+    pub delay_notified: bool,
+}
+
+/// One line of the message trace.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeliveryEvent {
+    pub message_id: String,
+    /// Empty for events about the whole message.
+    pub rcpt: String,
+    pub at: i64,
+    /// `queued`, `delivered`, `deferred`, `failed`, `dsn` and so on.
+    pub kind: String,
+    pub detail: String,
+}
+
+/// A DKIM signing key. `private_key` is opaque to the store.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DkimKeyRecord {
+    pub domain: String,
+    pub algorithm: String,
+    pub selector: String,
+    pub private_key: String,
+    pub created_at: i64,
+}
+
 /// How stale a web session's `last_seen_at` may get before a lookup
 /// rewrites it. Idle expiry is measured in hours, so a minute of slack costs
 /// nothing and saves a write per request.
@@ -202,5 +322,39 @@ pub trait Store: Send + Sync + 'static {
         after: Seq,
         limit: i64,
     ) -> Result<Vec<Change>>;
+
+    /// Adds a message to the outbound queue with every recipient pending,
+    /// takes a reference on its blob and traces a `queued` event per
+    /// recipient, all in one transaction.
+    async fn enqueue(&self, message: NewQueuedMessage) -> Result<()>;
+    /// Leases up to `limit` due recipients to `lease_owner` until
+    /// `lease_until`. A recipient is due when it is pending and its next
+    /// attempt, or the end of an abandoned lease, is at or before `now`. Two
+    /// concurrent callers never get the same recipient.
+    async fn claim_deliveries(
+        &self,
+        lease_owner: &str,
+        now: i64,
+        lease_until: i64,
+        limit: i64,
+    ) -> Result<Vec<QueuedRcpt>>;
+    /// Records an attempt's outcome if `lease_owner` still holds the lease,
+    /// and returns whether it did. When the message's last pending recipient
+    /// finishes, the message is marked done and its blob reference released.
+    async fn finish_delivery(&self, lease_owner: &str, update: DeliveryUpdate) -> Result<bool>;
+    async fn queued_message(&self, id: &str) -> Result<Option<QueuedMessage>>;
+    async fn queued_recipients(&self, message_id: &str) -> Result<Vec<QueuedRcpt>>;
+    async fn add_delivery_event(&self, event: DeliveryEvent) -> Result<()>;
+    /// The message trace, oldest first.
+    async fn delivery_events(&self, message_id: &str) -> Result<Vec<DeliveryEvent>>;
+    /// Deletes messages that finished before `before`, with their
+    /// recipients and trace, and returns how many.
+    async fn purge_queue(&self, before: i64) -> Result<u64>;
+    async fn dkim_keys(&self, domain: &str) -> Result<Vec<DkimKeyRecord>>;
+    /// Stores a key unless the domain already has one for that algorithm,
+    /// in which case the existing key wins: nodes racing to create the first
+    /// key all end up using the same one.
+    async fn add_dkim_key(&self, key: DkimKeyRecord) -> Result<()>;
+
     async fn blob_refs(&self, org: OrgId, hash: &BlobHash) -> Result<i64>;
 }

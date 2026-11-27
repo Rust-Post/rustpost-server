@@ -4,9 +4,9 @@ mod config;
 
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
-use config::{Config, StoreConfig};
+use config::{Config, SmarthostTls, StoreConfig};
 use rm_blob::FsBlobStore;
-use rm_mail::Mail;
+use rm_mail::{Mail, MemoryRateLimiter, OutboundPolicy};
 use rm_store::Store;
 use rm_store_postgres::PostgresStore;
 use rm_store_sqlite::SqliteStore;
@@ -68,7 +68,47 @@ async fn open_mail(config: &Config) -> anyhow::Result<Mail> {
         StoreConfig::Postgres { url } => Arc::new(PostgresStore::open(url).await?),
     };
     let blobs = FsBlobStore::new(&config.blobs.path);
-    Ok(Mail::new(store, Arc::new(blobs)))
+    let outbound = &config.outbound;
+    let policy = OutboundPolicy {
+        dkim_ed25519: outbound.dkim_ed25519,
+        limiter: Arc::new(MemoryRateLimiter::new(
+            outbound.max_recipients_per_hour,
+            Duration::from_secs(3600),
+        )),
+        ..OutboundPolicy::default()
+    };
+    Ok(Mail::new(store, Arc::new(blobs)).with_outbound_policy(policy))
+}
+
+fn queue_config(config: &Config) -> anyhow::Result<rm_queue::Config> {
+    let outbound = &config.outbound;
+    let hostname = outbound
+        .hostname
+        .clone()
+        .unwrap_or_else(|| config.hostname.clone());
+    let resolver = rm_queue::HickoryResolver::from_system().context("reading DNS settings")?;
+    let mut queue = rm_queue::Config::new(hostname, Arc::new(resolver));
+    for relay in &outbound.smarthosts {
+        let credentials = match (&relay.username, &relay.password) {
+            (Some(username), Some(password)) => Some(rm_queue::Credentials {
+                username: username.clone(),
+                password: password.clone(),
+            }),
+            (None, None) => None,
+            _ => bail!("smarthost {} needs both username and password", relay.host),
+        };
+        queue.smarthosts.push(rm_queue::Smarthost {
+            host: relay.host.clone(),
+            port: relay.port,
+            tls: match relay.tls {
+                SmarthostTls::Implicit => rm_queue::SmarthostTls::Implicit,
+                SmarthostTls::Starttls => rm_queue::SmarthostTls::StartTls,
+            },
+            credentials,
+            sender_domains: relay.sender_domains.clone(),
+        });
+    }
+    Ok(queue)
 }
 
 fn create_parent(path: &Path) -> anyhow::Result<()> {
@@ -98,6 +138,28 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         .with_context(|| format!("binding SMTP on {}", config.smtp.listen))?;
     tracing::info!(addr = %config.smtp.listen, "smtp listening");
     tasks.spawn(rm_smtp::serve(listener, mail.clone(), smtp));
+
+    let submission = &config.submission;
+    for (addr, implicit_tls) in [(&submission.listen, false), (&submission.tls_listen, true)] {
+        let Some(addr) = addr else { continue };
+        let Some(acceptor) = tls.clone() else {
+            bail!("[submission] needs a [tls] section: logins only happen over TLS");
+        };
+        let mut smtp = rm_smtp::Config::submission(config.hostname.clone(), acceptor);
+        smtp.implicit_tls = implicit_tls;
+        let listener = TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("binding submission on {addr}"))?;
+        tracing::info!(%addr, implicit_tls, "submission listening");
+        tasks.spawn(rm_smtp::serve(listener, mail.clone(), smtp));
+    }
+
+    if config.outbound.queue_worker {
+        let queue = rm_queue::Queue::new(mail.clone(), queue_config(&config)?);
+        tasks.spawn(queue.run());
+    } else {
+        tracing::warn!("queue worker disabled: another node must deliver queued mail");
+    }
 
     let mut imap = rm_imap::Config::new();
     imap.tls = tls.clone();

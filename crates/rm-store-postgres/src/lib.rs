@@ -3,8 +3,8 @@
 use async_trait::async_trait;
 use rm_core::{AccountId, BlobHash, EmailId, MailboxId, OrgId, Seq, Uid};
 use rm_store::{
-    Account, Change, Delivered, FlagChange, Mailbox, MessageRow, NewEmail, Result, Store,
-    StoreError,
+    Account, Change, Delivered, DeliveryEvent, DeliveryUpdate, DkimKeyRecord, FlagChange, Mailbox,
+    MessageRow, NewEmail, NewQueuedMessage, QueuedMessage, QueuedRcpt, Result, Store, StoreError,
 };
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
@@ -19,6 +19,21 @@ fn map_err(error: sqlx::Error) -> StoreError {
 }
 
 rm_store::define_sql_ops!(sqlx::PgConnection, sqlx::postgres::PgRow);
+
+/// The PostgreSQL form of [`ops::CLAIM_DELIVERIES`]. Under READ COMMITTED,
+/// two claims can pick the same rows in their subqueries; the second then
+/// waits for the first's row locks. `FOR UPDATE SKIP LOCKED` makes each
+/// claim lock what it picks and pass over rows another claim holds, so
+/// nodes neither block each other nor lease one recipient twice. SQLite has
+/// no such clause and needs none: its writes are serialized.
+const CLAIM_DELIVERIES_SKIP_LOCKED: &str = "UPDATE queue_rcpt SET lease_owner = $1, lease_expires_at = $2, \
+     next_attempt_at = $2, updated_at = $3 \
+     WHERE status = 'pending' AND next_attempt_at <= $3 \
+     AND (message_id, rcpt) IN (SELECT message_id, rcpt FROM queue_rcpt \
+     WHERE status = 'pending' AND next_attempt_at <= $3 \
+     ORDER BY next_attempt_at LIMIT $4 FOR UPDATE SKIP LOCKED) \
+     RETURNING message_id, rcpt, domain, status, attempts, next_attempt_at, \
+     lease_owner, lease_expires_at, last_reply, delay_notified";
 
 pub struct PostgresStore {
     pool: PgPool,
@@ -216,6 +231,61 @@ impl Store for PostgresStore {
         limit: i64,
     ) -> Result<Vec<Change>> {
         read!(self, |c| ops::changes_since(c, account, after, limit))
+    }
+
+    async fn enqueue(&self, message: NewQueuedMessage) -> Result<()> {
+        write!(self, |c| ops::enqueue(c, message))
+    }
+
+    async fn claim_deliveries(
+        &self,
+        lease_owner: &str,
+        now: i64,
+        lease_until: i64,
+        limit: i64,
+    ) -> Result<Vec<QueuedRcpt>> {
+        let lease_owner = lease_owner.to_owned();
+        write!(self, |c| ops::claim_deliveries(
+            c,
+            CLAIM_DELIVERIES_SKIP_LOCKED,
+            lease_owner,
+            now,
+            lease_until,
+            limit
+        ))
+    }
+
+    async fn finish_delivery(&self, lease_owner: &str, update: DeliveryUpdate) -> Result<bool> {
+        let lease_owner = lease_owner.to_owned();
+        write!(self, |c| ops::finish_delivery(c, lease_owner, update))
+    }
+
+    async fn queued_message(&self, id: &str) -> Result<Option<QueuedMessage>> {
+        read!(self, |c| ops::queued_message(c, id))
+    }
+
+    async fn queued_recipients(&self, message_id: &str) -> Result<Vec<QueuedRcpt>> {
+        read!(self, |c| ops::queued_recipients(c, message_id))
+    }
+
+    async fn add_delivery_event(&self, event: DeliveryEvent) -> Result<()> {
+        write!(self, |c| ops::add_delivery_event(c, event))
+    }
+
+    async fn delivery_events(&self, message_id: &str) -> Result<Vec<DeliveryEvent>> {
+        read!(self, |c| ops::delivery_events(c, message_id))
+    }
+
+    async fn purge_queue(&self, before: i64) -> Result<u64> {
+        write!(self, |c| ops::purge_queue(c, before))
+    }
+
+    async fn dkim_keys(&self, domain: &str) -> Result<Vec<DkimKeyRecord>> {
+        read!(self, |c| ops::dkim_keys(c, domain))
+    }
+
+    async fn add_dkim_key(&self, key: DkimKeyRecord) -> Result<()> {
+        write!(self, |c| ops::add_dkim_key(c, key))
     }
 
     async fn blob_refs(&self, org: OrgId, hash: &BlobHash) -> Result<i64> {

@@ -877,6 +877,375 @@ macro_rules! define_sql_ops {
                 .collect()
             }
 
+            fn rcpt_from(row: &$row) -> Result<rm_store::QueuedRcpt> {
+                let status: String = row.try_get("status").map_err(map_err)?;
+                Ok(rm_store::QueuedRcpt {
+                    message_id: row.try_get("message_id").map_err(map_err)?,
+                    rcpt: row.try_get("rcpt").map_err(map_err)?,
+                    domain: row.try_get("domain").map_err(map_err)?,
+                    status: rm_store::RcptStatus::parse(&status)
+                        .ok_or_else(|| StoreError::Backend("unknown recipient status".into()))?,
+                    attempts: row.try_get::<i64, _>("attempts").map_err(map_err)? as u32,
+                    next_attempt_at: row.try_get("next_attempt_at").map_err(map_err)?,
+                    lease_owner: row.try_get("lease_owner").map_err(map_err)?,
+                    lease_expires_at: row.try_get("lease_expires_at").map_err(map_err)?,
+                    last_reply: row.try_get("last_reply").map_err(map_err)?,
+                    delay_notified: row.try_get::<i64, _>("delay_notified").map_err(map_err)?
+                        != 0,
+                })
+            }
+
+            async fn trace(conn: &mut Conn, event: &rm_store::DeliveryEvent) -> Result<()> {
+                // Time-ordered ids keep the trace in order without a
+                // backend-specific sequence.
+                sqlx::query(
+                    "INSERT INTO delivery_event (id, message_id, rcpt, occurred_at, kind, detail) \
+                     VALUES ($1, $2, $3, $4, $5, $6)",
+                )
+                .bind(uuid::Uuid::now_v7().to_string())
+                .bind(&event.message_id)
+                .bind(&event.rcpt)
+                .bind(event.at)
+                .bind(&event.kind)
+                .bind(&event.detail)
+                .execute(&mut *conn)
+                .await
+                .map_err(map_err)?;
+                Ok(())
+            }
+
+            pub async fn enqueue(conn: &mut Conn, message: rm_store::NewQueuedMessage) -> Result<()> {
+                sqlx::query(
+                    "INSERT INTO queue_message (id, org_id, account_id, blob_hash, size, \
+                     mail_from, created_at, expires_at, done_at) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL)",
+                )
+                .bind(&message.id)
+                .bind(message.org_id.to_string())
+                .bind(message.account_id.to_string())
+                .bind(&message.blob_hash.0)
+                .bind(message.size as i64)
+                .bind(&message.mail_from)
+                .bind(message.created_at)
+                .bind(message.expires_at)
+                .execute(&mut *conn)
+                .await
+                .map_err(map_err)?;
+                for (rcpt, domain) in &message.recipients {
+                    sqlx::query(
+                        "INSERT INTO queue_rcpt (message_id, rcpt, domain, status, attempts, \
+                         next_attempt_at, lease_owner, lease_expires_at, last_reply, \
+                         delay_notified, updated_at) \
+                         VALUES ($1, $2, $3, 'pending', 0, $4, NULL, NULL, NULL, 0, $4)",
+                    )
+                    .bind(&message.id)
+                    .bind(rcpt)
+                    .bind(domain)
+                    .bind(message.created_at)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(map_err)?;
+                    let event = rm_store::DeliveryEvent {
+                        message_id: message.id.clone(),
+                        rcpt: rcpt.clone(),
+                        at: message.created_at,
+                        kind: "queued".into(),
+                        detail: format!("from <{}>", message.mail_from),
+                    };
+                    trace(conn, &event).await?;
+                }
+                sqlx::query(
+                    "INSERT INTO blob (org_id, hash, size, refs, codec, gc_after) \
+                     VALUES ($1, $2, $3, 1, 'raw', NULL) \
+                     ON CONFLICT (org_id, hash) \
+                     DO UPDATE SET refs = blob.refs + 1, gc_after = NULL",
+                )
+                .bind(message.org_id.to_string())
+                .bind(&message.blob_hash.0)
+                .bind(message.size as i64)
+                .execute(&mut *conn)
+                .await
+                .map_err(map_err)?;
+                Ok(())
+            }
+
+            /// Leases due recipients. The outer conditions repeat the inner
+            /// ones so a backend that re-checks a row after waiting for its
+            /// lock sees it is no longer due. This statement is enough where
+            /// writers are serialized (SQLite); PostgreSQL passes its own
+            /// variant that skips rows another claim has locked.
+            pub const CLAIM_DELIVERIES: &str =
+                "UPDATE queue_rcpt SET lease_owner = $1, lease_expires_at = $2, \
+                 next_attempt_at = $2, updated_at = $3 \
+                 WHERE status = 'pending' AND next_attempt_at <= $3 \
+                 AND (message_id, rcpt) IN (SELECT message_id, rcpt FROM queue_rcpt \
+                 WHERE status = 'pending' AND next_attempt_at <= $3 \
+                 ORDER BY next_attempt_at LIMIT $4) \
+                 RETURNING message_id, rcpt, domain, status, attempts, next_attempt_at, \
+                 lease_owner, lease_expires_at, last_reply, delay_notified";
+
+            pub async fn claim_deliveries(
+                conn: &mut Conn,
+                statement: &'static str,
+                lease_owner: String,
+                now: i64,
+                lease_until: i64,
+                limit: i64,
+            ) -> Result<Vec<rm_store::QueuedRcpt>> {
+                sqlx::query(statement)
+                    .bind(lease_owner)
+                    .bind(lease_until)
+                    .bind(now)
+                    .bind(limit)
+                    .fetch_all(&mut *conn)
+                    .await
+                    .map_err(map_err)?
+                    .iter()
+                    .map(rcpt_from)
+                    .collect()
+            }
+
+            pub async fn finish_delivery(
+                conn: &mut Conn,
+                lease_owner: String,
+                update: rm_store::DeliveryUpdate,
+            ) -> Result<bool> {
+                // Lock the message row first: completions of its recipients
+                // then run one at a time, so exactly one of them sees the
+                // last pending recipient go and releases the blob.
+                let exists = sqlx::query("UPDATE queue_message SET done_at = done_at WHERE id = $1")
+                    .bind(&update.message_id)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(map_err)?
+                    .rows_affected();
+                if exists == 0 {
+                    return Ok(false);
+                }
+                let (status, next, kind) = match update.result {
+                    rm_store::DeliveryResult::Delivered => ("delivered", update.now, "delivered"),
+                    rm_store::DeliveryResult::Failed => ("failed", update.now, "failed"),
+                    rm_store::DeliveryResult::Deferred { next_attempt_at } => {
+                        ("pending", next_attempt_at, "deferred")
+                    }
+                };
+                let changed = sqlx::query(
+                    "UPDATE queue_rcpt SET status = $1, attempts = attempts + 1, \
+                     next_attempt_at = $2, lease_owner = NULL, lease_expires_at = NULL, \
+                     last_reply = $3, updated_at = $4, \
+                     delay_notified = CASE WHEN $5 = 1 THEN 1 ELSE delay_notified END \
+                     WHERE message_id = $6 AND rcpt = $7 AND lease_owner = $8 \
+                     AND status = 'pending'",
+                )
+                .bind(status)
+                .bind(next)
+                .bind(&update.reply)
+                .bind(update.now)
+                .bind(i64::from(update.delay_notified))
+                .bind(&update.message_id)
+                .bind(&update.rcpt)
+                .bind(&lease_owner)
+                .execute(&mut *conn)
+                .await
+                .map_err(map_err)?
+                .rows_affected();
+                if changed == 0 {
+                    return Ok(false);
+                }
+                let event = rm_store::DeliveryEvent {
+                    message_id: update.message_id.clone(),
+                    rcpt: update.rcpt.clone(),
+                    at: update.now,
+                    kind: kind.into(),
+                    detail: update.reply.clone(),
+                };
+                trace(conn, &event).await?;
+
+                let pending: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM queue_rcpt WHERE message_id = $1 AND status = 'pending'",
+                )
+                .bind(&update.message_id)
+                .fetch_one(&mut *conn)
+                .await
+                .map_err(map_err)?;
+                if pending > 0 {
+                    return Ok(true);
+                }
+                let released = sqlx::query(
+                    "UPDATE queue_message SET done_at = $1 WHERE id = $2 AND done_at IS NULL \
+                     RETURNING org_id, blob_hash",
+                )
+                .bind(update.now)
+                .bind(&update.message_id)
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(map_err)?;
+                if let Some(row) = released {
+                    let org: String = row.try_get("org_id").map_err(map_err)?;
+                    let hash: String = row.try_get("blob_hash").map_err(map_err)?;
+                    sqlx::query(
+                        "UPDATE blob SET refs = refs - 1, gc_after = CASE \
+                         WHEN refs - 1 <= 0 THEN $1 ELSE gc_after END \
+                         WHERE org_id = $2 AND hash = $3",
+                    )
+                    .bind(update.now)
+                    .bind(org)
+                    .bind(hash)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(map_err)?;
+                }
+                Ok(true)
+            }
+
+            pub async fn queued_message(
+                conn: &mut Conn,
+                id: &str,
+            ) -> Result<Option<rm_store::QueuedMessage>> {
+                let Some(row) = sqlx::query(
+                    "SELECT id, org_id, account_id, blob_hash, size, mail_from, created_at, \
+                     expires_at, done_at FROM queue_message WHERE id = $1",
+                )
+                .bind(id)
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(map_err)?
+                else {
+                    return Ok(None);
+                };
+                Ok(Some(rm_store::QueuedMessage {
+                    id: row.try_get("id").map_err(map_err)?,
+                    org_id: row
+                        .try_get::<String, _>("org_id")
+                        .map_err(map_err)?
+                        .parse()
+                        .map_err(id_err)?,
+                    account_id: row
+                        .try_get::<String, _>("account_id")
+                        .map_err(map_err)?
+                        .parse()
+                        .map_err(id_err)?,
+                    blob_hash: BlobHash(row.try_get("blob_hash").map_err(map_err)?),
+                    size: row.try_get::<i64, _>("size").map_err(map_err)? as u64,
+                    mail_from: row.try_get("mail_from").map_err(map_err)?,
+                    created_at: row.try_get("created_at").map_err(map_err)?,
+                    expires_at: row.try_get("expires_at").map_err(map_err)?,
+                    done_at: row.try_get("done_at").map_err(map_err)?,
+                }))
+            }
+
+            pub async fn queued_recipients(
+                conn: &mut Conn,
+                message_id: &str,
+            ) -> Result<Vec<rm_store::QueuedRcpt>> {
+                sqlx::query(
+                    "SELECT message_id, rcpt, domain, status, attempts, next_attempt_at, \
+                     lease_owner, lease_expires_at, last_reply, delay_notified \
+                     FROM queue_rcpt WHERE message_id = $1 ORDER BY rcpt",
+                )
+                .bind(message_id)
+                .fetch_all(&mut *conn)
+                .await
+                .map_err(map_err)?
+                .iter()
+                .map(rcpt_from)
+                .collect()
+            }
+
+            pub async fn add_delivery_event(
+                conn: &mut Conn,
+                event: rm_store::DeliveryEvent,
+            ) -> Result<()> {
+                trace(conn, &event).await
+            }
+
+            pub async fn delivery_events(
+                conn: &mut Conn,
+                message_id: &str,
+            ) -> Result<Vec<rm_store::DeliveryEvent>> {
+                sqlx::query(
+                    "SELECT message_id, rcpt, occurred_at, kind, detail FROM delivery_event \
+                     WHERE message_id = $1 ORDER BY occurred_at, id",
+                )
+                .bind(message_id)
+                .fetch_all(&mut *conn)
+                .await
+                .map_err(map_err)?
+                .iter()
+                .map(|row| {
+                    Ok(rm_store::DeliveryEvent {
+                        message_id: row.try_get("message_id").map_err(map_err)?,
+                        rcpt: row.try_get("rcpt").map_err(map_err)?,
+                        at: row.try_get("occurred_at").map_err(map_err)?,
+                        kind: row.try_get("kind").map_err(map_err)?,
+                        detail: row.try_get("detail").map_err(map_err)?,
+                    })
+                })
+                .collect()
+            }
+
+            pub async fn purge_queue(conn: &mut Conn, before: i64) -> Result<u64> {
+                const FINISHED: &str =
+                    "SELECT id FROM queue_message WHERE done_at IS NOT NULL AND done_at < $1";
+                for table in ["delivery_event", "queue_rcpt"] {
+                    let statement = format!("DELETE FROM {table} WHERE message_id IN ({FINISHED})");
+                    sqlx::query(sqlx::AssertSqlSafe(statement))
+                        .bind(before)
+                        .execute(&mut *conn)
+                        .await
+                        .map_err(map_err)?;
+                }
+                Ok(sqlx::query(
+                    "DELETE FROM queue_message WHERE done_at IS NOT NULL AND done_at < $1",
+                )
+                .bind(before)
+                .execute(&mut *conn)
+                .await
+                .map_err(map_err)?
+                .rows_affected())
+            }
+
+            pub async fn dkim_keys(
+                conn: &mut Conn,
+                domain: &str,
+            ) -> Result<Vec<rm_store::DkimKeyRecord>> {
+                sqlx::query(
+                    "SELECT domain, algorithm, selector, private_key, created_at FROM dkim_key \
+                     WHERE domain = $1 ORDER BY algorithm DESC",
+                )
+                .bind(normalize_address(domain))
+                .fetch_all(&mut *conn)
+                .await
+                .map_err(map_err)?
+                .iter()
+                .map(|row| {
+                    Ok(rm_store::DkimKeyRecord {
+                        domain: row.try_get("domain").map_err(map_err)?,
+                        algorithm: row.try_get("algorithm").map_err(map_err)?,
+                        selector: row.try_get("selector").map_err(map_err)?,
+                        private_key: row.try_get("private_key").map_err(map_err)?,
+                        created_at: row.try_get("created_at").map_err(map_err)?,
+                    })
+                })
+                .collect()
+            }
+
+            pub async fn add_dkim_key(conn: &mut Conn, key: rm_store::DkimKeyRecord) -> Result<()> {
+                sqlx::query(
+                    "INSERT INTO dkim_key (domain, algorithm, selector, private_key, created_at) \
+                     VALUES ($1, $2, $3, $4, $5) ON CONFLICT (domain, algorithm) DO NOTHING",
+                )
+                .bind(normalize_address(&key.domain))
+                .bind(&key.algorithm)
+                .bind(&key.selector)
+                .bind(&key.private_key)
+                .bind(key.created_at)
+                .execute(&mut *conn)
+                .await
+                .map_err(map_err)?;
+                Ok(())
+            }
+
             pub async fn blob_refs(conn: &mut Conn, org: OrgId, hash: &BlobHash) -> Result<i64> {
                 Ok(
                     sqlx::query_scalar("SELECT refs FROM blob WHERE org_id = $1 AND hash = $2")

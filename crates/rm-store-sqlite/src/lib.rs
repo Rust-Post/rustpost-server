@@ -8,8 +8,8 @@
 use async_trait::async_trait;
 use rm_core::{AccountId, BlobHash, EmailId, MailboxId, OrgId, Seq, Uid};
 use rm_store::{
-    Account, Change, Delivered, FlagChange, Mailbox, MessageRow, NewEmail, Result, Store,
-    StoreError,
+    Account, Change, Delivered, DeliveryEvent, DeliveryUpdate, DkimKeyRecord, FlagChange, Mailbox,
+    MessageRow, NewEmail, NewQueuedMessage, QueuedMessage, QueuedRcpt, Result, Store, StoreError,
 };
 use sqlx::SqliteConnection;
 use sqlx::sqlite::{
@@ -362,6 +362,63 @@ impl Store for SqliteStore {
         limit: i64,
     ) -> Result<Vec<Change>> {
         read!(self, |c| ops::changes_since(c, account, after, limit))
+    }
+
+    async fn enqueue(&self, message: NewQueuedMessage) -> Result<()> {
+        write!(self, |c| ops::enqueue(c, message))
+    }
+
+    async fn claim_deliveries(
+        &self,
+        lease_owner: &str,
+        now: i64,
+        lease_until: i64,
+        limit: i64,
+    ) -> Result<Vec<QueuedRcpt>> {
+        // The single writer serializes claims, so the portable statement is
+        // already exclusive here.
+        let lease_owner = lease_owner.to_owned();
+        write!(self, |c| ops::claim_deliveries(
+            c,
+            ops::CLAIM_DELIVERIES,
+            lease_owner,
+            now,
+            lease_until,
+            limit
+        ))
+    }
+
+    async fn finish_delivery(&self, lease_owner: &str, update: DeliveryUpdate) -> Result<bool> {
+        let lease_owner = lease_owner.to_owned();
+        write!(self, |c| ops::finish_delivery(c, lease_owner, update))
+    }
+
+    async fn queued_message(&self, id: &str) -> Result<Option<QueuedMessage>> {
+        read!(self, |c| ops::queued_message(c, id))
+    }
+
+    async fn queued_recipients(&self, message_id: &str) -> Result<Vec<QueuedRcpt>> {
+        read!(self, |c| ops::queued_recipients(c, message_id))
+    }
+
+    async fn add_delivery_event(&self, event: DeliveryEvent) -> Result<()> {
+        write!(self, |c| ops::add_delivery_event(c, event))
+    }
+
+    async fn delivery_events(&self, message_id: &str) -> Result<Vec<DeliveryEvent>> {
+        read!(self, |c| ops::delivery_events(c, message_id))
+    }
+
+    async fn purge_queue(&self, before: i64) -> Result<u64> {
+        write!(self, |c| ops::purge_queue(c, before))
+    }
+
+    async fn dkim_keys(&self, domain: &str) -> Result<Vec<DkimKeyRecord>> {
+        read!(self, |c| ops::dkim_keys(c, domain))
+    }
+
+    async fn add_dkim_key(&self, key: DkimKeyRecord) -> Result<()> {
+        write!(self, |c| ops::add_dkim_key(c, key))
     }
 
     async fn blob_refs(&self, org: OrgId, hash: &BlobHash) -> Result<i64> {

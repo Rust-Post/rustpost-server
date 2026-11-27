@@ -1,0 +1,34 @@
+[package]
+name = "rm-queue"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+hickory-resolver.workspace = true
+rm-core.workspace = true
+rm-mail.workspace = true
+rm-smtp-wire.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+time.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+webpki-roots.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true
+rm-blob.workspace = true
+rm-net.workspace = true
+rm-store-sqlite.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

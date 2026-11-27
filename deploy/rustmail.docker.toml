@@ -1,6 +1,6 @@
 # Configuration for deploy/compose.yaml. The container listens on high ports
-# so it can run as an unprivileged user; compose maps them to 25, 143, 993
-# and 8443.
+# so it can run as an unprivileged user; compose maps them to 25, 587, 465,
+# 143, 993 and 8443.
 hostname = "mail.example.org"
 
 [store]
@@ -16,6 +16,13 @@ key = "/etc/rustmail/privkey.pem"
 
 [smtp]
 listen = "0.0.0.0:2525"
+
+[submission]
+listen = "0.0.0.0:1587"
+tls_listen = "0.0.0.0:1465"
+
+[outbound]
+queue_worker = true
 
 [imap]
 listen = "0.0.0.0:1143"

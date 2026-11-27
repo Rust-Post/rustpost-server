@@ -34,7 +34,9 @@ allow-wildcard-paths = true
 # Third-party protocol libraries stay behind our wrapper crates, so replacing
 # one touches a single crate. Several are maintained by a direct competitor.
 deny = [
-    { crate = "mail-parser", wrappers = ["rm-mime"] },
+    # mail-auth parses headers with mail-parser itself.
+    { crate = "mail-parser", wrappers = ["rm-mime", "mail-auth"] },
+    { crate = "mail-auth", wrappers = ["rm-mailauth"] },
     { crate = "smtp-proto", wrappers = ["rm-smtp-wire"] },
     { crate = "imap-codec", wrappers = ["rm-imap-wire"] },
     { crate = "imap-types", wrappers = ["imap-codec"] },

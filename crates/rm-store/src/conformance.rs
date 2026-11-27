@@ -76,6 +76,11 @@ where
     web_session_purge_expired(make().await).await;
     email_record_lists_its_mailboxes(make().await).await;
     state_follows_the_change_log(make().await).await;
+    queue_claims_are_exclusive_under_concurrency(make().await).await;
+    queue_reclaims_expired_leases(make().await).await;
+    queue_retries_on_schedule(make().await).await;
+    queue_completes_after_every_recipient(make().await).await;
+    dkim_first_key_wins(make().await).await;
 }
 
 async fn lookups_ignore_case(store: Arc<dyn Store>) {
@@ -552,4 +557,302 @@ async fn state_follows_the_change_log(store: Arc<dyn Store>) {
         store.state(account.id, "email").await.unwrap(),
         changed[0].modseq
     );
+}
+
+// Queue checks. Claims see every due row in the database, and PostgreSQL
+// shares one database between checks and runs. So each check uses its own
+// clock, earlier than the previous check's, finishes what it enqueues, and
+// only asserts on its own message's rows.
+
+fn queued(account: &Account, created_at: i64, count: usize) -> crate::NewQueuedMessage {
+    let id = uuid::Uuid::now_v7().simple().to_string();
+    crate::NewQueuedMessage {
+        id: id.clone(),
+        org_id: account.org_id,
+        account_id: account.id,
+        blob_hash: BlobHash(format!("{id:0>64}")),
+        size: 10,
+        mail_from: account.login.clone(),
+        created_at,
+        expires_at: created_at + 5 * DAY,
+        recipients: (0..count)
+            .map(|i| (format!("r{i}@remote.test"), "remote.test".to_owned()))
+            .collect(),
+    }
+}
+
+/// Claims until nothing is due, keeping only `message`'s rows.
+async fn claim_own(
+    store: &dyn Store,
+    owner: &str,
+    now: i64,
+    lease: i64,
+    message: &str,
+) -> Vec<crate::QueuedRcpt> {
+    let mut own = Vec::new();
+    loop {
+        let got = store
+            .claim_deliveries(owner, now, now + lease, 10)
+            .await
+            .unwrap();
+        if got.is_empty() {
+            return own;
+        }
+        own.extend(got.into_iter().filter(|r| r.message_id == message));
+    }
+}
+
+fn update(
+    rcpt: &crate::QueuedRcpt,
+    result: crate::DeliveryResult,
+    reply: &str,
+    now: i64,
+) -> crate::DeliveryUpdate {
+    crate::DeliveryUpdate {
+        message_id: rcpt.message_id.clone(),
+        rcpt: rcpt.rcpt.clone(),
+        result,
+        reply: reply.into(),
+        now,
+        delay_notified: false,
+    }
+}
+
+async fn queue_claims_are_exclusive_under_concurrency(store: Arc<dyn Store>) {
+    const T: i64 = 4_000_000;
+    let (account, _) = fixture(&*store).await;
+    let message = queued(&account, T, 40);
+    store.enqueue(message.clone()).await.unwrap();
+    assert_eq!(
+        store
+            .blob_refs(account.org_id, &message.blob_hash)
+            .await
+            .unwrap(),
+        1
+    );
+
+    let mut tasks = Vec::new();
+    for worker in 0..8 {
+        let (store, id) = (store.clone(), message.id.clone());
+        tasks.push(tokio::spawn(async move {
+            let owner = format!("w{worker}-{}", uuid::Uuid::now_v7().simple());
+            let mut mine = Vec::new();
+            loop {
+                let got = store.claim_deliveries(&owner, T, T + 60, 3).await.unwrap();
+                if got.is_empty() {
+                    return (owner, mine);
+                }
+                mine.extend(got.into_iter().filter(|r| r.message_id == id));
+            }
+        }));
+    }
+    let mut claimed = Vec::new();
+    for task in tasks {
+        let (owner, mine) = task.await.unwrap();
+        for rcpt in mine {
+            assert_eq!(rcpt.lease_owner.as_deref(), Some(owner.as_str()));
+            assert_eq!(rcpt.lease_expires_at, Some(T + 60));
+            claimed.push((owner.clone(), rcpt));
+        }
+    }
+    let mut addresses: Vec<_> = claimed.iter().map(|(_, r)| r.rcpt.clone()).collect();
+    addresses.sort();
+    addresses.dedup();
+    assert_eq!(addresses.len(), 40, "every recipient claimed exactly once");
+    assert_eq!(claimed.len(), 40);
+    assert!(
+        claim_own(&*store, "late", T, 60, &message.id)
+            .await
+            .is_empty()
+    );
+
+    for (owner, rcpt) in &claimed {
+        let done = update(rcpt, crate::DeliveryResult::Delivered, "250 ok", T + 1);
+        assert!(store.finish_delivery(owner, done).await.unwrap());
+    }
+    let stored = store.queued_message(&message.id).await.unwrap().unwrap();
+    assert_eq!(stored.done_at, Some(T + 1));
+    assert_eq!(stored.mail_from, account.login);
+    assert_eq!(
+        store
+            .blob_refs(account.org_id, &message.blob_hash)
+            .await
+            .unwrap(),
+        0
+    );
+    let rcpts = store.queued_recipients(&message.id).await.unwrap();
+    assert!(
+        rcpts
+            .iter()
+            .all(|r| r.status == crate::RcptStatus::Delivered
+                && r.attempts == 1
+                && r.lease_owner.is_none())
+    );
+}
+
+async fn queue_reclaims_expired_leases(store: Arc<dyn Store>) {
+    const T: i64 = 3_000_000;
+    let (account, _) = fixture(&*store).await;
+    let message = queued(&account, T, 1);
+    store.enqueue(message.clone()).await.unwrap();
+
+    let first = claim_own(&*store, "a", T, 60, &message.id).await;
+    assert_eq!(first.len(), 1);
+    // Still leased: nobody else may take it.
+    assert!(
+        claim_own(&*store, "b", T + 59, 60, &message.id)
+            .await
+            .is_empty()
+    );
+    // The holder died; once the lease runs out, another worker gets it.
+    let second = claim_own(&*store, "b", T + 60, 60, &message.id).await;
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].lease_owner.as_deref(), Some("b"));
+
+    // The first worker's late result is dropped; the new holder's counts.
+    let late = update(&first[0], crate::DeliveryResult::Delivered, "250", T + 61);
+    assert!(!store.finish_delivery("a", late).await.unwrap());
+    let done = update(&second[0], crate::DeliveryResult::Delivered, "250", T + 62);
+    assert!(store.finish_delivery("b", done.clone()).await.unwrap());
+    assert!(!store.finish_delivery("b", done).await.unwrap());
+    let rcpts = store.queued_recipients(&message.id).await.unwrap();
+    assert_eq!(rcpts[0].status, crate::RcptStatus::Delivered);
+    assert_eq!(rcpts[0].attempts, 1);
+}
+
+async fn queue_retries_on_schedule(store: Arc<dyn Store>) {
+    const T: i64 = 2_000_000;
+    let (account, _) = fixture(&*store).await;
+    let message = queued(&account, T, 1);
+    store.enqueue(message.clone()).await.unwrap();
+
+    let claimed = claim_own(&*store, "a", T, 60, &message.id).await;
+    let deferred = crate::DeliveryResult::Deferred {
+        next_attempt_at: T + 300,
+    };
+    let retry = update(&claimed[0], deferred, "451 4.7.1 try later", T + 5);
+    assert!(store.finish_delivery("a", retry).await.unwrap());
+    let rcpt = &store.queued_recipients(&message.id).await.unwrap()[0];
+    assert_eq!(rcpt.status, crate::RcptStatus::Pending);
+    assert_eq!((rcpt.attempts, rcpt.next_attempt_at), (1, T + 300));
+    assert_eq!(rcpt.last_reply.as_deref(), Some("451 4.7.1 try later"));
+    assert!(rcpt.lease_owner.is_none() && !rcpt.delay_notified);
+    assert!(
+        store
+            .queued_message(&message.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .done_at
+            .is_none()
+    );
+
+    assert!(
+        claim_own(&*store, "b", T + 299, 60, &message.id)
+            .await
+            .is_empty()
+    );
+    let again = claim_own(&*store, "b", T + 300, 60, &message.id).await;
+    assert_eq!(again.len(), 1);
+    let mut failed = update(&again[0], crate::DeliveryResult::Failed, "550 no", T + 301);
+    failed.delay_notified = true;
+    assert!(store.finish_delivery("b", failed).await.unwrap());
+    let rcpt = &store.queued_recipients(&message.id).await.unwrap()[0];
+    assert_eq!((rcpt.status, rcpt.attempts), (crate::RcptStatus::Failed, 2));
+    assert!(rcpt.delay_notified);
+
+    store
+        .add_delivery_event(crate::DeliveryEvent {
+            message_id: message.id.clone(),
+            rcpt: String::new(),
+            at: T + 302,
+            kind: "dsn".into(),
+            detail: "failure".into(),
+        })
+        .await
+        .unwrap();
+    let kinds: Vec<_> = store
+        .delivery_events(&message.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|e| e.kind)
+        .collect();
+    assert_eq!(kinds, ["queued", "deferred", "failed", "dsn"]);
+
+    // Only messages finished strictly before the cutoff go.
+    store.purge_queue(T + 301).await.unwrap();
+    assert!(store.queued_message(&message.id).await.unwrap().is_some());
+    assert!(store.purge_queue(T + 302).await.unwrap() >= 1);
+    assert!(store.queued_message(&message.id).await.unwrap().is_none());
+    assert!(
+        store
+            .queued_recipients(&message.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(store.delivery_events(&message.id).await.unwrap().is_empty());
+}
+
+async fn queue_completes_after_every_recipient(store: Arc<dyn Store>) {
+    const T: i64 = 1_000_000;
+    let (account, _) = fixture(&*store).await;
+    let message = queued(&account, T, 2);
+    store.enqueue(message.clone()).await.unwrap();
+    let refs = || store.blob_refs(account.org_id, &message.blob_hash);
+
+    let claimed = claim_own(&*store, "a", T, 60, &message.id).await;
+    assert_eq!(claimed.len(), 2);
+    let first = update(&claimed[0], crate::DeliveryResult::Delivered, "250", T + 1);
+    assert!(store.finish_delivery("a", first).await.unwrap());
+    assert!(
+        store
+            .queued_message(&message.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .done_at
+            .is_none()
+    );
+    assert_eq!(refs().await.unwrap(), 1);
+
+    let second = update(&claimed[1], crate::DeliveryResult::Failed, "550", T + 2);
+    assert!(store.finish_delivery("a", second).await.unwrap());
+    assert_eq!(
+        store
+            .queued_message(&message.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .done_at,
+        Some(T + 2)
+    );
+    assert_eq!(refs().await.unwrap(), 0);
+    assert!(
+        store
+            .queued_message("no-such-message")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+async fn dkim_first_key_wins(store: Arc<dyn Store>) {
+    let domain = format!("{}.test", uuid::Uuid::now_v7().simple());
+    let key = |algorithm: &str, secret: &str| crate::DkimKeyRecord {
+        domain: domain.clone(),
+        algorithm: algorithm.into(),
+        selector: format!("{algorithm}-1"),
+        private_key: secret.into(),
+        created_at: 1,
+    };
+    assert!(store.dkim_keys(&domain).await.unwrap().is_empty());
+    store.add_dkim_key(key("rsa", "first")).await.unwrap();
+    store.add_dkim_key(key("rsa", "second")).await.unwrap();
+    store.add_dkim_key(key("ed25519", "ed")).await.unwrap();
+    let keys = store.dkim_keys(&domain.to_uppercase()).await.unwrap();
+    assert_eq!(keys.len(), 2);
+    assert_eq!(keys[0], key("rsa", "first"));
+    assert_eq!(keys[1].algorithm, "ed25519");
 }

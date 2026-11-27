@@ -2,9 +2,17 @@
 //! mail. Keeping every mutation here is what stops IMAP and JMAP from
 //! drifting apart.
 
+mod dkim;
+mod limit;
+mod queue;
 mod submit;
 
-pub use submit::{SubmitEnvelope, Submitted};
+pub use limit::{MemoryRateLimiter, RateLimiter, Unlimited};
+pub use queue::OutboundPolicy;
+pub use rm_store::{
+    DeliveryEvent, DeliveryResult, DeliveryUpdate, QueuedMessage, QueuedRcpt, RcptStatus,
+};
+pub use submit::{SubmitEnvelope, Submitted, valid_address};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -23,6 +31,9 @@ pub use rm_store::{Account, EmailRecord, FlagChange, FlagOp, InMailbox, Mailbox,
 pub enum MailError {
     #[error("submission refused: {0}")]
     Submission(String),
+    /// The account sent too much recently; try again later.
+    #[error("sending rate limit exceeded")]
+    RateLimited,
     #[error(transparent)]
     Store(#[from] StoreError),
     #[error(transparent)]
@@ -62,11 +73,18 @@ fn secs(duration: Duration) -> i64 {
 pub struct Mail {
     store: Arc<dyn Store>,
     blobs: Arc<dyn BlobStore>,
+    policy: Arc<OutboundPolicy>,
+    wakeup: Arc<tokio::sync::Notify>,
 }
 
 impl Mail {
     pub fn new(store: Arc<dyn Store>, blobs: Arc<dyn BlobStore>) -> Self {
-        Self { store, blobs }
+        Self {
+            store,
+            blobs,
+            policy: Arc::new(OutboundPolicy::default()),
+            wakeup: Arc::new(tokio::sync::Notify::new()),
+        }
     }
 
     pub async fn create_org(&self, name: &str) -> Result<OrgId> {

@@ -3,7 +3,8 @@
 
 Exercises M1's exit criterion: mail sent over real SMTP and TLS is readable
 over real IMAP, and `kill -9` loses nothing the server acknowledged. Also
-checks the webmail's login and session API over HTTPS.
+checks the webmail's login and session API over HTTPS, and authenticated
+submission on 587 and 465 delivered through the queue to a second user.
 
 Usage: interop/e2e.py path/to/rustmail [--postgres URL]
 Standard library only, plus the `openssl` command for a throwaway certificate.
@@ -28,6 +29,7 @@ from pathlib import Path
 
 DOMAIN = "example.test"
 USER = f"ana@{DOMAIN}"
+BOB = f"bob@{DOMAIN}"
 PASSWORD = "e2e-password"
 HOST = "127.0.0.1"
 
@@ -43,6 +45,8 @@ class Server:
         self.binary = binary
         self.workdir = Path(workdir)
         self.smtp_port = free_port()
+        self.submission_port = free_port()
+        self.submissions_port = free_port()
         self.imap_port = free_port()
         self.imaps_port = free_port()
         self.http_port = free_port()
@@ -71,6 +75,9 @@ cert = "{cert}"
 key = "{key}"
 [smtp]
 listen = "{HOST}:{self.smtp_port}"
+[submission]
+listen = "{HOST}:{self.submission_port}"
+tls_listen = "{HOST}:{self.submissions_port}"
 [imap]
 listen = "{HOST}:{self.imap_port}"
 tls_listen = "{HOST}:{self.imaps_port}"
@@ -131,9 +138,9 @@ def send(server, subject, body="hola", timeout=10):
         smtp.sendmail("eva@remote.test", [USER], message.encode())
 
 
-def imap(server):
+def imap(server, user=USER):
     client = imaplib.IMAP4_SSL(HOST, server.imaps_port, ssl_context=tls_context())
-    client.login(USER, PASSWORD)
+    client.login(user, PASSWORD)
     return client
 
 
@@ -261,6 +268,61 @@ def test_webmail_api(server):
     check(response.status == 401, "wrong web password refused")
 
 
+def test_submission(server):
+    print("submission on 587 and 465 to another local user")
+    message = (
+        f"From: Ana <{USER}>\r\nTo: {BOB}\r\nBcc: {BOB}\r\nSubject: submitted\r\n"
+        "\r\nEnviado con login.\r\n"
+    )
+    with smtplib.SMTP(
+        HOST, server.submission_port, local_hostname="client.test", timeout=10
+    ) as smtp:
+        smtp.ehlo("client.test")
+        check("AUTH" not in smtp.esmtp_features, "no AUTH before STARTTLS")
+        try:
+            smtp.sendmail(USER, [BOB], message.encode())
+            raise AssertionError("sent without logging in")
+        except smtplib.SMTPSenderRefused as refused:
+            check(refused.smtp_code == 530, "unauthenticated submission refused")
+        smtp.starttls(context=tls_context())
+        smtp.ehlo("client.test")
+        smtp.login(USER, PASSWORD)
+        try:
+            smtp.sendmail(BOB, [USER], message.encode())
+            raise AssertionError("sent as another user")
+        except smtplib.SMTPSenderRefused as refused:
+            check(refused.smtp_code == 553, "sender must be the user's own address")
+        smtp.sendmail(USER, [BOB], message.encode())
+    with smtplib.SMTP_SSL(
+        HOST, server.submissions_port, local_hostname="client.test",
+        timeout=10, context=tls_context(),
+    ) as smtp:
+        smtp.login(USER, PASSWORD)
+        smtp.sendmail(USER, [BOB], message.replace("submitted", "submitted-465").encode())
+
+    # The queue worker delivers local recipients too; give it a moment.
+    deadline = time.time() + 15
+    found = []
+    while time.time() < deadline:
+        client = imap(server, BOB)
+        client.select("INBOX", readonly=True)
+        _, data = client.uid("SEARCH", None, "ALL")
+        found = []
+        for uid in data[0].split():
+            _, parts = client.uid("FETCH", uid.decode(), "(BODY.PEEK[])")
+            found.append(parts[0][1])
+        client.logout()
+        if len(found) >= 2:
+            break
+        time.sleep(0.2)
+    check(len(found) == 2, "both submissions reached the other user's INBOX")
+    parsed = email.message_from_bytes(found[0])
+    check(parsed["Subject"] == "submitted", "subject survives")
+    check(parsed["DKIM-Signature"] is not None, "outgoing mail is DKIM-signed")
+    check(parsed["Bcc"] is None, "Bcc is stripped")
+    check(b"Enviado con login." in found[0], "body survives")
+
+
 def test_restart_keeps_data(server):
     print("clean restart")
     before = set(subjects(server))
@@ -324,11 +386,13 @@ def main():
         try:
             server.admin("domain", "add", DOMAIN)
             server.admin("user", "add", USER, env={"RUSTMAIL_PASSWORD": PASSWORD})
+            server.admin("user", "add", BOB, env={"RUSTMAIL_PASSWORD": PASSWORD})
             server.start()
             test_round_trip(server)
             test_starttls(server)
             test_bad_password(server)
             test_webmail_api(server)
+            test_submission(server)
             test_restart_keeps_data(server)
             test_kill9(server, args.rounds, args.senders)
         except Exception:
