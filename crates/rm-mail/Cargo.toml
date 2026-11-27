@@ -10,6 +10,7 @@ publish.workspace = true
 base64.workspace = true
 getrandom.workspace = true
 rm-blob.workspace = true
+rm-bus.workspace = true
 rm-core.workspace = true
 rm-identity.workspace = true
 rm-mime.workspace = true

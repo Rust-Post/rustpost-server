@@ -16,8 +16,9 @@ macro_rules! define_sql_ops {
                 AccountId, BlobHash, EmailId, MailboxId, OrgId, Seq, Uid, flags, normalize_address,
             };
             use rm_store::{
-                Account, Change, Delivered, FlagChange, FlagOp, Mailbox, MessageRow, NewEmail,
-                Result, StoreError,
+                Account, Change, DELIMITER, Delivered, EmailChange, FlagChange, FlagOp,
+                FlagUpdate, MAX_KEYWORDS, Mailbox, MailboxChange, MessageRow, NewEmail,
+                NewMailbox, Refusal, Result, StoreError,
             };
             use sqlx::Row;
 
@@ -112,6 +113,7 @@ macro_rules! define_sql_ops {
             fn mailbox_from(row: &$row) -> Result<Mailbox> {
                 Ok(Mailbox {
                     id: row.try_get("id").map_err(map_err)?,
+                    parent_id: row.try_get("parent_id").map_err(map_err)?,
                     name: row.try_get("name").map_err(map_err)?,
                     role: row.try_get("role").map_err(map_err)?,
                     uidvalidity: row.try_get::<i64, _>("uidvalidity").map_err(map_err)? as u32,
@@ -119,6 +121,7 @@ macro_rules! define_sql_ops {
                     highest_modseq: row.try_get("highest_modseq").map_err(map_err)?,
                     total: row.try_get::<i64, _>("total").map_err(map_err)? as u32,
                     unseen: row.try_get::<i64, _>("unseen").map_err(map_err)? as u32,
+                    subscribed: row.try_get::<i64, _>("subscribed").map_err(map_err)? != 0,
                 })
             }
 
@@ -132,7 +135,60 @@ macro_rules! define_sql_ops {
                     internal_date: row.try_get("internal_date").map_err(map_err)?,
                     size: row.try_get::<i64, _>("size").map_err(map_err)? as u64,
                     blob_hash: BlobHash(row.try_get("blob_hash").map_err(map_err)?),
+                    keywords: Vec::new(),
                 })
+            }
+
+            /// The user keywords of one email, sorted.
+            async fn email_keywords(
+                conn: &mut Conn,
+                account: AccountId,
+                email: EmailId,
+            ) -> Result<Vec<String>> {
+                sqlx::query_scalar(
+                    "SELECT keyword FROM email_keyword WHERE account_id = $1 AND email_id = $2 \
+                     ORDER BY keyword",
+                )
+                .bind(account.to_string())
+                .bind(email)
+                .fetch_all(&mut *conn)
+                .await
+                .map_err(map_err)
+            }
+
+            /// Fills in the keywords of every row of one mailbox with one query.
+            async fn fill_keywords(
+                conn: &mut Conn,
+                account: AccountId,
+                mailbox: MailboxId,
+                rows: &mut [MessageRow],
+            ) -> Result<()> {
+                let pairs = sqlx::query(
+                    "SELECT k.email_id, k.keyword FROM email_keyword k JOIN mailbox_message m \
+                     ON m.account_id = k.account_id AND m.email_id = k.email_id \
+                     WHERE m.account_id = $1 AND m.mailbox_id = $2 ORDER BY k.keyword",
+                )
+                .bind(account.to_string())
+                .bind(mailbox)
+                .fetch_all(&mut *conn)
+                .await
+                .map_err(map_err)?;
+                if pairs.is_empty() {
+                    return Ok(());
+                }
+                let mut by_email: std::collections::HashMap<EmailId, Vec<String>> =
+                    std::collections::HashMap::new();
+                for pair in &pairs {
+                    let email: EmailId = pair.try_get("email_id").map_err(map_err)?;
+                    let keyword: String = pair.try_get("keyword").map_err(map_err)?;
+                    by_email.entry(email).or_default().push(keyword);
+                }
+                for row in rows {
+                    if let Some(keywords) = by_email.get(&row.email_id) {
+                        row.keywords = keywords.clone();
+                    }
+                }
+                Ok(())
             }
 
             pub async fn create_org(conn: &mut Conn, name: String) -> Result<OrgId> {
@@ -393,8 +449,8 @@ macro_rules! define_sql_ops {
 
             pub async fn mailboxes(conn: &mut Conn, account: AccountId) -> Result<Vec<Mailbox>> {
                 sqlx::query(
-                    "SELECT id, name, role, uidvalidity, uid_next, highest_modseq, total, unseen \
-                     FROM mailbox WHERE account_id = $1 ORDER BY id",
+                    "SELECT id, parent_id, name, role, uidvalidity, uid_next, highest_modseq, \
+                     total, unseen, subscribed FROM mailbox WHERE account_id = $1 ORDER BY id",
                 )
                 .bind(account.to_string())
                 .fetch_all(&mut *conn)
@@ -411,8 +467,8 @@ macro_rules! define_sql_ops {
                 name: &str,
             ) -> Result<Option<Mailbox>> {
                 sqlx::query(
-                    "SELECT id, name, role, uidvalidity, uid_next, highest_modseq, total, unseen \
-                     FROM mailbox WHERE account_id = $1 AND name = $2",
+                    "SELECT id, parent_id, name, role, uidvalidity, uid_next, highest_modseq, \
+                     total, unseen, subscribed FROM mailbox WHERE account_id = $1 AND name = $2",
                 )
                 .bind(account.to_string())
                 .bind(name)
@@ -428,7 +484,7 @@ macro_rules! define_sql_ops {
                 account: AccountId,
                 mailbox: MailboxId,
             ) -> Result<Vec<MessageRow>> {
-                sqlx::query(
+                let mut rows = sqlx::query(
                     "SELECT m.uid, m.email_id, m.modseq, m.deleted, e.sys_flags, \
                      e.internal_date, e.size, e.blob_hash \
                      FROM mailbox_message m JOIN email e \
@@ -442,7 +498,9 @@ macro_rules! define_sql_ops {
                 .map_err(map_err)?
                 .iter()
                 .map(message_from)
-                .collect()
+                .collect::<Result<Vec<_>>>()?;
+                fill_keywords(conn, account, mailbox, &mut rows).await?;
+                Ok(rows)
             }
 
             pub async fn email_meta(
@@ -500,6 +558,7 @@ macro_rules! define_sql_ops {
                     size: row.try_get::<i64, _>("size").map_err(map_err)? as u64,
                     internal_date: row.try_get("internal_date").map_err(map_err)?,
                     sys_flags: row.try_get("sys_flags").map_err(map_err)?,
+                    keywords: email_keywords(conn, account, email).await?,
                     mailboxes,
                 }))
             }
@@ -626,105 +685,12 @@ macro_rules! define_sql_ops {
                 uids: Vec<Uid>,
                 change: FlagChange,
             ) -> Result<Vec<MessageRow>> {
-                let mut changes = Vec::new();
-                for uid in uids {
-                    let Some(row) = message_by_uid(conn, account, mailbox, uid).await? else {
-                        continue;
-                    };
-                    let (sys_flags, deleted) = match change.op {
-                        FlagOp::Add => (
-                            row.sys_flags | change.sys_flags,
-                            row.deleted || change.deleted,
-                        ),
-                        FlagOp::Remove => (
-                            row.sys_flags & !change.sys_flags,
-                            row.deleted && !change.deleted,
-                        ),
-                        FlagOp::Replace => (change.sys_flags, change.deleted),
-                    };
-                    if sys_flags != row.sys_flags || deleted != row.deleted {
-                        changes.push((row, sys_flags, deleted));
-                    }
-                }
-                if changes.is_empty() {
-                    return Ok(Vec::new());
-                }
-
-                let mut seq = reserve(conn, account, changes.len() as i64).await?;
-                let mut result = Vec::with_capacity(changes.len());
-                for (row, sys_flags, deleted) in changes {
-                    let seen_delta = (row.sys_flags & flags::SEEN != 0) as i64
-                        - (sys_flags & flags::SEEN != 0) as i64;
-                    let flags_changed = sys_flags != row.sys_flags;
-
-                    if flags_changed {
-                        sqlx::query(
-                            "UPDATE email SET sys_flags = $1 WHERE account_id = $2 AND id = $3",
-                        )
-                        .bind(sys_flags)
-                        .bind(account.to_string())
-                        .bind(row.email_id)
-                        .execute(&mut *conn)
-                        .await
-                        .map_err(map_err)?;
-                        // Flags live on the email, so every mailbox holding it
-                        // must see a new modseq.
-                        sqlx::query(
-                            "UPDATE mailbox_message SET modseq = $1 \
-                             WHERE account_id = $2 AND email_id = $3",
-                        )
-                        .bind(seq)
-                        .bind(account.to_string())
-                        .bind(row.email_id)
-                        .execute(&mut *conn)
-                        .await
-                        .map_err(map_err)?;
-                        sqlx::query(
-                            "UPDATE mailbox SET unseen = unseen + $1, highest_modseq = $2 \
-                             WHERE account_id = $3 AND id IN (SELECT mailbox_id \
-                             FROM mailbox_message WHERE account_id = $3 AND email_id = $4)",
-                        )
-                        .bind(seen_delta)
-                        .bind(seq)
-                        .bind(account.to_string())
-                        .bind(row.email_id)
-                        .execute(&mut *conn)
-                        .await
-                        .map_err(map_err)?;
-                    }
-
-                    sqlx::query(
-                        "UPDATE mailbox_message SET deleted = $1, modseq = $2 \
-                         WHERE account_id = $3 AND mailbox_id = $4 AND uid = $5",
-                    )
-                    .bind(i64::from(deleted))
-                    .bind(seq)
-                    .bind(account.to_string())
-                    .bind(mailbox)
-                    .bind(row.uid as i64)
-                    .execute(&mut *conn)
-                    .await
-                    .map_err(map_err)?;
-                    sqlx::query(
-                        "UPDATE mailbox SET highest_modseq = $1 WHERE account_id = $2 AND id = $3",
-                    )
-                    .bind(seq)
-                    .bind(account.to_string())
-                    .bind(mailbox)
-                    .execute(&mut *conn)
-                    .await
-                    .map_err(map_err)?;
-
-                    log_change(conn, account, seq, "email", row.email_id, "u").await?;
-                    result.push(MessageRow {
-                        sys_flags,
-                        deleted,
-                        modseq: seq,
-                        ..row
-                    });
-                    seq += 1;
-                }
-                Ok(result)
+                let FlagChange {
+                    op,
+                    sys_flags,
+                    deleted,
+                } = change;
+                apply_flags(conn, account, mailbox, uids, op, sys_flags, deleted, None).await
             }
 
             pub async fn expunge(
@@ -847,6 +813,890 @@ macro_rules! define_sql_ops {
                     seq += 1;
                 }
                 Ok(expunged)
+            }
+
+            fn refused(why: Refusal) -> StoreError {
+                StoreError::Refused(why)
+            }
+
+            /// One more sequence number, for changes whose size is only known
+            /// as they happen. The first reservation already holds the account
+            /// row lock, so these stay in commit order too. Logs of one kind
+            /// must use increasing numbers, or `account_state` would go back.
+            async fn next_seq(conn: &mut Conn, account: AccountId) -> Result<Seq> {
+                reserve(conn, account, 1).await
+            }
+
+            pub async fn update_flags(
+                conn: &mut Conn,
+                account: AccountId,
+                mailbox: MailboxId,
+                uids: Vec<Uid>,
+                change: FlagUpdate,
+            ) -> Result<Vec<MessageRow>> {
+                let FlagUpdate {
+                    op,
+                    sys_flags,
+                    deleted,
+                    keywords,
+                } = change;
+                apply_flags(
+                    conn,
+                    account,
+                    mailbox,
+                    uids,
+                    op,
+                    sys_flags,
+                    deleted,
+                    Some(keywords),
+                )
+                .await
+            }
+
+            fn merge_keywords(current: &[String], given: &[String], op: FlagOp) -> Vec<String> {
+                let mut set: std::collections::BTreeSet<String> = match op {
+                    FlagOp::Replace => std::collections::BTreeSet::new(),
+                    FlagOp::Add | FlagOp::Remove => current.iter().cloned().collect(),
+                };
+                for keyword in given {
+                    if op == FlagOp::Remove {
+                        set.remove(keyword);
+                    } else {
+                        set.insert(keyword.clone());
+                    }
+                }
+                set.into_iter().collect()
+            }
+
+            fn sorted_keywords(mut keywords: Vec<String>) -> Vec<String> {
+                keywords.sort();
+                keywords.dedup();
+                keywords
+            }
+
+            async fn write_keywords(
+                conn: &mut Conn,
+                account: AccountId,
+                email: EmailId,
+                keywords: &[String],
+            ) -> Result<()> {
+                sqlx::query("DELETE FROM email_keyword WHERE account_id = $1 AND email_id = $2")
+                    .bind(account.to_string())
+                    .bind(email)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(map_err)?;
+                for keyword in keywords {
+                    sqlx::query(
+                        "INSERT INTO email_keyword (account_id, email_id, keyword) \
+                         VALUES ($1, $2, $3)",
+                    )
+                    .bind(account.to_string())
+                    .bind(email)
+                    .bind(keyword)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(map_err)?;
+                }
+                Ok(())
+            }
+
+            /// Writes the email's system flags. Flags live on the email, so
+            /// every mailbox holding it sees a new modseq; `seen_delta` is
+            /// what each of those mailboxes adds to its unseen count.
+            async fn set_email_flags(
+                conn: &mut Conn,
+                account: AccountId,
+                email: EmailId,
+                sys_flags: i64,
+                seen_delta: i64,
+                seq: Seq,
+            ) -> Result<()> {
+                sqlx::query("UPDATE email SET sys_flags = $1 WHERE account_id = $2 AND id = $3")
+                    .bind(sys_flags)
+                    .bind(account.to_string())
+                    .bind(email)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(map_err)?;
+                sqlx::query(
+                    "UPDATE mailbox_message SET modseq = $1 \
+                     WHERE account_id = $2 AND email_id = $3",
+                )
+                .bind(seq)
+                .bind(account.to_string())
+                .bind(email)
+                .execute(&mut *conn)
+                .await
+                .map_err(map_err)?;
+                sqlx::query(
+                    "UPDATE mailbox SET unseen = unseen + $1, highest_modseq = $2 \
+                     WHERE account_id = $3 AND id IN (SELECT mailbox_id \
+                     FROM mailbox_message WHERE account_id = $3 AND email_id = $4)",
+                )
+                .bind(seen_delta)
+                .bind(seq)
+                .bind(account.to_string())
+                .bind(email)
+                .execute(&mut *conn)
+                .await
+                .map_err(map_err)?;
+                Ok(())
+            }
+
+            fn seen_of(sys_flags: i64) -> i64 {
+                i64::from(sys_flags & flags::SEEN != 0)
+            }
+
+            /// Applies a flag change to messages of one mailbox. `keywords`
+            /// of `None` leaves user keywords alone.
+            #[allow(clippy::too_many_arguments)]
+            async fn apply_flags(
+                conn: &mut Conn,
+                account: AccountId,
+                mailbox: MailboxId,
+                uids: Vec<Uid>,
+                op: FlagOp,
+                sys: i64,
+                deleted_flag: bool,
+                keywords: Option<Vec<String>>,
+            ) -> Result<Vec<MessageRow>> {
+                let mut changes = Vec::new();
+                for uid in uids {
+                    let Some(mut row) = message_by_uid(conn, account, mailbox, uid).await? else {
+                        continue;
+                    };
+                    row.keywords = email_keywords(conn, account, row.email_id).await?;
+                    let (sys_flags, deleted) = match op {
+                        FlagOp::Add => (row.sys_flags | sys, row.deleted || deleted_flag),
+                        FlagOp::Remove => (row.sys_flags & !sys, row.deleted && !deleted_flag),
+                        FlagOp::Replace => (sys, deleted_flag),
+                    };
+                    let new_keywords = match &keywords {
+                        None => row.keywords.clone(),
+                        Some(given) => merge_keywords(&row.keywords, given, op),
+                    };
+                    if new_keywords.len() > MAX_KEYWORDS {
+                        return Err(refused(Refusal::TooManyKeywords));
+                    }
+                    if sys_flags != row.sys_flags
+                        || deleted != row.deleted
+                        || new_keywords != row.keywords
+                    {
+                        changes.push((row, sys_flags, deleted, new_keywords));
+                    }
+                }
+                if changes.is_empty() {
+                    return Ok(Vec::new());
+                }
+
+                let mut seq = reserve(conn, account, changes.len() as i64).await?;
+                let mut result = Vec::with_capacity(changes.len());
+                for (row, sys_flags, deleted, keywords) in changes {
+                    let keywords_changed = keywords != row.keywords;
+                    if keywords_changed {
+                        write_keywords(conn, account, row.email_id, &keywords).await?;
+                    }
+                    if sys_flags != row.sys_flags || keywords_changed {
+                        let seen_delta = seen_of(row.sys_flags) - seen_of(sys_flags);
+                        set_email_flags(conn, account, row.email_id, sys_flags, seen_delta, seq)
+                            .await?;
+                    }
+
+                    sqlx::query(
+                        "UPDATE mailbox_message SET deleted = $1, modseq = $2 \
+                         WHERE account_id = $3 AND mailbox_id = $4 AND uid = $5",
+                    )
+                    .bind(i64::from(deleted))
+                    .bind(seq)
+                    .bind(account.to_string())
+                    .bind(mailbox)
+                    .bind(row.uid as i64)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(map_err)?;
+                    sqlx::query(
+                        "UPDATE mailbox SET highest_modseq = $1 WHERE account_id = $2 AND id = $3",
+                    )
+                    .bind(seq)
+                    .bind(account.to_string())
+                    .bind(mailbox)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(map_err)?;
+
+                    log_change(conn, account, seq, "email", row.email_id, "u").await?;
+                    result.push(MessageRow {
+                        sys_flags,
+                        deleted,
+                        modseq: seq,
+                        keywords,
+                        ..row
+                    });
+                    seq += 1;
+                }
+                Ok(result)
+            }
+
+            async fn mailbox_row(
+                conn: &mut Conn,
+                account: AccountId,
+                mailbox: MailboxId,
+            ) -> Result<Option<Mailbox>> {
+                sqlx::query(
+                    "SELECT id, parent_id, name, role, uidvalidity, uid_next, highest_modseq, \
+                     total, unseen, subscribed FROM mailbox WHERE account_id = $1 AND id = $2",
+                )
+                .bind(account.to_string())
+                .bind(mailbox)
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(map_err)?
+                .map(|row| mailbox_from(&row))
+                .transpose()
+            }
+
+            /// The UID of `email` in `mailbox`, if it is there.
+            async fn uid_in(
+                conn: &mut Conn,
+                account: AccountId,
+                mailbox: MailboxId,
+                email: EmailId,
+            ) -> Result<Option<Uid>> {
+                let uid: Option<i64> = sqlx::query_scalar(
+                    "SELECT uid FROM mailbox_message \
+                     WHERE account_id = $1 AND mailbox_id = $2 AND email_id = $3",
+                )
+                .bind(account.to_string())
+                .bind(mailbox)
+                .bind(email)
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(map_err)?;
+                Ok(uid.map(|uid| uid as u32))
+            }
+
+            /// Puts an email in a mailbox under the next UID.
+            async fn add_placement(
+                conn: &mut Conn,
+                account: AccountId,
+                mailbox: MailboxId,
+                email: EmailId,
+                deleted: bool,
+                seen: i64,
+                seq: Seq,
+            ) -> Result<Uid> {
+                let uid: i64 = sqlx::query_scalar(
+                    "UPDATE mailbox SET uid_next = uid_next + 1, highest_modseq = $1, \
+                     total = total + 1, unseen = unseen + $2 \
+                     WHERE account_id = $3 AND id = $4 RETURNING uid_next - 1",
+                )
+                .bind(seq)
+                .bind(1 - seen)
+                .bind(account.to_string())
+                .bind(mailbox)
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(map_err)?
+                .ok_or(refused(Refusal::NoMailbox))?;
+                sqlx::query(
+                    "INSERT INTO mailbox_message (account_id, mailbox_id, uid, email_id, modseq, \
+                     deleted) VALUES ($1, $2, $3, $4, $5, $6)",
+                )
+                .bind(account.to_string())
+                .bind(mailbox)
+                .bind(uid)
+                .bind(email)
+                .bind(seq)
+                .bind(i64::from(deleted))
+                .execute(&mut *conn)
+                .await
+                .map_err(map_err)?;
+                Ok(uid as u32)
+            }
+
+            /// Takes a message out of a mailbox, leaving a tombstone. The
+            /// email itself is left for [`release_email`].
+            async fn remove_placement(
+                conn: &mut Conn,
+                account: AccountId,
+                mailbox: MailboxId,
+                uid: Uid,
+                seen: i64,
+                seq: Seq,
+            ) -> Result<()> {
+                sqlx::query(
+                    "DELETE FROM mailbox_message \
+                     WHERE account_id = $1 AND mailbox_id = $2 AND uid = $3",
+                )
+                .bind(account.to_string())
+                .bind(mailbox)
+                .bind(uid as i64)
+                .execute(&mut *conn)
+                .await
+                .map_err(map_err)?;
+                sqlx::query(
+                    "INSERT INTO mailbox_tombstone (account_id, mailbox_id, uid, modseq) \
+                     VALUES ($1, $2, $3, $4)",
+                )
+                .bind(account.to_string())
+                .bind(mailbox)
+                .bind(uid as i64)
+                .bind(seq)
+                .execute(&mut *conn)
+                .await
+                .map_err(map_err)?;
+                sqlx::query(
+                    "UPDATE mailbox SET total = total - 1, unseen = unseen - $1, \
+                     highest_modseq = $2 WHERE account_id = $3 AND id = $4",
+                )
+                .bind(1 - seen)
+                .bind(seq)
+                .bind(account.to_string())
+                .bind(mailbox)
+                .execute(&mut *conn)
+                .await
+                .map_err(map_err)?;
+                Ok(())
+            }
+
+            /// Deletes an email and gives back its blob reference and quota.
+            async fn drop_email(
+                conn: &mut Conn,
+                account: AccountId,
+                email: EmailId,
+                seq: Seq,
+            ) -> Result<()> {
+                let Some(row) = sqlx::query(
+                    "DELETE FROM email WHERE account_id = $1 AND id = $2 \
+                     RETURNING org_id, blob_hash, size",
+                )
+                .bind(account.to_string())
+                .bind(email)
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(map_err)?
+                else {
+                    return Ok(());
+                };
+                let org: String = row.try_get("org_id").map_err(map_err)?;
+                let hash: String = row.try_get("blob_hash").map_err(map_err)?;
+                let size: i64 = row.try_get("size").map_err(map_err)?;
+                sqlx::query("DELETE FROM email_keyword WHERE account_id = $1 AND email_id = $2")
+                    .bind(account.to_string())
+                    .bind(email)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(map_err)?;
+                // As in expunge: the blob is only marked, for backups.
+                sqlx::query(
+                    "UPDATE blob SET refs = refs - 1, gc_after = CASE \
+                     WHEN refs - 1 <= 0 THEN $1 ELSE gc_after END \
+                     WHERE org_id = $2 AND hash = $3",
+                )
+                .bind(now())
+                .bind(org)
+                .bind(hash)
+                .execute(&mut *conn)
+                .await
+                .map_err(map_err)?;
+                sqlx::query("UPDATE account SET quota_used = quota_used - $1 WHERE id = $2")
+                    .bind(size)
+                    .bind(account.to_string())
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(map_err)?;
+                log_change(conn, account, seq, "email", email, "d").await
+            }
+
+            /// After an email left a mailbox: deletes it if no mailbox holds it
+            /// any more, else logs that its mailboxes changed.
+            async fn release_email(
+                conn: &mut Conn,
+                account: AccountId,
+                email: EmailId,
+                seq: Seq,
+            ) -> Result<()> {
+                let remaining: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM mailbox_message WHERE account_id = $1 AND email_id = $2",
+                )
+                .bind(account.to_string())
+                .bind(email)
+                .fetch_one(&mut *conn)
+                .await
+                .map_err(map_err)?;
+                if remaining == 0 {
+                    drop_email(conn, account, email, seq).await
+                } else {
+                    log_change(conn, account, seq, "email", email, "u").await
+                }
+            }
+
+            /// A new email with the content, flags and keywords of `source`.
+            async fn clone_email(
+                conn: &mut Conn,
+                account: AccountId,
+                source: EmailId,
+                id: EmailId,
+            ) -> Result<()> {
+                let row = sqlx::query(
+                    "SELECT org_id, blob_hash, size FROM email WHERE account_id = $1 AND id = $2",
+                )
+                .bind(account.to_string())
+                .bind(source)
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(map_err)?
+                .ok_or(StoreError::NotFound("email"))?;
+                let org: String = row.try_get("org_id").map_err(map_err)?;
+                let hash: String = row.try_get("blob_hash").map_err(map_err)?;
+                let size: i64 = row.try_get("size").map_err(map_err)?;
+                sqlx::query(
+                    "INSERT INTO email (account_id, id, org_id, blob_hash, thread_id, \
+                     internal_date, size, sys_flags, meta) \
+                     SELECT account_id, $1, org_id, blob_hash, $1, internal_date, size, \
+                     sys_flags, meta FROM email WHERE account_id = $2 AND id = $3",
+                )
+                .bind(id)
+                .bind(account.to_string())
+                .bind(source)
+                .execute(&mut *conn)
+                .await
+                .map_err(map_err)?;
+                sqlx::query(
+                    "INSERT INTO email_keyword (account_id, email_id, keyword) \
+                     SELECT account_id, $1, keyword FROM email_keyword \
+                     WHERE account_id = $2 AND email_id = $3",
+                )
+                .bind(id)
+                .bind(account.to_string())
+                .bind(source)
+                .execute(&mut *conn)
+                .await
+                .map_err(map_err)?;
+                sqlx::query("UPDATE blob SET refs = refs + 1 WHERE org_id = $1 AND hash = $2")
+                    .bind(org)
+                    .bind(hash)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(map_err)?;
+                sqlx::query("UPDATE account SET quota_used = quota_used + $1 WHERE id = $2")
+                    .bind(size)
+                    .bind(account.to_string())
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(map_err)?;
+                log_change(conn, account, id, "email", id, "c").await
+            }
+
+            /// Logs a count change for each mailbox, once, in id order.
+            async fn log_mailboxes(
+                conn: &mut Conn,
+                account: AccountId,
+                mut mailboxes: Vec<MailboxId>,
+            ) -> Result<()> {
+                mailboxes.sort_unstable();
+                mailboxes.dedup();
+                for mailbox in mailboxes {
+                    let seq = next_seq(conn, account).await?;
+                    log_change(conn, account, seq, "mailbox", mailbox, "u").await?;
+                }
+                Ok(())
+            }
+
+            pub async fn copy_messages(
+                conn: &mut Conn,
+                account: AccountId,
+                from: MailboxId,
+                uids: Vec<Uid>,
+                to: MailboxId,
+            ) -> Result<Vec<(Uid, Uid)>> {
+                if mailbox_row(conn, account, to).await?.is_none() {
+                    return Err(refused(Refusal::NoMailbox));
+                }
+                let mut pairs = Vec::with_capacity(uids.len());
+                for uid in uids {
+                    let Some(row) = message_by_uid(conn, account, from, uid).await? else {
+                        continue;
+                    };
+                    // An email is in a mailbox at most once, so a second copy
+                    // into the same place has to be an email of its own.
+                    let email = if uid_in(conn, account, to, row.email_id).await?.is_some() {
+                        let id = next_seq(conn, account).await?;
+                        clone_email(conn, account, row.email_id, id).await?;
+                        id
+                    } else {
+                        row.email_id
+                    };
+                    let seq = next_seq(conn, account).await?;
+                    let seen = seen_of(row.sys_flags);
+                    let new_uid =
+                        add_placement(conn, account, to, email, row.deleted, seen, seq).await?;
+                    if email == row.email_id {
+                        log_change(conn, account, seq, "email", email, "u").await?;
+                    }
+                    pairs.push((uid, new_uid));
+                }
+                if !pairs.is_empty() {
+                    log_mailboxes(conn, account, vec![to]).await?;
+                }
+                Ok(pairs)
+            }
+
+            pub async fn move_messages(
+                conn: &mut Conn,
+                account: AccountId,
+                from: MailboxId,
+                uids: Vec<Uid>,
+                to: MailboxId,
+            ) -> Result<Vec<(Uid, Uid)>> {
+                if mailbox_row(conn, account, to).await?.is_none() {
+                    return Err(refused(Refusal::NoMailbox));
+                }
+                let mut pairs = Vec::with_capacity(uids.len());
+                for uid in uids {
+                    let Some(row) = message_by_uid(conn, account, from, uid).await? else {
+                        continue;
+                    };
+                    let seq = next_seq(conn, account).await?;
+                    let seen = seen_of(row.sys_flags);
+                    remove_placement(conn, account, from, uid, seen, seq).await?;
+                    let new_uid = match uid_in(conn, account, to, row.email_id).await? {
+                        Some(existing) => existing,
+                        None => {
+                            add_placement(conn, account, to, row.email_id, row.deleted, seen, seq)
+                                .await?
+                        }
+                    };
+                    log_change(conn, account, seq, "email", row.email_id, "u").await?;
+                    pairs.push((uid, new_uid));
+                }
+                if !pairs.is_empty() {
+                    log_mailboxes(conn, account, vec![from, to]).await?;
+                }
+                Ok(pairs)
+            }
+
+            pub async fn update_email(
+                conn: &mut Conn,
+                account: AccountId,
+                id: EmailId,
+                change: EmailChange,
+            ) -> Result<bool> {
+                let current = self::email(conn, account, id)
+                    .await?
+                    .ok_or(StoreError::NotFound("email"))?;
+                let (sys_flags, keywords) = match change.keywords {
+                    Some(set) => (set.sys_flags, sorted_keywords(set.keywords)),
+                    None => (current.sys_flags, current.keywords.clone()),
+                };
+                if keywords.len() > MAX_KEYWORDS {
+                    return Err(refused(Refusal::TooManyKeywords));
+                }
+                let held: Vec<MailboxId> =
+                    current.mailboxes.iter().map(|m| m.mailbox_id).collect();
+                let wanted = match change.mailboxes {
+                    Some(mut ids) => {
+                        ids.sort_unstable();
+                        ids.dedup();
+                        ids
+                    }
+                    None => held.clone(),
+                };
+                if wanted.is_empty() {
+                    return Err(refused(Refusal::NoMailboxes));
+                }
+                let flags_changed = sys_flags != current.sys_flags || keywords != current.keywords;
+                let removed: Vec<_> = current
+                    .mailboxes
+                    .iter()
+                    .filter(|m| !wanted.contains(&m.mailbox_id))
+                    .collect();
+                let added: Vec<MailboxId> =
+                    wanted.iter().filter(|m| !held.contains(m)).copied().collect();
+                if !flags_changed && removed.is_empty() && added.is_empty() {
+                    return Ok(false);
+                }
+
+                let seq = next_seq(conn, account).await?;
+                for mailbox in &added {
+                    if mailbox_row(conn, account, *mailbox).await?.is_none() {
+                        return Err(refused(Refusal::NoMailbox));
+                    }
+                }
+                let (old_seen, new_seen) = (seen_of(current.sys_flags), seen_of(sys_flags));
+                // Removals count the old flags and additions the new ones, so
+                // every mailbox's unseen count stays exact.
+                for placement in &removed {
+                    remove_placement(
+                        conn,
+                        account,
+                        placement.mailbox_id,
+                        placement.uid,
+                        old_seen,
+                        seq,
+                    )
+                    .await?;
+                }
+                if keywords != current.keywords {
+                    write_keywords(conn, account, id, &keywords).await?;
+                }
+                if flags_changed {
+                    set_email_flags(conn, account, id, sys_flags, old_seen - new_seen, seq)
+                        .await?;
+                }
+                for mailbox in &added {
+                    add_placement(conn, account, *mailbox, id, false, new_seen, seq).await?;
+                }
+                log_change(conn, account, seq, "email", id, "u").await?;
+
+                let mut touched: Vec<MailboxId> = removed.iter().map(|m| m.mailbox_id).collect();
+                touched.extend(&added);
+                if old_seen != new_seen {
+                    touched.extend(&wanted);
+                }
+                log_mailboxes(conn, account, touched).await?;
+                Ok(true)
+            }
+
+            pub async fn destroy_emails(
+                conn: &mut Conn,
+                account: AccountId,
+                emails: Vec<EmailId>,
+            ) -> Result<Vec<EmailId>> {
+                let mut destroyed = Vec::with_capacity(emails.len());
+                let mut touched = Vec::new();
+                for id in emails {
+                    let Some(current) = self::email(conn, account, id).await? else {
+                        continue;
+                    };
+                    let seq = next_seq(conn, account).await?;
+                    let seen = seen_of(current.sys_flags);
+                    for placement in &current.mailboxes {
+                        remove_placement(
+                            conn,
+                            account,
+                            placement.mailbox_id,
+                            placement.uid,
+                            seen,
+                            seq,
+                        )
+                        .await?;
+                        touched.push(placement.mailbox_id);
+                    }
+                    drop_email(conn, account, id, seq).await?;
+                    destroyed.push(id);
+                }
+                log_mailboxes(conn, account, touched).await?;
+                Ok(destroyed)
+            }
+
+            fn check_mailbox_name(name: &str) -> Result<()> {
+                if name.is_empty() || name.contains(DELIMITER) || name.chars().any(char::is_control)
+                {
+                    return Err(refused(Refusal::InvalidName));
+                }
+                Ok(())
+            }
+
+            /// UIDVALIDITY must differ between a deleted mailbox and a new one
+            /// with the same name. The clock alone repeats within a second;
+            /// adding the mailbox id, which is never reused, makes it grow.
+            fn uidvalidity_for(id: MailboxId) -> i64 {
+                ((now() + id) % i64::from(u32::MAX)).max(1)
+            }
+
+            /// The full name of a mailbox `name` under `parent`. INBOX is
+            /// case-insensitive in IMAP, so no other top-level name may match it.
+            fn full_name(parent: Option<&Mailbox>, name: &str) -> Result<String> {
+                match parent {
+                    Some(parent) => Ok(format!("{}{DELIMITER}{name}", parent.name)),
+                    None if name.eq_ignore_ascii_case("INBOX") => {
+                        Err(refused(Refusal::NameTaken))
+                    }
+                    None => Ok(name.to_owned()),
+                }
+            }
+
+            pub async fn create_mailbox(
+                conn: &mut Conn,
+                account: AccountId,
+                new: NewMailbox,
+            ) -> Result<Mailbox> {
+                check_mailbox_name(&new.name)?;
+                let id = next_seq(conn, account).await?;
+                let parent = match new.parent_id {
+                    Some(parent) => Some(
+                        mailbox_row(conn, account, parent)
+                            .await?
+                            .ok_or(refused(Refusal::NoMailbox))?,
+                    ),
+                    None => None,
+                };
+                let name = full_name(parent.as_ref(), &new.name)?;
+                if mailbox_by_name(conn, account, &name).await?.is_some() {
+                    return Err(refused(Refusal::NameTaken));
+                }
+                sqlx::query(
+                    "INSERT INTO mailbox (account_id, id, parent_id, name, role, uidvalidity, \
+                     uid_next, highest_modseq, tombstone_floor, total, unseen, subscribed) \
+                     VALUES ($1, $2, $3, $4, NULL, $5, 1, $2, 0, 0, 0, $6)",
+                )
+                .bind(account.to_string())
+                .bind(id)
+                .bind(new.parent_id)
+                .bind(&name)
+                .bind(uidvalidity_for(id))
+                .bind(i64::from(new.subscribed))
+                .execute(&mut *conn)
+                .await
+                .map_err(map_err)?;
+                log_change(conn, account, id, "mailbox", id, "c").await?;
+                mailbox_row(conn, account, id)
+                    .await?
+                    .ok_or(StoreError::NotFound("mailbox"))
+            }
+
+            pub async fn update_mailbox(
+                conn: &mut Conn,
+                account: AccountId,
+                id: MailboxId,
+                change: MailboxChange,
+            ) -> Result<Mailbox> {
+                if let Some(name) = &change.name {
+                    check_mailbox_name(name)?;
+                }
+                let seq = next_seq(conn, account).await?;
+                let all = mailboxes(conn, account).await?;
+                let current = all
+                    .iter()
+                    .find(|m| m.id == id)
+                    .cloned()
+                    .ok_or(StoreError::NotFound("mailbox"))?;
+                let leaf = change.name.unwrap_or_else(|| current.leaf().to_owned());
+                let parent_id = change.parent_id.unwrap_or(current.parent_id);
+                let subscribed = change.subscribed.unwrap_or(current.subscribed);
+                let relocated = leaf != current.leaf() || parent_id != current.parent_id;
+                if !relocated && subscribed == current.subscribed {
+                    return Ok(current);
+                }
+
+                let mut name = current.name.clone();
+                if relocated {
+                    if current.role.is_some() {
+                        return Err(refused(Refusal::RoleMailbox));
+                    }
+                    let prefix = format!("{}{DELIMITER}", current.name);
+                    let parent = match parent_id {
+                        Some(parent) => {
+                            let parent = all
+                                .iter()
+                                .find(|m| m.id == parent)
+                                .ok_or(refused(Refusal::NoMailbox))?;
+                            if parent.id == id || parent.name.starts_with(&prefix) {
+                                return Err(refused(Refusal::ParentCycle));
+                            }
+                            Some(parent)
+                        }
+                        None => None,
+                    };
+                    name = full_name(parent, &leaf)?;
+                    if name != current.name && all.iter().any(|m| m.name == name) {
+                        return Err(refused(Refusal::NameTaken));
+                    }
+                    // Every parent exists, so no name under the new one can be
+                    // taken: these renames cannot collide.
+                    for child in all.iter().filter(|m| m.name.starts_with(&prefix)) {
+                        let renamed = format!("{name}{}", &child.name[current.name.len()..]);
+                        sqlx::query("UPDATE mailbox SET name = $1 WHERE account_id = $2 AND id = $3")
+                            .bind(renamed)
+                            .bind(account.to_string())
+                            .bind(child.id)
+                            .execute(&mut *conn)
+                            .await
+                            .map_err(map_err)?;
+                    }
+                }
+                sqlx::query(
+                    "UPDATE mailbox SET name = $1, parent_id = $2, subscribed = $3 \
+                     WHERE account_id = $4 AND id = $5",
+                )
+                .bind(&name)
+                .bind(parent_id)
+                .bind(i64::from(subscribed))
+                .bind(account.to_string())
+                .bind(id)
+                .execute(&mut *conn)
+                .await
+                .map_err(map_err)?;
+                log_change(conn, account, seq, "mailbox", id, "u").await?;
+                mailbox_row(conn, account, id)
+                    .await?
+                    .ok_or(StoreError::NotFound("mailbox"))
+            }
+
+            pub async fn destroy_mailbox(
+                conn: &mut Conn,
+                account: AccountId,
+                id: MailboxId,
+                remove_emails: bool,
+            ) -> Result<()> {
+                // Taken first for the account lock; the log below needs a
+                // number after those of the emails.
+                next_seq(conn, account).await?;
+                let current = mailbox_row(conn, account, id)
+                    .await?
+                    .ok_or(StoreError::NotFound("mailbox"))?;
+                if current.role.is_some() {
+                    return Err(refused(Refusal::RoleMailbox));
+                }
+                let children: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM mailbox WHERE account_id = $1 AND parent_id = $2",
+                )
+                .bind(account.to_string())
+                .bind(id)
+                .fetch_one(&mut *conn)
+                .await
+                .map_err(map_err)?;
+                if children > 0 {
+                    return Err(refused(Refusal::HasChild));
+                }
+                let held: Vec<i64> = sqlx::query_scalar(
+                    "SELECT email_id FROM mailbox_message \
+                     WHERE account_id = $1 AND mailbox_id = $2 ORDER BY uid",
+                )
+                .bind(account.to_string())
+                .bind(id)
+                .fetch_all(&mut *conn)
+                .await
+                .map_err(map_err)?;
+                if !held.is_empty() && !remove_emails {
+                    return Err(refused(Refusal::HasEmail));
+                }
+                sqlx::query("DELETE FROM mailbox_message WHERE account_id = $1 AND mailbox_id = $2")
+                    .bind(account.to_string())
+                    .bind(id)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(map_err)?;
+                for email in held {
+                    let seq = next_seq(conn, account).await?;
+                    release_email(conn, account, email, seq).await?;
+                }
+                // The mailbox id is never reused, so its tombstones are dead.
+                for table in [
+                    "DELETE FROM mailbox_tombstone WHERE account_id = $1 AND mailbox_id = $2",
+                    "DELETE FROM mailbox WHERE account_id = $1 AND id = $2",
+                ] {
+                    sqlx::query(table)
+                        .bind(account.to_string())
+                        .bind(id)
+                        .execute(&mut *conn)
+                        .await
+                        .map_err(map_err)?;
+                }
+                let seq = next_seq(conn, account).await?;
+                log_change(conn, account, seq, "mailbox", id, "d").await
             }
 
             pub async fn changes_since(
