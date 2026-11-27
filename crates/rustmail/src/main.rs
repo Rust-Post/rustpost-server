@@ -20,6 +20,8 @@ use tracing_subscriber::EnvFilter;
 /// Expired rows are harmless (lookups check both expiries), so cleanup
 /// only has to keep the table from growing.
 const SESSION_CLEANUP_EVERY: Duration = Duration::from_secs(15 * 60);
+/// Uploads expire after a day, so an hour late is soon enough.
+const UPLOAD_CLEANUP_EVERY: Duration = Duration::from_secs(3600);
 
 #[derive(Parser)]
 #[command(version, about = "RustMail mail server")]
@@ -145,6 +147,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
             web.clone(),
             SESSION_CLEANUP_EVERY,
         ));
+        tasks.spawn(rm_http::expire_uploads(mail.clone(), UPLOAD_CLEANUP_EVERY));
         tasks.spawn(rm_http::serve(listener, mail.clone(), web));
     }
 

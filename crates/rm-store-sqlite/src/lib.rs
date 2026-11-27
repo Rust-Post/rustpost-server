@@ -367,6 +367,61 @@ impl Store for SqliteStore {
     async fn blob_refs(&self, org: OrgId, hash: &BlobHash) -> Result<i64> {
         read!(self, |c| ops::blob_refs(c, org, hash))
     }
+
+    async fn identities(&self, account: AccountId) -> Result<Vec<rm_store::IdentityRecord>> {
+        read!(self, |c| ops::identities(c, account))
+    }
+
+    async fn set_identity(
+        &self,
+        account: AccountId,
+        identity: rm_store::IdentityRecord,
+    ) -> Result<()> {
+        write!(self, |c| ops::set_identity(c, account, identity))
+    }
+
+    async fn create_upload(&self, upload: rm_store::NewUpload) -> Result<()> {
+        write!(self, |c| ops::create_upload(c, upload))
+    }
+
+    async fn upload(
+        &self,
+        account: AccountId,
+        hash: &BlobHash,
+        now: i64,
+    ) -> Result<Option<rm_store::Upload>> {
+        read!(self, |c| ops::upload(c, account, hash, now))
+    }
+
+    async fn reference_upload(
+        &self,
+        account: AccountId,
+        hash: &BlobHash,
+        email: EmailId,
+    ) -> Result<()> {
+        let hash = hash.clone();
+        write!(self, |c| ops::reference_upload(c, account, hash, email))
+    }
+
+    async fn delete_expired_uploads(&self, now: i64) -> Result<u64> {
+        write!(self, |c| ops::delete_expired_uploads(c, now))
+    }
+
+    async fn create_submission(&self, submission: rm_store::NewSubmission) -> Result<Seq> {
+        write!(self, |c| ops::create_submission(c, submission))
+    }
+
+    async fn submission(
+        &self,
+        account: AccountId,
+        id: Seq,
+    ) -> Result<Option<rm_store::Submission>> {
+        read!(self, |c| ops::submission(c, account, id))
+    }
+
+    async fn submissions(&self, account: AccountId) -> Result<Vec<rm_store::Submission>> {
+        read!(self, |c| ops::submissions(c, account))
+    }
 }
 
 #[cfg(test)]

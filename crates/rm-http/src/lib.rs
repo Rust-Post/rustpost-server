@@ -52,6 +52,8 @@ pub struct Config {
     pub session_lifetime: Duration,
     /// Largest JMAP request body accepted.
     pub max_request_size: usize,
+    /// Largest upload accepted.
+    pub max_upload_size: u64,
     pub max_connections: usize,
     pub limiter: Arc<dyn LoginLimiter>,
 }
@@ -65,6 +67,7 @@ impl Config {
             session_idle: Duration::from_secs(12 * 3600),
             session_lifetime: Duration::from_secs(7 * 24 * 3600),
             max_request_size: 10 * 1024 * 1024,
+            max_upload_size: rm_jmap::MAX_SIZE_UPLOAD,
             max_connections: 4096,
             limiter: Arc::new(MemoryLimiter::new(LoginLimits::default())),
         }
@@ -96,6 +99,7 @@ pub(crate) struct Inner {
     pub session_idle: Duration,
     pub session_lifetime: Duration,
     pub max_request_size: usize,
+    pub max_upload_size: u64,
     pub limiter: Arc<dyn LoginLimiter>,
 }
 
@@ -120,6 +124,7 @@ impl App {
                 session_idle: config.session_idle,
                 session_lifetime: config.session_lifetime,
                 max_request_size: config.max_request_size,
+                max_upload_size: config.max_upload_size,
                 limiter: config.limiter.clone(),
             }),
         })
@@ -246,6 +251,20 @@ pub async fn expire_sessions(mail: Mail, config: Config, every: Duration) -> any
             Ok(0) => {}
             Ok(removed) => tracing::info!(removed, "expired web sessions deleted"),
             Err(error) => tracing::warn!(%error, "could not delete expired web sessions"),
+        }
+    }
+}
+
+/// Deletes uploads that expired without an email built from them, every
+/// `every`. Like session cleanup, any node may run it.
+pub async fn expire_uploads(mail: Mail, every: Duration) -> anyhow::Result<()> {
+    let mut tick = tokio::time::interval(every);
+    loop {
+        tick.tick().await;
+        match mail.purge_uploads().await {
+            Ok(0) => {}
+            Ok(removed) => tracing::info!(removed, "expired uploads deleted"),
+            Err(error) => tracing::warn!(%error, "could not delete expired uploads"),
         }
     }
 }

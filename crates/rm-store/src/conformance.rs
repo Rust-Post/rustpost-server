@@ -76,6 +76,10 @@ where
     web_session_purge_expired(make().await).await;
     email_record_lists_its_mailboxes(make().await).await;
     state_follows_the_change_log(make().await).await;
+    uploads_belong_to_their_account_until_they_expire(make().await).await;
+    expired_uploads_are_purged_unless_an_email_keeps_them(make().await).await;
+    identities_list_every_address_with_its_settings(make().await).await;
+    submissions_round_trip(make().await).await;
 }
 
 async fn lookups_ignore_case(store: Arc<dyn Store>) {
@@ -552,4 +556,200 @@ async fn state_follows_the_change_log(store: Arc<dyn Store>) {
         store.state(account.id, "email").await.unwrap(),
         changed[0].modseq
     );
+}
+
+/// A hash no other check uses, even on a shared database.
+fn unique_hash() -> BlobHash {
+    BlobHash(format!("{:0>64}", uuid::Uuid::now_v7().simple()))
+}
+
+fn upload(account: &Account, hash: &BlobHash, expires_at: i64) -> crate::NewUpload {
+    crate::NewUpload {
+        org_id: account.org_id,
+        account_id: account.id,
+        blob_hash: hash.clone(),
+        media_type: "image/png".into(),
+        size: 42,
+        created_at: 1_000,
+        expires_at,
+    }
+}
+
+async fn uploads_belong_to_their_account_until_they_expire(store: Arc<dyn Store>) {
+    let (account, _) = fixture(&*store).await;
+    let (other, _) = fixture(&*store).await;
+    let hash = unique_hash();
+    store
+        .create_upload(upload(&account, &hash, 2_000))
+        .await
+        .unwrap();
+    let found = store
+        .upload(account.id, &hash, 1_500)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (found.media_type.as_str(), found.size, found.expires_at),
+        ("image/png", 42, 2_000)
+    );
+    assert_eq!(found.email_id, None);
+    assert!(
+        store
+            .upload(other.id, &hash, 1_500)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .upload(account.id, &hash, 2_000)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Uploading the same bytes again renews the row instead of failing.
+    let mut again = upload(&account, &hash, 3_000);
+    again.media_type = "image/x-png".into();
+    store.create_upload(again).await.unwrap();
+    let found = store
+        .upload(account.id, &hash, 2_500)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (found.media_type.as_str(), found.expires_at),
+        ("image/x-png", 3_000)
+    );
+}
+
+async fn expired_uploads_are_purged_unless_an_email_keeps_them(store: Arc<dyn Store>) {
+    let (account, inbox) = fixture(&*store).await;
+    let (loose, kept, dropped) = (unique_hash(), unique_hash(), unique_hash());
+    for hash in [&loose, &kept, &dropped] {
+        store
+            .create_upload(upload(&account, hash, 100))
+            .await
+            .unwrap();
+    }
+    let d = store.deliver(email(&account, inbox.id, "k")).await.unwrap();
+    store
+        .reference_upload(account.id, &kept, d.email_id)
+        .await
+        .unwrap();
+    // The email named here does not exist (any more).
+    store
+        .reference_upload(account.id, &dropped, 999_999)
+        .await
+        .unwrap();
+    // Not expired yet: nothing of ours goes.
+    store.delete_expired_uploads(50).await.unwrap();
+    assert!(
+        store
+            .upload(account.id, &loose, 50)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    let removed = store.delete_expired_uploads(200).await.unwrap();
+    // Other checks may share the database, so only a lower bound holds.
+    assert!(removed >= 2, "removed {removed}");
+    assert!(
+        store
+            .upload(account.id, &loose, 200)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .upload(account.id, &dropped, 200)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let found = store.upload(account.id, &kept, 200).await.unwrap().unwrap();
+    assert_eq!(found.email_id, Some(d.email_id));
+    // Purged bytes are left for collection, referenced by nothing.
+    assert_eq!(store.blob_refs(account.org_id, &loose).await.unwrap(), 0);
+}
+
+async fn identities_list_every_address_with_its_settings(store: Arc<dyn Store>) {
+    let (account, _) = fixture(&*store).await;
+    let domain = account.login.split_once('@').unwrap().1.to_owned();
+    let alias = format!("alias@{domain}");
+    store.add_address(account.id, &alias).await.unwrap();
+    let before = store.state(account.id, "identity").await.unwrap();
+
+    let list = store.identities(account.id).await.unwrap();
+    let mut addresses: Vec<&str> = list.iter().map(|i| i.address.as_str()).collect();
+    addresses.sort_unstable();
+    let mut expected = vec![alias.as_str(), account.login.as_str()];
+    expected.sort_unstable();
+    assert_eq!(addresses, expected);
+    assert!(
+        list.iter()
+            .all(|i| i.name.is_none() && i.text_signature.is_empty())
+    );
+
+    let saved = crate::IdentityRecord {
+        address: alias.to_uppercase(),
+        name: Some("Ana Ruiz".into()),
+        text_signature: "-- \nAna".into(),
+        html_signature: "<p>Ana</p>".into(),
+    };
+    store.set_identity(account.id, saved.clone()).await.unwrap();
+    store.set_identity(account.id, saved).await.unwrap();
+    let list = store.identities(account.id).await.unwrap();
+    let alias_row = list.iter().find(|i| i.address == alias).unwrap();
+    assert_eq!(alias_row.name.as_deref(), Some("Ana Ruiz"));
+    assert_eq!(alias_row.text_signature, "-- \nAna");
+    assert_eq!(alias_row.html_signature, "<p>Ana</p>");
+    let primary = list.iter().find(|i| i.address == account.login).unwrap();
+    assert_eq!(primary.name, None);
+    assert!(store.state(account.id, "identity").await.unwrap() > before);
+
+    let (other, _) = fixture(&*store).await;
+    let foreign = crate::IdentityRecord {
+        address: alias.clone(),
+        ..Default::default()
+    };
+    assert!(matches!(
+        store.set_identity(other.id, foreign).await,
+        Err(StoreError::NotFound(_))
+    ));
+}
+
+async fn submissions_round_trip(store: Arc<dyn Store>) {
+    let (account, inbox) = fixture(&*store).await;
+    let d = store.deliver(email(&account, inbox.id, "s")).await.unwrap();
+    let new = |send_at| crate::NewSubmission {
+        account_id: account.id,
+        email_id: d.email_id,
+        identity: account.login.clone(),
+        envelope: "{\"mailFrom\":{}}".into(),
+        send_at,
+        delivery: "{}".into(),
+        outbound_id: "q-1".into(),
+    };
+    let first = store.create_submission(new(10)).await.unwrap();
+    let second = store.create_submission(new(20)).await.unwrap();
+    assert!(second > first);
+    assert_eq!(store.state(account.id, "submission").await.unwrap(), second);
+
+    let found = store.submission(account.id, first).await.unwrap().unwrap();
+    assert_eq!(found.id, first);
+    assert_eq!(found.email_id, d.email_id);
+    assert_eq!(found.envelope, "{\"mailFrom\":{}}");
+    assert_eq!((found.send_at, found.outbound_id.as_str()), (10, "q-1"));
+    let all = store.submissions(account.id).await.unwrap();
+    assert_eq!(
+        all.iter().map(|s| s.id).collect::<Vec<_>>(),
+        [first, second]
+    );
+
+    let (other, _) = fixture(&*store).await;
+    assert!(store.submission(other.id, first).await.unwrap().is_none());
+    assert!(store.submissions(other.id).await.unwrap().is_empty());
 }
