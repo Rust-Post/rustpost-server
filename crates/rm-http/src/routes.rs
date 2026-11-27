@@ -390,7 +390,11 @@ pub(crate) fn disposition(name: &str) -> String {
 }
 
 async fn fallback(State(app): State<App>, method: Method, uri: Uri) -> Response {
-    files::serve(app.inner.web_root.as_deref(), &method, &uri).await
+    let roots = files::Roots {
+        web: app.inner.web_root.as_deref(),
+        admin: app.inner.admin_root.as_deref(),
+    };
+    files::serve(roots, &method, &uri).await
 }
 
 #[cfg(test)]

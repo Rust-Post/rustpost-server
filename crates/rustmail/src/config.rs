@@ -61,6 +61,8 @@ pub struct HttpConfig {
     pub listen: String,
     /// The webmail build (the directory with `index.html`).
     pub web_root: Option<PathBuf>,
+    /// The admin console build, served under `/admin/`.
+    pub admin_root: Option<PathBuf>,
     /// Serves plain HTTP when there is no [tls]. For local development
     /// only: passwords and session cookies would cross the network in clear.
     #[serde(default)]
@@ -90,6 +92,10 @@ mod tests {
         let http = config.http.unwrap();
         assert_eq!(http.listen, "0.0.0.0:443");
         assert!(!http.allow_insecure_http);
+        assert_eq!(
+            http.admin_root.unwrap(),
+            Path::new("/usr/share/rustmail/admin")
+        );
     }
 
     #[test]
@@ -98,6 +104,7 @@ mod tests {
         let http = config.http.unwrap();
         assert_eq!(http.listen, "0.0.0.0:1443");
         assert_eq!(http.web_root.unwrap(), Path::new("/srv/webmail"));
+        assert_eq!(http.admin_root.unwrap(), Path::new("/srv/admin"));
     }
 
     #[test]

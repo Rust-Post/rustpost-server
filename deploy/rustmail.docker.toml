@@ -21,7 +21,9 @@ listen = "0.0.0.0:2525"
 listen = "0.0.0.0:1143"
 tls_listen = "0.0.0.0:1993"
 
-# The webmail build is mounted from ./webmail by compose.
+# The webmail and admin console builds are mounted from ./webmail and
+# ./admin by compose.
 [http]
 listen = "0.0.0.0:1443"
 web_root = "/srv/webmail"
+admin_root = "/srv/admin"

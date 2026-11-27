@@ -1,7 +1,10 @@
 //! Behaviour every `Store` backend must have. Each backend crate runs this
 //! whole suite, so SQLite and PostgreSQL cannot silently diverge.
 
-use crate::{Account, FlagChange, FlagOp, Mailbox, NewEmail, Store, StoreError};
+use crate::{
+    Account, AccountUpdate, FlagChange, FlagOp, Grant, ListQuery, Mailbox, NewAccount, NewEmail,
+    Store, StoreError,
+};
 use rm_core::{BlobHash, MailboxId, flags};
 use std::sync::Arc;
 
@@ -80,6 +83,16 @@ where
     expired_uploads_are_purged_unless_an_email_keeps_them(make().await).await;
     identities_list_every_address_with_its_settings(make().await).await;
     submissions_round_trip(make().await).await;
+    admin_domains_count_and_delete(make().await).await;
+    admin_accounts_page_and_search(make().await).await;
+    admin_account_info_and_update(make().await).await;
+    admin_password_change_and_disable_end_sessions(make().await).await;
+    admin_delete_account_removes_everything(make().await).await;
+    admin_aliases_list_and_primary_is_protected(make().await).await;
+    admin_record_login_refuses_disabled(make().await).await;
+    admin_totals_by_domain(make().await).await;
+    admin_last_server_admin_is_kept(make().await).await;
+    deleting_an_account_removes_its_compose_data(make().await).await;
 }
 
 async fn lookups_ignore_case(store: Arc<dyn Store>) {
@@ -752,4 +765,647 @@ async fn submissions_round_trip(store: Arc<dyn Store>) {
     let (other, _) = fixture(&*store).await;
     assert!(store.submission(other.id, first).await.unwrap().is_none());
     assert!(store.submissions(other.id).await.unwrap().is_empty());
+}
+
+// Administration. PostgreSQL shares one database between checks, so these
+// work inside domains of their own.
+
+fn unique_domain() -> String {
+    format!("{}.test", uuid::Uuid::now_v7().simple())
+}
+
+fn new_account(org: rm_core::OrgId, address: &str, grants: Vec<Grant>) -> NewAccount {
+    NewAccount {
+        org,
+        address: address.into(),
+        display_name: address.split('@').next().unwrap_or("").into(),
+        password_hash: "hash".into(),
+        quota_bytes: None,
+        grants,
+    }
+}
+
+fn in_domain(domain: &str) -> ListQuery {
+    ListQuery {
+        domains: Some(vec![domain.to_owned()]),
+        limit: 50,
+        ..ListQuery::default()
+    }
+}
+
+async fn admin_domains_count_and_delete(store: Arc<dyn Store>) {
+    let name = unique_domain();
+    let created = store.create_domain(&name.to_uppercase()).await.unwrap();
+    assert_eq!(created.name, name);
+    assert_eq!((created.users, created.aliases), (0, 0));
+    assert!(created.created_at > 0);
+    assert_eq!(
+        store.org_of_domain(&name).await.unwrap(),
+        Some(created.org_id)
+    );
+    let again = store.create_domain(&name).await;
+    assert!(matches!(again, Err(StoreError::Conflict(_))), "{again:?}");
+
+    // A login in a domain whose name ends like this one must not count.
+    let lookalike = format!("x{name}");
+    let other = store.create_domain(&lookalike).await.unwrap();
+    store
+        .create_account_with(new_account(other.org_id, &format!("a@{lookalike}"), vec![]))
+        .await
+        .unwrap();
+
+    let ana = store
+        .create_account_with(new_account(created.org_id, &format!("ana@{name}"), vec![]))
+        .await
+        .unwrap();
+    store
+        .add_address(ana.id, &format!("sales@{name}"))
+        .await
+        .unwrap();
+    store
+        .add_address(ana.id, &format!("ana@{lookalike}"))
+        .await
+        .unwrap();
+    let info = store.domain_info(&name).await.unwrap().unwrap();
+    assert_eq!((info.users, info.aliases), (1, 1));
+
+    // Both names contain these random digits, and nothing else does.
+    let page = store
+        .list_domains(ListQuery {
+            q: Some(name[20..32].to_uppercase()),
+            limit: 10,
+            ..ListQuery::default()
+        })
+        .await
+        .unwrap();
+    let names: Vec<_> = page.items.iter().map(|d| d.name.as_str()).collect();
+    assert_eq!(names, [name.as_str(), lookalike.as_str()]);
+    assert_eq!(page.total, 2);
+    let only = store
+        .list_domains(ListQuery {
+            domains: Some(vec![lookalike.clone()]),
+            limit: 10,
+            ..ListQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(only.items.len(), 1);
+    assert_eq!((only.items[0].users, only.items[0].aliases), (1, 1));
+
+    let busy = store.delete_domain(&name).await;
+    assert!(
+        matches!(
+            busy,
+            Err(StoreError::Conflict(crate::CONFLICT_DOMAIN_NOT_EMPTY))
+        ),
+        "{busy:?}"
+    );
+    let empty = unique_domain();
+    store.create_domain(&empty).await.unwrap();
+    store
+        .update_account(
+            ana.id,
+            AccountUpdate {
+                grants: Some(vec![Grant::domain_admin(&empty)]),
+                ..AccountUpdate::default()
+            },
+        )
+        .await
+        .unwrap();
+    store.delete_domain(&empty).await.unwrap();
+    assert!(store.domain_info(&empty).await.unwrap().is_none());
+    assert!(store.grants(ana.id).await.unwrap().is_empty());
+    let gone = store.delete_domain(&empty).await;
+    assert!(matches!(gone, Err(StoreError::NotFound(_))), "{gone:?}");
+}
+
+async fn admin_accounts_page_and_search(store: Arc<dyn Store>) {
+    let domain = store.create_domain(&unique_domain()).await.unwrap();
+    for local in ["carla", "ana", "bea", "dora", "eva"] {
+        let mut new = new_account(domain.org_id, &format!("{local}@{}", domain.name), vec![]);
+        new.display_name = format!("{} Zapata", local.to_uppercase());
+        store.create_account_with(new).await.unwrap();
+    }
+
+    let mut query = in_domain(&domain.name);
+    query.limit = 2;
+    let mut seen = Vec::new();
+    let mut pages = 0;
+    loop {
+        let page = store.list_accounts(query.clone()).await.unwrap();
+        assert_eq!(page.total, 5);
+        pages += 1;
+        seen.extend(page.items.iter().map(|i| i.account.login.clone()));
+        match page.next {
+            Some(next) => query.after = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(pages, 3);
+    let locals: Vec<_> = seen.iter().map(|l| l.split('@').next().unwrap()).collect();
+    assert_eq!(locals, ["ana", "bea", "carla", "dora", "eva"]);
+
+    // Case-insensitive, on the login and on the display name.
+    let mut query = in_domain(&domain.name);
+    query.q = Some("DOR".into());
+    let page = store.list_accounts(query.clone()).await.unwrap();
+    assert_eq!(page.total, 1);
+    assert!(page.items[0].account.login.starts_with("dora@"));
+    query.q = Some("zapata".into());
+    assert_eq!(store.list_accounts(query.clone()).await.unwrap().total, 5);
+    // LIKE wildcards match only themselves.
+    query.q = Some("%".into());
+    assert_eq!(store.list_accounts(query.clone()).await.unwrap().total, 0);
+    query.q = Some("_".into());
+    assert_eq!(store.list_accounts(query).await.unwrap().total, 0);
+
+    let none = store
+        .list_accounts(ListQuery {
+            domains: Some(vec![]),
+            limit: 10,
+            ..ListQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!((none.items.len(), none.total), (0, 0));
+}
+
+async fn admin_account_info_and_update(store: Arc<dyn Store>) {
+    let domain = store.create_domain(&unique_domain()).await.unwrap();
+    let mut new = new_account(
+        domain.org_id,
+        &format!("Ana@{}", domain.name),
+        vec![Grant::domain_admin(&domain.name)],
+    );
+    new.quota_bytes = Some(1_000_000);
+    let account = store.create_account_with(new).await.unwrap();
+    assert_eq!(
+        store
+            .credential(account.id, "password")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("hash")
+    );
+    for local in ["b", "a"] {
+        store
+            .add_address(account.id, &format!("{local}@{}", domain.name))
+            .await
+            .unwrap();
+    }
+    let inbox = store
+        .mailbox_by_name(account.id, "INBOX")
+        .await
+        .unwrap()
+        .unwrap();
+    store.deliver(email(&account, inbox.id, "a")).await.unwrap();
+
+    let info = store.account_info(account.id).await.unwrap().unwrap();
+    assert_eq!(info.account, account);
+    assert!(!info.disabled);
+    assert_eq!(info.quota_bytes, Some(1_000_000));
+    assert_eq!(info.used_bytes, 100);
+    assert_eq!(
+        info.aliases,
+        [format!("a@{}", domain.name), format!("b@{}", domain.name)]
+    );
+    assert_eq!(info.grants, [Grant::domain_admin(&domain.name)]);
+    assert!(info.created_at > 0);
+    assert_eq!(info.last_login_at, None);
+
+    store
+        .update_account(
+            account.id,
+            AccountUpdate {
+                display_name: Some("Ana María".into()),
+                disabled: Some(true),
+                quota_bytes: Some(None),
+                grants: Some(vec![]),
+                ..AccountUpdate::default()
+            },
+        )
+        .await
+        .unwrap();
+    let info = store.account_info(account.id).await.unwrap().unwrap();
+    assert_eq!(info.account.display_name, "Ana María");
+    assert!(info.disabled);
+    assert_eq!(info.quota_bytes, None);
+    assert!(info.grants.is_empty());
+    // Fields left out stay as they are.
+    store
+        .update_account(account.id, AccountUpdate::default())
+        .await
+        .unwrap();
+    let same = store.account_info(account.id).await.unwrap().unwrap();
+    assert_eq!(same, info);
+
+    let listed = store.list_accounts(in_domain(&domain.name)).await.unwrap();
+    assert_eq!(listed.items, [info]);
+
+    let missing = rm_core::AccountId::generate();
+    assert!(store.account_info(missing).await.unwrap().is_none());
+    let result = store
+        .update_account(missing, AccountUpdate::default())
+        .await;
+    assert!(matches!(result, Err(StoreError::NotFound(_))), "{result:?}");
+}
+
+async fn admin_password_change_and_disable_end_sessions(store: Arc<dyn Store>) {
+    let (account, _) = fixture(&*store).await;
+    let (kept, other) = (token_hash(), token_hash());
+    for hash in [&kept, &other] {
+        store
+            .create_web_session(hash, account.id, 1_000, 1_000 + DAY)
+            .await
+            .unwrap();
+    }
+    store
+        .update_account(
+            account.id,
+            AccountUpdate {
+                password_hash: Some("new".into()),
+                keep_session: Some(kept.clone()),
+                ..AccountUpdate::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .credential(account.id, "password")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("new")
+    );
+    assert!(store.web_session(&kept, 1_001, 0).await.unwrap().is_some());
+    assert!(store.web_session(&other, 1_001, 0).await.unwrap().is_none());
+
+    // Disabling ends every session, the kept one too.
+    store
+        .update_account(
+            account.id,
+            AccountUpdate {
+                disabled: Some(true),
+                keep_session: Some(kept.clone()),
+                ..AccountUpdate::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(store.web_session(&kept, 1_001, 0).await.unwrap().is_none());
+    // A session opened by a login that raced with disabling is dead too.
+    let late = token_hash();
+    store
+        .create_web_session(&late, account.id, 1_000, 1_000 + DAY)
+        .await
+        .unwrap();
+    assert!(store.web_session(&late, 1_001, 0).await.unwrap().is_none());
+}
+
+async fn admin_delete_account_removes_everything(store: Arc<dyn Store>) {
+    let (account, inbox) = fixture(&*store).await;
+    let (_, domain) = account.login.rsplit_once('@').unwrap();
+    let domain = domain.to_owned();
+    let colleague = store
+        .create_account_with(new_account(
+            account.org_id,
+            &format!("eva@{domain}"),
+            vec![],
+        ))
+        .await
+        .unwrap();
+    let colleague_inbox = store
+        .mailbox_by_name(colleague.id, "INBOX")
+        .await
+        .unwrap()
+        .unwrap();
+    // One blob twice here and once in the colleague's account.
+    for tag in ["shared", "shared", "own"] {
+        store.deliver(email(&account, inbox.id, tag)).await.unwrap();
+    }
+    store
+        .deliver(email(&colleague, colleague_inbox.id, "shared"))
+        .await
+        .unwrap();
+    store
+        .add_address(account.id, &format!("sales@{domain}"))
+        .await
+        .unwrap();
+    store
+        .create_web_session(&token_hash(), account.id, 1_000, 1_000 + DAY)
+        .await
+        .unwrap();
+    store
+        .set_credential(account.id, "password", "x")
+        .await
+        .unwrap();
+    store
+        .update_account(
+            account.id,
+            AccountUpdate {
+                grants: Some(vec![Grant::domain_admin(&domain)]),
+                ..AccountUpdate::default()
+            },
+        )
+        .await
+        .unwrap();
+    let shared = email(&account, inbox.id, "shared").blob_hash;
+    let own = email(&account, inbox.id, "own").blob_hash;
+    assert_eq!(store.blob_refs(account.org_id, &shared).await.unwrap(), 3);
+
+    store.delete_account(account.id).await.unwrap();
+    assert!(store.account_info(account.id).await.unwrap().is_none());
+    assert!(
+        store
+            .account_by_login(&account.login)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .account_by_address(&format!("sales@{domain}"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(store.mailboxes(account.id).await.unwrap().is_empty());
+    assert!(store.grants(account.id).await.unwrap().is_empty());
+    assert!(
+        store
+            .credential(account.id, "password")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(store.blob_refs(account.org_id, &shared).await.unwrap(), 1);
+    assert_eq!(store.blob_refs(account.org_id, &own).await.unwrap(), 0);
+    assert_eq!(
+        store
+            .messages(colleague.id, colleague_inbox.id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    let info = store.domain_info(&domain).await.unwrap().unwrap();
+    assert_eq!((info.users, info.aliases), (1, 0));
+
+    let again = store.delete_account(account.id).await;
+    assert!(matches!(again, Err(StoreError::NotFound(_))), "{again:?}");
+}
+
+async fn admin_aliases_list_and_primary_is_protected(store: Arc<dyn Store>) {
+    let domain = store.create_domain(&unique_domain()).await.unwrap();
+    let ana = store
+        .create_account_with(new_account(
+            domain.org_id,
+            &format!("ana@{}", domain.name),
+            vec![],
+        ))
+        .await
+        .unwrap();
+    for local in ["sales", "info", "help"] {
+        store
+            .add_address(ana.id, &format!("{local}@{}", domain.name))
+            .await
+            .unwrap();
+    }
+    let taken = store
+        .add_address(ana.id, &format!("INFO@{}", domain.name))
+        .await;
+    assert!(matches!(taken, Err(StoreError::Conflict(_))), "{taken:?}");
+
+    let mut query = in_domain(&domain.name);
+    query.limit = 2;
+    let first = store.list_aliases(query.clone()).await.unwrap();
+    assert_eq!(first.total, 3);
+    let addresses: Vec<_> = first.items.iter().map(|a| a.address.clone()).collect();
+    assert_eq!(
+        addresses,
+        [
+            format!("help@{}", domain.name),
+            format!("info@{}", domain.name)
+        ]
+    );
+    assert_eq!(first.items[0].account_id, ana.id);
+    assert_eq!(first.items[0].account_login, ana.login);
+    query.after = first.next;
+    let second = store.list_aliases(query).await.unwrap();
+    assert_eq!(second.items.len(), 1);
+    assert_eq!(second.next, None);
+
+    let mut query = in_domain(&domain.name);
+    query.q = Some("SAL".into());
+    assert_eq!(store.list_aliases(query.clone()).await.unwrap().total, 1);
+    // The owner's login finds all of its aliases, but never the login.
+    query.q = Some("ana@".into());
+    assert_eq!(store.list_aliases(query).await.unwrap().total, 3);
+
+    let primary = store.delete_alias(&ana.login).await;
+    assert!(
+        matches!(
+            primary,
+            Err(StoreError::Conflict(crate::CONFLICT_PRIMARY_ADDRESS))
+        ),
+        "{primary:?}"
+    );
+    store
+        .delete_alias(&format!("SALES@{}", domain.name))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.account_info(ana.id).await.unwrap().unwrap().aliases,
+        [
+            format!("help@{}", domain.name),
+            format!("info@{}", domain.name)
+        ]
+    );
+    let missing = store.delete_alias(&format!("sales@{}", domain.name)).await;
+    assert!(
+        matches!(missing, Err(StoreError::NotFound(_))),
+        "{missing:?}"
+    );
+}
+
+async fn admin_record_login_refuses_disabled(store: Arc<dyn Store>) {
+    let (account, _) = fixture(&*store).await;
+    let last_login = |store: Arc<dyn Store>| async move {
+        let info = store.account_info(account.id).await.unwrap().unwrap();
+        info.last_login_at
+    };
+    assert!(store.record_login(account.id, 5_000).await.unwrap());
+    assert_eq!(last_login(store.clone()).await, Some(5_000));
+    // Within the touch interval nothing is written.
+    assert!(store.record_login(account.id, 5_010).await.unwrap());
+    assert_eq!(last_login(store.clone()).await, Some(5_000));
+    let later = 5_000 + crate::LOGIN_TOUCH_SECS;
+    assert!(store.record_login(account.id, later).await.unwrap());
+    assert_eq!(last_login(store.clone()).await, Some(later));
+
+    store
+        .update_account(
+            account.id,
+            AccountUpdate {
+                disabled: Some(true),
+                ..AccountUpdate::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!store.record_login(account.id, later + 1_000).await.unwrap());
+    assert_eq!(last_login(store.clone()).await, Some(later));
+    let unknown = rm_core::AccountId::generate();
+    assert!(!store.record_login(unknown, 1).await.unwrap());
+}
+
+async fn admin_totals_by_domain(store: Arc<dyn Store>) {
+    let (account, inbox) = fixture(&*store).await;
+    let (_, domain) = account.login.rsplit_once('@').unwrap();
+    store.deliver(email(&account, inbox.id, "a")).await.unwrap();
+    store.deliver(email(&account, inbox.id, "b")).await.unwrap();
+    let (other, _) = fixture(&*store).await;
+    let (_, other_domain) = other.login.rsplit_once('@').unwrap();
+
+    let totals = store
+        .totals(Some(vec![domain.to_owned(), other_domain.to_owned()]))
+        .await
+        .unwrap();
+    assert_eq!(
+        totals,
+        crate::Totals {
+            domains: 2,
+            users: 2,
+            messages: 2,
+            storage_bytes: 200,
+        }
+    );
+    let none = store.totals(Some(vec![])).await.unwrap();
+    assert_eq!(none, crate::Totals::default());
+    let all = store.totals(None).await.unwrap();
+    assert!(all.domains >= 2 && all.users >= 2 && all.messages >= 2);
+    assert!(all.storage_bytes >= 200);
+}
+
+/// The strict part needs a database without other server admins, which
+/// SQLite always is and a fresh PostgreSQL database is on its first run.
+async fn admin_last_server_admin_is_kept(store: Arc<dyn Store>) {
+    let domain = store.create_domain(&unique_domain()).await.unwrap();
+    let create = |local: &str| {
+        let store = store.clone();
+        let new = new_account(
+            domain.org_id,
+            &format!("{local}@{}", domain.name),
+            vec![Grant::server_admin()],
+        );
+        async move { store.create_account_with(new).await.unwrap() }
+    };
+    let revoke = || AccountUpdate {
+        grants: Some(vec![]),
+        ..AccountUpdate::default()
+    };
+    let disable = || AccountUpdate {
+        disabled: Some(true),
+        ..AccountUpdate::default()
+    };
+    let is_last = |result: crate::Result<()>| {
+        matches!(
+            result,
+            Err(StoreError::Conflict(crate::CONFLICT_LAST_SERVER_ADMIN))
+        )
+    };
+
+    let ana = create("ana").await;
+    if !is_last(store.update_account(ana.id, revoke()).await) {
+        eprintln!("another server_admin exists; skipping the strict checks");
+        return;
+    }
+    let bea = create("bea").await;
+    store.update_account(ana.id, revoke()).await.unwrap();
+    assert!(is_last(store.update_account(bea.id, revoke()).await));
+    assert!(is_last(store.update_account(bea.id, disable()).await));
+    assert!(is_last(store.delete_account(bea.id).await));
+    // A refused change leaves nothing behind.
+    let info = store.account_info(bea.id).await.unwrap().unwrap();
+    assert!(!info.disabled);
+    assert_eq!(info.grants, [Grant::server_admin()]);
+
+    // A disabled admin does not count.
+    store
+        .update_account(
+            ana.id,
+            AccountUpdate {
+                grants: Some(vec![Grant::server_admin()]),
+                disabled: Some(true),
+                ..AccountUpdate::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(is_last(store.update_account(bea.id, revoke()).await));
+    store.delete_account(ana.id).await.unwrap();
+    let carla = create("carla").await;
+    store.delete_account(bea.id).await.unwrap();
+    assert!(is_last(store.update_account(carla.id, disable()).await));
+}
+
+/// Uploads, identities and submissions point at the account, so deleting
+/// it must take them along instead of failing on their foreign keys.
+async fn deleting_an_account_removes_its_compose_data(store: Arc<dyn Store>) {
+    let (account, inbox) = fixture(&*store).await;
+    let d = store.deliver(email(&account, inbox.id, "c")).await.unwrap();
+    let hash = unique_hash();
+    store
+        .create_upload(crate::NewUpload {
+            org_id: account.org_id,
+            account_id: account.id,
+            blob_hash: hash.clone(),
+            media_type: "text/plain".into(),
+            size: 3,
+            created_at: 100,
+            expires_at: 200,
+        })
+        .await
+        .unwrap();
+    store
+        .set_identity(
+            account.id,
+            crate::IdentityRecord {
+                address: account.login.clone(),
+                name: Some("Ana".into()),
+                text_signature: "--".into(),
+                html_signature: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .create_submission(crate::NewSubmission {
+            account_id: account.id,
+            email_id: d.email_id,
+            identity: account.login.clone(),
+            envelope: "{}".into(),
+            send_at: 100,
+            delivery: "{}".into(),
+            outbound_id: "o1".into(),
+        })
+        .await
+        .unwrap();
+
+    store.delete_account(account.id).await.unwrap();
+    assert!(
+        store
+            .account_by_login(&account.login)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .upload(account.id, &hash, 150)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }

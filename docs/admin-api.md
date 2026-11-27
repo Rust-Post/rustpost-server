@@ -109,3 +109,32 @@ The console is a separate single-page app served under `/admin/` from the
 server's `admin_root` directory, with the same CSP, nonce replacement and
 caching rules as the webmail (`/admin/assets/*` immutable, other paths fall
 back to `/admin/index.html`). It is built with Vite `base: "/admin/"`.
+
+## Details the server settles
+
+These follow from the rules above; the OpenAPI document states them too.
+
+- `GET /api/admin/openapi.json` needs no session.
+- Validation codes beyond the ones listed: `value.required` (missing or
+  blank), `value.invalid` (wrong type, too long, a bad `limit`, `cursor` or
+  `q`), `grant.invalid` (unknown role, or a scope that does not fit it),
+  `domain.unknown` on `grants` (a domain_admin scope that does not exist) and
+  `user.unknown` on `userId`. Nested fields are named like `grants[0].role`.
+  A body that is not a JSON object is 400 `request.invalid`, without
+  `errors`.
+- `POST /api/admin/aliases` answers 201 with the alias
+  (`{ "address", "userId", "userAddress" }`).
+- An unknown id, domain or alias is 404 `not_found`; one outside the caller's
+  domains is 403 `admin.forbidden`.
+- `limit` above 500 counts as 500; `0` or a non-number is 422.
+- A domain admin cannot change or delete a user who holds `server_admin` or
+  `domain_admin` of a domain they do not manage, and cannot give aliases to
+  users outside their domains. Grants they send back unchanged in a `PATCH`
+  are not a change.
+- `admin.last_server_admin` (409) also answers disabling or deleting
+  yourself while you hold `server_admin`, and any change that would leave
+  the server without an enabled `server_admin`.
+- Users and domains that existed before this API show the upgrade time as
+  `createdAt`.
+- Disabling a user ends their web sessions at once; IMAP connections that
+  are already logged in stay open until they close.

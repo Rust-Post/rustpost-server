@@ -1,6 +1,8 @@
-//! HTTPS for the webmail: its static files, login sessions and the JMAP
-//! transport. JMAP semantics live in `rm-jmap`; this crate owns everything
-//! the browser touches directly: cookies, CSRF, headers and paths.
+//! HTTPS for the webmail and the admin console: their static files, login
+//! sessions, the JMAP transport and the admin API. JMAP semantics live in
+//! `rm-jmap` and admin semantics in `rm-admin-api`; this crate owns
+//! everything the browser touches directly: cookies, CSRF, headers and
+//! paths.
 //!
 //! The browser never holds a token it can read. Sessions are server-side
 //! rows keyed by the hash of an HttpOnly cookie (docs/web-api.md).
@@ -45,6 +47,10 @@ pub struct Config {
     pub tls: Option<TlsAcceptor>,
     /// The webmail build. Without it, `/` says the webmail is not installed.
     pub web_root: Option<PathBuf>,
+    /// The admin console build, served under `/admin/`.
+    pub admin_root: Option<PathBuf>,
+    /// The server's public name, which the admin API's DNS records use.
+    pub hostname: String,
     /// Serves plain HTTP with a cookie that lacks `Secure`. Only for local
     /// development: on a network this hands sessions to anyone listening.
     pub allow_insecure_http: bool,
@@ -63,6 +69,8 @@ impl Config {
         Self {
             tls: None,
             web_root: None,
+            admin_root: None,
+            hostname: "localhost".into(),
             allow_insecure_http: false,
             session_idle: Duration::from_secs(12 * 3600),
             session_lifetime: Duration::from_secs(7 * 24 * 3600),
@@ -81,9 +89,9 @@ impl Default for Config {
 }
 
 /// The client's address, attached to each request by the connection that
-/// carried it.
+/// carried it. Requests handed to [`router`] directly must carry one.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Peer(pub SocketAddr);
+pub struct Peer(pub SocketAddr);
 
 #[derive(Clone)]
 pub(crate) struct App {
@@ -96,6 +104,8 @@ pub(crate) struct Inner {
     pub secure: bool,
     /// Canonical, so a resolved file can be checked against it.
     pub web_root: Option<PathBuf>,
+    /// Canonical, like `web_root`.
+    pub admin_root: Option<PathBuf>,
     pub session_idle: Duration,
     pub session_lifetime: Duration,
     pub max_request_size: usize,
@@ -108,19 +118,22 @@ impl App {
         if config.tls.is_none() && !config.allow_insecure_http {
             bail!("the web server needs a [tls] section (or allow_insecure_http for development)");
         }
-        let web_root = config
-            .web_root
-            .as_ref()
-            .map(|root| {
-                std::fs::canonicalize(root)
-                    .with_context(|| format!("opening web_root {}", root.display()))
-            })
-            .transpose()?;
+        let canonical = |root: &Option<PathBuf>, name: &str| {
+            root.as_ref()
+                .map(|root| {
+                    std::fs::canonicalize(root)
+                        .with_context(|| format!("opening {name} {}", root.display()))
+                })
+                .transpose()
+        };
+        let web_root = canonical(&config.web_root, "web_root")?;
+        let admin_root = canonical(&config.admin_root, "admin_root")?;
         Ok(Self {
             mail,
             inner: Arc::new(Inner {
                 secure: config.tls.is_some(),
                 web_root,
+                admin_root,
                 session_idle: config.session_idle,
                 session_lifetime: config.session_lifetime,
                 max_request_size: config.max_request_size,
@@ -179,9 +192,14 @@ impl App {
     }
 }
 
-pub(crate) fn router(mail: Mail, config: &Config) -> anyhow::Result<Router> {
-    let app = App::new(mail, config)?;
+/// Every route, without a listener: what [`serve`] runs, for tests and
+/// embedding.
+pub fn router(mail: Mail, config: &Config) -> anyhow::Result<Router> {
+    let app = App::new(mail.clone(), config)?;
+    let admin = rm_admin_api::router(rm_admin_api::Admin::new(mail, &config.hostname))
+        .layer(middleware::from_fn_with_state(app.clone(), admin_session));
     Ok(routes::routes()
+        .nest("/api/admin", admin)
         .layer(middleware::from_fn_with_state(app.clone(), csrf))
         .layer(middleware::from_fn(common_headers))
         .with_state(app))
@@ -267,6 +285,24 @@ pub async fn expire_uploads(mail: Mail, every: Duration) -> anyhow::Result<()> {
             Err(error) => tracing::warn!(%error, "could not delete expired uploads"),
         }
     }
+}
+
+/// Hands the admin API the signed-in account, if any. The API itself
+/// answers 401 without one, so its error documents stay in one place.
+async fn admin_session(State(app): State<App>, mut request: Request, next: Next) -> Response {
+    if let Some(token) = app.session_token(request.headers()) {
+        match app.mail.web_session(&token, app.inner.session_idle).await {
+            Ok(Some(account)) => {
+                request.extensions_mut().insert(rm_admin_api::Caller {
+                    account,
+                    session_token: token,
+                });
+            }
+            Ok(None) => {}
+            Err(error) => return Problem::server_error(error).into_response(),
+        }
+    }
+    next.run(request).await
 }
 
 /// CSRF defence for every state-changing request: a custom header, which a
