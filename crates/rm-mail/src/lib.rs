@@ -2,8 +2,12 @@
 //! mail. Keeping every mutation here is what stops IMAP and JMAP from
 //! drifting apart.
 
+mod compose;
 mod submit;
 
+pub use compose::{Identity, UPLOAD_TTL};
+pub use rm_blob::BlobWriter;
+pub use rm_store::{NewSubmission, Submission, Upload};
 pub use submit::{SubmitEnvelope, Submitted};
 
 use base64::Engine;

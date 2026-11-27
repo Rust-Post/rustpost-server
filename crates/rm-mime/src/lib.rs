@@ -1,10 +1,15 @@
-//! Message parsing, wrapped so no other crate depends on `mail-parser`.
+//! Message parsing and building, wrapped so no other crate depends on
+//! `mail-parser` or knows MIME.
 //!
 //! [`parse`] produces [`MessageMeta`], the cached form of a message that both
 //! IMAP and JMAP read without touching the blob.
 
+mod build;
 mod decode;
 
+pub use build::{
+    Attachment, Body, Mailbox, Message, build, date_rfc5322, parse_rfc3339, remove_header,
+};
 pub use decode::{
     DecodedText, charset, date_rfc3339, decoded_size, html_to_text, message_ids, part_bytes,
     part_name, part_text, preview, references, timestamp_rfc3339,

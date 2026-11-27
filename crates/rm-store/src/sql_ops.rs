@@ -888,6 +888,282 @@ macro_rules! define_sql_ops {
                         .unwrap_or(0),
                 )
             }
+
+            pub async fn identities(
+                conn: &mut Conn,
+                account: AccountId,
+            ) -> Result<Vec<rm_store::IdentityRecord>> {
+                sqlx::query(
+                    "SELECT d.address, i.name, i.text_signature, i.html_signature \
+                     FROM address d LEFT JOIN mail_identity i \
+                     ON i.account_id = d.account_id AND i.address = d.address \
+                     WHERE d.account_id = $1 ORDER BY d.address",
+                )
+                .bind(account.to_string())
+                .fetch_all(&mut *conn)
+                .await
+                .map_err(map_err)?
+                .iter()
+                .map(|row| {
+                    let text: Option<String> = row.try_get("text_signature").map_err(map_err)?;
+                    let html: Option<String> = row.try_get("html_signature").map_err(map_err)?;
+                    Ok(rm_store::IdentityRecord {
+                        address: row.try_get("address").map_err(map_err)?,
+                        name: row.try_get("name").map_err(map_err)?,
+                        text_signature: text.unwrap_or_default(),
+                        html_signature: html.unwrap_or_default(),
+                    })
+                })
+                .collect()
+            }
+
+            pub async fn set_identity(
+                conn: &mut Conn,
+                account: AccountId,
+                identity: rm_store::IdentityRecord,
+            ) -> Result<()> {
+                let address = normalize_address(&identity.address);
+                let owned: Option<String> = sqlx::query_scalar(
+                    "SELECT address FROM address WHERE account_id = $1 AND address = $2",
+                )
+                .bind(account.to_string())
+                .bind(&address)
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(map_err)?;
+                if owned.is_none() {
+                    return Err(StoreError::NotFound("address"));
+                }
+                let seq = reserve(conn, account, 1).await?;
+                sqlx::query(
+                    "INSERT INTO mail_identity (account_id, address, name, text_signature, \
+                     html_signature) VALUES ($1, $2, $3, $4, $5) \
+                     ON CONFLICT (account_id, address) DO UPDATE \
+                     SET name = $3, text_signature = $4, html_signature = $5",
+                )
+                .bind(account.to_string())
+                .bind(&address)
+                .bind(identity.name)
+                .bind(identity.text_signature)
+                .bind(identity.html_signature)
+                .execute(&mut *conn)
+                .await
+                .map_err(map_err)?;
+                // Identities are addressed by address, so the log carries no
+                // object id; it only moves the state.
+                log_change(conn, account, seq, "identity", 0, "u").await
+            }
+
+            pub async fn create_upload(conn: &mut Conn, upload: rm_store::NewUpload) -> Result<()> {
+                sqlx::query(
+                    "INSERT INTO upload (account_id, blob_hash, org_id, media_type, size, \
+                     created_at, expires_at, email_id) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, NULL) \
+                     ON CONFLICT (account_id, blob_hash) DO UPDATE \
+                     SET media_type = $4, created_at = $6, expires_at = $7",
+                )
+                .bind(upload.account_id.to_string())
+                .bind(&upload.blob_hash.0)
+                .bind(upload.org_id.to_string())
+                .bind(&upload.media_type)
+                .bind(upload.size as i64)
+                .bind(upload.created_at)
+                .bind(upload.expires_at)
+                .execute(&mut *conn)
+                .await
+                .map_err(map_err)?;
+                // The bytes may be those of an expunged email waiting for
+                // collection: they are in use again.
+                sqlx::query(
+                    "UPDATE blob SET gc_after = NULL \
+                     WHERE org_id = $1 AND hash = $2 AND refs <= 0",
+                )
+                .bind(upload.org_id.to_string())
+                .bind(&upload.blob_hash.0)
+                .execute(&mut *conn)
+                .await
+                .map_err(map_err)?;
+                Ok(())
+            }
+
+            pub async fn upload(
+                conn: &mut Conn,
+                account: AccountId,
+                hash: &BlobHash,
+                now: i64,
+            ) -> Result<Option<rm_store::Upload>> {
+                sqlx::query(
+                    "SELECT blob_hash, media_type, size, created_at, expires_at, email_id \
+                     FROM upload WHERE account_id = $1 AND blob_hash = $2 \
+                     AND (expires_at > $3 OR email_id IS NOT NULL)",
+                )
+                .bind(account.to_string())
+                .bind(&hash.0)
+                .bind(now)
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(map_err)?
+                .map(|row| {
+                    Ok(rm_store::Upload {
+                        blob_hash: BlobHash(row.try_get("blob_hash").map_err(map_err)?),
+                        media_type: row.try_get("media_type").map_err(map_err)?,
+                        size: row.try_get::<i64, _>("size").map_err(map_err)? as u64,
+                        created_at: row.try_get("created_at").map_err(map_err)?,
+                        expires_at: row.try_get("expires_at").map_err(map_err)?,
+                        email_id: row.try_get("email_id").map_err(map_err)?,
+                    })
+                })
+                .transpose()
+            }
+
+            pub async fn reference_upload(
+                conn: &mut Conn,
+                account: AccountId,
+                hash: BlobHash,
+                email: EmailId,
+            ) -> Result<()> {
+                sqlx::query(
+                    "UPDATE upload SET email_id = $1 WHERE account_id = $2 AND blob_hash = $3",
+                )
+                .bind(email)
+                .bind(account.to_string())
+                .bind(&hash.0)
+                .execute(&mut *conn)
+                .await
+                .map_err(map_err)?;
+                Ok(())
+            }
+
+            pub async fn delete_expired_uploads(conn: &mut Conn, now: i64) -> Result<u64> {
+                let expired = sqlx::query(
+                    "SELECT org_id, blob_hash, size FROM upload WHERE expires_at <= $1 \
+                     AND (email_id IS NULL OR NOT EXISTS (SELECT 1 FROM email e \
+                     WHERE e.account_id = upload.account_id AND e.id = upload.email_id))",
+                )
+                .bind(now)
+                .fetch_all(&mut *conn)
+                .await
+                .map_err(map_err)?;
+                // An upload is kept while the email built from it exists.
+                let removed = sqlx::query(
+                    "DELETE FROM upload WHERE expires_at <= $1 \
+                     AND (email_id IS NULL OR NOT EXISTS (SELECT 1 FROM email e \
+                     WHERE e.account_id = upload.account_id AND e.id = upload.email_id))",
+                )
+                .bind(now)
+                .execute(&mut *conn)
+                .await
+                .map_err(map_err)?
+                .rows_affected();
+                for row in expired {
+                    let org: String = row.try_get("org_id").map_err(map_err)?;
+                    let hash: String = row.try_get("blob_hash").map_err(map_err)?;
+                    let size: i64 = row.try_get("size").map_err(map_err)?;
+                    // Bytes another upload still names stay. Otherwise they
+                    // wait for collection like those of an expunged email,
+                    // unless an email has the very same bytes.
+                    let other: Option<String> = sqlx::query_scalar(
+                        "SELECT blob_hash FROM upload WHERE org_id = $1 AND blob_hash = $2 \
+                         LIMIT 1",
+                    )
+                    .bind(&org)
+                    .bind(&hash)
+                    .fetch_optional(&mut *conn)
+                    .await
+                    .map_err(map_err)?;
+                    if other.is_some() {
+                        continue;
+                    }
+                    sqlx::query(
+                        "INSERT INTO blob (org_id, hash, size, refs, codec, gc_after) \
+                         VALUES ($1, $2, $3, 0, 'raw', $4) \
+                         ON CONFLICT (org_id, hash) DO UPDATE SET gc_after = CASE \
+                         WHEN blob.refs <= 0 THEN COALESCE(blob.gc_after, $4) \
+                         ELSE blob.gc_after END",
+                    )
+                    .bind(&org)
+                    .bind(&hash)
+                    .bind(size)
+                    .bind(now)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(map_err)?;
+                }
+                Ok(removed)
+            }
+
+            pub async fn create_submission(
+                conn: &mut Conn,
+                submission: rm_store::NewSubmission,
+            ) -> Result<Seq> {
+                let account = submission.account_id;
+                let id = reserve(conn, account, 1).await?;
+                sqlx::query(
+                    "INSERT INTO email_submission (account_id, id, email_id, identity, \
+                     envelope, send_at, delivery, outbound_id) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                )
+                .bind(account.to_string())
+                .bind(id)
+                .bind(submission.email_id)
+                .bind(&submission.identity)
+                .bind(&submission.envelope)
+                .bind(submission.send_at)
+                .bind(&submission.delivery)
+                .bind(&submission.outbound_id)
+                .execute(&mut *conn)
+                .await
+                .map_err(map_err)?;
+                log_change(conn, account, id, "submission", id, "c").await?;
+                Ok(id)
+            }
+
+            fn submission_from(row: &$row) -> Result<rm_store::Submission> {
+                Ok(rm_store::Submission {
+                    id: row.try_get("id").map_err(map_err)?,
+                    email_id: row.try_get("email_id").map_err(map_err)?,
+                    identity: row.try_get("identity").map_err(map_err)?,
+                    envelope: row.try_get("envelope").map_err(map_err)?,
+                    send_at: row.try_get("send_at").map_err(map_err)?,
+                    delivery: row.try_get("delivery").map_err(map_err)?,
+                    outbound_id: row.try_get("outbound_id").map_err(map_err)?,
+                })
+            }
+
+            pub async fn submission(
+                conn: &mut Conn,
+                account: AccountId,
+                id: Seq,
+            ) -> Result<Option<rm_store::Submission>> {
+                sqlx::query(
+                    "SELECT id, email_id, identity, envelope, send_at, delivery, outbound_id \
+                     FROM email_submission WHERE account_id = $1 AND id = $2",
+                )
+                .bind(account.to_string())
+                .bind(id)
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(map_err)?
+                .map(|row| submission_from(&row))
+                .transpose()
+            }
+
+            pub async fn submissions(
+                conn: &mut Conn,
+                account: AccountId,
+            ) -> Result<Vec<rm_store::Submission>> {
+                sqlx::query(
+                    "SELECT id, email_id, identity, envelope, send_at, delivery, outbound_id \
+                     FROM email_submission WHERE account_id = $1 ORDER BY id",
+                )
+                .bind(account.to_string())
+                .fetch_all(&mut *conn)
+                .await
+                .map_err(map_err)?
+                .iter()
+                .map(submission_from)
+                .collect()
+            }
         }
     };
 }

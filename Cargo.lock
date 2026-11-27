@@ -1615,11 +1615,14 @@ dependencies = [
  "rm-core",
  "rm-mail",
  "rm-mime",
+ "rm-store",
  "rm-store-sqlite",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -1644,6 +1647,7 @@ dependencies = [
 name = "rm-mime"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "mail-parser",
  "serde",
  "serde_json",

@@ -709,3 +709,162 @@ async fn serves_over_real_tls() {
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
     assert!(response.contains(USER));
 }
+
+/// A raw upload with the CSRF header, optionally declaring its length.
+fn upload_request(
+    path: &str,
+    cookie: &str,
+    bytes: Vec<u8>,
+    declare_length: bool,
+) -> axum::http::request::Builder {
+    let mut request = HttpRequest::post(path)
+        .header("host", HOST)
+        .header("cookie", cookie)
+        .header("x-rustmail-request", "1")
+        .header("content-type", "image/png");
+    if declare_length {
+        request = request.header("content-length", bytes.len().to_string());
+    }
+    request
+}
+
+async fn account_of(env: &Env, cookie: &str) -> String {
+    let me = env.get("/api/auth/me", Some(cookie)).await.json();
+    me["accountId"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn uploads_round_trip_through_download() {
+    let env = env().await;
+    let cookie = env.session().await;
+    let account = account_of(&env, &cookie).await;
+    let bytes: Vec<u8> = (0..=255u8).cycle().take(100_000).collect();
+    let request = upload_request(
+        &format!("/jmap/upload/{account}/"),
+        &cookie,
+        bytes.clone(),
+        true,
+    )
+    .body(Body::from(bytes.clone()))
+    .unwrap();
+    let reply = env.call(request).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text());
+    let answer = reply.json();
+    assert_eq!(answer["accountId"], account);
+    assert_eq!(answer["type"], "image/png");
+    assert_eq!(answer["size"], bytes.len());
+    let blob = answer["blobId"].as_str().unwrap();
+
+    let download = env
+        .get(
+            &format!("/jmap/download/{account}/{blob}/logo.png"),
+            Some(&cookie),
+        )
+        .await;
+    assert_eq!(download.status, StatusCode::OK);
+    assert_eq!(download.header("content-type"), "image/png");
+    assert_eq!(download.body, bytes);
+
+    // Without a usable type the upload is just bytes.
+    let request = HttpRequest::post(format!("/jmap/upload/{account}/"))
+        .header("host", HOST)
+        .header("cookie", &cookie)
+        .header("x-rustmail-request", "1")
+        .header("content-type", "text/html\r\nx")
+        .body(Body::from("hi"));
+    let reply = match request {
+        Ok(request) => env.call(request).await,
+        // The client library may refuse the header itself; then use none.
+        Err(_) => {
+            let request = HttpRequest::post(format!("/jmap/upload/{account}/"))
+                .header("host", HOST)
+                .header("cookie", &cookie)
+                .header("x-rustmail-request", "1")
+                .body(Body::from("hi"))
+                .unwrap();
+            env.call(request).await
+        }
+    };
+    assert_eq!(reply.status, StatusCode::CREATED);
+    assert_eq!(reply.json()["type"], "application/octet-stream");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn uploads_need_a_session_csrf_and_the_own_account() {
+    let env = env().await;
+    let cookie = env.session().await;
+    let account = account_of(&env, &cookie).await;
+    let path = format!("/jmap/upload/{account}/");
+
+    let anonymous = HttpRequest::post(&path)
+        .header("host", HOST)
+        .header("x-rustmail-request", "1")
+        .body(Body::from("x"))
+        .unwrap();
+    let reply = env.call(anonymous).await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(reply.code(), "auth.required");
+
+    let no_header = HttpRequest::post(&path)
+        .header("host", HOST)
+        .header("cookie", &cookie)
+        .body(Body::from("x"))
+        .unwrap();
+    assert_eq!(env.call(no_header).await.code(), "csrf.missing_header");
+
+    let cross_site = upload_request(&path, &cookie, b"x".to_vec(), true)
+        .header("origin", "https://evil.example")
+        .body(Body::from("x"))
+        .unwrap();
+    assert_eq!(env.call(cross_site).await.code(), "csrf.bad_origin");
+
+    let foreign = upload_request("/jmap/upload/someone-else/", &cookie, b"x".to_vec(), true)
+        .body(Body::from("x"))
+        .unwrap();
+    let reply = env.call(foreign).await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    assert_eq!(reply.code(), "not_found");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn uploads_are_size_limited() {
+    let env = env_with(|c, _| c.max_upload_size = 1_000).await;
+    let cookie = env.session().await;
+    let account = account_of(&env, &cookie).await;
+    let path = format!("/jmap/upload/{account}/");
+    // Refused up front when the length is declared, and while streaming
+    // when it is not.
+    for declare in [true, false] {
+        let bytes = vec![7u8; 1_001];
+        let request = upload_request(&path, &cookie, bytes.clone(), declare)
+            .body(Body::from(bytes))
+            .unwrap();
+        let reply = env.call(request).await;
+        assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE, "{declare}");
+        assert_eq!(reply.code(), "request.invalid");
+    }
+    let bytes = vec![7u8; 1_000];
+    let request = upload_request(&path, &cookie, bytes.clone(), false)
+        .body(Body::from(bytes))
+        .unwrap();
+    assert_eq!(env.call(request).await.status, StatusCode::CREATED);
+    // Refused uploads leave no temporary files behind.
+    let leftovers = walk_files(&env.dir.path().join("blobs"))
+        .into_iter()
+        .filter(|name| name.starts_with(".tmp"))
+        .count();
+    assert_eq!(leftovers, 0);
+}
+
+fn walk_files(dir: &Path) -> Vec<String> {
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            names.extend(walk_files(&path));
+        } else {
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    names
+}

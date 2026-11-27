@@ -3,16 +3,18 @@
 //! never be mistaken for another.
 //!
 //! - Mailbox `M<n>`, email `E<n>`, thread `T<n>` (every email is its own
-//!   thread in v1, so `n` is the email's), identity `I1`.
+//!   thread in v1, so `n` is the email's), submission `S<n>`.
+//! - Identity `I<h>`, where `h` is the start of the SHA-256 of its address,
+//!   so an identity keeps its id without a row of its own.
 //! - Blob `B<email>` is the whole raw message, `B<email>-<a>-<b>` the body
-//!   part at IMAP section `a.b`, whose `partId` is `"a.b"`.
+//!   part at IMAP section `a.b`, whose `partId` is `"a.b"`. An upload is
+//!   `U<hash>`, the SHA-256 of its bytes.
 //!
 //! Parsing accepts only the canonical form (no leading zeros), so every
 //! object has exactly one id.
 
-use rm_core::{EmailId, MailboxId};
-
-pub(crate) const IDENTITY: &str = "I1";
+use rm_core::{BlobHash, EmailId, MailboxId, Seq, normalize_address};
+use sha2::{Digest, Sha256};
 
 fn number(digits: &str) -> Option<i64> {
     if digits.is_empty() || digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
@@ -65,6 +67,38 @@ pub(crate) fn part_blob(email: EmailId, path: &[u32]) -> String {
     id
 }
 
+pub(crate) fn submission(id: Seq) -> String {
+    format!("S{id}")
+}
+
+pub(crate) fn parse_submission(id: &str) -> Option<Seq> {
+    number(id.strip_prefix('S')?)
+}
+
+/// 64 bits of the hash: collisions among one account's addresses are out of
+/// reach.
+pub(crate) fn identity(address: &str) -> String {
+    let digest = Sha256::digest(normalize_address(address).as_bytes());
+    let mut id = String::from("I");
+    for byte in &digest[..8] {
+        id.push_str(&format!("{byte:02x}"));
+    }
+    id
+}
+
+pub(crate) fn upload_blob(hash: &BlobHash) -> String {
+    format!("U{hash}")
+}
+
+pub(crate) fn parse_upload_blob(id: &str) -> Option<BlobHash> {
+    let hex = id.strip_prefix('U')?;
+    let canonical = hex.len() == 64
+        && hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    canonical.then(|| BlobHash(hex.to_owned()))
+}
+
 /// The email and, for a body part, its section path.
 pub(crate) fn parse_blob(id: &str) -> Option<(EmailId, Vec<u32>)> {
     let mut tokens = id.strip_prefix('B')?.split('-');
@@ -104,8 +138,31 @@ mod tests {
     }
 
     #[test]
+    fn upload_and_identity_ids() {
+        let hash = BlobHash("ab".repeat(32));
+        assert_eq!(parse_upload_blob(&upload_blob(&hash)), Some(hash));
+        assert_eq!(parse_upload_blob(&format!("U{}", "AB".repeat(32))), None);
+        assert_eq!(parse_upload_blob("U../../etc"), None);
+        assert_eq!(parse_upload_blob("Uab"), None);
+        assert_eq!(identity("Ana@Example.org"), identity("ana@example.org"));
+        assert_ne!(identity("ana@example.org"), identity("eva@example.org"));
+        assert_eq!(identity("a@b").len(), 17);
+        assert_eq!(parse_submission(&submission(3)), Some(3));
+        assert_eq!(parse_submission("E3"), None);
+    }
+
+    #[test]
     fn ids_follow_the_jmap_id_syntax() {
-        for id in [email(1), mailbox(1), thread(1), part_blob(1, &[1, 2])] {
+        let hash = BlobHash("0".repeat(64));
+        for id in [
+            email(1),
+            mailbox(1),
+            thread(1),
+            part_blob(1, &[1, 2]),
+            submission(1),
+            identity("a@b"),
+            upload_blob(&hash),
+        ] {
             assert!(
                 id.bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')

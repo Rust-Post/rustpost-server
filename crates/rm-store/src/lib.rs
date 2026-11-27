@@ -6,8 +6,11 @@
 //!
 //! Only `rm-mail` may call the mutating methods.
 
+mod compose;
 pub mod conformance;
 mod sql_ops;
+
+pub use compose::{IdentityRecord, NewSubmission, NewUpload, Submission, Upload};
 
 use async_trait::async_trait;
 use rm_core::{AccountId, BlobHash, EmailId, MailboxId, OrgId, Seq, Uid};
@@ -203,4 +206,35 @@ pub trait Store: Send + Sync + 'static {
         limit: i64,
     ) -> Result<Vec<Change>>;
     async fn blob_refs(&self, org: OrgId, hash: &BlobHash) -> Result<i64>;
+
+    /// Every address of the account with its saved identity settings, or
+    /// the defaults for addresses that have none.
+    async fn identities(&self, account: AccountId) -> Result<Vec<IdentityRecord>>;
+    /// Saves the settings of one of the account's addresses; `NotFound` if
+    /// the address is not the account's. Logs an `"identity"` change.
+    async fn set_identity(&self, account: AccountId, identity: IdentityRecord) -> Result<()>;
+    /// Records an upload, or renews it if the account uploaded the same
+    /// bytes before. Bytes marked for collection are unmarked.
+    async fn create_upload(&self, upload: NewUpload) -> Result<()>;
+    /// The upload, unless it expired at `now` without an email built from it.
+    async fn upload(&self, account: AccountId, hash: &BlobHash, now: i64)
+    -> Result<Option<Upload>>;
+    /// Notes that `email` was built from the upload, which keeps it while
+    /// that email exists.
+    async fn reference_upload(
+        &self,
+        account: AccountId,
+        hash: &BlobHash,
+        email: EmailId,
+    ) -> Result<()>;
+    /// Deletes uploads that expired at `now` and are not kept by an email,
+    /// marks bytes nothing else uses for collection, and returns how many
+    /// uploads went.
+    async fn delete_expired_uploads(&self, now: i64) -> Result<u64>;
+    /// Stores a submission and returns its id, from the account's change
+    /// sequence. Logs a `"submission"` change.
+    async fn create_submission(&self, submission: NewSubmission) -> Result<Seq>;
+    async fn submission(&self, account: AccountId, id: Seq) -> Result<Option<Submission>>;
+    /// All of the account's submissions, oldest first.
+    async fn submissions(&self, account: AccountId) -> Result<Vec<Submission>>;
 }

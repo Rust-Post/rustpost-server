@@ -11,13 +11,16 @@ rm-core.workspace = true
 rm-mail.workspace = true
 rm-mime.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tracing.workspace = true
+uuid.workspace = true
 
 [lints]
 workspace = true
 
 [dev-dependencies]
 rm-blob.workspace = true
+rm-store.workspace = true
 rm-store-sqlite.workspace = true
 tempfile.workspace = true
 tokio.workspace = true

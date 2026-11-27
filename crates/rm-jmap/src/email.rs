@@ -495,7 +495,7 @@ pub(crate) async fn set(ctx: &Ctx<'_>, args: &Args) -> MethodResult {
     }
 
     let forbidden = || set_error("forbidden", "only keyword updates are supported", None);
-    let not_created: Map<_, _> = create.keys().map(|k| (k.clone(), forbidden())).collect();
+    let (created, not_created) = crate::compose::create(ctx, create).await?;
     let not_destroyed: Map<_, _> = destroy.into_iter().map(|id| (id, forbidden())).collect();
     let mut updated = Map::new();
     let mut not_updated = Map::new();
@@ -514,7 +514,7 @@ pub(crate) async fn set(ctx: &Ctx<'_>, args: &Args) -> MethodResult {
         "accountId": ctx.account.id.to_string(),
         "oldState": old_state,
         "newState": email_state(ctx).await?,
-        "created": null,
+        "created": null_if_empty(created),
         "updated": null_if_empty(updated),
         "destroyed": null,
         "notCreated": null_if_empty(not_created),
