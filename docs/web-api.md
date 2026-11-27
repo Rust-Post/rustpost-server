@@ -1,6 +1,6 @@
 # Web API contract (webmail v1)
 
-This is what the webmail (`rustmail-web`) and the server agree on. Both sides
+This is what the webmail (`rustpost-web`) and the server agree on. Both sides
 build against this document; change it first, then the code.
 
 Everything is served from **one origin** over HTTPS. The browser never holds a
@@ -10,7 +10,7 @@ token: the server keeps the session and the browser holds an HttpOnly cookie
 ## Common rules
 
 - Every request that changes state (`POST`) must send the header
-  `X-RustMail-Request: 1`, and a JSON body with `Content-Type: application/json`.
+  `X-RustPost-Request: 1`, and a JSON body with `Content-Type: application/json`.
   Without the header the server answers 403 with code `csrf.missing_header`.
   If an `Origin` header is present it must match the server's own origin, else
   403 `csrf.bad_origin`.
@@ -29,7 +29,7 @@ token: the server keeps the session and the browser holds an HttpOnly cookie
 
 ## Session cookie
 
-- Name `__Host-rm_session`, attributes `Path=/; HttpOnly; Secure;
+- Name `__Host-rp_session`, attributes `Path=/; HttpOnly; Secure;
   SameSite=Strict`, no `Domain`. The value is random (32 bytes, base64url).
   The server stores only its SHA-256 hash, in the database.
 - Lifetime: 12 hours idle, 7 days absolute.

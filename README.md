@@ -1,13 +1,13 @@
-# RustMail
+# RustPost
 
 A free mail server suite with its core in Rust: SMTP, IMAP, a modern webmail, a
 web admin panel and a real Global Address List, in one binary that is easy to
 install and can grow from a single server to a cluster.
 
-RustMail is free software under the AGPL. There is no paid edition, no user
+RustPost is free software under the AGPL. There is no paid edition, no user
 limit and no license key.
 
-"RustMail" is a working name and may change.
+"RustPost" is a working name and may change.
 
 ## Status
 
@@ -31,11 +31,11 @@ The full design and roadmap are in [docs/plan.md](docs/plan.md).
 You need Rust; `rust-toolchain.toml` selects the right version.
 
 ```sh
-cp deploy/rustmail.example.toml rustmail.toml   # then edit paths and hostname
+cp deploy/rustpost.example.toml rustpost.toml   # then edit paths and hostname
 cargo build --release
-./target/release/rustmail domain add example.org
-RUSTMAIL_PASSWORD='choose-one' ./target/release/rustmail user add ana@example.org
-./target/release/rustmail serve
+./target/release/rustpost domain add example.org
+RUSTPOST_PASSWORD='choose-one' ./target/release/rustpost user add ana@example.org
+./target/release/rustpost serve
 ```
 
 IMAP refuses passwords without TLS, so you need a certificate in the `[tls]`
@@ -46,11 +46,11 @@ section.
 | Check | Command |
 |---|---|
 | Rust tests | `cargo test --workspace` |
-| End-to-end, including `kill -9` | `cargo build -p rustmail && python3 -I interop/e2e.py target/debug/rustmail` |
-| PostgreSQL tests | Set `RUSTMAIL_TEST_POSTGRES_URL` to a disposable database |
+| End-to-end, including `kill -9` | `cargo build -p rustpost && python3 -I interop/e2e.py target/debug/rustpost` |
+| PostgreSQL tests | Set `RUSTPOST_TEST_POSTGRES_URL` to a disposable database |
 | Dependency policy | `cargo deny check` |
 
-The webmail and admin panel live in a separate repository, `rustmail-web`.
+The webmail and admin panel live in a separate repository, `rustpost-web`.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) before sending changes.
 

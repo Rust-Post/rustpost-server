@@ -10,25 +10,25 @@ license = "AGPL-3.0-or-later"
 publish = false
 
 [workspace.dependencies]
-rm-admin-api = { path = "crates/rm-admin-api" }
-rm-blob = { path = "crates/rm-blob" }
-rm-bus = { path = "crates/rm-bus" }
-rm-core = { path = "crates/rm-core" }
-rm-http = { path = "crates/rm-http" }
-rm-identity = { path = "crates/rm-identity" }
-rm-imap = { path = "crates/rm-imap" }
-rm-imap-wire = { path = "crates/rm-imap-wire" }
-rm-jmap = { path = "crates/rm-jmap" }
-rm-mail = { path = "crates/rm-mail" }
-rm-mailauth = { path = "crates/rm-mailauth" }
-rm-mime = { path = "crates/rm-mime" }
-rm-net = { path = "crates/rm-net" }
-rm-queue = { path = "crates/rm-queue" }
-rm-smtp = { path = "crates/rm-smtp" }
-rm-smtp-wire = { path = "crates/rm-smtp-wire" }
-rm-store = { path = "crates/rm-store" }
-rm-store-postgres = { path = "crates/rm-store-postgres" }
-rm-store-sqlite = { path = "crates/rm-store-sqlite" }
+rp-admin-api = { path = "crates/rp-admin-api" }
+rp-blob = { path = "crates/rp-blob" }
+rp-bus = { path = "crates/rp-bus" }
+rp-core = { path = "crates/rp-core" }
+rp-http = { path = "crates/rp-http" }
+rp-identity = { path = "crates/rp-identity" }
+rp-imap = { path = "crates/rp-imap" }
+rp-imap-wire = { path = "crates/rp-imap-wire" }
+rp-jmap = { path = "crates/rp-jmap" }
+rp-mail = { path = "crates/rp-mail" }
+rp-mailauth = { path = "crates/rp-mailauth" }
+rp-mime = { path = "crates/rp-mime" }
+rp-net = { path = "crates/rp-net" }
+rp-queue = { path = "crates/rp-queue" }
+rp-smtp = { path = "crates/rp-smtp" }
+rp-smtp-wire = { path = "crates/rp-smtp-wire" }
+rp-store = { path = "crates/rp-store" }
+rp-store-postgres = { path = "crates/rp-store-postgres" }
+rp-store-sqlite = { path = "crates/rp-store-sqlite" }
 
 anyhow = "1"
 argon2 = "0.6"

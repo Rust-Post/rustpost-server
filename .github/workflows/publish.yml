@@ -35,7 +35,7 @@ jobs:
       - id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/${{ github.repository_owner }}/rustmail-server
+          images: ghcr.io/${{ github.repository_owner }}/rustpost-server
           tags: |
             type=edge,branch=main
             type=semver,pattern={{version}}
@@ -50,7 +50,7 @@ jobs:
           context: .
           push: true
           platforms: linux/amd64
-          build-args: WEB_IMAGE=ghcr.io/${{ github.repository_owner }}/rustmail-web:edge
+          build-args: WEB_IMAGE=ghcr.io/${{ github.repository_owner }}/rustpost-web:edge
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           sbom: true
@@ -59,4 +59,4 @@ jobs:
           cache-to: type=gha,mode=max
       - uses: sigstore/cosign-installer@v3
       - name: Sign the image
-        run: cosign sign --yes "ghcr.io/${{ github.repository_owner }}/rustmail-server@${{ steps.build.outputs.digest }}"
+        run: cosign sign --yes "ghcr.io/${{ github.repository_owner }}/rustpost-server@${{ steps.build.outputs.digest }}"

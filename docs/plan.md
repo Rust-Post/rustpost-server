@@ -1,9 +1,9 @@
-# RustMail: project plan
+# RustPost: project plan
 
 ## Context
 A new, free and open project: a mail suite in the style of Zimbra or mailcow with a core in Rust. It must be easy to install, able to scale, ship with a web admin panel and a modern webmail, offer a GAL, and work with Outlook and other clients.
 
-`/Users/duke/projects/rustmail` is empty and is not a git repository. "RustMail" is a provisional name.
+The project started in an empty directory. "RustMail" was the working name; the official name since 2026-11-27 is RustPost (rustpost.org).
 
 **Positioning.** Stalwart (Rust, AGPL plus a paid enterprise license) released its v1.0 on 26 Oct 2026 and is very solid on protocols. It is not worth competing there in the first year. The gap is in what nobody offers for free and complete:
 - a real GAL
@@ -35,12 +35,12 @@ Subcommands: `quickstart`, `serve`, `doctor`, `dns`, `backup`, `restore`, `store
 
 **Monorepo**
 - `crates/`: Cargo workspace
-  - Base: `rm-core`, `rm-i18n`, `rm-bus`
-  - Storage: `rm-store` (traits and conformance suite), `rm-store-sqlite`, `rm-store-postgres`, `rm-blob`, `rm-search`
-  - Domain: `rm-mail` (the only mutation API), `rm-directory`, `rm-identity`
-  - Third-party wrappers: `rm-smtp-wire`, `rm-imap-wire`, `rm-mime`, `rm-mailauth`, `rm-sieve`. No other crate imports those libraries, which isolates the dependency on crates maintained by Stalwart
-  - Protocols: `rm-smtp`, `rm-queue`, `rm-filter`, `rm-imap`, `rm-pop3`, `rm-jmap`, `rm-ldap`, `rm-dav`, `rm-autoconfig`
-  - Edge and operations: `rm-http`, `rm-admin-api`, `rm-acme`, `rm-ops`, `rustmail` binary
+  - Base: `rp-core`, `rp-i18n`, `rp-bus`
+  - Storage: `rp-store` (traits and conformance suite), `rp-store-sqlite`, `rp-store-postgres`, `rp-blob`, `rp-search`
+  - Domain: `rp-mail` (the only mutation API), `rp-directory`, `rp-identity`
+  - Third-party wrappers: `rp-smtp-wire`, `rp-imap-wire`, `rp-mime`, `rp-mailauth`, `rp-sieve`. No other crate imports those libraries, which isolates the dependency on crates maintained by Stalwart
+  - Protocols: `rp-smtp`, `rp-queue`, `rp-filter`, `rp-imap`, `rp-pop3`, `rp-jmap`, `rp-ldap`, `rp-dav`, `rp-autoconfig`
+  - Edge and operations: `rp-http`, `rp-admin-api`, `rp-acme`, `rp-ops`, `rustpost` binary
 - `apps/webmail`, `apps/admin`
 - `packages/{ui,jmap-client,api-types,i18n}`
 - `locales/`, `e2e/`, `interop/`, `deploy/`, `docs/`
@@ -87,7 +87,7 @@ v1 priorities:
 ## 3. Storage and scaling
 **Backends.** SQLite and PostgreSQL exist from day one, because SQLite is not shared across nodes. Blobs go through a trait: own filesystem with fsync, or S3 through `object_store`. The S3 reference will be Garage (to be validated, because the MinIO community edition is archived), and SeaweedFS will also pass the conformance suite.
 
-**Change tracking (the central point of the design).** Each account has its own sequence. Each `rm-mail` transaction reserves a range in the account row, so that commit order matches sequence order. That sequence feeds IMAP MODSEQ and JMAP `state` values.
+**Change tracking (the central point of the design).** Each account has its own sequence. Each `rp-mail` transaction reserves a range in the account row, so that commit order matches sequence order. That sequence feeds IMAP MODSEQ and JMAP `state` values.
 
 Tables: `account`, `account_state`, `mailbox`, `email`, `email_keyword`, `mailbox_message`, `mailbox_tombstone`, `change_log` and `blob`.
 
@@ -107,7 +107,7 @@ Rules:
 8. Migrations are expand-then-contract, and a node rejects a schema newer than its own
 9. PROXY protocol support
 
-`rustmail store migrate` copies rows as they are, so clients do not have to resync.
+`rustpost store migrate` copies rows as they are, so clients do not have to resync.
 
 | Stage | Backends | Design target (unmeasured) | When |
 |---|---|---|---|
@@ -248,7 +248,7 @@ Original design inspired by that pattern, without Microsoft logos, icons or type
 - **Web:** Playwright, axe, XSS corpus and screenshots in Arabic and pseudolocale
 
 ## 11. Suggestions
-1. Verify the name early: "RustMail" may have collisions and trademark problems
+1. Verify the name early: "RustPost" may have collisions and trademark problems
 2. Apply for funding from NLnet, which supported `imap-codec` and mox
 3. Publish a charter of principles: no open core, no limits and no keys
 4. Give away for free what Stalwart reserves for Enterprise: message trace, deleted-item recovery and full dashboards
@@ -266,11 +266,11 @@ Original design inspired by that pattern, without Microsoft logos, icons or type
 
 ## First step after approval
 Execute M0 and start M1:
-1. `git init` in `/Users/duke/projects/rustmail`
+1. `git init` a new repository
 2. Install Rust 1.98 or later with rustup (requires permission) and pin it in `rust-toolchain.toml`
 3. Create the monorepo: Cargo workspace, npm workspaces, `LICENSE`, DCO and `README`
 4. Set up `cargo-deny`, CI and the i18n lint
-5. Implement `rm-store` with both backends, the tables from section 3 and the first conformance tests
+5. Implement `rp-store` with both backends, the tables from section 3 and the first conformance tests
 6. Build the SMTP → store → IMAP vertical slice
 
 Docker, pnpm and PostgreSQL are not installed locally. The PostgreSQL tests will run in CI, unless you prefer to install them.

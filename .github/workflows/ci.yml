@@ -15,29 +15,29 @@ jobs:
       postgres:
         image: postgres:17
         env:
-          POSTGRES_PASSWORD: rustmail
-          POSTGRES_DB: rustmail_test
+          POSTGRES_PASSWORD: rustpost
+          POSTGRES_DB: rustpost_test
         ports: ["5432:5432"]
         options: >-
           --health-cmd pg_isready --health-interval 5s
           --health-timeout 5s --health-retries 10
     env:
-      PGPASSWORD: rustmail
-      RUSTMAIL_TEST_POSTGRES_URL: postgres://postgres:rustmail@localhost:5432/rustmail_test
+      PGPASSWORD: rustpost
+      RUSTPOST_TEST_POSTGRES_URL: postgres://postgres:rustpost@localhost:5432/rustpost_test
     steps:
       - uses: actions/checkout@v4
       - run: rustup show
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace --no-fail-fast
-      - run: cargo build -p rustmail
+      - run: cargo build -p rustpost
       - name: End to end on SQLite
-        run: python3 -I interop/e2e.py target/debug/rustmail
+        run: python3 -I interop/e2e.py target/debug/rustpost
       - name: End to end on PostgreSQL
         run: |
-          psql -h localhost -U postgres -c 'CREATE DATABASE rustmail_e2e'
-          python3 -I interop/e2e.py target/debug/rustmail \
-            --postgres postgres://postgres:rustmail@localhost:5432/rustmail_e2e
+          psql -h localhost -U postgres -c 'CREATE DATABASE rustpost_e2e'
+          python3 -I interop/e2e.py target/debug/rustpost \
+            --postgres postgres://postgres:rustpost@localhost:5432/rustpost_e2e
 
   policy:
     runs-on: ubuntu-latest

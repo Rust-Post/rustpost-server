@@ -1,0 +1,36 @@
+# Configuration for deploy/compose.yaml. The container listens on high ports
+# so it can run as an unprivileged user; compose maps them to 25, 587, 465,
+# 143, 993 and 8443.
+hostname = "mail.example.org"
+
+[store]
+kind = "sqlite"
+path = "/var/lib/rustpost/rustpost.db"
+
+[blobs]
+path = "/var/lib/rustpost/blobs"
+
+[tls]
+cert = "/etc/rustpost/fullchain.pem"
+key = "/etc/rustpost/privkey.pem"
+
+[smtp]
+listen = "0.0.0.0:2525"
+
+[submission]
+listen = "0.0.0.0:1587"
+tls_listen = "0.0.0.0:1465"
+
+[outbound]
+queue_worker = true
+
+[imap]
+listen = "0.0.0.0:1143"
+tls_listen = "0.0.0.0:1993"
+
+# The webmail and admin console builds are mounted from ./webmail and
+# ./admin by compose.
+[http]
+listen = "0.0.0.0:1443"
+web_root = "/srv/webmail"
+admin_root = "/srv/admin"

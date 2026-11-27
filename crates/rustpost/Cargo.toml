@@ -1,0 +1,30 @@
+[package]
+name = "rustpost"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+rp-blob.workspace = true
+rp-core.workspace = true
+rp-http.workspace = true
+rp-imap.workspace = true
+rp-mail.workspace = true
+rp-net.workspace = true
+rp-queue.workspace = true
+rp-smtp.workspace = true
+rp-store.workspace = true
+rp-store-postgres.workspace = true
+rp-store-sqlite.workspace = true
+serde.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

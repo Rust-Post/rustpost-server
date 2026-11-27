@@ -2,7 +2,7 @@
 
 ## Sign off your commits
 
-RustMail uses the [Developer Certificate of Origin](https://developercertificate.org/)
+RustPost uses the [Developer Certificate of Origin](https://developercertificate.org/)
 rather than a CLA. No company holds rights to relicense your work, which is
 what makes the "no paid edition" promise credible.
 
@@ -12,9 +12,9 @@ Add a `Signed-off-by` line to every commit with `git commit -s`.
 
 - Read [docs/PROVENANCE.md](docs/PROVENANCE.md). It says what code may enter
   this repository, including AI-assisted work.
-- Every mutation of mail goes through `rm-mail`. Protocol crates must not call
+- Every mutation of mail goes through `rp-mail`. Protocol crates must not call
   the store's mutating methods directly.
-- Third-party protocol libraries stay behind their `rm-*-wire`, `rm-mime` and
+- Third-party protocol libraries stay behind their `rm-*-wire`, `rp-mime` and
   similar wrappers. `cargo deny check` enforces this.
 - User-visible text goes through a translation catalog. In the frontend
   repository, ESLint enforces this.

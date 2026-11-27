@@ -1,6 +1,6 @@
 # Code provenance
 
-RustMail must be able to show where its code came from.
+RustPost must be able to show where its code came from.
 
 ## Stalwart
 

@@ -1,6 +1,6 @@
 # Admin API contract (admin console v1)
 
-The admin console (`apps/admin` in `rustmail-web`) and the server build
+The admin console (`apps/admin` in `rustpost-web`) and the server build
 against this document. Change it first, then the code.
 
 ## Transport and authentication
@@ -26,8 +26,8 @@ against this document. Change it first, then the code.
 | `domain_admin` | one domain | users and aliases in that domain, view its DNS records |
 
 A user can hold several grants. The first admin is created from the command
-line: `rustmail user add ana@example.org --admin` or
-`rustmail admin grant ana@example.org` (server_admin). Nobody can remove their
+line: `rustpost user add ana@example.org --admin` or
+`rustpost admin grant ana@example.org` (server_admin). Nobody can remove their
 own last `server_admin` grant (409 `admin.last_server_admin`).
 
 ## Endpoints

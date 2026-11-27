@@ -1,0 +1,783 @@
+//! The outbound delivery engine.
+//!
+//! State lives in the database: workers lease due recipients, deliver them
+//! and record the outcome, so any node can run a worker and a crashed one
+//! only delays its recipients until their leases run out. Delivery is
+//! at-least-once: a crash after the remote server accepted a message but
+//! before the outcome committed sends it again.
+//!
+//! Each claimed batch is grouped by message and destination domain, and
+//! each group is one SMTP transaction (or one local delivery round).
+
+mod client;
+pub mod dns;
+pub mod dsn;
+mod outcome;
+pub mod schedule;
+pub mod tls;
+
+pub use client::{Credentials, Timeouts};
+pub use dns::{HickoryResolver, MxAnswer, Resolve, StaticResolver};
+pub use outcome::{Class, Outcome, classify};
+pub use schedule::RetrySchedule;
+pub use tls::{OpportunisticForAll, TlsPolicy, TlsPolicySource, default_roots};
+
+use client::{Attempt, Security};
+use rp_core::{domain_of, normalize_address};
+use rp_mail::{DeliveryEvent, DeliveryResult, DeliveryUpdate, Mail, QueuedMessage, QueuedRcpt};
+use rustls::RootCertStore;
+use std::collections::HashMap;
+use std::hash::BuildHasher;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
+use tokio::time::timeout;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SmarthostTls {
+    /// TLS from the first byte, usually port 465.
+    Implicit,
+    /// STARTTLS, usually port 587. Required, never optional.
+    StartTls,
+}
+
+/// A relay that takes our outgoing mail, for hosts whose port 25 is blocked.
+#[derive(Clone, Debug)]
+pub struct Smarthost {
+    pub host: String,
+    pub port: u16,
+    pub tls: SmarthostTls,
+    pub credentials: Option<Credentials>,
+    /// Sender domains relayed through this host. Empty: every sender
+    /// domain that no other smarthost lists.
+    pub sender_domains: Vec<String>,
+}
+
+#[derive(Clone)]
+pub struct Config {
+    /// Our name in EHLO and in DSNs.
+    pub hostname: String,
+    pub smarthosts: Vec<Smarthost>,
+    pub resolver: Arc<dyn Resolve>,
+    /// Per destination domain; MTA-STS and DANE plug in here.
+    pub tls_policy: Arc<dyn TlsPolicySource>,
+    pub roots: Arc<RootCertStore>,
+    /// The port MX hosts are contacted on: 25 except in tests.
+    pub smtp_port: u16,
+    /// Deliver to loopback addresses. Off, so an MX pointing at 127.0.0.1
+    /// cannot make us loop mail back to ourselves; tests turn it on.
+    pub allow_loopback: bool,
+    pub timeouts: Timeouts,
+    pub schedule: RetrySchedule,
+    /// A recipient still pending this long after submission gets one delay
+    /// DSN.
+    pub delay_notice_after: Duration,
+    /// How long a claim lasts. An attempt is cut short a little before.
+    pub lease: Duration,
+    /// Most recipients claimed at once.
+    pub batch: usize,
+    /// Most deliveries in flight on this node.
+    pub concurrency: usize,
+    /// Most connections to one MX host from this node.
+    pub per_host: usize,
+    /// How long to leave a host alone after it answers 4xx before a
+    /// transaction (421 and friends).
+    pub host_backoff: Duration,
+    /// How often to look for due work without a wakeup.
+    pub poll_interval: Duration,
+    /// How long finished messages stay for the trace.
+    pub retention: Duration,
+}
+
+impl Config {
+    pub fn new(hostname: impl Into<String>, resolver: Arc<dyn Resolve>) -> Self {
+        Self {
+            hostname: hostname.into(),
+            smarthosts: Vec::new(),
+            resolver,
+            tls_policy: Arc::new(OpportunisticForAll),
+            roots: Arc::new(default_roots()),
+            smtp_port: 25,
+            allow_loopback: false,
+            timeouts: Timeouts::default(),
+            schedule: RetrySchedule::default(),
+            delay_notice_after: Duration::from_secs(4 * 3600),
+            lease: Duration::from_secs(15 * 60),
+            batch: 64,
+            concurrency: 32,
+            per_host: 4,
+            host_backoff: Duration::from_secs(5 * 60),
+            poll_interval: Duration::from_secs(30),
+            retention: Duration::from_secs(30 * 24 * 3600),
+        }
+    }
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn secs(duration: Duration) -> i64 {
+    i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
+}
+
+/// Per-node state for one MX host.
+struct Host {
+    slots: Arc<Semaphore>,
+    backoff_until: i64,
+}
+
+/// Above this many hosts, idle ones are forgotten.
+const PRUNE_HOSTS_AT: usize = 10_000;
+
+/// Recipients of one message for one domain, under one lease.
+struct Job {
+    owner: String,
+    message_id: String,
+    domain: String,
+    rcpts: Vec<QueuedRcpt>,
+}
+
+pub struct Queue {
+    mail: Mail,
+    config: Config,
+    node: String,
+    hosts: Mutex<HashMap<String, Host>>,
+    /// Orders equal-preference MX hosts differently on each node.
+    shuffle: std::collections::hash_map::RandomState,
+}
+
+impl Queue {
+    pub fn new(mail: Mail, config: Config) -> Arc<Self> {
+        let node = format!("{}/{}", config.hostname, uuid::Uuid::now_v7().simple());
+        Arc::new(Self {
+            mail,
+            config,
+            node,
+            hosts: Mutex::new(HashMap::new()),
+            shuffle: Default::default(),
+        })
+    }
+
+    /// Runs the worker until the process stops.
+    pub async fn run(self: Arc<Self>) -> anyhow::Result<()> {
+        tracing::info!(node = %self.node, "queue worker started");
+        let wakeup = self.mail.queue_wakeup();
+        let mut inflight = JoinSet::new();
+        let mut last_purge = 0;
+        loop {
+            let now = unix_now();
+            if now - last_purge >= 3600 {
+                last_purge = now;
+                match self
+                    .mail
+                    .purge_queue(now - secs(self.config.retention))
+                    .await
+                {
+                    Ok(0) => {}
+                    Ok(n) => tracing::info!(messages = n, "purged finished queue entries"),
+                    Err(error) => tracing::warn!(%error, "queue purge failed"),
+                }
+            }
+            let free = self.config.concurrency.saturating_sub(inflight.len());
+            let mut claimed = false;
+            if free > 0 {
+                let limit = (free * 4).min(self.config.batch).max(1);
+                match self.claim(now, limit).await {
+                    Ok(jobs) => {
+                        claimed = !jobs.is_empty();
+                        for job in jobs {
+                            let queue = self.clone();
+                            inflight.spawn(async move { queue.run_job(job, now).await });
+                        }
+                    }
+                    Err(error) => tracing::error!(%error, "claiming deliveries failed"),
+                }
+            }
+            if claimed && inflight.len() < self.config.concurrency {
+                continue;
+            }
+            tokio::select! {
+                Some(_) = inflight.join_next(), if !inflight.is_empty() => {}
+                () = wakeup.notified() => {}
+                () = tokio::time::sleep(self.config.poll_interval) => {}
+            }
+        }
+    }
+
+    /// Delivers everything due at `now` and waits for it. Returns how many
+    /// recipients it handled. The worker loop does the same continuously;
+    /// tests call this to control the clock.
+    pub async fn run_once(self: &Arc<Self>, now: i64) -> anyhow::Result<usize> {
+        let jobs = self.claim(now, self.config.batch).await?;
+        let handled = jobs.iter().map(|j| j.rcpts.len()).sum();
+        let mut running = JoinSet::new();
+        for job in jobs {
+            let queue = self.clone();
+            running.spawn(async move { queue.run_job(job, now).await });
+        }
+        while let Some(done) = running.join_next().await {
+            done?;
+        }
+        Ok(handled)
+    }
+
+    async fn claim(&self, now: i64, limit: usize) -> anyhow::Result<Vec<Job>> {
+        let owner = format!("{}/{}", self.node, uuid::Uuid::now_v7().simple());
+        let until = now.saturating_add(secs(self.config.lease));
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let claimed = self
+            .mail
+            .claim_deliveries(&owner, now, until, limit)
+            .await?;
+        let mut jobs: Vec<Job> = Vec::new();
+        for rcpt in claimed {
+            match jobs
+                .iter_mut()
+                .find(|j| j.message_id == rcpt.message_id && j.domain == rcpt.domain)
+            {
+                Some(job) => job.rcpts.push(rcpt),
+                None => jobs.push(Job {
+                    owner: owner.clone(),
+                    message_id: rcpt.message_id.clone(),
+                    domain: rcpt.domain.clone(),
+                    rcpts: vec![rcpt],
+                }),
+            }
+        }
+        Ok(jobs)
+    }
+
+    async fn run_job(&self, job: Job, now: i64) {
+        if let Err(error) = self.try_job(&job, now).await {
+            // The lease runs out and the recipients come back by themselves.
+            tracing::error!(%error, message = %job.message_id, domain = %job.domain,
+                "delivery round failed; will retry after the lease");
+        }
+    }
+
+    async fn try_job(&self, job: &Job, now: i64) -> anyhow::Result<()> {
+        let Some(message) = self.mail.queued_message(&job.message_id).await? else {
+            tracing::warn!(message = %job.message_id, "queued recipient without a message");
+            return Ok(());
+        };
+        let addresses: Vec<String> = job.rcpts.iter().map(|r| r.rcpt.clone()).collect();
+        let raw = match self.mail.queued_message_raw(&message).await {
+            Ok(raw) => raw,
+            Err(error) => {
+                tracing::error!(%error, message = %message.id, "queued message unreadable");
+                let outcome = Outcome::temporary("4.3.0", "queued message is unreadable");
+                let outcomes = vec![outcome; addresses.len()];
+                return self.settle(job, &message, &[], outcomes, "", now).await;
+            }
+        };
+        let local = self.mail.is_local_domain(&addresses[0]).await?;
+        let (outcomes, note) = if local {
+            (
+                self.deliver_local(&message, &addresses, &raw).await,
+                String::new(),
+            )
+        } else {
+            let budget = self.config.lease.saturating_sub(Duration::from_secs(60));
+            let attempt = self.deliver_remote(&message, &job.domain, &addresses, &raw, now);
+            match timeout(budget.max(Duration::from_secs(1)), attempt).await {
+                Ok(done) => done,
+                Err(_) => {
+                    let outcome = Outcome::temporary("4.4.7", "delivery attempt took too long");
+                    (vec![outcome; addresses.len()], String::new())
+                }
+            }
+        };
+        self.settle(job, &message, &raw, outcomes, &note, now).await
+    }
+
+    /// Records outcomes and sends the DSNs they call for. DSNs go out
+    /// before the outcomes commit: a crash in between repeats the attempt
+    /// and maybe the DSN, but never loses it.
+    async fn settle(
+        &self,
+        job: &Job,
+        message: &QueuedMessage,
+        raw: &[u8],
+        outcomes: Vec<Outcome>,
+        note: &str,
+        now: i64,
+    ) -> anyhow::Result<()> {
+        let now = now.max(unix_now());
+        let notice_at = message
+            .created_at
+            .saturating_add(secs(self.config.delay_notice_after));
+        let mut updates = Vec::with_capacity(outcomes.len());
+        let mut failed: Vec<(String, Outcome)> = Vec::new();
+        let mut delayed: Vec<(String, Outcome)> = Vec::new();
+
+        for (rcpt, outcome) in job.rcpts.iter().zip(outcomes) {
+            let mut delay_notified = false;
+            let (result, outcome) = match outcome.class {
+                Class::Success => (DeliveryResult::Delivered, outcome),
+                Class::Permanent => {
+                    failed.push((rcpt.rcpt.clone(), outcome.clone()));
+                    (DeliveryResult::Failed, outcome)
+                }
+                Class::Temporary => {
+                    let next = self.config.schedule.next_attempt(
+                        rcpt.attempts + 1,
+                        now,
+                        message.expires_at,
+                    );
+                    match next {
+                        None => {
+                            let days = (message.expires_at - message.created_at) / 86_400;
+                            let expired = Outcome {
+                                status: "4.4.7".into(),
+                                detail: format!(
+                                    "gave up after {days} days; last error: {}",
+                                    outcome.detail
+                                ),
+                                ..outcome
+                            };
+                            failed.push((rcpt.rcpt.clone(), expired.clone()));
+                            (DeliveryResult::Failed, expired)
+                        }
+                        Some(mut next) => {
+                            if !rcpt.delay_notified {
+                                if now >= notice_at {
+                                    delayed.push((rcpt.rcpt.clone(), outcome.clone()));
+                                    delay_notified = true;
+                                } else {
+                                    // Come back when the delay notice is due.
+                                    next = next.min(notice_at);
+                                }
+                            }
+                            let result = DeliveryResult::Deferred {
+                                next_attempt_at: next,
+                            };
+                            (result, outcome)
+                        }
+                    }
+                }
+            };
+            tracing::info!(
+                message = %message.id,
+                rcpt = %rcpt.rcpt,
+                result = ?result,
+                reply = %outcome.detail,
+                "delivery attempt"
+            );
+            let reply = if note.is_empty() {
+                outcome.detail.clone()
+            } else {
+                format!("{} ({note})", outcome.detail)
+            };
+            updates.push(DeliveryUpdate {
+                message_id: message.id.clone(),
+                rcpt: rcpt.rcpt.clone(),
+                result,
+                reply,
+                now,
+                delay_notified,
+            });
+        }
+
+        if !failed.is_empty() {
+            self.notify(message, raw, dsn::Kind::Failure, &failed, now)
+                .await?;
+        }
+        if !delayed.is_empty() {
+            self.notify(message, raw, dsn::Kind::Delay, &delayed, now)
+                .await?;
+        }
+        for update in updates {
+            let rcpt = update.rcpt.clone();
+            if !self.mail.finish_delivery(&job.owner, update).await? {
+                tracing::warn!(message = %message.id, %rcpt,
+                    "lease lost before the outcome was recorded; another attempt will follow");
+            }
+        }
+        Ok(())
+    }
+
+    /// Delivers a DSN to the sender's own mailbox. Submitted mail always
+    /// has a local sender, and a null sender never gets one.
+    async fn notify(
+        &self,
+        message: &QueuedMessage,
+        raw: &[u8],
+        kind: dsn::Kind,
+        rcpts: &[(String, Outcome)],
+        now: i64,
+    ) -> anyhow::Result<()> {
+        if message.mail_from.is_empty() {
+            return Ok(());
+        }
+        let sender = self.mail.lookup_recipient(&message.mail_from).await?;
+        let Some(account) = sender.filter(|a| a.id == message.account_id) else {
+            tracing::warn!(message = %message.id, from = %message.mail_from,
+                "sender no longer exists; dropping the DSN");
+            return Ok(());
+        };
+        let unique = uuid::Uuid::now_v7().simple().to_string();
+        let report = dsn::Report {
+            reporting_mta: &self.config.hostname,
+            to: &message.mail_from,
+            kind,
+            arrival: message.created_at,
+            now,
+            retry_until: Some(message.expires_at),
+            recipients: rcpts
+                .iter()
+                .map(|(address, outcome)| dsn::Recipient { address, outcome })
+                .collect(),
+            original: raw,
+            unique: &unique,
+        }
+        .build();
+        self.mail.deliver(&account, Arc::new(report)).await?;
+        let what = match kind {
+            dsn::Kind::Failure => "failure",
+            dsn::Kind::Delay => "delay",
+        };
+        for (address, _) in rcpts {
+            self.mail
+                .trace_delivery(DeliveryEvent {
+                    message_id: message.id.clone(),
+                    rcpt: address.clone(),
+                    at: now,
+                    kind: "dsn".into(),
+                    detail: format!("{what} notice sent to <{}>", message.mail_from),
+                })
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn deliver_local(
+        &self,
+        message: &QueuedMessage,
+        rcpts: &[String],
+        raw: &[u8],
+    ) -> Vec<Outcome> {
+        let mut copy = format!("Return-Path: <{}>\r\n", message.mail_from).into_bytes();
+        copy.extend_from_slice(raw);
+        let copy = Arc::new(copy);
+        let mut delivered = Vec::new();
+        let mut outcomes = Vec::with_capacity(rcpts.len());
+        for rcpt in rcpts {
+            let outcome = match self.mail.lookup_recipient(&normalize_address(rcpt)).await {
+                // Two aliases of one account get one copy.
+                Ok(Some(account)) if delivered.contains(&account.id) => {
+                    Outcome::local(Class::Success, "2.0.0", "delivered to mailbox")
+                }
+                Ok(Some(account)) => match self.mail.deliver(&account, copy.clone()).await {
+                    Ok(_) => {
+                        delivered.push(account.id);
+                        Outcome::local(Class::Success, "2.0.0", "delivered to mailbox")
+                    }
+                    Err(error) => {
+                        tracing::error!(%error, %rcpt, "local delivery failed");
+                        Outcome::temporary("4.3.0", "local delivery failed")
+                    }
+                },
+                Ok(None) => Outcome::permanent("5.1.1", "no such user here"),
+                Err(error) => {
+                    tracing::error!(%error, %rcpt, "recipient lookup failed");
+                    Outcome::temporary("4.3.0", "recipient lookup failed")
+                }
+            };
+            outcomes.push(outcome);
+        }
+        outcomes
+    }
+
+    fn smarthost_for(&self, sender_domain: &str) -> Option<&Smarthost> {
+        let hosts = &self.config.smarthosts;
+        hosts
+            .iter()
+            .find(|s| {
+                s.sender_domains
+                    .iter()
+                    .any(|d| d.eq_ignore_ascii_case(sender_domain))
+            })
+            .or_else(|| hosts.iter().find(|s| s.sender_domains.is_empty()))
+    }
+
+    /// The MX hosts to try, best first. `Err` decides for every recipient.
+    async fn mx_hosts(&self, domain: &str) -> Result<Vec<String>, Outcome> {
+        let answer = self.config.resolver.mx(domain).await.map_err(|e| {
+            Outcome::temporary("4.4.3", &format!("DNS lookup for {domain} failed: {e}"))
+        })?;
+        let mut records = match answer {
+            MxAnswer::NxDomain => {
+                let text = format!("domain {domain} does not exist");
+                return Err(Outcome::permanent("5.1.2", &text));
+            }
+            // RFC 5321, section 5.1: the domain itself is the implicit MX.
+            MxAnswer::NoRecords => return Ok(vec![domain.to_owned()]),
+            MxAnswer::Records(records) => records,
+        };
+        let is_null = |host: &str| host.trim_end_matches('.').is_empty();
+        if records.len() == 1 && is_null(&records[0].1) {
+            let text = format!("{domain} does not accept mail (null MX)");
+            return Err(Outcome::permanent("5.1.10", &text));
+        }
+        // An MX must name a host. Address literals there are a
+        // misconfiguration we refuse to follow.
+        records.retain(|(_, host)| {
+            let host = host.trim_end_matches('.');
+            !is_null(host) && host.parse::<IpAddr>().is_err()
+        });
+        if records.is_empty() {
+            let text = format!("the MX records of {domain} name no usable host");
+            return Err(Outcome::permanent("5.4.4", &text));
+        }
+        records.sort_by_key(|(preference, host)| (*preference, self.shuffle.hash_one(host)));
+        Ok(records
+            .into_iter()
+            .map(|(_, host)| host.trim_end_matches('.').to_ascii_lowercase())
+            .collect())
+    }
+
+    fn usable(&self, ip: &IpAddr) -> bool {
+        !ip.is_unspecified()
+            && !ip.is_multicast()
+            && (self.config.allow_loopback || !ip.is_loopback())
+    }
+
+    fn host_slots(&self, host: &str, now: i64) -> Option<Arc<Semaphore>> {
+        let mut hosts = self.hosts.lock().ok()?;
+        if hosts.len() > PRUNE_HOSTS_AT {
+            let per_host = self.config.per_host;
+            hosts.retain(|_, h| h.backoff_until > now || h.slots.available_permits() < per_host);
+        }
+        let entry = hosts.entry(host.to_owned()).or_insert_with(|| Host {
+            slots: Arc::new(Semaphore::new(self.config.per_host.max(1))),
+            backoff_until: 0,
+        });
+        (entry.backoff_until <= now).then(|| entry.slots.clone())
+    }
+
+    fn back_off(&self, host: &str, now: i64) {
+        if let Ok(mut hosts) = self.hosts.lock()
+            && let Some(entry) = hosts.get_mut(host)
+        {
+            entry.backoff_until = now.saturating_add(secs(self.config.host_backoff));
+        }
+    }
+
+    /// Tries hosts in order until one runs the transaction. Returns the
+    /// outcomes and a note on the route, for the trace.
+    async fn deliver_remote(
+        &self,
+        message: &QueuedMessage,
+        domain: &str,
+        rcpts: &[String],
+        raw: &[u8],
+        now: i64,
+    ) -> (Vec<Outcome>, String) {
+        let all = |outcome: Outcome| (vec![outcome; rcpts.len()], String::new());
+        let bare = domain.trim_start_matches('[').trim_end_matches(']');
+        if domain.starts_with('[') || bare.parse::<IpAddr>().is_ok() {
+            let text = "address literals are not accepted as destinations";
+            return all(Outcome::permanent("5.1.2", text));
+        }
+        let sender_domain = domain_of(&message.mail_from).unwrap_or_default();
+        let (hosts, security, credentials, port) = match self.smarthost_for(sender_domain) {
+            Some(relay) => {
+                let security = match relay.tls {
+                    SmarthostTls::Implicit => Security::Implicit,
+                    SmarthostTls::StartTls => Security::RequireStartTls,
+                };
+                let hosts = vec![relay.host.clone()];
+                (hosts, security, relay.credentials.as_ref(), relay.port)
+            }
+            None => {
+                let hosts = match self.mx_hosts(domain).await {
+                    Ok(hosts) => hosts,
+                    Err(outcome) => return all(outcome),
+                };
+                let security = match self.config.tls_policy.policy(domain).await {
+                    TlsPolicy::Opportunistic => Security::Opportunistic,
+                    TlsPolicy::Required => Security::RequireStartTls,
+                };
+                (hosts, security, None, self.config.smtp_port)
+            }
+        };
+        let implicit_mx = hosts.len() == 1 && hosts[0] == domain;
+
+        let mut last = Outcome::temporary("4.4.4", "no mail host could be reached");
+        for host in &hosts {
+            let Some(slots) = self.host_slots(host, now) else {
+                let text = format!("{host} asked us to slow down; waiting");
+                last = Outcome::temporary("4.4.5", &text);
+                continue;
+            };
+            let ips = match self.config.resolver.ips(host).await {
+                Ok(ips) => ips,
+                Err(e) => {
+                    let text = format!("DNS lookup for {host} failed: {e}");
+                    last = Outcome::temporary("4.4.3", &text);
+                    continue;
+                }
+            };
+            if ips.is_empty() && implicit_mx {
+                let text = format!("{domain} has no MX record and no address");
+                return all(Outcome::permanent("5.1.2", &text));
+            }
+            let ips: Vec<IpAddr> = ips.into_iter().filter(|ip| self.usable(ip)).collect();
+            if ips.is_empty() {
+                let text = format!("{host} has no usable address");
+                last = Outcome::temporary("4.4.4", &text);
+                continue;
+            }
+            let Ok(_permit) = slots.acquire_owned().await else {
+                continue;
+            };
+            'addresses: for ip in ips {
+                let mut security = security;
+                loop {
+                    let attempt = Attempt {
+                        ehlo: &self.config.hostname,
+                        host,
+                        addr: SocketAddr::new(ip, port),
+                        security,
+                        credentials,
+                        roots: self.config.roots.clone(),
+                        timeouts: self.config.timeouts,
+                        mail_from: &message.mail_from,
+                        rcpts,
+                        message: raw,
+                    };
+                    match client::deliver(attempt).await {
+                        client::Delivery::Transaction { outcomes, tls } => {
+                            let note = format!("via {host}[{ip}], {}", tls.describe());
+                            return (outcomes, note);
+                        }
+                        client::Delivery::HostFailed {
+                            outcome,
+                            backoff,
+                            tls_broken,
+                        } => {
+                            tracing::debug!(%host, %ip, reply = %outcome.detail, "host failed");
+                            if tls_broken && security == Security::Opportunistic {
+                                // Opportunistic means plaintext beats no delivery.
+                                security = Security::Plain;
+                                continue;
+                            }
+                            last = outcome;
+                            if backoff {
+                                self.back_off(host, now);
+                                break 'addresses;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        all(last)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use rp_blob::FsBlobStore;
+    use rp_store_sqlite::SqliteStore;
+
+    async fn queue_with(
+        resolver: StaticResolver,
+        smarthosts: Vec<Smarthost>,
+    ) -> (tempfile::TempDir, Arc<Queue>) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(&dir.path().join("t.db")).await.unwrap();
+        let blobs = FsBlobStore::new(dir.path().join("blobs"));
+        let mail = Mail::new(Arc::new(store), Arc::new(blobs));
+        let mut config = Config::new("mail.example.org", Arc::new(resolver));
+        config.smarthosts = smarthosts;
+        (dir, Queue::new(mail, config))
+    }
+
+    #[tokio::test]
+    async fn mx_selection_follows_rfc_5321_and_7505() {
+        let ip: IpAddr = "192.0.2.1".parse().unwrap();
+        let resolver = StaticResolver::default()
+            .with_mx(
+                "multi.test",
+                &[(20, "b.multi.test."), (10, "A.multi.test.")],
+            )
+            .with_mx("null.test", &[(0, ".")])
+            .with_mx("literal.test", &[(10, "192.0.2.7")])
+            .with_mx("mixed.test", &[(0, "."), (10, "mx.mixed.test")])
+            .with_host("implicit.test", &[ip]);
+        let (_dir, queue) = queue_with(resolver, Vec::new()).await;
+
+        assert_eq!(
+            queue.mx_hosts("multi.test").await.unwrap(),
+            ["a.multi.test", "b.multi.test"]
+        );
+        let null = queue.mx_hosts("null.test").await.unwrap_err();
+        assert_eq!(
+            (null.class, null.status.as_str()),
+            (Class::Permanent, "5.1.10")
+        );
+        let missing = queue.mx_hosts("nowhere.test").await.unwrap_err();
+        assert_eq!(
+            (missing.class, missing.status.as_str()),
+            (Class::Permanent, "5.1.2")
+        );
+        assert_eq!(
+            queue.mx_hosts("implicit.test").await.unwrap(),
+            ["implicit.test"]
+        );
+        let literal = queue.mx_hosts("literal.test").await.unwrap_err();
+        assert_eq!(literal.class, Class::Permanent);
+        assert_eq!(
+            queue.mx_hosts("mixed.test").await.unwrap(),
+            ["mx.mixed.test"]
+        );
+    }
+
+    #[tokio::test]
+    async fn smarthost_is_chosen_by_sender_domain() {
+        let relay = |host: &str, domains: &[&str]| Smarthost {
+            host: host.into(),
+            port: 587,
+            tls: SmarthostTls::StartTls,
+            credentials: None,
+            sender_domains: domains.iter().map(|d| d.to_string()).collect(),
+        };
+        let relays = vec![relay("default.test", &[]), relay("b.test", &["B.example"])];
+        let (_dir, queue) = queue_with(StaticResolver::default(), relays).await;
+        assert_eq!(queue.smarthost_for("b.example").unwrap().host, "b.test");
+        assert_eq!(
+            queue.smarthost_for("a.example").unwrap().host,
+            "default.test"
+        );
+        let (_dir, queue) = queue_with(StaticResolver::default(), Vec::new()).await;
+        assert!(queue.smarthost_for("a.example").is_none());
+    }
+
+    #[tokio::test]
+    async fn backoff_keeps_a_host_out_until_it_expires() {
+        let (_dir, queue) = queue_with(StaticResolver::default(), Vec::new()).await;
+        assert!(queue.host_slots("mx.test", 100).is_some());
+        queue.back_off("mx.test", 100);
+        assert!(queue.host_slots("mx.test", 101).is_none());
+        assert!(queue.host_slots("other.test", 101).is_some());
+        assert!(queue.host_slots("mx.test", 100 + 300).is_some());
+    }
+
+    #[tokio::test]
+    async fn refuses_loopback_unless_allowed() {
+        let (_dir, queue) = queue_with(StaticResolver::default(), Vec::new()).await;
+        assert!(!queue.usable(&"127.0.0.1".parse().unwrap()));
+        assert!(!queue.usable(&"0.0.0.0".parse().unwrap()));
+        assert!(queue.usable(&"192.0.2.1".parse().unwrap()));
+    }
+}

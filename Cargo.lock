@@ -1876,17 +1876,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "rm-admin-api"
+name = "rp-admin-api"
 version = "0.1.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
  "http-body-util",
- "rm-blob",
- "rm-core",
- "rm-http",
- "rm-mail",
- "rm-store-sqlite",
+ "rp-blob",
+ "rp-core",
+ "rp-http",
+ "rp-mail",
+ "rp-store-sqlite",
  "serde",
  "serde_json",
  "serde_path_to_error",
@@ -1899,11 +1899,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "rm-blob"
+name = "rp-blob"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "rm-core",
+ "rp-core",
  "sha2 0.10.9",
  "tempfile",
  "thiserror",
@@ -1912,15 +1912,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "rm-bus"
+name = "rp-bus"
 version = "0.1.0"
 dependencies = [
- "rm-core",
+ "rp-core",
  "tokio",
 ]
 
 [[package]]
-name = "rm-core"
+name = "rp-core"
 version = "0.1.0"
 dependencies = [
  "serde",
@@ -1929,7 +1929,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "rm-http"
+name = "rp-http"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -1942,12 +1942,12 @@ dependencies = [
  "hyper-util",
  "percent-encoding",
  "rcgen",
- "rm-admin-api",
- "rm-blob",
- "rm-jmap",
- "rm-mail",
- "rm-net",
- "rm-store-sqlite",
+ "rp-admin-api",
+ "rp-blob",
+ "rp-jmap",
+ "rp-mail",
+ "rp-net",
+ "rp-store-sqlite",
  "rustls",
  "rustls-pki-types",
  "serde",
@@ -1960,7 +1960,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "rm-identity"
+name = "rp-identity"
 version = "0.1.0"
 dependencies = [
  "argon2",
@@ -1968,19 +1968,19 @@ dependencies = [
 ]
 
 [[package]]
-name = "rm-imap"
+name = "rp-imap"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
- "rm-blob",
- "rm-bus",
- "rm-core",
- "rm-imap-wire",
- "rm-mail",
- "rm-net",
- "rm-store",
- "rm-store-sqlite",
+ "rp-blob",
+ "rp-bus",
+ "rp-core",
+ "rp-imap-wire",
+ "rp-mail",
+ "rp-net",
+ "rp-store",
+ "rp-store-sqlite",
  "tempfile",
  "tokio",
  "tokio-rustls",
@@ -1988,27 +1988,27 @@ dependencies = [
 ]
 
 [[package]]
-name = "rm-imap-wire"
+name = "rp-imap-wire"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "imap-codec",
- "rm-core",
- "rm-mime",
+ "rp-core",
+ "rp-mime",
  "time",
 ]
 
 [[package]]
-name = "rm-jmap"
+name = "rp-jmap"
 version = "0.1.0"
 dependencies = [
- "rm-blob",
- "rm-core",
- "rm-mail",
- "rm-mime",
- "rm-queue",
- "rm-store",
- "rm-store-sqlite",
+ "rp-blob",
+ "rp-core",
+ "rp-mail",
+ "rp-mime",
+ "rp-queue",
+ "rp-store",
+ "rp-store-sqlite",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
@@ -2018,19 +2018,19 @@ dependencies = [
 ]
 
 [[package]]
-name = "rm-mail"
+name = "rp-mail"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.4.3",
- "rm-blob",
- "rm-bus",
- "rm-core",
- "rm-identity",
- "rm-mailauth",
- "rm-mime",
- "rm-store",
- "rm-store-sqlite",
+ "rp-blob",
+ "rp-bus",
+ "rp-core",
+ "rp-identity",
+ "rp-mailauth",
+ "rp-mime",
+ "rp-store",
+ "rp-store-sqlite",
  "sha2 0.10.9",
  "tempfile",
  "thiserror",
@@ -2041,7 +2041,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "rm-mailauth"
+name = "rp-mailauth"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
@@ -2053,7 +2053,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "rm-mime"
+name = "rp-mime"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
@@ -2063,7 +2063,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "rm-net"
+name = "rp-net"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -2074,7 +2074,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "rm-queue"
+name = "rp-queue"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -2082,12 +2082,12 @@ dependencies = [
  "base64 0.22.1",
  "hickory-resolver",
  "rcgen",
- "rm-blob",
- "rm-core",
- "rm-mail",
- "rm-net",
- "rm-smtp-wire",
- "rm-store-sqlite",
+ "rp-blob",
+ "rp-core",
+ "rp-mail",
+ "rp-net",
+ "rp-smtp-wire",
+ "rp-store-sqlite",
  "rustls",
  "rustls-pki-types",
  "tempfile",
@@ -2100,19 +2100,19 @@ dependencies = [
 ]
 
 [[package]]
-name = "rm-smtp"
+name = "rp-smtp"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
  "rcgen",
- "rm-blob",
- "rm-core",
- "rm-mail",
- "rm-net",
- "rm-smtp-wire",
- "rm-store",
- "rm-store-sqlite",
+ "rp-blob",
+ "rp-core",
+ "rp-mail",
+ "rp-net",
+ "rp-smtp-wire",
+ "rp-store",
+ "rp-store-sqlite",
  "rustls",
  "tempfile",
  "time",
@@ -2123,30 +2123,30 @@ dependencies = [
 ]
 
 [[package]]
-name = "rm-smtp-wire"
+name = "rp-smtp-wire"
 version = "0.1.0"
 dependencies = [
  "smtp-proto",
 ]
 
 [[package]]
-name = "rm-store"
+name = "rp-store"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "rm-core",
+ "rp-core",
  "thiserror",
  "tokio",
  "uuid",
 ]
 
 [[package]]
-name = "rm-store-postgres"
+name = "rp-store-postgres"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "rm-core",
- "rm-store",
+ "rp-core",
+ "rp-store",
  "sqlx",
  "tempfile",
  "tokio",
@@ -2155,12 +2155,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "rm-store-sqlite"
+name = "rp-store-sqlite"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "rm-core",
- "rm-store",
+ "rp-core",
+ "rp-store",
  "sqlx",
  "tempfile",
  "tokio",
@@ -2236,22 +2236,22 @@ dependencies = [
 ]
 
 [[package]]
-name = "rustmail"
+name = "rustpost"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
- "rm-blob",
- "rm-core",
- "rm-http",
- "rm-imap",
- "rm-mail",
- "rm-net",
- "rm-queue",
- "rm-smtp",
- "rm-store",
- "rm-store-postgres",
- "rm-store-sqlite",
+ "rp-blob",
+ "rp-core",
+ "rp-http",
+ "rp-imap",
+ "rp-mail",
+ "rp-net",
+ "rp-queue",
+ "rp-smtp",
+ "rp-store",
+ "rp-store-postgres",
+ "rp-store-sqlite",
  "serde",
  "tokio",
  "toml",

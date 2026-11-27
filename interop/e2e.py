@@ -8,7 +8,7 @@ admin granted from the command line creates a user who can then log in over
 IMAP until the admin disables them), and authenticated submission on 587
 and 465 delivered through the queue to a second user.
 
-Usage: interop/e2e.py path/to/rustmail [--postgres URL]
+Usage: interop/e2e.py path/to/rustpost [--postgres URL]
 Standard library only, plus the `openssl` command for a throwaway certificate.
 """
 
@@ -56,7 +56,7 @@ class Server:
         self.http_port = free_port()
         self.process = None
         self.log = open(self.workdir / "server.log", "ab")
-        self.config = self.workdir / "rustmail.toml"
+        self.config = self.workdir / "rustpost.toml"
         cert, key = self.workdir / "cert.pem", self.workdir / "key.pem"
         subprocess.run(
             ["openssl", "req", "-x509", "-newkey", "ec",
@@ -67,7 +67,7 @@ class Server:
         if postgres:
             store = f'kind = "postgres"\nurl = "{postgres}"'
         else:
-            store = f'kind = "sqlite"\npath = "{self.workdir}/rustmail.db"'
+            store = f'kind = "sqlite"\npath = "{self.workdir}/rustpost.db"'
         self.config.write_text(f"""
 hostname = "mail.{DOMAIN}"
 [store]
@@ -223,7 +223,7 @@ def https(server, method, path, body=None, cookie=None):
     )
     headers = {}
     if method != "GET":
-        headers["X-RustMail-Request"] = "1"
+        headers["X-RustPost-Request"] = "1"
     if body is not None:
         headers["Content-Type"] = "application/json"
     if cookie:
@@ -244,7 +244,7 @@ def test_webmail_api(server):
     set_cookie = response.getheader("Set-Cookie") or ""
     attributes = set_cookie.split("; ")[1:]
     check(
-        set_cookie.startswith("__Host-rm_session=")
+        set_cookie.startswith("__Host-rp_session=")
         and attributes == ["Path=/", "HttpOnly", "Secure", "SameSite=Strict"],
         "session cookie is host-only, Secure, HttpOnly and SameSite=Strict",
     )
@@ -582,9 +582,9 @@ def main():
         server = Server(os.path.abspath(args.binary), workdir, args.postgres)
         try:
             server.admin("domain", "add", DOMAIN)
-            server.admin("user", "add", USER, env={"RUSTMAIL_PASSWORD": PASSWORD})
-            server.admin("user", "add", BOB, env={"RUSTMAIL_PASSWORD": PASSWORD})
-            server.admin("user", "add", ADMIN, env={"RUSTMAIL_PASSWORD": PASSWORD})
+            server.admin("user", "add", USER, env={"RUSTPOST_PASSWORD": PASSWORD})
+            server.admin("user", "add", BOB, env={"RUSTPOST_PASSWORD": PASSWORD})
+            server.admin("user", "add", ADMIN, env={"RUSTPOST_PASSWORD": PASSWORD})
             server.admin("admin", "grant", ADMIN)
             server.start()
             test_round_trip(server)

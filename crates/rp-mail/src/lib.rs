@@ -1,0 +1,455 @@
+//! The mail domain: the single API through which protocols read and change
+//! mail. Keeping every mutation here is what stops IMAP and JMAP from
+//! drifting apart.
+
+pub mod admin;
+mod compose;
+mod dkim;
+pub mod keyword;
+mod limit;
+mod organize;
+mod queue;
+mod submit;
+
+pub use admin::{AdminError, AdminResult};
+pub use compose::{Identity, UPLOAD_TTL};
+pub use limit::{MemoryRateLimiter, RateLimiter, Unlimited};
+pub use organize::MAX_MAILBOX_NAME;
+pub use queue::OutboundPolicy;
+pub use rp_blob::BlobWriter;
+pub use rp_store::{
+    DeliveryEvent, DeliveryResult, DeliveryUpdate, QueuedMessage, QueuedRcpt, RcptStatus,
+};
+pub use rp_store::{NewSubmission, Submission, Upload};
+pub use submit::{SubmitEnvelope, Submitted, valid_address};
+
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use rp_blob::{BlobError, BlobStore};
+use rp_bus::{Bus, LocalBus, Subscription};
+use rp_core::{AccountId, EmailId, MailboxId, OrgId, Seq, Uid, domain_of};
+use rp_store::{Delivered, NewEmail, Store, StoreError};
+use sha2::{Digest, Sha256};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use thiserror::Error;
+
+pub use rp_mime::{BodyNode, Envelope, MessageMeta, filter_headers, header_block};
+pub use rp_store::{Account, EmailRecord, FlagChange, FlagOp, InMailbox, Mailbox, MessageRow};
+pub use rp_store::{
+    DELIMITER, EmailChange, FlagUpdate, KeywordSet, MAX_KEYWORDS, MailboxChange, Refusal,
+};
+
+#[derive(Debug, Error)]
+pub enum MailError {
+    #[error("submission refused: {0}")]
+    Submission(String),
+    /// The account sent too much recently; try again later.
+    #[error("sending rate limit exceeded")]
+    RateLimited,
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error(transparent)]
+    Blob(#[from] BlobError),
+    #[error("password hashing failed: {0}")]
+    Hash(String),
+    #[error("corrupt message metadata")]
+    CorruptMeta,
+    #[error("no secure random numbers: {0}")]
+    Random(String),
+}
+
+pub type Result<T> = std::result::Result<T, MailError>;
+
+impl MailError {
+    /// The rule the change broke, if it was refused rather than failed.
+    pub fn refusal(&self) -> Option<Refusal> {
+        match self {
+            MailError::Store(StoreError::Refused(why)) => Some(*why),
+            _ => None,
+        }
+    }
+
+    /// The object the change named does not exist (any more).
+    pub fn is_not_found(&self) -> bool {
+        matches!(self, MailError::Store(StoreError::NotFound(_)))
+    }
+}
+
+/// Length of a base64url-encoded 32-byte session token.
+const TOKEN_LEN: usize = 43;
+
+fn token_hash(token: &str) -> String {
+    Sha256::digest(token.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn secs(duration: Duration) -> i64 {
+    i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
+}
+
+#[derive(Clone)]
+pub struct Mail {
+    store: Arc<dyn Store>,
+    blobs: Arc<dyn BlobStore>,
+    policy: Arc<OutboundPolicy>,
+    wakeup: Arc<tokio::sync::Notify>,
+    bus: Arc<dyn Bus>,
+}
+
+impl Mail {
+    /// With a bus that reaches sessions in this process only.
+    pub fn new(store: Arc<dyn Store>, blobs: Arc<dyn BlobStore>) -> Self {
+        Self::with_bus(store, blobs, Arc::new(LocalBus::new()))
+    }
+
+    pub fn with_bus(store: Arc<dyn Store>, blobs: Arc<dyn BlobStore>, bus: Arc<dyn Bus>) -> Self {
+        Self {
+            store,
+            blobs,
+            policy: Arc::new(OutboundPolicy::default()),
+            wakeup: Arc::new(tokio::sync::Notify::new()),
+            bus,
+        }
+    }
+
+    /// Wakes up when mail of `account` changes, through any protocol.
+    pub fn subscribe(&self, account: AccountId) -> Subscription {
+        self.bus.subscribe(account)
+    }
+
+    /// Every method that changes mail calls this after its commit, so
+    /// sessions watching the account look again.
+    fn changed(&self, account: AccountId) {
+        self.bus.publish(account);
+    }
+
+    pub async fn create_org(&self, name: &str) -> Result<OrgId> {
+        Ok(self.store.create_org(name).await?)
+    }
+
+    pub async fn add_domain(&self, org: OrgId, domain: &str) -> Result<()> {
+        Ok(self.store.add_domain(org, domain).await?)
+    }
+
+    pub async fn create_user(
+        &self,
+        org: OrgId,
+        address: &str,
+        display_name: &str,
+        password: String,
+    ) -> Result<Account> {
+        let hash = rp_identity::hash_password(password)
+            .await
+            .map_err(MailError::Hash)?;
+        let account = self
+            .store
+            .create_account(org, address, display_name)
+            .await?;
+        self.store
+            .set_credential(account.id, "password", &hash)
+            .await?;
+        Ok(account)
+    }
+
+    /// Returns the account only if the password is right and the account is
+    /// not disabled, and records the login. Unknown logins take as long as
+    /// wrong passwords, and the password of a disabled account is checked
+    /// like any other before it is refused.
+    pub async fn authenticate(&self, login: &str, password: String) -> Result<Option<Account>> {
+        let Some(account) = self.store.account_by_login(login).await? else {
+            rp_identity::verify_dummy(password).await;
+            return Ok(None);
+        };
+        let Some(stored) = self.store.credential(account.id, "password").await? else {
+            rp_identity::verify_dummy(password).await;
+            return Ok(None);
+        };
+        if !rp_identity::verify_password(password, stored).await {
+            return Ok(None);
+        }
+        let enabled = self.store.record_login(account.id, unix_now()).await?;
+        Ok(enabled.then_some(account))
+    }
+
+    /// Starts a web session and returns its token: 32 random bytes,
+    /// base64url. Only the token's hash reaches the store.
+    pub async fn open_web_session(&self, account: &Account, lifetime: Duration) -> Result<String> {
+        let mut bytes = [0u8; 32];
+        getrandom::fill(&mut bytes).map_err(|e| MailError::Random(e.to_string()))?;
+        let token = URL_SAFE_NO_PAD.encode(bytes);
+        let now = unix_now();
+        let expires_at = now.saturating_add(secs(lifetime));
+        self.store
+            .create_web_session(&token_hash(&token), account.id, now, expires_at)
+            .await?;
+        Ok(token)
+    }
+
+    /// Returns the session's account unless it expired or sat idle longer
+    /// than `idle`.
+    pub async fn web_session(&self, token: &str, idle: Duration) -> Result<Option<Account>> {
+        // Anything else cannot be one of ours; skip the database.
+        if token.len() != TOKEN_LEN {
+            return Ok(None);
+        }
+        let now = unix_now();
+        Ok(self
+            .store
+            .web_session(&token_hash(token), now, now.saturating_sub(secs(idle)))
+            .await?)
+    }
+
+    pub async fn close_web_session(&self, token: &str) -> Result<()> {
+        Ok(self.store.delete_web_session(&token_hash(token)).await?)
+    }
+
+    /// Deletes expired sessions and returns how many.
+    pub async fn purge_web_sessions(&self, idle: Duration) -> Result<u64> {
+        let now = unix_now();
+        Ok(self
+            .store
+            .delete_expired_web_sessions(now, now.saturating_sub(secs(idle)))
+            .await?)
+    }
+
+    pub async fn lookup_recipient(&self, address: &str) -> Result<Option<Account>> {
+        Ok(self.store.account_by_address(address).await?)
+    }
+
+    pub async fn is_local_domain(&self, address: &str) -> Result<bool> {
+        match domain_of(address) {
+            Some(domain) => Ok(self.store.domain_exists(domain).await?),
+            None => Ok(false),
+        }
+    }
+
+    pub async fn org_of_domain(&self, domain: &str) -> Result<Option<OrgId>> {
+        Ok(self.store.org_of_domain(domain).await?)
+    }
+
+    /// Delivers to the account's INBOX.
+    pub async fn deliver(&self, account: &Account, raw: Arc<Vec<u8>>) -> Result<Delivered> {
+        let inbox = self
+            .store
+            .mailbox_by_name(account.id, "INBOX")
+            .await?
+            .ok_or(StoreError::NotFound("INBOX"))?;
+        self.append(account, inbox.id, raw, 0, None).await
+    }
+
+    /// Adds a message to a mailbox. The blob is durable before metadata
+    /// commits, so a crash can leave an orphan blob but never a message that
+    /// points at nothing.
+    pub async fn append(
+        &self,
+        account: &Account,
+        mailbox: MailboxId,
+        raw: Arc<Vec<u8>>,
+        sys_flags: i64,
+        internal_date: Option<i64>,
+    ) -> Result<Delivered> {
+        let meta = rp_mime::encode_meta(&rp_mime::parse(&raw));
+        let size = raw.len() as u64;
+        let blob_hash = self.blobs.put(account.org_id, raw).await?;
+        let internal_date = internal_date.unwrap_or_else(|| {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0)
+        });
+        let delivered = self
+            .store
+            .deliver(NewEmail {
+                org_id: account.org_id,
+                account_id: account.id,
+                mailbox_id: mailbox,
+                blob_hash,
+                size,
+                internal_date,
+                sys_flags,
+                meta,
+            })
+            .await?;
+        self.changed(account.id);
+        Ok(delivered)
+    }
+
+    pub async fn mailboxes(&self, account: AccountId) -> Result<Vec<Mailbox>> {
+        Ok(self.store.mailboxes(account).await?)
+    }
+
+    pub async fn mailbox(&self, account: AccountId, name: &str) -> Result<Option<Mailbox>> {
+        Ok(self.store.mailbox_by_name(account, name).await?)
+    }
+
+    pub async fn messages(
+        &self,
+        account: AccountId,
+        mailbox: MailboxId,
+    ) -> Result<Vec<MessageRow>> {
+        Ok(self.store.messages(account, mailbox).await?)
+    }
+
+    pub async fn meta(&self, account: AccountId, row: &MessageRow) -> Result<MessageMeta> {
+        let json = self.store.email_meta(account, row.email_id).await?;
+        rp_mime::decode_meta(&json).ok_or(MailError::CorruptMeta)
+    }
+
+    pub async fn raw(&self, org: OrgId, row: &MessageRow) -> Result<Vec<u8>> {
+        Ok(self.blobs.get(org, &row.blob_hash).await?)
+    }
+
+    /// Looks an email up by id, for protocols that do not address mail by
+    /// mailbox and UID.
+    pub async fn email(&self, account: AccountId, email: EmailId) -> Result<Option<EmailRecord>> {
+        Ok(self.store.email(account, email).await?)
+    }
+
+    pub async fn email_meta(&self, account: AccountId, email: EmailId) -> Result<MessageMeta> {
+        let json = self.store.email_meta(account, email).await?;
+        rp_mime::decode_meta(&json).ok_or(MailError::CorruptMeta)
+    }
+
+    pub async fn email_raw(&self, org: OrgId, email: &EmailRecord) -> Result<Vec<u8>> {
+        Ok(self.blobs.get(org, &email.blob_hash).await?)
+    }
+
+    /// The account's change sequence for one kind of object; it moves
+    /// whenever an object of that kind changes.
+    pub async fn state(&self, account: AccountId, kind: &str) -> Result<Seq> {
+        Ok(self.store.state(account, kind).await?)
+    }
+
+    pub async fn store_flags(
+        &self,
+        account: AccountId,
+        mailbox: MailboxId,
+        uids: Vec<Uid>,
+        change: FlagChange,
+    ) -> Result<Vec<MessageRow>> {
+        let changed = self
+            .store
+            .store_flags(account, mailbox, uids, change)
+            .await?;
+        if !changed.is_empty() {
+            self.changed(account);
+        }
+        Ok(changed)
+    }
+
+    pub async fn expunge(
+        &self,
+        account: AccountId,
+        mailbox: MailboxId,
+        only: Option<Vec<Uid>>,
+    ) -> Result<Vec<Uid>> {
+        let expunged = self.store.expunge(account, mailbox, only).await?;
+        if !expunged.is_empty() {
+            self.changed(account);
+        }
+        Ok(expunged)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rp_blob::FsBlobStore;
+    use rp_store_sqlite::SqliteStore;
+
+    async fn mail() -> (tempfile::TempDir, Mail) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(&dir.path().join("t.db")).await.unwrap();
+        let blobs = FsBlobStore::new(dir.path().join("blobs"));
+        (dir, Mail::new(Arc::new(store), Arc::new(blobs)))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn authenticates_with_the_right_password_only() {
+        let (_dir, mail) = mail().await;
+        let org = mail.create_org("o").await.unwrap();
+        mail.add_domain(org, "example.org").await.unwrap();
+        mail.create_user(org, "ana@example.org", "Ana", "s3creta".into())
+            .await
+            .unwrap();
+
+        let ok = mail.authenticate("ANA@example.org", "s3creta".into()).await;
+        assert!(ok.unwrap().is_some());
+        let wrong = mail.authenticate("ana@example.org", "mal".into()).await;
+        assert!(wrong.unwrap().is_none());
+        let unknown = mail.authenticate("eva@example.org", "x".into()).await;
+        assert!(unknown.unwrap().is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn web_session_round_trip() {
+        let (_dir, mail) = mail().await;
+        let org = mail.create_org("o").await.unwrap();
+        mail.add_domain(org, "example.org").await.unwrap();
+        let account = mail
+            .create_user(org, "ana@example.org", "Ana", "x".into())
+            .await
+            .unwrap();
+        let idle = Duration::from_secs(3600);
+
+        let token = mail
+            .open_web_session(&account, Duration::from_secs(60))
+            .await
+            .unwrap();
+        assert_eq!(token.len(), TOKEN_LEN);
+        let other = mail
+            .open_web_session(&account, Duration::from_secs(60))
+            .await
+            .unwrap();
+        assert_ne!(token, other);
+        assert_eq!(mail.web_session(&token, idle).await.unwrap(), Some(account));
+        assert_eq!(mail.web_session("short", idle).await.unwrap(), None);
+
+        mail.close_web_session(&token).await.unwrap();
+        assert_eq!(mail.web_session(&token, idle).await.unwrap(), None);
+        assert!(mail.web_session(&other, idle).await.unwrap().is_some());
+
+        let expired = mail
+            .open_web_session(&account_of(&mail, &other).await, Duration::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(mail.web_session(&expired, idle).await.unwrap(), None);
+        assert_eq!(mail.purge_web_sessions(idle).await.unwrap(), 1);
+    }
+
+    async fn account_of(mail: &Mail, token: &str) -> Account {
+        let idle = Duration::from_secs(3600);
+        mail.web_session(token, idle).await.unwrap().unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn delivered_message_reads_back_byte_for_byte() {
+        let (_dir, mail) = mail().await;
+        let org = mail.create_org("o").await.unwrap();
+        mail.add_domain(org, "example.org").await.unwrap();
+        let account = mail
+            .create_user(org, "ana@example.org", "Ana", "x".into())
+            .await
+            .unwrap();
+
+        let raw = b"Subject: Hola\r\n\r\nCuerpo\r\n".to_vec();
+        let delivered = mail.deliver(&account, Arc::new(raw.clone())).await.unwrap();
+        assert_eq!(delivered.uid, 1);
+
+        let inbox = mail.mailbox(account.id, "INBOX").await.unwrap().unwrap();
+        let rows = mail.messages(account.id, inbox.id).await.unwrap();
+        assert_eq!(mail.raw(org, &rows[0]).await.unwrap(), raw);
+        let meta = mail.meta(account.id, &rows[0]).await.unwrap();
+        assert_eq!(meta.envelope.subject.as_deref(), Some("Hola"));
+    }
+}

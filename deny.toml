@@ -35,10 +35,10 @@ allow-wildcard-paths = true
 # one touches a single crate. Several are maintained by a direct competitor.
 deny = [
     # mail-auth parses headers with mail-parser itself.
-    { crate = "mail-parser", wrappers = ["rm-mime", "mail-auth"] },
-    { crate = "mail-auth", wrappers = ["rm-mailauth"] },
-    { crate = "smtp-proto", wrappers = ["rm-smtp-wire"] },
-    { crate = "imap-codec", wrappers = ["rm-imap-wire"] },
+    { crate = "mail-parser", wrappers = ["rp-mime", "mail-auth"] },
+    { crate = "mail-auth", wrappers = ["rp-mailauth"] },
+    { crate = "smtp-proto", wrappers = ["rp-smtp-wire"] },
+    { crate = "imap-codec", wrappers = ["rp-imap-wire"] },
     { crate = "imap-types", wrappers = ["imap-codec"] },
     # OpenSSL would break the single static crypto stack.
     { crate = "openssl" },

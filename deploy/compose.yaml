@@ -1,10 +1,10 @@
-# Runs one RustMail node with SQLite. Put rustmail.toml, fullchain.pem and
-# privkey.pem in ./config before starting; see rustmail.docker.toml. Put the
+# Runs one RustPost node with SQLite. Put rustpost.toml, fullchain.pem and
+# privkey.pem in ./config before starting; see rustpost.docker.toml. Put the
 # webmail build (the directory with index.html) in ./webmail; it is served
 # at https://<host>:8443/. The admin console build goes in ./admin and is
 # served at https://<host>:8443/admin/.
 services:
-  rustmail:
+  rustpost:
     build: ..
     restart: unless-stopped
     ports:
@@ -15,10 +15,10 @@ services:
       - "993:1993"
       - "8443:1443"
     volumes:
-      - ./config:/etc/rustmail:ro
+      - ./config:/etc/rustpost:ro
       - ./webmail:/srv/webmail:ro
       - ./admin:/srv/admin:ro
-      - data:/var/lib/rustmail
+      - data:/var/lib/rustpost
 
 volumes:
   data:
