@@ -15,6 +15,7 @@ import http.client
 import imaplib
 import json
 import os
+import re
 import signal
 import smtplib
 import socket
@@ -261,6 +262,128 @@ def test_webmail_api(server):
     check(response.status == 401, "wrong web password refused")
 
 
+def jmap(server, cookie, calls):
+    body = {
+        "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+        "methodCalls": calls,
+    }
+    response, data = https(server, "POST", "/jmap/api", body, cookie=cookie)
+    if response.status != 200:
+        raise AssertionError(f"JMAP answered {response.status}: {data[:200]}")
+    return json.loads(data)["methodResponses"]
+
+
+def newest_uid(client):
+    _, data = client.uid("SEARCH", None, "ALL")
+    return data[0].split()[-1].decode()
+
+
+def copyuid(client):
+    """The last COPYUID response code; imaplib files codes by name."""
+    _, codes = client.response("COPYUID")
+    text = codes[-1] if codes and codes[-1] is not None else b""
+    match = re.fullmatch(rb"(\d+) ([\d:,]+) ([\d:,]+)", text)
+    check(match is not None, f"COPYUID answered ({text!r})")
+    return match.group(2).decode(), match.group(3).decode()
+
+
+def test_organize(server):
+    print("organizing over IMAP, seen from JMAP")
+    # Older imaplib versions do not know MOVE.
+    imaplib.Commands.setdefault("MOVE", ("SELECTED",))
+    client = imap(server)
+    for capability in ("MOVE", "UIDPLUS", "IDLE", "CHILDREN"):
+        check(capability in client.capabilities, f"{capability} is advertised")
+
+    status, _ = client.create("Projects/2026")
+    check(status == "OK", "CREATE makes a nested folder and its parent")
+    _, listing = client.list()
+    listing = b"\n".join(listing)
+    check(b'(\\HasChildren) "/" "Projects"' in listing, "LIST: the parent has children")
+    check(b'(\\HasNoChildren) "/" "Projects/2026"' in listing, "LIST: the child has none")
+    status, _ = client.create("Projects")
+    check(status == "NO", "CREATE of an existing folder is refused")
+
+    send(server, "organize-a")
+    send(server, "organize-b")
+    client.select("INBOX")
+    _, data = client.uid("SEARCH", None, "ALL")
+    first, second = data[0].split()[-2:]
+    status, _ = client.uid("COPY", first.decode(), "Projects/2026")
+    check(status == "OK", "UID COPY")
+    source, target = copyuid(client)
+    check(source == first.decode() and target == "1", "COPYUID maps the source to UID 1")
+
+    status, _ = client.uid("MOVE", second.decode(), "Projects/2026")
+    check(status == "OK", "UID MOVE")
+    source, target = copyuid(client)
+    check(source == second.decode() and target == "2", "MOVE reports COPYUID")
+    _, data = client.uid("SEARCH", None, "ALL")
+    check(second not in data[0].split(), "the moved message left the inbox")
+
+    status, _ = client.uid("STORE", first.decode(), "+FLAGS", "(Work $Forwarded)")
+    check(status == "OK", "STORE of keywords")
+    _, data = client.uid("FETCH", first.decode(), "(FLAGS)")
+    check(b"work" in data[0] and b"$forwarded" in data[0], "keywords come back in FLAGS")
+
+    status, _ = client.rename("Projects", "Work")
+    check(status == "OK", "RENAME carries the subtree")
+    _, data = client.status("Work/2026", "(MESSAGES)")
+    check(b"MESSAGES 2" in data[0], "both messages are in the renamed folder")
+
+    # The webmail sees the same tree, the same keywords and the move.
+    response, _ = https(
+        server, "POST", "/api/auth/login", {"username": USER, "password": PASSWORD}
+    )
+    cookie = response.getheader("Set-Cookie").split(";")[0]
+    account = json.loads(https(server, "GET", "/api/auth/me", cookie=cookie)[1])["accountId"]
+    mailboxes = jmap(server, cookie, [["Mailbox/get", {"accountId": account}, "m"]])
+    by_name = {m["name"]: m for m in mailboxes[0][1]["list"]}
+    check(
+        by_name["2026"]["parentId"] == by_name["Work"]["id"]
+        and by_name["2026"]["totalEmails"] == 2,
+        "JMAP: Work/2026 is a child of Work with two emails",
+    )
+    inbox = next(m for m in by_name.values() if m["role"] == "inbox")
+    trash = next(m for m in by_name.values() if m["role"] == "trash")
+    found = jmap(server, cookie, [
+        ["Email/query", {"accountId": account, "filter": {"inMailbox": by_name["2026"]["id"]}}, "q"],
+        ["Email/get", {"accountId": account, "properties": ["subject", "keywords"],
+                       "#ids": {"resultOf": "q", "name": "Email/query", "path": "/ids"}}, "g"],
+    ])
+    emails = {e["subject"]: e for e in found[1][1]["list"]}
+    check(emails["organize-a"]["keywords"].get("work") is True, "JMAP: the IMAP keyword is there")
+
+    # A JMAP move shows up over IMAP.
+    moved = emails["organize-a"]["id"]
+    result = jmap(server, cookie, [["Email/set", {"accountId": account, "update": {
+        moved: {f"mailboxIds/{trash['id']}": True, f"mailboxIds/{inbox['id']}": None},
+    }}, "s"]])
+    check(moved in (result[0][1]["updated"] or {}), "JMAP moves the inbox copy to the trash")
+    _, data = client.status("Trash", "(MESSAGES)")
+    check(b"MESSAGES 1" in data[0], "IMAP sees the email in the trash")
+
+    if hasattr(client, "idle"):
+        client.select("INBOX")
+        threading.Timer(0.3, send, args=(server, "organize-idle")).start()
+        seen = []
+        with client.idle(duration=15) as idler:
+            for typ, data in idler:
+                seen.append(typ)
+                if typ == "EXISTS":
+                    break
+        check("EXISTS" in seen, "IDLE reports new mail as it arrives")
+    else:
+        print("  skipped: IDLE needs Python 3.14's imaplib")
+
+    status, _ = client.delete("Work")
+    check(status == "NO", "DELETE of a folder with children is refused")
+    for name in ("Work/2026", "Work"):
+        status, _ = client.delete(name)
+        check(status == "OK", f"DELETE {name}")
+    client.logout()
+
+
 def test_restart_keeps_data(server):
     print("clean restart")
     before = set(subjects(server))
@@ -329,6 +452,7 @@ def main():
             test_starttls(server)
             test_bad_password(server)
             test_webmail_api(server)
+            test_organize(server)
             test_restart_keeps_data(server)
             test_kill9(server, args.rounds, args.senders)
         except Exception:
