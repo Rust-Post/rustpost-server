@@ -2,16 +2,22 @@
 //! mail. Keeping every mutation here is what stops IMAP and JMAP from
 //! drifting apart.
 
+pub mod admin;
+mod compose;
 mod dkim;
 mod limit;
 mod queue;
 mod submit;
 
+pub use admin::{AdminError, AdminResult};
+pub use compose::{Identity, UPLOAD_TTL};
 pub use limit::{MemoryRateLimiter, RateLimiter, Unlimited};
 pub use queue::OutboundPolicy;
+pub use rm_blob::BlobWriter;
 pub use rm_store::{
     DeliveryEvent, DeliveryResult, DeliveryUpdate, QueuedMessage, QueuedRcpt, RcptStatus,
 };
+pub use rm_store::{NewSubmission, Submission, Upload};
 pub use submit::{SubmitEnvelope, Submitted, valid_address};
 
 use base64::Engine;
@@ -115,8 +121,10 @@ impl Mail {
         Ok(account)
     }
 
-    /// Returns the account only if the password is right. Unknown logins take
-    /// as long as wrong passwords.
+    /// Returns the account only if the password is right and the account is
+    /// not disabled, and records the login. Unknown logins take as long as
+    /// wrong passwords, and the password of a disabled account is checked
+    /// like any other before it is refused.
     pub async fn authenticate(&self, login: &str, password: String) -> Result<Option<Account>> {
         let Some(account) = self.store.account_by_login(login).await? else {
             rm_identity::verify_dummy(password).await;
@@ -126,9 +134,11 @@ impl Mail {
             rm_identity::verify_dummy(password).await;
             return Ok(None);
         };
-        Ok(rm_identity::verify_password(password, stored)
-            .await
-            .then_some(account))
+        if !rm_identity::verify_password(password, stored).await {
+            return Ok(None);
+        }
+        let enabled = self.store.record_login(account.id, unix_now()).await?;
+        Ok(enabled.then_some(account))
     }
 
     /// Starts a web session and returns its token: 32 random bytes,

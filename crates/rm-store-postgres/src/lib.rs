@@ -96,6 +96,88 @@ impl Store for PostgresStore {
         read!(self, |c| ops::org_of_domain(c, domain))
     }
 
+    async fn create_domain(&self, domain: &str) -> Result<rm_store::DomainInfo> {
+        let domain = domain.to_owned();
+        write!(self, |c| ops::create_domain(c, domain))
+    }
+
+    async fn domain_info(&self, domain: &str) -> Result<Option<rm_store::DomainInfo>> {
+        read!(self, |c| ops::domain_info(c, domain))
+    }
+
+    async fn list_domains(
+        &self,
+        query: rm_store::ListQuery,
+    ) -> Result<rm_store::Page<rm_store::DomainInfo>> {
+        read!(self, |c| ops::list_domains(c, query))
+    }
+
+    async fn delete_domain(&self, domain: &str) -> Result<()> {
+        let domain = domain.to_owned();
+        write!(self, |c| ops::delete_domain(c, domain))
+    }
+
+    async fn create_account_with(&self, new: rm_store::NewAccount) -> Result<Account> {
+        write!(self, |c| ops::create_account_with(c, new))
+    }
+
+    async fn account_info(&self, account: AccountId) -> Result<Option<rm_store::AccountInfo>> {
+        read!(self, |c| ops::account_info(c, account))
+    }
+
+    async fn list_accounts(
+        &self,
+        query: rm_store::ListQuery,
+    ) -> Result<rm_store::Page<rm_store::AccountInfo>> {
+        read!(self, |c| ops::list_accounts(c, query))
+    }
+
+    async fn update_account(
+        &self,
+        account: AccountId,
+        update: rm_store::AccountUpdate,
+    ) -> Result<()> {
+        write!(self, |c| ops::update_account(c, account, update))
+    }
+
+    async fn delete_account(&self, account: AccountId) -> Result<()> {
+        write!(self, |c| ops::delete_account(c, account))
+    }
+
+    async fn list_aliases(
+        &self,
+        query: rm_store::ListQuery,
+    ) -> Result<rm_store::Page<rm_store::AliasInfo>> {
+        read!(self, |c| ops::list_aliases(c, query))
+    }
+
+    async fn delete_alias(&self, address: &str) -> Result<()> {
+        let address = address.to_owned();
+        write!(self, |c| ops::delete_alias(c, address))
+    }
+
+    async fn grants(&self, account: AccountId) -> Result<Vec<rm_store::Grant>> {
+        read!(self, |c| ops::grants(c, account))
+    }
+
+    async fn record_login(&self, account: AccountId, now: i64) -> Result<bool> {
+        let status = read!(self, |c| ops::login_status(c, account))?;
+        let Some((disabled, last_login)) = status else {
+            return Ok(false);
+        };
+        if disabled {
+            return Ok(false);
+        }
+        if last_login.is_none_or(|last| now - last >= rm_store::LOGIN_TOUCH_SECS) {
+            write!(self, |c| ops::touch_login(c, account, now))?;
+        }
+        Ok(true)
+    }
+
+    async fn totals(&self, domains: Option<Vec<String>>) -> Result<rm_store::Totals> {
+        read!(self, |c| ops::totals(c, domains))
+    }
+
     async fn create_account(
         &self,
         org: OrgId,
@@ -290,6 +372,61 @@ impl Store for PostgresStore {
 
     async fn blob_refs(&self, org: OrgId, hash: &BlobHash) -> Result<i64> {
         read!(self, |c| ops::blob_refs(c, org, hash))
+    }
+
+    async fn identities(&self, account: AccountId) -> Result<Vec<rm_store::IdentityRecord>> {
+        read!(self, |c| ops::identities(c, account))
+    }
+
+    async fn set_identity(
+        &self,
+        account: AccountId,
+        identity: rm_store::IdentityRecord,
+    ) -> Result<()> {
+        write!(self, |c| ops::set_identity(c, account, identity))
+    }
+
+    async fn create_upload(&self, upload: rm_store::NewUpload) -> Result<()> {
+        write!(self, |c| ops::create_upload(c, upload))
+    }
+
+    async fn upload(
+        &self,
+        account: AccountId,
+        hash: &BlobHash,
+        now: i64,
+    ) -> Result<Option<rm_store::Upload>> {
+        read!(self, |c| ops::upload(c, account, hash, now))
+    }
+
+    async fn reference_upload(
+        &self,
+        account: AccountId,
+        hash: &BlobHash,
+        email: EmailId,
+    ) -> Result<()> {
+        let hash = hash.clone();
+        write!(self, |c| ops::reference_upload(c, account, hash, email))
+    }
+
+    async fn delete_expired_uploads(&self, now: i64) -> Result<u64> {
+        write!(self, |c| ops::delete_expired_uploads(c, now))
+    }
+
+    async fn create_submission(&self, submission: rm_store::NewSubmission) -> Result<Seq> {
+        write!(self, |c| ops::create_submission(c, submission))
+    }
+
+    async fn submission(
+        &self,
+        account: AccountId,
+        id: Seq,
+    ) -> Result<Option<rm_store::Submission>> {
+        read!(self, |c| ops::submission(c, account, id))
+    }
+
+    async fn submissions(&self, account: AccountId) -> Result<Vec<rm_store::Submission>> {
+        read!(self, |c| ops::submissions(c, account))
     }
 }
 

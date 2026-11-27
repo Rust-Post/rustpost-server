@@ -1,4 +1,4 @@
-//! `Mailbox/get`, plus `Thread/get` and `Identity/get`, which are as small.
+//! `Mailbox/get`, plus `Thread/get`, which is as small.
 
 use crate::ids;
 use crate::request::{Args, Ctx, MethodError, MethodResult, into_map, opt_ids, properties, select};
@@ -20,17 +20,6 @@ const MAILBOX_PROPERTIES: &[&str] = &[
 ];
 
 const THREAD_PROPERTIES: &[&str] = &["id", "emailIds"];
-
-const IDENTITY_PROPERTIES: &[&str] = &[
-    "id",
-    "name",
-    "email",
-    "replyTo",
-    "bcc",
-    "textSignature",
-    "htmlSignature",
-    "mayDelete",
-];
 
 /// Mailbox counts move with every email change, and flag changes are only
 /// logged as email changes, so the mailbox state follows both. Both come
@@ -153,38 +142,6 @@ pub(crate) async fn thread_get(ctx: &Ctx<'_>, args: &Args) -> MethodResult {
     Ok(json!({
         "accountId": ctx.account.id.to_string(),
         "state": state,
-        "list": list,
-        "notFound": not_found,
-    }))
-}
-
-pub(crate) async fn identity_get(ctx: &Ctx<'_>, args: &Args) -> MethodResult {
-    ctx.check_account(args)?;
-    let wanted = properties(args, "properties", IDENTITY_PROPERTIES)?;
-    let ids = opt_ids(args, "ids")?;
-    crate::check_get_limit(ids.as_deref())?;
-    let identity = json!({
-        "id": ids::IDENTITY,
-        "name": ctx.account.display_name,
-        "email": ctx.account.login,
-        "replyTo": null,
-        "bcc": null,
-        "textSignature": "",
-        "htmlSignature": "",
-        "mayDelete": false,
-    });
-    let (found, not_found): (Vec<String>, Vec<String>) = match ids {
-        None => (vec![ids::IDENTITY.to_owned()], vec![]),
-        Some(ids) => ids.into_iter().partition(|id| id == ids::IDENTITY),
-    };
-    let list: Vec<Value> = found
-        .iter()
-        .map(|_| select(into_map(identity.clone()), wanted.as_deref()))
-        .collect();
-    // The identity only changes with the account, which v1 cannot edit.
-    Ok(json!({
-        "accountId": ctx.account.id.to_string(),
-        "state": "0",
         "list": list,
         "notFound": not_found,
     }))

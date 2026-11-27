@@ -1,7 +1,8 @@
 # Runs one RustMail node with SQLite. Put rustmail.toml, fullchain.pem and
 # privkey.pem in ./config before starting; see rustmail.docker.toml. Put the
 # webmail build (the directory with index.html) in ./webmail; it is served
-# at https://<host>:8443/.
+# at https://<host>:8443/. The admin console build goes in ./admin and is
+# served at https://<host>:8443/admin/.
 services:
   rustmail:
     build: ..
@@ -16,6 +17,7 @@ services:
     volumes:
       - ./config:/etc/rustmail:ro
       - ./webmail:/srv/webmail:ro
+      - ./admin:/srv/admin:ro
       - data:/var/lib/rustmail
 
 volumes:

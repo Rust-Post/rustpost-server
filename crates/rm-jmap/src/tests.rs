@@ -134,7 +134,7 @@ impl Env {
         api(
             &self.mail,
             account,
-            json!({ "using": [CORE, MAIL], "methodCalls": calls }),
+            json!({ "using": [CORE, MAIL, SUBMISSION], "methodCalls": calls }),
         )
         .await
         .unwrap()
@@ -658,7 +658,12 @@ async fn keyword_patch_marks_seen_and_moves_states() {
             }),
         )
         .await;
-    assert_eq!(r[1]["notCreated"]["k1"]["type"], "forbidden");
+    // A new email needs a mailbox (compose_tests.rs covers creation).
+    assert_eq!(r[1]["notCreated"]["k1"]["type"], "invalidProperties");
+    assert_eq!(
+        r[1]["notCreated"]["k1"]["properties"],
+        json!(["mailboxIds"])
+    );
     assert_eq!(r[1]["notDestroyed"][&id]["type"], "forbidden");
     assert_eq!(r[1]["notUpdated"][&id]["type"], "forbidden");
     assert_eq!(r[1]["notUpdated"]["E999999"]["type"], "notFound");

@@ -10,6 +10,7 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
+use http_body_util::BodyExt;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use rm_mail::Account;
 use serde::{Deserialize, Serialize};
@@ -30,6 +31,7 @@ pub(crate) fn routes() -> Router<App> {
         .route("/.well-known/jmap", get(well_known))
         .route("/jmap/api", post(api))
         .route("/jmap/download/{account}/{blob}/{name}", get(download))
+        .route("/jmap/upload/{account}/", post(upload))
         .fallback(fallback)
 }
 
@@ -259,6 +261,59 @@ async fn download(
     Ok((headers, Body::from(blob.bytes)).into_response())
 }
 
+/// RFC 8620 §6.1. The body goes to the blob store as it arrives, so a
+/// large upload never sits in memory whole.
+async fn upload(
+    State(app): State<App>,
+    authed: Authed,
+    path: Result<Path<String>, PathRejection>,
+    headers: HeaderMap,
+    mut body: Body,
+) -> Result<Response, Problem> {
+    let Path(account_id) = path.map_err(|_| Problem::invalid("Invalid path"))?;
+    if account_id != authed.account.id.to_string() {
+        return Err(Problem::not_found());
+    }
+    let limit = app.inner.max_upload_size;
+    let declared = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
+    if declared.is_some_and(|n| n > limit) {
+        return Err(Problem::too_large());
+    }
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|t| is_media_type(t))
+        .unwrap_or("application/octet-stream");
+
+    // Returning early drops the writer, which discards what it wrote.
+    let mut writer = app
+        .mail
+        .upload_writer(authed.account.org_id)
+        .await
+        .map_err(Problem::server_error)?;
+    let mut received: u64 = 0;
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(|_| Problem::invalid("The upload was interrupted"))?;
+        let Ok(data) = frame.into_data() else {
+            continue;
+        };
+        received = received.saturating_add(data.len() as u64);
+        if received > limit {
+            return Err(Problem::too_large());
+        }
+        writer.write(&data).await.map_err(Problem::server_error)?;
+    }
+    let (hash, size) = writer.finish().await.map_err(Problem::server_error)?;
+    let answer = rm_jmap::upload(&app.mail, &authed.account, hash, content_type, size)
+        .await
+        .map_err(|error| Problem::jmap(error.status, error.kind, &error.detail))?;
+    Ok((StatusCode::CREATED, Json(answer)).into_response())
+}
+
 fn header_value(value: &str) -> Result<HeaderValue, Problem> {
     HeaderValue::from_str(value).map_err(Problem::server_error)
 }
@@ -335,7 +390,11 @@ pub(crate) fn disposition(name: &str) -> String {
 }
 
 async fn fallback(State(app): State<App>, method: Method, uri: Uri) -> Response {
-    files::serve(app.inner.web_root.as_deref(), &method, &uri).await
+    let roots = files::Roots {
+        web: app.inner.web_root.as_deref(),
+        admin: app.inner.admin_root.as_deref(),
+    };
+    files::serve(roots, &method, &uri).await
 }
 
 #[cfg(test)]
