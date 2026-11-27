@@ -6,7 +6,8 @@ use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
 use config::{Config, StoreConfig};
 use rm_blob::FsBlobStore;
-use rm_mail::Mail;
+use rm_mail::admin::Grant;
+use rm_mail::{AdminError, Mail};
 use rm_store::Store;
 use rm_store_postgres::PostgresStore;
 use rm_store_sqlite::SqliteStore;
@@ -41,6 +42,9 @@ enum Top {
     /// Manage users
     #[command(subcommand)]
     User(UserCommand),
+    /// Manage administrator roles
+    #[command(subcommand)]
+    Admin(AdminCommand),
 }
 
 #[derive(Subcommand)]
@@ -56,7 +60,92 @@ enum UserCommand {
         address: String,
         #[arg(long)]
         name: Option<String>,
+        /// Make the user a server administrator
+        #[arg(long)]
+        admin: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum AdminCommand {
+    /// Grant server_admin, or domain_admin of one domain with --domain
+    Grant {
+        address: String,
+        #[arg(long)]
+        domain: Option<String>,
+    },
+    /// Revoke server_admin, or domain_admin of one domain with --domain
+    Revoke {
+        address: String,
+        #[arg(long)]
+        domain: Option<String>,
+    },
+}
+
+fn grant_for(domain: Option<&str>) -> Grant {
+    match domain {
+        Some(domain) => Grant::domain_admin(
+            &rm_mail::admin::normalize_domain(domain).unwrap_or_else(|| domain.to_owned()),
+        ),
+        None => Grant::server_admin(),
+    }
+}
+
+fn describe(grant: &Grant) -> String {
+    if grant.scope == rm_mail::admin::SCOPE_ALL {
+        grant.role.clone()
+    } else {
+        format!("{} of {}", grant.role, grant.scope)
+    }
+}
+
+/// Explains an admin error in a sentence instead of a debug dump.
+fn admin_error(error: AdminError) -> anyhow::Error {
+    match error {
+        AdminError::Invalid(errors) => {
+            let reasons: Vec<String> = errors
+                .iter()
+                .map(|e| format!("{}: {}", e.field, e.code))
+                .collect();
+            anyhow::anyhow!("refused: {}", reasons.join(", "))
+        }
+        AdminError::NotFound => anyhow::anyhow!("not found"),
+        AdminError::Conflict("admin.last_server_admin") => anyhow::anyhow!(
+            "refused: this would leave the server without an enabled server_admin; \
+             grant another one first"
+        ),
+        AdminError::Conflict(code) => anyhow::anyhow!("refused: {code}"),
+        AdminError::Mail(error) => error.into(),
+    }
+}
+
+async fn change_grant(
+    config: &Config,
+    address: &str,
+    domain: Option<&str>,
+    add: bool,
+) -> anyhow::Result<()> {
+    let mail = open_mail(config).await?;
+    let account = mail
+        .lookup_recipient(address)
+        .await?
+        .with_context(|| format!("no user with the address {address}"))?;
+    let grant = grant_for(domain);
+    let changed = if add {
+        mail.grant(&account, grant.clone()).await
+    } else {
+        mail.revoke(&account, &grant).await
+    }
+    .map_err(admin_error)?;
+    let what = describe(&grant);
+    let login = &account.login;
+    match (add, changed) {
+        (true, true) => println!("granted {what} to {login}"),
+        (true, false) => println!("{login} already has {what}"),
+        (false, true) => println!("revoked {what} from {login}"),
+        (false, false) => println!("{login} does not have {what}"),
+    }
+    Ok(())
 }
 
 async fn open_mail(config: &Config) -> anyhow::Result<Mail> {
@@ -132,6 +221,8 @@ async fn serve(config: Config) -> anyhow::Result<()> {
             })
             .transpose()?;
         web.web_root = http.web_root.clone();
+        web.admin_root = http.admin_root.clone();
+        web.hostname = config.hostname.clone();
         web.allow_insecure_http = http.allow_insecure_http;
         if web.tls.is_none() && !web.allow_insecure_http {
             bail!("[http] needs a [tls] section (or allow_insecure_http for development)");
@@ -177,7 +268,11 @@ async fn main() -> anyhow::Result<()> {
             println!("added {domain}");
             Ok(())
         }
-        Top::User(UserCommand::Add { address, name }) => {
+        Top::User(UserCommand::Add {
+            address,
+            name,
+            admin,
+        }) => {
             let password = std::env::var("RUSTMAIL_PASSWORD")
                 .context("set RUSTMAIL_PASSWORD to the new user's password")?;
             let domain = rm_core::domain_of(&address).context("expected user@domain")?;
@@ -187,9 +282,22 @@ async fn main() -> anyhow::Result<()> {
                 .await?
                 .with_context(|| format!("unknown domain {domain}; add it first"))?;
             let name = name.unwrap_or_else(|| address.clone());
-            mail.create_user(org, &address, &name, password).await?;
-            println!("added {address}");
+            let account = mail.create_user(org, &address, &name, password).await?;
+            if admin {
+                mail.grant(&account, Grant::server_admin())
+                    .await
+                    .map_err(admin_error)?;
+                println!("added {address} as server_admin");
+            } else {
+                println!("added {address}");
+            }
             Ok(())
+        }
+        Top::Admin(AdminCommand::Grant { address, domain }) => {
+            change_grant(&config, &address, domain.as_deref(), true).await
+        }
+        Top::Admin(AdminCommand::Revoke { address, domain }) => {
+            change_grant(&config, &address, domain.as_deref(), false).await
         }
     }
 }

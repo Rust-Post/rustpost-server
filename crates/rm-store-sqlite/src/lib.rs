@@ -227,6 +227,88 @@ impl Store for SqliteStore {
         read!(self, |c| ops::org_of_domain(c, domain))
     }
 
+    async fn create_domain(&self, domain: &str) -> Result<rm_store::DomainInfo> {
+        let domain = domain.to_owned();
+        write!(self, |c| ops::create_domain(c, domain))
+    }
+
+    async fn domain_info(&self, domain: &str) -> Result<Option<rm_store::DomainInfo>> {
+        read!(self, |c| ops::domain_info(c, domain))
+    }
+
+    async fn list_domains(
+        &self,
+        query: rm_store::ListQuery,
+    ) -> Result<rm_store::Page<rm_store::DomainInfo>> {
+        read!(self, |c| ops::list_domains(c, query))
+    }
+
+    async fn delete_domain(&self, domain: &str) -> Result<()> {
+        let domain = domain.to_owned();
+        write!(self, |c| ops::delete_domain(c, domain))
+    }
+
+    async fn create_account_with(&self, new: rm_store::NewAccount) -> Result<Account> {
+        write!(self, |c| ops::create_account_with(c, new))
+    }
+
+    async fn account_info(&self, account: AccountId) -> Result<Option<rm_store::AccountInfo>> {
+        read!(self, |c| ops::account_info(c, account))
+    }
+
+    async fn list_accounts(
+        &self,
+        query: rm_store::ListQuery,
+    ) -> Result<rm_store::Page<rm_store::AccountInfo>> {
+        read!(self, |c| ops::list_accounts(c, query))
+    }
+
+    async fn update_account(
+        &self,
+        account: AccountId,
+        update: rm_store::AccountUpdate,
+    ) -> Result<()> {
+        write!(self, |c| ops::update_account(c, account, update))
+    }
+
+    async fn delete_account(&self, account: AccountId) -> Result<()> {
+        write!(self, |c| ops::delete_account(c, account))
+    }
+
+    async fn list_aliases(
+        &self,
+        query: rm_store::ListQuery,
+    ) -> Result<rm_store::Page<rm_store::AliasInfo>> {
+        read!(self, |c| ops::list_aliases(c, query))
+    }
+
+    async fn delete_alias(&self, address: &str) -> Result<()> {
+        let address = address.to_owned();
+        write!(self, |c| ops::delete_alias(c, address))
+    }
+
+    async fn grants(&self, account: AccountId) -> Result<Vec<rm_store::Grant>> {
+        read!(self, |c| ops::grants(c, account))
+    }
+
+    async fn record_login(&self, account: AccountId, now: i64) -> Result<bool> {
+        let status = read!(self, |c| ops::login_status(c, account))?;
+        let Some((disabled, last_login)) = status else {
+            return Ok(false);
+        };
+        if disabled {
+            return Ok(false);
+        }
+        if last_login.is_none_or(|last| now - last >= rm_store::LOGIN_TOUCH_SECS) {
+            write!(self, |c| ops::touch_login(c, account, now))?;
+        }
+        Ok(true)
+    }
+
+    async fn totals(&self, domains: Option<Vec<String>>) -> Result<rm_store::Totals> {
+        read!(self, |c| ops::totals(c, domains))
+    }
+
     async fn create_account(
         &self,
         org: OrgId,

@@ -15,6 +15,7 @@ getrandom.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 percent-encoding.workspace = true
+rm-admin-api.workspace = true
 rm-jmap.workspace = true
 rm-mail.workspace = true
 rm-net.workspace = true
