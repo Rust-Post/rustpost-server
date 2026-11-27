@@ -6,8 +6,11 @@
 //!
 //! Only `rm-mail` may call the mutating methods.
 
+mod compose;
 pub mod conformance;
 mod sql_ops;
+
+pub use compose::{IdentityRecord, NewSubmission, NewUpload, Submission, Upload};
 
 use async_trait::async_trait;
 use rm_core::{AccountId, BlobHash, EmailId, MailboxId, OrgId, Seq, Uid};
@@ -221,12 +224,176 @@ pub struct Change {
 /// nothing and saves a write per request.
 pub const WEB_SESSION_TOUCH_SECS: i64 = 60;
 
+/// How stale an account's `last_login_at` may get before a login rewrites
+/// it. Mail clients log in many times an hour; a minute is precise enough.
+pub const LOGIN_TOUCH_SECS: i64 = 60;
+
+/// Role names stored in `role_grant`.
+pub const ROLE_SERVER_ADMIN: &str = "server_admin";
+pub const ROLE_DOMAIN_ADMIN: &str = "domain_admin";
+/// The scope of a server-wide grant.
+pub const SCOPE_ALL: &str = "*";
+
+/// `StoreError::Conflict` reasons the admin operations report. Anything
+/// else in a `Conflict` is a unique constraint.
+pub const CONFLICT_LAST_SERVER_ADMIN: &str = "last server_admin";
+pub const CONFLICT_DOMAIN_NOT_EMPTY: &str = "domain not empty";
+pub const CONFLICT_PRIMARY_ADDRESS: &str = "primary address";
+
+/// One role held by an account. `scope` is [`SCOPE_ALL`] or a domain.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Grant {
+    pub role: String,
+    pub scope: String,
+}
+
+impl Grant {
+    pub fn server_admin() -> Self {
+        Self {
+            role: ROLE_SERVER_ADMIN.into(),
+            scope: SCOPE_ALL.into(),
+        }
+    }
+
+    pub fn domain_admin(domain: &str) -> Self {
+        Self {
+            role: ROLE_DOMAIN_ADMIN.into(),
+            scope: domain.into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DomainInfo {
+    pub name: String,
+    pub org_id: OrgId,
+    /// Accounts whose login is in this domain.
+    pub users: u64,
+    /// Addresses in this domain that are not an account's login.
+    pub aliases: u64,
+    /// Unix seconds.
+    pub created_at: i64,
+}
+
+/// An account with what administration shows about it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountInfo {
+    pub account: Account,
+    pub disabled: bool,
+    /// `None` is unlimited.
+    pub quota_bytes: Option<u64>,
+    pub used_bytes: u64,
+    /// Every address except the login, sorted.
+    pub aliases: Vec<String>,
+    /// Sorted.
+    pub grants: Vec<Grant>,
+    pub created_at: i64,
+    pub last_login_at: Option<i64>,
+}
+
+/// An address that is not its account's login.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AliasInfo {
+    pub address: String,
+    pub account_id: AccountId,
+    pub account_login: String,
+}
+
+/// A page request for the admin lists. Results are ordered by their natural
+/// key (domain name, login, address); `after` is the last key of the
+/// previous page.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ListQuery {
+    /// Only items in these domains. `None` is every domain.
+    pub domains: Option<Vec<String>>,
+    /// Case-insensitive substring.
+    pub q: Option<String>,
+    pub after: Option<String>,
+    pub limit: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Page<T> {
+    pub items: Vec<T>,
+    /// The key to pass as `after` for the next page, if there is one.
+    pub next: Option<String>,
+    /// Matches for the query, ignoring `after` and `limit`.
+    pub total: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct NewAccount {
+    pub org: OrgId,
+    pub address: String,
+    pub display_name: String,
+    /// The PHC string of the password.
+    pub password_hash: String,
+    pub quota_bytes: Option<u64>,
+    pub grants: Vec<Grant>,
+}
+
+/// Fields left `None` keep their value.
+#[derive(Clone, Debug, Default)]
+pub struct AccountUpdate {
+    pub display_name: Option<String>,
+    pub password_hash: Option<String>,
+    pub disabled: Option<bool>,
+    pub quota_bytes: Option<Option<u64>>,
+    /// Replaces every grant.
+    pub grants: Option<Vec<Grant>>,
+    /// When the password changes or the account is disabled, its web
+    /// sessions end, except the one with this token hash.
+    pub keep_session: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Totals {
+    pub domains: u64,
+    pub users: u64,
+    pub messages: u64,
+    pub storage_bytes: u64,
+}
+
 #[async_trait]
 pub trait Store: Send + Sync + 'static {
     async fn create_org(&self, name: &str) -> Result<OrgId>;
     async fn add_domain(&self, org: OrgId, domain: &str) -> Result<()>;
     async fn domain_exists(&self, domain: &str) -> Result<bool>;
     async fn org_of_domain(&self, domain: &str) -> Result<Option<OrgId>>;
+
+    // Administration (docs/admin-api.md). Changes that would leave the
+    // server without an enabled server_admin fail with
+    // `Conflict(CONFLICT_LAST_SERVER_ADMIN)`, but only if one existed.
+
+    /// Creates the domain with an organization of its own.
+    async fn create_domain(&self, domain: &str) -> Result<DomainInfo>;
+    async fn domain_info(&self, domain: &str) -> Result<Option<DomainInfo>>;
+    async fn list_domains(&self, query: ListQuery) -> Result<Page<DomainInfo>>;
+    /// Fails with `Conflict(CONFLICT_DOMAIN_NOT_EMPTY)` while the domain has
+    /// users or aliases. Domain admin grants for it go with it.
+    async fn delete_domain(&self, domain: &str) -> Result<()>;
+    /// `create_account` plus password, quota and grants, in one transaction.
+    async fn create_account_with(&self, new: NewAccount) -> Result<Account>;
+    async fn account_info(&self, account: AccountId) -> Result<Option<AccountInfo>>;
+    /// `domains` filters by the login's domain; `q` matches login and
+    /// display name.
+    async fn list_accounts(&self, query: ListQuery) -> Result<Page<AccountInfo>>;
+    async fn update_account(&self, account: AccountId, update: AccountUpdate) -> Result<()>;
+    /// Deletes the account with its mail, addresses, credentials, grants and
+    /// sessions. Blob references drop as on expunge.
+    async fn delete_account(&self, account: AccountId) -> Result<()>;
+    /// `domains` filters by the alias's domain; `q` matches the alias and
+    /// its account's login.
+    async fn list_aliases(&self, query: ListQuery) -> Result<Page<AliasInfo>>;
+    /// Fails with `Conflict(CONFLICT_PRIMARY_ADDRESS)` for a login.
+    async fn delete_alias(&self, address: &str) -> Result<()>;
+    async fn grants(&self, account: AccountId) -> Result<Vec<Grant>>;
+    /// Records a successful password check at `now`, at most every
+    /// [`LOGIN_TOUCH_SECS`]. Returns `false`, recording nothing, if the
+    /// account is disabled or gone.
+    async fn record_login(&self, account: AccountId, now: i64) -> Result<bool>;
+    /// Counts over `domains`, or the whole server.
+    async fn totals(&self, domains: Option<Vec<String>>) -> Result<Totals>;
 
     /// Creates the account with its default mailboxes and primary address.
     async fn create_account(
@@ -250,8 +417,9 @@ pub trait Store: Send + Sync + 'static {
         now: i64,
         expires_at: i64,
     ) -> Result<()>;
-    /// Returns the session's account if `now` is before its absolute expiry
-    /// and it was last used after `idle_cutoff`, and records the use. The
+    /// Returns the session's account if `now` is before its absolute expiry,
+    /// it was last used after `idle_cutoff` and the account is not
+    /// disabled, and records the use. The
     /// use is written at most every [`WEB_SESSION_TOUCH_SECS`], so ordinary
     /// requests stay reads.
     async fn web_session(
@@ -360,4 +528,35 @@ pub trait Store: Send + Sync + 'static {
         limit: i64,
     ) -> Result<Vec<Change>>;
     async fn blob_refs(&self, org: OrgId, hash: &BlobHash) -> Result<i64>;
+
+    /// Every address of the account with its saved identity settings, or
+    /// the defaults for addresses that have none.
+    async fn identities(&self, account: AccountId) -> Result<Vec<IdentityRecord>>;
+    /// Saves the settings of one of the account's addresses; `NotFound` if
+    /// the address is not the account's. Logs an `"identity"` change.
+    async fn set_identity(&self, account: AccountId, identity: IdentityRecord) -> Result<()>;
+    /// Records an upload, or renews it if the account uploaded the same
+    /// bytes before. Bytes marked for collection are unmarked.
+    async fn create_upload(&self, upload: NewUpload) -> Result<()>;
+    /// The upload, unless it expired at `now` without an email built from it.
+    async fn upload(&self, account: AccountId, hash: &BlobHash, now: i64)
+    -> Result<Option<Upload>>;
+    /// Notes that `email` was built from the upload, which keeps it while
+    /// that email exists.
+    async fn reference_upload(
+        &self,
+        account: AccountId,
+        hash: &BlobHash,
+        email: EmailId,
+    ) -> Result<()>;
+    /// Deletes uploads that expired at `now` and are not kept by an email,
+    /// marks bytes nothing else uses for collection, and returns how many
+    /// uploads went.
+    async fn delete_expired_uploads(&self, now: i64) -> Result<u64>;
+    /// Stores a submission and returns its id, from the account's change
+    /// sequence. Logs a `"submission"` change.
+    async fn create_submission(&self, submission: NewSubmission) -> Result<Seq>;
+    async fn submission(&self, account: AccountId, id: Seq) -> Result<Option<Submission>>;
+    /// All of the account's submissions, oldest first.
+    async fn submissions(&self, account: AccountId) -> Result<Vec<Submission>>;
 }

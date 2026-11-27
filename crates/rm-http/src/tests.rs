@@ -593,6 +593,109 @@ async fn without_a_web_root_the_page_says_so() {
     );
 }
 
+const ADMIN_INDEX: &str = "<!doctype html><title>admin</title>\
+                           <script nonce=\"__CSP_NONCE__\" src=\"/admin/assets/a.js\"></script>";
+
+fn admin_root(dir: &Path) -> PathBuf {
+    let root = dir.join("admin");
+    std::fs::create_dir_all(root.join("assets")).unwrap();
+    std::fs::write(root.join("index.html"), ADMIN_INDEX).unwrap();
+    std::fs::write(root.join("assets/a.js"), "admin()").unwrap();
+    std::fs::write(root.join("logo.svg"), "<svg/>").unwrap();
+    std::fs::write(root.join(".env"), "SECRET=1").unwrap();
+    root
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn admin_console_is_served_under_admin() {
+    let env = env_with(|c, dir| c.admin_root = Some(admin_root(dir))).await;
+    for path in ["/admin", "/admin/", "/admin/users/123", "/admin/index.html"] {
+        let page = env.get(path, None).await;
+        assert_eq!(page.status, StatusCode::OK, "{path}");
+        assert_eq!(page.header("cache-control"), "no-store");
+        let nonce = nonce_of(&page);
+        assert_eq!(page.header("content-security-policy"), files::csp(&nonce));
+        assert!(page.text().contains("<title>admin</title>"), "{path}");
+        assert!(page.text().contains(&format!("nonce=\"{nonce}\"")));
+    }
+    let js = env.get("/admin/assets/a.js", None).await;
+    assert_eq!(js.text(), "admin()");
+    assert_eq!(
+        js.header("cache-control"),
+        "public, max-age=31536000, immutable"
+    );
+    let logo = env.get("/admin/logo.svg", None).await;
+    assert_eq!(logo.header("content-type"), "image/svg+xml");
+    assert_eq!(logo.header("cache-control"), "no-cache");
+    for path in [
+        "/admin/.env",
+        "/admin/assets/missing.js",
+        "/admin/../secret.txt",
+        "/admin/%2e%2e/secret.txt",
+        // The webmail's files are not the console's.
+        "/admin/favicon.ico",
+    ] {
+        let reply = env.get(path, None).await;
+        assert!(
+            reply.status == StatusCode::BAD_REQUEST || reply.status == StatusCode::NOT_FOUND,
+            "{path}: {}",
+            reply.status
+        );
+    }
+    // The webmail keeps the rest of the namespace.
+    assert!(env.get("/mail", None).await.text().contains("csp-nonce"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_an_admin_root_the_console_says_so() {
+    let env = env().await;
+    let page = env.get("/admin/", None).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(page.text().contains("admin console is not installed"));
+    let asset = env.get("/admin/assets/a.js", None).await;
+    assert_eq!(asset.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn admin_api_is_behind_the_session_and_csrf_layers() {
+    let env = env().await;
+    let anonymous = env.get("/api/admin/me", None).await;
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(anonymous.code(), "auth.required");
+    assert_eq!(anonymous.header("cache-control"), "no-store");
+    assert_eq!(anonymous.header("x-content-type-options"), "nosniff");
+
+    // A plain user is signed in but holds no admin grant.
+    let cookie = env.session().await;
+    let user = env.get("/api/admin/me", Some(&cookie)).await;
+    assert_eq!(user.status, StatusCode::FORBIDDEN);
+    assert_eq!(user.code(), "admin.forbidden");
+
+    let no_header = HttpRequest::post("/api/admin/domains")
+        .header("host", HOST)
+        .header("content-type", "application/json")
+        .header("cookie", &cookie)
+        .body(Body::from(r#"{"name":"x.org"}"#))
+        .unwrap();
+    assert_eq!(env.call(no_header).await.code(), "csrf.missing_header");
+    let foreign = post("/api/admin/domains")
+        .header("origin", "https://evil.example")
+        .header("cookie", &cookie)
+        .body(Body::from(r#"{"name":"x.org"}"#))
+        .unwrap();
+    assert_eq!(env.call(foreign).await.code(), "csrf.bad_origin");
+    let delete = HttpRequest::delete("/api/admin/domains/example.org")
+        .header("host", HOST)
+        .header("cookie", &cookie)
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(env.call(delete).await.code(), "csrf.missing_header");
+
+    let missing = env.get("/api/admin/nothing", Some(&cookie)).await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    assert_eq!(missing.code(), "not_found");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn plain_http_needs_an_explicit_opt_in() {
     let dir = tempfile::tempdir().unwrap();
@@ -708,4 +811,163 @@ async fn serves_over_real_tls() {
     let (_, response) = https(port, &roots, b"http/1.1", me).await;
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
     assert!(response.contains(USER));
+}
+
+/// A raw upload with the CSRF header, optionally declaring its length.
+fn upload_request(
+    path: &str,
+    cookie: &str,
+    bytes: Vec<u8>,
+    declare_length: bool,
+) -> axum::http::request::Builder {
+    let mut request = HttpRequest::post(path)
+        .header("host", HOST)
+        .header("cookie", cookie)
+        .header("x-rustmail-request", "1")
+        .header("content-type", "image/png");
+    if declare_length {
+        request = request.header("content-length", bytes.len().to_string());
+    }
+    request
+}
+
+async fn account_of(env: &Env, cookie: &str) -> String {
+    let me = env.get("/api/auth/me", Some(cookie)).await.json();
+    me["accountId"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn uploads_round_trip_through_download() {
+    let env = env().await;
+    let cookie = env.session().await;
+    let account = account_of(&env, &cookie).await;
+    let bytes: Vec<u8> = (0..=255u8).cycle().take(100_000).collect();
+    let request = upload_request(
+        &format!("/jmap/upload/{account}/"),
+        &cookie,
+        bytes.clone(),
+        true,
+    )
+    .body(Body::from(bytes.clone()))
+    .unwrap();
+    let reply = env.call(request).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text());
+    let answer = reply.json();
+    assert_eq!(answer["accountId"], account);
+    assert_eq!(answer["type"], "image/png");
+    assert_eq!(answer["size"], bytes.len());
+    let blob = answer["blobId"].as_str().unwrap();
+
+    let download = env
+        .get(
+            &format!("/jmap/download/{account}/{blob}/logo.png"),
+            Some(&cookie),
+        )
+        .await;
+    assert_eq!(download.status, StatusCode::OK);
+    assert_eq!(download.header("content-type"), "image/png");
+    assert_eq!(download.body, bytes);
+
+    // Without a usable type the upload is just bytes.
+    let request = HttpRequest::post(format!("/jmap/upload/{account}/"))
+        .header("host", HOST)
+        .header("cookie", &cookie)
+        .header("x-rustmail-request", "1")
+        .header("content-type", "text/html\r\nx")
+        .body(Body::from("hi"));
+    let reply = match request {
+        Ok(request) => env.call(request).await,
+        // The client library may refuse the header itself; then use none.
+        Err(_) => {
+            let request = HttpRequest::post(format!("/jmap/upload/{account}/"))
+                .header("host", HOST)
+                .header("cookie", &cookie)
+                .header("x-rustmail-request", "1")
+                .body(Body::from("hi"))
+                .unwrap();
+            env.call(request).await
+        }
+    };
+    assert_eq!(reply.status, StatusCode::CREATED);
+    assert_eq!(reply.json()["type"], "application/octet-stream");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn uploads_need_a_session_csrf_and_the_own_account() {
+    let env = env().await;
+    let cookie = env.session().await;
+    let account = account_of(&env, &cookie).await;
+    let path = format!("/jmap/upload/{account}/");
+
+    let anonymous = HttpRequest::post(&path)
+        .header("host", HOST)
+        .header("x-rustmail-request", "1")
+        .body(Body::from("x"))
+        .unwrap();
+    let reply = env.call(anonymous).await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(reply.code(), "auth.required");
+
+    let no_header = HttpRequest::post(&path)
+        .header("host", HOST)
+        .header("cookie", &cookie)
+        .body(Body::from("x"))
+        .unwrap();
+    assert_eq!(env.call(no_header).await.code(), "csrf.missing_header");
+
+    let cross_site = upload_request(&path, &cookie, b"x".to_vec(), true)
+        .header("origin", "https://evil.example")
+        .body(Body::from("x"))
+        .unwrap();
+    assert_eq!(env.call(cross_site).await.code(), "csrf.bad_origin");
+
+    let foreign = upload_request("/jmap/upload/someone-else/", &cookie, b"x".to_vec(), true)
+        .body(Body::from("x"))
+        .unwrap();
+    let reply = env.call(foreign).await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    assert_eq!(reply.code(), "not_found");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn uploads_are_size_limited() {
+    let env = env_with(|c, _| c.max_upload_size = 1_000).await;
+    let cookie = env.session().await;
+    let account = account_of(&env, &cookie).await;
+    let path = format!("/jmap/upload/{account}/");
+    // Refused up front when the length is declared, and while streaming
+    // when it is not.
+    for declare in [true, false] {
+        let bytes = vec![7u8; 1_001];
+        let request = upload_request(&path, &cookie, bytes.clone(), declare)
+            .body(Body::from(bytes))
+            .unwrap();
+        let reply = env.call(request).await;
+        assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE, "{declare}");
+        assert_eq!(reply.code(), "request.invalid");
+    }
+    let bytes = vec![7u8; 1_000];
+    let request = upload_request(&path, &cookie, bytes.clone(), false)
+        .body(Body::from(bytes))
+        .unwrap();
+    assert_eq!(env.call(request).await.status, StatusCode::CREATED);
+    // Refused uploads leave no temporary files behind.
+    let leftovers = walk_files(&env.dir.path().join("blobs"))
+        .into_iter()
+        .filter(|name| name.starts_with(".tmp"))
+        .count();
+    assert_eq!(leftovers, 0);
+}
+
+fn walk_files(dir: &Path) -> Vec<String> {
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            names.extend(walk_files(&path));
+        } else {
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    names
 }

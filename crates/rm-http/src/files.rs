@@ -1,6 +1,7 @@
-//! The webmail's built files. Paths from the request never reach the
-//! filesystem as they are: each segment is decoded and checked on its own,
-//! and the resolved file must still be inside the root after symlinks.
+//! The built files of the webmail (at `/`) and the admin console (at
+//! `/admin/`). Paths from the request never reach the filesystem as they
+//! are: each segment is decoded and checked on its own, and the resolved file
+//! must still be inside the root after symlinks.
 
 use crate::problem::Problem;
 use axum::body::Body;
@@ -16,6 +17,16 @@ const NONCE_MARK: &str = "__CSP_NONCE__";
 /// Prefixes that belong to the API. A typo there must be a 404, not the
 /// webmail's page.
 const RESERVED: [&str; 3] = ["api", "jmap", ".well-known"];
+
+/// The first path segment of the admin console.
+const ADMIN_PREFIX: &str = "admin";
+
+/// The two single-page apps. Each has its own root and the same rules.
+#[derive(Clone, Copy)]
+pub struct Roots<'a> {
+    pub web: Option<&'a Path>,
+    pub admin: Option<&'a Path>,
+}
 
 pub fn csp(nonce: &str) -> String {
     format!(
@@ -45,19 +56,24 @@ pub fn segments(path: &str) -> Option<Vec<String>> {
     Some(out)
 }
 
-pub async fn serve(root: Option<&Path>, method: &Method, uri: &Uri) -> Response {
+pub async fn serve(roots: Roots<'_>, method: &Method, uri: &Uri) -> Response {
     if method != Method::GET && method != Method::HEAD {
         return Problem::method_not_allowed().into_response();
     }
-    let Some(segments) = segments(uri.path()) else {
+    let Some(mut segments) = segments(uri.path()) else {
         return Problem::invalid("Invalid path").into_response();
     };
-    if segments
+    let (root, app) = if segments.first().is_some_and(|first| first == ADMIN_PREFIX) {
+        segments.remove(0);
+        (roots.admin, "admin console")
+    } else if segments
         .first()
         .is_some_and(|first| RESERVED.contains(&first.as_str()))
     {
         return Problem::not_found().into_response();
-    }
+    } else {
+        (roots.web, "webmail")
+    };
     // Dotfiles in the build are never meant to be public.
     if segments.iter().any(|s| s.starts_with('.')) {
         return Problem::not_found().into_response();
@@ -74,13 +90,13 @@ pub async fn serve(root: Option<&Path>, method: &Method, uri: &Uri) -> Response 
 
     let Some(root) = root else {
         return if is_index {
-            not_installed()
+            not_installed(app)
         } else {
             Problem::not_found().into_response()
         };
     };
     if is_index {
-        return index(root).await;
+        return index(root, app).await;
     }
 
     let mut path = root.to_path_buf();
@@ -119,9 +135,9 @@ async fn read_inside(root: &Path, path: &PathBuf) -> Option<Vec<u8>> {
     tokio::fs::read(&real).await.ok()
 }
 
-async fn index(root: &Path) -> Response {
+async fn index(root: &Path, app: &str) -> Response {
     let Some(bytes) = read_inside(root, &root.join("index.html")).await else {
-        return not_installed();
+        return not_installed(app);
     };
     let Ok(html) = String::from_utf8(bytes) else {
         return Problem::server_error("index.html is not UTF-8").into_response();
@@ -149,7 +165,7 @@ async fn index(root: &Path) -> Response {
         .into_response()
 }
 
-fn not_installed() -> Response {
+fn not_installed(app: &str) -> Response {
     (
         StatusCode::OK,
         [
@@ -163,7 +179,7 @@ fn not_installed() -> Response {
                 HeaderValue::from_static("default-src 'none'"),
             ),
         ],
-        "RustMail is running, but the webmail is not installed on this server.\n",
+        format!("RustMail is running, but the {app} is not installed on this server.\n"),
     )
         .into_response()
 }

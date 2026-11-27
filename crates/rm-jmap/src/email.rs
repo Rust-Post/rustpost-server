@@ -448,9 +448,6 @@ pub(crate) fn null_if_empty(map: Map<String, Value>) -> Value {
     }
 }
 
-/// Created objects and creation errors, each by creation id.
-pub(crate) type Creations = (Map<String, Value>, Map<String, Value>);
-
 pub(crate) async fn set(ctx: &Ctx<'_>, args: &Args) -> MethodResult {
     ctx.check_account(args)?;
     let old_state = email_state(ctx).await?;
@@ -484,7 +481,7 @@ pub(crate) async fn set(ctx: &Ctx<'_>, args: &Args) -> MethodResult {
     }
 
     // RFC 8620 §5.3 order: create, then update, then destroy.
-    let (created, not_created) = create_emails(ctx, &create).await?;
+    let (created, not_created) = crate::compose::create(ctx, create).await?;
 
     let mailboxes: BTreeSet<MailboxId> = if update.is_empty() {
         BTreeSet::new()
@@ -518,17 +515,6 @@ pub(crate) async fn set(ctx: &Ctx<'_>, args: &Args) -> MethodResult {
         "notUpdated": null_if_empty(not_updated),
         "notDestroyed": null_if_empty(not_destroyed),
     }))
-}
-
-/// `Email/set` create, for drafts. Until compose lands, every creation is
-/// refused; this is the one place that changes when it does.
-async fn create_emails(
-    _ctx: &Ctx<'_>,
-    create: &Map<String, Value>,
-) -> Result<Creations, MethodError> {
-    let forbidden = || set_error("forbidden", "creating emails is not supported yet", None);
-    let not_created = create.keys().map(|k| (k.clone(), forbidden())).collect();
-    Ok((Map::new(), not_created))
 }
 
 async fn destroy_emails(

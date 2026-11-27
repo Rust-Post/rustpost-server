@@ -23,10 +23,12 @@ listen = "0.0.0.0:25"
 listen = "0.0.0.0:143"
 tls_listen = "0.0.0.0:993"
 
-# The webmail and its JSON API, over HTTPS with the [tls] certificate.
-# Leave out web_root and / only says that the webmail is not installed.
+# The webmail, the admin console and their JSON APIs, over HTTPS with the
+# [tls] certificate. Leave out web_root and / only says that the webmail is
+# not installed; leave out admin_root and the same goes for /admin/.
 # allow_insecure_http = true serves plain HTTP when there is no [tls]; it is
 # for local development only.
 [http]
 listen = "0.0.0.0:443"
 web_root = "/usr/share/rustmail/webmail"
+admin_root = "/usr/share/rustmail/admin"

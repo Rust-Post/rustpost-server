@@ -3,7 +3,9 @@
 
 Exercises M1's exit criterion: mail sent over real SMTP and TLS is readable
 over real IMAP, and `kill -9` loses nothing the server acknowledged. Also
-checks the webmail's login and session API over HTTPS.
+checks the webmail's login and session API over HTTPS, and the admin API:
+an admin granted from the command line creates a user who can then log in
+over IMAP until the admin disables them.
 
 Usage: interop/e2e.py path/to/rustmail [--postgres URL]
 Standard library only, plus the `openssl` command for a throwaway certificate.
@@ -30,6 +32,7 @@ from pathlib import Path
 DOMAIN = "example.test"
 USER = f"ana@{DOMAIN}"
 PASSWORD = "e2e-password"
+ADMIN = f"root@{DOMAIN}"
 HOST = "127.0.0.1"
 
 
@@ -212,9 +215,10 @@ def https(server, method, path, body=None, cookie=None):
         HOST, server.http_port, context=tls_context(), timeout=10
     )
     headers = {}
+    if method != "GET":
+        headers["X-RustMail-Request"] = "1"
     if body is not None:
         headers["Content-Type"] = "application/json"
-        headers["X-RustMail-Request"] = "1"
     if cookie:
         headers["Cookie"] = cookie
     payload = json.dumps(body) if body is not None else None
@@ -384,6 +388,76 @@ def test_organize(server):
     client.logout()
 
 
+def imap_login_works(server, user, password):
+    try:
+        client = imaplib.IMAP4_SSL(HOST, server.imaps_port, ssl_context=tls_context())
+        client.login(user, password)
+        client.logout()
+        return True
+    except imaplib.IMAP4.error:
+        return False
+
+
+def test_admin_api(server):
+    print("admin API over HTTPS")
+    response, _ = https(server, "GET", "/api/admin/me")
+    check(response.status == 401, "admin API needs a session")
+    response, data = https(server, "GET", "/api/admin/openapi.json")
+    check(
+        response.status == 200 and json.loads(data)["openapi"].startswith("3.1"),
+        "OpenAPI 3.1 document served",
+    )
+
+    credentials = {"username": USER, "password": PASSWORD}
+    response, _ = https(server, "POST", "/api/auth/login", credentials)
+    user_cookie = (response.getheader("Set-Cookie") or "").split(";")[0]
+    response, data = https(server, "GET", "/api/admin/me", cookie=user_cookie)
+    check(
+        response.status == 403 and json.loads(data)["code"] == "admin.forbidden",
+        "a plain user is not an admin",
+    )
+
+    credentials = {"username": ADMIN, "password": PASSWORD}
+    response, _ = https(server, "POST", "/api/auth/login", credentials)
+    check(response.status == 200, "admin granted from the CLI logs in")
+    cookie = (response.getheader("Set-Cookie") or "").split(";")[0]
+    response, data = https(server, "GET", "/api/admin/me", cookie=cookie)
+    grants = json.loads(data)["grants"] if response.status == 200 else None
+    check(grants == [{"role": "server_admin", "scope": "*"}], "admin holds server_admin")
+
+    domain = "admin.test"
+    response, data = https(server, "POST", "/api/admin/domains", {"name": domain}, cookie)
+    check(response.status == 201 and json.loads(data)["name"] == domain, "create domain")
+    response, data = https(server, "GET", f"/api/admin/domains/{domain}/dns", cookie=cookie)
+    records = json.loads(data) if response.status == 200 else []
+    check(
+        any(r["type"] == "MX" and r["value"] == f"10 mail.{DOMAIN}." for r in records),
+        "DNS records point at the hostname",
+    )
+
+    bob, bob_password = f"bob@{domain}", "bob-password-1"
+    body = {"address": bob, "displayName": "Bob", "password": bob_password}
+    response, data = https(server, "POST", "/api/admin/users", body, cookie)
+    check(response.status == 201, "create user")
+    bob_id = json.loads(data)["id"]
+    check(imap_login_works(server, bob, bob_password), "new user logs in over IMAP")
+
+    response, data = https(
+        server, "PATCH", f"/api/admin/users/{bob_id}", {"disabled": True}, cookie
+    )
+    check(response.status == 200 and json.loads(data)["disabled"], "disable user")
+    check(not imap_login_works(server, bob, bob_password), "disabled user cannot log in")
+    response, _ = https(
+        server, "POST", "/api/auth/login", {"username": bob, "password": bob_password}
+    )
+    check(response.status == 401, "disabled user cannot log in to the web either")
+
+    response, _ = https(server, "DELETE", f"/api/admin/users/{bob_id}", cookie=cookie)
+    check(response.status == 204, "delete user")
+    response, _ = https(server, "DELETE", f"/api/admin/domains/{domain}", cookie=cookie)
+    check(response.status == 204, "delete the now empty domain")
+
+
 def test_restart_keeps_data(server):
     print("clean restart")
     before = set(subjects(server))
@@ -447,12 +521,15 @@ def main():
         try:
             server.admin("domain", "add", DOMAIN)
             server.admin("user", "add", USER, env={"RUSTMAIL_PASSWORD": PASSWORD})
+            server.admin("user", "add", ADMIN, env={"RUSTMAIL_PASSWORD": PASSWORD})
+            server.admin("admin", "grant", ADMIN)
             server.start()
             test_round_trip(server)
             test_starttls(server)
             test_bad_password(server)
             test_webmail_api(server)
             test_organize(server)
+            test_admin_api(server)
             test_restart_keeps_data(server)
             test_kill9(server, args.rounds, args.senders)
         except Exception:

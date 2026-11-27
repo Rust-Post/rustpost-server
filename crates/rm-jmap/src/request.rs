@@ -1,7 +1,7 @@
 //! Request envelope, method errors, argument helpers and result references
 //! (RFC 8620 §3).
 
-use crate::{CORE, MAIL, MAX_CALLS_IN_REQUEST, RequestError};
+use crate::{CORE, MAIL, MAX_CALLS_IN_REQUEST, RequestError, SUBMISSION};
 use rm_mail::{Account, Mail, MailError};
 use serde_json::{Map, Value, json};
 
@@ -18,6 +18,7 @@ pub(crate) struct Call {
 pub(crate) struct Using {
     pub core: bool,
     pub mail: bool,
+    pub submission: bool,
 }
 
 pub(crate) struct Request {
@@ -42,11 +43,12 @@ impl Request {
         let Some(Value::Array(using)) = request.remove("using") else {
             return Err(not_request("using must be an array of capabilities"));
         };
-        let (mut using_core, mut using_mail) = (false, false);
+        let (mut using_core, mut using_mail, mut using_submission) = (false, false, false);
         for capability in using {
             match capability.as_str() {
                 Some(CORE) => using_core = true,
                 Some(MAIL) => using_mail = true,
+                Some(SUBMISSION) => using_submission = true,
                 Some(other) => {
                     return Err(RequestError {
                         status: 400,
@@ -96,6 +98,7 @@ impl Request {
             using: Using {
                 core: using_core,
                 mail: using_mail,
+                submission: using_submission,
             },
             calls,
             created_ids,
@@ -141,9 +144,28 @@ pub(crate) type MethodResult = Result<Value, MethodError>;
 pub(crate) struct Ctx<'a> {
     pub mail: &'a Mail,
     pub account: &'a Account,
+    /// Creation id to the id of what it created, for `#creationId`
+    /// references (RFC 8620 §5.3). Never locked across an await.
+    pub created: std::sync::Mutex<Map<String, Value>>,
 }
 
 impl Ctx<'_> {
+    pub fn record_created(&self, creation_id: &str, id: &str) {
+        if let Ok(mut created) = self.created.lock() {
+            created.insert(creation_id.to_owned(), json!(id));
+        }
+    }
+
+    /// An id argument: `#x` is whatever creation id `x` created in this
+    /// request, `None` if it created nothing; other ids pass as they are.
+    pub fn resolve_id(&self, id: &str) -> Option<String> {
+        let Some(creation_id) = id.strip_prefix('#') else {
+            return Some(id.to_owned());
+        };
+        let created = self.created.lock().ok()?;
+        created.get(creation_id)?.as_str().map(str::to_owned)
+    }
+
     /// One personal account per user: any other id is not found, whether or
     /// not it exists, so ids of other users reveal nothing.
     pub fn check_account(&self, args: &Args) -> Result<(), MethodError> {
@@ -242,6 +264,52 @@ pub(crate) fn select(mut object: Map<String, Value>, wanted: Option<&[String]>) 
     Value::Object(object)
 }
 
+/// A `SetError` (RFC 8620 §5.3), naming the properties at fault if any.
+pub(crate) fn set_error(kind: &str, description: impl Into<String>, properties: &[&str]) -> Value {
+    let mut error = json!({ "type": kind, "description": description.into() });
+    if !properties.is_empty() {
+        error["properties"] = json!(properties);
+    }
+    error
+}
+
+/// The `ifInState` check of every `/set` method.
+pub(crate) fn check_if_in_state(args: &Args, state: &str) -> Result<(), MethodError> {
+    match args.get("ifInState") {
+        None | Some(Value::Null) => Ok(()),
+        Some(Value::String(given)) if given == state => Ok(()),
+        Some(Value::String(_)) => Err(MethodError::new(
+            "stateMismatch",
+            "ifInState does not match",
+        )),
+        Some(_) => Err(MethodError::invalid("ifInState must be a string")),
+    }
+}
+
+/// An optional object argument such as `create` or `update`.
+pub(crate) fn opt_object(args: &Args, key: &str) -> Result<Map<String, Value>, MethodError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(Map::new()),
+        Some(Value::Object(map)) => Ok(map.clone()),
+        Some(_) => Err(MethodError::invalid(format!("{key} must be an object"))),
+    }
+}
+
+pub(crate) fn null_if_empty(map: Map<String, Value>) -> Value {
+    if map.is_empty() {
+        Value::Null
+    } else {
+        Value::Object(map)
+    }
+}
+
+pub(crate) fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 fn invalid_reference(description: impl Into<String>) -> MethodError {
     MethodError::new("invalidResultReference", description)
 }
@@ -276,19 +344,23 @@ pub(crate) fn resolve_references(args: Args, responses: &[Value]) -> Result<Args
                 "a result reference needs resultOf, name and path",
             ));
         };
-        let Some(response) = responses
+        // One call can answer twice, as EmailSubmission/set does with its
+        // implicit Email/set, so the name picks the response.
+        let mut answers = responses
             .iter()
-            .find(|r| r.get(2).and_then(Value::as_str) == Some(result_of))
-        else {
+            .filter(|r| r.get(2).and_then(Value::as_str) == Some(result_of))
+            .peekable();
+        if answers.peek().is_none() {
             return Err(invalid_reference(format!(
                 "no response for call {result_of}"
             )));
-        };
-        if response.get(0).and_then(Value::as_str) != Some(name) {
+        }
+        let Some(response) = answers.find(|r| r.get(0).and_then(Value::as_str) == Some(name))
+        else {
             return Err(invalid_reference(format!(
                 "call {result_of} did not answer {name}"
             )));
-        }
+        };
         let resolved = response
             .get(1)
             .and_then(|arguments| evaluate(arguments, path))

@@ -8,19 +8,24 @@
 //! move whenever mail changes.
 
 mod body;
+mod compose;
 mod email;
+mod identity;
 mod ids;
 mod mailbox;
 mod request;
+mod submission;
 
 use request::{Args, Ctx, MethodError, MethodResult, Request, Using, resolve_references};
-use rm_mail::{Account, Mail};
-use serde_json::{Value, json};
+use rm_core::BlobHash;
+use rm_mail::{Account, Mail, MailError};
+use serde_json::{Map, Value, json};
 
 pub use email::MAX_QUERY_LIMIT;
 
 pub const CORE: &str = "urn:ietf:params:jmap:core";
 pub const MAIL: &str = "urn:ietf:params:jmap:mail";
+pub const SUBMISSION: &str = "urn:ietf:params:jmap:submission";
 
 /// Limits announced in the session. The HTTP layer enforces the request
 /// size and concurrency ones; this crate enforces the others.
@@ -92,8 +97,8 @@ impl RequestError {
     }
 }
 
-fn server_fail(error: rm_mail::MailError) -> RequestError {
-    tracing::error!(%error, "jmap download failed");
+fn server_fail(error: MailError) -> RequestError {
+    tracing::error!(%error, "jmap blob request failed");
     RequestError {
         status: 500,
         kind: SERVER_FAIL,
@@ -128,6 +133,7 @@ pub async fn session(_mail: &Mail, account: &Account) -> Value {
                 "collationAlgorithms": [],
             },
             MAIL: {},
+            SUBMISSION: {},
         },
         "accounts": {
             &id: {
@@ -143,10 +149,15 @@ pub async fn session(_mail: &Mail, account: &Account) -> Value {
                         "emailQuerySortOptions": ["receivedAt"],
                         "mayCreateTopLevelMailbox": true,
                     },
+                    // Sending is immediate: nothing waits to be undone.
+                    SUBMISSION: {
+                        "maxDelayedSend": 0,
+                        "submissionExtensions": {},
+                    },
                 },
             },
         },
-        "primaryAccounts": { CORE: &id, MAIL: &id },
+        "primaryAccounts": { CORE: &id, MAIL: &id, SUBMISSION: &id },
         "username": account.login,
         "apiUrl": "/jmap/api",
         "downloadUrl": "/jmap/download/{accountId}/{blobId}/{name}?type={type}",
@@ -159,26 +170,39 @@ pub async fn session(_mail: &Mail, account: &Account) -> Value {
 /// Handles one JMAP API request body.
 pub async fn api(mail: &Mail, account: &Account, request: Value) -> Result<Value, RequestError> {
     let request = Request::parse(request)?;
-    let ctx = Ctx { mail, account };
+    let echo_created = request.created_ids.is_some();
+    let created = match request.created_ids {
+        Some(Value::Object(map)) => map,
+        _ => Map::new(),
+    };
+    let ctx = Ctx {
+        mail,
+        account,
+        created: std::sync::Mutex::new(created),
+    };
     let using = request.using;
     let mut responses: Vec<Value> = Vec::with_capacity(request.calls.len());
     for call in request.calls {
-        let result = match resolve_references(call.args, &responses) {
-            Ok(args) => dispatch(&ctx, using, &call.name, &args).await,
-            Err(error) => Err(error),
+        let answers = match resolve_references(call.args, &responses) {
+            Ok(args) => dispatch(&ctx, using, &call.name, args).await,
+            Err(error) => vec![(call.name.clone(), Err(error))],
         };
-        responses.push(match result {
-            Ok(arguments) => json!([call.name, arguments, call.id]),
-            Err(error) => json!(["error", error.to_value(), call.id]),
-        });
+        for (name, result) in answers {
+            responses.push(match result {
+                Ok(arguments) => json!([name, arguments, call.id]),
+                Err(error) => json!(["error", error.to_value(), call.id]),
+            });
+        }
     }
     let mut response = json!({
         "methodResponses": responses,
         "sessionState": SESSION_STATE,
     });
-    // Nothing is ever created in v1, so the map comes back as it was sent.
-    if let Some(created) = request.created_ids {
-        response["createdIds"] = created;
+    // RFC 8620 §3.4: only when the request sent the map, which then also
+    // holds whatever this request created.
+    if echo_created {
+        let created = ctx.created.into_inner().unwrap_or_default();
+        response["createdIds"] = Value::Object(created);
     }
     Ok(response)
 }
@@ -187,36 +211,69 @@ fn unknown_method(name: &str) -> MethodError {
     MethodError::new("unknownMethod", format!("{name} is not supported"))
 }
 
-async fn dispatch(ctx: &Ctx<'_>, using: Using, name: &str, args: &Args) -> MethodResult {
+/// Answers one method call. Most answer once; `EmailSubmission/set` may
+/// add the implicit `Email/set` of RFC 8621 §7.5, under the same call id.
+async fn dispatch(
+    ctx: &Ctx<'_>,
+    using: Using,
+    name: &str,
+    mut args: Args,
+) -> Vec<(String, MethodResult)> {
+    let one = |result: MethodResult| vec![(name.to_owned(), result)];
     if name == "Core/echo" {
-        return if using.core {
-            Ok(Value::Object(args.clone()))
+        return one(if using.core {
+            Ok(Value::Object(args))
         } else {
             Err(unknown_method(name))
+        });
+    }
+    // Without its capability in `using`, a method does not exist for this
+    // request (RFC 8620 §3.6.2).
+    if name.starts_with("Identity/") || name.starts_with("EmailSubmission/") {
+        if !using.submission {
+            return one(Err(unknown_method(name)));
+        }
+        return match name {
+            "Identity/get" => one(identity::get(ctx, &args).await),
+            "Identity/set" => one(identity::set(ctx, &args).await),
+            "EmailSubmission/get" => one(submission::get(ctx, &args).await),
+            "EmailSubmission/set" => match submission::set(ctx, &args).await {
+                Ok((response, Some(email_set))) => vec![
+                    (name.to_owned(), Ok(response)),
+                    ("Email/set".to_owned(), email::set(ctx, &email_set).await),
+                ],
+                Ok((response, None)) => one(Ok(response)),
+                Err(error) => one(Err(error)),
+            },
+            "Identity/changes" | "EmailSubmission/changes" => one(cannot_calculate(ctx, &args)),
+            _ => one(Err(unknown_method(name))),
         };
     }
-    // Every other method is a mail method; without the capability in
-    // `using` it does not exist for this request (RFC 8620 §3.6.2).
     if !using.mail {
-        return Err(unknown_method(name));
+        return one(Err(unknown_method(name)));
     }
-    match name {
+    let args = &mut args;
+    one(match name {
         "Mailbox/get" => mailbox::get(ctx, args).await,
         "Mailbox/set" => mailbox::set(ctx, args).await,
         "Thread/get" => mailbox::thread_get(ctx, args).await,
-        "Identity/get" => mailbox::identity_get(ctx, args).await,
         "Email/get" => email::get(ctx, args).await,
         "Email/query" => email::query(ctx, args).await,
-        "Email/set" => email::set(ctx, args).await,
-        "Mailbox/changes" | "Email/changes" | "Email/queryChanges" => {
-            ctx.check_account(args)?;
-            Err(MethodError::new(
-                "cannotCalculateChanges",
-                "changes are not tracked in v1: refetch and compare states",
-            ))
+        "Email/set" => {
+            compose::resolve_set_references(ctx, args);
+            email::set(ctx, args).await
         }
+        "Mailbox/changes" | "Email/changes" | "Email/queryChanges" => cannot_calculate(ctx, args),
         _ => Err(unknown_method(name)),
-    }
+    })
+}
+
+fn cannot_calculate(ctx: &Ctx<'_>, args: &Args) -> MethodResult {
+    ctx.check_account(args)?;
+    Err(MethodError::new(
+        "cannotCalculateChanges",
+        "changes are not tracked in v1: refetch and compare states",
+    ))
 }
 
 /// Returns a blob of `account`, or `None` if it does not exist there.
@@ -225,26 +282,60 @@ pub async fn download(
     account: &Account,
     blob_id: &str,
 ) -> Result<Option<Download>, RequestError> {
+    blob(mail, account, blob_id).await.map_err(server_fail)
+}
+
+/// Records bytes the HTTP layer streamed into
+/// [`Mail::upload_writer`] as an upload, and answers RFC 8620 §6.1.
+pub async fn upload(
+    mail: &Mail,
+    account: &Account,
+    hash: BlobHash,
+    content_type: &str,
+    size: u64,
+) -> Result<Value, RequestError> {
+    let upload = mail
+        .record_upload(account, hash, content_type, size)
+        .await
+        .map_err(server_fail)?;
+    Ok(json!({
+        "accountId": account.id.to_string(),
+        "blobId": ids::upload_blob(&upload.blob_hash),
+        "type": upload.media_type,
+        "size": upload.size,
+    }))
+}
+
+/// Any blob id this crate hands out: an upload, a whole message or one of
+/// its body parts.
+pub(crate) async fn blob(
+    mail: &Mail,
+    account: &Account,
+    blob_id: &str,
+) -> Result<Option<Download>, MailError> {
+    if let Some(hash) = ids::parse_upload_blob(blob_id) {
+        let Some(upload) = mail.upload(account.id, &hash).await? else {
+            return Ok(None);
+        };
+        return Ok(Some(Download {
+            bytes: mail.upload_bytes(account, &upload).await?,
+            content_type: upload.media_type,
+        }));
+    }
     let Some((email, path)) = ids::parse_blob(blob_id) else {
         return Ok(None);
     };
-    let Some(record) = mail.email(account.id, email).await.map_err(server_fail)? else {
+    let Some(record) = mail.email(account.id, email).await? else {
         return Ok(None);
     };
-    let raw = mail
-        .email_raw(account.org_id, &record)
-        .await
-        .map_err(server_fail)?;
+    let raw = mail.email_raw(account.org_id, &record).await?;
     if path.is_empty() {
         return Ok(Some(Download {
             bytes: raw,
             content_type: "message/rfc822".into(),
         }));
     }
-    let meta = mail
-        .email_meta(account.id, email)
-        .await
-        .map_err(server_fail)?;
+    let meta = mail.email_meta(account.id, email).await?;
     let Some(node) = meta.part(&path).filter(|node| !node.is_multipart()) else {
         return Ok(None);
     };
@@ -277,5 +368,7 @@ fn is_token(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"!#$&-^_.+".contains(&b))
 }
 
+#[cfg(test)]
+mod compose_tests;
 #[cfg(test)]
 mod tests;
