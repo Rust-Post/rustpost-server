@@ -476,8 +476,6 @@ async fn drafts_encode_headers_and_set_ids() {
 #[tokio::test(flavor = "multi_thread")]
 async fn bad_drafts_are_refused_with_the_right_error() {
     let env = Env::new().await;
-    let inbox = env.mailbox(&env.ana, "inbox").await;
-    let drafts = env.mailbox(&env.ana, "drafts").await;
     let kind = |r: &Value| {
         r[1]["notCreated"]["d1"]["type"]
             .as_str()
@@ -498,11 +496,8 @@ async fn bad_drafts_are_refused_with_the_right_error() {
         (json!({ "id": "E1" }), "id"),
         (json!({ "headers": [] }), "headers"),
         (json!({ "mailboxIds": { "M999": true } }), "mailboxIds"),
-        (
-            json!({ "mailboxIds": { inbox.clone(): true, drafts.clone(): true } }),
-            "mailboxIds",
-        ),
-        (json!({ "keywords": { "$junk": true } }), "keywords"),
+        (json!({ "mailboxIds": {} }), "mailboxIds"),
+        (json!({ "keywords": { "a b": true } }), "keywords"),
         (json!({ "to": [{ "email": "not an address" }] }), "to"),
         (json!({ "sentAt": "yesterday" }), "sentAt"),
         (json!({ "messageId": ["a b"] }), "messageId"),
@@ -546,6 +541,30 @@ async fn bad_drafts_are_refused_with_the_right_error() {
             .await
             .unwrap()
             .is_none()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn drafts_take_any_keyword_and_several_mailboxes() {
+    let env = Env::new().await;
+    let inbox = env.mailbox(&env.ana, "inbox").await;
+    let drafts = env.mailbox(&env.ana, "drafts").await;
+    let r = env
+        .create(json!({
+            "mailboxIds": { drafts.clone(): true, inbox.clone(): true },
+            "keywords": { "$draft": true, "$Junk": true, "work": true },
+            "subject": "x",
+        }))
+        .await;
+    let id = r[1]["created"]["d1"]["id"].as_str().unwrap().to_owned();
+    let email = env.get(&id).await;
+    assert_eq!(
+        email["mailboxIds"],
+        json!({ drafts.clone(): true, inbox.clone(): true })
+    );
+    assert_eq!(
+        email["keywords"],
+        json!({ "$draft": true, "$junk": true, "work": true })
     );
 }
 

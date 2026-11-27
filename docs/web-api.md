@@ -164,9 +164,25 @@ is deleted after 24 hours. Uploaded blob ids work in `Email/set` `create`
   mailbox holding email answers `mailboxHasEmail`; a mailbox with children
   answers `mailboxHasChild`. Emails left in no mailbox are destroyed.
 - Mailboxes with a `role` cannot be renamed, moved or destroyed: `forbidden`.
+  Their `isSubscribed` can still change.
 - IMAP sees the same tree, with `/` as the hierarchy delimiter.
+- Details: `isSubscribed` defaults to true (IMAP clients that list only
+  subscribed folders would otherwise hide new ones). `parentId` may be
+  `#<creation id>` of a mailbox created in the same call, in any order.
+  `role` may be sent on create only as null; any other property, or an
+  update of anything but `name`, `parentId` and `isSubscribed`, is
+  `invalidProperties`. Names are 1 to 255 characters without `/` or control
+  characters; a top-level name equal to `INBOX` in any case is taken.
+  Errors: duplicate or bad `name` → `invalidProperties` (`name`); missing
+  parent, or a move under itself → `invalidProperties` (`parentId`).
+- On the server, a mailbox's name is its full path (`Work/2026`), which is
+  its IMAP name; JMAP shows the last segment and `parentId`. Renames and
+  moves rewrite the paths of all descendants at once.
 
-`Mailbox/get` now fills `parentId`, and `myRights` reflects the rules above.
+`Mailbox/get` now fills `parentId` and `isSubscribed`, and `myRights`
+reflects the rules above (`mayRename` and `mayDelete` are false for role
+mailboxes). The session announces `mayCreateTopLevelMailbox: true` and no
+`maxMailboxDepth`.
 
 ### Emails
 
@@ -178,6 +194,14 @@ is deleted after 24 hours. Uploaded blob ids work in `Email/set` `create`
   at least one mailbox, else `invalidProperties`.
 - Any keyword, not just the four system ones (RFC 8621 §4.1.1 syntax, max 30
   per email). `$junk`/`$notjunk` are ordinary keywords.
+  Keywords are case-insensitive and come back lowercase. The limit of 30
+  counts keywords other than `$seen`, `$answered`, `$flagged` and `$draft`;
+  past it the answer is `tooManyKeywords`. An invalid keyword, an unknown
+  mailbox or any other property is `invalidProperties`; patching and
+  replacing the same property at once is `invalidPatch`.
+- IMAP sees the same keywords as message flags. An email in several
+  mailboxes is one email with one set of keywords: IMAP COPY adds a mailbox
+  to it (a COPY into a mailbox that already holds it makes a new email).
 
 **`Email/set` `destroy`** removes the email permanently from every mailbox.
 The webmail uses it only inside the trash role mailbox, after confirmation.

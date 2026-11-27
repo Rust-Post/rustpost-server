@@ -24,9 +24,44 @@ pub enum StoreError {
     Conflict(&'static str),
     #[error("backend error: {0}")]
     Backend(String),
+    /// The change breaks a rule of the mail model; see [`Refusal`].
+    #[error("refused: {0:?}")]
+    Refused(Refusal),
 }
 
 pub type Result<T> = std::result::Result<T, StoreError>;
+
+/// Why the store refused a change. These are the caller's mistakes, not
+/// failures, and each protocol reports them in its own terms. The rules are
+/// checked inside the change's transaction, so concurrent requests cannot
+/// slip past them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// A sibling already has this name, or it would clash with INBOX.
+    NameTaken,
+    /// Empty, or contains the hierarchy delimiter or a control character.
+    InvalidName,
+    /// Mailboxes with a role cannot be renamed, moved or destroyed.
+    RoleMailbox,
+    HasChild,
+    HasEmail,
+    /// A mailbox cannot move under itself or one of its descendants.
+    ParentCycle,
+    /// A mailbox named by the change does not exist.
+    NoMailbox,
+    /// Every email must stay in at least one mailbox.
+    NoMailboxes,
+    /// More than [`MAX_KEYWORDS`] user keywords on one email.
+    TooManyKeywords,
+}
+
+/// The hierarchy delimiter. `mailbox.name` is the full path joined with it,
+/// which is the IMAP name; JMAP shows only the last segment.
+pub const DELIMITER: char = '/';
+
+/// User keywords per email, not counting the four system ones (RFC 8621
+/// lets the server choose a limit).
+pub const MAX_KEYWORDS: usize = 30;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Account {
@@ -39,6 +74,8 @@ pub struct Account {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mailbox {
     pub id: MailboxId,
+    pub parent_id: Option<MailboxId>,
+    /// The full path, `/`-joined: the IMAP name.
     pub name: String,
     pub role: Option<String>,
     pub uidvalidity: u32,
@@ -46,6 +83,16 @@ pub struct Mailbox {
     pub highest_modseq: Seq,
     pub total: u32,
     pub unseen: u32,
+    pub subscribed: bool,
+}
+
+impl Mailbox {
+    /// The last segment of the path: the JMAP name.
+    pub fn leaf(&self) -> &str {
+        self.name
+            .rsplit_once(DELIMITER)
+            .map_or(self.name.as_str(), |(_, leaf)| leaf)
+    }
 }
 
 /// One message as seen through one mailbox.
@@ -59,6 +106,8 @@ pub struct MessageRow {
     pub internal_date: i64,
     pub size: u64,
     pub blob_hash: BlobHash,
+    /// User keywords, lowercase and sorted. System flags are in `sys_flags`.
+    pub keywords: Vec<String>,
 }
 
 /// One email, independent of the mailboxes that hold it.
@@ -69,6 +118,8 @@ pub struct EmailRecord {
     pub size: u64,
     pub internal_date: i64,
     pub sys_flags: i64,
+    /// User keywords, lowercase and sorted.
+    pub keywords: Vec<String>,
     /// Every mailbox holding the email, by mailbox id.
     pub mailboxes: Vec<InMailbox>,
 }
@@ -113,6 +164,51 @@ pub struct FlagChange {
     pub op: FlagOp,
     pub sys_flags: i64,
     pub deleted: bool,
+}
+
+/// A flag change that also carries user keywords, as IMAP STORE does.
+/// `Replace` replaces the keywords too.
+#[derive(Clone, Debug)]
+pub struct FlagUpdate {
+    pub op: FlagOp,
+    pub sys_flags: i64,
+    pub deleted: bool,
+    /// Lowercase and valid; see `rm_mail::keyword`.
+    pub keywords: Vec<String>,
+}
+
+/// Everything an email's keywords can say: system flags plus user keywords.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KeywordSet {
+    pub sys_flags: i64,
+    pub keywords: Vec<String>,
+}
+
+/// A change to one email as a whole, as JMAP `Email/set` makes it. `None`
+/// leaves that part alone.
+#[derive(Clone, Debug, Default)]
+pub struct EmailChange {
+    pub keywords: Option<KeywordSet>,
+    /// The complete new set of mailboxes.
+    pub mailboxes: Option<Vec<MailboxId>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct NewMailbox {
+    pub parent_id: Option<MailboxId>,
+    /// One path segment.
+    pub name: String,
+    pub subscribed: bool,
+}
+
+/// A rename, move or subscription change. `None` leaves that part alone;
+/// `parent_id: Some(None)` moves the mailbox to the top level.
+#[derive(Clone, Debug, Default)]
+pub struct MailboxChange {
+    /// One path segment.
+    pub name: Option<String>,
+    pub parent_id: Option<Option<MailboxId>>,
+    pub subscribed: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -483,6 +579,67 @@ pub trait Store: Send + Sync + 'static {
         mailbox: MailboxId,
         only: Option<Vec<Uid>>,
     ) -> Result<Vec<Uid>>;
+    /// Like `store_flags`, with user keywords. Fails with
+    /// [`Refusal::TooManyKeywords`] and changes nothing if any message would
+    /// end up over the limit.
+    async fn update_flags(
+        &self,
+        account: AccountId,
+        mailbox: MailboxId,
+        uids: Vec<Uid>,
+        change: FlagUpdate,
+    ) -> Result<Vec<MessageRow>>;
+    /// Puts the messages at `uids` in `to` as well, under new UIDs, and
+    /// returns `(source uid, new uid)` pairs in the order given. The email
+    /// is shared, so flags stay in step; only when `to` already holds it
+    /// does the copy become a new email with the same content.
+    async fn copy_messages(
+        &self,
+        account: AccountId,
+        from: MailboxId,
+        uids: Vec<Uid>,
+        to: MailboxId,
+    ) -> Result<Vec<(Uid, Uid)>>;
+    /// Moves messages to `to`, keeping their email ids. The source keeps a
+    /// tombstone. If `to` already holds an email, its existing UID is
+    /// reported.
+    async fn move_messages(
+        &self,
+        account: AccountId,
+        from: MailboxId,
+        uids: Vec<Uid>,
+        to: MailboxId,
+    ) -> Result<Vec<(Uid, Uid)>>;
+    /// Changes an email's keywords and mailboxes in one transaction, and
+    /// returns whether anything changed.
+    async fn update_email(
+        &self,
+        account: AccountId,
+        email: EmailId,
+        change: EmailChange,
+    ) -> Result<bool>;
+    /// Removes emails from every mailbox and deletes them. Returns the ids
+    /// that existed.
+    async fn destroy_emails(
+        &self,
+        account: AccountId,
+        emails: Vec<EmailId>,
+    ) -> Result<Vec<EmailId>>;
+    async fn create_mailbox(&self, account: AccountId, mailbox: NewMailbox) -> Result<Mailbox>;
+    /// Renames and moves carry the mailbox's descendants along.
+    async fn update_mailbox(
+        &self,
+        account: AccountId,
+        mailbox: MailboxId,
+        change: MailboxChange,
+    ) -> Result<Mailbox>;
+    /// With `remove_emails`, emails left in no mailbox are destroyed.
+    async fn destroy_mailbox(
+        &self,
+        account: AccountId,
+        mailbox: MailboxId,
+        remove_emails: bool,
+    ) -> Result<()>;
 
     async fn changes_since(
         &self,

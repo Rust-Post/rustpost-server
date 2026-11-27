@@ -19,7 +19,7 @@ use imap_codec::imap_types::mailbox::{ListMailbox, Mailbox};
 use imap_codec::imap_types::search::SearchKey as WireKey;
 use imap_codec::imap_types::sequence::{SeqOrUid, Sequence, SequenceSet};
 use imap_codec::imap_types::status::StatusDataItemName;
-use imap_codec::{AuthenticateDataCodec, CommandCodec};
+use imap_codec::{AuthenticateDataCodec, CommandCodec, IdleDoneCodec};
 use rm_core::flags;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -29,6 +29,10 @@ pub enum Event {
     SendContinuation,
     AuthData(Vec<u8>),
     AuthCancelled,
+    /// The client ended IDLE with `DONE`.
+    IdleDone,
+    /// The client sent something other than `DONE` while idling.
+    IdleInvalid,
     /// A tagged command could not be parsed.
     Bad {
         tag: String,
@@ -43,6 +47,7 @@ pub struct Decoder {
     fragmentizer: Fragmentizer,
     max_literal: u32,
     authenticating: bool,
+    idling: bool,
 }
 
 impl Decoder {
@@ -51,7 +56,13 @@ impl Decoder {
             fragmentizer: Fragmentizer::new(max_message),
             max_literal: max_message,
             authenticating: false,
+            idling: false,
         }
+    }
+
+    /// The next line ends IDLE rather than being a command.
+    pub fn expect_idle_done(&mut self) {
+        self.idling = true;
     }
 
     pub fn push(&mut self, bytes: &[u8]) {
@@ -88,6 +99,8 @@ impl Decoder {
             }
             return Some(if self.authenticating {
                 self.decode_auth_data()
+            } else if self.idling {
+                self.decode_idle_done()
             } else {
                 self.decode_command()
             });
@@ -120,6 +133,14 @@ impl Decoder {
         }
     }
 
+    fn decode_idle_done(&mut self) -> Event {
+        self.idling = false;
+        match self.fragmentizer.decode_message(&IdleDoneCodec::default()) {
+            Ok(_) => Event::IdleDone,
+            Err(_) => Event::IdleInvalid,
+        }
+    }
+
     fn decode_command(&mut self) -> Event {
         let decoded = self.fragmentizer.decode_message(&CommandCodec::default());
         match decoded {
@@ -149,18 +170,24 @@ fn text(value: &AString<'_>) -> Option<String> {
     String::from_utf8(value.as_ref().to_vec()).ok()
 }
 
+/// Mailbox names arrive in modified UTF-7 and leave this crate as Unicode.
 fn mailbox(value: &Mailbox<'_>) -> Option<String> {
     match value {
         Mailbox::Inbox => Some("INBOX".to_owned()),
-        Mailbox::Other(other) => String::from_utf8(other.as_ref().to_vec()).ok(),
+        Mailbox::Other(other) => String::from_utf8(other.as_ref().to_vec())
+            .ok()
+            .map(|name| crate::mutf7::decode(&name)),
     }
 }
 
 fn pattern(value: &ListMailbox<'_>) -> Option<String> {
-    match value {
-        ListMailbox::Token(token) => String::from_utf8(token.as_ref().to_vec()).ok(),
-        ListMailbox::String(string) => String::from_utf8(string.as_ref().to_vec()).ok(),
-    }
+    let bytes = match value {
+        ListMailbox::Token(token) => token.as_ref().to_vec(),
+        ListMailbox::String(string) => string.as_ref().to_vec(),
+    };
+    String::from_utf8(bytes)
+        .ok()
+        .map(|name| crate::mutf7::decode(&name))
 }
 
 fn bound(value: &SeqOrUid) -> Bound {
@@ -192,8 +219,15 @@ fn store_flags(values: &[Flag<'_>]) -> Flags {
             Flag::Flagged => result.sys |= flags::FLAGGED,
             Flag::Seen => result.sys |= flags::SEEN,
             Flag::Deleted => result.deleted = true,
-            // Keywords arrive with the sync milestone.
-            Flag::Extension(_) | Flag::Keyword(_) => {}
+            Flag::Keyword(atom) => {
+                let keyword = atom.as_ref().to_ascii_lowercase();
+                if !result.keywords.contains(&keyword) {
+                    result.keywords.push(keyword);
+                }
+            }
+            // Unknown system flags cannot be stored, and `\Recent` is not
+            // the client's to set.
+            Flag::Extension(_) => {}
         }
     }
     result
@@ -265,6 +299,8 @@ fn search_key(key: &WireKey<'_>) -> SearchKey {
         WireKey::Undraft => SearchKey::Undraft,
         WireKey::Unflagged => SearchKey::Unflagged,
         WireKey::Unseen => SearchKey::Unseen,
+        WireKey::Keyword(atom) => SearchKey::Keyword(atom.as_ref().to_ascii_lowercase()),
+        WireKey::Unkeyword(atom) => SearchKey::Unkeyword(atom.as_ref().to_ascii_lowercase()),
         WireKey::Larger(size) => SearchKey::Larger(*size),
         WireKey::Smaller(size) => SearchKey::Smaller(*size),
         WireKey::SequenceSet(set) => SearchKey::Seq(num_set(set)),
@@ -397,7 +433,43 @@ fn convert(body: CommandBody<'_>) -> Option<Command> {
         },
         CommandBody::Id { .. } => Command::Id,
         CommandBody::Namespace => Command::Namespace,
-        CommandBody::Subscribe { .. } | CommandBody::Unsubscribe { .. } => Command::Subscribe,
+        CommandBody::Subscribe { mailbox: name } => Command::Subscribe {
+            mailbox: mailbox(&name)?,
+            subscribe: true,
+        },
+        CommandBody::Unsubscribe { mailbox: name } => Command::Subscribe {
+            mailbox: mailbox(&name)?,
+            subscribe: false,
+        },
+        CommandBody::Copy {
+            sequence_set,
+            mailbox: name,
+            uid,
+        } => Command::Copy {
+            set: num_set(&sequence_set),
+            mailbox: mailbox(&name)?,
+            uid,
+        },
+        CommandBody::Move {
+            sequence_set,
+            mailbox: name,
+            uid,
+        } => Command::Move {
+            set: num_set(&sequence_set),
+            mailbox: mailbox(&name)?,
+            uid,
+        },
+        CommandBody::Create { mailbox: name } => Command::Create {
+            mailbox: mailbox(&name)?,
+        },
+        CommandBody::Delete { mailbox: name } => Command::Delete {
+            mailbox: mailbox(&name)?,
+        },
+        CommandBody::Rename { from, to } => Command::Rename {
+            from: mailbox(&from)?,
+            to: mailbox(&to)?,
+        },
+        CommandBody::Idle => Command::Idle,
         _ => Command::Unsupported,
     })
 }
@@ -509,7 +581,7 @@ mod tests {
             kind,
             silent,
             ..
-        } = command("a UID STORE 3 +FLAGS.SILENT (\\Seen \\Deleted)\r\n")
+        } = command("a UID STORE 3 +FLAGS.SILENT (\\Seen \\Deleted $Forwarded Work work)\r\n")
         else {
             panic!()
         };
@@ -517,7 +589,8 @@ mod tests {
             f,
             Flags {
                 sys: flags::SEEN,
-                deleted: true
+                deleted: true,
+                keywords: vec!["$forwarded".into(), "work".into()],
             }
         );
         assert_eq!(kind, StoreKind::Add);
@@ -528,6 +601,80 @@ mod tests {
         };
         assert!(uid);
         assert_eq!(keys.len(), 2);
+    }
+
+    #[test]
+    fn decodes_organizing_commands() {
+        assert_eq!(
+            command("a UID MOVE 1:3 Trash\r\n"),
+            Command::Move {
+                set: NumSet(vec![(Bound::Value(1), Bound::Value(3))]),
+                mailbox: "Trash".into(),
+                uid: true,
+            }
+        );
+        assert!(matches!(
+            command("a COPY 2 \"A&APE-o\"\r\n"),
+            Command::Copy { mailbox, uid: false, .. } if mailbox == "Año"
+        ));
+        assert_eq!(
+            command("a CREATE Work/2026\r\n"),
+            Command::Create {
+                mailbox: "Work/2026".into()
+            }
+        );
+        assert_eq!(
+            command("a RENAME Work Job\r\n"),
+            Command::Rename {
+                from: "Work".into(),
+                to: "Job".into()
+            }
+        );
+        assert_eq!(
+            command("a DELETE Job\r\n"),
+            Command::Delete {
+                mailbox: "Job".into()
+            }
+        );
+        assert_eq!(
+            command("a UNSUBSCRIBE Job\r\n"),
+            Command::Subscribe {
+                mailbox: "Job".into(),
+                subscribe: false
+            }
+        );
+        let Command::Search { keys, .. } = command("a SEARCH KEYWORD $Junk UNKEYWORD Work\r\n")
+        else {
+            panic!()
+        };
+        assert_eq!(
+            keys,
+            vec![
+                SearchKey::Keyword("$junk".into()),
+                SearchKey::Unkeyword("work".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn idle_ends_with_done_only() {
+        let mut decoder = Decoder::new(1024);
+        decoder.push(b"a IDLE\r\n");
+        assert_eq!(
+            decoder.next_event(),
+            Some(Event::Command(Tagged {
+                tag: "a".into(),
+                command: Command::Idle
+            }))
+        );
+        decoder.expect_idle_done();
+        decoder.push(b"done\r\nb NOOP\r\n");
+        assert_eq!(decoder.next_event(), Some(Event::IdleDone));
+        assert!(matches!(decoder.next_event(), Some(Event::Command(_))));
+
+        decoder.expect_idle_done();
+        decoder.push(b"c NOOP\r\n");
+        assert_eq!(decoder.next_event(), Some(Event::IdleInvalid));
     }
 
     #[test]

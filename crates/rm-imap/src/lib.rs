@@ -2,34 +2,39 @@
 //! `rm-imap-wire`, and all data access goes through `rm-mail`.
 
 mod fetch;
+mod organize;
 mod search;
 
 use anyhow::Context;
 use base64::Engine;
+use rm_bus::Subscription;
 use rm_core::flags;
 use rm_imap_wire::decode::{Decoder, Event};
 use rm_imap_wire::{Command, Flags, NumSet, StatusItem, StoreKind, Tagged, encode};
-use rm_mail::{Account, FlagChange, FlagOp, Mail, Mailbox, MessageRow};
+use rm_mail::{Account, FlagOp, FlagUpdate, Mail, MailError, Mailbox, MessageRow, Refusal};
 use rm_net::Stream;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 use tokio_rustls::TlsAcceptor;
 
-const DELIMITER: char = '/';
+const DELIMITER: char = rm_mail::DELIMITER;
 const MAX_AUTH_FAILURES: u32 = 3;
-const FLAGS: &str = "(\\Answered \\Flagged \\Deleted \\Seen \\Draft)";
+const SYSTEM_FLAGS: &str = "\\Answered \\Flagged \\Deleted \\Seen \\Draft";
 
 #[derive(Clone)]
 pub struct Config {
     pub max_message_size: u32,
     pub max_connections: usize,
     pub idle_timeout: Duration,
+    /// How often an idling session looks for changes even without a
+    /// notice from the bus, in case one was lost.
+    pub idle_poll: Duration,
     pub tls: Option<TlsAcceptor>,
     /// Allows passwords on unencrypted connections. Only for tests on
     /// loopback: this exposes credentials on any real network.
@@ -42,6 +47,7 @@ impl Config {
             max_message_size: 25 * 1024 * 1024,
             max_connections: 2048,
             idle_timeout: Duration::from_secs(30 * 60),
+            idle_poll: Duration::from_secs(30),
             tls: None,
             allow_plaintext_auth: false,
         }
@@ -99,9 +105,36 @@ pub(crate) struct Selected {
     /// Messages in sequence order. This is the session's view: it changes
     /// only at points where the protocol allows telling the client.
     pub rows: Vec<MessageRow>,
+    /// Keywords the client was told about in a FLAGS response. A client
+    /// may expect to hear of a keyword there before it shows on a message.
+    pub keywords: BTreeSet<String>,
+}
+
+/// The FLAGS list: system flags plus the keywords in use.
+fn flags_list(keywords: &BTreeSet<String>) -> String {
+    let mut list = SYSTEM_FLAGS.to_owned();
+    for keyword in keywords {
+        list.push(' ');
+        list.push_str(keyword);
+    }
+    format!("({list})")
+}
+
+fn keywords_of(rows: &[MessageRow]) -> BTreeSet<String> {
+    rows.iter().flat_map(|row| row.keywords.clone()).collect()
 }
 
 impl Selected {
+    /// A FLAGS response if `rows` use keywords the client has not heard of.
+    fn announce(&mut self, rows: &[MessageRow]) -> Option<String> {
+        let fresh = keywords_of(rows);
+        if fresh.is_subset(&self.keywords) {
+            return None;
+        }
+        self.keywords.extend(fresh);
+        Some(format!("* FLAGS {}", flags_list(&self.keywords)))
+    }
+
     pub fn largest_uid(&self) -> u32 {
         self.rows.last().map_or(0, |row| row.uid)
     }
@@ -128,7 +161,34 @@ pub(crate) fn row_flags(row: &MessageRow) -> Flags {
     Flags {
         sys: row.sys_flags,
         deleted: row.deleted,
+        keywords: row.keywords.clone(),
     }
+}
+
+/// The text of a NO for a change the mail model refused (RFC 5530 codes).
+pub(crate) fn refusal_text(why: Refusal) -> &'static str {
+    match why {
+        Refusal::NameTaken => "NO [ALREADYEXISTS] mailbox already exists",
+        Refusal::InvalidName => "NO [CANNOT] invalid mailbox name",
+        Refusal::RoleMailbox => "NO [CANNOT] special-use mailboxes cannot be renamed or deleted",
+        Refusal::HasChild => "NO [CANNOT] mailbox has children",
+        Refusal::HasEmail => "NO [CANNOT] mailbox is not empty",
+        Refusal::ParentCycle => "NO [CANNOT] a mailbox cannot move under itself",
+        Refusal::NoMailbox | Refusal::NoMailboxes => "NO [NONEXISTENT] no such mailbox",
+        Refusal::TooManyKeywords => "NO [LIMIT] too many keywords on one message",
+    }
+}
+
+/// An IDLE in progress: the tag to complete and the account's notices.
+struct Idling {
+    tag: String,
+    events: Subscription,
+}
+
+enum Wake {
+    Input(std::io::Result<usize>),
+    Notice(bool),
+    Tick,
 }
 
 struct Session {
@@ -141,6 +201,7 @@ struct Session {
     selected: Option<Selected>,
     pending_auth: Option<String>,
     auth_failures: u32,
+    idle: Option<Idling>,
 }
 
 enum Flow {
@@ -161,6 +222,7 @@ impl Session {
             selected: None,
             pending_auth: None,
             auth_failures: 0,
+            idle: None,
         }
     }
 
@@ -192,7 +254,8 @@ impl Session {
     }
 
     fn capabilities(&mut self) -> anyhow::Result<String> {
-        let mut list = String::from("IMAP4rev1 ID NAMESPACE UNSELECT SPECIAL-USE");
+        let mut list =
+            String::from("IMAP4rev1 CHILDREN ID IDLE MOVE NAMESPACE SPECIAL-USE UIDPLUS UNSELECT");
         if self.config.tls.is_some() && !self.stream()?.is_tls() {
             list.push_str(" STARTTLS");
         }
@@ -211,6 +274,7 @@ impl Session {
 
         let idle = self.config.idle_timeout;
         let mut chunk = vec![0; 64 * 1024];
+        let mut last_input = Instant::now();
         loop {
             while let Some(event) = self.decoder.next_event() {
                 let flow = self.handle_event(event).await?;
@@ -220,20 +284,75 @@ impl Session {
                     return Ok(());
                 }
             }
-            let read = timeout(idle, self.stream()?.read(&mut chunk)).await;
-            let n = match read {
-                Ok(result) => result?,
-                Err(_) => {
-                    self.line("* BYE idle timeout").await?;
-                    self.flush().await?;
-                    return Ok(());
+            let n = if self.idle.is_some() {
+                match self.wait_while_idle(&mut chunk).await? {
+                    Wake::Input(read) => read?,
+                    Wake::Notice(alive) => {
+                        if !alive && let Some(account) = &self.account {
+                            // The bus went away; watch a fresh channel.
+                            let events = self.mail.subscribe(account.id);
+                            if let Some(idling) = self.idle.as_mut() {
+                                idling.events = events;
+                            }
+                        }
+                        self.sync().await?;
+                        self.flush().await?;
+                        continue;
+                    }
+                    Wake::Tick if last_input.elapsed() >= idle => {
+                        self.line("* BYE idle timeout").await?;
+                        self.flush().await?;
+                        return Ok(());
+                    }
+                    Wake::Tick => {
+                        self.sync().await?;
+                        self.flush().await?;
+                        continue;
+                    }
+                }
+            } else {
+                let read = timeout(idle, self.stream()?.read(&mut chunk)).await;
+                match read {
+                    Ok(result) => result?,
+                    Err(_) => {
+                        self.line("* BYE idle timeout").await?;
+                        self.flush().await?;
+                        return Ok(());
+                    }
                 }
             };
             if n == 0 {
                 return Ok(());
             }
+            last_input = Instant::now();
             self.decoder.push(&chunk[..n]);
         }
+    }
+
+    /// Waits for client input, a notice that the account changed, or the
+    /// poll interval, whichever comes first.
+    async fn wait_while_idle(&mut self, chunk: &mut [u8]) -> anyhow::Result<Wake> {
+        let poll = self.config.idle_poll;
+        let stream = self.stream.as_mut().context("connection is gone")?;
+        let idling = self.idle.as_mut().context("not idling")?;
+        Ok(tokio::select! {
+            read = stream.read(chunk) => Wake::Input(read),
+            alive = idling.events.changed() => Wake::Notice(alive),
+            _ = tokio::time::sleep(poll) => Wake::Tick,
+        })
+    }
+
+    /// IDLE (RFC 2177): from here until DONE, changes to the account are
+    /// pushed to the client as they happen.
+    async fn idle(&mut self, tag: String) -> anyhow::Result<()> {
+        let account = self.account()?;
+        // Watch before looking, so a change between the two still wakes us.
+        let events = self.mail.subscribe(account.id);
+        self.line("+ idling").await?;
+        self.sync().await?;
+        self.idle = Some(Idling { tag, events });
+        self.decoder.expect_idle_done();
+        Ok(())
     }
 
     async fn handle_event(&mut self, event: Event) -> anyhow::Result<Flow> {
@@ -248,6 +367,17 @@ impl Session {
             Event::AuthCancelled => {
                 if let Some(tag) = self.pending_auth.take() {
                     self.line(&format!("{tag} BAD authentication cancelled"))
+                        .await?;
+                }
+            }
+            Event::IdleDone => {
+                if let Some(idling) = self.idle.take() {
+                    self.ok(&idling.tag, "IDLE").await?;
+                }
+            }
+            Event::IdleInvalid => {
+                if let Some(idling) = self.idle.take() {
+                    self.line(&format!("{} BAD expected DONE", idling.tag))
                         .await?;
                 }
             }
@@ -270,7 +400,13 @@ impl Session {
                 | Command::Status { .. }
                 | Command::Append { .. }
                 | Command::Namespace
-                | Command::Subscribe
+                | Command::Subscribe { .. }
+                | Command::Copy { .. }
+                | Command::Move { .. }
+                | Command::Create { .. }
+                | Command::Delete { .. }
+                | Command::Rename { .. }
+                | Command::Idle
                 | Command::Unselect
                 | Command::Close
                 | Command::Check
@@ -353,8 +489,15 @@ impl Session {
                 self.line(&namespace).await?;
                 self.ok(&tag, "NAMESPACE").await?;
             }
-            // Every mailbox counts as subscribed for now.
-            Command::Subscribe => self.ok(&tag, "done").await?,
+            Command::Subscribe { mailbox, subscribe } => {
+                self.subscribe(tag, mailbox, subscribe).await?;
+            }
+            Command::Copy { set, mailbox, uid } => self.copy(tag, set, mailbox, uid, false).await?,
+            Command::Move { set, mailbox, uid } => self.copy(tag, set, mailbox, uid, true).await?,
+            Command::Create { mailbox } => self.create(tag, mailbox).await?,
+            Command::Delete { mailbox } => self.delete(tag, mailbox).await?,
+            Command::Rename { from, to } => self.rename(tag, from, to).await?,
+            Command::Idle => self.idle(tag).await?,
             Command::Unsupported => {
                 self.line(&format!("{tag} NO command not supported yet"))
                     .await?;
@@ -365,6 +508,14 @@ impl Session {
 
     pub(crate) async fn ok(&mut self, tag: &str, what: &str) -> anyhow::Result<()> {
         self.line(&format!("{tag} OK {what} completed")).await
+    }
+
+    /// Answers NO for a refused change; anything else is a real failure.
+    pub(crate) async fn refused(&mut self, tag: &str, error: MailError) -> anyhow::Result<()> {
+        match error.refusal() {
+            Some(why) => self.line(&format!("{tag} {}", refusal_text(why))).await,
+            None => Err(error.into()),
+        }
     }
 
     async fn no_selected(&mut self, tag: &str) -> anyhow::Result<()> {
@@ -502,16 +653,26 @@ impl Session {
     async fn select(&mut self, tag: String, name: String, read_only: bool) -> anyhow::Result<()> {
         self.selected = None;
         let account = self.account()?;
-        let Some(mailbox) = self.mail.mailbox(account.id, &name).await? else {
+        let Some(mailbox) = self.mail.mailbox_by_path(account.id, &name).await? else {
             return self
-                .line(&format!("{tag} NO [TRYCREATE] no such mailbox"))
+                .line(&format!("{tag} NO [NONEXISTENT] no such mailbox"))
                 .await;
         };
         let rows = self.mail.messages(account.id, mailbox.id).await?;
+        let keywords = keywords_of(&rows);
 
-        self.line(&format!("* FLAGS {FLAGS}")).await?;
-        self.line(&format!("* OK [PERMANENTFLAGS {FLAGS}] limited"))
+        self.line(&format!("* FLAGS {}", flags_list(&keywords)))
             .await?;
+        if read_only {
+            self.line("* OK [PERMANENTFLAGS ()] read-only").await?;
+        } else {
+            let mut permanent = keywords.clone();
+            // `\*`: the client may create new keywords.
+            permanent.insert("\\*".to_owned());
+            let permanent = flags_list(&permanent);
+            self.line(&format!("* OK [PERMANENTFLAGS {permanent}] stored"))
+                .await?;
+        }
         self.line(&format!("* {} EXISTS", rows.len())).await?;
         self.line("* 0 RECENT").await?;
         if let Some(first) = rows.iter().position(|r| r.sys_flags & flags::SEEN == 0) {
@@ -530,6 +691,7 @@ impl Session {
             mailbox,
             read_only,
             rows,
+            keywords,
         });
         self.line(&format!("{tag} OK [{mode}] SELECT completed"))
             .await
@@ -550,7 +712,7 @@ impl Session {
         };
 
         let by_uid: HashMap<u32, &MessageRow> = fresh.iter().map(|r| (r.uid, r)).collect();
-        let mut lines = Vec::new();
+        let mut lines: Vec<String> = selected.announce(&fresh).into_iter().collect();
         for (i, row) in selected.rows.iter().enumerate().rev() {
             if !by_uid.contains_key(&row.uid) {
                 lines.push(format!("* {} EXPUNGE", i + 1));
@@ -564,7 +726,7 @@ impl Session {
             };
             if current.modseq != row.modseq {
                 *row = (*current).clone();
-                let list = encode::flag_list(row_flags(row));
+                let list = encode::flag_list(&row_flags(row));
                 lines.push(format!("* {} FETCH (FLAGS {list})", i + 1));
             }
         }
@@ -615,42 +777,6 @@ impl Session {
         self.ok(&tag, "EXPUNGE").await
     }
 
-    async fn list(
-        &mut self,
-        tag: String,
-        reference: String,
-        pattern: String,
-        lsub: bool,
-    ) -> anyhow::Result<()> {
-        let command = if lsub { "LSUB" } else { "LIST" };
-        if pattern.is_empty() && !lsub {
-            self.line(&format!("* LIST (\\Noselect) \"{DELIMITER}\" \"\""))
-                .await?;
-            return self.ok(&tag, "LIST").await;
-        }
-        let account = self.account()?;
-        let full = format!("{reference}{pattern}");
-        for mailbox in self.mail.mailboxes(account.id).await? {
-            if !wildcard_match(full.as_bytes(), mailbox.name.as_bytes()) {
-                continue;
-            }
-            let special = match mailbox.role.as_deref() {
-                Some("archive") => " \\Archive",
-                Some("drafts") => " \\Drafts",
-                Some("junk") => " \\Junk",
-                Some("sent") => " \\Sent",
-                Some("trash") => " \\Trash",
-                _ => "",
-            };
-            let mut out =
-                format!("* {command} (\\HasNoChildren{special}) \"{DELIMITER}\" ").into_bytes();
-            encode::string(&mut out, &mailbox.name);
-            out.extend_from_slice(b"\r\n");
-            self.send(&out).await?;
-        }
-        self.ok(&tag, command).await
-    }
-
     async fn status(
         &mut self,
         tag: String,
@@ -658,8 +784,10 @@ impl Session {
         items: Vec<StatusItem>,
     ) -> anyhow::Result<()> {
         let account = self.account()?;
-        let Some(mailbox) = self.mail.mailbox(account.id, &name).await? else {
-            return self.line(&format!("{tag} NO no such mailbox")).await;
+        let Some(mailbox) = self.mail.mailbox_by_path(account.id, &name).await? else {
+            return self
+                .line(&format!("{tag} NO [NONEXISTENT] no such mailbox"))
+                .await;
         };
         let values: Vec<String> = items
             .iter()
@@ -672,7 +800,7 @@ impl Session {
             })
             .collect();
         let mut out = b"* STATUS ".to_vec();
-        encode::string(&mut out, &mailbox.name);
+        encode::mailbox(&mut out, &mailbox.name);
         out.extend_from_slice(format!(" ({})\r\n", values.join(" ")).as_bytes());
         self.send(&out).await?;
         self.ok(&tag, "STATUS").await
@@ -687,28 +815,40 @@ impl Session {
         message: Vec<u8>,
     ) -> anyhow::Result<()> {
         let account = self.account()?;
-        let Some(mailbox) = self.mail.mailbox(account.id, &name).await? else {
+        let Some(mailbox) = self.mail.mailbox_by_path(account.id, &name).await? else {
             return self
                 .line(&format!("{tag} NO [TRYCREATE] no such mailbox"))
                 .await;
         };
+        let Some(change) = flag_update(FlagOp::Add, flags) else {
+            return self.line(&format!("{tag} BAD invalid keyword")).await;
+        };
+        if change.keywords.len() > rm_mail::MAX_KEYWORDS {
+            let text = refusal_text(Refusal::TooManyKeywords);
+            return self.line(&format!("{tag} {text}")).await;
+        }
         let raw = Arc::new(message);
         let delivered = self
             .mail
-            .append(&account, mailbox.id, raw, flags.sys, date)
+            .append(&account, mailbox.id, raw, change.sys_flags, date)
             .await?;
-        if flags.deleted {
-            let change = FlagChange {
-                op: FlagOp::Add,
+        // `\Deleted` is per mailbox and keywords have their own table, so
+        // both are set after the message exists.
+        if change.deleted || !change.keywords.is_empty() {
+            let rest = FlagUpdate {
                 sys_flags: 0,
-                deleted: true,
+                ..change
             };
             self.mail
-                .store_flags(account.id, mailbox.id, vec![delivered.uid], change)
+                .update_flags(account.id, mailbox.id, vec![delivered.uid], rest)
                 .await?;
         }
         self.sync().await?;
-        self.ok(&tag, "APPEND").await
+        self.line(&format!(
+            "{tag} OK [APPENDUID {} {}] APPEND completed",
+            mailbox.uidvalidity, delivered.uid
+        ))
+        .await
     }
 
     async fn store(
@@ -729,25 +869,28 @@ impl Session {
         }
         let indexes = selected.matching(&set, uid);
         let uids: Vec<u32> = indexes.iter().map(|&i| selected.rows[i].uid).collect();
-        let change = FlagChange {
-            op: match kind {
-                StoreKind::Add => FlagOp::Add,
-                StoreKind::Remove => FlagOp::Remove,
-                StoreKind::Replace => FlagOp::Replace,
-            },
-            sys_flags: flags.sys,
-            deleted: flags.deleted,
+        let op = match kind {
+            StoreKind::Add => FlagOp::Add,
+            StoreKind::Remove => FlagOp::Remove,
+            StoreKind::Replace => FlagOp::Replace,
+        };
+        let Some(change) = flag_update(op, flags) else {
+            return self.line(&format!("{tag} BAD invalid keyword")).await;
         };
         let mailbox = selected.mailbox.id;
-        self.mail
-            .store_flags(account.id, mailbox, uids.clone(), change)
-            .await?;
+        if let Err(error) = self
+            .mail
+            .update_flags(account.id, mailbox, uids, change)
+            .await
+        {
+            return self.refused(&tag, error).await;
+        }
 
         let fresh = self.mail.messages(account.id, mailbox).await?;
         let Some(selected) = self.selected.as_mut() else {
             return Ok(());
         };
-        let mut lines = Vec::new();
+        let mut lines: Vec<String> = selected.announce(&fresh).into_iter().collect();
         for index in indexes {
             let row = &mut selected.rows[index];
             let Some(current) = fresh.iter().find(|r| r.uid == row.uid) else {
@@ -755,7 +898,7 @@ impl Session {
             };
             *row = current.clone();
             if !silent {
-                let list = encode::flag_list(row_flags(row));
+                let list = encode::flag_list(&row_flags(row));
                 let uid_item = if uid {
                     format!(" UID {}", row.uid)
                 } else {
@@ -770,6 +913,24 @@ impl Session {
         self.sync().await?;
         self.ok(&tag, "STORE").await
     }
+}
+
+/// A STORE or APPEND flag list as the store takes it. Keywords that name a
+/// system flag (`$seen` and the like) become that flag, so IMAP and JMAP see
+/// one state. `None` if a keyword is not valid.
+fn flag_update(op: FlagOp, flags: Flags) -> Option<FlagUpdate> {
+    let keywords = flags
+        .keywords
+        .iter()
+        .map(|k| rm_mail::keyword::normalize(k))
+        .collect::<Option<Vec<_>>>()?;
+    let set = rm_mail::keyword::split(keywords);
+    Some(FlagUpdate {
+        op,
+        sys_flags: flags.sys | set.sys_flags,
+        deleted: flags.deleted,
+        keywords: set.keywords,
+    })
 }
 
 /// IMAP mailbox patterns: `*` matches anything, `%` stops at the delimiter.

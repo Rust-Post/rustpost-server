@@ -4,7 +4,8 @@
 
 use crate::ids;
 use crate::request::{Ctx, MethodError, set_error, unix_now};
-use rm_core::{BlobHash, MailboxId, domain_of, flags, normalize_address};
+use rm_core::{BlobHash, MailboxId, domain_of, normalize_address};
+use rm_mail::{EmailChange, KeywordSet, keyword};
 use rm_mime::{Attachment, Body, Mailbox, Message};
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
@@ -45,13 +46,6 @@ const ATTACHMENT_PROPERTIES: &[&str] = &[
     "partId",
     "language",
     "location",
-];
-
-const KEYWORDS: [(&str, i64); 4] = [
-    ("$seen", flags::SEEN),
-    ("$answered", flags::ANSWERED),
-    ("$flagged", flags::FLAGGED),
-    ("$draft", flags::DRAFT),
 ];
 
 /// The SetError for one email; the outer `Result` of the functions here is
@@ -162,16 +156,32 @@ async fn create_one(
     };
     let raw = rm_mime::build(&message);
     let size = raw.len();
+    let (first, others) = draft
+        .mailboxes
+        .split_first()
+        .ok_or_else(|| MethodError::new("serverFail", "a draft without a mailbox"))?;
     let delivered = ctx
         .mail
         .append(
             ctx.account,
-            draft.mailbox,
+            *first,
             Arc::new(raw),
-            draft.sys_flags,
+            draft.keywords.sys_flags,
             draft.received_at,
         )
         .await?;
+    // A message is stored into one mailbox with system flags only; the
+    // other mailboxes and the user keywords follow at once. Both were
+    // checked above, so this can only fail with the store.
+    if !others.is_empty() || !draft.keywords.keywords.is_empty() {
+        let change = EmailChange {
+            keywords: (!draft.keywords.keywords.is_empty()).then_some(draft.keywords),
+            mailboxes: (!others.is_empty()).then_some(draft.mailboxes.clone()),
+        };
+        ctx.mail
+            .update_email(ctx.account.id, delivered.email_id, change)
+            .await?;
+    }
     for hash in uploads {
         ctx.mail
             .keep_upload(ctx.account.id, &hash, delivered.email_id)
@@ -187,8 +197,9 @@ async fn create_one(
 
 /// The parts of a new email that need no blob.
 struct Draft {
-    mailbox: MailboxId,
-    sys_flags: i64,
+    /// At least one.
+    mailboxes: Vec<MailboxId>,
+    keywords: KeywordSet,
     received_at: Option<i64>,
     text: Option<String>,
     html: Option<String>,
@@ -210,8 +221,8 @@ fn parse(ctx: &Ctx<'_>, account: &Account, object: &Map<String, Value>) -> SetRe
         ));
     }
 
-    let mailbox = parse_mailbox(ctx, account, object.get("mailboxIds"))?;
-    let sys_flags = parse_keywords(object.get("keywords"))?;
+    let mailboxes = parse_mailboxes(ctx, account, object.get("mailboxIds"))?;
+    let keywords = parse_keywords(object.get("keywords"))?;
     let received_at = match object.get("receivedAt") {
         None | Some(Value::Null) => None,
         Some(Value::String(date)) => Some(
@@ -292,8 +303,8 @@ fn parse(ctx: &Ctx<'_>, account: &Account, object: &Map<String, Value>) -> SetRe
     )?;
 
     Ok(Draft {
-        mailbox,
-        sys_flags,
+        mailboxes,
+        keywords,
         received_at,
         text,
         html,
@@ -318,9 +329,12 @@ fn parse(ctx: &Ctx<'_>, account: &Account, object: &Map<String, Value>) -> SetRe
     })
 }
 
-/// The one mailbox of the new email. The store adds an email to a single
-/// mailbox at a time, so more than one is not supported yet.
-fn parse_mailbox(ctx: &Ctx<'_>, account: &Account, value: Option<&Value>) -> SetResult<MailboxId> {
+/// The mailboxes of the new email, without repeats, in the order given.
+fn parse_mailboxes(
+    ctx: &Ctx<'_>,
+    account: &Account,
+    value: Option<&Value>,
+) -> SetResult<Vec<MailboxId>> {
     let Some(Value::Object(map)) = value else {
         return Err(invalid("mailboxIds", "mailboxIds is required"));
     };
@@ -334,38 +348,45 @@ fn parse_mailbox(ctx: &Ctx<'_>, account: &Account, value: Option<&Value>) -> Set
             .and_then(|id| ids::parse_mailbox(&id))
             .filter(|m| account.mailboxes.contains(m))
             .ok_or_else(|| invalid("mailboxIds", format!("no such mailbox {id}")))?;
-        chosen.push(mailbox);
+        if !chosen.contains(&mailbox) {
+            chosen.push(mailbox);
+        }
     }
-    match chosen.as_slice() {
-        [one] => Ok(*one),
-        [] => Err(invalid("mailboxIds", "an email must be in a mailbox")),
-        _ => Err(invalid(
-            "mailboxIds",
-            "a new email can be in one mailbox only",
-        )),
+    if chosen.is_empty() {
+        return Err(invalid("mailboxIds", "an email must be in a mailbox"));
     }
+    Ok(chosen)
 }
 
-fn parse_keywords(value: Option<&Value>) -> SetResult<i64> {
+/// Any RFC 8621 keyword; the four system ones become flags.
+fn parse_keywords(value: Option<&Value>) -> SetResult<KeywordSet> {
     let map = match value {
-        None | Some(Value::Null) => return Ok(0),
+        None | Some(Value::Null) => return Ok(KeywordSet::default()),
         Some(Value::Object(map)) => map,
         Some(_) => return Err(invalid("keywords", "keywords must be an object")),
     };
-    let mut sys_flags = 0;
-    for (keyword, set) in map {
+    let mut names = Vec::with_capacity(map.len());
+    for (name, set) in map {
         if *set != Value::Bool(true) {
             return Err(invalid("keywords", "keyword values must be true"));
         }
-        let lower = keyword.to_ascii_lowercase();
-        let flag = KEYWORDS
-            .iter()
-            .find(|(name, _)| *name == lower)
-            .map(|(_, flag)| *flag)
-            .ok_or_else(|| invalid("keywords", format!("unsupported keyword {keyword}")))?;
-        sys_flags |= flag;
+        names.push(
+            keyword::normalize(name)
+                .ok_or_else(|| invalid("keywords", format!("not a valid keyword: {name}")))?,
+        );
     }
-    Ok(sys_flags)
+    let set = keyword::split(names);
+    if set.keywords.len() > keyword::MAX_KEYWORDS {
+        return Err(set_error(
+            "tooManyKeywords",
+            format!(
+                "at most {} keywords besides the system ones",
+                keyword::MAX_KEYWORDS
+            ),
+            &["keywords"],
+        ));
+    }
+    Ok(set)
 }
 
 /// A plain `local@domain` address: quoted local parts, comments and
@@ -689,19 +710,26 @@ mod tests {
     }
 
     #[test]
-    fn only_system_keywords_for_now() {
-        let keywords = json!({ "$draft": true, "$Seen": true });
+    fn any_keyword_is_accepted() {
+        let keywords = json!({ "$draft": true, "$Seen": true, "$Junk": true });
+        let set = parse_keywords(Some(&keywords)).unwrap();
+        assert_eq!(set.sys_flags, rm_core::flags::DRAFT | rm_core::flags::SEEN);
+        assert_eq!(set.keywords, vec!["$junk"]);
+        let bad = json!({ "a b": true });
         assert_eq!(
-            parse_keywords(Some(&keywords)),
-            Ok(flags::DRAFT | flags::SEEN)
-        );
-        let custom = json!({ "$junk": true });
-        assert_eq!(
-            parse_keywords(Some(&custom)).unwrap_err()["type"],
+            parse_keywords(Some(&bad)).unwrap_err()["type"],
             "invalidProperties"
         );
         let unset = json!({ "$seen": false });
         assert!(parse_keywords(Some(&unset)).is_err());
+        let many: Map<String, Value> = (0..=keyword::MAX_KEYWORDS)
+            .map(|i| (format!("k{i}"), Value::Bool(true)))
+            .collect();
+        let many = Value::Object(many);
+        assert_eq!(
+            parse_keywords(Some(&many)).unwrap_err()["type"],
+            "tooManyKeywords"
+        );
     }
 
     #[test]

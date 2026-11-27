@@ -1912,6 +1912,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rm-bus"
+version = "0.1.0"
+dependencies = [
+ "rm-core",
+ "tokio",
+]
+
+[[package]]
 name = "rm-core"
 version = "0.1.0"
 dependencies = [
@@ -1966,10 +1974,12 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "rm-blob",
+ "rm-bus",
  "rm-core",
  "rm-imap-wire",
  "rm-mail",
  "rm-net",
+ "rm-store",
  "rm-store-sqlite",
  "tempfile",
  "tokio",
@@ -2014,6 +2024,7 @@ dependencies = [
  "base64 0.22.1",
  "getrandom 0.4.3",
  "rm-blob",
+ "rm-bus",
  "rm-core",
  "rm-identity",
  "rm-mailauth",

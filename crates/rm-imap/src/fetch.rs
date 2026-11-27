@@ -194,7 +194,7 @@ fn render_item(
 ) {
     let mut put = |text: String| out.extend_from_slice(text.as_bytes());
     match item {
-        FetchItem::Flags => put(format!("FLAGS {}", encode::flag_list(row_flags(row)))),
+        FetchItem::Flags => put(format!("FLAGS {}", encode::flag_list(&row_flags(row)))),
         FetchItem::Uid => put(format!("UID {}", row.uid)),
         FetchItem::InternalDate => put(format!(
             "INTERNALDATE {}",

@@ -143,11 +143,11 @@ pub async fn session(_mail: &Mail, account: &Account) -> Value {
                 "accountCapabilities": {
                     MAIL: {
                         "maxMailboxesPerEmail": null,
-                        "maxMailboxDepth": 1,
-                        "maxSizeMailboxName": 255,
+                        "maxMailboxDepth": null,
+                        "maxSizeMailboxName": rm_mail::MAX_MAILBOX_NAME,
                         "maxSizeAttachmentsPerEmail": MAX_SIZE_UPLOAD,
                         "emailQuerySortOptions": ["receivedAt"],
-                        "mayCreateTopLevelMailbox": false,
+                        "mayCreateTopLevelMailbox": true,
                     },
                     // Sending is immediate: nothing waits to be undone.
                     SUBMISSION: {
@@ -255,6 +255,7 @@ async fn dispatch(
     let args = &mut args;
     one(match name {
         "Mailbox/get" => mailbox::get(ctx, args).await,
+        "Mailbox/set" => mailbox::set(ctx, args).await,
         "Thread/get" => mailbox::thread_get(ctx, args).await,
         "Email/get" => email::get(ctx, args).await,
         "Email/query" => email::query(ctx, args).await,

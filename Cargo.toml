@@ -12,6 +12,7 @@ publish = false
 [workspace.dependencies]
 rm-admin-api = { path = "crates/rm-admin-api" }
 rm-blob = { path = "crates/rm-blob" }
+rm-bus = { path = "crates/rm-bus" }
 rm-core = { path = "crates/rm-core" }
 rm-http = { path = "crates/rm-http" }
 rm-identity = { path = "crates/rm-identity" }

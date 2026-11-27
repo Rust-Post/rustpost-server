@@ -2,8 +2,9 @@
 //! whole suite, so SQLite and PostgreSQL cannot silently diverge.
 
 use crate::{
-    Account, AccountUpdate, FlagChange, FlagOp, Grant, ListQuery, Mailbox, NewAccount, NewEmail,
-    Store, StoreError,
+    Account, AccountUpdate, EmailChange, FlagChange, FlagOp, FlagUpdate, Grant, KeywordSet,
+    ListQuery, Mailbox, MailboxChange, NewAccount, NewEmail, NewMailbox, Refusal, Store,
+    StoreError,
 };
 use rm_core::{BlobHash, MailboxId, flags};
 use std::sync::Arc;
@@ -79,6 +80,14 @@ where
     web_session_purge_expired(make().await).await;
     email_record_lists_its_mailboxes(make().await).await;
     state_follows_the_change_log(make().await).await;
+    copy_shares_the_email_under_new_uids(make().await).await;
+    move_keeps_the_email_and_leaves_a_tombstone(make().await).await;
+    keywords_change_like_flags(make().await).await;
+    email_mailboxes_follow_the_given_set(make().await).await;
+    destroyed_emails_release_their_blobs(make().await).await;
+    mailbox_tree_renames_and_moves(make().await).await;
+    mailbox_rules_are_enforced(make().await).await;
+    destroying_a_mailbox_removes_only_its_own_emails(make().await).await;
     uploads_belong_to_their_account_until_they_expire(make().await).await;
     expired_uploads_are_purged_unless_an_email_keeps_them(make().await).await;
     identities_list_every_address_with_its_settings(make().await).await;
@@ -575,6 +584,625 @@ async fn state_follows_the_change_log(store: Arc<dyn Store>) {
         store.state(account.id, "email").await.unwrap(),
         changed[0].modseq
     );
+}
+
+async fn mailbox(store: &dyn Store, account: &Account, name: &str) -> Mailbox {
+    store
+        .mailbox_by_name(account.id, name)
+        .await
+        .unwrap()
+        .unwrap_or_else(|| panic!("no mailbox {name}"))
+}
+
+fn refusal<T: std::fmt::Debug>(result: crate::Result<T>) -> Refusal {
+    match result {
+        Err(StoreError::Refused(why)) => why,
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+fn keywords(op: FlagOp, list: &[&str]) -> FlagUpdate {
+    FlagUpdate {
+        op,
+        sys_flags: 0,
+        deleted: false,
+        keywords: list.iter().map(|k| (*k).to_owned()).collect(),
+    }
+}
+
+async fn copy_shares_the_email_under_new_uids(store: Arc<dyn Store>) {
+    let (account, inbox) = fixture(&*store).await;
+    let archive = mailbox(&*store, &account, "Archive").await;
+    let a = store.deliver(email(&account, inbox.id, "a")).await.unwrap();
+    let b = store.deliver(email(&account, inbox.id, "b")).await.unwrap();
+    store
+        .store_flags(account.id, inbox.id, vec![a.uid], seen(FlagOp::Add))
+        .await
+        .unwrap();
+    let before = store.state(account.id, "email").await.unwrap();
+
+    let pairs = store
+        .copy_messages(account.id, inbox.id, vec![b.uid, a.uid, 99], archive.id)
+        .await
+        .unwrap();
+    assert_eq!(pairs, vec![(b.uid, 1), (a.uid, 2)]);
+    let copied = store.messages(account.id, archive.id).await.unwrap();
+    assert_eq!(copied[0].email_id, b.email_id);
+    assert_eq!(copied[1].email_id, a.email_id);
+    assert!(copied[1].modseq > before);
+    let after = mailbox(&*store, &account, "Archive").await;
+    assert_eq!((after.total, after.unseen, after.uid_next), (2, 1, 3));
+    assert_eq!(after.highest_modseq, copied[1].modseq);
+    assert!(store.state(account.id, "email").await.unwrap() > before);
+    let record = store.email(account.id, a.email_id).await.unwrap().unwrap();
+    assert_eq!(record.mailboxes.len(), 2);
+
+    // The email is shared, so a flag set through one mailbox shows in both.
+    store
+        .store_flags(account.id, archive.id, vec![1], seen(FlagOp::Add))
+        .await
+        .unwrap();
+    let inbox_rows = store.messages(account.id, inbox.id).await.unwrap();
+    assert_eq!(inbox_rows[1].sys_flags, flags::SEEN);
+    assert_eq!(mailbox(&*store, &account, "INBOX").await.unseen, 0);
+
+    // Copying into a mailbox that already holds the email makes a new one.
+    let hash = email(&account, inbox.id, "a").blob_hash;
+    let again = store
+        .copy_messages(account.id, inbox.id, vec![a.uid], archive.id)
+        .await
+        .unwrap();
+    assert_eq!(again, vec![(a.uid, 3)]);
+    let rows = store.messages(account.id, archive.id).await.unwrap();
+    assert_ne!(rows[2].email_id, a.email_id);
+    assert_eq!(rows[2].sys_flags, flags::SEEN);
+    assert_eq!(store.blob_refs(account.org_id, &hash).await.unwrap(), 2);
+
+    let missing = store
+        .copy_messages(account.id, inbox.id, vec![a.uid], 999_999)
+        .await;
+    assert_eq!(refusal(missing), Refusal::NoMailbox);
+}
+
+async fn move_keeps_the_email_and_leaves_a_tombstone(store: Arc<dyn Store>) {
+    let (account, inbox) = fixture(&*store).await;
+    let trash = mailbox(&*store, &account, "Trash").await;
+    let a = store.deliver(email(&account, inbox.id, "a")).await.unwrap();
+    let b = store.deliver(email(&account, inbox.id, "b")).await.unwrap();
+    store
+        .store_flags(account.id, inbox.id, vec![a.uid], deleted())
+        .await
+        .unwrap();
+
+    let pairs = store
+        .move_messages(account.id, inbox.id, vec![a.uid], trash.id)
+        .await
+        .unwrap();
+    assert_eq!(pairs, vec![(a.uid, 1)]);
+    let left = store.messages(account.id, inbox.id).await.unwrap();
+    assert_eq!(left.iter().map(|r| r.uid).collect::<Vec<_>>(), vec![b.uid]);
+    let moved = store.messages(account.id, trash.id).await.unwrap();
+    assert_eq!(moved[0].email_id, a.email_id);
+    assert!(moved[0].deleted, "IMAP flags travel with the message");
+    let record = store.email(account.id, a.email_id).await.unwrap().unwrap();
+    assert_eq!(record.mailboxes.len(), 1);
+    assert_eq!(record.mailboxes[0].mailbox_id, trash.id);
+
+    let inbox_after = mailbox(&*store, &account, "INBOX").await;
+    assert_eq!((inbox_after.total, inbox_after.unseen), (1, 1));
+    assert!(inbox_after.highest_modseq >= moved[0].modseq);
+    // UIDs are never reused after a move either.
+    let c = store.deliver(email(&account, inbox.id, "c")).await.unwrap();
+    assert_eq!(c.uid, b.uid + 1);
+
+    // Moving to a mailbox that already holds the email just leaves the source.
+    store
+        .copy_messages(account.id, inbox.id, vec![b.uid], trash.id)
+        .await
+        .unwrap();
+    let pairs = store
+        .move_messages(account.id, inbox.id, vec![b.uid], trash.id)
+        .await
+        .unwrap();
+    assert_eq!(pairs, vec![(b.uid, 2)]);
+    assert_eq!(mailbox(&*store, &account, "Trash").await.total, 2);
+}
+
+async fn keywords_change_like_flags(store: Arc<dyn Store>) {
+    let (account, inbox) = fixture(&*store).await;
+    let archive = mailbox(&*store, &account, "Archive").await;
+    let d = store.deliver(email(&account, inbox.id, "a")).await.unwrap();
+    store
+        .copy_messages(account.id, inbox.id, vec![d.uid], archive.id)
+        .await
+        .unwrap();
+
+    let changed = store
+        .update_flags(
+            account.id,
+            inbox.id,
+            vec![d.uid],
+            keywords(FlagOp::Add, &["work", "$label1"]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(changed[0].keywords, vec!["$label1", "work"]);
+    let rows = store.messages(account.id, archive.id).await.unwrap();
+    assert_eq!(rows[0].keywords, vec!["$label1", "work"]);
+    assert_eq!(rows[0].modseq, changed[0].modseq, "every mailbox sees it");
+    assert_eq!(
+        mailbox(&*store, &account, "Archive").await.highest_modseq,
+        changed[0].modseq
+    );
+    let record = store.email(account.id, d.email_id).await.unwrap().unwrap();
+    assert_eq!(record.keywords, vec!["$label1", "work"]);
+
+    // Adding what is there already changes nothing.
+    let none = store
+        .update_flags(
+            account.id,
+            inbox.id,
+            vec![d.uid],
+            keywords(FlagOp::Add, &["work"]),
+        )
+        .await
+        .unwrap();
+    assert!(none.is_empty());
+
+    let removed = store
+        .update_flags(
+            account.id,
+            inbox.id,
+            vec![d.uid],
+            keywords(FlagOp::Remove, &["work"]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(removed[0].keywords, vec!["$label1"]);
+    assert!(removed[0].modseq > changed[0].modseq);
+
+    // Plain flag stores leave keywords alone, even when replacing.
+    store
+        .store_flags(
+            account.id,
+            inbox.id,
+            vec![d.uid],
+            FlagChange {
+                op: FlagOp::Replace,
+                sys_flags: flags::FLAGGED,
+                deleted: false,
+            },
+        )
+        .await
+        .unwrap();
+    let rows = store.messages(account.id, inbox.id).await.unwrap();
+    assert_eq!(rows[0].keywords, vec!["$label1"]);
+
+    let mut many = FlagUpdate {
+        op: FlagOp::Replace,
+        sys_flags: flags::SEEN,
+        deleted: false,
+        keywords: (0..=crate::MAX_KEYWORDS).map(|i| format!("k{i}")).collect(),
+    };
+    let result = store
+        .update_flags(account.id, inbox.id, vec![d.uid], many.clone())
+        .await;
+    assert_eq!(refusal(result), Refusal::TooManyKeywords);
+    let rows = store.messages(account.id, inbox.id).await.unwrap();
+    assert_eq!(
+        rows[0].keywords,
+        vec!["$label1"],
+        "a refused store changes nothing"
+    );
+    assert_eq!(rows[0].sys_flags, flags::FLAGGED);
+
+    many.keywords.pop();
+    let replaced = store
+        .update_flags(account.id, inbox.id, vec![d.uid], many)
+        .await
+        .unwrap();
+    assert_eq!(replaced[0].keywords.len(), crate::MAX_KEYWORDS);
+    assert_eq!(replaced[0].sys_flags, flags::SEEN);
+    assert_eq!(mailbox(&*store, &account, "Archive").await.unseen, 0);
+}
+
+async fn email_mailboxes_follow_the_given_set(store: Arc<dyn Store>) {
+    let (account, inbox) = fixture(&*store).await;
+    let archive = mailbox(&*store, &account, "Archive").await;
+    let trash = mailbox(&*store, &account, "Trash").await;
+    let d = store.deliver(email(&account, inbox.id, "a")).await.unwrap();
+    let before = store.state(account.id, "email").await.unwrap();
+
+    let change = |mailboxes: Vec<MailboxId>, keywords: Option<KeywordSet>| EmailChange {
+        keywords,
+        mailboxes: Some(mailboxes),
+    };
+    let changed = store
+        .update_email(
+            account.id,
+            d.email_id,
+            change(vec![trash.id, archive.id, trash.id], None),
+        )
+        .await
+        .unwrap();
+    assert!(changed);
+    let record = store.email(account.id, d.email_id).await.unwrap().unwrap();
+    let mut held: Vec<_> = record.mailboxes.iter().map(|m| m.mailbox_id).collect();
+    held.sort_unstable();
+    assert_eq!(held, vec![archive.id, trash.id]);
+    assert!(
+        store
+            .messages(account.id, inbox.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let inbox_after = mailbox(&*store, &account, "INBOX").await;
+    assert_eq!((inbox_after.total, inbox_after.unseen), (0, 0));
+    assert_eq!(mailbox(&*store, &account, "Trash").await.unseen, 1);
+    assert!(store.state(account.id, "email").await.unwrap() > before);
+
+    // The same set again is no change at all.
+    let same = store
+        .update_email(
+            account.id,
+            d.email_id,
+            change(vec![archive.id, trash.id], None),
+        )
+        .await
+        .unwrap();
+    assert!(!same);
+
+    let keywords = KeywordSet {
+        sys_flags: flags::SEEN | flags::FLAGGED,
+        keywords: vec!["$junk".into(), "work".into(), "work".into()],
+    };
+    store
+        .update_email(
+            account.id,
+            d.email_id,
+            change(vec![archive.id], Some(keywords)),
+        )
+        .await
+        .unwrap();
+    let record = store.email(account.id, d.email_id).await.unwrap().unwrap();
+    assert_eq!(record.sys_flags, flags::SEEN | flags::FLAGGED);
+    assert_eq!(record.keywords, vec!["$junk", "work"]);
+    assert_eq!(record.mailboxes.len(), 1);
+    let archive_after = mailbox(&*store, &account, "Archive").await;
+    assert_eq!((archive_after.total, archive_after.unseen), (1, 0));
+    assert_eq!(mailbox(&*store, &account, "Trash").await.total, 0);
+
+    let empty = store
+        .update_email(account.id, d.email_id, change(vec![], None))
+        .await;
+    assert_eq!(refusal(empty), Refusal::NoMailboxes);
+    let unknown = store
+        .update_email(account.id, d.email_id, change(vec![999_999], None))
+        .await;
+    assert_eq!(refusal(unknown), Refusal::NoMailbox);
+    let record = store.email(account.id, d.email_id).await.unwrap().unwrap();
+    assert_eq!(record.mailboxes[0].mailbox_id, archive.id);
+    let missing = store
+        .update_email(account.id, 999_999, change(vec![archive.id], None))
+        .await;
+    assert!(
+        matches!(missing, Err(StoreError::NotFound(_))),
+        "{missing:?}"
+    );
+}
+
+async fn destroyed_emails_release_their_blobs(store: Arc<dyn Store>) {
+    let (account, inbox) = fixture(&*store).await;
+    let archive = mailbox(&*store, &account, "Archive").await;
+    let a = store.deliver(email(&account, inbox.id, "a")).await.unwrap();
+    let b = store.deliver(email(&account, inbox.id, "b")).await.unwrap();
+    store
+        .copy_messages(account.id, inbox.id, vec![a.uid], archive.id)
+        .await
+        .unwrap();
+    store
+        .update_flags(
+            account.id,
+            inbox.id,
+            vec![a.uid],
+            keywords(FlagOp::Add, &["x"]),
+        )
+        .await
+        .unwrap();
+
+    let destroyed = store
+        .destroy_emails(account.id, vec![a.email_id, 999_999])
+        .await
+        .unwrap();
+    assert_eq!(destroyed, vec![a.email_id]);
+    assert!(store.email(account.id, a.email_id).await.unwrap().is_none());
+    let hash = email(&account, inbox.id, "a").blob_hash;
+    assert_eq!(store.blob_refs(account.org_id, &hash).await.unwrap(), 0);
+    assert_eq!(mailbox(&*store, &account, "Archive").await.total, 0);
+    let inbox_after = mailbox(&*store, &account, "INBOX").await;
+    assert_eq!((inbox_after.total, inbox_after.unseen), (1, 1));
+    let rows = store.messages(account.id, inbox.id).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].uid, b.uid);
+    let changes = store.changes_since(account.id, 0, 10_000).await.unwrap();
+    assert!(
+        changes
+            .iter()
+            .any(|c| c.kind == "email" && c.object_id == a.email_id && c.op == "d")
+    );
+}
+
+async fn mailbox_tree_renames_and_moves(store: Arc<dyn Store>) {
+    let (account, _) = fixture(&*store).await;
+    let before = store.state(account.id, "mailbox").await.unwrap();
+    let new = |parent_id, name: &str| NewMailbox {
+        parent_id,
+        name: name.into(),
+        subscribed: true,
+    };
+    let work = store
+        .create_mailbox(account.id, new(None, "Work"))
+        .await
+        .unwrap();
+    assert_eq!((work.name.as_str(), work.parent_id), ("Work", None));
+    assert!(work.subscribed && work.role.is_none());
+    assert_eq!((work.uid_next, work.total), (1, 0));
+    let year = store
+        .create_mailbox(account.id, new(Some(work.id), "2026"))
+        .await
+        .unwrap();
+    assert_eq!(year.name, "Work/2026");
+    assert_eq!(year.leaf(), "2026");
+    assert_eq!(year.parent_id, Some(work.id));
+    let q1 = store
+        .create_mailbox(account.id, new(Some(year.id), "Q1"))
+        .await
+        .unwrap();
+    assert_eq!(q1.name, "Work/2026/Q1");
+    assert!(store.state(account.id, "mailbox").await.unwrap() > before);
+
+    // Renaming carries the whole subtree.
+    let renamed = store
+        .update_mailbox(
+            account.id,
+            work.id,
+            MailboxChange {
+                name: Some("Job".into()),
+                ..MailboxChange::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(renamed.name, "Job");
+    assert_eq!(mailbox(&*store, &account, "Job/2026/Q1").await.id, q1.id);
+    assert!(
+        store
+            .mailbox_by_name(account.id, "Work/2026")
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Moving to the top level, then under another parent.
+    let moved = store
+        .update_mailbox(
+            account.id,
+            year.id,
+            MailboxChange {
+                parent_id: Some(None),
+                ..MailboxChange::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!((moved.name.as_str(), moved.parent_id), ("2026", None));
+    assert_eq!(mailbox(&*store, &account, "2026/Q1").await.id, q1.id);
+    let moved = store
+        .update_mailbox(
+            account.id,
+            year.id,
+            MailboxChange {
+                parent_id: Some(Some(work.id)),
+                name: Some("Old".into()),
+                subscribed: Some(false),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(moved.name, "Job/Old");
+    assert!(!moved.subscribed);
+    let q1_now = mailbox(&*store, &account, "Job/Old/Q1").await;
+    assert_eq!(q1_now.parent_id, Some(year.id));
+
+    // A subscription change alone moves the state too.
+    let state = store.state(account.id, "mailbox").await.unwrap();
+    store
+        .update_mailbox(
+            account.id,
+            year.id,
+            MailboxChange {
+                subscribed: Some(true),
+                ..MailboxChange::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(store.state(account.id, "mailbox").await.unwrap() > state);
+    // The inbox can have children.
+    let inbox = mailbox(&*store, &account, "INBOX").await;
+    let child = store
+        .create_mailbox(account.id, new(Some(inbox.id), "Lists"))
+        .await
+        .unwrap();
+    assert_eq!(child.name, "INBOX/Lists");
+}
+
+async fn mailbox_rules_are_enforced(store: Arc<dyn Store>) {
+    let (account, inbox) = fixture(&*store).await;
+    let new = |parent_id, name: &str| NewMailbox {
+        parent_id,
+        name: name.into(),
+        subscribed: false,
+    };
+    let rename = |name: &str| MailboxChange {
+        name: Some(name.into()),
+        ..MailboxChange::default()
+    };
+    let a = store
+        .create_mailbox(account.id, new(None, "A"))
+        .await
+        .unwrap();
+    assert!(!a.subscribed);
+    let child = store
+        .create_mailbox(account.id, new(Some(a.id), "B"))
+        .await
+        .unwrap();
+
+    for name in ["", "x/y", "bad\u{7}"] {
+        let result = store.create_mailbox(account.id, new(None, name)).await;
+        assert_eq!(refusal(result), Refusal::InvalidName, "{name:?}");
+    }
+    for name in ["A", "inbox", "Trash"] {
+        let result = store.create_mailbox(account.id, new(None, name)).await;
+        assert_eq!(refusal(result), Refusal::NameTaken, "{name}");
+    }
+    let result = store.create_mailbox(account.id, new(Some(a.id), "B")).await;
+    assert_eq!(refusal(result), Refusal::NameTaken);
+    // The same name under another parent is fine.
+    store
+        .create_mailbox(account.id, new(Some(child.id), "B"))
+        .await
+        .unwrap();
+    let result = store
+        .create_mailbox(account.id, new(Some(999_999), "C"))
+        .await;
+    assert_eq!(refusal(result), Refusal::NoMailbox);
+
+    let result = store.update_mailbox(account.id, a.id, rename("Sent")).await;
+    assert_eq!(refusal(result), Refusal::NameTaken);
+    let under_itself = MailboxChange {
+        parent_id: Some(Some(child.id)),
+        ..MailboxChange::default()
+    };
+    let result = store.update_mailbox(account.id, a.id, under_itself).await;
+    assert_eq!(refusal(result), Refusal::ParentCycle);
+    let result = store
+        .update_mailbox(account.id, inbox.id, rename("Mail"))
+        .await;
+    assert_eq!(refusal(result), Refusal::RoleMailbox);
+    let to_child = MailboxChange {
+        parent_id: Some(Some(a.id)),
+        ..MailboxChange::default()
+    };
+    let trash = mailbox(&*store, &account, "Trash").await;
+    let result = store.update_mailbox(account.id, trash.id, to_child).await;
+    assert_eq!(refusal(result), Refusal::RoleMailbox);
+    // A role mailbox may still change its subscription.
+    let unsubscribed = store
+        .update_mailbox(
+            account.id,
+            trash.id,
+            MailboxChange {
+                subscribed: Some(false),
+                ..MailboxChange::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!unsubscribed.subscribed);
+    let missing = store.update_mailbox(account.id, 999_999, rename("x")).await;
+    assert!(
+        matches!(missing, Err(StoreError::NotFound(_))),
+        "{missing:?}"
+    );
+
+    let result = store.destroy_mailbox(account.id, a.id, true).await;
+    assert_eq!(refusal(result), Refusal::HasChild);
+    let result = store.destroy_mailbox(account.id, inbox.id, true).await;
+    assert_eq!(refusal(result), Refusal::RoleMailbox);
+    let missing = store.destroy_mailbox(account.id, 999_999, false).await;
+    assert!(
+        matches!(missing, Err(StoreError::NotFound(_))),
+        "{missing:?}"
+    );
+
+    // A new mailbox reusing a deleted one's name gets a new UIDVALIDITY.
+    let first = store
+        .create_mailbox(account.id, new(None, "Again"))
+        .await
+        .unwrap();
+    store
+        .destroy_mailbox(account.id, first.id, false)
+        .await
+        .unwrap();
+    let second = store
+        .create_mailbox(account.id, new(None, "Again"))
+        .await
+        .unwrap();
+    assert_ne!(first.id, second.id);
+    assert_ne!(first.uidvalidity, second.uidvalidity);
+}
+
+async fn destroying_a_mailbox_removes_only_its_own_emails(store: Arc<dyn Store>) {
+    let (account, inbox) = fixture(&*store).await;
+    let folder = store
+        .create_mailbox(
+            account.id,
+            NewMailbox {
+                parent_id: None,
+                name: "Folder".into(),
+                subscribed: true,
+            },
+        )
+        .await
+        .unwrap();
+    let only = store
+        .deliver(email(&account, folder.id, "only"))
+        .await
+        .unwrap();
+    let shared = store
+        .deliver(email(&account, inbox.id, "shared"))
+        .await
+        .unwrap();
+    store
+        .copy_messages(account.id, inbox.id, vec![shared.uid], folder.id)
+        .await
+        .unwrap();
+
+    let result = store.destroy_mailbox(account.id, folder.id, false).await;
+    assert_eq!(refusal(result), Refusal::HasEmail);
+    assert_eq!(mailbox(&*store, &account, "Folder").await.total, 2);
+
+    let state = store.state(account.id, "mailbox").await.unwrap();
+    store
+        .destroy_mailbox(account.id, folder.id, true)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .mailbox_by_name(account.id, "Folder")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(store.state(account.id, "mailbox").await.unwrap() > state);
+    assert!(
+        store
+            .email(account.id, only.email_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let hash = email(&account, folder.id, "only").blob_hash;
+    assert_eq!(store.blob_refs(account.org_id, &hash).await.unwrap(), 0);
+    let kept = store
+        .email(account.id, shared.email_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(kept.mailboxes.len(), 1);
+    assert_eq!(kept.mailboxes[0].mailbox_id, inbox.id);
 }
 
 /// A hash no other check uses, even on a shared database.

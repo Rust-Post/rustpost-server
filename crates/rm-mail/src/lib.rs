@@ -5,13 +5,16 @@
 pub mod admin;
 mod compose;
 mod dkim;
+pub mod keyword;
 mod limit;
+mod organize;
 mod queue;
 mod submit;
 
 pub use admin::{AdminError, AdminResult};
 pub use compose::{Identity, UPLOAD_TTL};
 pub use limit::{MemoryRateLimiter, RateLimiter, Unlimited};
+pub use organize::MAX_MAILBOX_NAME;
 pub use queue::OutboundPolicy;
 pub use rm_blob::BlobWriter;
 pub use rm_store::{
@@ -23,6 +26,7 @@ pub use submit::{SubmitEnvelope, Submitted, valid_address};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rm_blob::{BlobError, BlobStore};
+use rm_bus::{Bus, LocalBus, Subscription};
 use rm_core::{AccountId, EmailId, MailboxId, OrgId, Seq, Uid, domain_of};
 use rm_store::{Delivered, NewEmail, Store, StoreError};
 use sha2::{Digest, Sha256};
@@ -32,6 +36,9 @@ use thiserror::Error;
 
 pub use rm_mime::{BodyNode, Envelope, MessageMeta, filter_headers, header_block};
 pub use rm_store::{Account, EmailRecord, FlagChange, FlagOp, InMailbox, Mailbox, MessageRow};
+pub use rm_store::{
+    DELIMITER, EmailChange, FlagUpdate, KeywordSet, MAX_KEYWORDS, MailboxChange, Refusal,
+};
 
 #[derive(Debug, Error)]
 pub enum MailError {
@@ -53,6 +60,21 @@ pub enum MailError {
 }
 
 pub type Result<T> = std::result::Result<T, MailError>;
+
+impl MailError {
+    /// The rule the change broke, if it was refused rather than failed.
+    pub fn refusal(&self) -> Option<Refusal> {
+        match self {
+            MailError::Store(StoreError::Refused(why)) => Some(*why),
+            _ => None,
+        }
+    }
+
+    /// The object the change named does not exist (any more).
+    pub fn is_not_found(&self) -> bool {
+        matches!(self, MailError::Store(StoreError::NotFound(_)))
+    }
+}
 
 /// Length of a base64url-encoded 32-byte session token.
 const TOKEN_LEN: usize = 43;
@@ -81,16 +103,34 @@ pub struct Mail {
     blobs: Arc<dyn BlobStore>,
     policy: Arc<OutboundPolicy>,
     wakeup: Arc<tokio::sync::Notify>,
+    bus: Arc<dyn Bus>,
 }
 
 impl Mail {
+    /// With a bus that reaches sessions in this process only.
     pub fn new(store: Arc<dyn Store>, blobs: Arc<dyn BlobStore>) -> Self {
+        Self::with_bus(store, blobs, Arc::new(LocalBus::new()))
+    }
+
+    pub fn with_bus(store: Arc<dyn Store>, blobs: Arc<dyn BlobStore>, bus: Arc<dyn Bus>) -> Self {
         Self {
             store,
             blobs,
             policy: Arc::new(OutboundPolicy::default()),
             wakeup: Arc::new(tokio::sync::Notify::new()),
+            bus,
         }
+    }
+
+    /// Wakes up when mail of `account` changes, through any protocol.
+    pub fn subscribe(&self, account: AccountId) -> Subscription {
+        self.bus.subscribe(account)
+    }
+
+    /// Every method that changes mail calls this after its commit, so
+    /// sessions watching the account look again.
+    fn changed(&self, account: AccountId) {
+        self.bus.publish(account);
     }
 
     pub async fn create_org(&self, name: &str) -> Result<OrgId> {
@@ -227,7 +267,7 @@ impl Mail {
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0)
         });
-        Ok(self
+        let delivered = self
             .store
             .deliver(NewEmail {
                 org_id: account.org_id,
@@ -239,7 +279,9 @@ impl Mail {
                 sys_flags,
                 meta,
             })
-            .await?)
+            .await?;
+        self.changed(account.id);
+        Ok(delivered)
     }
 
     pub async fn mailboxes(&self, account: AccountId) -> Result<Vec<Mailbox>> {
@@ -295,10 +337,14 @@ impl Mail {
         uids: Vec<Uid>,
         change: FlagChange,
     ) -> Result<Vec<MessageRow>> {
-        Ok(self
+        let changed = self
             .store
             .store_flags(account, mailbox, uids, change)
-            .await?)
+            .await?;
+        if !changed.is_empty() {
+            self.changed(account);
+        }
+        Ok(changed)
     }
 
     pub async fn expunge(
@@ -307,7 +353,11 @@ impl Mail {
         mailbox: MailboxId,
         only: Option<Vec<Uid>>,
     ) -> Result<Vec<Uid>> {
-        Ok(self.store.expunge(account, mailbox, only).await?)
+        let expunged = self.store.expunge(account, mailbox, only).await?;
+        if !expunged.is_empty() {
+            self.changed(account);
+        }
+        Ok(expunged)
     }
 }
 

@@ -306,6 +306,86 @@ impl Store for PostgresStore {
         write!(self, |c| ops::expunge(c, account, mailbox, only))
     }
 
+    async fn update_flags(
+        &self,
+        account: AccountId,
+        mailbox: MailboxId,
+        uids: Vec<Uid>,
+        change: rm_store::FlagUpdate,
+    ) -> Result<Vec<MessageRow>> {
+        write!(self, |c| ops::update_flags(
+            c, account, mailbox, uids, change
+        ))
+    }
+
+    async fn copy_messages(
+        &self,
+        account: AccountId,
+        from: MailboxId,
+        uids: Vec<Uid>,
+        to: MailboxId,
+    ) -> Result<Vec<(Uid, Uid)>> {
+        write!(self, |c| ops::copy_messages(c, account, from, uids, to))
+    }
+
+    async fn move_messages(
+        &self,
+        account: AccountId,
+        from: MailboxId,
+        uids: Vec<Uid>,
+        to: MailboxId,
+    ) -> Result<Vec<(Uid, Uid)>> {
+        write!(self, |c| ops::move_messages(c, account, from, uids, to))
+    }
+
+    async fn update_email(
+        &self,
+        account: AccountId,
+        email: EmailId,
+        change: rm_store::EmailChange,
+    ) -> Result<bool> {
+        write!(self, |c| ops::update_email(c, account, email, change))
+    }
+
+    async fn destroy_emails(
+        &self,
+        account: AccountId,
+        emails: Vec<EmailId>,
+    ) -> Result<Vec<EmailId>> {
+        write!(self, |c| ops::destroy_emails(c, account, emails))
+    }
+
+    async fn create_mailbox(
+        &self,
+        account: AccountId,
+        mailbox: rm_store::NewMailbox,
+    ) -> Result<Mailbox> {
+        write!(self, |c| ops::create_mailbox(c, account, mailbox))
+    }
+
+    async fn update_mailbox(
+        &self,
+        account: AccountId,
+        mailbox: MailboxId,
+        change: rm_store::MailboxChange,
+    ) -> Result<Mailbox> {
+        write!(self, |c| ops::update_mailbox(c, account, mailbox, change))
+    }
+
+    async fn destroy_mailbox(
+        &self,
+        account: AccountId,
+        mailbox: MailboxId,
+        remove_emails: bool,
+    ) -> Result<()> {
+        write!(self, |c| ops::destroy_mailbox(
+            c,
+            account,
+            mailbox,
+            remove_emails
+        ))
+    }
+
     async fn changes_since(
         &self,
         account: AccountId,
