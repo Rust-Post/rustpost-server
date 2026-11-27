@@ -138,3 +138,92 @@ redraw.
   `Referrer-Policy: no-referrer`, `Strict-Transport-Security: max-age=31536000`.
 - Remote images in email are blocked by `img-src`. Loading them on request
   needs an image proxy, which is not in v1.
+
+## Webmail v2: organize, compose and send
+
+These extend v1. Everything above still holds unless a row here replaces it.
+
+### Uploads
+
+`POST /jmap/upload/{accountId}/` with the raw bytes as the body and the file's
+media type as `Content-Type` (needs the CSRF header like every POST). Answers
+201 with RFC 8620 §6.1 `{accountId, blobId, type, size}`. Limit: 50 MB per
+upload (413 `request.invalid` beyond it). An upload that no email references
+is deleted after 24 hours. Uploaded blob ids work in `Email/set` `create`
+(attachments) and in `/jmap/download`.
+
+### Mailboxes
+
+**`Mailbox/set`**
+
+- `create`: `name` (required, no `/`), `parentId` (null or an existing
+  mailbox), `isSubscribed`. Sibling names must be unique, else
+  `invalidProperties`.
+- `update`: `name`, `parentId` (rename and move), `isSubscribed`.
+- `destroy`, with `onDestroyRemoveEmails` (default false). Without it, a
+  mailbox holding email answers `mailboxHasEmail`; a mailbox with children
+  answers `mailboxHasChild`. Emails left in no mailbox are destroyed.
+- Mailboxes with a `role` cannot be renamed, moved or destroyed: `forbidden`.
+- IMAP sees the same tree, with `/` as the hierarchy delimiter.
+
+`Mailbox/get` now fills `parentId`, and `myRights` reflects the rules above.
+
+### Emails
+
+**`Email/set` `update`** now also accepts:
+
+- `mailboxIds`, as a whole object or as patches (`"mailboxIds/M3": true`,
+  `"mailboxIds/M1": null`). This is how the webmail moves, archives and
+  deletes: "Delete" moves to the `trash` role mailbox. An email must stay in
+  at least one mailbox, else `invalidProperties`.
+- Any keyword, not just the four system ones (RFC 8621 §4.1.1 syntax, max 30
+  per email). `$junk`/`$notjunk` are ordinary keywords.
+
+**`Email/set` `destroy`** removes the email permanently from every mailbox.
+The webmail uses it only inside the trash role mailbox, after confirmation.
+
+**`Email/set` `create`** stores a new email, used for drafts. The webmail
+sends an Email object with `mailboxIds` (the drafts mailbox), `keywords`
+(`$draft`, `$seen`), `from`, `to`, `cc`, `bcc`, `replyTo`, `subject`,
+`inReplyTo`, `references`, `textBody` and/or `htmlBody` with their content in
+`bodyValues`, and `attachments` referencing uploaded `blobId`s (with `name`,
+`type`, and `disposition` `attachment` or `inline` plus `cid`). The server
+builds the MIME message (multipart/alternative when both bodies are given,
+multipart/mixed or related for attachments), sets `Date` and a `Message-ID`,
+and answers with `id`, `blobId`, `threadId`, `size`. A draft is updated by
+creating the new version and destroying the old one in the same request.
+`from` must be one of the user's own addresses, else `forbidden`.
+
+### Identities and sending
+
+**`Identity/get`** returns one identity per address of the user (primary
+first): `id`, `name`, `email`, `replyTo`, `bcc`, `textSignature`,
+`htmlSignature`, `mayDelete: false`.
+
+**`Identity/set` `update`** changes `name`, `textSignature`,
+`htmlSignature`. Create and destroy are `forbidden` (addresses come from the
+admin).
+
+**`EmailSubmission/set` `create`** sends a stored email (RFC 8621 §7):
+`identityId`, `emailId`, optional `envelope` (default: identity's address and
+every `to`/`cc`/`bcc` address). The `Bcc` header is removed from the copy that
+leaves. Supports `onSuccessUpdateEmail` and `onSuccessDestroyEmail`, so the
+webmail sends with one request:
+
+```json
+["EmailSubmission/set", {
+  "accountId": "...",
+  "create": { "s1": { "identityId": "I1", "emailId": "#d1" } },
+  "onSuccessUpdateEmail": { "#s1": {
+    "mailboxIds/<drafts id>": null, "mailboxIds/<sent id>": true,
+    "keywords/$draft": null } }
+}, "c2"]
+```
+
+Errors: `forbiddenFrom` (sender is not the user), `noRecipients`,
+`tooManyRecipients` (over 100), `forbiddenToSend` (account may not send).
+`EmailSubmission/get` returns `id`, `identityId`, `emailId`, `envelope`,
+`sendAt`, `undoStatus: "final"` and `deliveryStatus` per recipient. Capability
+`urn:ietf:params:jmap:submission` is now advertised (with
+`maxDelayedSend: 0`), and `Identity/*` and `EmailSubmission/*` require it in
+`using`.

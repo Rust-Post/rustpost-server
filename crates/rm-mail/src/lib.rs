@@ -2,6 +2,10 @@
 //! mail. Keeping every mutation here is what stops IMAP and JMAP from
 //! drifting apart.
 
+mod submit;
+
+pub use submit::{SubmitEnvelope, Submitted};
+
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rm_blob::{BlobError, BlobStore};
@@ -17,6 +21,8 @@ pub use rm_store::{Account, EmailRecord, FlagChange, FlagOp, InMailbox, Mailbox,
 
 #[derive(Debug, Error)]
 pub enum MailError {
+    #[error("submission refused: {0}")]
+    Submission(String),
     #[error(transparent)]
     Store(#[from] StoreError),
     #[error(transparent)]
