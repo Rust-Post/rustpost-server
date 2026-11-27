@@ -6,10 +6,11 @@ use crate::mailbox::email_state;
 use crate::request::{
     Args, Ctx, MethodError, MethodResult, opt_bool, opt_ids, opt_int, opt_uint, properties,
 };
-use rm_core::{EmailId, flags};
-use rm_mail::{EmailRecord, FlagChange, FlagOp, MessageMeta, header_block};
+use rm_core::{EmailId, MailboxId};
+use rm_mail::{EmailChange, EmailRecord, KeywordSet, MessageMeta, Refusal, header_block, keyword};
 use rm_mime::Addr;
 use serde_json::{Map, Value, json};
+use std::collections::BTreeSet;
 
 const EMAIL_PROPERTIES: &[&str] = &[
     "id",
@@ -59,14 +60,6 @@ const RAW_PROPERTIES: &[&str] = &[
     "attachments",
 ];
 
-const KEYWORDS: [(&str, i64); 4] = [
-    ("$seen", flags::SEEN),
-    ("$answered", flags::ANSWERED),
-    ("$flagged", flags::FLAGGED),
-    ("$draft", flags::DRAFT),
-];
-const KEYWORD_FLAGS: i64 = flags::SEEN | flags::ANSWERED | flags::FLAGGED | flags::DRAFT;
-
 /// Default and maximum page size of `Email/query`.
 pub const MAX_QUERY_LIMIT: u64 = 256;
 const PREVIEW_CHARS: usize = 256;
@@ -74,19 +67,12 @@ const PREVIEW_CHARS: usize = 256;
 /// huge one would be wasted work.
 const PREVIEW_HTML_BYTES: usize = 256 * 1024;
 
-fn keyword_flag(keyword: &str) -> Option<i64> {
-    let keyword = keyword.to_ascii_lowercase();
-    KEYWORDS
-        .iter()
-        .find(|(name, _)| *name == keyword)
-        .map(|(_, flag)| *flag)
-}
-
-fn keywords(sys_flags: i64) -> Value {
-    KEYWORDS
-        .iter()
-        .filter(|(_, flag)| sys_flags & flag != 0)
-        .map(|(name, _)| ((*name).to_owned(), Value::Bool(true)))
+/// The system flags as their keywords, then the user keywords.
+fn keywords(record: &EmailRecord) -> Value {
+    keyword::system_keywords(record.sys_flags)
+        .map(str::to_owned)
+        .chain(record.keywords.iter().cloned())
+        .map(|name| (name, Value::Bool(true)))
         .collect::<Map<_, _>>()
         .into()
 }
@@ -199,7 +185,7 @@ async fn email_object(
                 .map(|m| (ids::mailbox(m.mailbox_id), Value::Bool(true)))
                 .collect::<Map<_, _>>()
                 .into(),
-            "keywords" => keywords(record.sys_flags),
+            "keywords" => keywords(record),
             "size" => json!(record.size),
             "receivedAt" => json!(rm_mime::timestamp_rfc3339(record.internal_date)),
             "messageId" => id_list(
@@ -446,7 +432,7 @@ pub(crate) async fn query(ctx: &Ctx<'_>, args: &Args) -> MethodResult {
     Ok(response)
 }
 
-fn set_error(kind: &str, description: &str, properties: Option<&str>) -> Value {
+pub(crate) fn set_error(kind: &str, description: &str, properties: Option<&str>) -> Value {
     let mut error = json!({ "type": kind, "description": description });
     if let Some(property) = properties {
         error["properties"] = json!([property]);
@@ -454,13 +440,16 @@ fn set_error(kind: &str, description: &str, properties: Option<&str>) -> Value {
     error
 }
 
-fn null_if_empty(map: Map<String, Value>) -> Value {
+pub(crate) fn null_if_empty(map: Map<String, Value>) -> Value {
     if map.is_empty() {
         Value::Null
     } else {
         Value::Object(map)
     }
 }
+
+/// Created objects and creation errors, each by creation id.
+pub(crate) type Creations = (Map<String, Value>, Map<String, Value>);
 
 pub(crate) async fn set(ctx: &Ctx<'_>, args: &Args) -> MethodResult {
     ctx.check_account(args)?;
@@ -494,13 +483,19 @@ pub(crate) async fn set(ctx: &Ctx<'_>, args: &Args) -> MethodResult {
         ));
     }
 
-    let forbidden = || set_error("forbidden", "only keyword updates are supported", None);
-    let not_created: Map<_, _> = create.keys().map(|k| (k.clone(), forbidden())).collect();
-    let not_destroyed: Map<_, _> = destroy.into_iter().map(|id| (id, forbidden())).collect();
+    // RFC 8620 §5.3 order: create, then update, then destroy.
+    let (created, not_created) = create_emails(ctx, &create).await?;
+
+    let mailboxes: BTreeSet<MailboxId> = if update.is_empty() {
+        BTreeSet::new()
+    } else {
+        let all = ctx.mail.mailboxes(ctx.account.id).await?;
+        all.iter().map(|m| m.id).collect()
+    };
     let mut updated = Map::new();
     let mut not_updated = Map::new();
     for (id, patch) in update {
-        match update_one(ctx, &id, &patch).await? {
+        match update_one(ctx, &id, &patch, &mailboxes).await? {
             Ok(()) => {
                 updated.insert(id, Value::Null);
             }
@@ -510,17 +505,60 @@ pub(crate) async fn set(ctx: &Ctx<'_>, args: &Args) -> MethodResult {
         }
     }
 
+    let (destroyed, not_destroyed) = destroy_emails(ctx, destroy).await?;
+
     Ok(json!({
         "accountId": ctx.account.id.to_string(),
         "oldState": old_state,
         "newState": email_state(ctx).await?,
-        "created": null,
+        "created": null_if_empty(created),
         "updated": null_if_empty(updated),
-        "destroyed": null,
+        "destroyed": if destroyed.is_empty() { Value::Null } else { json!(destroyed) },
         "notCreated": null_if_empty(not_created),
         "notUpdated": null_if_empty(not_updated),
         "notDestroyed": null_if_empty(not_destroyed),
     }))
+}
+
+/// `Email/set` create, for drafts. Until compose lands, every creation is
+/// refused; this is the one place that changes when it does.
+async fn create_emails(
+    _ctx: &Ctx<'_>,
+    create: &Map<String, Value>,
+) -> Result<Creations, MethodError> {
+    let forbidden = || set_error("forbidden", "creating emails is not supported yet", None);
+    let not_created = create.keys().map(|k| (k.clone(), forbidden())).collect();
+    Ok((Map::new(), not_created))
+}
+
+async fn destroy_emails(
+    ctx: &Ctx<'_>,
+    ids: Vec<String>,
+) -> Result<(Vec<String>, Map<String, Value>), MethodError> {
+    let not_found = || set_error("notFound", "no such email", None);
+    let mut not_destroyed = Map::new();
+    let mut wanted = Vec::new();
+    for id in ids {
+        match ids::parse_email(&id) {
+            Some(email) => wanted.push((id, email)),
+            None => {
+                not_destroyed.insert(id, not_found());
+            }
+        }
+    }
+    let gone = ctx
+        .mail
+        .destroy_emails(ctx.account.id, wanted.iter().map(|(_, e)| *e).collect())
+        .await?;
+    let mut destroyed = Vec::new();
+    for (id, email) in wanted {
+        if gone.contains(&email) {
+            destroyed.push(id);
+        } else {
+            not_destroyed.insert(id, not_found());
+        }
+    }
+    Ok((destroyed, not_destroyed))
 }
 
 /// The outer error is a server failure; the inner one is the `SetError`
@@ -529,6 +567,7 @@ async fn update_one(
     ctx: &Ctx<'_>,
     id: &str,
     patch: &Value,
+    mailboxes: &BTreeSet<MailboxId>,
 ) -> Result<Result<(), Value>, MethodError> {
     let Value::Object(patch) = patch else {
         return Ok(Err(set_error(
@@ -544,44 +583,64 @@ async fn update_one(
     let Some(record) = record else {
         return Ok(Err(set_error("notFound", "no such email", None)));
     };
-    let desired = match apply_patch(record.sys_flags, patch) {
-        Ok(desired) => desired,
+    let change = match parse_patch(&record, patch, mailboxes) {
+        Ok(change) => change,
         Err(error) => return Ok(Err(error)),
     };
-
-    let add = desired & !record.sys_flags;
-    let remove = record.sys_flags & !desired;
-    // Flags live on the email, so the first mailbox already changes them
-    // everywhere; the rest are no-ops kept so a per-mailbox store stays
-    // correct too.
-    for placement in &record.mailboxes {
-        for (op, sys_flags) in [(FlagOp::Add, add), (FlagOp::Remove, remove)] {
-            if sys_flags == 0 {
-                continue;
-            }
-            let change = FlagChange {
-                op,
-                sys_flags,
-                deleted: false,
-            };
-            ctx.mail
-                .store_flags(
-                    ctx.account.id,
-                    placement.mailbox_id,
-                    vec![placement.uid],
-                    change,
-                )
-                .await?;
-        }
+    match ctx
+        .mail
+        .update_email(ctx.account.id, record.id, change)
+        .await
+    {
+        Ok(_) => Ok(Ok(())),
+        Err(error) => match error.refusal() {
+            Some(Refusal::TooManyKeywords) => Ok(Err(too_many_keywords())),
+            Some(_) => Ok(Err(set_error(
+                "invalidProperties",
+                "no such mailbox",
+                Some("mailboxIds"),
+            ))),
+            None if error.is_not_found() => Ok(Err(set_error("notFound", "no such email", None))),
+            None => Err(error.into()),
+        },
     }
-    Ok(Ok(()))
 }
 
-/// The system flags after applying a keywords patch: the whole `keywords`
-/// object, or `keywords/<name>` set to `true` or `null`.
-fn apply_patch(current: i64, patch: &Map<String, Value>) -> Result<i64, Value> {
-    let whole = patch.contains_key("keywords");
-    let mut desired = current;
+fn too_many_keywords() -> Value {
+    set_error(
+        "tooManyKeywords",
+        &format!(
+            "at most {} keywords besides $seen, $answered, $flagged and $draft",
+            keyword::MAX_KEYWORDS
+        ),
+        Some("keywords"),
+    )
+}
+
+/// Undoes JSON pointer escaping in a patch path segment (RFC 6901).
+fn unescape(token: &str) -> String {
+    token.replace("~1", "/").replace("~0", "~")
+}
+
+/// The change a patch asks for: `keywords` and `mailboxIds` as whole
+/// objects, or `keywords/<name>` and `mailboxIds/<id>` set to `true` or
+/// `null`. Nothing else of an email can change.
+fn parse_patch(
+    record: &EmailRecord,
+    patch: &Map<String, Value>,
+    mailboxes: &BTreeSet<MailboxId>,
+) -> Result<EmailChange, Value> {
+    let bad_keyword = |key: &str| set_error("invalidProperties", "not a valid keyword", Some(key));
+    let no_mailbox = || set_error("invalidProperties", "no such mailbox", Some("mailboxIds"));
+    let mut keywords = Keywords {
+        sys_flags: record.sys_flags,
+        user: record.keywords.iter().cloned().collect(),
+    };
+    let mut held: BTreeSet<MailboxId> = record.mailboxes.iter().map(|m| m.mailbox_id).collect();
+    let (mut keywords_changed, mut mailboxes_changed) = (false, false);
+    let whole_keywords = patch.contains_key("keywords");
+    let whole_mailboxes = patch.contains_key("mailboxIds");
+
     for (key, value) in patch {
         if key == "keywords" {
             let Value::Object(map) = value else {
@@ -591,40 +650,32 @@ fn apply_patch(current: i64, patch: &Map<String, Value>) -> Result<i64, Value> {
                     Some(key),
                 ));
             };
-            desired &= !KEYWORD_FLAGS;
-            for (keyword, set) in map {
-                let flag = keyword_flag(keyword).ok_or_else(|| {
-                    set_error("invalidProperties", "unsupported keyword", Some(key))
-                })?;
-                if *set != Value::Bool(true) {
+            keywords.sys_flags &= !keyword::SYSTEM_FLAGS;
+            keywords.user.clear();
+            for (name, on) in map {
+                let name = keyword::normalize(name).ok_or_else(|| bad_keyword(key))?;
+                if *on != Value::Bool(true) {
                     return Err(set_error(
                         "invalidProperties",
                         "keyword values must be true",
                         Some(key),
                     ));
                 }
-                desired |= flag;
+                keywords.set(&name, true);
             }
-        } else if let Some(keyword) = key.strip_prefix("keywords/") {
-            if whole {
+            keywords_changed = true;
+        } else if let Some(name) = key.strip_prefix("keywords/") {
+            if whole_keywords {
                 return Err(set_error(
                     "invalidPatch",
                     "keywords is patched and replaced at once",
                     Some(key),
                 ));
             }
-            let keyword = keyword.replace("~1", "/").replace("~0", "~");
-            match (value, keyword_flag(&keyword)) {
-                (Value::Bool(true), Some(flag)) => desired |= flag,
-                (Value::Bool(true), None) => {
-                    return Err(set_error(
-                        "invalidProperties",
-                        "unsupported keyword",
-                        Some(key),
-                    ));
-                }
-                (Value::Null, Some(flag)) => desired &= !flag,
-                (Value::Null, None) => {}
+            let name = keyword::normalize(&unescape(name)).ok_or_else(|| bad_keyword(key))?;
+            match value {
+                Value::Bool(true) => keywords.set(&name, true),
+                Value::Null => keywords.set(&name, false),
                 _ => {
                     return Err(set_error(
                         "invalidPatch",
@@ -633,44 +684,207 @@ fn apply_patch(current: i64, patch: &Map<String, Value>) -> Result<i64, Value> {
                     ));
                 }
             }
+            keywords_changed = true;
+        } else if key == "mailboxIds" {
+            let Value::Object(map) = value else {
+                return Err(set_error(
+                    "invalidProperties",
+                    "mailboxIds must be an object",
+                    Some(key),
+                ));
+            };
+            held.clear();
+            for (id, on) in map {
+                let mailbox = ids::parse_mailbox(id)
+                    .filter(|m| mailboxes.contains(m))
+                    .ok_or_else(no_mailbox)?;
+                if *on != Value::Bool(true) {
+                    return Err(set_error(
+                        "invalidProperties",
+                        "mailboxIds values must be true",
+                        Some(key),
+                    ));
+                }
+                held.insert(mailbox);
+            }
+            mailboxes_changed = true;
+        } else if let Some(id) = key.strip_prefix("mailboxIds/") {
+            if whole_mailboxes {
+                return Err(set_error(
+                    "invalidPatch",
+                    "mailboxIds is patched and replaced at once",
+                    Some(key),
+                ));
+            }
+            let mailbox = ids::parse_mailbox(&unescape(id)).ok_or_else(no_mailbox)?;
+            match value {
+                Value::Bool(true) if mailboxes.contains(&mailbox) => {
+                    held.insert(mailbox);
+                }
+                Value::Bool(true) => return Err(no_mailbox()),
+                Value::Null => {
+                    held.remove(&mailbox);
+                }
+                _ => {
+                    return Err(set_error(
+                        "invalidPatch",
+                        "a mailbox is added with true or removed with null",
+                        Some(key),
+                    ));
+                }
+            }
+            mailboxes_changed = true;
         } else {
             return Err(set_error(
-                "forbidden",
-                "only keywords can be changed",
+                "invalidProperties",
+                "only keywords and mailboxIds can be changed",
                 Some(key),
             ));
         }
     }
-    Ok(desired)
+
+    if mailboxes_changed && held.is_empty() {
+        return Err(set_error(
+            "invalidProperties",
+            "an email must stay in at least one mailbox",
+            Some("mailboxIds"),
+        ));
+    }
+    if keywords.user.len() > keyword::MAX_KEYWORDS {
+        return Err(too_many_keywords());
+    }
+    Ok(EmailChange {
+        keywords: keywords_changed.then(|| KeywordSet {
+            sys_flags: keywords.sys_flags,
+            keywords: keywords.user.into_iter().collect(),
+        }),
+        mailboxes: mailboxes_changed.then(|| held.into_iter().collect()),
+    })
+}
+
+/// An email's keywords while a patch is applied: the four system ones as
+/// flag bits, the rest by name.
+struct Keywords {
+    sys_flags: i64,
+    user: BTreeSet<String>,
+}
+
+impl Keywords {
+    fn set(&mut self, name: &str, on: bool) {
+        match keyword::system_flag(name) {
+            Some(flag) if on => self.sys_flags |= flag,
+            Some(flag) => self.sys_flags &= !flag,
+            None if on => {
+                self.user.insert(name.to_owned());
+            }
+            None => {
+                self.user.remove(name);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rm_core::{BlobHash, flags};
+    use rm_mail::InMailbox;
 
-    fn patch(value: Value) -> Map<String, Value> {
-        crate::request::into_map(value)
+    fn record(sys_flags: i64, keywords: &[&str]) -> EmailRecord {
+        EmailRecord {
+            id: 1,
+            blob_hash: BlobHash(String::new()),
+            size: 0,
+            internal_date: 0,
+            sys_flags,
+            keywords: keywords.iter().map(|k| (*k).to_owned()).collect(),
+            mailboxes: vec![InMailbox {
+                mailbox_id: 1,
+                uid: 1,
+                deleted: false,
+            }],
+        }
+    }
+
+    fn parse(record: &EmailRecord, value: Value) -> Result<EmailChange, Value> {
+        let mailboxes = BTreeSet::from([1, 2, 3]);
+        parse_patch(record, &crate::request::into_map(value), &mailboxes)
+    }
+
+    fn keywords_of(change: Result<EmailChange, Value>) -> KeywordSet {
+        change.unwrap().keywords.unwrap()
     }
 
     #[test]
     fn keyword_patches() {
-        let seen = json!({ "keywords/$seen": true, "keywords/$flagged": null });
-        assert_eq!(apply_patch(flags::FLAGGED, &patch(seen)), Ok(flags::SEEN));
-        let whole = json!({ "keywords": { "$Draft": true } });
-        assert_eq!(apply_patch(flags::SEEN, &patch(whole)), Ok(flags::DRAFT));
-        let unknown_removal = json!({ "keywords/$junk": null });
-        assert_eq!(apply_patch(0, &patch(unknown_removal)), Ok(0));
+        let current = record(flags::FLAGGED, &["work"]);
+        let set = keywords_of(parse(
+            &current,
+            json!({ "keywords/$seen": true, "keywords/$flagged": null, "keywords/$Junk": true }),
+        ));
+        assert_eq!(set.sys_flags, flags::SEEN);
+        assert_eq!(set.keywords, vec!["$junk", "work"]);
+
+        let set = keywords_of(parse(
+            &current,
+            json!({ "keywords": { "$Draft": true, "a~b": true } }),
+        ));
+        assert_eq!(set.sys_flags, flags::DRAFT);
+        assert_eq!(set.keywords, vec!["a~b"]);
+
+        let set = keywords_of(parse(
+            &current,
+            json!({ "keywords/work": null, "keywords/a~1b": null }),
+        ));
+        assert!(set.keywords.is_empty());
+    }
+
+    #[test]
+    fn mailbox_patches() {
+        let current = record(0, &[]);
+        let change = parse(
+            &current,
+            json!({ "mailboxIds/M3": true, "mailboxIds/M1": null }),
+        )
+        .unwrap();
+        assert_eq!(change.mailboxes, Some(vec![3]));
+        assert!(change.keywords.is_none());
+        let change = parse(
+            &current,
+            json!({ "mailboxIds": { "M2": true, "M3": true } }),
+        )
+        .unwrap();
+        assert_eq!(change.mailboxes, Some(vec![2, 3]));
+        let change = parse(&current, json!({ "keywords/$seen": true })).unwrap();
+        assert!(change.mailboxes.is_none());
     }
 
     #[test]
     fn bad_patches_are_set_errors() {
-        let kind = |value: Value| apply_patch(0, &patch(value)).unwrap_err()["type"].clone();
-        assert_eq!(kind(json!({ "mailboxIds": {} })), "forbidden");
-        assert_eq!(kind(json!({ "keywords/$junk": true })), "invalidProperties");
+        let current = record(0, &[]);
+        let kind = |value: Value| parse(&current, value).unwrap_err()["type"].clone();
+        assert_eq!(kind(json!({ "mailboxIds": {} })), "invalidProperties");
+        assert_eq!(kind(json!({ "mailboxIds/M1": null })), "invalidProperties");
+        assert_eq!(kind(json!({ "mailboxIds/M9": true })), "invalidProperties");
+        assert_eq!(
+            kind(json!({ "mailboxIds": { "M1": false } })),
+            "invalidProperties"
+        );
+        assert_eq!(kind(json!({ "mailboxIds/M2": false })), "invalidPatch");
+        assert_eq!(kind(json!({ "keywords/a b": true })), "invalidProperties");
         assert_eq!(kind(json!({ "keywords/$seen": false })), "invalidPatch");
+        assert_eq!(
+            kind(json!({ "keywords": { "$seen": false } })),
+            "invalidProperties"
+        );
         assert_eq!(
             kind(json!({ "keywords": {}, "keywords/$seen": true })),
             "invalidPatch"
         );
+        assert_eq!(kind(json!({ "subject": "x" })), "invalidProperties");
+        let many: Map<String, Value> = (0..=keyword::MAX_KEYWORDS)
+            .map(|i| (format!("k{i}"), Value::Bool(true)))
+            .collect();
+        assert_eq!(kind(json!({ "keywords": many })), "tooManyKeywords");
     }
 }

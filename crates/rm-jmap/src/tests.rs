@@ -237,7 +237,10 @@ async fn mailbox_get_counts_and_filters() {
     assert_eq!(inbox["unreadEmails"], 2);
     assert_eq!(inbox["totalThreads"], 2);
     assert_eq!(inbox["parentId"], Value::Null);
-    assert_eq!(inbox["myRights"]["mayDelete"], true);
+    // Role mailboxes cannot be renamed or destroyed.
+    assert_eq!(inbox["myRights"]["mayDelete"], false);
+    assert_eq!(inbox["myRights"]["mayRename"], false);
+    assert_eq!(inbox["myRights"]["mayAddItems"], true);
     assert_eq!(inbox["isSubscribed"], true);
     let trash = list.iter().find(|m| m["role"] == "trash").unwrap();
     assert_eq!(trash["totalEmails"], 0);
@@ -658,11 +661,14 @@ async fn keyword_patch_marks_seen_and_moves_states() {
             }),
         )
         .await;
+    // Creation is not there yet; an email cannot leave every mailbox; the
+    // destroy runs after the failed update.
     assert_eq!(r[1]["notCreated"]["k1"]["type"], "forbidden");
-    assert_eq!(r[1]["notDestroyed"][&id]["type"], "forbidden");
-    assert_eq!(r[1]["notUpdated"][&id]["type"], "forbidden");
+    assert_eq!(r[1]["notUpdated"][&id]["type"], "invalidProperties");
+    assert_eq!(r[1]["notUpdated"][&id]["properties"], json!(["mailboxIds"]));
     assert_eq!(r[1]["notUpdated"]["E999999"]["type"], "notFound");
     assert_eq!(r[1]["updated"], Value::Null);
+    assert_eq!(r[1]["destroyed"], json!([id]));
 
     let r = env
         .call(
@@ -671,6 +677,390 @@ async fn keyword_patch_marks_seen_and_moves_states() {
         )
         .await;
     assert_eq!(r[1]["type"], "stateMismatch");
+}
+
+impl Env {
+    /// Mailbox ids by role, or by name for mailboxes without one.
+    async fn mailbox_ids(&self) -> std::collections::HashMap<String, String> {
+        let r = self
+            .call("Mailbox/get", json!({ "accountId": self.id() }))
+            .await;
+        r[1]["list"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| {
+                let key = m["role"].as_str().or(m["name"].as_str()).unwrap();
+                (key.to_owned(), m["id"].as_str().unwrap().to_owned())
+            })
+            .collect()
+    }
+
+    async fn mailbox(&self, id: &str) -> Value {
+        let r = self
+            .call(
+                "Mailbox/get",
+                json!({ "accountId": self.id(), "ids": [id] }),
+            )
+            .await;
+        r[1]["list"][0].clone()
+    }
+
+    async fn email_set(&self, args: Value) -> Value {
+        let mut all = json!({ "accountId": self.id() });
+        if let (Value::Object(all), Value::Object(args)) = (&mut all, args) {
+            all.extend(args);
+        }
+        let r = self.call("Email/set", all).await;
+        assert_eq!(r[0], "Email/set", "{r}");
+        r[1].clone()
+    }
+
+    async fn mailbox_set(&self, args: Value) -> Value {
+        let mut all = json!({ "accountId": self.id() });
+        if let (Value::Object(all), Value::Object(args)) = (&mut all, args) {
+            all.extend(args);
+        }
+        let r = self.call("Mailbox/set", all).await;
+        assert_eq!(r[0], "Mailbox/set", "{r}");
+        r[1].clone()
+    }
+
+    async fn state(&self, method: &str) -> Value {
+        let r = self
+            .call(method, json!({ "accountId": self.id(), "ids": [] }))
+            .await;
+        r[1]["state"].clone()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn moving_by_mailbox_ids_patch() {
+    let env = Env::new().await;
+    env.deliver(SIMPLE, 1_000).await;
+    let id = env.inbox_ids().await.remove(0);
+    let boxes = env.mailbox_ids().await;
+    let (inbox, trash, archive) = (&boxes["inbox"], &boxes["trash"], &boxes["archive"]);
+    let email_state = env.state("Email/get").await;
+    let mailbox_state = env.state("Mailbox/get").await;
+    let query = |mailbox: String| {
+        env.call(
+            "Email/query",
+            json!({ "accountId": env.id(), "filter": { "inMailbox": mailbox } }),
+        )
+    };
+    let query_before = query(inbox.clone()).await;
+
+    // "Delete" in the webmail: move to the trash role mailbox.
+    let r = env
+        .email_set(json!({ "update": { id.clone(): {
+            format!("mailboxIds/{trash}"): true,
+            format!("mailboxIds/{inbox}"): null,
+        } } }))
+        .await;
+    assert_eq!(r["updated"], json!({ id.clone(): null }), "{r}");
+    assert_ne!(r["oldState"], r["newState"]);
+    let email = env
+        .get_one(&id, json!({ "properties": ["mailboxIds"] }))
+        .await;
+    assert_eq!(email["mailboxIds"], json!({ trash.clone(): true }));
+    assert_eq!(env.mailbox(inbox).await["totalEmails"], 0);
+    assert_eq!(env.mailbox(trash).await["totalEmails"], 1);
+    assert_eq!(env.mailbox(trash).await["unreadEmails"], 1);
+    assert_ne!(env.state("Email/get").await, email_state);
+    assert_ne!(env.state("Mailbox/get").await, mailbox_state);
+    let query_after = query(inbox.clone()).await;
+    assert_eq!(query_after[1]["ids"], json!([]));
+    assert_ne!(query_before[1]["queryState"], query_after[1]["queryState"]);
+    assert_eq!(query(trash.clone()).await[1]["ids"], json!([id]));
+
+    // IMAP sees the same move: a new UID in the trash, the same email.
+    let trash_n = ids::parse_mailbox(trash).unwrap();
+    let rows = env.mail.messages(env.ana.id, trash_n).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(ids::email(rows[0].email_id), id);
+
+    // A whole object replaces the set.
+    let r = env
+        .email_set(json!({ "update": { id.clone(): {
+            "mailboxIds": { archive.clone(): true, inbox.clone(): true },
+        } } }))
+        .await;
+    assert!(r["updated"].is_object(), "{r}");
+    let email = env
+        .get_one(&id, json!({ "properties": ["mailboxIds"] }))
+        .await;
+    assert_eq!(
+        email["mailboxIds"],
+        json!({ archive.clone(): true, inbox.clone(): true })
+    );
+
+    for (patch, property) in [
+        (json!({ "mailboxIds": {} }), "mailboxIds"),
+        (json!({ "mailboxIds/M999999": true }), "mailboxIds"),
+        (json!({ "mailboxIds": { "nonsense": true } }), "mailboxIds"),
+        (json!({ "subject": "changed" }), "subject"),
+    ] {
+        let r = env
+            .email_set(json!({ "update": { id.clone(): patch.clone() } }))
+            .await;
+        let error = &r["notUpdated"][&id];
+        assert_eq!(error["type"], "invalidProperties", "{patch}: {r}");
+        assert_eq!(error["properties"], json!([property]), "{patch}");
+    }
+    // Patching and replacing the same property at once is not a patch.
+    let r = env
+        .email_set(json!({ "update": { id.clone(): {
+            "mailboxIds": { inbox.clone(): true },
+            format!("mailboxIds/{trash}"): true,
+        } } }))
+        .await;
+    assert_eq!(r["notUpdated"][&id]["type"], "invalidPatch");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn any_keyword_can_be_set() {
+    let env = Env::new().await;
+    env.deliver(SIMPLE, 1_000).await;
+    let id = env.inbox_ids().await.remove(0);
+    async fn keywords(env: &Env, id: String) -> Value {
+        env.get_one(&id, json!({ "properties": ["keywords"] }))
+            .await["keywords"]
+            .clone()
+    }
+
+    let r = env
+        .email_set(json!({ "update": { id.clone(): {
+            "keywords/$Junk": true, "keywords/Work": true, "keywords/$seen": true,
+        } } }))
+        .await;
+    assert!(r["updated"].is_object(), "{r}");
+    assert_eq!(
+        keywords(&env, id.clone()).await,
+        json!({ "$seen": true, "$junk": true, "work": true })
+    );
+    // IMAP sees the same keywords on the message.
+    let inbox = ids::parse_mailbox(&env.inbox().await).unwrap();
+    let rows = env.mail.messages(env.ana.id, inbox).await.unwrap();
+    assert_eq!(rows[0].keywords, vec!["$junk", "work"]);
+
+    env.email_set(json!({ "update": { id.clone(): {
+        "keywords": { "$notjunk": true, "$flagged": true },
+    } } }))
+    .await;
+    assert_eq!(
+        keywords(&env, id.clone()).await,
+        json!({ "$flagged": true, "$notjunk": true })
+    );
+
+    let many: serde_json::Map<String, Value> = (0..=rm_mail::MAX_KEYWORDS)
+        .map(|i| (format!("k{i}"), Value::Bool(true)))
+        .collect();
+    for (patch, kind) in [
+        (json!({ "keywords/a b": true }), "invalidProperties"),
+        (json!({ "keywords": { "(x)": true } }), "invalidProperties"),
+        (json!({ "keywords": many }), "tooManyKeywords"),
+    ] {
+        let r = env
+            .email_set(json!({ "update": { id.clone(): patch.clone() } }))
+            .await;
+        assert_eq!(r["notUpdated"][&id]["type"], kind, "{patch}: {r}");
+    }
+    assert_eq!(
+        keywords(&env, id.clone()).await,
+        json!({ "$flagged": true, "$notjunk": true })
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn destroy_removes_the_email_everywhere() {
+    let env = Env::new().await;
+    env.deliver(SIMPLE, 1_000).await;
+    env.deliver(ALTERNATIVE, 2_000).await;
+    let ids_in_inbox = env.inbox_ids().await;
+    let (id, kept) = (&ids_in_inbox[0], &ids_in_inbox[1]);
+    let boxes = env.mailbox_ids().await;
+    env.email_set(json!({ "update": { id.clone(): {
+        format!("mailboxIds/{}", boxes["trash"]): true,
+    } } }))
+    .await;
+    let state = env.state("Email/get").await;
+
+    let r = env
+        .email_set(json!({ "destroy": [id, "E999999", "nonsense"] }))
+        .await;
+    assert_eq!(r["destroyed"], json!([id]), "{r}");
+    assert_eq!(r["notDestroyed"]["E999999"]["type"], "notFound");
+    assert_eq!(r["notDestroyed"]["nonsense"]["type"], "notFound");
+    assert_ne!(env.state("Email/get").await, state);
+    let r = env
+        .call(
+            "Email/get",
+            json!({ "accountId": env.id(), "ids": [id], "properties": ["id"] }),
+        )
+        .await;
+    assert_eq!(r[1]["notFound"], json!([id]));
+    assert_eq!(env.mailbox(&boxes["trash"]).await["totalEmails"], 0);
+    assert_eq!(env.mailbox(&boxes["inbox"]).await["totalEmails"], 1);
+    assert_eq!(env.inbox_ids().await, vec![kept.clone()]);
+    let blob = format!("B{}", &id[1..]);
+    assert!(
+        download(&env.mail, &env.ana, &blob)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let r = env.email_set(json!({ "destroy": [id] })).await;
+    assert_eq!(r["notDestroyed"][id]["type"], "notFound");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mailboxes_are_created_renamed_moved_and_destroyed() {
+    let env = Env::new().await;
+    let state = env.state("Mailbox/get").await;
+
+    // The child refers to a parent created in the same call, listed after it.
+    let r = env
+        .mailbox_set(json!({ "create": {
+            "a-child": { "name": "2026", "parentId": "#z-parent" },
+            "z-parent": { "name": "Work", "parentId": null, "isSubscribed": false },
+        } }))
+        .await;
+    let parent = r["created"]["z-parent"]["id"].as_str().unwrap().to_owned();
+    let child = r["created"]["a-child"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(r["created"]["a-child"]["totalEmails"], 0);
+    assert_eq!(r["created"]["a-child"]["myRights"]["mayDelete"], true);
+    assert_ne!(r["oldState"], r["newState"]);
+    assert_ne!(env.state("Mailbox/get").await, state);
+    let got = env.mailbox(&child).await;
+    assert_eq!(
+        (got["name"].clone(), got["parentId"].clone()),
+        (json!("2026"), json!(parent))
+    );
+    assert_eq!(got["isSubscribed"], true);
+    assert_eq!(got["role"], Value::Null);
+    assert_eq!(env.mailbox(&parent).await["isSubscribed"], false);
+    // IMAP sees the path.
+    let imap = env.mail.mailbox(env.ana.id, "Work/2026").await.unwrap();
+    assert_eq!(imap.map(|m| ids::mailbox(m.id)), Some(child.clone()));
+
+    let boxes = env.mailbox_ids().await;
+    let r = env
+        .mailbox_set(json!({ "create": {
+            "same": { "name": "2026", "parentId": parent },
+            "slash": { "name": "a/b" },
+            "empty": { "name": "" },
+            "orphan": { "name": "x", "parentId": "M999999" },
+            "ghost": { "name": "x", "parentId": "#nobody" },
+            "nameless": { "parentId": null },
+            "role": { "name": "x", "role": "trash" },
+            "inbox": { "name": "Inbox" },
+        } }))
+        .await;
+    let failed = &r["notCreated"];
+    for (key, property) in [
+        ("same", "name"),
+        ("slash", "name"),
+        ("empty", "name"),
+        ("orphan", "parentId"),
+        ("ghost", "parentId"),
+        ("nameless", "name"),
+        ("role", "role"),
+        ("inbox", "name"),
+    ] {
+        assert_eq!(failed[key]["type"], "invalidProperties", "{key}: {r}");
+        assert_eq!(failed[key]["properties"], json!([property]), "{key}");
+    }
+    assert_eq!(r["created"], Value::Null);
+
+    // Rename and move; the rules hold.
+    let r = env
+        .mailbox_set(json!({ "update": {
+            parent.clone(): { "name": "Job" },
+            child.clone(): { "parentId": null, "isSubscribed": false },
+            boxes["inbox"].clone(): { "name": "Mail" },
+            boxes["trash"].clone(): { "isSubscribed": false },
+            "M999999": { "name": "x" },
+        } }))
+        .await;
+    assert!(r["updated"][&parent].is_null(), "{r}");
+    assert!(r["updated"][&child].is_null(), "{r}");
+    assert!(r["updated"][&boxes["trash"]].is_null(), "{r}");
+    assert_eq!(r["notUpdated"][&boxes["inbox"]]["type"], "forbidden");
+    assert_eq!(r["notUpdated"]["M999999"]["type"], "notFound");
+    assert_eq!(env.mailbox(&parent).await["name"], "Job");
+    assert_eq!(env.mailbox(&child).await["parentId"], Value::Null);
+    assert_eq!(env.mailbox(&boxes["trash"]).await["isSubscribed"], false);
+
+    let r = env
+        .mailbox_set(json!({ "update": {
+            child.clone(): { "parentId": parent },
+        } }))
+        .await;
+    assert!(r["updated"].is_object(), "{r}");
+    let r = env
+        .mailbox_set(json!({ "update": {
+            parent.clone(): { "parentId": child },
+        } }))
+        .await;
+    assert_eq!(r["notUpdated"][&parent]["type"], "invalidProperties");
+    assert_eq!(r["notUpdated"][&parent]["properties"], json!(["parentId"]));
+    let r = env
+        .mailbox_set(json!({ "update": { child.clone(): { "totalEmails": 3 } } }))
+        .await;
+    assert_eq!(r["notUpdated"][&child]["type"], "invalidProperties");
+
+    // Destroy: children first, email only on request.
+    env.deliver(SIMPLE, 1_000).await;
+    let id = env.inbox_ids().await.remove(0);
+    env.email_set(json!({ "update": { id.clone(): { "mailboxIds": { child.clone(): true } } } }))
+        .await;
+    let r = env
+        .mailbox_set(json!({ "destroy": [parent, child, boxes["trash"], "M999999"] }))
+        .await;
+    assert_eq!(r["notDestroyed"][&parent]["type"], "mailboxHasChild", "{r}");
+    assert_eq!(r["notDestroyed"][&child]["type"], "mailboxHasEmail");
+    assert_eq!(r["notDestroyed"][&boxes["trash"]]["type"], "forbidden");
+    assert_eq!(r["notDestroyed"]["M999999"]["type"], "notFound");
+    assert_eq!(r["destroyed"], Value::Null);
+
+    let email_state = env.state("Email/get").await;
+    let r = env
+        .mailbox_set(json!({ "destroy": [child, parent], "onDestroyRemoveEmails": true }))
+        .await;
+    assert_eq!(r["destroyed"], json!([child, parent]), "{r}");
+    assert_ne!(env.state("Email/get").await, email_state);
+    let r = env
+        .call(
+            "Email/get",
+            json!({ "accountId": env.id(), "ids": [id], "properties": ["id"] }),
+        )
+        .await;
+    assert_eq!(
+        r[1]["notFound"],
+        json!([id]),
+        "an email in no mailbox is gone"
+    );
+    assert_eq!(env.mailbox_ids().await.len(), 6);
+
+    let r = env
+        .call(
+            "Mailbox/set",
+            json!({ "accountId": env.id(), "ifInState": "stale", "create": {} }),
+        )
+        .await;
+    assert_eq!(r[1]["type"], "stateMismatch");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn session_allows_folder_trees() {
+    let env = Env::new().await;
+    let s = session(&env.mail, &env.ana).await;
+    let mail = &s["accounts"][env.id()]["accountCapabilities"][MAIL];
+    assert_eq!(mail["mayCreateTopLevelMailbox"], true);
+    assert_eq!(mail["maxMailboxDepth"], Value::Null);
+    assert_eq!(mail["maxSizeMailboxName"], 255);
 }
 
 #[tokio::test(flavor = "multi_thread")]

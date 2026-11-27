@@ -6,6 +6,7 @@ pub mod keyword;
 mod organize;
 mod submit;
 
+pub use organize::MAX_MAILBOX_NAME;
 pub use submit::{SubmitEnvelope, Submitted};
 
 use base64::Engine;
@@ -50,6 +51,11 @@ impl MailError {
             MailError::Store(StoreError::Refused(why)) => Some(*why),
             _ => None,
         }
+    }
+
+    /// The object the change named does not exist (any more).
+    pub fn is_not_found(&self) -> bool {
+        matches!(self, MailError::Store(StoreError::NotFound(_)))
     }
 }
 
