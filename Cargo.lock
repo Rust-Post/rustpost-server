@@ -2072,6 +2072,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "rp-calendar"
+version = "0.1.0"
+dependencies = [
+ "rp-blob",
+ "rp-bus",
+ "rp-core",
+ "rp-ical",
+ "rp-mail",
+ "rp-mime",
+ "rp-store",
+ "rp-store-postgres",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "rp-core"
 version = "0.1.0"
 dependencies = [

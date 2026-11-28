@@ -14,6 +14,7 @@ rp-admin-api = { path = "crates/rp-admin-api" }
 rp-antispam = { path = "crates/rp-antispam" }
 rp-blob = { path = "crates/rp-blob" }
 rp-bus = { path = "crates/rp-bus" }
+rp-calendar = { path = "crates/rp-calendar" }
 rp-core = { path = "crates/rp-core" }
 rp-http = { path = "crates/rp-http" }
 rp-ical = { path = "crates/rp-ical" }

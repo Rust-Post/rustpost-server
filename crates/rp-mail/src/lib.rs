@@ -145,6 +145,12 @@ impl Mail {
         self.bus.publish(account);
     }
 
+    /// Wakes sessions watching `account` after another domain (calendars)
+    /// committed a change to it: one bus for everything an account holds.
+    pub fn publish(&self, account: AccountId) {
+        self.bus.publish(account);
+    }
+
     pub async fn create_org(&self, name: &str) -> Result<OrgId> {
         Ok(self.store.create_org(name).await?)
     }

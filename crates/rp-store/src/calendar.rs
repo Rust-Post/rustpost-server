@@ -40,10 +40,12 @@ pub enum CalendarRefusal {
     PreconditionFailed,
     /// Another resource of the same calendar has this UID.
     UidConflict {
+        id: CalendarObjectId,
         resource_name: String,
     },
     /// A resource of another calendar of the account has this UID.
     UidInOtherCalendar {
+        id: CalendarObjectId,
         calendar_id: CalendarId,
         resource_name: String,
     },

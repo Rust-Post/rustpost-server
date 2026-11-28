@@ -1097,9 +1097,10 @@ async fn put_object(
             let calendar_id: CalendarId = holder.try_get("calendar_id").map_err(e)?;
             let resource_name: String = holder.try_get("resource_name").map_err(e)?;
             return Err(refused(if calendar_id == object.calendar_id {
-                CalendarRefusal::UidConflict { resource_name }
+                CalendarRefusal::UidConflict { id, resource_name }
             } else {
                 CalendarRefusal::UidInOtherCalendar {
+                    id,
                     calendar_id,
                     resource_name,
                 }
@@ -1837,6 +1838,7 @@ mod tests {
                     .await
             ),
             CalendarRefusal::UidConflict {
+                id: meta.id,
                 resource_name: "a.ics".into()
             }
         );
@@ -1852,6 +1854,7 @@ mod tests {
                     .await
             ),
             CalendarRefusal::UidInOtherCalendar {
+                id: meta.id,
                 calendar_id: home.id,
                 resource_name: "a.ics".into()
             }

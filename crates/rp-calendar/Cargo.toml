@@ -1,0 +1,27 @@
+[package]
+name = "rp-calendar"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rp-bus.workspace = true
+rp-core.workspace = true
+rp-ical.workspace = true
+rp-mail.workspace = true
+rp-mime.workspace = true
+rp-store.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+rp-blob.workspace = true
+rp-store-postgres = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true
