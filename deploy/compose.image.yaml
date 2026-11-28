@@ -1,0 +1,26 @@
+# Runs one RustPost node from the published image; nothing is built here.
+# The image already contains the webmail and the admin console.
+#
+# Put rustpost.toml, fullchain.pem and privkey.pem in ./config before
+# starting (see rustpost.docker.toml; the files must be readable by uid 999,
+# the container's user). Then:
+#
+#   docker compose -f compose.image.yaml up -d
+#   docker compose -f compose.image.yaml pull && docker compose -f compose.image.yaml up -d   # update
+services:
+  rustpost:
+    image: ${RUSTPOST_IMAGE:-public.ecr.aws/u7v0p2s3/rustpost-server:edge}
+    restart: unless-stopped
+    ports:
+      - "25:2525"
+      - "587:1587"
+      - "465:1465"
+      - "143:1143"
+      - "993:1993"
+      - "443:1443"
+    volumes:
+      - ./config:/etc/rustpost:ro
+      - data:/var/lib/rustpost
+
+volumes:
+  data:
