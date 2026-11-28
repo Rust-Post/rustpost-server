@@ -254,3 +254,14 @@ Errors: `forbiddenFrom` (sender is not the user), `noRecipients`,
 `urn:ietf:params:jmap:submission` is now advertised (with
 `maxDelayedSend: 0`), and `Identity/*` and `EmailSubmission/*` require it in
 `using`.
+
+## Calendars
+
+The webmail's calendar API (JMAP for Calendars with JSCalendar 2.0
+events, principals, free/busy and invitations in mail) is specified in
+[docs/calendar.md](calendar.md), section 5. Everything above still holds
+for it: cookie session, CSRF header, opaque ids, method errors as JMAP
+errors. Calendar methods need `urn:ietf:params:jmap:calendars` in `using`,
+`Principal/*` needs `urn:ietf:params:jmap:principals`, and `FreeBusy/get`
+and `CalendarInvite/*` need `https://rustpost.org/ns/jmap/calendars`.
+

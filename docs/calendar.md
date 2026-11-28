@@ -783,6 +783,33 @@ rows in one transaction:
 
 ---
 
+**Settled during implementation (3.4, package B).**
+
+- `ObjectChange` gains `local_attendees: &[String]`: the attendee
+  addresses of `old` and `new` that belong to local accounts. `put` and
+  `delete` look them up before planning, so the planner stays pure and
+  still writes `SCHEDULE-STATUS=1.2` (local) or `1.1` (email) at once.
+- The planner is consulted only when `PutOptions::schedule` is true. With
+  `sendSchedulingMessages: false` the object is stored as given: no
+  `SEQUENCE` bump, no `SCHEDULE-STATUS`; a later message still goes out
+  because an equal `SEQUENCE` with a newer `DTSTAMP` counts as newer.
+- `Calendars::with_authserv_id(hostname)` gives the trust checks of 6.6
+  the authserv-id to read; the binary passes `hostname`. Local delivery
+  (`rp-queue`) writes its `Authentication-Results` with
+  `rp_queue::Config::authserv_id`, also the top-level `hostname` (not
+  `[outbound] hostname`), so both sides name the same host.
+- The queue block of `CalendarStore` is `enqueue_sched_messages` (rows
+  outside any object change: declining an invitation that was never
+  stored), `claim_sched_outbox`, `mark_sched_delivered_locally`,
+  `finish_sched_outbox` (`SchedFinish::{Done, Retry, Failed}`),
+  `claim_imip_inbox`, `finish_imip_inbox`, `retry_imip_inbox`,
+  `imip_status` and `purge_sched_queues`. Their SQL is in
+  `rp-store-postgres/src/sched_queue.rs`; the outbox's due rule also
+  requires no older pending row for the same account, UID and recipient.
+  An unleased iMIP row's `lease_expires_at` doubles as "not before" after
+  a retry.
+
+
 ## 4. CalDAV
 
 ### 4.1 URL layout
@@ -1678,6 +1705,45 @@ section 3.2 as `invalidArguments`.
 
 ---
 
+**Settled during implementation (5, package B).** No shape of this
+section changed. Details the text left open:
+
+- States come from the store's change log through `Mail::state`: kinds
+  `calendar` (Calendar), `calendar_event` (CalendarEvent, also the
+  `queryState`) and `calendar_share` (the `n` of the session's `1-<n>`).
+- The participant id hashes `mailto:` plus the lowercase address.
+  An organizer without an `ATTENDEE` line reads as role `chair`,
+  `participationStatus: "accepted"`. Writing participants puts the owner
+  in `ORGANIZER` and also as an `ATTENDEE` with `PARTSTAT=ACCEPTED`; lines
+  of participants a patch did not touch are kept exactly, and a touched
+  line only gets the parameters whose JSON value changed.
+- Durations are written with `rp_ical`'s `Duration::to_value`, so a whole
+  number of weeks comes back as `P1W` (valid JSCalendar); clients must
+  read `W`.
+- A change to the master's title, description, location, status,
+  free/busy, privacy, participants or alerts reaches every override that
+  had the master's old value for it; overrides keep their own times.
+- Alerts the server writes get a `VALARM` `UID` (a random UUID, the alert
+  id) and `DESCRIPTION:Reminder`.
+- New events are stored as `<uid>.ics` with characters outside
+  `[A-Za-z0-9._@-]` replaced by `_`. `uid` must be 1 to 512 octets
+  without control characters.
+- `relatedTo` accepts and returns only the `first` and `next` relations
+  (`RELATED-TO;RELTYPE=FIRST|NEXT`).
+- `CalendarInvite` states not spelled out above: a `reply` not yet
+  applied is `new`; a `cancel` for an event not in the calendar is `new`
+  with no actions, one already reflected is `applied`. As the
+  `allowedActions` rules say, an `outdated` request offers no actions.
+- `CalendarInvite/act` answers with the event after the action (`null`
+  after `remove` or a decline of a new invitation).
+- `Principal/query` `text` matches the login, display name and aliases.
+- The `FreeBusy/get` limit is a token bucket of 60 calls a minute per
+  user, per node, in memory.
+- Instance ids contain `~`, which is outside RFC 8620's Id alphabet. Kept
+  as specified because the webmail treats ids as opaque; a strict JMAP
+  client would refuse them (open question for the next revision).
+
+
 ## 6. Scheduling and iMIP
 
 ### 6.1 Roles and the two channels
@@ -1951,6 +2017,36 @@ adds `Body::Calendar { method: String, text: String }`.
 | `SCHEDULE-STATUS` on the organizer's copy | `1.2` | `1.1`, later `5.1` on failure |
 
 ---
+
+**Settled during implementation (6, package B).**
+
+- 6.2: adding an attendee sends a `REQUEST` to that attendee only. A change
+  that only excludes instances (`EXDATE` added, or an attendee left out of
+  an override) sends a `CANCEL` for those instances, not a new `REQUEST`.
+  Deleting an event that was already cancelled sends nothing. The emails'
+  subject says `Updated invitation:` when the iTIP `SEQUENCE` is above 0
+  (a text-only change at `SEQUENCE:0` reads `Invitation:`).
+- 6.3: an attendee may change, besides their own `ATTENDEE` line, alarms,
+  `TRANSP`, `X-` properties and the bookkeeping lines (`DTSTAMP`,
+  `LAST-MODIFIED`, `CREATED`, `SEQUENCE`, `ACKNOWLEDGED`), and may add an
+  override that copies the master apart from its times (how clients decline
+  one instance). An `EXDATE` the attendee adds is a decline of that
+  instance (`REPLY` with its `RECURRENCE-ID`); removing one is refused.
+  Anything else is `NotOrganizerChange`.
+- 6.4: a `REQUEST` at the same `SEQUENCE` also keeps the attendee's own
+  per-instance overrides. Applying something that changes nothing writes
+  nothing. Local delivery of a new invitation stores it as `<uid>.ics` in
+  the default calendar with `schedule: false`; `SCHEDULE-STATUS=5.1` after
+  a failed delivery is written the same way.
+- 6.1: retries back off from one minute, doubling, at most an hour, for 24
+  hours. A submission refused by `Mail::submit` (other than
+  `RateLimited`) fails at once.
+- 6.5: a message moved to Junk or with `Auto-Submitted` other than `no` is
+  `ignored` with `unsupported`; an email that is gone is `unparsable`. A
+  transient error retries the row up to five times, then `failed`.
+- 6.6: "DMARC is none" means our field has a `dmarc=none` result; with no
+  `dmarc` result at all the message is `unverified`.
+
 
 ## 7. Time zones and recurrence
 
@@ -2432,6 +2528,19 @@ A delivers that crate first (see the order below).
   JMAP on the same account, checking that both read the same events
   afterwards. This is the calendar counterpart of the IMAP/JMAP convergence
   suite and runs once A and B are both merged.
+
+**Settled during implementation (9.2, package B).** Delivered: the tests
+listed above except two. The end-to-end test covers an invitation through
+JMAP to a local and an outside attendee, the iMIP structure, accepting from
+the webmail by email id, an authenticated outside `REPLY` applied, a forged
+one ignored, and the cancellation; the `kill -9` between the change and the
+worker is **not** in it yet. The model-based CalDAV/JMAP test is **not**
+written (it was planned for after both packages merged). The outside
+sender passes DMARC through aligned SPF (the script cannot sign DKIM with
+the standard library). `[outbound]` gained `nameservers`, `smtp_port` and
+`allow_loopback`, for closed networks and this test. `interop/caldav.py`
+now shares through `Calendar/set`.
+
 
 ### 9.3 Package C — webmail calendar (web repository)
 
