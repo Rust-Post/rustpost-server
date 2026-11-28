@@ -188,6 +188,21 @@ pub struct OutboundConfig {
     /// Relays for hosts that cannot send on port 25.
     #[serde(default, rename = "smarthost")]
     pub smarthosts: Vec<SmarthostConfig>,
+    /// Name servers for delivery lookups (`ip:port`), instead of the
+    /// system's. For closed networks and tests.
+    #[serde(default)]
+    pub nameservers: Vec<String>,
+    /// The port MX hosts are contacted on. Only tests change it.
+    #[serde(default = "default_smtp_port")]
+    pub smtp_port: u16,
+    /// Deliver to MX hosts on loopback addresses. Only for tests: it lets
+    /// a wrong MX record loop mail back to this server.
+    #[serde(default)]
+    pub allow_loopback: bool,
+}
+
+fn default_smtp_port() -> u16 {
+    25
 }
 
 fn enabled() -> bool {
@@ -206,6 +221,9 @@ impl Default for OutboundConfig {
             max_recipients_per_hour: default_recipients_per_hour(),
             dkim_ed25519: false,
             smarthosts: Vec::new(),
+            nameservers: Vec::new(),
+            smtp_port: default_smtp_port(),
+            allow_loopback: false,
         }
     }
 }

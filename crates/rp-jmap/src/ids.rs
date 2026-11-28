@@ -10,10 +10,17 @@
 //!   part at IMAP section `a.b`, whose `partId` is `"a.b"`. An upload is
 //!   `U<hash>`, the SHA-256 of its bytes.
 //!
+//! - Calendar `C<n>`, calendar event `K<n>`, one instance of a recurring
+//!   event `K<n>~<YYYYMMDDTHHMMSS>` (its recurrence id in the event's local
+//!   time), principal `P<account id>`, participant identity `Q<h>`
+//!   (docs/calendar.md section 5.1).
+//!
 //! Parsing accepts only the canonical form (no leading zeros), so every
 //! object has exactly one id.
 
-use rp_core::{BlobHash, EmailId, MailboxId, Seq, normalize_address};
+use rp_ical::jiff;
+
+use rp_core::{AccountId, BlobHash, EmailId, MailboxId, Seq, normalize_address};
 use sha2::{Digest, Sha256};
 
 fn number(digits: &str) -> Option<i64> {
@@ -109,6 +116,73 @@ pub(crate) fn parse_blob(id: &str) -> Option<(EmailId, Vec<u32>)> {
     Some((email, path))
 }
 
+pub(crate) fn calendar(id: i64) -> String {
+    format!("C{id}")
+}
+
+pub(crate) fn parse_calendar(id: &str) -> Option<i64> {
+    number(id.strip_prefix('C')?)
+}
+
+pub(crate) fn event(id: i64) -> String {
+    format!("K{id}")
+}
+
+/// One instance of an event, by its recurrence id.
+pub(crate) fn instance(id: i64, recurrence: jiff::civil::DateTime) -> String {
+    format!("K{id}~{}", rp_calendar::sched::ical::compact(recurrence))
+}
+
+/// An event id: the object and, for one instance, its recurrence id.
+pub(crate) fn parse_event(id: &str) -> Option<(i64, Option<jiff::civil::DateTime>)> {
+    let rest = id.strip_prefix('K')?;
+    match rest.split_once('~') {
+        None => Some((number(rest)?, None)),
+        Some((n, recurrence)) => {
+            let value = rp_calendar::sched::ical::parse_value(recurrence)?;
+            let rp_ical::value::DateOrDateTime::DateTime {
+                local,
+                utc: false,
+                tzid: None,
+            } = value
+            else {
+                return None;
+            };
+            // Canonical only: the same text comes back out.
+            (rp_calendar::sched::ical::compact(local) == recurrence)
+                .then_some((number(n)?, Some(local)))
+        }
+    }
+}
+
+pub(crate) fn principal(account: AccountId) -> String {
+    format!("P{account}")
+}
+
+pub(crate) fn parse_principal(id: &str) -> Option<AccountId> {
+    let account: AccountId = id.strip_prefix('P')?.parse().ok()?;
+    (principal(account) == id).then_some(account)
+}
+
+/// A participant identity, like an identity: by the hash of its address.
+pub(crate) fn participant_identity(address: &str) -> String {
+    let mut id = identity(address);
+    id.replace_range(0..1, "Q");
+    id
+}
+
+/// The participant id of an address in every event (section 5.4): the
+/// first 8 hex characters of the SHA-256 of the lowercase calendar
+/// address, so patch paths are stable.
+pub(crate) fn participant(address: &str) -> String {
+    let calendar_address = format!("mailto:{}", normalize_address(address));
+    let digest = Sha256::digest(calendar_address.as_bytes());
+    digest[..4]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -149,6 +223,27 @@ mod tests {
         assert_eq!(identity("a@b").len(), 17);
         assert_eq!(parse_submission(&submission(3)), Some(3));
         assert_eq!(parse_submission("E3"), None);
+    }
+
+    #[test]
+    fn calendar_ids_round_trip() {
+        assert_eq!(parse_calendar(&calendar(7)), Some(7));
+        assert_eq!(parse_event(&event(51)), Some((51, None)));
+        let at = jiff::civil::date(2026, 12, 1).at(10, 0, 0, 0);
+        assert_eq!(instance(40, at), "K40~20261201T100000");
+        assert_eq!(parse_event("K40~20261201T100000"), Some((40, Some(at))));
+        assert_eq!(parse_event("K40~20261201T100000Z"), None);
+        assert_eq!(parse_event("K40~2026"), None);
+        assert_eq!(parse_event("C40"), None);
+        let account = AccountId(uuid::Uuid::now_v7());
+        assert_eq!(parse_principal(&principal(account)), Some(account));
+        assert_eq!(parse_principal("Pnope"), None);
+        assert_eq!(
+            participant("Ana@Example.org"),
+            participant("ana@example.org")
+        );
+        assert_eq!(participant("ana@example.org").len(), 8);
+        assert!(participant_identity("a@b").starts_with('Q'));
     }
 
     #[test]

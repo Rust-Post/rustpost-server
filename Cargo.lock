@@ -2210,7 +2210,9 @@ name = "rp-jmap"
 version = "0.1.0"
 dependencies = [
  "rp-blob",
+ "rp-calendar",
  "rp-core",
+ "rp-ical",
  "rp-mail",
  "rp-mime",
  "rp-queue",

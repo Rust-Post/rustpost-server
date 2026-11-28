@@ -8,15 +8,23 @@
 //! move whenever mail changes.
 
 mod body;
+mod calendar;
+mod calendar_event;
 mod compose;
 mod email;
+mod freebusy;
 mod identity;
 mod ids;
+mod invite;
+mod jscalendar;
 mod mailbox;
+mod participant_identity;
+mod principal;
 mod request;
 mod submission;
 
 use request::{Args, Ctx, MethodError, MethodResult, Request, Using, resolve_references};
+use rp_calendar::Calendars;
 use rp_core::BlobHash;
 use rp_mail::{Account, Mail, MailError};
 use serde_json::{Map, Value, json};
@@ -26,6 +34,12 @@ pub use email::MAX_QUERY_LIMIT;
 pub const CORE: &str = "urn:ietf:params:jmap:core";
 pub const MAIL: &str = "urn:ietf:params:jmap:mail";
 pub const SUBMISSION: &str = "urn:ietf:params:jmap:submission";
+/// JMAP for Calendars (draft-ietf-jmap-calendars) and RFC 9670
+/// principals, plus RustPost's own calendar methods
+/// (docs/calendar.md section 5).
+pub const CALENDARS: &str = "urn:ietf:params:jmap:calendars";
+pub const PRINCIPALS: &str = "urn:ietf:params:jmap:principals";
+pub const RUSTPOST_CALENDARS: &str = "https://rustpost.org/ns/jmap/calendars";
 
 /// Limits announced in the session. The HTTP layer enforces the request
 /// size and concurrency ones; this crate enforces the others.
@@ -117,9 +131,42 @@ pub(crate) fn check_get_limit(ids: Option<&[String]>) -> Result<(), MethodError>
 }
 
 /// The JMAP Session resource for `account`.
-pub async fn session(_mail: &Mail, account: &Account) -> Value {
-    let id = account.id.to_string();
+pub async fn session(mail: &Mail, account: &Account) -> Value {
+    session_with(mail, None, account).await
+}
+
+/// The calendar capability of one account (section 5.1).
+fn calendar_capability(may_create: bool) -> Value {
     json!({
+        "maxCalendarsPerEvent": 1,
+        "minDateTime": "1900-01-01T00:00:00Z",
+        "maxDateTime": "2100-01-01T00:00:00Z",
+        "maxExpandedQueryDuration": "P366D",
+        "maxParticipantsPerEvent": rp_calendar::MAX_ATTENDEES,
+        "mayCreateCalendar": may_create,
+    })
+}
+
+/// The session's `state`: `1-<n>` with calendars, where `n` moves when a
+/// calendar is shared with the user or a share ends.
+async fn session_state(mail: &Mail, calendars: Option<&Calendars>, account: &Account) -> String {
+    match calendars {
+        Some(_) => {
+            let shares = mail
+                .state(account.id, calendar::KIND_SHARE)
+                .await
+                .unwrap_or_default();
+            format!("{SESSION_STATE}-{shares}")
+        }
+        None => SESSION_STATE.to_owned(),
+    }
+}
+
+/// The JMAP Session resource, with the calendar capabilities and shared
+/// accounts when `calendars` is given.
+pub async fn session_with(mail: &Mail, calendars: Option<&Calendars>, account: &Account) -> Value {
+    let id = account.id.to_string();
+    let mut session = json!({
         "capabilities": {
             CORE: {
                 "maxSizeUpload": MAX_SIZE_UPLOAD,
@@ -163,13 +210,63 @@ pub async fn session(_mail: &Mail, account: &Account) -> Value {
         "downloadUrl": "/jmap/download/{accountId}/{blobId}/{name}?type={type}",
         "uploadUrl": "/jmap/upload/{accountId}/",
         "eventSourceUrl": "/jmap/eventsource?types={types}&closeafter={closeafter}&ping={ping}",
-        "state": SESSION_STATE,
-    })
+        "state": session_state(mail, calendars, account).await,
+    });
+    let Some(calendars) = calendars else {
+        return session;
+    };
+    session["capabilities"][CALENDARS] = json!({});
+    session["capabilities"][PRINCIPALS] = json!({});
+    session["capabilities"][RUSTPOST_CALENDARS] = json!({});
+    let own = &mut session["accounts"][&id]["accountCapabilities"];
+    own[CALENDARS] = calendar_capability(true);
+    own[PRINCIPALS] = json!({ "currentUserPrincipalId": ids::principal(account.id) });
+    own[RUSTPOST_CALENDARS] = json!({
+        "maxFreeBusyDuration": "P62D",
+        "maxFreeBusyAddresses": 50,
+        "davUrl": "/dav/",
+    });
+    for capability in [CALENDARS, PRINCIPALS, RUSTPOST_CALENDARS] {
+        session["primaryAccounts"][capability] = json!(&id);
+    }
+    let actor = rp_calendar::Actor { account };
+    for sharer in calendars.sharers(&actor).await.unwrap_or_default() {
+        let views = calendars
+            .calendars_of(&actor, sharer.id)
+            .await
+            .unwrap_or_default();
+        let read_only = views.iter().all(|v| v.access == rp_calendar::Access::Read);
+        session["accounts"][sharer.id.to_string()] = json!({
+            "name": sharer.login,
+            "isPersonal": false,
+            "isReadOnly": read_only,
+            "accountCapabilities": { CALENDARS: calendar_capability(false) },
+        });
+    }
+    session
 }
 
 /// Handles one JMAP API request body.
 pub async fn api(mail: &Mail, account: &Account, request: Value) -> Result<Value, RequestError> {
+    api_with(mail, None, account, request).await
+}
+
+/// Handles one JMAP API request body, with the calendar methods when
+/// `calendars` is given.
+pub async fn api_with(
+    mail: &Mail,
+    calendars: Option<&Calendars>,
+    account: &Account,
+    request: Value,
+) -> Result<Value, RequestError> {
     let request = Request::parse(request)?;
+    let shared = match calendars {
+        Some(calendars) => calendars
+            .sharers(&rp_calendar::Actor { account })
+            .await
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
     let echo_created = request.created_ids.is_some();
     let created = match request.created_ids {
         Some(Value::Object(map)) => map,
@@ -178,6 +275,8 @@ pub async fn api(mail: &Mail, account: &Account, request: Value) -> Result<Value
     let ctx = Ctx {
         mail,
         account,
+        calendars,
+        shared,
         created: std::sync::Mutex::new(created),
     };
     let using = request.using;
@@ -196,7 +295,7 @@ pub async fn api(mail: &Mail, account: &Account, request: Value) -> Result<Value
     }
     let mut response = json!({
         "methodResponses": responses,
-        "sessionState": SESSION_STATE,
+        "sessionState": session_state(mail, calendars, account).await,
     });
     // RFC 8620 §3.4: only when the request sent the map, which then also
     // holds whatever this request created.
@@ -249,6 +348,9 @@ async fn dispatch(
             _ => one(Err(unknown_method(name))),
         };
     }
+    if let Some(answer) = dispatch_calendar(ctx, using, name, &args).await {
+        return one(answer);
+    }
     if !using.mail {
         return one(Err(unknown_method(name)));
     }
@@ -264,6 +366,53 @@ async fn dispatch(
             email::set(ctx, args).await
         }
         "Mailbox/changes" | "Email/changes" | "Email/queryChanges" => cannot_calculate(ctx, args),
+        _ => Err(unknown_method(name)),
+    })
+}
+
+/// The calendar methods (docs/calendar.md section 5), or `None` for any
+/// other method.
+async fn dispatch_calendar(
+    ctx: &Ctx<'_>,
+    using: Using,
+    name: &str,
+    args: &Args,
+) -> Option<MethodResult> {
+    let (needed, family) = match name.split('/').next().unwrap_or("") {
+        "Calendar" | "CalendarEvent" | "ParticipantIdentity" | "CalendarEventNotification" => {
+            (using.calendars, true)
+        }
+        "Principal" => (using.principals, true),
+        "FreeBusy" | "CalendarInvite" => (using.rustpost_calendars, true),
+        _ => (false, false),
+    };
+    if !family {
+        return None;
+    }
+    if !needed || ctx.calendars.is_none() {
+        return Some(Err(unknown_method(name)));
+    }
+    Some(match name {
+        "Calendar/get" => calendar::get(ctx, args).await,
+        "Calendar/set" => calendar::set(ctx, args).await,
+        "CalendarEvent/get" => calendar_event::get(ctx, args).await,
+        "CalendarEvent/query" => calendar_event::query(ctx, args).await,
+        "CalendarEvent/set" => calendar_event::set(ctx, args).await,
+        "Calendar/changes" | "CalendarEvent/changes" | "CalendarEvent/queryChanges" => {
+            ctx.calendar_account(args).and_then(|_| {
+                Err(MethodError::new(
+                    "cannotCalculateChanges",
+                    "changes are not tracked in v1: refetch and compare states",
+                ))
+            })
+        }
+        "ParticipantIdentity/get" => participant_identity::get(ctx, args).await,
+        "ParticipantIdentity/set" => participant_identity::set(ctx, args).await,
+        "Principal/get" => principal::get(ctx, args).await,
+        "Principal/query" => principal::query(ctx, args).await,
+        "FreeBusy/get" => freebusy::get(ctx, args).await,
+        "CalendarInvite/get" => invite::get(ctx, args).await,
+        "CalendarInvite/act" => invite::act(ctx, args).await,
         _ => Err(unknown_method(name)),
     })
 }
@@ -368,6 +517,8 @@ fn is_token(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"!#$&-^_.+".contains(&b))
 }
 
+#[cfg(test)]
+mod calendar_tests;
 #[cfg(test)]
 mod compose_tests;
 #[cfg(test)]

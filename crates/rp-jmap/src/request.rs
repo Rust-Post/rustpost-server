@@ -1,7 +1,10 @@
 //! Request envelope, method errors, argument helpers and result references
 //! (RFC 8620 §3).
 
-use crate::{CORE, MAIL, MAX_CALLS_IN_REQUEST, RequestError, SUBMISSION};
+use crate::{
+    CALENDARS, CORE, MAIL, MAX_CALLS_IN_REQUEST, PRINCIPALS, RUSTPOST_CALENDARS, RequestError,
+    SUBMISSION,
+};
 use rp_mail::{Account, Mail, MailError};
 use serde_json::{Map, Value, json};
 
@@ -19,6 +22,9 @@ pub(crate) struct Using {
     pub core: bool,
     pub mail: bool,
     pub submission: bool,
+    pub calendars: bool,
+    pub principals: bool,
+    pub rustpost_calendars: bool,
 }
 
 pub(crate) struct Request {
@@ -44,11 +50,15 @@ impl Request {
             return Err(not_request("using must be an array of capabilities"));
         };
         let (mut using_core, mut using_mail, mut using_submission) = (false, false, false);
+        let (mut calendars, mut principals, mut rustpost) = (false, false, false);
         for capability in using {
             match capability.as_str() {
                 Some(CORE) => using_core = true,
                 Some(MAIL) => using_mail = true,
                 Some(SUBMISSION) => using_submission = true,
+                Some(CALENDARS) => calendars = true,
+                Some(PRINCIPALS) => principals = true,
+                Some(RUSTPOST_CALENDARS) => rustpost = true,
                 Some(other) => {
                     return Err(RequestError {
                         status: 400,
@@ -99,6 +109,9 @@ impl Request {
                 core: using_core,
                 mail: using_mail,
                 submission: using_submission,
+                calendars,
+                principals,
+                rustpost_calendars: rustpost,
             },
             calls,
             created_ids,
@@ -144,6 +157,11 @@ pub(crate) type MethodResult = Result<Value, MethodError>;
 pub(crate) struct Ctx<'a> {
     pub mail: &'a Mail,
     pub account: &'a Account,
+    /// The calendar domain, when calendars are enabled.
+    pub calendars: Option<&'a rp_calendar::Calendars>,
+    /// Accounts that share calendars with this user: they answer only the
+    /// calendar methods (docs/calendar.md section 5.1).
+    pub shared: Vec<Account>,
     /// Creation id to the id of what it created, for `#creationId`
     /// references (RFC 8620 §5.3). Never locked across an await.
     pub created: std::sync::Mutex<Map<String, Value>>,
@@ -171,12 +189,48 @@ impl Ctx<'_> {
     pub fn check_account(&self, args: &Args) -> Result<(), MethodError> {
         match args.get("accountId") {
             Some(Value::String(id)) if *id == self.account.id.to_string() => Ok(()),
+            Some(Value::String(id)) if self.shared.iter().any(|a| a.id.to_string() == *id) => {
+                Err(MethodError::new(
+                    "accountNotSupportedByMethod",
+                    "this account only answers calendar methods",
+                ))
+            }
             Some(Value::String(_)) => Err(MethodError::new(
                 "accountNotFound",
                 "no such account for this user",
             )),
             _ => Err(MethodError::invalid("accountId is required")),
         }
+    }
+}
+
+impl Ctx<'_> {
+    /// The account a calendar method works on: the user's own or one that
+    /// shares calendars with them.
+    pub fn calendar_account(&self, args: &Args) -> Result<&Account, MethodError> {
+        match args.get("accountId") {
+            Some(Value::String(id)) if *id == self.account.id.to_string() => Ok(self.account),
+            Some(Value::String(id)) => self
+                .shared
+                .iter()
+                .find(|a| a.id.to_string() == *id)
+                .ok_or_else(|| {
+                    MethodError::new("accountNotFound", "no such account for this user")
+                }),
+            _ => Err(MethodError::invalid("accountId is required")),
+        }
+    }
+
+    pub fn actor(&self) -> rp_calendar::Actor<'_> {
+        rp_calendar::Actor {
+            account: self.account,
+        }
+    }
+
+    pub fn calendars(&self) -> &rp_calendar::Calendars {
+        // Calendar methods are only dispatched when calendars exist.
+        self.calendars
+            .expect("calendar methods need the calendar domain")
     }
 }
 

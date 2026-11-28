@@ -7,6 +7,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+rp-calendar.workspace = true
+rp-ical.workspace = true
 rp-core.workspace = true
 rp-mail.workspace = true
 rp-mime.workspace = true

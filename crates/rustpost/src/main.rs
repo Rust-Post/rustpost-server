@@ -265,8 +265,26 @@ fn queue_config(config: &Config) -> anyhow::Result<rp_queue::Config> {
         .hostname
         .clone()
         .unwrap_or_else(|| config.hostname.clone());
-    let resolver = rp_queue::HickoryResolver::from_system().context("reading DNS settings")?;
+    let resolver = if outbound.nameservers.is_empty() {
+        rp_queue::HickoryResolver::from_system().context("reading DNS settings")?
+    } else {
+        let servers = outbound
+            .nameservers
+            .iter()
+            .map(|server| {
+                server
+                    .parse::<std::net::SocketAddr>()
+                    .with_context(|| format!("[outbound] nameservers: {server} is not ip:port"))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        rp_queue::HickoryResolver::with_nameservers(&servers)?
+    };
     let mut queue = rp_queue::Config::new(hostname, Arc::new(resolver));
+    // Local delivery's Authentication-Results carry the name inbound SMTP
+    // uses, which is what the iMIP trust checks read.
+    queue.authserv_id = config.hostname.clone();
+    queue.smtp_port = outbound.smtp_port;
+    queue.allow_loopback = outbound.allow_loopback;
     for relay in &outbound.smarthosts {
         let credentials = match (&relay.username, &relay.password) {
             (Some(username), Some(password)) => Some(rp_queue::Credentials {
@@ -350,7 +368,9 @@ async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<
                 default_time_zone: config.calendar.default_time_zone.clone(),
             },
         )
-        .map_err(|error| anyhow::anyhow!("[calendar] default_time_zone: {error}"))?;
+        .map_err(|error| anyhow::anyhow!("[calendar] default_time_zone: {error}"))?
+        .with_planner(Arc::new(rp_calendar::sched::SchedulingPlanner))
+        .with_authserv_id(&config.hostname);
         tracing::info!(tzdb = %rp_ical::tz::tzdb_version(), "calendars enabled");
         Some(calendars)
     } else {

@@ -166,6 +166,11 @@ impl App {
         })
     }
 
+    /// The calendar domain, when calendars are enabled.
+    pub fn calendars(&self) -> Option<&rp_calendar::Calendars> {
+        self.inner.dav.as_ref().map(rp_dav::Dav::calendars)
+    }
+
     pub fn cookie_name(&self) -> &'static str {
         if self.inner.secure {
             "__Host-rp_session"
