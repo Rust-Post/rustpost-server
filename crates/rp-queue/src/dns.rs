@@ -3,9 +3,11 @@
 
 use async_trait::async_trait;
 use hickory_resolver::TokioResolver;
+use hickory_resolver::config::{ConnectionConfig, NameServerConfig, ResolverConfig};
+use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::proto::rr::RData;
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MxAnswer {
@@ -33,6 +35,26 @@ pub struct HickoryResolver(TokioResolver);
 impl HickoryResolver {
     pub fn from_system() -> anyhow::Result<Self> {
         Ok(Self(TokioResolver::builder_tokio()?.build()?))
+    }
+
+    /// Asks only these servers (UDP, then TCP), for closed networks and
+    /// tests.
+    pub fn with_nameservers(servers: &[SocketAddr]) -> anyhow::Result<Self> {
+        let servers = servers
+            .iter()
+            .map(|server| {
+                let mut udp = ConnectionConfig::udp();
+                udp.port = server.port();
+                let mut tcp = ConnectionConfig::tcp();
+                tcp.port = server.port();
+                NameServerConfig::new(server.ip(), true, vec![udp, tcp])
+            })
+            .collect();
+        let config = ResolverConfig::from_parts(None, Vec::new(), servers);
+        let provider = TokioRuntimeProvider::default();
+        Ok(Self(
+            TokioResolver::builder_with_config(config, provider).build()?,
+        ))
     }
 }
 
@@ -117,5 +139,43 @@ impl Resolve for StaticResolver {
 
     async fn ips(&self, host: &str) -> Result<Vec<IpAddr>, String> {
         Ok(self.hosts.get(&key(host)).cloned().unwrap_or_default())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A one-shot name server that answers every query with one MX.
+    async fn answer_once(socket: tokio::net::UdpSocket) {
+        let mut query = [0u8; 512];
+        let (len, peer) = socket.recv_from(&mut query).await.unwrap();
+        let query = &query[..len];
+        let mut at = 12;
+        while query[at] != 0 {
+            at += usize::from(query[at]) + 1;
+        }
+        let question = &query[12..at + 5];
+        let mut answer = query[..2].to_vec();
+        answer.extend_from_slice(&[0x85, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
+        answer.extend_from_slice(question);
+        let exchange = b"\x02mx\x07partner\x04test\x00";
+        answer.extend_from_slice(&[0xc0, 0x0c, 0, 15, 0, 1, 0, 0, 0, 60]);
+        answer.extend_from_slice(&u16::try_from(2 + exchange.len()).unwrap().to_be_bytes());
+        answer.extend_from_slice(&[0, 10]);
+        answer.extend_from_slice(exchange);
+        socket.send_to(&answer, peer).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn asks_the_configured_name_servers() {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server = socket.local_addr().unwrap();
+        tokio::spawn(answer_once(socket));
+        let resolver = HickoryResolver::with_nameservers(&[server]).unwrap();
+        assert_eq!(
+            resolver.mx("partner.test").await.unwrap(),
+            MxAnswer::Records(vec![(10, "mx.partner.test.".into())])
+        );
     }
 }

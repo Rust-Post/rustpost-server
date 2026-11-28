@@ -60,6 +60,9 @@ pub struct Smarthost {
 pub struct Config {
     /// Our name in EHLO and in DSNs.
     pub hostname: String,
+    /// The authserv-id of the `Authentication-Results` field local delivery
+    /// adds: the server's hostname, which inbound SMTP uses too.
+    pub authserv_id: String,
     pub smarthosts: Vec<Smarthost>,
     pub resolver: Arc<dyn Resolve>,
     /// Per destination domain; MTA-STS and DANE plug in here.
@@ -94,8 +97,10 @@ pub struct Config {
 
 impl Config {
     pub fn new(hostname: impl Into<String>, resolver: Arc<dyn Resolve>) -> Self {
+        let hostname = hostname.into();
         Self {
-            hostname: hostname.into(),
+            authserv_id: hostname.clone(),
+            hostname,
             smarthosts: Vec::new(),
             resolver,
             tls_policy: Arc::new(OpportunisticForAll),
@@ -532,8 +537,19 @@ impl Queue {
         rcpts: &[String],
         raw: &[u8],
     ) -> Vec<Outcome> {
-        let mut copy = format!("Return-Path: <{}>\r\n", message.mail_from).into_bytes();
-        copy.extend_from_slice(raw);
+        // Local mail never passes inbound SMTP, so this is where it gets
+        // the Authentication-Results field that says who sent it: the
+        // envelope sender is an address of the submitting account
+        // (`Mail::submit` checks). Fields that claim to come from us were
+        // forged by the sender; they go first (docs/calendar.md 6.6).
+        let host = &self.config.authserv_id;
+        let (raw, _) = rp_antispam::strip_forged_results(raw, host);
+        let mut copy = format!(
+            "Return-Path: <{0}>\r\nAuthentication-Results: {host}; auth=pass smtp.mailfrom={0}\r\n",
+            message.mail_from
+        )
+        .into_bytes();
+        copy.extend_from_slice(&raw);
         let copy = Arc::new(copy);
         let mut delivered = Vec::new();
         let mut outcomes = Vec::with_capacity(rcpts.len());

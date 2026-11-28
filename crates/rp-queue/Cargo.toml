@@ -11,6 +11,7 @@ anyhow.workspace = true
 async-trait.workspace = true
 base64.workspace = true
 hickory-resolver.workspace = true
+rp-antispam.workspace = true
 rp-core.workspace = true
 rp-mail.workspace = true
 rp-smtp-wire.workspace = true
@@ -26,6 +27,7 @@ webpki-roots.workspace = true
 [dev-dependencies]
 rcgen.workspace = true
 rp-blob.workspace = true
+rp-mime.workspace = true
 rp-net.workspace = true
 rp-store-postgres = { workspace = true, features = ["test-support"] }
 serde_json.workspace = true

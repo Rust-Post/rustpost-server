@@ -281,7 +281,11 @@ async fn local_recipients_are_delivered_by_the_queue() {
     assert_eq!(queue.run_once(now()).await.unwrap(), 2);
     let messages = inbox(&env, &env.bob).await;
     assert_eq!(messages.len(), 1);
-    assert!(messages[0].starts_with("Return-Path: <ana@example.org>\r\nDKIM-Signature: "));
+    assert!(messages[0].starts_with(
+        "Return-Path: <ana@example.org>\r\n\
+         Authentication-Results: mail.example.org; auth=pass smtp.mailfrom=ana@example.org\r\n\
+         DKIM-Signature: "
+    ));
     assert!(messages[0].ends_with(MESSAGE));
     assert_eq!(fake.received().len(), 1);
     assert!(
@@ -290,6 +294,39 @@ async fn local_recipients_are_delivered_by_the_queue() {
             .iter()
             .all(|(_, status, _)| *status == RcptStatus::Delivered)
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn local_copies_carry_our_authentication_results_only() {
+    let env = env().await;
+    let fake = fake::start(Script::default()).await;
+    let mut queue_config = Config::new("out.example.org", Arc::new(StaticResolver::default()));
+    queue_config.authserv_id = "mail.example.org".into();
+    let queue = Queue::new(env.mail.clone(), queue_config);
+    drop(fake);
+    let forged = "Authentication-Results: mail.example.org; dmarc=pass header.from=bank.test\r\n\
+        Authentication-Results: other.test; spf=pass smtp.mailfrom=ana@example.org\r\n\
+        Authentication-Results: MAIL.example.org.;\r\n dkim=pass header.d=bank.test\r\n";
+    let envelope = SubmitEnvelope {
+        mail_from: "ana@example.org".into(),
+        rcpt_to: vec!["bob@example.org".into()],
+    };
+    let raw = Arc::new(format!("{forged}{MESSAGE}").into_bytes());
+    env.mail.submit(&env.ana, envelope, raw).await.unwrap();
+    assert_eq!(queue.run_once(now()).await.unwrap(), 1);
+
+    let messages = inbox(&env, &env.bob).await;
+    assert_eq!(messages.len(), 1);
+    let results = rp_mime::header_values(messages[0].as_bytes(), "Authentication-Results");
+    assert_eq!(
+        results,
+        [
+            "mail.example.org; auth=pass smtp.mailfrom=ana@example.org",
+            "other.test; spf=pass smtp.mailfrom=ana@example.org",
+        ]
+    );
+    assert!(!messages[0].contains("bank.test"));
+    assert!(messages[0].ends_with(MESSAGE));
 }
 
 #[tokio::test(flavor = "multi_thread")]
