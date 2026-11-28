@@ -522,4 +522,6 @@ mod calendar_tests;
 #[cfg(test)]
 mod compose_tests;
 #[cfg(test)]
+mod sieve_tests;
+#[cfg(test)]
 mod tests;

@@ -4,8 +4,11 @@
 //! [`parse`] produces [`MessageMeta`], the cached form of a message that both
 //! IMAP and JMAP read without touching the blob.
 
+mod as_text;
 mod build;
 mod decode;
+
+pub use as_text::header_as_text;
 
 pub use build::{
     Attachment, Body, Mailbox, Message, build, date_rfc5322, parse_rfc3339, remove_header,
