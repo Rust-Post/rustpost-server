@@ -1464,8 +1464,8 @@ Every method below needs `https://rustpost.org/ns/jmap/crypto` in `using`
 (except `Email/import`, which needs `urn:ietf:params:jmap:mail`, and the
 `security` property, which needs both).
 
-**Ids.** Own key `Y<n>`, peer key `Z<n>`, settings `singleton`. Opaque to
-the webmail.
+**Ids.** Own key `W<n>`, peer key `Z<n>`, settings `singleton`. Opaque to
+the webmail. (`Y` is taken by contact photo blobs and `G` by directory cards, see `docs/contacts.md` §5.)
 
 **Refreshing.** `CryptoKey/changes`, `PeerKey/changes` and
 `CryptoSettings/changes` answer `cannotCalculateChanges`; the webmail
@@ -1555,7 +1555,7 @@ but `secretKey`.
      "publicKey": "-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmDMEZ0…\n-----END PGP PUBLIC KEY BLOCK-----\n",
      "secretKey": "lFgEZ0…", "isDefault": true, "publish": true } } }, "0"]]
 → [["CryptoKey/set", { "accountId": "0193a…", "oldState": "4410", "newState": "4411",
-   "created": { "k1": { "id": "Y4411", "fingerprint": "8F3A1C0E5B7D9F21A4C6E8B0D2F4A6C8E0B2D4F6",
+   "created": { "k1": { "id": "W4411", "fingerprint": "8F3A1C0E5B7D9F21A4C6E8B0D2F4A6C8E0B2D4F6",
      "hasSecretKeyOnServer": true, "addresses": ["ana@example.org", "sales@example.org"],
      "userIds": ["Ana García <ana@example.org>", "Ana García <sales@example.org>"],
      "algorithm": "ed25519+cv25519", "version": 4,
@@ -2364,7 +2364,7 @@ fixture CA (`allow_private_fetch`, `fetch_roots`).
   `security` property and the `preview`/`hasAttachment` rules (`email.rs`,
   `body.rs`), new modules `crypto_key.rs`, `peer_key.rs`,
   `key_lookup.rs`, `crypto_settings.rs`, `pki.rs`, `crypto_trust.rs`; the
-  capability, session and dispatch changes; ids `Y`/`Z` in `ids.rs`.
+  capability, session and dispatch changes; ids `W`/`Z` in `ids.rs`.
   `rp-http` passes `Crypto` to `rp_jmap` like `Calendars`.
 - `rp-http`: the CSP changes of section 8.6 (`files.rs`) and the
   `/assets/*.js` Worker policy header.
