@@ -38,6 +38,7 @@ What works today:
 
 The next steps are IDLE, CONDSTORE/QRESYNC, COPY/MOVE and folder management.
 The full design and roadmap are in [docs/plan.md](docs/plan.md).
+Contacts and the global address list are designed in [docs/contacts.md](docs/contacts.md).
 
 Changed: SQLite support was removed; PostgreSQL is the only database.
 
