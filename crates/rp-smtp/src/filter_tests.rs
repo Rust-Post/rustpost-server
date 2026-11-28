@@ -4,7 +4,6 @@
 use super::*;
 use rp_antispam::{DnsblAction, Resolver, StaticDns};
 use rp_blob::FsBlobStore;
-use rp_store_sqlite::SqliteStore;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::TcpStream;
 
@@ -40,7 +39,7 @@ fn zone() -> StaticDns {
 
 async fn server(dns: StaticDns, configure: impl FnOnce(&mut rp_antispam::Config)) -> Server {
     let dir = tempfile::tempdir().unwrap();
-    let store = SqliteStore::open(&dir.path().join("t.db")).await.unwrap();
+    let store = rp_store_postgres::testing::store().await;
     let blobs = FsBlobStore::new(dir.path().join("blobs"));
     let mail = Mail::new(Arc::new(store), Arc::new(blobs));
     let org = mail.create_org("o").await.unwrap();

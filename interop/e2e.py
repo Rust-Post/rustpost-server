@@ -15,12 +15,19 @@ reach the running server without a restart, a listed client is refused, and
 a blocklist that answers 127.255.255.254 is reported as refusing us and
 lists nobody.
 
+The server runs on PostgreSQL. Give the URL of a database the test may use
+with --postgres or RUSTPOST_E2E_POSTGRES_URL; each run creates a schema of
+its own there and drops it at the end, so runs never see each other's data.
+
 Usage: interop/e2e.py path/to/rustpost [--postgres URL]
 Standard library only, plus the `openssl` command for a throwaway certificate.
 """
 
 import argparse
+import base64
 import email
+import hashlib
+import hmac
 import http.client
 import imaplib
 import json
@@ -36,6 +43,8 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
+import uuid
 from pathlib import Path
 
 DOMAIN = "example.test"
@@ -127,6 +136,134 @@ class NameServer(threading.Thread):
         return header + question + records
 
 
+class Postgres:
+    """Just enough of the PostgreSQL protocol to run plain statements: the
+    simple query protocol, with trust, password, MD5 or SCRAM-SHA-256
+    authentication and no TLS (the database is expected on this machine or
+    a private network)."""
+
+    def __init__(self, url):
+        parts = urllib.parse.urlsplit(url)
+        if parts.scheme not in ("postgres", "postgresql"):
+            raise ValueError(f"not a PostgreSQL URL: {url}")
+        self.user = urllib.parse.unquote(parts.username or os.environ.get("USER", ""))
+        self.password = urllib.parse.unquote(parts.password or os.environ.get("PGPASSWORD", ""))
+        database = urllib.parse.unquote(parts.path.lstrip("/")) or self.user
+        self.sock = socket.create_connection((parts.hostname or "localhost", parts.port or 5432), 10)
+        params = b"".join(
+            key.encode() + b"\0" + value.encode() + b"\0"
+            for key, value in (("user", self.user), ("database", database))
+        ) + b"\0"
+        body = struct.pack("!I", 196608) + params
+        self.sock.sendall(struct.pack("!I", len(body) + 4) + body)
+        self._authenticate()
+        self._until_ready()
+
+    def _send(self, kind, body):
+        self.sock.sendall(kind + struct.pack("!I", len(body) + 4) + body)
+
+    def _read_exact(self, n):
+        data = b""
+        while len(data) < n:
+            chunk = self.sock.recv(n - len(data))
+            if not chunk:
+                raise ConnectionError("PostgreSQL closed the connection")
+            data += chunk
+        return data
+
+    def _receive(self):
+        kind = self._read_exact(1)
+        (length,) = struct.unpack("!I", self._read_exact(4))
+        body = self._read_exact(length - 4)
+        if kind == b"E":
+            fields = dict((f[:1], f[1:].decode(errors="replace")) for f in body.split(b"\0") if f)
+            raise RuntimeError(f"PostgreSQL: {fields.get(b'M', body)}")
+        return kind, body
+
+    def _authenticate(self):
+        while True:
+            kind, body = self._receive()
+            if kind != b"R":
+                raise RuntimeError(f"unexpected PostgreSQL message {kind!r} during login")
+            (code,) = struct.unpack("!I", body[:4])
+            if code == 0:
+                return
+            if code == 3:
+                self._send(b"p", self.password.encode() + b"\0")
+            elif code == 5:
+                inner = hashlib.md5(self.password.encode() + self.user.encode()).hexdigest()
+                outer = hashlib.md5(inner.encode() + body[4:8]).hexdigest()
+                self._send(b"p", b"md5" + outer.encode() + b"\0")
+            elif code == 10:
+                self._scram(body[4:])
+            else:
+                raise RuntimeError(f"unsupported PostgreSQL authentication {code}")
+
+    def _scram(self, mechanisms):
+        if b"SCRAM-SHA-256" not in mechanisms.split(b"\0"):
+            raise RuntimeError("PostgreSQL offers no SCRAM-SHA-256")
+        nonce = base64.b64encode(os.urandom(18)).decode()
+        first_bare = f"n=,r={nonce}"
+        first = ("n,," + first_bare).encode()
+        self._send(b"p", b"SCRAM-SHA-256\0" + struct.pack("!I", len(first)) + first)
+        kind, body = self._receive()
+        server_first = body[4:].decode()
+        fields = dict(item.split("=", 1) for item in server_first.split(","))
+        if not fields["r"].startswith(nonce):
+            raise RuntimeError("PostgreSQL SCRAM nonce mismatch")
+        salted = hashlib.pbkdf2_hmac(
+            "sha256", self.password.encode(), base64.b64decode(fields["s"]), int(fields["i"])
+        )
+        client_key = hmac.digest(salted, b"Client Key", "sha256")
+        without_proof = f"c=biws,r={fields['r']}"
+        auth = f"{first_bare},{server_first},{without_proof}".encode()
+        signature = hmac.digest(hashlib.sha256(client_key).digest(), auth, "sha256")
+        proof = bytes(a ^ b for a, b in zip(client_key, signature))
+        self._send(b"p", f"{without_proof},p={base64.b64encode(proof).decode()}".encode())
+        kind, body = self._receive()
+        server_key = hmac.digest(salted, b"Server Key", "sha256")
+        expected = base64.b64encode(hmac.digest(server_key, auth, "sha256")).decode()
+        if body[4:].decode() != f"v={expected}":
+            raise RuntimeError("PostgreSQL server signature mismatch")
+
+    def _until_ready(self):
+        while self._receive()[0] != b"Z":
+            pass
+
+    def execute(self, sql):
+        self._send(b"Q", sql.encode() + b"\0")
+        self._until_ready()
+
+    def close(self):
+        try:
+            self._send(b"X", b"")
+        finally:
+            self.sock.close()
+
+
+class Schema:
+    """A schema of this run's own in the given database. The server gets a
+    URL that puts it first on the search path, so every table it creates
+    lands there."""
+
+    def __init__(self, url):
+        self.url = url
+        self.name = f"rp_e2e_{int(time.time())}_{uuid.uuid4().hex}"
+        self._run(f"CREATE SCHEMA {self.name}")
+        options = urllib.parse.quote(f"-c search_path={self.name}")
+        self.server_url = f"{url}{'&' if '?' in url else '?'}options={options}"
+
+    def _run(self, sql):
+        db = Postgres(self.url)
+        try:
+            db.execute(sql)
+        finally:
+            db.close()
+
+    def drop(self):
+        self._run(f"DROP SCHEMA IF EXISTS {self.name} CASCADE")
+
+
 class Server:
     def __init__(self, binary, workdir, postgres):
         self.dns = NameServer()
@@ -149,14 +286,10 @@ class Server:
              "-keyout", key, "-out", cert, "-days", "1", "-subj", "/CN=localhost"],
             check=True, capture_output=True,
         )
-        if postgres:
-            store = f'kind = "postgres"\nurl = "{postgres}"'
-        else:
-            store = f'kind = "sqlite"\npath = "{self.workdir}/rustpost.db"'
         self.config.write_text(f"""
 hostname = "mail.{DOMAIN}"
 [store]
-{store}
+url = "{postgres}"
 [blobs]
 path = "{self.workdir}/blobs"
 [tls]
@@ -1000,41 +1133,54 @@ def test_kill9(server, rounds, senders):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("binary")
-    parser.add_argument("--postgres")
+    parser.add_argument(
+        "--postgres", default=os.environ.get("RUSTPOST_E2E_POSTGRES_URL"),
+        help="database URL (default: RUSTPOST_E2E_POSTGRES_URL)",
+    )
     parser.add_argument("--rounds", type=int, default=5)
     parser.add_argument("--senders", type=int, default=4)
     args = parser.parse_args()
+    if not args.postgres:
+        parser.error(
+            "needs PostgreSQL: pass --postgres URL or set RUSTPOST_E2E_POSTGRES_URL "
+            "to a database the test may use (it creates and drops a schema there)"
+        )
 
-    with tempfile.TemporaryDirectory() as workdir:
-        server = Server(os.path.abspath(args.binary), workdir, args.postgres)
-        try:
-            server.admin("domain", "add", DOMAIN)
-            server.admin("user", "add", USER, env={"RUSTPOST_PASSWORD": PASSWORD})
-            server.admin("user", "add", BOB, env={"RUSTPOST_PASSWORD": PASSWORD})
-            server.admin("user", "add", ADMIN, env={"RUSTPOST_PASSWORD": PASSWORD})
-            server.admin("admin", "grant", ADMIN)
-            server.start()
-            test_round_trip(server)
-            test_inbound_protection(server)
-            test_starttls(server)
-            test_bad_password(server)
-            test_webmail_api(server)
-            test_submission(server)
+    schema = Schema(args.postgres)
+    print(f"PostgreSQL schema {schema.name}")
+    try:
+        with tempfile.TemporaryDirectory() as workdir:
+            server = Server(os.path.abspath(args.binary), workdir, schema.server_url)
+            try:
+                server.admin("domain", "add", DOMAIN)
+                server.admin("user", "add", USER, env={"RUSTPOST_PASSWORD": PASSWORD})
+                server.admin("user", "add", BOB, env={"RUSTPOST_PASSWORD": PASSWORD})
+                server.admin("user", "add", ADMIN, env={"RUSTPOST_PASSWORD": PASSWORD})
+                server.admin("admin", "grant", ADMIN)
+                server.start()
+                test_round_trip(server)
+                test_inbound_protection(server)
+                test_starttls(server)
+                test_bad_password(server)
+                test_webmail_api(server)
+                test_submission(server)
 
 
-            test_organize(server)
-            test_admin_api(server)
-            test_antispam_admin(server)
-            test_tracking(server)
-            test_restart_keeps_data(server)
-            test_kill9(server, args.rounds, args.senders)
-        except Exception:
-            log = Path(workdir) / "server.log"
-            if log.exists():
-                print(log.read_text()[-2000:], file=sys.stderr)
-            raise
-        finally:
-            server.stop()
+                test_organize(server)
+                test_admin_api(server)
+                test_antispam_admin(server)
+                test_tracking(server)
+                test_restart_keeps_data(server)
+                test_kill9(server, args.rounds, args.senders)
+            except Exception:
+                log = Path(workdir) / "server.log"
+                if log.exists():
+                    print(log.read_text()[-2000:], file=sys.stderr)
+                raise
+            finally:
+                server.stop()
+    finally:
+        schema.drop()
     print("e2e passed")
 
 

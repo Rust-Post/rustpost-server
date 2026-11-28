@@ -22,8 +22,9 @@ jobs:
           --health-cmd pg_isready --health-interval 5s
           --health-timeout 5s --health-retries 10
     env:
-      PGPASSWORD: rustpost
+      # Tests and the end-to-end run each work in schemas of their own here.
       RUSTPOST_TEST_POSTGRES_URL: postgres://postgres:rustpost@localhost:5432/rustpost_test
+      RUSTPOST_E2E_POSTGRES_URL: postgres://postgres:rustpost@localhost:5432/rustpost_test
     steps:
       - uses: actions/checkout@v4
       - run: rustup show
@@ -31,13 +32,8 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace --no-fail-fast
       - run: cargo build -p rustpost
-      - name: End to end on SQLite
+      - name: End to end
         run: python3 -I interop/e2e.py target/debug/rustpost
-      - name: End to end on PostgreSQL
-        run: |
-          psql -h localhost -U postgres -c 'CREATE DATABASE rustpost_e2e'
-          python3 -I interop/e2e.py target/debug/rustpost \
-            --postgres postgres://postgres:rustpost@localhost:5432/rustpost_e2e
 
   policy:
     runs-on: ubuntu-latest

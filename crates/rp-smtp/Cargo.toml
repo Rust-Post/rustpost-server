@@ -27,7 +27,7 @@ workspace = true
 rcgen.workspace = true
 rp-blob.workspace = true
 rp-store.workspace = true
-rp-store-sqlite.workspace = true
+rp-store-postgres = { workspace = true, features = ["test-support"] }
 rustls.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

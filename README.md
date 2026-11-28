@@ -25,8 +25,8 @@ What works today:
   the admin console without a restart
 - IMAP with TLS and STARTTLS: login, mailbox listing, fetch, flags, search on
   flags, APPEND and expunge
-- Storage on SQLite or PostgreSQL, with one change-tracking model shared by
-  both
+- Metadata in PostgreSQL and message bodies on the filesystem, with one
+  change-tracking model behind IMAP and JMAP
 - A message is acknowledged only after it is durable
 - A message trace for administrators: what happened to every message that
   came in or went out, searchable from the admin console, and the server's
@@ -35,12 +35,19 @@ What works today:
 The next steps are IDLE, CONDSTORE/QRESYNC, COPY/MOVE and folder management.
 The full design and roadmap are in [docs/plan.md](docs/plan.md).
 
+Changed: SQLite support was removed; PostgreSQL is the only database.
+
 ## Try it
 
-You need Rust; `rust-toolchain.toml` selects the right version.
+With Docker, `deploy/compose.yaml` runs the server and its PostgreSQL
+together; the comments at its top list the files to put in place.
+
+To build it yourself you need Rust (`rust-toolchain.toml` selects the right
+version) and a PostgreSQL database the server may create tables in.
 
 ```sh
-cp deploy/rustpost.example.toml rustpost.toml   # then edit paths and hostname
+cp deploy/rustpost.example.toml rustpost.toml   # then edit [store] url, paths and hostname
+export PGPASSWORD='the-database-password'       # if the url has none
 cargo build --release
 ./target/release/rustpost domain add example.org
 RUSTPOST_PASSWORD='choose-one' ./target/release/rustpost user add ana@example.org
@@ -54,10 +61,16 @@ section.
 
 | Check | Command |
 |---|---|
-| Rust tests | `cargo test --workspace` |
-| End-to-end, including `kill -9` | `cargo build -p rustpost && python3 -I interop/e2e.py target/debug/rustpost` |
-| PostgreSQL tests | Set `RUSTPOST_TEST_POSTGRES_URL` to a disposable database |
+| Rust tests | `RUSTPOST_TEST_POSTGRES_URL=postgres://user:password@localhost/rustpost_test cargo test --workspace` |
+| End-to-end, including `kill -9` | `cargo build -p rustpost && python3 -I interop/e2e.py target/debug/rustpost --postgres postgres://user:password@localhost/rustpost_test` |
+| Both, on Linux, with only Docker | `scripts/docker-test.sh` |
 | Dependency policy | `cargo deny check` |
+
+The tests need a PostgreSQL database they may use. Each test, and each
+end-to-end run, creates a schema of its own there and drops it when done, so
+they run in parallel and leave nothing behind. Without
+`RUSTPOST_TEST_POSTGRES_URL` the tests that need the database fail with a
+message saying so; they never skip.
 
 The webmail and admin panel live in a separate repository, `rustpost-web`.
 

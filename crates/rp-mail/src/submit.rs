@@ -240,7 +240,6 @@ mod tests {
 
     use crate::{MemoryRateLimiter, OutboundPolicy, RcptStatus};
     use rp_blob::FsBlobStore;
-    use rp_store_sqlite::SqliteStore;
     use std::time::Duration;
 
     struct Env {
@@ -252,7 +251,7 @@ mod tests {
 
     async fn env(policy: OutboundPolicy) -> Env {
         let dir = tempfile::tempdir().unwrap();
-        let store = SqliteStore::open(&dir.path().join("t.db")).await.unwrap();
+        let store = rp_store_postgres::testing::store().await;
         let blobs = FsBlobStore::new(dir.path().join("blobs"));
         let mail = Mail::new(Arc::new(store), Arc::new(blobs)).with_outbound_policy(policy);
         let org = mail.create_org("o").await.unwrap();

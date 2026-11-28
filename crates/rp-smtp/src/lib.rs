@@ -978,7 +978,6 @@ mod trace_tests;
 mod tests {
     use super::*;
     use rp_blob::FsBlobStore;
-    use rp_store_sqlite::SqliteStore;
     use tokio::io::{AsyncBufReadExt, BufReader};
     use tokio::net::TcpStream;
 
@@ -992,7 +991,7 @@ mod tests {
 
     async fn server(max_size: usize) -> Server {
         let dir = tempfile::tempdir().unwrap();
-        let store = SqliteStore::open(&dir.path().join("t.db")).await.unwrap();
+        let store = rp_store_postgres::testing::store().await;
         let blobs = FsBlobStore::new(dir.path().join("blobs"));
         let mail = Mail::new(Arc::new(store), Arc::new(blobs));
         let org = mail.create_org("o").await.unwrap();

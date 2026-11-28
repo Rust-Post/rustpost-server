@@ -3,7 +3,6 @@
 use super::*;
 use rp_blob::FsBlobStore;
 use rp_mail::{MemoryRateLimiter, OutboundPolicy, RcptStatus};
-use rp_store_sqlite::SqliteStore;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -56,7 +55,7 @@ async fn server_filtered(
     filter: Option<Arc<Filter>>,
 ) -> Server {
     let dir = tempfile::tempdir().unwrap();
-    let store = SqliteStore::open(&dir.path().join("t.db")).await.unwrap();
+    let store = rp_store_postgres::testing::store().await;
     let blobs = FsBlobStore::new(dir.path().join("blobs"));
     let mail = Mail::new(Arc::new(store), Arc::new(blobs)).with_outbound_policy(policy);
     let org = mail.create_org("o").await.unwrap();

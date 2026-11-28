@@ -9,7 +9,6 @@ use rp_blob::FsBlobStore;
 use rp_mail::admin::{Grant, NewUser};
 use rp_mail::trace::{AttemptResult, AttemptTrace, InboundOutcome, InboundTrace, TraceClient};
 use rp_mail::{Mail, SubmitEnvelope, SubmitOrigin};
-use rp_store_sqlite::SqliteStore;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tempfile::TempDir;
@@ -30,7 +29,7 @@ struct Env {
 /// `otto` (domain_admin of other.org) and `ana` (no role).
 async fn env() -> Env {
     let dir = tempfile::tempdir().unwrap();
-    let store = SqliteStore::open(&dir.path().join("t.db")).await.unwrap();
+    let store = rp_store_postgres::testing::store().await;
     let blobs = FsBlobStore::new(dir.path().join("blobs"));
     let mail = Mail::new(Arc::new(store), Arc::new(blobs));
     mail.create_domain("example.org").await.unwrap();

@@ -12,11 +12,11 @@ rp-core.workspace = true
 rp-store.workspace = true
 sqlx = { workspace = true, features = ["postgres", "tls-rustls-aws-lc-rs"] }
 tokio.workspace = true
-tracing.workspace = true
 uuid.workspace = true
 
-[dev-dependencies]
-tempfile.workspace = true
+[features]
+# `testing`: disposable stores for the tests of other crates.
+test-support = []
 
 [lints]
 workspace = true

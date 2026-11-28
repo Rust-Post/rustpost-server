@@ -1,7 +1,6 @@
 use super::*;
 use rp_blob::{BlobStore, FsBlobStore};
 use rp_store::Store;
-use rp_store_sqlite::SqliteStore;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::TcpStream;
 
@@ -35,8 +34,7 @@ async fn start(plaintext: bool) -> Server {
 
 async fn start_with(plaintext: bool, configure: impl FnOnce(&mut Config)) -> Server {
     let dir = tempfile::tempdir().unwrap();
-    let store: Arc<dyn Store> =
-        Arc::new(SqliteStore::open(&dir.path().join("t.db")).await.unwrap());
+    let store: Arc<dyn Store> = Arc::new(rp_store_postgres::testing::store().await);
     let blobs: Arc<dyn BlobStore> = Arc::new(FsBlobStore::new(dir.path().join("blobs")));
     let mail = Mail::new(store.clone(), blobs.clone());
     let org = mail.create_org("o").await.unwrap();

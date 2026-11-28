@@ -1,0 +1,161 @@
+//! Disposable stores for tests, in the database that
+//! `RUSTPOST_TEST_POSTGRES_URL` names.
+//!
+//! Every store gets a schema of its own and runs its migrations there, so
+//! tests run in parallel without seeing each other's rows. The schema is
+//! dropped with the store. A test process that is killed leaves its schemas
+//! behind; the next run drops them once they are an hour old.
+//!
+//! Without the variable, [`store`] panics with a message that says how to
+//! set it. Tests that need a database fail rather than skip, so a run
+//! without one never looks like a run that passed.
+
+use crate::PostgresStore;
+use sqlx::postgres::PgConnectOptions;
+use sqlx::{AssertSqlSafe, ConnectOptions, Connection, Row};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// The environment variable with the URL of a database tests may use.
+pub const URL_VAR: &str = "RUSTPOST_TEST_POSTGRES_URL";
+
+const PREFIX: &str = "rp_test_";
+/// A schema this old belongs to a test process that died.
+const STALE: Duration = Duration::from_secs(3600);
+/// Enough for the concurrency checks to interleave, small enough that a
+/// parallel run stays well under the server's connection limit.
+const MAX_CONNECTIONS: u32 = 3;
+
+static SWEPT: AtomicBool = AtomicBool::new(false);
+
+/// The parsed `RUSTPOST_TEST_POSTGRES_URL`. Panics if it is missing or
+/// malformed.
+pub fn base_options() -> PgConnectOptions {
+    let Ok(url) = std::env::var(URL_VAR) else {
+        panic!(
+            "{URL_VAR} is not set. This test needs PostgreSQL: point it at a \
+             database the tests may use, for example \
+             {URL_VAR}=postgres://rustpost:rustpost@127.0.0.1:5432/rustpost_test \
+             (each test creates and drops a schema of its own there)."
+        );
+    };
+    url.parse()
+        .unwrap_or_else(|error| panic!("{URL_VAR} is not a PostgreSQL URL: {error}"))
+}
+
+/// A migrated, empty store in a new schema, dropped with the store.
+pub async fn store() -> PostgresStore {
+    let base = base_options();
+    let mut admin = base
+        .connect()
+        .await
+        .unwrap_or_else(|error| panic!("cannot connect to {URL_VAR}: {error}"));
+    if !SWEPT.swap(true, Ordering::SeqCst) {
+        sweep(&mut admin).await;
+    }
+    let name = format!(
+        "{PREFIX}{}_{}",
+        now().as_secs(),
+        uuid::Uuid::now_v7().simple()
+    );
+    sqlx::raw_sql(AssertSqlSafe(format!("CREATE SCHEMA {name}")))
+        .execute(&mut admin)
+        .await
+        .unwrap_or_else(|error| panic!("cannot create schema {name}: {error}"));
+    let _ = admin.close().await;
+
+    // From here on, a panic drops the schema again.
+    let schema = Schema { base, name };
+    let mut store = PostgresStore::connect(schema.options(), MAX_CONNECTIONS, false)
+        .await
+        .unwrap_or_else(|error| panic!("cannot open a store in {}: {error}", schema.name));
+    store.schema = Some(schema);
+    store
+}
+
+impl PostgresStore {
+    /// Opens the same schema again, as a restarted node would. The copy
+    /// does not own the schema: it goes when the original store does.
+    pub async fn reopen(&self) -> rp_store::Result<PostgresStore> {
+        let schema = self
+            .schema
+            .as_ref()
+            .expect("reopen is for stores made by testing::store");
+        PostgresStore::connect(schema.options(), MAX_CONNECTIONS, false).await
+    }
+}
+
+/// Drops the schemas of test processes that died.
+async fn sweep(admin: &mut sqlx::PgConnection) {
+    let rows = sqlx::query("SELECT nspname FROM pg_namespace WHERE nspname LIKE 'rp\\_test\\_%'")
+        .fetch_all(&mut *admin)
+        .await
+        .unwrap_or_default();
+    let cutoff = now().saturating_sub(STALE).as_secs();
+    for row in rows {
+        let Ok(name) = row.try_get::<String, _>(0) else {
+            continue;
+        };
+        let created = name
+            .strip_prefix(PREFIX)
+            .and_then(|rest| rest.split('_').next())
+            .and_then(|secs| secs.parse::<u64>().ok());
+        if created.is_some_and(|created| created < cutoff) {
+            let _ = sqlx::raw_sql(AssertSqlSafe(format!(
+                "DROP SCHEMA IF EXISTS {name} CASCADE"
+            )))
+            .execute(&mut *admin)
+            .await;
+        }
+    }
+}
+
+fn now() -> Duration {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+}
+
+/// A test store's schema. Dropping it drops the schema and everything in it.
+pub(crate) struct Schema {
+    base: PgConnectOptions,
+    name: String,
+}
+
+impl Schema {
+    fn options(&self) -> PgConnectOptions {
+        self.base.clone().options([("search_path", &self.name)])
+    }
+}
+
+impl Drop for Schema {
+    fn drop(&mut self) {
+        let (base, name) = (self.base.clone(), self.name.clone());
+        // Drop cannot await, and the test's runtime may be shutting down,
+        // so a thread of its own with a runtime of its own does the work.
+        let dropped = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| error.to_string())?;
+            runtime.block_on(async {
+                let mut conn = base.connect().await.map_err(|e| e.to_string())?;
+                // Never hang a test run on a lock; a schema left behind is
+                // swept by a later run.
+                sqlx::raw_sql(AssertSqlSafe(format!(
+                    "SET lock_timeout = '10s'; DROP SCHEMA IF EXISTS {name} CASCADE"
+                )))
+                .execute(&mut conn)
+                .await
+                .map_err(|e| e.to_string())?;
+                conn.close().await.map_err(|e| e.to_string())
+            })
+        })
+        .join();
+        match dropped {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => eprintln!("could not drop test schema {}: {error}", self.name),
+            Err(_) => eprintln!("could not drop test schema {}", self.name),
+        }
+    }
+}

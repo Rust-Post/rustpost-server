@@ -1,11 +1,14 @@
-# Configuration for deploy/compose.yaml. The container listens on high ports
-# so it can run as an unprivileged user; compose maps them to 25, 587, 465,
-# 143, 993 and 8443.
+# Configuration for deploy/compose.yaml and deploy/compose.image.yaml. The
+# container listens on high ports so it can run as an unprivileged user;
+# compose maps them to 25, 587, 465, 143, 993 and 443 (8443 with
+# compose.yaml).
 hostname = "mail.example.org"
 
+# The postgres service of the compose file. The password is not written
+# here: compose passes POSTGRES_PASSWORD from .env to the server as
+# PGPASSWORD.
 [store]
-kind = "sqlite"
-path = "/var/lib/rustpost/rustpost.db"
+url = "postgres://rustpost@postgres:5432/rustpost"
 
 [blobs]
 path = "/var/lib/rustpost/blobs"

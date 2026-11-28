@@ -1,5 +1,5 @@
-//! Behaviour every `Store` backend must have. Each backend crate runs this
-//! whole suite, so SQLite and PostgreSQL cannot silently diverge.
+//! Behaviour the `Store` must have. `rp-store-postgres` runs this whole
+//! suite, each check on a fresh, empty store.
 
 use crate::{
     Account, AccountUpdate, EmailChange, FlagChange, FlagOp, FlagUpdate, Grant, KeywordSet,
@@ -398,8 +398,7 @@ async fn credentials_upsert(store: Arc<dyn Store>) {
     );
 }
 
-/// PostgreSQL runs every check against one database, so hashes must not
-/// collide between runs.
+/// Unique on every call, so no check depends on starting empty.
 fn token_hash() -> String {
     format!("{:0>64}", uuid::Uuid::now_v7().simple())
 }
@@ -1931,8 +1930,7 @@ async fn admin_totals_by_domain(store: Arc<dyn Store>) {
     assert!(all.storage_bytes >= 200);
 }
 
-/// The strict part needs a database without other server admins, which
-/// SQLite always is and a fresh PostgreSQL database is on its first run.
+/// Needs a store without other server admins, which a fresh one is.
 async fn admin_last_server_admin_is_kept(store: Arc<dyn Store>) {
     let domain = store.create_domain(&unique_domain()).await.unwrap();
     let create = |local: &str| {
@@ -1960,10 +1958,10 @@ async fn admin_last_server_admin_is_kept(store: Arc<dyn Store>) {
     };
 
     let ana = create("ana").await;
-    if !is_last(store.update_account(ana.id, revoke()).await) {
-        eprintln!("another server_admin exists; skipping the strict checks");
-        return;
-    }
+    assert!(
+        is_last(store.update_account(ana.id, revoke()).await),
+        "the store is not fresh: another server_admin exists"
+    );
     let bea = create("bea").await;
     store.update_account(ana.id, revoke()).await.unwrap();
     assert!(is_last(store.update_account(bea.id, revoke()).await));

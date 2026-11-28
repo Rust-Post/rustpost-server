@@ -1,14 +1,14 @@
 # Bootstrap configuration for one RustPost node.
 hostname = "mail.example.org"
 
-# Single node. For PostgreSQL use:
-#   [store]
-#   kind = "postgres"
-#   url = "postgres://rustpost@db/rustpost"
+# The PostgreSQL database that holds everything but message bodies, which
+# go under [blobs]. Every node of a cluster points at the same one. Leave
+# the password out of the URL and set PGPASSWORD in the server's
+# environment instead; it is read when the URL has none.
 [store]
-kind = "sqlite"
-path = "/var/lib/rustpost/rustpost.db"
+url = "postgres://rustpost@localhost/rustpost"
 
+# Message bodies, stored once per organization and addressed by hash.
 [blobs]
 path = "/var/lib/rustpost/blobs"
 

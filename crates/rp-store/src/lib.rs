@@ -1,15 +1,14 @@
 //! Metadata storage contract.
 //!
-//! `Store` is a domain-level trait, not a SQL abstraction: each backend owns
-//! its connection handling and migrations. The SQL that both can share lives
-//! in [`define_sql_ops`], so change tracking cannot drift between them.
+//! `Store` is a domain-level trait, not a SQL abstraction, so callers never
+//! see SQL. The implementation is `rp-store-postgres`; the [`conformance`]
+//! suite pins down the behaviour it must keep.
 //!
 //! Only `rp-mail` may call the mutating methods.
 
 mod antispam;
 mod compose;
 pub mod conformance;
-mod sql_ops;
 mod trace;
 
 pub use antispam::{

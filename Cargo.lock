@@ -1418,7 +1418,6 @@ version = "0.37.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b1f111c8c41e7c61a49cd34e44c7619462967221a6443b0ec299e0ac30cfb9b1"
 dependencies = [
- "cc",
  "pkg-config",
  "vcpkg",
 ]
@@ -1889,7 +1888,7 @@ dependencies = [
  "rp-core",
  "rp-http",
  "rp-mail",
- "rp-store-sqlite",
+ "rp-store-postgres",
  "serde",
  "serde_json",
  "serde_path_to_error",
@@ -1961,7 +1960,7 @@ dependencies = [
  "rp-jmap",
  "rp-mail",
  "rp-net",
- "rp-store-sqlite",
+ "rp-store-postgres",
  "rustls",
  "rustls-pki-types",
  "serde",
@@ -1994,7 +1993,7 @@ dependencies = [
  "rp-mail",
  "rp-net",
  "rp-store",
- "rp-store-sqlite",
+ "rp-store-postgres",
  "tempfile",
  "tokio",
  "tokio-rustls",
@@ -2022,7 +2021,7 @@ dependencies = [
  "rp-mime",
  "rp-queue",
  "rp-store",
- "rp-store-sqlite",
+ "rp-store-postgres",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
@@ -2045,7 +2044,7 @@ dependencies = [
  "rp-mailauth",
  "rp-mime",
  "rp-store",
- "rp-store-sqlite",
+ "rp-store-postgres",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2104,7 +2103,7 @@ dependencies = [
  "rp-mail",
  "rp-net",
  "rp-smtp-wire",
- "rp-store-sqlite",
+ "rp-store-postgres",
  "rustls",
  "rustls-pki-types",
  "serde_json",
@@ -2131,7 +2130,7 @@ dependencies = [
  "rp-net",
  "rp-smtp-wire",
  "rp-store",
- "rp-store-sqlite",
+ "rp-store-postgres",
  "rustls",
  "serde_json",
  "tempfile",
@@ -2168,23 +2167,7 @@ dependencies = [
  "rp-core",
  "rp-store",
  "sqlx",
- "tempfile",
  "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "rp-store-sqlite"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "rp-core",
- "rp-store",
- "sqlx",
- "tempfile",
- "tokio",
- "tracing",
  "uuid",
 ]
 
@@ -2273,7 +2256,6 @@ dependencies = [
  "rp-smtp",
  "rp-store",
  "rp-store-postgres",
- "rp-store-sqlite",
  "serde",
  "tokio",
  "toml",
@@ -2595,7 +2577,6 @@ dependencies = [
  "sha2 0.10.9",
  "sqlx-core",
  "sqlx-postgres",
- "sqlx-sqlite",
  "syn 2.0.119",
  "thiserror",
  "tokio",

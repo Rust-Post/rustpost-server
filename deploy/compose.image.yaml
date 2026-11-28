@@ -1,16 +1,46 @@
-# Runs one RustPost node from the published image; nothing is built here.
-# The image already contains the webmail and the admin console.
+# Runs one RustPost node from the published image, with the PostgreSQL
+# database it keeps its metadata in; nothing is built here. The image
+# already contains the webmail and the admin console.
 #
-# Put rustpost.toml, fullchain.pem and privkey.pem in ./config before
-# starting (see rustpost.docker.toml; the files must be readable by uid 999,
-# the container's user). Then:
+# Before starting, copy .env.example to .env and set POSTGRES_PASSWORD, and
+# put rustpost.toml, fullchain.pem and privkey.pem in ./config (see
+# rustpost.docker.toml; the files must be readable by uid 999, the
+# container's user). Then:
 #
 #   docker compose -f compose.image.yaml up -d
 #   docker compose -f compose.image.yaml pull && docker compose -f compose.image.yaml up -d   # update
+#
+# PostgreSQL is reachable only by the server, on the compose network; its
+# port is not published. Its data is in the postgres volume and message
+# bodies in the data volume: back up both.
 services:
+  postgres:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: rustpost
+      POSTGRES_DB: rustpost
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    # Over TCP, because the image's first-start setup runs a server that
+    # only listens on its socket.
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "rustpost", "-d", "rustpost"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
   rustpost:
     image: ${RUSTPOST_IMAGE:-public.ecr.aws/u7v0p2s3/rustpost-server:edge}
     restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      # The [store] url has no password; the server reads it from here.
+      PGPASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
     ports:
       - "25:2525"
       - "587:1587"
@@ -24,6 +54,7 @@ services:
 
 volumes:
   data:
+  postgres:
 
 # With IPv6 on the network, Docker forwards IPv6 connections directly, so the
 # server sees the real client address. Without it they come through Docker's

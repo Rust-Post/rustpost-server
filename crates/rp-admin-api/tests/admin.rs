@@ -1,5 +1,5 @@
 //! The admin API through the real web router: sessions, CSRF and headers
-//! come from `rp-http`, with a temporary SQLite store behind it.
+//! come from `rp-http`, with a disposable PostgreSQL store behind it.
 
 use async_trait::async_trait;
 use axum::Router;
@@ -10,7 +10,6 @@ use rp_admin_api::{DnsError, DnsResolver, RecordKind};
 use rp_blob::FsBlobStore;
 use rp_mail::Mail;
 use rp_mail::admin::{Grant, NewUser};
-use rp_store_sqlite::SqliteStore;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -120,7 +119,7 @@ fn pair(field: &str, code: &str) -> (String, String) {
 /// `otto` (domain_admin of other.org) and `ana` (no role).
 async fn env() -> Env {
     let dir = tempfile::tempdir().unwrap();
-    let store = SqliteStore::open(&dir.path().join("t.db")).await.unwrap();
+    let store = rp_store_postgres::testing::store().await;
     let blobs = FsBlobStore::new(dir.path().join("blobs"));
     let mail = Mail::new(Arc::new(store), Arc::new(blobs));
     mail.create_domain("example.org").await.unwrap();

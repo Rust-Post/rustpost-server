@@ -5,7 +5,6 @@ use super::*;
 use rp_antispam::{Resolver, StaticDns};
 use rp_blob::FsBlobStore;
 use rp_mail::trace::{Trace, TraceQuery};
-use rp_store_sqlite::SqliteStore;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::TcpStream;
@@ -16,7 +15,7 @@ const BODY: &str = "From: Eva <eva@sender.test>\r\nTo: ana@example.org\r\n\
 
 async fn server(dns: StaticDns, configure: impl FnOnce(&mut rp_antispam::Config)) -> (Mail, Smtp) {
     let dir = tempfile::tempdir().unwrap();
-    let store = SqliteStore::open(&dir.path().join("t.db")).await.unwrap();
+    let store = rp_store_postgres::testing::store().await;
     let blobs = FsBlobStore::new(dir.path().join("blobs"));
     let mail = Mail::new(Arc::new(store), Arc::new(blobs));
     let org = mail.create_org("o").await.unwrap();

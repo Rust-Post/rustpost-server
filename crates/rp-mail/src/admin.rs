@@ -439,7 +439,6 @@ impl Mail {
 mod tests {
     use super::*;
     use rp_blob::FsBlobStore;
-    use rp_store_sqlite::SqliteStore;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -447,7 +446,7 @@ mod tests {
 
     async fn mail() -> (tempfile::TempDir, Mail) {
         let dir = tempfile::tempdir().unwrap();
-        let store = SqliteStore::open(&dir.path().join("t.db")).await.unwrap();
+        let store = rp_store_postgres::testing::store().await;
         let blobs = FsBlobStore::new(dir.path().join("blobs"));
         let mail = Mail::new(Arc::new(store), Arc::new(blobs));
         mail.create_domain("example.org").await.unwrap();

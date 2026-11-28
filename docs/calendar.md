@@ -33,9 +33,9 @@ protocol layers over it, as IMAP and JMAP are over `rp-mail`. Events are
 stored as iCalendar text. Changes use the per-account change sequence, so
 CalDAV sync tokens, ctags, ETags and JMAP states all come from it.
 
-**PostgreSQL only.** SQLite support is being removed from the project. The
-schema below is one PostgreSQL migration set and uses PostgreSQL features
-(`BOOLEAN`, `FOR UPDATE SKIP LOCKED`, partial indexes).
+**PostgreSQL.** PostgreSQL is the project's only database. The schema below
+is one migration set and uses PostgreSQL features (`BOOLEAN`,
+`FOR UPDATE SKIP LOCKED`, partial indexes).
 
 ### In scope
 
@@ -2364,8 +2364,7 @@ need a running server until integration.
    the feature.
 
 Migration numbers: the tracking center takes 0008 and the antispam
-settings 0009, so A uses **0010** and B uses **0011**. C has none. Both are
-PostgreSQL-only: SQLite is removed before this work starts. If another
+settings 0009, so A uses **0010** and B uses **0011**. C has none. If another
 migration lands first, both shift by one, keeping their order.
 
 ### 9.5 Real clients to try by hand

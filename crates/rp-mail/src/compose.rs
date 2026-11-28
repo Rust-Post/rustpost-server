@@ -125,13 +125,12 @@ impl Mail {
 mod tests {
     use super::*;
     use rp_blob::FsBlobStore;
-    use rp_store_sqlite::SqliteStore;
     use std::sync::Arc;
 
     #[tokio::test(flavor = "multi_thread")]
     async fn identities_put_the_login_first_and_keep_changes() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(SqliteStore::open(&dir.path().join("t.db")).await.unwrap());
+        let store = Arc::new(rp_store_postgres::testing::store().await);
         let blobs = FsBlobStore::new(dir.path().join("blobs"));
         let mail = Mail::new(store.clone(), Arc::new(blobs));
         let org = mail.create_org("o").await.unwrap();

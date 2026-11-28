@@ -1,18 +1,17 @@
 //! Composing and sending, end to end: uploads, `Email/set` `create`,
-//! identities and `EmailSubmission/set`, on a temporary SQLite store.
+//! identities and `EmailSubmission/set`, on a disposable PostgreSQL store.
 
 use super::*;
 use request::into_map;
 use rp_blob::FsBlobStore;
 use rp_store::Store;
-use rp_store_sqlite::SqliteStore;
 use std::sync::Arc;
 
 const ALL: [&str; 3] = [CORE, MAIL, SUBMISSION];
 
 struct Env {
     _dir: tempfile::TempDir,
-    store: Arc<SqliteStore>,
+    store: Arc<rp_store_postgres::PostgresStore>,
     mail: Mail,
     ana: Account,
     eva: Account,
@@ -22,7 +21,7 @@ struct Env {
 impl Env {
     async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(SqliteStore::open(&dir.path().join("t.db")).await.unwrap());
+        let store = Arc::new(rp_store_postgres::testing::store().await);
         let blobs = FsBlobStore::new(dir.path().join("blobs"));
         let mail = Mail::new(store.clone(), Arc::new(blobs));
         let org = mail.create_org("o").await.unwrap();

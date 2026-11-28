@@ -29,7 +29,6 @@ rp-smtp = { path = "crates/rp-smtp" }
 rp-smtp-wire = { path = "crates/rp-smtp-wire" }
 rp-store = { path = "crates/rp-store" }
 rp-store-postgres = { path = "crates/rp-store-postgres" }
-rp-store-sqlite = { path = "crates/rp-store-sqlite" }
 
 anyhow = "1"
 argon2 = "0.6"

@@ -3,7 +3,6 @@ use axum::body::Body;
 use axum::http::{Request as HttpRequest, StatusCode};
 use http_body_util::BodyExt;
 use rp_blob::FsBlobStore;
-use rp_store_sqlite::SqliteStore;
 use serde_json::{Value, json};
 use std::path::Path;
 use tempfile::TempDir;
@@ -86,7 +85,7 @@ fn web_root(dir: &Path) -> PathBuf {
 
 async fn env_with(configure: impl FnOnce(&mut Config, &Path)) -> Env {
     let dir = tempfile::tempdir().unwrap();
-    let store = SqliteStore::open(&dir.path().join("t.db")).await.unwrap();
+    let store = rp_store_postgres::testing::store().await;
     let blobs = FsBlobStore::new(dir.path().join("blobs"));
     let mail = Mail::new(Arc::new(store), Arc::new(blobs));
     let org = mail.create_org("o").await.unwrap();
@@ -708,7 +707,7 @@ async fn admin_api_is_behind_the_session_and_csrf_layers() {
 #[tokio::test(flavor = "multi_thread")]
 async fn plain_http_needs_an_explicit_opt_in() {
     let dir = tempfile::tempdir().unwrap();
-    let store = SqliteStore::open(&dir.path().join("t.db")).await.unwrap();
+    let store = rp_store_postgres::testing::store().await;
     let blobs = FsBlobStore::new(dir.path().join("blobs"));
     let mail = Mail::new(Arc::new(store), Arc::new(blobs));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -736,7 +735,7 @@ async fn plain_http_needs_an_explicit_opt_in() {
 #[tokio::test(flavor = "multi_thread")]
 async fn missing_web_root_fails_at_startup() {
     let dir = tempfile::tempdir().unwrap();
-    let store = SqliteStore::open(&dir.path().join("t.db")).await.unwrap();
+    let store = rp_store_postgres::testing::store().await;
     let blobs = FsBlobStore::new(dir.path().join("blobs"));
     let mail = Mail::new(Arc::new(store), Arc::new(blobs));
     let mut config = Config::new();

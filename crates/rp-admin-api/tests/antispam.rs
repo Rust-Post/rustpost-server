@@ -1,5 +1,6 @@
 //! The antispam section of the admin API through the real web router, with
-//! a temporary SQLite store and a filter whose DNS is answered from memory.
+//! a disposable PostgreSQL store and a filter whose DNS is answered from
+//! memory.
 
 use axum::Router;
 use axum::body::Body;
@@ -10,7 +11,6 @@ use rp_blob::FsBlobStore;
 use rp_mail::Mail;
 use rp_mail::admin::{Grant, NewUser};
 use rp_mail::antispam::Defaults;
-use rp_store_sqlite::SqliteStore;
 use serde_json::{Value, json};
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -103,7 +103,7 @@ fn dns() -> StaticDns {
 /// `ana` (no role). `defaults` is what the configuration file would say.
 async fn env_with(defaults: Defaults, with_filter: bool) -> Env {
     let dir = tempfile::tempdir().unwrap();
-    let store = SqliteStore::open(&dir.path().join("t.db")).await.unwrap();
+    let store = rp_store_postgres::testing::store().await;
     let blobs = FsBlobStore::new(dir.path().join("blobs"));
     let mail = Mail::new(Arc::new(store), Arc::new(blobs)).with_antispam_defaults(defaults);
     mail.create_domain("example.org").await.unwrap();

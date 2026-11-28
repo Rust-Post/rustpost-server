@@ -70,11 +70,48 @@ impl TrackingConfig {
     }
 }
 
+/// The metadata database. PostgreSQL is the only one.
 #[derive(Debug, Deserialize)]
-#[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
-pub enum StoreConfig {
-    Sqlite { path: PathBuf },
-    Postgres { url: String },
+#[serde(try_from = "StoreSection")]
+pub struct StoreConfig {
+    /// A PostgreSQL URL. Without a password in it, the server reads one
+    /// from `PGPASSWORD`, which keeps it out of the file.
+    pub url: String,
+}
+
+/// `[store]` as written, so that a file from before PostgreSQL became the
+/// only database gets an answer instead of a parse error.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoreSection {
+    kind: Option<String>,
+    url: Option<String>,
+    path: Option<PathBuf>,
+}
+
+const REMOVED_KIND: &str = "sqlite";
+const REMOVED: &str = "SQLite support was removed: RustPost keeps its metadata in PostgreSQL \
+     only. Replace kind and path in [store] with url = \"postgres://user@host/database\" \
+     (deploy/compose.yaml runs a PostgreSQL next to the server). This version cannot read \
+     an existing SQLite database.";
+
+impl TryFrom<StoreSection> for StoreConfig {
+    type Error = String;
+
+    fn try_from(section: StoreSection) -> Result<Self, String> {
+        match section.kind.as_deref() {
+            Some(REMOVED_KIND) => return Err(REMOVED.into()),
+            None | Some("postgres") => {}
+            Some(other) => return Err(format!("unknown [store] kind {other:?}")),
+        }
+        if section.path.is_some() {
+            return Err(REMOVED.into());
+        }
+        let url = section
+            .url
+            .ok_or("[store] needs url, a PostgreSQL URL such as postgres://rustpost@db/rustpost")?;
+        Ok(Self { url })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -500,6 +537,41 @@ mod tests {
         for section in ["dnsbl_action = \"drop\"\n", "threshold = 5\n"] {
             let text = format!("{without}\n[antispam]\n{section}");
             assert!(toml::from_str::<Config>(&text).is_err(), "{section}");
+        }
+    }
+
+    #[test]
+    fn store_section() {
+        let config: Config = toml::from_str(SAMPLE).unwrap();
+        assert_eq!(config.store.url, "postgres://rustpost@localhost/rustpost");
+        let docker: Config = toml::from_str(DOCKER).unwrap();
+        assert_eq!(
+            docker.store.url,
+            "postgres://rustpost@postgres:5432/rustpost"
+        );
+
+        let (head, tail) = SAMPLE.split_once("[store]").unwrap();
+        let tail = tail.split_once("[blobs]").unwrap().1;
+        let with = |store: &str| format!("{head}[store]\n{store}\n[blobs]{tail}");
+        let old = with("kind = \"postgres\"\nurl = \"postgres://db/x\"");
+        assert_eq!(
+            toml::from_str::<Config>(&old).unwrap().store.url,
+            "postgres://db/x"
+        );
+
+        let removed = with(&format!(
+            "kind = \"{REMOVED_KIND}\"\npath = \"/var/lib/x.db\""
+        ));
+        let error = toml::from_str::<Config>(&removed).unwrap_err().to_string();
+        assert!(error.contains(REMOVED), "{error}");
+        let error = toml::from_str::<Config>(&with("path = \"/x.db\"")).unwrap_err();
+        assert!(error.to_string().contains(REMOVED), "{error}");
+        for bad in [
+            "",
+            "kind = \"mysql\"\nurl = \"x\"",
+            "url = \"x\"\nuser = \"y\"",
+        ] {
+            assert!(toml::from_str::<Config>(&with(bad)).is_err(), "{bad}");
         }
     }
 

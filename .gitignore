@@ -1,9 +1,7 @@
 /target
 .env
 /data
-*.db
-*.db-shm
-*.db-wal
 .DS_Store
 deploy/config/
 .claude/
+__pycache__/

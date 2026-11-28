@@ -18,6 +18,9 @@ Add a `Signed-off-by` line to every commit with `git commit -s`.
   similar wrappers. `cargo deny check` enforces this.
 - User-visible text goes through a translation catalog. In the frontend
   repository, ESLint enforces this.
-- Storage changes need a migration for both backends and a check in the
-  conformance suite. Migrations are expand-then-contract, so old and new nodes
-  can run side by side.
+- Storage changes need a new PostgreSQL migration in `rp-store-postgres`
+  and a check in the conformance suite. Never edit a migration that has
+  been merged: sqlx checksums them. Migrations are expand-then-contract, so
+  old and new nodes can run side by side.
+- Tests that need a database take one from `rp_store_postgres::testing`;
+  set `RUSTPOST_TEST_POSTGRES_URL` to run them (see the README).

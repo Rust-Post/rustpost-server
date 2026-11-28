@@ -36,7 +36,7 @@ Subcommands: `quickstart`, `serve`, `doctor`, `dns`, `backup`, `restore`, `store
 **Monorepo**
 - `crates/`: Cargo workspace
   - Base: `rp-core`, `rp-i18n`, `rp-bus`
-  - Storage: `rp-store` (traits and conformance suite), `rp-store-sqlite`, `rp-store-postgres`, `rp-blob`, `rp-search`
+  - Storage: `rp-store` (traits and conformance suite), `rp-store-postgres`, `rp-blob`, `rp-search`
   - Domain: `rp-mail` (the only mutation API), `rp-directory`, `rp-identity`
   - Third-party wrappers: `rp-smtp-wire`, `rp-imap-wire`, `rp-mime`, `rp-mailauth`, `rp-sieve`. No other crate imports those libraries, which isolates the dependency on crates maintained by Stalwart
   - Protocols: `rp-smtp`, `rp-queue`, `rp-filter`, `rp-imap`, `rp-pop3`, `rp-jmap`, `rp-ldap`, `rp-dav`, `rp-autoconfig`
@@ -47,7 +47,7 @@ Subcommands: `quickstart`, `serve`, `doctor`, `dns`, `backup`, `restore`, `store
 
 **Key technology**
 - Rust 1.98 or later, pinned in `rust-toolchain.toml` (the installed 1.87 does not compile this stack)
-- `sqlx` with one crate per backend, no `sqlx::Any`
+- `sqlx` on PostgreSQL, in `rp-store-postgres` only; no `sqlx::Any`
 - `tantivy` for search, behind a trait
 - `aws-lc-rs` as the cryptographic stack
 - `imap-codec` and `imap-types` pinned to an exact version in our own fork, without `imap-next` and with our own session loop
@@ -85,7 +85,7 @@ v1 priorities:
 **Outside the core.** MAPI and EWS are out of scope because the cost is enormous and new Outlook would not use them with self-hosted servers either. ActiveSync would only arrive as a separate package, disabled by default, and after a written legal opinion on Microsoft's patents.
 
 ## 3. Storage and scaling
-**Backends.** SQLite and PostgreSQL exist from day one, because SQLite is not shared across nodes. Blobs go through a trait: own filesystem with fsync, or S3 through `object_store`. The S3 reference will be Garage (to be validated, because the MinIO community edition is archived), and SeaweedFS will also pass the conformance suite.
+**Backends.** Metadata lives in PostgreSQL, the only database, from a single node to a cluster; deployments run it as a compose service next to the server. Blobs go through a trait: own filesystem with fsync, or S3 through `object_store` (later). The S3 reference will be Garage (to be validated, because the MinIO community edition is archived), and SeaweedFS will also pass the conformance suite.
 
 **Change tracking (the central point of the design).** Each account has its own sequence. Each `rp-mail` transaction reserves a range in the account row, so that commit order matches sequence order. That sequence feeds IMAP MODSEQ and JMAP `state` values.
 
@@ -107,11 +107,11 @@ Rules:
 8. Migrations are expand-then-contract, and a node rejects a schema newer than its own
 9. PROXY protocol support
 
-`rustpost store migrate` copies rows as they are, so clients do not have to resync.
+`rustpost store migrate` copies blobs from the filesystem to S3 under the same addresses, so clients do not have to resync.
 
 | Stage | Backends | Design target (unmeasured) | When |
 |---|---|---|---|
-| S0 | SQLite + files, one node | 2,000 mailboxes | v1.0, default |
+| S0 | PostgreSQL + filesystem blobs, one node | 2,000 mailboxes | v1.0, default |
 | S1 | PostgreSQL + S3, one active node | 10,000 mailboxes | v1.0 |
 | S2 | 3 to 6 stateless nodes | 10,000 to 50,000 mailboxes | v1.2 |
 | S3 | PostgreSQL per organization | 100,000 or more, no promise | The keys allow it |
@@ -199,8 +199,8 @@ Original design inspired by that pattern, without Microsoft logos, icons or type
 ## 8. Roadmap
 | Milestone | Scope | Exit criterion |
 |---|---|---|
-| **M0** Foundations | Repo, DCO, `cargo-deny`, both backends, i18n lint, provenance policy | CI blocks hardcoded strings, disallowed licenses and `stalwart*` crates |
-| **M1** Vertical slice | Inbound SMTP → store → IMAP | Thunderbird reads mail on a VPS; `kill -9` loses nothing that was acknowledged, on both backends |
+| **M0** Foundations | Repo, DCO, `cargo-deny`, PostgreSQL store, i18n lint, provenance policy | CI blocks hardcoded strings, disallowed licenses and `stalwart*` crates |
+| **M1** Vertical slice | Inbound SMTP → store → IMAP | Thunderbird reads mail on a VPS; `kill -9` loses nothing that was acknowledged |
 | **M2** Sync | IDLE, CONDSTORE, QRESYNC, JMAP read and `/changes` | Basic imaptest passes; IMAP and JMAP converge under random operations |
 | **M3** Outbound | Submission, queue, DKIM, DSN, DANE, MTA-STS, smarthost | Lands in the Gmail and Outlook.com inbox; a forced failure yields a correct DSN |
 | **M4** Inbound trust | Filter, Sieve, rspamd, vacation | Agreed accuracy on a corpus; an rspamd outage degrades safely |
@@ -210,7 +210,7 @@ Original design inspired by that pattern, without Microsoft logos, icons or type
 | **M8** Admin panel (parallel) | REST, domains, users, roles, queue, trace, dashboard | New organization without using the CLI, in English and Arabic |
 | **M9** Base webmail (parallel from M2) | Interface, modules, list, reader, compose, i18n, RTL | Daily mail using only the keyboard, in LTR and RTL |
 | **M10** Full webmail | Conversations, rules, search, signatures, GAL picker | Scope of section 7 passes Playwright and axe |
-| **M11** Scale readiness | `store migrate`, PostgreSQL and S3, two-process test, load | S0→S1 migration without resync; targets measured or lowered |
+| **M11** Scale readiness | `store migrate`, S3, two-process test, load | S0→S1 migration without resync; targets measured or lowered |
 | **M12** 1.0 close-out | Security audit, upgrades, restore, translations | Upgrade from each beta, restore drill and audit findings resolved |
 
 **After 1.0**
@@ -226,7 +226,6 @@ Original design inspired by that pattern, without Microsoft logos, icons or type
 | Risk | Mitigation |
 |---|---|
 | IMAP and JMAP diverge | A single mutation API and model-based tests from M2 |
-| Two backends slow down development | Domain-level trait and a common conformance suite |
 | Scaling turns out to be false | Two-process test and targets measured before 1.0 |
 | `imap-codec` is still in alpha | Exact version, own fork, wrapper and trace corpus |
 | Stalwart crates change | Wrappers and a fork of the last permissively licensed version |
@@ -236,11 +235,11 @@ Original design inspired by that pattern, without Microsoft logos, icons or type
 | Poor deliverability | `doctor`, warm-up and smarthost |
 
 ## 10. Verification
-- **IMAP:** imaptest on both backends and traces for each quirk
+- **IMAP:** imaptest and traces for each quirk
 - **Sync:** model-based tests crossing IMAP and JMAP (the most important suite)
 - **JMAP:** black-box suite against our server and a local Stalwart binary, only as an external oracle
 - **Durability:** crash loops and fsync fault injection
-- **Upgrades:** data from each version and SQLite→PostgreSQL migration with real clients
+- **Upgrades:** data from each version and filesystem→S3 blob migration with real clients
 - **Autoconfiguration:** Microsoft Remote Connectivity Analyzer, Thunderbird and real Apple profiles
 - **Clients:** Classic, new, Mac and mobile Outlook, Apple Mail, Thunderbird, K-9, DAVx5
 - **Identity:** Entra, Okta, Google, Keycloak, Authentik, AD and offboarding and lockout scenarios
@@ -270,7 +269,7 @@ Execute M0 and start M1:
 2. Install Rust 1.98 or later with rustup (requires permission) and pin it in `rust-toolchain.toml`
 3. Create the monorepo: Cargo workspace, npm workspaces, `LICENSE`, DCO and `README`
 4. Set up `cargo-deny`, CI and the i18n lint
-5. Implement `rp-store` with both backends, the tables from section 3 and the first conformance tests
+5. Implement `rp-store` on PostgreSQL, the tables from section 3 and the first conformance tests
 6. Build the SMTP → store → IMAP vertical slice
 
-Docker, pnpm and PostgreSQL are not installed locally. The PostgreSQL tests will run in CI, unless you prefer to install them.
+Docker, pnpm and PostgreSQL are not installed locally. Every test that needs the database runs against PostgreSQL (`RUSTPOST_TEST_POSTGRES_URL`): in CI, or locally with `scripts/docker-test.sh`.

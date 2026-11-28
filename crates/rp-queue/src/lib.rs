@@ -762,14 +762,13 @@ mod tests {
     use super::*;
 
     use rp_blob::FsBlobStore;
-    use rp_store_sqlite::SqliteStore;
 
     async fn queue_with(
         resolver: StaticResolver,
         smarthosts: Vec<Smarthost>,
     ) -> (tempfile::TempDir, Arc<Queue>) {
         let dir = tempfile::tempdir().unwrap();
-        let store = SqliteStore::open(&dir.path().join("t.db")).await.unwrap();
+        let store = rp_store_postgres::testing::store().await;
         let blobs = FsBlobStore::new(dir.path().join("blobs"));
         let mail = Mail::new(Arc::new(store), Arc::new(blobs));
         let mut config = Config::new("mail.example.org", Arc::new(resolver));

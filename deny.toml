@@ -51,11 +51,4 @@ unknown-git = "deny"
 
 [advisories]
 yanked = "deny"
-ignore = [
-    # Bundled SQLite can leak memory when opening a database whose -wal file
-    # was crafted by someone else. Only the server writes our database
-    # directory, and whoever can write there already controls all mail.
-    # sqlx-sqlite 0.9.0 pins libsqlite3-sys below the fixed release; remove
-    # this entry when sqlx allows the upgrade.
-    { id = "RUSTSEC-2026-0459", reason = "needs an attacker-written database file; no fixed version usable with sqlx 0.9.0" },
-]
+ignore = []

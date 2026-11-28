@@ -4,14 +4,13 @@ mod config;
 
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
-use config::{Config, SmarthostTls, StoreConfig};
+use config::{Config, SmarthostTls};
 use rp_blob::FsBlobStore;
 use rp_mail::admin::Grant;
 use rp_mail::{AdminError, Mail, MemoryRateLimiter, OutboundPolicy};
 use rp_store::Store;
 use rp_store_postgres::PostgresStore;
-use rp_store_sqlite::SqliteStore;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
@@ -182,13 +181,11 @@ async fn change_grant(
 }
 
 async fn open_mail(config: &Config) -> anyhow::Result<Mail> {
-    let store: Arc<dyn Store> = match &config.store {
-        StoreConfig::Sqlite { path } => {
-            create_parent(path)?;
-            Arc::new(SqliteStore::open(path).await?)
-        }
-        StoreConfig::Postgres { url } => Arc::new(PostgresStore::open(url).await?),
-    };
+    let store: Arc<dyn Store> = Arc::new(
+        PostgresStore::open(&config.store.url)
+            .await
+            .context("opening the PostgreSQL database in [store] url")?,
+    );
     let blobs = FsBlobStore::new(&config.blobs.path);
     let outbound = &config.outbound;
     let policy = OutboundPolicy {
@@ -284,14 +281,6 @@ async fn inbound_filter(
         tracing::warn!("antispam is disabled: inbound mail is neither verified nor filtered");
     }
     Ok(Some((filter, revision)))
-}
-
-fn create_parent(path: &Path) -> anyhow::Result<()> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
-    }
-    Ok(())
 }
 
 async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<()> {

@@ -1,4 +1,5 @@
-//! PostgreSQL backend, the path to stateless multi-node operation.
+//! The metadata store, on PostgreSQL. It is the only database RustPost
+//! supports; blobs live outside it (see `rp-blob`).
 
 use async_trait::async_trait;
 use rp_core::{AccountId, BlobHash, EmailId, MailboxId, OrgId, Seq, Uid};
@@ -11,7 +12,12 @@ use rp_store::{
     AntispamSettingsRecord, AntispamSettingsUpdate,
 };
 use sqlx::PgPool;
-use sqlx::postgres::PgPoolOptions;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+
+mod antispam_ops;
+mod ops;
+#[cfg(any(test, feature = "test-support"))]
+pub mod testing;
 
 fn map_err(error: sqlx::Error) -> StoreError {
     if let sqlx::Error::Database(db) = &error
@@ -22,41 +28,44 @@ fn map_err(error: sqlx::Error) -> StoreError {
     StoreError::Backend(error.to_string())
 }
 
-rp_store::define_sql_ops!(sqlx::PgConnection, sqlx::postgres::PgRow);
-
-/// The PostgreSQL form of [`ops::CLAIM_DELIVERIES`]. Under READ COMMITTED,
-/// two claims can pick the same rows in their subqueries; the second then
-/// waits for the first's row locks. `FOR UPDATE SKIP LOCKED` makes each
-/// claim lock what it picks and pass over rows another claim holds, so
-/// nodes neither block each other nor lease one recipient twice. SQLite has
-/// no such clause and needs none: its writes are serialized.
-const CLAIM_DELIVERIES_SKIP_LOCKED: &str = "UPDATE queue_rcpt SET lease_owner = $1, lease_expires_at = $2, \
-     next_attempt_at = $2, updated_at = $3 \
-     WHERE status = 'pending' AND next_attempt_at <= $3 \
-     AND (message_id, rcpt) IN (SELECT message_id, rcpt FROM queue_rcpt \
-     WHERE status = 'pending' AND next_attempt_at <= $3 \
-     ORDER BY next_attempt_at LIMIT $4 FOR UPDATE SKIP LOCKED) \
-     RETURNING message_id, rcpt, domain, status, attempts, next_attempt_at, \
-     lease_owner, lease_expires_at, last_reply, delay_notified";
-
 pub struct PostgresStore {
     pool: PgPool,
+    /// A test store's schema, dropped after the pool.
+    #[cfg(any(test, feature = "test-support"))]
+    schema: Option<testing::Schema>,
 }
 
 impl PostgresStore {
     /// Connects and applies pending migrations. Fails if the database was
     /// migrated by a newer version of RustPost.
     pub async fn open(url: &str) -> Result<Self> {
+        let options: PgConnectOptions = url.parse().map_err(map_err)?;
+        Self::connect(options, 32, true).await
+    }
+
+    /// `lock_migrations` takes the database-wide migration lock, so nodes
+    /// starting together migrate one at a time.
+    async fn connect(
+        options: PgConnectOptions,
+        max_connections: u32,
+        lock_migrations: bool,
+    ) -> Result<Self> {
         let pool = PgPoolOptions::new()
-            .max_connections(32)
-            .connect(url)
+            .max_connections(max_connections)
+            .connect_with(options)
             .await
             .map_err(map_err)?;
-        sqlx::migrate!("./migrations")
+        let mut migrator = sqlx::migrate!("./migrations");
+        migrator.set_locking(lock_migrations);
+        migrator
             .run(&pool)
             .await
             .map_err(|e| StoreError::Backend(e.to_string()))?;
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            #[cfg(any(test, feature = "test-support"))]
+            schema: None,
+        })
     }
 }
 
@@ -413,7 +422,6 @@ impl Store for PostgresStore {
         let lease_owner = lease_owner.to_owned();
         write!(self, |c| ops::claim_deliveries(
             c,
-            CLAIM_DELIVERIES_SKIP_LOCKED,
             lease_owner,
             now,
             lease_until,
@@ -610,22 +618,51 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
-    /// Needs a disposable database: set RUSTPOST_TEST_POSTGRES_URL. CI always
-    /// sets it, so a skip here can only happen on a developer machine.
     #[tokio::test(flavor = "multi_thread")]
     async fn conformance() {
-        let Ok(url) = std::env::var("RUSTPOST_TEST_POSTGRES_URL") else {
-            assert!(
-                std::env::var_os("CI").is_none(),
-                "CI must provide RUSTPOST_TEST_POSTGRES_URL"
-            );
-            eprintln!("skipped: RUSTPOST_TEST_POSTGRES_URL is not set");
-            return;
-        };
-        rp_store::conformance::run_all(|| {
-            let url = url.clone();
-            async move { Arc::new(PostgresStore::open(&url).await.unwrap()) as Arc<dyn Store> }
+        rp_store::conformance::run_all(|| async {
+            Arc::new(testing::store().await) as Arc<dyn Store>
         })
         .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn failed_operation_does_not_affect_concurrent_ones() {
+        let store = Arc::new(testing::store().await);
+        let mut tasks = Vec::new();
+        for i in 0..20 {
+            let store = store.clone();
+            tasks.push(tokio::spawn(async move {
+                // Every odd task collides with the name of the previous one.
+                let name = format!("d{}.test", i / 2);
+                let org = store.create_org("o").await?;
+                store.add_domain(org, &name).await
+            }));
+        }
+        let mut ok = 0;
+        for task in tasks {
+            ok += usize::from(task.await.unwrap().is_ok());
+        }
+        assert_eq!(ok, 10);
+        for i in 0..10 {
+            assert!(store.domain_exists(&format!("d{i}.test")).await.unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn refuses_a_database_from_a_newer_version() {
+        let store = testing::store().await;
+        sqlx::raw_sql(
+            "INSERT INTO _sqlx_migrations \
+             (version, description, success, checksum, execution_time) \
+             VALUES (999999, 'future', true, '\\x00', 0)",
+        )
+        .execute(&store.pool)
+        .await
+        .unwrap();
+        let Err(error) = store.reopen().await else {
+            panic!("opened a database migrated by a newer version");
+        };
+        assert!(error.to_string().contains("999999"), "{error}");
     }
 }

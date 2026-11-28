@@ -21,7 +21,6 @@ rp-queue.workspace = true
 rp-smtp.workspace = true
 rp-store.workspace = true
 rp-store-postgres.workspace = true
-rp-store-sqlite.workspace = true
 serde.workspace = true
 tokio.workspace = true
 toml.workspace = true

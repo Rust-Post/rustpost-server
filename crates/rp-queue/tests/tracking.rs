@@ -9,7 +9,6 @@ use rp_blob::FsBlobStore;
 use rp_mail::trace::Trace;
 use rp_mail::{Account, Mail, SubmitEnvelope, SubmitOrigin};
 use rp_queue::{Config, Queue, StaticResolver, Timeouts};
-use rp_store_sqlite::SqliteStore;
 use rustls::RootCertStore;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -27,7 +26,7 @@ struct Env {
 
 async fn env() -> Env {
     let dir = tempfile::tempdir().unwrap();
-    let store = SqliteStore::open(&dir.path().join("t.db")).await.unwrap();
+    let store = rp_store_postgres::testing::store().await;
     let blobs = FsBlobStore::new(dir.path().join("blobs"));
     let mail = Mail::new(Arc::new(store), Arc::new(blobs));
     let org = mail.create_org("o").await.unwrap();

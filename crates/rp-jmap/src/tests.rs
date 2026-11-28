@@ -1,9 +1,8 @@
-//! End-to-end tests: real `Mail` on a temporary SQLite store, driven only
+//! End-to-end tests: real `Mail` on a disposable PostgreSQL store, driven only
 //! through the public functions the HTTP layer calls.
 
 use super::*;
 use rp_blob::FsBlobStore;
-use rp_store_sqlite::SqliteStore;
 use std::sync::Arc;
 
 const SIMPLE: &[u8] = b"From: =?utf-8?Q?Jos=C3=A9?= <jose@example.org>\r\n\
@@ -92,7 +91,7 @@ struct Env {
 impl Env {
     async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let store = SqliteStore::open(&dir.path().join("t.db")).await.unwrap();
+        let store = rp_store_postgres::testing::store().await;
         let blobs = FsBlobStore::new(dir.path().join("blobs"));
         let mail = Mail::new(Arc::new(store), Arc::new(blobs));
         let org = mail.create_org("o").await.unwrap();
