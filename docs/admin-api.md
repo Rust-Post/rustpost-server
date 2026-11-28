@@ -23,7 +23,7 @@ against this document. Change it first, then the code.
 | Role | Scope | May |
 |---|---|---|
 | `server_admin` | `*` | everything |
-| `domain_admin` | one domain | users and aliases in that domain, view its DNS records |
+| `domain_admin` | one domain | users and aliases in that domain, view its DNS records, track its mail |
 
 A user can hold several grants. The first admin is created from the command
 line: `rustpost user add ana@example.org --admin` or
@@ -375,6 +375,174 @@ parallel with a 5 s limit each.
   5000 entries (409 `sender.limit`).
 - `GET` takes `?list=allow|block` and `?q=` (substring of `value` or
   `note`).
+
+### Tracking center and logs
+
+The tracking center answers "what happened to this message". The server
+keeps one *trace* per message with its events, in the database, for
+`[tracking] retention_days` (default 30; `enabled = false` turns recording
+off). Traces are a record for administrators, not part of mail delivery:
+they are written in the background, and under overload or a crash a trace
+can be missing or incomplete while the mail itself is safe.
+
+What gets a trace:
+
+- every message received on port 25, with its filter verdict and what
+  happened for each recipient;
+- recipients refused on port 25 before DATA: unknown recipient, relaying
+  denied and a blocklisted client. Each refusal is a trace of its own with
+  `status: "rejected"` and no message (`subject`, `messageId` and `size`
+  are null);
+- every message submitted by a user (ports 587/465 or the webmail), with
+  each delivery attempt of the outbound queue.
+
+Not traced: sessions that end before a recipient is named, messages refused
+for their size or for bare line endings, and failed logins (those are in
+the log).
+
+| Request | Result |
+|---|---|
+| `GET /api/admin/tracking/messages` | `{ "items": [TraceSummary], "nextCursor": string\|null }`, newest first |
+| `GET /api/admin/tracking/messages/{id}` | `Trace`; 404 `not_found`, 403 `admin.forbidden` |
+
+Query of the search (all optional, combined with AND):
+
+| Parameter | Matches |
+|---|---|
+| `from`, `until` | RFC 3339 times; traces with `from <= time < until` |
+| `sender` | case-insensitive substring of the envelope sender |
+| `recipient` | case-insensitive substring of any envelope recipient |
+| `direction` | `inbound` or `outbound` |
+| `status` | one status of the table below |
+| `messageId` | the whole `Message-ID`, with or without `<>`, case-sensitive |
+| `q` | case-insensitive substring of the subject |
+| `limit`, `cursor` | as in every list (default 50, max 500) |
+
+The answer has no `total`: the table is large and counting it would cost
+more than the page. A bad value is 422 `request.invalid` with `value.invalid`
+on the parameter (`from`, `until`, `direction`, `status`, `limit`, `cursor`,
+or a text filter over 256 characters).
+
+Server admins see every trace. A domain admin sees the traces whose sender
+or one of whose recipients is in their domains; when the sender is not in
+their domains, recipients of other domains (and the events about them) are
+left out of what they get.
+
+```json
+// TraceSummary
+{ "id": "0193a1b2c3d4e5f60718293a4b5c6d7e",   // 32 hex digits
+  "time": "2026-11-27T10:00:00Z",            // when the message arrived or was submitted
+  "direction": "inbound",                    // inbound | outbound
+  "status": "junk",
+  "sender": "eva@remote.test",               // envelope sender, lowercase; "" for a bounce
+  "recipients": ["ana@example.org"],         // envelope recipients, lowercase
+  "subject": "Hello",                        // first 200 characters; null without one
+  "messageId": "abc@remote.test",            // without <>; null without one
+  "size": 2048,                              // bytes; null when no message was received
+  "spamScore": 6.5,                          // inbound mail the filter scored, else null
+  "queueId": null }                          // outbound: the id the client got in "250 queued as"
+```
+
+| `status` | Direction | Meaning |
+|---|---|---|
+| `delivered` | both | inbound: in every recipient's inbox; outbound: accepted for every recipient |
+| `junk` | inbound | delivered to the Junk folder |
+| `rejected` | inbound | refused with a 5xx reply, before or after DATA |
+| `deferred` | both | inbound: we answered 4xx, the sending server will retry; outbound: at least one recipient waits for another attempt |
+| `queued` | outbound | accepted, no attempt has finished for at least one recipient (and none is deferred) |
+| `bounced` | outbound | nothing left to try and at least one recipient failed for good |
+
+```json
+// Trace = TraceSummary plus:
+{ "source": "smtp",                          // smtp | web (how it reached us)
+  "client": { "ip": "192.0.2.7", "helo": "mx.remote.test", "tls": true },   // null for web
+  "account": null,                           // outbound: the login that submitted it
+  "verdict": Verdict,                        // null unless the inbound filter ran
+  "deliveries": [ Delivery ],                // one per recipient, in `recipients` order
+  "events": [ TraceEvent ] }                 // oldest first
+// Delivery
+{ "recipient": "ana@example.org",
+  "status": "junk",                          // inbound: delivered | junk | rejected | deferred
+                                             // outbound: queued | delivered | deferred | bounced
+  "reply": "250 2.0.0 message accepted",     // the last SMTP reply about this recipient (ours
+                                             // inbound, the remote server's outbound); null while queued
+  "nextAttemptAt": null }                    // outbound and deferred: when the queue tries again
+// Verdict
+{ "action": "junk",                          // accept | junk | reject
+  "reason": "score",                         // dmarc-reject | dmarc-quarantine | spf-fail | dnsbl | score; null for accept
+  "score": 6.5,
+  "tests": [{ "name": "SPF_FAIL", "score": 3.0 }],   // the signals that fired, with their weight
+  "spf":   { "result": "fail", "domain": "remote.test" },
+  "dkim":  [{ "result": "pass", "domain": "remote.test", "selector": "s1" }],   // one per signature
+  "dmarc": { "result": "fail", "domain": "remote.test", "policy": "quarantine" },  // none | quarantine | reject
+  "dnsbl": null }                            // the blocklist zone that lists the client, or null
+```
+
+`result` is one of `pass`, `fail`, `softfail`, `neutral`, `none`,
+`temperror`, `permerror`. Test names are the signals of `[antispam.weights]`:
+`DMARC_FAIL`, `SPF_FAIL`, `SPF_SOFTFAIL`, `NO_DKIM`, `DNSBL_LISTED`,
+`MISSING_DATE`, `MISSING_MESSAGE_ID`, `MISSING_FROM`, `NO_RDNS`, `HELO_IP`,
+`HELO_UNRESOLVED`; the console explains each and shows an unknown name as it
+is.
+
+Every `TraceEvent` has `time`, `kind` and `recipient` (null when the event
+is about the whole message), plus the fields of its kind. Fields that do not
+belong to a kind are absent. Clients ignore kinds they do not know.
+
+| `kind` | Direction | Fields | Says |
+|---|---|---|---|
+| `received` | inbound | `clientIp`, `helo`, `tls` (bool) | the message came in from that host |
+| `filtered` | inbound | `action`, `score` | the filter decided; the details are in `verdict` |
+| `delivered` | inbound | `recipient`, `mailbox` (`inbox` \| `junk`) | stored in that folder |
+| `rejected` | inbound | `recipient` (null after DATA), `stage` (`rcpt` \| `data`), `reason`, `reply` | refused with `reply`. `reason`: `unknown_recipient`, `relay_denied`, `dnsbl` (stage `rcpt`), `spam`, `dmarc` (stage `data`) |
+| `deferred` | inbound | `recipient`, `reply` | we could not store it and answered 4xx |
+| `submitted` | outbound | `account`, `source`, `clientIp` (null for web), `tls` (bool) | a signed-in user handed it in |
+| `queued` | outbound | `queueId` | it is in the outbound queue |
+| `attempt` | outbound | `recipient`, `result` (`delivered` \| `deferred` \| `bounced`), `local` (bool), `remoteHost`, `remoteIp`, `tls`, `reply`, `nextAttemptAt` | one delivery attempt. `local: true` is a mailbox on this server. `remoteHost` and `remoteIp` are null when local or when no server could be reached; `tls` is null then, else `{ "version": "TLSv1.3", "verified": true }` or `false` for a plaintext session (`verified` is null when the certificate was not checked). `nextAttemptAt` is set when `result` is `deferred` |
+| `dsn` | outbound | `recipient`, `notice` (`failure` \| `delay`), `to` | a delivery status notification about that recipient went to the sender's mailbox |
+
+Logs (server admins only; 403 `admin.forbidden` for anyone else):
+
+`GET /api/admin/logs?since=&level=&target=&q=&limit=` →
+
+```json
+{ "node": "mail.example.org/0193a1b2",       // which process answered
+  "capacity": 2000,                          // lines the buffer holds
+  "reset": false,
+  "nextCursor": "bm9kZTo0NzEx",              // never null; pass it as `since`
+  "items": [                                 // oldest first
+    { "seq": 4711, "time": "2026-11-27T10:00:00.123Z",
+      "level": "info",                       // error | warn | info | debug | trace
+      "target": "rp_smtp",                   // the module that logged it
+      "message": "message accepted",
+      "fields": { "peer": "192.0.2.7:50000", "size": "2048" } } ] }   // values are strings
+```
+
+- **The log is per node and not durable.** Each server process keeps its
+  most recent lines in memory (`capacity`), and this endpoint shows the
+  buffer of the node that happens to answer. Lines are gone when they are
+  overwritten or the process restarts; with several nodes behind one name,
+  consecutive requests can reach different nodes. For history use the
+  process's own log output (journald, the container log).
+- It holds what the process logs: the level is set with `RUST_LOG`
+  (default `info`), so `debug` lines only exist if that asks for them.
+- Without `since`: the newest `limit` matching lines. With `since`: the
+  matching lines after that point, at most `limit`; ask again with the new
+  `nextCursor` to follow the log. `limit` defaults to 200, at most 1000.
+- `reset: true` means `since` was not a position in this node's buffer:
+  another node answered, the process restarted, or the lines after it were
+  already overwritten. The answer then starts over with the newest lines,
+  as without `since`, and the console shows a gap. An unreadable `since`
+  counts the same; it is not an error.
+- `level` is the least severe level wanted (`warn` gives `warn` and
+  `error`). `target` matches a target or its prefix (`rp_smtp` also matches
+  `rp_smtp::session`). `q` is a case-insensitive substring of the message
+  or a field value. A bad `level` or `limit` is 422 `request.invalid` with
+  `value.invalid`.
+- The server does not log passwords, session tokens or message bodies. As
+  a second line of defence, a field whose name contains `password`,
+  `secret`, `token`, `cookie` or `authorization` is recorded as
+  `[redacted]`. Lines and field values are cut at 2000 characters.
 
 ## Static files
 
