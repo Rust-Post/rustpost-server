@@ -1,5 +1,5 @@
 //! The DNS records a domain needs to receive mail here and let clients find
-//! the server. DKIM joins once signing lands.
+//! the server.
 
 use crate::model::DnsRecord;
 
@@ -55,6 +55,22 @@ pub fn records(domain: &str, hostname: &str) -> Vec<DnsRecord> {
     ]
 }
 
+/// The DKIM records for the domain's signing keys, as `(selector, TXT value)`
+/// pairs from `Mail::dkim_dns_records`. The RSA key is required; the Ed25519
+/// one only matters to verifiers that support it.
+pub fn dkim_records(domain: &str, keys: Vec<(String, String)>) -> Vec<DnsRecord> {
+    let zone = format!("{}.", domain.trim_end_matches('.'));
+    keys.into_iter()
+        .map(|(selector, value)| DnsRecord {
+            kind: "TXT",
+            name: format!("{selector}._domainkey.{zone}"),
+            required: selector.starts_with("rsa-"),
+            value,
+            purpose: "dkim",
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -82,5 +98,26 @@ mod tests {
         );
         let required: Vec<_> = records.iter().filter(|r| r.required).collect();
         assert_eq!(required.len(), 3);
+    }
+
+    #[test]
+    fn dkim_records_sit_under_domainkey_and_only_rsa_is_required() {
+        let records = dkim_records(
+            "example.org",
+            vec![
+                ("rsa-20261127".into(), "v=DKIM1; k=rsa; p=AAAA".into()),
+                ("ed-20261127".into(), "v=DKIM1; k=ed25519; p=BBBB".into()),
+            ],
+        );
+        assert_eq!(records[0].name, "rsa-20261127._domainkey.example.org.");
+        assert_eq!(records[0].value, "v=DKIM1; k=rsa; p=AAAA");
+        assert!(records[0].required);
+        assert_eq!(records[1].name, "ed-20261127._domainkey.example.org.");
+        assert!(!records[1].required);
+        assert!(
+            records
+                .iter()
+                .all(|r| r.purpose == "dkim" && r.kind == "TXT")
+        );
     }
 }

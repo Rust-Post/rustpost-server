@@ -1023,9 +1023,25 @@ async fn dns_records_use_the_hostname() {
             "autoconfig",
             "srv",
             "srv",
-            "srv"
+            "srv",
+            "dkim",
+            "dkim"
         ]
     );
+    let dkim = &records[8];
+    let name = dkim["name"].as_str().unwrap();
+    assert!(
+        name.starts_with("rsa-") && name.ends_with("._domainkey.example.org."),
+        "{name}"
+    );
+    assert!(
+        dkim["value"]
+            .as_str()
+            .unwrap()
+            .starts_with("v=DKIM1; k=rsa; p=")
+    );
+    assert_eq!(dkim["required"], true);
+    assert_eq!(records[9]["required"], false);
     let srv: Vec<_> = records
         .iter()
         .filter(|r| r["type"] == "SRV")

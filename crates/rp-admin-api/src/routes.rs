@@ -221,7 +221,10 @@ pub async fn domain_dns(
         .domain(&name)
         .await?
         .ok_or_else(ApiError::not_found)?;
-    Ok(Json(dns::records(&info.name, &admin.hostname)))
+    let mut records = dns::records(&info.name, &admin.hostname);
+    let dkim = admin.mail.dkim_dns_records(&info.name).await?;
+    records.extend(dns::dkim_records(&info.name, dkim));
+    Ok(Json(records))
 }
 
 /// Users the caller manages, by address.

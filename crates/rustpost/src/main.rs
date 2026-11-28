@@ -53,6 +53,8 @@ enum Top {
 enum DomainCommand {
     /// Add a domain, creating an organization for it
     Add { domain: String },
+    /// Print the DKIM records to publish for a domain
+    Dkim { domain: String },
 }
 
 #[derive(Subcommand)]
@@ -331,6 +333,17 @@ async fn main() -> anyhow::Result<()> {
             let org = mail.create_org(&domain).await?;
             mail.add_domain(org, &domain).await?;
             println!("added {domain}");
+            Ok(())
+        }
+        Top::Domain(DomainCommand::Dkim { domain }) => {
+            let mail = open_mail(&config).await?;
+            let records = mail.dkim_dns_records(&domain).await?;
+            if records.is_empty() {
+                anyhow::bail!("{domain} is not a domain of this server");
+            }
+            for (selector, value) in records {
+                println!("{selector}._domainkey.{domain}. TXT {value}");
+            }
             Ok(())
         }
         Top::User(UserCommand::Add {

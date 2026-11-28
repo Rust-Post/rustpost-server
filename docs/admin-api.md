@@ -65,9 +65,77 @@ DNS records returned in v1: `MX`, `SPF` (TXT `v=spf1 mx -all`), `DMARC` (TXT
 `_dmarc`, `v=DMARC1; p=quarantine; rua=mailto:postmaster@<domain>`),
 `autoconfig` and `autodiscover` (CNAME to the server's hostname), and the SRV
 records `_submissions._tcp`, `_imaps._tcp`, `_autodiscover._tcp`. `purpose`
-is one of `mx`, `spf`, `dmarc`, `dkim`, `autoconfig`, `srv`. The DKIM record
-(`purpose: "dkim"`) is added once DKIM signing lands; the console shows
-whatever the list contains.
+is one of `mx`, `spf`, `dmarc`, `dkim`, `autoconfig`, `srv`. The list ends
+with one DKIM record per signing key (`purpose: "dkim"`, TXT at
+`<selector>._domainkey.<domain>.`); the RSA one is required, the Ed25519 one
+is not. Asking for the list creates the keys if the domain has none yet.
+
+### DNS check and DKIM keys
+
+`GET /api/admin/domains/{name}/dns/check` looks the records up live and says
+how each one stands (server admins, and domain admins of that domain). It
+never fails because DNS does; a failed lookup is a record with status
+`error`. Lookups run in parallel with a 5 s limit each; results are not
+cached.
+
+```json
+// DnsCheck
+{ "checkedAt": "2026-11-28T04:00:00Z",
+  "records": [ DnsRecordCheck ],     // same order as GET .../dns
+  "server":  [ DnsRecordCheck ] }    // about the server's own name, the same for every domain
+// DnsRecordCheck = DnsRecord plus:
+{ "type": "TXT", "name": "example.org.", "value": "v=spf1 mx -all",
+  "purpose": "spf", "required": true,
+  "status": "ok",                    // ok | warning | missing | mismatch | error
+  "found": ["v=spf1 mx ~all"],       // what DNS answered, zone-file syntax; [] when nothing
+  "detail": "spf.soft_fail" }        // stable code or null; the console translates it
+```
+
+`value` is what we recommend; a record does not need to equal it to be `ok`.
+The rules, with their `detail` codes:
+
+| Purpose | `ok` when | Other outcomes |
+|---|---|---|
+| `mx` | an MX target is the server's hostname | `mismatch` `mx.other_host` (MX exists, none is ours); `warning` `mx.not_first` (ours is not the best preference) |
+| `spf` | exactly one `v=spf1` TXT that authorizes the server: `mx`, `a:<hostname>`, or an `ip4:`/`ip6:` covering one of the hostname's addresses | `mismatch` `spf.multiple` (more than one `v=spf1`), `spf.not_authorized`; `warning` `spf.soft_fail` (`~all`), `spf.neutral` (`?all` or no `all`), `spf.pass_all` (`+all`). Authorization through `include:` or `redirect=` is not followed: `warning` `spf.unverified_include` |
+| `dmarc` | one `v=DMARC1` TXT with `p=quarantine` or `p=reject` | `warning` `dmarc.policy_none` (`p=none`), `dmarc.no_reports` (no `rua`; only when the policy is fine); `mismatch` `dmarc.multiple`, `dmarc.invalid` |
+| `dkim` | the TXT at the selector has the same `p=` as our key | `mismatch` `dkim.other_key`, `dkim.revoked` (empty `p=`) |
+| `autoconfig`, `srv` | the record equals `value` (trailing dots and case ignored) | `mismatch` with no detail |
+
+Every purpose can also be `missing` (no such record, detail null) or `error`
+(`dns.timeout`, `dns.failed`).
+
+`server` holds checks that do not depend on the domain, with these purposes
+(they exist only here, and `name`/`value` describe what should be true):
+
+| Purpose | Checks |
+|---|---|
+| `host` | the hostname has an A or AAAA record (`type` `A`/`AAAA`, one entry per family that exists; `missing` if neither does) |
+| `ptr` | each address of the hostname resolves back to the hostname (`type` `PTR`, one entry per address; `mismatch` `ptr.other_name`, `missing`). A mail server without matching reverse DNS gets its mail rejected, so these are `required` |
+
+DKIM keys (server admins only):
+
+| Request | Result |
+|---|---|
+| `GET /api/admin/domains/{name}/dkim` | list of `DkimKey`, newest first |
+| `POST /api/admin/domains/{name}/dkim` `{ "algorithm": "rsa" \| "ed25519" }` | 201 `DkimKey` in state `pending`; 409 `dkim.pending_exists` if that algorithm already has a pending key |
+| `POST /api/admin/domains/{name}/dkim/{selector}/activate` `{ "force"?: bool }` | `DkimKey`, now `active`; the previous active key of that algorithm becomes `retired`. 409 `dkim.not_published` unless the selector's TXT in DNS has this key or `force` is true; 409 `dkim.not_pending` |
+| `DELETE /api/admin/domains/{name}/dkim/{selector}` | 204 for a `pending` or `retired` key; 409 `dkim.active` for the active one |
+
+```json
+// DkimKey
+{ "selector": "rsa-20261127", "algorithm": "rsa", "state": "active",   // pending | active | retired
+  "createdAt": "2026-11-27T10:00:00Z", "activatedAt": "2026-11-27T10:00:00Z",   // activatedAt null while pending
+  "record": { "type": "TXT", "name": "rsa-20261127._domainkey.example.org.",
+              "value": "v=DKIM1; k=rsa; p=...", "purpose": "dkim", "required": true } }
+```
+
+Mail is signed with the `active` key of each algorithm. A domain's first
+keys are created `active`, as today. `GET .../dns` and the check list the
+active and pending keys (a pending key's record has `required: false`), so an
+administrator publishes the new record, sees it turn `ok`, and activates it.
+Retired keys stay so mail already sent keeps verifying; delete them after a
+week or so.
 
 ### Users
 
