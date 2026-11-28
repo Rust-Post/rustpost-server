@@ -827,6 +827,17 @@ JSContact shapes of section 5.3.
 | `TooLarge` | `max-resource-size` |
 | `UnsupportedVersion` | `supported-address-data` |
 
+**Settled during implementation (package A, `rp-vcard`).** The API above
+exists as written; these are the details it left open:
+
+- **Extra variants.** `VCardError::Invalid(&'static str)` (an unusable UID, two `VERSION` lines; `valid-address-data`) and `VCardError::TooManyCards` (the outer error of `parse_many`). `VCardError::precondition()` returns the CardDAV element name.
+- **Shapes.** `Card::lines` is a public `Vec<Line>`, with `prop`, `props`, `value`, `set`, `push`, `remove`, `set_uid`, `set_kind` and `prop_ids(name)` (the RFC 9554 `PROP-ID` of each line, for JMAP map keys). `Name` is `{ full: Option<String>, components: Vec<NameComponent { kind: NameKind, value }> }`, with `NameKind` `Title | Given | Given2 | Surname | Surname2 | Generation | Credential`. `Email`, `Phone` and `Address` carry `contexts: Contexts { work, private }`, `pref: Option<u32>`, `label` and `prop_id`; `Phone` has `features: Features { mobile, voice, fax, pager, text, video, textphone }`; `Address` has the seven fields (`po_box`, `extended`, `street`, `locality`, `region`, `postcode`, `country`) and `country_code`.
+- **Editors.** Entries are paired first by equal value (those lines are kept byte for byte) and then in order, so a changed entry is written over the line it replaces and keeps that line's unknown parameters and group. `prop_id` is ignored when comparing and written only on new 4.0 lines. A changed line is written from its fields: parameter names come out uppercase, the property name keeps its spelling (`X-ABLabel`). `set_name` with `full: None` builds `FN` from the components (3.0 requires one); no components removes `N`. Labels go to `itemN.X-ABLabel` in 3.0 and to the `LABEL` parameter in 4.0, except on `ADR`, where 4.0's `LABEL` is the formatted address, so an `ADR` label always uses a group. Apple's `_$!<Other>!$_` reads as `Other`.
+- **Conversion.** `TYPE=pref` ↔ `PREF=1` uses the parameter's position to remember whether `pref` had a `TYPE` of its own (Apple) or shared one (`TYPE=WORK,PREF`), so both come back as written. `PREF` values other than 1 are kept as they are in 3.0. `PROFILE` joins the 3.0-only list. A 3.0 `TEL` becomes a `tel:` URI only when it has no `VALUE` parameter. Round trips are exact for the corpus; parameter case and order may otherwise be normalised.
+- **Placeholders.** `parse` accepts an `X-RUSTPOST-BLOB` line and `validate_stored` refuses it (`Reserved`): stored text is expanded before it is parsed, so nothing else ever sees one.
+- **Tokens.** `query_terms(text)` gives the prefixes to look up. Tokens that start the display name, the given name, the surname or an address are stored a second time behind the marker `rp_vcard::START` (U+0001), and a query of one or two characters looks only at those: that is how rule 3 of section 2.9 is kept without a column. `Tokens` builds the tokens of a directory entry the same way.
+- **Imports.** In 2.1 and in quoted-printable 3.0 values, a soft line break (`=` at the end of a line) takes precedence over folding.
+
 ### 3.2 `rp-contacts`
 
 ```rust
