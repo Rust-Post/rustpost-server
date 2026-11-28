@@ -171,6 +171,210 @@ week or so.
 | `POST /api/admin/aliases` `{ "address", "userId" }` | 201; 422 `address.taken`, `address.invalid`, `domain.unknown` |
 | `DELETE /api/admin/aliases/{address}` | 204; a user's primary address cannot be deleted (409 `alias.primary`) |
 
+### Antispam
+
+The inbound filter (sender verification, score, DNS blocklists, allowed and
+blocked senders) is configured here. Every endpoint in this section is for
+`server_admin` only; a domain admin gets 403 `admin.forbidden`.
+
+**Where settings live.** `[antispam]` in `rustpost.toml` holds the values a
+server starts with. They apply until an administrator saves anything in this
+section; that first save copies the file's values (thresholds, weights, and
+its `dnsbl` zones as blocklists) into the database together with the change,
+and from then on the database is the only source and the file's `enabled`,
+thresholds, weights, `dnsbl` and `dnsbl_action` are ignored. `source` in
+`AntispamSettings` says which one is in effect. `nameservers` always comes
+from the file: it is a property of the node, not of the service.
+
+**When changes apply.** The node that takes a change applies it at once, to
+the next SMTP command. Other nodes re-read the database every 30 seconds, so
+they follow within a minute. No restart is needed.
+
+| Request | Result |
+|---|---|
+| `GET /api/admin/antispam/settings` | `AntispamSettings` |
+| `PATCH /api/admin/antispam/settings` `{ "enabled"?, "junkThreshold"?, "rejectThreshold"?, "weights"?: { "<SIGNAL>": number \| null } }` | `AntispamSettings`; 422 `threshold.range`, `threshold.order`, `signal.unknown`, `weight.range` |
+| `GET /api/admin/antispam/blocklist-presets` | `{ "items": [BlocklistPreset] }` |
+| `GET /api/admin/antispam/blocklists` | list of `Blocklist`, oldest first |
+| `POST /api/admin/antispam/blocklists` `{ "preset"?, "name"?, "kind"?, "zone"?, "dqsKey"?, "enabled"?, "ipv6"?, "action"?, "weight"?, "codes"? }` | 201 `Blocklist`; 422 `preset.unknown`, `zone.invalid`, `zone.taken`, `dqs.unsupported`, `dqs.invalid`, `weight.range`, `code.invalid`, `code.order` |
+| `GET /api/admin/antispam/blocklists/{id}` | `Blocklist` |
+| `PATCH /api/admin/antispam/blocklists/{id}` `{ "name"?, "zone"?, "dqsKey"?, "enabled"?, "ipv6"?, "action"?, "weight"?, "codes"? }` | `Blocklist`; the same 422 codes |
+| `DELETE /api/admin/antispam/blocklists/{id}` | 204 |
+| `POST /api/admin/antispam/blocklists/{id}/test` | `BlocklistTest` |
+| `POST /api/admin/antispam/lookup` `{ "value" }` | `Lookup`; 422 `lookup.invalid` |
+| `GET /api/admin/antispam/senders?list=&q=` | list of `SenderEntry`, newest first |
+| `POST /api/admin/antispam/senders` `{ "list", "kind", "value", "action"?, "note"? }` | 201 `SenderEntry`; 422 `address.invalid`, `domain.invalid`, `cidr.invalid`, `sender.duplicate`; 409 `sender.limit` |
+| `DELETE /api/admin/antispam/senders/{id}` | 204 |
+
+```json
+// AntispamSettings
+{ "enabled": true,
+  "junkThreshold": 5.0,              // at this score a message goes to Junk
+  "rejectThreshold": 12.0,           // at this score it is refused (550)
+  "source": "file",                  // file | database
+  "defaults": { "junkThreshold": 5.0, "rejectThreshold": 12.0 },
+  "signals": [ { "name": "DMARC_FAIL", "weight": 3.0, "default": 3.0 } ] }   // every signal, fixed order
+
+// BlocklistPreset
+{ "id": "spamhaus-zen", "name": "Spamhaus ZEN", "kind": "ip",
+  "zone": "zen.spamhaus.org",
+  "dqsZone": "zen.dq.spamhaus.net",  // null when the list has no Data Query Service
+  "ipv6": true, "action": "reject", "weight": 5.0,
+  "codes": [ ReturnCode ] }
+
+// Blocklist
+{ "id": "0193...", "name": "Spamhaus ZEN",
+  "kind": "ip",                      // ip: the client address; domain: the sender's and the HELO domain
+  "preset": "spamhaus-zen",          // null for a custom list
+  "zone": "zen.spamhaus.org",
+  "dqsKey": null,
+  "queryZone": "zen.spamhaus.org",   // read-only: what is really asked, "<dqsKey>.<dqsZone>" with a key
+  "enabled": false,
+  "ipv6": true,                      // also look IPv6 clients up (kind ip only)
+  "action": "reject",                // reject | junk | score
+  "weight": 5.0,                     // added to the score when action is score
+  "codes": [ ReturnCode ],
+  "health": { "status": "untested",  // untested | ok | refused | timeout | not_found | lists_everything | no_ipv6
+              "answer": null,        // the 127.255.255.x address of a refusal, else null
+              "checkedAt": null,
+              "source": null },      // test | traffic | null
+  "createdAt": "2026-11-27T10:00:00Z" }
+
+// ReturnCode: answers from first to last (inclusive) are listings with this meaning
+{ "first": "127.0.0.4", "last": "127.0.0.7", "meaning": "XBL" }
+
+// BlocklistTest
+{ "status": "refused", "answer": "127.255.255.254", "checkedAt": "2026-11-27T10:00:00Z",
+  "probes": [ { "subject": "127.0.0.2", "query": "2.0.0.127.zen.spamhaus.org.",
+                "expect": "listed",          // listed | not_listed
+                "outcome": "refused",        // listed | not_listed | refused | timeout
+                "answers": ["127.255.255.254"] } ],
+  "blocklist": Blocklist }           // with the new health
+
+// Lookup
+{ "value": "192.0.2.1", "kind": "ip",        // ip | domain | address
+  "results": [ { "id": "0193...", "name": "Spamhaus ZEN", "queryZone": "zen.spamhaus.org",
+                 "action": "reject",
+                 "outcome": "listed",        // listed | not_listed | ignored | refused | timeout
+                 "answers": ["127.0.0.4"], "meanings": ["XBL"] } ],
+  "senders": [ SenderEntry ] }       // allowed and blocked sender entries that match the value
+
+// SenderEntry
+{ "id": "0193...", "list": "allow",          // allow | block
+  "kind": "domain",                          // address | domain | ip
+  "value": "example.org",                    // an address, a domain, an IP address or a CIDR network
+  "action": null,                            // block entries: reject | junk; allow entries: null
+  "note": "", "createdAt": "2026-11-27T10:00:00Z" }
+```
+
+**Settings.** `PATCH` changes the fields it carries. In `weights`, a number
+sets that signal's weight and `null` puts it back to its `default`; signals
+not named keep their weight. Thresholds must be above 0 and at most 1000
+(`threshold.range`, on the field), and `junkThreshold` must not be above
+`rejectThreshold` (`threshold.order`, on `rejectThreshold`). Weights go from
+0 (the signal is off) to 100 (`weight.range`, on `weights.<SIGNAL>`); an
+unknown name is `signal.unknown` on `weights.<SIGNAL>`. With `enabled` false
+inbound mail is neither verified nor filtered and gets no
+`Authentication-Results` header. The signals are those of `X-Spam-Status`:
+`DMARC_FAIL`, `SPF_FAIL`, `SPF_SOFTFAIL`, `NO_DKIM`, `DNSBL_LISTED`,
+`MISSING_DATE`, `MISSING_MESSAGE_ID`, `MISSING_FROM`, `NO_RDNS`, `HELO_IP`,
+`HELO_UNRESOLVED`. `DNSBL_LISTED` is what a listing on a blocklist with
+action `junk` adds to the score; a blocklist with action `score` adds its own
+`weight` instead.
+
+**Blocklists.** A blocklist of kind `ip` is asked about the client address
+when the first recipient arrives; one of kind `domain` is asked about the
+domain of the envelope sender and the HELO name once the message is in. A
+listing does what `action` says: `reject` refuses (554 at RCPT for `ip`, 550
+after DATA for `domain`), `junk` delivers to Junk, `score` adds `weight` to
+the score. With `codes` empty, any answer in 127.0.0.0/8 is a listing; with
+rules, only answers inside a rule count and the rule's `meaning` is what the
+lookup tool shows.
+
+- Answers in 127.255.255.0/24 are never listings. They are how the large
+  lists refuse a query (Spamhaus: `.252` the zone is mistyped, `.254` the
+  query came through a public resolver, `.255` too many queries). A blocklist
+  that answers so lists nobody, is left alone for 5 minutes, and its `health`
+  becomes `refused` with the `answer` and `source: "traffic"`.
+- A blocklist that does not answer in time lists nobody (mail is never
+  refused because DNS failed) and is left alone for a minute.
+- Answers are cached for the TTL of the record, at least 30 seconds and at
+  most 5 minutes; "not listed" for a minute. The test and the lookup tool
+  never use the cache.
+- `POST` creates the list disabled unless `enabled` is true. With `preset`,
+  every field left out takes the preset's value; without one, `name` and
+  `zone` are required and the rest defaults to `kind: "ip"`,
+  `action: "reject"`, `weight: 5.0`, `ipv6: false`, `codes: []`. `kind` and
+  `preset` cannot be changed later.
+- `dqsKey` (Spamhaus Data Query Service) is only accepted for a blocklist
+  whose preset has a `dqsZone` (`dqs.unsupported` otherwise); `null` or `""`
+  removes it. It is 10 to 64 letters and digits (`dqs.invalid`).
+- Two blocklists cannot have the same `zone` (`zone.taken`). A zone is a
+  host name with at least two labels (`zone.invalid`).
+- `codes`: at most 32 rules; `first` and `last` are IPv4 addresses in
+  127.0.0.0/8 outside 127.255.255.0/24 (`code.invalid` on
+  `codes[0].first`), `last` defaults to `first` and must not be below it
+  (`code.order` on `codes[0].last`), `meaning` is up to 100 characters.
+- The presets are `spamhaus-zen` (127.0.0.2 SBL, .3 CSS, .4 to .7 XBL, .9
+  DROP, .10 to .11 PBL), `spamhaus-dbl` (kind `domain`; 127.0.1.2 spam, .4
+  phishing, .5 malware, .6 botnet C&C), `spamcop` (`bl.spamcop.net`) and
+  `barracuda` (`b.barracudacentral.org`). None exists until an administrator
+  adds it.
+
+**Test.** `POST .../test` asks the blocklist about the test entries every
+list must have (RFC 5782): for kind `ip`, 127.0.0.2 must be listed and
+127.0.0.1 must not, and with `ipv6` on `::FFFF:7F00:2` must be listed too;
+for kind `domain`, `test` must be listed (`dbltest.com` for `spamhaus-dbl`)
+and `invalid` must not. It works on a disabled list. The `status`, which is
+also stored as the list's `health` with `source: "test"`:
+
+| `status` | Means |
+|---|---|
+| `ok` | every probe answered as expected |
+| `refused` | a probe got a 127.255.255.x answer (`answer`): the list refuses this server's resolver. Use a DQS key or your own recursive resolver |
+| `timeout` | a probe got no answer (the lookup failed or took over 5 s) |
+| `not_found` | the entry that must be listed is not: the zone does not exist or is not a blocklist |
+| `lists_everything` | the entry that must not be listed is: a wildcard or parked zone that would refuse all mail |
+| `no_ipv6` | IPv4 works but the IPv6 test entry is not listed: turn `ipv6` off |
+
+**Lookup.** `value` is an IP address, a domain or an e-mail address
+(`lookup.invalid` otherwise). An IP address is checked against the enabled
+`ip` blocklists (an IPv6 address only against those with `ipv6`), a domain
+or an address's domain against the enabled `domain` ones. `ignored` means
+the list answered but no return-code rule covers the answer. Lookups run in
+parallel with a 5 s limit each.
+
+**Allowed and blocked senders.** Entries are checked before anything else.
+
+- `ip` entries (an address or a CIDR network, host bits are cleared)
+  compare with the client address. An allowed client skips the blocklists
+  and the score. A blocked one is refused at RCPT (554) or, with
+  `action: "junk"`, its mail goes to Junk.
+- `address` and `domain` entries compare with the envelope sender and with
+  the address in the `From` header; a `domain` entry also covers its
+  subdomains.
+- **An allow entry for an address or a domain only applies when the message
+  proves it comes from that domain**: SPF passes and the envelope sender is
+  in it, or a DKIM signature verifies whose domain is the `From` address's
+  domain or a parent of it. Anybody can write any sender address, so without
+  this rule a forged sender would bypass the filter. An unproven message is
+  filtered as if the entry did not exist.
+- An allowed message is delivered to the INBOX with score 0, whatever the
+  blocklists, the score or the sender's DMARC policy say. SPF, DKIM and
+  DMARC are still verified and recorded in `Authentication-Results`, and
+  `X-Spam-Status` says `allow=<kind>`.
+- Block entries need no proof. `action` defaults to `reject` (550 after
+  DATA for `address` and `domain`).
+- Order: allowed IP, blocked IP, allowed sender, blocked sender, then the
+  filter. The first that matches decides.
+- The same `kind` and `value` cannot be in both lists or twice in one
+  (`sender.duplicate` on `value`). `value` is validated by kind
+  (`address.invalid`, `domain.invalid`, `cidr.invalid`). `action` on an
+  allow entry is `value.invalid`. `note` is up to 200 characters. At most
+  5000 entries (409 `sender.limit`).
+- `GET` takes `?list=allow|block` and `?q=` (substring of `value` or
+  `note`).
+
 ## Static files
 
 The console is a separate single-page app served under `/admin/` from the
@@ -240,3 +444,17 @@ These follow from the rules above; the OpenAPI document states them too.
     same name gets new ones.
   - An active Ed25519 key only signs when `dkim_ed25519` is on in the
     configuration, as before.
+- Antispam:
+  - The lists of blocklists and of senders are not paginated: `limit` and
+    `cursor` are not read, `nextCursor` is always null and `total` is the
+    number of items.
+  - Unknown ids are 404 `not_found`. `test` and `lookup` answer 409
+    `antispam.unavailable` on a server that runs without the inbound
+    filter (never with the `rustpost` binary).
+  - `value.required` and `value.invalid` apply as everywhere: an unknown
+    `kind`, `action` or `list`, a `name` over 100 characters, more than 32
+    `codes`.
+  - A `health` of `refused` that came from traffic stays until the next
+    test; nodes write it at most once per blocklist every 30 seconds.
+  - Zones, domains and addresses are stored in lowercase without a
+    trailing dot.
