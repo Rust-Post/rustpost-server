@@ -119,3 +119,11 @@ dnsbl_action = "reject"
 [tracking]
 enabled = true
 retention_days = 30
+
+# Calendars: CalDAV at https://<hostname>/dav/ (login and password of the
+# account) and the webmail's calendar. default_time_zone, an IANA name, is
+# where floating and all-day events are placed when their calendar has no
+# zone of its own. enabled = false turns CalDAV off.
+[calendar]
+enabled = true
+default_time_zone = "Etc/UTC"

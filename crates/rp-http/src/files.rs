@@ -16,7 +16,7 @@ const NONCE_MARK: &str = "__CSP_NONCE__";
 
 /// Prefixes that belong to the API. A typo there must be a 404, not the
 /// webmail's page.
-const RESERVED: [&str; 3] = ["api", "jmap", ".well-known"];
+const RESERVED: [&str; 4] = ["api", "jmap", "dav", ".well-known"];
 
 /// The first path segment of the admin console.
 const ADMIN_PREFIX: &str = "admin";

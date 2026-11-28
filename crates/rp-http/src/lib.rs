@@ -7,6 +7,9 @@
 //! The browser never holds a token it can read. Sessions are server-side
 //! rows keyed by the hash of an HttpOnly cookie (docs/web-api.md).
 
+mod dav;
+#[cfg(test)]
+mod dav_tests;
 mod files;
 mod limit;
 mod problem;
@@ -71,6 +74,8 @@ pub struct Config {
     /// The buffer behind the admin console's log page, filled by the
     /// process's log layer. `None` leaves the page empty.
     pub admin_logs: Option<rp_admin_api::LogBuffer>,
+    /// Calendars. `None` (calendars disabled): `/dav/` answers 404.
+    pub calendars: Option<rp_calendar::Calendars>,
 }
 
 impl Config {
@@ -90,6 +95,7 @@ impl Config {
             admin_dns: None,
             antispam: None,
             admin_logs: None,
+            calendars: None,
         }
     }
 }
@@ -123,6 +129,9 @@ pub(crate) struct Inner {
     pub max_request_size: usize,
     pub max_upload_size: u64,
     pub limiter: Arc<dyn LoginLimiter>,
+    /// CalDAV; its `calendars()` is the calendar domain.
+    pub dav: Option<rp_dav::Dav>,
+    pub dav_auth: dav::AuthCache,
 }
 
 impl App {
@@ -151,6 +160,8 @@ impl App {
                 max_request_size: config.max_request_size,
                 max_upload_size: config.max_upload_size,
                 limiter: config.limiter.clone(),
+                dav: config.calendars.clone().map(rp_dav::Dav::new),
+                dav_auth: dav::AuthCache::new(),
             }),
         })
     }
@@ -220,9 +231,12 @@ pub fn router(mail: Mail, config: &Config) -> anyhow::Result<Router> {
     }
     let admin = rp_admin_api::router(admin)
         .layer(middleware::from_fn_with_state(app.clone(), admin_session));
+    // CalDAV is merged after the CSRF layer: DAV clients send no CSRF
+    // header, and the DAV routes check Origin themselves.
     Ok(routes::routes()
         .nest("/api/admin", admin)
         .layer(middleware::from_fn_with_state(app.clone(), csrf))
+        .merge(dav::routes())
         .layer(middleware::from_fn(common_headers))
         .with_state(app))
 }

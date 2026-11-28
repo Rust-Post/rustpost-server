@@ -1,0 +1,200 @@
+//! The CalDAV door: Basic authentication, the limiter, Origin, no CSRF.
+
+use super::*;
+use axum::body::Body;
+use axum::http::{Request as HttpRequest, StatusCode};
+use base64::Engine;
+use http_body_util::BodyExt;
+use rp_blob::FsBlobStore;
+
+const HOST: &str = "mail.example.org";
+const USER: &str = "ana@example.org";
+const PASSWORD: &str = "s3creta";
+
+struct Env {
+    _dir: tempfile::TempDir,
+    router: Router,
+}
+
+async fn env(limits: LoginLimits) -> Env {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(rp_store_postgres::testing::store().await);
+    let mail = Mail::new(
+        store.clone() as Arc<dyn rp_store::Store>,
+        Arc::new(FsBlobStore::new(dir.path().join("blobs"))),
+    );
+    let org = mail.create_org("o").await.unwrap();
+    mail.add_domain(org, "example.org").await.unwrap();
+    mail.create_user(org, USER, "Ana", PASSWORD.into())
+        .await
+        .unwrap();
+    let calendars = rp_calendar::Calendars::new(
+        store as Arc<dyn rp_store::CalendarStore>,
+        mail.clone(),
+        rp_calendar::Config::default(),
+    )
+    .unwrap();
+    let mut config = Config::new();
+    config.allow_insecure_http = true;
+    config.calendars = Some(calendars);
+    config.limiter = Arc::new(MemoryLimiter::new(limits));
+    let router = router(mail, &config).unwrap();
+    Env { _dir: dir, router }
+}
+
+fn basic(user: &str, password: &str) -> String {
+    let encoded = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"));
+    format!("Basic {encoded}")
+}
+
+impl Env {
+    async fn call(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+    ) -> (StatusCode, HeaderMap, String) {
+        let mut request = HttpRequest::builder()
+            .method(method)
+            .uri(path)
+            .header("host", HOST);
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let mut request = request.body(Body::empty()).unwrap();
+        request
+            .extensions_mut()
+            .insert(Peer("192.0.2.7:50000".parse().unwrap()));
+        let response = self.router.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        (status, headers, String::from_utf8_lossy(&body).into_owned())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn basic_auth_gates_dav_and_nothing_else_does() {
+    let env = env(LoginLimits::default()).await;
+    let auth = basic(USER, PASSWORD);
+
+    let (status, headers, _) = env.call("PROPFIND", "/.well-known/caldav", &[]).await;
+    assert_eq!(status, StatusCode::MOVED_PERMANENTLY);
+    assert_eq!(headers["location"], "/dav/");
+    let (status, headers, _) = env.call("OPTIONS", "/dav/", &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["dav"], rp_dav::DAV_HEADER);
+
+    let (status, headers, _) = env.call("PROPFIND", "/dav/", &[("depth", "0")]).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        headers["www-authenticate"],
+        "Basic realm=\"RustPost\", charset=\"UTF-8\""
+    );
+    let (status, _, _) = env
+        .call(
+            "PROPFIND",
+            "/dav/",
+            &[("authorization", &basic(USER, "wrong"))],
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // No CSRF header needed, and a session cookie does not authenticate.
+    let (status, _, _) = env
+        .call("PROPFIND", "/dav/", &[("cookie", "rp_session=whatever")])
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, headers, body) = env
+        .call(
+            "PROPFIND",
+            "/dav/",
+            &[("authorization", &auth), ("depth", "0")],
+        )
+        .await;
+    assert_eq!(status, StatusCode::MULTI_STATUS, "{body}");
+    assert!(body.contains("<D:multistatus"));
+    assert_eq!(headers["x-content-type-options"], "nosniff");
+    // The second request is answered from the cache.
+    let (status, _, _) = env
+        .call(
+            "PROPFIND",
+            "/dav",
+            &[("authorization", &auth), ("depth", "0")],
+        )
+        .await;
+    assert_eq!(status, StatusCode::MULTI_STATUS);
+    let (status, _, _) = env
+        .call(
+            "PUT",
+            "/dav/calendars/x/y/z.ics",
+            &[("authorization", &auth)],
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, _, _) = env
+        .call(
+            "PROPFIND",
+            "/dav/",
+            &[("authorization", &auth), ("origin", "https://evil.example")],
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = env
+        .call(
+            "PROPFIND",
+            "/dav/",
+            &[
+                ("authorization", &auth),
+                ("origin", &format!("http://{HOST}")),
+            ],
+        )
+        .await;
+    assert_eq!(status, StatusCode::MULTI_STATUS);
+
+    // Under /dav it is always DAV, never the webmail's page.
+    let (status, _, _) = env.call("GET", "/dav/anything/else", &[]).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_logins_hit_the_limiter() {
+    let env = env(LoginLimits {
+        per_ip: 100,
+        per_user: 3,
+        window: Duration::from_secs(60),
+    })
+    .await;
+    for _ in 0..3 {
+        let (status, _, _) = env
+            .call(
+                "PROPFIND",
+                "/dav/",
+                &[("authorization", &basic(USER, "bad"))],
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    let (status, headers, _) = env
+        .call(
+            "PROPFIND",
+            "/dav/",
+            &[("authorization", &basic(USER, "bad"))],
+        )
+        .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(headers["retry-after"], "60");
+    let (status, _, _) = env
+        .call(
+            "PROPFIND",
+            "/dav/",
+            &[("authorization", &basic(USER, PASSWORD))],
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "the right password waits too"
+    );
+}

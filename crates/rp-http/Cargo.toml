@@ -17,11 +17,15 @@ hyper.workspace = true
 hyper-util.workspace = true
 percent-encoding.workspace = true
 rp-admin-api.workspace = true
+rp-calendar.workspace = true
+rp-core.workspace = true
+rp-dav.workspace = true
 rp-jmap.workspace = true
 rp-mail.workspace = true
 rp-net.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
 tower.workspace = true
@@ -33,6 +37,7 @@ workspace = true
 [dev-dependencies]
 rcgen.workspace = true
 rp-blob.workspace = true
+rp-store.workspace = true
 rp-store-postgres = { workspace = true, features = ["test-support"] }
 rustls.workspace = true
 rustls-pki-types.workspace = true

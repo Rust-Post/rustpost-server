@@ -26,6 +26,55 @@ const SESSION_CLEANUP_EVERY: Duration = Duration::from_secs(15 * 60);
 const UPLOAD_CLEANUP_EVERY: Duration = Duration::from_secs(3600);
 /// Traces are kept for days, so an hour late is soon enough.
 const TRACE_CLEANUP_EVERY: Duration = Duration::from_secs(3600);
+/// How often the scheduling queues are looked at. Rows wait at most this
+/// long after the change that wrote them.
+const CALENDAR_WORK_EVERY: Duration = Duration::from_secs(5);
+/// Calendar tombstones are kept for 30 days; an hour late is soon enough.
+const CALENDAR_PURGE_EVERY: Duration = Duration::from_secs(3600);
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// The calendar workers: the scheduling outbox and the iMIP inbox (both
+/// lease their rows, so any number of nodes may run them).
+async fn calendar_workers(
+    calendars: rp_calendar::Calendars,
+    hostname: String,
+) -> anyhow::Result<()> {
+    let node = format!("{hostname}/{}", std::process::id());
+    let mut tick = tokio::time::interval(CALENDAR_WORK_EVERY);
+    loop {
+        tick.tick().await;
+        match calendars.run_sched_outbox(&node).await {
+            Ok(0) => {}
+            Ok(sent) => tracing::info!(sent, "scheduling messages delivered"),
+            Err(error) => tracing::warn!(%error, "scheduling outbox failed"),
+        }
+        match calendars.run_imip_inbox(&node).await {
+            Ok(0) => {}
+            Ok(done) => tracing::info!(done, "invitations by email processed"),
+            Err(error) => tracing::warn!(%error, "iMIP inbox failed"),
+        }
+    }
+}
+
+/// Deletes old calendar tombstones and finished queue rows. Idempotent, so
+/// every node may run it.
+async fn purge_calendars(calendars: rp_calendar::Calendars) -> anyhow::Result<()> {
+    let mut tick = tokio::time::interval(CALENDAR_PURGE_EVERY);
+    loop {
+        tick.tick().await;
+        match calendars.purge(unix_now()).await {
+            Ok(0) => {}
+            Ok(removed) => tracing::info!(removed, "old calendar tombstones deleted"),
+            Err(error) => tracing::warn!(%error, "deleting old calendar tombstones failed"),
+        }
+    }
+}
 
 /// Deletes message traces older than `retention`, now and then every
 /// [`TRACE_CLEANUP_EVERY`]. Every node runs this; the job's lease in the
@@ -181,11 +230,17 @@ async fn change_grant(
 }
 
 async fn open_mail(config: &Config) -> anyhow::Result<Mail> {
-    let store: Arc<dyn Store> = Arc::new(
+    Ok(open_stores(config).await?.0)
+}
+
+/// The mail domain and the store behind it, which also holds calendars.
+async fn open_stores(config: &Config) -> anyhow::Result<(Mail, Arc<PostgresStore>)> {
+    let postgres = Arc::new(
         PostgresStore::open(&config.store.url)
             .await
             .context("opening the PostgreSQL database in [store] url")?,
     );
+    let store: Arc<dyn Store> = postgres.clone();
     let blobs = FsBlobStore::new(&config.blobs.path);
     let outbound = &config.outbound;
     let policy = OutboundPolicy {
@@ -197,10 +252,11 @@ async fn open_mail(config: &Config) -> anyhow::Result<Mail> {
         ..OutboundPolicy::default()
     };
     let antispam = config.antispam.defaults(&config.hostname)?;
-    Ok(Mail::new(store, Arc::new(blobs))
+    let mail = Mail::new(store, Arc::new(blobs))
         .with_outbound_policy(policy)
         .with_antispam_defaults(antispam)
-        .with_tracing(config.tracking.enabled))
+        .with_tracing(config.tracking.enabled);
+    Ok((mail, postgres))
 }
 
 fn queue_config(config: &Config) -> anyhow::Result<rp_queue::Config> {
@@ -285,7 +341,22 @@ async fn inbound_filter(
 
 async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<()> {
     let trace_retention = config.tracking.retention()?;
-    let mail = open_mail(&config).await?;
+    let (mail, postgres) = open_stores(&config).await?;
+    let calendars = if config.calendar.enabled {
+        let calendars = rp_calendar::Calendars::new(
+            postgres as Arc<dyn rp_store::CalendarStore>,
+            mail.clone(),
+            rp_calendar::Config {
+                default_time_zone: config.calendar.default_time_zone.clone(),
+            },
+        )
+        .map_err(|error| anyhow::anyhow!("[calendar] default_time_zone: {error}"))?;
+        tracing::info!(tzdb = %rp_ical::tz::tzdb_version(), "calendars enabled");
+        Some(calendars)
+    } else {
+        tracing::warn!("[calendar] is disabled: CalDAV answers 404");
+        None
+    };
     let tls = config
         .tls
         .as_ref()
@@ -339,9 +410,15 @@ async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<
         tasks.spawn(rp_smtp::serve(listener, mail.clone(), smtp));
     }
 
+    if let Some(calendars) = &calendars {
+        tasks.spawn(purge_calendars(calendars.clone()));
+    }
     if config.outbound.queue_worker {
         let queue = rp_queue::Queue::new(mail.clone(), queue_config(&config)?);
         tasks.spawn(queue.run());
+        if let Some(calendars) = &calendars {
+            tasks.spawn(calendar_workers(calendars.clone(), config.hostname.clone()));
+        }
     } else {
         tracing::warn!("queue worker disabled: another node must deliver queued mail");
     }
@@ -384,6 +461,7 @@ async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<
         web.admin_logs = Some(logs);
         web.allow_insecure_http = http.allow_insecure_http;
         web.antispam = filter.as_ref().map(|(filter, _)| filter.clone());
+        web.calendars = calendars.clone();
         if web.tls.is_none() && !web.allow_insecure_http {
             bail!("[http] needs a [tls] section (or allow_insecure_http for development)");
         }

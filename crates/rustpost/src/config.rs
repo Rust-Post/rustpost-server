@@ -32,6 +32,33 @@ pub struct Config {
     /// Absent means on, with the defaults.
     #[serde(default)]
     pub tracking: TrackingConfig,
+    /// Calendars (CalDAV and the webmail's). Absent means on.
+    #[serde(default)]
+    pub calendar: CalendarConfig,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CalendarConfig {
+    #[serde(default = "enabled")]
+    pub enabled: bool,
+    /// Where floating and all-day times are placed when a calendar has no
+    /// zone of its own: an IANA name.
+    #[serde(default = "default_time_zone")]
+    pub default_time_zone: String,
+}
+
+fn default_time_zone() -> String {
+    "Etc/UTC".into()
+}
+
+impl Default for CalendarConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            default_time_zone: default_time_zone(),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -573,6 +600,27 @@ mod tests {
         ] {
             assert!(toml::from_str::<Config>(&with(bad)).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn calendar_section() {
+        for text in [SAMPLE, DOCKER] {
+            let config: Config = toml::from_str(text).unwrap();
+            assert!(config.calendar.enabled);
+            assert_eq!(config.calendar.default_time_zone, "Etc/UTC");
+        }
+        let without = SAMPLE.split("[calendar]").next().unwrap();
+        assert_ne!(without, SAMPLE, "the example shows the section");
+        let config: Config = toml::from_str(without).unwrap();
+        assert!(config.calendar.enabled, "on when the section is absent");
+        let text = format!(
+            "{without}[calendar]\nenabled = false\ndefault_time_zone = \"Europe/Madrid\"\n"
+        );
+        let config: Config = toml::from_str(&text).unwrap();
+        assert!(!config.calendar.enabled);
+        assert_eq!(config.calendar.default_time_zone, "Europe/Madrid");
+        let text = format!("{without}[calendar]\nzone = \"x\"\n");
+        assert!(toml::from_str::<Config>(&text).is_err());
     }
 
     #[test]
