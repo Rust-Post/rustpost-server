@@ -3,9 +3,30 @@
 //! the outbound engine owns it from there.
 
 use crate::{Account, Mail, MailError, Result, unix_now};
+use async_trait::async_trait;
 use rp_core::{domain_of, normalize_address};
 use rp_store::NewQueuedMessage;
 use std::sync::Arc;
+
+/// One recipient of an accepted submission, as an observer sees it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SentRecipient {
+    /// The envelope address, lowercase.
+    pub address: String,
+    /// The display name the message's `To` or `Cc` field gives it, if any.
+    pub name: Option<String>,
+}
+
+/// Told about every message [`Mail::submit_from`] accepted, after it is
+/// durable (docs/contacts.md section 3.5). The contacts domain records
+/// recent recipients through it; `rp-mail` knows nothing about contacts.
+#[async_trait]
+pub trait SubmitObserver: Send + Sync + 'static {
+    /// Called after the message is durable, with every envelope recipient
+    /// that is not one of the sender's own addresses. Errors are the
+    /// observer's to log: the send has already succeeded.
+    async fn submitted(&self, account: &Account, recipients: Vec<SentRecipient>);
+}
 
 /// The SMTP envelope of an outgoing message.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -132,14 +153,16 @@ impl Mail {
                 self.policy.max_recipients
             ));
         }
+        // Recipients that are the sender's own addresses (a note to self, a
+        // copy to an alias) are not recent recipients.
+        let mut own: Vec<String> = Vec::new();
         for (rcpt, domain) in &recipients {
-            if self.store.domain_exists(domain).await?
-                && self
-                    .lookup_recipient(&normalize_address(rcpt))
-                    .await?
-                    .is_none()
-            {
-                return refuse(format!("unknown recipient: {rcpt}"));
+            if self.store.domain_exists(domain).await? {
+                match self.lookup_recipient(&normalize_address(rcpt)).await? {
+                    None => return refuse(format!("unknown recipient: {rcpt}")),
+                    Some(local) if local.id == account.id => own.push(normalize_address(rcpt)),
+                    Some(_) => {}
+                }
             }
         }
         let cost = u32::try_from(recipients.len()).unwrap_or(u32::MAX);
@@ -203,11 +226,49 @@ impl Mail {
             &origin,
         );
         self.wakeup.notify_one();
+        if let Some(observer) = &self.observer {
+            let sent = sent_recipients(&message, &recipients, &own);
+            if !sent.is_empty() {
+                observer.submitted(account, sent).await;
+            }
+        }
         Ok(Submitted {
             id,
             recipients: count,
         })
     }
+
+    /// Installs the observer every accepted submission is reported to.
+    pub fn with_submit_observer(mut self, observer: Arc<dyn SubmitObserver>) -> Self {
+        self.observer = Some(observer);
+        self
+    }
+}
+
+/// The envelope recipients that are not `own`, each with the name the
+/// message's `To` or `Cc` field gives its address (Bcc ones have none).
+fn sent_recipients(
+    message: &[u8],
+    recipients: &[(String, String)],
+    own: &[String],
+) -> Vec<SentRecipient> {
+    let named = rp_mime::header_addresses(message, &["To", "Cc"]);
+    recipients
+        .iter()
+        .map(|(rcpt, _)| normalize_address(rcpt))
+        .filter(|address| !own.contains(address))
+        .map(|address| {
+            let name = named
+                .iter()
+                .filter(|a| {
+                    a.address
+                        .as_deref()
+                        .is_some_and(|x| normalize_address(x) == address)
+                })
+                .find_map(|a| a.name.clone());
+            SentRecipient { address, name }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -394,6 +455,65 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[derive(Default)]
+    struct Recorder(std::sync::Mutex<Vec<(String, Vec<SentRecipient>)>>);
+
+    #[async_trait]
+    impl SubmitObserver for Recorder {
+        async fn submitted(&self, account: &Account, recipients: Vec<SentRecipient>) {
+            self.0
+                .lock()
+                .unwrap()
+                .push((account.login.clone(), recipients));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_observer_hears_recipients_with_their_names() {
+        let mut env = env(OutboundPolicy::default()).await;
+        let recorder = Arc::new(Recorder::default());
+        env.mail = env.mail.clone().with_submit_observer(recorder.clone());
+        let raw = Arc::new(
+            b"From: Ana <ana@example.org>\r\n\
+              To: Eva Remote <EVA@remote.test>, Bob <bob@example.org>\r\n\
+              Cc: ana@example.org\r\n\
+              Subject: Hola\r\n\r\nCuerpo\r\n"
+                .to_vec(),
+        );
+        let to = [
+            "Eva@Remote.test",
+            "bob@example.org",
+            "ana@example.org",
+            "secret@remote.test",
+        ];
+        env.mail
+            .submit(&env.ana, envelope("ana@example.org", &to), raw)
+            .await
+            .unwrap();
+        let heard = recorder.0.lock().unwrap().clone();
+        assert_eq!(heard.len(), 1);
+        assert_eq!(heard[0].0, "ana@example.org");
+        let sent = |address: &str, name: Option<&str>| SentRecipient {
+            address: address.into(),
+            name: name.map(str::to_owned),
+        };
+        // The sender's own address is left out; the Bcc one has no name.
+        assert_eq!(
+            heard[0].1,
+            [
+                sent("eva@remote.test", Some("Eva Remote")),
+                sent("bob@example.org", Some("Bob")),
+                sent("secret@remote.test", None),
+            ]
+        );
+        // A refused submission is not heard.
+        let _ = env
+            .mail
+            .submit(&env.ana, envelope(&env.bob.login, &to), message())
+            .await;
+        assert_eq!(recorder.0.lock().unwrap().len(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]

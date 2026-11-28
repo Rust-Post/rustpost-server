@@ -24,7 +24,7 @@ pub use rp_store::{
     DeliveryEvent, DeliveryResult, DeliveryUpdate, QueuedMessage, QueuedRcpt, RcptStatus,
 };
 pub use rp_store::{NewSubmission, Submission, Upload};
-pub use submit::{SubmitEnvelope, Submitted, valid_address};
+pub use submit::{SentRecipient, SubmitEnvelope, SubmitObserver, Submitted, valid_address};
 pub use trace::SubmitOrigin;
 
 use base64::Engine;
@@ -113,6 +113,8 @@ pub struct Mail {
     tracer: Arc<trace::Tracer>,
     /// Whether the message trace is recorded.
     tracing: bool,
+    /// Told about every accepted submission (recent recipients).
+    observer: Option<Arc<dyn SubmitObserver>>,
 }
 
 impl Mail {
@@ -131,6 +133,7 @@ impl Mail {
             antispam: Arc::new(antispam::Defaults::default()),
             tracer: Arc::new(trace::Tracer::new()),
             tracing: true,
+            observer: None,
         }
     }
 

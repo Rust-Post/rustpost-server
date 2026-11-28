@@ -307,9 +307,64 @@ pub fn header_values(raw: &[u8], name: &str) -> Vec<String> {
     values
 }
 
+/// The mailboxes of the top-level address fields `names` (such as `To` and
+/// `Cc`), in field order and in order within each field, with display
+/// names decoded. Groups give their members. Fields that do not parse as
+/// addresses give nothing.
+pub fn header_addresses(raw: &[u8], names: &[&str]) -> Vec<Addr> {
+    let Some(message) = MessageParser::new().parse_headers(raw) else {
+        return Vec::new();
+    };
+    let headers = message.root_part().message().headers();
+    let mut out = Vec::new();
+    for header in headers.iter() {
+        let listed = names
+            .iter()
+            .any(|n| n.eq_ignore_ascii_case(header.raw_name().trim()));
+        if !listed {
+            continue;
+        }
+        let parsed = header.parse_as(mail_parser::HeaderForm::Addresses);
+        if let Some(list) = parsed.value().as_address() {
+            out.extend(list.mailboxes().map(|m| Addr {
+                name: m.name().map(str::to_owned).filter(|n| !n.trim().is_empty()),
+                address: m.address().map(str::to_owned),
+            }));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn header_addresses_reads_names_from_to_and_cc() {
+        let raw = b"From: Ana <ana@example.org>\r\n\
+            To: =?utf-8?Q?Jos=C3=A9?= <jose@example.net>, bob@example.net\r\n\
+            Subject: x\r\n\
+            cc: Team: Eva <eva@example.net>;, \"\" <z@example.net>\r\n\
+            Bcc: hidden@example.net\r\n\
+            \r\n\
+            To: body@example.net\r\n";
+        let found = header_addresses(raw, &["To", "Cc"]);
+        let pairs: Vec<(Option<&str>, Option<&str>)> = found
+            .iter()
+            .map(|a| (a.name.as_deref(), a.address.as_deref()))
+            .collect();
+        assert_eq!(
+            pairs,
+            [
+                (Some("José"), Some("jose@example.net")),
+                (None, Some("bob@example.net")),
+                (Some("Eva"), Some("eva@example.net")),
+                (None, Some("z@example.net")),
+            ]
+        );
+        assert!(header_addresses(b"no headers", &["To"]).is_empty());
+        assert!(header_addresses(b"Subject: x\r\n\r\n", &["To"]).is_empty());
+    }
 
     const SIMPLE: &[u8] = b"From: =?utf-8?Q?Jos=C3=A9?= <jose@example.org>\r\n\
         To: Ana <ana@example.net>, bob@example.net\r\n\
