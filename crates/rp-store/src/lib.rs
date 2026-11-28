@@ -156,6 +156,9 @@ pub struct NewEmail {
     pub sys_flags: i64,
     /// Opaque to the store: cached envelope and structure from `rp-mime`.
     pub meta: String,
+    /// Queue the message for the iMIP worker: it has a calendar part and
+    /// arrived through `Mail::deliver`.
+    pub imip: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

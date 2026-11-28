@@ -35,6 +35,7 @@ fn email(account: &Account, mailbox: MailboxId, tag: &str) -> NewEmail {
         internal_date: 1_700_000_000,
         sys_flags: 0,
         meta: "{}".into(),
+        imip: false,
     }
 }
 

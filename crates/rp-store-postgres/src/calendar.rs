@@ -389,6 +389,7 @@ pub(crate) async fn delete_account_calendars(
     }
     for table in [
         "calendar_sched_outbox",
+        "calendar_imip_inbox",
         "calendar_share",
         "calendar_tombstone",
         "calendar_object",
@@ -1516,6 +1517,90 @@ impl CalendarStore for PostgresStore {
 
     async fn purge_calendar_tombstones(&self, before: i64) -> CalendarResult<u64> {
         tx!(self, |c| purge_tombstones(c, before))
+    }
+
+    // --- scheduling queues (work package B; SQL in sched_queue.rs) -------
+
+    async fn claim_sched_outbox(
+        &self,
+        lease_owner: &str,
+        now: i64,
+        lease_until: i64,
+        limit: i64,
+    ) -> CalendarResult<Vec<SchedOutboxRow>> {
+        Ok(self
+            .queue_claim_sched_outbox(lease_owner, now, lease_until, limit)
+            .await?)
+    }
+
+    async fn mark_sched_delivered_locally(
+        &self,
+        lease_owner: &str,
+        id: i64,
+    ) -> CalendarResult<bool> {
+        Ok(self
+            .queue_mark_sched_delivered_locally(lease_owner, id)
+            .await?)
+    }
+
+    async fn finish_sched_outbox(
+        &self,
+        lease_owner: &str,
+        id: i64,
+        finish: SchedFinish,
+    ) -> CalendarResult<bool> {
+        Ok(self
+            .queue_finish_sched_outbox(lease_owner, id, finish)
+            .await?)
+    }
+
+    async fn claim_imip_inbox(
+        &self,
+        lease_owner: &str,
+        now: i64,
+        lease_until: i64,
+        limit: i64,
+    ) -> CalendarResult<Vec<ImipRow>> {
+        Ok(self
+            .queue_claim_imip_inbox(lease_owner, now, lease_until, limit)
+            .await?)
+    }
+
+    async fn finish_imip_inbox(
+        &self,
+        lease_owner: &str,
+        account: AccountId,
+        email: rp_core::EmailId,
+        state: ImipState,
+        outcome: &str,
+    ) -> CalendarResult<bool> {
+        Ok(self
+            .queue_finish_imip_inbox(lease_owner, account, email, state, outcome)
+            .await?)
+    }
+
+    async fn retry_imip_inbox(
+        &self,
+        lease_owner: &str,
+        account: AccountId,
+        email: rp_core::EmailId,
+        next_attempt_at: i64,
+    ) -> CalendarResult<bool> {
+        Ok(self
+            .queue_retry_imip_inbox(lease_owner, account, email, next_attempt_at)
+            .await?)
+    }
+
+    async fn imip_status(
+        &self,
+        account: AccountId,
+        email: rp_core::EmailId,
+    ) -> CalendarResult<Option<ImipStatus>> {
+        Ok(self.queue_imip_status(account, email).await?)
+    }
+
+    async fn purge_sched_queues(&self, before: i64) -> CalendarResult<u64> {
+        Ok(self.queue_purge_sched_queues(before).await?)
     }
 }
 

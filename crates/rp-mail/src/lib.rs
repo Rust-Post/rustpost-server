@@ -262,7 +262,12 @@ impl Mail {
             .mailbox_by_name(account.id, "INBOX")
             .await?
             .ok_or(StoreError::NotFound("INBOX"))?;
-        self.append(account, inbox.id, raw, 0, None).await
+        // Only mail delivered to the INBOX goes to the iMIP worker: not
+        // Junk, not IMAP APPEND, not drafts (docs/calendar.md section 6.5).
+        let meta = rp_mime::parse(&raw);
+        let imip = has_calendar_part(&meta.body);
+        self.store_message(account, inbox.id, raw, meta, 0, None, imip)
+            .await
     }
 
     /// Delivers a message judged to be spam: into the mailbox with the
@@ -299,7 +304,23 @@ impl Mail {
         sys_flags: i64,
         internal_date: Option<i64>,
     ) -> Result<Delivered> {
-        let meta = rp_mime::encode_meta(&rp_mime::parse(&raw));
+        let meta = rp_mime::parse(&raw);
+        self.store_message(account, mailbox, raw, meta, sys_flags, internal_date, false)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn store_message(
+        &self,
+        account: &Account,
+        mailbox: MailboxId,
+        raw: Arc<Vec<u8>>,
+        meta: MessageMeta,
+        sys_flags: i64,
+        internal_date: Option<i64>,
+        imip: bool,
+    ) -> Result<Delivered> {
+        let meta = rp_mime::encode_meta(&meta);
         let size = raw.len() as u64;
         let blob_hash = self.blobs.put(account.org_id, raw).await?;
         let internal_date = internal_date.unwrap_or_else(|| {
@@ -319,6 +340,7 @@ impl Mail {
                 internal_date,
                 sys_flags,
                 meta,
+                imip,
             })
             .await?;
         self.changed(account.id);
@@ -400,6 +422,17 @@ impl Mail {
         }
         Ok(expunged)
     }
+}
+
+/// Whether the message's own tree (not inside attached messages) has a
+/// `text/calendar` or `application/ics` leaf.
+fn has_calendar_part(node: &BodyNode) -> bool {
+    if node.is_multipart() {
+        return node.children.iter().any(has_calendar_part);
+    }
+    let (kind, sub) = (node.media_type.as_str(), node.media_subtype.as_str());
+    (kind.eq_ignore_ascii_case("text") && sub.eq_ignore_ascii_case("calendar"))
+        || (kind.eq_ignore_ascii_case("application") && sub.eq_ignore_ascii_case("ics"))
 }
 
 #[cfg(test)]
@@ -491,6 +524,69 @@ mod tests {
         assert_eq!(mail.raw(org, &rows[0]).await.unwrap(), raw);
         let meta = mail.meta(account.id, &rows[0]).await.unwrap();
         assert_eq!(meta.envelope.subject.as_deref(), Some("Hola"));
+    }
+
+    const INVITATION: &[u8] = b"From: eva@example.net\r\n\
+        Subject: Invitation\r\n\
+        Content-Type: multipart/mixed; boundary=\"m\"\r\n\
+        \r\n\
+        --m\r\n\
+        Content-Type: multipart/alternative; boundary=\"a\"\r\n\
+        \r\n\
+        --a\r\n\
+        Content-Type: text/plain\r\n\
+        \r\n\
+        You are invited.\r\n\
+        --a\r\n\
+        Content-Type: text/calendar; charset=utf-8; method=REQUEST\r\n\
+        \r\n\
+        BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nEND:VCALENDAR\r\n\
+        --a--\r\n\
+        --m--\r\n";
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_inbox_delivery_queues_calendar_mail_for_imip() {
+        use rp_store::CalendarStore;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(rp_store_postgres::testing::store().await);
+        let blobs = FsBlobStore::new(dir.path().join("blobs"));
+        let mail = Mail::new(store.clone(), Arc::new(blobs));
+        let org = mail.create_org("o").await.unwrap();
+        mail.add_domain(org, "example.org").await.unwrap();
+        let account = mail
+            .create_user(org, "ana@example.org", "Ana", "x".into())
+            .await
+            .unwrap();
+        let invitation = Arc::new(INVITATION.to_vec());
+        let ics = Arc::new(
+            b"Content-Type: application/ics; name=invite.ics\r\n\r\nBEGIN:VCALENDAR\r\n".to_vec(),
+        );
+        let plain = Arc::new(b"Subject: Hola\r\n\r\nCuerpo\r\n".to_vec());
+
+        let queued = [
+            mail.deliver(&account, invitation.clone()).await.unwrap(),
+            mail.deliver(&account, ics).await.unwrap(),
+        ];
+        let inbox = mail.mailbox(account.id, "INBOX").await.unwrap().unwrap();
+        let skipped = [
+            mail.deliver(&account, plain).await.unwrap(),
+            mail.deliver_junk(&account, invitation.clone())
+                .await
+                .unwrap(),
+            mail.append(&account, inbox.id, invitation, 0, None)
+                .await
+                .unwrap(),
+        ];
+        for delivered in queued {
+            let status = store.imip_status(account.id, delivered.email_id).await;
+            assert_eq!(status.unwrap().unwrap().state, "pending");
+        }
+        for delivered in skipped {
+            let status = store.imip_status(account.id, delivered.email_id).await;
+            assert_eq!(status.unwrap(), None);
+        }
+        // An account with work waiting can still be deleted.
+        mail.delete_user(None, account.id).await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]

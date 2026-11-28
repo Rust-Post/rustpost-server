@@ -1425,6 +1425,20 @@ pub async fn deliver(conn: &mut Conn, email: NewEmail) -> Result<Delivered> {
         .await
         .map_err(map_err)?;
 
+    if email.imip {
+        // The iMIP worker picks it up (docs/calendar.md section 6.5).
+        sqlx::query(
+            "INSERT INTO calendar_imip_inbox (account_id, email_id, created_at) \
+             VALUES ($1, $2, $3)",
+        )
+        .bind(account.to_string())
+        .bind(email_id)
+        .bind(now())
+        .execute(&mut *conn)
+        .await
+        .map_err(map_err)?;
+    }
+
     log_change(conn, account, email_id, "email", email_id, "c").await?;
     log_change(conn, account, modseq, "mailbox", email.mailbox_id, "u").await?;
     Ok(Delivered {

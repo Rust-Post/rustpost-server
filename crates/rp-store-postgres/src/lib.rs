@@ -90,6 +90,9 @@ macro_rules! read {
     }};
 }
 
+// After the macros above, which it uses.
+mod sched_queue;
+
 #[async_trait]
 impl Store for PostgresStore {
     async fn create_org(&self, name: &str) -> Result<OrgId> {

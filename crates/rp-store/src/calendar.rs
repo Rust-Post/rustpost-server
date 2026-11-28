@@ -11,7 +11,7 @@
 
 use crate::{Account, StoreError};
 use async_trait::async_trait;
-use rp_core::{AccountId, CalendarId, CalendarObjectId, Seq};
+use rp_core::{AccountId, CalendarId, CalendarObjectId, EmailId, Seq};
 use thiserror::Error;
 
 /// Calendars per account (docs/calendar.md 2.6).
@@ -416,4 +416,141 @@ pub trait CalendarStore: Send + Sync + 'static {
     async fn purge_calendar_tombstones(&self, before: i64) -> CalendarResult<u64>;
 
     // --- scheduling queues (work package B) -----------------------------
+
+    /// Leases up to `limit` due outbox rows to `lease_owner` until
+    /// `lease_until`. A row is due when it is pending, its next attempt (or
+    /// the end of an abandoned lease) is at or before `now`, and no older
+    /// pending row exists for the same account, UID and recipient, so the
+    /// messages of one conversation leave in order. Two concurrent callers
+    /// never get the same row.
+    async fn claim_sched_outbox(
+        &self,
+        lease_owner: &str,
+        now: i64,
+        lease_until: i64,
+        limit: i64,
+    ) -> CalendarResult<Vec<SchedOutboxRow>>;
+    /// Records that the local delivery of a leased row happened. False if
+    /// `lease_owner` lost the lease.
+    async fn mark_sched_delivered_locally(
+        &self,
+        lease_owner: &str,
+        id: i64,
+    ) -> CalendarResult<bool>;
+    /// Ends an attempt at a leased row: `Done` and `Failed` are final,
+    /// `Retry` makes it due again later. Counts the attempt and releases the
+    /// lease. False if `lease_owner` lost the lease.
+    async fn finish_sched_outbox(
+        &self,
+        lease_owner: &str,
+        id: i64,
+        finish: SchedFinish,
+    ) -> CalendarResult<bool>;
+    /// Leases up to `limit` pending iMIP rows, oldest first, like
+    /// [`Self::claim_sched_outbox`].
+    async fn claim_imip_inbox(
+        &self,
+        lease_owner: &str,
+        now: i64,
+        lease_until: i64,
+        limit: i64,
+    ) -> CalendarResult<Vec<ImipRow>>;
+    /// Ends the work on a leased iMIP row with a final state and an outcome
+    /// code. False if `lease_owner` lost the lease.
+    async fn finish_imip_inbox(
+        &self,
+        lease_owner: &str,
+        account: AccountId,
+        email: EmailId,
+        state: ImipState,
+        outcome: &str,
+    ) -> CalendarResult<bool>;
+    /// Gives a leased iMIP row back for another attempt at `next_attempt_at`
+    /// (a failure that may pass, such as a store error). Counts the attempt.
+    async fn retry_imip_inbox(
+        &self,
+        lease_owner: &str,
+        account: AccountId,
+        email: EmailId,
+        next_attempt_at: i64,
+    ) -> CalendarResult<bool>;
+    /// The iMIP row of an email, if it has one.
+    async fn imip_status(
+        &self,
+        account: AccountId,
+        email: EmailId,
+    ) -> CalendarResult<Option<ImipStatus>>;
+    /// Deletes finished rows of both queues (`done`, `failed`, `applied`,
+    /// `ignored`) created before `before`, and returns how many.
+    async fn purge_sched_queues(&self, before: i64) -> CalendarResult<u64>;
+}
+
+// ---------------------------------------------------------------------------
+// Scheduling queues (work package B, docs/calendar.md section 6).
+// ---------------------------------------------------------------------------
+
+/// A leased `calendar_sched_outbox` row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SchedOutboxRow {
+    pub id: i64,
+    /// The account that made the change and sends the message.
+    pub account_id: AccountId,
+    pub message: OutboxMessage,
+    pub created_at: i64,
+    /// Attempts that finished before this one.
+    pub attempts: i64,
+    /// The local part already happened; a retry only sends the email.
+    pub delivered_locally: bool,
+}
+
+/// How an attempt at an outbox row ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SchedFinish {
+    Done,
+    /// Try again at `next_attempt_at`.
+    Retry {
+        next_attempt_at: i64,
+        error: String,
+    },
+    /// Given up for good.
+    Failed {
+        error: String,
+    },
+}
+
+/// A leased `calendar_imip_inbox` row: a delivered email with a calendar
+/// part, waiting for the iMIP worker (section 6.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImipRow {
+    pub account_id: AccountId,
+    pub email_id: EmailId,
+    pub created_at: i64,
+    /// Attempts that finished before this one.
+    pub attempts: i64,
+}
+
+/// Final states of an iMIP row; the outcome code says why (section 6.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImipState {
+    Applied,
+    Ignored,
+    Failed,
+}
+
+impl ImipState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Applied => "applied",
+            Self::Ignored => "ignored",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// What the iMIP worker recorded about one email.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImipStatus {
+    /// `pending`, `applied`, `ignored` or `failed`.
+    pub state: String,
+    pub outcome: Option<String>,
 }
