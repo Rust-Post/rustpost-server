@@ -40,4 +40,5 @@ docker run --rm --network "$NET" \
         cargo test --workspace --no-fail-fast --locked
         cargo build -p rustpost --locked
         python3 -I interop/e2e.py /target/debug/rustpost
+        python3 -I interop/caldav.py /target/debug/rustpost
     "
