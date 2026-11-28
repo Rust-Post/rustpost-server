@@ -102,7 +102,17 @@ pub async fn serve(roots: Roots<'_>, method: &Method, uri: &Uri) -> Response {
     let mut path = root.to_path_buf();
     path.extend(&segments);
     let Some(bytes) = read_inside(root, &path).await else {
-        return Problem::not_found().into_response();
+        // App routes can end in something that looks like an extension
+        // (`/admin/domains/example.org`, an address). A missing file whose
+        // extension is not a web file type is such a route and gets the app;
+        // a missing script or image stays a 404, as does anything under
+        // `assets/`.
+        let known_type = content_type(extension.as_deref().unwrap_or("")) != OCTET_STREAM;
+        return if known_type || segments[0] == "assets" {
+            Problem::not_found().into_response()
+        } else {
+            index(root, app).await
+        };
     };
     let cache = if segments[0] == "assets" {
         "public, max-age=31536000, immutable"
@@ -186,6 +196,8 @@ fn not_installed(app: &str) -> Response {
 
 /// Covers what a Vite build emits. Anything else is served as opaque bytes,
 /// which `nosniff` keeps the browser from reinterpreting.
+const OCTET_STREAM: &str = "application/octet-stream";
+
 fn content_type(extension: &str) -> &'static str {
     match extension {
         "html" | "htm" => "text/html; charset=utf-8",
@@ -207,7 +219,7 @@ fn content_type(extension: &str) -> &'static str {
         "ttf" => "font/ttf",
         "otf" => "font/otf",
         "wasm" => "application/wasm",
-        _ => "application/octet-stream",
+        _ => OCTET_STREAM,
     }
 }
 

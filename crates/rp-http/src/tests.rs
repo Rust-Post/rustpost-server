@@ -609,7 +609,15 @@ fn admin_root(dir: &Path) -> PathBuf {
 #[tokio::test(flavor = "multi_thread")]
 async fn admin_console_is_served_under_admin() {
     let env = env_with(|c, dir| c.admin_root = Some(admin_root(dir))).await;
-    for path in ["/admin", "/admin/", "/admin/users/123", "/admin/index.html"] {
+    for path in [
+        "/admin",
+        "/admin/",
+        "/admin/users/123",
+        "/admin/index.html",
+        // Routes that end in a domain or an address are not files.
+        "/admin/domains/example.org",
+        "/admin/users/ana@example.com",
+    ] {
         let page = env.get(path, None).await;
         assert_eq!(page.status, StatusCode::OK, "{path}");
         assert_eq!(page.header("cache-control"), "no-store");
