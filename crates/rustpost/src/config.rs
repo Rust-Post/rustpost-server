@@ -183,11 +183,8 @@ mod tests {
         assert!(config.outbound.smarthosts.is_empty());
 
         let docker: Config = toml::from_str(DOCKER).unwrap();
-        assert_eq!(docker.submission.listen.as_deref(), Some("0.0.0.0:1587"));
-        assert_eq!(
-            docker.submission.tls_listen.as_deref(),
-            Some("0.0.0.0:1465")
-        );
+        assert_eq!(docker.submission.listen.as_deref(), Some("[::]:1587"));
+        assert_eq!(docker.submission.tls_listen.as_deref(), Some("[::]:1465"));
 
         let relay = format!(
             "{SAMPLE}\n[[outbound.smarthost]]\nhost = \"smtp.relay.test\"\nport = 465\n\
@@ -209,7 +206,7 @@ mod tests {
     fn docker_config_parses() {
         let config: Config = toml::from_str(DOCKER).unwrap();
         let http = config.http.unwrap();
-        assert_eq!(http.listen, "0.0.0.0:1443");
+        assert_eq!(http.listen, "[::]:1443");
         assert_eq!(http.web_root.unwrap(), Path::new("/srv/webmail"));
         assert_eq!(http.admin_root.unwrap(), Path::new("/srv/admin"));
     }
