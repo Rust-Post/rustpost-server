@@ -37,7 +37,7 @@ fn now() -> i64 {
 }
 
 /// Reserves `n` sequence numbers and returns the first.
-async fn reserve(conn: &mut Conn, account: AccountId, n: i64) -> Result<Seq> {
+pub(crate) async fn reserve(conn: &mut Conn, account: AccountId, n: i64) -> Result<Seq> {
     let last: i64 = sqlx::query_scalar(
         "UPDATE account SET change_seq = change_seq + $1 WHERE id = $2 \
          RETURNING change_seq",
@@ -51,7 +51,7 @@ async fn reserve(conn: &mut Conn, account: AccountId, n: i64) -> Result<Seq> {
     Ok(last - n + 1)
 }
 
-async fn log_change(
+pub(crate) async fn log_change(
     conn: &mut Conn,
     account: AccountId,
     seq: Seq,
@@ -85,7 +85,7 @@ async fn log_change(
     Ok(())
 }
 
-fn account_from(row: &sqlx::postgres::PgRow) -> Result<Account> {
+pub(crate) fn account_from(row: &sqlx::postgres::PgRow) -> Result<Account> {
     Ok(Account {
         id: row
             .try_get::<String, _>("id")
@@ -239,7 +239,7 @@ impl Args {
     }
 }
 
-fn like_pattern(q: &str) -> String {
+pub(crate) fn like_pattern(q: &str) -> String {
     let mut escaped = String::with_capacity(q.len() + 2);
     escaped.push('%');
     for c in q.to_lowercase().chars() {
@@ -814,6 +814,8 @@ pub async fn delete_account(conn: &mut Conn, account: AccountId) -> Result<()> {
             .map_err(map_err)?;
     }
 
+    crate::calendar::delete_account_calendars(conn, account).await?;
+
     // Every table with a foreign key to `account` must be here,
     // and tables keyed by account without one (queue_message).
     for table in [
@@ -1079,6 +1081,7 @@ pub async fn create_account(
         .map_err(map_err)?;
         log_change(conn, id, seq, "mailbox", seq, "c").await?;
     }
+    crate::calendar::create_default_calendar(conn, id, now()).await?;
     Ok(Account {
         id,
         org_id: org,

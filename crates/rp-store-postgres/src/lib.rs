@@ -15,6 +15,7 @@ use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 
 mod antispam_ops;
+mod calendar;
 mod ops;
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing;

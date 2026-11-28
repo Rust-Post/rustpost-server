@@ -41,6 +41,10 @@ pub type MailboxId = i64;
 pub type EmailId = i64;
 pub type Uid = u32;
 pub type Seq = i64;
+/// Calendars and the objects in them get their ids from the owner's change
+/// sequence too.
+pub type CalendarId = i64;
+pub type CalendarObjectId = i64;
 
 /// Lowercase hex SHA-256 of a blob's content.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

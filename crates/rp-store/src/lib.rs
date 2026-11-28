@@ -7,6 +7,7 @@
 //! Only `rp-mail` may call the mutating methods.
 
 mod antispam;
+pub mod calendar;
 mod compose;
 pub mod conformance;
 mod trace;
@@ -16,6 +17,7 @@ pub use antispam::{
     AntispamSenderRecord, AntispamSettingsRecord, AntispamSettingsUpdate, CONFLICT_ANTISPAM_SENDER,
     CONFLICT_ANTISPAM_ZONE,
 };
+pub use calendar::CalendarStore;
 pub use compose::{IdentityRecord, NewSubmission, NewUpload, Submission, Upload};
 pub use trace::{
     NewTrace, TRACE_BOUNCED, TRACE_DEFERRED, TRACE_DELIVERED, TRACE_INBOUND, TRACE_JUNK,
