@@ -132,6 +132,18 @@ Reasons:
 when present), `rrule =0.14.0` and `chrono` (already in the lock file). No
 other crate may import `rrule`, `chrono-tz` or parse iCalendar itself.
 
+**Settled during implementation (2.1).** `jiff` is used with the
+`tzdb-bundle-always` feature (system zoneinfo first, the bundled copy as
+fallback, as jiff's own lookup does), and `rp-ical` also depends on
+`jiff-tzdb` only to report the bundled version in `tz::tzdb_version()`
+(`system 2026f` or `bundled 2026a`). CalDAV request bodies are read by a
+small namespace-aware XML reader in `rp-dav` (`xml.rs`, about 300 lines; no
+DTDs, bounded depth) rather than a third-party crate, for the same reason
+as the iCalendar codec: the design names no XML crate and we want our own
+input limits. `cargo deny check` reports `chrono` as unmaintained
+(RUSTSEC-2026-0543); that was already true on `main` through `imap-codec`,
+and `rrule` keeps needing it.
+
 ### 2.2 Recurrence: expand on read
 
 **Objects are stored once; instances are never materialised.** Each object
@@ -327,6 +339,20 @@ Every object change also sets `calendar.modseq` to the same sequence number.
 A move between calendars updates both calendars and leaves a tombstone in the
 source.
 
+**Settled during implementation (2.3, 2.7, 2.8).** Granting, changing or
+ending a share, and destroying a shared calendar, write the sharee's
+`calendar_share` change-log row in the same transaction as the owner's
+change (the sharee's JMAP session state must move with it). Those
+transactions lock both accounts in account-id order, so they cannot
+deadlock with each other; single-account writes lock one row. Deleting an
+account also logs `calendar_share` in the account of everyone it had
+shared with, and moves each owner's calendar `modseq` for shares it had
+received. `calendar_imip_inbox` is not in the deletion list yet: the table
+arrives with package B's migration 0011, and B adds it there
+(`rp-store-postgres/src/calendar.rs`, `delete_account_calendars`). Any
+change to a share (including the sharee's own name or colour) also moves
+the calendar's `modseq`, so ctags change and clients re-read properties.
+
 ### 2.4 UID uniqueness
 
 - One object holds every component of a UID: the master and all overrides.
@@ -362,6 +388,13 @@ source.
 - **Sync token**: `urn:rustpost:sync:<calendar id>:<calendar modseq>`.
 - **JMAP state**: `account_state.state_seq` of the kind, as a decimal string,
   as for mail.
+
+**Settled during implementation (2.5).** A PUT response carries `ETag` only
+when nothing was rewritten **and** the request body, with line ends
+normalised, is exactly what the codec writes back (blank lines, a BOM or a
+missing final line end mean no `ETag`, and the client re-reads).
+`Schedule-Tag` is sent on PUT and GET for scheduling objects. With the
+`NoScheduling` planner every change moves `schedule_seq`.
 
 ### 2.6 Limits
 
@@ -635,6 +668,54 @@ impl Calendars {
 `PrivateEvent`, `NotOrganizerChange`, `DateOutOfRange`. Each protocol maps
 them to its own errors (sections 4.7 and 5.9).
 
+**Settled during implementation (3.1, 3.2).** The API is as above with
+these differences, which package B builds on:
+
+- `Line` and `Component` carry a private snapshot of the text they were
+  parsed from (that is how unchanged lines are written back byte for byte),
+  so they are built with `Line::new(name, value)` (`Line::text_value` for
+  TEXT, `with_param`, `set_param`) and `Component::new(name)`, not with
+  struct literals. `Component` has `prop`, `props`, `value`, `set`, `push`,
+  `remove`, `children_named`; `IcalObject` adds `new`, `events()` (master
+  first, then overrides: what `Instance::component` indexes; with no master
+  the overrides start at 0), `events_mut`, `master_mut`, `timezones`,
+  `timezone(tzid)`, `is_scheduling()`. `recur::Local` is
+  `jiff::civil::DateTime`; `rp_ical` re-exports `jiff` and `TimeZone`.
+  `IcalError` variants name their CalDAV precondition (`TooLarge`,
+  `TooManyLines`, `Syntax`, `TooManyOverrides`, `TooManyAttendees`,
+  `UnsupportedComponent`, `InvalidObject`, `BeforeMinDate`,
+  `AfterMaxDate`). `Limits::STORED` holds section 2.6's values.
+  `IcalObject::index` accepts `floating` but bounds floating and all-day
+  objects for every zone (local time read as UTC, minus 14 hours, plus 12)
+  as 7.2 says. `tz` also has `iana(name)`, `zone_of`, `instant`,
+  `to_instant`, `to_local`, `local_in`; `freebusy` has `clip`.
+- **`Refusal` has two more values: `TooManyShares` (JMAP
+  `invalidProperties`) and `TooManyInstances` (CalDAV 403
+  `D:number-of-matches-within-limits`, JMAP `requestTooLarge`).** In
+  `UidConflict { existing }` and `UidInOtherCalendar { existing }`,
+  `existing` is the existing object's id in decimal (JMAP `existingId` is
+  `K` + it; CalDAV looks up the href).
+- `Calendars::new(store, mail, Config { default_time_zone })` returns an
+  error for an unknown zone; `with_planner(Arc<dyn Planner>)` installs the
+  real planner. Extra methods: `calendar_by_slug`, `objects_by_names`,
+  `principal`, `principal_by_address`, `search_principals`, `addresses`,
+  `floating_zone(view)`, `default_time_zone()`, `mail()`.
+  `ObjectMeta::etag()` and `schedule_tag()` give the quoted tags.
+  `valid_slug` and `valid_resource_name` are exported.
+- `NewCalendar` has `name`, `slug` (None: a UUID), `description`, `color`,
+  `sort_order`, `is_visible`, `availability`, `time_zone`;
+  `NewCalendar::named(name)` fills defaults. In `CalendarChange`, `name`
+  and `color` are `Option<Option<String>>`: `Some(None)` resets a sharee's
+  copy to the owner's value (and is `InvalidName` for the owner's name).
+- `changes()` answers `PreconditionFailed` for a token below the
+  tombstone floor or ahead of the calendar; a full sync (`None`) lists no
+  removals.
+- An invalid stored-object date maps to `Invalid(IcalError::BeforeMinDate
+  | AfterMaxDate)`, not `Refused(DateOutOfRange)`.
+- `src/sched/mod.rs` holds placeholders (`Invite`, `InviteAction`,
+  `InviteOutcome`, `invite`, `act_on_invite`, `run_sched_outbox`,
+  `run_imip_inbox`, `purge_queues`) for package B to replace whole.
+
 ### 3.3 Permissions
 
 One function decides, and every operation calls it:
@@ -665,6 +746,9 @@ do not leak.
   calendars needs `write` on both.
 - Shares may name any enabled local account on the server (v1 is one
   tenant). Sharing with oneself is refused.
+
+**Settled during implementation (3.3).** A `write` sharee creating an event
+that is already private is refused like changing one (`PrivateEvent`).
 
 ### 3.4 Scheduling hook (the seam between packages A and B)
 
@@ -762,6 +846,11 @@ characters that need escaping.
   `DAV: 1, 3, access-control, calendar-access, calendar-auto-schedule`.
   No class 2: there is no locking.
 
+**Settled during implementation (4.2).** The scheduling workers run on
+nodes with `[outbound] queue_worker = true` (there is no separate scheduler
+role); the tombstone purge runs hourly on every node (it is idempotent).
+The node logs the zone database version when calendars are enabled.
+
 ### 4.3 Methods
 
 | Method | On | Behaviour |
@@ -786,6 +875,11 @@ listed the calendar is created VEVENT-only whatever else was listed.
 
 A PUT to a path whose collection does not exist is 409. A PUT with a media
 type other than `text/calendar` is 415 `C:supported-calendar-data`.
+
+**Settled during implementation (4.3).** A PROPFIND without a `Depth`
+header is answered as `Depth: 0` rather than `infinity`, which no target
+client relies on. `GET` with a matching `If-None-Match` is 304. A MOVE
+between two owners' calendars is 403; to a missing collection, 409.
 
 ### 4.4 Properties
 
@@ -840,6 +934,14 @@ objects), `C:calendar-data` (in reports).
 changes the default), `D:sync-token` (constant), `CS:getctag` (constant).
 **Outbox**: `D:resourcetype` (`D:collection`, `C:schedule-outbox`).
 
+**Settled during implementation (4.4).** `D:getcontentlength` in listings
+is the stored size; a sharee's redacted copy can be shorter (GET's
+`Content-Length` is exact). Other users' principals also show
+`D:resourcetype` and `D:principal-URL`. The home reports owner privileges
+(so clients may MKCALENDAR), the inbox `C:schedule-deliver` and the outbox
+`C:schedule-send`. `C:calendar-data` and `C:schedule-tag` may be asked for
+in PROPFIND as well as in reports.
+
 ### 4.5 Reports
 
 | Report | On | Supported |
@@ -862,6 +964,11 @@ for whole objects **(unverified)**.
 Tombstones are kept 30 days. `purge` deletes older ones and raises
 `tombstone_floor` to the highest `modseq` it removed; a client that was away
 longer gets `valid-sync-token` and does a full sync.
+
+**Settled during implementation (4.5).** A `C:time-range` inside a nested
+`VALARM` comp-filter is not evaluated: any alarm matches. A sync-collection
+without `D:nresults` returns everything (up to the 50,000-object limit) in
+one page. `C:expand` keeps all-day instances as `VALUE=DATE`.
 
 ### 4.6 What a stored object must be
 
@@ -943,6 +1050,11 @@ scheduling object (one with `ORGANIZER` and at least one `ATTENDEE`).
   `3.7;Invalid calendar user` for everyone else. Any other POST (an event
   `REQUEST`, as pre-RFC 6638 clients sent) is 403 `C:valid-scheduling-message`:
   clients must write the event and let the server send.
+
+**Settled during implementation (4.7, 4.8).** `PrivateEvent` is 403
+`D:need-privileges` naming `D:write-content`. An outbox POST whose
+`ORGANIZER` is not one of the user's addresses is 403
+`C:organizer-allowed`.
 
 ### 4.9 Shares as ACL
 
@@ -2251,6 +2363,16 @@ nothing until B lands.
   `Origin` header refused; and a two-process run (two server processes on
   one database) where writes through one are seen by sync through the
   other.
+
+**Settled during implementation (9.1).** The fuzz target for `parse` is a
+cargo-fuzz crate in `crates/rp-ical/fuzz` (needs nightly; not in CI); the
+regular suite runs a mutation test of the same entry points
+(`parse_survives_mutations`). Until package B's `Calendar/set` exists,
+`interop/caldav.py` creates its shares directly in the database; it
+switches to JMAP by itself once the session offers
+`urn:ietf:params:jmap:calendars`. The migration numbers are as planned
+(0010 and 0011), although the two before them landed as antispam 0008 and
+message trace 0009.
 
 ### 9.2 Package B — JMAP calendar API, scheduling and iMIP (server)
 

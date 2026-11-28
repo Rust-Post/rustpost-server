@@ -25,6 +25,10 @@ What works today:
   the admin console without a restart
 - IMAP with TLS and STARTTLS: login, mailbox listing, fetch, flags, search on
   flags, APPEND and expunge
+- Calendars over CalDAV at `/dav/` (Apple Calendar, Thunderbird, DAVx5),
+  shared read-only or read-write with other users, with free/busy
+  ([docs/calendar.md](docs/calendar.md)); invitations and the webmail
+  calendar are next
 - Metadata in PostgreSQL and message bodies on the filesystem, with one
   change-tracking model behind IMAP and JMAP
 - A message is acknowledged only after it is durable
@@ -63,7 +67,8 @@ section.
 |---|---|
 | Rust tests | `RUSTPOST_TEST_POSTGRES_URL=postgres://user:password@localhost/rustpost_test cargo test --workspace` |
 | End-to-end, including `kill -9` | `cargo build -p rustpost && python3 -I interop/e2e.py target/debug/rustpost --postgres postgres://user:password@localhost/rustpost_test` |
-| Both, on Linux, with only Docker | `scripts/docker-test.sh` |
+| CalDAV, as the clients use it | `python3 -I interop/caldav.py target/debug/rustpost --postgres postgres://user:password@localhost/rustpost_test` |
+| All of them, on Linux, with only Docker | `scripts/docker-test.sh` |
 | Dependency policy | `cargo deny check` |
 
 The tests need a PostgreSQL database they may use. Each test, and each
