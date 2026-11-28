@@ -24,3 +24,10 @@ services:
 
 volumes:
   data:
+
+# With IPv6 on the network, Docker forwards IPv6 connections directly, so the
+# server sees the real client address. Without it they come through Docker's
+# proxy and every IPv6 client looks like the bridge gateway.
+networks:
+  default:
+    enable_ipv6: true
