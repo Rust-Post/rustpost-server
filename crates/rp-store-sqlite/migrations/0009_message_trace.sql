@@ -50,7 +50,7 @@ CREATE INDEX message_trace_message_id ON message_trace (message_id);
 CREATE TABLE message_trace_rcpt (
     trace_id TEXT NOT NULL,
     -- Position in the envelope.
-    position BIGINT NOT NULL,
+    rcpt_index BIGINT NOT NULL,
     -- Lowercase.
     rcpt TEXT NOT NULL,
     domain TEXT NOT NULL,

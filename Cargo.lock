@@ -1898,7 +1898,9 @@ dependencies = [
  "tokio",
  "tower",
  "tracing",
+ "tracing-subscriber",
  "utoipa",
+ "uuid",
 ]
 
 [[package]]
@@ -2259,6 +2261,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "rp-admin-api",
  "rp-antispam",
  "rp-blob",
  "rp-core",

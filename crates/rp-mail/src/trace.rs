@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot};
 
-pub use rp_store::{Trace, TracePage, TraceQuery, TraceSummary};
+pub use rp_store::{Trace, TraceEvent as StoredEvent, TracePage, TraceQuery, TraceSummary};
 
 /// Reports waiting to be written. At a few hundred bytes each this is a
 /// few megabytes at most.

@@ -13,12 +13,15 @@ mod check;
 mod dns;
 mod error;
 mod extract;
+mod logs;
 mod model;
 mod resolve;
 mod routes;
+mod tracking;
 
 pub use auth::Caller;
 pub use error::{FieldError, Problem};
+pub use logs::{DEFAULT_LOG_LINES, LogBuffer, LogLayer};
 pub use resolve::{DnsError, DnsResolver, RecordKind, SystemResolver, reverse_name};
 /// The inbound filter, as the antispam endpoints use it.
 pub use rp_antispam::Filter as AntispamFilter;
@@ -44,6 +47,8 @@ pub struct Admin {
     /// Tests blocklists and looks addresses up with the DNS that inbound
     /// mail is checked with. `None`: those two endpoints answer 409.
     antispam: Option<Arc<AntispamFilter>>,
+    /// This process's recent log lines, for the log page.
+    logs: LogBuffer,
 }
 
 impl Admin {
@@ -55,12 +60,20 @@ impl Admin {
             openapi: openapi().to_pretty_json().unwrap_or_default().into(),
             resolver: Arc::new(SystemResolver::new()),
             antispam: None,
+            logs: LogBuffer::new(hostname, DEFAULT_LOG_LINES),
         }
     }
 
     /// The inbound filter this server runs.
     pub fn with_antispam(mut self, filter: Arc<AntispamFilter>) -> Self {
         self.antispam = Some(filter);
+        self
+    }
+
+    /// The buffer the process's log layer fills. Without this the log
+    /// page is empty.
+    pub fn with_logs(mut self, logs: LogBuffer) -> Self {
+        self.logs = logs;
         self
     }
 
@@ -122,6 +135,9 @@ pub fn router<S: Clone + Send + Sync + 'static>(admin: Admin) -> Router<S> {
             get(antispam::list_senders).post(antispam::create_sender),
         )
         .route("/antispam/senders/{id}", delete(antispam::delete_sender))
+        .route("/tracking/messages", get(tracking::search_traces))
+        .route("/tracking/messages/{id}", get(tracking::get_trace))
+        .route("/logs", get(logs::logs))
         .route("/openapi.json", get(openapi_json))
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
@@ -189,6 +205,9 @@ impl Modify for Security {
         antispam::list_senders,
         antispam::create_sender,
         antispam::delete_sender,
+        tracking::search_traces,
+        tracking::get_trace,
+        logs::logs,
     ),
     components(schemas(
         model::GrantDto,
@@ -225,6 +244,17 @@ impl Modify for Security {
         antispam::SenderEntry,
         antispam::SenderEntryList,
         antispam::CreateSenderEntry,
+        tracking::TraceSummary,
+        tracking::TraceList,
+        tracking::Trace,
+        tracking::TraceClient,
+        tracking::Delivery,
+        tracking::Verdict,
+        tracking::VerdictTest,
+        tracking::AuthResult,
+        tracking::TraceEvent,
+        logs::Logs,
+        logs::LogLine,
     )),
     modifiers(&Security),
     security(("session" = [])),
@@ -236,6 +266,8 @@ impl Modify for Security {
         (name = "users", description = "Accounts, their quotas and roles"),
         (name = "aliases", description = "Extra addresses that deliver to a user"),
         (name = "antispam", description = "The inbound filter: settings, blocklists, senders"),
+        (name = "tracking", description = "What happened to each message"),
+        (name = "logs", description = "Recent log lines of the node that answers"),
     )
 )]
 struct ApiDoc;

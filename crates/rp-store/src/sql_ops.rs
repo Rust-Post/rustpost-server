@@ -3388,7 +3388,7 @@ macro_rules! define_sql_ops {
                 }
                 for (position, rcpt) in trace.recipients.iter().enumerate() {
                     sqlx::query(
-                        "INSERT INTO message_trace_rcpt (trace_id, position, rcpt, domain, \
+                        "INSERT INTO message_trace_rcpt (trace_id, rcpt_index, rcpt, domain, \
                          occurred_at, status, reply, next_attempt_at) \
                          VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
                          ON CONFLICT (trace_id, rcpt) DO NOTHING",
@@ -3502,7 +3502,7 @@ macro_rules! define_sql_ops {
                 let ids: Vec<String> = traces.iter().map(|t| args.push(t.id.clone())).collect();
                 let sql = format!(
                     "SELECT trace_id, rcpt, status, reply, next_attempt_at FROM message_trace_rcpt \
-                     WHERE trace_id IN ({}) ORDER BY trace_id, position",
+                     WHERE trace_id IN ({}) ORDER BY trace_id, rcpt_index",
                     ids.join(", ")
                 );
                 for row in fetch_dynamic(conn, sql, &args).await? {

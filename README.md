@@ -28,6 +28,9 @@ What works today:
 - Storage on SQLite or PostgreSQL, with one change-tracking model shared by
   both
 - A message is acknowledged only after it is durable
+- A message trace for administrators: what happened to every message that
+  came in or went out, searchable from the admin console, and the server's
+  recent log lines
 
 The next steps are IDLE, CONDSTORE/QRESYNC, COPY/MOVE and folder management.
 The full design and roadmap are in [docs/plan.md](docs/plan.md).

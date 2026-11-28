@@ -28,6 +28,46 @@ pub struct Config {
     /// means on, with the defaults.
     #[serde(default)]
     pub antispam: AntispamConfig,
+    /// The message trace behind the admin console's tracking center.
+    /// Absent means on, with the defaults.
+    #[serde(default)]
+    pub tracking: TrackingConfig,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrackingConfig {
+    /// Record what happens to each message.
+    #[serde(default = "enabled")]
+    pub enabled: bool,
+    /// Days a trace is kept before it is deleted.
+    #[serde(default = "default_retention_days")]
+    pub retention_days: u32,
+}
+
+fn default_retention_days() -> u32 {
+    30
+}
+
+impl Default for TrackingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            retention_days: default_retention_days(),
+        }
+    }
+}
+
+impl TrackingConfig {
+    /// How long traces are kept.
+    pub fn retention(&self) -> anyhow::Result<std::time::Duration> {
+        if self.retention_days == 0 {
+            bail!("[tracking] retention_days must be at least 1 (enabled = false turns it off)");
+        }
+        Ok(std::time::Duration::from_secs(
+            u64::from(self.retention_days) * 24 * 3600,
+        ))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -309,6 +349,34 @@ mod tests {
             http.admin_root.unwrap(),
             Path::new("/usr/share/rustpost/admin")
         );
+    }
+
+    #[test]
+    fn tracking_section() {
+        for text in [SAMPLE, DOCKER] {
+            let config: Config = toml::from_str(text).unwrap();
+            assert!(config.tracking.enabled);
+            let retention = config.tracking.retention().unwrap();
+            assert_eq!(retention.as_secs(), 30 * 24 * 3600);
+        }
+        let without = SAMPLE.split("[tracking]").next().unwrap();
+        assert_ne!(without, SAMPLE, "the example shows the section");
+        let config: Config = toml::from_str(without).unwrap();
+        assert!(config.tracking.enabled, "on when the section is absent");
+        assert_eq!(config.tracking.retention_days, 30);
+
+        let text = format!("{without}\n[tracking]\nenabled = false\nretention_days = 7\n");
+        let config: Config = toml::from_str(&text).unwrap();
+        assert!(!config.tracking.enabled);
+        assert_eq!(
+            config.tracking.retention().unwrap().as_secs(),
+            7 * 24 * 3600
+        );
+        let text = format!("{without}\n[tracking]\nretention_days = 0\n");
+        let config: Config = toml::from_str(&text).unwrap();
+        assert!(config.tracking.retention().is_err());
+        let text = format!("{without}\n[tracking]\ndays = 7\n");
+        assert!(toml::from_str::<Config>(&text).is_err());
     }
 
     #[test]

@@ -17,12 +17,41 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 
 /// Expired rows are harmless (lookups check both expiries), so cleanup
 /// only has to keep the table from growing.
 const SESSION_CLEANUP_EVERY: Duration = Duration::from_secs(15 * 60);
 /// Uploads expire after a day, so an hour late is soon enough.
 const UPLOAD_CLEANUP_EVERY: Duration = Duration::from_secs(3600);
+/// Traces are kept for days, so an hour late is soon enough.
+const TRACE_CLEANUP_EVERY: Duration = Duration::from_secs(3600);
+
+/// Deletes message traces older than `retention`, now and then every
+/// [`TRACE_CLEANUP_EVERY`]. Every node runs this; the job's lease in the
+/// database lets one of them at a time do the work.
+async fn expire_traces(mail: Mail, hostname: String, retention: Duration) -> anyhow::Result<()> {
+    let node = format!("{hostname}/{}", std::process::id());
+    let retention = i64::try_from(retention.as_secs()).unwrap_or(i64::MAX);
+    // Shorter than the interval, so a node that died does not hold the job.
+    let lease = i64::try_from(TRACE_CLEANUP_EVERY.as_secs() / 2).unwrap_or(1800);
+    loop {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        match mail
+            .purge_traces(&node, now.saturating_sub(retention), lease)
+            .await
+        {
+            Ok(0) => {}
+            Ok(traces) => tracing::info!(traces, "deleted old message traces"),
+            Err(error) => tracing::warn!(%error, "deleting old message traces failed"),
+        }
+        tokio::time::sleep(TRACE_CLEANUP_EVERY).await;
+    }
+}
 
 #[derive(Parser)]
 #[command(version, about = "RustPost mail server")]
@@ -173,7 +202,8 @@ async fn open_mail(config: &Config) -> anyhow::Result<Mail> {
     let antispam = config.antispam.defaults(&config.hostname)?;
     Ok(Mail::new(store, Arc::new(blobs))
         .with_outbound_policy(policy)
-        .with_antispam_defaults(antispam))
+        .with_antispam_defaults(antispam)
+        .with_tracing(config.tracking.enabled))
 }
 
 fn queue_config(config: &Config) -> anyhow::Result<rp_queue::Config> {
@@ -264,7 +294,8 @@ fn create_parent(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn serve(config: Config) -> anyhow::Result<()> {
+async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<()> {
+    let trace_retention = config.tracking.retention()?;
     let mail = open_mail(&config).await?;
     let tls = config
         .tls
@@ -276,6 +307,15 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     }
 
     let mut tasks = JoinSet::new();
+    if config.tracking.enabled {
+        tasks.spawn(expire_traces(
+            mail.clone(),
+            config.hostname.clone(),
+            trace_retention,
+        ));
+    } else {
+        tracing::warn!("[tracking] is disabled: the tracking center will stay empty");
+    }
     let mut smtp = rp_smtp::Config::new(config.hostname.clone());
     smtp.tls = tls.clone();
     let filter = inbound_filter(&config, &mail).await?;
@@ -352,6 +392,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         web.web_root = http.web_root.clone();
         web.admin_root = http.admin_root.clone();
         web.hostname = config.hostname.clone();
+        web.admin_logs = Some(logs);
         web.allow_insecure_http = http.allow_insecure_http;
         web.antispam = filter.as_ref().map(|(filter, _)| filter.clone());
         if web.tls.is_none() && !web.allow_insecure_http {
@@ -377,6 +418,8 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         },
         _ = tokio::signal::ctrl_c() => {
             tracing::info!("shutting down");
+            // Trace records still in memory; not worth a long wait.
+            let _ = tokio::time::timeout(Duration::from_secs(2), mail.flush_traces()).await;
             Ok(())
         }
     }
@@ -384,14 +427,19 @@ async fn serve(config: Config) -> anyhow::Result<()> {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
-        .init();
     let cli = Cli::parse();
     let config = Config::load(&cli.config)?;
+    // What goes to the console also goes to a ring buffer in memory, which
+    // the admin console's log page reads (per node, not durable).
+    let logs = rp_admin_api::LogBuffer::new(&config.hostname, rp_admin_api::DEFAULT_LOG_LINES);
+    tracing_subscriber::registry()
+        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .with(tracing_subscriber::fmt::layer())
+        .with(logs.layer())
+        .init();
 
     match cli.command {
-        Top::Serve => serve(config).await,
+        Top::Serve => serve(config, logs).await,
         Top::Domain(DomainCommand::Add { domain }) => {
             let mail = open_mail(&config).await?;
             let org = mail.create_org(&domain).await?;

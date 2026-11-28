@@ -45,3 +45,11 @@ junk_threshold = 5.0
 reject_threshold = 12.0
 dnsbl = []
 dnsbl_action = "reject"
+
+# The message trace behind the admin console's tracking center: one record
+# per message received or submitted, with what happened to it, kept in the
+# database for retention_days and then deleted. With several nodes, one of
+# them at a time does the deleting. enabled = false records nothing.
+[tracking]
+enabled = true
+retention_days = 30

@@ -579,6 +579,28 @@ These follow from the rules above; the OpenAPI document states them too.
   `createdAt`.
 - Disabling a user ends their web sessions at once; IMAP connections that
   are already logged in stay open until they close.
+- Tracking center:
+  - A trace id that is not 32 lowercase hex digits is 404 `not_found`.
+  - Trace times have a precision of one second. Traces of the same second
+    list the one written last first.
+  - `size` is the message as the client sent it for inbound mail, and as
+    queued (with our DKIM signature) for outbound mail.
+  - Two addresses of one account in one inbound message get one copy, and
+    the trace names the address given first.
+  - When storing an inbound message fails for one recipient, the client
+    gets a 4xx for the whole message: that recipient and the ones after it
+    are `deferred`, the ones before it stay `delivered` (or `junk`), and
+    the trace is `deferred`. The sending server's retry is a new trace.
+  - A `dsn` event follows the `attempt` events of the round that caused it.
+  - A web submission's `submitted` event says `tls: true`: the web API is
+    served over HTTPS (the `allow_insecure_http` development mode is not
+    told apart).
+  - Deleting a user or a domain does not delete traces that mention them;
+    they go when their retention period ends.
+  - With `[tracking] enabled = false` both endpoints still answer, with
+    what was recorded before.
+- Logs: `seq` starts at 1 when the process starts. `time` has millisecond
+  precision. The buffer holds 2000 lines.
 - DNS check, where the rules above leave room:
   - `found` holds every record of the type at the name, except for `spf`,
     where it holds only the `v=spf1` records (the apex has unrelated TXT

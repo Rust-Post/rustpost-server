@@ -820,6 +820,133 @@ def test_antispam_admin(server):
           "without blocklists the client is accepted again")
 
 
+def test_tracking(server):
+    print("tracking center and logs")
+    # One more thing to find: a recipient refused before DATA.
+    with smtplib.SMTP(HOST, server.smtp_port, local_hostname="client.test", timeout=10) as smtp:
+        smtp.ehlo("client.test")
+        smtp.mail("eva@remote.test")
+        code, _ = smtp.rcpt(f"nobody@{DOMAIN}")
+        check(code == 550, "an unknown recipient is refused at RCPT")
+
+    credentials = {"username": ADMIN, "password": PASSWORD}
+    response, _ = https(server, "POST", "/api/auth/login", credentials)
+    cookie = (response.getheader("Set-Cookie") or "").split(";")[0]
+
+    def search(query):
+        response, data = https(server, "GET", f"/api/admin/tracking/messages?{query}", cookie=cookie)
+        assert response.status == 200, (query, response.status, data)
+        return json.loads(data)["items"]
+
+    def trace(item):
+        response, data = https(
+            server, "GET", f"/api/admin/tracking/messages/{item['id']}", cookie=cookie
+        )
+        assert response.status == 200, (response.status, data)
+        return json.loads(data)
+
+    def kinds(full):
+        return [event["kind"] for event in full["events"]]
+
+    # Traces are written in the background, so the last ones may lag a
+    # moment behind the mail they describe.
+    def eventually(query, ready):
+        deadline = time.time() + 15
+        while True:
+            items = search(query)
+            if ready(items) or time.time() > deadline:
+                return items
+            time.sleep(0.2)
+
+    found = eventually("direction=inbound&q=round-trip", lambda items: items)
+    check(len(found) == 1 and found[0]["status"] == "delivered",
+          "the inbound message is found by its subject, delivered")
+    check(found[0]["sender"] == "eva@remote.test" and found[0]["recipients"] == [USER],
+          "with its envelope")
+    check(found[0]["messageId"] == "round-trip@remote.test" and found[0]["size"] > 0,
+          "its Message-ID and size")
+    check(search("messageId=%3Cround-trip%40remote.test%3E")[0]["id"] == found[0]["id"],
+          "and it is found by Message-ID too")
+    full = trace(found[0])
+    check(kinds(full) == ["received", "filtered", "delivered"], "its timeline is complete")
+    check(full["client"] == {"ip": "127.0.0.1", "helo": "client.test", "tls": True},
+          "the client session is recorded, TLS included")
+    check(full["events"][2]["mailbox"] == "inbox" and full["events"][2]["recipient"] == USER,
+          "delivery to the inbox is recorded for the recipient")
+    verdict = full["verdict"]
+    check(verdict["action"] == "accept" and verdict["spf"]["result"] == "pass"
+          and {"name": "NO_DKIM", "score": 1.0} in verdict["tests"],
+          "the filter verdict explains the score")
+    check(found[0]["spamScore"] == verdict["score"], "the list shows the same score")
+
+    junk = search("status=junk")
+    check([item["subject"] for item in junk] == ["spoofed-quarantine"],
+          "the quarantined message is found as junk")
+    full = trace(junk[0])
+    check(full["verdict"]["reason"] == "dmarc-quarantine"
+          and full["verdict"]["dmarc"] == {
+              "result": "fail", "domain": "careful.test", "policy": "quarantine"},
+          "with the DMARC result that sent it there")
+    check(full["deliveries"][0]["status"] == "junk"
+          and full["events"][-1]["mailbox"] == "junk", "delivered to Junk")
+
+    refused = search("status=rejected&q=spoofed-reject")
+    check(len(refused) == 1, "the message refused after DATA is found as rejected")
+    last = trace(refused[0])["events"][-1]
+    check(last["kind"] == "rejected" and last["stage"] == "data" and last["reason"] == "dmarc"
+          and last["reply"].startswith("550 5.7.1"), "with the reason and our reply")
+    refused = search("status=rejected&recipient=nobody")
+    check(len(refused) == 1 and refused[0]["subject"] is None and refused[0]["size"] is None,
+          "the recipient refused before DATA is a trace without a message")
+    last = trace(refused[0])["events"][-1]
+    check(last["stage"] == "rcpt" and last["reason"] == "unknown_recipient"
+          and last["reply"] == "550 5.1.1 unknown recipient", "with the reason and our reply")
+
+    sent = eventually(
+        f"direction=outbound&q=submitted&recipient={BOB}",
+        lambda items: len(items) == 2 and all(i["status"] == "delivered" for i in items),
+    )
+    check([item["subject"] for item in sent] == ["submitted-465", "submitted"],
+          "both submissions are found, newest first")
+    check(all(item["status"] == "delivered" for item in sent), "as delivered")
+    check(all(item["sender"] == USER and item["queueId"] == item["id"] for item in sent),
+          "with their sender and queue id")
+    full = trace(sent[1])
+    check(full["account"] == USER and full["source"] == "smtp" and full["client"]["tls"],
+          "the submitting account and session are recorded")
+    check(kinds(full) == ["submitted", "queued", "attempt"], "its timeline is complete")
+    attempt = full["events"][2]
+    check(attempt["result"] == "delivered" and attempt["local"] and attempt["recipient"] == BOB
+          and attempt["reply"].startswith("250"), "the delivery attempt is recorded")
+    check(full["deliveries"] == [{
+        "recipient": BOB, "status": "delivered", "reply": attempt["reply"], "nextAttemptAt": None,
+    }], "and the recipient's state follows it")
+    check(search("direction=outbound&status=bounced") == [], "nothing bounced")
+
+    page = search("limit=2")
+    check(len(page) == 2, "pages are as long as asked")
+    response, data = https(server, "GET", "/api/admin/tracking/messages?status=lost", cookie=cookie)
+    check(response.status == 422, "an unknown status is a validation error")
+
+    response, data = https(server, "GET", "/api/admin/logs?q=message%20accepted", cookie=cookie)
+    logs = json.loads(data)
+    check(response.status == 200 and logs["items"]
+          and all(line["message"] == "message accepted" for line in logs["items"]),
+          "the log endpoint shows this node's recent lines")
+    check(logs["node"].startswith(f"mail.{DOMAIN}/"), "and says which node answered")
+    response, data = https(
+        server, "GET", f"/api/admin/logs?since={logs['nextCursor']}&level=error", cookie=cookie
+    )
+    check(response.status == 200 and json.loads(data)["reset"] is False,
+          "its cursor follows the log")
+    credentials = {"username": USER, "password": PASSWORD}
+    response, _ = https(server, "POST", "/api/auth/login", credentials)
+    user_cookie = (response.getheader("Set-Cookie") or "").split(";")[0]
+    for path in ("/api/admin/logs", "/api/admin/tracking/messages"):
+        response, _ = https(server, "GET", path, cookie=user_cookie)
+        check(response.status == 403, f"{path} needs an admin role")
+
+
 def test_restart_keeps_data(server):
     print("clean restart")
     before = set(subjects(server))
@@ -898,6 +1025,7 @@ def main():
             test_organize(server)
             test_admin_api(server)
             test_antispam_admin(server)
+            test_tracking(server)
             test_restart_keeps_data(server)
             test_kill9(server, args.rounds, args.senders)
         except Exception:

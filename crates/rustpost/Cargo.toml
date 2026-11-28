@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+rp-admin-api.workspace = true
 rp-antispam.workspace = true
 rp-blob.workspace = true
 rp-core.workspace = true
