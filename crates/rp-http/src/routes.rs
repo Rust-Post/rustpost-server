@@ -61,15 +61,23 @@ struct Me {
     account_id: String,
     username: String,
     display_name: String,
+    /// The account holds an admin role, so the webmail links to the console.
+    admin: bool,
 }
 
-impl From<&Account> for Me {
-    fn from(account: &Account) -> Self {
-        Self {
+impl Me {
+    async fn of(app: &App, account: &Account) -> Result<Self, Problem> {
+        let grants = app
+            .mail
+            .grants(account.id)
+            .await
+            .map_err(Problem::server_error)?;
+        Ok(Self {
             account_id: account.id.to_string(),
             username: account.login.clone(),
             display_name: account.display_name.clone(),
-        }
+            admin: !grants.is_empty(),
+        })
     }
 }
 
@@ -161,7 +169,7 @@ async fn login(
         .map_err(Problem::server_error)?;
     let cookie =
         HeaderValue::from_str(&app.session_cookie(&token)).map_err(Problem::server_error)?;
-    let mut response = Json(Me::from(&account)).into_response();
+    let mut response = Json(Me::of(&app, &account).await?).into_response();
     response.headers_mut().insert(header::SET_COOKIE, cookie);
     Ok(response)
 }
@@ -178,8 +186,8 @@ async fn logout(State(app): State<App>, headers: HeaderMap) -> Result<Response, 
     Ok((StatusCode::NO_CONTENT, [(header::SET_COOKIE, cookie)]).into_response())
 }
 
-async fn me(authed: Authed) -> Json<Me> {
-    Json(Me::from(&authed.account))
+async fn me(State(app): State<App>, authed: Authed) -> Result<Json<Me>, Problem> {
+    Ok(Json(Me::of(&app, &authed.account).await?))
 }
 
 async fn session(State(app): State<App>, authed: Authed) -> Json<Value> {

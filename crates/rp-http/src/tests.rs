@@ -171,6 +171,7 @@ async fn login_sets_a_strict_host_only_cookie() {
     let me = reply.json();
     assert_eq!(me["username"], USER);
     assert_eq!(me["displayName"], "Ana");
+    assert_eq!(me["admin"], false);
     assert!(me["accountId"].as_str().is_some_and(|id| !id.is_empty()));
 
     let cookie = reply.header("set-cookie");

@@ -44,8 +44,11 @@ token: the server keeps the session and the browser holds an HttpOnly cookie
 
 ```json
 // Me
-{ "accountId": "0193...", "username": "ana@example.org", "displayName": "Ana" }
+{ "accountId": "0193...", "username": "ana@example.org", "displayName": "Ana", "admin": false }
 ```
+
+`admin` is true when the account holds an admin role (`server_admin` or
+`domain_admin`); the webmail then links to the console at `/admin/`.
 
 ## JMAP
 
