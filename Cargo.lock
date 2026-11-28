@@ -2171,6 +2171,7 @@ name = "rp-identity"
 version = "0.1.0"
 dependencies = [
  "argon2",
+ "base64 0.22.1",
  "tokio",
 ]
 
@@ -2262,6 +2263,23 @@ dependencies = [
  "rustls-pki-types",
  "thiserror",
  "tokio",
+]
+
+[[package]]
+name = "rp-managesieve"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64 0.22.1",
+ "rcgen",
+ "rp-identity",
+ "rp-net",
+ "rustls",
+ "rustls-pki-types",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
 ]
 
 [[package]]

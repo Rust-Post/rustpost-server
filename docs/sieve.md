@@ -367,7 +367,7 @@ state). Delivery itself logs only the mail kinds it logs today.
 - **Content** is stored as text, not in the blob store: scripts are small,
   delivery reads the active one on every message, and ManageSieve
   `GETSCRIPT` answers from the row. JMAP sees it as a blob (RFC 9661
-  requires `blobId`): `G<script id>-<modseq>`, downloadable at
+  requires `blobId`): `H<script id>-<modseq>` (section 5.1), downloadable at
   `/jmap/download/…` with type `application/sieve`. A changed script gets
   a new blob id; the old one answers 404.
 - Content must be valid UTF-8 (RFC 9661 §2), at most `max_script_bytes`
@@ -1274,8 +1274,15 @@ opaque ids, method errors as JMAP errors.
   `SieveRun/*`, and the extra properties below, require
   `https://rustpost.org/ns/jmap/sieve`. A method on an account without the
   capability is `accountNotSupportedByMethod`.
-- **Ids.** Script `F<n>`, script content blob `G<n>-<modseq>`, run `R<n>`,
+- **Ids.** Script `F<n>`, script content blob `H<n>-<modseq>`, run `R<n>`,
   the vacation response `singleton`.
+
+  **Settled during implementation (package C):** the script content blob
+  id is `H<script id>-<modseq>`, not `G…` as first written here: `G` was
+  already allocated to directory cards by the contacts design
+  (docs/contacts.md §5). Every `G<n>-<modseq>` in this document means
+  `H<n>-<modseq>`. Blob ids are opaque to clients, so the webmail is not
+  affected.
 - **Refreshing.** `*/changes` answer `cannotCalculateChanges`, as the
   other methods. The Rules page re-reads `SieveScript/get` with `ids: []`
   for the state when it opens and when the window regains focus.
@@ -1298,7 +1305,7 @@ extra property without the RustPost capability is `invalidArguments`.
 
 **Content** is uploaded first: `POST /jmap/upload/{accountId}/` with
 `Content-Type: application/sieve` (any type is accepted; the bytes must be
-UTF-8). Downloaded with `GET /jmap/download/{accountId}/G12-340/{name}?type=application/sieve`.
+UTF-8). Downloaded with `GET /jmap/download/{accountId}/H12-340/{name}?type=application/sieve`.
 
 **`SieveScript/set`**
 
@@ -1342,7 +1349,7 @@ deactivated in the same call:
 
 ```json
 → [["SieveScript/set", { "accountId": "0193a…", "oldState": "52", "newState": "55",
-   "created": { "s1": { "id": "F54", "blobId": "G54-54", "isActive": true } },
+   "created": { "s1": { "id": "F54", "blobId": "H54-54", "isActive": true } },
    "updated": { "F31": { "isActive": false } } }, "0"]]
 ```
 
@@ -2098,7 +2105,7 @@ it; A2 every other extension, all diagnostics, and the limits.
   `deploy/rustpost.example.toml`), `rp_identity::sasl::plain`.
 - In `rp-jmap`: `sieve.rs` (`SieveScript/*`), `vacation.rs`
   (`VacationResponse/*`), `sieve_run.rs` (`SieveRun/*`), the capabilities
-  and session changes, ids `F`/`G`/`R` in `ids.rs`, the `G` blob download,
+  and session changes, ids `F`/`H`/`R` in `ids.rs`, the `H` blob download,
   `header:List-Id:asText` in `Email/get`.
 - `docs/web-api.md`: a short section pointing to section 5 of this
   document.
