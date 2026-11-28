@@ -15,6 +15,7 @@ mod email;
 mod freebusy;
 mod identity;
 mod ids;
+mod import;
 mod invite;
 mod jscalendar;
 mod mailbox;
@@ -361,6 +362,7 @@ async fn dispatch(
         "Thread/get" => mailbox::thread_get(ctx, args).await,
         "Email/get" => email::get(ctx, args).await,
         "Email/query" => email::query(ctx, args).await,
+        "Email/import" => import::import(ctx, args).await,
         "Email/set" => {
             compose::resolve_set_references(ctx, args);
             email::set(ctx, args).await
@@ -521,5 +523,7 @@ fn is_token(value: &str) -> bool {
 mod calendar_tests;
 #[cfg(test)]
 mod compose_tests;
+#[cfg(test)]
+mod import_tests;
 #[cfg(test)]
 mod tests;

@@ -1508,6 +1508,26 @@ webmail built, byte for byte.
 - `EmailSubmission/set` applies its usual checks to an imported email
   (the `From` and `Sender` must be the user's addresses; envelope rules).
 
+**Settled during implementation (package B).**
+
+- `blobId` of anything but an upload of this account (another account's
+  upload, a stored message's `B…` id, an unknown id) is `blobNotFound`
+  with `properties: ["blobId"]` and `notFound: [blobId]`, as `Email/set`
+  does for attachments. Upload ids are content hashes, so the same bytes
+  uploaded by two users are two uploads with one id, each found only by
+  its owner.
+- RFC 8621 §4.8 requires `invalidEmail` for a blob that is not a message.
+  The only check is that the first line is a header field (a name and a
+  colon); everything below it is the client's, and may be signed.
+- `overQuota` cannot happen yet: there is no mail quota. `receivedAt`
+  defaults to the time of the import. Unknown properties are
+  `invalidProperties` naming them; more than 30 user keywords is
+  `tooManyKeywords`, as in `Email/set`. `emails` is required
+  (`invalidArguments`), at most 500 per call (`requestTooLarge`).
+- The stored copy keeps every byte, including LF-only line ends and 8-bit
+  bytes; `Mail::submit` still normalises line ends to CRLF when sending,
+  which leaves a correctly built message unchanged (section 4.1).
+
 ### 5.3 CryptoKey (own keys)
 
 | Property | Type | Notes |
