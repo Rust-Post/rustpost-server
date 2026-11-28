@@ -16,6 +16,7 @@ rp-blob = { path = "crates/rp-blob" }
 rp-bus = { path = "crates/rp-bus" }
 rp-core = { path = "crates/rp-core" }
 rp-http = { path = "crates/rp-http" }
+rp-ical = { path = "crates/rp-ical" }
 rp-identity = { path = "crates/rp-identity" }
 rp-imap = { path = "crates/rp-imap" }
 rp-imap-wire = { path = "crates/rp-imap-wire" }

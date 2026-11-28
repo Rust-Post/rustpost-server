@@ -1,0 +1,28 @@
+# Fuzzing for rp-ical's parser, with cargo-fuzz (needs a nightly toolchain):
+#   cd crates/rp-ical/fuzz && cargo +nightly fuzz run parse
+# Not a workspace member; the regular test suite runs a mutation test of
+# the same entry points (`parse_survives_mutations`).
+
+[package]
+name = "rp-ical-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+rp-ical = { path = ".." }
+
+[[bin]]
+name = "parse"
+path = "fuzz_targets/parse.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+members = ["."]

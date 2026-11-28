@@ -1,0 +1,23 @@
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//Example Corp.//Hand written//EN
+BEGIN:VEVENT
+UID:quirks-1@example.org
+DTSTAMP:20261101T000000Z
+DTSTART:20261110T080000Z
+DURATION:PT1H30M
+SUMMARY:Line with a long text that goes on and on so that it needs to be 
+ folded more than once\, because the limit is seventy-five octets per line
+ \; and it keeps a semicolon
+ATTENDEE;CN="Doe, Jane";DELEGATED-FROM="mailto:a@example.org","mailto:b@ex
+ ample.org";X-CUSTOM=^'quoted^' value^^:mailto:jane@example.org
+X-EMOJI:Reunión 🎉 with ünïcödé everywhere so the fold falls inside a multib
+ yte sequence ✓✓✓
+CATEGORIES:Work,Plans\,2026
+RDATE;VALUE=PERIOD:20261120T080000Z/PT2H,20261125T080000Z/20261125T090000Z
+BEGIN:X-CUSTOM-THING
+X-INNER:kept
+END:X-CUSTOM-THING
+X-AFTER-THE-CHILD:also kept in place
+END:VEVENT
+END:VCALENDAR

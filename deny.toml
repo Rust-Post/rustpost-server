@@ -40,6 +40,10 @@ deny = [
     { crate = "smtp-proto", wrappers = ["rp-smtp-wire"] },
     { crate = "imap-codec", wrappers = ["rp-imap-wire"] },
     { crate = "imap-types", wrappers = ["imap-codec"] },
+    # Recurrence arithmetic only, behind rp_ical::recur; chrono-tz comes with
+    # it and its zone data is never consulted (docs/calendar.md 2.1).
+    { crate = "rrule", wrappers = ["rp-ical"] },
+    { crate = "chrono-tz", wrappers = ["rrule"] },
     # OpenSSL would break the single static crypto stack.
     { crate = "openssl" },
     { crate = "openssl-sys" },
