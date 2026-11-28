@@ -10,6 +10,8 @@
 #[macro_export]
 macro_rules! define_sql_ops {
     ($conn:ty, $row:ty) => {
+        $crate::define_antispam_sql_ops!($conn, $row);
+
         pub(crate) mod ops {
             use super::map_err;
             use rp_core::{

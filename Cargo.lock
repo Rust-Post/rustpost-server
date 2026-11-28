@@ -1884,6 +1884,7 @@ dependencies = [
  "base64 0.22.1",
  "hickory-resolver",
  "http-body-util",
+ "rp-antispam",
  "rp-blob",
  "rp-core",
  "rp-http",
@@ -2034,6 +2035,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.4.3",
+ "rp-antispam",
  "rp-blob",
  "rp-bus",
  "rp-core",

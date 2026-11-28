@@ -7,6 +7,7 @@
 //! decided here from their grants; what holds regardless is in
 //! `rp_mail::admin`.
 
+mod antispam;
 mod auth;
 mod check;
 mod dns;
@@ -19,9 +20,11 @@ mod routes;
 pub use auth::Caller;
 pub use error::{FieldError, Problem};
 pub use resolve::{DnsError, DnsResolver, RecordKind, SystemResolver, reverse_name};
+/// The inbound filter, as the antispam endpoints use it.
+pub use rp_antispam::Filter as AntispamFilter;
 
 use axum::Router;
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, patch, post};
 use rp_mail::Mail;
 use std::sync::Arc;
 use std::time::Instant;
@@ -38,6 +41,9 @@ pub struct Admin {
     openapi: Arc<str>,
     /// Looks records up for the DNS check and before a DKIM key signs.
     resolver: Arc<dyn DnsResolver>,
+    /// Tests blocklists and looks addresses up with the DNS that inbound
+    /// mail is checked with. `None`: those two endpoints answer 409.
+    antispam: Option<Arc<AntispamFilter>>,
 }
 
 impl Admin {
@@ -48,7 +54,14 @@ impl Admin {
             started: Instant::now(),
             openapi: openapi().to_pretty_json().unwrap_or_default().into(),
             resolver: Arc::new(SystemResolver::new()),
+            antispam: None,
         }
+    }
+
+    /// The inbound filter this server runs.
+    pub fn with_antispam(mut self, filter: Arc<AntispamFilter>) -> Self {
+        self.antispam = Some(filter);
+        self
     }
 
     /// Replaces the system resolver, for tests and closed networks.
@@ -84,6 +97,31 @@ pub fn router<S: Clone + Send + Sync + 'static>(admin: Admin) -> Router<S> {
         )
         .route("/aliases", get(list_aliases).post(create_alias))
         .route("/aliases/{address}", delete(delete_alias))
+        .route(
+            "/antispam/settings",
+            get(antispam::get_settings).patch(antispam::update_settings),
+        )
+        .route("/antispam/blocklist-presets", get(antispam::list_presets))
+        .route(
+            "/antispam/blocklists",
+            get(antispam::list_blocklists).post(antispam::create_blocklist),
+        )
+        .route(
+            "/antispam/blocklists/{id}",
+            patch(antispam::update_blocklist)
+                .get(antispam::get_blocklist)
+                .delete(antispam::delete_blocklist),
+        )
+        .route(
+            "/antispam/blocklists/{id}/test",
+            post(antispam::test_blocklist),
+        )
+        .route("/antispam/lookup", post(antispam::lookup))
+        .route(
+            "/antispam/senders",
+            get(antispam::list_senders).post(antispam::create_sender),
+        )
+        .route("/antispam/senders/{id}", delete(antispam::delete_sender))
         .route("/openapi.json", get(openapi_json))
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
@@ -138,6 +176,19 @@ impl Modify for Security {
         routes::create_alias,
         routes::delete_alias,
         routes::openapi_json,
+        antispam::get_settings,
+        antispam::update_settings,
+        antispam::list_presets,
+        antispam::list_blocklists,
+        antispam::create_blocklist,
+        antispam::get_blocklist,
+        antispam::update_blocklist,
+        antispam::delete_blocklist,
+        antispam::test_blocklist,
+        antispam::lookup,
+        antispam::list_senders,
+        antispam::create_sender,
+        antispam::delete_sender,
     ),
     components(schemas(
         model::GrantDto,
@@ -161,6 +212,19 @@ impl Modify for Security {
         model::CreateAlias,
         error::Problem,
         error::FieldError,
+        antispam::AntispamSettings,
+        antispam::UpdateAntispamSettings,
+        antispam::BlocklistPresetList,
+        antispam::Blocklist,
+        antispam::BlocklistList,
+        antispam::CreateBlocklist,
+        antispam::UpdateBlocklist,
+        antispam::BlocklistTest,
+        antispam::LookupRequest,
+        antispam::Lookup,
+        antispam::SenderEntry,
+        antispam::SenderEntryList,
+        antispam::CreateSenderEntry,
     )),
     modifiers(&Security),
     security(("session" = [])),
@@ -171,6 +235,7 @@ impl Modify for Security {
         (name = "dkim", description = "DKIM signing keys and their rotation"),
         (name = "users", description = "Accounts, their quotas and roles"),
         (name = "aliases", description = "Extra addresses that deliver to a user"),
+        (name = "antispam", description = "The inbound filter: settings, blocklists, senders"),
     )
 )]
 struct ApiDoc;

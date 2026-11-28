@@ -19,8 +19,10 @@ What works today:
 
 - Inbound SMTP with STARTTLS, recipient checks and smuggling protection
 - Inbound protection, on by default: SPF, DKIM and DMARC verification with an
-  `Authentication-Results` header, optional DNS blocklists, and an
-  explainable score that sends suspicious mail to Junk
+  `Authentication-Results` header, an explainable score that sends
+  suspicious mail to Junk, DNS blocklists (Spamhaus ZEN and DBL, SpamCop,
+  Barracuda or your own) and allowed and blocked senders, all managed from
+  the admin console without a restart
 - IMAP with TLS and STARTTLS: login, mailbox listing, fetch, flags, search on
   flags, APPEND and expunge
 - Storage on SQLite or PostgreSQL, with one change-tracking model shared by

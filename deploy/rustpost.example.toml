@@ -72,6 +72,13 @@ admin_root = "/usr/share/rustpost/admin"
 #   - otherwise the score decides. Each signal that applies adds its weight;
 #     X-Spam-Status lists them by name.
 # DNS that does not answer never counts against a message: it is delivered.
+#
+# These are the values a server starts with. Administrators manage the
+# filter from the admin console (Antispam): the first time anything is saved
+# there, the values below are copied to the database, where every node reads
+# them, and from then on this section is ignored, except `nameservers`,
+# which always comes from this file. Blocklists such as Spamhaus ZEN, with
+# their return codes and a test, are added in the console.
 [antispam]
 enabled = true
 # Score at which a message goes to Junk, and at which it is refused.

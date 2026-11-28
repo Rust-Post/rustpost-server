@@ -14,7 +14,7 @@
 use anyhow::Context;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use rp_antispam::{Action, Checked, Client, DnsblAction, Filter, Reason};
+use rp_antispam::{Action, Checked, Client, Filter, Reason, Screening};
 use rp_core::normalize_address;
 use rp_mail::{Account, Mail, MailError, SubmitEnvelope};
 use rp_net::Stream;
@@ -55,8 +55,9 @@ pub struct Config {
     pub max_connections: usize,
     pub idle_timeout: Duration,
     pub tls: Option<TlsAcceptor>,
-    /// Sender verification and spam filtering for inbound mail. `None`
-    /// accepts everything addressed to a local user.
+    /// Sender verification and spam filtering for inbound mail. `None`,
+    /// or a filter whose policy is switched off, accepts everything
+    /// addressed to a local user.
     pub filter: Option<Arc<Filter>>,
 }
 
@@ -138,8 +139,9 @@ struct Session {
     /// Submission: who logged in.
     account: Option<Account>,
     auth_failures: u32,
-    /// Inbound: the blocklist zone the client is in, once looked up.
-    listed: Option<Option<String>>,
+    /// Inbound: what the filter knows about the client address, once
+    /// looked up.
+    screening: Option<Arc<Screening>>,
 }
 
 enum Flow {
@@ -159,7 +161,7 @@ impl Session {
             envelope: None,
             account: None,
             auth_failures: 0,
-            listed: None,
+            screening: None,
         }
     }
 
@@ -168,14 +170,20 @@ impl Session {
         self.peer.ip().to_canonical()
     }
 
-    /// The blocklist zone this client is in. Looked up once per
-    /// connection, and only when a filter is configured.
-    async fn listed(&mut self) -> Option<String> {
-        let filter = self.config.filter.clone()?;
-        if self.listed.is_none() {
-            self.listed = Some(filter.listed(self.client_ip()).await);
+    /// The inbound filter, while its policy has it switched on. Asked at
+    /// every use, so a change of settings applies to the next command.
+    fn filter(&self) -> Option<Arc<Filter>> {
+        self.config.filter.clone().filter(|f| f.enabled())
+    }
+
+    /// The administrator's entry for this client and the blocklists it is
+    /// on. Looked up once per connection, and only while a filter is on.
+    async fn screening(&mut self) -> Option<Arc<Screening>> {
+        let filter = self.filter()?;
+        if self.screening.is_none() {
+            self.screening = Some(Arc::new(filter.screen(self.client_ip()).await));
         }
-        self.listed.clone().flatten()
+        self.screening.clone()
     }
 
     fn submission(&self) -> bool {
@@ -366,15 +374,8 @@ impl Session {
         if self.submission() {
             return self.submission_rcpt(to).await;
         }
-        if let Some(zone) = self.listed().await
-            && self
-                .config
-                .filter
-                .as_ref()
-                .is_some_and(|f| f.config().dnsbl_action == DnsblAction::Reject)
-        {
-            tracing::info!(peer = %self.peer, %zone, "refused blocklisted client");
-            let text = format!("554 5.7.1 client address is listed in {zone}");
+        if let Some(text) = self.screening().await.and_then(|found| found.refusal()) {
+            tracing::info!(peer = %self.peer, reply = %text, "refused client");
             return self.reply(&text).await;
         }
         let address = normalize_address(&to);
@@ -454,7 +455,7 @@ impl Session {
         if self.submission() {
             return self.finish_submission(envelope, body).await;
         }
-        let (junk, added, body) = match self.config.filter.clone() {
+        let (junk, added, body) = match self.filter() {
             Some(filter) => {
                 let checked = self.filtered(&filter, &envelope.from, &body).await;
                 if checked.verdict.action == Action::Reject {
@@ -462,6 +463,13 @@ impl Session {
                         Some(Reason::DmarcReject) => format!(
                             "550 5.7.1 rejected by the DMARC policy of {}",
                             header_safe(&checked.verdict.auth.dmarc.domain)
+                        ),
+                        Some(Reason::Blocked) => {
+                            "550 5.7.1 sender is blocked by this server".to_owned()
+                        }
+                        Some(Reason::Dnsbl) => format!(
+                            "550 5.7.1 sender is listed in {}",
+                            header_safe(checked.verdict.dnsbl.as_deref().unwrap_or("a blocklist"))
                         ),
                         _ => "550 5.7.1 message refused as spam".to_owned(),
                     };
@@ -498,13 +506,13 @@ impl Session {
 
     /// Runs the inbound filter and logs its verdict.
     async fn filtered(&mut self, filter: &Filter, from: &str, body: &[u8]) -> Checked {
-        let listed = self.listed().await;
+        let screening = self.screening().await;
         let helo = self.helo.clone().unwrap_or_default();
         let client = Client {
             ip: self.client_ip(),
             helo: &helo,
             mail_from: from,
-            listed: listed.as_deref(),
+            screening: screening.as_deref(),
         };
         let checked = filter.check(&client, body).await;
         let verdict = &checked.verdict;

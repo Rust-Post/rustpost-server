@@ -11,6 +11,10 @@ use rp_store::{
     Account, Change, Delivered, DeliveryEvent, DeliveryUpdate, DkimKeyRecord, FlagChange, Mailbox,
     MessageRow, NewEmail, NewQueuedMessage, QueuedMessage, QueuedRcpt, Result, Store, StoreError,
 };
+use rp_store::{
+    AntispamBlocklistRecord, AntispamHealthRecord, AntispamSeed, AntispamSenderRecord,
+    AntispamSettingsRecord, AntispamSettingsUpdate,
+};
 use sqlx::SqliteConnection;
 use sqlx::sqlite::{
     SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteSynchronous,
@@ -596,6 +600,61 @@ impl Store for SqliteStore {
     async fn delete_dkim_key(&self, domain: &str, selector: &str) -> Result<()> {
         let (domain, selector) = (domain.to_owned(), selector.to_owned());
         write!(self, |c| ops::delete_dkim_key(c, domain, selector))
+    }
+
+    async fn antispam_revision(&self) -> Result<i64> {
+        read!(self, |c| antispam_ops::revision(c))
+    }
+
+    async fn antispam_settings(&self) -> Result<AntispamSettingsRecord> {
+        read!(self, |c| antispam_ops::settings(c))
+    }
+
+    async fn seed_antispam(&self, seed: AntispamSeed) -> Result<bool> {
+        write!(self, |c| antispam_ops::seed(c, seed))
+    }
+
+    async fn update_antispam_settings(&self, update: AntispamSettingsUpdate) -> Result<()> {
+        write!(self, |c| antispam_ops::update_settings(c, update))
+    }
+
+    async fn antispam_blocklists(&self) -> Result<Vec<AntispamBlocklistRecord>> {
+        read!(self, |c| antispam_ops::blocklists(c))
+    }
+
+    async fn add_antispam_blocklist(&self, blocklist: AntispamBlocklistRecord) -> Result<()> {
+        write!(self, |c| antispam_ops::add_blocklist(c, blocklist))
+    }
+
+    async fn update_antispam_blocklist(&self, blocklist: AntispamBlocklistRecord) -> Result<()> {
+        write!(self, |c| antispam_ops::update_blocklist(c, blocklist))
+    }
+
+    async fn delete_antispam_blocklist(&self, id: &str) -> Result<()> {
+        let id = id.to_owned();
+        write!(self, |c| antispam_ops::delete_blocklist(c, id))
+    }
+
+    async fn set_antispam_blocklist_health(
+        &self,
+        id: &str,
+        health: AntispamHealthRecord,
+    ) -> Result<bool> {
+        let id = id.to_owned();
+        write!(self, |c| antispam_ops::set_blocklist_health(c, id, health))
+    }
+
+    async fn antispam_senders(&self) -> Result<Vec<AntispamSenderRecord>> {
+        read!(self, |c| antispam_ops::senders(c))
+    }
+
+    async fn add_antispam_sender(&self, sender: AntispamSenderRecord) -> Result<()> {
+        write!(self, |c| antispam_ops::add_sender(c, sender))
+    }
+
+    async fn delete_antispam_sender(&self, id: &str) -> Result<()> {
+        let id = id.to_owned();
+        write!(self, |c| antispam_ops::delete_sender(c, id))
     }
 
     async fn blob_refs(&self, org: OrgId, hash: &BlobHash) -> Result<i64> {

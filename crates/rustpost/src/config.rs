@@ -160,6 +160,10 @@ pub enum DnsblAction {
 }
 
 /// Checks on mail arriving on port 25. Submission is never filtered.
+///
+/// Everything here but `nameservers` is a starting value: once an
+/// administrator saves antispam settings from the console they live in the
+/// database, for every node, and this section no longer applies.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AntispamConfig {
@@ -247,6 +251,22 @@ impl AntispamConfig {
             DnsblAction::Junk => rp_antispam::DnsblAction::Junk,
         };
         Ok(filter)
+    }
+
+    /// What this section says, as the values the filter starts with until
+    /// an administrator saves settings in the database.
+    pub fn defaults(&self, hostname: &str) -> anyhow::Result<rp_mail::antispam::Defaults> {
+        let filter = self.filter(hostname)?;
+        let policy = filter.policy();
+        Ok(rp_mail::antispam::Defaults {
+            enabled: self.enabled,
+            scoring: policy.scoring,
+            blocklists: policy
+                .blocklists
+                .into_iter()
+                .map(|list| (list.zone, list.action))
+                .collect(),
+        })
     }
 
     /// The configured name servers; port 53 unless one is given.
@@ -380,6 +400,16 @@ mod tests {
         assert_eq!(servers[1], "[::1]:5353".parse().unwrap());
 
         assert!(!antispam("enabled = false\n").enabled);
+
+        let defaults = section.defaults("mail.example.org").unwrap();
+        assert!(defaults.enabled);
+        assert_eq!(defaults.scoring, filter.scoring);
+        assert_eq!(
+            defaults.blocklists,
+            [("zen.example.org".to_owned(), rp_antispam::ListAction::Junk)]
+        );
+        let off = antispam("enabled = false\n").defaults("h").unwrap();
+        assert!(!off.enabled && off.blocklists.is_empty());
     }
 
     #[test]

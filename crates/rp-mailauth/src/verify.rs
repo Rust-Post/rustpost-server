@@ -491,6 +491,23 @@ impl Resolver {
         }
     }
 
+    /// The A records of `name` with the time until which the answer may
+    /// be reused, from the records' TTL. Nothing is cached here. A fixed
+    /// resolver knows no TTL and gives `None`.
+    pub async fn ipv4_expiring(
+        &self,
+        name: &str,
+    ) -> Result<(Vec<Ipv4Addr>, Option<Instant>), Unavailable> {
+        if self.zone.ipv4.entries.is_some() {
+            return Ok((self.ipv4(name).await?, None));
+        }
+        match self.authenticator.ipv4_lookup_raw(&fqdn(name)).await {
+            Ok(found) => Ok((found.entry.to_vec(), Some(found.expires))),
+            Err(Error::Dns(DnsError::Resolver(_))) => Err(Unavailable),
+            Err(_) => Ok((Vec::new(), None)),
+        }
+    }
+
     /// Whether `name` has an A or AAAA record.
     pub async fn has_address(&self, name: &str) -> Result<bool, Unavailable> {
         if self.fails(name) {

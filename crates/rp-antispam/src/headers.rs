@@ -41,6 +41,31 @@ fn name_and_value(field: &[u8]) -> Option<(&[u8], &[u8])> {
     Some((field[..colon].trim_ascii_end(), &field[colon + 1..]))
 }
 
+/// The address in the first `From` field of a header block, lowercase:
+/// what is inside the last `<>`, or else the bare value. Good enough to
+/// compare with an administrator's list; DMARC parses it properly.
+pub(crate) fn from_address(block: &[u8]) -> Option<String> {
+    let value = fields(block).into_iter().find_map(|field| {
+        name_and_value(field)
+            .filter(|(name, _)| name.eq_ignore_ascii_case(b"From"))
+            .map(|(_, value)| String::from_utf8_lossy(value).into_owned())
+    })?;
+    let unfolded: String = value
+        .chars()
+        .filter(|c| !matches!(c, '\r' | '\n'))
+        .collect();
+    let address = match (unfolded.rfind('<'), unfolded.rfind('>')) {
+        (Some(open), Some(close)) if open < close => &unfolded[open + 1..close],
+        _ => unfolded.as_str(),
+    };
+    let address = address.trim().to_ascii_lowercase();
+    let (local, domain) = address.rsplit_once('@')?;
+    let plain = |part: &str| {
+        !part.is_empty() && !part.contains(|c: char| c.is_whitespace() || "<>(),;:\"".contains(c))
+    };
+    (plain(local) && plain(domain)).then_some(address)
+}
+
 pub(crate) fn has_field(block: &[u8], name: &str) -> bool {
     fields(block).into_iter().any(|field| {
         name_and_value(field).is_some_and(|(found, _)| found.eq_ignore_ascii_case(name.as_bytes()))
@@ -195,6 +220,13 @@ pub fn spam_status(verdict: &Verdict, junk_threshold: f64) -> String {
     );
     if let Some(reason) = verdict.reason {
         status.push_str(&format!(" reason={}", reason.as_str()));
+    }
+    if let Some(rule) = verdict
+        .sender_rule
+        .as_ref()
+        .filter(|r| r.action == Action::Accept)
+    {
+        status.push_str(&format!(" allow={}", rule.kind));
     }
     status.push_str("\r\n");
     status

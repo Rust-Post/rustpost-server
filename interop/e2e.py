@@ -9,7 +9,11 @@ IMAP until the admin disables them), authenticated submission on 587
 and 465 delivered through the queue to a second user, and inbound protection:
 SPF and DMARC are verified against a name server that this script runs, so
 mail that fails a sender's policy is refused or lands in Junk and no DNS
-query leaves the machine.
+query leaves the machine. The same name server plays two DNS blocklists for
+the antispam settings an administrator saves through the admin API: they
+reach the running server without a restart, a listed client is refused, and
+a blocklist that answers 127.255.255.254 is reported as refusing us and
+lists nobody.
 
 Usage: interop/e2e.py path/to/rustpost [--postgres URL]
 Standard library only, plus the `openssl` command for a throwaway certificate.
@@ -64,7 +68,20 @@ class NameServer(threading.Thread):
         "careful.test": "v=spf1 -all",
         "_dmarc.careful.test": "v=DMARC1; p=quarantine",
     }
-    A = {"client.test": "127.0.0.1"}
+    # ok.e2e.test is a well-formed blocklist: it lists the test entry
+    # 127.0.0.2 and nothing else. bl.e2e.test also lists the test client,
+    # which is 127.0.0.1, the one address no real list may have, so its own
+    # test rightly complains. public.e2e.test answers like Spamhaus does
+    # through a public resolver: 127.255.255.254, which means "I will not
+    # tell you", never "listed".
+    A = {
+        "client.test": "127.0.0.1",
+        "2.0.0.127.ok.e2e.test": "127.0.0.2",
+        "1.0.0.127.bl.e2e.test": "127.0.0.2",
+        "2.0.0.127.bl.e2e.test": "127.0.0.2",
+        "1.0.0.127.public.e2e.test": "127.255.255.254",
+        "2.0.0.127.public.e2e.test": "127.255.255.254",
+    }
     PTR = {"1.0.0.127.in-addr.arpa": "client.test"}
 
     def __init__(self):
@@ -684,6 +701,125 @@ def test_admin_api(server):
     check(response.status == 204, "delete the now empty domain")
 
 
+def admin_api(server, cookie, method, path, body=None):
+    response, data = https(server, method, f"/api/admin/antispam{path}", body, cookie)
+    return response.status, (json.loads(data) if data else None)
+
+
+def rcpt_refusal(server, subject):
+    """Sends a message; the refusal of its recipient, or None if accepted."""
+    try:
+        send(server, subject)
+        return None
+    except smtplib.SMTPRecipientsRefused as refused:
+        return refused.recipients[USER]
+
+
+def eventually(probe, seconds=10):
+    deadline = time.time() + seconds
+    while True:
+        found = probe()
+        if found or time.time() > deadline:
+            return found
+        time.sleep(0.1)
+
+
+def test_antispam_admin(server):
+    print("antispam settings from the admin API, without a restart")
+    credentials = {"username": ADMIN, "password": PASSWORD}
+    response, _ = https(server, "POST", "/api/auth/login", credentials)
+    cookie = (response.getheader("Set-Cookie") or "").split(";")[0]
+    pid = server.process.pid
+
+    status, settings = admin_api(server, cookie, "GET", "/settings")
+    check(status == 200 and settings["source"] == "file" and settings["enabled"],
+          "until something is saved, the settings are the file's")
+    status, presets = admin_api(server, cookie, "GET", "/blocklist-presets")
+    check(status == 200 and presets["items"][0]["id"] == "spamhaus-zen", "presets are offered")
+    status, lists = admin_api(server, cookie, "GET", "/blocklists")
+    check(status == 200 and lists["total"] == 0, "but no blocklist exists until one is added")
+
+    # A blocklist that refuses our resolver, as the big ones do with public
+    # resolvers. Enabled with action reject: if its answer counted as a
+    # listing, the client would be refused.
+    refusing = {"name": "Refusing", "zone": "public.e2e.test", "enabled": True}
+    status, public = admin_api(server, cookie, "POST", "/blocklists", refusing)
+    check(status == 201 and public["health"]["status"] == "untested", "add a blocklist")
+    status, settings = admin_api(server, cookie, "GET", "/settings")
+    check(settings["source"] == "database", "from then on the settings are the database's")
+    status, tested = admin_api(server, cookie, "POST", f"/blocklists/{public['id']}/test", {})
+    check(status == 200 and tested["status"] == "refused"
+          and tested["answer"] == "127.255.255.254",
+          "its test says the list refuses our resolver (127.255.255.254)")
+    check(tested["blocklist"]["health"]["status"] == "refused",
+          "and that becomes the blocklist's health")
+    status, found = admin_api(server, cookie, "POST", "/lookup", {"value": HOST})
+    check(status == 200 and [r["outcome"] for r in found["results"]] == ["refused"],
+          "the lookup tool reports the refusal, not a listing")
+    time.sleep(0.5)  # ample for the server to take the new blocklist
+    check(rcpt_refusal(server, "refusing-list") is None
+          and "refusing-list" in subjects(server),
+          "a client the refusing list answers 127.255.255.254 for is not refused")
+
+    # A blocklist that works and lists the client.
+    listing = {"name": "E2E list", "zone": "bl.e2e.test", "enabled": True,
+               "codes": [{"first": "127.0.0.2", "meaning": "test listing"}]}
+    status, working = admin_api(server, cookie, "POST", "/blocklists", listing)
+    check(status == 201, "add a second blocklist")
+    status, tested = admin_api(server, cookie, "POST", f"/blocklists/{working['id']}/test", {})
+    check(status == 200 and tested["status"] == "lists_everything",
+          "its test notices that it lists 127.0.0.1, which no list may")
+    status, sound = admin_api(server, cookie, "POST", "/blocklists",
+                              {"name": "Sound", "zone": "ok.e2e.test"})
+    status, tested = admin_api(server, cookie, "POST", f"/blocklists/{sound['id']}/test", {})
+    check(status == 200 and tested["status"] == "ok"
+          and [p["outcome"] for p in tested["probes"]] == ["listed", "not_listed"],
+          "a well-formed blocklist passes its test, also while disabled")
+    refusal = eventually(lambda: rcpt_refusal(server, "listed-client"))
+    check(refusal is not None and refusal[0] == 554
+          and b"listed in bl.e2e.test" in refusal[1],
+          "the listed client is now refused at RCPT with 554")
+    check(server.process.pid == pid and server.process.poll() is None,
+          "by the same server process: no restart")
+    check("listed-client" not in subjects(server), "and its message was not delivered")
+    status, found = admin_api(server, cookie, "POST", "/lookup", {"value": HOST})
+    outcomes = {r["name"]: (r["outcome"], r["meanings"]) for r in found["results"]}
+    check(outcomes == {"Refusing": ("refused", []), "E2E list": ("listed", ["test listing"])},
+          "the lookup tool shows which list has the address, and what the code means")
+
+    # Allowed senders are checked before the blocklists.
+    allow = {"list": "allow", "kind": "ip", "value": f"{HOST}/32", "note": "e2e"}
+    status, allowed = admin_api(server, cookie, "POST", "/senders", allow)
+    check(status == 201 and allowed["value"] == HOST, "allow the client's address")
+    check(eventually(lambda: rcpt_refusal(server, "allowed-client") is None),
+          "the allowed client passes though it is listed")
+    client = imap(server)
+    client.select("INBOX", readonly=True)
+    _, data = client.uid("SEARCH", None, "ALL")
+    _, data = client.uid("FETCH", data[0].split()[-1].decode(), "(BODY.PEEK[])")
+    parsed = email.message_from_bytes(data[0][1])
+    client.logout()
+    check(parsed["Subject"] == "allowed-client" and "allow=ip" in parsed["X-Spam-Status"]
+          and "spf=pass" in parsed["Authentication-Results"],
+          "its mail says it was allowed and still records SPF")
+
+    status, problem = admin_api(server, cookie, "POST", "/blocklists",
+                                {"name": "Twin", "zone": "bl.e2e.test"})
+    check(status == 422 and problem["errors"] == [{"field": "zone", "code": "zone.taken"}],
+          "validation errors name the field")
+
+    # Leave the filter as the other tests expect it.
+    status, _ = admin_api(server, cookie, "DELETE", f"/senders/{allowed['id']}")
+    check(status == 204, "remove the allowed sender")
+    check(eventually(lambda: rcpt_refusal(server, "listed-again")) is not None,
+          "the client is refused again")
+    for blocklist in (public, working, sound):
+        status, _ = admin_api(server, cookie, "DELETE", f"/blocklists/{blocklist['id']}")
+        check(status == 204, f"remove the blocklist {blocklist['name']}")
+    check(eventually(lambda: rcpt_refusal(server, "unlisted") is None),
+          "without blocklists the client is accepted again")
+
+
 def test_restart_keeps_data(server):
     print("clean restart")
     before = set(subjects(server))
@@ -761,6 +897,7 @@ def main():
 
             test_organize(server)
             test_admin_api(server)
+            test_antispam_admin(server)
             test_restart_keeps_data(server)
             test_kill9(server, args.rounds, args.senders)
         except Exception:

@@ -109,6 +109,9 @@ where
     dkim_first_key_wins(make().await).await;
     dkim_keys_rotate(make().await).await;
     deleting_a_domain_drops_its_dkim_keys(make().await).await;
+    crate::antispam::conformance::settings_are_seeded_once_and_updated(make().await).await;
+    crate::antispam::conformance::blocklists_round_trip(make().await).await;
+    crate::antispam::conformance::senders_are_unique_by_kind_and_value(make().await).await;
     deleting_an_account_drops_its_queued_mail(make().await).await;
 }
 

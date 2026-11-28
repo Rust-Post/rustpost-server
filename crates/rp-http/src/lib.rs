@@ -65,6 +65,9 @@ pub struct Config {
     /// The resolver behind the admin API's DNS check. `None` is the
     /// system's; tests and closed networks set their own.
     pub admin_dns: Option<Arc<dyn rp_admin_api::DnsResolver>>,
+    /// The inbound filter, so the admin API can test blocklists and look
+    /// addresses up through its resolver. `None`: those two answer 409.
+    pub antispam: Option<Arc<rp_admin_api::AntispamFilter>>,
 }
 
 impl Config {
@@ -82,6 +85,7 @@ impl Config {
             max_connections: 4096,
             limiter: Arc::new(MemoryLimiter::new(LoginLimits::default())),
             admin_dns: None,
+            antispam: None,
         }
     }
 }
@@ -203,6 +207,9 @@ pub fn router(mail: Mail, config: &Config) -> anyhow::Result<Router> {
     let mut admin = rp_admin_api::Admin::new(mail, &config.hostname);
     if let Some(resolver) = &config.admin_dns {
         admin = admin.with_resolver(resolver.clone());
+    }
+    if let Some(filter) = &config.antispam {
+        admin = admin.with_antispam(filter.clone());
     }
     let admin = rp_admin_api::router(admin)
         .layer(middleware::from_fn_with_state(app.clone(), admin_session));

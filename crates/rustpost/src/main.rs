@@ -170,7 +170,10 @@ async fn open_mail(config: &Config) -> anyhow::Result<Mail> {
         )),
         ..OutboundPolicy::default()
     };
-    Ok(Mail::new(store, Arc::new(blobs)).with_outbound_policy(policy))
+    let antispam = config.antispam.defaults(&config.hostname)?;
+    Ok(Mail::new(store, Arc::new(blobs))
+        .with_outbound_policy(policy)
+        .with_antispam_defaults(antispam))
 }
 
 fn queue_config(config: &Config) -> anyhow::Result<rp_queue::Config> {
@@ -204,28 +207,53 @@ fn queue_config(config: &Config) -> anyhow::Result<rp_queue::Config> {
     Ok(queue)
 }
 
-/// The filter for port 25, unless `[antispam]` turns it off.
-fn inbound_filter(config: &Config) -> anyhow::Result<Option<Arc<rp_antispam::Filter>>> {
+/// The filter for port 25, with the settings in effect: the database's
+/// once an administrator saved any, else those of `[antispam]`. It always
+/// exists, also while switched off, so it can be switched on from the
+/// admin console without a restart. `None` only when no DNS resolver can
+/// be set up while the file has the filter off.
+async fn inbound_filter(
+    config: &Config,
+    mail: &Mail,
+) -> anyhow::Result<Option<(Arc<rp_antispam::Filter>, i64)>> {
     let antispam = &config.antispam;
-    if !antispam.enabled {
-        tracing::warn!("[antispam] is disabled: inbound mail is neither verified nor filtered");
-        return Ok(None);
-    }
-    let filter = antispam.filter(&config.hostname)?;
+    let settings = antispam.filter(&config.hostname)?;
     let servers = antispam.nameservers()?;
     let resolver = if servers.is_empty() {
         rp_antispam::Resolver::system()
     } else {
         rp_antispam::Resolver::with_nameservers(&servers)
+    };
+    let resolver = match resolver {
+        Ok(resolver) => resolver,
+        Err(error) if !antispam.enabled => {
+            tracing::warn!(
+                %error,
+                "[antispam] is disabled and has no DNS resolver: inbound mail is neither \
+                 verified nor filtered, and the filter cannot be turned on from the console"
+            );
+            return Ok(None);
+        }
+        Err(error) => bail!("setting up DNS for [antispam]: {error}"),
+    };
+    let filter = Arc::new(rp_antispam::Filter::new(settings, resolver));
+    let revision = mail
+        .load_antispam(&filter)
+        .await
+        .context("reading the antispam settings")?;
+    let policy = filter.policy();
+    if policy.enabled {
+        tracing::info!(
+            junk_threshold = policy.scoring.junk_threshold,
+            reject_threshold = policy.scoring.reject_threshold,
+            blocklists = policy.blocklists.iter().filter(|l| l.enabled).count(),
+            senders = policy.senders.len(),
+            "inbound filter enabled"
+        );
+    } else {
+        tracing::warn!("antispam is disabled: inbound mail is neither verified nor filtered");
     }
-    .map_err(|error| anyhow::anyhow!("setting up DNS for [antispam]: {error}"))?;
-    tracing::info!(
-        junk_threshold = filter.scoring.junk_threshold,
-        reject_threshold = filter.scoring.reject_threshold,
-        dnsbl = ?filter.dnsbl,
-        "inbound filter enabled"
-    );
-    Ok(Some(Arc::new(rp_antispam::Filter::new(filter, resolver))))
+    Ok(Some((filter, revision)))
 }
 
 fn create_parent(path: &Path) -> anyhow::Result<()> {
@@ -250,7 +278,17 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     let mut tasks = JoinSet::new();
     let mut smtp = rp_smtp::Config::new(config.hostname.clone());
     smtp.tls = tls.clone();
-    smtp.filter = inbound_filter(&config)?;
+    let filter = inbound_filter(&config, &mail).await?;
+    if let Some((filter, revision)) = &filter {
+        smtp.filter = Some(filter.clone());
+        let sync =
+            mail.clone()
+                .sync_antispam(filter.clone(), *revision, rp_mail::antispam::ANTISPAM_POLL);
+        tasks.spawn(async move {
+            sync.await;
+            Ok(())
+        });
+    }
     let listener = TcpListener::bind(&config.smtp.listen)
         .await
         .with_context(|| format!("binding SMTP on {}", config.smtp.listen))?;
@@ -315,6 +353,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         web.admin_root = http.admin_root.clone();
         web.hostname = config.hostname.clone();
         web.allow_insecure_http = http.allow_insecure_http;
+        web.antispam = filter.as_ref().map(|(filter, _)| filter.clone());
         if web.tls.is_none() && !web.allow_insecure_http {
             bail!("[http] needs a [tls] section (or allow_insecure_http for development)");
         }

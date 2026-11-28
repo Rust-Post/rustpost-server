@@ -4,7 +4,9 @@
 //! weights of the signals that fired, and the names go into
 //! `X-Spam-Status`, so "why is this in Junk" always has a short answer.
 
+use crate::policy::{ListAction, RuleMatch};
 use rp_mailauth::verify::{AuthResults, DmarcPolicy, Outcome};
+use std::net::Ipv4Addr;
 
 /// Something about a message or its sender that counts against it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -64,7 +66,7 @@ impl Signal {
             Signal::SpfFail => "the sender's SPF record forbids the client address",
             Signal::SpfSoftfail => "the sender's SPF record discourages the client address",
             Signal::NoDkim => "no DKIM signature verifies",
-            Signal::DnsblListed => "the client address is on a configured blocklist",
+            Signal::DnsblListed => "the client or its domain is on a blocklist",
             Signal::MissingDate => "there is no Date header",
             Signal::MissingMessageId => "there is no Message-ID header",
             Signal::MissingFrom => "there is no From header",
@@ -150,12 +152,32 @@ pub enum Helo {
     Unknown,
 }
 
+/// One blocklist that lists the client, its HELO name or its sender
+/// domain.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Listing {
+    /// The blocklist's display name.
+    pub blocklist: String,
+    /// Its public zone. Never the queried zone, which may hold a key.
+    pub zone: String,
+    /// What was looked up: the client address or a domain.
+    pub subject: String,
+    pub answers: Vec<Ipv4Addr>,
+    /// What the answers mean by the blocklist's return-code rules.
+    pub meanings: Vec<String>,
+    pub action: ListAction,
+    /// What the listing adds to the score when the action is `Score`.
+    pub weight: f64,
+}
+
 /// Everything the verdict depends on.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Facts {
     pub auth: AuthResults,
-    /// The blocklist zone the client is on, if any.
-    pub dnsbl: Option<String>,
+    /// The blocklists the client or its domains are on.
+    pub listings: Vec<Listing>,
+    /// The allowed or blocked sender entry that applies, if any.
+    pub rule: Option<RuleMatch>,
     pub helo: Helo,
     pub has_date: bool,
     pub has_message_id: bool,
@@ -195,6 +217,8 @@ pub enum Reason {
     Dnsbl,
     /// The score reached a threshold.
     Score,
+    /// The administrator's list of blocked senders.
+    Blocked,
 }
 
 impl Reason {
@@ -205,6 +229,7 @@ impl Reason {
             Reason::SpfFail => "spf-fail",
             Reason::Dnsbl => "dnsbl",
             Reason::Score => "score",
+            Reason::Blocked => "blocked",
         }
     }
 }
@@ -221,8 +246,13 @@ pub struct Verdict {
     pub tests: Vec<Signal>,
     /// Results per mechanism.
     pub auth: AuthResults,
-    /// The blocklist zone the client is on, if any.
+    /// The zone of the first blocklist the client is on, if any.
     pub dnsbl: Option<String>,
+    /// Every listing, with what it means and does.
+    pub listings: Vec<Listing>,
+    /// The allowed or blocked sender entry that decided, if one did. An
+    /// allowed sender has no score and no tests.
+    pub sender_rule: Option<RuleMatch>,
 }
 
 impl Verdict {
@@ -241,7 +271,7 @@ fn signals(facts: &Facts) -> Vec<Signal> {
         (Signal::SpfFail, auth.spf.result == Outcome::Fail),
         (Signal::SpfSoftfail, auth.spf.result == Outcome::SoftFail),
         (Signal::NoDkim, !auth.dkim_pass() && !dkim_unknown),
-        (Signal::DnsblListed, facts.dnsbl.is_some()),
+        (Signal::DnsblListed, !facts.listings.is_empty()),
         (Signal::MissingDate, !facts.has_date),
         (Signal::MissingMessageId, !facts.has_message_id),
         (Signal::MissingFrom, !facts.has_from),
@@ -255,27 +285,64 @@ fn signals(facts: &Facts) -> Vec<Signal> {
         .collect()
 }
 
+/// What the listings add to the score: each `Score` blocklist its own
+/// weight, and the `DNSBL_LISTED` weight once if any other one lists.
+fn listing_score(scoring: &Scoring, listings: &[Listing]) -> f64 {
+    let own = listings
+        .iter()
+        .filter(|listing| listing.action == ListAction::Score)
+        .fold(0.0, |total, listing| total + listing.weight);
+    if listings.iter().any(|l| l.action != ListAction::Score) {
+        own + scoring.weights.get(Signal::DnsblListed)
+    } else {
+        own
+    }
+}
+
 /// Decides what happens to a message. Temporary errors never count: a
 /// method whose DNS lookups failed neither fires a signal nor a rule.
 pub fn decide(scoring: &Scoring, facts: Facts) -> Verdict {
+    let dnsbl = facts.listings.first().map(|listing| listing.zone.clone());
+    if let Some(rule) = facts
+        .rule
+        .as_ref()
+        .filter(|rule| rule.action == Action::Accept)
+    {
+        return Verdict {
+            action: Action::Accept,
+            reason: None,
+            score: 0.0,
+            tests: Vec::new(),
+            auth: facts.auth,
+            dnsbl,
+            listings: facts.listings,
+            sender_rule: Some(rule.clone()),
+        };
+    }
     let tests = signals(&facts);
     // Not `sum()`: an empty sum of floats is -0.0, which prints as such.
-    let score = tests
-        .iter()
-        .fold(0.0, |total, test| total + scoring.weights.get(*test));
+    let score = tests.iter().fold(0.0, |total, test| match test {
+        Signal::DnsblListed => total + listing_score(scoring, &facts.listings),
+        test => total + scoring.weights.get(*test),
+    });
     let dmarc = &facts.auth.dmarc;
     let dmarc_failed = dmarc.result == Outcome::Fail;
     let spf_failed = facts.auth.spf.result == Outcome::Fail;
+    let listed = |action| facts.listings.iter().any(|l| l.action == action);
 
-    let (action, reason) = if dmarc_failed && dmarc.policy == DmarcPolicy::Reject {
+    let (action, reason) = if let Some(rule) = &facts.rule {
+        (rule.action, Some(Reason::Blocked))
+    } else if dmarc_failed && dmarc.policy == DmarcPolicy::Reject {
         (Action::Reject, Some(Reason::DmarcReject))
+    } else if listed(ListAction::Reject) {
+        (Action::Reject, Some(Reason::Dnsbl))
     } else if score >= scoring.reject_threshold {
         (Action::Reject, Some(Reason::Score))
     } else if dmarc_failed && dmarc.policy == DmarcPolicy::Quarantine {
         (Action::Junk, Some(Reason::DmarcQuarantine))
     } else if spf_failed && dmarc.result == Outcome::None {
         (Action::Junk, Some(Reason::SpfFail))
-    } else if facts.dnsbl.is_some() {
+    } else if listed(ListAction::Junk) {
         (Action::Junk, Some(Reason::Dnsbl))
     } else if score >= scoring.junk_threshold {
         (Action::Junk, Some(Reason::Score))
@@ -288,7 +355,9 @@ pub fn decide(scoring: &Scoring, facts: Facts) -> Verdict {
         score,
         tests,
         auth: facts.auth,
-        dnsbl: facts.dnsbl,
+        dnsbl,
+        listings: facts.listings,
+        sender_rule: facts.rule,
     }
 }
 
@@ -318,11 +387,24 @@ pub(crate) mod tests {
                 arc: Outcome::None,
                 iprev: Outcome::Pass,
             },
-            dnsbl: None,
+            listings: Vec::new(),
+            rule: None,
             helo: Helo::Resolves,
             has_date: true,
             has_message_id: true,
             has_from: true,
+        }
+    }
+
+    pub(crate) fn listing(action: ListAction, weight: f64) -> Listing {
+        Listing {
+            blocklist: "Example".into(),
+            zone: "bl.example".into(),
+            subject: "192.0.2.10".into(),
+            answers: vec![Ipv4Addr::new(127, 0, 0, 2)],
+            meanings: Vec::new(),
+            action,
+            weight,
         }
     }
 
@@ -412,7 +494,7 @@ pub(crate) mod tests {
     #[test]
     fn a_listed_client_goes_to_junk() {
         let mut facts = clean();
-        facts.dnsbl = Some("bl.example".into());
+        facts.listings = vec![listing(ListAction::Junk, 9.0)];
         let mut scoring = Scoring::default();
         // Even when its weight alone would not reach the threshold.
         scoring.weights.set(Signal::DnsblListed, 1.0);
@@ -420,6 +502,77 @@ pub(crate) mod tests {
         assert_eq!(verdict.action, Action::Junk);
         assert_eq!(verdict.reason, Some(Reason::Dnsbl));
         assert_eq!(verdict.dnsbl.as_deref(), Some("bl.example"));
+        // The DNSBL_LISTED weight counts, not the blocklist's own.
+        assert_eq!(verdict.score, 1.0);
+    }
+
+    #[test]
+    fn listings_reject_or_add_their_own_weight() {
+        let mut facts = clean();
+        facts.listings = vec![listing(ListAction::Reject, 5.0)];
+        let verdict = decide(&Scoring::default(), facts);
+        assert_eq!(verdict.action, Action::Reject);
+        assert_eq!(verdict.reason, Some(Reason::Dnsbl));
+
+        // Two scoring lists: 2.0 + 2.5, below the Junk threshold.
+        let mut facts = clean();
+        facts.listings = vec![
+            listing(ListAction::Score, 2.0),
+            listing(ListAction::Score, 2.5),
+        ];
+        let verdict = decide(&Scoring::default(), facts.clone());
+        assert_eq!(verdict.action, Action::Accept);
+        assert_eq!(verdict.score, 4.5);
+        assert_eq!(verdict.test_names(), "DNSBL_LISTED");
+        assert_eq!(verdict.listings.len(), 2);
+        // A third one tips it over.
+        facts.listings.push(listing(ListAction::Score, 0.5));
+        let verdict = decide(&Scoring::default(), facts.clone());
+        assert_eq!(verdict.action, Action::Junk);
+        assert_eq!(verdict.reason, Some(Reason::Score));
+        // A Junk list next to them adds DNSBL_LISTED once.
+        facts.listings.push(listing(ListAction::Junk, 99.0));
+        facts.listings.push(listing(ListAction::Junk, 99.0));
+        let verdict = decide(&Scoring::default(), facts);
+        assert_eq!(verdict.score, 10.0);
+        assert_eq!(verdict.reason, Some(Reason::Dnsbl));
+    }
+
+    fn rule(action: Action) -> RuleMatch {
+        RuleMatch {
+            action,
+            kind: "domain",
+            value: "sender.test".into(),
+        }
+    }
+
+    #[test]
+    fn an_allowed_sender_passes_whatever_else_is_true() {
+        let mut facts = dmarc_fail(DmarcPolicy::Reject);
+        facts.listings = vec![listing(ListAction::Reject, 5.0)];
+        facts.has_from = false;
+        facts.rule = Some(rule(Action::Accept));
+        let verdict = decide(&Scoring::default(), facts);
+        assert_eq!(verdict.action, Action::Accept);
+        assert_eq!(verdict.reason, None);
+        assert_eq!(verdict.score, 0.0);
+        assert!(verdict.tests.is_empty());
+        assert_eq!(verdict.sender_rule, Some(rule(Action::Accept)));
+        // What was found is still on record.
+        assert_eq!(verdict.auth.dmarc.result, Outcome::Fail);
+        assert_eq!(verdict.listings.len(), 1);
+    }
+
+    #[test]
+    fn a_blocked_sender_is_refused_or_junked_however_clean() {
+        for action in [Action::Reject, Action::Junk] {
+            let mut facts = clean();
+            facts.rule = Some(rule(action));
+            let verdict = decide(&Scoring::default(), facts);
+            assert_eq!(verdict.action, action);
+            assert_eq!(verdict.reason, Some(Reason::Blocked));
+            assert_eq!(verdict.score, 0.0);
+        }
     }
 
     #[test]
@@ -446,7 +599,7 @@ pub(crate) mod tests {
         // Everything at once is refused.
         facts.helo = Helo::Ip;
         facts.auth.spf.result = Outcome::SoftFail;
-        facts.dnsbl = Some("bl.example".into());
+        facts.listings = vec![listing(ListAction::Junk, 5.0)];
         facts.has_date = false;
         facts.has_message_id = false;
         facts.has_from = false;

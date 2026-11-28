@@ -11,6 +11,7 @@ async-trait.workspace = true
 axum.workspace = true
 base64.workspace = true
 hickory-resolver.workspace = true
+rp-antispam.workspace = true
 rp-core.workspace = true
 rp-mail.workspace = true
 serde.workspace = true

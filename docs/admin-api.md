@@ -308,7 +308,8 @@ lookup tool shows.
   `preset` cannot be changed later.
 - `dqsKey` (Spamhaus Data Query Service) is only accepted for a blocklist
   whose preset has a `dqsZone` (`dqs.unsupported` otherwise); `null` or `""`
-  removes it. It is 10 to 64 letters and digits (`dqs.invalid`).
+  removes it. It is 10 to 63 letters and digits (`dqs.invalid`) and is
+  stored in lowercase.
 - Two blocklists cannot have the same `zone` (`zone.taken`). A zone is a
   host name with at least two labels (`zone.invalid`).
 - `codes`: at most 32 rules; `first` and `last` are IPv4 addresses in

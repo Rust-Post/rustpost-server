@@ -23,8 +23,8 @@ pub struct Problem {
     /// `auth.required`, `admin.forbidden`, `request.invalid`, `not_found`,
     /// `domain.not_empty`, `alias.primary`, `admin.last_server_admin`,
     /// `dkim.pending_exists`, `dkim.not_published`, `dkim.not_pending`,
-    /// `dkim.active`, `csrf.missing_header`, `csrf.bad_origin` or
-    /// `server.error`.
+    /// `dkim.active`, `sender.limit`, `antispam.unavailable`,
+    /// `csrf.missing_header`, `csrf.bad_origin` or `server.error`.
     pub code: &'static str,
     /// Only on 422 `request.invalid`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -38,7 +38,11 @@ pub struct FieldError {
     pub field: String,
     /// `address.taken`, `address.invalid`, `domain.unknown`, `domain.taken`,
     /// `domain.invalid`, `password.weak`, `user.unknown`, `grant.invalid`,
-    /// `value.required` or `value.invalid`.
+    /// `value.required` or `value.invalid`; for antispam also
+    /// `threshold.range`, `threshold.order`, `signal.unknown`,
+    /// `weight.range`, `preset.unknown`, `zone.invalid`, `zone.taken`,
+    /// `dqs.unsupported`, `dqs.invalid`, `code.invalid`, `code.order`,
+    /// `cidr.invalid`, `sender.duplicate` or `lookup.invalid`.
     pub code: String,
 }
 

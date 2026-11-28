@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 base64.workspace = true
 getrandom.workspace = true
+rp-antispam.workspace = true
 rp-blob.workspace = true
 rp-bus.workspace = true
 rp-core.workspace = true

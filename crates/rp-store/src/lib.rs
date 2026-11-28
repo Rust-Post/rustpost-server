@@ -6,10 +6,16 @@
 //!
 //! Only `rp-mail` may call the mutating methods.
 
+mod antispam;
 mod compose;
 pub mod conformance;
 mod sql_ops;
 
+pub use antispam::{
+    AntispamBlocklistRecord, AntispamCodeRecord, AntispamHealthRecord, AntispamSeed,
+    AntispamSenderRecord, AntispamSettingsRecord, AntispamSettingsUpdate, CONFLICT_ANTISPAM_SENDER,
+    CONFLICT_ANTISPAM_ZONE,
+};
 pub use compose::{IdentityRecord, NewSubmission, NewUpload, Submission, Upload};
 
 use async_trait::async_trait;
@@ -707,6 +713,34 @@ pub trait Store: Send + Sync + 'static {
     /// Deletes a pending or retired key. `NotFound` for an unknown
     /// selector, `Conflict(CONFLICT_DKIM_ACTIVE)` for the active key.
     async fn delete_dkim_key(&self, domain: &str, selector: &str) -> Result<()>;
+
+    /// The number that grows with every antispam configuration change.
+    async fn antispam_revision(&self) -> Result<i64>;
+    async fn antispam_settings(&self) -> Result<AntispamSettingsRecord>;
+    /// Starts the database's antispam configuration from `seed` unless
+    /// something was saved before, and says whether it did.
+    async fn seed_antispam(&self, seed: AntispamSeed) -> Result<bool>;
+    async fn update_antispam_settings(&self, update: AntispamSettingsUpdate) -> Result<()>;
+    /// Every blocklist, oldest first.
+    async fn antispam_blocklists(&self) -> Result<Vec<AntispamBlocklistRecord>>;
+    /// `Conflict(CONFLICT_ANTISPAM_ZONE)` when the zone is taken.
+    async fn add_antispam_blocklist(&self, blocklist: AntispamBlocklistRecord) -> Result<()>;
+    /// Rewrites a blocklist except its `kind`, `preset` and `created_at`.
+    /// `NotFound`, or `Conflict(CONFLICT_ANTISPAM_ZONE)`.
+    async fn update_antispam_blocklist(&self, blocklist: AntispamBlocklistRecord) -> Result<()>;
+    async fn delete_antispam_blocklist(&self, id: &str) -> Result<()>;
+    /// Records a blocklist's health without counting as a change; false
+    /// when the blocklist is gone.
+    async fn set_antispam_blocklist_health(
+        &self,
+        id: &str,
+        health: AntispamHealthRecord,
+    ) -> Result<bool>;
+    /// Every allowed and blocked sender, newest first.
+    async fn antispam_senders(&self) -> Result<Vec<AntispamSenderRecord>>;
+    /// `Conflict(CONFLICT_ANTISPAM_SENDER)` when `(kind, value)` exists.
+    async fn add_antispam_sender(&self, sender: AntispamSenderRecord) -> Result<()>;
+    async fn delete_antispam_sender(&self, id: &str) -> Result<()>;
 
     async fn blob_refs(&self, org: OrgId, hash: &BlobHash) -> Result<i64>;
 

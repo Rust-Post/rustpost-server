@@ -3,6 +3,7 @@
 //! drifting apart.
 
 pub mod admin;
+pub mod antispam;
 mod compose;
 mod dkim;
 pub mod keyword;
@@ -105,6 +106,8 @@ pub struct Mail {
     policy: Arc<OutboundPolicy>,
     wakeup: Arc<tokio::sync::Notify>,
     bus: Arc<dyn Bus>,
+    /// What the configuration file says about the inbound filter.
+    antispam: Arc<antispam::Defaults>,
 }
 
 impl Mail {
@@ -120,6 +123,7 @@ impl Mail {
             policy: Arc::new(OutboundPolicy::default()),
             wakeup: Arc::new(tokio::sync::Notify::new()),
             bus,
+            antispam: Arc::new(antispam::Defaults::default()),
         }
     }
 

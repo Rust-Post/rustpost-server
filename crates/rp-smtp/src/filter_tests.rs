@@ -2,7 +2,7 @@
 //! test client connects from 127.0.0.1.
 
 use super::*;
-use rp_antispam::{Resolver, StaticDns};
+use rp_antispam::{DnsblAction, Resolver, StaticDns};
 use rp_blob::FsBlobStore;
 use rp_store_sqlite::SqliteStore;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -20,6 +20,7 @@ struct Server {
     addr: SocketAddr,
     account: Account,
     org: rp_core::OrgId,
+    filter: Arc<Filter>,
 }
 
 /// A zone in which the test client is a proper mail server for
@@ -54,9 +55,11 @@ async fn server(dns: StaticDns, configure: impl FnOnce(&mut rp_antispam::Config)
     let mut filter = rp_antispam::Config::new(HOST);
     configure(&mut filter);
     let mut config = Config::new(HOST);
-    config.filter = Some(Arc::new(Filter::new(filter, Resolver::fixed(dns).unwrap())));
+    let filter = Arc::new(Filter::new(filter, Resolver::fixed(dns).unwrap()));
+    config.filter = Some(filter.clone());
     tokio::spawn(serve(listener, mail.clone(), config));
     Server {
+        filter,
         _dir: dir,
         mail,
         addr,
@@ -291,4 +294,134 @@ async fn a_blocklisted_client_can_be_sent_to_junk_instead() {
             .0
             .contains("tests=NO_DKIM,DNSBL_LISTED reason=dnsbl\r\n")
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_policy_change_applies_to_the_next_command() {
+    let dns = zone().address("1.0.0.127.bl.test", "127.0.0.2".parse().unwrap());
+    let server = server(dns, |_| {}).await;
+    // A connection that is already open when the settings change.
+    let mut open = Smtp::connect(&server, "client.test").await;
+    let mut c = Smtp::connect(&server, "client.test").await;
+    let reply = c.message("eva@sender.test", BODY).await;
+    assert!(reply.starts_with("250"), "{reply}");
+
+    let mut policy = (*server.filter.policy()).clone();
+    policy.blocklists.push(rp_antispam::Blocklist::ip(
+        "bl.test",
+        rp_antispam::ListAction::Reject,
+    ));
+    server.filter.set_policy(policy.clone());
+    for client in [&mut open, &mut Smtp::connect(&server, "client.test").await] {
+        let reply = client.send("MAIL FROM:<eva@sender.test>\r\n").await;
+        assert!(reply.starts_with("250"), "{reply}");
+        let reply = client.send("RCPT TO:<ana@example.org>\r\n").await;
+        assert_eq!(reply, "554 5.7.1 client address is listed in bl.test\r\n");
+    }
+
+    // Switched off, the filter neither refuses nor annotates.
+    policy.enabled = false;
+    server.filter.set_policy(policy);
+    let mut c = Smtp::connect(&server, "client.test").await;
+    let reply = c.message("ceo@strict.test", BODY).await;
+    assert!(reply.starts_with("250"), "{reply}");
+    let inbox = stored(&server, "INBOX").await;
+    assert_eq!(inbox.len(), 2);
+    assert!(inbox[0].0.contains("Authentication-Results: "));
+    assert!(!inbox[1].0.contains("Authentication-Results: "));
+    assert!(!inbox[1].0.contains("X-Spam-Status: "));
+}
+
+/// Sends MAIL and RCPT on a new connection until the reply to RCPT starts
+/// with `expected`, for the moment a saved setting reaches the filter.
+async fn rcpt_becomes(server: &Server, expected: &str) -> String {
+    for _ in 0..100 {
+        let mut c = Smtp::connect(server, "client.test").await;
+        c.send("MAIL FROM:<eva@sender.test>\r\n").await;
+        let reply = c.send("RCPT TO:<ana@example.org>\r\n").await;
+        if reply.starts_with(expected) {
+            return reply;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("RCPT never answered {expected}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn saved_settings_reach_a_running_server() {
+    use rp_mail::antispam::{NewBlocklist, NewSender, SenderKind};
+    let dns = zone().address("1.0.0.127.bl.test", "127.0.0.2".parse().unwrap());
+    let server = server(dns, |_| {}).await;
+    let loaded = server.mail.load_antispam(&server.filter).await.unwrap();
+    // A poll interval no test waits for: only the notice can wake it.
+    let sync =
+        server
+            .mail
+            .clone()
+            .sync_antispam(server.filter.clone(), loaded, Duration::from_secs(3600));
+    tokio::spawn(sync);
+    rcpt_becomes(&server, "250").await;
+
+    let list = server
+        .mail
+        .add_antispam_blocklist(NewBlocklist {
+            name: Some("Test list".into()),
+            zone: Some("bl.test".into()),
+            enabled: Some(true),
+            ..NewBlocklist::default()
+        })
+        .await
+        .unwrap();
+    let reply = rcpt_becomes(&server, "554").await;
+    assert_eq!(reply, "554 5.7.1 client address is listed in bl.test\r\n");
+
+    // Allowing the client's address lifts the listing...
+    let allowed = server
+        .mail
+        .add_antispam_sender(NewSender {
+            allow: true,
+            kind: SenderKind::Ip,
+            value: "127.0.0.0/8".into(),
+            action: None,
+            note: None,
+        })
+        .await
+        .unwrap();
+    rcpt_becomes(&server, "250").await;
+    // ...and removing both the entry and the list leaves it accepted.
+    server
+        .mail
+        .delete_antispam_sender(&allowed.id)
+        .await
+        .unwrap();
+    rcpt_becomes(&server, "554").await;
+    server
+        .mail
+        .delete_antispam_blocklist(&list.id)
+        .await
+        .unwrap();
+    rcpt_becomes(&server, "250").await;
+
+    // A blocked sender domain is refused once the message is in.
+    server
+        .mail
+        .add_antispam_sender(NewSender {
+            allow: false,
+            kind: SenderKind::Domain,
+            value: "sender.test".into(),
+            action: None,
+            note: None,
+        })
+        .await
+        .unwrap();
+    for _ in 0..100 {
+        let mut c = Smtp::connect(&server, "client.test").await;
+        let reply = c.message("eva@sender.test", BODY).await;
+        if reply.starts_with("550") {
+            assert_eq!(reply, "550 5.7.1 sender is blocked by this server\r\n");
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the blocked sender was never refused");
 }
