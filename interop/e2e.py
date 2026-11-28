@@ -15,6 +15,15 @@ reach the running server without a restart, a listed client is refused, and
 a blocklist that answers 127.255.255.254 is reported as refusing us and
 lists nobody.
 
+Calendar scheduling (docs/calendar.md section 6): an organizer invites a
+local and an outside attendee through JMAP. The local one gets the event
+and an email and accepts from the webmail by the email's id; the outside
+one's invitation reaches an SMTP sink this script runs (the queue is
+pointed at it through the fake name server's MX record) and is checked for
+its iMIP structure. A REPLY from the outside domain that passes DMARC
+updates the organizer's event; a forged one does not. Deleting the event
+cancels it for both.
+
 The server runs on PostgreSQL. Give the URL of a database the test may use
 with --postgres or RUSTPOST_E2E_POSTGRES_URL; each run creates a schema of
 its own there and drops it at the end, so runs never see each other's data.
@@ -26,6 +35,8 @@ Standard library only, plus the `openssl` command for a throwaway certificate.
 import argparse
 import base64
 import email
+import email.policy
+import email.utils
 import hashlib
 import hmac
 import http.client
@@ -76,6 +87,8 @@ class NameServer(threading.Thread):
         "_dmarc.strict.test": "v=DMARC1; p=reject",
         "careful.test": "v=spf1 -all",
         "_dmarc.careful.test": "v=DMARC1; p=quarantine",
+        "partner.test": "v=spf1 ip4:127.0.0.1 -all",
+        "_dmarc.partner.test": "v=DMARC1; p=none",
     }
     # ok.e2e.test is a well-formed blocklist: it lists the test entry
     # 127.0.0.2 and nothing else. bl.e2e.test also lists the test client,
@@ -85,6 +98,7 @@ class NameServer(threading.Thread):
     # tell you", never "listed".
     A = {
         "client.test": "127.0.0.1",
+        "mx.partner.test": "127.0.0.1",
         "2.0.0.127.ok.e2e.test": "127.0.0.2",
         "1.0.0.127.bl.e2e.test": "127.0.0.2",
         "2.0.0.127.bl.e2e.test": "127.0.0.2",
@@ -92,6 +106,11 @@ class NameServer(threading.Thread):
         "2.0.0.127.public.e2e.test": "127.255.255.254",
     }
     PTR = {"1.0.0.127.in-addr.arpa": "client.test"}
+    # partner.test is an outside domain whose mail goes to the SMTP sink
+    # (the queue is pointed at it): calendar invitations to its users land
+    # there. It authorizes the test client, so mail "from" it passes SPF
+    # and, aligned, DMARC.
+    MX = {"partner.test": (10, "mx.partner.test")}
 
     def __init__(self):
         super().__init__(daemon=True)
@@ -123,9 +142,11 @@ class NameServer(threading.Thread):
         elif kind == 1 and name in self.A:
             data.append(socket.inet_aton(self.A[name]))
         elif kind == 12 and name in self.PTR:
-            target = self.PTR[name].split(".")
-            data.append(b"".join(bytes([len(l)]) + l.encode() for l in target) + b"\0")
-        exists = any(name in table for table in (self.TXT, self.A, self.PTR))
+            data.append(self.encode_name(self.PTR[name]))
+        elif kind == 15 and name in self.MX:
+            preference, exchange = self.MX[name]
+            data.append(struct.pack("!H", preference) + self.encode_name(exchange))
+        exists = any(name in table for table in (self.TXT, self.A, self.PTR, self.MX))
         # A response, authoritative, recursion available; NXDOMAIN if unknown.
         flags = 0x8580 | (0 if exists else 3)
         header = query[:2] + struct.pack("!HHHHH", flags, 1, len(data), 0, 0)
@@ -134,6 +155,103 @@ class NameServer(threading.Thread):
             for rdata in data
         )
         return header + question + records
+
+    @staticmethod
+    def encode_name(name):
+        """A domain name in wire format, uncompressed."""
+        return b"".join(bytes([len(l)]) + l.encode() for l in name.split(".")) + b"\0"
+
+
+class SmtpSink(threading.Thread):
+    """The outside world's mail server: plain ESMTP on 127.0.0.1 that
+    accepts every message and keeps it as (mail_from, rcpts, raw bytes)."""
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.socket = socket.socket()
+        self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.socket.bind((HOST, 0))
+        self.socket.listen(16)
+        self.port = self.socket.getsockname()[1]
+        self.lock = threading.Lock()
+        self.messages = []
+
+    def run(self):
+        while True:
+            conn, _ = self.socket.accept()
+            threading.Thread(target=self.session, args=(conn,), daemon=True).start()
+
+    def session(self, conn):
+        reader = conn.makefile("rb")
+
+        def reply(text):
+            conn.sendall(text.encode() + b"\r\n")
+
+        try:
+            reply("220 mx.partner.test ESMTP sink")
+            mail_from, rcpts = None, []
+            while True:
+                line = reader.readline()
+                if not line:
+                    return
+                command = line.decode("utf-8", "replace").strip()
+                verb = command.split(" ", 1)[0].upper()
+                if verb == "EHLO":
+                    reply("250-mx.partner.test")
+                    reply("250 8BITMIME")
+                elif verb == "HELO":
+                    reply("250 mx.partner.test")
+                elif verb == "MAIL":
+                    match = re.search(r"<([^>]*)>", command)
+                    mail_from, rcpts = (match.group(1) if match else ""), []
+                    reply("250 2.1.0 ok")
+                elif verb == "RCPT":
+                    match = re.search(r"<([^>]*)>", command)
+                    rcpts.append(match.group(1) if match else "")
+                    reply("250 2.1.5 ok")
+                elif verb == "DATA":
+                    if mail_from is None or not rcpts:
+                        reply("503 5.5.1 MAIL and RCPT first")
+                        continue
+                    reply("354 go ahead")
+                    data = b""
+                    while True:
+                        line = reader.readline()
+                        if not line or line in (b".\r\n", b".\n"):
+                            break
+                        data += line[1:] if line.startswith(b".") else line
+                    with self.lock:
+                        self.messages.append((mail_from, rcpts, data))
+                    mail_from, rcpts = None, []
+                    reply("250 2.0.0 queued")
+                elif verb == "RSET":
+                    mail_from, rcpts = None, []
+                    reply("250 2.0.0 ok")
+                elif verb == "NOOP":
+                    reply("250 2.0.0 ok")
+                elif verb == "QUIT":
+                    reply("221 2.0.0 bye")
+                    return
+                else:
+                    reply("502 5.5.2 not implemented")
+        except OSError:
+            pass
+        finally:
+            conn.close()
+
+    def received(self):
+        with self.lock:
+            return list(self.messages)
+
+    def wait(self, predicate, seconds=15):
+        """The messages received so far once `predicate(messages)` holds,
+        or when time runs out."""
+        deadline = time.time() + seconds
+        while True:
+            found = self.received()
+            if predicate(found) or time.time() > deadline:
+                return found
+            time.sleep(0.1)
 
 
 class Postgres:
@@ -268,6 +386,8 @@ class Server:
     def __init__(self, binary, workdir, postgres):
         self.dns = NameServer()
         self.dns.start()
+        self.sink = SmtpSink()
+        self.sink.start()
         self.binary = binary
         self.workdir = Path(workdir)
         self.smtp_port = free_port()
@@ -307,6 +427,10 @@ tls_listen = "{HOST}:{self.imaps_port}"
 listen = "{HOST}:{self.http_port}"
 [antispam]
 nameservers = ["{HOST}:{self.dns.port}"]
+[outbound]
+nameservers = ["{HOST}:{self.dns.port}"]
+smtp_port = {self.sink.port}
+allow_loopback = true
 """)
 
     def admin(self, *args, env=None):
@@ -1080,6 +1204,207 @@ def test_tracking(server):
         check(response.status == 403, f"{path} needs an admin role")
 
 
+CALENDAR_USING = [
+    "urn:ietf:params:jmap:core",
+    "urn:ietf:params:jmap:mail",
+    "urn:ietf:params:jmap:calendars",
+    "urn:ietf:params:jmap:principals",
+    "https://rustpost.org/ns/jmap/calendars",
+]
+CARL = "carl@partner.test"
+
+
+def web_login(server, user):
+    response, _ = https(server, "POST", "/api/auth/login", {"username": user, "password": PASSWORD})
+    cookie = (response.getheader("Set-Cookie") or "").split(";")[0]
+    account = json.loads(https(server, "GET", "/api/auth/me", cookie=cookie)[1])["accountId"]
+    return cookie, account
+
+
+def jmap_calendar(server, cookie, calls):
+    body = {"using": CALENDAR_USING, "methodCalls": calls}
+    response, data = https(server, "POST", "/jmap/api", body, cookie=cookie)
+    if response.status != 200:
+        raise AssertionError(f"JMAP answered {response.status}: {data[:200]}")
+    return json.loads(data)["methodResponses"]
+
+
+def event_by_uid(server, cookie, account, uid):
+    found = jmap_calendar(server, cookie, [
+        ["CalendarEvent/query", {"accountId": account, "filter": {"uid": uid}}, "q"],
+        ["CalendarEvent/get", {"accountId": account,
+            "#ids": {"resultOf": "q", "name": "CalendarEvent/query", "path": "/ids"}}, "g"],
+    ])
+    events = found[1][1].get("list") or []
+    return events[0] if events else None
+
+
+def participant(event, address):
+    for person in (event.get("participants") or {}).values():
+        if person.get("email") == address:
+            return person
+    return {}
+
+
+def inbox_emails(server, cookie, account):
+    """(id, subject, attachment types) of every email in the INBOX."""
+    mailboxes = jmap(server, cookie, [["Mailbox/get", {"accountId": account}, "m"]])
+    inbox = next(m for m in mailboxes[0][1]["list"] if m["role"] == "inbox")
+    found = jmap(server, cookie, [
+        ["Email/query", {"accountId": account, "filter": {"inMailbox": inbox["id"]}}, "q"],
+        ["Email/get", {"accountId": account, "properties": ["subject", "attachments"],
+            "#ids": {"resultOf": "q", "name": "Email/query", "path": "/ids"}}, "g"],
+    ])
+    return [
+        (e["id"], e["subject"] or "", [a["type"] for a in e.get("attachments") or []])
+        for e in found[1][1]["list"]
+    ]
+
+
+def send_raw(server, mail_from, rcpt, message):
+    with smtplib.SMTP(HOST, server.smtp_port, local_hostname="client.test", timeout=10) as smtp:
+        smtp.ehlo("client.test")
+        smtp.starttls(context=tls_context())
+        smtp.ehlo("client.test")
+        smtp.sendmail(mail_from, [rcpt], message.encode())
+
+
+def itip_reply(uid, attendee, partstat, stamp):
+    return (
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//partner//EN\r\nMETHOD:REPLY\r\n"
+        f"BEGIN:VEVENT\r\nUID:{uid}\r\nDTSTAMP:{stamp}\r\nSEQUENCE:0\r\n"
+        f"ORGANIZER:mailto:{USER}\r\nATTENDEE;PARTSTAT={partstat}:mailto:{attendee}\r\n"
+        "END:VEVENT\r\nEND:VCALENDAR\r\n"
+    )
+
+
+def reply_email(sender, uid, partstat, stamp, subject):
+    return (
+        f"From: Carl <{sender}>\r\nTo: {USER}\r\nSubject: {subject}\r\n"
+        f"Date: {email.utils.formatdate()}\r\nMessage-ID: <{uuid.uuid4().hex}@partner.test>\r\n"
+        "MIME-Version: 1.0\r\nContent-Type: text/calendar; charset=utf-8; method=REPLY\r\n\r\n"
+        + itip_reply(uid, sender, partstat, stamp)
+    )
+
+
+def test_calendar_scheduling(server):
+    print("calendar scheduling: JMAP, a local and an outside attendee, iMIP")
+    ana_cookie, ana = web_login(server, USER)
+    bob_cookie, bob = web_login(server, BOB)
+    session = json.loads(https(server, "GET", "/jmap/session", cookie=ana_cookie)[1])
+    check("urn:ietf:params:jmap:calendars" in session["capabilities"],
+          "the session announces calendars")
+    calendars = jmap_calendar(server, ana_cookie, [["Calendar/get", {"accountId": ana}, "c"]])
+    calendar = next(c for c in calendars[0][1]["list"] if c["isDefault"])["id"]
+
+    uid = f"e2e-{uuid.uuid4().hex}@{DOMAIN}"
+    day = time.strftime("%Y-%m-%d", time.gmtime(time.time() + 7 * 86400))
+    created = jmap_calendar(server, ana_cookie, [["CalendarEvent/set", {
+        "accountId": ana, "sendSchedulingMessages": True,
+        "create": {"e": {
+            "calendarIds": {calendar: True}, "uid": uid, "title": "Planning",
+            "start": f"{day}T10:00:00", "timeZone": "Europe/Madrid", "duration": "PT1H",
+            "participants": {
+                "a": {"name": "Ana", "calendarAddress": f"mailto:{USER}", "isOwner": True},
+                "b": {"name": "Bob", "calendarAddress": f"mailto:{BOB}", "expectReply": True},
+                "c": {"name": "Carl", "calendarAddress": f"mailto:{CARL}", "expectReply": True},
+            }}},
+    }, "s"]])[0][1]
+    check(created.get("created", {}).get("e", {}).get("organizerCalendarAddress")
+          == f"mailto:{USER}", "the organizer creates an event with two attendees")
+
+    # The local attendee has it in his calendar, and an email.
+    copy = eventually(lambda: event_by_uid(server, bob_cookie, bob, uid), 30)
+    check(copy is not None and copy["isOrigin"] is False
+          and participant(copy, BOB).get("participationStatus") == "needs-action",
+          "the local attendee's calendar has the invitation, waiting for an answer")
+    invitation = eventually(lambda: next(
+        (e for e in inbox_emails(server, bob_cookie, bob)
+         if e[1].startswith("Invitation: Planning")), None), 30)
+    check(invitation is not None and "text/calendar" in invitation[2],
+          "and an invitation email whose calendar part is listed in attachments")
+
+    # The outside attendee gets an iMIP message.
+    def to_carl(messages):
+        return [m for m in messages if CARL in m[1]]
+    outside = to_carl(server.sink.wait(lambda m: to_carl(m), 30))
+    check(len(outside) == 1, "the outside attendee's mail server receives the invitation")
+    mail_from, _, raw = outside[0]
+    parsed = email.message_from_bytes(raw, policy=email.policy.default)
+    check(mail_from == USER and USER in parsed["From"], "sent by the organizer")
+    check(parsed["DKIM-Signature"] is not None, "DKIM-signed")
+    check(parsed["Subject"].startswith("Invitation: Planning @ "), "with an invitation subject")
+    check(parsed.get_content_type() == "multipart/mixed", "multipart/mixed at the top")
+    alternative = parsed.get_payload()[0]
+    kinds = [part.get_content_type() for part in alternative.get_payload()]
+    check(alternative.get_content_type() == "multipart/alternative"
+          and kinds == ["text/plain", "text/html", "text/calendar"],
+          "text, HTML and the calendar as alternatives")
+    calendar_part = alternative.get_payload()[2]
+    check(calendar_part.get_param("method") == "REQUEST", "the calendar part says method=REQUEST")
+    itip = calendar_part.get_payload(decode=True).decode()
+    unfolded = itip.replace("\r\n ", "")
+    check("METHOD:REQUEST" in itip and f"UID:{uid}" in unfolded
+          and f"mailto:{CARL}" in unfolded and "VALARM" not in itip,
+          "the iTIP object is a REQUEST for this event, without alarms")
+    attachment = parsed.get_payload()[1]
+    check(attachment.get_content_type() == "application/ics"
+          and attachment.get_filename() == "invite.ics"
+          and attachment.get_payload(decode=True).decode() == itip,
+          "and the same object attached as invite.ics")
+
+    # The local attendee accepts from the webmail, by the email's id.
+    found = jmap_calendar(server, bob_cookie, [
+        ["CalendarInvite/get", {"accountId": bob, "emailIds": [invitation[0]]}, "i"]])[0][1]
+    invite = found["list"][0]
+    check(invite["method"] == "request" and invite["trust"] == "local"
+          and invite["state"] == "current" and "accept" in invite["allowedActions"],
+          "the banner sees a trusted invitation already in the calendar")
+    acted = jmap_calendar(server, bob_cookie, [["CalendarInvite/act", {
+        "accountId": bob, "emailId": invitation[0], "action": "accept"}, "a"]])[0][1]
+    check(acted.get("invite", {}).get("myParticipationStatus") == "accepted",
+          "CalendarInvite/act accepts it")
+    check(eventually(lambda: participant(event_by_uid(server, ana_cookie, ana, uid), BOB)
+                     .get("participationStatus") == "accepted", 30),
+          "the organizer's event shows the local attendee accepted")
+
+    # The outside attendee answers by email, from a sender that passes DMARC.
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    send_raw(server, CARL, USER, reply_email(CARL, uid, "ACCEPTED", stamp, "Accepted: Planning"))
+    check(eventually(lambda: participant(event_by_uid(server, ana_cookie, ana, uid), CARL)
+                     .get("participationStatus") == "accepted", 30),
+          "an authenticated outside REPLY updates the organizer's event")
+
+    # A forged reply: same From, but sent by someone the domain does not
+    # authorize, so DMARC fails (p=none lets it reach the INBOX).
+    later = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(time.time() + 60))
+    forged = reply_email(CARL, uid, "DECLINED", later, "Declined: Planning (forged)")
+    send_raw(server, "mallory@remote.test", USER, forged)
+    forged_mail = eventually(lambda: next(
+        (e for e in inbox_emails(server, ana_cookie, ana) if "(forged)" in e[1]), None), 30)
+    check(forged_mail is not None, "the forged reply is delivered to the INBOX")
+    time.sleep(7)  # longer than the workers' period
+    check(participant(event_by_uid(server, ana_cookie, ana, uid), CARL)
+          .get("participationStatus") == "accepted", "but it does not change the event")
+    found = jmap_calendar(server, ana_cookie, [
+        ["CalendarInvite/get", {"accountId": ana, "emailIds": [forged_mail[0]]}, "i"]])[0][1]
+    check(found["list"][0]["trust"] == "unverified"
+          and found["list"][0]["allowedActions"] == ["apply"],
+          "its banner says unverified and leaves applying it to the organizer")
+
+    # Cancelling reaches both attendees.
+    event_id = event_by_uid(server, ana_cookie, ana, uid)["id"]
+    jmap_calendar(server, ana_cookie, [["CalendarEvent/set", {
+        "accountId": ana, "sendSchedulingMessages": True, "destroy": [event_id]}, "d"]])
+    check(eventually(lambda: (event_by_uid(server, bob_cookie, bob, uid) or {})
+                     .get("status") == "cancelled", 30),
+          "deleting the event cancels the local attendee's copy")
+    cancels = server.sink.wait(
+        lambda m: any(b"method=CANCEL" in raw and CARL in rcpts for _, rcpts, raw in m), 30)
+    check(any(b"method=CANCEL" in raw and CARL in rcpts for _, rcpts, raw in cancels),
+          "and the outside attendee gets a CANCEL")
+
+
 def test_restart_keeps_data(server):
     print("clean restart")
     before = set(subjects(server))
@@ -1170,6 +1495,7 @@ def main():
                 test_admin_api(server)
                 test_antispam_admin(server)
                 test_tracking(server)
+                test_calendar_scheduling(server)
                 test_restart_keeps_data(server)
                 test_kill9(server, args.rounds, args.senders)
             except Exception:
