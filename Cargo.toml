@@ -29,6 +29,7 @@ rp-managesieve = { path = "crates/rp-managesieve" }
 rp-mime = { path = "crates/rp-mime" }
 rp-net = { path = "crates/rp-net" }
 rp-queue = { path = "crates/rp-queue" }
+rp-sieve = { path = "crates/rp-sieve" }
 rp-smtp = { path = "crates/rp-smtp" }
 rp-smtp-wire = { path = "crates/rp-smtp-wire" }
 rp-store = { path = "crates/rp-store" }

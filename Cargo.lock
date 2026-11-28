@@ -2333,6 +2333,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rp-sieve"
+version = "0.1.0"
+dependencies = [
+ "jiff",
+]
+
+[[package]]
 name = "rp-smtp"
 version = "0.1.0"
 dependencies = [
