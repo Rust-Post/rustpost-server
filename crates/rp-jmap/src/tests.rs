@@ -519,6 +519,49 @@ async fn body_values_truncate_on_a_character_boundary() {
     assert!(email["bodyValues"].get("2").is_none());
 }
 
+/// An invitation as calendar clients send it: the iCalendar object is an
+/// alternative of the body (docs/calendar.md sections 5.8 and 10, #13).
+const INVITATION: &[u8] = b"From: Eva <eva@example.net>\r\n\
+    To: ana@example.org\r\n\
+    Subject: Invitation: Planning\r\n\
+    Content-Type: multipart/alternative; boundary=\"a\"\r\n\
+    \r\n\
+    --a\r\n\
+    Content-Type: text/plain; charset=utf-8\r\n\
+    \r\n\
+    Planning, Tuesday at ten.\r\n\
+    --a\r\n\
+    Content-Type: text/html; charset=utf-8\r\n\
+    \r\n\
+    <p>Planning, Tuesday at ten.</p>\r\n\
+    --a\r\n\
+    Content-Type: text/calendar; charset=utf-8; method=REQUEST\r\n\
+    \r\n\
+    BEGIN:VCALENDAR\r\n\
+    METHOD:REQUEST\r\n\
+    BEGIN:VEVENT\r\n\
+    UID:planning@example.net\r\n\
+    END:VEVENT\r\n\
+    END:VCALENDAR\r\n\
+    --a--\r\n";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_calendar_alternative_is_listed_in_attachments() {
+    let env = Env::new().await;
+    env.deliver(INVITATION, 1_000).await;
+    let id = env.inbox_ids().await.remove(0);
+    let email = env.get_one(&id, json!({})).await;
+    let attachments = email["attachments"].as_array().unwrap();
+    let calendar: Vec<&Value> = attachments
+        .iter()
+        .filter(|part| part["type"] == "text/calendar")
+        .collect();
+    assert_eq!(calendar.len(), 1, "{email}");
+    assert_eq!(calendar[0]["partId"], "3");
+    assert_eq!(email["textBody"][0]["type"], "text/plain");
+    assert_eq!(email["htmlBody"][0]["type"], "text/html");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn attachments_download_as_their_decoded_bytes() {
     let env = Env::new().await;
