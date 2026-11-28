@@ -10,6 +10,7 @@ mod antispam;
 pub mod calendar;
 mod compose;
 pub mod conformance;
+pub mod sieve;
 mod trace;
 
 pub use antispam::{
@@ -19,6 +20,7 @@ pub use antispam::{
 };
 pub use calendar::CalendarStore;
 pub use compose::{IdentityRecord, NewSubmission, NewUpload, Submission, Upload};
+pub use sieve::SieveStore;
 pub use trace::{
     NewTrace, TRACE_BOUNCED, TRACE_DEFERRED, TRACE_DELIVERED, TRACE_INBOUND, TRACE_JUNK,
     TRACE_OUTBOUND, TRACE_QUEUED, TRACE_REJECTED, Trace, TraceEvent, TracePage, TraceQuery,
@@ -150,6 +152,12 @@ pub struct NewEmail {
     pub org_id: OrgId,
     pub account_id: AccountId,
     pub mailbox_id: MailboxId,
+    /// More mailboxes for the same email (an email in several mailboxes
+    /// is one email, as in JMAP). Usually empty.
+    pub extra_mailboxes: Vec<MailboxId>,
+    /// Keywords set in the same transaction (lowercase, JMAP syntax). Its
+    /// system flags are added to `sys_flags`.
+    pub keywords: KeywordSet,
     pub blob_hash: BlobHash,
     pub size: u64,
     pub internal_date: i64,
@@ -157,7 +165,8 @@ pub struct NewEmail {
     /// Opaque to the store: cached envelope and structure from `rp-mime`.
     pub meta: String,
     /// Queue the message for the iMIP worker: it has a calendar part and
-    /// arrived through `Mail::deliver`.
+    /// was delivered somewhere other than Junk or Trash
+    /// (docs/sieve.md 3.3).
     pub imip: bool,
 }
 
@@ -505,6 +514,10 @@ pub struct Totals {
 
 #[async_trait]
 pub trait Store: Send + Sync + 'static {
+    /// The mail filter half of the same store (docs/sieve.md 3), which
+    /// only `rp-mail`'s filter code calls.
+    fn sieve(&self) -> &dyn SieveStore;
+
     async fn create_org(&self, name: &str) -> Result<OrgId>;
     async fn add_domain(&self, org: OrgId, domain: &str) -> Result<()>;
     async fn domain_exists(&self, domain: &str) -> Result<bool>;
@@ -591,6 +604,8 @@ pub trait Store: Send + Sync + 'static {
     /// or 0 if nothing was ever logged.
     async fn state(&self, account: AccountId, kind: &str) -> Result<Seq>;
 
+    /// Stores one email in its mailbox and its `extra_mailboxes`, with its
+    /// keywords. `Refused(TooManyKeywords)` over [`MAX_KEYWORDS`].
     async fn deliver(&self, email: NewEmail) -> Result<Delivered>;
     /// Applies `change` to `uids` and returns the rows that actually changed.
     async fn store_flags(

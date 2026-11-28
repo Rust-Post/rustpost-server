@@ -335,6 +335,8 @@ impl Mail {
                 org_id: account.org_id,
                 account_id: account.id,
                 mailbox_id: mailbox,
+                extra_mailboxes: Vec::new(),
+                keywords: KeywordSet::default(),
                 blob_hash,
                 size,
                 internal_date,
