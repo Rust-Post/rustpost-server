@@ -2,8 +2,8 @@
 //! (RFC 8620 §3).
 
 use crate::{
-    CALENDARS, CORE, MAIL, MAX_CALLS_IN_REQUEST, PRINCIPALS, RUSTPOST_CALENDARS, RequestError,
-    SUBMISSION,
+    CALENDARS, CORE, MAIL, MAX_CALLS_IN_REQUEST, PRINCIPALS, RUSTPOST_CALENDARS, RUSTPOST_CRYPTO,
+    RequestError, SUBMISSION,
 };
 use rp_mail::{Account, Mail, MailError};
 use serde_json::{Map, Value, json};
@@ -25,6 +25,8 @@ pub(crate) struct Using {
     pub calendars: bool,
     pub principals: bool,
     pub rustpost_calendars: bool,
+    /// docs/crypto.md section 5.
+    pub crypto: bool,
 }
 
 pub(crate) struct Request {
@@ -51,6 +53,7 @@ impl Request {
         };
         let (mut using_core, mut using_mail, mut using_submission) = (false, false, false);
         let (mut calendars, mut principals, mut rustpost) = (false, false, false);
+        let mut crypto = false;
         for capability in using {
             match capability.as_str() {
                 Some(CORE) => using_core = true,
@@ -59,6 +62,7 @@ impl Request {
                 Some(CALENDARS) => calendars = true,
                 Some(PRINCIPALS) => principals = true,
                 Some(RUSTPOST_CALENDARS) => rustpost = true,
+                Some(RUSTPOST_CRYPTO) => crypto = true,
                 Some(other) => {
                     return Err(RequestError {
                         status: 400,
@@ -112,6 +116,7 @@ impl Request {
                 calendars,
                 principals,
                 rustpost_calendars: rustpost,
+                crypto,
             },
             calls,
             created_ids,
@@ -165,6 +170,8 @@ pub(crate) struct Ctx<'a> {
     /// Creation id to the id of what it created, for `#creationId`
     /// references (RFC 8620 §5.3). Never locked across an await.
     pub created: std::sync::Mutex<Map<String, Value>>,
+    /// What the request declared in `using`.
+    pub using: Using,
 }
 
 impl Ctx<'_> {

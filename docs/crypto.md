@@ -961,6 +961,30 @@ first `text/plain` leaf, decoded. Parameters compare case-insensitively.
   signed ones. `attachments` still lists the parts, so other JMAP clients
   see the message as it is.
 
+**Settled during implementation (package B).**
+
+- `Protection` is computed for the top-level message only; an attached
+  `message/rfc822` carries `None` in its nested metadata. Plain metadata
+  is stored without the field, so the cache of plain mail does not grow.
+- Inline detection skips `text/plain` leaves with `Content-Disposition:
+  attachment` (an attached `.asc` file is not inline PGP; the webmail
+  reads such files on request), and decodes at most the first 8 KiB of the
+  body to find the start; leading white space longer than that is plain.
+- `smime-type` values other than the three named (`certs-only`,
+  `compressed-data`) are `None`, as is `pkcs7-mime` without `smime-type`
+  under any name but `smime.p7m`.
+- `SmimeSignedOpaque` is treated like the encrypted kinds for
+  `hasAttachment` (false): its only part is the CMS blob, and the real
+  content shows only after unwrapping. Its `preview` is empty anyway (no
+  text part), but it is not `is_encrypted()`, so a future indexer may
+  index its outer headers and nothing else it cannot read.
+- `PgpInlineSigned` keeps the ordinary preview, armor header included:
+  the text is readable, and the webmail shows the verified text when the
+  message is opened.
+- With the crypto capability in `using`, `security` is part of the
+  default `Email/get` properties; without it, asking for it is
+  `invalidArguments` (unknown property).
+
 ### 4.2 Web Key Directory
 
 **Decision: the server answers both WKD methods on its HTTPS listener; the

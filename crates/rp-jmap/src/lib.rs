@@ -41,6 +41,8 @@ pub const SUBMISSION: &str = "urn:ietf:params:jmap:submission";
 pub const CALENDARS: &str = "urn:ietf:params:jmap:calendars";
 pub const PRINCIPALS: &str = "urn:ietf:params:jmap:principals";
 pub const RUSTPOST_CALENDARS: &str = "https://rustpost.org/ns/jmap/calendars";
+/// RustPost's OpenPGP and S/MIME methods (docs/crypto.md section 5).
+pub const RUSTPOST_CRYPTO: &str = "https://rustpost.org/ns/jmap/crypto";
 
 /// Limits announced in the session. The HTTP layer enforces the request
 /// size and concurrency ones; this crate enforces the others.
@@ -279,6 +281,7 @@ pub async fn api_with(
         calendars,
         shared,
         created: std::sync::Mutex::new(created),
+        using: request.using,
     };
     let using = request.using;
     let mut responses: Vec<Value> = Vec::with_capacity(request.calls.len());

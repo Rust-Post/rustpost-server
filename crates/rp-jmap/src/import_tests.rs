@@ -580,3 +580,143 @@ async fn imported_mail_gets_the_usual_submission_checks() {
     assert_eq!(errors["c"]["type"], "forbiddenFrom");
     assert!(env.inbox(&env.luis).await.is_empty());
 }
+
+fn smime(content_type: &str, body: &str) -> Vec<u8> {
+    format!(
+        "From: Ana Ruiz <ana@example.org>\r\n\
+         To: eva@example.org\r\n\
+         Subject: S/MIME\r\n\
+         MIME-Version: 1.0\r\n\
+         Content-Type: {content_type}\r\n\
+         {body}"
+    )
+    .into_bytes()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn security_preview_and_attachments_follow_protection() {
+    let env = Env::new().await;
+    let inbox = env.mailbox(&env.ana, "inbox").await;
+    let smime_signed = smime(
+        "multipart/signed; boundary=s; micalg=sha-256; protocol=\"application/pkcs7-signature\"",
+        "\r\n--s\r\nContent-Type: text/plain\r\n\r\nFirmado.\r\n\
+         --s\r\nContent-Type: application/pkcs7-signature; name=smime.p7s\r\n\
+         Content-Disposition: attachment; filename=smime.p7s\r\n\
+         Content-Transfer-Encoding: base64\r\n\r\nMIIKPwYJ\r\n--s--\r\n",
+    );
+    let enveloped = smime(
+        "application/pkcs7-mime; smime-type=enveloped-data; name=\"smime.p7m\"",
+        "Content-Disposition: attachment; filename=\"smime.p7m\"\r\n\
+         Content-Transfer-Encoding: base64\r\n\r\nMIAGCSqGSIb3DQEHA6CAMIACAQAx\r\n",
+    );
+    let opaque = smime(
+        "application/pkcs7-mime; smime-type=signed-data; name=\"smime.p7m\"",
+        "Content-Disposition: attachment; filename=\"smime.p7m\"\r\n\
+         Content-Transfer-Encoding: base64\r\n\r\nMIAGCSqGSIb3DQEHAqCAMIACAQEx\r\n",
+    );
+    let inline_encrypted =
+        b"From: ana@example.org\r\nSubject: x\r\n\r\n-----BEGIN PGP MESSAGE-----\r\n\r\nhQEMA\r\n-----END PGP MESSAGE-----\r\n"
+            .to_vec();
+    let inline_signed =
+        b"From: ana@example.org\r\nSubject: x\r\n\r\n-----BEGIN PGP SIGNED MESSAGE-----\r\nHash: SHA256\r\n\r\nHola\r\n"
+            .to_vec();
+    let plain = b"From: ana@example.org\r\nSubject: x\r\n\r\nHola, sin -----BEGIN PGP MESSAGE----- nada\r\n"
+        .to_vec();
+    // (bytes, security, preview, hasAttachment, number of attachments)
+    let cases: Vec<(Vec<u8>, Value, &str, bool, usize)> = vec![
+        (
+            SIGNED.to_vec(),
+            json!("pgp-signed"),
+            "Hola Eva, aquí va el borrador.",
+            true,
+            2,
+        ),
+        (
+            encrypted("eva@example.org", "", "p"),
+            json!("pgp-encrypted"),
+            "",
+            false,
+            2,
+        ),
+        (smime_signed, json!("smime-signed"), "Firmado.", false, 1),
+        (enveloped, json!("smime-encrypted"), "", false, 1),
+        (opaque, json!("smime-signed-opaque"), "", false, 1),
+        (
+            inline_encrypted,
+            json!("pgp-inline-encrypted"),
+            "",
+            false,
+            0,
+        ),
+        (
+            inline_signed,
+            json!("pgp-inline-signed"),
+            "-----BEGIN PGP SIGNED MESSAGE----- Hash: SHA256 Hola",
+            false,
+            0,
+        ),
+        (
+            plain,
+            Value::Null,
+            "Hola, sin -----BEGIN PGP MESSAGE----- nada",
+            false,
+            0,
+        ),
+    ];
+    let mut emails = Map::new();
+    for (i, (raw, ..)) in cases.iter().enumerate() {
+        let blob = env.upload(raw).await;
+        emails.insert(
+            format!("m{i}"),
+            json!({ "blobId": blob, "mailboxIds": { inbox.clone(): true } }),
+        );
+    }
+    let r = env
+        .call(
+            "Email/import",
+            json!({ "accountId": env.id(), "emails": emails }),
+        )
+        .await;
+    let crypto = [CORE, MAIL, RUSTPOST_CRYPTO];
+    let properties = json!(["security", "preview", "hasAttachment", "attachments"]);
+    for (i, (_, security, preview, has_attachment, attachments)) in cases.iter().enumerate() {
+        let id = r[1]["created"][format!("m{i}")]["id"].clone();
+        let got = env
+            .request(
+                &env.ana,
+                json!({ "using": crypto, "methodCalls": [["Email/get",
+                    { "accountId": env.id(), "ids": [id], "properties": properties }, "0"]] }),
+            )
+            .await;
+        let email = &got["methodResponses"][0][1]["list"][0];
+        assert_eq!(&email["security"], security, "case {i}: {got}");
+        assert_eq!(email["preview"], *preview, "case {i}");
+        assert_eq!(email["hasAttachment"], *has_attachment, "case {i}");
+        assert_eq!(
+            email["attachments"].as_array().unwrap().len(),
+            *attachments,
+            "case {i}"
+        );
+    }
+
+    // Without the capability `security` is unknown; the preview rules stay.
+    let id = r[1]["created"]["m1"]["id"].clone();
+    let got = env
+        .call(
+            "Email/get",
+            json!({ "accountId": env.id(), "ids": [id.clone()], "properties": ["security"] }),
+        )
+        .await;
+    assert_eq!(
+        (got[0].clone(), got[1]["type"].clone()),
+        (json!("error"), json!("invalidArguments"))
+    );
+    let got = env
+        .call("Email/get", json!({ "accountId": env.id(), "ids": [id] }))
+        .await;
+    let email = &got[1]["list"][0];
+    assert!(email.get("security").is_none());
+    assert_eq!(email["preview"], "");
+    assert_eq!(email["hasAttachment"], false);
+    assert_eq!(email["subject"], "[...]");
+}
