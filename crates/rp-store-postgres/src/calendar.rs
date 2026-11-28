@@ -1521,6 +1521,17 @@ impl CalendarStore for PostgresStore {
 
     // --- scheduling queues (work package B; SQL in sched_queue.rs) -------
 
+    async fn enqueue_sched_messages(
+        &self,
+        account: AccountId,
+        messages: Vec<OutboxMessage>,
+        now: i64,
+    ) -> CalendarResult<()> {
+        Ok(self
+            .queue_enqueue_sched_messages(account, messages, now)
+            .await?)
+    }
+
     async fn claim_sched_outbox(
         &self,
         lease_owner: &str,

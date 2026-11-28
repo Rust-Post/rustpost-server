@@ -311,9 +311,29 @@ impl Calendars {
             .ok_or(CalendarError::NotFound)?
             .account;
         let addresses = self.store.account_addresses(owner).await?;
+        let mut local = Vec::new();
+        for object in [old, new].into_iter().flatten() {
+            for event in object.events() {
+                for line in event.props("ATTENDEE") {
+                    let Some(address) = rp_ical::value::cal_address(&line.value) else {
+                        continue;
+                    };
+                    if !local.contains(&address)
+                        && self
+                            .store
+                            .calendar_account_by_address(&address)
+                            .await?
+                            .is_some()
+                    {
+                        local.push(address);
+                    }
+                }
+            }
+        }
         let change = ObjectChange {
             owner: &account,
             owner_addresses: &addresses,
+            local_attendees: &local,
             old,
             new,
             schedule_reply: options.schedule_reply,

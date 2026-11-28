@@ -23,7 +23,9 @@ pub use rp_ical::recur::Instance;
 pub use rp_ical::{IcalError, IcalObject, TimeZone};
 pub use rp_store::Account;
 pub use rp_store::calendar::OutboxMessage;
-pub use sched::{Invite, InviteAction, InviteOutcome};
+pub use sched::{
+    Invite, InviteAction, InviteMethod, InviteOutcome, InviteReply, InviteState, Trust,
+};
 
 use rp_mail::{Mail, MailError};
 use rp_store::StoreError;
@@ -437,6 +439,9 @@ pub struct Calendars {
     pub(crate) planner: Arc<dyn Planner>,
     pub(crate) default_zone: TimeZone,
     pub(crate) default_zone_name: String,
+    /// The authserv-id of our own `Authentication-Results` fields, which
+    /// the iMIP trust checks read (docs/calendar.md section 6.6).
+    pub(crate) authserv_id: String,
 }
 
 impl Calendars {
@@ -458,7 +463,15 @@ impl Calendars {
             planner: Arc::new(NoScheduling),
             default_zone: zone,
             default_zone_name: config.default_time_zone,
+            authserv_id: "localhost".into(),
         })
+    }
+
+    /// The server's hostname, which inbound SMTP and local delivery put in
+    /// their `Authentication-Results` fields.
+    pub fn with_authserv_id(mut self, hostname: &str) -> Self {
+        self.authserv_id = hostname.to_owned();
+        self
     }
 
     /// Replaces the planner (package B's scheduling).

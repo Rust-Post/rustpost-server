@@ -11,9 +11,6 @@ use rp_store::calendar::{
 use rp_store::{Result, StoreError};
 use sqlx::Row;
 
-#[cfg(test)]
-use rp_store::calendar::CalendarStore;
-
 type Conn = sqlx::PgConnection;
 
 fn account_id(text: &str) -> Result<AccountId> {
@@ -21,9 +18,7 @@ fn account_id(text: &str) -> Result<AccountId> {
         .map_err(|_| StoreError::Backend("malformed id in database".into()))
 }
 
-/// Writes outbox rows directly, for the tests below (A's `put_object`
-/// writes them with the change).
-#[cfg(test)]
+/// Writes outbox rows that no object change carries.
 async fn enqueue_sched_messages(
     conn: &mut Conn,
     account: AccountId,
@@ -298,8 +293,7 @@ async fn purge_sched_queues(conn: &mut Conn, before: i64) -> Result<u64> {
 
 /// The queue operations, which [`CalendarStore`]'s scheduling block calls.
 impl PostgresStore {
-    #[cfg(test)]
-    pub(crate) async fn enqueue_sched_messages(
+    pub(crate) async fn queue_enqueue_sched_messages(
         &self,
         account: AccountId,
         messages: Vec<OutboxMessage>,
@@ -415,6 +409,7 @@ mod tests {
     use super::*;
     use crate::testing;
     use rp_core::BlobHash;
+    use rp_store::calendar::CalendarStore;
     use rp_store::{Account, NewEmail, Store};
     use std::sync::Arc;
 

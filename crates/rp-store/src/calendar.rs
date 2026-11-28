@@ -417,6 +417,16 @@ pub trait CalendarStore: Send + Sync + 'static {
 
     // --- scheduling queues (work package B) -----------------------------
 
+    /// Adds outbox rows sent by `account`, all due at `now`, outside any
+    /// object change: a REPLY declining an invitation that was never
+    /// stored (docs/calendar.md section 5.8).
+    async fn enqueue_sched_messages(
+        &self,
+        account: AccountId,
+        messages: Vec<OutboxMessage>,
+        now: i64,
+    ) -> CalendarResult<()>;
+
     /// Leases up to `limit` due outbox rows to `lease_owner` until
     /// `lease_until`. A row is due when it is pending, its next attempt (or
     /// the end of an abandoned lease) is at or before `now`, and no older

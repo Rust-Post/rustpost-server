@@ -2075,6 +2075,7 @@ dependencies = [
 name = "rp-calendar"
 version = "0.1.0"
 dependencies = [
+ "rp-antispam",
  "rp-blob",
  "rp-bus",
  "rp-core",
@@ -2291,9 +2292,11 @@ dependencies = [
  "base64 0.22.1",
  "hickory-resolver",
  "rcgen",
+ "rp-antispam",
  "rp-blob",
  "rp-core",
  "rp-mail",
+ "rp-mime",
  "rp-net",
  "rp-smtp-wire",
  "rp-store-postgres",

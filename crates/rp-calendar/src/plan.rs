@@ -11,6 +11,11 @@ pub struct ObjectChange<'a> {
     pub owner: &'a Account,
     /// Every address of the owner, lowercase.
     pub owner_addresses: &'a [String],
+    /// The attendee addresses (of `old` and `new`, lowercase) that belong to
+    /// local accounts, looked up before planning so the planner stays pure
+    /// and can still write `SCHEDULE-STATUS=1.2` for them. Settled during
+    /// implementation (docs/calendar.md section 3.4).
+    pub local_attendees: &'a [String],
     pub old: Option<&'a IcalObject>,
     /// None: delete.
     pub new: Option<&'a IcalObject>,
