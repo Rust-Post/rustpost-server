@@ -1,6 +1,7 @@
 //! What crosses the wire. Field names are camelCase, times RFC 3339 UTC.
 
 use crate::extract::double_option;
+use rp_mail::DkimKeyInfo;
 use rp_mail::admin::{AccountInfo, AliasInfo, DomainInfo, Grant};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -87,14 +88,15 @@ impl From<DomainInfo> for Domain {
     }
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[derive(Clone, Debug, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[schema(example = json!({
     "type": "MX", "name": "example.org.", "value": "10 mail.example.org.",
     "purpose": "mx", "required": true
 }))]
 pub struct DnsRecord {
-    /// `MX`, `TXT`, `CNAME` or `SRV`.
+    /// `MX`, `TXT`, `CNAME` or `SRV`; in a check's `server` list `A`,
+    /// `AAAA` or `PTR`.
     #[serde(rename = "type")]
     pub kind: &'static str,
     /// Fully qualified, with the trailing dot.
@@ -102,10 +104,90 @@ pub struct DnsRecord {
     /// In zone-file syntax: for MX the preference and host, for SRV the
     /// priority, weight, port and target.
     pub value: String,
-    /// `mx`, `spf`, `dmarc`, `dkim`, `autoconfig` or `srv`.
+    /// `mx`, `spf`, `dmarc`, `dkim`, `autoconfig` or `srv`; in a check's
+    /// `server` list `host` or `ptr`.
     pub purpose: &'static str,
     /// Mail does not work as it should without it.
     pub required: bool,
+}
+
+/// A `DnsRecord` with how it stands in DNS right now.
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+#[schema(example = json!({
+    "type": "TXT", "name": "example.org.", "value": "v=spf1 mx -all",
+    "purpose": "spf", "required": true,
+    "status": "warning", "found": ["v=spf1 mx ~all"], "detail": "spf.soft_fail"
+}))]
+pub struct DnsRecordCheck {
+    #[serde(flatten)]
+    pub record: DnsRecord,
+    /// `ok`, `warning` (works, but could be better), `missing` (no such
+    /// record), `mismatch` (a record is there and it is wrong) or `error`
+    /// (the lookup failed).
+    #[schema(examples("ok", "warning", "missing", "mismatch", "error"))]
+    pub status: &'static str,
+    /// What DNS answered, in zone-file syntax like `value`; empty when
+    /// nothing. For `spf` only the `v=spf1` records of the name.
+    pub found: Vec<String>,
+    /// Why, as a stable code, or `null`: `mx.other_host`, `mx.not_first`,
+    /// `spf.multiple`, `spf.not_authorized`, `spf.soft_fail`, `spf.neutral`,
+    /// `spf.pass_all`, `spf.unverified_include`, `dmarc.policy_none`,
+    /// `dmarc.no_reports`, `dmarc.multiple`, `dmarc.invalid`,
+    /// `dkim.other_key`, `dkim.revoked`, `ptr.other_name`, `dns.timeout` or
+    /// `dns.failed`.
+    #[schema(required = true)]
+    pub detail: Option<&'static str>,
+}
+
+/// The live state of a domain's DNS records.
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DnsCheck {
+    pub checked_at: String,
+    /// In the order of `GET /api/admin/domains/{name}/dns`.
+    pub records: Vec<DnsRecordCheck>,
+    /// About the server's own name, the same for every domain: `host`
+    /// (it has an address) and `ptr` (each address resolves back to it).
+    pub server: Vec<DnsRecordCheck>,
+}
+
+/// A DKIM signing key, without its private part.
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+#[schema(example = json!({
+    "selector": "rsa-20261127", "algorithm": "rsa", "state": "active",
+    "createdAt": "2026-11-27T10:00:00Z", "activatedAt": "2026-11-27T10:00:00Z",
+    "record": {"type": "TXT", "name": "rsa-20261127._domainkey.example.org.",
+               "value": "v=DKIM1; k=rsa; p=...", "purpose": "dkim", "required": true}
+}))]
+pub struct DkimKey {
+    pub selector: String,
+    #[schema(examples("rsa", "ed25519"))]
+    pub algorithm: &'static str,
+    /// `pending` (waiting for its DNS record), `active` (signs mail) or
+    /// `retired` (replaced, kept so mail already sent keeps verifying).
+    #[schema(examples("pending", "active", "retired"))]
+    pub state: &'static str,
+    pub created_at: String,
+    /// `null` while pending.
+    #[schema(required = true)]
+    pub activated_at: Option<String>,
+    /// The record to publish for it.
+    pub record: DnsRecord,
+}
+
+impl DkimKey {
+    pub fn new(domain: &str, key: &DkimKeyInfo) -> Self {
+        Self {
+            selector: key.selector.clone(),
+            algorithm: key.algorithm,
+            state: key.state.as_str(),
+            created_at: timestamp(key.created_at),
+            activated_at: key.activated_at.map(timestamp),
+            record: crate::dns::dkim_record(domain, key),
+        }
+    }
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -241,4 +323,19 @@ pub struct CreateAlias {
     #[schema(example = "sales@example.org")]
     pub address: String,
     pub user_id: String,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct CreateDkimKey {
+    /// `rsa` or `ed25519`.
+    #[schema(examples("rsa", "ed25519"))]
+    pub algorithm: String,
+}
+
+/// The body is optional; without one, `force` is false.
+#[derive(Debug, Default, Deserialize, ToSchema)]
+pub struct ActivateDkimKey {
+    /// Activate even though DNS does not show the key's record (yet).
+    #[serde(default)]
+    pub force: Option<bool>,
 }

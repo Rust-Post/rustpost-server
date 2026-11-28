@@ -62,6 +62,9 @@ pub struct Config {
     pub max_upload_size: u64,
     pub max_connections: usize,
     pub limiter: Arc<dyn LoginLimiter>,
+    /// The resolver behind the admin API's DNS check. `None` is the
+    /// system's; tests and closed networks set their own.
+    pub admin_dns: Option<Arc<dyn rp_admin_api::DnsResolver>>,
 }
 
 impl Config {
@@ -78,6 +81,7 @@ impl Config {
             max_upload_size: rp_jmap::MAX_SIZE_UPLOAD,
             max_connections: 4096,
             limiter: Arc::new(MemoryLimiter::new(LoginLimits::default())),
+            admin_dns: None,
         }
     }
 }
@@ -196,7 +200,11 @@ impl App {
 /// embedding.
 pub fn router(mail: Mail, config: &Config) -> anyhow::Result<Router> {
     let app = App::new(mail.clone(), config)?;
-    let admin = rp_admin_api::router(rp_admin_api::Admin::new(mail, &config.hostname))
+    let mut admin = rp_admin_api::Admin::new(mail, &config.hostname);
+    if let Some(resolver) = &config.admin_dns {
+        admin = admin.with_resolver(resolver.clone());
+    }
+    let admin = rp_admin_api::router(admin)
         .layer(middleware::from_fn_with_state(app.clone(), admin_session));
     Ok(routes::routes()
         .nest("/api/admin", admin)

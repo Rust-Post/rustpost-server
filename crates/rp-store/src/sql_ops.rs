@@ -434,6 +434,16 @@ macro_rules! define_sql_ops {
                     .execute(&mut *conn)
                     .await
                     .map_err(map_err)?;
+                // The signing keys go with the domain, including the table
+                // nodes of the previous version still read.
+                for table in ["dkim_signing_key", "dkim_key"] {
+                    let sql = format!("DELETE FROM {table} WHERE domain = $1");
+                    sqlx::query(sqlx::AssertSqlSafe(sql))
+                        .bind(&info.name)
+                        .execute(&mut *conn)
+                        .await
+                        .map_err(map_err)?;
+                }
                 sqlx::query("DELETE FROM domain WHERE name = $1")
                     .bind(&info.name)
                     .execute(&mut *conn)
@@ -2869,44 +2879,157 @@ macro_rules! define_sql_ops {
                 .rows_affected())
             }
 
+            const DKIM_COLUMNS: &str =
+                "domain, algorithm, selector, private_key, created_at, state, activated_at";
+
+            fn dkim_from(row: &$row) -> Result<rp_store::DkimKeyRecord> {
+                Ok(rp_store::DkimKeyRecord {
+                    domain: row.try_get("domain").map_err(map_err)?,
+                    algorithm: row.try_get("algorithm").map_err(map_err)?,
+                    selector: row.try_get("selector").map_err(map_err)?,
+                    private_key: row.try_get("private_key").map_err(map_err)?,
+                    created_at: row.try_get("created_at").map_err(map_err)?,
+                    state: row.try_get("state").map_err(map_err)?,
+                    activated_at: row.try_get("activated_at").map_err(map_err)?,
+                })
+            }
+
             pub async fn dkim_keys(
                 conn: &mut Conn,
                 domain: &str,
             ) -> Result<Vec<rp_store::DkimKeyRecord>> {
-                sqlx::query(
-                    "SELECT domain, algorithm, selector, private_key, created_at FROM dkim_key \
-                     WHERE domain = $1 ORDER BY algorithm DESC",
-                )
-                .bind(normalize_address(domain))
-                .fetch_all(&mut *conn)
-                .await
-                .map_err(map_err)?
-                .iter()
-                .map(|row| {
-                    Ok(rp_store::DkimKeyRecord {
-                        domain: row.try_get("domain").map_err(map_err)?,
-                        algorithm: row.try_get("algorithm").map_err(map_err)?,
-                        selector: row.try_get("selector").map_err(map_err)?,
-                        private_key: row.try_get("private_key").map_err(map_err)?,
-                        created_at: row.try_get("created_at").map_err(map_err)?,
-                    })
-                })
-                .collect()
+                let sql = format!(
+                    "SELECT {DKIM_COLUMNS} FROM dkim_signing_key WHERE domain = $1 \
+                     ORDER BY created_at DESC, selector DESC"
+                );
+                sqlx::query(sqlx::AssertSqlSafe(sql))
+                    .bind(normalize_address(domain))
+                    .fetch_all(&mut *conn)
+                    .await
+                    .map_err(map_err)?
+                    .iter()
+                    .map(dkim_from)
+                    .collect()
             }
 
-            pub async fn add_dkim_key(conn: &mut Conn, key: rp_store::DkimKeyRecord) -> Result<()> {
-                sqlx::query(
-                    "INSERT INTO dkim_key (domain, algorithm, selector, private_key, created_at) \
-                     VALUES ($1, $2, $3, $4, $5) ON CONFLICT (domain, algorithm) DO NOTHING",
+            async fn dkim_key(
+                conn: &mut Conn,
+                domain: &str,
+                selector: &str,
+            ) -> Result<rp_store::DkimKeyRecord> {
+                let sql = format!(
+                    "SELECT {DKIM_COLUMNS} FROM dkim_signing_key \
+                     WHERE domain = $1 AND selector = $2"
+                );
+                let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+                    .bind(domain)
+                    .bind(selector)
+                    .fetch_optional(&mut *conn)
+                    .await
+                    .map_err(map_err)?
+                    .ok_or(StoreError::NotFound("dkim key"))?;
+                dkim_from(&row)
+            }
+
+            pub async fn add_dkim_key(
+                conn: &mut Conn,
+                key: rp_store::DkimKeyRecord,
+            ) -> Result<bool> {
+                // No conflict target: the selector, the one active key and
+                // the one pending key per algorithm all count.
+                let inserted = sqlx::query(
+                    "INSERT INTO dkim_signing_key \
+                     (domain, algorithm, selector, private_key, created_at, state, activated_at) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT DO NOTHING",
                 )
                 .bind(normalize_address(&key.domain))
                 .bind(&key.algorithm)
                 .bind(&key.selector)
                 .bind(&key.private_key)
                 .bind(key.created_at)
+                .bind(&key.state)
+                .bind(key.activated_at)
+                .execute(&mut *conn)
+                .await
+                .map_err(map_err)?
+                .rows_affected();
+                Ok(inserted > 0)
+            }
+
+            pub async fn activate_dkim_key(
+                conn: &mut Conn,
+                domain: String,
+                selector: String,
+                now: i64,
+            ) -> Result<rp_store::DkimKeyRecord> {
+                let domain = normalize_address(&domain);
+                // Claiming the pending key first makes two activations of
+                // it serialize on the row: the second one no longer finds
+                // it pending. The claim's state never leaves the
+                // transaction.
+                let algorithm: Option<String> = sqlx::query_scalar(
+                    "UPDATE dkim_signing_key SET state = $1 \
+                     WHERE domain = $2 AND selector = $3 AND state = $4 RETURNING algorithm",
+                )
+                .bind("activating")
+                .bind(&domain)
+                .bind(&selector)
+                .bind(rp_store::DKIM_PENDING)
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(map_err)?;
+                let Some(algorithm) = algorithm else {
+                    dkim_key(conn, &domain, &selector).await?;
+                    return Err(StoreError::Conflict(rp_store::CONFLICT_DKIM_NOT_PENDING));
+                };
+                sqlx::query(
+                    "UPDATE dkim_signing_key SET state = $1 \
+                     WHERE domain = $2 AND algorithm = $3 AND state = $4",
+                )
+                .bind(rp_store::DKIM_RETIRED)
+                .bind(&domain)
+                .bind(&algorithm)
+                .bind(rp_store::DKIM_ACTIVE)
                 .execute(&mut *conn)
                 .await
                 .map_err(map_err)?;
+                sqlx::query(
+                    "UPDATE dkim_signing_key SET state = $1, activated_at = $2 \
+                     WHERE domain = $3 AND selector = $4",
+                )
+                .bind(rp_store::DKIM_ACTIVE)
+                .bind(now)
+                .bind(&domain)
+                .bind(&selector)
+                .execute(&mut *conn)
+                .await
+                .map_err(map_err)?;
+                dkim_key(conn, &domain, &selector).await
+            }
+
+            pub async fn delete_dkim_key(
+                conn: &mut Conn,
+                domain: String,
+                selector: String,
+            ) -> Result<()> {
+                let domain = normalize_address(&domain);
+                // The state is part of the DELETE so a key activated in
+                // between is not removed.
+                let deleted = sqlx::query(
+                    "DELETE FROM dkim_signing_key \
+                     WHERE domain = $1 AND selector = $2 AND state <> $3",
+                )
+                .bind(&domain)
+                .bind(&selector)
+                .bind(rp_store::DKIM_ACTIVE)
+                .execute(&mut *conn)
+                .await
+                .map_err(map_err)?
+                .rows_affected();
+                if deleted == 0 {
+                    dkim_key(conn, &domain, &selector).await?;
+                    return Err(StoreError::Conflict(rp_store::CONFLICT_DKIM_ACTIVE));
+                }
                 Ok(())
             }
 

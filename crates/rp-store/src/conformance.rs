@@ -107,6 +107,8 @@ where
     queue_retries_on_schedule(make().await).await;
     queue_completes_after_every_recipient(make().await).await;
     dkim_first_key_wins(make().await).await;
+    dkim_keys_rotate(make().await).await;
+    deleting_a_domain_drops_its_dkim_keys(make().await).await;
     deleting_an_account_drops_its_queued_mail(make().await).await;
 }
 
@@ -2323,23 +2325,209 @@ async fn queue_completes_after_every_recipient(store: Arc<dyn Store>) {
     );
 }
 
-async fn dkim_first_key_wins(store: Arc<dyn Store>) {
-    let domain = format!("{}.test", uuid::Uuid::now_v7().simple());
-    let key = |algorithm: &str, secret: &str| crate::DkimKeyRecord {
-        domain: domain.clone(),
+fn dkim_key(domain: &str, algorithm: &str, selector: &str, state: &str) -> crate::DkimKeyRecord {
+    crate::DkimKeyRecord {
+        domain: domain.into(),
         algorithm: algorithm.into(),
-        selector: format!("{algorithm}-1"),
-        private_key: secret.into(),
+        selector: selector.into(),
+        private_key: format!("secret of {selector}"),
         created_at: 1,
+        state: state.into(),
+        activated_at: (state != crate::DKIM_PENDING).then_some(1),
+    }
+}
+
+async fn dkim_first_key_wins(store: Arc<dyn Store>) {
+    use crate::{DKIM_ACTIVE, DKIM_PENDING};
+    let domain = unique_domain();
+    let key = |algorithm: &str, selector: &str, state: &str| {
+        dkim_key(&domain, algorithm, selector, state)
     };
     assert!(store.dkim_keys(&domain).await.unwrap().is_empty());
-    store.add_dkim_key(key("rsa", "first")).await.unwrap();
-    store.add_dkim_key(key("rsa", "second")).await.unwrap();
-    store.add_dkim_key(key("ed25519", "ed")).await.unwrap();
-    let keys = store.dkim_keys(&domain.to_uppercase()).await.unwrap();
+    assert!(
+        store
+            .add_dkim_key(key("rsa", "rsa-1", DKIM_ACTIVE))
+            .await
+            .unwrap()
+    );
+    // A second active key of the algorithm loses, under any selector.
+    for selector in ["rsa-1", "rsa-2"] {
+        assert!(
+            !store
+                .add_dkim_key(key("rsa", selector, DKIM_ACTIVE))
+                .await
+                .unwrap()
+        );
+    }
+    assert!(
+        store
+            .add_dkim_key(key("ed25519", "ed-1", DKIM_ACTIVE))
+            .await
+            .unwrap()
+    );
+    let mut keys = store.dkim_keys(&domain.to_uppercase()).await.unwrap();
+    keys.sort_by(|a, b| b.algorithm.cmp(&a.algorithm));
     assert_eq!(keys.len(), 2);
-    assert_eq!(keys[0], key("rsa", "first"));
+    assert_eq!(keys[0], key("rsa", "rsa-1", DKIM_ACTIVE));
     assert_eq!(keys[1].algorithm, "ed25519");
+
+    // One pending key per algorithm, and a selector is never reused.
+    assert!(
+        store
+            .add_dkim_key(key("rsa", "rsa-2", DKIM_PENDING))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .add_dkim_key(key("rsa", "rsa-3", DKIM_PENDING))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .add_dkim_key(key("ed25519", "rsa-2", DKIM_PENDING))
+            .await
+            .unwrap()
+    );
+    assert_eq!(store.dkim_keys(&domain).await.unwrap().len(), 3);
+}
+
+async fn dkim_keys_rotate(store: Arc<dyn Store>) {
+    use crate::{
+        CONFLICT_DKIM_ACTIVE, CONFLICT_DKIM_NOT_PENDING, DKIM_ACTIVE, DKIM_PENDING, DKIM_RETIRED,
+    };
+    let domain = unique_domain();
+    let other = unique_domain();
+    let add = |domain: &str, algorithm: &str, selector: &str, state: &str, at: i64| {
+        let mut key = dkim_key(domain, algorithm, selector, state);
+        key.created_at = at;
+        let store = store.clone();
+        async move { assert!(store.add_dkim_key(key).await.unwrap()) }
+    };
+    add(&domain, "rsa", "rsa-1", DKIM_ACTIVE, 10).await;
+    add(&domain, "ed25519", "ed-1", DKIM_ACTIVE, 10).await;
+    add(&domain, "rsa", "rsa-2", DKIM_PENDING, 20).await;
+    // The same selector in another domain is another key.
+    add(&other, "rsa", "rsa-1", DKIM_ACTIVE, 10).await;
+    let states = || async {
+        let keys = store.dkim_keys(&domain).await.unwrap();
+        keys.into_iter()
+            .map(|k| (k.selector, k.state, k.activated_at))
+            .collect::<Vec<_>>()
+    };
+    let row =
+        |selector: &str, state: &str, at: Option<i64>| (selector.to_owned(), state.to_owned(), at);
+
+    // Newest first; equal times by selector, descending.
+    assert_eq!(
+        states().await,
+        [
+            row("rsa-2", DKIM_PENDING, None),
+            row("rsa-1", DKIM_ACTIVE, Some(1)),
+            row("ed-1", DKIM_ACTIVE, Some(1)),
+        ]
+    );
+
+    let conflict = |result: crate::Result<()>, reason: &str| match result {
+        Err(StoreError::Conflict(found)) => assert_eq!(found, reason),
+        other => panic!("expected conflict {reason}, got {other:?}"),
+    };
+    conflict(
+        store.delete_dkim_key(&domain, "rsa-1").await,
+        CONFLICT_DKIM_ACTIVE,
+    );
+    conflict(
+        store
+            .activate_dkim_key(&domain, "rsa-1", 30)
+            .await
+            .map(|_| ()),
+        CONFLICT_DKIM_NOT_PENDING,
+    );
+    for missing in [
+        store.delete_dkim_key(&domain, "rsa-9").await,
+        store
+            .activate_dkim_key(&domain, "rsa-9", 30)
+            .await
+            .map(|_| ()),
+        store.delete_dkim_key(&other, "rsa-2").await,
+    ] {
+        assert!(
+            matches!(missing, Err(StoreError::NotFound(_))),
+            "{missing:?}"
+        );
+    }
+
+    let activated = store
+        .activate_dkim_key(&domain.to_uppercase(), "rsa-2", 30)
+        .await
+        .unwrap();
+    assert_eq!(
+        (activated.state.as_str(), activated.activated_at),
+        (DKIM_ACTIVE, Some(30))
+    );
+    // The key it replaces is retired; the other algorithm and the other
+    // domain are untouched.
+    assert_eq!(
+        states().await,
+        [
+            row("rsa-2", DKIM_ACTIVE, Some(30)),
+            row("rsa-1", DKIM_RETIRED, Some(1)),
+            row("ed-1", DKIM_ACTIVE, Some(1)),
+        ]
+    );
+    assert_eq!(store.dkim_keys(&other).await.unwrap()[0].state, DKIM_ACTIVE);
+    conflict(
+        store
+            .activate_dkim_key(&domain, "rsa-2", 40)
+            .await
+            .map(|_| ()),
+        CONFLICT_DKIM_NOT_PENDING,
+    );
+    conflict(
+        store
+            .activate_dkim_key(&domain, "rsa-1", 40)
+            .await
+            .map(|_| ()),
+        CONFLICT_DKIM_NOT_PENDING,
+    );
+
+    // Retired and pending keys can go.
+    store.delete_dkim_key(&domain, "rsa-1").await.unwrap();
+    add(&domain, "rsa", "rsa-3", DKIM_PENDING, 50).await;
+    store.delete_dkim_key(&domain, "rsa-3").await.unwrap();
+    assert_eq!(
+        states().await,
+        [
+            row("rsa-2", DKIM_ACTIVE, Some(30)),
+            row("ed-1", DKIM_ACTIVE, Some(1)),
+        ]
+    );
+}
+
+async fn deleting_a_domain_drops_its_dkim_keys(store: Arc<dyn Store>) {
+    use crate::{DKIM_ACTIVE, DKIM_PENDING};
+    let name = unique_domain();
+    let kept = unique_domain();
+    store.create_domain(&name).await.unwrap();
+    for (domain, selector, state) in [
+        (&name, "rsa-1", DKIM_ACTIVE),
+        (&name, "rsa-2", DKIM_PENDING),
+        (&kept, "rsa-1", DKIM_ACTIVE),
+    ] {
+        assert!(
+            store
+                .add_dkim_key(dkim_key(domain, "rsa", selector, state))
+                .await
+                .unwrap()
+        );
+    }
+    store.delete_domain(&name).await.unwrap();
+    assert!(store.dkim_keys(&name).await.unwrap().is_empty());
+    assert_eq!(store.dkim_keys(&kept).await.unwrap().len(), 1);
+    // A domain added again under the same name starts with fresh keys.
+    store.create_domain(&name).await.unwrap();
+    assert!(store.dkim_keys(&name).await.unwrap().is_empty());
 }
 
 async fn deleting_an_account_drops_its_queued_mail(store: Arc<dyn Store>) {

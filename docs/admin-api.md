@@ -206,3 +206,37 @@ These follow from the rules above; the OpenAPI document states them too.
   `createdAt`.
 - Disabling a user ends their web sessions at once; IMAP connections that
   are already logged in stay open until they close.
+- DNS check, where the rules above leave room:
+  - `found` holds every record of the type at the name, except for `spf`,
+    where it holds only the `v=spf1` records (the apex has unrelated TXT
+    records).
+  - SPF: only mechanisms with the `+` qualifier (or none) authorize;
+    `mx:<the domain itself>` counts like `mx`; `ip4:`/`ip6:` are compared
+    with the addresses DNS returns for the hostname at that moment.
+    `+all` is `spf.pass_all` whatever else the record says, and
+    `spf.unverified_include` only applies when nothing in the record itself
+    authorizes the server.
+  - DMARC: TXT records at `_dmarc` none of which starts with `v=DMARC1`,
+    and a record without a valid `p=`, are `dmarc.invalid`.
+  - DKIM: keys compare by `p=` with whitespace removed; a record without
+    `p=` is `dkim.other_key`.
+  - `host` entries have an empty `value` (any address will do; `found`
+    lists them). A family whose lookup failed is an `error` entry, required
+    only while the other family gives no address. With no address at all
+    there is one `A` entry with status `missing`.
+  - `ptr` entries have the reverse name (`25.2.0.192.in-addr.arpa.`) as
+    `name` and the hostname as `value`. They are looked up once the
+    addresses are known, so a check can take two lookup limits (10 s).
+- DKIM keys:
+  - Selectors are `rsa-YYYYMMDD` and `ed-YYYYMMDD`; a second key of the
+    same algorithm on the same day gets `-2`, `-3` and so on.
+  - `record.required` is true only for the active RSA key. Keys created in
+    the same second list RSA first.
+  - `POST .../dkim` answers 422 `request.invalid` with `value.required` or
+    `value.invalid` on `algorithm`.
+  - The body of `activate` may be left out. `dkim.not_pending` is decided
+    before DNS is asked, and a lookup that fails counts as not published.
+  - Deleting a domain deletes its keys; a domain added again under the
+    same name gets new ones.
+  - An active Ed25519 key only signs when `dkim_ed25519` is on in the
+    configuration, as before.

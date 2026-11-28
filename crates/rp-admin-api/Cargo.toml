@@ -7,14 +7,17 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+async-trait.workspace = true
 axum.workspace = true
 base64.workspace = true
+hickory-resolver.workspace = true
 rp-core.workspace = true
 rp-mail.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
 time.workspace = true
+tokio.workspace = true
 tracing.workspace = true
 utoipa.workspace = true
 
@@ -27,5 +30,4 @@ rp-blob.workspace = true
 rp-http.workspace = true
 rp-store-sqlite.workspace = true
 tempfile.workspace = true
-tokio.workspace = true
 tower.workspace = true

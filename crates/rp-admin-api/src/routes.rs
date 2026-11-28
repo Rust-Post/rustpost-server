@@ -3,18 +3,20 @@
 
 use crate::Admin;
 use crate::auth::Authz;
-use crate::dns;
 use crate::error::{ApiError, Problem};
-use crate::extract::{DomainListParams, JsonBody, ListParams, Params, cursor};
+use crate::extract::{DomainListParams, JsonBody, ListParams, OptionalJsonBody, Params, cursor};
 use crate::model::{
-    Alias, AliasList, CreateAlias, CreateDomain, CreateUser, DnsRecord, Domain, DomainList,
-    GrantDto, Me, Overview, UpdateUser, User, UserList,
+    ActivateDkimKey, Alias, AliasList, CreateAlias, CreateDkimKey, CreateDomain, CreateUser,
+    DkimKey, DnsCheck, DnsRecord, DnsRecordCheck, Domain, DomainList, GrantDto, Me, Overview,
+    UpdateUser, User, UserList, timestamp,
 };
+use crate::{check, dns};
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use rp_core::{AccountId, normalize_address};
+use rp_mail::DkimState;
 use rp_mail::admin::{AccountInfo, Grant, NewUser, UserUpdate};
 
 type Result<T> = std::result::Result<T, ApiError>;
@@ -216,15 +218,222 @@ pub async fn domain_dns(
     Path(name): Path<String>,
 ) -> Result<Json<Vec<DnsRecord>>> {
     authz.require_domain(&name)?;
+    Ok(Json(dns_records(&admin, &name).await?))
+}
+
+/// What `GET .../dns` lists: the fixed records, then the DKIM keys that
+/// sign and the pending ones. 404 for a domain that is not ours.
+async fn dns_records(admin: &Admin, name: &str) -> Result<Vec<DnsRecord>> {
     let info = admin
         .mail
-        .domain(&name)
+        .domain(name)
         .await?
         .ok_or_else(ApiError::not_found)?;
     let mut records = dns::records(&info.name, &admin.hostname);
-    let dkim = admin.mail.dkim_dns_records(&info.name).await?;
-    records.extend(dns::dkim_records(&info.name, dkim));
-    Ok(Json(records))
+    let keys = admin.mail.dkim_key_list(&info.name).await?;
+    records.extend(dns::dkim_records(&info.name, &keys));
+    Ok(records)
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Looks the domain's records up now and says how each stands
+/// (server_admin, or domain_admin of it). DNS trouble is never an error
+/// here: a lookup that fails is a record with status `error`. Lookups run
+/// in parallel with a 5 s limit each, and nothing is cached.
+#[utoipa::path(
+    get, path = "/api/admin/domains/{name}/dns/check", tag = "domains",
+    params(("name" = String, Path, description = "The domain name")),
+    responses(
+        (status = 200, body = DnsCheck),
+        (status = 401, description = "`auth.required`", body = Problem,
+         content_type = "application/problem+json"),
+        (status = 403, description = "`admin.forbidden`", body = Problem,
+         content_type = "application/problem+json"),
+        (status = 404, description = "`not_found`", body = Problem,
+         content_type = "application/problem+json"),
+    )
+)]
+pub async fn domain_dns_check(
+    State(admin): State<Admin>,
+    authz: Authz,
+    Path(name): Path<String>,
+) -> Result<Json<DnsCheck>> {
+    authz.require_domain(&name)?;
+    let wanted = dns_records(&admin, &name).await?;
+    let (records, server): (Vec<DnsRecordCheck>, Vec<DnsRecordCheck>) =
+        check::run(&admin.resolver, &admin.hostname, wanted).await;
+    Ok(Json(DnsCheck {
+        checked_at: timestamp(unix_now()),
+        records,
+        server,
+    }))
+}
+
+/// The domain's name as stored, or 404.
+async fn domain_name(admin: &Admin, name: &str) -> Result<String> {
+    let info = admin
+        .mail
+        .domain(name)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    Ok(info.name)
+}
+
+/// The domain's DKIM keys in every state, newest first (server_admin).
+#[utoipa::path(
+    get, path = "/api/admin/domains/{name}/dkim", tag = "dkim",
+    params(("name" = String, Path, description = "The domain name")),
+    responses(
+        (status = 200, body = Vec<DkimKey>),
+        (status = 401, description = "`auth.required`", body = Problem,
+         content_type = "application/problem+json"),
+        (status = 403, description = "`admin.forbidden`", body = Problem,
+         content_type = "application/problem+json"),
+        (status = 404, description = "`not_found`", body = Problem,
+         content_type = "application/problem+json"),
+    )
+)]
+pub async fn list_dkim_keys(
+    State(admin): State<Admin>,
+    authz: Authz,
+    Path(name): Path<String>,
+) -> Result<Json<Vec<DkimKey>>> {
+    authz.require_server_admin()?;
+    let domain = domain_name(&admin, &name).await?;
+    let keys = admin.mail.dkim_key_list(&domain).await?;
+    Ok(Json(
+        keys.iter().map(|key| DkimKey::new(&domain, key)).collect(),
+    ))
+}
+
+/// Creates a `pending` key to rotate in (server_admin). It signs nothing
+/// until it is activated.
+#[utoipa::path(
+    post, path = "/api/admin/domains/{name}/dkim", tag = "dkim",
+    params(
+        ("name" = String, Path, description = "The domain name"),
+        ("X-RustPost-Request" = String, Header, description = CSRF_DESCRIPTION),
+    ),
+    request_body = CreateDkimKey,
+    responses(
+        (status = 201, body = DkimKey),
+        (status = 401, description = "`auth.required`", body = Problem,
+         content_type = "application/problem+json"),
+        (status = 403, description = "`admin.forbidden`", body = Problem,
+         content_type = "application/problem+json"),
+        (status = 404, description = "`not_found`", body = Problem,
+         content_type = "application/problem+json"),
+        (status = 409, description = "`dkim.pending_exists`: that algorithm already has a \
+                                      pending key",
+         body = Problem, content_type = "application/problem+json"),
+        (status = 422, description = "`request.invalid` with `value.required` or \
+                                      `value.invalid` on `algorithm`",
+         body = Problem, content_type = "application/problem+json"),
+    )
+)]
+pub async fn create_dkim_key(
+    State(admin): State<Admin>,
+    authz: Authz,
+    Path(name): Path<String>,
+    JsonBody(body): JsonBody<CreateDkimKey>,
+) -> Result<Response> {
+    authz.require_server_admin()?;
+    let domain = domain_name(&admin, &name).await?;
+    let key = admin.mail.create_dkim_key(&domain, &body.algorithm).await?;
+    Ok(created(DkimKey::new(&domain, &key)))
+}
+
+/// Makes a pending key the one that signs; the active key of its algorithm
+/// becomes `retired` (server_admin). Unless `force` is true, the key's TXT
+/// record must be in DNS first.
+#[utoipa::path(
+    post, path = "/api/admin/domains/{name}/dkim/{selector}/activate", tag = "dkim",
+    params(
+        ("name" = String, Path, description = "The domain name"),
+        ("selector" = String, Path, description = "The key's selector"),
+        ("X-RustPost-Request" = String, Header, description = CSRF_DESCRIPTION),
+    ),
+    request_body(content = Option<ActivateDkimKey>, description = "Optional"),
+    responses(
+        (status = 200, body = DkimKey),
+        (status = 401, description = "`auth.required`", body = Problem,
+         content_type = "application/problem+json"),
+        (status = 403, description = "`admin.forbidden`", body = Problem,
+         content_type = "application/problem+json"),
+        (status = 404, description = "`not_found`", body = Problem,
+         content_type = "application/problem+json"),
+        (status = 409, description = "`dkim.not_pending`: the key is active or retired. \
+                                      `dkim.not_published`: the selector's TXT record in DNS \
+                                      is missing, has another key, or could not be looked \
+                                      up, and `force` is not true",
+         body = Problem, content_type = "application/problem+json"),
+        (status = 422, description = "`request.invalid` with `value.invalid` on `force`",
+         body = Problem, content_type = "application/problem+json"),
+    )
+)]
+pub async fn activate_dkim_key(
+    State(admin): State<Admin>,
+    authz: Authz,
+    Path((name, selector)): Path<(String, String)>,
+    OptionalJsonBody(body): OptionalJsonBody<ActivateDkimKey>,
+) -> Result<Json<DkimKey>> {
+    authz.require_server_admin()?;
+    let domain = domain_name(&admin, &name).await?;
+    let selector = selector.to_ascii_lowercase();
+    let key = admin.mail.dkim_key(&domain, &selector).await?;
+    if key.state != DkimState::Pending {
+        return Err(ApiError::conflict("dkim.not_pending"));
+    }
+    if body.force != Some(true) {
+        let record = dns::dkim_record(&domain, &key);
+        if !check::dkim_published(&admin.resolver, &record).await {
+            return Err(ApiError::conflict("dkim.not_published"));
+        }
+    }
+    let key = admin.mail.activate_dkim_key(&domain, &selector).await?;
+    Ok(Json(DkimKey::new(&domain, &key)))
+}
+
+/// Deletes a pending or retired key (server_admin). Mail signed with a
+/// retired key stops verifying once its record leaves DNS, so give it a
+/// week or so first.
+#[utoipa::path(
+    delete, path = "/api/admin/domains/{name}/dkim/{selector}", tag = "dkim",
+    params(
+        ("name" = String, Path, description = "The domain name"),
+        ("selector" = String, Path, description = "The key's selector"),
+        ("X-RustPost-Request" = String, Header, description = CSRF_DESCRIPTION),
+    ),
+    responses(
+        (status = 204, description = "Deleted"),
+        (status = 401, description = "`auth.required`", body = Problem,
+         content_type = "application/problem+json"),
+        (status = 403, description = "`admin.forbidden`", body = Problem,
+         content_type = "application/problem+json"),
+        (status = 404, description = "`not_found`", body = Problem,
+         content_type = "application/problem+json"),
+        (status = 409, description = "`dkim.active`: the key that signs cannot be deleted",
+         body = Problem, content_type = "application/problem+json"),
+    )
+)]
+pub async fn delete_dkim_key(
+    State(admin): State<Admin>,
+    authz: Authz,
+    Path((name, selector)): Path<(String, String)>,
+) -> Result<StatusCode> {
+    authz.require_server_admin()?;
+    let domain = domain_name(&admin, &name).await?;
+    admin
+        .mail
+        .delete_dkim_key(&domain, &selector.to_ascii_lowercase())
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Users the caller manages, by address.

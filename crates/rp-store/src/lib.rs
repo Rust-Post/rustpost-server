@@ -337,7 +337,18 @@ pub struct DkimKeyRecord {
     pub selector: String,
     pub private_key: String,
     pub created_at: i64,
+    /// [`DKIM_PENDING`], [`DKIM_ACTIVE`] or [`DKIM_RETIRED`].
+    pub state: String,
+    /// When it started signing; `None` while pending.
+    pub activated_at: Option<i64>,
 }
+
+/// Created and waiting for its DNS record; does not sign yet.
+pub const DKIM_PENDING: &str = "pending";
+/// Signs mail. A domain has at most one per algorithm.
+pub const DKIM_ACTIVE: &str = "active";
+/// Replaced by a newer key, kept so mail already sent keeps verifying.
+pub const DKIM_RETIRED: &str = "retired";
 
 /// How stale a web session's `last_seen_at` may get before a lookup
 /// rewrites it. Idle expiry is measured in hours, so a minute of slack costs
@@ -359,6 +370,8 @@ pub const SCOPE_ALL: &str = "*";
 pub const CONFLICT_LAST_SERVER_ADMIN: &str = "last server_admin";
 pub const CONFLICT_DOMAIN_NOT_EMPTY: &str = "domain not empty";
 pub const CONFLICT_PRIMARY_ADDRESS: &str = "primary address";
+pub const CONFLICT_DKIM_NOT_PENDING: &str = "dkim key not pending";
+pub const CONFLICT_DKIM_ACTIVE: &str = "dkim key active";
 
 /// One role held by an account. `scope` is [`SCOPE_ALL`] or a domain.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -675,11 +688,25 @@ pub trait Store: Send + Sync + 'static {
     /// Deletes messages that finished before `before`, with their
     /// recipients and trace, and returns how many.
     async fn purge_queue(&self, before: i64) -> Result<u64>;
+    /// Every key of the domain in any state, newest first.
     async fn dkim_keys(&self, domain: &str) -> Result<Vec<DkimKeyRecord>>;
-    /// Stores a key unless the domain already has one for that algorithm,
-    /// in which case the existing key wins: nodes racing to create the first
-    /// key all end up using the same one.
-    async fn add_dkim_key(&self, key: DkimKeyRecord) -> Result<()>;
+    /// Stores a key and says whether it did. It does not when the selector
+    /// is taken, or when the domain already has a key of that algorithm in
+    /// that state (`active` or `pending`): nodes racing to create a
+    /// domain's first key all end up using the same one.
+    async fn add_dkim_key(&self, key: DkimKeyRecord) -> Result<bool>;
+    /// Makes a pending key the active one and retires the key it replaces,
+    /// in one transaction. `NotFound` for an unknown selector,
+    /// `Conflict(CONFLICT_DKIM_NOT_PENDING)` for an active or retired one.
+    async fn activate_dkim_key(
+        &self,
+        domain: &str,
+        selector: &str,
+        now: i64,
+    ) -> Result<DkimKeyRecord>;
+    /// Deletes a pending or retired key. `NotFound` for an unknown
+    /// selector, `Conflict(CONFLICT_DKIM_ACTIVE)` for the active key.
+    async fn delete_dkim_key(&self, domain: &str, selector: &str) -> Result<()>;
 
     async fn blob_refs(&self, org: OrgId, hash: &BlobHash) -> Result<i64>;
 

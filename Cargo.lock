@@ -1879,8 +1879,10 @@ dependencies = [
 name = "rp-admin-api"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "axum",
  "base64 0.22.1",
+ "hickory-resolver",
  "http-body-util",
  "rp-blob",
  "rp-core",

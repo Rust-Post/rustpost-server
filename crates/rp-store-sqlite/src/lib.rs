@@ -579,8 +579,23 @@ impl Store for SqliteStore {
         read!(self, |c| ops::dkim_keys(c, domain))
     }
 
-    async fn add_dkim_key(&self, key: DkimKeyRecord) -> Result<()> {
+    async fn add_dkim_key(&self, key: DkimKeyRecord) -> Result<bool> {
         write!(self, |c| ops::add_dkim_key(c, key))
+    }
+
+    async fn activate_dkim_key(
+        &self,
+        domain: &str,
+        selector: &str,
+        now: i64,
+    ) -> Result<DkimKeyRecord> {
+        let (domain, selector) = (domain.to_owned(), selector.to_owned());
+        write!(self, |c| ops::activate_dkim_key(c, domain, selector, now))
+    }
+
+    async fn delete_dkim_key(&self, domain: &str, selector: &str) -> Result<()> {
+        let (domain, selector) = (domain.to_owned(), selector.to_owned());
+        write!(self, |c| ops::delete_dkim_key(c, domain, selector))
     }
 
     async fn blob_refs(&self, org: OrgId, hash: &BlobHash) -> Result<i64> {

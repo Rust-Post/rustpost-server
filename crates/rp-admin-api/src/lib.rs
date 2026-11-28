@@ -8,17 +8,20 @@
 //! `rp_mail::admin`.
 
 mod auth;
+mod check;
 mod dns;
 mod error;
 mod extract;
 mod model;
+mod resolve;
 mod routes;
 
 pub use auth::Caller;
 pub use error::{FieldError, Problem};
+pub use resolve::{DnsError, DnsResolver, RecordKind, SystemResolver, reverse_name};
 
 use axum::Router;
-use axum::routing::get;
+use axum::routing::{delete, get, post};
 use rp_mail::Mail;
 use std::sync::Arc;
 use std::time::Instant;
@@ -33,6 +36,8 @@ pub struct Admin {
     hostname: Arc<str>,
     started: Instant,
     openapi: Arc<str>,
+    /// Looks records up for the DNS check and before a DKIM key signs.
+    resolver: Arc<dyn DnsResolver>,
 }
 
 impl Admin {
@@ -42,7 +47,14 @@ impl Admin {
             hostname: hostname.into(),
             started: Instant::now(),
             openapi: openapi().to_pretty_json().unwrap_or_default().into(),
+            resolver: Arc::new(SystemResolver::new()),
         }
+    }
+
+    /// Replaces the system resolver, for tests and closed networks.
+    pub fn with_resolver(mut self, resolver: Arc<dyn DnsResolver>) -> Self {
+        self.resolver = resolver;
+        self
     }
 }
 
@@ -55,13 +67,23 @@ pub fn router<S: Clone + Send + Sync + 'static>(admin: Admin) -> Router<S> {
         .route("/domains", get(list_domains).post(create_domain))
         .route("/domains/{name}", get(get_domain).delete(delete_domain))
         .route("/domains/{name}/dns", get(domain_dns))
+        .route("/domains/{name}/dns/check", get(domain_dns_check))
+        .route(
+            "/domains/{name}/dkim",
+            get(list_dkim_keys).post(create_dkim_key),
+        )
+        .route(
+            "/domains/{name}/dkim/{selector}/activate",
+            post(activate_dkim_key),
+        )
+        .route("/domains/{name}/dkim/{selector}", delete(delete_dkim_key))
         .route("/users", get(list_users).post(create_user))
         .route(
             "/users/{id}",
             get(get_user).patch(update_user).delete(delete_user),
         )
         .route("/aliases", get(list_aliases).post(create_alias))
-        .route("/aliases/{address}", axum::routing::delete(delete_alias))
+        .route("/aliases/{address}", delete(delete_alias))
         .route("/openapi.json", get(openapi_json))
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
@@ -102,6 +124,11 @@ impl Modify for Security {
         routes::get_domain,
         routes::delete_domain,
         routes::domain_dns,
+        routes::domain_dns_check,
+        routes::list_dkim_keys,
+        routes::create_dkim_key,
+        routes::activate_dkim_key,
+        routes::delete_dkim_key,
         routes::list_users,
         routes::create_user,
         routes::get_user,
@@ -119,6 +146,11 @@ impl Modify for Security {
         model::Domain,
         model::DomainList,
         model::DnsRecord,
+        model::DnsRecordCheck,
+        model::DnsCheck,
+        model::DkimKey,
+        model::CreateDkimKey,
+        model::ActivateDkimKey,
         model::User,
         model::UserList,
         model::Alias,
@@ -136,6 +168,7 @@ impl Modify for Security {
         (name = "session", description = "The signed-in admin"),
         (name = "overview", description = "Server counts"),
         (name = "domains", description = "Mail domains and their DNS records"),
+        (name = "dkim", description = "DKIM signing keys and their rotation"),
         (name = "users", description = "Accounts, their quotas and roles"),
         (name = "aliases", description = "Extra addresses that deliver to a user"),
     )

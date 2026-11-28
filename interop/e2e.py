@@ -217,9 +217,9 @@ def test_bad_password(server):
         print("  ok: wrong password refused")
 
 
-def https(server, method, path, body=None, cookie=None):
+def https(server, method, path, body=None, cookie=None, timeout=10):
     connection = http.client.HTTPSConnection(
-        HOST, server.http_port, context=tls_context(), timeout=10
+        HOST, server.http_port, context=tls_context(), timeout=timeout
     )
     headers = {}
     if method != "GET":
@@ -496,6 +496,48 @@ def test_admin_api(server):
         any(r["type"] == "MX" and r["value"] == f"10 mail.{DOMAIN}." for r in records),
         "DNS records point at the hostname",
     )
+
+    # The check looks records up for real. Whatever DNS says about a .test
+    # domain (or if there is no DNS at all), it answers with statuses.
+    response, data = https(
+        server, "GET", f"/api/admin/domains/{domain}/dns/check", cookie=cookie, timeout=30
+    )
+    checked = json.loads(data) if response.status == 200 else {}
+    statuses = {"ok", "warning", "missing", "mismatch", "error"}
+    check(
+        [r["name"] for r in checked.get("records", [])] == [r["name"] for r in records]
+        and all(r["status"] in statuses for r in checked["records"] + checked["server"])
+        and all(r["status"] != "ok" for r in checked["records"]),
+        "DNS check answers 200 with a status per record",
+    )
+
+    keys_path = f"/api/admin/domains/{domain}/dkim"
+    response, data = https(server, "GET", keys_path, cookie=cookie)
+    keys = json.loads(data) if response.status == 200 else []
+    check(
+        sorted((k["algorithm"], k["state"]) for k in keys)
+        == [("ed25519", "active"), ("rsa", "active")],
+        "a domain starts with an active DKIM key per algorithm",
+    )
+    response, data = https(server, "POST", keys_path, {"algorithm": "rsa"}, cookie)
+    pending = json.loads(data)
+    check(response.status == 201 and pending["state"] == "pending", "new DKIM key is pending")
+    activate = f"{keys_path}/{pending['selector']}/activate"
+    response, data = https(server, "POST", activate, cookie=cookie, timeout=30)
+    check(
+        response.status == 409 and json.loads(data)["code"] == "dkim.not_published",
+        "a key that is not in DNS is not activated",
+    )
+    response, data = https(server, "POST", activate, {"force": True}, cookie)
+    check(
+        response.status == 200 and json.loads(data)["state"] == "active",
+        "force activates the key",
+    )
+    response, data = https(server, "GET", keys_path, cookie=cookie)
+    retired = [k["selector"] for k in json.loads(data) if k["state"] == "retired"]
+    check(len(retired) == 1, "the key it replaces is retired")
+    response, _ = https(server, "DELETE", f"{keys_path}/{retired[0]}", cookie=cookie)
+    check(response.status == 204, "delete the retired DKIM key")
 
     bob, bob_password = f"bob@{domain}", "bob-password-1"
     body = {"address": bob, "displayName": "Bob", "password": bob_password}

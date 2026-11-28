@@ -22,7 +22,9 @@ pub struct Problem {
     pub status: u16,
     /// `auth.required`, `admin.forbidden`, `request.invalid`, `not_found`,
     /// `domain.not_empty`, `alias.primary`, `admin.last_server_admin`,
-    /// `csrf.missing_header`, `csrf.bad_origin` or `server.error`.
+    /// `dkim.pending_exists`, `dkim.not_published`, `dkim.not_pending`,
+    /// `dkim.active`, `csrf.missing_header`, `csrf.bad_origin` or
+    /// `server.error`.
     pub code: &'static str,
     /// Only on 422 `request.invalid`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -123,6 +125,10 @@ impl ApiError {
             "domain.not_empty" => "The domain still has users or aliases",
             "alias.primary" => "A user's primary address cannot be deleted",
             "admin.last_server_admin" => "The last server_admin grant cannot be removed",
+            "dkim.pending_exists" => "That algorithm already has a pending key",
+            "dkim.not_published" => "DNS does not show the key's record",
+            "dkim.not_pending" => "Only a pending key can be activated",
+            "dkim.active" => "The active key cannot be deleted",
             _ => "Conflict",
         };
         Self::new(StatusCode::CONFLICT, code, title)

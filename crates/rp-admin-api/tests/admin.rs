@@ -1,26 +1,75 @@
 //! The admin API through the real web router: sessions, CSRF and headers
 //! come from `rp-http`, with a temporary SQLite store behind it.
 
+use async_trait::async_trait;
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
+use rp_admin_api::{DnsError, DnsResolver, RecordKind};
 use rp_blob::FsBlobStore;
 use rp_mail::Mail;
 use rp_mail::admin::{Grant, NewUser};
 use rp_store_sqlite::SqliteStore;
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
 use tower::ServiceExt;
 
 const HOST: &str = "mail.example.net";
 const PASSWORD: &str = "long enough password";
 
+type Answer = Result<Vec<String>, DnsError>;
+
+/// DNS as the tests script it. A name nobody set does not exist.
+#[derive(Default)]
+struct FakeDns {
+    answers: Mutex<HashMap<(String, RecordKind), Answer>>,
+    /// Makes every lookup wait forever, like a resolver that is gone.
+    silent: AtomicBool,
+}
+
+impl FakeDns {
+    fn key(name: &str, kind: RecordKind) -> (String, RecordKind) {
+        (name.trim_end_matches('.').to_ascii_lowercase(), kind)
+    }
+
+    /// Publishes `records` (zone-file syntax) at `name`, replacing what was
+    /// there; an empty list removes the record.
+    fn set(&self, name: &str, kind: RecordKind, records: &[&str]) {
+        let records = records.iter().map(|r| (*r).to_owned()).collect();
+        let mut answers = self.answers.lock().unwrap();
+        answers.insert(Self::key(name, kind), Ok(records));
+    }
+
+    fn fail(&self, name: &str, kind: RecordKind, error: DnsError) {
+        let mut answers = self.answers.lock().unwrap();
+        answers.insert(Self::key(name, kind), Err(error));
+    }
+}
+
+#[async_trait]
+impl DnsResolver for FakeDns {
+    async fn lookup(&self, name: &str, kind: RecordKind) -> Result<Vec<String>, DnsError> {
+        assert!(name.ends_with('.'), "lookups use absolute names: {name}");
+        if self.silent.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        let answers = self.answers.lock().unwrap();
+        answers
+            .get(&Self::key(name, kind))
+            .cloned()
+            .unwrap_or(Ok(Vec::new()))
+    }
+}
+
 struct Env {
     _dir: TempDir,
     mail: Mail,
     router: Router,
+    dns: Arc<FakeDns>,
 }
 
 struct Reply {
@@ -96,11 +145,14 @@ async fn env() -> Env {
     let mut config = rp_http::Config::new();
     config.allow_insecure_http = true;
     config.hostname = HOST.into();
+    let dns = Arc::new(FakeDns::default());
+    config.admin_dns = Some(dns.clone());
     let router = rp_http::router(mail.clone(), &config).unwrap();
     Env {
         _dir: dir,
         mail,
         router,
+        dns,
     }
 }
 
@@ -216,6 +268,13 @@ async fn openapi_document_is_served_and_complete() {
         ("/api/admin/domains", &["get", "post"]),
         ("/api/admin/domains/{name}", &["get", "delete"]),
         ("/api/admin/domains/{name}/dns", &["get"]),
+        ("/api/admin/domains/{name}/dns/check", &["get"]),
+        ("/api/admin/domains/{name}/dkim", &["get", "post"]),
+        (
+            "/api/admin/domains/{name}/dkim/{selector}/activate",
+            &["post"],
+        ),
+        ("/api/admin/domains/{name}/dkim/{selector}", &["delete"]),
         ("/api/admin/users", &["get", "post"]),
         ("/api/admin/users/{id}", &["get", "patch", "delete"]),
         ("/api/admin/aliases", &["get", "post"]),
@@ -234,6 +293,11 @@ async fn openapi_document_is_served_and_complete() {
         "Domain",
         "DomainList",
         "DnsRecord",
+        "DnsRecordCheck",
+        "DnsCheck",
+        "DkimKey",
+        "CreateDkimKey",
+        "ActivateDkimKey",
         "Alias",
         "AliasList",
         "Me",
@@ -247,6 +311,22 @@ async fn openapi_document_is_served_and_complete() {
         "FieldError",
     ] {
         assert!(schemas.contains_key(name), "missing schema {name}");
+    }
+    // A check is a DnsRecord plus how it stands.
+    let check = serde_json::to_string(&schemas["DnsRecordCheck"]).unwrap();
+    for field in ["DnsRecord", "status", "found", "detail"] {
+        assert!(check.contains(field), "DnsRecordCheck.{field}: {check}");
+    }
+    let key = &schemas["DkimKey"]["properties"];
+    for field in [
+        "selector",
+        "algorithm",
+        "state",
+        "createdAt",
+        "activatedAt",
+        "record",
+    ] {
+        assert!(key[field].is_object(), "DkimKey.{field}");
     }
     let user = &schemas["User"]["properties"];
     for field in ["id", "address", "displayName", "quotaBytes", "lastLoginAt"] {
@@ -1064,4 +1144,864 @@ async fn dns_records_use_the_hostname() {
     let root = env.login("root").await;
     let missing = env.get("/api/admin/domains/nowhere.org/dns", &root).await;
     assert_eq!(missing.status, StatusCode::NOT_FOUND);
+}
+
+// DNS check and DKIM keys.
+
+const CHECK: &str = "/api/admin/domains/example.org/dns/check";
+const DKIM: &str = "/api/admin/domains/example.org/dkim";
+const HOST_V4: &str = "192.0.2.25";
+const HOST_V6: &str = "2001:db8::25";
+const HOST_V4_PTR: &str = "25.2.0.192.in-addr.arpa.";
+const HOST_V6_PTR: &str =
+    "5.2.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa.";
+
+/// `(status, detail)` of a check entry.
+fn standing(entry: &Value) -> (&str, Option<&str>) {
+    (entry["status"].as_str().unwrap(), entry["detail"].as_str())
+}
+
+fn found(entry: &Value) -> Vec<&str> {
+    let found = entry["found"].as_array().unwrap();
+    found.iter().map(|f| f.as_str().unwrap()).collect()
+}
+
+impl Env {
+    /// The check of example.org, as root.
+    async fn check(&self, cookie: &str) -> Value {
+        let reply = self.get(CHECK, cookie).await;
+        assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+        reply.body
+    }
+
+    /// The first entry of `list` (`records` or `server`) with `purpose`.
+    async fn checked(&self, cookie: &str, list: &str, purpose: &str) -> Value {
+        let check = self.check(cookie).await;
+        let entries = check[list].as_array().unwrap();
+        let entry = entries.iter().find(|e| e["purpose"] == purpose);
+        entry
+            .unwrap_or_else(|| panic!("no {purpose} in {list}: {check}"))
+            .clone()
+    }
+
+    /// Publishes TXT `records` at `name` and returns how `purpose` stands.
+    async fn txt_standing(
+        &self,
+        cookie: &str,
+        name: &str,
+        purpose: &str,
+        records: &[&str],
+    ) -> (String, Option<String>) {
+        self.dns.set(name, RecordKind::Txt, records);
+        let entry = self.checked(cookie, "records", purpose).await;
+        assert_eq!(found(&entry), records, "{purpose}");
+        let (status, detail) = standing(&entry);
+        (status.to_owned(), detail.map(str::to_owned))
+    }
+
+    /// Everything example.org and the server should publish, published.
+    async fn publish_everything(&self, cookie: &str) {
+        let host = format!("{HOST}.");
+        let dns = &self.dns;
+        dns.set(HOST, RecordKind::A, &[HOST_V4]);
+        dns.set(HOST, RecordKind::Aaaa, &[HOST_V6]);
+        dns.set(HOST_V4_PTR, RecordKind::Ptr, &[&host]);
+        dns.set(HOST_V6_PTR, RecordKind::Ptr, &[&host]);
+        let records = self.get("/api/admin/domains/example.org/dns", cookie).await;
+        for record in records.body.as_array().unwrap() {
+            let kind = match record["type"].as_str().unwrap() {
+                "MX" => RecordKind::Mx,
+                "TXT" => RecordKind::Txt,
+                "CNAME" => RecordKind::Cname,
+                "SRV" => RecordKind::Srv,
+                other => panic!("unexpected record type {other}"),
+            };
+            let name = record["name"].as_str().unwrap();
+            dns.set(name, kind, &[record["value"].as_str().unwrap()]);
+        }
+    }
+}
+
+fn pair_of(status: &str, detail: Option<&str>) -> (String, Option<String>) {
+    (status.to_owned(), detail.map(str::to_owned))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dns_check_is_all_ok_when_everything_is_published() {
+    let env = env().await;
+    let root = env.login("root").await;
+    env.publish_everything(&root).await;
+
+    let wanted = env.get("/api/admin/domains/example.org/dns", &root).await;
+    let wanted = wanted.body.as_array().unwrap();
+    let check = env.check(&root).await;
+    let checked_at = check["checkedAt"].as_str().unwrap();
+    assert!(
+        checked_at.starts_with("20") && checked_at.ends_with('Z'),
+        "{checked_at}"
+    );
+
+    // The same records in the same order, each with its standing.
+    let records = check["records"].as_array().unwrap();
+    assert_eq!(records.len(), wanted.len());
+    for (record, wanted) in records.iter().zip(wanted) {
+        for field in ["type", "name", "value", "purpose", "required"] {
+            assert_eq!(record[field], wanted[field], "{field} of {record}");
+        }
+        assert_eq!(standing(record), ("ok", None), "{record}");
+        assert_eq!(found(record), [wanted["value"].as_str().unwrap()]);
+        assert_eq!(record.as_object().unwrap().len(), 8, "{record}");
+        assert!(record["detail"].is_null());
+    }
+
+    let host = format!("{HOST}.");
+    assert_eq!(
+        check["server"],
+        json!([
+            {"type": "A", "name": host, "value": "", "purpose": "host", "required": true,
+             "status": "ok", "found": [HOST_V4], "detail": null},
+            {"type": "AAAA", "name": host, "value": "", "purpose": "host", "required": true,
+             "status": "ok", "found": [HOST_V6], "detail": null},
+            {"type": "PTR", "name": HOST_V4_PTR, "value": host, "purpose": "ptr",
+             "required": true, "status": "ok", "found": [host], "detail": null},
+            {"type": "PTR", "name": HOST_V6_PTR, "value": host, "purpose": "ptr",
+             "required": true, "status": "ok", "found": [host], "detail": null},
+        ])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dns_check_with_nothing_published_reports_everything_missing() {
+    let env = env().await;
+    let root = env.login("root").await;
+    let check = env.check(&root).await;
+    let records = check["records"].as_array().unwrap();
+    assert_eq!(records.len(), 10);
+    for record in records {
+        assert_eq!(standing(record), ("missing", None), "{record}");
+        assert!(found(record).is_empty());
+    }
+    // Without an address there is nothing to resolve back.
+    assert_eq!(
+        check["server"],
+        json!([{"type": "A", "name": format!("{HOST}."), "value": "", "purpose": "host",
+                "required": true, "status": "missing", "found": [], "detail": null}])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dns_check_judges_mx() {
+    let env = env().await;
+    let root = env.login("root").await;
+    for (records, status, detail) in [
+        (&["10 mail.example.net."][..], "ok", None),
+        (&["5 MAIL.Example.NET"], "ok", None),
+        (
+            &["10 mail.example.net.", "20 backup.example.com."],
+            "ok",
+            None,
+        ),
+        (&["10 mx.example.com."], "mismatch", Some("mx.other_host")),
+        (
+            &["20 mail.example.net.", "10 mx.example.com."],
+            "warning",
+            Some("mx.not_first"),
+        ),
+        (&[], "missing", None),
+    ] {
+        env.dns.set("example.org", RecordKind::Mx, records);
+        let entry = env.checked(&root, "records", "mx").await;
+        assert_eq!(standing(&entry), (status, detail), "{records:?}");
+        assert_eq!(found(&entry), records);
+    }
+    for (error, detail) in [
+        (DnsError::Timeout, "dns.timeout"),
+        (DnsError::Failed, "dns.failed"),
+    ] {
+        env.dns.fail("example.org", RecordKind::Mx, error);
+        let check = env.check(&root).await;
+        let entry = &check["records"][0];
+        assert_eq!(standing(entry), ("error", Some(detail)));
+        assert!(found(entry).is_empty());
+        // One failed lookup does not touch the others.
+        assert_eq!(standing(&check["records"][2]), ("missing", None));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dns_check_judges_spf() {
+    let env = env().await;
+    let root = env.login("root").await;
+    env.dns.set(HOST, RecordKind::A, &[HOST_V4]);
+    env.dns.set(HOST, RecordKind::Aaaa, &[HOST_V6]);
+    for (records, status, detail) in [
+        (&["v=spf1 mx -all"][..], "ok", None),
+        (&["v=spf1 a:mail.example.net -all"], "ok", None),
+        (&["v=spf1 ip4:192.0.2.0/24 -all"], "ok", None),
+        (&["v=spf1 ip6:2001:db8::25 -all"], "ok", None),
+        (
+            &["v=spf1 mx -all", "v=spf1 a:mail.example.net -all"],
+            "mismatch",
+            Some("spf.multiple"),
+        ),
+        (&["v=spf1 -all"], "mismatch", Some("spf.not_authorized")),
+        (
+            &["v=spf1 ip4:198.51.100.7 a:other.example.com -all"],
+            "mismatch",
+            Some("spf.not_authorized"),
+        ),
+        (&["v=spf1 mx ~all"], "warning", Some("spf.soft_fail")),
+        (&["v=spf1 mx ?all"], "warning", Some("spf.neutral")),
+        (&["v=spf1 mx"], "warning", Some("spf.neutral")),
+        (&["v=spf1 mx +all"], "warning", Some("spf.pass_all")),
+        (
+            &["v=spf1 include:_spf.example.com -all"],
+            "warning",
+            Some("spf.unverified_include"),
+        ),
+        (
+            &["v=spf1 redirect=_spf.example.com"],
+            "warning",
+            Some("spf.unverified_include"),
+        ),
+    ] {
+        let got = env.txt_standing(&root, "example.org", "spf", records).await;
+        assert_eq!(got, pair_of(status, detail), "{records:?}");
+    }
+
+    // Other TXT records at the apex are not SPF: without a `v=spf1` one the
+    // record is missing, and next to one they are left out of `found`.
+    let verification = "google-site-verification=abc";
+    env.dns.set("example.org", RecordKind::Txt, &[verification]);
+    let entry = env.checked(&root, "records", "spf").await;
+    assert_eq!(standing(&entry), ("missing", None));
+    assert!(found(&entry).is_empty());
+    env.dns.set(
+        "example.org",
+        RecordKind::Txt,
+        &[verification, "v=spf1 mx -all"],
+    );
+    let entry = env.checked(&root, "records", "spf").await;
+    assert_eq!(standing(&entry), ("ok", None));
+    assert_eq!(found(&entry), ["v=spf1 mx -all"]);
+
+    // An `ip4:` only counts while DNS says the hostname has that address.
+    env.dns.set(HOST, RecordKind::A, &["198.51.100.99"]);
+    let got = env
+        .txt_standing(
+            &root,
+            "example.org",
+            "spf",
+            &["v=spf1 ip4:192.0.2.0/24 -all"],
+        )
+        .await;
+    assert_eq!(got, pair_of("mismatch", Some("spf.not_authorized")));
+
+    env.dns
+        .fail("example.org", RecordKind::Txt, DnsError::Timeout);
+    let entry = env.checked(&root, "records", "spf").await;
+    assert_eq!(standing(&entry), ("error", Some("dns.timeout")));
+    env.dns
+        .fail("example.org", RecordKind::Txt, DnsError::Failed);
+    let entry = env.checked(&root, "records", "spf").await;
+    assert_eq!(standing(&entry), ("error", Some("dns.failed")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dns_check_judges_dmarc() {
+    let env = env().await;
+    let root = env.login("root").await;
+    let name = "_dmarc.example.org";
+    for (records, status, detail) in [
+        (
+            &["v=DMARC1; p=quarantine; rua=mailto:postmaster@example.org"][..],
+            "ok",
+            None,
+        ),
+        (
+            &["v=DMARC1; p=reject; rua=mailto:dmarc@example.com"],
+            "ok",
+            None,
+        ),
+        (
+            &["v=DMARC1; p=none; rua=mailto:postmaster@example.org"],
+            "warning",
+            Some("dmarc.policy_none"),
+        ),
+        (&["v=DMARC1; p=none"], "warning", Some("dmarc.policy_none")),
+        (&["v=DMARC1; p=reject"], "warning", Some("dmarc.no_reports")),
+        (
+            &["v=DMARC1; p=reject", "v=DMARC1; p=none"],
+            "mismatch",
+            Some("dmarc.multiple"),
+        ),
+        (
+            &["v=DMARC1; p=sometimes"],
+            "mismatch",
+            Some("dmarc.invalid"),
+        ),
+        (&["v=DMARC1"], "mismatch", Some("dmarc.invalid")),
+        (&["p=reject"], "mismatch", Some("dmarc.invalid")),
+        (&[], "missing", None),
+    ] {
+        let standing = env.txt_standing(&root, name, "dmarc", records).await;
+        assert_eq!(standing, pair_of(status, detail), "{records:?}");
+    }
+    for (error, detail) in [
+        (DnsError::Timeout, "dns.timeout"),
+        (DnsError::Failed, "dns.failed"),
+    ] {
+        env.dns.fail(name, RecordKind::Txt, error);
+        let entry = env.checked(&root, "records", "dmarc").await;
+        assert_eq!(standing(&entry), ("error", Some(detail)));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dns_check_judges_dkim() {
+    let env = env().await;
+    let root = env.login("root").await;
+    let entry = env.checked(&root, "records", "dkim").await;
+    assert_eq!(standing(&entry), ("missing", None));
+    assert_eq!(entry["required"], true);
+    let name = entry["name"].as_str().unwrap().to_owned();
+    let value = entry["value"].as_str().unwrap().to_owned();
+    let public = value.split("p=").nth(1).unwrap();
+    // As a DNS tool folds a long key, with tags of its own.
+    let (head, tail) = public.split_at(40);
+    let folded = format!("k=rsa; t=s; p={head} {tail};");
+
+    for (records, status, detail) in [
+        (&[value.as_str()][..], "ok", None),
+        (&[folded.as_str()], "ok", None),
+        (
+            &["v=DKIM1; k=rsa; p=MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A"],
+            "mismatch",
+            Some("dkim.other_key"),
+        ),
+        (&["v=DKIM1; k=rsa"], "mismatch", Some("dkim.other_key")),
+        (&["v=DKIM1; k=rsa; p="], "mismatch", Some("dkim.revoked")),
+        (&[], "missing", None),
+    ] {
+        let standing = env.txt_standing(&root, &name, "dkim", records).await;
+        assert_eq!(standing, pair_of(status, detail), "{records:?}");
+    }
+    for (error, detail) in [
+        (DnsError::Timeout, "dns.timeout"),
+        (DnsError::Failed, "dns.failed"),
+    ] {
+        env.dns.fail(&name, RecordKind::Txt, error);
+        let entry = env.checked(&root, "records", "dkim").await;
+        assert_eq!(standing(&entry), ("error", Some(detail)));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dns_check_judges_autoconfig_and_srv() {
+    let env = env().await;
+    let root = env.login("root").await;
+    for (purpose, name, kind, exact, loose, wrong) in [
+        (
+            "autoconfig",
+            "autoconfig.example.org",
+            RecordKind::Cname,
+            "mail.example.net.",
+            "MAIL.example.net",
+            "elsewhere.example.com.",
+        ),
+        (
+            "srv",
+            "_submissions._tcp.example.org",
+            RecordKind::Srv,
+            "0 1 465 mail.example.net.",
+            "0 1 465 Mail.Example.Net",
+            "0 1 587 mail.example.net.",
+        ),
+    ] {
+        for (records, status) in [
+            (&[exact][..], "ok"),
+            (&[loose], "ok"),
+            (&[wrong], "mismatch"),
+            (&[], "missing"),
+        ] {
+            env.dns.set(name, kind, records);
+            let entry = env.checked(&root, "records", purpose).await;
+            assert_eq!(standing(&entry), (status, None), "{purpose} {records:?}");
+            assert_eq!(found(&entry), records);
+        }
+        for (error, detail) in [
+            (DnsError::Timeout, "dns.timeout"),
+            (DnsError::Failed, "dns.failed"),
+        ] {
+            env.dns.fail(name, kind, error);
+            let entry = env.checked(&root, "records", purpose).await;
+            assert_eq!(standing(&entry), ("error", Some(detail)), "{purpose}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dns_check_judges_the_servers_own_name() {
+    let env = env().await;
+    let root = env.login("root").await;
+    let host = format!("{HOST}.");
+    let server = |check: &Value| -> Vec<(String, String, String, Option<String>, bool)> {
+        let entries = check["server"].as_array().unwrap();
+        entries
+            .iter()
+            .map(|e| {
+                let (status, detail) = standing(e);
+                (
+                    e["purpose"].as_str().unwrap().to_owned(),
+                    e["type"].as_str().unwrap().to_owned(),
+                    status.to_owned(),
+                    detail.map(str::to_owned),
+                    e["required"].as_bool().unwrap(),
+                )
+            })
+            .collect()
+    };
+    let row = |purpose: &str, kind: &str, status: &str, detail: Option<&str>, required: bool| {
+        (
+            purpose.to_owned(),
+            kind.to_owned(),
+            status.to_owned(),
+            detail.map(str::to_owned),
+            required,
+        )
+    };
+
+    // Only IPv4, and nothing resolves back yet.
+    env.dns.set(HOST, RecordKind::A, &[HOST_V4]);
+    let check = env.check(&root).await;
+    assert_eq!(
+        server(&check),
+        [
+            row("host", "A", "ok", None, true),
+            row("ptr", "PTR", "missing", None, true),
+        ]
+    );
+    assert_eq!(check["server"][1]["name"], HOST_V4_PTR);
+    assert_eq!(check["server"][1]["value"], host);
+
+    // The provider's default reverse name is the classic mistake.
+    env.dns.set(
+        HOST_V4_PTR,
+        RecordKind::Ptr,
+        &["25.2.0.192.static.example.com."],
+    );
+    let check = env.check(&root).await;
+    assert_eq!(
+        server(&check)[1],
+        row("ptr", "PTR", "mismatch", Some("ptr.other_name"), true)
+    );
+    assert_eq!(
+        found(&check["server"][1]),
+        ["25.2.0.192.static.example.com."]
+    );
+
+    // One of several names is enough, and so is each address on its own.
+    env.dns.set(
+        HOST_V4_PTR,
+        RecordKind::Ptr,
+        &["other.example.com.", "MAIL.example.net."],
+    );
+    env.dns.set(HOST, RecordKind::Aaaa, &[HOST_V6]);
+    env.dns
+        .fail(HOST_V6_PTR, RecordKind::Ptr, DnsError::Timeout);
+    let check = env.check(&root).await;
+    assert_eq!(
+        server(&check),
+        [
+            row("host", "A", "ok", None, true),
+            row("host", "AAAA", "ok", None, true),
+            row("ptr", "PTR", "ok", None, true),
+            row("ptr", "PTR", "error", Some("dns.timeout"), true),
+        ]
+    );
+    assert_eq!(check["server"][3]["name"], HOST_V6_PTR);
+
+    // A family that cannot be looked up is reported, but only required
+    // while the other one gives no address.
+    env.dns.fail(HOST, RecordKind::Aaaa, DnsError::Failed);
+    let check = env.check(&root).await;
+    assert_eq!(
+        server(&check),
+        [
+            row("host", "A", "ok", None, true),
+            row("host", "AAAA", "error", Some("dns.failed"), false),
+            row("ptr", "PTR", "ok", None, true),
+        ]
+    );
+    env.dns.set(HOST, RecordKind::A, &[]);
+    let check = env.check(&root).await;
+    assert_eq!(
+        server(&check),
+        [row("host", "AAAA", "error", Some("dns.failed"), true)]
+    );
+    env.dns.fail(HOST, RecordKind::A, DnsError::Timeout);
+    let check = env.check(&root).await;
+    assert_eq!(
+        server(&check),
+        [
+            row("host", "A", "error", Some("dns.timeout"), true),
+            row("host", "AAAA", "error", Some("dns.failed"), true),
+        ]
+    );
+
+    // The server list does not depend on the domain.
+    let other = env
+        .get("/api/admin/domains/other.org/dns/check", &root)
+        .await;
+    assert_eq!(other.body["server"], check["server"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dns_check_waits_five_seconds_once_for_a_silent_resolver() {
+    let env = env().await;
+    let root = env.login("root").await;
+    // Creates the keys first, so the clock only sees lookups.
+    env.check(&root).await;
+    env.dns.silent.store(true, Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    let reply = env.get(CHECK, &root).await;
+    let took = started.elapsed();
+    assert_eq!(reply.status, StatusCode::OK);
+    // Twelve lookups, each with its own 5 s: side by side, not in a row.
+    assert!(took.as_secs_f32() >= 4.9 && took.as_secs() < 9, "{took:?}");
+    let records = reply.body["records"].as_array().unwrap();
+    assert_eq!(records.len(), 10);
+    for record in records {
+        assert_eq!(standing(record), ("error", Some("dns.timeout")), "{record}");
+    }
+    let server = reply.body["server"].as_array().unwrap();
+    assert_eq!(server.len(), 2);
+    for entry in server {
+        assert_eq!(standing(entry), ("error", Some("dns.timeout")), "{entry}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dns_check_and_dkim_keys_follow_the_grants() {
+    let env = env().await;
+    let (root, dana, otto, ana) = (
+        env.login("root").await,
+        env.login("dana").await,
+        env.login("otto").await,
+        env.login("ana").await,
+    );
+    // The check: server admins and that domain's admins.
+    assert_eq!(env.get(CHECK, &root).await.status, StatusCode::OK);
+    assert_eq!(env.get(CHECK, &dana).await.status, StatusCode::OK);
+    for cookie in [&otto, &ana] {
+        let reply = env.get(CHECK, cookie).await;
+        assert_eq!(reply.status, StatusCode::FORBIDDEN);
+        assert_eq!(reply.code(), "admin.forbidden");
+    }
+    let other = "/api/admin/domains/other.org/dns/check";
+    assert_eq!(env.get(other, &otto).await.status, StatusCode::OK);
+    assert_eq!(env.get(other, &dana).await.status, StatusCode::FORBIDDEN);
+    let anonymous = env.send("GET", CHECK, None, None).await;
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(anonymous.code(), "auth.required");
+    let unknown = "/api/admin/domains/nowhere.org/dns/check";
+    let reply = env.get(unknown, &root).await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    assert_eq!(reply.code(), "not_found");
+    // A domain admin learns nothing about domains that are not theirs.
+    assert_eq!(env.get(unknown, &dana).await.status, StatusCode::FORBIDDEN);
+
+    // DKIM keys: server admins only, even for the domain's own admin.
+    let keys = env.get(DKIM, &root).await;
+    assert_eq!(keys.status, StatusCode::OK);
+    let selector = keys.body[0]["selector"].as_str().unwrap().to_owned();
+    let one = format!("{DKIM}/{selector}");
+    let activate = format!("{one}/activate");
+    for cookie in [&dana, &otto, &ana] {
+        for reply in [
+            env.get(DKIM, cookie).await,
+            env.post(DKIM, json!({"algorithm": "rsa"}), cookie).await,
+            env.post(&activate, json!({"force": true}), cookie).await,
+            env.delete(&one, cookie).await,
+        ] {
+            assert_eq!(reply.status, StatusCode::FORBIDDEN);
+            assert_eq!(reply.code(), "admin.forbidden");
+        }
+    }
+    for (method, path, body) in [
+        ("GET", DKIM, None),
+        ("POST", DKIM, Some(json!({"algorithm": "rsa"}))),
+        ("POST", activate.as_str(), None),
+        ("DELETE", one.as_str(), None),
+    ] {
+        let reply = env.send(method, path, body, None).await;
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{method} {path}");
+        assert_eq!(reply.code(), "auth.required");
+    }
+    // Nothing above changed a key.
+    assert_eq!(env.get(DKIM, &root).await.body, keys.body);
+
+    // An unknown domain or selector is 404 for the server admin.
+    let nowhere = "/api/admin/domains/nowhere.org/dkim";
+    for reply in [
+        env.get(nowhere, &root).await,
+        env.post(nowhere, json!({"algorithm": "rsa"}), &root).await,
+        env.send(
+            "POST",
+            &format!("{nowhere}/{selector}/activate"),
+            None,
+            Some(&root),
+        )
+        .await,
+        env.delete(&format!("{nowhere}/{selector}"), &root).await,
+        env.send(
+            "POST",
+            &format!("{DKIM}/rsa-19700101/activate"),
+            None,
+            Some(&root),
+        )
+        .await,
+        env.delete(&format!("{DKIM}/rsa-19700101"), &root).await,
+    ] {
+        assert_eq!(reply.status, StatusCode::NOT_FOUND);
+        assert_eq!(reply.code(), "not_found");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dkim_keys_rotate_through_pending_active_and_retired() {
+    let env = env().await;
+    let root = env.login("root").await;
+    let dns_path = "/api/admin/domains/example.org/dns";
+    let states = |keys: &Value| -> Vec<(String, String)> {
+        let keys = keys.as_array().unwrap();
+        keys.iter()
+            .map(|k| {
+                (
+                    k["selector"].as_str().unwrap().to_owned(),
+                    k["state"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    };
+    let conflict = |reply: &Reply, code: &str| {
+        assert_eq!(reply.status, StatusCode::CONFLICT, "{:?}", reply.body);
+        assert_eq!(reply.code(), code);
+    };
+
+    // The first keys exist as soon as anyone asks, and sign at once.
+    let first = env.get(DKIM, &root).await;
+    assert_eq!(first.status, StatusCode::OK);
+    let keys = first.body.as_array().unwrap();
+    assert_eq!(keys.len(), 2);
+    let old = &keys[0];
+    assert_eq!(
+        (&old["algorithm"], &old["state"]),
+        (&json!("rsa"), &json!("active"))
+    );
+    assert_eq!(keys[1]["algorithm"], "ed25519");
+    assert_eq!(keys[1]["state"], "active");
+    assert_eq!(old["activatedAt"], old["createdAt"]);
+    let old_selector = old["selector"].as_str().unwrap().to_owned();
+    assert_eq!(
+        old["record"]["name"],
+        format!("{old_selector}._domainkey.example.org.")
+    );
+    assert_eq!(old["record"]["type"], "TXT");
+    assert_eq!(old["record"]["purpose"], "dkim");
+    assert_eq!(old["record"]["required"], true);
+    assert_eq!(keys[1]["record"]["required"], false);
+    let old_value = old["record"]["value"].as_str().unwrap();
+    assert!(old_value.starts_with("v=DKIM1; k=rsa; p="));
+    assert_eq!(old.as_object().unwrap().len(), 6, "{old}");
+
+    // A new key starts pending.
+    let created = env.post(DKIM, json!({"algorithm": "rsa"}), &root).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+    let new = &created.body;
+    assert_eq!(new["state"], "pending");
+    assert_eq!(new["algorithm"], "rsa");
+    assert!(new["activatedAt"].is_null());
+    assert_eq!(new["record"]["required"], false);
+    let selector = new["selector"].as_str().unwrap().to_owned();
+    assert_ne!(selector, old_selector);
+    assert!(selector.starts_with("rsa-"), "{selector}");
+    let name = new["record"]["name"].as_str().unwrap().to_owned();
+    assert_eq!(name, format!("{selector}._domainkey.example.org."));
+    let value = new["record"]["value"].as_str().unwrap().to_owned();
+    assert_ne!(value, old_value);
+
+    let again = env.post(DKIM, json!({"algorithm": "rsa"}), &root).await;
+    conflict(&again, "dkim.pending_exists");
+    let bad = env.post(DKIM, json!({"algorithm": "dsa"}), &root).await;
+    assert_eq!(bad.errors(), [pair("algorithm", "value.invalid")]);
+    let empty = env.post(DKIM, json!({}), &root).await;
+    assert_eq!(empty.errors(), [pair("algorithm", "value.required")]);
+
+    // Newest first.
+    let listed = env.get(DKIM, &root).await;
+    assert_eq!(listed.body.as_array().unwrap().len(), 3);
+    assert_eq!(listed.body[0], *new);
+
+    // The DNS list and the check show it after the signing keys, optional.
+    let records = env.get(dns_path, &root).await;
+    let records = records.body.as_array().unwrap();
+    assert_eq!(records.len(), 11);
+    assert_eq!(records[8]["name"], old["record"]["name"]);
+    assert_eq!(records[8]["required"], true);
+    assert_eq!(records[10], new["record"]);
+    let check = env.check(&root).await;
+    let pending = &check["records"][10];
+    assert_eq!(pending["name"], name.as_str());
+    assert_eq!(pending["required"], false);
+    assert_eq!(standing(pending), ("missing", None));
+
+    // It cannot sign before DNS shows it: not while the record is missing,
+    // holds another key, or cannot be looked up.
+    let activate = format!("{DKIM}/{selector}/activate");
+    let unpublished = env.send("POST", &activate, None, Some(&root)).await;
+    conflict(&unpublished, "dkim.not_published");
+    env.dns.set(&name, RecordKind::Txt, &[old_value]);
+    let other_key = env.post(&activate, json!({}), &root).await;
+    conflict(&other_key, "dkim.not_published");
+    let not_forced = env.post(&activate, json!({"force": false}), &root).await;
+    conflict(&not_forced, "dkim.not_published");
+    env.dns.fail(&name, RecordKind::Txt, DnsError::Timeout);
+    let no_dns = env.send("POST", &activate, None, Some(&root)).await;
+    conflict(&no_dns, "dkim.not_published");
+    let bad = env.post(&activate, json!({"force": "yes"}), &root).await;
+    assert_eq!(bad.errors(), [pair("force", "value.invalid")]);
+    assert_eq!(
+        states(&env.get(DKIM, &root).await.body)[0],
+        (selector.clone(), "pending".to_owned())
+    );
+
+    // Published: the check turns ok, and it can be activated without a body.
+    env.dns.set(&name, RecordKind::Txt, &[&value]);
+    let check = env.check(&root).await;
+    assert_eq!(standing(&check["records"][10]), ("ok", None));
+    let activated = env.send("POST", &activate, None, Some(&root)).await;
+    assert_eq!(activated.status, StatusCode::OK, "{:?}", activated.body);
+    assert_eq!(activated.body["selector"], selector.as_str());
+    assert_eq!(activated.body["state"], "active");
+    assert!(activated.body["activatedAt"].is_string());
+    assert_eq!(activated.body["record"]["required"], true);
+    assert_eq!(activated.body["record"]["value"], value.as_str());
+
+    // The key it replaces is retired, and leaves the DNS list.
+    let listed = env.get(DKIM, &root).await;
+    let now = states(&listed.body);
+    assert_eq!(now.len(), 3);
+    assert!(now.contains(&(selector.clone(), "active".to_owned())));
+    assert!(now.contains(&(old_selector.clone(), "retired".to_owned())));
+    let retired = listed.body.as_array().unwrap();
+    let retired = retired.iter().find(|k| k["state"] == "retired").unwrap();
+    assert_eq!(retired["record"]["required"], false);
+    assert_eq!(retired["activatedAt"], old["activatedAt"]);
+    let records = env.get(dns_path, &root).await;
+    let records = records.body.as_array().unwrap();
+    assert_eq!(records.len(), 10);
+    assert_eq!(records[8]["name"], name.as_str());
+    assert_eq!(records[8]["required"], true);
+    assert!(records.iter().all(|r| r["name"] != old["record"]["name"]));
+
+    // Outgoing mail is signed with the new key.
+    let signing = env.mail.dkim_dns_record("example.org").await.unwrap();
+    assert_eq!(signing.unwrap().0, selector);
+
+    // Neither an active nor a retired key can be activated.
+    let twice = env.post(&activate, json!({"force": true}), &root).await;
+    conflict(&twice, "dkim.not_pending");
+    let old_path = format!("{DKIM}/{old_selector}");
+    let back = env
+        .post(
+            &format!("{old_path}/activate"),
+            json!({"force": true}),
+            &root,
+        )
+        .await;
+    conflict(&back, "dkim.not_pending");
+
+    // The active key stays; the retired one can go, once.
+    let active = env.delete(&format!("{DKIM}/{selector}"), &root).await;
+    conflict(&active, "dkim.active");
+    let gone = env.delete(&old_path, &root).await;
+    assert_eq!(gone.status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        env.delete(&old_path, &root).await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(states(&env.get(DKIM, &root).await.body).len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dkim_keys_can_be_forced_active_and_dropped_while_pending() {
+    let env = env().await;
+    let root = env.login("root").await;
+    // Each algorithm has its own pending key.
+    let ed = env.post(DKIM, json!({"algorithm": "ed25519"}), &root).await;
+    assert_eq!(ed.status, StatusCode::CREATED, "{:?}", ed.body);
+    assert!(ed.body["selector"].as_str().unwrap().starts_with("ed-"));
+    assert!(
+        ed.body["record"]["value"]
+            .as_str()
+            .unwrap()
+            .starts_with("v=DKIM1; k=ed25519; p=")
+    );
+    let rsa = env.post(DKIM, json!({"algorithm": "rsa"}), &root).await;
+    assert_eq!(rsa.status, StatusCode::CREATED);
+    assert_eq!(env.get(DKIM, &root).await.body.as_array().unwrap().len(), 4);
+
+    // `force` skips DNS, which shows nothing here.
+    let selector = ed.body["selector"].as_str().unwrap();
+    let forced = env
+        .post(
+            &format!("{DKIM}/{selector}/activate"),
+            json!({"force": true}),
+            &root,
+        )
+        .await;
+    assert_eq!(forced.status, StatusCode::OK, "{:?}", forced.body);
+    assert_eq!(forced.body["state"], "active");
+    // Only RSA is required, also for the Ed25519 key that signs.
+    assert_eq!(forced.body["record"]["required"], false);
+    let keys = env.get(DKIM, &root).await;
+    let keys = keys.body.as_array().unwrap();
+    let state_of = |algorithm: &str, state: &str| {
+        keys.iter()
+            .filter(|k| k["algorithm"] == algorithm && k["state"] == state)
+            .count()
+    };
+    assert_eq!(state_of("ed25519", "active"), 1);
+    assert_eq!(state_of("ed25519", "retired"), 1);
+    assert_eq!(state_of("rsa", "active"), 1);
+    assert_eq!(state_of("rsa", "pending"), 1);
+
+    // A pending key can be dropped, which frees the slot for another.
+    let pending = format!("{DKIM}/{}", rsa.body["selector"].as_str().unwrap());
+    assert_eq!(
+        env.delete(&pending, &root).await.status,
+        StatusCode::NO_CONTENT
+    );
+    let again = env.post(DKIM, json!({"algorithm": "rsa"}), &root).await;
+    assert_eq!(again.status, StatusCode::CREATED);
+
+    // The keys go with the domain.
+    env.mail.create_domain("short.test").await.unwrap();
+    let short = "/api/admin/domains/short.test";
+    let key = env
+        .post(&format!("{short}/dkim"), json!({"algorithm": "rsa"}), &root)
+        .await;
+    assert_eq!(key.status, StatusCode::CREATED);
+    assert_eq!(
+        env.delete(short, &root).await.status,
+        StatusCode::NO_CONTENT
+    );
+    let gone = env.get(&format!("{short}/dkim"), &root).await;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND);
+    env.mail.create_domain("short.test").await.unwrap();
+    let fresh = env.get(&format!("{short}/dkim"), &root).await;
+    let fresh = fresh.body.as_array().unwrap();
+    assert_eq!(fresh.len(), 2);
+    assert!(fresh.iter().all(|k| k["state"] == "active"));
 }

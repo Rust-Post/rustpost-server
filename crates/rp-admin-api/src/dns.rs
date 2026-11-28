@@ -2,6 +2,7 @@
 //! the server.
 
 use crate::model::DnsRecord;
+use rp_mail::{DkimKeyInfo, DkimState};
 
 pub fn records(domain: &str, hostname: &str) -> Vec<DnsRecord> {
     let host = format!("{}.", hostname.trim_end_matches('.'));
@@ -55,19 +56,32 @@ pub fn records(domain: &str, hostname: &str) -> Vec<DnsRecord> {
     ]
 }
 
-/// The DKIM records for the domain's signing keys, as `(selector, TXT value)`
-/// pairs from `Mail::dkim_dns_records`. The RSA key is required; the Ed25519
-/// one only matters to verifiers that support it.
-pub fn dkim_records(domain: &str, keys: Vec<(String, String)>) -> Vec<DnsRecord> {
+/// The DKIM record of one key. Only the RSA key that signs is required:
+/// the Ed25519 one only matters to verifiers that support it, and a pending
+/// or retired key does not sign.
+pub fn dkim_record(domain: &str, key: &DkimKeyInfo) -> DnsRecord {
     let zone = format!("{}.", domain.trim_end_matches('.'));
-    keys.into_iter()
-        .map(|(selector, value)| DnsRecord {
-            kind: "TXT",
-            name: format!("{selector}._domainkey.{zone}"),
-            required: selector.starts_with("rsa-"),
-            value,
-            purpose: "dkim",
-        })
+    DnsRecord {
+        kind: "TXT",
+        name: format!("{}._domainkey.{zone}", key.selector),
+        value: key.dns_value.clone(),
+        purpose: "dkim",
+        required: key.state == DkimState::Active && key.algorithm == "rsa",
+    }
+}
+
+/// The DKIM records to publish: the keys that sign, RSA first, then the
+/// pending ones waiting to replace them. Retired keys are left out; their
+/// records only need to stay where they are.
+pub fn dkim_records(domain: &str, keys: &[DkimKeyInfo]) -> Vec<DnsRecord> {
+    let mut listed: Vec<_> = keys
+        .iter()
+        .filter(|key| key.state != DkimState::Retired)
+        .collect();
+    listed.sort_by_key(|key| (key.state != DkimState::Active, key.algorithm != "rsa"));
+    listed
+        .into_iter()
+        .map(|key| dkim_record(domain, key))
         .collect()
 }
 
@@ -100,24 +114,47 @@ mod tests {
         assert_eq!(required.len(), 3);
     }
 
+    fn key(selector: &str, algorithm: &'static str, state: DkimState) -> DkimKeyInfo {
+        DkimKeyInfo {
+            selector: selector.into(),
+            algorithm,
+            state,
+            created_at: 0,
+            activated_at: None,
+            dns_value: format!("v=DKIM1; k={algorithm}; p=AAAA"),
+        }
+    }
+
     #[test]
-    fn dkim_records_sit_under_domainkey_and_only_rsa_is_required() {
-        let records = dkim_records(
-            "example.org",
-            vec![
-                ("rsa-20261127".into(), "v=DKIM1; k=rsa; p=AAAA".into()),
-                ("ed-20261127".into(), "v=DKIM1; k=ed25519; p=BBBB".into()),
-            ],
+    fn dkim_records_sit_under_domainkey_and_only_the_signing_rsa_key_is_required() {
+        // Newest first, as the key list comes.
+        let keys = [
+            key("ed-20261201", "ed25519", DkimState::Pending),
+            key("rsa-20261201", "rsa", DkimState::Pending),
+            key("ed-20261127", "ed25519", DkimState::Active),
+            key("rsa-20261127", "rsa", DkimState::Active),
+            key("rsa-20260101", "rsa", DkimState::Retired),
+        ];
+        let records = dkim_records("example.org", &keys);
+        let lines: Vec<_> = records
+            .iter()
+            .map(|r| (r.name.as_str(), r.required))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                ("rsa-20261127._domainkey.example.org.", true),
+                ("ed-20261127._domainkey.example.org.", false),
+                ("rsa-20261201._domainkey.example.org.", false),
+                ("ed-20261201._domainkey.example.org.", false),
+            ]
         );
-        assert_eq!(records[0].name, "rsa-20261127._domainkey.example.org.");
         assert_eq!(records[0].value, "v=DKIM1; k=rsa; p=AAAA");
-        assert!(records[0].required);
-        assert_eq!(records[1].name, "ed-20261127._domainkey.example.org.");
-        assert!(!records[1].required);
         assert!(
             records
                 .iter()
                 .all(|r| r.purpose == "dkim" && r.kind == "TXT")
         );
+        assert!(!dkim_record("example.org", &keys[4]).required);
     }
 }

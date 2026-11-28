@@ -13,6 +13,7 @@ mod submit;
 
 pub use admin::{AdminError, AdminResult};
 pub use compose::{Identity, UPLOAD_TTL};
+pub use dkim::{DkimKeyInfo, DkimState};
 pub use limit::{MemoryRateLimiter, RateLimiter, Unlimited};
 pub use organize::MAX_MAILBOX_NAME;
 pub use queue::OutboundPolicy;
