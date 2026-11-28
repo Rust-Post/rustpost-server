@@ -55,4 +55,10 @@ unknown-git = "deny"
 
 [advisories]
 yanked = "deny"
-ignore = []
+ignore = [
+    # chrono is marked unmaintained; no vulnerability is reported. It comes in
+    # through imap-codec/imap-types (IMAP dates) and rrule/chrono-tz (only
+    # inside rp-ical's recurrence expansion, which computes in jiff). Drop this
+    # once those crates move off chrono or rp-ical gets its own expander.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained only; needed by imap-codec and rrule, no replacement yet" },
+]
