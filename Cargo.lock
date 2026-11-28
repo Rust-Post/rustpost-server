@@ -1901,6 +1901,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rp-antispam"
+version = "0.1.0"
+dependencies = [
+ "rp-mailauth",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "rp-blob"
 version = "0.1.0"
 dependencies = [
@@ -2108,6 +2117,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "rcgen",
+ "rp-antispam",
  "rp-blob",
  "rp-core",
  "rp-mail",
@@ -2243,6 +2253,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "rp-antispam",
  "rp-blob",
  "rp-core",
  "rp-http",

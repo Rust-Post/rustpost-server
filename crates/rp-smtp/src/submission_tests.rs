@@ -47,6 +47,14 @@ fn tls_pair() -> (TlsAcceptor, TlsConnector) {
 }
 
 async fn server_with(implicit_tls: bool, policy: OutboundPolicy) -> Server {
+    server_filtered(implicit_tls, policy, None).await
+}
+
+async fn server_filtered(
+    implicit_tls: bool,
+    policy: OutboundPolicy,
+    filter: Option<Arc<Filter>>,
+) -> Server {
     let dir = tempfile::tempdir().unwrap();
     let store = SqliteStore::open(&dir.path().join("t.db")).await.unwrap();
     let blobs = FsBlobStore::new(dir.path().join("blobs"));
@@ -64,6 +72,7 @@ async fn server_with(implicit_tls: bool, policy: OutboundPolicy) -> Server {
     let addr = listener.local_addr().unwrap();
     let mut config = Config::submission("mail.example.org", acceptor);
     config.implicit_tls = implicit_tls;
+    config.filter = filter;
     tokio::spawn(serve(listener, mail.clone(), config));
     Server {
         _dir: dir,
@@ -309,6 +318,39 @@ async fn repeated_login_failures_close_the_session() {
     assert!(reply.starts_with("535"), "{reply}");
     let reply = c.send("AUTH CRAM-MD5\r\n").await;
     assert!(reply.starts_with("504"), "{reply}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn submission_is_never_filtered() {
+    // A filter that would refuse this client at RCPT (it is blocklisted)
+    // and this message after DATA (its domain asks for rejection, and
+    // nothing here is signed yet).
+    let dns = rp_antispam::StaticDns::new()
+        .address("1.0.0.127.bl.test", "127.0.0.2".parse().unwrap())
+        .txt("example.org", "v=spf1 -all")
+        .txt("_dmarc.example.org", "v=DMARC1; p=reject");
+    let mut config = rp_antispam::Config::new("mail.example.org");
+    config.dnsbl = vec!["bl.test".into()];
+    let resolver = rp_antispam::Resolver::fixed(dns).unwrap();
+    let filter = Arc::new(Filter::new(config, resolver));
+    let server = server_filtered(true, OutboundPolicy::default(), Some(filter)).await;
+
+    let mut c = Client::connect(&server, true).await;
+    c.send("EHLO [127.0.0.1]\r\n").await;
+    assert!(c.login("ana@example.org").await.starts_with("235"));
+    c.send("MAIL FROM:<ana@example.org>\r\n").await;
+    let reply = c.send("RCPT TO:<bob@example.org>\r\n").await;
+    assert!(reply.starts_with("250"), "{reply}");
+    c.send("DATA\r\n").await;
+    let reply = c
+        .send("From: ana@example.org\r\nSubject: x\r\n\r\nhi\r\n.\r\n")
+        .await;
+    let id = queued_id(&reply);
+    let message = server.mail.queued_message(&id).await.unwrap().unwrap();
+    let raw = server.mail.queued_message_raw(&message).await.unwrap();
+    let raw = String::from_utf8(raw).unwrap();
+    assert!(!raw.contains("Authentication-Results"), "{raw}");
+    assert!(!raw.contains("X-Spam-Status"), "{raw}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

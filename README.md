@@ -11,12 +11,16 @@ limit and no license key.
 
 ## Status
 
-**Early development. Do not use it for real mail yet.** It cannot send mail to
-other servers, has no spam filter, and its storage format may still change.
+**Early development. Do not use it for real mail yet.** Its spam filter is a
+first version without content analysis, and its storage format may still
+change.
 
 What works today:
 
 - Inbound SMTP with STARTTLS, recipient checks and smuggling protection
+- Inbound protection, on by default: SPF, DKIM and DMARC verification with an
+  `Authentication-Results` header, optional DNS blocklists, and an
+  explainable score that sends suspicious mail to Junk
 - IMAP with TLS and STARTTLS: login, mailbox listing, fetch, flags, search on
   flags, APPEND and expunge
 - Storage on SQLite or PostgreSQL, with one change-tracking model shared by

@@ -1,7 +1,11 @@
-//! DKIM signing, wrapped so no other crate depends on `mail-auth`.
+//! DKIM signing and the verification of inbound mail, wrapped so no other
+//! crate depends on `mail-auth`.
 //!
 //! Keys are PKCS #8 DER documents. Generation and public-key encoding use
 //! `aws-lc-rs` directly; `mail-auth` only canonicalizes and signs.
+//! Verification (SPF, DKIM, DMARC, ARC) lives in [`verify`].
+
+pub mod verify;
 
 use aws_lc_rs::encoding::AsDer;
 use aws_lc_rs::rand::SystemRandom;

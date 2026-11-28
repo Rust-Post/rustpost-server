@@ -1,8 +1,10 @@
 //! Bootstrap configuration. Only what a node needs before it can reach the
 //! database belongs here; everything else moves to the store.
 
-use anyhow::Context;
+use anyhow::{Context, bail};
 use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Deserialize)]
@@ -22,6 +24,10 @@ pub struct Config {
     pub imap: ImapConfig,
     /// The webmail and its API. Absent means no web server.
     pub http: Option<HttpConfig>,
+    /// Sender verification and spam filtering of inbound mail. Absent
+    /// means on, with the defaults.
+    #[serde(default)]
+    pub antispam: AntispamConfig,
 }
 
 #[derive(Debug, Deserialize)]
@@ -145,6 +151,117 @@ pub struct HttpConfig {
     pub allow_insecure_http: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum DnsblAction {
+    #[default]
+    Reject,
+    Junk,
+}
+
+/// Checks on mail arriving on port 25. Submission is never filtered.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AntispamConfig {
+    /// Verify SPF, DKIM and DMARC, score messages and act on the result.
+    #[serde(default = "enabled")]
+    pub enabled: bool,
+    /// Score at which a message is delivered to Junk.
+    #[serde(default = "default_junk_threshold")]
+    pub junk_threshold: f64,
+    /// Score at which a message is refused.
+    #[serde(default = "default_reject_threshold")]
+    pub reject_threshold: f64,
+    /// Weights that differ from the built-in ones, by signal name.
+    #[serde(default)]
+    pub weights: BTreeMap<String, f64>,
+    /// DNS blocklist zones to look client addresses up in. Empty: none.
+    #[serde(default)]
+    pub dnsbl: Vec<String>,
+    /// What happens to a listed client: `reject` or `junk`.
+    #[serde(default)]
+    pub dnsbl_action: DnsblAction,
+    /// Name servers for these checks, as `ip` or `ip:port`, instead of the
+    /// system resolver.
+    #[serde(default)]
+    pub nameservers: Vec<String>,
+}
+
+fn default_junk_threshold() -> f64 {
+    rp_antispam::DEFAULT_JUNK_THRESHOLD
+}
+
+fn default_reject_threshold() -> f64 {
+    rp_antispam::DEFAULT_REJECT_THRESHOLD
+}
+
+impl Default for AntispamConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            junk_threshold: default_junk_threshold(),
+            reject_threshold: default_reject_threshold(),
+            weights: BTreeMap::new(),
+            dnsbl: Vec::new(),
+            dnsbl_action: DnsblAction::default(),
+            nameservers: Vec::new(),
+        }
+    }
+}
+
+impl AntispamConfig {
+    /// The filter settings, or what is wrong with the section.
+    pub fn filter(&self, hostname: &str) -> anyhow::Result<rp_antispam::Config> {
+        let mut filter = rp_antispam::Config::new(hostname);
+        let (junk, reject) = (self.junk_threshold, self.reject_threshold);
+        if !(junk.is_finite() && reject.is_finite() && junk > 0.0 && junk <= reject) {
+            bail!(
+                "[antispam] needs 0 < junk_threshold <= reject_threshold, \
+                 not {junk} and {reject}"
+            );
+        }
+        filter.scoring.junk_threshold = junk;
+        filter.scoring.reject_threshold = reject;
+        for (name, weight) in &self.weights {
+            let Some(signal) = rp_antispam::Signal::parse(name) else {
+                let known: Vec<&str> = rp_antispam::Signal::ALL.iter().map(|s| s.name()).collect();
+                bail!(
+                    "[antispam.weights] has no signal {name}; the signals are {}",
+                    known.join(", ")
+                );
+            };
+            if !weight.is_finite() || *weight < 0.0 {
+                bail!("[antispam.weights] {name} must not be negative");
+            }
+            filter.scoring.weights.set(signal, *weight);
+        }
+        for zone in &self.dnsbl {
+            let zone = zone.trim().trim_end_matches('.').to_ascii_lowercase();
+            if !rp_antispam::dnsbl::valid_zone(&zone) {
+                bail!("[antispam] dnsbl entry {zone:?} is not a DNS zone name");
+            }
+            filter.dnsbl.push(zone);
+        }
+        filter.dnsbl_action = match self.dnsbl_action {
+            DnsblAction::Reject => rp_antispam::DnsblAction::Reject,
+            DnsblAction::Junk => rp_antispam::DnsblAction::Junk,
+        };
+        Ok(filter)
+    }
+
+    /// The configured name servers; port 53 unless one is given.
+    pub fn nameservers(&self) -> anyhow::Result<Vec<SocketAddr>> {
+        self.nameservers
+            .iter()
+            .map(|server| {
+                let ip = server.parse::<IpAddr>().map(|ip| SocketAddr::new(ip, 53));
+                ip.or_else(|_| server.parse::<SocketAddr>())
+                    .with_context(|| format!("[antispam] nameservers entry {server:?}"))
+            })
+            .collect()
+    }
+}
+
 impl Config {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let text =
@@ -209,6 +326,83 @@ mod tests {
         assert_eq!(http.listen, "[::]:1443");
         assert_eq!(http.web_root.unwrap(), Path::new("/srv/webmail"));
         assert_eq!(http.admin_root.unwrap(), Path::new("/srv/admin"));
+    }
+
+    #[test]
+    fn antispam_is_on_by_default() {
+        for text in [SAMPLE, DOCKER] {
+            let config: Config = toml::from_str(text).unwrap();
+            let antispam = &config.antispam;
+            assert!(antispam.enabled);
+            assert_eq!(antispam.junk_threshold, 5.0);
+            assert_eq!(antispam.reject_threshold, 12.0);
+            assert!(antispam.dnsbl.is_empty());
+            assert_eq!(antispam.dnsbl_action, DnsblAction::Reject);
+            assert!(antispam.weights.is_empty());
+            assert!(antispam.nameservers().unwrap().is_empty());
+            assert!(antispam.filter(&config.hostname).is_ok());
+        }
+        // A file that never mentions the section gets the same.
+        let without = SAMPLE.split("[antispam]").next().unwrap();
+        assert_ne!(without, SAMPLE);
+        let config: Config = toml::from_str(without).unwrap();
+        assert!(config.antispam.enabled);
+        assert_eq!(config.antispam.junk_threshold, 5.0);
+        assert!(config.antispam.dnsbl.is_empty());
+    }
+
+    fn antispam(section: &str) -> AntispamConfig {
+        let without = SAMPLE.split("[antispam]").next().unwrap();
+        let config: Config = toml::from_str(&format!("{without}\n[antispam]\n{section}")).unwrap();
+        config.antispam
+    }
+
+    #[test]
+    fn antispam_settings_reach_the_filter() {
+        let section = antispam(
+            "junk_threshold = 4\nreject_threshold = 8.5\n\
+             dnsbl = [\"Zen.Example.org.\"]\ndnsbl_action = \"junk\"\n\
+             nameservers = [\"127.0.0.1\", \"[::1]:5353\"]\n\
+             [antispam.weights]\nNO_DKIM = 0\nHELO_IP = 3.5\n",
+        );
+        let filter = section.filter("mail.example.org").unwrap();
+        assert_eq!(filter.hostname, "mail.example.org");
+        assert_eq!(filter.scoring.junk_threshold, 4.0);
+        assert_eq!(filter.scoring.reject_threshold, 8.5);
+        assert_eq!(filter.dnsbl, ["zen.example.org"]);
+        assert_eq!(filter.dnsbl_action, rp_antispam::DnsblAction::Junk);
+        let weights = &filter.scoring.weights;
+        assert_eq!(weights.get(rp_antispam::Signal::NoDkim), 0.0);
+        assert_eq!(weights.get(rp_antispam::Signal::HeloIp), 3.5);
+        assert_eq!(weights.get(rp_antispam::Signal::SpfFail), 3.0);
+        let servers = section.nameservers().unwrap();
+        assert_eq!(servers[0], "127.0.0.1:53".parse().unwrap());
+        assert_eq!(servers[1], "[::1]:5353".parse().unwrap());
+
+        assert!(!antispam("enabled = false\n").enabled);
+    }
+
+    #[test]
+    fn antispam_mistakes_are_refused() {
+        for section in [
+            "junk_threshold = 9\nreject_threshold = 8\n",
+            "junk_threshold = 0\n",
+            "dnsbl = [\"not a zone\"]\n",
+            "[antispam.weights]\nBAYES = 1\n",
+            "[antispam.weights]\nNO_DKIM = -1\n",
+        ] {
+            assert!(antispam(section).filter("h").is_err(), "{section}");
+        }
+        assert!(
+            antispam("nameservers = [\"dns.example\"]\n")
+                .nameservers()
+                .is_err()
+        );
+        let without = SAMPLE.split("[antispam]").next().unwrap();
+        for section in ["dnsbl_action = \"drop\"\n", "threshold = 5\n"] {
+            let text = format!("{without}\n[antispam]\n{section}");
+            assert!(toml::from_str::<Config>(&text).is_err(), "{section}");
+        }
     }
 
     #[test]

@@ -34,3 +34,14 @@ tls_listen = "[::]:1993"
 listen = "[::]:1443"
 web_root = "/srv/webmail"
 admin_root = "/srv/admin"
+
+# SPF, DKIM and DMARC checks and spam scoring for mail arriving on port 25.
+# deploy/rustpost.example.toml explains every setting, including the weights.
+# The checks use the container's DNS resolver. Blocklists stay off unless
+# you list zones here and have a recursive resolver of your own to ask them.
+[antispam]
+enabled = true
+junk_threshold = 5.0
+reject_threshold = 12.0
+dnsbl = []
+dnsbl_action = "reject"

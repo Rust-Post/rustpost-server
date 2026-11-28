@@ -12,8 +12,6 @@ base64.workspace = true
 mail-auth.workspace = true
 rustls-pki-types.workspace = true
 thiserror.workspace = true
-
-[dev-dependencies]
 tokio.workspace = true
 
 [lints]

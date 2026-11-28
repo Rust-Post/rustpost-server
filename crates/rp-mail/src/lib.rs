@@ -248,6 +248,29 @@ impl Mail {
         self.append(account, inbox.id, raw, 0, None).await
     }
 
+    /// Delivers a message judged to be spam: into the mailbox with the
+    /// `junk` role, with the `$junk` keyword. The store keeps role
+    /// mailboxes from being deleted; should this one be missing all the
+    /// same, the message goes to the INBOX, still marked.
+    ///
+    /// The keyword is set in a second step. A crash in between leaves the
+    /// message in Junk without it, which is harmless.
+    pub async fn deliver_junk(&self, account: &Account, raw: Arc<Vec<u8>>) -> Result<Delivered> {
+        let mailboxes = self.store.mailboxes(account.id).await?;
+        let with_role = |role: &str| mailboxes.iter().find(|m| m.role.as_deref() == Some(role));
+        let target = with_role("junk")
+            .or_else(|| with_role("inbox"))
+            .ok_or(StoreError::NotFound("INBOX"))?;
+        let delivered = self.append(account, target.id, raw, 0, None).await?;
+        let change = EmailChange {
+            keywords: Some(keyword::split([keyword::JUNK])),
+            mailboxes: None,
+        };
+        self.update_email(account.id, delivered.email_id, change)
+            .await?;
+        Ok(delivered)
+    }
+
     /// Adds a message to a mailbox. The blob is durable before metadata
     /// commits, so a crash can leave an orphan blob but never a message that
     /// points at nothing.
@@ -452,5 +475,29 @@ mod tests {
         assert_eq!(mail.raw(org, &rows[0]).await.unwrap(), raw);
         let meta = mail.meta(account.id, &rows[0]).await.unwrap();
         assert_eq!(meta.envelope.subject.as_deref(), Some("Hola"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn junk_goes_to_the_junk_mailbox_with_the_keyword() {
+        let (_dir, mail) = mail().await;
+        let org = mail.create_org("o").await.unwrap();
+        mail.add_domain(org, "example.org").await.unwrap();
+        let account = mail
+            .create_user(org, "ana@example.org", "Ana", "x".into())
+            .await
+            .unwrap();
+        let raw = Arc::new(b"Subject: Spam\r\n\r\nBuy\r\n".to_vec());
+
+        let delivered = mail.deliver_junk(&account, raw).await.unwrap();
+        let inbox = mail.mailbox(account.id, "INBOX").await.unwrap().unwrap();
+        let junk = mail.mailbox(account.id, "Junk").await.unwrap().unwrap();
+        assert_eq!((inbox.total, junk.total, junk.unseen), (0, 1, 1));
+        let record = mail
+            .email(account.id, delivered.email_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.keywords, vec!["$junk"]);
+        assert_eq!(record.sys_flags, 0);
     }
 }

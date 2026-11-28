@@ -14,6 +14,9 @@ pub use rp_store::MAX_KEYWORDS;
 
 const MAX_LEN: usize = 255;
 
+/// The keyword mail clients use to mark spam (RFC 8621, section 4.1.1).
+pub const JUNK: &str = "$junk";
+
 pub const SYSTEM: [(&str, i64); 4] = [
     ("$seen", flags::SEEN),
     ("$answered", flags::ANSWERED),

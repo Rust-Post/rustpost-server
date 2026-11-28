@@ -11,6 +11,7 @@ publish = false
 
 [workspace.dependencies]
 rp-admin-api = { path = "crates/rp-admin-api" }
+rp-antispam = { path = "crates/rp-antispam" }
 rp-blob = { path = "crates/rp-blob" }
 rp-bus = { path = "crates/rp-bus" }
 rp-core = { path = "crates/rp-core" }
@@ -44,7 +45,7 @@ hyper-util = { version = "0.1", features = ["server-auto", "service", "tokio"] }
 percent-encoding = "2"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 imap-codec = { version = "=2.0.0-alpha.10", features = ["starttls", "ext_id", "ext_namespace"] }
-mail-auth = { version = "0.16", default-features = false, features = ["aws-lc-rs"] }
+mail-auth = { version = "0.16", default-features = false, features = ["arc", "aws-lc-rs"] }
 mail-parser = "1"
 base64 = "0.22"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "tls12", "std", "logging"] }

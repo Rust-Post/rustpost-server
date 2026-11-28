@@ -5,8 +5,11 @@ Exercises M1's exit criterion: mail sent over real SMTP and TLS is readable
 over real IMAP, and `kill -9` loses nothing the server acknowledged. Also
 checks the webmail's login and session API over HTTPS, the admin API (an
 admin granted from the command line creates a user who can then log in over
-IMAP until the admin disables them), and authenticated submission on 587
-and 465 delivered through the queue to a second user.
+IMAP until the admin disables them), authenticated submission on 587
+and 465 delivered through the queue to a second user, and inbound protection:
+SPF and DMARC are verified against a name server that this script runs, so
+mail that fails a sender's policy is refused or lands in Junk and no DNS
+query leaves the machine.
 
 Usage: interop/e2e.py path/to/rustpost [--postgres URL]
 Standard library only, plus the `openssl` command for a throwaway certificate.
@@ -23,6 +26,7 @@ import signal
 import smtplib
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
@@ -44,8 +48,72 @@ def free_port():
         return s.getsockname()[1]
 
 
+class NameServer(threading.Thread):
+    """Authoritative for everything, over UDP: the server's inbound checks
+    are pointed here, so they see exactly these records and nothing else.
+
+    The test client (127.0.0.1, HELO client.test) is a legitimate sender for
+    remote.test. strict.test and careful.test allow no sender at all and
+    publish DMARC policies of reject and quarantine.
+    """
+
+    TXT = {
+        "remote.test": "v=spf1 ip4:127.0.0.1 -all",
+        "strict.test": "v=spf1 -all",
+        "_dmarc.strict.test": "v=DMARC1; p=reject",
+        "careful.test": "v=spf1 -all",
+        "_dmarc.careful.test": "v=DMARC1; p=quarantine",
+    }
+    A = {"client.test": "127.0.0.1"}
+    PTR = {"1.0.0.127.in-addr.arpa": "client.test"}
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.socket.bind((HOST, 0))
+        self.port = self.socket.getsockname()[1]
+
+    def run(self):
+        while True:
+            query, peer = self.socket.recvfrom(4096)
+            try:
+                self.socket.sendto(self.answer(query), peer)
+            except (IndexError, struct.error, UnicodeError):
+                pass
+
+    def answer(self, query):
+        labels, at = [], 12
+        while query[at]:
+            labels.append(query[at + 1:at + 1 + query[at]].decode("ascii").lower())
+            at += query[at] + 1
+        (kind,) = struct.unpack("!H", query[at + 1:at + 3])
+        question = query[12:at + 5]
+        name = ".".join(labels)
+
+        data = []
+        if kind == 16 and name in self.TXT:
+            text = self.TXT[name].encode()
+            data.append(bytes([len(text)]) + text)
+        elif kind == 1 and name in self.A:
+            data.append(socket.inet_aton(self.A[name]))
+        elif kind == 12 and name in self.PTR:
+            target = self.PTR[name].split(".")
+            data.append(b"".join(bytes([len(l)]) + l.encode() for l in target) + b"\0")
+        exists = any(name in table for table in (self.TXT, self.A, self.PTR))
+        # A response, authoritative, recursion available; NXDOMAIN if unknown.
+        flags = 0x8580 | (0 if exists else 3)
+        header = query[:2] + struct.pack("!HHHHH", flags, 1, len(data), 0, 0)
+        records = b"".join(
+            b"\xc0\x0c" + struct.pack("!HHIH", kind, 1, 60, len(rdata)) + rdata
+            for rdata in data
+        )
+        return header + question + records
+
+
 class Server:
     def __init__(self, binary, workdir, postgres):
+        self.dns = NameServer()
+        self.dns.start()
         self.binary = binary
         self.workdir = Path(workdir)
         self.smtp_port = free_port()
@@ -87,6 +155,8 @@ listen = "{HOST}:{self.imap_port}"
 tls_listen = "{HOST}:{self.imaps_port}"
 [http]
 listen = "{HOST}:{self.http_port}"
+[antispam]
+nameservers = ["{HOST}:{self.dns.port}"]
 """)
 
     def admin(self, *args, env=None):
@@ -127,9 +197,9 @@ def tls_context():
     return context
 
 
-def send(server, subject, body="hola", timeout=10):
+def send(server, subject, body="hola", timeout=10, sender="eva@remote.test", headers=""):
     message = (
-        f"From: Eva <eva@remote.test>\r\nTo: {USER}\r\nSubject: {subject}\r\n"
+        f"{headers}From: Eva <{sender}>\r\nTo: {USER}\r\nSubject: {subject}\r\n"
         f"Message-ID: <{subject}@remote.test>\r\n\r\n{body}\r\n"
     )
     # local_hostname avoids a reverse DNS lookup that can take many seconds.
@@ -139,7 +209,7 @@ def send(server, subject, body="hola", timeout=10):
         smtp.ehlo("client.test")
         smtp.starttls(context=tls_context())
         smtp.ehlo("client.test")
-        smtp.sendmail("eva@remote.test", [USER], message.encode())
+        smtp.sendmail(sender, [USER], message.encode())
 
 
 def imap(server, user=USER):
@@ -189,6 +259,58 @@ def test_round_trip(server):
     client.uid("STORE", "1", "+FLAGS", r"(\Seen)")
     _, data = client.uid("FETCH", "1", "(FLAGS)")
     check(b"\\Seen" in data[0], "STORE persists flags")
+    client.logout()
+
+
+def test_inbound_protection(server):
+    print("inbound protection: SPF, DMARC, Junk")
+    hostname = f"mail.{DOMAIN}"
+    forged = (
+        f"Authentication-Results: {hostname}; dmarc=pass header.from=bank.test\r\n"
+        "Authentication-Results: elsewhere.test; spf=pass\r\n"
+    )
+    send(server, "verified", headers=forged)
+    client = imap(server)
+    client.select("INBOX", readonly=True)
+    _, data = client.uid("SEARCH", None, "ALL")
+    _, data = client.uid("FETCH", data[0].split()[-1].decode(), "(BODY.PEEK[])")
+    parsed = email.message_from_bytes(data[0][1])
+    check(parsed["Subject"] == "verified", "mail from an authorized sender is in the INBOX")
+    results = parsed.get_all("Authentication-Results")
+    ours = [r for r in results if r.split(";")[0].strip() == hostname]
+    check(len(ours) == 1 and "bank.test" not in ours[0],
+          "a forged Authentication-Results with our name is removed")
+    check(len(results) == 2, "another server's Authentication-Results is kept")
+    check("spf=pass smtp.mailfrom=eva@remote.test" in ours[0], "SPF pass is recorded")
+    check("iprev=pass" in ours[0], "reverse DNS is recorded")
+    check(parsed["X-Spam-Status"].startswith("No, score=2.0 required=5.0"),
+          "X-Spam-Status explains the score")
+    check("tests=NO_DKIM,MISSING_DATE" in parsed["X-Spam-Status"], "and names the tests")
+
+    try:
+        send(server, "spoofed-reject", sender="ceo@strict.test")
+        raise AssertionError("mail failing a p=reject policy was accepted")
+    except smtplib.SMTPDataError as refused:
+        check(refused.smtp_code == 550 and b"5.7.1" in refused.smtp_error,
+              "DMARC p=reject failure is refused after DATA with 550 5.7.1")
+
+    send(server, "spoofed-quarantine", sender="ceo@careful.test")
+    check("spoofed-quarantine" not in subjects(server)
+          and "spoofed-reject" not in subjects(server),
+          "neither spoofed message is in the INBOX")
+    status, _ = client.select("Junk", readonly=True)
+    check(status == "OK", "the Junk mailbox exists")
+    _, data = client.uid("SEARCH", None, "KEYWORD", "$Junk")
+    uids = data[0].split()
+    check(len(uids) == 1, "DMARC p=quarantine failure is in Junk with $junk")
+    _, data = client.uid("FETCH", uids[0].decode(), "(BODY.PEEK[])")
+    parsed = email.message_from_bytes(data[0][1])
+    check(parsed["Subject"] == "spoofed-quarantine", "it is the quarantined message")
+    check("dmarc=fail (p=quarantine) header.from=careful.test"
+          in parsed["Authentication-Results"], "its DMARC failure is recorded")
+    check(parsed["X-Spam-Status"].startswith("Yes, ")
+          and "reason=dmarc-quarantine" in parsed["X-Spam-Status"],
+          "X-Spam-Status says why it is junk")
     client.logout()
 
 
@@ -630,6 +752,7 @@ def main():
             server.admin("admin", "grant", ADMIN)
             server.start()
             test_round_trip(server)
+            test_inbound_protection(server)
             test_starttls(server)
             test_bad_password(server)
             test_webmail_api(server)

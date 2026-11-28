@@ -204,6 +204,30 @@ fn queue_config(config: &Config) -> anyhow::Result<rp_queue::Config> {
     Ok(queue)
 }
 
+/// The filter for port 25, unless `[antispam]` turns it off.
+fn inbound_filter(config: &Config) -> anyhow::Result<Option<Arc<rp_antispam::Filter>>> {
+    let antispam = &config.antispam;
+    if !antispam.enabled {
+        tracing::warn!("[antispam] is disabled: inbound mail is neither verified nor filtered");
+        return Ok(None);
+    }
+    let filter = antispam.filter(&config.hostname)?;
+    let servers = antispam.nameservers()?;
+    let resolver = if servers.is_empty() {
+        rp_antispam::Resolver::system()
+    } else {
+        rp_antispam::Resolver::with_nameservers(&servers)
+    }
+    .map_err(|error| anyhow::anyhow!("setting up DNS for [antispam]: {error}"))?;
+    tracing::info!(
+        junk_threshold = filter.scoring.junk_threshold,
+        reject_threshold = filter.scoring.reject_threshold,
+        dnsbl = ?filter.dnsbl,
+        "inbound filter enabled"
+    );
+    Ok(Some(Arc::new(rp_antispam::Filter::new(filter, resolver))))
+}
+
 fn create_parent(path: &Path) -> anyhow::Result<()> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
@@ -226,6 +250,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     let mut tasks = JoinSet::new();
     let mut smtp = rp_smtp::Config::new(config.hostname.clone());
     smtp.tls = tls.clone();
+    smtp.filter = inbound_filter(&config)?;
     let listener = TcpListener::bind(&config.smtp.listen)
         .await
         .with_context(|| format!("binding SMTP on {}", config.smtp.listen))?;

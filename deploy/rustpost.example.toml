@@ -61,3 +61,46 @@ tls_listen = "0.0.0.0:993"
 listen = "0.0.0.0:443"
 web_root = "/usr/share/rustpost/webmail"
 admin_root = "/usr/share/rustpost/admin"
+
+# Protection for mail arriving on port 25. Mail that logged-in users send
+# through submission is never filtered. Every message is checked against the
+# sender's SPF, DKIM and DMARC records and gets an Authentication-Results and
+# an X-Spam-Status header that say what was found. Then:
+#   - DMARC fails and the sender's domain publishes p=reject: refused (550).
+#   - DMARC fails and it publishes p=quarantine: delivered to Junk.
+#   - SPF hard fail and the domain has no DMARC record: delivered to Junk.
+#   - otherwise the score decides. Each signal that applies adds its weight;
+#     X-Spam-Status lists them by name.
+# DNS that does not answer never counts against a message: it is delivered.
+[antispam]
+enabled = true
+# Score at which a message goes to Junk, and at which it is refused.
+junk_threshold = 5.0
+reject_threshold = 12.0
+# DNS blocklists to look every client address up in, for example
+# ["zen.spamhaus.org"]. Empty by default: the large lists refuse queries
+# that come through public resolvers (8.8.8.8, 1.1.1.1, most cloud
+# defaults), so use one only with your own recursive resolver, and read the
+# list's terms of use first.
+dnsbl = []
+# What happens to a listed client: "reject" refuses its recipients (554),
+# "junk" accepts the mail and delivers it to Junk.
+dnsbl_action = "reject"
+# Name servers for these checks, instead of the system resolver. Useful to
+# point at a local recursive resolver such as Unbound.
+# nameservers = ["127.0.0.1"]
+
+# Signals and their default weights. Uncomment the table and a line to
+# change one; 0 turns a signal off.
+# [antispam.weights]
+# DMARC_FAIL = 3.0          # fails DMARC (whatever the domain's policy)
+# SPF_FAIL = 3.0            # SPF says the client may not send for the domain
+# SPF_SOFTFAIL = 1.5        # SPF says it probably may not
+# NO_DKIM = 1.0             # no DKIM signature that verifies
+# DNSBL_LISTED = 5.0        # client is on a blocklist (dnsbl_action = "junk")
+# MISSING_DATE = 1.0        # no Date header
+# MISSING_MESSAGE_ID = 1.0  # no Message-ID header
+# MISSING_FROM = 2.5        # no From header
+# NO_RDNS = 2.0             # client has no reverse DNS that points back to it
+# HELO_IP = 2.0             # client said HELO with an IP address
+# HELO_UNRESOLVED = 1.5     # client's HELO name has no address

@@ -4,15 +4,22 @@
 //! answers only once blob and metadata have both committed. Submission
 //! hands the message to [`Mail::submit`], which queues it durably before
 //! the 250; the queue then delivers local and remote recipients alike.
+//!
+//! Inbound mail passes through the [`rp_antispam::Filter`] when one is
+//! configured: the client address is looked up in blocklists before the
+//! first recipient is accepted, and the message is verified and scored
+//! after DATA, before the reply, so mail that is refused is refused to the
+//! sending server and never bounced later. Submission is never filtered.
 
 use anyhow::Context;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use rp_antispam::{Action, Checked, Client, DnsblAction, Filter, Reason};
 use rp_core::normalize_address;
 use rp_mail::{Account, Mail, MailError, SubmitEnvelope};
 use rp_net::Stream;
 use rp_smtp_wire::{AuthMechanism, Command, DataDecoder, DataEvent, ParseError, parse_command};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 use time::OffsetDateTime;
@@ -48,6 +55,9 @@ pub struct Config {
     pub max_connections: usize,
     pub idle_timeout: Duration,
     pub tls: Option<TlsAcceptor>,
+    /// Sender verification and spam filtering for inbound mail. `None`
+    /// accepts everything addressed to a local user.
+    pub filter: Option<Arc<Filter>>,
 }
 
 impl Config {
@@ -61,6 +71,7 @@ impl Config {
             max_connections: 512,
             idle_timeout: Duration::from_secs(300),
             tls: None,
+            filter: None,
         }
     }
 
@@ -127,6 +138,8 @@ struct Session {
     /// Submission: who logged in.
     account: Option<Account>,
     auth_failures: u32,
+    /// Inbound: the blocklist zone the client is in, once looked up.
+    listed: Option<Option<String>>,
 }
 
 enum Flow {
@@ -146,7 +159,23 @@ impl Session {
             envelope: None,
             account: None,
             auth_failures: 0,
+            listed: None,
         }
+    }
+
+    /// The client's address; an IPv4 client on an IPv6 socket as IPv4.
+    fn client_ip(&self) -> IpAddr {
+        self.peer.ip().to_canonical()
+    }
+
+    /// The blocklist zone this client is in. Looked up once per
+    /// connection, and only when a filter is configured.
+    async fn listed(&mut self) -> Option<String> {
+        let filter = self.config.filter.clone()?;
+        if self.listed.is_none() {
+            self.listed = Some(filter.listed(self.client_ip()).await);
+        }
+        self.listed.clone().flatten()
     }
 
     fn submission(&self) -> bool {
@@ -337,6 +366,17 @@ impl Session {
         if self.submission() {
             return self.submission_rcpt(to).await;
         }
+        if let Some(zone) = self.listed().await
+            && self
+                .config
+                .filter
+                .as_ref()
+                .is_some_and(|f| f.config().dnsbl_action == DnsblAction::Reject)
+        {
+            tracing::info!(peer = %self.peer, %zone, "refused blocklisted client");
+            let text = format!("554 5.7.1 client address is listed in {zone}");
+            return self.reply(&text).await;
+        }
         let address = normalize_address(&to);
         let local = match self.mail.is_local_domain(&address).await {
             Ok(local) => local,
@@ -414,11 +454,34 @@ impl Session {
         if self.submission() {
             return self.finish_submission(envelope, body).await;
         }
-        let raw = Arc::new(self.with_trace_headers(&envelope.from, body)?);
+        let (junk, added, body) = match self.config.filter.clone() {
+            Some(filter) => {
+                let checked = self.filtered(&filter, &envelope.from, &body).await;
+                if checked.verdict.action == Action::Reject {
+                    let text = match checked.verdict.reason {
+                        Some(Reason::DmarcReject) => format!(
+                            "550 5.7.1 rejected by the DMARC policy of {}",
+                            header_safe(&checked.verdict.auth.dmarc.domain)
+                        ),
+                        _ => "550 5.7.1 message refused as spam".to_owned(),
+                    };
+                    return self.reply(&text).await;
+                }
+                let junk = checked.verdict.action == Action::Junk;
+                (junk, checked.headers, checked.message)
+            }
+            None => (false, String::new(), body),
+        };
+        let raw = Arc::new(self.with_trace_headers(&envelope.from, &added, &body)?);
         for account in &envelope.recipients {
             // A retry after this may duplicate mail for earlier recipients.
             // That is the accepted cost of never losing a message.
-            if let Err(error) = self.mail.deliver(account, raw.clone()).await {
+            let delivered = if junk {
+                self.mail.deliver_junk(account, raw.clone()).await
+            } else {
+                self.mail.deliver(account, raw.clone()).await
+            };
+            if let Err(error) = delivered {
                 tracing::error!(%error, account = %account.id, "delivery failed");
                 return self.reply("451 4.3.0 temporary failure").await;
             }
@@ -427,12 +490,47 @@ impl Session {
             peer = %self.peer,
             recipients = envelope.recipients.len(),
             size = raw.len(),
+            junk,
             "message accepted"
         );
         self.reply("250 2.0.0 message accepted").await
     }
 
-    fn with_trace_headers(&mut self, from: &str, body: Vec<u8>) -> anyhow::Result<Vec<u8>> {
+    /// Runs the inbound filter and logs its verdict.
+    async fn filtered(&mut self, filter: &Filter, from: &str, body: &[u8]) -> Checked {
+        let listed = self.listed().await;
+        let helo = self.helo.clone().unwrap_or_default();
+        let client = Client {
+            ip: self.client_ip(),
+            helo: &helo,
+            mail_from: from,
+            listed: listed.as_deref(),
+        };
+        let checked = filter.check(&client, body).await;
+        let verdict = &checked.verdict;
+        tracing::info!(
+            peer = %self.peer,
+            from = %header_safe(from),
+            action = verdict.action.as_str(),
+            reason = verdict.reason.map(Reason::as_str),
+            score = verdict.score,
+            tests = %verdict.test_names(),
+            spf = verdict.auth.spf.result.as_str(),
+            dkim = verdict.auth.dkim_pass(),
+            dmarc = verdict.auth.dmarc.result.as_str(),
+            "inbound verdict"
+        );
+        checked
+    }
+
+    /// Puts the trace fields, then `added` (complete header fields of our
+    /// own), in front of the message.
+    fn with_trace_headers(
+        &mut self,
+        from: &str,
+        added: &str,
+        body: &[u8],
+    ) -> anyhow::Result<Vec<u8>> {
         let date = OffsetDateTime::now_utc().format(&Rfc2822)?;
         let protocol = if self.stream()?.is_tls() {
             "ESMTPS"
@@ -447,7 +545,8 @@ impl Session {
             self.config.hostname,
         )
         .into_bytes();
-        raw.extend_from_slice(&body);
+        raw.extend_from_slice(added.as_bytes());
+        raw.extend_from_slice(body);
         Ok(raw)
     }
 
@@ -731,6 +830,9 @@ fn header_safe(value: &str) -> String {
         .map(|c| if c.is_ascii_graphic() { c } else { '?' })
         .collect()
 }
+
+#[cfg(test)]
+mod filter_tests;
 
 #[cfg(test)]
 mod submission_tests;
