@@ -295,30 +295,17 @@ def test_outbox(bo_dav, bo_outbox, request):
 
 
 def share(server, schema, owner_cookie, owner_id, calendar_id, grantee_id, access):
-    """Through JMAP when the server has calendars there, else in the database."""
-    response, data = e2e.https(server, "GET", "/jmap/session", cookie=owner_cookie)
-    session = json.loads(data)
-    if "urn:ietf:params:jmap:calendars" in session.get("capabilities", {}):
-        rights = {"mayReadFreeBusy": True, "mayReadItems": True, "mayWriteAll": access == "write"}
-        result = e2e.jmap(server, owner_cookie, [["Calendar/set", {
-            "accountId": owner_id,
-            "update": {f"C{calendar_id}": {f"shareWith/P{grantee_id}": rights}},
-        }, "0"]])
-        check("updated" in json.dumps(result), f"share ({access}) through JMAP Calendar/set")
-        return "jmap"
-    db = e2e.Postgres(schema.url)
-    try:
-        db.execute(
-            f"SET search_path TO {schema.name}; "
-            f"INSERT INTO calendar_share (account_id, calendar_id, grantee_id, access, created_at) "
-            f"VALUES ('{owner_id}', {calendar_id}, '{grantee_id}', '{access}', 0) "
-            f"ON CONFLICT (account_id, calendar_id, grantee_id) DO UPDATE SET access = '{access}'; "
-            f"UPDATE calendar SET modseq = modseq WHERE account_id = '{owner_id}'"
-        )
-    finally:
-        db.close()
-    print(f"  (JMAP calendars not available yet: share ({access}) written to the database)")
-    return "sql"
+    """Shares a calendar the way the webmail does: JMAP Calendar/set."""
+    rights = {"mayReadFreeBusy": True, "mayReadItems": True, "mayWriteAll": access == "write"}
+    result = e2e.jmap_calendar(server, owner_cookie, [["Calendar/set", {
+        "accountId": owner_id,
+        "update": {f"C{calendar_id}": {f"shareWith/P{grantee_id}": rights}},
+    }, "0"]])
+    shared = (result[0][1].get("updated") or {}).get(f"C{calendar_id}") or {}
+    granted = (shared.get("shareWith") or {}).get(f"P{grantee_id}") or {}
+    check(granted.get("mayWriteAll") == (access == "write"),
+          f"share ({access}) through JMAP Calendar/set")
+    return "jmap"
 
 
 def test_sharing(server, schema, ana, bo, ana_home, ana_principal):
