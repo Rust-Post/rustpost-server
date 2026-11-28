@@ -14,6 +14,8 @@ mod objects;
 pub mod plan;
 pub mod sched;
 
+pub use calendars::valid_slug;
+pub use objects::valid_resource_name;
 pub use plan::{NoScheduling, ObjectChange, Plan, Planner};
 pub use rp_core::{AccountId, CalendarId, Seq};
 pub use rp_ical::freebusy::{Busy, Period};

@@ -2100,6 +2100,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "rp-dav"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "http-body-util",
+ "percent-encoding",
+ "rp-blob",
+ "rp-calendar",
+ "rp-core",
+ "rp-ical",
+ "rp-mail",
+ "rp-store",
+ "rp-store-postgres",
+ "tempfile",
+ "tokio",
+ "tower",
+ "tracing",
+]
+
+[[package]]
 name = "rp-http"
 version = "0.1.0"
 dependencies = [
