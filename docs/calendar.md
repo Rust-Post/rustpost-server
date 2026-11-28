@@ -152,7 +152,7 @@ happens after expansion.
 
 ### 2.3 Tables
 
-Migration `0008_calendar.sql` (work package A). Times are Unix seconds in
+Migration `0010_calendar.sql` (work package A). Times are Unix seconds in
 `BIGINT`, ids come from the account's change sequence, and every table starts
 with `account_id`, as the mail tables do. `account_id` is always the
 **owner**.
@@ -289,7 +289,7 @@ SELECT id, change_seq, 'default', 'Calendar', TRUE,
 FROM account;
 ```
 
-Migration `0009_calendar_imip.sql` (work package B):
+Migration `0011_calendar_imip.sql` (work package B):
 
 ```sql
 -- Delivered messages that carry a calendar part and wait for the iMIP
@@ -2201,7 +2201,7 @@ Three packages, built in parallel from this document.
 - `crates/rp-store/src/calendar.rs` (types and the `CalendarStore` trait)
   and `crates/rp-store-postgres/src/calendar.rs` (its implementation; SQL
   written directly for PostgreSQL, not through `define_sql_ops!`).
-- Migration **`0008_calendar.sql`** exactly as in section 2.3.
+- Migration **`0010_calendar.sql`** exactly as in section 2.3.
 - The `delete_account` and `create_account` changes (sections 2.3, 2.7).
 - In `rp-http`: mounting `rp-dav` at `/dav` and `/.well-known/caldav`,
   outside the CSRF layer; Basic authentication with the cache and limiter;
@@ -2265,7 +2265,7 @@ nothing until B lands.
 - `crates/rp-calendar/src/sched/`: the real `Planner`, iTIP generation,
   `apply` (section 6.4), the outbox worker, the iMIP inbox worker, trust
   evaluation, the email wording, `invite` and `act_on_invite`.
-- Migration **`0009_calendar_imip.sql`** (section 2.3) and the store
+- Migration **`0011_calendar_imip.sql`** (section 2.3) and the store
   methods for the two queues (claim, finish) in A's `CalendarStore` trait
   file, in a clearly separated block at the end of the trait and of the
   PostgreSQL implementation.
@@ -2352,7 +2352,7 @@ need a running server until integration.
 
 1. **A, first week**: `rp-ical` with the API of section 3.1, merged alone.
    B starts on it; nothing else depends on timing.
-2. **A**: migration 0008, store, `rp-calendar` core, `rp-dav`, with
+2. **A**: migration 0010, store, `rp-calendar` core, `rp-dav`, with
    `NoScheduling`. Merged when `interop/caldav.py` passes. CalDAV works
    for personal calendars and sharing; no invitations yet.
 3. **B**: JMAP methods (usable as soon as step 2 is in), then scheduling,
@@ -2363,10 +2363,10 @@ need a running server until integration.
 5. The cross-protocol model test and the manual client pass (below) close
    the feature.
 
-Migration numbers: **0008 is the next free number** (the directory ends at
-`0007_dkim_rotation.sql`). A uses 0008, B uses 0009. C has none. If the
-SQLite removal lands a migration first, both shift by one, keeping their
-order.
+Migration numbers: the tracking center takes 0008 and the antispam
+settings 0009, so A uses **0010** and B uses **0011**. C has none. Both are
+PostgreSQL-only: SQLite is removed before this work starts. If another
+migration lands first, both shift by one, keeping their order.
 
 ### 9.5 Real clients to try by hand
 
