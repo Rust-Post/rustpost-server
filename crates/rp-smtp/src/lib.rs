@@ -16,7 +16,10 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use rp_antispam::{Action, Checked, Client, Filter, Reason, Screening};
 use rp_core::normalize_address;
-use rp_mail::{Account, Mail, MailError, SubmitEnvelope};
+use rp_mail::trace::{
+    InboundOutcome, InboundTrace, TraceAuth, TraceClient, TraceTest, TraceVerdict,
+};
+use rp_mail::{Account, Mail, MailError, SubmitEnvelope, SubmitOrigin};
 use rp_net::Stream;
 use rp_smtp_wire::{AuthMechanism, Command, DataDecoder, DataEvent, ParseError, parse_command};
 use std::net::{IpAddr, SocketAddr};
@@ -124,6 +127,8 @@ struct Envelope {
     from: String,
     /// Inbound: the local accounts to deliver to.
     recipients: Vec<Account>,
+    /// Inbound: the address each of `recipients` was first named by.
+    addresses: Vec<String>,
     /// Submission: the addresses as given.
     rcpt_to: Vec<String>,
 }
@@ -188,6 +193,29 @@ impl Session {
 
     fn submission(&self) -> bool {
         self.config.mode == Mode::Submission
+    }
+
+    /// This session, for the message trace.
+    fn trace_client(&self) -> TraceClient {
+        TraceClient {
+            ip: self.client_ip(),
+            helo: self.helo.clone().unwrap_or_default(),
+            tls: self.stream.as_ref().is_some_and(Stream::is_tls),
+        }
+    }
+
+    /// Answers a recipient with a refusal and records it in the trace.
+    async fn refuse_recipient(&mut self, to: &str, reason: &str, text: &str) -> anyhow::Result<()> {
+        let from = self.envelope.as_ref().map(|e| e.from.clone());
+        self.mail.trace_refused_recipient(
+            &self.trace_client(),
+            from.as_deref().unwrap_or_default(),
+            to,
+            None,
+            reason,
+            text,
+        );
+        self.reply(text).await
     }
 
     fn stream(&mut self) -> anyhow::Result<&mut Stream> {
@@ -355,6 +383,7 @@ impl Session {
         self.envelope = Some(Envelope {
             from,
             recipients: Vec::new(),
+            addresses: Vec::new(),
             rcpt_to: Vec::new(),
         });
         self.reply("250 2.1.0 OK").await
@@ -374,9 +403,16 @@ impl Session {
         if self.submission() {
             return self.submission_rcpt(to).await;
         }
-        if let Some(text) = self.screening().await.and_then(|found| found.refusal()) {
+        if let Some(screening) = self.screening().await
+            && let Some(text) = screening.refusal()
+        {
             tracing::info!(peer = %self.peer, reply = %text, "refused client");
-            return self.reply(&text).await;
+            let reason = if screening.rule.is_some() {
+                "blocked"
+            } else {
+                "dnsbl"
+            };
+            return self.refuse_recipient(&to, reason, &text).await;
         }
         let address = normalize_address(&to);
         let local = match self.mail.is_local_domain(&address).await {
@@ -387,7 +423,9 @@ impl Session {
             }
         };
         if !local {
-            return self.reply("550 5.7.1 relaying denied").await;
+            return self
+                .refuse_recipient(&to, "relay_denied", "550 5.7.1 relaying denied")
+                .await;
         }
         match self.mail.lookup_recipient(&address).await {
             Ok(Some(account)) => {
@@ -395,11 +433,15 @@ impl Session {
                     // Two aliases of one account get one copy.
                     if !envelope.recipients.iter().any(|a| a.id == account.id) {
                         envelope.recipients.push(account);
+                        envelope.addresses.push(address);
                     }
                 }
                 self.reply("250 2.1.5 OK").await
             }
-            Ok(None) => self.reply("550 5.1.1 unknown recipient").await,
+            Ok(None) => {
+                self.refuse_recipient(&to, "unknown_recipient", "550 5.1.1 unknown recipient")
+                    .await
+            }
             Err(error) => {
                 tracing::error!(%error, "recipient lookup failed");
                 self.reply("451 4.3.0 temporary failure").await
@@ -455,33 +497,64 @@ impl Session {
         if self.submission() {
             return self.finish_submission(envelope, body).await;
         }
-        let (junk, added, body) = match self.filter() {
+        let client = self.trace_client();
+        let trace = |verdict, outcome| InboundTrace {
+            client: client.clone(),
+            sender: &envelope.from,
+            recipients: &envelope.addresses,
+            org: envelope.recipients.first().map(|a| a.org_id),
+            raw: &body,
+            verdict,
+            outcome,
+        };
+        let (junk, added, message, verdict) = match self.filter() {
             Some(filter) => {
                 let checked = self.filtered(&filter, &envelope.from, &body).await;
+                let verdict = trace_verdict(&filter, &checked.verdict);
                 if checked.verdict.action == Action::Reject {
-                    let text = match checked.verdict.reason {
-                        Some(Reason::DmarcReject) => format!(
-                            "550 5.7.1 rejected by the DMARC policy of {}",
-                            header_safe(&checked.verdict.auth.dmarc.domain)
+                    let (reason, text) = match checked.verdict.reason {
+                        Some(Reason::DmarcReject) => (
+                            "dmarc",
+                            format!(
+                                "550 5.7.1 rejected by the DMARC policy of {}",
+                                header_safe(&checked.verdict.auth.dmarc.domain)
+                            ),
                         ),
-                        Some(Reason::Blocked) => {
-                            "550 5.7.1 sender is blocked by this server".to_owned()
-                        }
-                        Some(Reason::Dnsbl) => format!(
-                            "550 5.7.1 sender is listed in {}",
-                            header_safe(checked.verdict.dnsbl.as_deref().unwrap_or("a blocklist"))
+                        Some(Reason::Blocked) => (
+                            "blocked",
+                            "550 5.7.1 sender is blocked by this server".to_owned(),
                         ),
-                        _ => "550 5.7.1 message refused as spam".to_owned(),
+                        Some(Reason::Dnsbl) => (
+                            "dnsbl",
+                            format!(
+                                "550 5.7.1 sender is listed in {}",
+                                header_safe(
+                                    checked.verdict.dnsbl.as_deref().unwrap_or("a blocklist")
+                                )
+                            ),
+                        ),
+                        _ => ("spam", "550 5.7.1 message refused as spam".to_owned()),
                     };
+                    let outcome = InboundOutcome::Rejected {
+                        reason,
+                        reply: text.clone(),
+                    };
+                    self.mail.trace_inbound(trace(Some(verdict), outcome));
                     return self.reply(&text).await;
                 }
                 let junk = checked.verdict.action == Action::Junk;
-                (junk, checked.headers, checked.message)
+                (junk, checked.headers, Some(checked.message), Some(verdict))
             }
-            None => (false, String::new(), body),
+            None => (false, String::new(), None, None),
         };
-        let raw = Arc::new(self.with_trace_headers(&envelope.from, &added, &body)?);
-        for account in &envelope.recipients {
+        let message = message.as_deref().unwrap_or(&body);
+        let raw = Arc::new(self.with_trace_headers(&envelope.from, &added, message)?);
+        let stored = |delivered, reply: &str| InboundOutcome::Stored {
+            junk,
+            delivered,
+            reply: reply.to_owned(),
+        };
+        for (done, account) in envelope.recipients.iter().enumerate() {
             // A retry after this may duplicate mail for earlier recipients.
             // That is the accepted cost of never losing a message.
             let delivered = if junk {
@@ -491,7 +564,9 @@ impl Session {
             };
             if let Err(error) = delivered {
                 tracing::error!(%error, account = %account.id, "delivery failed");
-                return self.reply("451 4.3.0 temporary failure").await;
+                let text = "451 4.3.0 temporary failure";
+                self.mail.trace_inbound(trace(verdict, stored(done, text)));
+                return self.reply(text).await;
             }
         }
         tracing::info!(
@@ -501,7 +576,10 @@ impl Session {
             junk,
             "message accepted"
         );
-        self.reply("250 2.0.0 message accepted").await
+        let text = "250 2.0.0 message accepted";
+        self.mail
+            .trace_inbound(trace(verdict, stored(envelope.recipients.len(), text)));
+        self.reply(text).await
     }
 
     /// Runs the inbound filter and logs its verdict.
@@ -747,7 +825,12 @@ impl Session {
             mail_from: envelope.from,
             rcpt_to: envelope.rcpt_to,
         };
-        match self.mail.submit(&account, submit, raw).await {
+        let origin = SubmitOrigin {
+            source: "smtp",
+            client: Some((self.client_ip(), self.helo.clone().unwrap_or_default())),
+            tls: self.stream()?.is_tls(),
+        };
+        match self.mail.submit_from(&account, submit, raw, origin).await {
             Ok(submitted) => {
                 tracing::info!(peer = %self.peer, login = %account.login, id = %submitted.id,
                     recipients = submitted.recipients, size, "message submitted");
@@ -816,6 +899,49 @@ impl Session {
     }
 }
 
+/// The filter's verdict in the shape the message trace keeps, with the
+/// weight each signal that fired had.
+fn trace_verdict(filter: &Filter, verdict: &rp_antispam::Verdict) -> TraceVerdict {
+    let weights = &filter.config().scoring.weights;
+    let auth = &verdict.auth;
+    TraceVerdict {
+        action: verdict.action.as_str().into(),
+        reason: verdict.reason.map(|reason| reason.as_str().into()),
+        score: verdict.score,
+        tests: verdict
+            .tests
+            .iter()
+            .map(|&signal| TraceTest {
+                name: signal.name().into(),
+                score: weights.get(signal),
+            })
+            .collect(),
+        spf: TraceAuth {
+            result: auth.spf.result.as_str().into(),
+            domain: auth.spf.domain.clone(),
+            selector: None,
+            policy: None,
+        },
+        dkim: auth
+            .dkim
+            .iter()
+            .map(|dkim| TraceAuth {
+                result: dkim.result.as_str().into(),
+                domain: dkim.domain.clone(),
+                selector: Some(dkim.selector.clone()),
+                policy: None,
+            })
+            .collect(),
+        dmarc: TraceAuth {
+            result: auth.dmarc.result.as_str().into(),
+            domain: auth.dmarc.domain.clone(),
+            selector: None,
+            policy: Some(auth.dmarc.policy.as_str().into()),
+        },
+        dnsbl: verdict.dnsbl.clone(),
+    }
+}
+
 /// Like [`header_safe`], keeping spaces, for reply text.
 fn header_safe_spaces(value: &str) -> String {
     value
@@ -844,6 +970,9 @@ mod filter_tests;
 
 #[cfg(test)]
 mod submission_tests;
+
+#[cfg(test)]
+mod trace_tests;
 
 #[cfg(test)]
 mod tests {

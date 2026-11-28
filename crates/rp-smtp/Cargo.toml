@@ -29,4 +29,5 @@ rp-blob.workspace = true
 rp-store.workspace = true
 rp-store-sqlite.workspace = true
 rustls.workspace = true
+serde_json.workspace = true
 tempfile.workspace = true

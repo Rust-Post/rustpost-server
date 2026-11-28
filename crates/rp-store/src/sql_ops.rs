@@ -3322,6 +3322,377 @@ macro_rules! define_sql_ops {
                 .map(submission_from)
                 .collect()
             }
+
+            // The message trace (tracking center). Numbers are written
+            // into the statements built here (they are integers, never
+            // text from a request); every string is a bind parameter.
+
+            const TRACE_COLUMNS: &str = "t.id, t.direction, t.occurred_at, t.status, t.sender, \
+                t.size, t.message_id, t.subject, t.source, t.client_ip, t.helo, t.tls, \
+                t.account, t.spam_score, t.verdict";
+
+            async fn insert_trace_event(
+                conn: &mut Conn,
+                trace_id: &str,
+                event: &rp_store::TraceEvent,
+            ) -> Result<()> {
+                sqlx::query(
+                    "INSERT INTO message_trace_event (id, trace_id, occurred_at, kind, rcpt, detail) \
+                     VALUES ($1, $2, $3, $4, $5, $6)",
+                )
+                .bind(uuid::Uuid::now_v7().simple().to_string())
+                .bind(trace_id)
+                .bind(event.at)
+                .bind(&event.kind)
+                .bind(&event.rcpt)
+                .bind(&event.detail)
+                .execute(&mut *conn)
+                .await
+                .map_err(map_err)?;
+                Ok(())
+            }
+
+            async fn insert_trace(conn: &mut Conn, trace: &rp_store::NewTrace) -> Result<()> {
+                let sender_domain = rp_core::domain_of(&trace.sender).unwrap_or_default();
+                let inserted = sqlx::query(
+                    "INSERT INTO message_trace (id, org_id, direction, occurred_at, status, sender, \
+                     sender_domain, size, message_id, subject, subject_lc, source, client_ip, helo, \
+                     tls, account, spam_score, verdict, updated_at) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, \
+                     $16, $17, $18, $4) ON CONFLICT (id) DO NOTHING",
+                )
+                .bind(&trace.id)
+                .bind(trace.org_id.map(|org| org.to_string()).unwrap_or_default())
+                .bind(&trace.direction)
+                .bind(trace.at)
+                .bind(&trace.status)
+                .bind(&trace.sender)
+                .bind(sender_domain)
+                .bind(trace.size.map(|size| size as i64))
+                .bind(&trace.message_id)
+                .bind(&trace.subject)
+                .bind(trace.subject.as_ref().map(|subject| subject.to_lowercase()))
+                .bind(&trace.source)
+                .bind(&trace.client_ip)
+                .bind(&trace.helo)
+                .bind(trace.tls.map(i64::from))
+                .bind(&trace.account)
+                .bind(trace.spam_score)
+                .bind(&trace.verdict)
+                .execute(&mut *conn)
+                .await
+                .map_err(map_err)?
+                .rows_affected();
+                if inserted == 0 {
+                    return Ok(());
+                }
+                for (position, rcpt) in trace.recipients.iter().enumerate() {
+                    sqlx::query(
+                        "INSERT INTO message_trace_rcpt (trace_id, position, rcpt, domain, \
+                         occurred_at, status, reply, next_attempt_at) \
+                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+                         ON CONFLICT (trace_id, rcpt) DO NOTHING",
+                    )
+                    .bind(&trace.id)
+                    .bind(position as i64)
+                    .bind(&rcpt.rcpt)
+                    .bind(rp_core::domain_of(&rcpt.rcpt).unwrap_or_default())
+                    .bind(trace.at)
+                    .bind(&rcpt.status)
+                    .bind(&rcpt.reply)
+                    .bind(rcpt.next_attempt_at)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(map_err)?;
+                }
+                for event in &trace.events {
+                    insert_trace_event(conn, &trace.id, event).await?;
+                }
+                Ok(())
+            }
+
+            async fn update_trace(conn: &mut Conn, update: &rp_store::TraceUpdate) -> Result<()> {
+                // Taking the trace's row lock first makes updates of its
+                // recipients run one at a time, so the state computed below
+                // is never based on a stale read.
+                let exists = sqlx::query("UPDATE message_trace SET updated_at = $1 WHERE id = $2")
+                    .bind(update.at)
+                    .bind(&update.trace_id)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(map_err)?
+                    .rows_affected();
+                if exists == 0 {
+                    return Ok(());
+                }
+                if let Some(rcpt) = &update.rcpt {
+                    sqlx::query(
+                        "UPDATE message_trace_rcpt SET status = $1, reply = $2, \
+                         next_attempt_at = $3 WHERE trace_id = $4 AND rcpt = $5",
+                    )
+                    .bind(&rcpt.status)
+                    .bind(&rcpt.reply)
+                    .bind(rcpt.next_attempt_at)
+                    .bind(&update.trace_id)
+                    .bind(&rcpt.rcpt)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(map_err)?;
+                    let states: Vec<String> = sqlx::query_scalar(
+                        "SELECT status FROM message_trace_rcpt WHERE trace_id = $1",
+                    )
+                    .bind(&update.trace_id)
+                    .fetch_all(&mut *conn)
+                    .await
+                    .map_err(map_err)?;
+                    let status = rp_store::outbound_status(states.iter().map(String::as_str));
+                    sqlx::query("UPDATE message_trace SET status = $1 WHERE id = $2")
+                        .bind(status)
+                        .bind(&update.trace_id)
+                        .execute(&mut *conn)
+                        .await
+                        .map_err(map_err)?;
+                }
+                for event in &update.events {
+                    insert_trace_event(conn, &update.trace_id, event).await?;
+                }
+                Ok(())
+            }
+
+            pub async fn write_traces(
+                conn: &mut Conn,
+                writes: Vec<rp_store::TraceWrite>,
+            ) -> Result<()> {
+                for write in &writes {
+                    match write {
+                        rp_store::TraceWrite::New(trace) => insert_trace(conn, trace).await?,
+                        rp_store::TraceWrite::Update(update) => update_trace(conn, update).await?,
+                    }
+                }
+                Ok(())
+            }
+
+            fn trace_summary_from(row: &$row) -> Result<rp_store::TraceSummary> {
+                Ok(rp_store::TraceSummary {
+                    id: row.try_get("id").map_err(map_err)?,
+                    direction: row.try_get("direction").map_err(map_err)?,
+                    at: row.try_get("occurred_at").map_err(map_err)?,
+                    status: row.try_get("status").map_err(map_err)?,
+                    sender: row.try_get("sender").map_err(map_err)?,
+                    recipients: Vec::new(),
+                    subject: row.try_get("subject").map_err(map_err)?,
+                    message_id: row.try_get("message_id").map_err(map_err)?,
+                    size: row
+                        .try_get::<Option<i64>, _>("size")
+                        .map_err(map_err)?
+                        .map(|size| size.max(0) as u64),
+                    spam_score: row.try_get("spam_score").map_err(map_err)?,
+                })
+            }
+
+            /// Fills in the recipients of every trace, in envelope order.
+            async fn fill_trace_recipients(
+                conn: &mut Conn,
+                traces: &mut [rp_store::TraceSummary],
+            ) -> Result<()> {
+                if traces.is_empty() {
+                    return Ok(());
+                }
+                let mut args = Args::default();
+                let ids: Vec<String> = traces.iter().map(|t| args.push(t.id.clone())).collect();
+                let sql = format!(
+                    "SELECT trace_id, rcpt, status, reply, next_attempt_at FROM message_trace_rcpt \
+                     WHERE trace_id IN ({}) ORDER BY trace_id, position",
+                    ids.join(", ")
+                );
+                for row in fetch_dynamic(conn, sql, &args).await? {
+                    let trace_id: String = row.try_get("trace_id").map_err(map_err)?;
+                    let rcpt = rp_store::TraceRcpt {
+                        rcpt: row.try_get("rcpt").map_err(map_err)?,
+                        status: row.try_get("status").map_err(map_err)?,
+                        reply: row.try_get("reply").map_err(map_err)?,
+                        next_attempt_at: row.try_get("next_attempt_at").map_err(map_err)?,
+                    };
+                    if let Some(trace) = traces.iter_mut().find(|t| t.id == trace_id) {
+                        trace.recipients.push(rcpt);
+                    }
+                }
+                Ok(())
+            }
+
+            pub async fn search_traces(
+                conn: &mut Conn,
+                query: rp_store::TraceQuery,
+            ) -> Result<rp_store::TracePage> {
+                let mut args = Args::default();
+                let mut conditions = Vec::new();
+                if let Some(domains) = &query.domains {
+                    if domains.is_empty() {
+                        conditions.push("1 = 0".to_owned());
+                    } else {
+                        let list = domains
+                            .iter()
+                            .map(|domain| args.push(normalize_address(domain)))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        conditions.push(format!(
+                            "(t.sender_domain IN ({list}) OR EXISTS (SELECT 1 FROM \
+                             message_trace_rcpt r WHERE r.trace_id = t.id AND r.domain IN ({list})))"
+                        ));
+                    }
+                }
+                if let Some(from) = query.from {
+                    conditions.push(format!("t.occurred_at >= {from}"));
+                }
+                if let Some(until) = query.until {
+                    conditions.push(format!("t.occurred_at < {until}"));
+                }
+                if let Some(sender) = query.sender.as_deref().filter(|s| !s.is_empty()) {
+                    let p = args.push(like_pattern(sender));
+                    conditions.push(format!("t.sender LIKE {p} ESCAPE '\\'"));
+                }
+                if let Some(recipient) = query.recipient.as_deref().filter(|s| !s.is_empty()) {
+                    let p = args.push(like_pattern(recipient));
+                    conditions.push(format!(
+                        "EXISTS (SELECT 1 FROM message_trace_rcpt r WHERE r.trace_id = t.id \
+                         AND r.rcpt LIKE {p} ESCAPE '\\')"
+                    ));
+                }
+                if let Some(subject) = query.subject.as_deref().filter(|s| !s.is_empty()) {
+                    let p = args.push(like_pattern(subject));
+                    conditions.push(format!("t.subject_lc LIKE {p} ESCAPE '\\'"));
+                }
+                if let Some(direction) = &query.direction {
+                    let p = args.push(direction.clone());
+                    conditions.push(format!("t.direction = {p}"));
+                }
+                if let Some(status) = &query.status {
+                    let p = args.push(status.clone());
+                    conditions.push(format!("t.status = {p}"));
+                }
+                if let Some(message_id) = &query.message_id {
+                    let p = args.push(message_id.clone());
+                    conditions.push(format!("t.message_id = {p}"));
+                }
+                if let Some((at, id)) = &query.after {
+                    let p = args.push(id.clone());
+                    conditions.push(format!(
+                        "(t.occurred_at < {at} OR (t.occurred_at = {at} AND t.id < {p}))"
+                    ));
+                }
+                let limit = query.limit.max(1) as usize;
+                let sql = format!(
+                    "SELECT {TRACE_COLUMNS} FROM message_trace t{} \
+                     ORDER BY t.occurred_at DESC, t.id DESC LIMIT {}",
+                    where_clause(&conditions),
+                    limit + 1
+                );
+                let rows = fetch_dynamic(conn, sql, &args).await?;
+                let more = rows.len() > limit;
+                let mut items = rows
+                    .iter()
+                    .take(limit)
+                    .map(trace_summary_from)
+                    .collect::<Result<Vec<_>>>()?;
+                fill_trace_recipients(conn, &mut items).await?;
+                let next = items
+                    .last()
+                    .filter(|_| more)
+                    .map(|last| (last.at, last.id.clone()));
+                Ok(rp_store::TracePage { items, next })
+            }
+
+            pub async fn load_trace(
+                conn: &mut Conn,
+                id: &str,
+            ) -> Result<Option<rp_store::Trace>> {
+                let sql = format!("SELECT {TRACE_COLUMNS} FROM message_trace t WHERE t.id = $1");
+                let Some(row) = sqlx::query(sqlx::AssertSqlSafe(sql))
+                    .bind(id)
+                    .fetch_optional(&mut *conn)
+                    .await
+                    .map_err(map_err)?
+                else {
+                    return Ok(None);
+                };
+                let mut summary = [trace_summary_from(&row)?];
+                fill_trace_recipients(conn, &mut summary).await?;
+                let [summary] = summary;
+                let events = sqlx::query(
+                    "SELECT occurred_at, kind, rcpt, detail FROM message_trace_event \
+                     WHERE trace_id = $1 ORDER BY id",
+                )
+                .bind(id)
+                .fetch_all(&mut *conn)
+                .await
+                .map_err(map_err)?
+                .iter()
+                .map(|row| {
+                    Ok(rp_store::TraceEvent {
+                        at: row.try_get("occurred_at").map_err(map_err)?,
+                        kind: row.try_get("kind").map_err(map_err)?,
+                        rcpt: row.try_get("rcpt").map_err(map_err)?,
+                        detail: row.try_get("detail").map_err(map_err)?,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+                Ok(Some(rp_store::Trace {
+                    summary,
+                    source: row.try_get("source").map_err(map_err)?,
+                    client_ip: row.try_get("client_ip").map_err(map_err)?,
+                    helo: row.try_get("helo").map_err(map_err)?,
+                    tls: row
+                        .try_get::<Option<i64>, _>("tls")
+                        .map_err(map_err)?
+                        .map(|tls| tls != 0),
+                    account: row.try_get("account").map_err(map_err)?,
+                    verdict: row.try_get("verdict").map_err(map_err)?,
+                    events,
+                }))
+            }
+
+            pub async fn purge_traces(conn: &mut Conn, before: i64, limit: u32) -> Result<u64> {
+                let oldest = format!(
+                    "SELECT id FROM message_trace WHERE occurred_at < {before} \
+                     ORDER BY occurred_at, id LIMIT {limit}"
+                );
+                for table in ["message_trace_event", "message_trace_rcpt"] {
+                    let statement = format!("DELETE FROM {table} WHERE trace_id IN ({oldest})");
+                    sqlx::query(sqlx::AssertSqlSafe(statement))
+                        .execute(&mut *conn)
+                        .await
+                        .map_err(map_err)?;
+                }
+                let statement = format!("DELETE FROM message_trace WHERE id IN ({oldest})");
+                Ok(sqlx::query(sqlx::AssertSqlSafe(statement))
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(map_err)?
+                    .rows_affected())
+            }
+
+            pub async fn claim_job(
+                conn: &mut Conn,
+                name: String,
+                owner: String,
+                now: i64,
+                until: i64,
+            ) -> Result<bool> {
+                let claimed = sqlx::query(
+                    "INSERT INTO job_lease (name, owner, expires_at) VALUES ($1, $2, $3) \
+                     ON CONFLICT (name) DO UPDATE SET owner = $2, expires_at = $3 \
+                     WHERE job_lease.expires_at <= $4 OR job_lease.owner = $2",
+                )
+                .bind(name)
+                .bind(owner)
+                .bind(until)
+                .bind(now)
+                .execute(&mut *conn)
+                .await
+                .map_err(map_err)?
+                .rows_affected();
+                Ok(claimed > 0)
+            }
         }
     };
 }

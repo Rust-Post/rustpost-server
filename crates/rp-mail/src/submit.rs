@@ -88,6 +88,18 @@ impl Mail {
         envelope: SubmitEnvelope,
         raw: Arc<Vec<u8>>,
     ) -> Result<Submitted> {
+        self.submit_from(account, envelope, raw, crate::SubmitOrigin::web())
+            .await
+    }
+
+    /// [`Mail::submit`], saying where the message came from for its trace.
+    pub async fn submit_from(
+        &self,
+        account: &Account,
+        envelope: SubmitEnvelope,
+        raw: Arc<Vec<u8>>,
+        origin: crate::SubmitOrigin,
+    ) -> Result<Submitted> {
         let refuse = |why: String| Err(MailError::Submission(why));
         if envelope.rcpt_to.is_empty() {
             return refuse("no recipients".into());
@@ -161,7 +173,8 @@ impl Mail {
         }
 
         let size = message.len() as u64;
-        let blob_hash = self.blobs.put(account.org_id, Arc::new(message)).await?;
+        let message = Arc::new(message);
+        let blob_hash = self.blobs.put(account.org_id, message.clone()).await?;
         let created_at = unix_now();
         let retry_for = i64::try_from(self.policy.retry_for.as_secs()).unwrap_or(i64::MAX);
         let id = uuid::Uuid::now_v7().simple().to_string();
@@ -173,12 +186,22 @@ impl Mail {
                 account_id: account.id,
                 blob_hash,
                 size,
-                mail_from: from,
+                mail_from: from.clone(),
                 created_at,
                 expires_at: created_at.saturating_add(retry_for),
-                recipients,
+                recipients: recipients.clone(),
             })
             .await?;
+        self.trace_submitted(
+            &id,
+            account.org_id,
+            &account.login,
+            &from,
+            &recipients,
+            &message,
+            created_at,
+            &origin,
+        );
         self.wakeup.notify_one();
         Ok(Submitted {
             id,

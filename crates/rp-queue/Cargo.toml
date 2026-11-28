@@ -28,6 +28,7 @@ rcgen.workspace = true
 rp-blob.workspace = true
 rp-net.workspace = true
 rp-store-sqlite.workspace = true
+serde_json.workspace = true
 tempfile.workspace = true
 
 [lints]

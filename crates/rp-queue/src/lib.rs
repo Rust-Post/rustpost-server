@@ -24,6 +24,7 @@ pub use tls::{OpportunisticForAll, TlsPolicy, TlsPolicySource, default_roots};
 
 use client::{Attempt, Security};
 use rp_core::{domain_of, normalize_address};
+use rp_mail::trace::{AttemptResult, AttemptTrace};
 use rp_mail::{DeliveryEvent, DeliveryResult, DeliveryUpdate, Mail, QueuedMessage, QueuedRcpt};
 use rustls::RootCertStore;
 use std::collections::HashMap;
@@ -134,6 +135,27 @@ struct Host {
 
 /// Above this many hosts, idle ones are forgotten.
 const PRUNE_HOSTS_AT: usize = 10_000;
+
+/// The server a transaction ran with, for the trace.
+struct Route {
+    host: String,
+    ip: IpAddr,
+    tls: client::TlsInfo,
+}
+
+impl Route {
+    fn describe(&self) -> String {
+        format!("via {}[{}], {}", self.host, self.ip, self.tls.describe())
+    }
+}
+
+/// How a delivery round went about its recipients.
+enum Via {
+    /// Mailboxes on this server.
+    Local,
+    /// Another server; `None` when no transaction ran with any.
+    Remote(Option<Route>),
+}
 
 /// Recipients of one message for one domain, under one lease.
 struct Job {
@@ -273,27 +295,26 @@ impl Queue {
                 tracing::error!(%error, message = %message.id, "queued message unreadable");
                 let outcome = Outcome::temporary("4.3.0", "queued message is unreadable");
                 let outcomes = vec![outcome; addresses.len()];
-                return self.settle(job, &message, &[], outcomes, "", now).await;
+                let via = Via::Remote(None);
+                return self.settle(job, &message, &[], outcomes, &via, now).await;
             }
         };
         let local = self.mail.is_local_domain(&addresses[0]).await?;
-        let (outcomes, note) = if local {
-            (
-                self.deliver_local(&message, &addresses, &raw).await,
-                String::new(),
-            )
+        let (outcomes, via) = if local {
+            let outcomes = self.deliver_local(&message, &addresses, &raw).await;
+            (outcomes, Via::Local)
         } else {
             let budget = self.config.lease.saturating_sub(Duration::from_secs(60));
             let attempt = self.deliver_remote(&message, &job.domain, &addresses, &raw, now);
             match timeout(budget.max(Duration::from_secs(1)), attempt).await {
-                Ok(done) => done,
+                Ok((outcomes, route)) => (outcomes, Via::Remote(route)),
                 Err(_) => {
                     let outcome = Outcome::temporary("4.4.7", "delivery attempt took too long");
-                    (vec![outcome; addresses.len()], String::new())
+                    (vec![outcome; addresses.len()], Via::Remote(None))
                 }
             }
         };
-        self.settle(job, &message, &raw, outcomes, &note, now).await
+        self.settle(job, &message, &raw, outcomes, &via, now).await
     }
 
     /// Records outcomes and sends the DSNs they call for. DSNs go out
@@ -305,10 +326,16 @@ impl Queue {
         message: &QueuedMessage,
         raw: &[u8],
         outcomes: Vec<Outcome>,
-        note: &str,
+        via: &Via,
         now: i64,
     ) -> anyhow::Result<()> {
         let now = now.max(unix_now());
+        let (local, route) = match via {
+            Via::Local => (true, None),
+            Via::Remote(route) => (false, route.as_ref()),
+        };
+        let note = route.map(Route::describe).unwrap_or_default();
+        let mut attempts = Vec::with_capacity(outcomes.len());
         let notice_at = message
             .created_at
             .saturating_add(secs(self.config.delay_notice_after));
@@ -374,6 +401,7 @@ impl Queue {
             } else {
                 format!("{} ({note})", outcome.detail)
             };
+            attempts.push((result, outcome));
             updates.push(DeliveryUpdate {
                 message_id: message.id.clone(),
                 rcpt: rcpt.rcpt.clone(),
@@ -384,20 +412,62 @@ impl Queue {
             });
         }
 
-        if !failed.is_empty() {
-            self.notify(message, raw, dsn::Kind::Failure, &failed, now)
-                .await?;
+        let mut notices = Vec::new();
+        if !failed.is_empty()
+            && self
+                .notify(message, raw, dsn::Kind::Failure, &failed, now)
+                .await?
+        {
+            notices.extend(failed.iter().map(|(rcpt, _)| (rcpt.as_str(), "failure")));
         }
-        if !delayed.is_empty() {
-            self.notify(message, raw, dsn::Kind::Delay, &delayed, now)
-                .await?;
+        if !delayed.is_empty()
+            && self
+                .notify(message, raw, dsn::Kind::Delay, &delayed, now)
+                .await?
+        {
+            notices.extend(delayed.iter().map(|(rcpt, _)| (rcpt.as_str(), "delay")));
         }
-        for update in updates {
+        for (update, (result, outcome)) in updates.into_iter().zip(&attempts) {
             let rcpt = update.rcpt.clone();
             if !self.mail.finish_delivery(&job.owner, update).await? {
                 tracing::warn!(message = %message.id, %rcpt,
                     "lease lost before the outcome was recorded; another attempt will follow");
+                continue;
             }
+            // The tracking center's record of the attempt, after its
+            // outcome committed. A server we had a session with is in
+            // `route`; one that only refused us is named by the outcome.
+            let result = match *result {
+                DeliveryResult::Delivered => AttemptResult::Delivered,
+                DeliveryResult::Failed => AttemptResult::Bounced,
+                DeliveryResult::Deferred { next_attempt_at } => {
+                    AttemptResult::Deferred { next_attempt_at }
+                }
+            };
+            self.mail.trace_attempt(AttemptTrace {
+                queue_id: &message.id,
+                rcpt: &rcpt,
+                at: now,
+                result,
+                local,
+                remote_host: route
+                    .map(|r| r.host.as_str())
+                    .or(outcome.remote_mta.as_deref()),
+                remote_ip: route.map(|r| r.ip),
+                tls: route.map(|r| {
+                    r.tls.version.clone().map(|version| {
+                        let verified = r.tls.verification.as_ref().map(Result::is_ok);
+                        (version, verified)
+                    })
+                }),
+                reply: &outcome.detail,
+            });
+        }
+        // After the attempts, so the timeline reads in the order things
+        // are understood: it failed, then the sender was told.
+        for (rcpt, notice) in notices {
+            self.mail
+                .trace_dsn(&message.id, rcpt, notice, &message.mail_from, now);
         }
         Ok(())
     }
@@ -411,15 +481,15 @@ impl Queue {
         kind: dsn::Kind,
         rcpts: &[(String, Outcome)],
         now: i64,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         if message.mail_from.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let sender = self.mail.lookup_recipient(&message.mail_from).await?;
         let Some(account) = sender.filter(|a| a.id == message.account_id) else {
             tracing::warn!(message = %message.id, from = %message.mail_from,
                 "sender no longer exists; dropping the DSN");
-            return Ok(());
+            return Ok(false);
         };
         let unique = uuid::Uuid::now_v7().simple().to_string();
         let report = dsn::Report {
@@ -453,7 +523,7 @@ impl Queue {
                 })
                 .await?;
         }
-        Ok(())
+        Ok(true)
     }
 
     async fn deliver_local(
@@ -578,8 +648,8 @@ impl Queue {
         rcpts: &[String],
         raw: &[u8],
         now: i64,
-    ) -> (Vec<Outcome>, String) {
-        let all = |outcome: Outcome| (vec![outcome; rcpts.len()], String::new());
+    ) -> (Vec<Outcome>, Option<Route>) {
+        let all = |outcome: Outcome| (vec![outcome; rcpts.len()], None);
         let bare = domain.trim_start_matches('[').trim_end_matches(']');
         if domain.starts_with('[') || bare.parse::<IpAddr>().is_ok() {
             let text = "address literals are not accepted as destinations";
@@ -654,8 +724,12 @@ impl Queue {
                     };
                     match client::deliver(attempt).await {
                         client::Delivery::Transaction { outcomes, tls } => {
-                            let note = format!("via {host}[{ip}], {}", tls.describe());
-                            return (outcomes, note);
+                            let route = Route {
+                                host: host.clone(),
+                                ip,
+                                tls,
+                            };
+                            return (outcomes, Some(route));
                         }
                         client::Delivery::HostFailed {
                             outcome,

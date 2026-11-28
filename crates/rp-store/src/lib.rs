@@ -10,6 +10,7 @@ mod antispam;
 mod compose;
 pub mod conformance;
 mod sql_ops;
+mod trace;
 
 pub use antispam::{
     AntispamBlocklistRecord, AntispamCodeRecord, AntispamHealthRecord, AntispamSeed,
@@ -17,6 +18,11 @@ pub use antispam::{
     CONFLICT_ANTISPAM_ZONE,
 };
 pub use compose::{IdentityRecord, NewSubmission, NewUpload, Submission, Upload};
+pub use trace::{
+    NewTrace, TRACE_BOUNCED, TRACE_DEFERRED, TRACE_DELIVERED, TRACE_INBOUND, TRACE_JUNK,
+    TRACE_OUTBOUND, TRACE_QUEUED, TRACE_REJECTED, Trace, TraceEvent, TracePage, TraceQuery,
+    TraceRcpt, TraceSummary, TraceUpdate, TraceWrite, outbound_status,
+};
 
 use async_trait::async_trait;
 use rp_core::{AccountId, BlobHash, EmailId, MailboxId, OrgId, Seq, Uid};
@@ -774,4 +780,21 @@ pub trait Store: Send + Sync + 'static {
     async fn submission(&self, account: AccountId, id: Seq) -> Result<Option<Submission>>;
     /// All of the account's submissions, oldest first.
     async fn submissions(&self, account: AccountId) -> Result<Vec<Submission>>;
+
+    // The message trace (tracking center). Only `rp-mail`'s trace writer
+    // calls `write_traces`.
+
+    /// Applies trace writes in order, in one transaction. A trace whose id
+    /// exists is not written again, and an update for a trace that does
+    /// not exist is skipped, so repeating a batch is harmless.
+    async fn write_traces(&self, writes: Vec<TraceWrite>) -> Result<()>;
+    async fn search_traces(&self, query: TraceQuery) -> Result<TracePage>;
+    async fn trace(&self, id: &str) -> Result<Option<Trace>>;
+    /// Deletes up to `limit` traces that began before `before`, oldest
+    /// first, with their recipients and events, and returns how many.
+    async fn purge_traces(&self, before: i64, limit: u32) -> Result<u64>;
+    /// Takes the lease of the scheduled job `name` for `owner` until
+    /// `until`, and says whether it did: only when nobody else holds an
+    /// unexpired lease. The holder may renew.
+    async fn claim_job(&self, name: &str, owner: &str, now: i64, until: i64) -> Result<bool>;
 }

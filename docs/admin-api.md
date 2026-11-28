@@ -494,7 +494,7 @@ belong to a kind are absent. Clients ignore kinds they do not know.
 | `received` | inbound | `clientIp`, `helo`, `tls` (bool) | the message came in from that host |
 | `filtered` | inbound | `action`, `score` | the filter decided; the details are in `verdict` |
 | `delivered` | inbound | `recipient`, `mailbox` (`inbox` \| `junk`) | stored in that folder |
-| `rejected` | inbound | `recipient` (null after DATA), `stage` (`rcpt` \| `data`), `reason`, `reply` | refused with `reply`. `reason`: `unknown_recipient`, `relay_denied`, `dnsbl` (stage `rcpt`), `spam`, `dmarc` (stage `data`) |
+| `rejected` | inbound | `recipient` (null after DATA), `stage` (`rcpt` \| `data`), `reason`, `reply` | refused with `reply`. `reason`: `unknown_recipient`, `relay_denied`, `dnsbl`, `blocked` (stage `rcpt`), `spam`, `dmarc`, `dnsbl`, `blocked` (stage `data`); `blocked` is the administrator's block list |
 | `deferred` | inbound | `recipient`, `reply` | we could not store it and answered 4xx |
 | `submitted` | outbound | `account`, `source`, `clientIp` (null for web), `tls` (bool) | a signed-in user handed it in |
 | `queued` | outbound | `queueId` | it is in the outbound queue |

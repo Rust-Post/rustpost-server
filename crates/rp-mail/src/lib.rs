@@ -11,6 +11,7 @@ mod limit;
 mod organize;
 mod queue;
 mod submit;
+pub mod trace;
 
 pub use admin::{AdminError, AdminResult};
 pub use compose::{Identity, UPLOAD_TTL};
@@ -24,6 +25,7 @@ pub use rp_store::{
 };
 pub use rp_store::{NewSubmission, Submission, Upload};
 pub use submit::{SubmitEnvelope, Submitted, valid_address};
+pub use trace::SubmitOrigin;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -108,6 +110,9 @@ pub struct Mail {
     bus: Arc<dyn Bus>,
     /// What the configuration file says about the inbound filter.
     antispam: Arc<antispam::Defaults>,
+    tracer: Arc<trace::Tracer>,
+    /// Whether the message trace is recorded.
+    tracing: bool,
 }
 
 impl Mail {
@@ -124,6 +129,8 @@ impl Mail {
             wakeup: Arc::new(tokio::sync::Notify::new()),
             bus,
             antispam: Arc::new(antispam::Defaults::default()),
+            tracer: Arc::new(trace::Tracer::new()),
+            tracing: true,
         }
     }
 

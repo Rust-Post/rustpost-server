@@ -715,6 +715,27 @@ impl Store for SqliteStore {
     async fn submissions(&self, account: AccountId) -> Result<Vec<rp_store::Submission>> {
         read!(self, |c| ops::submissions(c, account))
     }
+
+    async fn write_traces(&self, writes: Vec<rp_store::TraceWrite>) -> Result<()> {
+        write!(self, |c| ops::write_traces(c, writes))
+    }
+
+    async fn search_traces(&self, query: rp_store::TraceQuery) -> Result<rp_store::TracePage> {
+        read!(self, |c| ops::search_traces(c, query))
+    }
+
+    async fn trace(&self, id: &str) -> Result<Option<rp_store::Trace>> {
+        read!(self, |c| ops::load_trace(c, id))
+    }
+
+    async fn purge_traces(&self, before: i64, limit: u32) -> Result<u64> {
+        write!(self, |c| ops::purge_traces(c, before, limit))
+    }
+
+    async fn claim_job(&self, name: &str, owner: &str, now: i64, until: i64) -> Result<bool> {
+        let (name, owner) = (name.to_owned(), owner.to_owned());
+        write!(self, |c| ops::claim_job(c, name, owner, now, until))
+    }
 }
 
 #[cfg(test)]

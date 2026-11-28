@@ -113,6 +113,10 @@ where
     crate::antispam::conformance::blocklists_round_trip(make().await).await;
     crate::antispam::conformance::senders_are_unique_by_kind_and_value(make().await).await;
     deleting_an_account_drops_its_queued_mail(make().await).await;
+    traces_are_searched_newest_first(make().await).await;
+    trace_state_follows_its_recipients(make().await).await;
+    traces_are_purged_oldest_first(make().await).await;
+    job_lease_has_one_holder(make().await).await;
 }
 
 async fn lookups_ignore_case(store: Arc<dyn Store>) {
@@ -2554,4 +2558,404 @@ async fn deleting_an_account_drops_its_queued_mail(store: Arc<dyn Store>) {
         assert!(store.queued_recipients(id).await.unwrap().is_empty());
         assert!(store.delivery_events(id).await.unwrap().is_empty());
     }
+}
+
+fn trace_rcpt(rcpt: &str, status: &str) -> crate::TraceRcpt {
+    crate::TraceRcpt {
+        rcpt: rcpt.into(),
+        status: status.into(),
+        reply: None,
+        next_attempt_at: None,
+    }
+}
+
+fn trace_event(at: i64, kind: &str, rcpt: &str) -> crate::TraceEvent {
+    crate::TraceEvent {
+        at,
+        kind: kind.into(),
+        rcpt: rcpt.into(),
+        detail: "{}".into(),
+    }
+}
+
+fn new_trace(
+    direction: &str,
+    at: i64,
+    status: &str,
+    sender: &str,
+    rcpts: &[&str],
+) -> crate::NewTrace {
+    let rcpt_status = if direction == crate::TRACE_OUTBOUND {
+        crate::TRACE_QUEUED
+    } else {
+        status
+    };
+    crate::NewTrace {
+        id: uuid::Uuid::now_v7().simple().to_string(),
+        org_id: None,
+        direction: direction.into(),
+        at,
+        status: status.into(),
+        sender: sender.into(),
+        size: Some(1234),
+        message_id: None,
+        subject: None,
+        source: "smtp".into(),
+        client_ip: None,
+        helo: None,
+        tls: None,
+        account: None,
+        spam_score: None,
+        verdict: None,
+        recipients: rcpts.iter().map(|r| trace_rcpt(r, rcpt_status)).collect(),
+        events: vec![trace_event(at, "received", "")],
+    }
+}
+
+async fn traces_are_searched_newest_first(store: Arc<dyn Store>) {
+    use crate::{TRACE_DELIVERED, TRACE_INBOUND, TRACE_JUNK, TRACE_OUTBOUND, TRACE_QUEUED};
+    let (ours, theirs) = (unique_domain(), unique_domain());
+    let ana = format!("ana@{ours}");
+    let luis = format!("luis@{ours}");
+    let otto = format!("otto@{theirs}");
+
+    let mut first = new_trace(
+        TRACE_INBOUND,
+        1000,
+        TRACE_JUNK,
+        "eva@remote.test",
+        &[&ana, &otto],
+    );
+    first.subject = Some("Ofertas INCREÍBLES 100%".into());
+    first.message_id = Some("one@remote.test".into());
+    first.client_ip = Some("192.0.2.7".into());
+    first.helo = Some("mx.remote.test".into());
+    first.tls = Some(true);
+    first.spam_score = Some(6.5);
+    first.verdict = Some(r#"{"action":"junk"}"#.into());
+    let mut second = new_trace(TRACE_OUTBOUND, 2000, TRACE_QUEUED, &luis, &["x@far.test"]);
+    second.account = Some(luis.clone());
+    second.subject = Some("Informe".into());
+    let third = new_trace(
+        TRACE_INBOUND,
+        2000,
+        TRACE_DELIVERED,
+        "eva@remote.test",
+        &[&otto],
+    );
+    let fourth = new_trace(
+        TRACE_INBOUND,
+        3000,
+        TRACE_DELIVERED,
+        "bob@remote.test",
+        &[&luis],
+    );
+    let writes: Vec<_> = [&first, &second, &third, &fourth]
+        .into_iter()
+        .map(|t| crate::TraceWrite::New(Box::new(t.clone())))
+        .collect();
+    store.write_traces(writes.clone()).await.unwrap();
+    // Writing a batch again changes nothing.
+    store.write_traces(writes).await.unwrap();
+
+    let both = Some(vec![ours.clone(), theirs.clone()]);
+    let query = |domains: &Option<Vec<String>>| crate::TraceQuery {
+        domains: domains.clone(),
+        limit: 50,
+        ..Default::default()
+    };
+    let ids = |page: &crate::TracePage| page.items.iter().map(|t| t.id.clone()).collect::<Vec<_>>();
+
+    // Newest first; equal times fall back to the id, newest first too.
+    let all = store.search_traces(query(&both)).await.unwrap();
+    assert_eq!(
+        ids(&all),
+        [&fourth.id, &third.id, &second.id, &first.id].map(Clone::clone)
+    );
+    assert_eq!(all.next, None);
+    let found = &all.items[3];
+    assert_eq!(found.spam_score, Some(6.5));
+    assert_eq!(found.size, Some(1234));
+    assert_eq!(found.message_id.as_deref(), Some("one@remote.test"));
+    let rcpts: Vec<&str> = found.recipients.iter().map(|r| r.rcpt.as_str()).collect();
+    assert_eq!(rcpts, [ana.as_str(), otto.as_str()], "envelope order");
+
+    // A domain sees the mail it sent or received, and nothing else.
+    let mine = store
+        .search_traces(query(&Some(vec![ours.clone()])))
+        .await
+        .unwrap();
+    assert_eq!(
+        ids(&mine),
+        [&fourth.id, &second.id, &first.id].map(Clone::clone)
+    );
+    let nobody = store.search_traces(query(&Some(Vec::new()))).await.unwrap();
+    assert!(nobody.items.is_empty());
+
+    // Pages of two, following the cursor through traces of the same second.
+    let mut paged = Vec::new();
+    let mut after = None;
+    loop {
+        let page = store
+            .search_traces(crate::TraceQuery {
+                after: after.clone(),
+                limit: 2,
+                ..query(&both)
+            })
+            .await
+            .unwrap();
+        assert!(page.items.len() <= 2);
+        paged.extend(ids(&page));
+        match page.next {
+            Some(next) => after = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(paged, ids(&all));
+
+    let search = |change: fn(&mut crate::TraceQuery)| {
+        let mut q = query(&both);
+        change(&mut q);
+        let store = store.clone();
+        async move { store.search_traces(q).await.unwrap() }
+    };
+    let page = search(|q| (q.from, q.until) = (Some(2000), Some(3000))).await;
+    assert_eq!(ids(&page), [&third.id, &second.id].map(Clone::clone));
+    let page = search(|q| q.sender = Some("EVA@".into())).await;
+    assert_eq!(ids(&page), [&third.id, &first.id].map(Clone::clone));
+    let page = search(|q| q.recipient = Some("FAR.test".into())).await;
+    assert_eq!(ids(&page), [second.id.clone()]);
+    let page = search(|q| q.direction = Some("outbound".into())).await;
+    assert_eq!(ids(&page), [second.id.clone()]);
+    let page = search(|q| q.status = Some("junk".into())).await;
+    assert_eq!(ids(&page), [first.id.clone()]);
+    let page = search(|q| q.message_id = Some("one@remote.test".into())).await;
+    assert_eq!(ids(&page), [first.id.clone()]);
+    // Case-insensitive beyond ASCII, and LIKE wildcards are literal.
+    let page = search(|q| q.subject = Some("increíbles 100%".into())).await;
+    assert_eq!(ids(&page), [first.id.clone()]);
+    let page = search(|q| q.subject = Some("1_0%".into())).await;
+    assert!(page.items.is_empty());
+
+    let full = store.trace(&first.id).await.unwrap().unwrap();
+    assert_eq!(full.summary, all.items[3]);
+    assert_eq!(full.client_ip.as_deref(), Some("192.0.2.7"));
+    assert_eq!(full.helo.as_deref(), Some("mx.remote.test"));
+    assert_eq!(full.tls, Some(true));
+    assert_eq!(full.verdict.as_deref(), Some(r#"{"action":"junk"}"#));
+    assert_eq!(full.events, first.events);
+    let sent = store.trace(&second.id).await.unwrap().unwrap();
+    assert_eq!(sent.account.as_deref(), Some(luis.as_str()));
+    assert_eq!(sent.tls, None);
+    assert_eq!(store.trace("0000").await.unwrap(), None);
+}
+
+async fn trace_state_follows_its_recipients(store: Arc<dyn Store>) {
+    use crate::{TRACE_BOUNCED, TRACE_DEFERRED, TRACE_DELIVERED, TRACE_OUTBOUND, TRACE_QUEUED};
+    let domain = unique_domain();
+    let sender = format!("ana@{domain}");
+    let trace = new_trace(
+        TRACE_OUTBOUND,
+        1000,
+        TRACE_QUEUED,
+        &sender,
+        &["a@far.test", "b@far.test"],
+    );
+    store
+        .write_traces(vec![crate::TraceWrite::New(Box::new(trace.clone()))])
+        .await
+        .unwrap();
+
+    let update = |rcpt: &str, status: &str, reply: &str, next: Option<i64>, at: i64| {
+        crate::TraceWrite::Update(crate::TraceUpdate {
+            trace_id: trace.id.clone(),
+            at,
+            rcpt: Some(crate::TraceRcpt {
+                rcpt: rcpt.into(),
+                status: status.into(),
+                reply: Some(reply.into()),
+                next_attempt_at: next,
+            }),
+            events: vec![trace_event(at, "attempt", rcpt)],
+        })
+    };
+    let status = || {
+        let store = store.clone();
+        let id = trace.id.clone();
+        async move { store.trace(&id).await.unwrap().unwrap() }
+    };
+
+    store
+        .write_traces(vec![update(
+            "a@far.test",
+            TRACE_DELIVERED,
+            "250 ok",
+            None,
+            1001,
+        )])
+        .await
+        .unwrap();
+    assert_eq!(status().await.summary.status, TRACE_QUEUED);
+    store
+        .write_traces(vec![update(
+            "b@far.test",
+            TRACE_DEFERRED,
+            "451 later",
+            Some(2000),
+            1002,
+        )])
+        .await
+        .unwrap();
+    let now = status().await;
+    assert_eq!(now.summary.status, TRACE_DEFERRED);
+    assert_eq!(
+        now.summary.recipients[1].reply.as_deref(),
+        Some("451 later")
+    );
+    assert_eq!(now.summary.recipients[1].next_attempt_at, Some(2000));
+    // Two updates in one batch, plus one for a trace that does not exist.
+    let ghost = crate::TraceWrite::Update(crate::TraceUpdate {
+        trace_id: uuid::Uuid::now_v7().simple().to_string(),
+        at: 1003,
+        rcpt: Some(trace_rcpt("a@far.test", TRACE_BOUNCED)),
+        events: vec![trace_event(1003, "attempt", "a@far.test")],
+    });
+    let notice = crate::TraceWrite::Update(crate::TraceUpdate {
+        trace_id: trace.id.clone(),
+        at: 1003,
+        rcpt: None,
+        events: vec![trace_event(1003, "dsn", "b@far.test")],
+    });
+    store
+        .write_traces(vec![
+            ghost,
+            update("b@far.test", TRACE_BOUNCED, "550 no", None, 1003),
+            notice,
+        ])
+        .await
+        .unwrap();
+    let done = status().await;
+    assert_eq!(done.summary.status, TRACE_BOUNCED);
+    assert_eq!(done.summary.recipients[1].next_attempt_at, None);
+    let kinds: Vec<(&str, &str)> = done
+        .events
+        .iter()
+        .map(|e| (e.kind.as_str(), e.rcpt.as_str()))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            ("received", ""),
+            ("attempt", "a@far.test"),
+            ("attempt", "b@far.test"),
+            ("attempt", "b@far.test"),
+            ("dsn", "b@far.test"),
+        ],
+        "events come back in the order they were written"
+    );
+    let found = store
+        .search_traces(crate::TraceQuery {
+            domains: Some(vec![domain]),
+            status: Some(TRACE_BOUNCED.into()),
+            limit: 10,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(found.items.len(), 1);
+}
+
+async fn traces_are_purged_oldest_first(store: Arc<dyn Store>) {
+    use crate::{TRACE_DELIVERED, TRACE_INBOUND};
+    let domain = unique_domain();
+    let rcpt = format!("ana@{domain}");
+    // Far in the past, so only these traces are older than the cutoff even
+    // on a database that other checks have written to.
+    let traces: Vec<_> = [-5000, -4000, -3000, 9_000_000_000]
+        .into_iter()
+        .map(|at| {
+            new_trace(
+                TRACE_INBOUND,
+                at,
+                TRACE_DELIVERED,
+                "eva@remote.test",
+                &[&rcpt],
+            )
+        })
+        .collect();
+    store
+        .write_traces(
+            traces
+                .iter()
+                .map(|t| crate::TraceWrite::New(Box::new(t.clone())))
+                .collect(),
+        )
+        .await
+        .unwrap();
+    let left = || {
+        let store = store.clone();
+        let domain = domain.clone();
+        async move {
+            let page = store
+                .search_traces(crate::TraceQuery {
+                    domains: Some(vec![domain]),
+                    limit: 10,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            page.items.iter().map(|t| t.at).collect::<Vec<_>>()
+        }
+    };
+
+    assert_eq!(store.purge_traces(-2000, 2).await.unwrap(), 2);
+    assert_eq!(left().await, [9_000_000_000, -3000]);
+    assert_eq!(store.trace(&traces[0].id).await.unwrap(), None);
+    assert_eq!(store.purge_traces(-2000, 2).await.unwrap(), 1);
+    assert_eq!(store.purge_traces(-2000, 2).await.unwrap(), 0);
+    assert_eq!(left().await, [9_000_000_000]);
+    // An event that arrives for a purged trace does not come back as an
+    // orphan row.
+    store
+        .write_traces(vec![crate::TraceWrite::Update(crate::TraceUpdate {
+            trace_id: traces[0].id.clone(),
+            at: 1,
+            rcpt: None,
+            events: vec![trace_event(1, "attempt", &rcpt)],
+        })])
+        .await
+        .unwrap();
+    assert_eq!(store.trace(&traces[0].id).await.unwrap(), None);
+    let kept = store.trace(&traces[3].id).await.unwrap().unwrap();
+    assert_eq!(kept.events.len(), 1);
+    assert_eq!(kept.summary.recipients.len(), 1);
+}
+
+async fn job_lease_has_one_holder(store: Arc<dyn Store>) {
+    let job = format!("job-{}", uuid::Uuid::now_v7().simple());
+    assert!(store.claim_job(&job, "node-a", 100, 200).await.unwrap());
+    assert!(!store.claim_job(&job, "node-b", 150, 250).await.unwrap());
+    // The holder renews; the other node gets it once the lease ran out.
+    assert!(store.claim_job(&job, "node-a", 150, 300).await.unwrap());
+    assert!(!store.claim_job(&job, "node-b", 250, 350).await.unwrap());
+    assert!(store.claim_job(&job, "node-b", 300, 400).await.unwrap());
+    assert!(!store.claim_job(&job, "node-a", 300, 400).await.unwrap());
+
+    // Of many nodes asking at once, exactly one gets a free lease.
+    let job = format!("job-{}", uuid::Uuid::now_v7().simple());
+    let mut asking = Vec::new();
+    for node in 0..8 {
+        let (store, job) = (store.clone(), job.clone());
+        asking.push(tokio::spawn(async move {
+            store
+                .claim_job(&job, &format!("node-{node}"), 100, 200)
+                .await
+                .unwrap()
+        }));
+    }
+    let mut winners = 0;
+    for task in asking {
+        winners += usize::from(task.await.unwrap());
+    }
+    assert_eq!(winners, 1);
 }
