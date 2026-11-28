@@ -42,6 +42,14 @@ pub enum Body {
         text: String,
     },
     Attachment(Attachment),
+    /// An iCalendar object as a `text/calendar` part with a `method`
+    /// parameter (RFC 6047 §2.4), such as the alternative of an iMIP
+    /// invitation. `text` is iCalendar with CRLF line endings, sent as it
+    /// is in base64; `method` is the object's `METHOD`.
+    Calendar {
+        method: String,
+        text: String,
+    },
     Multipart {
         subtype: &'static str,
         parts: Vec<Body>,
@@ -541,6 +549,28 @@ fn write_attachment(out: &mut Vec<u8>, part: &Attachment) {
     }
 }
 
+fn write_calendar(out: &mut Vec<u8>, method: &str, text: &str) {
+    // Only token characters can stand unquoted in the parameter.
+    let method: String = method
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .collect::<String>()
+        .to_ascii_uppercase();
+    let method = if method.is_empty() {
+        "PUBLISH"
+    } else {
+        &method
+    };
+    out.extend_from_slice(
+        format!(
+            "Content-Type: text/calendar; charset=utf-8; method={method}\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    out.extend_from_slice(base64_lines(text.as_bytes()).as_bytes());
+}
+
 /// `value;` `param;` ... `param`: every token but the last ends in `;`.
 fn trim_semicolon(tokens: &mut [String]) {
     let count = tokens.len();
@@ -560,6 +590,7 @@ fn write_body(out: &mut Vec<u8>, body: &Body, seed: &str, counter: &mut u32) {
     match body {
         Body::Text { html, text } => write_text(out, *html, text),
         Body::Attachment(part) => write_attachment(out, part),
+        Body::Calendar { method, text } => write_calendar(out, method, text),
         Body::Multipart { subtype, parts } => {
             *counter += 1;
             // `=_` cannot occur in quoted-printable or base64 text.
@@ -866,5 +897,80 @@ mod tests {
         );
         assert_eq!(parse_rfc3339("yesterday"), None);
         assert_eq!(parse_rfc3339("2026-13-06T09:00:00Z"), None);
+    }
+
+    const ITIP: &str = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\n\
+        PRODID:-//RustPost//Calendar//EN\r\nBEGIN:VEVENT\r\nUID:abc\r\n\
+        SUMMARY:Planificaci\u{f3}n\\, semanal\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+
+    #[test]
+    fn calendar_parts_carry_the_method_and_the_exact_text() {
+        let invitation = Body::Multipart {
+            subtype: "mixed",
+            parts: vec![
+                Body::Multipart {
+                    subtype: "alternative",
+                    parts: vec![
+                        Body::Text {
+                            html: false,
+                            text: "Invitation".into(),
+                        },
+                        Body::Text {
+                            html: true,
+                            text: "<p>Invitation</p>".into(),
+                        },
+                        Body::Calendar {
+                            method: "REQUEST".into(),
+                            text: ITIP.into(),
+                        },
+                    ],
+                },
+                Body::Attachment(Attachment {
+                    media_type: "application/ics".into(),
+                    name: Some("invite.ics".into()),
+                    bytes: ITIP.as_bytes().to_vec(),
+                    ..Attachment::default()
+                }),
+            ],
+        };
+        let raw = build(&message(invitation));
+        lines_are_short(&raw);
+        let meta = parse(&raw);
+        let calendar = meta.part(&[1, 3]).unwrap();
+        assert_eq!(
+            (
+                calendar.media_type.as_str(),
+                calendar.media_subtype.as_str()
+            ),
+            ("text", "calendar")
+        );
+        assert!(
+            calendar
+                .params
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("method") && v == "REQUEST")
+        );
+        assert_eq!(calendar.encoding.as_deref(), Some("base64"));
+        assert_eq!(part_text(&raw, calendar).text, ITIP);
+        let attachment = meta.part(&[2]).unwrap();
+        assert_eq!(attachment.media_subtype, "ics");
+        assert_eq!(part_name(attachment), Some("invite.ics"));
+        assert_eq!(part_bytes(&raw, attachment), ITIP.as_bytes());
+    }
+
+    #[test]
+    fn calendar_method_is_a_token() {
+        let body = Body::Calendar {
+            method: "re\r\nquest; x=\"y\"".into(),
+            text: ITIP.into(),
+        };
+        let raw = String::from_utf8(build(&message(body))).unwrap();
+        assert!(raw.contains("Content-Type: text/calendar; charset=utf-8; method=REQUESTXY\r\n"));
+        let empty = Body::Calendar {
+            method: ";".into(),
+            text: ITIP.into(),
+        };
+        let raw = String::from_utf8(build(&message(empty))).unwrap();
+        assert!(raw.contains("method=PUBLISH\r\n"));
     }
 }

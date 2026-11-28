@@ -267,6 +267,46 @@ pub fn filter_headers(block: &[u8], names: &[String], keep: bool) -> Vec<u8> {
     out
 }
 
+/// Every value of the top-level header field `name` (case-insensitive), in
+/// order: unfolded, decoded as UTF-8 where it is not, and trimmed. Fields
+/// inside body parts are not looked at.
+pub fn header_values(raw: &[u8], name: &str) -> Vec<String> {
+    let mut values = Vec::new();
+    let mut current: Option<Vec<u8>> = None;
+    for line in raw.split_inclusive(|&b| b == b'\n') {
+        let continues = matches!(line.first(), Some(b' ' | b'\t'));
+        if !continues && let Some(value) = current.take() {
+            values.push(String::from_utf8_lossy(&value).trim().to_owned());
+        }
+        if line == b"\r\n" || line == b"\n" {
+            break;
+        }
+        let content = line
+            .strip_suffix(b"\n")
+            .map(|l| l.strip_suffix(b"\r").unwrap_or(l))
+            .unwrap_or(line);
+        if continues {
+            if let Some(value) = current.as_mut() {
+                value.extend_from_slice(content);
+            }
+            continue;
+        }
+        let Some(colon) = content.iter().position(|&b| b == b':') else {
+            continue;
+        };
+        if content[..colon]
+            .trim_ascii_end()
+            .eq_ignore_ascii_case(name.as_bytes())
+        {
+            current = Some(content[colon + 1..].to_vec());
+        }
+    }
+    if let Some(value) = current {
+        values.push(String::from_utf8_lossy(&value).trim().to_owned());
+    }
+    values
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -360,5 +400,26 @@ mod tests {
             b"Subject: a\r\n b\r\nTo: y\r\n\r\n"
         );
         assert_eq!(filter_headers(block, &names, false), b"From: x\r\n\r\n");
+    }
+
+    #[test]
+    fn header_values_are_unfolded_and_in_order() {
+        let raw = b"Authentication-Results: mail.example.org;\r\n\tspf=pass\r\n\
+            Subject: x\r\n\
+            authentication-results:  other.example;\r\n dkim=none \r\n\
+            Auto-Submitted: auto-replied\r\n\
+            \r\n\
+            Authentication-Results: body.example; spf=pass\r\n";
+        assert_eq!(
+            header_values(raw, "Authentication-Results"),
+            ["mail.example.org;\tspf=pass", "other.example; dkim=none"]
+        );
+        assert_eq!(header_values(raw, "auto-submitted"), ["auto-replied"]);
+        assert!(header_values(raw, "From").is_empty());
+        // LF only, no body, and bytes that are not UTF-8.
+        assert_eq!(
+            header_values(b"X-A: caf\xe9\n continued", "x-a"),
+            ["caf\u{fffd} continued"]
+        );
     }
 }
