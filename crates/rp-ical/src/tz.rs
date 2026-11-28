@@ -59,7 +59,19 @@ pub fn iana(name: &str) -> Option<TimeZone> {
     if name.is_empty() || name.len() > 128 {
         return None;
     }
-    jiff::tz::db().get(name).ok()
+    // The system database first, so zone rule updates arrive with the OS;
+    // then the bundled one, which also has the legacy links (`US/Eastern`)
+    // that some distributions ship in a separate package (Debian's
+    // tzdata-legacy) or not at all.
+    jiff::tz::db()
+        .get(name)
+        .or_else(|_| bundled().get(name))
+        .ok()
+}
+
+fn bundled() -> &'static jiff::tz::TimeZoneDatabase {
+    static BUNDLED: std::sync::OnceLock<jiff::tz::TimeZoneDatabase> = std::sync::OnceLock::new();
+    BUNDLED.get_or_init(jiff::tz::TimeZoneDatabase::bundled)
 }
 
 fn found(zone: TimeZone) -> Resolved {
