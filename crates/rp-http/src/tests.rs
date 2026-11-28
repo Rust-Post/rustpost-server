@@ -75,6 +75,8 @@ fn web_root(dir: &Path) -> PathBuf {
     std::fs::create_dir_all(root.join("assets")).unwrap();
     std::fs::write(root.join("index.html"), INDEX).unwrap();
     std::fs::write(root.join("assets/app.js"), "console.log(1)").unwrap();
+    std::fs::write(root.join("assets/worker.mjs"), "onmessage = () => {}").unwrap();
+    std::fs::write(root.join("assets/app.css"), "body{}").unwrap();
     std::fs::write(root.join("favicon.ico"), [0u8, 0, 1, 0]).unwrap();
     std::fs::write(root.join(".env"), "SECRET=1").unwrap();
     std::fs::write(dir.join("secret.txt"), "top secret").unwrap();
@@ -492,10 +494,15 @@ async fn index_gets_a_fresh_nonce_each_time() {
 fn csp_matches_the_contract() {
     assert_eq!(
         files::csp("N"),
-        "default-src 'self'; script-src 'self' 'nonce-N'; style-src 'self' 'nonce-N'; \
-         style-src-attr 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; \
-         connect-src 'self'; frame-src 'self' blob:; object-src 'none'; base-uri 'none'; \
+        "default-src 'self'; script-src 'self' 'nonce-N' 'wasm-unsafe-eval'; \
+         style-src 'self' 'nonce-N'; style-src-attr 'unsafe-inline'; \
+         img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; \
+         frame-src 'self' blob:; worker-src 'self'; object-src 'none'; base-uri 'none'; \
          frame-ancestors 'none'; form-action 'self'"
+    );
+    assert_eq!(
+        files::WORKER_CSP,
+        "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'"
     );
 }
 
@@ -510,10 +517,18 @@ async fn assets_are_immutable_and_typed() {
         "public, max-age=31536000, immutable"
     );
     assert_eq!(js.text(), "console.log(1)");
+    // The policy a Worker started from a built script gets (crypto 8.6).
+    assert_eq!(js.header("content-security-policy"), files::WORKER_CSP);
+    let worker = env.get("/assets/worker.mjs", None).await;
+    assert_eq!(worker.header("content-security-policy"), files::WORKER_CSP);
+    let style = env.get("/assets/app.css", None).await;
+    assert_eq!(style.status, StatusCode::OK);
+    assert_eq!(style.header("content-security-policy"), "");
 
     let icon = env.get("/favicon.ico", None).await;
     assert_eq!(icon.header("content-type"), "image/x-icon");
     assert_eq!(icon.header("cache-control"), "no-cache");
+    assert_eq!(icon.header("content-security-policy"), "");
 
     assert_eq!(
         env.get("/assets/missing.js", None).await.status,
