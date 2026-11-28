@@ -608,7 +608,7 @@ async fn autocrypt_state_follows_writes_and_delivery_queues_known_peers() {
                 last_seen: NOW,
                 autocrypt_timestamp: NOW,
                 prefer_encrypt: "mutual".into(),
-                key: peer("bo@remote.test", "A1", PEER_SOURCE_AUTOCRYPT, NOW),
+                key: Box::new(peer("bo@remote.test", "A1", PEER_SOURCE_AUTOCRYPT, NOW)),
             },
         )
         .await
@@ -653,7 +653,12 @@ async fn autocrypt_state_follows_writes_and_delivery_queues_known_peers() {
                 last_seen: NOW + 60,
                 autocrypt_timestamp: NOW + 60,
                 prefer_encrypt: "nopreference".into(),
-                key: peer("bo@remote.test", "A2", PEER_SOURCE_AUTOCRYPT, NOW + 60),
+                key: Box::new(peer(
+                    "bo@remote.test",
+                    "A2",
+                    PEER_SOURCE_AUTOCRYPT,
+                    NOW + 60,
+                )),
             },
         )
         .await
@@ -1034,7 +1039,7 @@ async fn deleting_an_account_leaves_no_crypto_rows() {
                 last_seen: NOW,
                 autocrypt_timestamp: NOW,
                 prefer_encrypt: "mutual".into(),
-                key: peer("bo@remote.test", "A", PEER_SOURCE_AUTOCRYPT, NOW),
+                key: Box::new(peer("bo@remote.test", "A", PEER_SOURCE_AUTOCRYPT, NOW)),
             },
         )
         .await

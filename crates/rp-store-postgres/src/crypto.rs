@@ -930,7 +930,7 @@ async fn write_autocrypt(
         } => {
             let address = normalize_address(&key.address);
             let previous = autocrypt_peer(conn, account, address.clone()).await?;
-            let id = upsert_peer(conn, account, key).await?;
+            let id = upsert_peer(conn, account, *key).await?;
             sqlx::query(
                 "INSERT INTO crypto_autocrypt_peer (account_id, address, last_seen, \
                  autocrypt_timestamp, peer_key_id, prefer_encrypt) \

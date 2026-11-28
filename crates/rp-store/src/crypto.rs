@@ -251,7 +251,7 @@ pub enum AutocryptWrite {
         last_seen: i64,
         autocrypt_timestamp: i64,
         prefer_encrypt: String,
-        key: NewPeerKeyRecord,
+        key: Box<NewPeerKeyRecord>,
     },
 }
 
