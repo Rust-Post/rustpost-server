@@ -17,6 +17,7 @@ mod identity;
 mod ids;
 mod invite;
 mod jscalendar;
+mod jscontact;
 mod mailbox;
 mod participant_identity;
 mod principal;
@@ -40,6 +41,10 @@ pub const SUBMISSION: &str = "urn:ietf:params:jmap:submission";
 pub const CALENDARS: &str = "urn:ietf:params:jmap:calendars";
 pub const PRINCIPALS: &str = "urn:ietf:params:jmap:principals";
 pub const RUSTPOST_CALENDARS: &str = "https://rustpost.org/ns/jmap/calendars";
+/// JMAP for Contacts (RFC 9610) with JSContact cards, plus RustPost's own
+/// contacts methods (docs/contacts.md section 5).
+pub const CONTACTS: &str = "urn:ietf:params:jmap:contacts";
+pub const RUSTPOST_CONTACTS: &str = "https://rustpost.org/ns/jmap/contacts";
 
 /// Limits announced in the session. The HTTP layer enforces the request
 /// size and concurrency ones; this crate enforces the others.

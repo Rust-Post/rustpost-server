@@ -2241,6 +2241,7 @@ dependencies = [
  "rp-queue",
  "rp-store",
  "rp-store-postgres",
+ "rp-vcard",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",

@@ -2,8 +2,8 @@
 //! (RFC 8620 §3).
 
 use crate::{
-    CALENDARS, CORE, MAIL, MAX_CALLS_IN_REQUEST, PRINCIPALS, RUSTPOST_CALENDARS, RequestError,
-    SUBMISSION,
+    CALENDARS, CONTACTS, CORE, MAIL, MAX_CALLS_IN_REQUEST, PRINCIPALS, RUSTPOST_CALENDARS,
+    RUSTPOST_CONTACTS, RequestError, SUBMISSION,
 };
 use rp_mail::{Account, Mail, MailError};
 use serde_json::{Map, Value, json};
@@ -25,6 +25,8 @@ pub(crate) struct Using {
     pub calendars: bool,
     pub principals: bool,
     pub rustpost_calendars: bool,
+    pub contacts: bool,
+    pub rustpost_contacts: bool,
 }
 
 pub(crate) struct Request {
@@ -51,6 +53,7 @@ impl Request {
         };
         let (mut using_core, mut using_mail, mut using_submission) = (false, false, false);
         let (mut calendars, mut principals, mut rustpost) = (false, false, false);
+        let (mut contacts, mut rustpost_contacts) = (false, false);
         for capability in using {
             match capability.as_str() {
                 Some(CORE) => using_core = true,
@@ -59,6 +62,8 @@ impl Request {
                 Some(CALENDARS) => calendars = true,
                 Some(PRINCIPALS) => principals = true,
                 Some(RUSTPOST_CALENDARS) => rustpost = true,
+                Some(CONTACTS) => contacts = true,
+                Some(RUSTPOST_CONTACTS) => rustpost_contacts = true,
                 Some(other) => {
                     return Err(RequestError {
                         status: 400,
@@ -112,6 +117,8 @@ impl Request {
                 calendars,
                 principals,
                 rustpost_calendars: rustpost,
+                contacts,
+                rustpost_contacts,
             },
             calls,
             created_ids,

@@ -15,12 +15,18 @@
 //!   time), principal `P<account id>`, participant identity `Q<h>`
 //!   (docs/calendar.md section 5.1).
 //!
+//! - Address book `A<n>`, contact card `N<n>`; in the directory account
+//!   (`dir-<org id>`) its single book `AD` and directory card `G<entry>`.
+//!   Contact blobs: a card's photo `Y<card>`, one card as `.vcf` `X<card>`,
+//!   a whole book `XA<book>`, a directory card `XG<entry>`
+//!   (docs/contacts.md sections 5.1 and 5.8).
+//!
 //! Parsing accepts only the canonical form (no leading zeros), so every
 //! object has exactly one id.
 
 use rp_ical::jiff;
 
-use rp_core::{AccountId, BlobHash, EmailId, MailboxId, Seq, normalize_address};
+use rp_core::{AccountId, BlobHash, EmailId, MailboxId, OrgId, Seq, normalize_address};
 use sha2::{Digest, Sha256};
 
 fn number(digits: &str) -> Option<i64> {
@@ -183,9 +189,113 @@ pub(crate) fn participant(address: &str) -> String {
         .collect()
 }
 
+pub(crate) fn address_book(id: i64) -> String {
+    format!("A{id}")
+}
+
+pub(crate) fn parse_address_book(id: &str) -> Option<i64> {
+    number(id.strip_prefix('A')?)
+}
+
+/// The directory account's only address book.
+pub(crate) const DIRECTORY_BOOK: &str = "AD";
+
+pub(crate) fn card(id: i64) -> String {
+    format!("N{id}")
+}
+
+pub(crate) fn parse_card(id: &str) -> Option<i64> {
+    number(id.strip_prefix('N')?)
+}
+
+pub(crate) fn directory_card(entry: i64) -> String {
+    format!("G{entry}")
+}
+
+pub(crate) fn parse_directory_card(id: &str) -> Option<i64> {
+    number(id.strip_prefix('G')?)
+}
+
+/// The shared directory account of an organization.
+pub(crate) fn directory_account(org: OrgId) -> String {
+    format!("dir-{org}")
+}
+
+pub(crate) fn parse_directory_account(id: &str) -> Option<OrgId> {
+    let org: OrgId = id.strip_prefix("dir-")?.parse().ok()?;
+    (directory_account(org) == id).then_some(org)
+}
+
+/// A blob of the contacts methods (section 5.8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ContactBlob {
+    /// `Y<card>`: the card's photo.
+    Photo(i64),
+    /// `X<card>`: one card as `.vcf`.
+    Card(i64),
+    /// `XA<book>`: a whole address book as `.vcf`.
+    Book(i64),
+    /// `XG<entry>`: one directory card as `.vcf`.
+    DirectoryCard(i64),
+}
+
+pub(crate) fn contact_blob(blob: ContactBlob) -> String {
+    match blob {
+        ContactBlob::Photo(n) => format!("Y{n}"),
+        ContactBlob::Card(n) => format!("X{n}"),
+        ContactBlob::Book(n) => format!("XA{n}"),
+        ContactBlob::DirectoryCard(n) => format!("XG{n}"),
+    }
+}
+
+pub(crate) fn parse_contact_blob(id: &str) -> Option<ContactBlob> {
+    if let Some(rest) = id.strip_prefix('Y') {
+        return number(rest).map(ContactBlob::Photo);
+    }
+    let rest = id.strip_prefix('X')?;
+    if let Some(book) = rest.strip_prefix('A') {
+        return number(book).map(ContactBlob::Book);
+    }
+    if let Some(entry) = rest.strip_prefix('G') {
+        return number(entry).map(ContactBlob::DirectoryCard);
+    }
+    number(rest).map(ContactBlob::Card)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contact_ids_round_trip() {
+        assert_eq!(parse_address_book(&address_book(12)), Some(12));
+        assert_eq!(parse_address_book(DIRECTORY_BOOK), None);
+        assert_eq!(parse_card(&card(40)), Some(40));
+        assert_eq!(parse_card("N040"), None);
+        assert_eq!(parse_card("A40"), None);
+        assert_eq!(parse_directory_card(&directory_card(17)), Some(17));
+        assert_eq!(parse_directory_card("N17"), None);
+        let org = OrgId(uuid::Uuid::now_v7());
+        let dir = directory_account(org);
+        assert!(dir.starts_with("dir-"));
+        assert_eq!(parse_directory_account(&dir), Some(org));
+        assert_eq!(parse_directory_account(&dir.to_uppercase()), None);
+        assert_eq!(parse_directory_account("dir-nope"), None);
+        for blob in [
+            ContactBlob::Photo(40),
+            ContactBlob::Card(40),
+            ContactBlob::Book(1),
+            ContactBlob::DirectoryCard(17),
+        ] {
+            assert_eq!(parse_contact_blob(&contact_blob(blob)), Some(blob));
+        }
+        assert_eq!(contact_blob(ContactBlob::Book(1)), "XA1");
+        assert_eq!(parse_contact_blob("X"), None);
+        assert_eq!(parse_contact_blob("XA"), None);
+        assert_eq!(parse_contact_blob("XB1"), None);
+        assert_eq!(parse_contact_blob("Y0"), None);
+        assert_eq!(parse_contact_blob("B5"), None);
+    }
 
     #[test]
     fn ids_round_trip_and_reject_other_kinds() {
