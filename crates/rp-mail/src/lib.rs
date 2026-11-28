@@ -113,6 +113,8 @@ pub struct Mail {
     tracer: Arc<trace::Tracer>,
     /// Whether the message trace is recorded.
     tracing: bool,
+    /// Whether delivered mail is queued for the Autocrypt worker.
+    crypto_inbox: bool,
 }
 
 impl Mail {
@@ -131,7 +133,16 @@ impl Mail {
             antispam: Arc::new(antispam::Defaults::default()),
             tracer: Arc::new(trace::Tracer::new()),
             tracing: true,
+            crypto_inbox: true,
         }
+    }
+
+    /// Turns queueing delivered mail for the Autocrypt worker on or off
+    /// (docs/crypto.md 2.3). It is on by default; a server without the
+    /// crypto feature turns it off, since nothing would take the rows.
+    pub fn with_crypto_inbox(mut self, enabled: bool) -> Self {
+        self.crypto_inbox = enabled;
+        self
     }
 
     /// Wakes up when mail of `account` changes, through any protocol.
@@ -265,8 +276,26 @@ impl Mail {
         // Only mail delivered to the INBOX goes to the iMIP worker: not
         // Junk, not IMAP APPEND, not drafts (docs/calendar.md section 6.5).
         let meta = rp_mime::parse(&raw);
-        let imip = has_calendar_part(&meta.body);
-        self.store_message(account, inbox.id, raw, meta, 0, None, imip)
+        let mut queues = Queues {
+            imip: has_calendar_part(&meta.body),
+            ..Queues::default()
+        };
+        // The Autocrypt worker sees messages with the field, and those from
+        // peers it already knows (docs/crypto.md 2.3); the store decides the
+        // second part in the delivery's transaction.
+        if self.crypto_inbox {
+            queues.crypto_inbox = !rp_mime::header_values(&raw, "Autocrypt").is_empty();
+            let senders: Vec<&str> = meta
+                .envelope
+                .from
+                .iter()
+                .filter_map(|addr| addr.address.as_deref())
+                .collect();
+            if let [from] = senders.as_slice() {
+                queues.autocrypt_from = Some(rp_core::normalize_address(from));
+            }
+        }
+        self.store_message(account, inbox.id, raw, meta, 0, None, queues)
             .await
     }
 
@@ -305,8 +334,16 @@ impl Mail {
         internal_date: Option<i64>,
     ) -> Result<Delivered> {
         let meta = rp_mime::parse(&raw);
-        self.store_message(account, mailbox, raw, meta, sys_flags, internal_date, false)
-            .await
+        self.store_message(
+            account,
+            mailbox,
+            raw,
+            meta,
+            sys_flags,
+            internal_date,
+            Queues::default(),
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -318,7 +355,7 @@ impl Mail {
         meta: MessageMeta,
         sys_flags: i64,
         internal_date: Option<i64>,
-        imip: bool,
+        queues: Queues,
     ) -> Result<Delivered> {
         let meta = rp_mime::encode_meta(&meta);
         let size = raw.len() as u64;
@@ -340,7 +377,9 @@ impl Mail {
                 internal_date,
                 sys_flags,
                 meta,
-                imip,
+                imip: queues.imip,
+                crypto_inbox: queues.crypto_inbox,
+                autocrypt_from: queues.autocrypt_from,
             })
             .await?;
         self.changed(account.id);
@@ -422,6 +461,14 @@ impl Mail {
         }
         Ok(expunged)
     }
+}
+
+/// The workers a delivered message is queued for.
+#[derive(Default)]
+struct Queues {
+    imip: bool,
+    crypto_inbox: bool,
+    autocrypt_from: Option<String>,
 }
 
 /// Whether the message's own tree (not inside attached messages) has a
