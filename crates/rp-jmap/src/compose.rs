@@ -4,7 +4,7 @@
 
 use crate::ids;
 use crate::request::{Ctx, MethodError, set_error, unix_now};
-use rp_core::{BlobHash, MailboxId, domain_of, normalize_address};
+use rp_core::{BlobHash, EmailId, MailboxId, domain_of, normalize_address};
 use rp_mail::{EmailChange, KeywordSet, keyword};
 use rp_mime::{Attachment, Body, Mailbox, Message};
 use serde_json::{Map, Value, json};
@@ -156,43 +156,63 @@ async fn create_one(
     };
     let raw = rp_mime::build(&message);
     let size = raw.len();
-    let (first, others) = draft
-        .mailboxes
+    let email_id = store(
+        ctx,
+        raw,
+        &draft.mailboxes,
+        draft.keywords,
+        draft.received_at,
+    )
+    .await?;
+    for hash in uploads {
+        ctx.mail
+            .keep_upload(ctx.account.id, &hash, email_id)
+            .await?;
+    }
+    Ok(Ok(json!({
+        "id": ids::email(email_id),
+        "blobId": ids::blob(email_id),
+        "threadId": ids::thread(email_id),
+        "size": size,
+    })))
+}
+
+/// Stores a finished message: into the first of `mailboxes` with the
+/// system flags, then into the others with the user keywords. Both were
+/// checked by the caller, so only the store can fail here. Shared by
+/// `Email/set` `create` and `Email/import`.
+pub(crate) async fn store(
+    ctx: &Ctx<'_>,
+    raw: Vec<u8>,
+    mailboxes: &[MailboxId],
+    keywords: KeywordSet,
+    received_at: Option<i64>,
+) -> Result<EmailId, MethodError> {
+    let (first, others) = mailboxes
         .split_first()
-        .ok_or_else(|| MethodError::new("serverFail", "a draft without a mailbox"))?;
+        .ok_or_else(|| MethodError::new("serverFail", "an email without a mailbox"))?;
     let delivered = ctx
         .mail
         .append(
             ctx.account,
             *first,
             Arc::new(raw),
-            draft.keywords.sys_flags,
-            draft.received_at,
+            keywords.sys_flags,
+            received_at,
         )
         .await?;
     // A message is stored into one mailbox with system flags only; the
-    // other mailboxes and the user keywords follow at once. Both were
-    // checked above, so this can only fail with the store.
-    if !others.is_empty() || !draft.keywords.keywords.is_empty() {
+    // other mailboxes and the user keywords follow at once.
+    if !others.is_empty() || !keywords.keywords.is_empty() {
         let change = EmailChange {
-            keywords: (!draft.keywords.keywords.is_empty()).then_some(draft.keywords),
-            mailboxes: (!others.is_empty()).then_some(draft.mailboxes.clone()),
+            keywords: (!keywords.keywords.is_empty()).then_some(keywords),
+            mailboxes: (!others.is_empty()).then(|| mailboxes.to_vec()),
         };
         ctx.mail
             .update_email(ctx.account.id, delivered.email_id, change)
             .await?;
     }
-    for hash in uploads {
-        ctx.mail
-            .keep_upload(ctx.account.id, &hash, delivered.email_id)
-            .await?;
-    }
-    Ok(Ok(json!({
-        "id": ids::email(delivered.email_id),
-        "blobId": ids::blob(delivered.email_id),
-        "threadId": ids::thread(delivered.email_id),
-        "size": size,
-    })))
+    Ok(delivered.email_id)
 }
 
 /// The parts of a new email that need no blob.
@@ -221,7 +241,7 @@ fn parse(ctx: &Ctx<'_>, account: &Account, object: &Map<String, Value>) -> SetRe
         ));
     }
 
-    let mailboxes = parse_mailboxes(ctx, account, object.get("mailboxIds"))?;
+    let mailboxes = parse_mailboxes(ctx, &account.mailboxes, object.get("mailboxIds"))?;
     let keywords = parse_keywords(object.get("keywords"))?;
     let received_at = match object.get("receivedAt") {
         None | Some(Value::Null) => None,
@@ -330,9 +350,9 @@ fn parse(ctx: &Ctx<'_>, account: &Account, object: &Map<String, Value>) -> SetRe
 }
 
 /// The mailboxes of the new email, without repeats, in the order given.
-fn parse_mailboxes(
+pub(crate) fn parse_mailboxes(
     ctx: &Ctx<'_>,
-    account: &Account,
+    existing: &[MailboxId],
     value: Option<&Value>,
 ) -> SetResult<Vec<MailboxId>> {
     let Some(Value::Object(map)) = value else {
@@ -346,7 +366,7 @@ fn parse_mailboxes(
         let mailbox = ctx
             .resolve_id(id)
             .and_then(|id| ids::parse_mailbox(&id))
-            .filter(|m| account.mailboxes.contains(m))
+            .filter(|m| existing.contains(m))
             .ok_or_else(|| invalid("mailboxIds", format!("no such mailbox {id}")))?;
         if !chosen.contains(&mailbox) {
             chosen.push(mailbox);
@@ -359,7 +379,7 @@ fn parse_mailboxes(
 }
 
 /// Any RFC 8621 keyword; the four system ones become flags.
-fn parse_keywords(value: Option<&Value>) -> SetResult<KeywordSet> {
+pub(crate) fn parse_keywords(value: Option<&Value>) -> SetResult<KeywordSet> {
     let map = match value {
         None | Some(Value::Null) => return Ok(KeywordSet::default()),
         Some(Value::Object(map)) => map,

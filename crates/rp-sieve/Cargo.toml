@@ -1,0 +1,15 @@
+[package]
+name = "rp-sieve"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "The Sieve mail filtering language: parser, checker and interpreter (no I/O)"
+
+[dependencies]
+jiff = "1"
+sha2.workspace = true
+
+[lints]
+workspace = true

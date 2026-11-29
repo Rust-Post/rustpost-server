@@ -126,11 +126,20 @@ redraw.
   `{n}` is a fresh nonce per response:
 
   ```
-  default-src 'self'; script-src 'self' 'nonce-{n}'; style-src 'self' 'nonce-{n}';
-  style-src-attr 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self';
-  connect-src 'self'; frame-src 'self' blob:; object-src 'none'; base-uri 'none';
+  default-src 'self'; script-src 'self' 'nonce-{n}' 'wasm-unsafe-eval';
+  style-src 'self' 'nonce-{n}'; style-src-attr 'unsafe-inline';
+  img-src 'self' data: blob:; font-src 'self'; connect-src 'self';
+  frame-src 'self' blob:; worker-src 'self'; object-src 'none'; base-uri 'none';
   frame-ancestors 'none'; form-action 'self'
   ```
+
+  `'wasm-unsafe-eval'` and `worker-src 'self'` are for the crypto Worker
+  ([docs/crypto.md](crypto.md) section 8.6). Every `/assets/*.js` (and
+  `.mjs`) response also carries `Content-Security-Policy: default-src
+  'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'`, the
+  policy of a Worker started from it (browsers ignore it for classic
+  scripts). The admin console's `index.html` gets the same policy as the
+  webmail's.
 
 - The build marks every place that needs the nonce with the literal text
   `__CSP_NONCE__` (Vite's `html.cspNonce`), including
@@ -280,3 +289,28 @@ in `using`; `Recipient/*`, `ContactGroup/expand`, `ContactCard/import`,
 `https://rustpost.org/ns/jmap/contacts`. `Principal/*` is available whenever
 calendars or contacts are enabled. Downloads and uploads accept the id of a
 shared account (and downloads the directory account's) as section 5.8 says.
+
+## Encryption
+
+OpenPGP and S/MIME in the webmail are specified in
+[docs/crypto.md](crypto.md), section 5. The browser does all cryptography;
+the server stores keys, looks recipients' keys up and passes protected
+messages through untouched. In short:
+
+- **`Email/import`** (RFC 8621 §4.8, needs `urn:ietf:params:jmap:mail`)
+  stores an uploaded message byte for byte: `emails: { creationId: {
+  blobId, mailboxIds, keywords, receivedAt? } }`, where `blobId` is an
+  upload (`U…`) of the account. The webmail sends signed and encrypted mail
+  by uploading the finished message, importing it into Drafts and
+  submitting it with `EmailSubmission/set` (explicit `envelope` when the
+  stored message has a `Bcc` field), never through `Email/set` `create`.
+- **`Email/get` `security`** (needs `https://rustpost.org/ns/jmap/crypto`
+  in `using` as well): `"pgp-encrypted"`, `"pgp-signed"`,
+  `"pgp-inline-encrypted"`, `"pgp-inline-signed"`, `"smime-encrypted"`,
+  `"smime-signed"`, `"smime-signed-opaque"` or `null`. For everyone,
+  encrypted messages have an empty `preview` and `hasAttachment: false`,
+  and signature parts are not attachments.
+- **`CryptoKey`, `PeerKey`, `KeyLookup`, `CryptoSettings`, `CryptoPki`,
+  `CryptoTrust`**, under the capability
+  `https://rustpost.org/ns/jmap/crypto`, which the session announces when
+  encryption is enabled on the server.

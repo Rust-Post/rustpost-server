@@ -37,6 +37,9 @@ What works today:
   recent log lines
 
 The next steps are IDLE, CONDSTORE/QRESYNC, COPY/MOVE and folder management.
+Server-side mail filters (Sieve, ManageSieve, webmail rules and out of
+office) are designed in [docs/sieve.md](docs/sieve.md).
+OpenPGP and S/MIME in the webmail are designed in [docs/crypto.md](docs/crypto.md).
 The full design and roadmap are in [docs/plan.md](docs/plan.md).
 Contacts and the global address list are designed in [docs/contacts.md](docs/contacts.md).
 
