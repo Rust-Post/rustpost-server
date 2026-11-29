@@ -1816,7 +1816,7 @@ impl Ctx<'_> {
                 self.own(account)?;
                 self.directory_in_home()?;
                 let org = self.me.org_id;
-                let (_, floor) = contacts
+                let (current, floor) = contacts
                     .directory()
                     .state(org)
                     .await
@@ -1832,7 +1832,7 @@ impl Ctx<'_> {
                         return Err(invalid());
                     }
                     let seq = seq.parse::<i64>().map_err(|_| invalid())?;
-                    if seq < floor {
+                    if seq < floor || seq > current {
                         return Err(invalid());
                     }
                     Some(seq)
