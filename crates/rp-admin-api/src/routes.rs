@@ -9,8 +9,8 @@ use crate::extract::{
 };
 use crate::model::{
     ActivateDkimKey, Alias, AliasList, CreateAlias, CreateDkimKey, CreateDomain, CreateUser,
-    DkimKey, DnsCheck, DnsRecord, DnsRecordCheck, Domain, DomainList, GrantDto, Me, Overview,
-    UpdateUser, User, UserList, timestamp,
+    DkimKey, DnsCheck, DnsRecord, Domain, DomainList, GrantDto, Me, Overview, UpdateUser, User,
+    UserList, timestamp,
 };
 use crate::{check, dns};
 use axum::Json;
@@ -225,8 +225,9 @@ pub async fn domain_dns(
 }
 
 /// What `GET .../dns` lists: the fixed records, then the DKIM keys that
-/// sign and the pending ones. 404 for a domain that is not ours.
-async fn dns_records(admin: &Admin, name: &str) -> Result<Vec<DnsRecord>> {
+/// sign and the pending ones, then DNSSEC. 404 for a domain that is not
+/// ours.
+pub(crate) async fn dns_records(admin: &Admin, name: &str) -> Result<Vec<DnsRecord>> {
     let info = admin
         .mail
         .domain(name)
@@ -241,7 +242,26 @@ async fn dns_records(admin: &Admin, name: &str) -> Result<Vec<DnsRecord>> {
     }
     let keys = admin.mail.dkim_key_list(&info.name).await?;
     records.extend(dns::dkim_records(&info.name, &keys));
+    records.push(dns::dnssec_record(&info.name));
     Ok(records)
+}
+
+/// The check of `wanted` and of the server's own name.
+pub(crate) async fn run_check(admin: &Admin, wanted: Vec<DnsRecord>) -> DnsCheck {
+    let certificates = admin.certificates();
+    let (records, server) = check::run(
+        &admin.resolver,
+        &admin.hostname,
+        wanted,
+        admin.tls_names(),
+        &certificates,
+    )
+    .await;
+    DnsCheck {
+        checked_at: timestamp(unix_now()),
+        records,
+        server,
+    }
 }
 
 fn unix_now() -> i64 {
@@ -275,13 +295,7 @@ pub async fn domain_dns_check(
 ) -> Result<Json<DnsCheck>> {
     authz.require_domain(&name)?;
     let wanted = dns_records(&admin, &name).await?;
-    let (records, server): (Vec<DnsRecordCheck>, Vec<DnsRecordCheck>) =
-        check::run(&admin.resolver, &admin.hostname, wanted, admin.tls_names()).await;
-    Ok(Json(DnsCheck {
-        checked_at: timestamp(unix_now()),
-        records,
-        server,
-    }))
+    Ok(Json(run_check(&admin, wanted).await))
 }
 
 /// The domain's name as stored, or 404.

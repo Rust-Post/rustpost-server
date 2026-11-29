@@ -14,6 +14,7 @@ hickory-resolver.workspace = true
 rp-antispam.workspace = true
 rp-core.workspace = true
 rp-crypto.workspace = true
+rp-dane.workspace = true
 rp-mail.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -30,6 +31,7 @@ workspace = true
 
 [dev-dependencies]
 http-body-util.workspace = true
+rcgen.workspace = true
 rp-blob.workspace = true
 rp-http.workspace = true
 rp-store-postgres = { workspace = true, features = ["test-support"] }

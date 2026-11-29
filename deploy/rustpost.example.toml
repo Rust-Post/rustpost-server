@@ -36,6 +36,21 @@ queue_worker = true
 max_recipients_per_hour = 1000
 # Also sign with Ed25519. Publish both DKIM records before turning it on.
 dkim_ed25519 = false
+# DANE (RFC 7672, docs/dane.md): an MX host whose TLSA records are signed
+# with DNSSEC only gets mail over TLS with a certificate those records
+# describe; if none of the hosts qualifies, the mail waits. Hosts without
+# signed TLSA records get opportunistic TLS as before.
+dane = true
+# How DNS answers are validated, in this process, against the root zone's
+# keys: "auto" validates when the resolver passes DNSSEC records along
+# (most do, including resolvers that do not validate themselves) and
+# otherwise logs a warning and treats every answer as insecure, which turns
+# DANE off; "validate" insists, so a resolver that strips the records
+# stops all delivery; "off" never validates.
+dnssec = "auto"
+# For closed networks and tests only: DNSKEY records (zone-file syntax) to
+# trust instead of the root zone's built-in keys.
+# dnssec_trust_anchor = "/etc/rustpost/trust-anchor.txt"
 
 # Relay through a smarthost when port 25 is blocked. Smarthosts always get
 # TLS with a verified certificate. sender_domains limits a relay to those

@@ -56,6 +56,61 @@ pub fn records(domain: &str, hostname: &str) -> Vec<DnsRecord> {
     ]
 }
 
+/// DNSSEC for the domain (docs/dane.md): its zone signed and a DS record
+/// at the registrar, so that DANE senders trust its MX records. Nothing to
+/// copy: the signer makes the DS record. Not required.
+pub fn dnssec_record(domain: &str) -> DnsRecord {
+    DnsRecord {
+        kind: "DS",
+        name: format!("{}.", domain.trim_end_matches('.')),
+        value: String::new(),
+        purpose: "dnssec",
+        required: false,
+    }
+}
+
+/// DNSSEC for the server's own name: senders only look its TLSA records
+/// up when its address records are secure. For the check's `server` list.
+pub fn host_dnssec_record(hostname: &str) -> DnsRecord {
+    DnsRecord {
+        name: format!("{}.", hostname.trim_end_matches('.')),
+        ..dnssec_record(hostname)
+    }
+}
+
+/// The TLSA records to publish for the server (RFC 7672, section 3.1):
+/// `3 1 1` with the key of the certificate it serves, and, when the
+/// certificate file now holds a different key, one for that key too, to
+/// publish before the server loads it. Empty without a certificate.
+pub fn tlsa_records(hostname: &str, served: &[Vec<u8>], on_disk: &[Vec<u8>]) -> Vec<DnsRecord> {
+    let name = format!("_25._tcp.{}.", hostname.trim_end_matches('.'));
+    let recommended =
+        |chain: &[Vec<u8>]| chain.first().and_then(|cert| rp_dane::Tlsa::dane_ee(cert));
+    let mut records = Vec::new();
+    let served = recommended(served);
+    if let Some(tlsa) = &served {
+        records.push(DnsRecord {
+            kind: "TLSA",
+            name: name.clone(),
+            value: tlsa.to_string(),
+            purpose: "dane",
+            required: false,
+        });
+    }
+    if let Some(next) = recommended(on_disk)
+        && Some(&next) != served.as_ref()
+    {
+        records.push(DnsRecord {
+            kind: "TLSA",
+            name,
+            value: next.to_string(),
+            purpose: "dane",
+            required: false,
+        });
+    }
+    records
+}
+
 /// The record WKD's advanced method needs (docs/crypto.md 4.2 and 6.2):
 /// `openpgpkey.<domain>` pointing at this server. Not required: mail works
 /// without it.

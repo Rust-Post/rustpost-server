@@ -199,6 +199,17 @@ fn tls_names(config: &Config) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The configured TLS certificate chain, DER, server certificate first:
+/// what the server serves, read when it starts (the DANE DNS check).
+fn tls_chain(config: &Config) -> Vec<Vec<u8>> {
+    config
+        .tls
+        .as_ref()
+        .and_then(|tls| std::fs::read(&tls.cert).ok())
+        .and_then(|pem| rp_crypto::x509::pem_chain(&pem).ok())
+        .unwrap_or_default()
+}
+
 /// Deletes old calendar tombstones and finished queue rows. Idempotent, so
 /// every node may run it.
 async fn purge_calendars(calendars: rp_calendar::Calendars) -> anyhow::Result<()> {
@@ -306,6 +317,13 @@ enum Top {
     /// Manage administrator roles
     #[command(subcommand)]
     Admin(AdminCommand),
+    /// Print the DNS records a domain and this server should publish,
+    /// TLSA included; with --check, look them up and say how each stands
+    Dns {
+        domain: String,
+        #[arg(long)]
+        check: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -360,6 +378,87 @@ fn describe(grant: &Grant) -> String {
     } else {
         format!("{} of {}", grant.role, grant.scope)
     }
+}
+
+/// A record as a zone file line. TXT values are quoted, in strings of at
+/// most 255 bytes; a record without a value (DNSSEC, which the zone's
+/// signer produces) is a comment saying what to do.
+fn zone_line(record: &rp_admin_api::DnsRecord) -> String {
+    let rp_admin_api::DnsRecord {
+        kind, name, value, ..
+    } = record;
+    match *kind {
+        "DS" => format!(
+            "; {name} DS: sign the zone with DNSSEC and publish its DS record at the parent"
+        ),
+        "TXT" => {
+            let strings: Vec<String> = value
+                .as_bytes()
+                .chunks(255)
+                .map(|chunk| format!("\"{}\"", String::from_utf8_lossy(chunk)))
+                .collect();
+            format!("{name} TXT {}", strings.join(" "))
+        }
+        _ => format!("{name} {kind} {value}"),
+    }
+}
+
+/// `rustpost dns`: the records to publish, or with `check` how they stand.
+async fn print_dns(config: &Config, domain: &str, check: bool) -> anyhow::Result<()> {
+    let (mail, postgres) = open_stores(config).await?;
+    let mut admin = rp_admin_api::Admin::new(mail.clone(), &config.hostname)
+        .with_tls_names(tls_names(config))
+        .with_tls_certificate(
+            tls_chain(config),
+            config.tls.as_ref().map(|tls| tls.cert.clone()),
+        );
+    if config.crypto.enabled {
+        admin = admin.with_crypto(open_crypto(config, &mail, postgres, None).await?);
+    }
+    if !check {
+        let records = admin
+            .domain_dns_records(domain)
+            .await
+            .map_err(|code| anyhow::anyhow!("reading the records failed: {code}"))?
+            .with_context(|| format!("{domain} is not a domain of this server"))?;
+        println!("; {domain}");
+        for record in &records {
+            println!("{}", zone_line(record));
+        }
+        let server = admin.server_dns_records();
+        if !server.is_empty() {
+            println!("; this server ({}), for DANE", config.hostname);
+            for record in &server {
+                println!("{}", zone_line(record));
+            }
+        }
+        return Ok(());
+    }
+    let checked = admin
+        .domain_dns_check(domain)
+        .await
+        .map_err(|code| anyhow::anyhow!("reading the records failed: {code}"))?
+        .with_context(|| format!("{domain} is not a domain of this server"))?;
+    for (title, list) in [
+        (domain, &checked.records),
+        (config.hostname.as_str(), &checked.server),
+    ] {
+        println!("; {title}");
+        for entry in list {
+            let record = &entry.record;
+            let detail = entry.detail.map(|d| format!(" ({d})")).unwrap_or_default();
+            let found = if entry.found.is_empty() {
+                String::new()
+            } else {
+                format!(" found: {}", entry.found.join(" | "))
+            };
+            println!(
+                "{:<8} {:<10} {} {} {}{detail}{found}",
+                entry.status, record.purpose, record.name, record.kind, record.value
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Explains an admin error in a sentence instead of a debug dump.
@@ -449,21 +548,19 @@ fn queue_config(config: &Config) -> anyhow::Result<rp_queue::Config> {
         .hostname
         .clone()
         .unwrap_or_else(|| config.hostname.clone());
-    let resolver = if outbound.nameservers.is_empty() {
-        rp_queue::HickoryResolver::from_system().context("reading DNS settings")?
+    let settings = outbound.dns_settings()?;
+    let resolver =
+        Arc::new(rp_queue::HickoryResolver::new(&settings).context("reading DNS settings")?);
+    if outbound.dane {
+        // Says in the log at startup whether DANE can apply, rather than
+        // at the first delivery.
+        let probe = resolver.clone();
+        tokio::spawn(async move { probe.dnssec_status().await });
     } else {
-        let servers = outbound
-            .nameservers
-            .iter()
-            .map(|server| {
-                server
-                    .parse::<std::net::SocketAddr>()
-                    .with_context(|| format!("[outbound] nameservers: {server} is not ip:port"))
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        rp_queue::HickoryResolver::with_nameservers(&servers)?
-    };
-    let mut queue = rp_queue::Config::new(hostname, Arc::new(resolver));
+        tracing::warn!("[outbound] dane is off: TLSA records of MX hosts are ignored");
+    }
+    let mut queue = rp_queue::Config::new(hostname, resolver);
+    queue.dane = outbound.dane;
     // Local delivery's Authentication-Results carry the name inbound SMTP
     // uses, which is what the iMIP trust checks read.
     queue.authserv_id = config.hostname.clone();
@@ -720,6 +817,8 @@ async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<
         web.calendars = calendars.clone();
         web.crypto = crypto.clone();
         web.tls_names = tls_names(&config);
+        web.tls_chain = tls_chain(&config);
+        web.tls_cert_path = config.tls.as_ref().map(|tls| tls.cert.clone());
         web.contacts = contacts.clone();
         web.autoconfig = config.autoconfig();
         if web.tls.is_none() && !web.allow_insecure_http {
@@ -816,5 +915,6 @@ async fn main() -> anyhow::Result<()> {
         Top::Admin(AdminCommand::Revoke { address, domain }) => {
             change_grant(&config, &address, domain.as_deref(), false).await
         }
+        Top::Dns { domain, check } => print_dns(&config, &domain, check).await,
     }
 }

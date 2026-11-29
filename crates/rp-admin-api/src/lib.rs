@@ -22,15 +22,18 @@ mod sieve;
 mod tracking;
 
 pub use auth::Caller;
+pub use check::Certificates;
 pub use error::{FieldError, Problem};
 pub use logs::{DEFAULT_LOG_LINES, LogBuffer, LogLayer};
-pub use resolve::{DnsError, DnsResolver, RecordKind, SystemResolver, reverse_name};
+pub use model::{DnsCheck, DnsRecord, DnsRecordCheck};
+pub use resolve::{DnsError, DnsResolver, RecordKind, Status, SystemResolver, reverse_name};
 /// The inbound filter, as the antispam endpoints use it.
 pub use rp_antispam::Filter as AntispamFilter;
 
 use axum::Router;
 use axum::routing::{delete, get, patch, post, put};
 use rp_mail::Mail;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 use utoipa::openapi::security::{ApiKey, ApiKeyValue, SecurityScheme};
@@ -55,6 +58,10 @@ pub struct Admin {
     crypto: Option<rp_crypto::Crypto>,
     /// The names of the server's TLS certificate (the WKD DNS check).
     tls_names: Vec<String>,
+    /// The chain the server serves, server certificate first, and the
+    /// file it came from, read again for each check (the DANE entries).
+    tls_chain: Arc<[Vec<u8>]>,
+    tls_cert_path: Option<PathBuf>,
     /// This node's `[managesieve] listen`, shown on the filter settings.
     sieve_listener: Option<String>,
 }
@@ -71,6 +78,8 @@ impl Admin {
             logs: LogBuffer::new(hostname, DEFAULT_LOG_LINES),
             crypto: None,
             tls_names: Vec::new(),
+            tls_chain: Arc::new([]),
+            tls_cert_path: None,
             sieve_listener: None,
         }
     }
@@ -86,6 +95,58 @@ impl Admin {
     pub fn with_tls_names(mut self, names: Vec<String>) -> Self {
         self.tls_names = names;
         self
+    }
+
+    /// The certificate chain the server serves (DER, server certificate
+    /// first) and its PEM file, for the TLSA entries of the DNS check.
+    pub fn with_tls_certificate(mut self, chain: Vec<Vec<u8>>, path: Option<PathBuf>) -> Self {
+        self.tls_chain = chain.into();
+        self.tls_cert_path = path;
+        self
+    }
+
+    /// The served chain, and what the certificate file holds now (the
+    /// served chain again when it cannot be read).
+    fn certificates(&self) -> Certificates {
+        let served = self.tls_chain.to_vec();
+        let on_disk = self
+            .tls_cert_path
+            .as_ref()
+            .and_then(|path| match std::fs::read(path) {
+                Ok(pem) => rp_crypto::x509::pem_chain(&pem).ok(),
+                Err(error) => {
+                    tracing::warn!(%error, path = %path.display(), "cannot read the certificate");
+                    None
+                }
+            })
+            .filter(|chain| !chain.is_empty())
+            .unwrap_or_else(|| served.clone());
+        Certificates { served, on_disk }
+    }
+
+    /// What `GET /api/admin/domains/{name}/dns` lists, for the command
+    /// line; `Ok(None)` when the domain is not one of ours.
+    pub async fn domain_dns_records(&self, domain: &str) -> Result<Option<Vec<DnsRecord>>, String> {
+        match routes::dns_records(self, domain).await {
+            Ok(records) => Ok(Some(records)),
+            Err(error) if error.code() == "not_found" => Ok(None),
+            Err(error) => Err(error.code().to_owned()),
+        }
+    }
+
+    /// The records about the server itself to publish: its TLSA records.
+    pub fn server_dns_records(&self) -> Vec<DnsRecord> {
+        let certificates = self.certificates();
+        dns::tlsa_records(&self.hostname, &certificates.served, &certificates.on_disk)
+    }
+
+    /// The live DNS check of a domain, for the command line; `Ok(None)`
+    /// when the domain is not one of ours.
+    pub async fn domain_dns_check(&self, domain: &str) -> Result<Option<DnsCheck>, String> {
+        let Some(wanted) = self.domain_dns_records(domain).await? else {
+            return Ok(None);
+        };
+        Ok(Some(routes::run_check(self, wanted).await))
     }
 
     /// The address the ManageSieve listener of this node is bound to.

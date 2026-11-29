@@ -3005,10 +3005,12 @@ dependencies = [
  "base64 0.22.1",
  "hickory-resolver",
  "http-body-util",
+ "rcgen",
  "rp-antispam",
  "rp-blob",
  "rp-core",
  "rp-crypto",
+ "rp-dane",
  "rp-http",
  "rp-mail",
  "rp-store-postgres",
@@ -3140,6 +3142,21 @@ dependencies = [
  "uuid",
  "webpki-roots",
  "x509-cert",
+]
+
+[[package]]
+name = "rp-dane"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "hickory-resolver",
+ "rcgen",
+ "rustls",
+ "rustls-pki-types",
+ "sha2 0.10.9",
+ "time",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -3381,6 +3398,7 @@ dependencies = [
  "rp-antispam",
  "rp-blob",
  "rp-core",
+ "rp-dane",
  "rp-mail",
  "rp-mime",
  "rp-net",
@@ -3585,6 +3603,7 @@ dependencies = [
  "rp-contacts",
  "rp-core",
  "rp-crypto",
+ "rp-dane",
  "rp-http",
  "rp-ical",
  "rp-imap",

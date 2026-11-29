@@ -314,6 +314,10 @@ pub struct AttemptTrace<'a> {
     /// `None`: no session. `Some(None)`: plaintext. Otherwise the TLS
     /// version and whether the certificate verified, if it was checked.
     pub tls: Option<Option<(String, Option<bool>)>>,
+    /// The TLS policy the last host tried was under: `opportunistic`,
+    /// `dane`, `dane-encrypt-only`, `required`, `smarthost`, or
+    /// `dane-fail: <why>` (docs/dane.md). `None` for local delivery.
+    pub tls_policy: Option<&'a str>,
     pub reply: &'a str,
 }
 
@@ -656,6 +660,7 @@ impl Mail {
             "remoteHost": attempt.remote_host,
             "remoteIp": attempt.remote_ip.map(|ip| ip.to_string()),
             "tls": tls,
+            "tlsPolicy": attempt.tls_policy.map(|p| cut(p, MAX_REPLY)),
             "reply": reply,
             "nextAttemptAt": next,
         });

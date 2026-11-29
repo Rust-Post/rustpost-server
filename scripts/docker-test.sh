@@ -43,4 +43,5 @@ docker run --rm --network "$NET" \
         python3 -I interop/caldav.py /target/debug/rustpost
         python3 -I interop/carddav.py /target/debug/rustpost
         python3 -I interop/autoconfig.py /target/debug/rustpost
+        python3 -I interop/dane.py /target/debug/rustpost
     "

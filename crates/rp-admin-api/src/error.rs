@@ -59,6 +59,11 @@ impl FieldError {
 pub struct ApiError(Problem);
 
 impl ApiError {
+    /// The stable code, as the answer carries it.
+    pub fn code(&self) -> &'static str {
+        self.0.code
+    }
+
     pub fn new(status: StatusCode, code: &'static str, title: &'static str) -> Self {
         Self(Problem {
             kind: "about:blank",
