@@ -1,0 +1,29 @@
+# Fuzzing for rp-sieve, with cargo-fuzz (needs a nightly toolchain):
+#   cd crates/rp-sieve/fuzz && cargo +nightly fuzz run compile_run
+# Not a workspace member; the regular test suite runs a mutation test of
+# the same entry points (`compile_and_run_survive_mutations`).
+
+[package]
+name = "rp-sieve-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+jiff = "1"
+rp-sieve = { path = ".." }
+
+[[bin]]
+name = "compile_run"
+path = "fuzz_targets/compile_run.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+members = ["."]

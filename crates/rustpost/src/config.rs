@@ -35,6 +35,9 @@ pub struct Config {
     /// Calendars (CalDAV and the webmail's). Absent means on.
     #[serde(default)]
     pub calendar: CalendarConfig,
+    /// ManageSieve (docs/sieve.md section 4.1). Absent: no listener.
+    #[serde(default)]
+    pub managesieve: ManageSieveConfig,
     /// OpenPGP and S/MIME (docs/crypto.md). Absent means on.
     #[serde(default)]
     pub crypto: CryptoConfig,
@@ -73,6 +76,16 @@ impl Default for CryptoConfig {
             keyserver: None,
         }
     }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManageSieveConfig {
+    /// Usually port 4190; STARTTLS on the same port with the [tls] section.
+    pub listen: Option<String>,
+    /// PLAIN before STARTTLS. For tests on a closed network only.
+    #[serde(default)]
+    pub allow_plaintext_auth: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -469,6 +482,19 @@ mod tests {
             http.admin_root.unwrap(),
             Path::new("/usr/share/rustpost/admin")
         );
+    }
+
+    #[test]
+    fn managesieve_section() {
+        let config: Config = toml::from_str(SAMPLE).unwrap();
+        assert_eq!(config.managesieve.listen.as_deref(), Some("0.0.0.0:4190"));
+        assert!(!config.managesieve.allow_plaintext_auth);
+        let without = SAMPLE.split("[managesieve]").next().unwrap();
+        assert_ne!(without, SAMPLE, "the example shows the section");
+        let config: Config = toml::from_str(without).unwrap();
+        assert!(config.managesieve.listen.is_none(), "off when absent");
+        let text = format!("{without}\n[managesieve]\nport = 4190\n");
+        assert!(toml::from_str::<Config>(&text).is_err());
     }
 
     #[test]

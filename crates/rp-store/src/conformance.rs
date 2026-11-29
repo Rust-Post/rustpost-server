@@ -30,6 +30,8 @@ fn email(account: &Account, mailbox: MailboxId, tag: &str) -> NewEmail {
         org_id: account.org_id,
         account_id: account.id,
         mailbox_id: mailbox,
+        extra_mailboxes: Vec::new(),
+        keywords: Default::default(),
         blob_hash: BlobHash(format!("{tag:0>64}")),
         size: 100,
         internal_date: 1_700_000_000,

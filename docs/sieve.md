@@ -367,7 +367,7 @@ state). Delivery itself logs only the mail kinds it logs today.
 - **Content** is stored as text, not in the blob store: scripts are small,
   delivery reads the active one on every message, and ManageSieve
   `GETSCRIPT` answers from the row. JMAP sees it as a blob (RFC 9661
-  requires `blobId`): `G<script id>-<modseq>`, downloadable at
+  requires `blobId`): `H<script id>-<modseq>` (section 5.1), downloadable at
   `/jmap/download/…` with type `application/sieve`. A changed script gets
   a new blob id; the old one answers 404.
 - Content must be valid UTF-8 (RFC 9661 §2), at most `max_script_bytes`
@@ -608,6 +608,92 @@ discards every action and returns only the implicit keep. Nothing a failed
 script asked for happens (RFC 5228 §2.10.6 allows this, and it is easier to
 explain than partial results).
 
+**Settled during implementation (package A).** The API above holds as
+written; these additions and decisions were made in `crates/rp-sieve`:
+
+- *Additions (nothing above changed shape).* `Extensions::NONE` and
+  `Extensions::contains(name)`; `Code::as_str()` (the snake-case codes of
+  section 5.6) and `Code::is_warning()`; `RuntimeCode::as_str()`;
+  `Display` for `Diagnostic` and `RuntimeError` giving `line L, column C:
+  message`; `Code::NotAllowedInRun` (section 5.6 lists it, the enum above
+  did not) and `compile_run(text, extensions, limits)`, which is
+  `compile` plus `not_allowed_in_run` for `redirect`, `vacation`,
+  `reject`, `ereject` and `fileinto :create` (section 3.10);
+  `Compiled::required()` and `Compiled::mailbox_warnings(&dyn Mailboxes)
+  -> Vec<Diagnostic>`, which gives the `UnknownMailbox` warnings with
+  their positions (`literal_mailboxes()` alone has none); `Address {
+  local, domain, display: Option<String> }` and `pub fn
+  parse_addresses(&str) -> Vec<Address>`, a lenient RFC 5322
+  address-list reader that B may use for `Message::addresses`;
+  `Message::addresses_by_field(name) -> Vec<Vec<Address>>`, a provided
+  method (default: `header` read with `parse_addresses`) used only by
+  `address :index`; `BodyTransform { Raw, Content, Text }`; constants
+  `DEFAULT_MAX_STEPS` (100,000), `DEFAULT_MAX_ACTIONS` (64), `BODY_CAP`
+  (1 MiB). Public types derive `Debug`, `Clone`, `PartialEq`, `Eq` where
+  they can.
+- `Extensions::without("vacation")` also removes `vacation-seconds`,
+  which implies it (RFC 6131 §2).
+- `rp-sieve` depends on `sha2` (already in the workspace) besides
+  `jiff`, for the vacation identity and the marker hash.
+- *Steps.* Besides the steps of section 2.5, comparing a value costs one
+  more step per 16 KiB of the value, and `:matches` one per 4,096
+  matcher iterations, so a large body or a pathological wildcard is
+  bounded by the same budget. A 1 MiB body compared with one key costs
+  65 steps.
+- *Outcome of an error*: `implicit_keep` is `Some(vec![])` (no flags:
+  nothing the script asked for happens, its flags included).
+- `:matches` treats `?` as one octet (RFC 5228 §2.7.1 for both built-in
+  comparators); captured text that splits a UTF-8 character becomes
+  U+FFFD. Wildcards match as little as possible, leftmost first.
+- Match variables `${0}` to `${9}`; `${10}` and above, and any
+  namespaced reference (`${a.b}`), are `bad_argument` at compile time
+  (RFC 5229 §3, §6). Variable values are cut at 4,096 bytes and expanded
+  strings at 64 KiB. `max_variables` counts distinct names assigned by
+  `set` and by `setflag`/`addflag`/`removeflag` with a variable.
+- `address` works on any header field the script names (the `Message`
+  trait parses any field), not only a fixed list.
+- `Action::Redirect.address` and `VacationAction.from` are the bare
+  addr-spec (a display name is dropped); `VacationAction.addresses`
+  likewise when an entry parses. A constant invalid address is a compile
+  error, one built from variables the runtime error `BadAddress`.
+- Mailbox names: empty names, control characters and empty `/`
+  components are invalid (`bad_argument` when constant, `BadMailboxName`
+  at runtime). Duplicate `fileinto` actions are merged when mailbox,
+  `:mailboxid` and `:specialuse` are equal (exact); redirects when the
+  addresses are equal ignoring ASCII case.
+- Flags: system flags come out in canonical case (`\Seen`, `\Answered`,
+  `\Flagged`, `\Deleted`, `\Draft`), keywords lower-cased; `\Recent`,
+  other backslash names and invalid atoms are dropped.
+- Vacation identity: with `:handle`, the *expanded* handle; otherwise
+  the unexpanded `:subject`, `:from`, `:mime` and reason. `:days 0` is
+  raised to 1 (with a `vacation_clamped` warning).
+- `allof`/`anyof` need their parentheses; `require` accepts
+  `comparator-i;octet` and `comparator-i;ascii-casemap` as no-ops; a bare
+  LF is accepted as a line end and multi-line strings always contain
+  CRLF.
+- The ManageSieve example in section 4.1 said column 38; the `filein`
+  there is at column 37, and the example now says so.
+- `Spam.text` may be the whole normalized result ("7 score=8.1
+  required=5.0") or only the text after the number; the number is put in
+  front when it is missing. `spamtest :count` is 1 when `spam` is `Some`
+  with a value above 0, else 0.
+- `date` reads the whole field or the part after its last `;`
+  (`Received`), with the obsolete RFC 2822 forms (two-digit years, named
+  US zones, military letters as `-0000`); `julian` is the Modified Julian
+  Day; a second of 60 is accepted.
+- `tests/webmail/*.sieve` were written by package A from the table of
+  section 5.7 (one fixture per rule shape plus combinations, marker and
+  hash included, `require` names sorted alphabetically, as in the
+  example). Package D's generator output should replace them byte for
+  byte when its tests exist; the test compiles every file there and
+  checks the marker, whatever the names.
+- *Measured (risk 9).* The 200-rule script of `tests/corpus.rs` (every
+  rule a three-test `allof` with a body test, plus 100 standalone body
+  tests) on a 1 MiB message: 7,500 steps and about 6 ms per run in a
+  release build on the development machine (Apple silicon), the body
+  view being a plain string. 100 recipients would be about 0.6 s plus
+  rp-mail's body decoding.
+
 ### 3.2 `rp-mail` sieve module
 
 ```rust
@@ -740,6 +826,97 @@ counters: CounterIncrement })` writes it all in one transaction, reusing
 claim or a counter cap fails inside the transaction, that part is dropped
 (the reply or the extra redirects are not queued) and the rest commits;
 the outcome says so for the trace.
+
+**Settled during implementation (package B).** The API above holds; these
+are additions and decisions made in `rp-store`, `rp-store-postgres`,
+`rp-mail` and the hooks:
+
+- *Reaching the store.* `Store` gains `fn sieve(&self) -> &dyn SieveStore`
+  (PostgreSQL returns itself), so `Mail::new(store, blobs)` and every
+  existing constructor stay as they are. Only `rp_mail::sieve` calls it.
+- *`NewEmail`.* The system flags of `keywords` are added to `sys_flags`;
+  the store dedups `extra_mailboxes` and refuses more than 30 user
+  keywords (`Refusal::TooManyKeywords`).
+- *Script `modseq`* moves only when the content changes: a rename or an
+  activation logs a `sieve_script` change but keeps the blob id
+  `H<id>-<modseq>`. `SieveStore::sieve_scripts` returns content too (it
+  decides `generated`).
+- *Settings are not cached.* Each delivery reads the settings, the
+  domain's overrides, the suspension, the active script and out of office
+  in one `sieve_delivery_context` call, so an admin change applies at once
+  on every node; there is no `SIEVE_CHANNEL` and no 30-second poll.
+  `sieve_settings.revision` still grows with every change. Compiled
+  scripts are cached as written (2.7).
+- *Policy at delivery.* A stored script is compiled with every extension;
+  policy applies to its actions (vacation off ignores `vacation`; redirect
+  policy and limits as 3.5). A stored script that no longer compiles is
+  ignored (logged, the trace says `skipped`).
+- *Additions to the `Mail` API.* `script_state`, `vacation_state` and
+  `run_state` (the JMAP states, from the `sieve_script`,
+  `vacation_response` and `sieve_run` change kinds), `run(account, id)`,
+  `user_filters(account)` for the admin view. `ScriptRefusal::Disabled`
+  also covers a suspended account (every write is refused while
+  suspended). `VacationResponse` has `reply_interval_days` and `modseq`;
+  `VacationChange` uses `Option<Option<_>>` per property;
+  `VacationRefusal` is `InvalidProperty(<JMAP property name>)` or
+  `Disabled` (suspended, or out of office not allowed). The admin
+  updates return `AdminResult` (their 422s); `suspend_filters` too, and
+  `Some("")` pauses without a reason (`None` resumes).
+- *Runs.* `RunRefusal` is `Invalid(diagnostics)` (with
+  `not_allowed_in_run` from `rp_sieve::compile_run`), `TooLarge`,
+  `InvalidName`, `UnknownMailbox`, `Busy`, `Disabled`; `RunMeta` carries
+  `modseq`. `total` is the folder's count at the start (at most 50,000);
+  `matched` counts messages the rule did anything to, flags included; a
+  `fileinto` of the run's own folder only adds flags. A stored run script
+  that no longer compiles ends `failed` with `error: "invalid_script"`.
+- *Delivery types.* `Inbound.trace` is the queue id (`Option<String>`):
+  the queue's local delivery adds its filter events to that outbound trace
+  itself; inbound SMTP passes `DeliveryOutcome.trace` (a `FilterTrace`, a
+  field added to the outcome) to `InboundTrace.filters`. `DeliveryPlan`
+  gains `script_name`, `skipped`, `steps`, `redirect_fallback` (stored
+  when the daily cap stops the redirects of a message nothing else keeps),
+  `reply_declined`, `imip`, `redirect_from` and `error_count`.
+  `NewDelivery` has `redirect_fallback`, `notices` and `script_error`;
+  the error notice is stored right after, in its own transaction with its
+  once-a-day claim (`store_sieve_notice`), so a crash in between loses
+  only the notice. It says how many messages failed since the script last
+  changed (the table has no count since the last notice).
+- *Errors.* A loop is `RuntimeError { code: Loop, line: 0, column: 0 }`
+  and shows as its message alone; a `:mime` reason that is not a MIME
+  entity with an ASCII header is code `IncompatibleActions` (there is no
+  closer `RuntimeCode`) with a message saying so. Both are atomic like any
+  runtime error. `Delivered-To` naming the `rcpt` address counts as this
+  account too.
+- *Refusals.* The mixed-recipient DSN and MDN are built in
+  `rp_mail::sieve` (`rp-queue` depends on `rp-mail`, so its `dsn` builder
+  cannot be used) and queued with a null sender. A `reject` of a DSN
+  (source `Dsn`) is a discard: nobody can be told.
+- *Out of office* still answers when filters are off for the account but
+  out of office is allowed; never while suspended.
+- *Redirects* consume the per-account submission rate limiter; when it
+  refuses, the message is kept with `redirect_limit`. The copy is signed
+  by the same code as submission (an extra DKIM signature of ours on top;
+  the sender's stays as it was). With several targets the `Received`
+  field says `for <multiple recipients>`.
+- *`:create`* that fails (invalid path, a race) delivers to the default
+  destination with `create_limit`.
+- *Traces.* A recipient with no active script gets a `sieve` event with
+  `result: "skipped"` and `script: null`. In outbound traces the filter's
+  `delivered` events carry `local: true`. Automatic replies are traced with
+  `submitted.source: "autoreply"`, redirected copies and refusal notices
+  with `"filter"`. When every recipient refuses, the `sieve` events come
+  before the `rejected` one.
+- *`rp-mime`.* `decoded_header_values` and `header_addresses` (any field
+  as an address list through mail-parser's `parse_as`: risk 6 is
+  answered yes); the RFC 8621 `Structure`/`Part` walk moved from
+  `rp-jmap/src/body.rs` to `rp-mime`, with `has_attachment`.
+- *The admin console's `listener`* comes from
+  `rp_http::Config::managesieve_listen`; `main.rs` sets it from
+  `[managesieve] listen` once package C's configuration is merged (not
+  wired in this branch, so it reads `null` until then).
+- *E2E.* `test_sieve_delivery` writes scripts, out of office and the run
+  straight into the database until package C's ManageSieve and JMAP are
+  merged into this branch.
 
 ### 3.3 Delivery: the hook point and the algorithm
 
@@ -1193,7 +1370,7 @@ C: PUTSCRIPT "work" {74+}
 C: require "fileinto";
 C: if header :contains "subject" "x" { filein "Work"; }
 S: NO {54}
-S: line 2, column 38: unknown command "filein"
+S: line 2, column 37: unknown command "filein"
 ```
 
 ```
@@ -1204,6 +1381,33 @@ S: OK (WARNINGS) "line 1, column 23: mailbox \"Archiv/2026\" does not exist; mai
 
 Messages are English (no `LANGUAGE`); the webmail shows its own
 translation from the codes of section 5.6.
+
+**Settled during implementation (package C).**
+
+- `STARTTLS` is advertised only when the node has a `[tls]` section (a
+  client that tried it would only get `NO "STARTTLS is not available"`).
+  After the handshake the capabilities are sent again, followed by `OK`
+  (RFC 5804 §2.2).
+- The third failed `AUTHENTICATE` is answered with `BYE "Too many failed
+  logins"` instead of a `NO`, and the connection closes. A malformed PLAIN
+  message and an `authzid` naming someone else count as failures.
+- Before login, `SIEVE` is the server's list without `vacation` and
+  `vacation-seconds` when the server setting turns vacation off (domains
+  can only differ after login), and `MAXREDIRECTS` is the server's
+  per-message limit, `0` when redirect is off.
+- Literals are accepted up to 2 MiB (above the largest script an
+  administrator can allow, so a too-large script gets `QUOTA/MAXSIZE`); a
+  longer literal, or a line over 8 KiB, ends the session with `BYE "Line
+  or literal too long"`.
+- Texts that the table leaves open: `NONEXISTENT` says `"There is no
+  script with that name"`; a syntax error is `NO "Syntax error: <why>"`;
+  an unknown command `NO "Unknown command"`; while an administrator paused
+  the account's filters, every write answers `NO "Your mail filters were
+  paused by an administrator: <reason>"`. `NOOP` without a tag and
+  `LOGOUT` answer a bare `OK`.
+- The server is generic over a small `Backend` trait in `rp-managesieve`
+  (by script name), implemented over `Mail` (`MailBackend`) and, in the
+  protocol tests, in memory.
 
 ### 4.2 Other surfaces
 
@@ -1274,8 +1478,15 @@ opaque ids, method errors as JMAP errors.
   `SieveRun/*`, and the extra properties below, require
   `https://rustpost.org/ns/jmap/sieve`. A method on an account without the
   capability is `accountNotSupportedByMethod`.
-- **Ids.** Script `F<n>`, script content blob `G<n>-<modseq>`, run `R<n>`,
+- **Ids.** Script `F<n>`, script content blob `H<n>-<modseq>`, run `R<n>`,
   the vacation response `singleton`.
+
+  **Settled during implementation (package C):** the script content blob
+  id is `H<script id>-<modseq>`, not `G…` as first written here: `G` was
+  already allocated to directory cards by the contacts design
+  (docs/contacts.md §5). Every `G<n>-<modseq>` in this document means
+  `H<n>-<modseq>`. Blob ids are opaque to clients, so the webmail is not
+  affected.
 - **Refreshing.** `*/changes` answer `cannotCalculateChanges`, as the
   other methods. The Rules page re-reads `SieveScript/get` with `ids: []`
   for the state when it opens and when the window regains focus.
@@ -1298,7 +1509,7 @@ extra property without the RustPost capability is `invalidArguments`.
 
 **Content** is uploaded first: `POST /jmap/upload/{accountId}/` with
 `Content-Type: application/sieve` (any type is accepted; the bytes must be
-UTF-8). Downloaded with `GET /jmap/download/{accountId}/G12-340/{name}?type=application/sieve`.
+UTF-8). Downloaded with `GET /jmap/download/{accountId}/H12-340/{name}?type=application/sieve`.
 
 **`SieveScript/set`**
 
@@ -1342,7 +1553,7 @@ deactivated in the same call:
 
 ```json
 → [["SieveScript/set", { "accountId": "0193a…", "oldState": "52", "newState": "55",
-   "created": { "s1": { "id": "F54", "blobId": "G54-54", "isActive": true } },
+   "created": { "s1": { "id": "F54", "blobId": "H54-54", "isActive": true } },
    "updated": { "F31": { "isActive": false } } }, "0"]]
 ```
 
@@ -1417,6 +1628,32 @@ Running one rule on a folder (section 3.10).
 `Email/get` accepts the property `header:List-Id:asText` (RFC 8621
 §4.1.3, the `asText` form; `String|null`, the last instance). It is the
 only `header:` property in v1; others stay `invalidArguments`.
+
+**Settled during implementation (package C)** for section 5:
+
+- The header name in `header:List-Id:asText` is matched without regard to
+  case and answered under the property name as requested; `asText` is
+  case-sensitive. Decoding is `rp_mime::header_as_text`.
+- `urn:ietf:params:jmap:vacationresponse` is granted on the account
+  whenever the policy allows out of office, whether or not filters are on;
+  `https://rustpost.org/ns/jmap/sieve` is granted when either of the other
+  two is.
+- `SieveScript/query` sorts `name` by octets (the session offers no
+  collation); without a sort, scripts come in creation order.
+- `SieveScript/set`: a failed activation (an unknown or unresolved id in
+  `onSuccessActivateScript`) is reported in `notUpdated` under that id; an
+  activation argument while the account is suspended is the method error
+  `forbidden`. `isActive` in a create or update is `invalidProperties`
+  even when it is `false`. A `blobId` may also be a current `H…` id, which
+  copies that script's content.
+- `SieveScript/validate` with a `blobId` that is not an upload or current
+  script blob of the account, or not UTF-8, is the method error
+  `invalidArguments`.
+- `VacationResponse` dates must be UTCDates (`…Z`); other offsets are
+  `invalidProperties`. `replyIntervalDays` in an update without the
+  RustPost capability is `invalidProperties`.
+- `SieveRun/get` with explicit ids also answers runs older than 7 days that
+  still exist; `ids: null` gives the last 7 days, newest first.
 
 ### 5.6 Diagnostic codes
 
@@ -2098,7 +2335,7 @@ it; A2 every other extension, all diagnostics, and the limits.
   `deploy/rustpost.example.toml`), `rp_identity::sasl::plain`.
 - In `rp-jmap`: `sieve.rs` (`SieveScript/*`), `vacation.rs`
   (`VacationResponse/*`), `sieve_run.rs` (`SieveRun/*`), the capabilities
-  and session changes, ids `F`/`G`/`R` in `ids.rs`, the `G` blob download,
+  and session changes, ids `F`/`H`/`R` in `ids.rs`, the `H` blob download,
   `header:List-Id:asText` in `Email/get`.
 - `docs/web-api.md`: a short section pointing to section 5 of this
   document.

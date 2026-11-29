@@ -634,6 +634,8 @@ mod tests {
             org_id: account.org_id,
             account_id: account.id,
             mailbox_id: mailbox,
+            extra_mailboxes: Vec::new(),
+            keywords: Default::default(),
             blob_hash: BlobHash("a".repeat(64)),
             size: 10,
             internal_date: 1,

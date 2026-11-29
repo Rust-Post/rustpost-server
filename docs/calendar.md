@@ -1870,7 +1870,12 @@ like; deleting a cancelled event sends nothing). For one instance: add the
 ### 6.5 Inbound email
 
 `Mail::deliver` (the INBOX path only; not Junk, not IMAP `APPEND`) inspects
-the MIME structure it already parsed. If any part is `text/calendar` or
+the MIME structure it already parsed. **Changed by the Sieve design
+(docs/sieve.md 3.3 step 7):** delivery now goes through
+`Mail::deliver_inbound`, and the flag is set when the message has a
+calendar part and at least one of its filter targets is not the `junk` or
+`trash` role mailbox, so an invitation a rule files into "Meetings" still
+reaches the worker; IMAP `APPEND` and drafts still never set it. If any part is `text/calendar` or
 `application/ics`, the store writes a `calendar_imip_inbox` row in the
 delivering transaction (`NewEmail` gains `imip: bool`). The iMIP worker
 then, per row, loads the message, takes the first calendar part that has a

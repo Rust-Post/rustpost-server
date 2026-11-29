@@ -88,6 +88,8 @@ pub struct Config {
     pub tls_names: Vec<String>,
     /// WKD requests per minute per client network (docs/crypto.md 2.4).
     pub wkd_per_minute: u32,
+    /// This node's ManageSieve listen address, for the admin console.
+    pub managesieve_listen: Option<String>,
 }
 
 impl Config {
@@ -111,6 +113,7 @@ impl Config {
             crypto: None,
             tls_names: Vec::new(),
             wkd_per_minute: 120,
+            managesieve_listen: None,
         }
     }
 }
@@ -266,6 +269,7 @@ pub fn router(mail: Mail, config: &Config) -> anyhow::Result<Router> {
     if let Some(filter) = &config.antispam {
         admin = admin.with_antispam(filter.clone());
     }
+    admin = admin.with_sieve_listener(config.managesieve_listen.clone());
     if let Some(logs) = &config.admin_logs {
         admin = admin.with_logs(logs.clone());
     }

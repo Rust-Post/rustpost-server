@@ -423,8 +423,9 @@ pub async fn delete_domain(conn: &mut Conn, domain: String) -> Result<()> {
         .await
         .map_err(map_err)?;
     // The signing keys go with the domain, including the table
-    // nodes of the previous version still read.
-    for table in ["dkim_signing_key", "dkim_key"] {
+    // nodes of the previous version still read, and so do its filter
+    // overrides.
+    for table in ["dkim_signing_key", "dkim_key", "sieve_domain_settings"] {
         let sql = format!("DELETE FROM {table} WHERE domain = $1");
         sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(&info.name)
@@ -844,6 +845,12 @@ pub async fn delete_account(conn: &mut Conn, account: AccountId) -> Result<()> {
         "mailbox_message",
         "mailbox_tombstone",
         "email",
+        "sieve_run",
+        "sieve_vacation_sent",
+        "sieve_counter",
+        "vacation_response",
+        "sieve_account",
+        "sieve_script",
         "mailbox",
         "change_log",
         "account_state",
@@ -1373,9 +1380,20 @@ pub async fn state(conn: &mut Conn, account: AccountId, kind: &str) -> Result<Se
 
 pub async fn deliver(conn: &mut Conn, email: NewEmail) -> Result<Delivered> {
     let account = email.account_id;
-    let first = reserve(conn, account, 2).await?;
+    let mut extra = email.extra_mailboxes.clone();
+    extra.sort_unstable();
+    extra.dedup();
+    extra.retain(|m| *m != email.mailbox_id);
+    let keywords = sorted_keywords(email.keywords.keywords.clone());
+    if keywords.len() > MAX_KEYWORDS {
+        return Err(refused(Refusal::TooManyKeywords));
+    }
+    let sys_flags = email.sys_flags | email.keywords.sys_flags;
+    // The email, its placements (one modseq), then one log entry per
+    // extra mailbox: change_log needs a sequence number per row.
+    let first = reserve(conn, account, 2 + extra.len() as i64).await?;
     let (email_id, modseq) = (first, first + 1);
-    let unseen = i64::from(email.sys_flags & flags::SEEN == 0);
+    let unseen = i64::from(sys_flags & flags::SEEN == 0);
 
     let uid: i64 = sqlx::query_scalar(
         "UPDATE mailbox SET uid_next = uid_next + 1, highest_modseq = $1, \
@@ -1403,7 +1421,7 @@ pub async fn deliver(conn: &mut Conn, email: NewEmail) -> Result<Delivered> {
     .bind(email_id)
     .bind(email.internal_date)
     .bind(email.size as i64)
-    .bind(email.sys_flags)
+    .bind(sys_flags)
     .bind(&email.meta)
     .execute(&mut *conn)
     .await
@@ -1482,8 +1500,19 @@ pub async fn deliver(conn: &mut Conn, email: NewEmail) -> Result<Delivered> {
         .map_err(map_err)?;
     }
 
+    for mailbox in &extra {
+        add_placement(conn, account, *mailbox, email_id, false, 1 - unseen, modseq).await?;
+    }
+    if !keywords.is_empty() {
+        write_keywords(conn, account, email_id, &keywords).await?;
+    }
+
     log_change(conn, account, email_id, "email", email_id, "c").await?;
     log_change(conn, account, modseq, "mailbox", email.mailbox_id, "u").await?;
+    for (i, mailbox) in extra.iter().enumerate() {
+        let seq = modseq + 1 + i as i64;
+        log_change(conn, account, seq, "mailbox", *mailbox, "u").await?;
+    }
     Ok(Delivered {
         email_id,
         uid: uid as u32,

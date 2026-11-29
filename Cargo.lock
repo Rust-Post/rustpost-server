@@ -3194,6 +3194,7 @@ name = "rp-identity"
 version = "0.1.0"
 dependencies = [
  "argon2 0.6.0",
+ "base64 0.22.1",
  "tokio",
 ]
 
@@ -3242,6 +3243,7 @@ dependencies = [
  "rp-mail",
  "rp-mime",
  "rp-queue",
+ "rp-sieve",
  "rp-store",
  "rp-store-postgres",
  "serde_json",
@@ -3259,6 +3261,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.4.3",
+ "jiff",
  "rp-antispam",
  "rp-blob",
  "rp-bus",
@@ -3266,6 +3269,7 @@ dependencies = [
  "rp-identity",
  "rp-mailauth",
  "rp-mime",
+ "rp-sieve",
  "rp-store",
  "rp-store-postgres",
  "serde",
@@ -3289,6 +3293,29 @@ dependencies = [
  "rustls-pki-types",
  "thiserror",
  "tokio",
+]
+
+[[package]]
+name = "rp-managesieve"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64 0.22.1",
+ "rcgen",
+ "rp-blob",
+ "rp-identity",
+ "rp-mail",
+ "rp-net",
+ "rp-sieve",
+ "rp-store",
+ "rp-store-postgres",
+ "rustls",
+ "rustls-pki-types",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
 ]
 
 [[package]]
@@ -3339,6 +3366,14 @@ dependencies = [
  "tracing",
  "uuid",
  "webpki-roots",
+]
+
+[[package]]
+name = "rp-sieve"
+version = "0.1.0"
+dependencies = [
+ "jiff",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -3513,6 +3548,7 @@ dependencies = [
  "rp-ical",
  "rp-imap",
  "rp-mail",
+ "rp-managesieve",
  "rp-net",
  "rp-queue",
  "rp-smtp",

@@ -3,7 +3,7 @@
 
 use crate::{
     CALENDARS, CORE, MAIL, MAX_CALLS_IN_REQUEST, PRINCIPALS, RUSTPOST_CALENDARS, RUSTPOST_CRYPTO,
-    RequestError, SUBMISSION,
+    RUSTPOST_SIEVE, RequestError, SIEVE, SUBMISSION, VACATION_RESPONSE,
 };
 use rp_mail::{Account, Mail, MailError};
 use serde_json::{Map, Value, json};
@@ -27,6 +27,10 @@ pub(crate) struct Using {
     pub rustpost_calendars: bool,
     /// docs/crypto.md section 5.
     pub crypto: bool,
+    /// docs/sieve.md section 5.1.
+    pub sieve: bool,
+    pub vacation: bool,
+    pub rustpost_sieve: bool,
 }
 
 pub(crate) struct Request {
@@ -54,6 +58,7 @@ impl Request {
         let (mut using_core, mut using_mail, mut using_submission) = (false, false, false);
         let (mut calendars, mut principals, mut rustpost) = (false, false, false);
         let mut crypto = false;
+        let (mut sieve, mut vacation, mut rustpost_sieve) = (false, false, false);
         for capability in using {
             match capability.as_str() {
                 Some(CORE) => using_core = true,
@@ -63,6 +68,9 @@ impl Request {
                 Some(PRINCIPALS) => principals = true,
                 Some(RUSTPOST_CALENDARS) => rustpost = true,
                 Some(RUSTPOST_CRYPTO) => crypto = true,
+                Some(SIEVE) => sieve = true,
+                Some(VACATION_RESPONSE) => vacation = true,
+                Some(RUSTPOST_SIEVE) => rustpost_sieve = true,
                 Some(other) => {
                     return Err(RequestError {
                         status: 400,
@@ -117,6 +125,9 @@ impl Request {
                 principals,
                 rustpost_calendars: rustpost,
                 crypto,
+                sieve,
+                vacation,
+                rustpost_sieve,
             },
             calls,
             created_ids,
@@ -161,6 +172,8 @@ pub(crate) type MethodResult = Result<Value, MethodError>;
 /// What every method needs: the store and the authenticated account.
 pub(crate) struct Ctx<'a> {
     pub mail: &'a Mail,
+    /// What the request declared, for properties that depend on it.
+    pub using: Using,
     pub account: &'a Account,
     /// The calendar domain, when calendars are enabled.
     pub calendars: Option<&'a rp_calendar::Calendars>,
@@ -172,8 +185,6 @@ pub(crate) struct Ctx<'a> {
     /// Creation id to the id of what it created, for `#creationId`
     /// references (RFC 8620 §5.3). Never locked across an await.
     pub created: std::sync::Mutex<Map<String, Value>>,
-    /// What the request declared in `using`.
-    pub using: Using,
 }
 
 impl Ctx<'_> {

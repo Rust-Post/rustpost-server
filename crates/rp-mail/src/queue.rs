@@ -22,6 +22,9 @@ pub struct OutboundPolicy {
     pub dkim_ed25519: bool,
     /// Recipients per account, per node.
     pub limiter: Arc<dyn crate::RateLimiter>,
+    /// This server's name, for the `Received` field of redirected copies
+    /// and the Message-IDs of automatic replies.
+    pub hostname: String,
 }
 
 impl Default for OutboundPolicy {
@@ -32,6 +35,7 @@ impl Default for OutboundPolicy {
             dkim: true,
             dkim_ed25519: false,
             limiter: Arc::new(crate::Unlimited),
+            hostname: "localhost".into(),
         }
     }
 }

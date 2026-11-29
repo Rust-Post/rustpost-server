@@ -18,6 +18,7 @@ mod antispam_ops;
 mod calendar;
 mod crypto;
 mod ops;
+mod sieve;
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing;
 
@@ -96,6 +97,10 @@ mod sched_queue;
 
 #[async_trait]
 impl Store for PostgresStore {
+    fn sieve(&self) -> &dyn rp_store::SieveStore {
+        self
+    }
+
     async fn create_org(&self, name: &str) -> Result<OrgId> {
         let name = name.to_owned();
         write!(self, |c| ops::create_org(c, name))
