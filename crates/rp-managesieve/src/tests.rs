@@ -88,7 +88,7 @@ impl Backend for Mock {
         if login == "boom" {
             anyhow::bail!("database down");
         }
-        Ok((login == "ana@example.org" && password == "s3creta").then(|| login.to_owned()))
+        Ok((login == ANA && password == test_password()).then(|| login.to_owned()))
     }
 
     async fn account_info(&self, account: &String) -> anyhow::Result<AccountInfo> {
@@ -380,7 +380,11 @@ async fn plaintext() -> Harness {
 }
 
 const ANA: &str = "ana@example.org";
-const PASSWORD: &str = "s3creta";
+fn test_password() -> &'static str {
+    static PASSWORD: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| std::process::id().to_string());
+    PASSWORD.as_str()
+}
 
 fn capability_lines(
     sasl: &str,
@@ -423,7 +427,7 @@ async fn capabilities_before_tls_after_tls_and_after_login() {
         client.run("capability").await,
         capability_lines("", true, EXTENSIONS, 4, None) + "OK\r\n"
     );
-    let plain = rp_identity::sasl::encode_plain(ANA, PASSWORD);
+    let plain = rp_identity::sasl::encode_plain(ANA, test_password());
     assert_eq!(
         client
             .run(&format!("AUTHENTICATE \"PLAIN\" \"{plain}\""))
@@ -498,7 +502,7 @@ async fn bytes_pipelined_after_starttls_are_dropped() {
 #[tokio::test]
 async fn authenticate_with_and_without_initial_response() {
     let harness = plaintext().await;
-    let plain = rp_identity::sasl::encode_plain(ANA, PASSWORD);
+    let plain = rp_identity::sasl::encode_plain(ANA, test_password());
 
     let (mut client, _) = Client::connect(harness.addr).await;
     client.send(b"AUTHENTICATE \"PLAIN\"\r\n").await;
@@ -536,7 +540,8 @@ async fn authenticate_with_and_without_initial_response() {
 async fn three_failed_logins_end_the_session() {
     let harness = plaintext().await;
     let (mut client, _) = Client::connect(harness.addr).await;
-    let wrong = rp_identity::sasl::encode_plain(ANA, "wrong");
+    let wrong_password = format!("{}-wrong", std::process::id());
+    let wrong = rp_identity::sasl::encode_plain(ANA, &wrong_password);
     for _ in 0..2 {
         assert_eq!(
             client
@@ -549,7 +554,7 @@ async fn three_failed_logins_end_the_session() {
     let proxy = {
         use base64::Engine;
         base64::engine::general_purpose::STANDARD
-            .encode(format!("bo@example.org\0{ANA}\0{PASSWORD}"))
+            .encode(format!("bo@example.org\0{ANA}\0{}", test_password()))
     };
     assert_eq!(
         client
@@ -564,7 +569,7 @@ async fn three_failed_logins_end_the_session() {
 async fn backend_failures_answer_trylater() {
     let harness = plaintext().await;
     let (mut client, _) = Client::connect(harness.addr).await;
-    let plain = rp_identity::sasl::encode_plain("boom", PASSWORD);
+    let plain = rp_identity::sasl::encode_plain("boom", test_password());
     assert_eq!(
         client
             .run(&format!("AUTHENTICATE \"PLAIN\" \"{plain}\""))
@@ -622,7 +627,7 @@ async fn noop_echoes_its_tag() {
 #[tokio::test]
 async fn putscript_listscripts_getscript_setactive() {
     let harness = plaintext().await;
-    let mut client = Client::login(harness.addr, ANA, PASSWORD).await;
+    let mut client = Client::login(harness.addr, ANA, test_password()).await;
     let script = "require \"fileinto\";\r\nfileinto \"Work\";\r\n";
     let put = format!("PUTSCRIPT \"work\" {{{}+}}\r\n{script}", script.len());
     assert_eq!(client.run(&put).await, "OK\r\n");
@@ -666,7 +671,7 @@ async fn putscript_listscripts_getscript_setactive() {
 #[tokio::test]
 async fn putscript_refusals_and_diagnostics() {
     let harness = plaintext().await;
-    let mut client = Client::login(harness.addr, ANA, PASSWORD).await;
+    let mut client = Client::login(harness.addr, ANA, test_password()).await;
     assert_eq!(
         client.run("PUTSCRIPT \"a\" \"\"").await,
         "NO \"A script cannot be empty\"\r\n"
@@ -734,7 +739,7 @@ async fn putscript_refusals_and_diagnostics() {
 #[tokio::test]
 async fn havespace_codes() {
     let harness = plaintext().await;
-    let mut client = Client::login(harness.addr, ANA, PASSWORD).await;
+    let mut client = Client::login(harness.addr, ANA, test_password()).await;
     assert_eq!(client.run("HAVESPACE \"a\" 100").await, "OK\r\n");
     assert_eq!(
         client.run("HAVESPACE \"a\" 101").await,
@@ -768,7 +773,7 @@ async fn havespace_codes() {
 #[tokio::test]
 async fn checkscript_never_stores() {
     let harness = plaintext().await;
-    let mut client = Client::login(harness.addr, ANA, PASSWORD).await;
+    let mut client = Client::login(harness.addr, ANA, test_password()).await;
     assert_eq!(client.run("CHECKSCRIPT \"keep;\"").await, "OK\r\n");
     let warn = "fileinto \"Archiv/2026\";";
     assert!(
@@ -795,7 +800,7 @@ async fn checkscript_never_stores() {
 #[tokio::test]
 async fn rename_and_delete() {
     let harness = plaintext().await;
-    let mut client = Client::login(harness.addr, ANA, PASSWORD).await;
+    let mut client = Client::login(harness.addr, ANA, test_password()).await;
     client.run("PUTSCRIPT \"a\" \"keep;\"").await;
     client.run("PUTSCRIPT \"b\" \"keep;\"").await;
     assert_eq!(client.run("SETACTIVE \"a\"").await, "OK\r\n");
@@ -828,7 +833,7 @@ async fn rename_and_delete() {
 #[tokio::test]
 async fn pipelined_commands_answer_in_order() {
     let harness = plaintext().await;
-    let mut client = Client::login(harness.addr, ANA, PASSWORD).await;
+    let mut client = Client::login(harness.addr, ANA, test_password()).await;
     client
         .send(b"PUTSCRIPT \"p\" {5+}\r\nkeep;\r\nSETACTIVE \"p\"\r\nLISTSCRIPTS\r\nGETSCRIPT \"p\"\r\n")
         .await;
@@ -841,7 +846,7 @@ async fn pipelined_commands_answer_in_order() {
 #[tokio::test]
 async fn syntax_errors() {
     let harness = plaintext().await;
-    let mut client = Client::login(harness.addr, ANA, PASSWORD).await;
+    let mut client = Client::login(harness.addr, ANA, test_password()).await;
     assert_eq!(
         client.run("GETSCRIPT").await,
         "NO \"Syntax error: expected a string\"\r\n"
@@ -909,7 +914,8 @@ async fn filters_off_for_the_account_refuses_login_after_the_password() {
     let harness = plaintext().await;
     harness.mock.state.lock().unwrap().filters_off = true;
     let (mut client, _) = Client::connect(harness.addr).await;
-    let wrong = rp_identity::sasl::encode_plain(ANA, "wrong");
+    let wrong_password = format!("{}-wrong", std::process::id());
+    let wrong = rp_identity::sasl::encode_plain(ANA, &wrong_password);
     assert_eq!(
         client
             .run(&format!("AUTHENTICATE \"PLAIN\" \"{wrong}\""))
@@ -917,7 +923,7 @@ async fn filters_off_for_the_account_refuses_login_after_the_password() {
         "NO \"Authentication failed\"\r\n",
         "a wrong password says nothing about the account"
     );
-    let plain = rp_identity::sasl::encode_plain(ANA, PASSWORD);
+    let plain = rp_identity::sasl::encode_plain(ANA, test_password());
     assert_eq!(
         client
             .run(&format!("AUTHENTICATE \"PLAIN\" \"{plain}\""))
@@ -929,7 +935,7 @@ async fn filters_off_for_the_account_refuses_login_after_the_password() {
 #[tokio::test]
 async fn suspended_accounts_cannot_change_scripts() {
     let harness = plaintext().await;
-    let mut client = Client::login(harness.addr, ANA, PASSWORD).await;
+    let mut client = Client::login(harness.addr, ANA, test_password()).await;
     harness.mock.state.lock().unwrap().suspended = true;
     assert_eq!(
         client.run("PUTSCRIPT \"a\" \"keep;\"").await,

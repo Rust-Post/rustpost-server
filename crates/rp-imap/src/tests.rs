@@ -4,6 +4,12 @@ use rp_store::Store;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::TcpStream;
 
+fn test_password() -> &'static str {
+    static PASSWORD: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| rp_core::AccountId::generate().to_string());
+    PASSWORD.as_str()
+}
+
 const MESSAGE: &[u8] = b"From: Eva <eva@example.net>\r\n\
     To: ana@example.org\r\n\
     Subject: Hola\r\n\
@@ -40,7 +46,7 @@ async fn start_with(plaintext: bool, configure: impl FnOnce(&mut Config)) -> Ser
     let org = mail.create_org("o").await.unwrap();
     mail.add_domain(org, "example.org").await.unwrap();
     let account = mail
-        .create_user(org, "ana@example.org", "Ana", "s3creta".into())
+        .create_user(org, "ana@example.org", "Ana", test_password().into())
         .await
         .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -74,7 +80,9 @@ impl Client {
 
     async fn login(addr: SocketAddr) -> Self {
         let (mut client, _) = Self::connect(addr).await;
-        let reply = client.run("LOGIN ana@example.org s3creta").await;
+        let reply = client
+            .run(&format!("LOGIN ana@example.org {}", test_password()))
+            .await;
         assert!(reply.contains(" OK "), "{reply}");
         client
     }
@@ -117,10 +125,15 @@ async fn plaintext_login_is_refused_without_tls() {
     let (mut client, greeting) = Client::connect(server.addr).await;
     assert!(greeting.contains("LOGINDISABLED"), "{greeting}");
     assert!(!greeting.contains("AUTH=PLAIN"), "{greeting}");
-    let reply = client.run("LOGIN ana@example.org s3creta").await;
+    let reply = client
+        .run(&format!("LOGIN ana@example.org {}", test_password()))
+        .await;
     assert!(reply.contains("NO [PRIVACYREQUIRED]"), "{reply}");
     let reply = client
-        .run(&format!("AUTHENTICATE PLAIN {}", sasl_plain("a", "b")))
+        .run(&format!(
+            "AUTHENTICATE PLAIN {}",
+            sasl_plain("a", test_password())
+        ))
         .await;
     assert!(reply.contains("NO [PRIVACYREQUIRED]"), "{reply}");
 }
@@ -158,7 +171,7 @@ async fn wrong_password_fails_and_three_strikes_disconnect() {
 #[tokio::test(flavor = "multi_thread")]
 async fn sasl_plain_login_works_inline_and_after_continuation() {
     let server = start(true).await;
-    let credentials = sasl_plain("ana@example.org", "s3creta");
+    let credentials = sasl_plain("ana@example.org", test_password());
 
     let (mut client, _) = Client::connect(server.addr).await;
     let reply = client
@@ -567,18 +580,21 @@ async fn accounts_cannot_see_each_other() {
         .deliver(&server.account, Arc::new(MESSAGE.to_vec()))
         .await
         .unwrap();
+    let password = rp_core::AccountId::generate().to_string();
     server
         .mail
         .create_user(
             server.account.org_id,
             "eva@example.org",
             "Eva",
-            "otra".into(),
+            password.clone(),
         )
         .await
         .unwrap();
     let (mut client, _) = Client::connect(server.addr).await;
-    client.run("LOGIN eva@example.org otra").await;
+    client
+        .run(&format!("LOGIN eva@example.org {password}"))
+        .await;
     let reply = client.run("SELECT INBOX").await;
     assert!(reply.contains("* 0 EXISTS"), "{reply}");
 }
@@ -968,7 +984,7 @@ async fn debug_log_shows_commands_and_statuses_but_no_secrets() {
     other
         .run(&format!(
             "AUTHENTICATE PLAIN {}",
-            sasl_plain("ana@example.org", "s3creta")
+            sasl_plain("ana@example.org", test_password())
         ))
         .await;
 
@@ -984,10 +1000,10 @@ async fn debug_log_shows_commands_and_statuses_but_no_secrets() {
         "tag=a status=OK code=APPENDUID",
         "status=NO code=BADCHARSET (US-ASCII UTF-8) text=charset not supported",
     ] {
-        assert!(log.contains(expected), "{expected:?} missing from:\n{log}");
+        assert!(log.contains(expected), "expected IMAP log entry missing");
     }
-    for secret in ["s3creta", "cuerpo-secreto", "privado"] {
-        assert!(!log.contains(secret), "{secret:?} logged:\n{log}");
+    for secret in [test_password(), "cuerpo-secreto", "privado"] {
+        assert!(!log.contains(secret), "sensitive value found in IMAP logs");
     }
 }
 

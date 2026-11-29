@@ -166,7 +166,7 @@ async fn duplicate_login_conflicts(store: Arc<dyn Store>) {
     let result = store
         .create_account(account.org_id, &account.login, "Again")
         .await;
-    assert!(matches!(result, Err(StoreError::Conflict(_))), "{result:?}");
+    assert!(matches!(result, Err(StoreError::Conflict(_))));
 }
 
 async fn uids_and_modseqs_increase(store: Arc<dyn Store>) {
@@ -1655,7 +1655,7 @@ async fn admin_account_info_and_update(store: Arc<dyn Store>) {
     let result = store
         .update_account(missing, AccountUpdate::default())
         .await;
-    assert!(matches!(result, Err(StoreError::NotFound(_))), "{result:?}");
+    assert!(matches!(result, Err(StoreError::NotFound(_))));
 }
 
 async fn admin_password_change_and_disable_end_sessions(store: Arc<dyn Store>) {
@@ -1801,7 +1801,7 @@ async fn admin_delete_account_removes_everything(store: Arc<dyn Store>) {
     assert_eq!((info.users, info.aliases), (1, 0));
 
     let again = store.delete_account(account.id).await;
-    assert!(matches!(again, Err(StoreError::NotFound(_))), "{again:?}");
+    assert!(matches!(again, Err(StoreError::NotFound(_))));
 }
 
 async fn admin_aliases_list_and_primary_is_protected(store: Arc<dyn Store>) {

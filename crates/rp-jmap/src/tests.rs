@@ -97,11 +97,21 @@ impl Env {
         let org = mail.create_org("o").await.unwrap();
         mail.add_domain(org, "example.org").await.unwrap();
         let ana = mail
-            .create_user(org, "ana@example.org", "Ana", "x".into())
+            .create_user(
+                org,
+                "ana@example.org",
+                "Ana",
+                rp_core::AccountId::generate().to_string(),
+            )
             .await
             .unwrap();
         let eva = mail
-            .create_user(org, "eva@example.org", "Eva", "x".into())
+            .create_user(
+                org,
+                "eva@example.org",
+                "Eva",
+                rp_core::AccountId::generate().to_string(),
+            )
             .await
             .unwrap();
         Self {

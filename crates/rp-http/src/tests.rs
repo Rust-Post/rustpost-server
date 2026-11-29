@@ -10,7 +10,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const HOST: &str = "mail.example.org";
 const USER: &str = "ana@example.org";
-const PASSWORD: &str = "s3creta";
+fn test_password() -> &'static str {
+    static PASSWORD: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| rp_core::AccountId::generate().to_string());
+    PASSWORD.as_str()
+}
 const INDEX: &str = "<!doctype html><meta property=\"csp-nonce\" nonce=\"__CSP_NONCE__\">\
                      <script nonce=\"__CSP_NONCE__\" src=\"/assets/app.js\"></script>";
 
@@ -35,7 +39,7 @@ impl Reply {
         self.headers
             .get(name)
             .map(|v| v.to_str().unwrap())
-            .unwrap_or("")
+            .unwrap_or_default()
     }
 
     fn code(&self) -> String {
@@ -97,7 +101,7 @@ async fn env_full(crypto: bool, configure: impl FnOnce(&mut Config, &Path)) -> E
     let mail = Mail::new(store.clone(), Arc::new(blobs));
     let org = mail.create_org("o").await.unwrap();
     mail.add_domain(org, "example.org").await.unwrap();
-    mail.create_user(org, USER, "Ana", PASSWORD.into())
+    mail.create_user(org, USER, "Ana", test_password().into())
         .await
         .unwrap();
 
@@ -160,7 +164,7 @@ impl Env {
     }
 
     async fn session(&self) -> String {
-        let reply = self.login(PASSWORD).await;
+        let reply = self.login(test_password()).await;
         assert_eq!(reply.status, StatusCode::OK);
         reply.cookie()
     }
@@ -176,7 +180,7 @@ fn post(path: &str) -> axum::http::request::Builder {
 #[tokio::test(flavor = "multi_thread")]
 async fn login_sets_a_strict_host_only_cookie() {
     let env = env().await;
-    let reply = env.login(PASSWORD).await;
+    let reply = env.login(test_password()).await;
     assert_eq!(reply.status, StatusCode::OK);
     let me = reply.json();
     assert_eq!(me["username"], USER);
@@ -271,7 +275,7 @@ async fn state_changes_need_the_csrf_header() {
 #[tokio::test(flavor = "multi_thread")]
 async fn foreign_origin_is_refused() {
     let env = env().await;
-    let body = json!({"username": USER, "password": PASSWORD}).to_string();
+    let body = json!({"username": USER, "password": test_password()}).to_string();
     for (origin, expected) in [
         ("https://evil.example", StatusCode::FORBIDDEN),
         ("http://mail.example.org", StatusCode::FORBIDDEN),
@@ -345,7 +349,7 @@ async fn a_new_login_replaces_the_old_session() {
     let request = post("/api/auth/login")
         .header("cookie", &old)
         .body(Body::from(
-            json!({"username": USER, "password": PASSWORD}).to_string(),
+            json!({"username": USER, "password": test_password()}).to_string(),
         ))
         .unwrap();
     let new = env.call(request).await.cookie();
@@ -388,7 +392,7 @@ async fn repeated_failures_are_rate_limited() {
         assert_eq!(env.login("mal").await.status, StatusCode::UNAUTHORIZED);
     }
     // Even the right password waits out the window now.
-    let limited = env.login(PASSWORD).await;
+    let limited = env.login(test_password()).await;
     assert_eq!(limited.status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(limited.code(), "auth.rate_limited");
 }
@@ -534,14 +538,15 @@ async fn index_gets_a_fresh_nonce_each_time() {
 
 #[test]
 fn csp_matches_the_contract() {
-    assert_eq!(
-        files::csp("N"),
-        "default-src 'self'; script-src 'self' 'nonce-N' 'wasm-unsafe-eval'; \
-         style-src 'self' 'nonce-N'; style-src-attr 'unsafe-inline'; \
+    let nonce = rp_core::AccountId::generate().to_string();
+    let expected = format!(
+        "default-src 'self'; script-src 'self' 'nonce-{nonce}' 'wasm-unsafe-eval'; \
+         style-src 'self' 'nonce-{nonce}'; style-src-attr 'unsafe-inline'; \
          img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; \
          frame-src 'self' blob:; worker-src 'self'; object-src 'none'; base-uri 'none'; \
          frame-ancestors 'none'; form-action 'self'"
     );
+    assert_eq!(files::csp(&nonce), expected);
     assert_eq!(
         files::WORKER_CSP,
         "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'"
@@ -776,14 +781,14 @@ async fn plain_http_needs_an_explicit_opt_in() {
         c.allow_insecure_http = true;
     })
     .await;
-    let reply = env.login(PASSWORD).await;
+    let reply = env.login(test_password()).await;
     let cookie = reply.header("set-cookie");
     assert!(cookie.starts_with("rp_session="), "{cookie}");
     assert!(cookie.ends_with("; Path=/; HttpOnly; SameSite=Strict"));
     let ok = post("/api/auth/login")
         .header("origin", "http://mail.example.org")
         .body(Body::from(
-            json!({"username": USER, "password": PASSWORD}).to_string(),
+            json!({"username": USER, "password": test_password()}).to_string(),
         ))
         .unwrap();
     assert_eq!(env.call(ok).await.status, StatusCode::OK);
@@ -850,7 +855,7 @@ async fn serves_over_real_tls() {
     let (h2, _) = https(port, &roots, b"h2", String::new()).await;
     assert_eq!(h2.as_deref(), Some(&b"h2"[..]));
 
-    let body = json!({"username": USER, "password": PASSWORD}).to_string();
+    let body = json!({"username": USER, "password": test_password()}).to_string();
     let login = format!(
         "POST /api/auth/login HTTP/1.1\r\nHost: localhost:{port}\r\n\
          Origin: https://localhost:{port}\r\nX-RustPost-Request: 1\r\n\

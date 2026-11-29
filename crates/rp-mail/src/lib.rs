@@ -508,15 +508,22 @@ mod tests {
         let (_dir, mail) = mail().await;
         let org = mail.create_org("o").await.unwrap();
         mail.add_domain(org, "example.org").await.unwrap();
-        mail.create_user(org, "ana@example.org", "Ana", "s3creta".into())
+        let password = rp_core::AccountId::generate().to_string();
+        mail.create_user(org, "ana@example.org", "Ana", password.clone())
             .await
             .unwrap();
 
-        let ok = mail.authenticate("ANA@example.org", "s3creta".into()).await;
+        let ok = mail.authenticate("ANA@example.org", password).await;
         assert!(ok.unwrap().is_some());
-        let wrong = mail.authenticate("ana@example.org", "mal".into()).await;
+        let wrong_password = rp_core::AccountId::generate().to_string();
+        let wrong = mail.authenticate("ana@example.org", wrong_password).await;
         assert!(wrong.unwrap().is_none());
-        let unknown = mail.authenticate("eva@example.org", "x".into()).await;
+        let unknown = mail
+            .authenticate(
+                "eva@example.org",
+                rp_core::AccountId::generate().to_string(),
+            )
+            .await;
         assert!(unknown.unwrap().is_none());
     }
 
@@ -526,7 +533,12 @@ mod tests {
         let org = mail.create_org("o").await.unwrap();
         mail.add_domain(org, "example.org").await.unwrap();
         let account = mail
-            .create_user(org, "ana@example.org", "Ana", "x".into())
+            .create_user(
+                org,
+                "ana@example.org",
+                "Ana",
+                rp_core::AccountId::generate().to_string(),
+            )
             .await
             .unwrap();
         let idle = Duration::from_secs(3600);
@@ -567,7 +579,12 @@ mod tests {
         let org = mail.create_org("o").await.unwrap();
         mail.add_domain(org, "example.org").await.unwrap();
         let account = mail
-            .create_user(org, "ana@example.org", "Ana", "x".into())
+            .create_user(
+                org,
+                "ana@example.org",
+                "Ana",
+                rp_core::AccountId::generate().to_string(),
+            )
             .await
             .unwrap();
 
@@ -610,7 +627,12 @@ mod tests {
         let org = mail.create_org("o").await.unwrap();
         mail.add_domain(org, "example.org").await.unwrap();
         let account = mail
-            .create_user(org, "ana@example.org", "Ana", "x".into())
+            .create_user(
+                org,
+                "ana@example.org",
+                "Ana",
+                rp_core::AccountId::generate().to_string(),
+            )
             .await
             .unwrap();
         let invitation = Arc::new(INVITATION.to_vec());
@@ -651,7 +673,12 @@ mod tests {
         let org = mail.create_org("o").await.unwrap();
         mail.add_domain(org, "example.org").await.unwrap();
         let account = mail
-            .create_user(org, "ana@example.org", "Ana", "x".into())
+            .create_user(
+                org,
+                "ana@example.org",
+                "Ana",
+                rp_core::AccountId::generate().to_string(),
+            )
             .await
             .unwrap();
         let raw = Arc::new(b"Subject: Spam\r\n\r\nBuy\r\n".to_vec());

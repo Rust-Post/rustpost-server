@@ -218,9 +218,11 @@ mod tests {
             login: "ana@example.org".into(),
             display_name: "Ana".into(),
         };
-        let tag = cache.tag("Ana@Example.org", "secret");
-        assert_eq!(tag, cache.tag("ana@example.org", "secret"));
-        assert_ne!(tag, cache.tag("ana@example.org", "Secret"));
+        let password = format!("{}a", rp_core::AccountId::generate());
+        let other_case = password.to_uppercase();
+        let tag = cache.tag("Ana@Example.org", &password);
+        assert_eq!(tag, cache.tag("ana@example.org", &password));
+        assert_ne!(tag, cache.tag("ana@example.org", &other_case));
         assert!(cache.get(&tag).is_none());
         cache.put(tag, account.clone());
         assert_eq!(cache.get(&tag), Some(account));

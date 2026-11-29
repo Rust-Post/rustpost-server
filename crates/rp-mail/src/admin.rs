@@ -497,7 +497,11 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    const PASSWORD: &str = "long enough password";
+    fn test_password() -> &'static str {
+        static PASSWORD: std::sync::LazyLock<String> =
+            std::sync::LazyLock::new(|| rp_core::AccountId::generate().to_string());
+        PASSWORD.as_str()
+    }
 
     async fn mail() -> (tempfile::TempDir, Mail) {
         let dir = tempfile::tempdir().unwrap();
@@ -512,7 +516,7 @@ mod tests {
         NewUser {
             address: address.into(),
             display_name: "Ana".into(),
-            password: PASSWORD.into(),
+            password: test_password().into(),
             quota_bytes: None,
             grants: vec![],
             directory: None,
@@ -606,7 +610,7 @@ mod tests {
             .add_user(NewUser {
                 address: "not an address".into(),
                 display_name: " ".into(),
-                password: "short".into(),
+                password: String::new(),
                 quota_bytes: None,
                 grants: vec![Grant {
                     role: "root".into(),
@@ -662,7 +666,7 @@ mod tests {
         let user = mail.add_user(new_user("ana@example.org")).await.unwrap();
         assert_eq!(user.last_login_at, None);
         let account = mail
-            .authenticate("ana@example.org", PASSWORD.into())
+            .authenticate("ana@example.org", test_password().into())
             .await
             .unwrap()
             .unwrap();
@@ -681,7 +685,9 @@ mod tests {
         let info = mail.update_user(None, account.id, disable).await.unwrap();
         assert!(info.disabled);
         assert!(mail.web_session(&token, idle).await.unwrap().is_none());
-        let refused = mail.authenticate("ana@example.org", PASSWORD.into()).await;
+        let refused = mail
+            .authenticate("ana@example.org", test_password().into())
+            .await;
         assert!(refused.unwrap().is_none());
 
         let enable = UserUpdate {
@@ -689,7 +695,9 @@ mod tests {
             ..UserUpdate::default()
         };
         mail.update_user(None, account.id, enable).await.unwrap();
-        let again = mail.authenticate("ana@example.org", PASSWORD.into()).await;
+        let again = mail
+            .authenticate("ana@example.org", test_password().into())
+            .await;
         assert!(again.unwrap().is_some());
     }
 
@@ -711,14 +719,15 @@ mod tests {
             session_token: Some(own.clone()),
         };
         let weak = UserUpdate {
-            password: Some("short".into()),
+            password: Some(String::new()),
             ..UserUpdate::default()
         };
         let error = mail.update_user(Some(&actor), user.account.id, weak).await;
         assert_eq!(codes(error.unwrap_err()), [("password", "password.weak")]);
 
+        let new_password = rp_core::AccountId::generate().to_string();
         let change = UserUpdate {
-            password: Some("another long password".into()),
+            password: Some(new_password.clone()),
             ..UserUpdate::default()
         };
         mail.update_user(Some(&actor), user.account.id, change)
@@ -726,11 +735,11 @@ mod tests {
             .unwrap();
         assert!(mail.web_session(&own, lifetime).await.unwrap().is_some());
         assert!(mail.web_session(&other, lifetime).await.unwrap().is_none());
-        let old = mail.authenticate("ana@example.org", PASSWORD.into()).await;
-        assert!(old.unwrap().is_none());
-        let new = mail
-            .authenticate("ana@example.org", "another long password".into())
+        let old = mail
+            .authenticate("ana@example.org", test_password().into())
             .await;
+        assert!(old.unwrap().is_none());
+        let new = mail.authenticate("ana@example.org", new_password).await;
         assert!(new.unwrap().is_some());
     }
 

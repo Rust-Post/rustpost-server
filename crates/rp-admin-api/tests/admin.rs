@@ -18,7 +18,11 @@ use tempfile::TempDir;
 use tower::ServiceExt;
 
 const HOST: &str = "mail.example.net";
-const PASSWORD: &str = "long enough password";
+fn test_password() -> &'static str {
+    static PASSWORD: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| rp_core::AccountId::generate().to_string());
+    PASSWORD.as_str()
+}
 
 type Answer = Result<Vec<String>, DnsError>;
 
@@ -167,7 +171,7 @@ async fn env_with(configure: impl FnOnce(&mut rp_http::Config)) -> Env {
         mail.add_user(NewUser {
             address: address.into(),
             display_name: name.into(),
-            password: PASSWORD.into(),
+            password: test_password().into(),
             quota_bytes: None,
             grants,
             directory: None,
@@ -267,7 +271,7 @@ impl Env {
         } else {
             format!("{local}@example.org")
         };
-        let reply = self.try_login(&address, PASSWORD).await;
+        let reply = self.try_login(&address, test_password()).await;
         assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
         reply.cookie.unwrap()
     }
@@ -284,7 +288,7 @@ impl Env {
 }
 
 fn user_body(address: &str) -> Value {
-    json!({"address": address, "displayName": "New", "password": PASSWORD})
+    json!({"address": address, "displayName": "New", "password": test_password()})
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -697,21 +701,21 @@ async fn validation_errors_carry_field_codes() {
             vec![pair("password", "password.weak")],
         ),
         (
-            json!({"address": "eve@example.org", "password": PASSWORD}),
+            json!({"address": "eve@example.org", "password": test_password()}),
             vec![pair("displayName", "value.required")],
         ),
         (
-            json!({"address": "eve@example.org", "displayName": "Eve", "password": PASSWORD,
+            json!({"address": "eve@example.org", "displayName": "Eve", "password": test_password(),
                    "quotaBytes": -1}),
             vec![pair("quotaBytes", "value.invalid")],
         ),
         (
-            json!({"address": "eve@example.org", "displayName": "Eve", "password": PASSWORD,
+            json!({"address": "eve@example.org", "displayName": "Eve", "password": test_password(),
                    "grants": [{"role": "root", "scope": "*"}]}),
             vec![pair("grants", "grant.invalid")],
         ),
         (
-            json!({"address": "eve@example.org", "displayName": "Eve", "password": PASSWORD,
+            json!({"address": "eve@example.org", "displayName": "Eve", "password": test_password(),
                    "grants": [{"role": "domain_admin", "scope": "nowhere.org"}]}),
             vec![pair("grants", "domain.unknown")],
         ),
@@ -862,7 +866,7 @@ async fn disabled_users_cannot_log_in_and_lose_their_sessions() {
     assert_eq!(reply.body["disabled"], true);
     let me = env.send("GET", "/api/auth/me", None, Some(&ana)).await;
     assert_eq!(me.code(), "auth.required");
-    let login = env.try_login("ana@example.org", PASSWORD).await;
+    let login = env.try_login("ana@example.org", test_password()).await;
     assert_eq!(login.status, StatusCode::UNAUTHORIZED);
     assert_eq!(login.code(), "auth.invalid_credentials");
 
@@ -880,11 +884,11 @@ async fn password_changes_end_other_sessions() {
     let ana_id = env.id_of("ana@example.org").await;
     let root_id = env.id_of("root@example.org").await;
 
-    let new = "a brand new password";
+    let new = rp_core::AccountId::generate().to_string();
     let reply = env
         .patch(
             &format!("/api/admin/users/{ana_id}"),
-            json!({"password": new}),
+            json!({"password": new.clone()}),
             &root,
         )
         .await;
@@ -896,11 +900,13 @@ async fn password_changes_end_other_sessions() {
         StatusCode::UNAUTHORIZED
     );
     assert_eq!(
-        env.try_login("ana@example.org", PASSWORD).await.status,
+        env.try_login("ana@example.org", test_password())
+            .await
+            .status,
         StatusCode::UNAUTHORIZED
     );
     assert_eq!(
-        env.try_login("ana@example.org", new).await.status,
+        env.try_login("ana@example.org", &new).await.status,
         StatusCode::OK
     );
 

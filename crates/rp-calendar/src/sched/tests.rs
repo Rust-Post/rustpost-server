@@ -723,8 +723,14 @@ mod live {
         let mail = Mail::new(store.clone(), Arc::new(blobs));
         let org = mail.create_org("o").await.unwrap();
         mail.add_domain(org, "example.org").await.unwrap();
-        let ana = mail.create_user(org, ANA, "Ana", "x".into()).await.unwrap();
-        let bob = mail.create_user(org, BOB, "Bob", "x".into()).await.unwrap();
+        let ana = mail
+            .create_user(org, ANA, "Ana", rp_core::AccountId::generate().to_string())
+            .await
+            .unwrap();
+        let bob = mail
+            .create_user(org, BOB, "Bob", rp_core::AccountId::generate().to_string())
+            .await
+            .unwrap();
         let calendars = Calendars::new(store, mail.clone(), Config::default())
             .unwrap()
             .with_planner(Arc::new(SchedulingPlanner))

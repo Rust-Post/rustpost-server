@@ -235,6 +235,6 @@ fn addresses_in_user_ids() {
         ("Ana <>", None),
         ("Ana <ana at example.org>", None),
     ] {
-        assert_eq!(user_id_address(user_id).as_deref(), address, "{user_id}");
+        assert_eq!(user_id_address(user_id).as_deref(), address);
     }
 }

@@ -21,9 +21,14 @@ async fn server(dns: StaticDns, configure: impl FnOnce(&mut rp_antispam::Config)
     let org = mail.create_org("o").await.unwrap();
     mail.add_domain(org, "example.org").await.unwrap();
     for user in ["ana", "luis"] {
-        mail.create_user(org, &format!("{user}@example.org"), user, "x".into())
-            .await
-            .unwrap();
+        mail.create_user(
+            org,
+            &format!("{user}@example.org"),
+            user,
+            rp_core::AccountId::generate().to_string(),
+        )
+        .await
+        .unwrap();
     }
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

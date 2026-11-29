@@ -62,9 +62,14 @@ async fn server() -> (Mail, Smtp) {
     let org = mail.create_org("o").await.unwrap();
     mail.add_domain(org, "example.org").await.unwrap();
     for user in ["ana", "luis", "otto"] {
-        mail.create_user(org, &format!("{user}@example.org"), user, "x".into())
-            .await
-            .unwrap();
+        mail.create_user(
+            org,
+            &format!("{user}@example.org"),
+            user,
+            rp_core::AccountId::generate().to_string(),
+        )
+        .await
+        .unwrap();
     }
     for (user, script) in [
         (

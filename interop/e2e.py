@@ -327,9 +327,9 @@ class Postgres:
             if code == 3:
                 self._send(b"p", self.password.encode() + b"\0")
             elif code == 5:
-                inner = hashlib.md5(self.password.encode() + self.user.encode()).hexdigest()
-                outer = hashlib.md5(inner.encode() + body[4:8]).hexdigest()
-                self._send(b"p", b"md5" + outer.encode() + b"\0")
+                raise RuntimeError(
+                    "PostgreSQL MD5 authentication is unsupported; use SCRAM-SHA-256"
+                )
             elif code == 10:
                 self._scram(body[4:])
             else:

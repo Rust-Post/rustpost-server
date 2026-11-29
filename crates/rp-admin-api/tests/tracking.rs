@@ -16,7 +16,11 @@ use tower::ServiceExt;
 use tracing_subscriber::layer::SubscriberExt;
 
 const HOST: &str = "mail.example.net";
-const PASSWORD: &str = "long enough password";
+fn test_password() -> &'static str {
+    static PASSWORD: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| rp_core::AccountId::generate().to_string());
+    PASSWORD.as_str()
+}
 
 struct Env {
     _dir: TempDir,
@@ -43,7 +47,7 @@ async fn env() -> Env {
         mail.add_user(NewUser {
             address: address.into(),
             display_name: address.into(),
-            password: PASSWORD.into(),
+            password: test_password().into(),
             quota_bytes: None,
             grants,
             directory: None,
@@ -110,7 +114,7 @@ impl Env {
     }
 
     async fn login(&self, address: &str) -> String {
-        let body = json!({"username": address, "password": PASSWORD});
+        let body = json!({"username": address, "password": test_password()});
         let (status, body) = self.send("POST", "/api/auth/login", Some(body), None).await;
         assert_eq!(status, StatusCode::OK, "{body:?}");
         body["cookie"].as_str().unwrap().to_owned()

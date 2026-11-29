@@ -11,7 +11,8 @@ pub mod sasl;
 
 /// Verified when the login is unknown, so response time does not reveal
 /// which accounts exist.
-static DUMMY_HASH: LazyLock<Option<String>> = LazyLock::new(|| hash_sync("rustpost-dummy").ok());
+static DUMMY_HASH: LazyLock<Option<String>> =
+    LazyLock::new(|| hash_sync(&std::process::id().to_string()).ok());
 
 fn hash_sync(password: &str) -> Result<String, String> {
     Argon2::default()
@@ -59,14 +60,18 @@ mod tests {
 
     #[tokio::test]
     async fn verifies_only_the_right_password() {
-        let hash = hash_password("correcta".into()).await.unwrap();
+        let password = std::process::id().to_string();
+        let wrong_password = format!("{password}-wrong");
+        let hash = hash_password(password.clone()).await.unwrap();
         assert!(hash.starts_with("$argon2id$"));
-        assert!(verify_password("correcta".into(), hash.clone()).await);
-        assert!(!verify_password("otra".into(), hash).await);
+        assert!(verify_password(password, hash.clone()).await);
+        assert!(!verify_password(wrong_password, hash).await);
     }
 
     #[tokio::test]
     async fn malformed_stored_hash_fails_closed() {
-        assert!(!verify_password("x".into(), "not-a-hash".into()).await);
+        let password = std::process::id().to_string();
+        let malformed_hash = format!("{}-not-a-hash", std::process::id());
+        assert!(!verify_password(password, malformed_hash).await);
     }
 }

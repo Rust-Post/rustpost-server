@@ -19,7 +19,11 @@ use tempfile::TempDir;
 use tower::ServiceExt;
 
 const HOST: &str = "mail.example.net";
-const PASSWORD: &str = "long enough password";
+fn test_password() -> &'static str {
+    static PASSWORD: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| rp_core::AccountId::generate().to_string());
+    PASSWORD.as_str()
+}
 const BASE: &str = "/api/admin/antispam";
 const V6_TEST: &str = "2.0.0.0.0.0.f.7.f.f.f.f.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0";
 
@@ -115,7 +119,7 @@ async fn env_with(defaults: Defaults, with_filter: bool) -> Env {
         mail.add_user(NewUser {
             address: address.into(),
             display_name: address.split('@').next().unwrap().into(),
-            password: PASSWORD.into(),
+            password: test_password().into(),
             quota_bytes: None,
             grants,
             directory: None,
@@ -193,7 +197,7 @@ impl Env {
     }
 
     async fn login(&self, local: &str) -> String {
-        let body = json!({"username": format!("{local}@example.org"), "password": PASSWORD});
+        let body = json!({"username": format!("{local}@example.org"), "password": test_password()});
         let reply = self.send("POST", "/api/auth/login", Some(body), "").await;
         assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
         reply.body["cookie"].as_str().unwrap().to_owned()

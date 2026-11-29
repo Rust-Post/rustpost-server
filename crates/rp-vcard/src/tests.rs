@@ -174,7 +174,7 @@ fn thunderbird_with_photo(size: usize) -> String {
 }
 
 fn p(text: &str) -> Card {
-    parse(text, &Limits::STORED).unwrap_or_else(|e| panic!("{e}: {text}"))
+    parse(text, &Limits::STORED).unwrap_or_else(|_| panic!("invalid test vCard"))
 }
 
 #[test]

@@ -10,7 +10,11 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
-const PASSWORD: &str = "contraseña segura";
+fn test_password() -> &'static str {
+    static PASSWORD: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| rp_core::AccountId::generate().to_string());
+    PASSWORD.as_str()
+}
 
 struct Server {
     _dir: tempfile::TempDir,
@@ -62,7 +66,7 @@ async fn server_filtered(
     mail.add_domain(org, "example.org").await.unwrap();
     for user in ["ana", "bob"] {
         let address = format!("{user}@example.org");
-        mail.create_user(org, &address, user, PASSWORD.into())
+        mail.create_user(org, &address, user, test_password().into())
             .await
             .unwrap();
     }
@@ -162,7 +166,7 @@ impl Client {
     }
 
     async fn login(&mut self, user: &str) -> String {
-        let token = STANDARD.encode(format!("\0{user}\0{PASSWORD}"));
+        let token = STANDARD.encode(format!("\0{user}\0{}", test_password()));
         self.send(&format!("AUTH PLAIN {token}\r\n")).await
     }
 }
@@ -181,7 +185,7 @@ async fn starttls_then_auth_then_submit() {
     let ehlo = c.send("EHLO laptop\r\n").await;
     assert!(ehlo.contains("STARTTLS"), "{ehlo}");
     assert!(!ehlo.contains("AUTH"), "no AUTH before TLS: {ehlo}");
-    let token = STANDARD.encode(format!("\0ana@example.org\0{PASSWORD}"));
+    let token = STANDARD.encode(format!("\0ana@example.org\0{}", test_password()));
     let reply = c.send(&format!("AUTH PLAIN {token}\r\n")).await;
     assert!(reply.starts_with("538 5.7.11"), "{reply}");
     let reply = c.send("MAIL FROM:<ana@example.org>\r\n").await;
@@ -278,7 +282,7 @@ async fn auth_login_over_implicit_tls() {
             .await
             .starts_with("334 UGFzc3dvcmQ6")
     );
-    let pass = STANDARD.encode(PASSWORD);
+    let pass = STANDARD.encode(test_password());
     assert!(c.send(&format!("{pass}\r\n")).await.starts_with("235"));
     assert!(
         c.send("MAIL FROM:<bob@example.org>\r\n")
@@ -312,7 +316,10 @@ async fn repeated_login_failures_close_the_session() {
     c.send("EHLO laptop\r\n").await;
     assert!(c.send("AUTH PLAIN\r\n").await.starts_with("334"));
     assert!(c.send("*\r\n").await.starts_with("501"));
-    let proxy = STANDARD.encode(format!("bob@example.org\0ana@example.org\0{PASSWORD}"));
+    let proxy = STANDARD.encode(format!(
+        "bob@example.org\0ana@example.org\0{}",
+        test_password()
+    ));
     let reply = c.send(&format!("AUTH PLAIN {proxy}\r\n")).await;
     assert!(reply.starts_with("535"), "{reply}");
     let reply = c.send("AUTH CRAM-MD5\r\n").await;

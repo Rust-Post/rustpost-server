@@ -115,9 +115,14 @@ impl Env {
         let user = |address: &'static str, name: &'static str| {
             let mail = mail.clone();
             async move {
-                mail.create_user(org, address, name, "x".into())
-                    .await
-                    .unwrap()
+                mail.create_user(
+                    org,
+                    address,
+                    name,
+                    rp_core::AccountId::generate().to_string(),
+                )
+                .await
+                .unwrap()
             }
         };
         let ana = user("ana@example.org", "Ana Ruiz").await;

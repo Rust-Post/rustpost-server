@@ -28,7 +28,12 @@ async fn env_limited(with_crypto: bool, per_minute: u32) -> Env {
     let org = mail.create_org("o").await.unwrap();
     mail.add_domain(org, "example.test").await.unwrap();
     let ana = mail
-        .create_user(org, "ana@example.test", "Ana", "x".into())
+        .create_user(
+            org,
+            "ana@example.test",
+            "Ana",
+            rp_core::AccountId::generate().to_string(),
+        )
         .await
         .unwrap();
     let crypto = rp_crypto::Crypto::with_resolver(

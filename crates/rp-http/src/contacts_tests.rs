@@ -14,7 +14,11 @@ use std::collections::BTreeMap;
 
 const HOST: &str = "mail.example.org";
 const USER: &str = "ana@example.org";
-const PASSWORD: &str = "s3creta";
+fn test_password() -> &'static str {
+    static PASSWORD: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| rp_core::AccountId::generate().to_string());
+    PASSWORD.as_str()
+}
 const USING: &[&str] = &[
     "urn:ietf:params:jmap:core",
     "urn:ietf:params:jmap:contacts",
@@ -57,10 +61,10 @@ async fn env() -> Env {
     let org = mail.create_org("o").await.unwrap();
     mail.add_domain(org, "example.org").await.unwrap();
     let ana = mail
-        .create_user(org, USER, "Ana", PASSWORD.into())
+        .create_user(org, USER, "Ana", test_password().into())
         .await
         .unwrap();
-    mail.create_user(org, "eva@example.org", "Eva", PASSWORD.into())
+    mail.create_user(org, "eva@example.org", "Eva", test_password().into())
         .await
         .unwrap();
     contacts.index_directory(500).await.unwrap();
@@ -88,7 +92,8 @@ async fn env() -> Env {
 }
 
 fn basic(user: &str) -> String {
-    let encoded = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{PASSWORD}"));
+    let encoded =
+        base64::engine::general_purpose::STANDARD.encode(format!("{user}:{}", test_password()));
     format!("Basic {encoded}")
 }
 
@@ -129,7 +134,7 @@ impl Env {
     }
 
     async fn login(&self, user: &str) -> String {
-        let body = json!({ "username": user, "password": PASSWORD }).to_string();
+        let body = json!({ "username": user, "password": test_password() }).to_string();
         let reply = self
             .send(
                 "POST",
@@ -275,7 +280,7 @@ impl Env {
                 }
             }
         }
-        panic!("no card {uid}");
+        panic!("no card found");
     }
 }
 
@@ -405,7 +410,7 @@ async fn carddav_and_jmap_read_the_same_cards_after_random_operations() {
     // A JMAP rename kept what the CardDAV client stored.
     for (uid, _) in model.iter().filter(|(uid, _)| uid.starts_with("dav-")) {
         let got = env.dav("GET", &env.href_of(uid).await, &[], "").await;
-        assert!(got.text().contains("X-CLIENT:kept\r\n"), "{uid}");
+        assert!(got.text().contains("X-CLIENT:kept\r\n"));
     }
 }
 

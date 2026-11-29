@@ -45,7 +45,12 @@ async fn server(dns: StaticDns, configure: impl FnOnce(&mut rp_antispam::Config)
     let org = mail.create_org("o").await.unwrap();
     mail.add_domain(org, "example.org").await.unwrap();
     let account = mail
-        .create_user(org, "ana@example.org", "Ana", "x".into())
+        .create_user(
+            org,
+            "ana@example.org",
+            "Ana",
+            rp_core::AccountId::generate().to_string(),
+        )
         .await
         .unwrap();
 

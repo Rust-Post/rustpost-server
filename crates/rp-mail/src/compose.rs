@@ -136,7 +136,12 @@ mod tests {
         let org = mail.create_org("o").await.unwrap();
         mail.add_domain(org, "example.org").await.unwrap();
         let account = mail
-            .create_user(org, "zoe@example.org", "Zoe", "x".into())
+            .create_user(
+                org,
+                "zoe@example.org",
+                "Zoe",
+                rp_core::AccountId::generate().to_string(),
+            )
             .await
             .unwrap();
         rp_store::Store::add_address(&*store, account.id, "abc@example.org")

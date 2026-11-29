@@ -95,19 +95,21 @@ mod tests {
 
     #[test]
     fn decodes_the_three_fields() {
-        let message = STANDARD.encode("admin\0ana@example.org\0secreto");
+        let password = std::process::id().to_string();
+        let message = STANDARD.encode(format!("admin\0ana@example.org\0{password}"));
         let plain = plain(&message).unwrap();
         assert_eq!(plain.authzid, "admin");
         assert_eq!(plain.authcid, "ana@example.org");
-        assert_eq!(plain.password, "secreto");
+        assert_eq!(plain.password, password);
         assert_eq!(plain.login(), None, "acting as someone else is refused");
     }
 
     #[test]
     fn empty_or_equal_authzid_logs_in_as_the_authcid() {
-        let plain = super::plain(&encode_plain("ana@example.org", "pw")).unwrap();
+        let password = std::process::id().to_string();
+        let plain = super::plain(&encode_plain("ana@example.org", &password)).unwrap();
         assert_eq!(plain.login(), Some("ana@example.org"));
-        let same = STANDARD.encode("ana\0ana\0pw");
+        let same = STANDARD.encode(format!("ana\0ana\0{password}"));
         assert_eq!(super::plain(&same).unwrap().login(), Some("ana"));
     }
 
@@ -132,13 +134,15 @@ mod tests {
 
     #[test]
     fn whitespace_around_the_response_is_ignored() {
-        let message = format!("  {}\r\n", encode_plain("a", "b"));
+        let password = std::process::id().to_string();
+        let message = format!("  {}\r\n", encode_plain("a", &password));
         assert_eq!(plain(&message).unwrap().authcid, "a");
     }
 
     #[test]
     fn debug_hides_the_password() {
-        let plain = plain(&encode_plain("ana", "topsecret")).unwrap();
-        assert!(!format!("{plain:?}").contains("topsecret"));
+        let password = std::process::id().to_string();
+        let plain = plain(&encode_plain("ana", &password)).unwrap();
+        assert!(!format!("{plain:?}").contains(&password));
     }
 }

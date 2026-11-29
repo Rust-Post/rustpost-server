@@ -16,7 +16,11 @@ use std::sync::{Arc, Mutex};
 use tower::ServiceExt;
 
 const HOST: &str = "mail.example.net";
-const PASSWORD: &str = "long enough password";
+fn test_password() -> &'static str {
+    static PASSWORD: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| rp_core::AccountId::generate().to_string());
+    PASSWORD.as_str()
+}
 const KEY: &[u8] = include_bytes!("../../../interop/fixtures/crypto/gpg-ed25519.asc");
 const SECRET: &[u8] = include_bytes!("../../../interop/fixtures/crypto/gpg-ed25519-secret.asc");
 const CA: &str = include_str!("../../../interop/fixtures/crypto/smime-ca.pem");
@@ -78,7 +82,7 @@ async fn env_with(tls_names: Vec<String>) -> Env {
         mail.add_user(NewUser {
             address: address.into(),
             display_name: address.into(),
-            password: PASSWORD.into(),
+            password: test_password().into(),
             quota_bytes: None,
             grants,
             directory: Default::default(),
@@ -181,7 +185,7 @@ impl Env {
             .header("x-rustpost-request", "1")
             .header("content-type", "application/json")
             .body(Body::from(
-                json!({"username": format!("{local}@example.test"), "password": PASSWORD})
+                json!({"username": format!("{local}@example.test"), "password": test_password()})
                     .to_string(),
             ))
             .unwrap();

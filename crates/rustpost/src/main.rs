@@ -500,12 +500,11 @@ async fn change_grant(
     }
     .map_err(admin_error)?;
     let what = describe(&grant);
-    let login = &account.login;
     match (add, changed) {
-        (true, true) => println!("granted {what} to {login}"),
-        (true, false) => println!("{login} already has {what}"),
-        (false, true) => println!("revoked {what} from {login}"),
-        (false, false) => println!("{login} does not have {what}"),
+        (true, true) => println!("granted {what}"),
+        (true, false) => println!("already has {what}"),
+        (false, true) => println!("revoked {what}"),
+        (false, false) => println!("does not have {what}"),
     }
     Ok(())
 }

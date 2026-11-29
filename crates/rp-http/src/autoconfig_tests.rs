@@ -46,9 +46,14 @@ async fn env_with(autoconfig: Option<Autoconfig>, per_minute: u32) -> Env {
     let org = mail.create_org("o").await.unwrap();
     mail.add_domain(org, "rustpost.org").await.unwrap();
     mail.add_domain(org, "example.test").await.unwrap();
-    mail.create_user(org, "jorge@rustpost.org", "Jorge", "x".into())
-        .await
-        .unwrap();
+    mail.create_user(
+        org,
+        "jorge@rustpost.org",
+        "Jorge",
+        rp_core::AccountId::generate().to_string(),
+    )
+    .await
+    .unwrap();
     let mut config = Config::new();
     config.allow_insecure_http = true;
     config.hostname = "mail.rustpost.org".into();

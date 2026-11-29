@@ -8,7 +8,11 @@ use rp_blob::FsBlobStore;
 use rp_mail::Mail;
 
 const ANA: &str = "ana@example.org";
-const PASSWORD: &str = "s3creta";
+fn test_password() -> &'static str {
+    static PASSWORD: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| std::process::id().to_string());
+    PASSWORD.as_str()
+}
 
 struct Server {
     _dir: tempfile::TempDir,
@@ -25,7 +29,7 @@ async fn start() -> Server {
     let org = mail.create_org("o").await.unwrap();
     mail.add_domain(org, "example.org").await.unwrap();
     let account = mail
-        .create_user(org, ANA, "Ana", PASSWORD.into())
+        .create_user(org, ANA, "Ana", test_password().into())
         .await
         .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -58,7 +62,7 @@ async fn capabilities_come_from_the_policy() {
         greeting.contains("\"MAXREDIRECTS\" \"4\"\r\n"),
         "{greeting}"
     );
-    let plain = rp_identity::sasl::encode_plain(ANA, PASSWORD);
+    let plain = rp_identity::sasl::encode_plain(ANA, test_password());
     let reply = client
         .run(&format!("AUTHENTICATE \"PLAIN\" \"{plain}\""))
         .await;
@@ -70,7 +74,7 @@ async fn capabilities_come_from_the_policy() {
 #[tokio::test(flavor = "multi_thread")]
 async fn scripts_written_here_are_the_mail_domain_s() {
     let server = start().await;
-    let mut client = Client::login(server.addr, ANA, PASSWORD).await;
+    let mut client = Client::login(server.addr, ANA, test_password()).await;
     let script = "require \"fileinto\";\r\n# kept byte for byte\r\nkeep;\r\n";
     assert_eq!(client.run(&put("work", script)).await, "OK\r\n");
     assert_eq!(client.run("SETACTIVE \"work\"").await, "OK\r\n");
@@ -118,7 +122,7 @@ async fn scripts_written_here_are_the_mail_domain_s() {
 #[tokio::test(flavor = "multi_thread")]
 async fn quota_codes_follow_the_settings() {
     let server = start().await;
-    let mut client = Client::login(server.addr, ANA, PASSWORD).await;
+    let mut client = Client::login(server.addr, ANA, test_password()).await;
     assert_eq!(
         client.run("HAVESPACE \"a\" 65537").await,
         "NO (QUOTA/MAXSIZE) \"Scripts can be at most 65536 bytes\"\r\n"
@@ -141,7 +145,11 @@ async fn quota_codes_follow_the_settings() {
 async fn wrong_passwords_and_unknown_logins_fail_alike() {
     let server = start().await;
     let (mut client, _) = Client::connect(server.addr).await;
-    for (user, password) in [(ANA, "wrong"), ("nobody@example.org", PASSWORD)] {
+    let wrong = format!("{}-wrong", std::process::id());
+    for (user, password) in [
+        (ANA, wrong.as_str()),
+        ("nobody@example.org", test_password()),
+    ] {
         let plain = rp_identity::sasl::encode_plain(user, password);
         assert_eq!(
             client

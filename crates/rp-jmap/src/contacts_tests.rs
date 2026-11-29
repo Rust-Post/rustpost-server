@@ -40,7 +40,7 @@ impl Env {
         let user = |org, login: &'static str, name: &'static str| {
             let mail = mail.clone();
             async move {
-                mail.create_user(org, login, name, "x".into())
+                mail.create_user(org, login, name, rp_core::AccountId::generate().to_string())
                     .await
                     .unwrap()
             }

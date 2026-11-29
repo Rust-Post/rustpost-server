@@ -9,7 +9,11 @@ use rp_blob::FsBlobStore;
 
 const HOST: &str = "mail.example.org";
 const USER: &str = "ana@example.org";
-const PASSWORD: &str = "s3creta";
+fn test_password() -> &'static str {
+    static PASSWORD: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| rp_core::AccountId::generate().to_string());
+    PASSWORD.as_str()
+}
 
 struct Env {
     _dir: tempfile::TempDir,
@@ -25,7 +29,7 @@ async fn env(limits: LoginLimits) -> Env {
     );
     let org = mail.create_org("o").await.unwrap();
     mail.add_domain(org, "example.org").await.unwrap();
-    mail.create_user(org, USER, "Ana", PASSWORD.into())
+    mail.create_user(org, USER, "Ana", test_password().into())
         .await
         .unwrap();
     let calendars = rp_calendar::Calendars::new(
@@ -76,7 +80,7 @@ impl Env {
 #[tokio::test(flavor = "multi_thread")]
 async fn basic_auth_gates_dav_and_nothing_else_does() {
     let env = env(LoginLimits::default()).await;
-    let auth = basic(USER, PASSWORD);
+    let auth = basic(USER, test_password());
 
     let (status, headers, _) = env.call("PROPFIND", "/.well-known/caldav", &[]).await;
     assert_eq!(status, StatusCode::MOVED_PERMANENTLY);
@@ -99,7 +103,10 @@ async fn basic_auth_gates_dav_and_nothing_else_does() {
         .call(
             "PROPFIND",
             "/dav/",
-            &[("authorization", &basic(USER, "wrong"))],
+            &[(
+                "authorization",
+                &basic(USER, &rp_core::AccountId::generate().to_string()),
+            )],
         )
         .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
@@ -175,7 +182,10 @@ async fn failed_logins_hit_the_limiter() {
             .call(
                 "PROPFIND",
                 "/dav/",
-                &[("authorization", &basic(USER, "bad"))],
+                &[(
+                    "authorization",
+                    &basic(USER, &rp_core::AccountId::generate().to_string()),
+                )],
             )
             .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
@@ -184,7 +194,10 @@ async fn failed_logins_hit_the_limiter() {
         .call(
             "PROPFIND",
             "/dav/",
-            &[("authorization", &basic(USER, "bad"))],
+            &[(
+                "authorization",
+                &basic(USER, &rp_core::AccountId::generate().to_string()),
+            )],
         )
         .await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
@@ -193,7 +206,7 @@ async fn failed_logins_hit_the_limiter() {
         .call(
             "PROPFIND",
             "/dav/",
-            &[("authorization", &basic(USER, PASSWORD))],
+            &[("authorization", &basic(USER, test_password()))],
         )
         .await;
     assert_eq!(
