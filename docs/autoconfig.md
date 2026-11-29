@@ -7,7 +7,7 @@ autoconfig. All of them are served by the HTTPS listener (`[http]`), from
 `crates/rp-http/src/autoconfig.rs`.
 
 Statements marked **(unverified)** were not confirmed with a real client.
-Section 7 lists them with how to check each.
+Section 8 lists them with how to check each.
 
 Sources (no server source code was read):
 
@@ -140,7 +140,7 @@ Errors, all `200` like Exchange's, in the error schema of 6.3:
 <?xml version="1.0" encoding="utf-8"?>
 <Autodiscover xmlns="http://schemas.microsoft.com/exchange/autodiscover/responseschema/2006">
   <Response>
-    <Error Time="17:40:40.6157343" Id="2979667414">
+    <Error Time="17:40:40.6157343" Id="2787047870">
       <ErrorCode>500</ErrorCode>
       <Message>The email address cannot be found.</Message>
       <DebugData />
@@ -149,8 +149,8 @@ Errors, all `200` like Exchange's, in the error schema of 6.3:
 </Autodiscover>
 ```
 
-`Time` is the UTC time of day; `Id` is a hash of the server name (6.3 types
-them `xs:time` and `xs:unsignedInt`).
+`Time` is the UTC time of day; `Id` is the first four bytes of the SHA-256
+of the server name (6.3 types them `xs:time` and `xs:unsignedInt`).
 
 **Mailbox existence is not revealed.** Any address in a hosted domain gets
 settings, whether or not the mailbox exists. Only whether the domain is
@@ -244,7 +244,32 @@ address: the username is the client's `%EMAILADDRESS%` placeholder.
 wiki and the draft place them. Whether Thunderbird reads them or keeps
 using RFC 6764 discovery is **(unverified)**.
 
-## 5. Hosts and transport
+## 5. Apple configuration profile
+
+Apple Mail, Calendar and Contacts use none of the protocols above. A
+signed-in webmail user can download `GET /api/autoconfig/apple.mobileconfig`
+(session cookie, like the rest of `/api/`; `401` without one, `404` when
+autoconfiguration is off): an **unsigned** profile,
+`application/x-apple-aspen-config`, `Content-Disposition: attachment;
+filename="<domain>.mobileconfig"`, `no-store`. Keys are from Apple's Device
+Management reference (TopLevel, Mail, CalDAV, CardDAV):
+
+- `com.apple.mail.managed`: `EmailTypeIMAP`, the preferred IMAP and SMTP
+  endpoint of section 1, `UseSSL` true for both, the address as both
+  usernames, `EmailAuthPassword`, `OutgoingPasswordSameAsIncomingPassword`.
+- `com.apple.caldav.account` and `com.apple.carddav.account` (when
+  calendars and contacts are on): `hostname`, `https_port`, SSL, the
+  address, and `https://<hostname>/dav/` as the principal URL, from which
+  the device discovers the principal (RFC 6764).
+
+No password is included; the device asks for it while installing. The
+`PayloadUUID`s are derived from the server name and the address, so a
+profile downloaded again replaces the installed one. Being unsigned, iOS
+and macOS show it as "Unverified" **(unverified: whether `UseSSL` with a
+STARTTLS-only port works, and whether the `/dav/` principal URL is
+followed)**.
+
+## 6. Hosts and transport
 
 Every route answers on any `Host` the server receives: the mail host,
 `autodiscover.<domain>`, `autoconfig.<domain>` or the bare domain, for every
@@ -258,7 +283,7 @@ RustPost serves no plain HTTP on port 80, so the old unauthenticated
 `http://autodiscover.<domain>/` redirect (Outlook) and URL 1.4 of the draft
 (`http://autoconfig.<domain>/`) are not answered. Clients use HTTPS.
 
-## 6. Security
+## 7. Security
 
 - No authentication: none of the three protocols uses it for this step,
   and the answers hold nothing secret.
@@ -272,7 +297,7 @@ RustPost serves no plain HTTP on port 80, so the old unauthenticated
 - Answers that contain an address are `Cache-Control: no-store`.
 - No CORS headers: browsers have no use for these endpoints.
 
-## 7. Client matrix
+## 8. Client matrix
 
 | Client | Path it takes | Status |
 |---|---|---|
@@ -281,12 +306,15 @@ RustPost serves no plain HTTP on port 80, so the old unauthenticated
 | Outlook classic (Windows) | v1 POX at `<domain>`, `autodiscover.<domain>`, then SRV | **(unverified)** |
 | New Outlook (Windows), Outlook for Mac | Microsoft's cloud service, which may call v2 and v1 here | **(unverified)** |
 | Outlook iOS / Android | Microsoft's cloud "autodetect" service; may use v2/v1 | **(unverified)** |
-| Apple Mail (macOS, iOS) | no autoconfig protocol of these; guesses hosts, or a profile | **(unverified)** |
+| Apple Mail (macOS, iOS) | none of these; guesses hosts, or the profile of section 5 | **(unverified)** |
 
 How to check: Microsoft Remote Connectivity Analyzer
 (<https://testconnectivity.microsoft.com>, "Outlook Autodiscover") for v1;
 `curl` the v2 URL; Thunderbird's "Add mail account" with
 `mailnews.auto_config` logging (Error Console) for autoconfig; on each
 mobile client, add the account and read which hosts and ports it filled in.
+For the profile, open it on an iPhone or a Mac (Settings → Profile
+Downloaded; System Settings → Profiles) and check the three accounts.
 `interop/autoconfig.py` checks every route against a running server and
-then logs in to IMAP and submission with exactly the announced settings.
+then logs in to IMAP, submission and DAV with exactly the announced
+settings.

@@ -40,6 +40,8 @@ jobs:
         run: python3 -I interop/carddav.py target/debug/rustpost
       - name: ManageSieve clients
         run: python3 -I interop/managesieve.py target/debug/rustpost
+      - name: Autoconfiguration clients
+        run: python3 -I interop/autoconfig.py target/debug/rustpost
 
   policy:
     runs-on: ubuntu-latest

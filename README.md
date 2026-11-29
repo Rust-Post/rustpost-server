@@ -75,6 +75,7 @@ section.
 | End-to-end, including `kill -9` | `cargo build -p rustpost && python3 -I interop/e2e.py target/debug/rustpost --postgres postgres://user:password@localhost/rustpost_test` |
 | CalDAV, as the clients use it | `python3 -I interop/caldav.py target/debug/rustpost --postgres postgres://user:password@localhost/rustpost_test` |
 | CardDAV, as the clients use it | `python3 -I interop/carddav.py target/debug/rustpost --postgres postgres://user:password@localhost/rustpost_test` |
+| Autodiscover and autoconfig, as the clients use them | `python3 -I interop/autoconfig.py target/debug/rustpost --postgres postgres://user:password@localhost/rustpost_test` |
 | All of them, on Linux, with only Docker | `scripts/docker-test.sh` |
 | Dependency policy | `cargo deny check` |
 
