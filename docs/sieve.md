@@ -608,6 +608,92 @@ discards every action and returns only the implicit keep. Nothing a failed
 script asked for happens (RFC 5228 §2.10.6 allows this, and it is easier to
 explain than partial results).
 
+**Settled during implementation (package A).** The API above holds as
+written; these additions and decisions were made in `crates/rp-sieve`:
+
+- *Additions (nothing above changed shape).* `Extensions::NONE` and
+  `Extensions::contains(name)`; `Code::as_str()` (the snake-case codes of
+  section 5.6) and `Code::is_warning()`; `RuntimeCode::as_str()`;
+  `Display` for `Diagnostic` and `RuntimeError` giving `line L, column C:
+  message`; `Code::NotAllowedInRun` (section 5.6 lists it, the enum above
+  did not) and `compile_run(text, extensions, limits)`, which is
+  `compile` plus `not_allowed_in_run` for `redirect`, `vacation`,
+  `reject`, `ereject` and `fileinto :create` (section 3.10);
+  `Compiled::required()` and `Compiled::mailbox_warnings(&dyn Mailboxes)
+  -> Vec<Diagnostic>`, which gives the `UnknownMailbox` warnings with
+  their positions (`literal_mailboxes()` alone has none); `Address {
+  local, domain, display: Option<String> }` and `pub fn
+  parse_addresses(&str) -> Vec<Address>`, a lenient RFC 5322
+  address-list reader that B may use for `Message::addresses`;
+  `Message::addresses_by_field(name) -> Vec<Vec<Address>>`, a provided
+  method (default: `header` read with `parse_addresses`) used only by
+  `address :index`; `BodyTransform { Raw, Content, Text }`; constants
+  `DEFAULT_MAX_STEPS` (100,000), `DEFAULT_MAX_ACTIONS` (64), `BODY_CAP`
+  (1 MiB). Public types derive `Debug`, `Clone`, `PartialEq`, `Eq` where
+  they can.
+- `Extensions::without("vacation")` also removes `vacation-seconds`,
+  which implies it (RFC 6131 §2).
+- `rp-sieve` depends on `sha2` (already in the workspace) besides
+  `jiff`, for the vacation identity and the marker hash.
+- *Steps.* Besides the steps of section 2.5, comparing a value costs one
+  more step per 16 KiB of the value, and `:matches` one per 4,096
+  matcher iterations, so a large body or a pathological wildcard is
+  bounded by the same budget. A 1 MiB body compared with one key costs
+  65 steps.
+- *Outcome of an error*: `implicit_keep` is `Some(vec![])` (no flags:
+  nothing the script asked for happens, its flags included).
+- `:matches` treats `?` as one octet (RFC 5228 §2.7.1 for both built-in
+  comparators); captured text that splits a UTF-8 character becomes
+  U+FFFD. Wildcards match as little as possible, leftmost first.
+- Match variables `${0}` to `${9}`; `${10}` and above, and any
+  namespaced reference (`${a.b}`), are `bad_argument` at compile time
+  (RFC 5229 §3, §6). Variable values are cut at 4,096 bytes and expanded
+  strings at 64 KiB. `max_variables` counts distinct names assigned by
+  `set` and by `setflag`/`addflag`/`removeflag` with a variable.
+- `address` works on any header field the script names (the `Message`
+  trait parses any field), not only a fixed list.
+- `Action::Redirect.address` and `VacationAction.from` are the bare
+  addr-spec (a display name is dropped); `VacationAction.addresses`
+  likewise when an entry parses. A constant invalid address is a compile
+  error, one built from variables the runtime error `BadAddress`.
+- Mailbox names: empty names, control characters and empty `/`
+  components are invalid (`bad_argument` when constant, `BadMailboxName`
+  at runtime). Duplicate `fileinto` actions are merged when mailbox,
+  `:mailboxid` and `:specialuse` are equal (exact); redirects when the
+  addresses are equal ignoring ASCII case.
+- Flags: system flags come out in canonical case (`\Seen`, `\Answered`,
+  `\Flagged`, `\Deleted`, `\Draft`), keywords lower-cased; `\Recent`,
+  other backslash names and invalid atoms are dropped.
+- Vacation identity: with `:handle`, the *expanded* handle; otherwise
+  the unexpanded `:subject`, `:from`, `:mime` and reason. `:days 0` is
+  raised to 1 (with a `vacation_clamped` warning).
+- `allof`/`anyof` need their parentheses; `require` accepts
+  `comparator-i;octet` and `comparator-i;ascii-casemap` as no-ops; a bare
+  LF is accepted as a line end and multi-line strings always contain
+  CRLF.
+- The ManageSieve example in section 4.1 said column 38; the `filein`
+  there is at column 37, and the example now says so.
+- `Spam.text` may be the whole normalized result ("7 score=8.1
+  required=5.0") or only the text after the number; the number is put in
+  front when it is missing. `spamtest :count` is 1 when `spam` is `Some`
+  with a value above 0, else 0.
+- `date` reads the whole field or the part after its last `;`
+  (`Received`), with the obsolete RFC 2822 forms (two-digit years, named
+  US zones, military letters as `-0000`); `julian` is the Modified Julian
+  Day; a second of 60 is accepted.
+- `tests/webmail/*.sieve` were written by package A from the table of
+  section 5.7 (one fixture per rule shape plus combinations, marker and
+  hash included, `require` names sorted alphabetically, as in the
+  example). Package D's generator output should replace them byte for
+  byte when its tests exist; the test compiles every file there and
+  checks the marker, whatever the names.
+- *Measured (risk 9).* The 200-rule script of `tests/corpus.rs` (every
+  rule a three-test `allof` with a body test, plus 100 standalone body
+  tests) on a 1 MiB message: 7,500 steps and about 6 ms per run in a
+  release build on the development machine (Apple silicon), the body
+  view being a plain string. 100 recipients would be about 0.6 s plus
+  rp-mail's body decoding.
+
 ### 3.2 `rp-mail` sieve module
 
 ```rust
@@ -1193,7 +1279,7 @@ C: PUTSCRIPT "work" {74+}
 C: require "fileinto";
 C: if header :contains "subject" "x" { filein "Work"; }
 S: NO {54}
-S: line 2, column 38: unknown command "filein"
+S: line 2, column 37: unknown command "filein"
 ```
 
 ```
