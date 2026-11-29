@@ -10,8 +10,10 @@ publish.workspace = true
 axum.workspace = true
 percent-encoding.workspace = true
 rp-calendar.workspace = true
+rp-contacts.workspace = true
 rp-core.workspace = true
 rp-ical.workspace = true
+rp-vcard.workspace = true
 tracing.workspace = true
 
 [lints]

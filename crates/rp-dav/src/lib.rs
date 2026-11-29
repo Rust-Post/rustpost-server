@@ -1,10 +1,13 @@
-//! CalDAV (RFC 4791) over HTTP: XML, methods and reports
-//! (docs/calendar.md, section 4). It calls only `rp-calendar`.
+//! CalDAV (RFC 4791) and CardDAV (RFC 6352) over HTTP: XML, methods and
+//! reports (docs/calendar.md and docs/contacts.md, section 4). It calls
+//! only `rp-calendar` and `rp-contacts`.
 //!
 //! `rp-http` authenticates the request (HTTP Basic) and hands it here with
-//! the account. Unauthenticated `OPTIONS` and the `/.well-known/caldav`
-//! redirect are answered by [`options`] and [`well_known`].
+//! the account. Unauthenticated `OPTIONS` and the `/.well-known/caldav` and
+//! `/.well-known/carddav` redirects are answered by [`options`] and
+//! [`well_known`].
 
+mod carddav;
 mod methods;
 pub mod path;
 mod props;
@@ -21,27 +24,64 @@ use axum::response::{IntoResponse, Response};
 use path::{Collection, Path};
 use props::{Cal, Resource};
 use rp_calendar::{Account, Actor, CalendarError, Calendars, Refusal};
+use rp_contacts::Contacts;
 
-/// The DAV compliance classes. No class 2: there is no locking.
-pub const DAV_HEADER: &str = "1, 3, access-control, calendar-access, calendar-auto-schedule";
+/// The DAV compliance classes with both calendars and contacts on. No
+/// class 2: there is no locking.
+pub const DAV_HEADER: &str =
+    "1, 3, access-control, calendar-access, calendar-auto-schedule, addressbook";
+const DAV_CALENDARS: &str = "1, 3, access-control, calendar-access, calendar-auto-schedule";
+const DAV_CONTACTS: &str = "1, 3, access-control, addressbook";
+const DAV_NONE: &str = "1, 3, access-control";
 const ALLOW: &str =
     "OPTIONS, GET, HEAD, PUT, DELETE, PROPFIND, PROPPATCH, MKCALENDAR, MKCOL, MOVE, REPORT, POST";
+
+/// The `DAV` header for the features that are on: each token appears only
+/// when its feature is enabled (docs/contacts.md 4.2).
+pub fn dav_header(calendars: bool, contacts: bool) -> &'static str {
+    match (calendars, contacts) {
+        (true, true) => DAV_HEADER,
+        (true, false) => DAV_CALENDARS,
+        (false, true) => DAV_CONTACTS,
+        (false, false) => DAV_NONE,
+    }
+}
 /// The largest request body: an object of 1 MiB plus room for XML.
 pub const MAX_BODY: usize = 1_048_576 + 65_536;
 const XML_TYPE: &str = "application/xml; charset=utf-8";
 
 #[derive(Clone)]
 pub struct Dav {
-    calendars: Calendars,
+    calendars: Option<Calendars>,
+    contacts: Option<Contacts>,
 }
 
 impl Dav {
-    pub fn new(calendars: Calendars) -> Self {
-        Self { calendars }
+    /// With a feature off, its home paths are 404 and the principal omits
+    /// its home-set.
+    pub fn new(calendars: Option<Calendars>, contacts: Option<Contacts>) -> Self {
+        Self {
+            calendars,
+            contacts,
+        }
     }
 
-    pub fn calendars(&self) -> &Calendars {
-        &self.calendars
+    pub fn calendars(&self) -> Option<&Calendars> {
+        self.calendars.as_ref()
+    }
+
+    pub fn contacts(&self) -> Option<&Contacts> {
+        self.contacts.as_ref()
+    }
+
+    /// The `DAV` header of this server.
+    pub fn header(&self) -> &'static str {
+        dav_header(self.calendars.is_some(), self.contacts.is_some())
+    }
+
+    /// Unauthenticated `OPTIONS`.
+    pub fn options(&self) -> Response {
+        set_dav(options_response(), self.header())
     }
 
     /// Handles a request authenticated as `account`.
@@ -52,15 +92,18 @@ impl Dav {
             .get(header::CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse::<u64>().ok());
+        let header = self.header();
         if declared.is_some_and(|n| n > MAX_BODY as u64) {
-            return with_dav(status(StatusCode::PAYLOAD_TOO_LARGE));
+            return set_dav(status(StatusCode::PAYLOAD_TOO_LARGE), header);
         }
         let body = match to_bytes(body, MAX_BODY).await {
             Ok(body) => body,
-            Err(_) => return with_dav(status(StatusCode::PAYLOAD_TOO_LARGE)),
+            Err(_) => return set_dav(status(StatusCode::PAYLOAD_TOO_LARGE), header),
         };
         let ctx = Ctx {
-            calendars: &self.calendars,
+            calendars: self.calendars.as_ref(),
+            contacts: self.contacts.as_ref(),
+            dav_header: header,
             me: account,
             actor: Actor::new(account),
             headers: &parts.headers,
@@ -70,25 +113,28 @@ impl Dav {
             Ok(response) => response,
             Err(error) => error.into_response(),
         };
-        with_dav(response)
+        set_dav(response, header)
     }
 }
 
-/// Unauthenticated `OPTIONS`.
-pub fn options() -> Response {
-    with_dav(
-        (
-            StatusCode::OK,
-            [
-                (header::ALLOW, HeaderValue::from_static(ALLOW)),
-                (header::CONTENT_LENGTH, HeaderValue::from_static("0")),
-            ],
-        )
-            .into_response(),
+fn options_response() -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::ALLOW, HeaderValue::from_static(ALLOW)),
+            (header::CONTENT_LENGTH, HeaderValue::from_static("0")),
+        ],
     )
+        .into_response()
 }
 
-/// `/.well-known/caldav`: 301 to `/dav/` for every method.
+/// Unauthenticated `OPTIONS`, with both features on.
+pub fn options() -> Response {
+    with_dav(options_response())
+}
+
+/// `/.well-known/caldav` and `/.well-known/carddav`: 301 to `/dav/` for
+/// every method.
 pub fn well_known() -> Response {
     (
         StatusCode::MOVED_PERMANENTLY,
@@ -97,10 +143,14 @@ pub fn well_known() -> Response {
         .into_response()
 }
 
-fn with_dav(mut response: Response) -> Response {
+fn with_dav(response: Response) -> Response {
+    set_dav(response, DAV_HEADER)
+}
+
+fn set_dav(mut response: Response, value: &'static str) -> Response {
     response
         .headers_mut()
-        .insert("dav", HeaderValue::from_static(DAV_HEADER));
+        .insert("dav", HeaderValue::from_static(value));
     response
 }
 
@@ -129,7 +179,7 @@ impl DavError {
                 (code, [(header::CONTENT_TYPE, XML_TYPE)], body).into_response()
             }
             DavError::Server(error) => {
-                tracing::warn!(%error, "caldav request failed");
+                tracing::warn!(%error, "dav request failed");
                 status(StatusCode::INTERNAL_SERVER_ERROR)
             }
         }
@@ -143,7 +193,7 @@ impl DavError {
         DavError::Status(StatusCode::BAD_REQUEST)
     }
 
-    fn need_privileges(resource: &str, privilege: &str) -> Self {
+    pub(crate) fn need_privileges(resource: &str, privilege: &str) -> Self {
         DavError::Condition(
             StatusCode::FORBIDDEN,
             format!(
@@ -212,7 +262,9 @@ pub(crate) type DavResult<T> = Result<T, DavError>;
 
 /// One request being answered.
 pub(crate) struct Ctx<'a> {
-    pub calendars: &'a Calendars,
+    pub calendars: Option<&'a Calendars>,
+    pub contacts: Option<&'a Contacts>,
+    pub dav_header: &'static str,
     pub me: &'a Account,
     pub actor: Actor<'a>,
     pub headers: &'a HeaderMap,
@@ -220,9 +272,34 @@ pub(crate) struct Ctx<'a> {
 }
 
 impl Ctx<'_> {
+    /// The calendar domain; 404 when calendars are off.
+    pub(crate) fn cals(&self) -> DavResult<&Calendars> {
+        self.calendars
+            .ok_or(DavError::Status(StatusCode::NOT_FOUND))
+    }
+
+    /// The contacts domain; 404 when contacts are off.
+    pub(crate) fn cons(&self) -> DavResult<&Contacts> {
+        self.contacts.ok_or(DavError::Status(StatusCode::NOT_FOUND))
+    }
+
     async fn dispatch(&self, method: &Method, body: Bytes) -> DavResult<Response> {
+        if method.as_str() != "OPTIONS"
+            && let Some(target) = Path::parse(self.path)
+        {
+            if target.is_contacts() {
+                return self.carddav(method, body, target).await;
+            }
+            // The shared resources answer for either feature; everything
+            // else is the calendars'.
+            if !matches!(target, Path::Root | Path::Principals | Path::Principal(_)) {
+                self.cals()?;
+            } else if method.as_str() == "PROPPATCH" && self.calendars.is_none() {
+                return self.carddav(method, body, target).await;
+            }
+        }
         match method.as_str() {
-            "OPTIONS" => Ok(options()),
+            "OPTIONS" => Ok(set_dav(options_response(), self.dav_header)),
             "PROPFIND" => self.propfind(&body).await,
             "PROPPATCH" => self.proppatch(&body).await,
             "MKCALENDAR" => self.mkcalendar(&body, false).await,
@@ -275,7 +352,7 @@ impl Ctx<'_> {
         }
         let view = match collection {
             Collection::Own(slug) => self
-                .calendars
+                .cals()?
                 .calendar_by_slug(&self.actor, slug)
                 .await
                 .map_err(|e| self.fail(e))?,
@@ -283,7 +360,7 @@ impl Ctx<'_> {
                 if *owner == self.me.id {
                     None
                 } else {
-                    match self.calendars.calendar(&self.actor, *owner, *id).await {
+                    match self.cals()?.calendar(&self.actor, *owner, *id).await {
                         Ok(view) if view.is_subscribed => Some(view),
                         Ok(_) | Err(CalendarError::NotFound) => None,
                         Err(error) => return Err(self.fail(error)),
@@ -317,7 +394,7 @@ impl Ctx<'_> {
     /// ones they keep.
     pub(crate) async fn home_calendars(&self) -> DavResult<Vec<Cal>> {
         let views = self
-            .calendars
+            .cals()?
             .calendars(&self.actor)
             .await
             .map_err(|e| self.fail(e))?;
@@ -332,25 +409,54 @@ impl Ctx<'_> {
         &self,
         account: rp_calendar::AccountId,
     ) -> DavResult<Option<Resource>> {
-        let Some(account) = self
-            .calendars
-            .principal(&self.actor, account)
-            .await
-            .map_err(|e| self.fail(e))?
-        else {
-            return Ok(None);
+        let (account, addresses) = match (self.calendars, self.contacts) {
+            (Some(calendars), _) => {
+                let Some(account) = calendars
+                    .principal(&self.actor, account)
+                    .await
+                    .map_err(|e| self.fail(e))?
+                else {
+                    return Ok(None);
+                };
+                let addresses = calendars
+                    .addresses(account.id)
+                    .await
+                    .map_err(|e| self.fail(e))?;
+                (account, addresses)
+            }
+            (None, Some(contacts)) => {
+                let Some(account) = contacts
+                    .account(account)
+                    .await
+                    .map_err(|e| self.fail_contacts(e))?
+                else {
+                    return Ok(None);
+                };
+                let addresses = contacts
+                    .addresses(account.id)
+                    .await
+                    .map_err(|e| self.fail_contacts(e))?;
+                (account, addresses)
+            }
+            (None, None) => return Ok(None),
         };
-        let addresses = self
-            .calendars
-            .addresses(account.id)
-            .await
-            .map_err(|e| self.fail(e))?;
-        Ok(Some(Resource::Principal { account, addresses }))
+        let principal_address = if account.id == self.me.id {
+            self.principal_address().await?
+        } else {
+            None
+        };
+        Ok(Some(Resource::Principal {
+            account,
+            addresses,
+            calendars: self.calendars.is_some(),
+            contacts: self.contacts.is_some(),
+            principal_address,
+        }))
     }
 
     pub(crate) async fn inbox_resource(&self) -> DavResult<Resource> {
         let views = self
-            .calendars
+            .cals()?
             .calendars_of(&self.actor, self.me.id)
             .await
             .map_err(|e| self.fail(e))?;

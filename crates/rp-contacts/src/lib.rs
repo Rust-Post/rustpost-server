@@ -15,6 +15,8 @@ mod keys;
 pub mod recent;
 pub mod suggest;
 
+pub use books::{valid_name, valid_slug};
+pub use cards::{derived_uid, resource_name_for, valid_resource_name};
 pub use directory::{
     DirSyncPage, Directory, DirectoryKey, Entry, Field, Filter, Page, Query, View,
 };
@@ -563,6 +565,11 @@ impl Contacts {
             return Err(ContactsError::NotFound);
         }
         Ok(self.store.contact_states(owner).await?)
+    }
+
+    /// Every address of an account, lowercase, the login first.
+    pub async fn addresses(&self, account: AccountId) -> Result<Vec<String>> {
+        Ok(self.store.contact_account_addresses(account).await?)
     }
 
     /// An enabled local account, for shares and principals.

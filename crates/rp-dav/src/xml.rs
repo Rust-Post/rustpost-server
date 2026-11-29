@@ -6,6 +6,7 @@ use std::collections::HashMap;
 
 pub const DAV: &str = "DAV:";
 pub const CALDAV: &str = "urn:ietf:params:xml:ns:caldav";
+pub const CARDDAV: &str = "urn:ietf:params:xml:ns:carddav";
 pub const CS: &str = "http://calendarserver.org/ns/";
 pub const APPLE: &str = "http://apple.com/ns/ical/";
 
@@ -330,6 +331,7 @@ pub fn prefix(ns: &str) -> Option<&'static str> {
     match ns {
         DAV => Some("D"),
         CALDAV => Some("C"),
+        CARDDAV => Some("R"),
         CS => Some("CS"),
         APPLE => Some("A"),
         _ => None,
@@ -338,7 +340,8 @@ pub fn prefix(ns: &str) -> Option<&'static str> {
 
 /// The declarations of our prefixes, for a root element.
 pub const NAMESPACES: &str = "xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\" \
-    xmlns:CS=\"http://calendarserver.org/ns/\" xmlns:A=\"http://apple.com/ns/ical/\"";
+    xmlns:CS=\"http://calendarserver.org/ns/\" xmlns:A=\"http://apple.com/ns/ical/\" \
+    xmlns:R=\"urn:ietf:params:xml:ns:carddav\"";
 
 /// An element with the given inner XML; a namespace we have no prefix for
 /// is declared on the element itself.
