@@ -89,8 +89,14 @@ fn client_corpus_runs() {
 
 #[test]
 fn webmail_fixtures_compile_and_are_generated() {
-    let fixtures = scripts("webmail");
-    assert!(fixtures.len() >= 17);
+    // `webmail` holds hand-written scripts in the generator's shape;
+    // `webmail-generated` is the webmail generator's own output, copied byte
+    // for byte from the web repository's rule fixtures.
+    let fixtures: Vec<_> = scripts("webmail")
+        .into_iter()
+        .chain(scripts("webmail-generated"))
+        .collect();
+    assert!(fixtures.len() >= 17 + 41);
     for (name, text) in &fixtures {
         assert!(marker::is_generated(text), "{name}: marker");
         let checked = match compile(text, Extensions::ALL, &CompileLimits::DEFAULT) {
