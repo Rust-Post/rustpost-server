@@ -164,3 +164,57 @@ async fn auto_mode_falls_back_when_the_resolver_cannot_validate() {
         Ok(("MX".into(), Status::Secure))
     );
 }
+
+/// Against the real root through the system resolver; needs the network,
+/// so it only runs when asked: `cargo test -p rp-dane -- --ignored`.
+#[tokio::test]
+#[ignore = "needs the network"]
+async fn real_dns() {
+    let resolver = Resolver::new(&Settings {
+        mode: Mode::Validate,
+        timeout: Some(Duration::from_secs(5)),
+        ..Settings::default()
+    })
+    .unwrap();
+    assert_eq!(resolver.validation().await, Ok(true));
+    for (name, kind) in [
+        ("example.com", RecordType::A),
+        ("ietf.org", RecordType::MX),
+        ("google.com", RecordType::A),
+        ("nonexistent.example.com", RecordType::A),
+        ("rustpost.org", RecordType::MX),
+        ("mail.rustpost.org", RecordType::A),
+        ("mail.rustpost.org", RecordType::AAAA),
+        ("_25._tcp.mail.rustpost.org", RecordType::TLSA),
+        ("dnssec-failed.org", RecordType::A),
+    ] {
+        println!("{name} {kind}: {:?}", status(&resolver, name, kind).await);
+    }
+    // Domains known to publish DANE: their MX hosts' TLSA records.
+    for domain in ["posteo.de", "mailbox.org", "freebsd.org"] {
+        let Ok(mx) = resolver.lookup(domain, RecordType::MX).await else {
+            println!("{domain} MX: failed");
+            continue;
+        };
+        for record in mx.records() {
+            if let RData::MX(mx_record) = &record.data {
+                let host = mx_record.exchange.to_ascii();
+                let tlsa = resolver
+                    .lookup(&format!("_25._tcp.{host}"), RecordType::TLSA)
+                    .await
+                    .map(|a| (crate::tlsa_records(a.records()).len(), a.status));
+                println!("{domain} MX {host} ({:?}): TLSA {tlsa:?}", mx.status);
+            }
+        }
+    }
+    let secure = status(&resolver, "example.com", RecordType::A).await;
+    assert!(matches!(secure, Ok((_, Status::Secure))), "{secure:?}");
+    let insecure = status(&resolver, "google.com", RecordType::A).await;
+    assert!(
+        matches!(insecure, Ok((_, Status::Insecure))),
+        "{insecure:?}"
+    );
+    // Bogus here, or SERVFAIL from a resolver that validates itself.
+    let bogus = status(&resolver, "dnssec-failed.org", RecordType::A).await;
+    assert!(bogus.is_err(), "{bogus:?}");
+}

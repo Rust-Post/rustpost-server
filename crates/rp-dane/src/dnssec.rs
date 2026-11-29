@@ -201,6 +201,12 @@ fn build(settings: &Settings, validate: bool) -> anyhow::Result<TokioResolver> {
         options.attempts = attempts;
     }
     if validate {
+        // With several name servers asked at once, hickory 0.26 gives up on
+        // a truncated answer when a second truncated one arrives after the
+        // first switched the pool to TCP. Signed answers are often too big
+        // for UDP; one server at a time, the retry over TCP happens. (The
+        // plain resolver keeps hickory's default, as before.)
+        options.num_concurrent_reqs = 1;
         options.validate = true;
         options.edns0 = true;
         // A hosts file entry carries no proof and would look bogus.

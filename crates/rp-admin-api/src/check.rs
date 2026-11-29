@@ -118,10 +118,12 @@ fn entry(
     }
 }
 
-/// A `dnssec` entry: is the answer about the name secure? `found` says
-/// `secure`, `insecure` or `bogus`.
+/// A `dnssec` entry: are the records looked up secure? `found` says
+/// `secure`, `insecure` or `bogus`. Without records (no MX, no address,
+/// or no such name) there is nothing for DNSSEC to vouch for: `missing`.
 fn dnssec(record: DnsRecord, answer: Validated) -> DnsRecordCheck {
     match answer {
+        Ok((found, _)) if found.is_empty() => entry(record, "missing", None, Vec::new()),
         Ok((_, Status::Secure)) => entry(record, "ok", None, vec!["secure".into()]),
         Ok((_, Status::Insecure)) => entry(
             record,

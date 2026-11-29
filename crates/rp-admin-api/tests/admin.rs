@@ -1740,7 +1740,13 @@ async fn dns_check_judges_dnssec_and_the_tlsa_records() {
     let ours = rp_dane::Tlsa::dane_ee(&served).unwrap().to_string();
     let other = "3 1 1 0101010101010101010101010101010101010101010101010101010101010101";
 
-    // The domain's MX RRset, as validation sees it.
+    // The domain's MX RRset, as validation sees it; none, nothing to judge.
+    env.dns
+        .validate("example.org.", RecordKind::Mx, Ok(Status::Secure));
+    let entry = env.checked(&root, "records", "dnssec").await;
+    assert_eq!(standing(&entry), ("missing", None));
+    env.dns
+        .set("example.org", RecordKind::Mx, &[&format!("10 {HOST}.")]);
     for (status, expected, seen) in [
         (Ok(Status::Secure), ("ok", None), vec!["secure"]),
         (

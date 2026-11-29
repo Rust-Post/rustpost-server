@@ -106,6 +106,10 @@ from a file, for closed networks and tests.
   are.
 - Lookups and validation results are cached for their TTL (validation
   results of failures shortly, as hickory does).
+- The validating resolver asks its name servers one at a time. With
+  several asked at once, hickory 0.26 gives up on a truncated answer when
+  a second truncated one arrives after the first switched to TCP; signed
+  answers often exceed the UDP size, and the TCP retry must happen.
 - Other lookups of the server (SPF, DKIM, DMARC, blocklists, key
   discovery) are not validated by this; they keep their own resolvers.
 
@@ -246,8 +250,8 @@ entries, in its usual shape:
 
 | List | Purpose, type, name | `ok` when | Otherwise |
 |---|---|---|---|
-| `records` | `dnssec`, `DS`, the domain | its MX RRset validates as secure | `warning` `dnssec.insecure`; `mismatch` `dnssec.bogus` |
-| `server` | `dnssec`, `DS`, the hostname | its A RRset (or its denial) is secure | same |
+| `records` | `dnssec`, `DS`, the domain | its MX RRset validates as secure | `missing` (no MX records, or no such name); `warning` `dnssec.insecure`; `mismatch` `dnssec.bogus` |
+| `server` | `dnssec`, `DS`, the hostname | its A RRset validates as secure | same (`missing`: no A record) |
 | `server` | `dane`, `TLSA`, `_25._tcp.<hostname>`, value `3 1 1` of the served key | a secure, usable record covers the chain the server serves | `missing`; `warning` `dane.insecure` (not signed: senders ignore it); `mismatch` `dane.other_key` (DANE senders defer mail to us now), `dane.unusable` (only PKIX or unknown usages: senders require TLS but cannot authenticate), `dnssec.bogus` |
 | `server` | `dane`, second entry, value `3 1 1` of the key in the certificate file | the new key is covered too | `warning` `dane.next_key` (publish it before restarting) |
 
@@ -311,16 +315,29 @@ Tested:
   (matching, mismatching, absent, unsigned), SNI, the tracking center's
   `tlsPolicy`, and `rustpost dns`.
 
+- Validation against real DNS (`cargo test -p rp-dane -- --ignored`, run
+  on 2026-11-29 from a development machine, through its home router and
+  through 1.1.1.1 and 8.8.8.8): `example.com` and `ietf.org` secure,
+  `google.com` insecure, a secure denial under `example.com`; the
+  `rustpost.org` MX, the A and AAAA of `mail.rustpost.org` and its TLSA
+  record secure (Route 53's signing), and that record, `3 1 1 2e4a0df6…`,
+  equal to the SHA-256 of the key served on ports 443, 465 and 993
+  (port 25 is blocked from there); secure TLSA RRsets for the MX hosts of
+  `posteo.de`, `mailbox.org` and `freebsd.org` (one with a secure
+  NXDOMAIN that needs TCP); `dnssec-failed.org` failing (SERVFAIL from
+  the validating upstream).
+
 Unverified, and how to check:
 
-- **(unverified)** Real DNS: validation through public and AWS resolvers,
-  Route 53's signing (online signing with minimal NSEC answers), NSEC3
-  zones. Check: run the server with `dnssec = "validate"` on the test
-  host; the startup line `DNSSEC validation is available` must appear;
-  send to domains of the DANE SMTP community's list and of internet.nl's
-  test (mail test, "DANE existence/validity") and read `tlsPolicy` in the
-  tracking center; send to `dnssec-failed.org` (deliberately bogus) and
-  see it deferred.
+- **(unverified)** Delivery to real DANE MX hosts, and the AWS resolver.
+  Check: run the server with `dnssec = "validate"` on the test host; the
+  startup line `DNSSEC validation is available` must appear; send to
+  domains of the DANE SMTP community's list and of internet.nl's test
+  (mail test, "DANE existence/validity") and to `posteo.de` or
+  `mailbox.org`, and read `tlsPolicy` (`dane`) in the tracking center;
+  send to `dnssec-failed.org` (deliberately bogus) and see it deferred.
+- **(unverified)** NSEC3 zones with opt-out and high iteration counts
+  beyond hickory's own tests.
 - **(unverified)** That the AWS VPC resolver and Docker's embedded
   resolver pass DNSSEC records along. Check: the startup log line, or
   `dig +dnssec . DNSKEY` against them showing RRSIGs.

@@ -107,7 +107,7 @@ The rules, with their `detail` codes:
 | `dmarc` | one `v=DMARC1` TXT with `p=quarantine` or `p=reject` | `warning` `dmarc.policy_none` (`p=none`), `dmarc.no_reports` (no `rua`; only when the policy is fine); `mismatch` `dmarc.multiple`, `dmarc.invalid` |
 | `dkim` | the TXT at the selector has the same `p=` as our key | `mismatch` `dkim.other_key`, `dkim.revoked` (empty `p=`) |
 | `autoconfig`, `srv` | the record equals `value` (trailing dots and case ignored) | `mismatch` with no detail |
-| `dnssec` | type `DS`, `value` empty, last in the list: the domain's MX RRset (or its denial) validates as DNSSEC-secure, so DANE senders trust it (docs/dane.md 6); `found` is `["secure"]` | `warning` `dnssec.insecure` (zone not signed, or no DS at the parent; `found` `["insecure"]`); `mismatch` `dnssec.bogus` (signed but failing validation: validating resolvers cannot resolve the MX at all; `found` `["bogus"]`) |
+| `dnssec` | type `DS`, `value` empty, last in the list: the domain's MX RRset validates as DNSSEC-secure, so DANE senders trust it (docs/dane.md 6); `found` is `["secure"]` | `missing` while there is no MX record to judge; `warning` `dnssec.insecure` (zone not signed, or no DS at the parent; `found` `["insecure"]`); `mismatch` `dnssec.bogus` (signed but failing validation: validating resolvers cannot resolve the MX at all; `found` `["bogus"]`) |
 
 Every purpose can also be `missing` (no such record, detail null) or `error`
 (`dns.timeout`, `dns.failed`; for `dnssec` and `dane` also
@@ -122,7 +122,7 @@ this order:
 |---|---|
 | `host` | the hostname has an A or AAAA record (`type` `A`/`AAAA`, one entry per family that exists; `missing` if neither does) |
 | `ptr` | each address of the hostname resolves back to the hostname (`type` `PTR`, one entry per address; `mismatch` `ptr.other_name`, `missing`). A mail server without matching reverse DNS gets its mail rejected, so these are `required` |
-| `dnssec` | the hostname's A RRset (or its denial) is DNSSEC-secure: DANE senders only look its TLSA records up then (`type` `DS`, `value` empty; outcomes as for the domain's `dnssec` above) |
+| `dnssec` | the hostname's A RRset is DNSSEC-secure (`missing` without one): DANE senders only look its TLSA records up then (`type` `DS`, `value` empty; outcomes as for the domain's `dnssec` above) |
 | `dane` | the TLSA RRset at `_25._tcp.<hostname>.` covers the certificate the server serves (`type` `TLSA`, `value` the recommended `3 1 1 <sha256 of its public key>`, not `required`): `ok` when the RRset is secure and a usable record (DANE-EE matching the server certificate, or DANE-TA matching another certificate of its chain) covers it; `missing`; `warning` `dane.insecure` (records there but not DNSSEC-secure: senders ignore them); `mismatch` `dane.other_key` (secure records that do not cover the key served now: DANE senders defer mail to this server), `dane.unusable` (only PKIX or unknown usages), `dnssec.bogus`. Only with a `[tls]` section |
 | `dane` (second entry) | only while the certificate file holds a different key than the one the server loaded at startup: `value` is the `3 1 1` record of the new key; `ok` once a secure record covers it, else `warning` `dane.next_key` (publish it before restarting, docs/dane.md 5) |
 
