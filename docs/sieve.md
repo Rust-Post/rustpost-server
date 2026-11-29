@@ -1291,6 +1291,33 @@ S: OK (WARNINGS) "line 1, column 23: mailbox \"Archiv/2026\" does not exist; mai
 Messages are English (no `LANGUAGE`); the webmail shows its own
 translation from the codes of section 5.6.
 
+**Settled during implementation (package C).**
+
+- `STARTTLS` is advertised only when the node has a `[tls]` section (a
+  client that tried it would only get `NO "STARTTLS is not available"`).
+  After the handshake the capabilities are sent again, followed by `OK`
+  (RFC 5804 §2.2).
+- The third failed `AUTHENTICATE` is answered with `BYE "Too many failed
+  logins"` instead of a `NO`, and the connection closes. A malformed PLAIN
+  message and an `authzid` naming someone else count as failures.
+- Before login, `SIEVE` is the server's list without `vacation` and
+  `vacation-seconds` when the server setting turns vacation off (domains
+  can only differ after login), and `MAXREDIRECTS` is the server's
+  per-message limit, `0` when redirect is off.
+- Literals are accepted up to 2 MiB (above the largest script an
+  administrator can allow, so a too-large script gets `QUOTA/MAXSIZE`); a
+  longer literal, or a line over 8 KiB, ends the session with `BYE "Line
+  or literal too long"`.
+- Texts that the table leaves open: `NONEXISTENT` says `"There is no
+  script with that name"`; a syntax error is `NO "Syntax error: <why>"`;
+  an unknown command `NO "Unknown command"`; while an administrator paused
+  the account's filters, every write answers `NO "Your mail filters were
+  paused by an administrator: <reason>"`. `NOOP` without a tag and
+  `LOGOUT` answer a bare `OK`.
+- The server is generic over a small `Backend` trait in `rp-managesieve`
+  (by script name), implemented over `Mail` (`MailBackend`) and, in the
+  protocol tests, in memory.
+
 ### 4.2 Other surfaces
 
 - **SMTP**: the reply changes of section 3.7 (a 550 from filters).
@@ -1510,6 +1537,34 @@ Running one rule on a folder (section 3.10).
 `Email/get` accepts the property `header:List-Id:asText` (RFC 8621
 §4.1.3, the `asText` form; `String|null`, the last instance). It is the
 only `header:` property in v1; others stay `invalidArguments`.
+
+**Settled during implementation (package C)** for section 5:
+
+- The header name in `header:List-Id:asText` is matched without regard to
+  case and answered under the property name as requested; `asText` is
+  case-sensitive. Decoding is `rp_mime::header_as_text`.
+- `urn:ietf:params:jmap:vacationresponse` is granted on the account
+  whenever the policy allows out of office, whether or not filters are on;
+  `https://rustpost.org/ns/jmap/sieve` is granted when either of the other
+  two is.
+- `SieveScript/query` sorts `name` by octets (the session offers no
+  collation); without a sort, scripts come in creation order.
+- `SieveScript/set`: a failed activation (an unknown or unresolved id in
+  `onSuccessActivateScript`) is reported in `notUpdated` under that id; an
+  activation argument while the account is suspended is the method error
+  `forbidden`. `isActive` in a create or update is `invalidProperties`
+  even when it is `false`. A `blobId` may also be a current `H…` id, which
+  copies that script's content.
+- `SieveScript/validate` with a `blobId` that is not an upload or current
+  script blob of the account, or not UTF-8, is the method error
+  `invalidArguments`.
+- `VacationResponse` dates must be UTCDates (`…Z`); other offsets are
+  `invalidProperties`. `replyIntervalDays` in an update without the
+  RustPost capability is `invalidProperties`.
+- `SieveRun/get` with explicit ids also answers runs older than 7 days that
+  still exist; `ids: null` gives the last 7 days, newest first.
+  `not_allowed_in_run` diagnostics come in `invalidSieve` like compile
+  errors.
 
 ### 5.6 Diagnostic codes
 
