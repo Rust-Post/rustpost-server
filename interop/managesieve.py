@@ -399,7 +399,9 @@ def test_admin_switch(server):
     response, _ = e2e.https(server, "POST", "/api/auth/login", {"username": ADMIN, "password": PASSWORD})
     cookie = (response.getheader("Set-Cookie") or "").split(";")[0]
     response, data = e2e.https(server, "PATCH", "/api/admin/sieve/settings", {"manageSieve": False}, cookie)
-    check(response.status == 200 and json.loads(data)["manageSieve"] is False, "ManageSieve switched off")
+    settings = json.loads(data)
+    check(response.status == 200 and settings["manageSieve"] is False, "ManageSieve switched off")
+    check(settings.get("listener") == f"{HOST}:{server.sieve_port}", "the settings show this node's listener")
     client = Sieve(server.sieve_port)
     _, final, _ = client.response()
     check(final == 'BYE "ManageSieve is turned off on this server"', "a new connection gets BYE")
