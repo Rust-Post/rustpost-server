@@ -3143,6 +3143,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "rp-dane"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "hickory-resolver",
+ "rcgen",
+ "rustls",
+ "rustls-pki-types",
+ "sha2 0.10.9",
+ "time",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "rp-dav"
 version = "0.1.0"
 dependencies = [

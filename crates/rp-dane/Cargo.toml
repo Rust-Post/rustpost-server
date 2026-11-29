@@ -1,0 +1,28 @@
+[package]
+name = "rp-dane"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+hickory-resolver.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+sha2.workspace = true
+time = { workspace = true, optional = true }
+tokio.workspace = true
+tracing.workspace = true
+
+[features]
+# `testzone`: a signed DNS tree on loopback, for the tests of other crates.
+test-support = ["dep:time"]
+
+[dev-dependencies]
+rcgen.workspace = true
+time.workspace = true
+
+[lints]
+workspace = true
