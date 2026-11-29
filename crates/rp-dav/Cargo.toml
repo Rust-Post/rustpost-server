@@ -22,6 +22,7 @@ workspace = true
 [dev-dependencies]
 http-body-util.workspace = true
 rp-blob.workspace = true
+rp-bus.workspace = true
 rp-mail.workspace = true
 rp-store.workspace = true
 rp-store-postgres = { workspace = true, features = ["test-support"] }

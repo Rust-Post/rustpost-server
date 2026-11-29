@@ -2127,6 +2127,7 @@ dependencies = [
  "http-body-util",
  "percent-encoding",
  "rp-blob",
+ "rp-bus",
  "rp-calendar",
  "rp-contacts",
  "rp-core",

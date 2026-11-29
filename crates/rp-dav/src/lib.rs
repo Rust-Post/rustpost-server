@@ -15,6 +15,8 @@ mod report;
 pub mod xml;
 
 #[cfg(test)]
+mod carddav_tests;
+#[cfg(test)]
 mod tests;
 
 use axum::body::{Body, Bytes, to_bytes};
