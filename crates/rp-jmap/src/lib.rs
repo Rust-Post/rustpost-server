@@ -21,7 +21,10 @@ mod mailbox;
 mod participant_identity;
 mod principal;
 mod request;
+mod sieve;
+mod sieve_run;
 mod submission;
+mod vacation;
 
 use request::{Args, Ctx, MethodError, MethodResult, Request, Using, resolve_references};
 use rp_calendar::Calendars;
@@ -40,6 +43,11 @@ pub const SUBMISSION: &str = "urn:ietf:params:jmap:submission";
 pub const CALENDARS: &str = "urn:ietf:params:jmap:calendars";
 pub const PRINCIPALS: &str = "urn:ietf:params:jmap:principals";
 pub const RUSTPOST_CALENDARS: &str = "https://rustpost.org/ns/jmap/calendars";
+/// JMAP for Sieve Scripts (RFC 9661), `VacationResponse` (RFC 8621 §8) and
+/// RustPost's filter additions (docs/sieve.md section 5).
+pub const SIEVE: &str = "urn:ietf:params:jmap:sieve";
+pub const VACATION_RESPONSE: &str = "urn:ietf:params:jmap:vacationresponse";
+pub const RUSTPOST_SIEVE: &str = "https://rustpost.org/ns/jmap/sieve";
 
 /// Limits announced in the session. The HTTP layer enforces the request
 /// size and concurrency ones; this crate enforces the others.
@@ -212,6 +220,7 @@ pub async fn session_with(mail: &Mail, calendars: Option<&Calendars>, account: &
         "eventSourceUrl": "/jmap/eventsource?types={types}&closeafter={closeafter}&ping={ping}",
         "state": session_state(mail, calendars, account).await,
     });
+    add_sieve_capabilities(mail, account, &mut session).await;
     let Some(calendars) = calendars else {
         return session;
     };
@@ -246,6 +255,56 @@ pub async fn session_with(mail: &Mail, calendars: Option<&Calendars>, account: &
     session
 }
 
+/// The filter capabilities (docs/sieve.md section 5.1): always on the
+/// server, on the account only as far as its policy allows.
+async fn add_sieve_capabilities(mail: &Mail, account: &Account, session: &mut Value) {
+    session["capabilities"][VACATION_RESPONSE] = json!({});
+    session["capabilities"][SIEVE] = json!({ "implementation": "RustPost" });
+    session["capabilities"][RUSTPOST_SIEVE] = json!({});
+    let policy = match mail.filter_policy(account).await {
+        Ok(policy) => policy,
+        Err(error) => {
+            tracing::error!(%error, "reading the filter policy for the session failed");
+            return;
+        }
+    };
+    let id = account.id.to_string();
+    let mut granted = Vec::new();
+    let own = &mut session["accounts"][&id]["accountCapabilities"];
+    if policy.enabled {
+        own[SIEVE] = json!({
+            "maxSizeScriptName": sieve::MAX_NAME_OCTETS,
+            "maxSizeScript": policy.max_script_bytes,
+            "maxNumberScripts": policy.max_scripts,
+            "maxNumberRedirects": policy.redirects_per_message(),
+            "sieveExtensions": policy.extensions.names(),
+            "notificationMethods": null,
+            "externalLists": null,
+        });
+        granted.push(SIEVE);
+    }
+    if policy.vacation {
+        own[VACATION_RESPONSE] = json!({});
+        granted.push(VACATION_RESPONSE);
+    }
+    if !granted.is_empty() {
+        let suspension = policy.suspended.as_ref();
+        own[RUSTPOST_SIEVE] = json!({
+            "redirect": policy.redirect.as_str(),
+            "maxRedirectsPerDay": policy.max_redirects_per_day,
+            "suspended": suspension.is_some(),
+            "suspendReason": suspension.and_then(|s| s.reason.clone()),
+            "minReplyIntervalDays": rp_mail::sieve::MIN_REPLY_INTERVAL_DAYS,
+            "maxReplyIntervalDays": rp_mail::sieve::MAX_REPLY_INTERVAL_DAYS,
+            "maxRunMessages": rp_mail::sieve::MAX_RUN_MESSAGES,
+        });
+        granted.push(RUSTPOST_SIEVE);
+    }
+    for capability in granted {
+        session["primaryAccounts"][capability] = json!(&id);
+    }
+}
+
 /// Handles one JMAP API request body.
 pub async fn api(mail: &Mail, account: &Account, request: Value) -> Result<Value, RequestError> {
     api_with(mail, None, account, request).await
@@ -274,6 +333,7 @@ pub async fn api_with(
     };
     let ctx = Ctx {
         mail,
+        using: request.using,
         account,
         calendars,
         shared,
@@ -351,6 +411,9 @@ async fn dispatch(
     if let Some(answer) = dispatch_calendar(ctx, using, name, &args).await {
         return one(answer);
     }
+    if let Some(answer) = dispatch_sieve(ctx, using, name, &args).await {
+        return one(answer);
+    }
     if !using.mail {
         return one(Err(unknown_method(name)));
     }
@@ -417,6 +480,40 @@ async fn dispatch_calendar(
     })
 }
 
+/// The filter methods (docs/sieve.md section 5), or `None` for any other
+/// method.
+async fn dispatch_sieve(
+    ctx: &Ctx<'_>,
+    using: Using,
+    name: &str,
+    args: &Args,
+) -> Option<MethodResult> {
+    let needed = match name.split('/').next().unwrap_or("") {
+        "SieveScript" => using.sieve,
+        "VacationResponse" => using.vacation,
+        "SieveRun" => using.rustpost_sieve,
+        _ => return None,
+    };
+    if !needed {
+        return Some(Err(unknown_method(name)));
+    }
+    Some(match name {
+        "SieveScript/get" => sieve::get(ctx, args).await,
+        "SieveScript/query" => sieve::query(ctx, args).await,
+        "SieveScript/set" => sieve::set(ctx, args).await,
+        "SieveScript/validate" => sieve::validate(ctx, args).await,
+        "VacationResponse/get" => vacation::get(ctx, args).await,
+        "VacationResponse/set" => vacation::set(ctx, args).await,
+        "SieveRun/get" => sieve_run::get(ctx, args).await,
+        "SieveRun/set" => sieve_run::set(ctx, args).await,
+        "SieveScript/changes"
+        | "SieveScript/queryChanges"
+        | "VacationResponse/changes"
+        | "SieveRun/changes" => cannot_calculate(ctx, args),
+        _ => Err(unknown_method(name)),
+    })
+}
+
 fn cannot_calculate(ctx: &Ctx<'_>, args: &Args) -> MethodResult {
     ctx.check_account(args)?;
     Err(MethodError::new(
@@ -462,6 +559,18 @@ pub(crate) async fn blob(
     account: &Account,
     blob_id: &str,
 ) -> Result<Option<Download>, MailError> {
+    if let Some((script, modseq)) = ids::parse_script_blob(blob_id) {
+        // Only the content a script has now: a changed script has a new id.
+        let script = match mail.script(account, script).await {
+            Ok(script) => script,
+            Err(error) if error.is_not_found() => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        return Ok((script.meta.modseq == modseq).then(|| Download {
+            bytes: script.content.into_bytes(),
+            content_type: "application/sieve".into(),
+        }));
+    }
     if let Some(hash) = ids::parse_upload_blob(blob_id) {
         let Some(upload) = mail.upload(account.id, &hash).await? else {
             return Ok(None);

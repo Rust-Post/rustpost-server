@@ -6,9 +6,11 @@
 //! `rp_mail::Mail`, so ManageSieve and JMAP share one model of scripts.
 
 mod backend;
+mod mail;
 pub mod wire;
 
 pub use backend::{AccountInfo, Backend, Diag, Outcome, Refusal, ScriptEntry, ServiceInfo};
+pub use mail::MailBackend;
 
 use anyhow::Context;
 use rp_net::Stream;
@@ -56,6 +58,15 @@ impl Default for Config {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Accepts connections until the listener fails, with scripts in `mail`.
+pub async fn serve(
+    listener: TcpListener,
+    mail: rp_mail::Mail,
+    config: Config,
+) -> anyhow::Result<()> {
+    serve_with(listener, Arc::new(MailBackend::new(mail)), config).await
 }
 
 /// Accepts connections until the listener fails.
@@ -728,5 +739,7 @@ impl<B: Backend> Session<B> {
     }
 }
 
+#[cfg(test)]
+mod mail_tests;
 #[cfg(test)]
 mod tests;

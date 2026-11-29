@@ -464,6 +464,20 @@ async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<
         tasks.spawn(rp_imap::serve(listener, mail.clone(), imap.clone(), true));
     }
 
+    if let Some(addr) = &config.managesieve.listen {
+        let mut managesieve = rp_managesieve::Config::new();
+        managesieve.tls = tls.clone();
+        managesieve.allow_plaintext_auth = config.managesieve.allow_plaintext_auth;
+        if tls.is_none() && !managesieve.allow_plaintext_auth {
+            tracing::warn!("managesieve without [tls]: nobody can log in");
+        }
+        let listener = TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("binding ManageSieve on {addr}"))?;
+        tracing::info!(%addr, "managesieve listening");
+        tasks.spawn(rp_managesieve::serve(listener, mail.clone(), managesieve));
+    }
+
     if let Some(http) = &config.http {
         let mut web = rp_http::Config::new();
         // A separate acceptor, because only HTTP offers h2 through ALPN.
