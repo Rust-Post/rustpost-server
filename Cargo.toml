@@ -47,7 +47,8 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
 hyper-util = { version = "0.1", features = ["server-auto", "service", "tokio"] }
 percent-encoding = "2"
-pgp = "0.21"
+# Keys hold no compressed data: bzip2 (and its non-SPDX licence) stays out.
+pgp = { version = "0.21", default-features = false }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 imap-codec = { version = "=2.0.0-alpha.10", features = ["starttls", "ext_id", "ext_namespace"] }
 mail-auth = { version = "0.16", default-features = false, features = ["arc", "aws-lc-rs"] }

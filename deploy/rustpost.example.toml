@@ -127,3 +127,10 @@ retention_days = 30
 [calendar]
 enabled = true
 default_time_zone = "Etc/UTC"
+
+# OpenPGP and S/MIME in the webmail (docs/crypto.md): key storage, WKD for
+# local users at https://openpgpkey.<domain>/ (the TLS certificate must name
+# it), recipient key lookups and the Autocrypt worker. The server never sees
+# a private key or a passphrase. enabled = false turns all of it off.
+[crypto]
+enabled = true

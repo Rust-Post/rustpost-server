@@ -31,6 +31,11 @@ const TRACE_CLEANUP_EVERY: Duration = Duration::from_secs(3600);
 const CALENDAR_WORK_EVERY: Duration = Duration::from_secs(5);
 /// Calendar tombstones are kept for 30 days; an hour late is soon enough.
 const CALENDAR_PURGE_EVERY: Duration = Duration::from_secs(3600);
+/// How often the Autocrypt inbox is looked at.
+const CRYPTO_WORK_EVERY: Duration = Duration::from_secs(5);
+/// The crypto purge is daily (docs/crypto.md 2.6); its lease lets one node
+/// at a time do it.
+const CRYPTO_PURGE_EVERY: Duration = Duration::from_secs(24 * 3600);
 
 fn unix_now() -> i64 {
     std::time::SystemTime::now()
@@ -60,6 +65,98 @@ async fn calendar_workers(
             Err(error) => tracing::warn!(%error, "iMIP inbox failed"),
         }
     }
+}
+
+/// The Autocrypt inbox worker (rows are leased, so any number of nodes may
+/// run it).
+async fn crypto_workers(crypto: rp_crypto::Crypto, hostname: String) -> anyhow::Result<()> {
+    let node = format!("{hostname}/{}", std::process::id());
+    let mut tick = tokio::time::interval(CRYPTO_WORK_EVERY);
+    loop {
+        tick.tick().await;
+        match crypto.run_inbox(&node).await {
+            Ok(0) => {}
+            Ok(done) => tracing::debug!(done, "autocrypt messages processed"),
+            Err(error) => tracing::warn!(%error, "autocrypt inbox failed"),
+        }
+    }
+}
+
+/// The crypto purge: expired caches, finished inbox rows, stale WKD rows,
+/// and directory publication left over.
+async fn purge_crypto(crypto: rp_crypto::Crypto) -> anyhow::Result<()> {
+    let mut tick = tokio::time::interval(CRYPTO_PURGE_EVERY);
+    loop {
+        tick.tick().await;
+        match crypto.purge(unix_now()).await {
+            Ok(0) => {}
+            Ok(removed) => tracing::info!(removed, "old crypto rows deleted"),
+            Err(error) => tracing::warn!(%error, "the crypto purge failed"),
+        }
+    }
+}
+
+/// The crypto domain, with what `[crypto]` and the TLS certificate say.
+async fn open_crypto(
+    config: &Config,
+    mail: &Mail,
+    postgres: Arc<PostgresStore>,
+) -> anyhow::Result<rp_crypto::Crypto> {
+    let section = &config.crypto;
+    let mut crypto = rp_crypto::Config::new(&config.hostname);
+    crypto.allow_private_fetch = section.allow_private_fetch;
+    crypto.fetch_port = section.fetch_port;
+    if let Some(keyserver) = &section.keyserver {
+        crypto.keyserver = keyserver.clone();
+    }
+    for path in &section.fetch_roots {
+        let pem = std::fs::read(path)
+            .with_context(|| format!("[crypto] fetch_roots: reading {}", path.display()))?;
+        let roots = rp_crypto::x509::pem_chain(&pem)
+            .map_err(|error| anyhow::anyhow!("[crypto] fetch_roots {}: {error}", path.display()))?;
+        crypto.fetch_roots.extend(
+            roots
+                .into_iter()
+                .map(rustls_pki_types::CertificateDer::from),
+        );
+    }
+    if !section.nameservers.is_empty() {
+        let servers = section
+            .nameservers
+            .iter()
+            .map(|server| {
+                server
+                    .parse::<std::net::SocketAddr>()
+                    .with_context(|| format!("[crypto] nameservers: {server} is not ip:port"))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        crypto.nameservers = Some(servers);
+    }
+    // Lookups must never reach this server itself (docs/crypto.md 4.3).
+    if let Ok(addresses) = tokio::net::lookup_host((config.hostname.as_str(), 0)).await {
+        crypto.own_addresses = addresses.map(|a| a.ip()).collect();
+    }
+    if section.allow_private_fetch {
+        tracing::warn!(
+            "[crypto] allow_private_fetch is on: key lookups may reach internal addresses"
+        );
+    }
+    let store: Arc<dyn rp_store::CryptoStore> = postgres;
+    // The contacts design's directory is not on this branch yet: lookups say
+    // `contacts: unavailable`, and directory publication waits (the keys
+    // stay unsynced and the purge publishes them once contacts exist).
+    Ok(rp_crypto::Crypto::new(store, mail.clone(), crypto)?
+        .with_directory(Arc::new(rp_crypto::directory::Unavailable)))
+}
+
+/// The DNS names of the configured TLS certificate (the WKD DNS check).
+fn tls_names(config: &Config) -> Vec<String> {
+    config
+        .tls
+        .as_ref()
+        .and_then(|tls| std::fs::read(&tls.cert).ok())
+        .map(|pem| rp_crypto::x509::dns_names(&pem))
+        .unwrap_or_default()
 }
 
 /// Deletes old calendar tombstones and finished queue rows. Idempotent, so
@@ -255,7 +352,8 @@ async fn open_stores(config: &Config) -> anyhow::Result<(Mail, Arc<PostgresStore
     let mail = Mail::new(store, Arc::new(blobs))
         .with_outbound_policy(policy)
         .with_antispam_defaults(antispam)
-        .with_tracing(config.tracking.enabled);
+        .with_tracing(config.tracking.enabled)
+        .with_crypto_inbox(config.crypto.enabled);
     Ok((mail, postgres))
 }
 
@@ -360,6 +458,12 @@ async fn inbound_filter(
 async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<()> {
     let trace_retention = config.tracking.retention()?;
     let (mail, postgres) = open_stores(&config).await?;
+    let crypto = if config.crypto.enabled {
+        Some(open_crypto(&config, &mail, postgres.clone()).await?)
+    } else {
+        tracing::warn!("[crypto] is disabled: WKD answers 404 and no keys are stored");
+        None
+    };
     let calendars = if config.calendar.enabled {
         let calendars = rp_calendar::Calendars::new(
             postgres as Arc<dyn rp_store::CalendarStore>,
@@ -433,11 +537,17 @@ async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<
     if let Some(calendars) = &calendars {
         tasks.spawn(purge_calendars(calendars.clone()));
     }
+    if let Some(crypto) = &crypto {
+        tasks.spawn(purge_crypto(crypto.clone()));
+    }
     if config.outbound.queue_worker {
         let queue = rp_queue::Queue::new(mail.clone(), queue_config(&config)?);
         tasks.spawn(queue.run());
         if let Some(calendars) = &calendars {
             tasks.spawn(calendar_workers(calendars.clone(), config.hostname.clone()));
+        }
+        if let Some(crypto) = &crypto {
+            tasks.spawn(crypto_workers(crypto.clone(), config.hostname.clone()));
         }
     } else {
         tracing::warn!("queue worker disabled: another node must deliver queued mail");
@@ -482,6 +592,8 @@ async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<
         web.allow_insecure_http = http.allow_insecure_http;
         web.antispam = filter.as_ref().map(|(filter, _)| filter.clone());
         web.calendars = calendars.clone();
+        web.crypto = crypto.clone();
+        web.tls_names = tls_names(&config);
         if web.tls.is_none() && !web.allow_insecure_http {
             bail!("[http] needs a [tls] section (or allow_insecure_http for development)");
         }
