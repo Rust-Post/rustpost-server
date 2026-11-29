@@ -81,9 +81,13 @@ async fn basic_auth_gates_dav_and_nothing_else_does() {
     let (status, headers, _) = env.call("PROPFIND", "/.well-known/caldav", &[]).await;
     assert_eq!(status, StatusCode::MOVED_PERMANENTLY);
     assert_eq!(headers["location"], "/dav/");
+    let (status, headers, _) = env.call("PROPFIND", "/.well-known/carddav", &[]).await;
+    assert_eq!(status, StatusCode::MOVED_PERMANENTLY);
+    assert_eq!(headers["location"], "/dav/");
     let (status, headers, _) = env.call("OPTIONS", "/dav/", &[]).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(headers["dav"], rp_dav::DAV_HEADER);
+    // Only calendars are on in this server.
+    assert_eq!(headers["dav"], rp_dav::dav_header(true, false));
 
     let (status, headers, _) = env.call("PROPFIND", "/dav/", &[("depth", "0")]).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);

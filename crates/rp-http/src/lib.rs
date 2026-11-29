@@ -74,8 +74,10 @@ pub struct Config {
     /// The buffer behind the admin console's log page, filled by the
     /// process's log layer. `None` leaves the page empty.
     pub admin_logs: Option<rp_admin_api::LogBuffer>,
-    /// Calendars. `None` (calendars disabled): `/dav/` answers 404.
+    /// Calendars. `None` (calendars disabled): CalDAV paths answer 404.
     pub calendars: Option<rp_calendar::Calendars>,
+    /// Contacts. `None` (contacts disabled): CardDAV paths answer 404.
+    pub contacts: Option<rp_contacts::Contacts>,
 }
 
 impl Config {
@@ -96,6 +98,7 @@ impl Config {
             antispam: None,
             admin_logs: None,
             calendars: None,
+            contacts: None,
         }
     }
 }
@@ -129,7 +132,8 @@ pub(crate) struct Inner {
     pub max_request_size: usize,
     pub max_upload_size: u64,
     pub limiter: Arc<dyn LoginLimiter>,
-    /// CalDAV; its `calendars()` is the calendar domain.
+    /// CalDAV and CardDAV; its `calendars()` and `contacts()` are the
+    /// domains, when enabled.
     pub dav: Option<rp_dav::Dav>,
     pub dav_auth: dav::AuthCache,
 }
@@ -160,7 +164,8 @@ impl App {
                 max_request_size: config.max_request_size,
                 max_upload_size: config.max_upload_size,
                 limiter: config.limiter.clone(),
-                dav: config.calendars.clone().map(rp_dav::Dav::new),
+                dav: (config.calendars.is_some() || config.contacts.is_some())
+                    .then(|| rp_dav::Dav::new(config.calendars.clone(), config.contacts.clone())),
                 dav_auth: dav::AuthCache::new(),
             }),
         })
@@ -168,7 +173,13 @@ impl App {
 
     /// The calendar domain, when calendars are enabled.
     pub fn calendars(&self) -> Option<&rp_calendar::Calendars> {
-        self.inner.dav.as_ref().map(rp_dav::Dav::calendars)
+        self.inner.dav.as_ref().and_then(rp_dav::Dav::calendars)
+    }
+
+    /// The contacts domain, when contacts are enabled.
+    #[allow(dead_code)]
+    pub fn contacts(&self) -> Option<&rp_contacts::Contacts> {
+        self.inner.dav.as_ref().and_then(rp_dav::Dav::contacts)
     }
 
     pub fn cookie_name(&self) -> &'static str {

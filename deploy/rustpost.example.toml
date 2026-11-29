@@ -127,3 +127,12 @@ retention_days = 30
 [calendar]
 enabled = true
 default_time_zone = "Etc/UTC"
+
+# Contacts: CardDAV at https://<hostname>/dav/ (login and password of the
+# account), the webmail's People and the directory of each organization.
+# dav_directory = false leaves the directory out of every CardDAV address
+# book home (it is still searchable through /dav/directory/ and the
+# webmail). enabled = false turns CardDAV contacts off.
+[contacts]
+enabled = true
+dav_directory = true
