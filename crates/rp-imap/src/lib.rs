@@ -2,6 +2,7 @@
 //! `rp-imap-wire`, and all data access goes through `rp-mail`.
 
 mod fetch;
+mod logging;
 mod organize;
 mod search;
 
@@ -231,6 +232,7 @@ impl Session {
     }
 
     pub(crate) async fn send(&mut self, bytes: &[u8]) -> anyhow::Result<()> {
+        self.log_sent(bytes);
         let stream = self.stream()?;
         stream.write_all(bytes).await?;
         Ok(())
@@ -242,8 +244,26 @@ impl Session {
         let mut line = Vec::with_capacity(text.len() + 2);
         line.extend_from_slice(text.as_bytes());
         line.extend_from_slice(b"\r\n");
+        self.log_sent(&line);
         self.stream()?.write_all(&line).await?;
         Ok(())
+    }
+
+    /// Logs a tagged status at DEBUG; other output is not looked at.
+    fn log_sent(&self, bytes: &[u8]) {
+        if !tracing::enabled!(tracing::Level::DEBUG) {
+            return;
+        }
+        if let Some(status) = logging::status(bytes) {
+            tracing::debug!(
+                peer = %self.peer,
+                tag = %status.tag,
+                status = %status.status,
+                code = %logging::truncate(status.code.to_owned()),
+                text = %logging::truncate(status.text.to_owned()),
+                "imap response"
+            );
+        }
     }
 
     async fn flush(&mut self) -> anyhow::Result<()> {
@@ -360,7 +380,13 @@ impl Session {
 
     async fn handle_event(&mut self, event: Event) -> anyhow::Result<Flow> {
         match event {
-            Event::Command(Tagged { tag, command }) => return self.handle(tag, command).await,
+            Event::Command(Tagged { tag, command }) => {
+                if tracing::enabled!(tracing::Level::DEBUG) {
+                    let (name, args) = logging::summary(&command);
+                    tracing::debug!(peer = %self.peer, %tag, command = name, %args, "imap command");
+                }
+                return self.handle(tag, command).await;
+            }
             Event::SendContinuation => self.line("+ OK").await?,
             Event::AuthData(data) => {
                 if let Some(tag) = self.pending_auth.take() {
@@ -374,6 +400,7 @@ impl Session {
                 }
             }
             Event::IdleDone => {
+                tracing::debug!(peer = %self.peer, command = "DONE", "imap command");
                 if let Some(idling) = self.idle.take() {
                     self.ok(&idling.tag, "IDLE").await?;
                 }
@@ -384,8 +411,14 @@ impl Session {
                         .await?;
                 }
             }
-            Event::Bad { tag } => self.line(&format!("{tag} BAD invalid command")).await?,
-            Event::Malformed => self.line("* BAD invalid command").await?,
+            Event::Bad { tag } => {
+                tracing::debug!(peer = %self.peer, %tag, command = "<invalid>", "imap command");
+                self.line(&format!("{tag} BAD invalid command")).await?;
+            }
+            Event::Malformed => {
+                tracing::debug!(peer = %self.peer, command = "<malformed>", "imap command");
+                self.line("* BAD invalid command").await?;
+            }
             Event::TooLarge => {
                 self.line("* BYE message too large").await?;
                 return Ok(Flow::Close);

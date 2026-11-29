@@ -924,6 +924,73 @@ async fn read_only_mailboxes_allow_copy_but_not_move() {
     assert!(reply.contains("MESSAGES 1"), "{reply}");
 }
 
+/// Everything the process logs, for checking what DEBUG lines show.
+#[derive(Clone, Default)]
+struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn debug_log_shows_commands_and_statuses_but_no_secrets() {
+    let captured = Captured::default();
+    let writer = captured.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_env_filter("rp_imap=debug")
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    // The only test that installs one; the sessions run on other threads.
+    tracing::subscriber::set_global_default(subscriber).unwrap();
+
+    let server = start(true).await;
+    let mut client = Client::login(server.addr).await;
+    let body = "Subject: privado\r\n\r\ncuerpo-secreto\r\n";
+    client
+        .send_line(&format!("a APPEND INBOX {{{}}}", body.len()))
+        .await;
+    client.expect("+", Duration::from_secs(5)).await;
+    client.send_line(body).await;
+    client.expect("a OK", Duration::from_secs(5)).await;
+    client.run("SELECT INBOX").await;
+    let reply = client.run("FETCH 1 BODY[]").await;
+    assert!(reply.contains("cuerpo-secreto"), "{reply}");
+    client.run("SEARCH CHARSET KOI8-R ALL").await;
+    let (mut other, _) = Client::connect(server.addr).await;
+    other
+        .run(&format!(
+            "AUTHENTICATE PLAIN {}",
+            sasl_plain("ana@example.org", "s3creta")
+        ))
+        .await;
+
+    let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+    for expected in [
+        "imap command peer=",
+        "tag=t1 command=\"LOGIN\" args=<redacted>",
+        "command=\"AUTHENTICATE\" args=<redacted>",
+        "command=\"APPEND\" args=\"INBOX\" Flags",
+        "{36 bytes}",
+        "command=\"FETCH\" args=1",
+        "imap response peer=",
+        "tag=a status=OK code=APPENDUID",
+        "status=NO code=BADCHARSET (US-ASCII UTF-8) text=charset not supported",
+    ] {
+        assert!(log.contains(expected), "{expected:?} missing from:\n{log}");
+    }
+    for secret in ["s3creta", "cuerpo-secreto", "privado"] {
+        assert!(!log.contains(secret), "{secret:?} logged:\n{log}");
+    }
+}
+
 #[test]
 fn wildcards() {
     assert!(wildcard_match(b"*", b"a/b"));
