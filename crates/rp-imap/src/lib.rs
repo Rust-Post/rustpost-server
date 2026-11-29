@@ -482,7 +482,9 @@ impl Session {
             } => {
                 self.store(tag, set, kind, flags, silent, uid).await?;
             }
-            Command::Search { keys, uid } => self.search(tag, keys, uid).await?,
+            Command::Search { charset, keys, uid } => {
+                self.search(tag, charset, keys, uid).await?;
+            }
             Command::Id => {
                 self.line("* ID (\"name\" \"RustPost\")").await?;
                 self.ok(&tag, "ID").await?;

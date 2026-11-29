@@ -1,12 +1,65 @@
+//! SEARCH (RFC 3501 section 6.4.4).
+//!
+//! Keys are evaluated per message in the order given, stopping as soon as
+//! the answer is known. Flags, UIDs, sizes and internal dates come with the
+//! session's view of the mailbox and cost nothing; the envelope (FROM, TO,
+//! CC, BCC, SUBJECT, SENT*) needs the message's cached metadata, and HEADER,
+//! BODY and TEXT need the message itself. Those are loaded only for a
+//! message whose answer still depends on them: `UNSEEN BODY x` reads only
+//! the unseen messages.
+//!
+//! Text matching is a case-insensitive substring test (Unicode lowercase)
+//! on decoded text: RFC 2047 words in headers, transfer encodings and
+//! charsets in bodies. BODY and TEXT look at `text/*` parts only, and at no
+//! more than [`MAX_BODY_SCAN`] bytes of them per message.
+
 use crate::Session;
 use rp_core::flags;
 use rp_imap_wire::SearchKey;
-use rp_mail::MessageRow;
+use rp_mail::{MessageMeta, MessageRow};
+use std::cell::OnceCell;
+use std::cmp::Ordering;
+
+/// How many bytes of a message's text parts (before decoding) BODY and
+/// TEXT look at. Text beyond this is not searched; it bounds the work a
+/// single huge message can cause.
+pub(crate) const MAX_BODY_SCAN: usize = 4 * 1024 * 1024;
+
+/// The charsets SEARCH accepts; others answer `NO [BADCHARSET ...]`.
+const CHARSETS: [&str; 2] = ["US-ASCII", "UTF-8"];
 
 struct Context {
     seq: u32,
     largest_seq: u32,
     largest_uid: u32,
+}
+
+/// What has been loaded for one message so far. Derived text is computed
+/// once, lowercased, however many keys look at it.
+#[derive(Default)]
+struct Data {
+    meta: Option<MessageMeta>,
+    raw: Option<Vec<u8>>,
+    headers: OnceCell<String>,
+    body: OnceCell<String>,
+}
+
+impl Data {
+    fn header_text(&self) -> Option<&str> {
+        let (raw, meta) = (self.raw.as_deref()?, self.meta.as_ref()?);
+        Some(self.headers.get_or_init(|| {
+            let end = (meta.body.offset_body as usize).min(raw.len());
+            rp_mime::header_text(&raw[..end]).to_lowercase()
+        }))
+    }
+
+    fn body_text(&self) -> Option<&str> {
+        let (raw, meta) = (self.raw.as_deref()?, self.meta.as_ref()?);
+        Some(
+            self.body
+                .get_or_init(|| rp_mime::body_text(raw, meta, MAX_BODY_SCAN).to_lowercase()),
+        )
+    }
 }
 
 fn has(row: &MessageRow, flag: i64) -> bool {
@@ -21,8 +74,45 @@ fn has_keyword(row: &MessageRow, keyword: &str) -> bool {
     }
 }
 
-fn matches(key: &SearchKey, row: &MessageRow, ctx: &Context) -> bool {
-    match key {
+/// `haystack` is already lowercase.
+fn contains(haystack: &str, needle: &str) -> bool {
+    haystack.contains(&needle.to_lowercase())
+}
+
+fn contains_any(haystack: &str, needle: &str) -> bool {
+    needle.is_empty() || contains(&haystack.to_lowercase(), needle)
+}
+
+/// An address field as text: `Name <address>` per mailbox, so a search
+/// string can match the display name, the address or both.
+fn addresses(list: &[rp_mime::Addr], needle: &str) -> bool {
+    let text: Vec<String> = list
+        .iter()
+        .map(|addr| {
+            format!(
+                "{} <{}>",
+                addr.name.as_deref().unwrap_or_default(),
+                addr.address.as_deref().unwrap_or_default()
+            )
+        })
+        .collect();
+    contains_any(&text.join(", "), needle)
+}
+
+/// The Date header's day, `None` if it has none or it is not a date.
+fn sent_day(meta: &MessageMeta) -> Option<i64> {
+    meta.envelope.date.as_deref().and_then(rp_mime::date_day)
+}
+
+/// Whether the message matches, or `None` if that depends on data not
+/// loaded yet. AND, OR and NOT follow three-valued logic, so a key that
+/// already decides the answer spares loading anything for the others.
+fn matches(key: &SearchKey, row: &MessageRow, ctx: &Context, data: &Data) -> Option<bool> {
+    let meta = || data.meta.as_ref();
+    let sent = |day: i64, test: fn(Ordering) -> bool| {
+        meta().map(|m| sent_day(m).is_some_and(|sent| test(sent.cmp(&day))))
+    };
+    Some(match key {
         SearchKey::All | SearchKey::Unsupported => true,
         SearchKey::Answered => has(row, flags::ANSWERED),
         SearchKey::Deleted => row.deleted,
@@ -45,9 +135,83 @@ fn matches(key: &SearchKey, row: &MessageRow, ctx: &Context) -> bool {
         SearchKey::Old => true,
         SearchKey::Seq(set) => set.contains(ctx.seq, ctx.largest_seq),
         SearchKey::Uid(set) => set.contains(row.uid, ctx.largest_uid),
-        SearchKey::And(keys) => keys.iter().all(|k| matches(k, row, ctx)),
-        SearchKey::Or(a, b) => matches(a, row, ctx) || matches(b, row, ctx),
-        SearchKey::Not(inner) => !matches(inner, row, ctx),
+        SearchKey::SentBefore(day) => sent(*day, Ordering::is_lt)?,
+        SearchKey::SentOn(day) => sent(*day, Ordering::is_eq)?,
+        SearchKey::SentSince(day) => sent(*day, Ordering::is_ge)?,
+        SearchKey::From(needle) => addresses(&meta()?.envelope.from, needle),
+        SearchKey::To(needle) => addresses(&meta()?.envelope.to, needle),
+        SearchKey::Cc(needle) => addresses(&meta()?.envelope.cc, needle),
+        SearchKey::Bcc(needle) => addresses(&meta()?.envelope.bcc, needle),
+        SearchKey::Subject(needle) => contains_any(
+            meta()?.envelope.subject.as_deref().unwrap_or_default(),
+            needle,
+        ),
+        SearchKey::Header(name, needle) => {
+            // An empty needle matches any value, so only presence counts.
+            rp_mime::decoded_header_values(data.raw.as_deref()?, name)
+                .iter()
+                .any(|value| contains_any(value, needle))
+        }
+        SearchKey::Body(needle) => contains(data.body_text()?, needle),
+        SearchKey::Text(needle) => {
+            contains(data.header_text()?, needle) || contains(data.body_text()?, needle)
+        }
+        SearchKey::And(keys) => return all(keys, row, ctx, data),
+        SearchKey::Or(a, b) => match matches(a, row, ctx, data) {
+            Some(true) => true,
+            first => match (first, matches(b, row, ctx, data)) {
+                (_, Some(true)) => true,
+                (Some(false), Some(false)) => false,
+                _ => return None,
+            },
+        },
+        SearchKey::Not(inner) => !matches(inner, row, ctx, data)?,
+    })
+}
+
+fn all(keys: &[SearchKey], row: &MessageRow, ctx: &Context, data: &Data) -> Option<bool> {
+    let mut known = true;
+    for key in keys {
+        match matches(key, row, ctx, data) {
+            Some(false) => return Some(false),
+            Some(true) => {}
+            None => known = false,
+        }
+    }
+    known.then_some(true)
+}
+
+/// Which of the message's data some key may need.
+#[derive(Clone, Copy, Default)]
+struct Needs {
+    meta: bool,
+    raw: bool,
+}
+
+impl Needs {
+    fn add(&mut self, key: &SearchKey) {
+        match key {
+            SearchKey::SentBefore(_)
+            | SearchKey::SentOn(_)
+            | SearchKey::SentSince(_)
+            | SearchKey::From(_)
+            | SearchKey::To(_)
+            | SearchKey::Cc(_)
+            | SearchKey::Bcc(_)
+            | SearchKey::Subject(_) => self.meta = true,
+            SearchKey::Header(..) => self.raw = true,
+            SearchKey::Body(_) | SearchKey::Text(_) => {
+                self.meta = true;
+                self.raw = true;
+            }
+            SearchKey::And(keys) => keys.iter().for_each(|k| self.add(k)),
+            SearchKey::Or(a, b) => {
+                self.add(a);
+                self.add(b);
+            }
+            SearchKey::Not(inner) => self.add(inner),
+            _ => {}
+        }
     }
 }
 
@@ -61,24 +225,42 @@ fn unsupported(key: &SearchKey) -> bool {
     }
 }
 
+/// US-ASCII is a subset of UTF-8, and search strings arrive as UTF-8.
+fn charset_supported(charset: &str) -> bool {
+    CHARSETS.iter().any(|c| c.eq_ignore_ascii_case(charset))
+}
+
 impl Session {
     pub(crate) async fn search(
         &mut self,
         tag: String,
+        charset: Option<String>,
         keys: Vec<SearchKey>,
         uid: bool,
     ) -> anyhow::Result<()> {
+        if charset.as_deref().is_some_and(|c| !charset_supported(c)) {
+            let list = CHARSETS.join(" ");
+            return self
+                .send(
+                    format!("{tag} NO [BADCHARSET ({list})] charset not supported\r\n").as_bytes(),
+                )
+                .await;
+        }
         // Refusing is honest: answering with a guess would hide real mail.
         if keys.iter().any(unsupported) {
             return self
-                .send(format!("{tag} NO [CANNOT] search key not supported yet\r\n").as_bytes())
+                .send(format!("{tag} NO [CANNOT] search key not supported\r\n").as_bytes())
                 .await;
         }
+        let account = self.account()?;
         let Some(selected) = self.selected.as_ref() else {
             return self
                 .send(format!("{tag} BAD no mailbox selected\r\n").as_bytes())
                 .await;
         };
+        let all_keys = SearchKey::And(keys);
+        let mut needs = Needs::default();
+        needs.add(&all_keys);
         let largest_seq = selected.rows.len() as u32;
         let largest_uid = selected.largest_uid();
         let mut line = String::from("* SEARCH");
@@ -89,7 +271,17 @@ impl Session {
                 largest_seq,
                 largest_uid,
             };
-            if keys.iter().all(|key| matches(key, row, &ctx)) {
+            let mut data = Data::default();
+            let mut found = matches(&all_keys, row, &ctx, &data);
+            if found.is_none() && needs.meta {
+                data.meta = Some(self.mail.meta(account.id, row).await?);
+                found = matches(&all_keys, row, &ctx, &data);
+            }
+            if found.is_none() && needs.raw {
+                data.raw = Some(self.mail.raw(account.org_id, row).await?);
+                found = matches(&all_keys, row, &ctx, &data);
+            }
+            if found == Some(true) {
                 let value = if uid { row.uid } else { seq };
                 line.push_str(&format!(" {value}"));
             }
@@ -97,5 +289,96 @@ impl Session {
         line.push_str("\r\n");
         self.send(line.as_bytes()).await?;
         self.ok(&tag, "SEARCH").await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(sys_flags: i64) -> MessageRow {
+        MessageRow {
+            uid: 1,
+            email_id: 1,
+            modseq: 1,
+            sys_flags,
+            deleted: false,
+            internal_date: 0,
+            size: 10,
+            blob_hash: rp_core::BlobHash(String::new()),
+            keywords: Vec::new(),
+        }
+    }
+
+    const CTX: Context = Context {
+        seq: 1,
+        largest_seq: 1,
+        largest_uid: 1,
+    };
+
+    #[test]
+    fn three_valued_logic_spares_loading() {
+        let none = Data::default();
+        let unseen = row(0);
+        let subject = || SearchKey::Subject("x".into());
+        let and = |keys: Vec<SearchKey>| SearchKey::And(keys);
+        let or = |a, b| SearchKey::Or(Box::new(a), Box::new(b));
+        let not = |a| SearchKey::Not(Box::new(a));
+        // A false flag decides an AND, in either order.
+        assert_eq!(
+            matches(&and(vec![SearchKey::Seen, subject()]), &unseen, &CTX, &none),
+            Some(false)
+        );
+        assert_eq!(
+            matches(&and(vec![subject(), SearchKey::Seen]), &unseen, &CTX, &none),
+            Some(false)
+        );
+        assert_eq!(
+            matches(
+                &and(vec![SearchKey::Unseen, subject()]),
+                &unseen,
+                &CTX,
+                &none
+            ),
+            None
+        );
+        // A true flag decides an OR.
+        assert_eq!(
+            matches(&or(subject(), SearchKey::Unseen), &unseen, &CTX, &none),
+            Some(true)
+        );
+        assert_eq!(
+            matches(&or(subject(), SearchKey::Seen), &unseen, &CTX, &none),
+            None
+        );
+        assert_eq!(matches(&not(subject()), &unseen, &CTX, &none), None);
+        assert_eq!(
+            matches(&not(SearchKey::Seen), &unseen, &CTX, &none),
+            Some(true)
+        );
+
+        let meta = Data {
+            meta: Some(MessageMeta::default()),
+            ..Data::default()
+        };
+        // No Date header: no SENT* key matches, so NOT SENTON does.
+        assert_eq!(
+            matches(&SearchKey::SentSince(0), &unseen, &CTX, &meta),
+            Some(false)
+        );
+        assert_eq!(
+            matches(&not(SearchKey::SentOn(0)), &unseen, &CTX, &meta),
+            Some(true)
+        );
+        // HEADER needs the message, not the metadata.
+        let header = SearchKey::Header("X".into(), String::new());
+        assert_eq!(matches(&header, &unseen, &CTX, &meta), None);
+    }
+
+    #[test]
+    fn charsets() {
+        assert!(charset_supported("utf-8"));
+        assert!(charset_supported("US-ASCII"));
+        assert!(!charset_supported("ISO-8859-1"));
     }
 }

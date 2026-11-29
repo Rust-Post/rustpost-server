@@ -112,6 +112,26 @@ pub enum SearchKey {
     Before(i64),
     On(i64),
     Since(i64),
+    /// The `Date:` header's day before, on or since a day, in the header's
+    /// own zone (see `rp_mime::date_day`). A message without a valid Date
+    /// header matches none of the three.
+    SentBefore(i64),
+    SentOn(i64),
+    SentSince(i64),
+    /// Case-insensitive substrings of the decoded envelope fields; for the
+    /// address fields, of display names and addresses.
+    From(String),
+    To(String),
+    Cc(String),
+    Bcc(String),
+    Subject(String),
+    /// A top-level header field by name, and a substring of its decoded
+    /// value; an empty string asks only that the field be present.
+    Header(String, String),
+    /// A substring of the decoded text parts.
+    Body(String),
+    /// A substring of the header fields or the decoded text parts.
+    Text(String),
     /// This server keeps no \Recent flag, so NEW and RECENT match nothing
     /// and OLD matches everything (RFC 3501 6.4.4).
     New,
@@ -178,6 +198,8 @@ pub enum Command {
         uid: bool,
     },
     Search {
+        /// The `CHARSET` argument, as given.
+        charset: Option<String>,
         keys: Vec<SearchKey>,
         uid: bool,
     },

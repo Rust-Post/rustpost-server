@@ -301,8 +301,16 @@ fn day(date: &imap_codec::imap_types::datetime::NaiveDate) -> Option<i64> {
     ))
 }
 
-fn search_key(key: &WireKey<'_>) -> SearchKey {
-    match key {
+/// A search string. With the charsets this server accepts (US-ASCII and
+/// UTF-8) it must be UTF-8; anything else makes the command BAD.
+fn search_text(value: &AString<'_>) -> Option<String> {
+    text(value)
+}
+
+/// `None` if the key is malformed (a search string that is not UTF-8).
+fn search_key(key: &WireKey<'_>) -> Option<SearchKey> {
+    let date = |date, make: fn(i64) -> SearchKey| day(date).map_or(SearchKey::Unsupported, make);
+    Some(match key {
         WireKey::All => SearchKey::All,
         WireKey::Answered => SearchKey::Answered,
         WireKey::Deleted => SearchKey::Deleted,
@@ -318,19 +326,38 @@ fn search_key(key: &WireKey<'_>) -> SearchKey {
         WireKey::Unkeyword(atom) => SearchKey::Unkeyword(atom.as_ref().to_ascii_lowercase()),
         WireKey::Larger(size) => SearchKey::Larger(*size),
         WireKey::Smaller(size) => SearchKey::Smaller(*size),
-        WireKey::Before(date) => day(date).map_or(SearchKey::Unsupported, SearchKey::Before),
-        WireKey::On(date) => day(date).map_or(SearchKey::Unsupported, SearchKey::On),
-        WireKey::Since(date) => day(date).map_or(SearchKey::Unsupported, SearchKey::Since),
+        WireKey::Before(d) => date(d, SearchKey::Before),
+        WireKey::On(d) => date(d, SearchKey::On),
+        WireKey::Since(d) => date(d, SearchKey::Since),
+        WireKey::SentBefore(d) => date(d, SearchKey::SentBefore),
+        WireKey::SentOn(d) => date(d, SearchKey::SentOn),
+        WireKey::SentSince(d) => date(d, SearchKey::SentSince),
+        WireKey::From(value) => SearchKey::From(search_text(value)?),
+        WireKey::To(value) => SearchKey::To(search_text(value)?),
+        WireKey::Cc(value) => SearchKey::Cc(search_text(value)?),
+        WireKey::Bcc(value) => SearchKey::Bcc(search_text(value)?),
+        WireKey::Subject(value) => SearchKey::Subject(search_text(value)?),
+        WireKey::Header(name, value) => SearchKey::Header(search_text(name)?, search_text(value)?),
+        WireKey::Body(value) => SearchKey::Body(search_text(value)?),
+        WireKey::Text(value) => SearchKey::Text(search_text(value)?),
         WireKey::New => SearchKey::New,
         WireKey::Old => SearchKey::Old,
         WireKey::Recent => SearchKey::Recent,
         WireKey::SequenceSet(set) => SearchKey::Seq(num_set(set)),
         WireKey::Uid(set) => SearchKey::Uid(num_set(set)),
-        WireKey::And(keys) => SearchKey::And(keys.as_ref().iter().map(search_key).collect()),
-        WireKey::Or(a, b) => SearchKey::Or(Box::new(search_key(a)), Box::new(search_key(b))),
-        WireKey::Not(inner) => SearchKey::Not(Box::new(search_key(inner))),
+        WireKey::And(keys) => SearchKey::And(search_keys(keys.as_ref())?),
+        WireKey::Or(a, b) => SearchKey::Or(Box::new(search_key(a)?), Box::new(search_key(b)?)),
+        WireKey::Not(inner) => SearchKey::Not(Box::new(search_key(inner)?)),
+        // Extension keys (WITHIN's OLDER and YOUNGER, CONDSTORE's MODSEQ)
+        // exist only when the codec is built with those features; they
+        // are refused rather than guessed at.
+        #[allow(unreachable_patterns)]
         _ => SearchKey::Unsupported,
-    }
+    })
+}
+
+fn search_keys(keys: &[WireKey<'_>]) -> Option<Vec<SearchKey>> {
+    keys.iter().map(search_key).collect()
 }
 
 fn convert(body: CommandBody<'_>) -> Option<Command> {
@@ -448,8 +475,13 @@ fn convert(body: CommandBody<'_>) -> Option<Command> {
             silent: matches!(response, StoreResponse::Silent),
             uid,
         },
-        CommandBody::Search { criteria, uid, .. } => Command::Search {
-            keys: criteria.as_ref().iter().map(search_key).collect(),
+        CommandBody::Search {
+            charset,
+            criteria,
+            uid,
+        } => Command::Search {
+            charset: charset.map(|charset| charset.as_ref().to_owned()),
+            keys: search_keys(criteria.as_ref())?,
             uid,
         },
         CommandBody::Id { .. } => Command::Id,
@@ -617,7 +649,8 @@ mod tests {
         assert_eq!(kind, StoreKind::Add);
         assert!(silent);
 
-        let Command::Search { keys, uid } = command("a UID SEARCH UNSEEN NOT DELETED\r\n") else {
+        let Command::Search { keys, uid, .. } = command("a UID SEARCH UNSEEN NOT DELETED\r\n")
+        else {
             panic!()
         };
         assert!(uid);
@@ -638,6 +671,100 @@ mod tests {
                 SearchKey::Old
             ]
         );
+    }
+
+    fn search(input: &str) -> (Option<String>, Vec<SearchKey>) {
+        match command(input) {
+            Command::Search { charset, keys, .. } => (charset, keys),
+            other => panic!("{input}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decodes_every_rfc3501_search_key() {
+        let cases: Vec<(&str, SearchKey)> = vec![
+            ("ALL", SearchKey::All),
+            ("ANSWERED", SearchKey::Answered),
+            ("BCC ana", SearchKey::Bcc("ana".into())),
+            ("BEFORE 2-Jan-1970", SearchKey::Before(1)),
+            ("BODY \"hola mundo\"", SearchKey::Body("hola mundo".into())),
+            (
+                "CC eva@example.net",
+                SearchKey::Cc("eva@example.net".into()),
+            ),
+            ("DELETED", SearchKey::Deleted),
+            ("DRAFT", SearchKey::Draft),
+            ("FLAGGED", SearchKey::Flagged),
+            ("FROM Eva", SearchKey::From("Eva".into())),
+            (
+                "HEADER X-Mailer \"\"",
+                SearchKey::Header("X-Mailer".into(), String::new()),
+            ),
+            (
+                "HEADER List-Id news",
+                SearchKey::Header("List-Id".into(), "news".into()),
+            ),
+            ("KEYWORD $Junk", SearchKey::Keyword("$junk".into())),
+            ("LARGER 100", SearchKey::Larger(100)),
+            ("NEW", SearchKey::New),
+            ("NOT SEEN", SearchKey::Not(Box::new(SearchKey::Seen))),
+            ("OLD", SearchKey::Old),
+            ("ON 1-Jan-1970", SearchKey::On(0)),
+            (
+                "OR SEEN FLAGGED",
+                SearchKey::Or(Box::new(SearchKey::Seen), Box::new(SearchKey::Flagged)),
+            ),
+            ("RECENT", SearchKey::Recent),
+            ("SEEN", SearchKey::Seen),
+            ("SENTBEFORE 3-Mar-2026", SearchKey::SentBefore(20_515)),
+            ("SENTON 2-Mar-2026", SearchKey::SentOn(20_514)),
+            ("SENTSINCE 29-Nov-2026", SearchKey::SentSince(20_786)),
+            ("SINCE 29-Nov-2026", SearchKey::Since(20_786)),
+            ("SMALLER 5", SearchKey::Smaller(5)),
+            ("SUBJECT hola", SearchKey::Subject("hola".into())),
+            ("TEXT secreto", SearchKey::Text("secreto".into())),
+            ("TO ana", SearchKey::To("ana".into())),
+            (
+                "UID 1:*",
+                SearchKey::Uid(NumSet(vec![(Bound::Value(1), Bound::Star)])),
+            ),
+            ("UNANSWERED", SearchKey::Unanswered),
+            ("UNDELETED", SearchKey::Undeleted),
+            ("UNDRAFT", SearchKey::Undraft),
+            ("UNFLAGGED", SearchKey::Unflagged),
+            ("UNKEYWORD Work", SearchKey::Unkeyword("work".into())),
+            ("UNSEEN", SearchKey::Unseen),
+            (
+                "2,4:5",
+                SearchKey::Seq(NumSet(vec![
+                    (Bound::Value(2), Bound::Value(2)),
+                    (Bound::Value(4), Bound::Value(5)),
+                ])),
+            ),
+            (
+                "(SEEN FLAGGED)",
+                SearchKey::And(vec![SearchKey::Seen, SearchKey::Flagged]),
+            ),
+        ];
+        for (key, expected) in cases {
+            let (charset, keys) = search(&format!("a SEARCH {key}\r\n"));
+            assert_eq!(charset, None, "{key}");
+            assert_eq!(keys, vec![expected], "{key}");
+        }
+    }
+
+    #[test]
+    fn decodes_search_charset_and_utf8_literals() {
+        let (charset, keys) = search("a SEARCH CHARSET UTF-8 SUBJECT {8}\r\nCanción\r\n");
+        assert_eq!(charset.as_deref(), Some("UTF-8"));
+        assert_eq!(keys, vec![SearchKey::Subject("Canción".into())]);
+
+        let (charset, _) = search("a UID SEARCH CHARSET \"iso-8859-1\" ALL\r\n");
+        assert_eq!(charset.as_deref(), Some("iso-8859-1"));
+
+        // Not UTF-8: the command is malformed.
+        let got = events(b"a SEARCH CHARSET UTF-8 BODY {2}\r\n\xff\xfe\r\n");
+        assert_eq!(got.last(), Some(&Event::Bad { tag: "a".into() }));
     }
 
     #[test]

@@ -312,7 +312,7 @@ async fn store_search_and_expunge() {
             .contains("* SEARCH 1 3\r\n")
     );
     let reply = client.run("SEARCH SUBJECT hola").await;
-    assert!(reply.contains("NO [CANNOT]"), "{reply}");
+    assert!(reply.contains("* SEARCH 1 2 3\r\n"), "{reply}");
 
     // Mobile clients sync "the last N days" with SINCE; all three arrived
     // today, so SINCE yesterday finds them and BEFORE yesterday finds none.
@@ -337,6 +337,156 @@ async fn store_search_and_expunge() {
     assert!(reply.contains("* 2 EXPUNGE"), "{reply}");
     let reply = client.run("UID SEARCH ALL").await;
     assert!(reply.contains("* SEARCH 1 3\r\n"), "{reply}");
+}
+
+/// Three messages for the search tests, with distinct envelopes and
+/// bodies: an RFC 2047 subject and a quoted-printable body; a base64 UTF-8
+/// body next to an image; and one without a Date header.
+const SEARCH_MESSAGES: [&[u8]; 3] = [
+    b"From: =?utf-8?Q?Eva_P=C3=A9rez?= <eva@example.net>\r\n\
+    To: ana@example.org\r\n\
+    Cc: Bob Builder <bob@example.com>\r\n\
+    Subject: =?utf-8?Q?Reuni=C3=B3n?= de equipo\r\n\
+    Date: Mon, 2 Mar 2026 23:30:00 -0800\r\n\
+    X-Project: apollo\r\n\
+    Content-Type: text/plain; charset=utf-8\r\n\
+    Content-Transfer-Encoding: quoted-printable\r\n\
+    \r\n\
+    Traigan caf=C3=A9 con le=\r\n\
+    che.\r\n",
+    b"From: Bob Builder <bob@example.com>\r\n\
+    To: Eva <eva@example.net>, ana@example.org\r\n\
+    Bcc: secret@example.org\r\n\
+    Subject: Factura\r\n\
+    Date: Tue, 10 Mar 2026 09:00:00 +0100\r\n\
+    Content-Type: multipart/mixed; boundary=b\r\n\
+    \r\n\
+    --b\r\n\
+    Content-Type: text/plain; charset=utf-8\r\n\
+    Content-Transfer-Encoding: base64\r\n\
+    \r\n\
+    UGFnbyByZWNpYmlkbzogMTAwIOKCrCwgZ3JhY2lhcw==\r\n\
+    --b\r\n\
+    Content-Type: image/png\r\n\
+    Content-Transfer-Encoding: base64\r\n\
+    \r\n\
+    aGlkZGVu\r\n\
+    --b--\r\n",
+    b"From: carol@example.net\r\n\
+    To: dave@example.org\r\n\
+    Subject: Hola\r\n\
+    \r\n\
+    plain words\r\n",
+];
+
+impl Client {
+    /// Runs a command whose last argument is a synchronizing literal.
+    async fn run_literal(&mut self, head: &str, literal: &str) -> String {
+        let tag = format!("t{}", self.next);
+        self.next += 1;
+        self.send_line(&format!("{tag} {head} {{{}}}", literal.len()))
+            .await;
+        self.expect("+", Duration::from_secs(5)).await;
+        self.send_line(literal).await;
+        self.expect(&format!("{tag} "), Duration::from_secs(5))
+            .await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn search_looks_at_headers_dates_and_bodies() {
+    let server = start(true).await;
+    for raw in SEARCH_MESSAGES {
+        server
+            .mail
+            .deliver(&server.account, Arc::new(raw.to_vec()))
+            .await
+            .unwrap();
+    }
+    let mut client = Client::login(server.addr).await;
+    client.run("SELECT INBOX").await;
+    client.run("STORE 2 +FLAGS (\\Seen)").await;
+
+    let cases = [
+        // Addresses: display names, addresses, any case.
+        ("FROM eva", "1"),
+        ("FROM \"EVA@EXAMPLE.NET\"", "1"),
+        ("FROM builder", "2"),
+        ("TO eva", "2"),
+        ("TO ana@example.org", "1 2"),
+        ("CC bob", "1"),
+        ("CC nobody", ""),
+        ("BCC secret", "2"),
+        // The subject is decoded; plain ones too.
+        ("SUBJECT \"DE EQUIPO\"", "1"),
+        ("SUBJECT hola", "3"),
+        // The Date header's own day: 2 March at 23:30 -0800 is 3 March in
+        // UTC, but SENTON 2-Mar-2026 is what the sender wrote. The third
+        // message has no Date and matches no SENT* key.
+        ("SENTON 2-Mar-2026", "1"),
+        ("SENTON 3-Mar-2026", ""),
+        ("SENTBEFORE 3-Mar-2026", "1"),
+        ("SENTSINCE 3-Mar-2026", "2"),
+        ("SENTSINCE 1-Jan-1970", "1 2"),
+        ("NOT SENTON 2-Mar-2026", "2 3"),
+        // Any header field, by name in any case; "" only asks for it.
+        ("HEADER X-Project apollo", "1"),
+        ("HEADER x-project \"\"", "1"),
+        ("HEADER Bcc \"\"", "2"),
+        ("HEADER X-Project zeus", ""),
+        // Bodies are decoded: a quoted-printable soft break joins "leche";
+        // base64 is read; the image part is not text and is skipped.
+        ("BODY LECHE", "1"),
+        ("BODY recibido", "2"),
+        ("BODY hidden", ""),
+        ("BODY factura", ""),
+        // TEXT is the header fields and the body.
+        ("TEXT factura", "2"),
+        ("TEXT apollo", "1"),
+        ("TEXT words", "3"),
+        // Combinations, flags first or last.
+        ("OR FROM carol SUBJECT factura", "2 3"),
+        ("NOT BODY leche", "2 3"),
+        ("SEEN OR BODY leche BODY recibido", "2"),
+        ("OR BODY leche BODY recibido UNSEEN", "1"),
+        ("UNSEEN NOT (FROM eva)", "3"),
+        ("FROM bob TO eva SENTSINCE 1-Mar-2026", "2"),
+        ("CHARSET UTF-8 ALL", "1 2 3"),
+        ("CHARSET us-ascii FROM eva", "1"),
+    ];
+    for (criteria, expected) in cases {
+        let reply = client.run(&format!("SEARCH {criteria}")).await;
+        let line = format!(
+            "* SEARCH{}{expected}\r\n",
+            if expected.is_empty() { "" } else { " " }
+        );
+        assert!(reply.contains(&line), "{criteria}: {reply}");
+    }
+    let reply = client.run("UID SEARCH TEXT apollo").await;
+    assert!(reply.contains("* SEARCH 1\r\n"), "{reply}");
+
+    // Non-ASCII strings arrive as UTF-8 literals.
+    for (head, literal, expected) in [
+        ("SEARCH CHARSET UTF-8 SUBJECT", "reunión", "1"),
+        ("SEARCH CHARSET UTF-8 FROM", "pérez", "1"),
+        ("SEARCH CHARSET UTF-8 BODY", "CAFÉ", "1"),
+        ("SEARCH CHARSET UTF-8 BODY", "100 €", "2"),
+        ("SEARCH CHARSET UTF-8 HEADER Subject", "Reunión de", "1"),
+        ("SEARCH CHARSET UTF-8 TEXT", "pérez", "1"),
+    ] {
+        let reply = client.run_literal(head, literal).await;
+        assert!(
+            reply.contains(&format!("* SEARCH {expected}\r\n")),
+            "{head} {literal}: {reply}"
+        );
+    }
+
+    let reply = client.run("SEARCH CHARSET ISO-8859-1 FROM eva").await;
+    assert!(
+        reply.contains("NO [BADCHARSET (US-ASCII UTF-8)]"),
+        "{reply}"
+    );
+    assert!(!reply.contains("* SEARCH"), "{reply}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
