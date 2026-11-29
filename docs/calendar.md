@@ -2366,11 +2366,10 @@ while typing, as in Mail.
   with the localized zone name and current offset, searchable.
 - **Numerals and calendars**: whatever the locale gives. The grid is always
   Gregorian in v1 (events are Gregorian); a locale whose default calendar
-  is not (for example `ar-SA`) is formatted with `calendar: "gregory"`.
+  is not (for example `th-TH`) is formatted with `calendar: "gregory"`.
 - **RTL**: day columns run right to left, the hour gutter sits at the
   inline start, previous/next arrows and the multi-day bars mirror, drag
-  math uses logical coordinates. Arabic screenshots of week and month view
-  join the CI set.
+  math uses logical coordinates.
 - **Time arithmetic** lives in one module (`calendar/time.ts`): instants to
   wall-clock parts in a zone and back, built on
   `Intl.DateTimeFormat.formatToParts`; no date library is added. The server

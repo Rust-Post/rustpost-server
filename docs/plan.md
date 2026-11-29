@@ -190,11 +190,11 @@ Original design inspired by that pattern, without Microsoft logos, icons or type
 - Lingui with per-language catalogs loaded on demand. CI blocks non-externalized strings
 - User preference → organization → `Accept-Language` → `en`, with the chain `es-MX` → `es` → `en`
 - `Intl` for dates, numbers and plurals, and MUI language packs
-- RTL with `@mui/stylis-plugin-rtl`, CSS logical properties and Arabic screenshots in CI
+- RTL-ready layout with `@mui/stylis-plugin-rtl` and CSS logical properties (no right-to-left language ships today)
 - Server: Fluent and ICU for DSNs, vacation notices and digests. RFC 9457 errors with a stable code, localized in the interface
 - Case- and accent-insensitive search, with CJK support
 - Open translation on Hosted Weblate, to be confirmed in M0
-- 1.0 commits to English, Spanish and Arabic reviewed by a person
+- 1.0 commits to English and Spanish reviewed by a person
 
 ## 8. Roadmap
 | Milestone | Scope | Exit criterion |
@@ -207,7 +207,7 @@ Original design inspired by that pattern, without Microsoft logos, icons or type
 | **M5** Installable alpha | ACME, DNS, doctor, POP3, autoconfiguration, Microsoft allowlist | From a clean VPS to working mail in under 15 minutes; new Outlook syncs |
 | **M6** Identity | Local, TOTP, passkeys, app passwords, OIDC, roles, AD, emergency | Entra, Keycloak and AD work; an SSO user sends from Outlook; with the IdP down the emergency admin gets in |
 | **M7** GAL | Pending, LDAP, CardDAV, JMAP directory, public view | Same result in Outlook, Thunderbird, iPhone and webmail |
-| **M8** Admin panel (parallel) | REST, domains, users, roles, queue, trace, dashboard | New organization without using the CLI, in English and Arabic |
+| **M8** Admin panel (parallel) | REST, domains, users, roles, queue, trace, dashboard | New organization without using the CLI, in English and Spanish |
 | **M9** Base webmail (parallel from M2) | Interface, modules, list, reader, compose, i18n, RTL | Daily mail using only the keyboard, in LTR and RTL |
 | **M10** Full webmail | Conversations, rules, search, signatures, GAL picker | Scope of section 7 passes Playwright and axe |
 | **M11** Scale readiness | `store migrate`, S3, two-process test, load | S0→S1 migration without resync; targets measured or lowered |
@@ -244,7 +244,7 @@ Original design inspired by that pattern, without Microsoft logos, icons or type
 - **Clients:** Classic, new, Mac and mobile Outlook, Apple Mail, Thunderbird, K-9, DAVx5
 - **Identity:** Entra, Okta, Google, Keycloak, Authentik, AD and offboarding and lockout scenarios
 - **Deliverability:** mail-tester, Gmail and Microsoft tools, internet.nl
-- **Web:** Playwright, axe, XSS corpus and screenshots in Arabic and pseudolocale
+- **Web:** Playwright, axe, XSS corpus and screenshots in Spanish and pseudolocale
 
 ## 11. Suggestions
 1. Verify the name early: "RustPost" may have collisions and trademark problems

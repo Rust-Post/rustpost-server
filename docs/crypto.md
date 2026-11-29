@@ -2230,8 +2230,6 @@ right after the message header.
 - RTL: the banner's icon sits at the inline start, the Details button at
   the inline end; chips mirror as today; the toolbar toggles keep their
   order in logical terms.
-- Arabic screenshots of the settings page, the compose toolbar with chip
-  states, and two banner states join the CI set.
 
 ### 7.9 Phone layout
 

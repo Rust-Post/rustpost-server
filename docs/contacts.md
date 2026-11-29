@@ -646,7 +646,7 @@ read in an address book of 50,000 cards or a directory of 10,000 entries.
   3. A query of one or two characters matches only tokens that start the display name, the given name, the surname or an email address. This rule is a ranking cut that keeps "a" from returning the whole directory.
 
   RFC 9610's `text` filter is described as substring matching; ours is word-prefix matching, which is what people type.
-- **Sort keys**: `sort_given` is folded "given surname", falling back to the display name. `sort_surname` is "surname given", with the same fallback. Groups and organizations use their display name for both. Sorting is by folded string under `COLLATE "C"`. That is Unicode code-point order after folding: right for Latin and Cyrillic, acceptable for Arabic and Hebrew, by code point for CJK. Locale-aware collation needs ICU in PostgreSQL, which is not guaranteed, and is left for later (section 10).
+- **Sort keys**: `sort_given` is folded "given surname", falling back to the display name. `sort_surname` is "surname given", with the same fallback. Groups and organizations use their display name for both. Sorting is by folded string under `COLLATE "C"`. That is Unicode code-point order after folding: right for Latin and Cyrillic, acceptable for other alphabetic scripts, by code point for CJK. Locale-aware collation needs ICU in PostgreSQL, which is not guaranteed, and is left for later (section 10).
 - **Directory index job.** `Contacts::index_directory(limit)` runs every 10 seconds on every node (it is idempotent). It takes up to 500 entries with `NOT indexed`, rewrites their tokens and sort keys, and sets `indexed`. Two nodes doing the same entry write the same rows. After the migration it fills the whole directory in a few seconds. Until then, searches miss unindexed entries.
 - Personal cards are indexed synchronously, inside the card's transaction.
 
@@ -2157,7 +2157,7 @@ Single-letter shortcuts are off while typing, as in Mail.
 - **Text.** All text goes through Lingui. New strings land in `en` and `es`; `ar` may trail, but the pseudo-locale run must pass.
 - **Name display.** The setting "Show names as" offers First Last or Last, First. The default comes from the locale: family name first for `hu`, `ja`, `ko`, `zh` and `vi`. A card's own `FN` wins unless the user picked an order explicitly.
 - **Sort.** The setting "Sort by" offers first name or last name. The default is first name, except family-first locales. The server sorts (section 2.9), and the client never re-sorts a window.
-- **Jump bar letters** are the server's (they come from the data, not from a fixed A–Z). Arabic, Cyrillic or Greek names produce their own letters, after the Latin ones in code-point order. The bar is mirrored in RTL and sits at the inline end.
+- **Jump bar letters** are the server's (they come from the data, not from a fixed A–Z). Cyrillic, Greek or other non-Latin names produce their own letters, after the Latin ones in code-point order. The bar is mirrored in RTL and sits at the inline end.
 - **Phone numbers and addresses** are shown as stored, isolated with `<bdi>` and `dir="ltr"` for numbers and emails, so they read correctly inside RTL text.
 - **Dates**: birthdays use `Intl.DateTimeFormat` with the Gregorian calendar, as the calendar module does.
 - **Directory label.** "Directory" and "My contacts" are translated by the webmail. The server's names for the directory account and book are not shown.
@@ -2253,7 +2253,7 @@ Three packages, built in parallel from this document.
   - 3.0 ↔ 4.0 conversion and back equals the original.
   - Placeholder extraction and expansion are byte-identical.
   - Limits.
-  - Folding and tokens, including accents, `ß`, CJK and Arabic.
+  - Folding and tokens, including accents, `ß`, CJK and right-to-left scripts.
   - Every editor leaves untouched lines byte-identical.
   - A fuzz target for `parse` and `parse_many`, plus a mutation test in the regular suite.
 - **`rp-store-postgres` conformance tests** for every `ContactStore` method, including:
@@ -2406,7 +2406,7 @@ takes the stated assumption.
 | 7 | Does Apple need anything else for the me card (it crashed with servers lacking it, per sabre.io)? | `CS:me-card` PROPPATCH and PROPFIND suffice | Manual pass: "Make this my card" and restart Contacts |
 | 8 | Is `CS:getctag` plus `sync-collection` enough for macOS, or does it also need Apple's `bulk-requests` or other CalendarServer properties? | Enough | Manual pass; watch for repeated full listings in the log |
 | 9 | Is `principal-address` read by any client? | Harmless either way | Log during the manual pass |
-| 10 | Folded code-point sort order is acceptable for Spanish, Arabic and CJK users | Acceptable for v1 | Feedback; if not, compute ICU collation keys in Rust (`icu_collator`; check license and size) into `sort_given`/`sort_surname`, with no schema change |
+| 10 | Folded code-point sort order is acceptable for Spanish and CJK users | Acceptable for v1 | Feedback; if not, compute ICU collation keys in Rust (`icu_collator`; check license and size) into `sort_given`/`sort_surname`, with no schema change |
 | 11 | Is the 8 KiB threshold for moving binaries to the blob store right? | Yes | Measure the corpus of the manual pass: the size of photos per client |
 | 12 | Does `createImageBitmap` apply EXIF orientation in every supported browser? | Yes in current Chromium, Firefox and Safari | Playwright with a rotated JPEG in Chromium and WebKit |
 | 13 | RFC 9610's `text`/`name` filters are substring matches; ours are word-prefix | Acceptable; no third-party JMAP client is targeted | Re-read if a third-party JMAP client is ever supported |
