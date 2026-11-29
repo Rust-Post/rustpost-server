@@ -79,6 +79,21 @@ impl Tlsa {
         }
     }
 
+    /// Whether the record, if usable, describes the chain a server
+    /// presents (server certificate first): DANE-EE its certificate,
+    /// DANE-TA one of the others. Names, dates and signatures are not
+    /// looked at; this is what a publisher checks, not a client.
+    pub fn matches_chain(&self, chain: &[Vec<u8>]) -> bool {
+        if !self.usable() {
+            return false;
+        }
+        match (self.usage, chain.split_first()) {
+            (DANE_EE, Some((end_entity, _))) => self.matches(end_entity),
+            (DANE_TA, Some((_, rest))) => rest.iter().any(|cert| self.matches(cert)),
+            _ => false,
+        }
+    }
+
     /// Presentation format, `3 1 1 <hex>`; the hex may have spaces in it.
     pub fn parse(text: &str) -> Result<Self, String> {
         let mut words = text.split_whitespace();
@@ -261,6 +276,38 @@ mod tests {
         assert!(Tlsa::parse("3 1 1 zz").is_err());
         assert!(Tlsa::parse("300 1 1 aa").is_err());
         assert!(Tlsa::parse("3 x 1 aa").is_err());
+    }
+
+    #[test]
+    fn chains_match_by_usage() {
+        let (leaf, _) = certificate();
+        let (ca, _) = certificate();
+        let chain = vec![leaf.clone(), ca.clone()];
+        let ee = Tlsa::dane_ee(&leaf).unwrap();
+        assert!(ee.matches_chain(&chain));
+        let ta = Tlsa {
+            usage: DANE_TA,
+            ..Tlsa::dane_ee(&ca).unwrap()
+        };
+        assert!(ta.matches_chain(&chain));
+        // DANE-EE never matches below the server certificate, DANE-TA
+        // never matches the server certificate, PKIX never counts.
+        assert!(!Tlsa::dane_ee(&ca).unwrap().matches_chain(&chain));
+        assert!(
+            !Tlsa {
+                usage: DANE_TA,
+                ..ee.clone()
+            }
+            .matches_chain(&chain)
+        );
+        assert!(
+            !Tlsa {
+                usage: PKIX_EE,
+                ..ee.clone()
+            }
+            .matches_chain(&chain)
+        );
+        assert!(!ee.matches_chain(&[]));
     }
 
     #[test]

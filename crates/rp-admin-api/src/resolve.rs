@@ -5,6 +5,7 @@ use async_trait::async_trait;
 use hickory_resolver::TokioResolver;
 use hickory_resolver::net::NetError;
 use hickory_resolver::proto::rr::{RData, RecordType};
+pub use rp_dane::Status;
 use std::net::IpAddr;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -18,6 +19,7 @@ pub enum RecordKind {
     Mx,
     Ptr,
     Srv,
+    Tlsa,
     Txt,
 }
 
@@ -31,6 +33,7 @@ impl RecordKind {
             Self::Mx => "MX",
             Self::Ptr => "PTR",
             Self::Srv => "SRV",
+            Self::Tlsa => "TLSA",
             Self::Txt => "TXT",
         }
     }
@@ -43,6 +46,7 @@ impl RecordKind {
             Self::Mx,
             Self::Ptr,
             Self::Srv,
+            Self::Tlsa,
             Self::Txt,
         ]
         .into_iter()
@@ -58,6 +62,23 @@ pub enum DnsError {
     Timeout,
     /// SERVFAIL, an unreachable resolver, a malformed name and the like.
     Failed,
+    /// DNSSEC validation failed: the answer is "bogus".
+    Bogus,
+    /// This resolver cannot validate: its upstream does not pass DNSSEC
+    /// records along, or it never validates (test resolvers).
+    Unvalidated,
+}
+
+impl DnsError {
+    /// The `detail` code of a check entry that failed this way.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Timeout => "dns.timeout",
+            Self::Failed => "dns.failed",
+            Self::Bogus => "dnssec.bogus",
+            Self::Unvalidated => "dnssec.unavailable",
+        }
+    }
 }
 
 #[async_trait]
@@ -73,6 +94,18 @@ pub trait DnsResolver: Send + Sync + 'static {
     /// reverse name (see [`reverse_name`]). Answers must not come from a
     /// cache: the caller is watching a change propagate.
     async fn lookup(&self, name: &str, kind: RecordKind) -> Result<Vec<String>, DnsError>;
+
+    /// The same lookup, validated with DNSSEC (docs/dane.md), and whether
+    /// DNSSEC vouches for the answer; for an empty one, for the denial.
+    /// The default cannot validate.
+    async fn lookup_validated(
+        &self,
+        name: &str,
+        kind: RecordKind,
+    ) -> Result<(Vec<String>, Status), DnsError> {
+        let _ = (name, kind);
+        Err(DnsError::Unvalidated)
+    }
 }
 
 /// `4.3.2.1.in-addr.arpa.` or the nibble form under `ip6.arpa.`.
@@ -95,9 +128,14 @@ pub fn reverse_name(ip: IpAddr) -> String {
 
 /// The system resolver (`/etc/resolv.conf`), through hickory, without its
 /// cache. Built on first use, so creating one needs neither a runtime nor
-/// a readable resolver configuration.
+/// a readable resolver configuration. Validated lookups go through
+/// `rp_dane` in auto mode: when the resolver strips DNSSEC records they
+/// answer [`DnsError::Unvalidated`].
 #[derive(Default)]
-pub struct SystemResolver(OnceLock<Option<TokioResolver>>);
+pub struct SystemResolver(
+    OnceLock<Option<TokioResolver>>,
+    OnceLock<Option<rp_dane::Resolver>>,
+);
 
 /// One query and one retry fit inside the check's 5 s limit per lookup.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(2);
@@ -123,6 +161,36 @@ impl SystemResolver {
                     .ok()
             })
             .as_ref()
+    }
+
+    fn validating(&self) -> Option<&rp_dane::Resolver> {
+        self.1
+            .get_or_init(|| {
+                let settings = rp_dane::Settings {
+                    mode: rp_dane::Mode::Auto,
+                    cache: false,
+                    timeout: Some(QUERY_TIMEOUT),
+                    attempts: Some(2),
+                    ..rp_dane::Settings::default()
+                };
+                rp_dane::Resolver::new(&settings)
+                    .inspect_err(|error| tracing::warn!(%error, "cannot read the DNS settings"))
+                    .ok()
+            })
+            .as_ref()
+    }
+}
+
+fn record_type(kind: RecordKind) -> RecordType {
+    match kind {
+        RecordKind::A => RecordType::A,
+        RecordKind::Aaaa => RecordType::AAAA,
+        RecordKind::Cname => RecordType::CNAME,
+        RecordKind::Mx => RecordType::MX,
+        RecordKind::Ptr => RecordType::PTR,
+        RecordKind::Srv => RecordType::SRV,
+        RecordKind::Tlsa => RecordType::TLSA,
+        RecordKind::Txt => RecordType::TXT,
     }
 }
 
@@ -152,6 +220,7 @@ fn render(data: &RData, kind: RecordKind) -> Option<String> {
             srv.port,
             absolute(srv.target.to_ascii())
         )),
+        (RecordKind::Tlsa, RData::TLSA(tlsa)) => Some(rp_dane::tlsa_of(tlsa).to_string()),
         (RecordKind::Txt, RData::TXT(txt)) => Some(
             txt.txt_data
                 .iter()
@@ -166,17 +235,8 @@ fn render(data: &RData, kind: RecordKind) -> Option<String> {
 impl DnsResolver for SystemResolver {
     async fn lookup(&self, name: &str, kind: RecordKind) -> Result<Vec<String>, DnsError> {
         let resolver = self.resolver().ok_or(DnsError::Failed)?;
-        let record_type = match kind {
-            RecordKind::A => RecordType::A,
-            RecordKind::Aaaa => RecordType::AAAA,
-            RecordKind::Cname => RecordType::CNAME,
-            RecordKind::Mx => RecordType::MX,
-            RecordKind::Ptr => RecordType::PTR,
-            RecordKind::Srv => RecordType::SRV,
-            RecordKind::Txt => RecordType::TXT,
-        };
         match resolver
-            .lookup(absolute(name.to_owned()), record_type)
+            .lookup(absolute(name.to_owned()), record_type(kind))
             .await
         {
             // The answer section can carry the CNAME chain that led here;
@@ -190,6 +250,36 @@ impl DnsResolver for SystemResolver {
             Err(NetError::Timeout) => Err(DnsError::Timeout),
             Err(error) => {
                 tracing::debug!(%name, kind = kind.as_str(), %error, "DNS lookup failed");
+                Err(DnsError::Failed)
+            }
+        }
+    }
+
+    async fn lookup_validated(
+        &self,
+        name: &str,
+        kind: RecordKind,
+    ) -> Result<(Vec<String>, Status), DnsError> {
+        let resolver = self.validating().ok_or(DnsError::Failed)?;
+        if resolver.validation().await != Ok(true) {
+            return Err(DnsError::Unvalidated);
+        }
+        match resolver.lookup(name, record_type(kind)).await {
+            Ok(answer) => Ok((
+                answer
+                    .records()
+                    .iter()
+                    .filter_map(|record| render(&record.data, kind))
+                    .collect(),
+                answer.status,
+            )),
+            Err(rp_dane::LookupError::Bogus(why)) => {
+                tracing::debug!(%name, kind = kind.as_str(), %why, "DNSSEC validation failed");
+                Err(DnsError::Bogus)
+            }
+            Err(rp_dane::LookupError::Timeout) => Err(DnsError::Timeout),
+            Err(rp_dane::LookupError::Failed(why)) => {
+                tracing::debug!(%name, kind = kind.as_str(), %why, "DNS lookup failed");
                 Err(DnsError::Failed)
             }
         }
@@ -214,7 +304,7 @@ mod tests {
 
     #[test]
     fn kinds_round_trip() {
-        for kind in ["A", "AAAA", "CNAME", "MX", "PTR", "SRV", "TXT"] {
+        for kind in ["A", "AAAA", "CNAME", "MX", "PTR", "SRV", "TLSA", "TXT"] {
             assert_eq!(RecordKind::parse(kind).unwrap().as_str(), kind);
         }
         assert_eq!(RecordKind::parse("NS"), None);

@@ -114,6 +114,12 @@ impl HickoryResolver {
         })
     }
 
+    /// Whether answers are validated: `Ok(false)` when validation is off,
+    /// `Err` with the reason when the resolver cannot do it (auto mode).
+    pub async fn dnssec_status(&self) -> Result<bool, String> {
+        self.0.validation().await
+    }
+
     /// Validates and gathers one address family. An empty answer counts as
     /// secure: only the records found decide.
     async fn family(&self, host: &str, kind: RecordType) -> Result<Family, LookupError> {

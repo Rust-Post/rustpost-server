@@ -6,7 +6,8 @@
 //! strings the resolver returned.
 
 use crate::model::{DnsRecord, DnsRecordCheck};
-use crate::resolve::{DnsError, DnsResolver, RecordKind, reverse_name};
+use crate::resolve::{DnsError, DnsResolver, RecordKind, Status, reverse_name};
+use rp_dane::Tlsa;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,6 +16,16 @@ use std::time::Duration;
 pub const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 type Answer = Result<Vec<String>, DnsError>;
+type Validated = Result<(Vec<String>, Status), DnsError>;
+
+/// The server's certificate chains, server certificate first, for the
+/// DANE entries: the one it serves (loaded at startup) and the one in the
+/// certificate file now. Both empty without `[tls]`.
+#[derive(Clone, Debug, Default)]
+pub struct Certificates {
+    pub served: Vec<Vec<u8>>,
+    pub on_disk: Vec<Vec<u8>>,
+}
 
 /// How one record stands.
 #[derive(Debug, PartialEq, Eq)]
@@ -74,6 +85,86 @@ async fn finish(handle: tokio::task::JoinHandle<Answer>) -> Answer {
     handle.await.unwrap_or(Err(DnsError::Failed))
 }
 
+/// Starts a validated lookup on its own task.
+fn spawn_validated(
+    resolver: &Arc<dyn DnsResolver>,
+    name: String,
+    kind: RecordKind,
+) -> tokio::task::JoinHandle<Validated> {
+    let resolver = resolver.clone();
+    tokio::spawn(async move {
+        match tokio::time::timeout(LOOKUP_TIMEOUT, resolver.lookup_validated(&name, kind)).await {
+            Ok(answer) => answer,
+            Err(_) => Err(DnsError::Timeout),
+        }
+    })
+}
+
+async fn finish_validated(handle: tokio::task::JoinHandle<Validated>) -> Validated {
+    handle.await.unwrap_or(Err(DnsError::Failed))
+}
+
+fn entry(
+    record: DnsRecord,
+    status: &'static str,
+    detail: Option<&'static str>,
+    found: Vec<String>,
+) -> DnsRecordCheck {
+    DnsRecordCheck {
+        record,
+        status,
+        found,
+        detail,
+    }
+}
+
+/// A `dnssec` entry: is the answer about the name secure? `found` says
+/// `secure`, `insecure` or `bogus`.
+fn dnssec(record: DnsRecord, answer: Validated) -> DnsRecordCheck {
+    match answer {
+        Ok((_, Status::Secure)) => entry(record, "ok", None, vec!["secure".into()]),
+        Ok((_, Status::Insecure)) => entry(
+            record,
+            "warning",
+            Some("dnssec.insecure"),
+            vec!["insecure".into()],
+        ),
+        Err(DnsError::Bogus) => entry(
+            record,
+            "mismatch",
+            Some("dnssec.bogus"),
+            vec!["bogus".into()],
+        ),
+        Err(error) => entry(record, "error", Some(error.code()), Vec::new()),
+    }
+}
+
+/// A `dane` entry: does the published TLSA RRset cover `chain`? `next`
+/// marks the entry for a key the server has not loaded yet.
+fn dane(record: DnsRecord, answer: Validated, chain: &[Vec<u8>], next: bool) -> DnsRecordCheck {
+    let (found, status) = match answer {
+        Ok(found) => found,
+        Err(DnsError::Bogus) => return entry(record, "mismatch", Some("dnssec.bogus"), Vec::new()),
+        Err(error) => return entry(record, "error", Some(error.code()), Vec::new()),
+    };
+    let published: Vec<Tlsa> = found.iter().filter_map(|t| Tlsa::parse(t).ok()).collect();
+    let covered = published.iter().any(|tlsa| tlsa.matches_chain(chain));
+    let (status, detail) = if found.is_empty() && !next {
+        ("missing", None)
+    } else if found.is_empty() || (next && (!covered || status != Status::Secure)) {
+        ("warning", Some("dane.next_key"))
+    } else if status != Status::Secure {
+        ("warning", Some("dane.insecure"))
+    } else if covered {
+        ("ok", None)
+    } else if !published.iter().any(Tlsa::usable) {
+        ("mismatch", Some("dane.unusable"))
+    } else {
+        ("mismatch", Some("dane.other_key"))
+    };
+    entry(record, status, detail, found)
+}
+
 fn checked(
     record: DnsRecord,
     answer: Answer,
@@ -82,13 +173,9 @@ fn checked(
     let (verdict, found) = match answer {
         Ok(found) => (judge(&found), found),
         Err(error) => {
-            let detail = match error {
-                DnsError::Timeout => "dns.timeout",
-                DnsError::Failed => "dns.failed",
-            };
             let verdict = Verdict {
                 status: "error",
-                detail: Some(detail),
+                detail: Some(error.code()),
             };
             (verdict, Vec::new())
         }
@@ -109,6 +196,13 @@ struct Server {
     addresses: Vec<IpAddr>,
 }
 
+/// One lookup of the check under way.
+enum Pending {
+    Plain(tokio::task::JoinHandle<Answer>),
+    Validated(tokio::task::JoinHandle<Validated>),
+    Nothing,
+}
+
 /// Checks `records` (what `GET .../dns` lists for a domain) and the
 /// server's own name. Returns `(records, server)`.
 pub async fn run(
@@ -116,14 +210,30 @@ pub async fn run(
     hostname: &str,
     records: Vec<DnsRecord>,
     tls_names: &[String],
+    certificates: &Certificates,
 ) -> (Vec<DnsRecordCheck>, Vec<DnsRecordCheck>) {
     let lookups: Vec<_> = records
         .iter()
-        .map(|record| {
-            RecordKind::parse(record.kind)
-                .map(|kind| spawn_lookup(resolver, record.name.clone(), kind))
-        })
+        .map(
+            |record| match (record.purpose, RecordKind::parse(record.kind)) {
+                // DNSSEC is what senders see of the domain: its MX RRset.
+                ("dnssec", _) => Pending::Validated(spawn_validated(
+                    resolver,
+                    record.name.clone(),
+                    RecordKind::Mx,
+                )),
+                (_, Some(kind)) => {
+                    Pending::Plain(spawn_lookup(resolver, record.name.clone(), kind))
+                }
+                (_, None) => Pending::Nothing,
+            },
+        )
         .collect();
+    let host_dnssec = crate::dns::host_dnssec_record(hostname);
+    let host_secure = spawn_validated(resolver, host_dnssec.name.clone(), RecordKind::A);
+    let tlsa = crate::dns::tlsa_records(hostname, &certificates.served, &certificates.on_disk);
+    let tlsa_lookup = (!tlsa.is_empty())
+        .then(|| spawn_validated(resolver, tlsa[0].name.clone(), RecordKind::Tlsa));
     // WKD's name may hold the server's addresses instead of a CNAME.
     let wkd_addresses: Vec<_> = records
         .iter()
@@ -162,8 +272,12 @@ pub async fn run(
     let mut checks = Vec::with_capacity(records.len());
     for ((record, lookup), addresses) in records.into_iter().zip(lookups).zip(wkd_addresses) {
         let answer = match lookup {
-            Some(handle) => finish(handle).await,
-            None => Err(DnsError::Failed),
+            Pending::Plain(handle) => finish(handle).await,
+            Pending::Validated(handle) => {
+                checks.push(dnssec(record, finish_validated(handle).await));
+                continue;
+            }
+            Pending::Nothing => Err(DnsError::Failed),
         };
         if let Some((a, aaaa)) = addresses {
             let (a, aaaa) = (finish(a).await, finish(aaaa).await);
@@ -191,6 +305,20 @@ pub async fn run(
                 mismatch("ptr.other_name")
             }
         }));
+    }
+    about_server.push(dnssec(host_dnssec, finish_validated(host_secure).await));
+    if let Some(lookup) = tlsa_lookup {
+        let answer = finish_validated(lookup).await;
+        let served = !certificates.served.is_empty();
+        for (at, record) in tlsa.into_iter().enumerate() {
+            let next = !served || at > 0;
+            let chain = if next {
+                &certificates.on_disk
+            } else {
+                &certificates.served
+            };
+            about_server.push(dane(record, answer.clone(), chain, next));
+        }
     }
     (checks, about_server)
 }

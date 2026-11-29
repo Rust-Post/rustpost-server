@@ -100,8 +100,8 @@ impl From<DomainInfo> for Domain {
     "purpose": "mx", "required": true
 }))]
 pub struct DnsRecord {
-    /// `MX`, `TXT`, `CNAME` or `SRV`; in a check's `server` list `A`,
-    /// `AAAA` or `PTR`.
+    /// `MX`, `TXT`, `CNAME`, `SRV` or `DS` (for `dnssec`); in a check's
+    /// `server` list `A`, `AAAA`, `PTR`, `DS` or `TLSA`.
     #[serde(rename = "type")]
     pub kind: &'static str,
     /// Fully qualified, with the trailing dot.
@@ -109,8 +109,9 @@ pub struct DnsRecord {
     /// In zone-file syntax: for MX the preference and host, for SRV the
     /// priority, weight, port and target.
     pub value: String,
-    /// `mx`, `spf`, `dmarc`, `dkim`, `autoconfig`, `srv` or `wkd`; in a check's
-    /// `server` list `host` or `ptr`.
+    /// `mx`, `spf`, `dmarc`, `dkim`, `autoconfig`, `srv`, `wkd` or
+    /// `dnssec`; in a check's `server` list `host`, `ptr`, `dnssec` or
+    /// `dane`.
     pub purpose: &'static str,
     /// Mail does not work as it should without it.
     pub required: bool,
@@ -140,8 +141,10 @@ pub struct DnsRecordCheck {
     /// `spf.pass_all`, `spf.unverified_include`, `dmarc.policy_none`,
     /// `dmarc.no_reports`, `dmarc.multiple`, `dmarc.invalid`,
     /// `wkd.no_certificate`, `wkd.other_host`,
-    /// `dkim.other_key`, `dkim.revoked`, `ptr.other_name`, `dns.timeout` or
-    /// `dns.failed`.
+    /// `dkim.other_key`, `dkim.revoked`, `ptr.other_name`,
+    /// `dnssec.insecure`, `dnssec.bogus`, `dnssec.unavailable`,
+    /// `dane.insecure`, `dane.other_key`, `dane.unusable`,
+    /// `dane.next_key`, `dns.timeout` or `dns.failed`.
     #[schema(required = true)]
     pub detail: Option<&'static str>,
 }
@@ -154,7 +157,10 @@ pub struct DnsCheck {
     /// In the order of `GET /api/admin/domains/{name}/dns`.
     pub records: Vec<DnsRecordCheck>,
     /// About the server's own name, the same for every domain: `host`
-    /// (it has an address) and `ptr` (each address resolves back to it).
+    /// (it has an address), `ptr` (each address resolves back to it),
+    /// `dnssec` (its addresses validate) and `dane` (its TLSA records
+    /// cover the certificate it serves; a second one for a new key in the
+    /// certificate file).
     pub server: Vec<DnsRecordCheck>,
 }
 

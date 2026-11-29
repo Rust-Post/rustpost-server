@@ -333,6 +333,67 @@ pub struct OutboundConfig {
     /// a wrong MX record loop mail back to this server.
     #[serde(default)]
     pub allow_loopback: bool,
+    /// DANE for SMTP (RFC 7672, docs/dane.md): MX hosts with
+    /// DNSSEC-signed TLSA records get TLS that the records authenticate,
+    /// or no mail.
+    #[serde(default = "enabled")]
+    pub dane: bool,
+    /// How DNS answers are validated: `auto` (when the resolver passes
+    /// DNSSEC records along), `validate` (always; with a resolver that
+    /// strips them, nothing is delivered), `off` (never; DANE then never
+    /// applies).
+    #[serde(default)]
+    pub dnssec: DnssecMode,
+    /// DNSKEY records (zone-file syntax) to trust instead of the root
+    /// zone's built-in keys. Only for closed networks and tests.
+    pub dnssec_trust_anchor: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum DnssecMode {
+    #[default]
+    Auto,
+    Validate,
+    Off,
+}
+
+impl OutboundConfig {
+    /// The DNS settings of the queue.
+    pub fn dns_settings(&self) -> anyhow::Result<rp_dane::Settings> {
+        let nameservers = self
+            .nameservers
+            .iter()
+            .map(|server| {
+                server
+                    .parse::<std::net::SocketAddr>()
+                    .with_context(|| format!("[outbound] nameservers: {server} is not ip:port"))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let trust_anchor = self
+            .dnssec_trust_anchor
+            .as_ref()
+            .map(|path| {
+                std::fs::read_to_string(path).with_context(|| {
+                    format!("[outbound] dnssec_trust_anchor: reading {}", path.display())
+                })
+            })
+            .transpose()?;
+        let mode = match (self.dane, self.dnssec) {
+            // Validation only serves DANE so far.
+            (false, _) | (_, DnssecMode::Off) => rp_dane::Mode::Off,
+            (true, DnssecMode::Auto) => rp_dane::Mode::Auto,
+            (true, DnssecMode::Validate) => rp_dane::Mode::Validate,
+        };
+        Ok(rp_dane::Settings {
+            nameservers,
+            mode,
+            trust_anchor,
+            cache: true,
+            timeout: None,
+            attempts: None,
+        })
+    }
 }
 
 fn default_smtp_port() -> u16 {
@@ -358,6 +419,9 @@ impl Default for OutboundConfig {
             nameservers: Vec::new(),
             smtp_port: default_smtp_port(),
             allow_loopback: false,
+            dane: true,
+            dnssec: DnssecMode::Auto,
+            dnssec_trust_anchor: None,
         }
     }
 }
@@ -676,6 +740,35 @@ mod tests {
         let config: Config = toml::from_str(&off).unwrap();
         assert!(config.autoconfig().is_none());
         let typo = format!("{without}\n[autoconfig]\nimap_ports = 1\n");
+        assert!(toml::from_str::<Config>(&typo).is_err());
+    }
+
+    #[test]
+    fn dane_and_dnssec_settings() {
+        for text in [SAMPLE, DOCKER] {
+            let config: Config = toml::from_str(text).unwrap();
+            assert!(config.outbound.dane);
+            assert_eq!(config.outbound.dnssec, DnssecMode::Auto);
+            let settings = config.outbound.dns_settings().unwrap();
+            assert_eq!(settings.mode, rp_dane::Mode::Auto);
+            assert!(settings.trust_anchor.is_none() && settings.nameservers.is_empty());
+        }
+        let without = SAMPLE.split("[outbound]").next().unwrap();
+        let config: Config = toml::from_str(without).unwrap();
+        assert!(config.outbound.dane, "on when absent");
+        let off = format!("{without}\n[outbound]\ndane = false\ndnssec = \"validate\"\n");
+        let config: Config = toml::from_str(&off).unwrap();
+        assert_eq!(
+            config.outbound.dns_settings().unwrap().mode,
+            rp_dane::Mode::Off
+        );
+        let strict = format!("{without}\n[outbound]\ndnssec = \"validate\"\n");
+        let config: Config = toml::from_str(&strict).unwrap();
+        assert_eq!(
+            config.outbound.dns_settings().unwrap().mode,
+            rp_dane::Mode::Validate
+        );
+        let typo = format!("{without}\n[outbound]\ndnssec = \"yes\"\n");
         assert!(toml::from_str::<Config>(&typo).is_err());
     }
 

@@ -6,7 +6,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
-use rp_admin_api::{DnsError, DnsResolver, RecordKind};
+use rp_admin_api::{DnsError, DnsResolver, RecordKind, Status};
 use rp_blob::FsBlobStore;
 use rp_mail::Mail;
 use rp_mail::admin::{Grant, NewUser};
@@ -28,6 +28,9 @@ struct FakeDns {
     answers: Mutex<HashMap<(String, RecordKind), Answer>>,
     /// Makes every lookup wait forever, like a resolver that is gone.
     silent: AtomicBool,
+    /// What DNSSEC says of a name, for validated lookups; a name nobody
+    /// set cannot be validated.
+    validation: Mutex<HashMap<(String, RecordKind), Result<Status, DnsError>>>,
 }
 
 impl FakeDns {
@@ -41,6 +44,11 @@ impl FakeDns {
         let records = records.iter().map(|r| (*r).to_owned()).collect();
         let mut answers = self.answers.lock().unwrap();
         answers.insert(Self::key(name, kind), Ok(records));
+    }
+
+    fn validate(&self, name: &str, kind: RecordKind, status: Result<Status, DnsError>) {
+        let mut validation = self.validation.lock().unwrap();
+        validation.insert(Self::key(name, kind), status);
     }
 
     fn fail(&self, name: &str, kind: RecordKind, error: DnsError) {
@@ -61,6 +69,27 @@ impl DnsResolver for FakeDns {
             .get(&Self::key(name, kind))
             .cloned()
             .unwrap_or(Ok(Vec::new()))
+    }
+
+    async fn lookup_validated(
+        &self,
+        name: &str,
+        kind: RecordKind,
+    ) -> Result<(Vec<String>, Status), DnsError> {
+        if self.silent.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        let status = self
+            .validation
+            .lock()
+            .unwrap()
+            .get(&Self::key(name, kind))
+            .cloned();
+        match status {
+            None => Err(DnsError::Unvalidated),
+            Some(Err(error)) => Err(error),
+            Some(Ok(status)) => Ok((self.lookup(name, kind).await?, status)),
+        }
     }
 }
 
@@ -118,6 +147,10 @@ fn pair(field: &str, code: &str) -> (String, String) {
 /// Users: `root` (server_admin), `dana` (domain_admin of example.org),
 /// `otto` (domain_admin of other.org) and `ana` (no role).
 async fn env() -> Env {
+    env_with(|_| {}).await
+}
+
+async fn env_with(configure: impl FnOnce(&mut rp_http::Config)) -> Env {
     let dir = tempfile::tempdir().unwrap();
     let store = rp_store_postgres::testing::store().await;
     let blobs = FsBlobStore::new(dir.path().join("blobs"));
@@ -147,6 +180,7 @@ async fn env() -> Env {
     config.hostname = HOST.into();
     let dns = Arc::new(FakeDns::default());
     config.admin_dns = Some(dns.clone());
+    configure(&mut config);
     let router = rp_http::router(mail.clone(), &config).unwrap();
     Env {
         _dir: dir,
@@ -1105,7 +1139,8 @@ async fn dns_records_use_the_hostname() {
             "srv",
             "srv",
             "dkim",
-            "dkim"
+            "dkim",
+            "dnssec"
         ]
     );
     let dkim = &records[8];
@@ -1122,6 +1157,11 @@ async fn dns_records_use_the_hostname() {
     );
     assert_eq!(dkim["required"], true);
     assert_eq!(records[9]["required"], false);
+    assert_eq!(
+        records[10],
+        json!({"type": "DS", "name": "example.org.", "value": "", "purpose": "dnssec",
+               "required": false})
+    );
     let srv: Vec<_> = records
         .iter()
         .filter(|r| r["type"] == "SRV")
@@ -1207,9 +1247,13 @@ impl Env {
         dns.set(HOST, RecordKind::Aaaa, &[HOST_V6]);
         dns.set(HOST_V4_PTR, RecordKind::Ptr, &[&host]);
         dns.set(HOST_V6_PTR, RecordKind::Ptr, &[&host]);
+        dns.validate("example.org.", RecordKind::Mx, Ok(Status::Secure));
+        dns.validate(HOST, RecordKind::A, Ok(Status::Secure));
         let records = self.get("/api/admin/domains/example.org/dns", cookie).await;
         for record in records.body.as_array().unwrap() {
             let kind = match record["type"].as_str().unwrap() {
+                // Comes from the zone's signer, not from us.
+                "DS" => continue,
                 "MX" => RecordKind::Mx,
                 "TXT" => RecordKind::Txt,
                 "CNAME" => RecordKind::Cname,
@@ -1249,7 +1293,11 @@ async fn dns_check_is_all_ok_when_everything_is_published() {
             assert_eq!(record[field], wanted[field], "{field} of {record}");
         }
         assert_eq!(standing(record), ("ok", None), "{record}");
-        assert_eq!(found(record), [wanted["value"].as_str().unwrap()]);
+        if record["purpose"] == "dnssec" {
+            assert_eq!(found(record), ["secure"]);
+        } else {
+            assert_eq!(found(record), [wanted["value"].as_str().unwrap()]);
+        }
         assert_eq!(record.as_object().unwrap().len(), 8, "{record}");
         assert!(record["detail"].is_null());
     }
@@ -1266,6 +1314,8 @@ async fn dns_check_is_all_ok_when_everything_is_published() {
              "required": true, "status": "ok", "found": [host], "detail": null},
             {"type": "PTR", "name": HOST_V6_PTR, "value": host, "purpose": "ptr",
              "required": true, "status": "ok", "found": [host], "detail": null},
+            {"type": "DS", "name": host, "value": "", "purpose": "dnssec",
+             "required": false, "status": "ok", "found": ["secure"], "detail": null},
         ])
     );
 }
@@ -1276,16 +1326,24 @@ async fn dns_check_with_nothing_published_reports_everything_missing() {
     let root = env.login("root").await;
     let check = env.check(&root).await;
     let records = check["records"].as_array().unwrap();
-    assert_eq!(records.len(), 10);
-    for record in records {
+    assert_eq!(records.len(), 11);
+    for record in &records[..10] {
         assert_eq!(standing(record), ("missing", None), "{record}");
         assert!(found(record).is_empty());
     }
+    // This fake resolver cannot validate.
+    assert_eq!(
+        standing(&records[10]),
+        ("error", Some("dnssec.unavailable"))
+    );
     // Without an address there is nothing to resolve back.
     assert_eq!(
         check["server"],
         json!([{"type": "A", "name": format!("{HOST}."), "value": "", "purpose": "host",
-                "required": true, "status": "missing", "found": [], "detail": null}])
+                "required": true, "status": "missing", "found": [], "detail": null},
+               {"type": "DS", "name": format!("{HOST}."), "value": "", "purpose": "dnssec",
+                "required": false, "status": "error", "found": [],
+                "detail": "dnssec.unavailable"}])
     );
 }
 
@@ -1545,10 +1603,12 @@ async fn dns_check_judges_the_servers_own_name() {
     let env = env().await;
     let root = env.login("root").await;
     let host = format!("{HOST}.");
+    // DNSSEC has a test of its own.
     let server = |check: &Value| -> Vec<(String, String, String, Option<String>, bool)> {
         let entries = check["server"].as_array().unwrap();
         entries
             .iter()
+            .filter(|e| e["purpose"] != "dnssec")
             .map(|e| {
                 let (status, detail) = standing(e);
                 (
@@ -1656,6 +1716,173 @@ async fn dns_check_judges_the_servers_own_name() {
     assert_eq!(other.body["server"], check["server"]);
 }
 
+/// A self-signed certificate in a PEM file, and its DER.
+fn certificate(dir: &std::path::Path, file: &str) -> (std::path::PathBuf, Vec<u8>) {
+    let certified = rcgen::generate_simple_self_signed(vec![HOST.into()]).unwrap();
+    let path = dir.join(file);
+    std::fs::write(&path, certified.cert.pem()).unwrap();
+    (path, certified.cert.der().to_vec())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dns_check_judges_dnssec_and_the_tlsa_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, served) = certificate(dir.path(), "cert.pem");
+    let config_path = path.clone();
+    let chain = vec![served.clone()];
+    let env = env_with(move |config| {
+        config.tls_chain = chain;
+        config.tls_cert_path = Some(config_path);
+    })
+    .await;
+    let root = env.login("root").await;
+    let tlsa_name = format!("_25._tcp.{HOST}.");
+    let ours = rp_dane::Tlsa::dane_ee(&served).unwrap().to_string();
+    let other = "3 1 1 0101010101010101010101010101010101010101010101010101010101010101";
+
+    // The domain's MX RRset, as validation sees it.
+    for (status, expected, seen) in [
+        (Ok(Status::Secure), ("ok", None), vec!["secure"]),
+        (
+            Ok(Status::Insecure),
+            ("warning", Some("dnssec.insecure")),
+            vec!["insecure"],
+        ),
+        (
+            Err(DnsError::Bogus),
+            ("mismatch", Some("dnssec.bogus")),
+            vec!["bogus"],
+        ),
+        (
+            Err(DnsError::Unvalidated),
+            ("error", Some("dnssec.unavailable")),
+            vec![],
+        ),
+        (
+            Err(DnsError::Timeout),
+            ("error", Some("dns.timeout")),
+            vec![],
+        ),
+    ] {
+        env.dns.validate("example.org.", RecordKind::Mx, status);
+        let entry = env.checked(&root, "records", "dnssec").await;
+        assert_eq!(standing(&entry), expected);
+        assert_eq!(found(&entry), seen);
+    }
+
+    // The server's TLSA record recommends the key it serves.
+    let entries = |check: &Value| -> Vec<Value> {
+        check["server"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["purpose"] == "dane")
+            .cloned()
+            .collect()
+    };
+    let check = env.check(&root).await;
+    let dane = entries(&check);
+    assert_eq!(dane.len(), 1);
+    assert_eq!(
+        dane[0],
+        json!({"type": "TLSA", "name": tlsa_name, "value": ours, "purpose": "dane",
+               "required": false, "status": "error", "found": [],
+               "detail": "dnssec.unavailable"})
+    );
+    let server_dnssec = check["server"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["purpose"] == "dnssec")
+        .unwrap()
+        .clone();
+    assert_eq!(server_dnssec["name"], format!("{HOST}."));
+
+    let tlsa_standing = |records: &[&str], status: Result<Status, DnsError>| {
+        env.dns.set(&tlsa_name, RecordKind::Tlsa, records);
+        env.dns.validate(&tlsa_name, RecordKind::Tlsa, status);
+        let env = &env;
+        let root = &root;
+        async move {
+            let dane = entries(&env.check(root).await);
+            dane.iter()
+                .map(|e| {
+                    let (status, detail) = standing(e);
+                    (status.to_owned(), detail.map(str::to_owned))
+                })
+                .collect::<Vec<_>>()
+        }
+    };
+    let pair = |status: &str, detail: Option<&str>| (status.to_owned(), detail.map(str::to_owned));
+    assert_eq!(
+        tlsa_standing(&[], Ok(Status::Secure)).await,
+        [pair("missing", None)]
+    );
+    assert_eq!(
+        tlsa_standing(&[&ours], Ok(Status::Secure)).await,
+        [pair("ok", None)]
+    );
+    assert_eq!(
+        tlsa_standing(&[other, &ours], Ok(Status::Secure)).await,
+        [pair("ok", None)]
+    );
+    assert_eq!(
+        tlsa_standing(&[&ours], Ok(Status::Insecure)).await,
+        [pair("warning", Some("dane.insecure"))]
+    );
+    assert_eq!(
+        tlsa_standing(&[other], Ok(Status::Secure)).await,
+        [pair("mismatch", Some("dane.other_key"))]
+    );
+    let pkix = ours.replacen("3 1 1", "1 1 1", 1);
+    assert_eq!(
+        tlsa_standing(&[&pkix], Ok(Status::Secure)).await,
+        [pair("mismatch", Some("dane.unusable"))]
+    );
+    assert_eq!(
+        tlsa_standing(&[&ours], Err(DnsError::Bogus)).await,
+        [pair("mismatch", Some("dnssec.bogus"))]
+    );
+
+    // Renewed with a new key on disk, not loaded yet: the old record still
+    // works, the new one should be published before the next start.
+    let (_, renewed) = certificate(dir.path(), "cert.pem");
+    let next = rp_dane::Tlsa::dane_ee(&renewed).unwrap().to_string();
+    let check = {
+        env.dns.set(&tlsa_name, RecordKind::Tlsa, &[&ours]);
+        env.dns
+            .validate(&tlsa_name, RecordKind::Tlsa, Ok(Status::Secure));
+        env.check(&root).await
+    };
+    let dane = entries(&check);
+    assert_eq!(dane.len(), 2);
+    assert_eq!(dane[0]["value"], ours.as_str());
+    assert_eq!(standing(&dane[0]), ("ok", None));
+    assert_eq!(dane[1]["value"], next.as_str());
+    assert_eq!(standing(&dane[1]), ("warning", Some("dane.next_key")));
+    assert_eq!(
+        tlsa_standing(&[&ours, &next], Ok(Status::Secure)).await,
+        [pair("ok", None), pair("ok", None)]
+    );
+    // Published the new one alone too early: the served key is not covered.
+    assert_eq!(
+        tlsa_standing(&[&next], Ok(Status::Secure)).await,
+        [pair("mismatch", Some("dane.other_key")), pair("ok", None)]
+    );
+    // GET .../dns does not list them: they are about the server.
+    let records = env.get("/api/admin/domains/example.org/dns", &root).await;
+    assert!(
+        records
+            .body
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["type"] != "TLSA"),
+        "{}",
+        records.body
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn dns_check_waits_five_seconds_once_for_a_silent_resolver() {
     let env = env().await;
@@ -1667,15 +1894,15 @@ async fn dns_check_waits_five_seconds_once_for_a_silent_resolver() {
     let reply = env.get(CHECK, &root).await;
     let took = started.elapsed();
     assert_eq!(reply.status, StatusCode::OK);
-    // Twelve lookups, each with its own 5 s: side by side, not in a row.
+    // Fourteen lookups, each with its own 5 s: side by side, not in a row.
     assert!(took.as_secs_f32() >= 4.9 && took.as_secs() < 9, "{took:?}");
     let records = reply.body["records"].as_array().unwrap();
-    assert_eq!(records.len(), 10);
+    assert_eq!(records.len(), 11);
     for record in records {
         assert_eq!(standing(record), ("error", Some("dns.timeout")), "{record}");
     }
     let server = reply.body["server"].as_array().unwrap();
-    assert_eq!(server.len(), 2);
+    assert_eq!(server.len(), 3);
     for entry in server {
         assert_eq!(standing(entry), ("error", Some("dns.timeout")), "{entry}");
     }
@@ -1843,10 +2070,12 @@ async fn dkim_keys_rotate_through_pending_active_and_retired() {
     assert_eq!(listed.body.as_array().unwrap().len(), 3);
     assert_eq!(listed.body[0], *new);
 
-    // The DNS list and the check show it after the signing keys, optional.
+    // The DNS list and the check show it after the signing keys, optional;
+    // DNSSEC comes last.
     let records = env.get(dns_path, &root).await;
     let records = records.body.as_array().unwrap();
-    assert_eq!(records.len(), 11);
+    assert_eq!(records.len(), 12);
+    assert_eq!(records[11]["purpose"], "dnssec");
     assert_eq!(records[8]["name"], old["record"]["name"]);
     assert_eq!(records[8]["required"], true);
     assert_eq!(records[10], new["record"]);
@@ -1900,7 +2129,7 @@ async fn dkim_keys_rotate_through_pending_active_and_retired() {
     assert_eq!(retired["activatedAt"], old["activatedAt"]);
     let records = env.get(dns_path, &root).await;
     let records = records.body.as_array().unwrap();
-    assert_eq!(records.len(), 10);
+    assert_eq!(records.len(), 11);
     assert_eq!(records[8]["name"], name.as_str());
     assert_eq!(records[8]["required"], true);
     assert!(records.iter().all(|r| r["name"] != old["record"]["name"]));

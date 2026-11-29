@@ -57,7 +57,9 @@ pub enum LookupError {
     /// DNSSEC validation failed ("bogus", or "indeterminate"): forged,
     /// broken or cut-short data. Never treated as an absence of records.
     Bogus(String),
-    /// No answer: a timeout, SERVFAIL, a resolver that cannot be reached.
+    /// No answer in time.
+    Timeout,
+    /// No answer: SERVFAIL, a resolver that cannot be reached and the like.
     Failed(String),
 }
 
@@ -71,6 +73,7 @@ impl fmt::Display for LookupError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Bogus(why) => write!(f, "DNSSEC validation failed ({why})"),
+            Self::Timeout => f.write_str("timed out"),
             Self::Failed(why) => f.write_str(why),
         }
     }
@@ -272,7 +275,7 @@ fn negative_status(no_records: &NoRecords) -> Status {
 
 fn failed(error: &NetError) -> LookupError {
     match error {
-        NetError::Timeout => LookupError::Failed("timed out".into()),
+        NetError::Timeout => LookupError::Timeout,
         other => LookupError::Failed(other.to_string()),
     }
 }

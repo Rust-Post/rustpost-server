@@ -698,7 +698,7 @@ impl Queue {
                     let policy = format!("dane-fail: {text}");
                     return Err((Outcome::temporary("4.4.3", &text), Some(policy)));
                 }
-                Err(LookupError::Failed(e)) => return Err(lookup_failed(&e)),
+                Err(other) => return Err(lookup_failed(&other.to_string())),
             }
         } else {
             match self.config.resolver.mx(domain).await {
@@ -763,8 +763,8 @@ impl Queue {
                 let policy = format!("dane-fail: {text}");
                 return Err((Outcome::temporary("4.4.3", &text), Some(policy)));
             }
-            Err(LookupError::Failed(e)) => {
-                let text = format!("DNS lookup for {host} failed: {e}");
+            Err(other) => {
+                let text = format!("DNS lookup for {host} failed: {other}");
                 return Err((Outcome::temporary("4.4.3", &text), None));
             }
         };

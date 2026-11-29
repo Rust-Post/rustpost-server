@@ -92,6 +92,10 @@ pub struct Config {
     /// The names of the server's TLS certificate, for the admin DNS check
     /// of WKD (docs/crypto.md 6.2).
     pub tls_names: Vec<String>,
+    /// The chain the server serves (DER, server certificate first) and its
+    /// PEM file, for the TLSA entries of the admin DNS check.
+    pub tls_chain: Vec<Vec<u8>>,
+    pub tls_cert_path: Option<std::path::PathBuf>,
     /// WKD requests per minute per client network (docs/crypto.md 2.4).
     pub wkd_per_minute: u32,
     /// Contacts. `None` (contacts disabled): CardDAV paths answer 404.
@@ -125,6 +129,8 @@ impl Config {
             calendars: None,
             crypto: None,
             tls_names: Vec::new(),
+            tls_chain: Vec::new(),
+            tls_cert_path: None,
             wkd_per_minute: 120,
             contacts: None,
             managesieve_listen: None,
@@ -322,6 +328,7 @@ pub fn router(mail: Mail, config: &Config) -> anyhow::Result<Router> {
         admin = admin.with_crypto(crypto.clone());
     }
     admin = admin.with_tls_names(config.tls_names.clone());
+    admin = admin.with_tls_certificate(config.tls_chain.clone(), config.tls_cert_path.clone());
     let admin = rp_admin_api::router(admin)
         .layer(middleware::from_fn_with_state(app.clone(), admin_session));
     // CalDAV and WKD are merged after the CSRF layer: DAV clients send no
