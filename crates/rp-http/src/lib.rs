@@ -7,6 +7,9 @@
 //! The browser never holds a token it can read. Sessions are server-side
 //! rows keyed by the hash of an HttpOnly cookie (docs/web-api.md).
 
+mod autoconfig;
+#[cfg(test)]
+mod autoconfig_tests;
 #[cfg(test)]
 mod contacts_tests;
 mod dav;
@@ -22,6 +25,7 @@ mod wkd;
 #[cfg(test)]
 mod wkd_tests;
 
+pub use autoconfig::{Autoconfig, Endpoint, Security};
 pub use limit::{LoginLimiter, LoginLimits, MemoryLimiter};
 
 use anyhow::{Context, bail};
@@ -94,6 +98,11 @@ pub struct Config {
     pub contacts: Option<rp_contacts::Contacts>,
     /// This node's ManageSieve listen address, for the admin console.
     pub managesieve_listen: Option<String>,
+    /// Autodiscover and Mozilla autoconfig (docs/autoconfig.md). `None`:
+    /// their paths go on to the router like any other.
+    pub autoconfig: Option<Autoconfig>,
+    /// Autoconfiguration requests per minute per client network.
+    pub autoconfig_per_minute: u32,
 }
 
 impl Config {
@@ -119,6 +128,8 @@ impl Config {
             wkd_per_minute: 120,
             contacts: None,
             managesieve_listen: None,
+            autoconfig: None,
+            autoconfig_per_minute: 120,
         }
     }
 }
@@ -159,6 +170,9 @@ pub(crate) struct Inner {
     pub crypto: Option<rp_crypto::Crypto>,
     /// WKD requests per client network (docs/crypto.md 2.4).
     pub wkd_limiter: rp_mail::MemoryRateLimiter,
+    /// What autoconfiguration announces; `None` when it is off.
+    pub autoconfig: Option<autoconfig::Settings>,
+    pub autoconfig_limiter: rp_mail::MemoryRateLimiter,
 }
 
 impl App {
@@ -193,6 +207,24 @@ impl App {
                 crypto: config.crypto.clone(),
                 wkd_limiter: rp_mail::MemoryRateLimiter::new(
                     config.wkd_per_minute,
+                    Duration::from_secs(60),
+                ),
+                autoconfig: config.autoconfig.as_ref().map(|auto| autoconfig::Settings {
+                    hostname: config.hostname.trim_end_matches('.').to_ascii_lowercase(),
+                    imap: auto.imap.clone(),
+                    smtp: auto.smtp.clone(),
+                    https_port: auto.https_port,
+                    autodiscover_host: auto.autodiscover_host.clone(),
+                    tls_names: config
+                        .tls_names
+                        .iter()
+                        .map(|name| name.to_ascii_lowercase())
+                        .collect(),
+                    calendars: config.calendars.is_some(),
+                    contacts: config.contacts.is_some(),
+                }),
+                autoconfig_limiter: rp_mail::MemoryRateLimiter::new(
+                    config.autoconfig_per_minute,
                     Duration::from_secs(60),
                 ),
             }),
@@ -294,12 +326,17 @@ pub fn router(mail: Mail, config: &Config) -> anyhow::Result<Router> {
         .layer(middleware::from_fn_with_state(app.clone(), admin_session));
     // CalDAV and WKD are merged after the CSRF layer: DAV clients send no
     // CSRF header, the DAV routes check Origin themselves, and WKD has no
-    // session and changes nothing.
+    // session and changes nothing. Autoconfiguration, outside it too, is a
+    // layer because its paths are matched without regard to case.
     Ok(routes::routes()
         .nest("/api/admin", admin)
         .layer(middleware::from_fn_with_state(app.clone(), csrf))
         .merge(dav::routes())
         .merge(wkd::routes())
+        .layer(middleware::from_fn_with_state(
+            app.clone(),
+            autoconfig::dispatch,
+        ))
         .layer(middleware::from_fn(common_headers))
         .with_state(app))
 }

@@ -29,7 +29,7 @@ fn clean_domain(domain: &str) -> String {
 }
 
 /// The domain of a `Host` value: port and trailing dot removed, lowercase.
-fn host_domain(headers: &HeaderMap, request: &Request) -> Option<String> {
+pub(crate) fn host_domain(headers: &HeaderMap, request: &Request) -> Option<String> {
     let host = headers
         .get(header::HOST)
         .and_then(|h| h.to_str().ok())

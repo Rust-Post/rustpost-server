@@ -150,3 +150,23 @@ dav_directory = true
 # a private key or a passphrase. enabled = false turns all of it off.
 [crypto]
 enabled = true
+
+# Mail client autoconfiguration (docs/autoconfig.md): Autodiscover for
+# Outlook at https://<any host>/autodiscover/autodiscover.xml and .json, and
+# Mozilla autoconfig for Thunderbird and others at /mail/config-v1.1.xml.
+# Clients are told the configured IMAP and submission listeners, implicit
+# TLS first, on hostname. The ports below are the public ones; change them
+# only when clients reach a listener on another port than the standard one
+# (a NAT, a port mapping). Point autoconfig.<domain> and
+# autodiscover.<domain> at this server (the admin console lists the
+# records) and add them to the certificate. Needs the [tls] section.
+[autoconfig]
+enabled = true
+# imaps_port = 993
+# imap_port = 143
+# submissions_port = 465
+# submission_port = 587
+# https_port = 443
+# The host Autodiscover v2 sends clients to. By default
+# autodiscover.<domain> if the certificate names it, else hostname.
+# autodiscover_host = "mail.example.org"
