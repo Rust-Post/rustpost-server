@@ -54,8 +54,7 @@ pub(crate) mod bit {
 /// The extensions that work in this build. An extension is listed here
 /// (and so advertised through [`Extensions::ALL`]) only once it is
 /// implemented (docs/sieve.md 9.5 step 4).
-const IMPLEMENTED: u32 =
-    bit::FILEINTO | bit::ENVELOPE | bit::IMAP4FLAGS | bit::COPY | bit::VACATION;
+const IMPLEMENTED: u32 = (1 << NAMES.len()) - 1;
 
 /// A set of extensions, as a bit set. `Extensions::ALL` is section 2.2.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
