@@ -345,7 +345,61 @@ pub fn router(mail: Mail, config: &Config) -> anyhow::Result<Router> {
             autoconfig::dispatch,
         ))
         .layer(middleware::from_fn(common_headers))
+        .layer(middleware::from_fn(log_request))
         .with_state(app))
+}
+
+/// Paths whose query string is logged: what mail clients and Microsoft's
+/// services ask of autodiscover, autoconfig and the well-known routes. Their
+/// queries carry at most an email address, which is not a secret; other
+/// queries may carry anything and are left out.
+fn logs_query(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.starts_with("/autodiscover/")
+        || lower.starts_with("/.well-known/")
+        || lower == "/mail/config-v1.1.xml"
+}
+
+/// One DEBUG line per request: method, path, status and time taken, with
+/// the client's address and User-Agent. Enabled with
+/// `RUST_LOG=info,rp_http=debug`.
+async fn log_request(request: Request, next: Next) -> Response {
+    if !tracing::enabled!(tracing::Level::DEBUG) {
+        return next.run(request).await;
+    }
+    let started = std::time::Instant::now();
+    let method = request.method().clone();
+    let uri = request.uri();
+    let path = match uri.query() {
+        Some(query) if logs_query(uri.path()) => format!("{}?{query}", uri.path()),
+        _ => uri.path().to_owned(),
+    };
+    let path: String = path.chars().take(1024).collect();
+    let peer = request
+        .extensions()
+        .get::<Peer>()
+        .map_or_else(|| "-".to_owned(), |Peer(peer)| peer.to_string());
+    let agent: String = request
+        .headers()
+        .get(header::USER_AGENT)
+        .map(|value| {
+            String::from_utf8_lossy(value.as_bytes())
+                .chars()
+                .take(200)
+                .collect()
+        })
+        .unwrap_or_default();
+    let response = next.run(request).await;
+    tracing::debug!(
+        %peer,
+        %method,
+        path = ?path,
+        status = response.status().as_u16(),
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        user_agent = ?agent,
+        "http request"
+    );
+    response
 }
 
 /// Accepts connections until the listener fails. HTTP/1.1 and HTTP/2 are

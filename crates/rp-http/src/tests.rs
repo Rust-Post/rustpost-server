@@ -1036,3 +1036,14 @@ fn walk_files(dir: &Path) -> Vec<String> {
     }
     names
 }
+
+#[test]
+fn only_discovery_routes_log_their_query() {
+    assert!(logs_query("/autodiscover/autodiscover.json"));
+    assert!(logs_query("/AutoDiscover/AutoDiscover.xml"));
+    assert!(logs_query("/.well-known/autoconfig/mail/config-v1.1.xml"));
+    assert!(logs_query("/mail/config-v1.1.xml"));
+    assert!(!logs_query("/jmap/api"));
+    assert!(!logs_query("/api/auth/login"));
+    assert!(!logs_query("/dav/calendars/ana"));
+}
