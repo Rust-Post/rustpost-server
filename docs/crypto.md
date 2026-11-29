@@ -1792,6 +1792,51 @@ roots (section 6.1). `state` is `crypto_policy.revision`.
 The `description` codes are stable (`crypto.*`) and are what the webmail
 translates, like the problem codes of `docs/web-api.md`.
 
+**Settled during implementation (package B).**
+
+- `rp-jmap` calls the crypto domain through a trait, `rp_jmap::CryptoApi`,
+  with the section 3 signatures it needs (`keys`, `add_key`,
+  `update_key`, `remove_key`, `secret`, `peer_keys`, `add_peer_key`,
+  `set_peer_verified`, `remove_peer_key`, `lookup`,
+  `lookup_fingerprints`, `wkd_enabled`, `settings`, `set_settings`,
+  `policy`, `trust_roots`, `pki_fetch`), implemented for
+  `rp_crypto::Crypto` and by the in-memory test double. The HTTP layer
+  passes it in `rp_jmap::Services { calendars, crypto }` to
+  `session_for` and `api_for` (`session_with` and `api_with` stay, without
+  crypto).
+- Every refusal has a `description` code, also those the table does not
+  name: `crypto.tooLarge`, `crypto.tooManyKeys`, `crypto.tooManyPeerKeys`,
+  `crypto.alreadyExists`; `Forbidden` is `crypto.forbidden`. `properties`
+  names `publicKey`, except `secretKey` for `UnprotectedSecret` and for a
+  `FingerprintMismatch` of an escrow (on create whenever `secretKey` is
+  given; on update when `publicKey` is not), and `email` for
+  `crypto.noUserIdForEmail`, which comes from rp-crypto as its own
+  refusal `NoUserIdForEmail`.
+- `created` and `updated` of `CryptoKey/set` answer every property but
+  `type`, `publicKey`, `chain` and `secretKey`; `PeerKey/set` `updated`
+  is `null`. Unchanged `id`, `type` (and for peer keys `email`) may be
+  sent back in a patch; any other property is `invalidProperties` naming
+  it. `label` is checked here (100 characters, no control characters;
+  `null` is `""`). An OpenPGP key with a `chain` is `invalidProperties`.
+- `publicKey` comes back armored without the optional CRC24 line, lines of
+  64 characters, LF ends, as in the examples; S/MIME as one base64 line.
+- `mayUseKeyserver` is `allowExternalLookup && allowKeyserver`: the key
+  server is an external lookup. If the policy cannot be read, the `may*`
+  are false and the session still answers.
+- `KeyLookup/get` candidates also carry `userIds`. Addresses are
+  lowercased and deduplicated, and must be addresses
+  (`invalidArguments`); fingerprints are uppercased and must be 40 or 64
+  hex digits; an empty `types` is `invalidArguments`.
+- `PeerKey/query` without a filter lists every key; without a sort, in id
+  order; `anchor` is not supported (`unsupportedFilter`); `limit` at most
+  256.
+- `CryptoSettings/set` answers `forbidden` with `properties:
+  ["lookupKeyserver"]` for the key-server refusal.
+- `CryptoPki/fetch` statuses: `Found`/`Cached` → `ok`, `NotFound`/`Error`
+  → `error`, `TooLarge`, `RateLimited`, and `Disabled`/`Skipped` (a URL the
+  SSRF rules refuse) → `forbidden`. An OCSP request needs a `body`; other
+  kinds must not have one (`invalidArguments`).
+
 ---
 
 ## 6. Admin console and admin API

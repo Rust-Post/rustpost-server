@@ -2209,6 +2209,8 @@ dependencies = [
 name = "rp-jmap"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "base64 0.22.1",
  "rp-blob",
  "rp-calendar",
  "rp-core",
@@ -2221,6 +2223,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "thiserror",
  "tokio",
  "tracing",
  "uuid",
