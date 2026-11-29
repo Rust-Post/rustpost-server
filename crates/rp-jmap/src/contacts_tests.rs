@@ -22,8 +22,17 @@ impl Env {
     async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(rp_store_postgres::testing::store().await);
-        let blobs = FsBlobStore::new(dir.path().join("blobs"));
-        let mail = Mail::new(store.clone(), Arc::new(blobs));
+        let blobs: Arc<dyn rp_blob::BlobStore> =
+            Arc::new(FsBlobStore::new(dir.path().join("blobs")));
+        let bus: Arc<dyn rp_bus::Bus> = Arc::new(rp_bus::LocalBus::new());
+        let contacts = rp_contacts::Contacts::new(
+            store.clone() as Arc<dyn rp_store::ContactStore>,
+            blobs.clone(),
+            bus.clone(),
+            rp_contacts::Config::default(),
+        );
+        let mail = Mail::with_bus(store.clone(), blobs, bus)
+            .with_submit_observer(Arc::new(contacts.clone()));
         let org = mail.create_org("o").await.unwrap();
         mail.add_domain(org, "example.org").await.unwrap();
         let other = mail.create_org("p").await.unwrap();
@@ -40,10 +49,7 @@ impl Env {
         let eva = user(org, "eva@example.org", "Eva Ruiz").await;
         let bob = user(org, "bob@example.org", "Bob Lind").await;
         let zoe = user(other, "zoe@other.test", "Zoe Other").await;
-        let contacts = rp_contacts::Contacts::new(mail.clone());
-        for account in [&ana, &eva, &bob, &zoe] {
-            contacts.provision(account);
-        }
+        contacts.index_directory(500).await.unwrap();
         Self {
             _dir: dir,
             mail,
@@ -53,6 +59,33 @@ impl Env {
             bob,
             zoe,
         }
+    }
+
+    /// Hides or shows a user in the directory, as an administrator does,
+    /// and lets the index job catch up.
+    async fn set_hidden(&self, account: &Account, hidden: bool) {
+        let update = rp_mail::admin::UserUpdate {
+            directory: Some(rp_mail::admin::DirectoryUpdate {
+                hidden: Some(hidden),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        self.mail
+            .update_user(None, account.id, update)
+            .await
+            .unwrap();
+        self.contacts.index_directory(500).await.unwrap();
+    }
+
+    /// What a send records: the observer `submit_from` calls.
+    async fn sent(&self, account: &Account, address: &str, name: Option<&str>) {
+        use rp_mail::SubmitObserver;
+        let recipient = rp_mail::SentRecipient {
+            address: address.to_owned(),
+            name: name.map(str::to_owned),
+        };
+        self.contacts.submitted(account, vec![recipient]).await;
     }
 
     fn domains(&self) -> Domains<'_> {
@@ -833,7 +866,7 @@ async fn queries_filter_sort_page_and_index() {
             json!({ "email": "Carlos.Mendez@example.net" }),
             vec![&ids[2]],
         ),
-        (json!({ "email": "mendez" }), vec![&ids[2]]),
+        (json!({ "email": "carlos.men" }), vec![&ids[2]]),
         (json!({ "phone": "3460011" }), vec![&ids[4]]),
         (json!({ "kind": "group" }), vec![&group]),
         (
@@ -880,29 +913,37 @@ async fn queries_filter_sort_page_and_index() {
     );
     assert_eq!(r["ids"], json!([&ids[1], &ids[2]]));
     assert_eq!(r["canCalculateChanges"], false);
+    let by_book = json!({ "operator": "OR", "conditions": [{ "inAddressBook": &book }] });
     let index = env
         .call(
             &env.ana,
             "ContactIndex/get",
-            json!({ "filter": { "kind": "individual" }, "sort": "name/given" }),
+            json!({ "filter": by_book.clone(), "sort": "name/given" }),
         )
         .await;
-    assert_eq!(index["total"], 5);
+    assert_eq!(index["total"], 6, "{index}");
     assert_eq!(
         index["letters"],
         json!([{ "letter": "A", "position": 0, "count": 2 }, { "letter": "B", "position": 2, "count": 1 },
-               { "letter": "C", "position": 3, "count": 1 }, { "letter": "D", "position": 4, "count": 1 }])
+               { "letter": "C", "position": 3, "count": 1 }, { "letter": "D", "position": 4, "count": 1 },
+               { "letter": "Z", "position": 5, "count": 1 }])
     );
     for letter in index["letters"].as_array().unwrap() {
-        let at = env.query(&env.ana, json!({ "filter": { "kind": "individual" }, "position": letter["position"], "limit": 1 })).await;
-        let card = &env
+        let at = env
+            .query(
+                &env.ana,
+                json!({ "filter": by_book.clone(), "position": letter["position"], "limit": 1 }),
+            )
+            .await;
+        let got = env
             .call(
                 &env.ana,
                 "ContactCard/get",
                 json!({ "ids": at, "properties": ["name"] }),
             )
-            .await["list"][0];
-        let first = rp_vcard::fold(card["name"]["full"].as_str().unwrap())
+            .await;
+        let full = got["list"][0]["name"]["full"].as_str().unwrap().to_owned();
+        let first = rp_vcard::fold(&full)
             .chars()
             .next()
             .unwrap()
@@ -910,6 +951,14 @@ async fn queries_filter_sort_page_and_index() {
             .to_string();
         assert_eq!(first, letter["letter"].as_str().unwrap());
     }
+    let e = env
+        .call(
+            &env.ana,
+            "ContactIndex/get",
+            json!({ "filter": { "kind": "individual" } }),
+        )
+        .await;
+    assert_eq!(e["type"], "unsupportedFilter");
     let e = env
         .call(&env.ana, "ContactIndex/get", json!({ "sort": "created" }))
         .await;
@@ -1021,7 +1070,7 @@ async fn the_directory_account_is_read_only_and_hides_hidden_users() {
     assert_eq!(index["letters"].as_array().unwrap().len(), 3, "{index}");
 
     // Hidden: gone from queries, gets and suggestions, and the state moves.
-    env.contacts.set_hidden(env.bob.id, true);
+    env.set_hidden(&env.bob, true).await;
     assert!(
         env.query(
             &env.ana,
@@ -1058,10 +1107,9 @@ async fn suggestions_rank_merge_and_are_rate_limited() {
         .await;
     let team = env.create(&env.ana, json!({ "addressBookIds": { &book: true }, "kind": "group",
         "name": { "full": "Evaluation team" }, "members": { "mailto:a@b.test": true, "mailto:c@d.test": true } })).await;
-    env.contacts
-        .record_recent(env.ana.id, "evan@else.test", Some("Evan Else"));
-    env.contacts
-        .record_recent(env.ana.id, "eva@example.org", None);
+    env.sent(&env.ana, "evan@else.test", Some("Evan Else"))
+        .await;
+    env.sent(&env.ana, "eva@example.org", None).await;
     let s = env
         .call(
             &env.ana,
@@ -1328,4 +1376,65 @@ async fn a_write_sharee_edits_and_uploads_into_the_shared_account() {
         .call(&env.ana, "Recipient/suggest", json!({ "text": "shared" }))
         .await;
     assert_eq!(s["list"], json!([]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_send_makes_its_recipients_recent_suggestions_with_their_names() {
+    let env = Env::new().await;
+    let raw = b"From: Ana <ana@example.org>\r\nTo: Zed Stranger <zed@remote.test>\r\n\
+        Cc: Eva <eva@example.org>, ana@example.org\r\nSubject: x\r\n\r\nhi\r\n";
+    let envelope = rp_mail::SubmitEnvelope {
+        mail_from: "ana@example.org".into(),
+        rcpt_to: vec![
+            "zed@remote.test".into(),
+            "eva@example.org".into(),
+            "ana@example.org".into(),
+            "bcc@remote.test".into(),
+        ],
+    };
+    env.mail
+        .submit(&env.ana, envelope, Arc::new(raw.to_vec()))
+        .await
+        .unwrap();
+    let s = env
+        .call(&env.ana, "Recipient/suggest", json!({ "text": "zed" }))
+        .await;
+    assert_eq!(
+        s["list"],
+        json!([{ "name": "Zed Stranger", "email": "zed@remote.test", "source": "recent",
+                 "accountId": null, "contactId": null, "isGroup": false, "memberCount": null }])
+    );
+    let s = env
+        .call(&env.ana, "Recipient/suggest", json!({ "text": "bcc" }))
+        .await;
+    assert_eq!(s["list"][0]["name"], Value::Null);
+    // Eva is in the directory too: one suggestion, with the directory's
+    // source name, raised by the send.
+    let s = env
+        .call(&env.ana, "Recipient/suggest", json!({ "text": "eva" }))
+        .await;
+    let list = s["list"].as_array().unwrap();
+    assert_eq!(list.len(), 1, "{s}");
+    assert_eq!(list[0]["email"], "eva@example.org");
+    assert_eq!(list[0]["name"], "Eva Ruiz");
+    // The sender's own address is not recorded, and recent rows are not cards.
+    let s = env
+        .call(&env.ana, "Recipient/suggest", json!({ "text": "ana@" }))
+        .await;
+    assert!(
+        s["list"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|x| x["source"] != "recent"),
+        "{s}"
+    );
+    assert!(
+        env.query(
+            &env.ana,
+            json!({ "filter": { "email": "zed@remote.test" } })
+        )
+        .await
+        .is_empty()
+    );
 }

@@ -5,7 +5,7 @@
 use crate::ids;
 use crate::jscontact::{self, Facts};
 use crate::request::{Ctx, MethodError};
-use crate::rp_contacts::{Entry, Field, Filter, SortBy, View};
+use rp_contacts::{Entry, Field, Filter, SortBy, View};
 use rp_core::OrgId;
 use rp_vcard::Version;
 use serde_json::{Map, Value, json};
@@ -110,7 +110,7 @@ fn words_in(text: &str, fields: &[Field]) -> Plan {
                 Plan::or(
                     fields
                         .iter()
-                        .map(|f| Plan::Search(Filter::Prefix(f.clone(), w.clone())))
+                        .map(|f| Plan::Search(Filter::Prefix(*f, w.clone())))
                         .collect(),
                 )
             })
@@ -176,7 +176,7 @@ pub(crate) async fn query(
             directory.window(&view, sort, 0, total as usize).await?.0
         }
         Plan::Search(filter) => {
-            let query = crate::rp_contacts::Query {
+            let query = rp_contacts::Query {
                 filter,
                 sort,
                 after: None,

@@ -170,7 +170,7 @@ pub(crate) struct Ctx<'a> {
     /// calendar methods (docs/calendar.md section 5.1).
     pub shared: Vec<Account>,
     /// The contacts domain, when contacts are enabled.
-    pub contacts: Option<&'a crate::rp_contacts::Contacts>,
+    pub contacts: Option<&'a rp_contacts::Contacts>,
     /// Accounts that share address books with this user: they answer only
     /// the contacts methods (docs/contacts.md section 5.1).
     pub book_sharers: Vec<Account>,
@@ -284,14 +284,14 @@ impl Ctx<'_> {
         ))
     }
 
-    pub fn contacts(&self) -> &crate::rp_contacts::Contacts {
+    pub fn contacts(&self) -> &rp_contacts::Contacts {
         // Contacts methods are only dispatched when contacts exist.
         self.contacts
             .expect("contacts methods need the contacts domain")
     }
 
-    pub fn contacts_actor(&self) -> crate::rp_contacts::Actor<'_> {
-        crate::rp_contacts::Actor {
+    pub fn contacts_actor(&self) -> rp_contacts::Actor<'_> {
+        rp_contacts::Actor {
             account: self.account,
         }
     }

@@ -4,8 +4,8 @@
 
 use crate::ids;
 use crate::request::{Args, Ctx, MethodError, MethodResult};
-use crate::rp_contacts::{KeySource, MAX_KEY_ADDRESSES};
 use base64::Engine;
+use rp_contacts::{KeySource, MAX_KEY_ADDRESSES};
 use rp_vcard::BinaryData;
 use serde_json::{Map, Value, json};
 
@@ -38,9 +38,9 @@ pub(crate) async fn get(ctx: &Ctx<'_>, args: &Args) -> MethodResult {
                     KeySource::Shared { owner, card, .. } => {
                         ("shared", owner.to_string(), ids::card(*card))
                     }
-                    KeySource::Directory { org, entry } => (
+                    KeySource::Directory { entry } => (
                         "directory",
-                        ids::directory_account(*org),
+                        ids::directory_account(ctx.account.org_id),
                         ids::directory_card(*entry),
                     ),
                 };

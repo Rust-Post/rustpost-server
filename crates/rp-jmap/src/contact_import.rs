@@ -1,10 +1,10 @@
 //! `ContactCard/import` (docs/contacts.md section 5.7): a `.vcf` upload
 //! stored card by card, as the file has them.
 
-use crate::address_book::{KIND_CARD, set_failure, state};
+use crate::address_book::set_failure;
 use crate::ids;
 use crate::request::{Args, ContactsAccount, Ctx, MethodError, MethodResult, null_if_empty};
-use crate::rp_contacts::{ContactsError, MAX_IMPORT_SIZE, OnDuplicate, Refusal};
+use rp_contacts::{ContactsError, ContactsErrorKind, MAX_IMPORT_SIZE, OnDuplicate, Refusal};
 use serde_json::{Map, Value, json};
 
 pub(crate) async fn import(ctx: &Ctx<'_>, args: &Args) -> MethodResult {
@@ -40,7 +40,6 @@ pub(crate) async fn import(ctx: &Ctx<'_>, args: &Args) -> MethodResult {
         return Err(MethodError::new("tooLarge", "imports are at most 5 MiB"));
     }
     let bytes = ctx.mail.upload_bytes(ctx.account, &upload).await?;
-    let old_state = state(ctx, account, KIND_CARD).await?;
     let report = match ctx
         .contacts()
         .import(&ctx.contacts_actor(), owner.id, book, &bytes, on_duplicate)
@@ -68,18 +67,28 @@ pub(crate) async fn import(ctx: &Ctx<'_>, args: &Args) -> MethodResult {
     let skipped: Vec<Value> = report
         .skipped
         .iter()
-        .map(|(index, uid, existing)| {
-            json!({ "index": index, "uid": uid, "existingId": ids::card(*existing) })
-        })
+        .map(|s| json!({ "index": s.index, "uid": s.uid, "existingId": ids::card(s.existing) }))
         .collect();
     let mut not_created = Map::new();
-    for (index, error) in report.failed {
+    for (index, kind) in report.not_created {
+        let error = match kind {
+            ContactsErrorKind::Invalid(why) => ContactsError::Invalid(why),
+            ContactsErrorKind::Refused(why) => ContactsError::Refused(why),
+            ContactsErrorKind::Other(why) => {
+                tracing::error!(%why, "importing a card failed");
+                not_created.insert(
+                    index.to_string(),
+                    serde_json::json!({ "type": "serverFail", "description": "internal server error" }),
+                );
+                continue;
+            }
+        };
         not_created.insert(index.to_string(), set_failure(error, "vcard")?);
     }
     Ok(json!({
         "accountId": account.id(),
-        "oldState": old_state,
-        "newState": state(ctx, account, KIND_CARD).await?,
+        "oldState": report.old_state.to_string(),
+        "newState": report.new_state.to_string(),
         "created": null_if_empty(created),
         "skipped": skipped,
         "notCreated": null_if_empty(not_created),

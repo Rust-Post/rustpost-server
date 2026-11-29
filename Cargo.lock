@@ -2100,6 +2100,7 @@ dependencies = [
  "rp-blob",
  "rp-bus",
  "rp-core",
+ "rp-mail",
  "rp-store",
  "rp-store-postgres",
  "rp-vcard",
@@ -2232,9 +2233,12 @@ dependencies = [
 name = "rp-jmap"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "base64 0.22.1",
  "rp-blob",
+ "rp-bus",
  "rp-calendar",
+ "rp-contacts",
  "rp-core",
  "rp-ical",
  "rp-mail",

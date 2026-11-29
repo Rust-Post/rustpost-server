@@ -3,7 +3,7 @@
 
 use crate::ids;
 use crate::request::{Args, ContactsAccount, Ctx, MethodError, MethodResult};
-use crate::rp_contacts::{ContactsError, Refusal};
+use rp_contacts::{ContactsError, Refusal};
 use serde_json::{Value, json};
 
 pub(crate) async fn expand(ctx: &Ctx<'_>, args: &Args) -> MethodResult {

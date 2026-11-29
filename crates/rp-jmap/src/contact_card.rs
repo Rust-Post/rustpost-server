@@ -10,9 +10,9 @@ use crate::request::{
     Args, ContactsAccount, Ctx, MethodError, MethodResult, check_if_in_state, null_if_empty,
     opt_ids, opt_object, opt_uint, properties, select, set_error, unix_now,
 };
-use crate::rp_contacts::{
-    Actor, CardFilter, CardMeta, CardQuery, CardSort, Contacts, ContactsError, Precondition,
-    SortBy, StoredCard,
+use rp_contacts::{
+    Actor, CardFilter, CardMeta, CardQuery, Contacts, ContactsError, Precondition, SortBy,
+    StoredCard,
 };
 use rp_core::AccountId;
 use rp_mail::{Account, Mail};
@@ -93,16 +93,28 @@ pub(crate) fn parse_filter(value: Option<&Value>, depth: usize) -> Result<Cond, 
     })
 }
 
-/// The filter for a personal or shared account.
-pub(crate) fn card_filter(cond: &Cond) -> CardFilter {
+/// The filter for a personal or shared account; `None` is every card.
+pub(crate) fn card_filter(cond: &Cond) -> Option<CardFilter> {
+    let all = |parts: &[Cond]| parts.iter().filter_map(card_filter).collect::<Vec<_>>();
     match cond {
-        Cond::All => CardFilter::All,
-        Cond::And(parts) => CardFilter::And(parts.iter().map(card_filter).collect()),
-        Cond::Or(parts) => CardFilter::Or(parts.iter().map(card_filter).collect()),
-        Cond::Not(part) => CardFilter::Not(Box::new(card_filter(part))),
-        Cond::Leaf(key, value) => match *key {
+        Cond::All => None,
+        Cond::And(parts) => {
+            let parts = all(parts);
+            (!parts.is_empty()).then_some(CardFilter::And(parts))
+        }
+        // An OR with an "everything" branch is everything.
+        Cond::Or(parts) if parts.iter().any(|p| card_filter(p).is_none()) => None,
+        Cond::Or(parts) => Some(CardFilter::Or(all(parts))),
+        Cond::Not(part) => Some(match card_filter(part) {
+            Some(inner) => CardFilter::Not(Box::new(inner)),
+            None => CardFilter::Or(Vec::new()),
+        }),
+        Cond::Leaf(key, value) => Some(match *key {
             // An id of another kind names no book: nothing matches.
-            "inAddressBook" => CardFilter::InBook(ids::parse_address_book(value).unwrap_or(-1)),
+            "inAddressBook" => match ids::parse_address_book(value) {
+                Some(book) => CardFilter::InBook(book),
+                None => CardFilter::Or(Vec::new()),
+            },
             "uid" => CardFilter::Uid(value.clone()),
             "hasMember" => CardFilter::HasMember(value.clone()),
             "kind" => CardFilter::Kind(value.clone()),
@@ -111,7 +123,7 @@ pub(crate) fn card_filter(cond: &Cond) -> CardFilter {
             "organization" => CardFilter::Organization(value.clone()),
             "email" => CardFilter::Email(value.clone()),
             _ => CardFilter::Phone(value.clone()),
-        },
+        }),
     }
 }
 
@@ -126,7 +138,7 @@ pub(crate) fn directory_plan(cond: &Cond) -> Result<Plan, MethodError> {
     })
 }
 
-fn sort_of(args: &Args, directory: bool) -> Result<(CardSort, bool), MethodError> {
+fn sort_of(args: &Args, directory: bool) -> Result<(SortBy, bool), MethodError> {
     let bad = || {
         MethodError::new(
             "unsupportedSort",
@@ -134,9 +146,9 @@ fn sort_of(args: &Args, directory: bool) -> Result<(CardSort, bool), MethodError
         )
     };
     let sort = match args.get("sort") {
-        None | Some(Value::Null) => return Ok((CardSort::Given, true)),
+        None | Some(Value::Null) => return Ok((SortBy::Given, true)),
         Some(Value::Array(list)) if list.len() == 1 => &list[0],
-        Some(Value::Array(list)) if list.is_empty() => return Ok((CardSort::Given, true)),
+        Some(Value::Array(list)) if list.is_empty() => return Ok((SortBy::Given, true)),
         _ => return Err(bad()),
     };
     let property = sort
@@ -148,20 +160,13 @@ fn sort_of(args: &Args, directory: bool) -> Result<(CardSort, bool), MethodError
         .and_then(Value::as_bool)
         .unwrap_or(true);
     let by = match property {
-        "name/given" => CardSort::Given,
-        "name/surname" => CardSort::Surname,
-        "created" if !directory => CardSort::Created,
-        "updated" if !directory => CardSort::Updated,
+        "name/given" => SortBy::Given,
+        "name/surname" => SortBy::Surname,
+        "created" if !directory => SortBy::Created,
+        "updated" if !directory => SortBy::Updated,
         _ => return Err(bad()),
     };
     Ok((by, ascending))
-}
-
-pub(crate) fn sort_by(sort: CardSort) -> SortBy {
-    match sort {
-        CardSort::Surname => SortBy::Surname,
-        _ => SortBy::Given,
-    }
 }
 
 pub(crate) async fn query(ctx: &Ctx<'_>, args: &Args) -> MethodResult {
@@ -188,7 +193,7 @@ pub(crate) async fn query(ctx: &Ctx<'_>, args: &Args) -> MethodResult {
     let (ids, total) = match account {
         ContactsAccount::Directory(org) => {
             let plan = directory_plan(&cond)?;
-            directory::query(ctx, org, plan, sort_by(sort), ascending, position, limit).await?
+            directory::query(ctx, org, plan, sort, ascending, position, limit).await?
         }
         ContactsAccount::Own(owner) | ContactsAccount::Shared(owner) => {
             let page = ctx
@@ -202,10 +207,12 @@ pub(crate) async fn query(ctx: &Ctx<'_>, args: &Args) -> MethodResult {
                         ascending,
                         position,
                         limit,
+                        calculate_total,
                     },
                 )
                 .await?;
-            (page.ids.into_iter().map(ids::card).collect(), page.total)
+            let total = page.total.unwrap_or_default();
+            (page.ids.into_iter().map(ids::card).collect(), total)
         }
     };
     let mut answer = json!({
@@ -293,15 +300,12 @@ pub(crate) async fn get(ctx: &Ctx<'_>, args: &Args) -> MethodResult {
                             &actor,
                             owner.id,
                             &CardQuery {
-                                filter: CardFilter::All,
-                                sort: CardSort::Given,
-                                ascending: true,
-                                position: 0,
                                 limit: crate::MAX_OBJECTS_IN_GET + 1,
+                                ..CardQuery::default()
                             },
                         )
                         .await?;
-                    if page.total as usize > crate::MAX_OBJECTS_IN_GET {
+                    if page.ids.len() > crate::MAX_OBJECTS_IN_GET {
                         return Err(MethodError::new(
                             "requestTooLarge",
                             "too many cards to get whole: query them",
@@ -310,17 +314,13 @@ pub(crate) async fn get(ctx: &Ctx<'_>, args: &Args) -> MethodResult {
                     page.ids.into_iter().map(ids::card).collect()
                 }
             };
+            let numbers: Vec<i64> = ids.iter().filter_map(|id| ids::parse_card(id)).collect();
+            let found = contacts.cards(&actor, owner.id, &numbers).await?;
             for id in ids {
-                let found = match ids::parse_card(&id) {
-                    Some(n) => match contacts.card(&actor, owner.id, n).await {
-                        Ok(stored) => Some(stored),
-                        Err(ContactsError::NotFound) => None,
-                        Err(error) => return Err(error.into()),
-                    },
-                    None => None,
-                };
-                match found {
-                    Some(stored) => list.push(select(stored_json(&stored), wanted.as_deref())),
+                let stored =
+                    ids::parse_card(&id).and_then(|n| found.iter().find(|s| s.meta.id == n));
+                match stored {
+                    Some(stored) => list.push(select(stored_json(stored), wanted.as_deref())),
                     None => not_found.push(json!(id)),
                 }
             }
@@ -433,11 +433,9 @@ async fn check_members(
                 &ctx.contacts_actor(),
                 owner,
                 &CardQuery {
-                    filter,
-                    sort: CardSort::Given,
-                    ascending: true,
-                    position: 0,
+                    filter: Some(filter),
                     limit: 1,
+                    ..CardQuery::default()
                 },
             )
             .await?;
@@ -800,7 +798,7 @@ pub(crate) async fn download(
         if ids::parse_directory_account(account_id) != Some(account.org_id) {
             return Ok(None);
         }
-        let view = crate::rp_contacts::View::Authenticated {
+        let view = rp_contacts::View::Authenticated {
             org: account.org_id,
             viewer: account.id,
         };

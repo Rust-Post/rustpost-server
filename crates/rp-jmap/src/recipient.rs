@@ -3,7 +3,7 @@
 
 use crate::ids;
 use crate::request::{Args, Ctx, MethodError, MethodResult, opt_uint};
-use crate::rp_contacts::{SuggestionRef, SuggestionSource};
+
 use rp_mail::{MemoryRateLimiter, RateLimiter};
 use serde_json::{Value, json};
 use std::sync::OnceLock;
@@ -46,25 +46,18 @@ pub(crate) async fn suggest(ctx: &Ctx<'_>, args: &Args) -> MethodResult {
     let list: Vec<Value> = found
         .into_iter()
         .map(|s| {
-            let (account, contact) = match s.contact {
-                Some(SuggestionRef::Card { owner, id }) => {
-                    (Some(owner.to_string()), Some(ids::card(id)))
-                }
-                Some(SuggestionRef::Directory { org, entry }) => (
+            let (account, contact) = match (s.card, s.entry) {
+                (Some((owner, id)), _) => (Some(owner.to_string()), Some(ids::card(id))),
+                (None, Some((org, entry))) => (
                     Some(ids::directory_account(org)),
                     Some(ids::directory_card(entry)),
                 ),
-                None => (None, None),
-            };
-            let source = if s.source == SuggestionSource::Recent && contact.is_some() {
-                SuggestionSource::Personal
-            } else {
-                s.source
+                (None, None) => (None, None),
             };
             json!({
                 "name": s.name,
                 "email": s.email,
-                "source": source.as_str(),
+                "source": s.source.as_str(),
                 "accountId": account,
                 "contactId": contact,
                 "isGroup": s.is_group,

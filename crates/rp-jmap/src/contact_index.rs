@@ -1,10 +1,16 @@
 //! `ContactIndex/get` (docs/contacts.md section 5.7): the letters of the
 //! jump bar, each with the query position of its first card.
+//!
+//! In a personal or shared account the filter is the selection of books
+//! (`inAddressBook`, alone or OR-ed), as the People list asks for it; the
+//! store keeps a letter index per book. In the directory account any query
+//! filter works.
 
 use crate::contact_card::{Cond, card_filter, directory_plan, parse_filter};
 use crate::directory::{self, Plan};
+use crate::ids;
 use crate::request::{Args, ContactsAccount, Ctx, MethodError, MethodResult};
-use crate::rp_contacts::{Query, SortBy, letters_of};
+use rp_contacts::{CardQuery, Query, SortBy};
 use serde_json::{Value, json};
 
 fn sort_of(args: &Args) -> Result<SortBy, MethodError> {
@@ -19,14 +25,59 @@ fn sort_of(args: &Args) -> Result<SortBy, MethodError> {
     }
 }
 
+/// First letters of sorted keys with the position of the first of each;
+/// digits and symbols as `#`.
+fn letters_of(keys: impl Iterator<Item = String>) -> Vec<(String, u64)> {
+    let mut out: Vec<(String, u64)> = Vec::new();
+    for (position, key) in keys.enumerate() {
+        let letter = match key.chars().next() {
+            Some(c) if c.is_alphabetic() => c.to_uppercase().collect::<String>(),
+            _ => "#".to_owned(),
+        };
+        if out.last().is_none_or(|(l, _)| *l != letter) {
+            out.push((letter, position as u64));
+        }
+    }
+    out
+}
+
 /// `(letter, position)` pairs with the count of each, up to `total`.
 fn with_counts(letters: Vec<(String, u64)>, total: u64) -> Vec<Value> {
     let mut out = Vec::with_capacity(letters.len());
     for (i, (letter, position)) in letters.iter().enumerate() {
         let next = letters.get(i + 1).map_or(total, |(_, p)| *p);
-        out.push(json!({ "letter": letter, "position": position, "count": next - position }));
+        out.push(json!({ "letter": letter, "position": position, "count": next.saturating_sub(*position) }));
     }
     out
+}
+
+/// The books a filter selects: `None` for every book, `Err` for a filter
+/// that is not a selection of books.
+fn books_of(cond: &Cond) -> Result<Option<Vec<i64>>, MethodError> {
+    let unsupported = || {
+        MethodError::new(
+            "unsupportedFilter",
+            "ContactIndex/get takes inAddressBook conditions, alone or OR-ed",
+        )
+    };
+    match cond {
+        Cond::All => Ok(None),
+        Cond::Leaf("inAddressBook", id) => {
+            Ok(Some(ids::parse_address_book(id).into_iter().collect()))
+        }
+        Cond::Or(parts) => {
+            let mut books = Vec::new();
+            for part in parts {
+                match books_of(part)? {
+                    Some(list) => books.extend(list),
+                    None => return Ok(None),
+                }
+            }
+            Ok(Some(books))
+        }
+        Cond::And(parts) if parts.len() == 1 => books_of(&parts[0]),
+        _ => Err(unsupported()),
+    }
 }
 
 pub(crate) async fn get(ctx: &Ctx<'_>, args: &Args) -> MethodResult {
@@ -52,36 +103,40 @@ pub(crate) async fn get(ctx: &Ctx<'_>, args: &Args) -> MethodResult {
                     let page = dir
                         .search(&view, &query, crate::contact_card::MAX_DIRECTORY_RESULTS)
                         .await?;
-                    let keys = page.entries.iter().map(|e| {
-                        let name = match sort {
-                            SortBy::Given => format!(
-                                "{} {}",
-                                e.given_name.as_deref().unwrap_or(""),
-                                e.surname.as_deref().unwrap_or("")
-                            ),
-                            SortBy::Surname => format!(
-                                "{} {}",
-                                e.surname.as_deref().unwrap_or(""),
-                                e.given_name.as_deref().unwrap_or("")
-                            ),
-                        };
-                        let name = name.trim().to_owned();
-                        rp_vcard::fold(if name.is_empty() {
-                            &e.display_name
-                        } else {
-                            &name
-                        })
+                    let keys = page.entries.iter().map(|e| match sort {
+                        SortBy::Surname => e.sort_surname.clone(),
+                        _ => e.sort_given.clone(),
                     });
-                    let letters = letters_of(keys);
-                    (letters, page.entries.len() as u64)
+                    (letters_of(keys), page.entries.len() as u64)
                 }
             }
         }
         ContactsAccount::Own(owner) | ContactsAccount::Shared(owner) => {
-            let filter = card_filter(&if cond == Cond::All { Cond::All } else { cond });
-            ctx.contacts()
-                .letters(&ctx.contacts_actor(), owner.id, &filter, sort)
-                .await?
+            let contacts = ctx.contacts();
+            let actor = ctx.contacts_actor();
+            let books = match books_of(&cond)? {
+                Some(books) => books,
+                None => contacts
+                    .books_of(&actor, owner.id)
+                    .await?
+                    .iter()
+                    .map(|b| b.id)
+                    .collect(),
+            };
+            let letters = contacts.letters(&actor, owner.id, &books, sort).await?;
+            let page = contacts
+                .query(
+                    &actor,
+                    owner.id,
+                    &CardQuery {
+                        filter: card_filter(&cond),
+                        limit: 1,
+                        calculate_total: true,
+                        ..CardQuery::default()
+                    },
+                )
+                .await?;
+            (letters, page.total.unwrap_or_default())
         }
     };
     Ok(json!({
@@ -89,4 +144,24 @@ pub(crate) async fn get(ctx: &Ctx<'_>, args: &Args) -> MethodResult {
         "total": total,
         "letters": with_counts(letters, total),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn letters_group_symbols_and_count_up_to_the_total() {
+        let keys = ["1st", "ana", "angel", "bea", "zoe"].map(str::to_owned);
+        let letters = letters_of(keys.into_iter());
+        assert_eq!(
+            with_counts(letters, 5),
+            [
+                json!({ "letter": "#", "position": 0, "count": 1 }),
+                json!({ "letter": "A", "position": 1, "count": 2 }),
+                json!({ "letter": "B", "position": 3, "count": 1 }),
+                json!({ "letter": "Z", "position": 4, "count": 1 }),
+            ]
+        );
+    }
 }

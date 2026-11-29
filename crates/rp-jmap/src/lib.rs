@@ -32,12 +32,6 @@ mod recipient;
 mod request;
 mod submission;
 
-/// The contacts domain. Until package A's `rp-contacts` lands this is an
-/// in-memory double with the same API (docs/contacts.md section 9.2).
-#[doc(hidden)]
-#[path = "contacts_double/mod.rs"]
-pub mod rp_contacts;
-
 use request::{Args, Ctx, MethodError, MethodResult, Request, Using, resolve_references};
 use rp_calendar::Calendars;
 use rp_core::BlobHash;

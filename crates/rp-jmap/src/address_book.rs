@@ -7,7 +7,7 @@ use crate::request::{
     Args, ContactsAccount, Ctx, MethodError, MethodResult, check_if_in_state, into_map,
     null_if_empty, opt_bool, opt_ids, opt_object, properties, select, set_error,
 };
-use crate::rp_contacts::{
+use rp_contacts::{
     Access, BookChange, BookView, Contacts, ContactsError, NewBook, Refusal, ShareAccess,
 };
 use rp_core::AccountId;
@@ -103,14 +103,15 @@ pub(crate) fn set_failure(error: ContactsError, property: &str) -> Result<Value,
     })
 }
 
-/// The state of one kind in a personal or shared account.
+/// The state of one kind in a personal or shared account: the account's
+/// change-log state of that kind, as for calendars.
 pub(crate) async fn state_of(
-    _mail: &Mail,
-    contacts: &Contacts,
+    mail: &Mail,
+    _contacts: &Contacts,
     owner: AccountId,
     kind: &'static str,
 ) -> Result<String, MethodError> {
-    Ok(contacts.state(owner, kind).await?.to_string())
+    Ok(mail.state(owner, kind).await?.to_string())
 }
 
 /// The state of books (`KIND_BOOK`) or cards (`KIND_CARD`) of an account;
