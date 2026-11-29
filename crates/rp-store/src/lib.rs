@@ -22,9 +22,9 @@ pub use calendar::CalendarStore;
 pub use compose::{IdentityRecord, NewSubmission, NewUpload, Submission, Upload};
 pub use sieve::SieveStore;
 pub use trace::{
-    NewTrace, TRACE_BOUNCED, TRACE_DEFERRED, TRACE_DELIVERED, TRACE_INBOUND, TRACE_JUNK,
-    TRACE_OUTBOUND, TRACE_QUEUED, TRACE_REJECTED, Trace, TraceEvent, TracePage, TraceQuery,
-    TraceRcpt, TraceSummary, TraceUpdate, TraceWrite, outbound_status,
+    NewTrace, TRACE_BOUNCED, TRACE_DEFERRED, TRACE_DELIVERED, TRACE_DISCARDED, TRACE_INBOUND,
+    TRACE_JUNK, TRACE_OUTBOUND, TRACE_QUEUED, TRACE_REJECTED, Trace, TraceEvent, TracePage,
+    TraceQuery, TraceRcpt, TraceSummary, TraceUpdate, TraceWrite, outbound_status,
 };
 
 use async_trait::async_trait;

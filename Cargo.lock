@@ -2232,6 +2232,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.4.3",
+ "jiff",
  "rp-antispam",
  "rp-blob",
  "rp-bus",
@@ -2239,6 +2240,7 @@ dependencies = [
  "rp-identity",
  "rp-mailauth",
  "rp-mime",
+ "rp-sieve",
  "rp-store",
  "rp-store-postgres",
  "serde",

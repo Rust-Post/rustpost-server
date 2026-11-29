@@ -168,14 +168,28 @@ async fn accepted_mail_is_traced_with_its_verdict() {
                 json!({ "action": "accept", "score": 1.0 })
             ),
             (
+                "sieve".into(),
+                "ana@example.org".into(),
+                json!({ "recipient": "ana@example.org", "script": null, "result": "skipped",
+                    "mailboxes": [{ "path": "INBOX", "role": "inbox" }], "notes": [],
+                    "error": null, "steps": 0 })
+            ),
+            (
                 "delivered".into(),
                 "ana@example.org".into(),
-                json!({ "mailbox": "inbox" })
+                json!({ "mailbox": "inbox", "path": "INBOX" })
+            ),
+            (
+                "sieve".into(),
+                "luis@example.org".into(),
+                json!({ "recipient": "luis@example.org", "script": null, "result": "skipped",
+                    "mailboxes": [{ "path": "INBOX", "role": "inbox" }], "notes": [],
+                    "error": null, "steps": 0 })
             ),
             (
                 "delivered".into(),
                 "luis@example.org".into(),
-                json!({ "mailbox": "inbox" })
+                json!({ "mailbox": "inbox", "path": "INBOX" })
             ),
         ]
     );
@@ -219,12 +233,13 @@ async fn junk_and_refused_mail_are_traced() {
             { "name": "HELO_IP", "score": 2.0 },
         ])
     );
+    assert_eq!(events(junk)[2].0, "sieve");
     assert_eq!(
-        events(junk)[2],
+        events(junk)[3],
         (
             "delivered".into(),
             "ana@example.org".into(),
-            json!({ "mailbox": "junk" })
+            json!({ "mailbox": "junk", "path": "Junk" })
         )
     );
 
