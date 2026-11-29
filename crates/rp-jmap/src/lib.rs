@@ -7,10 +7,17 @@
 //! `ids.rs`. `state` strings are the account's change sequence, so they
 //! move whenever mail changes.
 
+mod address_book;
 mod body;
 mod calendar;
 mod calendar_event;
 mod compose;
+mod contact_card;
+mod contact_group;
+mod contact_import;
+mod contact_index;
+mod contact_key;
+mod directory;
 mod email;
 mod freebusy;
 mod identity;
@@ -21,8 +28,15 @@ mod jscontact;
 mod mailbox;
 mod participant_identity;
 mod principal;
+mod recipient;
 mod request;
 mod submission;
+
+/// The contacts domain. Until package A's `rp-contacts` lands this is an
+/// in-memory double with the same API (docs/contacts.md section 9.2).
+#[doc(hidden)]
+#[path = "contacts_double/mod.rs"]
+pub mod rp_contacts;
 
 use request::{Args, Ctx, MethodError, MethodResult, Request, Using, resolve_references};
 use rp_calendar::Calendars;
@@ -45,6 +59,16 @@ pub const RUSTPOST_CALENDARS: &str = "https://rustpost.org/ns/jmap/calendars";
 /// contacts methods (docs/contacts.md section 5).
 pub const CONTACTS: &str = "urn:ietf:params:jmap:contacts";
 pub const RUSTPOST_CONTACTS: &str = "https://rustpost.org/ns/jmap/contacts";
+/// RFC 9670: the principal a shared account belongs to.
+pub const PRINCIPALS_OWNER: &str = "urn:ietf:params:jmap:principals:owner";
+
+/// The optional domains next to mail: what is enabled decides which
+/// capabilities, accounts and methods exist.
+#[derive(Clone, Copy, Default)]
+pub struct Domains<'a> {
+    pub calendars: Option<&'a Calendars>,
+    pub contacts: Option<&'a rp_contacts::Contacts>,
+}
 
 /// Limits announced in the session. The HTTP layer enforces the request
 /// size and concurrency ones; this crate enforces the others.
@@ -152,24 +176,45 @@ fn calendar_capability(may_create: bool) -> Value {
     })
 }
 
-/// The session's `state`: `1-<n>` with calendars, where `n` moves when a
-/// calendar is shared with the user or a share ends.
-async fn session_state(mail: &Mail, calendars: Option<&Calendars>, account: &Account) -> String {
-    match calendars {
-        Some(_) => {
-            let shares = mail
-                .state(account.id, calendar::KIND_SHARE)
-                .await
-                .unwrap_or_default();
-            format!("{SESSION_STATE}-{shares}")
+/// The session's `state`: `1-<c>` with calendars, where `c` moves when a
+/// calendar is shared with the user or a share ends; with contacts
+/// `1-<c>-<a>`, where `a` does the same for address books.
+async fn session_state(mail: &Mail, domains: Domains<'_>, account: &Account) -> String {
+    let calendar_shares = || async {
+        mail.state(account.id, calendar::KIND_SHARE)
+            .await
+            .unwrap_or_default()
+    };
+    match (domains.calendars, domains.contacts) {
+        (_, Some(contacts)) => {
+            let books =
+                address_book::state_of(mail, contacts, account.id, address_book::KIND_SHARE)
+                    .await
+                    .unwrap_or_default();
+            format!("{SESSION_STATE}-{}-{books}", calendar_shares().await)
         }
-        None => SESSION_STATE.to_owned(),
+        (Some(_), None) => format!("{SESSION_STATE}-{}", calendar_shares().await),
+        (None, None) => SESSION_STATE.to_owned(),
     }
 }
 
 /// The JMAP Session resource, with the calendar capabilities and shared
 /// accounts when `calendars` is given.
 pub async fn session_with(mail: &Mail, calendars: Option<&Calendars>, account: &Account) -> Value {
+    let domains = Domains {
+        calendars,
+        contacts: None,
+    };
+    session_in(mail, domains, account).await
+}
+
+/// The contacts capability of one account (section 5.1).
+fn contacts_capability(may_create: bool) -> Value {
+    json!({ "maxAddressBooksPerCard": 1, "mayCreateAddressBook": may_create })
+}
+
+/// The JMAP Session resource with whatever `domains` are enabled.
+pub async fn session_in(mail: &Mail, domains: Domains<'_>, account: &Account) -> Value {
     let id = account.id.to_string();
     let mut session = json!({
         "capabilities": {
@@ -215,37 +260,116 @@ pub async fn session_with(mail: &Mail, calendars: Option<&Calendars>, account: &
         "downloadUrl": "/jmap/download/{accountId}/{blobId}/{name}?type={type}",
         "uploadUrl": "/jmap/upload/{accountId}/",
         "eventSourceUrl": "/jmap/eventsource?types={types}&closeafter={closeafter}&ping={ping}",
-        "state": session_state(mail, calendars, account).await,
+        "state": session_state(mail, domains, account).await,
     });
-    let Some(calendars) = calendars else {
+    if domains.calendars.is_none() && domains.contacts.is_none() {
         return session;
-    };
-    session["capabilities"][CALENDARS] = json!({});
-    session["capabilities"][PRINCIPALS] = json!({});
-    session["capabilities"][RUSTPOST_CALENDARS] = json!({});
-    let own = &mut session["accounts"][&id]["accountCapabilities"];
-    own[CALENDARS] = calendar_capability(true);
-    own[PRINCIPALS] = json!({ "currentUserPrincipalId": ids::principal(account.id) });
-    own[RUSTPOST_CALENDARS] = json!({
-        "maxFreeBusyDuration": "P62D",
-        "maxFreeBusyAddresses": 50,
-        "davUrl": "/dav/",
-    });
-    for capability in [CALENDARS, PRINCIPALS, RUSTPOST_CALENDARS] {
-        session["primaryAccounts"][capability] = json!(&id);
     }
-    let actor = rp_calendar::Actor { account };
-    for sharer in calendars.sharers(&actor).await.unwrap_or_default() {
-        let views = calendars
-            .calendars_of(&actor, sharer.id)
-            .await
-            .unwrap_or_default();
-        let read_only = views.iter().all(|v| v.access == rp_calendar::Access::Read);
-        session["accounts"][sharer.id.to_string()] = json!({
-            "name": sharer.login,
+    session["capabilities"][PRINCIPALS] = json!({});
+    session["primaryAccounts"][PRINCIPALS] = json!(&id);
+    session["accounts"][&id]["accountCapabilities"][PRINCIPALS] =
+        json!({ "currentUserPrincipalId": ids::principal(account.id) });
+    // Every user who shares a calendar or an address book with this one.
+    struct Sharer {
+        account: Account,
+        calendars: bool,
+        books: bool,
+        read_only: bool,
+    }
+    let mut sharers: Vec<Sharer> = Vec::new();
+    if let Some(calendars) = domains.calendars {
+        session["capabilities"][CALENDARS] = json!({});
+        session["capabilities"][RUSTPOST_CALENDARS] = json!({});
+        let own = &mut session["accounts"][&id]["accountCapabilities"];
+        own[CALENDARS] = calendar_capability(true);
+        own[RUSTPOST_CALENDARS] = json!({
+            "maxFreeBusyDuration": "P62D",
+            "maxFreeBusyAddresses": 50,
+            "davUrl": "/dav/",
+        });
+        for capability in [CALENDARS, RUSTPOST_CALENDARS] {
+            session["primaryAccounts"][capability] = json!(&id);
+        }
+        let actor = rp_calendar::Actor { account };
+        for sharer in calendars.sharers(&actor).await.unwrap_or_default() {
+            let views = calendars
+                .calendars_of(&actor, sharer.id)
+                .await
+                .unwrap_or_default();
+            let read_only = views.iter().all(|v| v.access == rp_calendar::Access::Read);
+            sharers.push(Sharer {
+                account: sharer,
+                calendars: true,
+                books: false,
+                read_only,
+            });
+        }
+    }
+    if let Some(contacts) = domains.contacts {
+        session["capabilities"][CONTACTS] = json!({});
+        session["capabilities"][RUSTPOST_CONTACTS] = json!({});
+        let directory = ids::directory_account(account.org_id);
+        let own = &mut session["accounts"][&id]["accountCapabilities"];
+        own[CONTACTS] = contacts_capability(true);
+        own[RUSTPOST_CONTACTS] = json!({
+            "directoryAccountId": &directory,
+            "maxPhotoSize": jscontact::MAX_PHOTO,
+            "maxImportSize": rp_contacts::MAX_IMPORT_SIZE,
+            "maxImportCards": rp_contacts::MAX_IMPORT_CARDS,
+            "maxSuggestions": recipient::MAX_SUGGESTIONS,
+            "maxKeyAddresses": rp_contacts::MAX_KEY_ADDRESSES,
+            "davUrl": "/dav/",
+        });
+        for capability in [CONTACTS, RUSTPOST_CONTACTS] {
+            session["primaryAccounts"][capability] = json!(&id);
+        }
+        let actor = rp_contacts::Actor { account };
+        for sharer in contacts.sharers(&actor).await.unwrap_or_default() {
+            let books = contacts
+                .books_of(&actor, sharer.id)
+                .await
+                .unwrap_or_default();
+            let read_only = books.iter().all(|b| b.access == rp_contacts::Access::Read);
+            match sharers.iter_mut().find(|s| s.account.id == sharer.id) {
+                Some(known) => {
+                    known.books = true;
+                    known.read_only &= read_only;
+                }
+                None => sharers.push(Sharer {
+                    account: sharer,
+                    calendars: false,
+                    books: true,
+                    read_only,
+                }),
+            }
+        }
+        session["accounts"][&directory] = json!({
+            "name": "Directory",
             "isPersonal": false,
-            "isReadOnly": read_only,
-            "accountCapabilities": { CALENDARS: calendar_capability(false) },
+            "isReadOnly": true,
+            "accountCapabilities": { CONTACTS: contacts_capability(false) },
+        });
+    }
+    for sharer in sharers {
+        let mut capabilities = serde_json::Map::new();
+        if sharer.calendars {
+            capabilities.insert(CALENDARS.into(), calendar_capability(false));
+        }
+        if sharer.books {
+            capabilities.insert(CONTACTS.into(), contacts_capability(false));
+        }
+        capabilities.insert(
+            PRINCIPALS_OWNER.into(),
+            json!({
+                "accountIdForPrincipal": sharer.account.id.to_string(),
+                "principalId": ids::principal(sharer.account.id),
+            }),
+        );
+        session["accounts"][sharer.account.id.to_string()] = json!({
+            "name": sharer.account.login,
+            "isPersonal": false,
+            "isReadOnly": sharer.read_only,
+            "accountCapabilities": capabilities,
         });
     }
     session
@@ -264,7 +388,29 @@ pub async fn api_with(
     account: &Account,
     request: Value,
 ) -> Result<Value, RequestError> {
+    let domains = Domains {
+        calendars,
+        contacts: None,
+    };
+    api_in(mail, domains, account, request).await
+}
+
+/// Handles one JMAP API request body with whatever `domains` are enabled.
+pub async fn api_in(
+    mail: &Mail,
+    domains: Domains<'_>,
+    account: &Account,
+    request: Value,
+) -> Result<Value, RequestError> {
+    let calendars = domains.calendars;
     let request = Request::parse(request)?;
+    let book_sharers = match domains.contacts {
+        Some(contacts) => contacts
+            .sharers(&rp_contacts::Actor { account })
+            .await
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
     let shared = match calendars {
         Some(calendars) => calendars
             .sharers(&rp_calendar::Actor { account })
@@ -282,6 +428,8 @@ pub async fn api_with(
         account,
         calendars,
         shared,
+        contacts: domains.contacts,
+        book_sharers,
         created: std::sync::Mutex::new(created),
     };
     let using = request.using;
@@ -300,7 +448,7 @@ pub async fn api_with(
     }
     let mut response = json!({
         "methodResponses": responses,
-        "sessionState": session_state(mail, calendars, account).await,
+        "sessionState": session_state(mail, domains, account).await,
     });
     // RFC 8620 §3.4: only when the request sent the map, which then also
     // holds whatever this request created.
@@ -356,6 +504,9 @@ async fn dispatch(
     if let Some(answer) = dispatch_calendar(ctx, using, name, &args).await {
         return one(answer);
     }
+    if let Some(answer) = dispatch_contacts(ctx, using, name, &args).await {
+        return one(answer);
+    }
     if !using.mail {
         return one(Err(unknown_method(name)));
     }
@@ -387,7 +538,17 @@ async fn dispatch_calendar(
         "Calendar" | "CalendarEvent" | "ParticipantIdentity" | "CalendarEventNotification" => {
             (using.calendars, true)
         }
-        "Principal" => (using.principals, true),
+        "Principal" => {
+            let enabled = ctx.calendars.is_some() || ctx.contacts.is_some();
+            if !using.principals || !enabled {
+                return Some(Err(unknown_method(name)));
+            }
+            return Some(match name {
+                "Principal/get" => principal::get(ctx, args).await,
+                "Principal/query" => principal::query(ctx, args).await,
+                _ => Err(unknown_method(name)),
+            });
+        }
         "FreeBusy" | "CalendarInvite" => (using.rustpost_calendars, true),
         _ => (false, false),
     };
@@ -413,11 +574,70 @@ async fn dispatch_calendar(
         }
         "ParticipantIdentity/get" => participant_identity::get(ctx, args).await,
         "ParticipantIdentity/set" => participant_identity::set(ctx, args).await,
-        "Principal/get" => principal::get(ctx, args).await,
-        "Principal/query" => principal::query(ctx, args).await,
         "FreeBusy/get" => freebusy::get(ctx, args).await,
         "CalendarInvite/get" => invite::get(ctx, args).await,
         "CalendarInvite/act" => invite::act(ctx, args).await,
+        _ => Err(unknown_method(name)),
+    })
+}
+
+/// The contacts methods (docs/contacts.md section 5), or `None` for any
+/// other method.
+async fn dispatch_contacts(
+    ctx: &Ctx<'_>,
+    using: Using,
+    name: &str,
+    args: &Args,
+) -> Option<MethodResult> {
+    let rustpost = matches!(
+        name,
+        "Recipient/suggest"
+            | "Recipient/forget"
+            | "ContactGroup/expand"
+            | "ContactCard/import"
+            | "ContactIndex/get"
+            | "ContactKey/get"
+    );
+    let family = matches!(
+        name.split('/').next().unwrap_or(""),
+        "AddressBook"
+            | "ContactCard"
+            | "Recipient"
+            | "ContactGroup"
+            | "ContactIndex"
+            | "ContactKey"
+    );
+    if !family {
+        return None;
+    }
+    let needed = if rustpost {
+        using.rustpost_contacts
+    } else {
+        using.contacts
+    };
+    if !needed || ctx.contacts.is_none() {
+        return Some(Err(unknown_method(name)));
+    }
+    Some(match name {
+        "AddressBook/get" => address_book::get(ctx, args).await,
+        "AddressBook/set" => address_book::set(ctx, args).await,
+        "ContactCard/get" => contact_card::get(ctx, args).await,
+        "ContactCard/query" => contact_card::query(ctx, args).await,
+        "ContactCard/set" => contact_card::set(ctx, args).await,
+        "AddressBook/changes" | "ContactCard/changes" | "ContactCard/queryChanges" => {
+            ctx.contacts_account(args, true).and_then(|_| {
+                Err(MethodError::new(
+                    "cannotCalculateChanges",
+                    "changes are not tracked in v1: refetch and compare states",
+                ))
+            })
+        }
+        "Recipient/suggest" => recipient::suggest(ctx, args).await,
+        "Recipient/forget" => recipient::forget(ctx, args).await,
+        "ContactGroup/expand" => contact_group::expand(ctx, args).await,
+        "ContactCard/import" => contact_import::import(ctx, args).await,
+        "ContactIndex/get" => contact_index::get(ctx, args).await,
+        "ContactKey/get" => contact_key::get(ctx, args).await,
         _ => Err(unknown_method(name)),
     })
 }
@@ -437,6 +657,71 @@ pub async fn download(
     blob_id: &str,
 ) -> Result<Option<Download>, RequestError> {
     blob(mail, account, blob_id).await.map_err(server_fail)
+}
+
+/// Returns a blob named by the download URL's `account_id` and `blob_id`
+/// for the signed-in `account`: its own blobs, and the contacts blobs of
+/// shared and directory accounts (docs/contacts.md section 5.8). `None` is
+/// not found, which is also the answer for accounts the user cannot see.
+pub async fn download_in(
+    mail: &Mail,
+    domains: Domains<'_>,
+    account: &Account,
+    account_id: &str,
+    blob_id: &str,
+) -> Result<Option<Download>, RequestError> {
+    if let Some(contacts) = domains.contacts
+        && let Some(contact_blob) = ids::parse_contact_blob(blob_id)
+    {
+        return contact_card::download(mail, contacts, account, account_id, contact_blob)
+            .await
+            .map_err(|error| {
+                tracing::error!(%error, "jmap contacts download failed");
+                RequestError {
+                    status: 500,
+                    kind: SERVER_FAIL,
+                    detail: "internal server error".into(),
+                }
+            });
+    }
+    if account_id != account.id.to_string() {
+        return Ok(None);
+    }
+    download(mail, account, blob_id).await
+}
+
+/// Whether `account` may upload into `account_id`: its own, or a shared
+/// account with an address book it may write (section 5.8). Uploads are
+/// always recorded for the user who sent them.
+pub async fn may_upload(domains: Domains<'_>, account: &Account, account_id: &str) -> bool {
+    if account_id == account.id.to_string() {
+        return true;
+    }
+    let Some(contacts) = domains.contacts else {
+        return false;
+    };
+    let Ok(owner) = account_id.parse::<rp_core::AccountId>() else {
+        return false;
+    };
+    contacts
+        .books_of(&rp_contacts::Actor { account }, owner)
+        .await
+        .map(|books| books.iter().any(|b| b.access.can_write()))
+        .unwrap_or(false)
+}
+
+/// [`upload`], answering with the account the client uploaded into.
+pub async fn upload_in(
+    mail: &Mail,
+    account: &Account,
+    account_id: &str,
+    hash: BlobHash,
+    content_type: &str,
+    size: u64,
+) -> Result<Value, RequestError> {
+    let mut answer = upload(mail, account, hash, content_type, size).await?;
+    answer["accountId"] = json!(account_id);
+    Ok(answer)
 }
 
 /// Records bytes the HTTP layer streamed into
@@ -526,5 +811,7 @@ fn is_token(value: &str) -> bool {
 mod calendar_tests;
 #[cfg(test)]
 mod compose_tests;
+#[cfg(test)]
+mod contacts_tests;
 #[cfg(test)]
 mod tests;
