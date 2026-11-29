@@ -42,6 +42,8 @@ office) are designed in [docs/sieve.md](docs/sieve.md).
 OpenPGP and S/MIME in the webmail are designed in [docs/crypto.md](docs/crypto.md).
 The full design and roadmap are in [docs/plan.md](docs/plan.md).
 Contacts and the global address list are designed in [docs/contacts.md](docs/contacts.md).
+Mail clients configure themselves through Autodiscover and Mozilla autoconfig
+([docs/autoconfig.md](docs/autoconfig.md)).
 
 Changed: SQLite support was removed; PostgreSQL is the only database.
 
