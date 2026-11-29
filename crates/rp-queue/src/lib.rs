@@ -24,6 +24,7 @@ pub use tls::{OpportunisticForAll, TlsPolicy, TlsPolicySource, default_roots};
 
 use client::{Attempt, Security};
 use rp_core::{domain_of, normalize_address};
+use rp_mail::sieve::{Inbound, InboundSource};
 use rp_mail::trace::{AttemptResult, AttemptTrace};
 use rp_mail::{DeliveryEvent, DeliveryResult, DeliveryUpdate, Mail, QueuedMessage, QueuedRcpt};
 use rustls::RootCertStore;
@@ -512,7 +513,17 @@ impl Queue {
             unique: &unique,
         }
         .build();
-        self.mail.deliver(&account, Arc::new(report)).await?;
+        // Filters run on bounces too (users file them), but nothing
+        // replies to or redirects them: the sender is null.
+        let inbound = Inbound {
+            raw: Arc::new(report),
+            envelope_from: "",
+            rcpt: &normalize_address(&message.mail_from),
+            source: InboundSource::Dsn,
+            verdict: None,
+            trace: None,
+        };
+        self.mail.deliver_inbound(&account, &inbound).await?;
         let what = match kind {
             dsn::Kind::Failure => "failure",
             dsn::Kind::Delay => "delay",
@@ -559,16 +570,18 @@ impl Queue {
                 Ok(Some(account)) if delivered.contains(&account.id) => {
                     Outcome::local(Class::Success, "2.0.0", "delivered to mailbox")
                 }
-                Ok(Some(account)) => match self.mail.deliver(&account, copy.clone()).await {
-                    Ok(_) => {
-                        delivered.push(account.id);
-                        Outcome::local(Class::Success, "2.0.0", "delivered to mailbox")
+                Ok(Some(account)) => {
+                    match self.deliver_filtered(message, rcpt, &account, &copy).await {
+                        Ok(outcome) => {
+                            delivered.push(account.id);
+                            outcome
+                        }
+                        Err(error) => {
+                            tracing::error!(%error, %rcpt, "local delivery failed");
+                            Outcome::temporary("4.3.0", "local delivery failed")
+                        }
                     }
-                    Err(error) => {
-                        tracing::error!(%error, %rcpt, "local delivery failed");
-                        Outcome::temporary("4.3.0", "local delivery failed")
-                    }
-                },
+                }
                 Ok(None) => Outcome::permanent("5.1.1", "no such user here"),
                 Err(error) => {
                     tracing::error!(%error, %rcpt, "recipient lookup failed");
@@ -578,6 +591,37 @@ impl Queue {
             outcomes.push(outcome);
         }
         outcomes
+    }
+
+    /// One local recipient through its filters (docs/sieve.md 3.3). A
+    /// refusal fails the recipient for good, so the DSN logic tells the
+    /// (local, authenticated) sender.
+    async fn deliver_filtered(
+        &self,
+        message: &QueuedMessage,
+        rcpt: &str,
+        account: &rp_mail::Account,
+        copy: &Arc<Vec<u8>>,
+    ) -> rp_mail::Result<Outcome> {
+        let rcpt = normalize_address(rcpt);
+        let inbound = Inbound {
+            raw: copy.clone(),
+            envelope_from: &message.mail_from,
+            rcpt: &rcpt,
+            source: InboundSource::Local,
+            verdict: None,
+            trace: Some(message.id.clone()),
+        };
+        let outcome = self.mail.deliver_inbound(account, &inbound).await?;
+        Ok(match outcome.rejected {
+            Some(reject) => Outcome::local(Class::Permanent, "5.7.1", &reject.smtp_text()),
+            None if outcome.discarded => Outcome::local(
+                Class::Success,
+                "2.0.0",
+                "discarded by the recipient's filter",
+            ),
+            None => Outcome::local(Class::Success, "2.0.0", "delivered to mailbox"),
+        })
     }
 
     fn smarthost_for(&self, sender_domain: &str) -> Option<&Smarthost> {

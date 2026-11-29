@@ -216,6 +216,9 @@ pub struct NewDelivery {
     pub redirect: Option<NewQueuedMessage>,
     /// How many redirect targets `redirect` carries.
     pub redirect_count: u32,
+    /// Stored instead when the daily cap stops the redirect and nothing
+    /// else would keep the message (docs/sieve.md 3.5: it is kept).
+    pub redirect_fallback: Option<NewEmail>,
     pub max_redirects_per_day: u32,
     /// The automatic reply and its claim, counted against the daily cap.
     pub reply: Option<(NewQueuedMessage, ReplyClaim)>,
@@ -239,7 +242,8 @@ pub enum ReplyWritten {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeliveryWritten {
-    /// One per email of [`NewDelivery::emails`], in order.
+    /// One per email of [`NewDelivery::emails`], in order, then the
+    /// redirect fallback if it was stored.
     pub delivered: Vec<Delivered>,
     /// `false` when a redirect was asked for and the daily cap stopped it.
     pub redirect_queued: bool,
@@ -300,8 +304,9 @@ pub struct RunProgress {
 #[async_trait]
 pub trait SieveStore: Send + Sync + 'static {
     // --- scripts -----------------------------------------------------------
-    /// Oldest first.
-    async fn sieve_scripts(&self, account: AccountId) -> SieveResult<Vec<ScriptMetaRecord>>;
+    /// Oldest first, with their content (scripts are small, and whether
+    /// one is generated depends on it).
+    async fn sieve_scripts(&self, account: AccountId) -> SieveResult<Vec<ScriptRecord>>;
     async fn sieve_script(
         &self,
         account: AccountId,

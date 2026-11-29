@@ -16,8 +16,9 @@
 use crate::{Mail, Result, unix_now};
 use rp_core::{OrgId, normalize_address};
 use rp_store::{
-    NewTrace, Store, TRACE_BOUNCED, TRACE_DEFERRED, TRACE_DELIVERED, TRACE_INBOUND, TRACE_JUNK,
-    TRACE_OUTBOUND, TRACE_QUEUED, TRACE_REJECTED, TraceEvent, TraceRcpt, TraceUpdate, TraceWrite,
+    NewTrace, Store, TRACE_BOUNCED, TRACE_DEFERRED, TRACE_DELIVERED, TRACE_DISCARDED,
+    TRACE_INBOUND, TRACE_JUNK, TRACE_OUTBOUND, TRACE_QUEUED, TRACE_REJECTED, TraceEvent, TraceRcpt,
+    TraceUpdate, TraceWrite,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -172,7 +173,8 @@ pub enum InboundOutcome {
         delivered: usize,
         reply: String,
     },
-    /// Refused after DATA. `reason` is `spam` or `dmarc`.
+    /// Refused after DATA. `reason` is `spam`, `dmarc`, `blocked`,
+    /// `dnsbl`, or `sieve` when every recipient's filter refused it.
     Rejected { reason: &'static str, reply: String },
 }
 
@@ -189,6 +191,64 @@ pub struct InboundTrace<'a> {
     pub raw: &'a [u8],
     pub verdict: Option<TraceVerdict>,
     pub outcome: InboundOutcome,
+    /// What each recipient's filter did, in recipient order; empty when
+    /// the message never reached the filters.
+    pub filters: Vec<crate::sieve::FilterTrace>,
+}
+
+/// The events of section 3.9 of docs/sieve.md for one recipient's filter.
+pub(crate) fn filter_events(trace: &crate::sieve::FilterTrace, at: i64) -> Vec<TraceEvent> {
+    let rcpt = cut(&trace.recipient, 320);
+    let mailboxes: Vec<serde_json::Value> = trace
+        .mailboxes
+        .iter()
+        .map(|(path, role)| json!({ "path": path, "role": role }))
+        .collect();
+    let mut events = vec![event(
+        at,
+        "sieve",
+        &rcpt,
+        json!({
+            "recipient": rcpt,
+            "script": trace.script,
+            "result": trace.result,
+            "mailboxes": mailboxes,
+            "notes": trace.notes,
+            "error": trace.error,
+            "steps": trace.steps,
+        }),
+    )];
+    if let Some((to, queue_id)) = &trace.redirected {
+        events.push(event(
+            at,
+            "redirected",
+            &rcpt,
+            json!({ "recipient": rcpt, "to": to, "queueId": queue_id }),
+        ));
+    }
+    if let Some(reply) = &trace.autoreply {
+        events.push(event(
+            at,
+            "autoreply",
+            &rcpt,
+            json!({ "recipient": rcpt, "source": reply.source, "to": reply.to,
+                "sent": reply.sent, "reason": reply.reason, "queueId": reply.queue_id }),
+        ));
+    }
+    if let Some((notice, to)) = &trace.notice {
+        events.push(event(
+            at,
+            "dsn",
+            &rcpt,
+            json!({ "notice": notice, "to": to }),
+        ));
+    }
+    events
+}
+
+/// A mailbox role as the `delivered` event names it.
+fn role_name(role: &Option<String>) -> &str {
+    role.as_deref().unwrap_or("other")
 }
 
 /// Where a submitted message came from.
@@ -206,6 +266,26 @@ impl SubmitOrigin {
     pub fn web() -> Self {
         Self {
             source: "web",
+            client: None,
+            tls: true,
+        }
+    }
+
+    /// A copy a mail filter redirected, or its refusal notice
+    /// (docs/sieve.md 3.5, 3.7).
+    pub fn filter() -> Self {
+        Self {
+            source: "filter",
+            client: None,
+            tls: true,
+        }
+    }
+
+    /// An automatic reply: out of office or a script's `vacation`. Its
+    /// envelope sender is null.
+    pub fn auto_reply() -> Self {
+        Self {
+            source: "autoreply",
             client: None,
             tls: true,
         }
@@ -390,6 +470,9 @@ impl Mail {
                     "",
                     json!({ "stage": "data", "reason": reason, "reply": reply }),
                 ));
+                for filter in &trace.filters {
+                    events.extend(filter_events(filter, at));
+                }
                 for rcpt in &addresses {
                     recipients.push(TraceRcpt {
                         rcpt: rcpt.clone(),
@@ -407,11 +490,40 @@ impl Mail {
             } => {
                 let reply = cut(reply, MAX_REPLY);
                 let stored = if *junk { TRACE_JUNK } else { TRACE_DELIVERED };
+                let mut any_stored = false;
                 for (i, rcpt) in addresses.iter().enumerate() {
+                    let filter = trace.filters.get(i);
                     let status = if i < *delivered {
-                        let mailbox = if *junk { "junk" } else { "inbox" };
-                        events.push(event(at, "delivered", rcpt, json!({ "mailbox": mailbox })));
-                        stored
+                        match filter {
+                            Some(filter) => {
+                                events.extend(filter_events(filter, at));
+                                for (path, role) in &filter.mailboxes {
+                                    events.push(event(
+                                        at,
+                                        "delivered",
+                                        rcpt,
+                                        json!({ "mailbox": role_name(role), "path": path }),
+                                    ));
+                                }
+                                if filter.mailboxes.is_empty() {
+                                    TRACE_DISCARDED
+                                } else {
+                                    any_stored = true;
+                                    stored
+                                }
+                            }
+                            None => {
+                                let mailbox = if *junk { "junk" } else { "inbox" };
+                                events.push(event(
+                                    at,
+                                    "delivered",
+                                    rcpt,
+                                    json!({ "mailbox": mailbox }),
+                                ));
+                                any_stored = true;
+                                stored
+                            }
+                        }
                     } else {
                         events.push(event(at, "deferred", rcpt, json!({ "reply": reply })));
                         TRACE_DEFERRED
@@ -425,8 +537,10 @@ impl Mail {
                 }
                 if *delivered < addresses.len() {
                     TRACE_DEFERRED
-                } else {
+                } else if any_stored || addresses.is_empty() {
                     stored
+                } else {
+                    TRACE_DISCARDED
                 }
             }
         };
@@ -575,6 +689,34 @@ impl Mail {
         }));
     }
 
+    /// The filter events of a delivery through the outbound queue, added
+    /// to that message's trace (its `local: true` part).
+    pub(crate) fn trace_filter_events(
+        &self,
+        inbound: &crate::sieve::Inbound<'_>,
+        filter: &crate::sieve::FilterTrace,
+        at: i64,
+    ) {
+        let Some(trace_id) = &inbound.trace else {
+            return;
+        };
+        let mut events = filter_events(filter, at);
+        for (path, role) in &filter.mailboxes {
+            events.push(event(
+                at,
+                "delivered",
+                &filter.recipient,
+                json!({ "mailbox": role_name(role), "path": path, "local": true }),
+            ));
+        }
+        self.record(TraceWrite::Update(TraceUpdate {
+            trace_id: trace_id.clone(),
+            at,
+            rcpt: None,
+            events,
+        }));
+    }
+
     /// See [`rp_store::Store::search_traces`].
     pub async fn search_traces(&self, query: TraceQuery) -> Result<TracePage> {
         Ok(self.store.search_traces(query).await?)
@@ -668,6 +810,7 @@ mod tests {
             raw,
             verdict: None,
             outcome,
+            filters: Vec::new(),
         };
         mail.trace_inbound(inbound(InboundOutcome::Stored {
             junk: true,

@@ -173,16 +173,17 @@ async fn log(
     Ok(seq)
 }
 
-async fn scripts(conn: &mut Conn, account: AccountId) -> SieveResult<Vec<ScriptMetaRecord>> {
+async fn scripts(conn: &mut Conn, account: AccountId) -> SieveResult<Vec<ScriptRecord>> {
     let sql = format!(
-        "SELECT {META_COLUMNS} FROM sieve_script WHERE account_id = $1 ORDER BY created_at, id"
+        "SELECT {META_COLUMNS}, content FROM sieve_script WHERE account_id = $1 \
+         ORDER BY created_at, id"
     );
     let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(account.to_string())
         .fetch_all(&mut *conn)
         .await
         .map_err(e)?;
-    rows.iter().map(meta_from).collect()
+    rows.iter().map(script_from).collect()
 }
 
 async fn script(
@@ -755,6 +756,9 @@ async fn deliver_planned(conn: &mut Conn, d: NewDelivery) -> SieveResult<Deliver
             ops::enqueue(conn, message).await?;
         } else {
             redirect_queued = false;
+            if let Some(email) = d.redirect_fallback {
+                delivered.push(ops::deliver(conn, email).await?);
+            }
         }
     }
     let reply = match d.reply {
@@ -1055,7 +1059,7 @@ async fn purge(conn: &mut Conn, now: i64, runs_before: i64) -> SieveResult<u64> 
 
 #[async_trait]
 impl SieveStore for PostgresStore {
-    async fn sieve_scripts(&self, account: AccountId) -> SieveResult<Vec<ScriptMetaRecord>> {
+    async fn sieve_scripts(&self, account: AccountId) -> SieveResult<Vec<ScriptRecord>> {
         rd!(self, |c| scripts(c, account))
     }
 
@@ -1288,6 +1292,7 @@ mod tests {
             emails: Vec::new(),
             redirect: None,
             redirect_count: 0,
+            redirect_fallback: None,
             max_redirects_per_day: 100,
             reply: None,
             max_replies_per_day: 1000,
@@ -1323,7 +1328,7 @@ mod tests {
         let listed = store.sieve_scripts(ana.id).await.unwrap();
         let active: Vec<_> = listed
             .iter()
-            .map(|s| (s.name.as_str(), s.is_active))
+            .map(|s| (s.meta.name.as_str(), s.meta.is_active))
             .collect();
         assert_eq!(active, [("a", false), ("b", true)]);
         let state = store.sieve_state(ana.id, KIND_SIEVE_SCRIPT).await.unwrap();
@@ -1451,7 +1456,7 @@ mod tests {
                 task.await.unwrap().unwrap();
             }
             let scripts = store.sieve_scripts(ana.id).await.unwrap();
-            assert_eq!(scripts.iter().filter(|s| s.is_active).count(), 1);
+            assert_eq!(scripts.iter().filter(|s| s.meta.is_active).count(), 1);
         }
         // The index holds on its own.
         let both = sqlx::query("UPDATE sieve_script SET is_active = TRUE WHERE account_id = $1")
@@ -1519,6 +1524,12 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn redirect_counter_caps_under_concurrency() {
         let (store, ana) = setup().await;
+        let inbox = store
+            .mailbox_by_name(ana.id, "INBOX")
+            .await
+            .unwrap()
+            .unwrap()
+            .id;
         let tasks: Vec<_> = (0..10)
             .map(|i| {
                 let (store, ana) = (store.clone(), ana.clone());
@@ -1527,7 +1538,14 @@ mod tests {
                     d.redirect = Some(queued(&ana, &format!("f{i}"), "ana@example.org"));
                     d.redirect_count = 2;
                     d.max_redirects_per_day = 7;
-                    store.deliver_planned(d).await.unwrap().redirect_queued
+                    d.redirect_fallback = Some(email(&ana, inbox, "k"));
+                    let written = store.deliver_planned(d).await.unwrap();
+                    // Kept exactly when not redirected.
+                    assert_eq!(
+                        written.delivered.len(),
+                        usize::from(!written.redirect_queued)
+                    );
+                    written.redirect_queued
                 })
             })
             .collect();
