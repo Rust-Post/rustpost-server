@@ -555,6 +555,46 @@ def test_round_trip(server):
     client.logout()
 
 
+def imap_date(seconds):
+    """An IMAP search date (RFC 3501 date-text), whatever the locale."""
+    months = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
+    day = time.gmtime(seconds)
+    return f"{day.tm_mday}-{months[day.tm_mon - 1]}-{day.tm_year}"
+
+
+def test_search(server):
+    print("IMAP SEARCH as mobile clients use it")
+    send(server, "Search-Check Factura", body="Lleve zanahorias, por favor.",
+         sender="eva@remote.test")
+    client = imap(server)
+    client.select("INBOX", readonly=True)
+    ours = newest_uid(client).encode()
+
+    def uids(*criteria):
+        # imaplib sends arguments as they are: strings with spaces need quotes.
+        status, data = client.uid("SEARCH", None, *criteria)
+        if status != "OK":
+            raise AssertionError(f"UID SEARCH {' '.join(criteria)}: {status} {data}")
+        return data[0].split()
+
+    yesterday = imap_date(time.time() - 86_400)
+    since = uids("SINCE", yesterday)
+    check(ours in since, "SINCE yesterday finds today's mail (Outlook for Android)")
+    check(uids("BEFORE", yesterday) == [], "BEFORE yesterday finds none of it")
+    check(uids("SUBJECT", "search-check") == [ours], "SUBJECT is a case-insensitive substring")
+    check(ours in uids("FROM", "eva@remote.test"), "FROM matches the address")
+    check(ours not in uids("FROM", "nadie@remote.test"), "FROM another sender does not")
+    check(uids("TEXT", "ZANAHORIAS") == [ours], "TEXT searches the body")
+    check(uids("TEXT", '"search-check factura"') == [ours], "TEXT searches the header fields")
+    check(uids("OR", "SUBJECT", "nothing-like-this", "BODY", "zanahorias") == [ours],
+          "OR combines keys")
+    status, data = client.search("UTF-8", "SUBJECT", "search-check")
+    check(status == "OK" and data[0], "SEARCH CHARSET UTF-8 is accepted")
+    status, _ = client.search("ISO-8859-1", "ALL")
+    check(status == "NO", "SEARCH CHARSET ISO-8859-1 is refused")
+    client.logout()
+
+
 def test_inbound_protection(server):
     print("inbound protection: SPF, DMARC, Junk")
     hostname = f"mail.{DOMAIN}"
@@ -2030,6 +2070,7 @@ def main():
                 server.admin("admin", "grant", ADMIN)
                 server.start()
                 test_round_trip(server)
+                test_search(server)
                 test_inbound_protection(server)
                 test_starttls(server)
                 test_starttls_reply_in_one_piece(server)
