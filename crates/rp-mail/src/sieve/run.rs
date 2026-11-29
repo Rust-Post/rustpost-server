@@ -5,7 +5,6 @@ use super::message::{
     MailboxView, MessageView, by_path, by_role, parse_mailbox_id, role_of_attribute,
 };
 use super::plan::{MAX_ACTIONS, MAX_STEPS, keywords_of};
-use super::scan::forbidden_in_run;
 use super::{lift, normalize_script};
 use crate::{Account, EmailChange, Mail, MailError, Result, unix_now};
 use rp_core::{MailboxId, Seq};
@@ -93,20 +92,12 @@ fn run_meta(record: RunRecord) -> RunMeta {
     }
 }
 
-/// A use the run's action set does not allow: `redirect`, `vacation`,
-/// `reject`, `ereject` or `:create` (code `not_allowed_in_run`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NotAllowed {
-    pub line: u32,
-    pub column: u32,
-    pub message: String,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RunRefusal {
-    /// The script does not compile.
+    /// The script does not compile, or uses what a run may not
+    /// (`redirect`, `vacation`, `reject`, `ereject`, `fileinto :create`:
+    /// code `not_allowed_in_run`).
     Invalid(Vec<Diagnostic>),
-    NotAllowed(Vec<NotAllowed>),
     /// Over `maxSizeScript`.
     TooLarge,
     /// Empty or over 255 characters.
@@ -118,12 +109,10 @@ pub enum RunRefusal {
     Disabled,
 }
 
+/// `compile_run` refuses what a run may not do with its own code; the
+/// extensions are the full set so those uses are named as such.
 fn run_extensions() -> Extensions {
     Extensions::ALL
-        .without("vacation")
-        .without("vacation-seconds")
-        .without("reject")
-        .without("ereject")
 }
 
 impl Mail {
@@ -146,19 +135,6 @@ impl Mail {
         if script.len() as u64 > policy.max_script_bytes {
             return Ok(Err(RunRefusal::TooLarge));
         }
-        let forbidden = forbidden_in_run(&script);
-        if !forbidden.is_empty() {
-            let found = forbidden
-                .into_iter()
-                .take(10)
-                .map(|f| NotAllowed {
-                    line: f.line,
-                    column: f.column,
-                    message: format!("{} cannot be used when running a rule on a folder", f.what),
-                })
-                .collect();
-            return Ok(Err(RunRefusal::NotAllowed(found)));
-        }
         if script.trim().is_empty() {
             return Ok(Err(RunRefusal::Invalid(vec![Diagnostic {
                 line: 1,
@@ -167,7 +143,7 @@ impl Mail {
                 message: "A script cannot be empty".into(),
             }])));
         }
-        if let Err(errors) = rp_sieve::compile(&script, run_extensions(), &policy.limits()) {
+        if let Err(errors) = rp_sieve::compile_run(&script, run_extensions(), &policy.limits()) {
             return Ok(Err(RunRefusal::Invalid(errors)));
         }
         let mailboxes = self.store.mailboxes(account.id).await?;
@@ -282,7 +258,7 @@ impl Mail {
             self.changed(account_id);
             return Ok(());
         };
-        let compiled = match rp_sieve::compile(
+        let compiled = match rp_sieve::compile_run(
             &run.script,
             run_extensions(),
             &rp_sieve::CompileLimits {

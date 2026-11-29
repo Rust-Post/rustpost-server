@@ -774,3 +774,280 @@ fn compiled_scripts_are_cached_by_version() {
     cache.get_or_compile((account, 1, 2), compile).unwrap();
     assert_eq!(cache.len(), 2);
 }
+
+// --- delivery with real scripts, against PostgreSQL --------------------
+
+fn inbound<'a>(raw: &'a [u8], from: &'a str, rcpt: &'a str) -> Inbound<'a> {
+    Inbound {
+        raw: Arc::new(raw.to_vec()),
+        envelope_from: from,
+        rcpt,
+        source: InboundSource::Smtp,
+        verdict: None,
+        trace: None,
+    }
+}
+
+async fn activate(mail: &Mail, account: &Account, script: &str) -> ScriptMeta {
+    let name = format!("rules{}", mail.scripts(account).await.unwrap().len());
+    let (meta, _) = mail
+        .put_script(account, put(&name, script, true))
+        .await
+        .unwrap()
+        .unwrap();
+    meta
+}
+
+async fn folder(mail: &Mail, account: &Account, name: &str) -> (u32, Vec<rp_store::MessageRow>) {
+    let mailbox = mail.mailbox(account.id, name).await.unwrap().unwrap();
+    (
+        mailbox.total,
+        mail.messages(account.id, mailbox.id).await.unwrap(),
+    )
+}
+
+const NEWS: &[u8] = b"From: news@list.example\r\nTo: ana@example.org\r\n\
+    List-Id: <news.list.example>\r\nSubject: Weekly\r\nMessage-ID: <n1@list.example>\r\n\r\nNews\r\n";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_script_files_flags_and_creates_folders() {
+    let (_dir, mail, ana) = mail().await;
+    let work = mail.create_mailbox_path(ana.id, "Lists").await.unwrap();
+    let script = format!(
+        "require [\"copy\", \"fileinto\", \"imap4flags\", \"mailbox\", \"mailboxid\"];\r\n\
+         if header :contains \"list-id\" \"news.list.example\" {{\r\n\
+         \x20   addflag \"\\\\Seen\";\r\n\
+         \x20   fileinto :mailboxid \"M{}\" \"Elsewhere\";\r\n\
+         \x20   fileinto :create :copy \"Archive/2026\";\r\n\
+         \x20   stop;\r\n}}\r\n",
+        work.id
+    );
+    let meta = activate(&mail, &ana, &script).await;
+    assert!(!meta.generated);
+    let outcome = mail
+        .deliver_inbound(&ana, &inbound(NEWS, "news@list.example", "ana@example.org"))
+        .await
+        .unwrap();
+    assert_eq!(outcome.trace.result, "filed");
+    assert_eq!(
+        outcome.stored.len(),
+        1,
+        "same flags: one email in two folders"
+    );
+    let (total, rows) = folder(&mail, &ana, "Lists").await;
+    assert_eq!(total, 1);
+    assert_eq!(
+        rows[0].sys_flags & rp_core::flags::SEEN,
+        rp_core::flags::SEEN
+    );
+    assert_eq!(folder(&mail, &ana, "Archive/2026").await.0, 1);
+    assert_eq!(folder(&mail, &ana, "INBOX").await.0, 0);
+
+    // The warning for a folder that does not exist, with its position.
+    let check = mail
+        .check_script(
+            &ana,
+            "require \"fileinto\";\r\nfileinto \"Archiv/2026\";\r\n",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(check[0].code, rp_sieve::Code::UnknownMailbox);
+    assert_eq!(check[0].line, 2);
+    let errors = mail
+        .check_script(
+            &ana,
+            "if header :contains \"subject\" \"x\" { filein \"Work\"; }",
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(errors[0].code, rp_sieve::Code::UnknownCommand);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn out_of_office_replies_once_per_sender() {
+    let (_dir, mail, ana) = mail().await;
+    let on = VacationChange {
+        is_enabled: Some(true),
+        text_body: Some(Some("On holiday".into())),
+        ..Default::default()
+    };
+    mail.set_vacation_response(&ana, on).await.unwrap().unwrap();
+    let first = mail
+        .deliver_inbound(&ana, &inbound(TO_ANA, "eva@remote.test", "ana@example.org"))
+        .await
+        .unwrap();
+    let reply = first.trace.autoreply.clone().unwrap();
+    assert!(reply.sent, "{reply:?}");
+    let queued = mail
+        .queued_message(&first.queue_ids[0])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(queued.mail_from, "");
+    let raw = String::from_utf8(mail.queued_message_raw(&queued).await.unwrap()).unwrap();
+    assert!(raw.contains("Auto-Submitted: auto-replied"));
+    assert!(raw.contains("In-Reply-To: <1@remote.test>"));
+    assert!(raw.contains("On holiday"));
+    let rcpts = mail.queued_recipients(&queued.id).await.unwrap();
+    assert_eq!(rcpts[0].rcpt, "eva@remote.test");
+
+    let second = mail
+        .deliver_inbound(&ana, &inbound(TO_ANA, "eva@remote.test", "ana@example.org"))
+        .await
+        .unwrap();
+    assert_eq!(second.trace.autoreply.unwrap().reason, Some("recent"));
+    let list = mail
+        .deliver_inbound(&ana, &inbound(NEWS, "news@list.example", "ana@example.org"))
+        .await
+        .unwrap();
+    assert_eq!(list.trace.autoreply.unwrap().reason, Some("list"));
+    assert_eq!(folder(&mail, &ana, "INBOX").await.0, 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn redirects_carry_delivered_to_and_loops_stop() {
+    let (_dir, mail, ana) = mail().await;
+    activate(&mail, &ana, "redirect \"bo@else.test\";\r\n").await;
+    let outcome = mail
+        .deliver_inbound(&ana, &inbound(TO_ANA, "eva@remote.test", "ana@example.org"))
+        .await
+        .unwrap();
+    assert!(outcome.discarded);
+    let (to, id) = outcome.trace.redirected.clone().unwrap();
+    assert_eq!(to, ["bo@else.test"]);
+    let queued = mail.queued_message(&id).await.unwrap().unwrap();
+    assert_eq!(queued.mail_from, "ana@example.org");
+    let raw = String::from_utf8(mail.queued_message_raw(&queued).await.unwrap()).unwrap();
+    assert!(raw.contains("Delivered-To: ana@example.org\r\n"), "{raw}");
+    assert!(raw.contains("(RustPost filter)"));
+    assert!(raw.ends_with("Subject: Hola\r\nMessage-ID: <1@remote.test>\r\n\r\nx\r\n"));
+
+    // Back again: a loop, kept, recorded, and one notice stored.
+    let looped = [b"Delivered-To: ana@example.org\r\n".as_slice(), TO_ANA].concat();
+    for _ in 0..2 {
+        let outcome = mail
+            .deliver_inbound(
+                &ana,
+                &inbound(&looped, "eva@remote.test", "ana@example.org"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.trace.result, "error");
+        assert!(outcome.trace.redirected.is_none());
+    }
+    let script = &mail.scripts(&ana).await.unwrap()[0];
+    assert_eq!(script.error_count, 2);
+    assert!(script.last_error.as_deref().unwrap().contains("loop"));
+    // Two kept messages and one notice.
+    let (total, _) = folder(&mail, &ana, "INBOX").await;
+    assert_eq!(total, 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reject_discard_and_local_rules() {
+    let (_dir, mail, ana) = mail().await;
+    activate(
+        &mail,
+        &ana,
+        "require \"ereject\";\r\nereject \"No thanks\";\r\n",
+    )
+    .await;
+    let plan = mail
+        .plan_delivery(&ana, &inbound(TO_ANA, "eva@remote.test", "ana@example.org"))
+        .await
+        .unwrap();
+    assert_eq!(plan.reject.as_ref().unwrap().smtp_text(), "No thanks");
+    assert!(plan.reject.as_ref().unwrap().extended);
+    // An unverified sender gets no notice.
+    let outcome = mail
+        .execute_delivery(
+            &ana,
+            &inbound(TO_ANA, "eva@remote.test", "ana@example.org"),
+            plan,
+        )
+        .await
+        .unwrap();
+    assert!(outcome.rejected.is_some() && outcome.queue_ids.is_empty());
+    // A verified one does (the mixed case of section 3.7).
+    let verified = SpamVerdict {
+        junk: false,
+        spamtest: 1,
+        spamtest_text: "score=0.0 required=5.0".into(),
+        sender_verified: true,
+    };
+    let mut message = inbound(TO_ANA, "eva@remote.test", "ana@example.org");
+    message.verdict = Some(&verified);
+    let outcome = mail.deliver_inbound(&ana, &message).await.unwrap();
+    assert_eq!(
+        outcome.trace.notice,
+        Some(("ereject", "eva@remote.test".to_owned()))
+    );
+    let notice = mail
+        .queued_message(&outcome.queue_ids[0])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(notice.mail_from, "");
+    assert_eq!(folder(&mail, &ana, "INBOX").await.0, 0);
+
+    activate(&mail, &ana, "discard;\r\n").await;
+    let outcome = mail
+        .deliver_inbound(&ana, &inbound(TO_ANA, "eva@remote.test", "ana@example.org"))
+        .await
+        .unwrap();
+    assert!(outcome.discarded && outcome.trace.result == "discarded");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_moves_matching_messages() {
+    let (_dir, mail, ana) = mail().await;
+    let news = mail.create_mailbox_path(ana.id, "News").await.unwrap();
+    for raw in [NEWS, TO_ANA, NEWS] {
+        mail.deliver(&ana, Arc::new(raw.to_vec())).await.unwrap();
+    }
+    let inbox = mail.mailbox(ana.id, "INBOX").await.unwrap().unwrap();
+    let script = format!(
+        "require [\"fileinto\", \"imap4flags\", \"mailboxid\"];\r\n\
+         if header :contains \"List-Id\" \"news.list.example\" {{\r\n\
+         \x20   addflag \"\\\\Seen\";\r\n\
+         \x20   fileinto :mailboxid \"M{}\" \"News\";\r\n}}\r\n",
+        news.id
+    );
+    let refused = mail
+        .start_run(&ana, inbox.id, "x", "redirect \"a@b.test\";")
+        .await
+        .unwrap()
+        .unwrap_err();
+    let RunRefusal::Invalid(diagnostics) = refused else {
+        panic!("{refused:?}")
+    };
+    assert_eq!(diagnostics[0].code, rp_sieve::Code::NotAllowedInRun);
+    let run = mail
+        .start_run(&ana, inbox.id, "News", &script)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(run.state, RunState::Queued);
+    assert_eq!(
+        mail.start_run(&ana, inbox.id, "News", &script)
+            .await
+            .unwrap(),
+        Err(RunRefusal::Busy)
+    );
+    assert_eq!(mail.run_sieve_jobs("node").await.unwrap(), 1);
+    let done = mail.run(&ana, run.id).await.unwrap().unwrap();
+    assert_eq!(
+        (done.state, done.total, done.processed, done.matched),
+        (RunState::Done, 3, 3, 2)
+    );
+    let (total, rows) = folder(&mail, &ana, "News").await;
+    assert_eq!(total, 2);
+    assert!(rows.iter().all(|r| r.sys_flags & rp_core::flags::SEEN != 0));
+    assert_eq!(folder(&mail, &ana, "INBOX").await.0, 1);
+    assert_eq!(mail.runs(&ana).await.unwrap().len(), 1);
+    assert!(mail.cancel_run(&ana, run.id).await.unwrap());
+    assert!(mail.runs(&ana).await.unwrap().is_empty());
+    assert_eq!(mail.purge_sieve("node", unix_now()).await.unwrap(), 0);
+}

@@ -464,15 +464,15 @@ impl Mail {
         let status = match &trace.outcome {
             InboundOutcome::Rejected { reason, reply } => {
                 let reply = cut(reply, MAX_REPLY);
+                for filter in &trace.filters {
+                    events.extend(filter_events(filter, at));
+                }
                 events.push(event(
                     at,
                     "rejected",
                     "",
                     json!({ "stage": "data", "reason": reason, "reply": reply }),
                 ));
-                for filter in &trace.filters {
-                    events.extend(filter_events(filter, at));
-                }
                 for rcpt in &addresses {
                     recipients.push(TraceRcpt {
                         rcpt: rcpt.clone(),
