@@ -2460,6 +2460,9 @@ fixture CA (`allow_private_fetch`, `fetch_roots`).
   through its addresses. `remove_peer_key` also deletes the Autocrypt state
   that held the key. A peer-key refresh keeps `verified` once true and only
   changes the source to `import`.
+  With Sieve (docs/sieve.md) delivery is planned: the fields go on the
+  first copy filed outside Junk and Trash, as for iMIP; Sieve notices and
+  redirect fallbacks never get a row.
 - *Defaults (3.1, 5.3).* `is_default: false` on the default is ignored: a
   kind with keys always has one default. Removing the default promotes the
   newest (by key creation) other key that is neither expired nor revoked,
