@@ -8,6 +8,7 @@ mod as_text;
 mod build;
 mod decode;
 mod protection;
+mod search;
 mod structure;
 
 pub use as_text::header_as_text;
@@ -20,6 +21,7 @@ pub use decode::{
     part_name, part_text, preview, references, timestamp_rfc3339,
 };
 pub use protection::{Protection, protection};
+pub use search::{body_text, date_day, header_text};
 
 pub use structure::{Part, Structure, has_attachment};
 

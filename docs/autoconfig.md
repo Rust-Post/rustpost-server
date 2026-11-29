@@ -315,6 +315,10 @@ How to check: Microsoft Remote Connectivity Analyzer
 mobile client, add the account and read which hosts and ports it filled in.
 For the profile, open it on an iPhone or a Mac (Settings → Profile
 Downloaded; System Settings → Profiles) and check the three accounts.
+To see what a client or Microsoft's service actually requests, run the
+server with `RUST_LOG=info,rp_http=debug`: every request is logged with its
+method, path, status and time, and for these routes the query string too
+(README, "Logging and client troubleshooting").
 `interop/autoconfig.py` checks every route against a running server and
 then logs in to IMAP, submission and DAV with exactly the announced
 settings.

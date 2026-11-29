@@ -230,6 +230,7 @@ impl Session {
         let mut line = Vec::with_capacity(text.len() + 2);
         line.extend_from_slice(text.as_bytes());
         line.extend_from_slice(b"\r\n");
+        tracing::debug!(peer = %self.peer, code = %reply_code(text), "smtp reply");
         let stream = self.stream()?;
         stream.write_all(&line).await?;
         stream.flush().await?;
@@ -266,7 +267,17 @@ impl Session {
         let greeting = format!("220 {} ESMTP RustPost", self.config.hostname);
         self.reply(&greeting).await?;
         while let Some(line) = self.read_line().await? {
-            let flow = match parse_command(&line) {
+            let parsed = parse_command(&line);
+            if tracing::enabled!(tracing::Level::DEBUG) {
+                let (verb, args) = match &parsed {
+                    Ok(command) => command_summary(command),
+                    // The line may be anything, even message text a client
+                    // pipelined after a refused DATA: only its size is told.
+                    Err(_) => ("<unrecognized>", format!("{} bytes", line.len())),
+                };
+                tracing::debug!(peer = %self.peer, verb, %args, "smtp command");
+            }
+            let flow = match parsed {
                 Ok(command) => self.handle(command).await?,
                 Err(ParseError::Unknown) => {
                     self.reply("500 5.5.1 command not recognized").await?;
@@ -1044,6 +1055,48 @@ fn header_safe(value: &str) -> String {
         .collect()
 }
 
+/// A command verb and its arguments for a DEBUG line. AUTH shows the
+/// mechanism only, never the credentials; DATA content is not a command
+/// and never reaches here. Addresses are escaped and cut at 200 characters.
+fn command_summary(command: &Command) -> (&'static str, String) {
+    let text = |value: &str| format!("{:?}", value.chars().take(200).collect::<String>());
+    match command {
+        Command::Ehlo(host) => ("EHLO", text(host)),
+        Command::Helo(host) => ("HELO", text(host)),
+        Command::Mail { from, size } => ("MAIL", format!("FROM:{} SIZE={size}", text(from))),
+        Command::Rcpt { to } => ("RCPT", format!("TO:{}", text(to))),
+        Command::Data => ("DATA", String::new()),
+        Command::Rset => ("RSET", String::new()),
+        Command::Noop => ("NOOP", String::new()),
+        Command::Quit => ("QUIT", String::new()),
+        Command::StartTls => ("STARTTLS", String::new()),
+        Command::Auth { mechanism, initial } => {
+            let mut args = format!("{mechanism:?}");
+            if initial.is_some() {
+                args.push_str(" <redacted>");
+            }
+            ("AUTH", args)
+        }
+        Command::NotImplemented(name) => (name, String::new()),
+    }
+}
+
+/// The reply code and, when there is one, the enhanced status code
+/// (`250 2.1.0`); the rest of the reply is not logged.
+fn reply_code(text: &str) -> String {
+    let mut words = text.splitn(3, [' ', '-']);
+    let code = words.next().unwrap_or_default();
+    match words.next() {
+        Some(enhanced)
+            if enhanced.split('.').count() == 3
+                && enhanced.chars().all(|c| c.is_ascii_digit() || c == '.') =>
+        {
+            format!("{code} {enhanced}")
+        }
+        _ => code.to_owned(),
+    }
+}
+
 /// A login as typed, made safe for one log line: control characters
 /// escaped and at most 128 characters.
 fn log_login(login: &str) -> String {
@@ -1052,6 +1105,51 @@ fn log_login(login: &str) -> String {
         .take(128)
         .flat_map(char::escape_debug)
         .collect()
+}
+
+#[cfg(test)]
+mod log_tests {
+    use super::*;
+
+    #[test]
+    fn summaries_keep_credentials_out() {
+        let auth = Command::Auth {
+            mechanism: AuthMechanism::Plain,
+            initial: Some("AGFuYQBzM2NyZXRh".into()),
+        };
+        assert_eq!(command_summary(&auth), ("AUTH", "Plain <redacted>".into()));
+        let auth = Command::Auth {
+            mechanism: AuthMechanism::Login,
+            initial: None,
+        };
+        assert_eq!(command_summary(&auth), ("AUTH", "Login".into()));
+        let mail = Command::Mail {
+            from: "eva@example.net".into(),
+            size: 10,
+        };
+        assert_eq!(
+            command_summary(&mail),
+            ("MAIL", "FROM:\"eva@example.net\" SIZE=10".into())
+        );
+        let ehlo = Command::Ehlo("evil\r\nhost".into());
+        assert_eq!(
+            command_summary(&ehlo),
+            ("EHLO", "\"evil\\r\\nhost\"".into())
+        );
+        assert_eq!(command_summary(&Command::Data), ("DATA", String::new()));
+    }
+
+    #[test]
+    fn reply_codes() {
+        assert_eq!(reply_code("250 2.1.0 OK"), "250 2.1.0");
+        assert_eq!(reply_code("250-mail.example.org\r\n250 SIZE 100"), "250");
+        assert_eq!(reply_code("334 VXNlcm5hbWU6"), "334");
+        assert_eq!(reply_code("354 end data with <CRLF>.<CRLF>"), "354");
+        assert_eq!(
+            reply_code("535 5.7.8 authentication credentials invalid"),
+            "535 5.7.8"
+        );
+    }
 }
 
 #[cfg(test)]

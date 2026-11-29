@@ -13,6 +13,7 @@ rp-bus.workspace = true
 rp-core.workspace = true
 rp-imap-wire.workspace = true
 rp-mail.workspace = true
+rp-mime.workspace = true
 rp-net.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
@@ -27,3 +28,4 @@ rp-blob.workspace = true
 rp-store.workspace = true
 rp-store-postgres = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
+tracing-subscriber.workspace = true
