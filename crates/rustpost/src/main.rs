@@ -721,6 +721,7 @@ async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<
         web.crypto = crypto.clone();
         web.tls_names = tls_names(&config);
         web.contacts = contacts.clone();
+        web.autoconfig = config.autoconfig();
         if web.tls.is_none() && !web.allow_insecure_http {
             bail!("[http] needs a [tls] section (or allow_insecure_http for development)");
         }

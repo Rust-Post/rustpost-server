@@ -45,6 +45,66 @@ pub struct Config {
     /// OpenPGP and S/MIME (docs/crypto.md). Absent means on.
     #[serde(default)]
     pub crypto: CryptoConfig,
+    /// Autodiscover and Mozilla autoconfig (docs/autoconfig.md). Absent
+    /// means on.
+    #[serde(default)]
+    pub autoconfig: AutoconfigConfig,
+}
+
+/// What mail clients are told (docs/autoconfig.md 1). The ports are the
+/// public ones, which differ from the bound ones behind a NAT or Docker.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AutoconfigConfig {
+    #[serde(default = "enabled")]
+    pub enabled: bool,
+    #[serde(default = "default_imaps_port")]
+    pub imaps_port: u16,
+    #[serde(default = "default_imap_port")]
+    pub imap_port: u16,
+    #[serde(default = "default_submissions_port")]
+    pub submissions_port: u16,
+    #[serde(default = "default_submission_port")]
+    pub submission_port: u16,
+    #[serde(default = "default_https_port")]
+    pub https_port: u16,
+    /// The host in Autodiscover v2's answer. Absent: `autodiscover.<domain>`
+    /// when the certificate names it, else `hostname`.
+    pub autodiscover_host: Option<String>,
+}
+
+fn default_imaps_port() -> u16 {
+    993
+}
+
+fn default_imap_port() -> u16 {
+    143
+}
+
+fn default_submissions_port() -> u16 {
+    465
+}
+
+fn default_submission_port() -> u16 {
+    587
+}
+
+fn default_https_port() -> u16 {
+    443
+}
+
+impl Default for AutoconfigConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            imaps_port: default_imaps_port(),
+            imap_port: default_imap_port(),
+            submissions_port: default_submissions_port(),
+            submission_port: default_submission_port(),
+            https_port: default_https_port(),
+            autodiscover_host: None,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -479,6 +539,56 @@ impl AntispamConfig {
 }
 
 impl Config {
+    /// What autoconfiguration announces: each configured client listener,
+    /// implicit TLS first. `None` when it is off or there is no [tls], since
+    /// no login works without it.
+    pub fn autoconfig(&self) -> Option<rp_http::Autoconfig> {
+        use rp_http::{Endpoint, Security};
+        let section = &self.autoconfig;
+        if !section.enabled || self.tls.is_none() {
+            return None;
+        }
+        let endpoints = |pairs: [(bool, u16, Security); 2]| {
+            pairs
+                .into_iter()
+                .filter(|(on, _, _)| *on)
+                .map(|(_, port, security)| Endpoint { port, security })
+                .collect()
+        };
+        let mut announced = rp_http::Autoconfig::new();
+        announced.imap = endpoints([
+            (
+                self.imap.tls_listen.is_some(),
+                section.imaps_port,
+                Security::Tls,
+            ),
+            (
+                self.imap.listen.is_some(),
+                section.imap_port,
+                Security::StartTls,
+            ),
+        ]);
+        announced.smtp = endpoints([
+            (
+                self.submission.tls_listen.is_some(),
+                section.submissions_port,
+                Security::Tls,
+            ),
+            (
+                self.submission.listen.is_some(),
+                section.submission_port,
+                Security::StartTls,
+            ),
+        ]);
+        announced.https_port = section.https_port;
+        announced.autodiscover_host = section
+            .autodiscover_host
+            .as_ref()
+            .map(|host| host.trim().trim_end_matches('.').to_ascii_lowercase())
+            .filter(|host| !host.is_empty());
+        Some(announced)
+    }
+
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let text =
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
@@ -505,6 +615,68 @@ mod tests {
             http.admin_root.unwrap(),
             Path::new("/usr/share/rustpost/admin")
         );
+    }
+
+    #[test]
+    fn autoconfig_section() {
+        use rp_http::{Endpoint, Security};
+        let endpoint = |port, security| Endpoint { port, security };
+        for text in [SAMPLE, DOCKER] {
+            let config: Config = toml::from_str(text).unwrap();
+            let announced = config.autoconfig().unwrap();
+            // Docker binds high ports; the public ones are the standard ones.
+            assert_eq!(
+                announced.imap,
+                [
+                    endpoint(993, Security::Tls),
+                    endpoint(143, Security::StartTls)
+                ]
+            );
+            assert_eq!(
+                announced.smtp,
+                [
+                    endpoint(465, Security::Tls),
+                    endpoint(587, Security::StartTls)
+                ]
+            );
+            assert_eq!(announced.https_port, 443);
+            assert_eq!(announced.autodiscover_host, None);
+        }
+        let without = SAMPLE.split("[autoconfig]").next().unwrap();
+        assert_ne!(without, SAMPLE, "the example shows the section");
+        let config: Config = toml::from_str(without).unwrap();
+        assert!(config.autoconfig().is_some(), "on when absent");
+
+        let text = format!(
+            "{without}\n[autoconfig]\nimaps_port = 10993\nsubmissions_port = 10465\n\
+             https_port = 8443\nautodiscover_host = \"AD.Example.org.\"\n"
+        );
+        let config: Config = toml::from_str(&text).unwrap();
+        let announced = config.autoconfig().unwrap();
+        assert_eq!(announced.imap[0], endpoint(10993, Security::Tls));
+        assert_eq!(announced.smtp[0], endpoint(10465, Security::Tls));
+        assert_eq!(announced.https_port, 8443);
+        assert_eq!(
+            announced.autodiscover_host.as_deref(),
+            Some("ad.example.org")
+        );
+
+        // Only what listens is announced; nothing without TLS or when off.
+        let only_implicit = without
+            .replace("listen = \"0.0.0.0:587\"\n", "")
+            .replace("listen = \"0.0.0.0:143\"\n", "");
+        let config: Config = toml::from_str(&only_implicit).unwrap();
+        let announced = config.autoconfig().unwrap();
+        assert_eq!(announced.imap, [endpoint(993, Security::Tls)]);
+        assert_eq!(announced.smtp, [endpoint(465, Security::Tls)]);
+        let mut config: Config = toml::from_str(without).unwrap();
+        config.tls = None;
+        assert!(config.autoconfig().is_none());
+        let off = format!("{without}\n[autoconfig]\nenabled = false\n");
+        let config: Config = toml::from_str(&off).unwrap();
+        assert!(config.autoconfig().is_none());
+        let typo = format!("{without}\n[autoconfig]\nimap_ports = 1\n");
+        assert!(toml::from_str::<Config>(&typo).is_err());
     }
 
     #[test]

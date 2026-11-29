@@ -83,3 +83,10 @@ dav_directory = true
 # a private key or a passphrase. enabled = false turns all of it off.
 [crypto]
 enabled = true
+
+# Mail client autoconfiguration (docs/autoconfig.md). Clients are told the
+# public ports compose maps (993, 143, 465, 587), not the container's. With
+# compose.yaml, which publishes HTTPS on 8443, set https_port = 8443.
+# deploy/rustpost.example.toml explains every setting.
+[autoconfig]
+enabled = true
