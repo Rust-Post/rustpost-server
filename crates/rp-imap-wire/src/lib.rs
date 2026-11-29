@@ -107,6 +107,16 @@ pub enum SearchKey {
     Unkeyword(String),
     Larger(u32),
     Smaller(u32),
+    /// Internal date before, on or since a day, as days since 1970-01-01
+    /// (UTC, the zone internal dates are served in).
+    Before(i64),
+    On(i64),
+    Since(i64),
+    /// This server keeps no \Recent flag, so NEW and RECENT match nothing
+    /// and OLD matches everything (RFC 3501 6.4.4).
+    New,
+    Old,
+    Recent,
     Seq(NumSet),
     Uid(NumSet),
     And(Vec<SearchKey>),

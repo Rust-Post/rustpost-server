@@ -314,6 +314,25 @@ async fn store_search_and_expunge() {
     let reply = client.run("SEARCH SUBJECT hola").await;
     assert!(reply.contains("NO [CANNOT]"), "{reply}");
 
+    // Mobile clients sync "the last N days" with SINCE; all three arrived
+    // today, so SINCE yesterday finds them and BEFORE yesterday finds none.
+    let today = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+        / 86_400;
+    let yesterday = imap_date(today - 1);
+    let reply = client.run(&format!("UID SEARCH SINCE {yesterday}")).await;
+    assert!(reply.contains("* SEARCH 1 2 3\r\n"), "{reply}");
+    let reply = client.run(&format!("SEARCH BEFORE {yesterday}")).await;
+    assert!(reply.contains("* SEARCH\r\n"), "{reply}");
+    let reply = client.run(&format!("SEARCH ON {}", imap_date(today))).await;
+    assert!(reply.contains("* SEARCH 1 2 3\r\n"), "{reply}");
+    let reply = client.run("SEARCH NEW").await;
+    assert!(reply.contains("* SEARCH\r\n"), "{reply}");
+    let reply = client.run("SEARCH OLD UNDELETED").await;
+    assert!(reply.contains("* SEARCH 1 3\r\n"), "{reply}");
+
     let reply = client.run("EXPUNGE").await;
     assert!(reply.contains("* 2 EXPUNGE"), "{reply}");
     let reply = client.run("UID SEARCH ALL").await;
@@ -762,4 +781,18 @@ fn wildcards() {
     assert!(!wildcard_match(b"%", b"a/b"));
     assert!(wildcard_match(b"S%t", b"Sent"));
     assert!(!wildcard_match(b"Sent", b"Sent2"));
+}
+
+/// A day number (days since 1970-01-01) as an IMAP search date.
+fn imap_date(day: i64) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let date = time::OffsetDateTime::from_unix_timestamp(day * 86_400).unwrap();
+    format!(
+        "{}-{}-{}",
+        date.day(),
+        MONTHS[usize::from(u8::from(date.month())) - 1],
+        date.year()
+    )
 }

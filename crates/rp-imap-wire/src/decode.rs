@@ -286,6 +286,21 @@ fn fetch_item(item: &MessageDataItemName<'_>) -> Option<FetchItem> {
     })
 }
 
+/// A search date as days since 1970-01-01. The codec's date prints as
+/// `YYYY-MM-DD`; `time` does the calendar arithmetic.
+fn day(date: &imap_codec::imap_types::datetime::NaiveDate) -> Option<i64> {
+    let text = date.as_ref().to_string();
+    let mut parts = text.splitn(3, '-');
+    let year: i32 = parts.next()?.parse().ok()?;
+    let month: u8 = parts.next()?.parse().ok()?;
+    let day: u8 = parts.next()?.parse().ok()?;
+    let date =
+        time::Date::from_calendar_date(year, time::Month::try_from(month).ok()?, day).ok()?;
+    Some(i64::from(
+        date.to_julian_day() - time::OffsetDateTime::UNIX_EPOCH.date().to_julian_day(),
+    ))
+}
+
 fn search_key(key: &WireKey<'_>) -> SearchKey {
     match key {
         WireKey::All => SearchKey::All,
@@ -303,6 +318,12 @@ fn search_key(key: &WireKey<'_>) -> SearchKey {
         WireKey::Unkeyword(atom) => SearchKey::Unkeyword(atom.as_ref().to_ascii_lowercase()),
         WireKey::Larger(size) => SearchKey::Larger(*size),
         WireKey::Smaller(size) => SearchKey::Smaller(*size),
+        WireKey::Before(date) => day(date).map_or(SearchKey::Unsupported, SearchKey::Before),
+        WireKey::On(date) => day(date).map_or(SearchKey::Unsupported, SearchKey::On),
+        WireKey::Since(date) => day(date).map_or(SearchKey::Unsupported, SearchKey::Since),
+        WireKey::New => SearchKey::New,
+        WireKey::Old => SearchKey::Old,
+        WireKey::Recent => SearchKey::Recent,
         WireKey::SequenceSet(set) => SearchKey::Seq(num_set(set)),
         WireKey::Uid(set) => SearchKey::Uid(num_set(set)),
         WireKey::And(keys) => SearchKey::And(keys.as_ref().iter().map(search_key).collect()),
@@ -601,6 +622,22 @@ mod tests {
         };
         assert!(uid);
         assert_eq!(keys.len(), 2);
+
+        // Dates become days since 1970-01-01.
+        let Command::Search { keys, .. } =
+            command("a SEARCH SINCE 1-Jan-1970 BEFORE 2-Jan-1970 ON 29-Nov-2026 OLD\r\n")
+        else {
+            panic!()
+        };
+        assert_eq!(
+            keys,
+            vec![
+                SearchKey::Since(0),
+                SearchKey::Before(1),
+                SearchKey::On(20_786),
+                SearchKey::Old
+            ]
+        );
     }
 
     #[test]
