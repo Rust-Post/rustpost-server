@@ -27,6 +27,7 @@ pub(crate) fn routes() -> Router<App> {
         .route("/api/auth/login", post(login))
         .route("/api/auth/logout", post(logout))
         .route("/api/auth/me", get(me))
+        .route("/api/autoconfig/apple.mobileconfig", get(apple_profile))
         .route("/jmap/session", get(session))
         .route("/.well-known/jmap", get(well_known))
         .route("/jmap/api", post(api))
@@ -188,6 +189,11 @@ async fn logout(State(app): State<App>, headers: HeaderMap) -> Result<Response, 
 
 async fn me(State(app): State<App>, authed: Authed) -> Result<Json<Me>, Problem> {
     Ok(Json(Me::of(&app, &authed.account).await?))
+}
+
+/// The signed-in user's Apple configuration profile (docs/autoconfig.md 5).
+async fn apple_profile(State(app): State<App>, authed: Authed) -> Response {
+    crate::autoconfig::apple_profile(&app, &authed.account).await
 }
 
 async fn session(State(app): State<App>, authed: Authed) -> Json<Value> {
