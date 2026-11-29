@@ -12,6 +12,7 @@ rp-ical.workspace = true
 rp-core.workspace = true
 rp-mail.workspace = true
 rp-mime.workspace = true
+rp-sieve.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tracing.workspace = true

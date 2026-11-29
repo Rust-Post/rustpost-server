@@ -17,6 +17,7 @@ mod logs;
 mod model;
 mod resolve;
 mod routes;
+mod sieve;
 mod tracking;
 
 pub use auth::Caller;
@@ -27,7 +28,7 @@ pub use resolve::{DnsError, DnsResolver, RecordKind, SystemResolver, reverse_nam
 pub use rp_antispam::Filter as AntispamFilter;
 
 use axum::Router;
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{delete, get, patch, post, put};
 use rp_mail::Mail;
 use std::sync::Arc;
 use std::time::Instant;
@@ -49,6 +50,8 @@ pub struct Admin {
     antispam: Option<Arc<AntispamFilter>>,
     /// This process's recent log lines, for the log page.
     logs: LogBuffer,
+    /// This node's `[managesieve] listen`, shown on the filter settings.
+    sieve_listener: Option<String>,
 }
 
 impl Admin {
@@ -61,7 +64,14 @@ impl Admin {
             resolver: Arc::new(SystemResolver::new()),
             antispam: None,
             logs: LogBuffer::new(hostname, DEFAULT_LOG_LINES),
+            sieve_listener: None,
         }
+    }
+
+    /// The address the ManageSieve listener of this node is bound to.
+    pub fn with_sieve_listener(mut self, listen: Option<String>) -> Self {
+        self.sieve_listener = listen;
+        self
     }
 
     /// The inbound filter this server runs.
@@ -135,6 +145,19 @@ pub fn router<S: Clone + Send + Sync + 'static>(admin: Admin) -> Router<S> {
             get(antispam::list_senders).post(antispam::create_sender),
         )
         .route("/antispam/senders/{id}", delete(antispam::delete_sender))
+        .route(
+            "/sieve/settings",
+            get(sieve::get_settings).patch(sieve::update_settings),
+        )
+        .route(
+            "/domains/{name}/sieve",
+            get(sieve::get_domain).patch(sieve::update_domain),
+        )
+        .route("/users/{id}/sieve", get(sieve::get_user))
+        .route(
+            "/users/{id}/sieve/suspension",
+            put(sieve::suspend).delete(sieve::resume),
+        )
         .route("/tracking/messages", get(tracking::search_traces))
         .route("/tracking/messages/{id}", get(tracking::get_trace))
         .route("/logs", get(logs::logs))
@@ -205,6 +228,13 @@ impl Modify for Security {
         antispam::list_senders,
         antispam::create_sender,
         antispam::delete_sender,
+        sieve::get_settings,
+        sieve::update_settings,
+        sieve::get_domain,
+        sieve::update_domain,
+        sieve::get_user,
+        sieve::suspend,
+        sieve::resume,
         tracking::search_traces,
         tracking::get_trace,
         logs::logs,
@@ -244,6 +274,17 @@ impl Modify for Security {
         antispam::SenderEntry,
         antispam::SenderEntryList,
         antispam::CreateSenderEntry,
+        sieve::SieveSettings,
+        sieve::UpdateSieveSettings,
+        sieve::DomainSieveSettings,
+        sieve::EffectiveDomainSieve,
+        sieve::UpdateDomainSieve,
+        sieve::UserFilters,
+        sieve::EffectiveUserFilters,
+        sieve::UserScript,
+        sieve::ActiveScript,
+        sieve::UserVacation,
+        sieve::SuspendFilters,
         tracking::TraceSummary,
         tracking::TraceList,
         tracking::Trace,
@@ -266,6 +307,7 @@ impl Modify for Security {
         (name = "users", description = "Accounts, their quotas and roles"),
         (name = "aliases", description = "Extra addresses that deliver to a user"),
         (name = "antispam", description = "The inbound filter: settings, blocklists, senders"),
+        (name = "sieve", description = "Mail filters: settings, domain overrides, users' filters"),
         (name = "tracking", description = "What happened to each message"),
         (name = "logs", description = "Recent log lines of the node that answers"),
     )

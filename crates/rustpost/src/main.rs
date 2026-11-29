@@ -31,6 +31,10 @@ const TRACE_CLEANUP_EVERY: Duration = Duration::from_secs(3600);
 const CALENDAR_WORK_EVERY: Duration = Duration::from_secs(5);
 /// Calendar tombstones are kept for 30 days; an hour late is soon enough.
 const CALENDAR_PURGE_EVERY: Duration = Duration::from_secs(3600);
+/// How often "run on a folder" jobs are looked for.
+const SIEVE_RUNS_EVERY: Duration = Duration::from_secs(5);
+/// Reply records, counters and finished runs: hourly (docs/sieve.md 2.7).
+const SIEVE_PURGE_EVERY: Duration = Duration::from_secs(3600);
 
 fn unix_now() -> i64 {
     std::time::SystemTime::now()
@@ -58,6 +62,31 @@ async fn calendar_workers(
             Ok(0) => {}
             Ok(done) => tracing::info!(done, "invitations by email processed"),
             Err(error) => tracing::warn!(%error, "iMIP inbox failed"),
+        }
+    }
+}
+
+/// Runs queued "run on a folder" jobs (leased per row, so every node may)
+/// and purges filter bookkeeping under the `sieve-purge` job lease.
+async fn sieve_workers(mail: Mail, hostname: String) -> anyhow::Result<()> {
+    let node = format!("{hostname}/{}", std::process::id());
+    let mut tick = tokio::time::interval(SIEVE_RUNS_EVERY);
+    let mut last_purge = 0;
+    loop {
+        tick.tick().await;
+        match mail.run_sieve_jobs(&node).await {
+            Ok(0) => {}
+            Ok(jobs) => tracing::info!(jobs, "rules run on folders"),
+            Err(error) => tracing::warn!(%error, "running rules on folders failed"),
+        }
+        let now = unix_now();
+        if now - last_purge >= SIEVE_PURGE_EVERY.as_secs() as i64 {
+            last_purge = now;
+            match mail.purge_sieve(&node, now).await {
+                Ok(0) => {}
+                Ok(removed) => tracing::info!(removed, "old mail filter records deleted"),
+                Err(error) => tracing::warn!(%error, "deleting old mail filter records failed"),
+            }
         }
     }
 }
@@ -249,6 +278,7 @@ async fn open_stores(config: &Config) -> anyhow::Result<(Mail, Arc<PostgresStore
             outbound.max_recipients_per_hour,
             Duration::from_secs(3600),
         )),
+        hostname: config.hostname.clone(),
         ..OutboundPolicy::default()
     };
     let antispam = config.antispam.defaults(&config.hostname)?;
@@ -439,6 +469,7 @@ async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<
         if let Some(calendars) = &calendars {
             tasks.spawn(calendar_workers(calendars.clone(), config.hostname.clone()));
         }
+        tasks.spawn(sieve_workers(mail.clone(), config.hostname.clone()));
     } else {
         tracing::warn!("queue worker disabled: another node must deliver queued mail");
     }
@@ -464,6 +495,20 @@ async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<
         tasks.spawn(rp_imap::serve(listener, mail.clone(), imap.clone(), true));
     }
 
+    if let Some(addr) = &config.managesieve.listen {
+        let mut managesieve = rp_managesieve::Config::new();
+        managesieve.tls = tls.clone();
+        managesieve.allow_plaintext_auth = config.managesieve.allow_plaintext_auth;
+        if tls.is_none() && !managesieve.allow_plaintext_auth {
+            tracing::warn!("managesieve without [tls]: nobody can log in");
+        }
+        let listener = TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("binding ManageSieve on {addr}"))?;
+        tracing::info!(%addr, "managesieve listening");
+        tasks.spawn(rp_managesieve::serve(listener, mail.clone(), managesieve));
+    }
+
     if let Some(http) = &config.http {
         let mut web = rp_http::Config::new();
         // A separate acceptor, because only HTTP offers h2 through ALPN.
@@ -478,6 +523,7 @@ async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<
         web.web_root = http.web_root.clone();
         web.admin_root = http.admin_root.clone();
         web.hostname = config.hostname.clone();
+        web.managesieve_listen = config.managesieve.listen.clone();
         web.admin_logs = Some(logs);
         web.allow_insecure_http = http.allow_insecure_http;
         web.antispam = filter.as_ref().map(|(filter, _)| filter.clone());

@@ -15,6 +15,9 @@ pub const TRACE_REJECTED: &str = "rejected";
 pub const TRACE_DEFERRED: &str = "deferred";
 pub const TRACE_QUEUED: &str = "queued";
 pub const TRACE_BOUNCED: &str = "bounced";
+/// Every recipient's filter discarded or refused the message after it
+/// was accepted (docs/sieve.md 3.9).
+pub const TRACE_DISCARDED: &str = "discarded";
 
 /// The state of an outbound trace, from the states of its recipients:
 /// waiting for a retry beats not tried yet, which beats a final failure,

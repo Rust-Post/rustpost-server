@@ -10,6 +10,7 @@ pub mod keyword;
 mod limit;
 mod organize;
 mod queue;
+pub mod sieve;
 mod submit;
 pub mod trace;
 
@@ -113,6 +114,8 @@ pub struct Mail {
     tracer: Arc<trace::Tracer>,
     /// Whether the message trace is recorded.
     tracing: bool,
+    /// Compiled Sieve scripts on this node.
+    sieve_cache: Arc<sieve::Cache>,
 }
 
 impl Mail {
@@ -131,6 +134,7 @@ impl Mail {
             antispam: Arc::new(antispam::Defaults::default()),
             tracer: Arc::new(trace::Tracer::new()),
             tracing: true,
+            sieve_cache: Arc::new(sieve::Cache::new()),
         }
     }
 
@@ -335,6 +339,8 @@ impl Mail {
                 org_id: account.org_id,
                 account_id: account.id,
                 mailbox_id: mailbox,
+                extra_mailboxes: Vec::new(),
+                keywords: KeywordSet::default(),
                 blob_hash,
                 size,
                 internal_date,

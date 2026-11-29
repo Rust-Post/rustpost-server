@@ -7,6 +7,8 @@ use argon2::{
 };
 use std::sync::LazyLock;
 
+pub mod sasl;
+
 /// Verified when the login is unknown, so response time does not reveal
 /// which accounts exist.
 static DUMMY_HASH: LazyLock<Option<String>> = LazyLock::new(|| hash_sync("rustpost-dummy").ok());

@@ -15,6 +15,10 @@
 //!   time), principal `P<account id>`, participant identity `Q<h>`
 //!   (docs/calendar.md section 5.1).
 //!
+//! - Sieve script `F<n>`, its content blob `H<n>-<modseq>` (a changed
+//!   script gets a new one), "run on a folder" job `R<n>`
+//!   (docs/sieve.md section 5.1).
+//!
 //! Parsing accepts only the canonical form (no leading zeros), so every
 //! object has exactly one id.
 
@@ -155,6 +159,32 @@ pub(crate) fn parse_event(id: &str) -> Option<(i64, Option<jiff::civil::DateTime
     }
 }
 
+pub(crate) fn script(id: i64) -> String {
+    format!("F{id}")
+}
+
+pub(crate) fn parse_script(id: &str) -> Option<i64> {
+    number(id.strip_prefix('F')?)
+}
+
+pub(crate) fn script_blob(id: i64, modseq: Seq) -> String {
+    format!("H{id}-{modseq}")
+}
+
+/// The script and the modseq its content had.
+pub(crate) fn parse_script_blob(id: &str) -> Option<(i64, Seq)> {
+    let (script, modseq) = id.strip_prefix('H')?.split_once('-')?;
+    Some((number(script)?, number(modseq)?))
+}
+
+pub(crate) fn run(id: i64) -> String {
+    format!("R{id}")
+}
+
+pub(crate) fn parse_run(id: &str) -> Option<i64> {
+    number(id.strip_prefix('R')?)
+}
+
 pub(crate) fn principal(account: AccountId) -> String {
     format!("P{account}")
 }
@@ -247,6 +277,22 @@ mod tests {
     }
 
     #[test]
+    fn sieve_ids_round_trip() {
+        assert_eq!(parse_script(&script(54)), Some(54));
+        assert_eq!(parse_script("F054"), None);
+        assert_eq!(parse_script("M54"), None);
+        assert_eq!(script_blob(12, 340), "H12-340");
+        assert_eq!(parse_script_blob("H12-340"), Some((12, 340)));
+        assert_eq!(parse_script_blob("H12"), None);
+        assert_eq!(parse_script_blob("H12-"), None);
+        assert_eq!(parse_script_blob("H12-0340"), None);
+        assert_eq!(parse_script_blob("G12-340"), None);
+        assert_eq!(parse_script_blob("H12-3-4"), None);
+        assert_eq!(parse_run(&run(62)), Some(62));
+        assert_eq!(parse_run("F62"), None);
+    }
+
+    #[test]
     fn ids_follow_the_jmap_id_syntax() {
         let hash = BlobHash("0".repeat(64));
         for id in [
@@ -257,6 +303,9 @@ mod tests {
             submission(1),
             identity("a@b"),
             upload_blob(&hash),
+            script(1),
+            script_blob(1, 2),
+            run(1),
         ] {
             assert!(
                 id.bytes()

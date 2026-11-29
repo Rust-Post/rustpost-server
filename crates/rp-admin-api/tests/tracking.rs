@@ -176,6 +176,7 @@ async fn seed(env: &Env) -> String {
             delivered: 2,
             reply: "250 2.0.0 message accepted".into(),
         },
+        filters: Vec::new(),
     });
     mail.flush_traces().await;
     let otto = ["otto@other.org".to_owned()];
@@ -191,6 +192,7 @@ async fn seed(env: &Env) -> String {
             delivered: 1,
             reply: "250 2.0.0 message accepted".into(),
         },
+        filters: Vec::new(),
     });
     mail.flush_traces().await;
     mail.trace_refused_recipient(

@@ -1,0 +1,1053 @@
+//! Tests of the filter module: scripts, policy and out of office against
+//! PostgreSQL, and the plan table-driven from hand-made outcomes (the
+//! interpreter's own behaviour is `rp-sieve`'s to test).
+
+use super::plan::{HeaderFacts, build_plan, test_input};
+use super::*;
+use crate::Mail;
+use rp_blob::FsBlobStore;
+use rp_sieve::{Action, Outcome, VacationAction};
+use rp_store::Mailbox;
+use std::sync::Arc;
+
+async fn mail() -> (tempfile::TempDir, Mail, Account) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = rp_store_postgres::testing::store().await;
+    let blobs = FsBlobStore::new(dir.path().join("blobs"));
+    let mail = Mail::new(Arc::new(store), Arc::new(blobs));
+    let org = mail.create_org("o").await.unwrap();
+    mail.add_domain(org, "example.org").await.unwrap();
+    let ana = mail
+        .create_user(org, "ana@example.org", "Ana", "x".into())
+        .await
+        .unwrap();
+    (dir, mail, ana)
+}
+
+fn put(name: &str, content: &str, activate: bool) -> PutScript {
+    PutScript {
+        id: None,
+        name: Some(name.into()),
+        content: Some(content.into()),
+        activate,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scripts_are_checked_named_and_activated() {
+    let (_dir, mail, ana) = mail().await;
+    let (meta, warnings) = mail
+        .put_script(&ana, put("rules", "keep;\n", true))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(meta.is_active && warnings.is_empty());
+    assert_eq!(
+        mail.script(&ana, meta.id).await.unwrap().content,
+        "keep;\r\n"
+    );
+    assert_eq!(meta.size, 7);
+
+    let refused = |r: std::result::Result<_, ScriptRefusal>| r.err().unwrap();
+    let taken = mail
+        .put_script(&ana, put("rules", "keep;", false))
+        .await
+        .unwrap();
+    assert_eq!(
+        refused(taken),
+        ScriptRefusal::NameTaken { existing: meta.id }
+    );
+    let bad = mail
+        .put_script(&ana, put("a\u{2028}b", "keep;", false))
+        .await
+        .unwrap();
+    assert_eq!(refused(bad), ScriptRefusal::InvalidName);
+    let empty = mail
+        .put_script(&ana, put("e", "  \r\n", false))
+        .await
+        .unwrap();
+    assert!(matches!(refused(empty), ScriptRefusal::Invalid(_)));
+    let big = "#".repeat(70_000);
+    let large = mail
+        .put_script(&ana, put("big", &big, false))
+        .await
+        .unwrap();
+    assert_eq!(refused(large), ScriptRefusal::TooLarge);
+    assert_eq!(
+        mail.script_space(&ana, "x", 70_000).await.unwrap(),
+        Err(ScriptRefusal::TooLarge)
+    );
+    assert_eq!(mail.script_space(&ana, "x", 10).await.unwrap(), Ok(()));
+
+    let renamed = mail
+        .rename_script(&ana, meta.id, "mine")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(renamed.is_active && renamed.modseq == meta.modseq);
+    assert_eq!(
+        mail.delete_script(&ana, meta.id).await.unwrap(),
+        Err(ScriptRefusal::IsActive)
+    );
+    mail.activate_script(&ana, None).await.unwrap().unwrap();
+    mail.delete_script(&ana, meta.id).await.unwrap().unwrap();
+    assert!(mail.scripts(&ana).await.unwrap().is_empty());
+    assert!(mail.script(&ana, meta.id).await.unwrap_err().is_not_found());
+    assert!(mail.script_state(&ana).await.unwrap() > 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn policy_comes_from_server_domain_and_suspension() {
+    let (_dir, mail, ana) = mail().await;
+    let policy = mail.filter_policy(&ana).await.unwrap();
+    assert!(policy.enabled && policy.vacation && policy.suspended.is_none());
+    assert_eq!(
+        (policy.redirect, policy.max_redirects_per_message),
+        (RedirectPolicy::Any, 4)
+    );
+
+    let change = SieveSettingsChange {
+        redirect: Some("sideways".into()),
+        max_scripts: Some(0),
+        ..Default::default()
+    };
+    let Err(AdminError::Invalid(errors)) = mail.update_sieve_settings(change).await else {
+        panic!("expected validation errors");
+    };
+    assert_eq!(errors.len(), 2);
+    let change = SieveSettingsChange {
+        redirect: Some("local".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        mail.update_sieve_settings(change).await.unwrap().redirect,
+        RedirectPolicy::Local
+    );
+    let domain = DomainSieveChange {
+        vacation: Some(Some(false)),
+        redirect: Some(Some("off".into())),
+        ..Default::default()
+    };
+    let saved = mail
+        .update_domain_sieve_settings("example.org", domain)
+        .await
+        .unwrap();
+    assert_eq!(saved.effective.redirect, RedirectPolicy::Off);
+    assert!(!saved.effective.vacation);
+    let policy = mail.filter_policy(&ana).await.unwrap();
+    assert_eq!(policy.redirects_per_message(), 0);
+    assert!(!policy.extensions.names().contains(&"vacation"));
+    assert!(matches!(
+        mail.domain_sieve_settings("nope.test").await,
+        Err(AdminError::NotFound)
+    ));
+
+    mail.suspend_filters(&ana, ana.id, Some("forwarding loop".into()))
+        .await
+        .unwrap();
+    let policy = mail.filter_policy(&ana).await.unwrap();
+    assert_eq!(
+        policy.suspended.as_ref().unwrap().reason.as_deref(),
+        Some("forwarding loop")
+    );
+    assert_eq!(
+        mail.put_script(&ana, put("x", "keep;", false))
+            .await
+            .unwrap(),
+        Err(ScriptRefusal::Disabled)
+    );
+    let view = mail.user_filters(ana.id).await.unwrap();
+    assert!(view.suspension.is_some() && view.active.is_none());
+    let long = Some("x".repeat(201));
+    assert!(matches!(
+        mail.suspend_filters(&ana, ana.id, long).await,
+        Err(AdminError::Invalid(_))
+    ));
+    mail.suspend_filters(&ana, ana.id, None).await.unwrap();
+    assert!(mail.filter_policy(&ana).await.unwrap().suspended.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn out_of_office_is_validated() {
+    let (_dir, mail, ana) = mail().await;
+    let none = mail.vacation_response(&ana).await.unwrap();
+    assert!(!none.is_enabled && none.modseq == 0 && none.reply_interval_days == 7);
+    let bad = |change| {
+        let (mail, ana) = (mail.clone(), ana.clone());
+        async move {
+            mail.set_vacation_response(&ana, change)
+                .await
+                .unwrap()
+                .unwrap_err()
+        }
+    };
+    let dates = VacationChange {
+        from_date: Some(Some(200)),
+        to_date: Some(Some(100)),
+        ..Default::default()
+    };
+    assert_eq!(bad(dates).await, VacationRefusal::InvalidProperty("toDate"));
+    let subject = VacationChange {
+        subject: Some(Some("a\r\nBcc: x".into())),
+        ..Default::default()
+    };
+    assert_eq!(
+        bad(subject).await,
+        VacationRefusal::InvalidProperty("subject")
+    );
+    let days = VacationChange {
+        reply_interval_days: Some(31),
+        ..Default::default()
+    };
+    assert_eq!(
+        bad(days).await,
+        VacationRefusal::InvalidProperty("replyIntervalDays")
+    );
+    let ok = VacationChange {
+        is_enabled: Some(true),
+        subject: Some(Some("Away".into())),
+        ..Default::default()
+    };
+    let saved = mail.set_vacation_response(&ana, ok).await.unwrap().unwrap();
+    assert!(saved.is_enabled && saved.modseq > 0);
+    assert_eq!(mail.vacation_state(&ana).await.unwrap(), saved.modseq);
+}
+
+// --- the plan, from hand-made outcomes ---------------------------------
+
+fn mailbox(id: i64, name: &str, role: Option<&str>) -> Mailbox {
+    Mailbox {
+        id,
+        parent_id: None,
+        name: name.into(),
+        role: role.map(str::to_owned),
+        uidvalidity: 1,
+        uid_next: 1,
+        highest_modseq: 1,
+        total: 0,
+        unseen: 0,
+        subscribed: true,
+    }
+}
+
+fn mailboxes() -> Vec<Mailbox> {
+    vec![
+        mailbox(1, "INBOX", Some("inbox")),
+        mailbox(2, "Junk", Some("junk")),
+        mailbox(3, "Trash", Some("trash")),
+        mailbox(4, "Work", None),
+        mailbox(5, "Archive", Some("archive")),
+    ]
+}
+
+fn account() -> Account {
+    Account {
+        id: rp_core::AccountId::generate(),
+        org_id: rp_core::OrgId::generate(),
+        login: "ana@example.org".into(),
+        display_name: "Ana".into(),
+    }
+}
+
+fn policy() -> FilterPolicy {
+    FilterPolicy {
+        enabled: true,
+        managesieve: true,
+        max_script_bytes: 65536,
+        max_scripts: 20,
+        redirect: RedirectPolicy::Any,
+        max_redirects_per_message: 2,
+        max_redirects_per_day: 100,
+        vacation: true,
+        suspended: None,
+        extensions: rp_sieve::Extensions::ALL,
+    }
+}
+
+fn outcome(actions: Vec<Action>, keep: bool) -> Outcome {
+    Outcome {
+        actions,
+        implicit_keep: keep.then(Vec::new),
+        error: None,
+        steps: 3,
+    }
+}
+
+fn fileinto(name: &str, flags: &[&str]) -> Action {
+    Action::FileInto {
+        mailbox: name.into(),
+        mailbox_id: None,
+        special_use: None,
+        create: false,
+        copy: false,
+        flags: flags.iter().map(|f| f.to_string()).collect(),
+    }
+}
+
+fn redirect(address: &str, copy: bool) -> Action {
+    Action::Redirect {
+        address: address.into(),
+        copy,
+    }
+}
+
+fn targets(plan: &DeliveryPlan) -> Vec<(TargetMailbox, i64, Vec<String>)> {
+    plan.targets
+        .iter()
+        .map(|t| {
+            (
+                t.mailbox.clone(),
+                t.keywords.sys_flags,
+                t.keywords.keywords.clone(),
+            )
+        })
+        .collect()
+}
+
+const TO_ANA: &[u8] = b"From: eva@remote.test\r\nTo: ana@example.org\r\n\
+    Subject: Hola\r\nMessage-ID: <1@remote.test>\r\n\r\nx\r\n";
+
+struct Case {
+    account: Account,
+    policy: FilterPolicy,
+    mailboxes: Vec<Mailbox>,
+    addresses: Vec<String>,
+    facts: HeaderFacts,
+    vacation: rp_store::sieve::VacationRecord,
+}
+
+impl Case {
+    fn new(raw: &[u8]) -> Self {
+        Self {
+            account: account(),
+            policy: policy(),
+            mailboxes: mailboxes(),
+            addresses: vec!["ana@example.org".into(), "sales@example.org".into()],
+            facts: HeaderFacts::of(raw),
+            vacation: rp_store::sieve::VacationRecord::default(),
+        }
+    }
+
+    fn plan<'s>(
+        &'s self,
+        edit: impl FnOnce(&mut plan::PlanInput<'s>),
+        outcome: Option<&Outcome>,
+    ) -> DeliveryPlan {
+        let mut input = test_input(
+            &self.account,
+            &self.policy,
+            &self.mailboxes,
+            &self.addresses,
+            &self.facts,
+            &self.vacation,
+        );
+        edit(&mut input);
+        build_plan(&input, outcome)
+    }
+}
+
+#[test]
+fn every_action_maps_to_targets_and_keywords() {
+    let case = Case::new(TO_ANA);
+    // keep, implicit keep
+    let plan = case.plan(|_| {}, Some(&outcome(vec![], true)));
+    assert_eq!(targets(&plan), [(TargetMailbox::Id(1), 0, vec![])]);
+    // fileinto with flags; system flags become bits, \Deleted is dropped
+    let actions = vec![fileinto(
+        "Work",
+        &["\\Seen", "\\Deleted", "Project-X", "$Junk"],
+    )];
+    let plan = case.plan(|_| {}, Some(&outcome(actions, false)));
+    assert_eq!(
+        targets(&plan),
+        [(
+            TargetMailbox::Id(4),
+            rp_core::flags::SEEN,
+            vec!["$junk".into(), "project-x".into()]
+        )]
+    );
+    // by mailbox id first, then special use, then name; INBOX in any case
+    let by_id = Action::FileInto {
+        mailbox: "Nowhere".into(),
+        mailbox_id: Some("M5".into()),
+        special_use: None,
+        create: false,
+        copy: true,
+        flags: vec![],
+    };
+    let by_use = Action::FileInto {
+        mailbox: "Papelera".into(),
+        mailbox_id: Some("M99".into()),
+        special_use: Some("\\Trash".into()),
+        create: false,
+        copy: false,
+        flags: vec![],
+    };
+    let plan = case.plan(
+        |_| {},
+        Some(&outcome(vec![by_id, by_use, fileinto("inbox", &[])], false)),
+    );
+    let ids: Vec<_> = targets(&plan).into_iter().map(|t| t.0).collect();
+    assert_eq!(
+        ids,
+        [
+            TargetMailbox::Id(5),
+            TargetMailbox::Id(3),
+            TargetMailbox::Id(1)
+        ]
+    );
+    // a missing folder goes to the default with a note; :create makes it
+    let plan = case.plan(|_| {}, Some(&outcome(vec![fileinto("Gone", &[])], false)));
+    assert_eq!(targets(&plan)[0].0, TargetMailbox::Id(1));
+    assert_eq!(plan.notes, [Note::MissingMailbox]);
+    let create = |name: &str| Action::FileInto {
+        mailbox: name.into(),
+        mailbox_id: None,
+        special_use: None,
+        create: true,
+        copy: false,
+        flags: vec![],
+    };
+    let plan = case.plan(|_| {}, Some(&outcome(vec![create("New/Sub"); 6], false)));
+    assert_eq!(targets(&plan)[0].0, TargetMailbox::Create("New/Sub".into()));
+    let five: Vec<_> = (0..5).map(|i| create(&format!("N{i}"))).collect();
+    let plan = case.plan(|_| {}, Some(&outcome(five, false)));
+    assert_eq!(plan.notes, [Note::CreateLimit]);
+    // discard stores nothing
+    let plan = case.plan(|_| {}, Some(&outcome(vec![Action::Discard], false)));
+    assert!(plan.is_discard());
+    // one email per keyword set: same flags share an email
+    let plan = case.plan(
+        |_| {},
+        Some(&outcome(
+            vec![
+                fileinto("Work", &["\\Seen"]),
+                fileinto("Archive", &["\\Seen"]),
+            ],
+            true,
+        )),
+    );
+    assert_eq!(plan.targets.len(), 3);
+}
+
+#[test]
+fn junk_rules_follow_the_table() {
+    let mut case = Case::new(TO_ANA);
+    let junk = |input: &mut plan::PlanInput<'_>| input.junk = true;
+    // keep → Junk with $junk
+    let plan = case.plan(junk, Some(&outcome(vec![], true)));
+    assert_eq!(
+        targets(&plan),
+        [(TargetMailbox::Id(2), 0, vec!["$junk".into()])]
+    );
+    // fileinto without spamtest → Junk, note junk_kept
+    let plan = case.plan(
+        junk,
+        Some(&outcome(vec![fileinto("Work", &["\\Flagged"])], false)),
+    );
+    assert_eq!(
+        targets(&plan),
+        [(
+            TargetMailbox::Id(2),
+            rp_core::flags::FLAGGED,
+            vec!["$junk".into()]
+        )]
+    );
+    assert_eq!(plan.notes, [Note::JunkKept]);
+    // fileinto Trash and discard are honoured
+    let plan = case.plan(junk, Some(&outcome(vec![fileinto("Trash", &[])], false)));
+    assert_eq!(targets(&plan)[0].0, TargetMailbox::Id(3));
+    let plan = case.plan(junk, Some(&outcome(vec![Action::Discard], false)));
+    assert!(plan.is_discard());
+    // redirect never, and it does not cancel the keep
+    let plan = case.plan(
+        junk,
+        Some(&outcome(vec![redirect("bo@else.test", false)], false)),
+    );
+    assert!(plan.redirects.is_empty());
+    assert_eq!(plan.notes, [Note::RedirectJunk]);
+    assert_eq!(targets(&plan)[0].0, TargetMailbox::Id(2));
+    // with require "spamtest" the folder is trusted, still marked
+    let with_spamtest = |input: &mut plan::PlanInput<'_>| {
+        input.junk = true;
+        input.script = Some((7, 7, "rules".into(), true, 0));
+    };
+    let plan = case.plan(
+        with_spamtest,
+        Some(&outcome(vec![fileinto("Work", &[])], false)),
+    );
+    assert_eq!(
+        targets(&plan),
+        [(TargetMailbox::Id(4), 0, vec!["$junk".into()])]
+    );
+    // never an automatic reply
+    case.vacation.is_enabled = true;
+    let plan = case.plan(junk, Some(&outcome(vec![], true)));
+    assert!(plan.reply.is_none());
+    assert_eq!(plan.reply_declined.unwrap().reason, Some("spam"));
+}
+
+#[test]
+fn redirect_policy_limits_and_loops() {
+    let mut case = Case::new(TO_ANA);
+    let three = vec![
+        redirect("a@else.test", false),
+        redirect("A@else.test", false),
+        redirect("b@else.test", false),
+        redirect("c@else.test", false),
+    ];
+    let plan = case.plan(|_| {}, Some(&outcome(three.clone(), false)));
+    assert_eq!(plan.redirects, ["a@else.test", "b@else.test"]);
+    assert_eq!(plan.notes, [Note::RedirectLimit]);
+    assert!(plan.targets.is_empty());
+    assert_eq!(
+        plan.redirect_fallback.as_ref().unwrap().mailbox,
+        TargetMailbox::Id(1)
+    );
+    assert_eq!(plan.redirect_from, "ana@example.org");
+    // null sender and DSNs never redirect; the keep comes back
+    let plan = case.plan(
+        |i| i.envelope_from = "",
+        Some(&outcome(three.clone(), false)),
+    );
+    assert!(plan.redirects.is_empty());
+    assert_eq!(targets(&plan)[0].0, TargetMailbox::Id(1));
+    let plan = case.plan(
+        |i| i.source = InboundSource::Dsn,
+        Some(&outcome(three.clone(), false)),
+    );
+    assert!(plan.redirects.is_empty());
+    // local policy
+    case.policy.redirect = RedirectPolicy::Local;
+    let locals = ["bo@example.org".to_owned()];
+    let actions = vec![
+        redirect("bo@example.org", true),
+        redirect("x@else.test", true),
+    ];
+    let plan = case.plan(|i| i.local_targets = &locals, Some(&outcome(actions, true)));
+    assert_eq!(plan.redirects, ["bo@example.org"]);
+    assert_eq!(plan.notes, [Note::RedirectPolicy]);
+    case.policy.redirect = RedirectPolicy::Off;
+    let plan = case.plan(
+        |_| {},
+        Some(&outcome(vec![redirect("bo@example.org", false)], false)),
+    );
+    assert!(plan.redirects.is_empty() && plan.targets.len() == 1);
+
+    // A Delivered-To naming this account is a loop: an error, kept.
+    case.policy.redirect = RedirectPolicy::Any;
+    let looped = Case {
+        facts: HeaderFacts::of(b"Delivered-To: sales@example.org\r\nTo: ana@example.org\r\n\r\nx"),
+        ..Case::new(TO_ANA)
+    };
+    let actions = vec![redirect("bo@else.test", false), fileinto("Work", &[])];
+    let plan = looped.plan(|_| {}, Some(&outcome(actions.clone(), false)));
+    assert_eq!(
+        plan.error.as_ref().unwrap().code,
+        rp_sieve::RuntimeCode::Loop
+    );
+    assert!(plan.redirects.is_empty());
+    assert_eq!(targets(&plan), [(TargetMailbox::Id(1), 0, vec![])]);
+    let ten = "Delivered-To: x@else.test\r\n".repeat(10) + "\r\n";
+    let many = Case {
+        facts: HeaderFacts::of(ten.as_bytes()),
+        ..Case::new(TO_ANA)
+    };
+    assert!(
+        many.plan(|_| {}, Some(&outcome(actions, false)))
+            .error
+            .is_some()
+    );
+}
+
+#[test]
+fn runtime_errors_keep_the_message_and_out_of_office_still_runs() {
+    let mut case = Case::new(TO_ANA);
+    case.vacation.is_enabled = true;
+    case.vacation.modseq = 9;
+    let failed = Outcome {
+        actions: vec![],
+        implicit_keep: Some(vec![]),
+        error: Some(rp_sieve::RuntimeError {
+            line: 4,
+            column: 9,
+            code: rp_sieve::RuntimeCode::Budget,
+            message: "too many steps".into(),
+        }),
+        steps: 100_000,
+    };
+    let plan = case.plan(|_| {}, Some(&failed));
+    assert_eq!(targets(&plan), [(TargetMailbox::Id(1), 0, vec![])]);
+    assert_eq!(
+        plan.error_text().as_deref(),
+        Some("line 4, column 9: too many steps")
+    );
+    let reply = plan.reply.unwrap();
+    assert_eq!(reply.source, ReplySource::VacationResponse);
+    assert_eq!(reply.subject, "Auto: Hola");
+    assert_eq!(reply.body, DEFAULT_VACATION_BODY);
+    assert_eq!(reply.in_reply_to.as_deref(), Some("1@remote.test"));
+}
+
+#[test]
+fn reject_and_skipped_plans() {
+    let case = Case::new(TO_ANA);
+    let reject = Action::Reject {
+        reason: "Not here\r\nX: y".into(),
+        extended: true,
+    };
+    let plan = case.plan(|_| {}, Some(&outcome(vec![reject.clone()], false)));
+    assert!(plan.targets.is_empty());
+    assert_eq!(plan.reject.as_ref().unwrap().smtp_text(), "Not here X: y");
+    let accented = Reject {
+        reason: "Não".into(),
+        extended: false,
+    };
+    assert_eq!(
+        accented.smtp_text(),
+        "message refused by the recipient's filter"
+    );
+    // a DSN cannot be refused: it is a discard
+    let plan = case.plan(
+        |i| i.source = InboundSource::Dsn,
+        Some(&outcome(vec![reject], false)),
+    );
+    assert!(plan.is_discard());
+    // filters off: the default destination, skipped with the reason
+    let plan = case.plan(|i| i.skip = Some(Note::Disabled), None);
+    assert!(plan.skipped);
+    assert_eq!(plan.notes, [Note::Disabled]);
+    assert_eq!(targets(&plan)[0].0, TargetMailbox::Id(1));
+}
+
+fn vacation_action(addresses: &[&str]) -> VacationAction {
+    VacationAction {
+        interval_seconds: 86_400,
+        subject: None,
+        from: Some("Sales <sales@example.org>".into()),
+        addresses: addresses.iter().map(|a| a.to_string()).collect(),
+        mime: false,
+        reason: "Gone fishing".into(),
+        identity: [7; 32],
+    }
+}
+
+#[test]
+fn responder_conditions_have_their_codes() {
+    let declined = |raw: &[u8], edit: &dyn Fn(&mut plan::PlanInput<'_>)| {
+        let mut case = Case::new(raw);
+        case.vacation.is_enabled = true;
+        let plan = case.plan(|i| edit(i), Some(&outcome(vec![], true)));
+        plan.reply_declined.and_then(|d| d.reason)
+    };
+    let none = |_: &mut plan::PlanInput<'_>| {};
+    assert_eq!(declined(TO_ANA, &none), None);
+    assert_eq!(
+        declined(TO_ANA, &|i| i.envelope_from = ""),
+        Some("null_sender")
+    );
+    assert_eq!(
+        declined(TO_ANA, &|i| i.envelope_from = "Sales@example.org"),
+        Some("own_address")
+    );
+    let auto = b"Auto-Submitted: auto-replied\r\nTo: ana@example.org\r\n\r\nx";
+    assert_eq!(declined(auto, &none), Some("auto_submitted"));
+    let not_auto = b"Auto-Submitted: no\r\nTo: ana@example.org\r\n\r\nx";
+    assert_eq!(declined(not_auto, &none), None);
+    let list = b"List-Id: <news.example.net>\r\nTo: ana@example.org\r\n\r\nx";
+    assert_eq!(declined(list, &none), Some("list"));
+    let bulk = b"Precedence: bulk\r\nTo: ana@example.org\r\n\r\nx";
+    assert_eq!(declined(bulk, &none), Some("bulk"));
+    for sender in [
+        "noreply@x.test",
+        "owner-list@x.test",
+        "list-request@x.test",
+        "MAILER-DAEMON@x.test",
+    ] {
+        assert_eq!(
+            declined(TO_ANA, &|i| i.envelope_from = sender),
+            Some("automated_sender")
+        );
+    }
+    let bcc_only = b"To: team@else.test\r\n\r\nx";
+    assert_eq!(declined(bcc_only, &none), Some("not_addressed"));
+    let discard = {
+        let mut case = Case::new(TO_ANA);
+        case.vacation.is_enabled = true;
+        case.plan(|_| {}, Some(&outcome(vec![Action::Discard], false)))
+    };
+    assert_eq!(discard.reply_declined.unwrap().reason, Some("not_stored"));
+
+    // Out of office only within its period.
+    let mut case = Case::new(TO_ANA);
+    case.vacation.is_enabled = true;
+    case.vacation.from_date = Some(1_900_000_000);
+    assert!(
+        case.plan(|_| {}, Some(&outcome(vec![], true)))
+            .reply
+            .is_none()
+    );
+
+    // A script's vacation: its own :addresses count, :from must be ours, and
+    // out of office does not answer a second time.
+    let mut case = Case::new(b"To: shop@else.test\r\nSubject: Q\r\n\r\nx");
+    case.vacation.is_enabled = true;
+    let action = Action::Vacation(vacation_action(&["shop@else.test"]));
+    let plan = case.plan(|_| {}, Some(&outcome(vec![action], true)));
+    let reply = plan.reply.unwrap();
+    assert_eq!(reply.source, ReplySource::Script);
+    assert_eq!(
+        (reply.from.as_str(), reply.body.as_str()),
+        ("sales@example.org", "Gone fishing")
+    );
+    assert_eq!(reply.tracking_key, plan::script_reply_key(7, &[7; 32]));
+    let mut forged = vacation_action(&["shop@else.test"]);
+    forged.from = Some("boss@else.test".into());
+    let plan = case.plan(|_| {}, Some(&outcome(vec![Action::Vacation(forged)], true)));
+    assert_eq!(plan.reply.unwrap().from, "ana@example.org");
+    // vacation off by policy: neither replies
+    case.policy.vacation = false;
+    let action = Action::Vacation(vacation_action(&["shop@else.test"]));
+    assert!(
+        case.plan(|_| {}, Some(&outcome(vec![action], true)))
+            .reply
+            .is_none()
+    );
+}
+
+#[test]
+fn a_bad_mime_reason_is_an_atomic_error() {
+    let case = Case::new(TO_ANA);
+    let mut action = vacation_action(&[]);
+    action.mime = true;
+    action.reason = "Subjéct: x\r\n\r\nbody".into();
+    let plan = case.plan(
+        |_| {},
+        Some(&outcome(
+            vec![Action::Vacation(action), fileinto("Work", &[])],
+            false,
+        )),
+    );
+    assert!(plan.error.is_some() && plan.reply.is_none());
+    assert_eq!(targets(&plan), [(TargetMailbox::Id(1), 0, vec![])]);
+}
+
+#[test]
+fn calendar_mail_filed_elsewhere_still_reaches_imip() {
+    let case = Case::new(TO_ANA);
+    let cal = |i: &mut plan::PlanInput<'_>| i.has_calendar_part = true;
+    assert!(
+        case.plan(cal, Some(&outcome(vec![fileinto("Work", &[])], false)))
+            .imip
+    );
+    assert!(
+        !case
+            .plan(cal, Some(&outcome(vec![fileinto("Trash", &[])], false)))
+            .imip
+    );
+    let junk = |i: &mut plan::PlanInput<'_>| {
+        i.has_calendar_part = true;
+        i.junk = true;
+    };
+    assert!(!case.plan(junk, Some(&outcome(vec![], true))).imip);
+}
+
+#[test]
+fn compiled_scripts_are_cached_by_version() {
+    let cache = Cache::new();
+    let account = rp_core::AccountId::generate();
+    let compile = || {
+        rp_sieve::compile(
+            "keep;",
+            rp_sieve::Extensions::ALL,
+            &rp_sieve::CompileLimits::DEFAULT,
+        )
+        .map(|c| c.script)
+    };
+    let a = cache.get_or_compile((account, 1, 1), compile).unwrap();
+    let b = cache
+        .get_or_compile((account, 1, 1), || -> std::result::Result<_, ()> {
+            panic!()
+        })
+        .unwrap();
+    assert!(Arc::ptr_eq(&a, &b));
+    cache.get_or_compile((account, 1, 2), compile).unwrap();
+    assert_eq!(cache.len(), 2);
+}
+
+// --- delivery with real scripts, against PostgreSQL --------------------
+
+fn inbound<'a>(raw: &'a [u8], from: &'a str, rcpt: &'a str) -> Inbound<'a> {
+    Inbound {
+        raw: Arc::new(raw.to_vec()),
+        envelope_from: from,
+        rcpt,
+        source: InboundSource::Smtp,
+        verdict: None,
+        trace: None,
+    }
+}
+
+async fn activate(mail: &Mail, account: &Account, script: &str) -> ScriptMeta {
+    let name = format!("rules{}", mail.scripts(account).await.unwrap().len());
+    let (meta, _) = mail
+        .put_script(account, put(&name, script, true))
+        .await
+        .unwrap()
+        .unwrap();
+    meta
+}
+
+async fn folder(mail: &Mail, account: &Account, name: &str) -> (u32, Vec<rp_store::MessageRow>) {
+    let mailbox = mail.mailbox(account.id, name).await.unwrap().unwrap();
+    (
+        mailbox.total,
+        mail.messages(account.id, mailbox.id).await.unwrap(),
+    )
+}
+
+const NEWS: &[u8] = b"From: news@list.example\r\nTo: ana@example.org\r\n\
+    List-Id: <news.list.example>\r\nSubject: Weekly\r\nMessage-ID: <n1@list.example>\r\n\r\nNews\r\n";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_script_files_flags_and_creates_folders() {
+    let (_dir, mail, ana) = mail().await;
+    let work = mail.create_mailbox_path(ana.id, "Lists").await.unwrap();
+    let script = format!(
+        "require [\"copy\", \"fileinto\", \"imap4flags\", \"mailbox\", \"mailboxid\"];\r\n\
+         if header :contains \"list-id\" \"news.list.example\" {{\r\n\
+         \x20   addflag \"\\\\Seen\";\r\n\
+         \x20   fileinto :mailboxid \"M{}\" \"Elsewhere\";\r\n\
+         \x20   fileinto :create :copy \"Archive/2026\";\r\n\
+         \x20   stop;\r\n}}\r\n",
+        work.id
+    );
+    let meta = activate(&mail, &ana, &script).await;
+    assert!(!meta.generated);
+    let outcome = mail
+        .deliver_inbound(&ana, &inbound(NEWS, "news@list.example", "ana@example.org"))
+        .await
+        .unwrap();
+    assert_eq!(outcome.trace.result, "filed");
+    assert_eq!(
+        outcome.stored.len(),
+        1,
+        "same flags: one email in two folders"
+    );
+    let (total, rows) = folder(&mail, &ana, "Lists").await;
+    assert_eq!(total, 1);
+    assert_eq!(
+        rows[0].sys_flags & rp_core::flags::SEEN,
+        rp_core::flags::SEEN
+    );
+    assert_eq!(folder(&mail, &ana, "Archive/2026").await.0, 1);
+    assert_eq!(folder(&mail, &ana, "INBOX").await.0, 0);
+
+    // The warning for a folder that does not exist, with its position.
+    let check = mail
+        .check_script(
+            &ana,
+            "require \"fileinto\";\r\nfileinto \"Archiv/2026\";\r\n",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(check[0].code, rp_sieve::Code::UnknownMailbox);
+    assert_eq!(check[0].line, 2);
+    let errors = mail
+        .check_script(
+            &ana,
+            "if header :contains \"subject\" \"x\" { filein \"Work\"; }",
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(errors[0].code, rp_sieve::Code::UnknownCommand);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn out_of_office_replies_once_per_sender() {
+    let (_dir, mail, ana) = mail().await;
+    let on = VacationChange {
+        is_enabled: Some(true),
+        text_body: Some(Some("On holiday".into())),
+        ..Default::default()
+    };
+    mail.set_vacation_response(&ana, on).await.unwrap().unwrap();
+    let first = mail
+        .deliver_inbound(&ana, &inbound(TO_ANA, "eva@remote.test", "ana@example.org"))
+        .await
+        .unwrap();
+    let reply = first.trace.autoreply.clone().unwrap();
+    assert!(reply.sent, "{reply:?}");
+    let queued = mail
+        .queued_message(&first.queue_ids[0])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(queued.mail_from, "");
+    let raw = String::from_utf8(mail.queued_message_raw(&queued).await.unwrap()).unwrap();
+    assert!(raw.contains("Auto-Submitted: auto-replied"));
+    assert!(raw.contains("In-Reply-To: <1@remote.test>"));
+    assert!(raw.contains("On holiday"));
+    let rcpts = mail.queued_recipients(&queued.id).await.unwrap();
+    assert_eq!(rcpts[0].rcpt, "eva@remote.test");
+
+    let second = mail
+        .deliver_inbound(&ana, &inbound(TO_ANA, "eva@remote.test", "ana@example.org"))
+        .await
+        .unwrap();
+    assert_eq!(second.trace.autoreply.unwrap().reason, Some("recent"));
+    let list = mail
+        .deliver_inbound(&ana, &inbound(NEWS, "news@list.example", "ana@example.org"))
+        .await
+        .unwrap();
+    assert_eq!(list.trace.autoreply.unwrap().reason, Some("list"));
+    assert_eq!(folder(&mail, &ana, "INBOX").await.0, 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn redirects_carry_delivered_to_and_loops_stop() {
+    let (_dir, mail, ana) = mail().await;
+    activate(&mail, &ana, "redirect \"bo@else.test\";\r\n").await;
+    let outcome = mail
+        .deliver_inbound(&ana, &inbound(TO_ANA, "eva@remote.test", "ana@example.org"))
+        .await
+        .unwrap();
+    assert!(outcome.discarded);
+    let (to, id) = outcome.trace.redirected.clone().unwrap();
+    assert_eq!(to, ["bo@else.test"]);
+    let queued = mail.queued_message(&id).await.unwrap().unwrap();
+    assert_eq!(queued.mail_from, "ana@example.org");
+    let raw = String::from_utf8(mail.queued_message_raw(&queued).await.unwrap()).unwrap();
+    assert!(raw.contains("Delivered-To: ana@example.org\r\n"), "{raw}");
+    assert!(raw.contains("(RustPost filter)"));
+    assert!(raw.ends_with("Subject: Hola\r\nMessage-ID: <1@remote.test>\r\n\r\nx\r\n"));
+
+    // Back again: a loop, kept, recorded, and one notice stored.
+    let looped = [b"Delivered-To: ana@example.org\r\n".as_slice(), TO_ANA].concat();
+    for _ in 0..2 {
+        let outcome = mail
+            .deliver_inbound(
+                &ana,
+                &inbound(&looped, "eva@remote.test", "ana@example.org"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.trace.result, "error");
+        assert!(outcome.trace.redirected.is_none());
+    }
+    let script = &mail.scripts(&ana).await.unwrap()[0];
+    assert_eq!(script.error_count, 2);
+    assert!(script.last_error.as_deref().unwrap().contains("loop"));
+    // Two kept messages and one notice.
+    let (total, _) = folder(&mail, &ana, "INBOX").await;
+    assert_eq!(total, 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reject_discard_and_local_rules() {
+    let (_dir, mail, ana) = mail().await;
+    activate(
+        &mail,
+        &ana,
+        "require \"ereject\";\r\nereject \"No thanks\";\r\n",
+    )
+    .await;
+    let plan = mail
+        .plan_delivery(&ana, &inbound(TO_ANA, "eva@remote.test", "ana@example.org"))
+        .await
+        .unwrap();
+    assert_eq!(plan.reject.as_ref().unwrap().smtp_text(), "No thanks");
+    assert!(plan.reject.as_ref().unwrap().extended);
+    // An unverified sender gets no notice.
+    let outcome = mail
+        .execute_delivery(
+            &ana,
+            &inbound(TO_ANA, "eva@remote.test", "ana@example.org"),
+            plan,
+        )
+        .await
+        .unwrap();
+    assert!(outcome.rejected.is_some() && outcome.queue_ids.is_empty());
+    // A verified one does (the mixed case of section 3.7).
+    let verified = SpamVerdict {
+        junk: false,
+        spamtest: 1,
+        spamtest_text: "score=0.0 required=5.0".into(),
+        sender_verified: true,
+    };
+    let mut message = inbound(TO_ANA, "eva@remote.test", "ana@example.org");
+    message.verdict = Some(&verified);
+    let outcome = mail.deliver_inbound(&ana, &message).await.unwrap();
+    assert_eq!(
+        outcome.trace.notice,
+        Some(("ereject", "eva@remote.test".to_owned()))
+    );
+    let notice = mail
+        .queued_message(&outcome.queue_ids[0])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(notice.mail_from, "");
+    assert_eq!(folder(&mail, &ana, "INBOX").await.0, 0);
+
+    activate(&mail, &ana, "discard;\r\n").await;
+    let outcome = mail
+        .deliver_inbound(&ana, &inbound(TO_ANA, "eva@remote.test", "ana@example.org"))
+        .await
+        .unwrap();
+    assert!(outcome.discarded && outcome.trace.result == "discarded");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_moves_matching_messages() {
+    let (_dir, mail, ana) = mail().await;
+    let news = mail.create_mailbox_path(ana.id, "News").await.unwrap();
+    for raw in [NEWS, TO_ANA, NEWS] {
+        mail.deliver(&ana, Arc::new(raw.to_vec())).await.unwrap();
+    }
+    let inbox = mail.mailbox(ana.id, "INBOX").await.unwrap().unwrap();
+    let script = format!(
+        "require [\"fileinto\", \"imap4flags\", \"mailboxid\"];\r\n\
+         if header :contains \"List-Id\" \"news.list.example\" {{\r\n\
+         \x20   addflag \"\\\\Seen\";\r\n\
+         \x20   fileinto :mailboxid \"M{}\" \"News\";\r\n}}\r\n",
+        news.id
+    );
+    let refused = mail
+        .start_run(&ana, inbox.id, "x", "redirect \"a@b.test\";")
+        .await
+        .unwrap()
+        .unwrap_err();
+    let RunRefusal::Invalid(diagnostics) = refused else {
+        panic!("{refused:?}")
+    };
+    assert_eq!(diagnostics[0].code, rp_sieve::Code::NotAllowedInRun);
+    let run = mail
+        .start_run(&ana, inbox.id, "News", &script)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(run.state, RunState::Queued);
+    assert_eq!(
+        mail.start_run(&ana, inbox.id, "News", &script)
+            .await
+            .unwrap(),
+        Err(RunRefusal::Busy)
+    );
+    assert_eq!(mail.run_sieve_jobs("node").await.unwrap(), 1);
+    let done = mail.run(&ana, run.id).await.unwrap().unwrap();
+    assert_eq!(
+        (done.state, done.total, done.processed, done.matched),
+        (RunState::Done, 3, 3, 2)
+    );
+    let (total, rows) = folder(&mail, &ana, "News").await;
+    assert_eq!(total, 2);
+    assert!(rows.iter().all(|r| r.sys_flags & rp_core::flags::SEEN != 0));
+    assert_eq!(folder(&mail, &ana, "INBOX").await.0, 1);
+    assert_eq!(mail.runs(&ana).await.unwrap().len(), 1);
+    assert!(mail.cancel_run(&ana, run.id).await.unwrap());
+    assert!(mail.runs(&ana).await.unwrap().is_empty());
+    assert_eq!(mail.purge_sieve("node", unix_now()).await.unwrap(), 0);
+}

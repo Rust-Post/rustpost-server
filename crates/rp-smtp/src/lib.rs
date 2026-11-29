@@ -16,6 +16,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use rp_antispam::{Action, Checked, Client, Filter, Reason, Screening};
 use rp_core::normalize_address;
+use rp_mail::sieve::{Inbound, InboundSource, SpamVerdict};
 use rp_mail::trace::{
     InboundOutcome, InboundTrace, TraceAuth, TraceClient, TraceTest, TraceVerdict,
 };
@@ -506,8 +507,9 @@ impl Session {
             raw: &body,
             verdict,
             outcome,
+            filters: Vec::new(),
         };
-        let (junk, added, message, verdict) = match self.filter() {
+        let (junk, added, message, verdict, spam) = match self.filter() {
             Some(filter) => {
                 let checked = self.filtered(&filter, &envelope.from, &body).await;
                 let verdict = trace_verdict(&filter, &checked.verdict);
@@ -543,9 +545,27 @@ impl Session {
                     return self.reply(&text).await;
                 }
                 let junk = checked.verdict.action == Action::Junk;
-                (junk, checked.headers, Some(checked.message), Some(verdict))
+                let scoring = &filter.config().scoring;
+                let (spamtest, spamtest_text) = checked
+                    .verdict
+                    .spamtest(scoring.junk_threshold, scoring.reject_threshold);
+                let auth = &checked.verdict.auth;
+                let spam = SpamVerdict {
+                    junk,
+                    spamtest,
+                    spamtest_text,
+                    sender_verified: auth.spf.result.as_str() == "pass"
+                        || auth.dmarc.result.as_str() == "pass",
+                };
+                (
+                    junk,
+                    checked.headers,
+                    Some(checked.message),
+                    Some(verdict),
+                    Some(spam),
+                )
             }
-            None => (false, String::new(), None, None),
+            None => (false, String::new(), None, None, None),
         };
         let message = message.as_deref().unwrap_or(&body);
         let raw = Arc::new(self.with_trace_headers(&envelope.from, &added, message)?);
@@ -554,19 +574,68 @@ impl Session {
             delivered,
             reply: reply.to_owned(),
         };
-        for (done, account) in envelope.recipients.iter().enumerate() {
+        // Plan every recipient first (reads only): if every filter refuses,
+        // the message is refused at DATA (docs/sieve.md 3.3, 3.7).
+        let inbound = |rcpt| Inbound {
+            raw: raw.clone(),
+            envelope_from: &envelope.from,
+            rcpt,
+            source: InboundSource::Smtp,
+            verdict: spam.as_ref(),
+            trace: None,
+        };
+        let mut plans = Vec::with_capacity(envelope.recipients.len());
+        for (account, rcpt) in envelope.recipients.iter().zip(&envelope.addresses) {
+            match self.mail.plan_delivery(account, &inbound(rcpt)).await {
+                Ok(plan) => plans.push(plan),
+                Err(error) => {
+                    tracing::error!(%error, account = %account.id, "planning delivery failed");
+                    let text = "451 4.3.0 temporary failure";
+                    self.mail.trace_inbound(trace(verdict, stored(0, text)));
+                    return self.reply(text).await;
+                }
+            }
+        }
+        if let Some(first) = plans.first().and_then(|p| p.reject.clone())
+            && plans.iter().all(|p| p.reject.is_some())
+        {
+            let text = format!("550 5.7.1 {}", first.smtp_text());
+            tracing::info!(peer = %self.peer, reply = %text, "refused by the recipients' filters");
+            let filters = plans
+                .iter()
+                .zip(&envelope.addresses)
+                .map(|(plan, rcpt)| plan.refused_trace(rcpt))
+                .collect();
+            let outcome = InboundOutcome::Rejected {
+                reason: "sieve",
+                reply: text.clone(),
+            };
+            self.mail.trace_inbound(InboundTrace {
+                filters,
+                ..trace(verdict, outcome)
+            });
+            return self.reply(&text).await;
+        }
+        let mut filters = Vec::with_capacity(plans.len());
+        let recipients = envelope.recipients.iter().zip(&envelope.addresses);
+        for (done, ((account, rcpt), plan)) in recipients.zip(plans).enumerate() {
             // A retry after this may duplicate mail for earlier recipients.
             // That is the accepted cost of never losing a message.
-            let delivered = if junk {
-                self.mail.deliver_junk(account, raw.clone()).await
-            } else {
-                self.mail.deliver(account, raw.clone()).await
-            };
-            if let Err(error) = delivered {
-                tracing::error!(%error, account = %account.id, "delivery failed");
-                let text = "451 4.3.0 temporary failure";
-                self.mail.trace_inbound(trace(verdict, stored(done, text)));
-                return self.reply(text).await;
+            match self
+                .mail
+                .execute_delivery(account, &inbound(rcpt), plan)
+                .await
+            {
+                Ok(outcome) => filters.push(outcome.trace),
+                Err(error) => {
+                    tracing::error!(%error, account = %account.id, "delivery failed");
+                    let text = "451 4.3.0 temporary failure";
+                    self.mail.trace_inbound(InboundTrace {
+                        filters,
+                        ..trace(verdict, stored(done, text))
+                    });
+                    return self.reply(text).await;
+                }
             }
         }
         tracing::info!(
@@ -577,8 +646,10 @@ impl Session {
             "message accepted"
         );
         let text = "250 2.0.0 message accepted";
-        self.mail
-            .trace_inbound(trace(verdict, stored(envelope.recipients.len(), text)));
+        self.mail.trace_inbound(InboundTrace {
+            filters,
+            ..trace(verdict, stored(envelope.recipients.len(), text))
+        });
         self.reply(text).await
     }
 
@@ -973,6 +1044,9 @@ mod submission_tests;
 
 #[cfg(test)]
 mod trace_tests;
+
+#[cfg(test)]
+mod sieve_tests;
 
 #[cfg(test)]
 mod tests {
