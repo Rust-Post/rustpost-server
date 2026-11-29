@@ -464,6 +464,9 @@ pub struct ListQuery {
     pub q: Option<String>,
     pub after: Option<String>,
     pub limit: u32,
+    /// Accounts only: `Some(true)` those hidden from the directory,
+    /// `Some(false)` those shown in it (docs/contacts.md 6.1).
+    pub hidden: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

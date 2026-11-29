@@ -4,7 +4,9 @@
 use crate::Admin;
 use crate::auth::Authz;
 use crate::error::{ApiError, Problem};
-use crate::extract::{DomainListParams, JsonBody, ListParams, OptionalJsonBody, Params, cursor};
+use crate::extract::{
+    DomainListParams, JsonBody, ListParams, OptionalJsonBody, Params, UserListParams, cursor,
+};
 use crate::model::{
     ActivateDkimKey, Alias, AliasList, CreateAlias, CreateDkimKey, CreateDomain, CreateUser,
     DkimKey, DnsCheck, DnsRecord, DnsRecordCheck, Domain, DomainList, GrantDto, Me, Overview,
@@ -439,24 +441,23 @@ pub async fn delete_dkim_key(
 /// Users the caller manages, by address.
 #[utoipa::path(
     get, path = "/api/admin/users", tag = "users",
-    params(DomainListParams),
+    params(UserListParams),
     responses(
         (status = 200, body = UserList),
         (status = 401, description = "`auth.required`", body = Problem,
          content_type = "application/problem+json"),
         (status = 403, description = "`admin.forbidden`, also for another admin's domain",
          body = Problem, content_type = "application/problem+json"),
-        (status = 422, description = "`request.invalid`: bad `limit` or `cursor`",
+        (status = 422, description = "`request.invalid`: bad `limit`, `cursor` or `directory`",
          body = Problem, content_type = "application/problem+json"),
     )
 )]
 pub async fn list_users(
     State(admin): State<Admin>,
     authz: Authz,
-    Params(params): Params<DomainListParams>,
+    Params(params): Params<UserListParams>,
 ) -> Result<Json<UserList>> {
-    let (domain, params) = params.split();
-    let mut query = params.query()?;
+    let (domain, mut query) = params.split()?;
     query.domains = authz.list_domains(domain)?;
     let page = admin.mail.users(query).await?;
     Ok(Json(UserList {
@@ -480,7 +481,8 @@ pub async fn list_users(
          body = Problem, content_type = "application/problem+json"),
         (status = 422, description = "`request.invalid` with `address.taken`, \
                                       `address.invalid`, `domain.unknown`, `password.weak`, \
-                                      `grant.invalid`, `value.required` or `value.invalid`",
+                                      `grant.invalid`, `value.required`, `value.invalid` or \
+                                      `phone.invalid` (on `directory.*`)",
          body = Problem, content_type = "application/problem+json"),
     )
 )]
@@ -502,6 +504,7 @@ pub async fn create_user(
             password: body.password,
             quota_bytes: body.quota_bytes,
             grants,
+            directory: body.directory.map(Into::into),
         })
         .await?;
     Ok(created(User::from(info)))
@@ -550,7 +553,8 @@ pub async fn get_user(
         (status = 409, description = "`admin.last_server_admin`", body = Problem,
          content_type = "application/problem+json"),
         (status = 422, description = "`request.invalid` with `password.weak`, \
-                                      `grant.invalid`, `domain.unknown` or `value.invalid`",
+                                      `grant.invalid`, `domain.unknown`, `value.invalid` or \
+                                      `phone.invalid` (on `directory.*`)",
          body = Problem, content_type = "application/problem+json"),
     )
 )]
@@ -589,6 +593,7 @@ pub async fn update_user(
                 disabled: body.disabled,
                 quota_bytes: body.quota_bytes,
                 grants: grants.filter(|_| authz.is_server_admin()),
+                directory: body.directory.map(Into::into),
             },
         )
         .await?;

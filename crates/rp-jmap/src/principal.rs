@@ -128,6 +128,7 @@ pub(crate) async fn query(ctx: &Ctx<'_>, args: &Args) -> MethodResult {
                 q: Some(text.to_owned()),
                 after: None,
                 limit: 100,
+                hidden: None,
             };
             for info in ctx.mail.users(query.clone()).await?.items {
                 add(info);

@@ -615,6 +615,12 @@ pub async fn list_accounts(
              OR LOWER(a.display_name) LIKE {p} ESCAPE '\\')"
         ));
     }
+    if let Some(hidden) = query.hidden {
+        let not = if hidden { "" } else { "NOT " };
+        conditions.push(format!(
+            "{not}EXISTS (SELECT 1 FROM directory_entry e WHERE e.account_id = a.id AND e.hidden)"
+        ));
+    }
     let (rows, more, total) = page_of(
         conn,
         ACCOUNT_COLUMNS,
