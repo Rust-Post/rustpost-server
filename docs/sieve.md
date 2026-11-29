@@ -673,6 +673,26 @@ written; these additions and decisions were made in `crates/rp-sieve`:
   CRLF.
 - The ManageSieve example in section 4.1 said column 38; the `filein`
   there is at column 37, and the example now says so.
+- `Spam.text` may be the whole normalized result ("7 score=8.1
+  required=5.0") or only the text after the number; the number is put in
+  front when it is missing. `spamtest :count` is 1 when `spam` is `Some`
+  with a value above 0, else 0.
+- `date` reads the whole field or the part after its last `;`
+  (`Received`), with the obsolete RFC 2822 forms (two-digit years, named
+  US zones, military letters as `-0000`); `julian` is the Modified Julian
+  Day; a second of 60 is accepted.
+- `tests/webmail/*.sieve` were written by package A from the table of
+  section 5.7 (one fixture per rule shape plus combinations, marker and
+  hash included, `require` names sorted alphabetically, as in the
+  example). Package D's generator output should replace them byte for
+  byte when its tests exist; the test compiles every file there and
+  checks the marker, whatever the names.
+- *Measured (risk 9).* The 200-rule script of `tests/corpus.rs` (every
+  rule a three-test `allof` with a body test, plus 100 standalone body
+  tests) on a 1 MiB message: 7,500 steps and about 6 ms per run in a
+  release build on the development machine (Apple silicon), the body
+  view being a plain string. 100 recipients would be about 0.6 s plus
+  rp-mail's body decoding.
 
 ### 3.2 `rp-mail` sieve module
 
