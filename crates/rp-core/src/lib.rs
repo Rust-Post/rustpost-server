@@ -45,6 +45,9 @@ pub type Seq = i64;
 /// sequence too.
 pub type CalendarId = i64;
 pub type CalendarObjectId = i64;
+/// Address books and cards too (docs/contacts.md 2.3).
+pub type AddressBookId = i64;
+pub type CardId = i64;
 
 /// Lowercase hex SHA-256 of a blob's content.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

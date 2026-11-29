@@ -477,6 +477,9 @@ pub async fn create_account_with(conn: &mut Conn, new: rp_store::NewAccount) -> 
             .map_err(map_err)?;
     }
     insert_grants(conn, account.id, &new.grants).await?;
+    if let Some(fields) = new.directory.as_ref().filter(|f| !f.is_empty()) {
+        crate::contacts::refresh_directory_entry(conn, account.id, Some(fields)).await?;
+    }
     Ok(account)
 }
 
@@ -496,6 +499,7 @@ fn account_info_from(row: &sqlx::postgres::PgRow) -> Result<rp_store::AccountInf
         grants: Vec::new(),
         created_at: row.try_get("created_at").map_err(map_err)?,
         last_login_at: row.try_get("last_login_at").map_err(map_err)?,
+        directory: rp_store::DirectoryFields::default(),
     })
 }
 
@@ -528,9 +532,32 @@ async fn decorate(conn: &mut Conn, infos: &mut [rp_store::AccountInfo]) -> Resul
         &args,
     )
     .await?;
+    let entries = fetch_dynamic(
+        conn,
+        format!(
+            "SELECT account_id, hidden, given_name, surname, title, department, \
+             work_phone, mobile_phone FROM directory_entry WHERE account_id IN ({list})"
+        ),
+        &args,
+    )
+    .await?;
     let mut by_id = std::collections::HashMap::new();
     for (i, info) in infos.iter().enumerate() {
         by_id.insert(info.account.id.to_string(), i);
+    }
+    for row in &entries {
+        let owner: String = row.try_get("account_id").map_err(map_err)?;
+        if let Some(&i) = by_id.get(&owner) {
+            infos[i].directory = rp_store::DirectoryFields {
+                hidden: row.try_get("hidden").map_err(map_err)?,
+                given_name: row.try_get("given_name").map_err(map_err)?,
+                surname: row.try_get("surname").map_err(map_err)?,
+                title: row.try_get("title").map_err(map_err)?,
+                department: row.try_get("department").map_err(map_err)?,
+                work_phone: row.try_get("work_phone").map_err(map_err)?,
+                mobile_phone: row.try_get("mobile_phone").map_err(map_err)?,
+            };
+        }
     }
     for row in &addresses {
         let owner: String = row.try_get("account_id").map_err(map_err)?;
@@ -718,16 +745,24 @@ pub async fn update_account(
             .await
             .map_err(map_err)?;
     }
+    let directory = update.directory.as_ref().filter(|d| !d.is_empty());
+    if update.display_name.is_some() || update.disabled.is_some() || directory.is_some() {
+        // Last: the directory row is the last lock (docs/contacts.md 2.8).
+        crate::contacts::refresh_directory_entry(conn, account, directory).await?;
+    }
     keep_a_server_admin(conn, account, was_admin).await
 }
 
 pub async fn delete_account(conn: &mut Conn, account: AccountId) -> Result<()> {
     lock_admins(conn).await?;
-    let exists: Option<String> = sqlx::query_scalar("SELECT id FROM account WHERE id = $1")
-        .bind(account.to_string())
-        .fetch_optional(&mut *conn)
-        .await
-        .map_err(map_err)?;
+    // The account row first, so the directory lock stays the last one
+    // this transaction takes (docs/contacts.md 2.8).
+    let exists: Option<String> =
+        sqlx::query_scalar("SELECT id FROM account WHERE id = $1 FOR UPDATE")
+            .bind(account.to_string())
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(map_err)?;
     if exists.is_none() {
         return Err(StoreError::NotFound("account"));
     }
@@ -815,6 +850,7 @@ pub async fn delete_account(conn: &mut Conn, account: AccountId) -> Result<()> {
     }
 
     crate::calendar::delete_account_calendars(conn, account).await?;
+    crate::contacts::delete_account_contacts(conn, account).await?;
 
     // Every table with a foreign key to `account` must be here,
     // and tables keyed by account without one (queue_message).
@@ -910,11 +946,15 @@ pub async fn delete_alias(conn: &mut Conn, address: String) -> Result<()> {
             Err(StoreError::Conflict(rp_store::CONFLICT_PRIMARY_ADDRESS))
         }
         Some(_) => {
+            let owner = crate::contacts::account_of_address(conn, &address).await?;
             sqlx::query("DELETE FROM address WHERE address = $1")
                 .bind(&address)
                 .execute(&mut *conn)
                 .await
                 .map_err(map_err)?;
+            if let Some(owner) = owner {
+                crate::contacts::refresh_directory_entry(conn, owner, None).await?;
+            }
             Ok(())
         }
     }
@@ -1035,7 +1075,8 @@ pub async fn add_address(conn: &mut Conn, account: AccountId, address: String) -
         .execute(&mut *conn)
         .await
         .map_err(map_err)?;
-    Ok(())
+    // No-op while create_account adds the login: the entry comes after.
+    crate::contacts::refresh_directory_entry(conn, account, None).await
 }
 
 pub async fn create_account(
@@ -1082,6 +1123,9 @@ pub async fn create_account(
         log_change(conn, id, seq, "mailbox", seq, "c").await?;
     }
     crate::calendar::create_default_calendar(conn, id, now()).await?;
+    crate::contacts::create_default_book(conn, id, now()).await?;
+    // The directory row is the last lock (docs/contacts.md 2.8).
+    crate::contacts::create_directory_entry(conn, id, None).await?;
     Ok(Account {
         id,
         org_id: org,

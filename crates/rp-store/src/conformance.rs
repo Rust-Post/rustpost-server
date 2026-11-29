@@ -1425,6 +1425,7 @@ fn new_account(org: rp_core::OrgId, address: &str, grants: Vec<Grant>) -> NewAcc
         password_hash: "hash".into(),
         quota_bytes: None,
         grants,
+        directory: None,
     }
 }
 

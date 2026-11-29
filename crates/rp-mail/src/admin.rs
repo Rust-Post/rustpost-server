@@ -252,6 +252,7 @@ impl Mail {
                 password_hash,
                 quota_bytes: new.quota_bytes,
                 grants,
+                directory: None,
             })
             .await;
         let account = match created {
@@ -329,6 +330,7 @@ impl Mail {
                     quota_bytes: update.quota_bytes,
                     grants,
                     keep_session,
+                    directory: None,
                 },
             )
             .await?;
