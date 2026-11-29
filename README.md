@@ -35,6 +35,10 @@ What works today:
 - A message trace for administrators: what happened to every message that
   came in or went out, searchable from the admin console, and the server's
   recent log lines
+- DANE for outgoing mail (RFC 7672), with DNSSEC validated in the server:
+  MX hosts with signed TLSA records only get mail over TLS they
+  authenticate; `rustpost dns` and the admin console's DNS check say what
+  to publish for mail coming in ([docs/dane.md](docs/dane.md))
 
 The next steps are IDLE, CONDSTORE/QRESYNC, COPY/MOVE and folder management.
 Server-side mail filters (Sieve, ManageSieve, webmail rules and out of
@@ -76,6 +80,7 @@ section.
 | CalDAV, as the clients use it | `python3 -I interop/caldav.py target/debug/rustpost --postgres postgres://user:password@localhost/rustpost_test` |
 | CardDAV, as the clients use it | `python3 -I interop/carddav.py target/debug/rustpost --postgres postgres://user:password@localhost/rustpost_test` |
 | Autodiscover and autoconfig, as the clients use them | `python3 -I interop/autoconfig.py target/debug/rustpost --postgres postgres://user:password@localhost/rustpost_test` |
+| DANE against a DNSSEC-signed test tree | `python3 -I interop/dane.py target/debug/rustpost --postgres postgres://user:password@localhost/rustpost_test` |
 | All of them, on Linux, with only Docker | `scripts/docker-test.sh` |
 | Dependency policy | `cargo deny check` |
 

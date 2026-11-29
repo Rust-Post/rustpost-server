@@ -65,10 +65,16 @@ DNS records returned in v1: `MX`, `SPF` (TXT `v=spf1 mx -all`), `DMARC` (TXT
 `_dmarc`, `v=DMARC1; p=quarantine; rua=mailto:postmaster@<domain>`),
 `autoconfig` and `autodiscover` (CNAME to the server's hostname), and the SRV
 records `_submissions._tcp`, `_imaps._tcp`, `_autodiscover._tcp`. `purpose`
-is one of `mx`, `spf`, `dmarc`, `dkim`, `autoconfig`, `srv`. The list ends
-with one DKIM record per signing key (`purpose: "dkim"`, TXT at
-`<selector>._domainkey.<domain>.`); the RSA one is required, the Ed25519 one
-is not. Asking for the list creates the keys if the domain has none yet.
+is one of `mx`, `spf`, `dmarc`, `dkim`, `autoconfig`, `srv`, `wkd`,
+`dnssec`. After the SRV records come one DKIM record per signing key
+(`purpose: "dkim"`, TXT at `<selector>._domainkey.<domain>.`); the RSA one is
+required, the Ed25519 one is not. Asking for the list creates the keys if
+the domain has none yet. The list ends with `{ "type": "DS", "name":
+"<domain>.", "value": "", "purpose": "dnssec", "required": false }`: sign the
+zone and publish its DS record at the parent, for DANE (docs/dane.md 5);
+there is nothing to copy, the zone's signer makes the record. The server's
+own TLSA record is not in this list: it is about the hostname, and the
+check's `server` list recommends it.
 
 ### DNS check and DKIM keys
 
@@ -101,17 +107,24 @@ The rules, with their `detail` codes:
 | `dmarc` | one `v=DMARC1` TXT with `p=quarantine` or `p=reject` | `warning` `dmarc.policy_none` (`p=none`), `dmarc.no_reports` (no `rua`; only when the policy is fine); `mismatch` `dmarc.multiple`, `dmarc.invalid` |
 | `dkim` | the TXT at the selector has the same `p=` as our key | `mismatch` `dkim.other_key`, `dkim.revoked` (empty `p=`) |
 | `autoconfig`, `srv` | the record equals `value` (trailing dots and case ignored) | `mismatch` with no detail |
+| `dnssec` | type `DS`, `value` empty, last in the list: the domain's MX RRset (or its denial) validates as DNSSEC-secure, so DANE senders trust it (docs/dane.md 6); `found` is `["secure"]` | `warning` `dnssec.insecure` (zone not signed, or no DS at the parent; `found` `["insecure"]`); `mismatch` `dnssec.bogus` (signed but failing validation: validating resolvers cannot resolve the MX at all; `found` `["bogus"]`) |
 
 Every purpose can also be `missing` (no such record, detail null) or `error`
-(`dns.timeout`, `dns.failed`).
+(`dns.timeout`, `dns.failed`; for `dnssec` and `dane` also
+`dnssec.unavailable`: the server's resolver does not pass DNSSEC records
+along, so nothing can be validated).
 
 `server` holds checks that do not depend on the domain, with these purposes
-(they exist only here, and `name`/`value` describe what should be true):
+(they exist only here, and `name`/`value` describe what should be true), in
+this order:
 
 | Purpose | Checks |
 |---|---|
 | `host` | the hostname has an A or AAAA record (`type` `A`/`AAAA`, one entry per family that exists; `missing` if neither does) |
 | `ptr` | each address of the hostname resolves back to the hostname (`type` `PTR`, one entry per address; `mismatch` `ptr.other_name`, `missing`). A mail server without matching reverse DNS gets its mail rejected, so these are `required` |
+| `dnssec` | the hostname's A RRset (or its denial) is DNSSEC-secure: DANE senders only look its TLSA records up then (`type` `DS`, `value` empty; outcomes as for the domain's `dnssec` above) |
+| `dane` | the TLSA RRset at `_25._tcp.<hostname>.` covers the certificate the server serves (`type` `TLSA`, `value` the recommended `3 1 1 <sha256 of its public key>`, not `required`): `ok` when the RRset is secure and a usable record (DANE-EE matching the server certificate, or DANE-TA matching another certificate of its chain) covers it; `missing`; `warning` `dane.insecure` (records there but not DNSSEC-secure: senders ignore them); `mismatch` `dane.other_key` (secure records that do not cover the key served now: DANE senders defer mail to this server), `dane.unusable` (only PKIX or unknown usages), `dnssec.bogus`. Only with a `[tls]` section |
+| `dane` (second entry) | only while the certificate file holds a different key than the one the server loaded at startup: `value` is the `3 1 1` record of the new key; `ok` once a secure record covers it, else `warning` `dane.next_key` (publish it before restarting, docs/dane.md 5) |
 
 DKIM keys (server admins only):
 
@@ -565,7 +578,7 @@ belong to a kind are absent. Clients ignore kinds they do not know.
 | `deferred` | inbound | `recipient`, `reply` | we could not store it and answered 4xx |
 | `submitted` | outbound | `account`, `source`, `clientIp` (null for web), `tls` (bool) | a signed-in user handed it in |
 | `queued` | outbound | `queueId` | it is in the outbound queue |
-| `attempt` | outbound | `recipient`, `result` (`delivered` \| `deferred` \| `bounced`), `local` (bool), `remoteHost`, `remoteIp`, `tls`, `reply`, `nextAttemptAt` | one delivery attempt. `local: true` is a mailbox on this server. `remoteHost` and `remoteIp` are null when local or when no server could be reached; `tls` is null then, else `{ "version": "TLSv1.3", "verified": true }` or `false` for a plaintext session (`verified` is null when the certificate was not checked). `nextAttemptAt` is set when `result` is `deferred` |
+| `attempt` | outbound | `recipient`, `result` (`delivered` \| `deferred` \| `bounced`), `local` (bool), `remoteHost`, `remoteIp`, `tls`, `tlsPolicy`, `reply`, `nextAttemptAt` | one delivery attempt. `local: true` is a mailbox on this server. `remoteHost` and `remoteIp` are null when local or when no server could be reached; `tls` is null then, else `{ "version": "TLSv1.3", "verified": true }` or `false` for a plaintext session (`verified` is null when the certificate was not checked; under DANE it is true when the TLSA records authenticated it). `tlsPolicy` is the TLS policy of the host the transaction ran with, or of the last host tried: `opportunistic`, `dane`, `dane-encrypt-only`, `required`, `smarthost`, or `dane-fail: <why>` when DANE ruled the host out (docs/dane.md 4); null when local or when no host was tried. `nextAttemptAt` is set when `result` is `deferred` |
 | `dsn` | both | outbound: `recipient`, `notice` (`failure` \| `delay`), `to`; inbound: `recipient`, `notice` (`ereject` \| `reject`), `to` | outbound: a delivery status notification about that recipient went to the sender's mailbox; inbound: a recipient's filter refused a message the others accepted, and a DSN (`ereject`) or MDN (`reject`) was queued to the verified sender |
 
 Logs (server admins only; 403 `admin.forbidden` for anyone else):
@@ -689,6 +702,13 @@ These follow from the rules above; the OpenAPI document states them too.
   - `ptr` entries have the reverse name (`25.2.0.192.in-addr.arpa.`) as
     `name` and the hostname as `value`. They are looked up once the
     addresses are known, so a check can take two lookup limits (10 s).
+  - `dnssec` and `dane` entries use validated lookups (docs/dane.md 2, in
+    `auto` mode, without a cache). For `dane`, `found` lists the published
+    TLSA records as `3 1 1 <hex>`; the served certificate is the one read
+    at startup and the second entry compares the certificate file as it is
+    at the time of the check. "Covers" ignores names and dates. `rustpost
+    dns <domain>` prints the same records (and `--check` the same
+    judgments) on the command line.
 - DKIM keys:
   - Selectors are `rsa-YYYYMMDD` and `ed-YYYYMMDD`; a second key of the
     same algorithm on the same day gets `-2`, `-3` and so on.
