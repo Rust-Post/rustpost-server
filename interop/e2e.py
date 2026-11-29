@@ -24,6 +24,14 @@ its iMIP structure. A REPLY from the outside domain that passes DMARC
 updates the organizer's event; a forged one does not. Deleting the event
 cancels it for both.
 
+Mail filters (docs/sieve.md): scripts stored for a few users file mail
+into folders with flags (checked over IMAP), redirect to the SMTP sink
+with Delivered-To and a DKIM signature, refuse with 550 at DATA, stop a
+loop between two local users with one error notice, and a run moves
+matching messages out of the INBOX. Out of office replies once to a
+sender, never to lists or automated mail, and once only when two server
+processes on the same database deliver to that user at the same moment.
+
 The server runs on PostgreSQL. Give the URL of a database the test may use
 with --postgres or RUSTPOST_E2E_POSTGRES_URL; each run creates a schema of
 its own there and drops it at the end, so runs never see each other's data.
@@ -384,6 +392,7 @@ class Schema:
 
 class Server:
     def __init__(self, binary, workdir, postgres):
+        self.postgres = postgres
         self.dns = NameServer()
         self.dns.start()
         self.sink = SmtpSink()
@@ -1125,10 +1134,14 @@ def test_tracking(server):
     check(search("messageId=%3Cround-trip%40remote.test%3E")[0]["id"] == found[0]["id"],
           "and it is found by Message-ID too")
     full = trace(found[0])
-    check(kinds(full) == ["received", "filtered", "delivered"], "its timeline is complete")
+    check(kinds(full) == ["received", "filtered", "sieve", "delivered"],
+          "its timeline is complete")
+    check(full["events"][2]["result"] == "skipped" and full["events"][2]["script"] is None,
+          "with what the (absent) filter did")
     check(full["client"] == {"ip": "127.0.0.1", "helo": "client.test", "tls": True},
           "the client session is recorded, TLS included")
-    check(full["events"][2]["mailbox"] == "inbox" and full["events"][2]["recipient"] == USER,
+    check(full["events"][3]["mailbox"] == "inbox" and full["events"][3]["path"] == "INBOX"
+          and full["events"][3]["recipient"] == USER,
           "delivery to the inbox is recorded for the recipient")
     verdict = full["verdict"]
     check(verdict["action"] == "accept" and verdict["spf"]["result"] == "pass"
@@ -1171,8 +1184,9 @@ def test_tracking(server):
     full = trace(sent[1])
     check(full["account"] == USER and full["source"] == "smtp" and full["client"]["tls"],
           "the submitting account and session are recorded")
-    check(kinds(full) == ["submitted", "queued", "attempt"], "its timeline is complete")
-    attempt = full["events"][2]
+    check(kinds(full) == ["submitted", "queued", "sieve", "delivered", "attempt"],
+          "its timeline is complete, the local recipient's filter included")
+    attempt = full["events"][4]
     check(attempt["result"] == "delivered" and attempt["local"] and attempt["recipient"] == BOB
           and attempt["reply"].startswith("250"), "the delivery attempt is recorded")
     check(full["deliveries"] == [{
@@ -1405,6 +1419,231 @@ def test_calendar_scheduling(server):
           "and the outside attendee gets a CANCEL")
 
 
+# --- mail filters (docs/sieve.md) -------------------------------------------
+
+SIEVE_USER = f"sieve@{DOMAIN}"
+AWAY = f"away@{DOMAIN}"
+AWAY2 = f"away2@{DOMAIN}"
+LOOP1 = f"loop1@{DOMAIN}"
+LOOP2 = f"loop2@{DOMAIN}"
+
+
+def sql(server, statement):
+    """Runs statements in this run's schema. Scripts, out of office and
+    runs are written here directly until ManageSieve and JMAP (package C)
+    are in this branch, as caldav.py first did for shares."""
+    db = Postgres(server.db_url)
+    try:
+        db.execute(f"SET search_path TO {server.db_schema}; {statement}")
+    finally:
+        db.close()
+
+
+def store_script(server, login, script):
+    """Stores `script` as the account's active script, the way rp-mail
+    would: an id from the account's change sequence, CRLF line ends."""
+    script = script.replace("\r\n", "\n").replace("\n", "\r\n")
+    assert "$sv$" not in script
+    sql(server, f"""
+        UPDATE account SET change_seq = change_seq + 1 WHERE login = '{login}';
+        UPDATE sieve_script SET is_active = FALSE
+            WHERE account_id = (SELECT id FROM account WHERE login = '{login}');
+        INSERT INTO sieve_script (account_id, id, name, content, size, is_active, modseq,
+                                  created_at, updated_at)
+            SELECT id, change_seq, 'e2e-' || change_seq, $sv${script}$sv$,
+                   octet_length($sv${script}$sv$), TRUE, change_seq, 0, 0
+            FROM account WHERE login = '{login}';
+    """)
+
+
+def enable_vacation(server, login, days=7):
+    sql(server, f"""
+        UPDATE account SET change_seq = change_seq + 1 WHERE login = '{login}';
+        INSERT INTO vacation_response (account_id, is_enabled, subject, text_body,
+                                       interval_days, modseq, updated_at)
+            SELECT id, TRUE, 'Away', 'I am away until Monday.', {days}, change_seq, 0
+            FROM account WHERE login = '{login}';
+    """)
+
+
+def folder_messages(server, user, folder):
+    """(flags, raw) of every message in `folder`, or [] if it is missing."""
+    client = imap(server, user)
+    try:
+        status, _ = client.select(f'"{folder}"', readonly=True)
+        if status != "OK":
+            return []
+        _, data = client.uid("FETCH", "1:*", "(FLAGS BODY.PEEK[])")
+        return [(part[0], part[1]) for part in data if isinstance(part, tuple)]
+    finally:
+        client.logout()
+
+
+def sieve_send(port, mail_from, rcpts, subject, headers=""):
+    message = (
+        f"{headers}From: Eva <{mail_from}>\r\nTo: {', '.join(rcpts)}\r\n"
+        f"Subject: {subject}\r\nMessage-ID: <{subject}.{uuid.uuid4().hex}@partner.test>\r\n"
+        f"\r\nBody of {subject}\r\n"
+    )
+    with smtplib.SMTP(HOST, port, local_hostname="client.test", timeout=10) as smtp:
+        smtp.ehlo("client.test")
+        smtp.starttls(context=tls_context())
+        smtp.ehlo("client.test")
+        smtp.sendmail(mail_from, rcpts, message.encode())
+    return message
+
+
+def replies_to(messages, rcpt):
+    return [m for m in messages if m[0] == "" and rcpt in m[1]]
+
+
+def test_sieve_delivery(server, binary, workdir):
+    print("mail filters at delivery")
+    for user in (SIEVE_USER, AWAY, AWAY2, LOOP1, LOOP2):
+        server.admin("user", "add", user, env={"RUSTPOST_PASSWORD": PASSWORD})
+    client = imap(server, SIEVE_USER)
+    client.create("Finance")
+    client.logout()
+    store_script(server, SIEVE_USER, """require ["fileinto", "imap4flags", "ereject"];
+if header :contains "subject" "invoice" {
+    addflag "\\\\Flagged";
+    fileinto "Finance";
+    stop;
+}
+if header :contains "subject" "forward-me" {
+    redirect "friend@partner.test";
+    stop;
+}
+if header :contains "subject" "refuse-me" {
+    ereject "This mailbox does not take refusals";
+}
+""")
+
+    sieve_send(server.smtp_port, "eva@partner.test", [SIEVE_USER], "invoice-42")
+    filed = eventually(lambda: folder_messages(server, SIEVE_USER, "Finance"))
+    check(len(filed) == 1 and b"\\Flagged" in filed[0][0],
+          "a script files into a folder with a flag (IMAP)")
+    check(not folder_messages(server, SIEVE_USER, "INBOX"), "and the INBOX stays empty")
+
+    original = sieve_send(server.smtp_port, "eva@partner.test", [SIEVE_USER], "forward-me")
+    forwarded = server.sink.wait(
+        lambda found: any("friend@partner.test" in m[1] for m in found))
+    copy = [m for m in forwarded if "friend@partner.test" in m[1]]
+    check(len(copy) == 1, "a redirect reaches the outside server")
+    mail_from, _, raw = copy[0]
+    check(mail_from == SIEVE_USER, "redirects are sent from the user's own address")
+    header = b"\r\n" + raw.split(b"\r\n\r\n", 1)[0] + b"\r\n"
+    check(f"\r\nDelivered-To: {SIEVE_USER}\r\n".encode() in header,
+          "the copy carries Delivered-To")
+    check(b"DKIM-Signature:" in raw and f"d={DOMAIN}".encode() in raw,
+          "the copy is DKIM-signed")
+    check(raw.endswith(original.split("\r\n\r\n", 1)[1].encode()), "the body is unchanged")
+    check(original.split("\r\n\r\n", 1)[0].encode() in raw,
+          "the original header fields are unchanged")
+
+    try:
+        sieve_send(server.smtp_port, "eva@partner.test", [SIEVE_USER], "refuse-me")
+        refused = None
+    except smtplib.SMTPDataError as error:
+        refused = error
+    check(refused is not None and refused.smtp_code == 550
+          and b"does not take refusals" in refused.smtp_error,
+          "ereject with one recipient is refused with 550 and the reason")
+
+    print("out of office")
+    enable_vacation(server, AWAY)
+    before = len(server.sink.received())
+    for subject in ("hello-1", "hello-2"):
+        sieve_send(server.smtp_port, "eva@partner.test", [AWAY], subject)
+    sieve_send(server.smtp_port, "list@partner.test", [AWAY], "newsletter",
+               headers="List-Id: <news.partner.test>\r\n")
+    sieve_send(server.smtp_port, "robot@partner.test", [AWAY], "automatic",
+               headers="Auto-Submitted: auto-generated\r\n")
+    server.sink.wait(lambda found: replies_to(found[before:], "eva@partner.test"))
+    time.sleep(2)
+    replies = replies_to(server.sink.received()[before:], "eva@partner.test")
+    check(len(replies) == 1, "out of office replies once to two messages from one sender")
+    reply = replies[0][2]
+    check(b"Auto-Submitted: auto-replied" in reply and b"In-Reply-To: <hello-1." in reply,
+          "the reply follows RFC 3834")
+    others = [m for m in server.sink.received()[before:]
+              if m[0] == "" and ({"list@partner.test", "robot@partner.test"} & set(m[1]))]
+    check(not others, "no reply to a list message or to Auto-Submitted mail")
+    check(len(folder_messages(server, AWAY, "INBOX")) == 4, "every message is still delivered")
+
+    print("loops and script errors")
+    store_script(server, LOOP1, f'redirect "{LOOP2}";\n')
+    store_script(server, LOOP2, f'redirect "{LOOP1}";\n')
+    sieve_send(server.smtp_port, "eva@partner.test", [LOOP1], "loop-1")
+
+    def loop1_inbox():
+        found = folder_messages(server, LOOP1, "INBOX")
+        return found if len(found) >= 2 else None
+    found = eventually(loop1_inbox, 20) or []
+    subjects_seen = [email.message_from_bytes(raw)["Subject"] for _, raw in found]
+    check("loop-1" in subjects_seen, "a loop between two local users stops and keeps the message")
+    check(subjects_seen.count("Your mail filter failed") == 1,
+          "the script error is reported with one notice")
+    sieve_send(server.smtp_port, "eva@partner.test", [LOOP1], "loop-2")
+    eventually(lambda: len(folder_messages(server, LOOP1, "INBOX")) >= 3, 20)
+    time.sleep(1)
+    subjects_seen = [email.message_from_bytes(raw)["Subject"]
+                     for _, raw in folder_messages(server, LOOP1, "INBOX")]
+    check("loop-2" in subjects_seen and subjects_seen.count("Your mail filter failed") == 1,
+          "a second error keeps the message and sends no second notice that day")
+
+    print("run a rule on a folder")
+    for subject in ("old-news-1", "old-news-2", "keep-this"):
+        sieve_send(server.smtp_port, "eva@partner.test", [SIEVE_USER], subject)
+    eventually(lambda: len(folder_messages(server, SIEVE_USER, "INBOX")) >= 3)
+    run_script = ('require ["fileinto", "imap4flags"];\r\n'
+                  'if header :contains "subject" "old-news" '
+                  '{ addflag "\\\\Seen"; fileinto "Archive"; }\r\n')
+    sql(server, f"""
+        UPDATE account SET change_seq = change_seq + 1 WHERE login = '{SIEVE_USER}';
+        INSERT INTO sieve_run (account_id, id, mailbox_id, name, script, created_at, modseq)
+            SELECT a.id, a.change_seq, m.id, 'Old news', $sv${run_script}$sv$, 0, a.change_seq
+            FROM account a JOIN mailbox m ON m.account_id = a.id AND m.name = 'INBOX'
+            WHERE a.login = '{SIEVE_USER}';
+    """)
+    moved = eventually(lambda: len(folder_messages(server, SIEVE_USER, "Archive")) == 2, 20)
+    check(moved, "a run moves the matching messages")
+    left = [email.message_from_bytes(raw)["Subject"]
+            for _, raw in folder_messages(server, SIEVE_USER, "INBOX")]
+    check(left == ["keep-this"], "and leaves the others")
+
+    print("two nodes, one out-of-office user")
+    enable_vacation(server, AWAY2)
+    second = Server(binary, workdir_for_second_node(workdir), server.postgres)
+    second.config.write_text(second.config.read_text().replace(
+        f'path = "{second.workdir}/blobs"', f'path = "{server.workdir}/blobs"'))
+    second.start()
+    try:
+        before = (len(server.sink.received()), len(second.sink.received()))
+        threads = [
+            threading.Thread(target=sieve_send,
+                             args=(port, "eva@partner.test", [AWAY2], f"race-{i}"))
+            for i, port in enumerate((server.smtp_port, second.smtp_port))
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        eventually(lambda: len(folder_messages(server, AWAY2, "INBOX")) == 2)
+        time.sleep(3)
+        replies = (replies_to(server.sink.received()[before[0]:], "eva@partner.test")
+                   + replies_to(second.sink.received()[before[1]:], "eva@partner.test"))
+        check(len(replies) == 1, "two nodes delivering at once send one reply")
+    finally:
+        second.stop()
+
+
+def workdir_for_second_node(workdir):
+    path = Path(workdir) / "node2"
+    path.mkdir(exist_ok=True)
+    return path
+
+
 def test_restart_keeps_data(server):
     print("clean restart")
     before = set(subjects(server))
@@ -1476,6 +1715,7 @@ def main():
     try:
         with tempfile.TemporaryDirectory() as workdir:
             server = Server(os.path.abspath(args.binary), workdir, schema.server_url)
+            server.db_url, server.db_schema = args.postgres, schema.name
             try:
                 server.admin("domain", "add", DOMAIN)
                 server.admin("user", "add", USER, env={"RUSTPOST_PASSWORD": PASSWORD})
@@ -1496,6 +1736,7 @@ def main():
                 test_antispam_admin(server)
                 test_tracking(server)
                 test_calendar_scheduling(server)
+                test_sieve_delivery(server, os.path.abspath(args.binary), workdir)
                 test_restart_keeps_data(server)
                 test_kill9(server, args.rounds, args.senders)
             except Exception:
