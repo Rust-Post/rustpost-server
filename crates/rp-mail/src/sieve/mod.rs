@@ -9,14 +9,13 @@ mod message;
 mod notice;
 mod plan;
 mod run;
-mod scan;
 
 pub use plan::{
     AutoReplyTrace, DeliveryOutcome, DeliveryPlan, FilterTrace, Inbound, InboundSource, Note,
     PlannedReply, Reject, ReplySource, SpamVerdict, Target, TargetMailbox,
 };
 pub use rp_store::sieve::{RunId, ScriptId};
-pub use run::{MAX_RUN_MESSAGES, MAX_RUN_NAME, NotAllowed, RunMeta, RunRefusal, RunState};
+pub use run::{MAX_RUN_MESSAGES, MAX_RUN_NAME, RunMeta, RunRefusal, RunState};
 
 pub(crate) use cache::Cache;
 
@@ -426,21 +425,6 @@ pub fn normalize_script(content: &str) -> String {
     out
 }
 
-/// The 1-based line and column (in characters) of byte `offset`.
-pub(crate) fn position(text: &str, offset: usize) -> (u32, u32) {
-    let before = &text[..offset.min(text.len())];
-    let line = before.matches('\n').count() + 1;
-    let column = before
-        .rsplit('\n')
-        .next()
-        .map_or(0, |last| last.chars().count())
-        + 1;
-    (
-        u32::try_from(line).unwrap_or(u32::MAX),
-        u32::try_from(column).unwrap_or(u32::MAX),
-    )
-}
-
 fn empty_script() -> Vec<Diagnostic> {
     vec![Diagnostic {
         line: 1,
@@ -526,28 +510,13 @@ impl Mail {
             Err(errors) => return Ok(Err(errors)),
         };
         let mut warnings = checked.warnings;
-        let literal = checked.script.literal_mailboxes();
-        if !literal.is_empty() {
+        if !checked.script.literal_mailboxes().is_empty() {
             let mailboxes = self.store.mailboxes(account.id).await?;
-            for name in literal {
-                let exists =
-                    name.eq_ignore_ascii_case("INBOX") || mailboxes.iter().any(|m| m.name == name);
-                if exists {
-                    continue;
-                }
-                let quoted = format!("\"{name}\"");
-                let (line, column) = content
-                    .find(&quoted)
-                    .map_or((1, 1), |offset| position(content, offset));
-                warnings.push(Diagnostic {
-                    line,
-                    column,
-                    code: Code::UnknownMailbox,
-                    message: format!(
-                        "mailbox \"{name}\" does not exist; mail will go to the Inbox"
-                    ),
-                });
-            }
+            warnings.extend(
+                checked
+                    .script
+                    .mailbox_warnings(&message::MailboxView(&mailboxes)),
+            );
             warnings.sort_by_key(|d| (d.line, d.column));
         }
         Ok(Ok(warnings))

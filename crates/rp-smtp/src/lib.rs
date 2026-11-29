@@ -1046,6 +1046,9 @@ mod submission_tests;
 mod trace_tests;
 
 #[cfg(test)]
+mod sieve_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use rp_blob::FsBlobStore;
