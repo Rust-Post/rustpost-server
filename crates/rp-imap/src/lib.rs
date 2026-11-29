@@ -237,9 +237,12 @@ impl Session {
     }
 
     async fn line(&mut self, text: &str) -> anyhow::Result<()> {
-        let stream = self.stream()?;
-        stream.write_all(text.as_bytes()).await?;
-        stream.write_all(b"\r\n").await?;
+        // One write per line: after "OK Begin TLS" the client starts TLS at
+        // once and must not receive the CRLF as a separate segment.
+        let mut line = Vec::with_capacity(text.len() + 2);
+        line.extend_from_slice(text.as_bytes());
+        line.extend_from_slice(b"\r\n");
+        self.stream()?.write_all(&line).await?;
         Ok(())
     }
 

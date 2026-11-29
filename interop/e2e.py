@@ -622,6 +622,36 @@ def test_starttls(server):
     client.logout()
 
 
+def test_starttls_reply_in_one_piece(server):
+    """openssl s_client -starttls (and other strict clients) read the reply to
+    STARTTLS with one recv() and then start TLS on the same socket: the reply
+    must arrive whole, CRLF included, or the CRLF is taken as TLS bytes."""
+    print("STARTTLS reply arrives in one piece")
+    import socket
+    import time
+
+    def first_recv_after(port, greeting_cmds, starttls, ok):
+        sock = socket.create_connection((HOST, port), timeout=5)
+        try:
+            buf = b""
+            for cmd in greeting_cmds:
+                if cmd:
+                    sock.sendall(cmd)
+                time.sleep(0.3)
+                buf += sock.recv(4096)
+            sock.sendall(starttls)
+            # No pause: like openssl, take whatever the first segment holds.
+            reply = sock.recv(4096)
+            check(reply.startswith(ok) and reply.endswith(b"\r\n"),
+                  f"port {port}: STARTTLS reply is one complete line ({reply!r})")
+        finally:
+            sock.close()
+
+    first_recv_after(server.smtp_port, [None, b"EHLO client.test\r\n"], b"STARTTLS\r\n", b"220 ")
+    first_recv_after(server.submission_port, [None, b"EHLO client.test\r\n"], b"STARTTLS\r\n", b"220 ")
+    first_recv_after(server.imap_port, [None], b"a1 STARTTLS\r\n", b"a1 OK")
+
+
 def test_bad_password(server):
     print("authentication")
     try:
@@ -2002,6 +2032,7 @@ def main():
                 test_round_trip(server)
                 test_inbound_protection(server)
                 test_starttls(server)
+                test_starttls_reply_in_one_piece(server)
                 test_bad_password(server)
                 test_webmail_api(server)
                 test_submission(server)

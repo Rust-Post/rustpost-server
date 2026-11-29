@@ -224,9 +224,14 @@ impl Session {
     }
 
     async fn reply(&mut self, text: &str) -> anyhow::Result<()> {
+        // One write per reply: a client that starts TLS right after reading
+        // "220 ready for TLS" must not find the CRLF arriving on its own
+        // afterwards (openssl s_client -starttls fails exactly that way).
+        let mut line = Vec::with_capacity(text.len() + 2);
+        line.extend_from_slice(text.as_bytes());
+        line.extend_from_slice(b"\r\n");
         let stream = self.stream()?;
-        stream.write_all(text.as_bytes()).await?;
-        stream.write_all(b"\r\n").await?;
+        stream.write_all(&line).await?;
         stream.flush().await?;
         Ok(())
     }
