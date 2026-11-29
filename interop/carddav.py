@@ -17,11 +17,8 @@ query; a photo over 8 KiB round-tripping byte for byte; a share appearing
 read-only and then read-write; Basic authentication failures and a foreign
 Origin; and two server processes on one database.
 
-Shares are created through JMAP when the server offers the contacts
-capability (work package B), else directly in the database, as caldav.py
-did before calendar sharing reached JMAP. Hiding a user goes through the
-admin API's `directory` object when the server has it, else through the
-database the same way.
+Shares are created through JMAP AddressBook/set, as the webmail does, and
+a user is hidden through the admin API's `directory` object.
 
 Usage: interop/carddav.py path/to/rustpost [--postgres URL]
 Standard library only, plus the `openssl` command, like interop/e2e.py.
@@ -410,27 +407,15 @@ def admin_session(server):
     return (response.getheader("Set-Cookie") or "").split(";")[0]
 
 
-def sql(schema, statement):
-    db = e2e.Postgres(schema.url)
-    try:
-        db.execute(f"SET search_path TO {schema.name}; {statement}")
-    finally:
-        db.close()
-
-
 def hide(server, schema, cookie, user_id):
-    """Hides a user from the directory: the admin API's `directory` object
-    once package B has it, else the same change in the database."""
+    """Hides a user from the directory through the admin API's `directory`
+    object, as an administrator does in the console."""
     response, data = e2e.https(server, "PATCH", f"/api/admin/users/{user_id}",
                                {"directory": {"hidden": True}}, cookie)
     body = json.loads(data) if data else {}
-    if response.status == 200 and (body.get("directory") or {}).get("hidden") is True:
-        return "admin API"
-    sql(schema, f"UPDATE directory SET change_seq = change_seq + 1 WHERE org_id = "
-                f"(SELECT org_id FROM account WHERE id = '{user_id}'); "
-                "UPDATE directory_entry e SET hidden = TRUE, indexed = FALSE, modseq = d.change_seq "
-                f"FROM directory d WHERE d.org_id = e.org_id AND e.account_id = '{user_id}'")
-    return "database"
+    if response.status != 200 or (body.get("directory") or {}).get("hidden") is not True:
+        raise AssertionError(f"hiding through the admin API answered {response.status}: {data[:300]!r}")
+    return "admin API"
 
 
 def gal_sync(dav, home, token):
@@ -505,24 +490,16 @@ def test_directory(server, schema, ana, bo, ana_home, gateway):
 
 
 def share(server, schema, owner_cookie, owner_id, book_id, grantee_id, access):
-    """Shares a book the way the webmail does (JMAP AddressBook/set), or in
-    the database until package B serves it."""
+    """Shares a book the way the webmail does: JMAP AddressBook/set."""
     body = {"using": CONTACTS_USING, "methodCalls": [["AddressBook/set", {
         "accountId": owner_id,
         "update": {f"A{book_id}": {f"shareWith/P{grantee_id}": {"mayRead": True, "mayWrite": access == "write"}}},
     }, "0"]]}
     response, data = e2e.https(server, "POST", "/jmap/api", body, cookie=owner_cookie)
-    if response.status == 200:
-        answer = json.loads(data)["methodResponses"][0]
-        if answer[0] == "AddressBook/set" and f"A{book_id}" in (answer[1].get("updated") or {}):
-            return "jmap"
-    sql(schema, "INSERT INTO address_book_share (account_id, address_book_id, grantee_id, access, created_at) "
-                f"VALUES ('{owner_id}', {book_id}, '{grantee_id}', '{access}', 0) "
-                f"ON CONFLICT (account_id, address_book_id, grantee_id) DO UPDATE SET access = '{access}'; "
-                f"UPDATE account SET change_seq = change_seq + 1 WHERE id = '{owner_id}'; "
-                "UPDATE address_book SET modseq = (SELECT change_seq FROM account "
-                f"WHERE id = '{owner_id}') WHERE account_id = '{owner_id}' AND id = {book_id}")
-    return "database"
+    answer = json.loads(data)["methodResponses"][0] if response.status == 200 else None
+    if not answer or answer[0] != "AddressBook/set" or f"A{book_id}" not in (answer[1].get("updated") or {}):
+        raise AssertionError(f"sharing through JMAP answered {response.status}: {data[:300]!r}")
+    return "jmap"
 
 
 def test_sharing(server, schema, ana, bo, ana_home, ana_principal):
