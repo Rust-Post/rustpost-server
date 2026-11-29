@@ -76,6 +76,24 @@ pub fn fingerprint(data: &[u8]) -> Result<String, KeyError> {
     Ok(Cert::parse(data, true)?.fingerprint())
 }
 
+/// The certificates of a key ring (several transferable public keys one
+/// after the other, as a WKD or key server answer may be), each binary.
+pub fn split(data: &[u8]) -> Result<Vec<Vec<u8>>, KeyError> {
+    let binary = dearmor(data)?;
+    let mut certs: Vec<Vec<u8>> = Vec::new();
+    for packet in PacketParser::new(BufReader::new(&binary[..])) {
+        let packet = packet.map_err(malformed)?;
+        if matches!(packet, Packet::PublicKey(_)) {
+            certs.push(Vec::new());
+        }
+        let Some(current) = certs.last_mut() else {
+            return Err(malformed("the key ring does not start with a primary key"));
+        };
+        packet.to_writer(current).map_err(malformed)?;
+    }
+    Ok(certs)
+}
+
 /// ASCII armor of a binary public key, for JMAP's `publicKey`.
 pub fn armor(binary: &[u8]) -> String {
     use base64::Engine;
