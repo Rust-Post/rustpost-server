@@ -15,6 +15,10 @@ struct Env {
 }
 
 async fn env(with_crypto: bool) -> Env {
+    env_limited(with_crypto, 120).await
+}
+
+async fn env_limited(with_crypto: bool, per_minute: u32) -> Env {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(rp_store_postgres::testing::store().await);
     let mail = Mail::new(
@@ -51,6 +55,7 @@ async fn env(with_crypto: bool) -> Env {
         .unwrap();
     let mut config = Config::new();
     config.allow_insecure_http = true;
+    config.wkd_per_minute = per_minute;
     if with_crypto {
         config.crypto = Some(crypto.clone());
     }
@@ -233,8 +238,8 @@ async fn without_crypto_wkd_is_404() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn requests_are_limited_per_client_network() {
-    let env = env(true).await;
-    for _ in 0..120 {
+    let env = env_limited(true, 5).await;
+    for _ in 0..5 {
         let reply = env
             .call(
                 "GET",

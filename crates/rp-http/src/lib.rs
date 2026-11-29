@@ -86,6 +86,8 @@ pub struct Config {
     /// The names of the server's TLS certificate, for the admin DNS check
     /// of WKD (docs/crypto.md 6.2).
     pub tls_names: Vec<String>,
+    /// WKD requests per minute per client network (docs/crypto.md 2.4).
+    pub wkd_per_minute: u32,
 }
 
 impl Config {
@@ -108,6 +110,7 @@ impl Config {
             calendars: None,
             crypto: None,
             tls_names: Vec::new(),
+            wkd_per_minute: 120,
         }
     }
 }
@@ -178,7 +181,10 @@ impl App {
                 dav: config.calendars.clone().map(rp_dav::Dav::new),
                 dav_auth: dav::AuthCache::new(),
                 crypto: config.crypto.clone(),
-                wkd_limiter: rp_mail::MemoryRateLimiter::new(120, Duration::from_secs(60)),
+                wkd_limiter: rp_mail::MemoryRateLimiter::new(
+                    config.wkd_per_minute,
+                    Duration::from_secs(60),
+                ),
             }),
         })
     }
