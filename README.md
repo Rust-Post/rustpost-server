@@ -23,8 +23,9 @@ What works today:
   suspicious mail to Junk, DNS blocklists (Spamhaus ZEN and DBL, SpamCop,
   Barracuda or your own) and allowed and blocked senders, all managed from
   the admin console without a restart
-- IMAP with TLS and STARTTLS: login, mailbox listing, fetch, flags, search on
-  flags, APPEND and expunge
+- IMAP with TLS and STARTTLS: login, mailbox listing, fetch, flags, APPEND,
+  expunge and SEARCH with every RFC 3501 key (flags, dates, addresses,
+  subject, any header field, decoded body text)
 - Calendars over CalDAV at `/dav/` (Apple Calendar, Thunderbird, DAVx5),
   shared read-only or read-write with other users, with free/busy
   ([docs/calendar.md](docs/calendar.md)); invitations and the webmail
@@ -70,6 +71,42 @@ RUSTPOST_PASSWORD='choose-one' ./target/release/rustpost user add ana@example.or
 
 IMAP refuses passwords without TLS, so you need a certificate in the `[tls]`
 section.
+
+### Logging and client troubleshooting
+
+The log level is set with `RUST_LOG` and defaults to `info`. When a mail
+client misbehaves (an empty inbox, an account it will not set up), turn on
+the protocol lines for IMAP, SMTP and HTTP and try again:
+
+```sh
+RUST_LOG=info,rp_imap=debug,rp_smtp=debug,rp_http=debug ./target/release/rustpost serve
+```
+
+With Docker, put the same value in the service's `environment:` as
+`RUST_LOG`. The lines also show in the admin console's log view.
+
+`rp_imap` writes one line per command received and one per tagged status
+sent, `rp_smtp` one per command verb and one per reply code, and `rp_http`
+one per request with its status and time taken:
+
+```text
+DEBUG rp_imap: imap command peer=203.0.113.7:51344 tag=A0 command="LOGIN" args=<redacted>
+DEBUG rp_imap: imap command peer=203.0.113.7:51344 tag=A3 command="UID SEARCH" args=[Since(20785)]
+DEBUG rp_imap: imap response peer=203.0.113.7:51344 tag=A3 status=OK code= text=SEARCH completed
+DEBUG rp_imap: imap command peer=203.0.113.7:51344 tag=A4 command="SEARCH" args=CHARSET "ISO-8859-1" [All]
+DEBUG rp_imap: imap response peer=203.0.113.7:51344 tag=A4 status=NO code=BADCHARSET (US-ASCII UTF-8) text=charset not supported
+DEBUG rp_smtp: smtp command peer=198.51.100.2:40112 verb="MAIL" args=FROM:"eva@example.net" SIZE=162
+DEBUG rp_smtp: smtp reply peer=198.51.100.2:40112 code=250 2.1.0
+DEBUG rp_http: http request peer=192.0.2.9:3321 method=GET path="/autodiscover/autodiscover.json/v1.0/ana@example.org?Protocol=AutodiscoverV1" status=200 elapsed_ms=0 user_agent="..."
+```
+
+What these lines never contain: IMAP LOGIN and AUTHENTICATE arguments
+(shown as `<redacted>`), SASL responses, SMTP AUTH payloads, message
+content (APPEND literals show only their size, DATA and FETCH data are not
+logged), and query strings other than those of the autodiscover,
+autoconfig and `/.well-known/` routes, which carry no more than an email
+address and protocol names. They do contain peer addresses, mailbox names, search terms and
+email addresses, so turn them off again once done.
 
 ## Development
 
