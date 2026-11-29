@@ -8,13 +8,18 @@
 //! the mail to plaintext. A handshake that fails outright is retried once
 //! without TLS. An attacker on the path can always strip STARTTLS; only an
 //! authenticated policy can stop that, which is what MTA-STS (RFC 8461) and
-//! DANE (RFC 7672) provide. They plug in through [`TlsPolicySource`] and map
-//! to [`TlsPolicy::Required`]; they are a later milestone.
+//! DANE (RFC 7672) provide.
+//!
+//! DANE is decided per MX host from DNSSEC-signed TLSA records
+//! ([`crate::dane`]) and takes precedence. MTA-STS, a later milestone, is
+//! per destination domain: it plugs in through [`TlsPolicySource`] and maps
+//! to [`TlsPolicy::Required`] for the hosts DANE does not cover.
 //!
 //! Smarthosts carry credentials, so they always require TLS with a
 //! verified certificate.
 
 use async_trait::async_trait;
+use rp_dane::DaneVerifier;
 use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -30,8 +35,8 @@ pub enum TlsPolicy {
     Required,
 }
 
-/// Decides the TLS policy for a destination domain. MTA-STS and DANE
-/// implement this later; until then every domain is opportunistic.
+/// Decides the TLS policy for a destination domain. MTA-STS implements
+/// this later; until then every domain is opportunistic.
 #[async_trait]
 pub trait TlsPolicySource: Send + Sync + 'static {
     async fn policy(&self, domain: &str) -> TlsPolicy;
@@ -63,7 +68,7 @@ pub(crate) type Verification = Arc<Mutex<Option<Result<(), String>>>>;
 /// session is bound to the presented key either way.
 #[derive(Debug)]
 struct Recording {
-    inner: Arc<WebPkiServerVerifier>,
+    inner: Arc<dyn ServerCertVerifier>,
     enforce: bool,
     result: Verification,
 }
@@ -117,13 +122,35 @@ impl ServerCertVerifier for Recording {
     }
 }
 
+/// How one connection checks the server's certificate.
+pub(crate) enum Check<'a> {
+    /// Against the web PKI roots for the host name; enforced or only
+    /// recorded.
+    WebPki {
+        roots: Arc<RootCertStore>,
+        enforce: bool,
+    },
+    /// Against TLSA records, always enforced.
+    Dane(&'a crate::dane::DaneTarget),
+}
+
 /// A connector for one connection, and where its certificate check lands.
-pub(crate) fn connector(
-    roots: Arc<RootCertStore>,
-    enforce: bool,
-) -> anyhow::Result<(TlsConnector, Verification)> {
+pub(crate) fn connector(check: Check<'_>) -> anyhow::Result<(TlsConnector, Verification)> {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let inner = WebPkiServerVerifier::builder_with_provider(roots, provider.clone()).build()?;
+    let (inner, enforce): (Arc<dyn ServerCertVerifier>, bool) = match check {
+        Check::WebPki { roots, enforce } => (
+            WebPkiServerVerifier::builder_with_provider(roots, provider.clone()).build()?,
+            enforce,
+        ),
+        Check::Dane(target) => (
+            Arc::new(DaneVerifier::new(
+                &target.records,
+                target.names.clone(),
+                provider.clone(),
+            )),
+            true,
+        ),
+    };
     let result = Verification::default();
     let verifier = Recording {
         inner,

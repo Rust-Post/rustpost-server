@@ -47,6 +47,22 @@ pub enum Security {
     RequireStartTls,
     /// TLS from the first byte (port 465), verified.
     Implicit,
+    /// STARTTLS with a certificate that matches the TLSA records in
+    /// [`Attempt::dane`], or no delivery (RFC 7672).
+    Dane,
+    /// STARTTLS or no delivery, the certificate not checked: a secure TLSA
+    /// RRset without usable records (RFC 7672, section 2.2).
+    EncryptOnly,
+}
+
+impl Security {
+    /// No delivery without TLS.
+    fn requires_tls(self) -> bool {
+        matches!(
+            self,
+            Self::RequireStartTls | Self::Implicit | Self::Dane | Self::EncryptOnly
+        )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,6 +78,12 @@ pub struct Attempt<'a> {
     pub host: &'a str,
     pub addr: SocketAddr,
     pub security: Security,
+    /// The TLSA records for [`Security::Dane`]; their base domain also goes
+    /// in SNI for [`Security::EncryptOnly`].
+    pub dane: Option<&'a crate::dane::DaneTarget>,
+    /// The name sent in SNI when it is not the host's: the TLSA base
+    /// domain (RFC 7672, section 8.1).
+    pub sni: Option<&'a str>,
     pub credentials: Option<&'a Credentials>,
     pub roots: Arc<RootCertStore>,
     pub timeouts: Timeouts,
@@ -251,14 +273,8 @@ impl Conn {
         self.reply().await
     }
 
-    async fn handshake(
-        &mut self,
-        host: &str,
-        roots: Arc<RootCertStore>,
-        enforce: bool,
-    ) -> Result<TlsInfo, String> {
-        let (connector, verification) =
-            tls::connector(roots, enforce).map_err(|e| e.to_string())?;
+    async fn handshake(&mut self, host: &str, check: tls::Check<'_>) -> Result<TlsInfo, String> {
+        let (connector, verification) = tls::connector(check).map_err(|e| e.to_string())?;
         let name = ServerName::try_from(host.to_owned()).map_err(|e| e.to_string())?;
         let Some(Io::Plain(tcp)) = self.io.take() else {
             return Err("connection is not plain".into());
@@ -372,8 +388,24 @@ async fn session(conn: &mut Conn, attempt: &Attempt<'_>) -> Delivery {
     let reply_outcome = |reply: &Reply| Outcome::from_reply(reply, host);
     let mut tls = TlsInfo::default();
 
+    let check = || match (attempt.security, attempt.dane) {
+        (Security::Dane, Some(target)) => tls::Check::Dane(target),
+        (security, _) => tls::Check::WebPki {
+            roots: attempt.roots.clone(),
+            enforce: matches!(
+                security,
+                Security::Implicit | Security::RequireStartTls | Security::Dane
+            ),
+        },
+    };
+    let sni = attempt.sni.unwrap_or(host);
+    if attempt.security == Security::Dane && attempt.dane.is_none() {
+        let text = format!("no TLSA records to check {host} with");
+        return host_failed(Outcome::temporary("4.7.5", &text));
+    }
+
     if attempt.security == Security::Implicit {
-        match conn.handshake(host, attempt.roots.clone(), true).await {
+        match conn.handshake(host, check()).await {
             Ok(info) => tls = info,
             Err(e) => {
                 let text = format!("TLS with {host} failed: {e}");
@@ -402,12 +434,13 @@ async fn session(conn: &mut Conn, attempt: &Attempt<'_>) -> Delivery {
         Err(broken) => return host_failed(broken.outcome("greeting")),
     };
 
-    let wants_tls = matches!(
-        attempt.security,
-        Security::Opportunistic | Security::RequireStartTls
-    );
+    let wants_tls = attempt.security != Security::Plain && attempt.security != Security::Implicit;
     if wants_tls {
-        let enforce = attempt.security == Security::RequireStartTls;
+        let enforce = attempt.security.requires_tls();
+        let why = match attempt.security {
+            Security::Dane | Security::EncryptOnly => "DANE requires TLS",
+            _ => "TLS is required",
+        };
         if ext.starttls {
             match conn.command("STARTTLS").await {
                 Ok(reply) if reply.code == 220 => {
@@ -416,7 +449,7 @@ async fn session(conn: &mut Conn, attempt: &Attempt<'_>) -> Delivery {
                         let text = "data after the STARTTLS reply";
                         return host_failed(Outcome::temporary("4.7.0", text));
                     }
-                    match conn.handshake(host, attempt.roots.clone(), enforce).await {
+                    match conn.handshake(sni, check()).await {
                         Ok(info) => tls = info,
                         Err(e) => {
                             let text = format!("TLS handshake with {host} failed: {e}");
@@ -436,13 +469,18 @@ async fn session(conn: &mut Conn, attempt: &Attempt<'_>) -> Delivery {
                         Err(broken) => return host_failed(broken.outcome("greeting over TLS")),
                     };
                 }
+                // Under DANE another host may do; never a bounce.
+                Ok(reply) if matches!(attempt.security, Security::Dane | Security::EncryptOnly) => {
+                    let text = format!("{why} but {host} refused STARTTLS: {}", reply.summary());
+                    return host_failed(Outcome::temporary("4.7.10", &text));
+                }
                 Ok(reply) if enforce => return host_failed(reply_outcome(&reply)),
                 // Offered but refused: carry on in plaintext, as if never offered.
                 Ok(_) => {}
                 Err(broken) => return host_failed(broken.outcome("starting TLS")),
             }
         } else if enforce {
-            let text = format!("TLS is required but {host} does not offer STARTTLS");
+            let text = format!("{why} but {host} does not offer STARTTLS");
             return host_failed(Outcome::temporary("4.7.10", &text));
         }
     }

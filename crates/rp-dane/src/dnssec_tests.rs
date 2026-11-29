@@ -81,10 +81,15 @@ async fn secure_insecure_and_bogus_are_told_apart() {
         status(&resolver, "_25._tcp.nothing.secure.test", RecordType::TLSA).await,
         secure("nxdomain")
     );
-    // A CNAME chain inside signed data stays secure.
+    // A CNAME chain inside signed data stays secure, also when its
+    // target has no records of the type.
     assert_eq!(
         status(&resolver, "alias.secure.test", RecordType::A).await,
         secure("CNAME,A")
+    );
+    assert_eq!(
+        status(&resolver, "alias.secure.test", RecordType::AAAA).await,
+        secure("nodata")
     );
 
     // Below an unsigned delegation (no DS, proven by the parent's NSEC).

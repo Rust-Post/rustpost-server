@@ -350,9 +350,44 @@ impl Resolver {
     /// Looks up `name` (absolute or not; no search domain is appended).
     pub async fn lookup(&self, name: &str, kind: RecordType) -> Result<Answer, LookupError> {
         match (&self.validating, self.validation().await) {
-            (Some(validating), Ok(true)) => Self::ask(validating, name, kind).await,
+            (Some(validating), Ok(true)) => Self::validated(validating, name, kind, 0).await,
             _ => Self::ask_plain(&self.plain, name, kind).await,
         }
+    }
+
+    /// A validated lookup that also gets through a CNAME whose target has
+    /// no records of the type. hickory judges the denial in such an answer
+    /// against the name asked for, not the CNAME's target, and calls it
+    /// bogus; here the CNAME and the target are then asked for one by one,
+    /// each validated, and the answer is secure only if both are.
+    async fn validated(
+        resolver: &TokioResolver,
+        name: &str,
+        kind: RecordType,
+        depth: usize,
+    ) -> Result<Answer, LookupError> {
+        let error = match Self::ask(resolver, name, kind).await {
+            Err(error @ LookupError::Bogus(_)) if kind != RecordType::CNAME && depth < 8 => error,
+            other => return other,
+        };
+        let Ok(alias) = Self::ask(resolver, name, RecordType::CNAME).await else {
+            return Err(error);
+        };
+        let Some(target) = alias.records().iter().find_map(|r| match &r.data {
+            RData::CNAME(target) => Some(target.0.to_ascii()),
+            _ => None,
+        }) else {
+            return Err(error);
+        };
+        let rest = Box::pin(Self::validated(resolver, &target, kind, depth + 1)).await?;
+        let status = alias.status.min(rest.status);
+        let found = match rest.found {
+            Found::Records(records) => {
+                Found::Records(alias.records().iter().cloned().chain(records).collect())
+            }
+            negative => negative,
+        };
+        Ok(Answer { found, status })
     }
 
     async fn ask(

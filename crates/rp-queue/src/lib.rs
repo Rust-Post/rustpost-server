@@ -10,6 +10,7 @@
 //! each group is one SMTP transaction (or one local delivery round).
 
 mod client;
+pub mod dane;
 pub mod dns;
 pub mod dsn;
 mod outcome;
@@ -17,7 +18,10 @@ pub mod schedule;
 pub mod tls;
 
 pub use client::{Credentials, Timeouts};
-pub use dns::{HickoryResolver, MxAnswer, Resolve, StaticResolver};
+pub use dns::{
+    HickoryResolver, HostAddresses, LookupError, MxAnswer, Resolve, StaticResolver, Status,
+    Validated,
+};
 pub use outcome::{Class, Outcome, classify};
 pub use schedule::RetrySchedule;
 pub use tls::{OpportunisticForAll, TlsPolicy, TlsPolicySource, default_roots};
@@ -66,8 +70,12 @@ pub struct Config {
     pub authserv_id: String,
     pub smarthosts: Vec<Smarthost>,
     pub resolver: Arc<dyn Resolve>,
-    /// Per destination domain; MTA-STS and DANE plug in here.
+    /// Per destination domain; MTA-STS plugs in here.
     pub tls_policy: Arc<dyn TlsPolicySource>,
+    /// Apply DANE (RFC 7672, docs/dane.md) to MX hosts whose TLSA records
+    /// are DNSSEC-signed. Needs a resolver that validates; with one that
+    /// does not, every answer is insecure and nothing changes.
+    pub dane: bool,
     pub roots: Arc<RootCertStore>,
     /// The port MX hosts are contacted on: 25 except in tests.
     pub smtp_port: u16,
@@ -105,6 +113,7 @@ impl Config {
             smarthosts: Vec::new(),
             resolver,
             tls_policy: Arc::new(OpportunisticForAll),
+            dane: true,
             roots: Arc::new(default_roots()),
             smtp_port: 25,
             allow_loopback: false,
@@ -150,8 +159,18 @@ struct Route {
 }
 
 impl Route {
-    fn describe(&self) -> String {
-        format!("via {}[{}], {}", self.host, self.ip, self.tls.describe())
+    fn describe(&self, policy: Option<&str>) -> String {
+        let dane = match policy {
+            Some("dane") => " (DANE)",
+            Some("dane-encrypt-only") => " (DANE, encryption only)",
+            _ => "",
+        };
+        format!(
+            "via {}[{}], {}{dane}",
+            self.host,
+            self.ip,
+            self.tls.describe()
+        )
     }
 }
 
@@ -159,8 +178,19 @@ impl Route {
 enum Via {
     /// Mailboxes on this server.
     Local,
-    /// Another server; `None` when no transaction ran with any.
-    Remote(Option<Route>),
+    /// Another server: the one a transaction ran with, `None` when none
+    /// did, and the TLS policy of the last host tried, for the trace.
+    Remote(Option<Route>, Option<String>),
+}
+
+/// What [`Queue::deliver_remote`] reports.
+struct Remote {
+    outcomes: Vec<Outcome>,
+    route: Option<Route>,
+    /// `opportunistic`, `dane`, `dane-encrypt-only`, `required`,
+    /// `smarthost`, or `dane-fail: <why>` when DANE ruled the last host
+    /// out. `None` when no host was tried.
+    policy: Option<String>,
 }
 
 /// Recipients of one message for one domain, under one lease.
@@ -301,7 +331,7 @@ impl Queue {
                 tracing::error!(%error, message = %message.id, "queued message unreadable");
                 let outcome = Outcome::temporary("4.3.0", "queued message is unreadable");
                 let outcomes = vec![outcome; addresses.len()];
-                let via = Via::Remote(None);
+                let via = Via::Remote(None, None);
                 return self.settle(job, &message, &[], outcomes, &via, now).await;
             }
         };
@@ -313,10 +343,10 @@ impl Queue {
             let budget = self.config.lease.saturating_sub(Duration::from_secs(60));
             let attempt = self.deliver_remote(&message, &job.domain, &addresses, &raw, now);
             match timeout(budget.max(Duration::from_secs(1)), attempt).await {
-                Ok((outcomes, route)) => (outcomes, Via::Remote(route)),
+                Ok(remote) => (remote.outcomes, Via::Remote(remote.route, remote.policy)),
                 Err(_) => {
                     let outcome = Outcome::temporary("4.4.7", "delivery attempt took too long");
-                    (vec![outcome; addresses.len()], Via::Remote(None))
+                    (vec![outcome; addresses.len()], Via::Remote(None, None))
                 }
             }
         };
@@ -336,11 +366,11 @@ impl Queue {
         now: i64,
     ) -> anyhow::Result<()> {
         let now = now.max(unix_now());
-        let (local, route) = match via {
-            Via::Local => (true, None),
-            Via::Remote(route) => (false, route.as_ref()),
+        let (local, route, policy) = match via {
+            Via::Local => (true, None, None),
+            Via::Remote(route, policy) => (false, route.as_ref(), policy.as_deref()),
         };
-        let note = route.map(Route::describe).unwrap_or_default();
+        let note = route.map(|r| r.describe(policy)).unwrap_or_default();
         let mut attempts = Vec::with_capacity(outcomes.len());
         let notice_at = message
             .created_at
@@ -400,6 +430,7 @@ impl Queue {
                 rcpt = %rcpt.rcpt,
                 result = ?result,
                 reply = %outcome.detail,
+                tls_policy = policy.unwrap_or("none"),
                 "delivery attempt"
             );
             let reply = if note.is_empty() {
@@ -466,6 +497,7 @@ impl Queue {
                         (version, verified)
                     })
                 }),
+                tls_policy: policy,
                 reply: &outcome.detail,
             });
         }
@@ -637,23 +669,57 @@ impl Queue {
     }
 
     /// The MX hosts to try, best first. `Err` decides for every recipient.
+    #[cfg(test)]
     async fn mx_hosts(&self, domain: &str) -> Result<Vec<String>, Outcome> {
-        let answer = self.config.resolver.mx(domain).await.map_err(|e| {
-            Outcome::temporary("4.4.3", &format!("DNS lookup for {domain} failed: {e}"))
-        })?;
-        let mut records = match answer {
+        self.mx_set(domain)
+            .await
+            .map(|(hosts, _)| hosts)
+            .map_err(|(outcome, _)| outcome)
+    }
+
+    /// The MX hosts best first, and whether DNSSEC vouches for the MX
+    /// RRset (the implicit MX: for its absence). `Err` decides for every
+    /// recipient, with the TLS policy note for the trace.
+    async fn mx_set(
+        &self,
+        domain: &str,
+    ) -> Result<(Vec<String>, Status), (Outcome, Option<String>)> {
+        let lookup_failed = |e: &str| {
+            let text = format!("DNS lookup for {domain} failed: {e}");
+            (Outcome::temporary("4.4.3", &text), None)
+        };
+        let answer = if self.config.dane {
+            match self.config.resolver.mx_validated(domain).await {
+                Ok(answer) => answer,
+                // RFC 7672, section 2.1.1: never taken for an absence.
+                Err(LookupError::Bogus(why)) => {
+                    let text =
+                        format!("DNSSEC validation of the MX records of {domain} failed: {why}");
+                    let policy = format!("dane-fail: {text}");
+                    return Err((Outcome::temporary("4.4.3", &text), Some(policy)));
+                }
+                Err(LookupError::Failed(e)) => return Err(lookup_failed(&e)),
+            }
+        } else {
+            match self.config.resolver.mx(domain).await {
+                Ok(answer) => Validated::insecure(answer),
+                Err(e) => return Err(lookup_failed(&e)),
+            }
+        };
+        let status = answer.status;
+        let mut records = match answer.value {
             MxAnswer::NxDomain => {
                 let text = format!("domain {domain} does not exist");
-                return Err(Outcome::permanent("5.1.2", &text));
+                return Err((Outcome::permanent("5.1.2", &text), None));
             }
             // RFC 5321, section 5.1: the domain itself is the implicit MX.
-            MxAnswer::NoRecords => return Ok(vec![domain.to_owned()]),
+            MxAnswer::NoRecords => return Ok((vec![domain.to_owned()], status)),
             MxAnswer::Records(records) => records,
         };
         let is_null = |host: &str| host.trim_end_matches('.').is_empty();
         if records.len() == 1 && is_null(&records[0].1) {
             let text = format!("{domain} does not accept mail (null MX)");
-            return Err(Outcome::permanent("5.1.10", &text));
+            return Err((Outcome::permanent("5.1.10", &text), None));
         }
         // An MX must name a host. Address literals there are a
         // misconfiguration we refuse to follow.
@@ -663,13 +729,58 @@ impl Queue {
         });
         if records.is_empty() {
             let text = format!("the MX records of {domain} name no usable host");
-            return Err(Outcome::permanent("5.4.4", &text));
+            return Err((Outcome::permanent("5.4.4", &text), None));
         }
         records.sort_by_key(|(preference, host)| (*preference, self.shuffle.hash_one(host)));
-        Ok(records
+        let hosts = records
             .into_iter()
             .map(|(_, host)| host.trim_end_matches('.').to_ascii_lowercase())
-            .collect())
+            .collect();
+        Ok((hosts, status))
+    }
+
+    /// The addresses of an MX host and what DANE says about it. `Err` is
+    /// why the host cannot be used, and the policy note when DANE is why.
+    async fn resolve_host(
+        &self,
+        host: &str,
+        domain: &str,
+        mx: Status,
+    ) -> Result<(Vec<IpAddr>, dane::HostTls), (Outcome, Option<String>)> {
+        if !self.config.dane {
+            return match self.config.resolver.ips(host).await {
+                Ok(ips) => Ok((ips, dane::HostTls::Default)),
+                Err(e) => {
+                    let text = format!("DNS lookup for {host} failed: {e}");
+                    Err((Outcome::temporary("4.4.3", &text), None))
+                }
+            };
+        }
+        let addresses = match self.config.resolver.ips_validated(host).await {
+            Ok(addresses) => addresses,
+            Err(LookupError::Bogus(why)) => {
+                let text = format!("DNSSEC validation of the addresses of {host} failed: {why}");
+                let policy = format!("dane-fail: {text}");
+                return Err((Outcome::temporary("4.4.3", &text), Some(policy)));
+            }
+            Err(LookupError::Failed(e)) => {
+                let text = format!("DNS lookup for {host} failed: {e}");
+                return Err((Outcome::temporary("4.4.3", &text), None));
+            }
+        };
+        if addresses.value.ips.is_empty() {
+            return Ok((Vec::new(), dane::HostTls::Default));
+        }
+        match dane::host_tls(&*self.config.resolver, mx, host, domain, &addresses).await {
+            Ok(tls) => Ok((addresses.value.ips, tls)),
+            Err(why) => {
+                let text = format!("{host} cannot be used: {why}");
+                Err((
+                    Outcome::temporary("4.7.5", &text),
+                    Some(format!("dane-fail: {why}")),
+                ))
+            }
+        }
     }
 
     fn usable(&self, ip: &IpAddr) -> bool {
@@ -700,7 +811,7 @@ impl Queue {
     }
 
     /// Tries hosts in order until one runs the transaction. Returns the
-    /// outcomes and a note on the route, for the trace.
+    /// outcomes and notes on the route and TLS policy, for the trace.
     async fn deliver_remote(
         &self,
         message: &QueuedMessage,
@@ -708,55 +819,78 @@ impl Queue {
         rcpts: &[String],
         raw: &[u8],
         now: i64,
-    ) -> (Vec<Outcome>, Option<Route>) {
-        let all = |outcome: Outcome| (vec![outcome; rcpts.len()], None);
+    ) -> Remote {
+        let all = |outcome: Outcome, policy: Option<String>| Remote {
+            outcomes: vec![outcome; rcpts.len()],
+            route: None,
+            policy,
+        };
         let bare = domain.trim_start_matches('[').trim_end_matches(']');
         if domain.starts_with('[') || bare.parse::<IpAddr>().is_ok() {
             let text = "address literals are not accepted as destinations";
-            return all(Outcome::permanent("5.1.2", text));
+            return all(Outcome::permanent("5.1.2", text), None);
         }
         let sender_domain = domain_of(&message.mail_from).unwrap_or_default();
-        let (hosts, security, credentials, port) = match self.smarthost_for(sender_domain) {
+        let relay = self.smarthost_for(sender_domain);
+        let (hosts, mx_status, security, credentials, port) = match relay {
             Some(relay) => {
                 let security = match relay.tls {
                     SmarthostTls::Implicit => Security::Implicit,
                     SmarthostTls::StartTls => Security::RequireStartTls,
                 };
                 let hosts = vec![relay.host.clone()];
-                (hosts, security, relay.credentials.as_ref(), relay.port)
+                let credentials = relay.credentials.as_ref();
+                (hosts, Status::Insecure, security, credentials, relay.port)
             }
             None => {
-                let hosts = match self.mx_hosts(domain).await {
-                    Ok(hosts) => hosts,
-                    Err(outcome) => return all(outcome),
+                let (hosts, status) = match self.mx_set(domain).await {
+                    Ok(found) => found,
+                    Err((outcome, policy)) => return all(outcome, policy),
                 };
                 let security = match self.config.tls_policy.policy(domain).await {
                     TlsPolicy::Opportunistic => Security::Opportunistic,
                     TlsPolicy::Required => Security::RequireStartTls,
                 };
-                (hosts, security, None, self.config.smtp_port)
+                (hosts, status, security, None, self.config.smtp_port)
             }
         };
-        let implicit_mx = hosts.len() == 1 && hosts[0] == domain;
+        let implicit_mx = relay.is_none() && hosts.len() == 1 && hosts[0] == domain;
+        let default_policy = match (relay, security) {
+            (Some(_), _) => "smarthost",
+            (None, Security::RequireStartTls) => "required",
+            (None, _) => "opportunistic",
+        };
 
         let mut last = Outcome::temporary("4.4.4", "no mail host could be reached");
+        let mut policy: Option<String> = None;
         for host in &hosts {
             let Some(slots) = self.host_slots(host, now) else {
                 let text = format!("{host} asked us to slow down; waiting");
                 last = Outcome::temporary("4.4.5", &text);
                 continue;
             };
-            let ips = match self.config.resolver.ips(host).await {
-                Ok(ips) => ips,
-                Err(e) => {
-                    let text = format!("DNS lookup for {host} failed: {e}");
-                    last = Outcome::temporary("4.4.3", &text);
-                    continue;
+            let (ips, host_tls) = if relay.is_some() {
+                match self.config.resolver.ips(host).await {
+                    Ok(ips) => (ips, dane::HostTls::Default),
+                    Err(e) => {
+                        let text = format!("DNS lookup for {host} failed: {e}");
+                        last = Outcome::temporary("4.4.3", &text);
+                        continue;
+                    }
+                }
+            } else {
+                match self.resolve_host(host, domain, mx_status).await {
+                    Ok(found) => found,
+                    Err((outcome, note)) => {
+                        last = outcome;
+                        policy = note.or(policy);
+                        continue;
+                    }
                 }
             };
             if ips.is_empty() && implicit_mx {
                 let text = format!("{domain} has no MX record and no address");
-                return all(Outcome::permanent("5.1.2", &text));
+                return all(Outcome::permanent("5.1.2", &text), None);
             }
             let ips: Vec<IpAddr> = ips.into_iter().filter(|ip| self.usable(ip)).collect();
             if ips.is_empty() {
@@ -764,6 +898,21 @@ impl Queue {
                 last = Outcome::temporary("4.4.4", &text);
                 continue;
             }
+            let (security, target, sni, host_policy) = match &host_tls {
+                dane::HostTls::Default => (security, None, None, default_policy),
+                dane::HostTls::Dane(target) => (
+                    Security::Dane,
+                    Some(target),
+                    Some(target.base.as_str()),
+                    "dane",
+                ),
+                dane::HostTls::EncryptOnly { base } => (
+                    Security::EncryptOnly,
+                    None,
+                    Some(base.as_str()),
+                    host_tls.label(),
+                ),
+            };
             let Ok(_permit) = slots.acquire_owned().await else {
                 continue;
             };
@@ -775,6 +924,8 @@ impl Queue {
                         host,
                         addr: SocketAddr::new(ip, port),
                         security,
+                        dane: target,
+                        sni,
                         credentials,
                         roots: self.config.roots.clone(),
                         timeouts: self.config.timeouts,
@@ -789,7 +940,11 @@ impl Queue {
                                 ip,
                                 tls,
                             };
-                            return (outcomes, Some(route));
+                            return Remote {
+                                outcomes,
+                                route: Some(route),
+                                policy: Some(host_policy.to_owned()),
+                            };
                         }
                         client::Delivery::HostFailed {
                             outcome,
@@ -802,6 +957,12 @@ impl Queue {
                                 security = Security::Plain;
                                 continue;
                             }
+                            policy = Some(match security {
+                                Security::Dane | Security::EncryptOnly => {
+                                    format!("dane-fail: {}", outcome.detail)
+                                }
+                                _ => host_policy.to_owned(),
+                            });
                             last = outcome;
                             if backoff {
                                 self.back_off(host, now);
@@ -813,7 +974,7 @@ impl Queue {
                 }
             }
         }
-        all(last)
+        all(last, policy)
     }
 }
 

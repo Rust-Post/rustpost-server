@@ -394,6 +394,60 @@ fn zone_for<'a>(zones: &'a [Zone], owner: &Name, kind: RecordType) -> &'a Zone {
         .expect("the root holds every name")
 }
 
+/// Whether `owner` exists in the zone, as a name with records or as an
+/// empty non-terminal above some.
+fn exists_in(zone: &Zone, owner: &Name) -> bool {
+    zone.sets
+        .keys()
+        .any(|(n, _)| n == owner || owner.zone_of(n))
+}
+
+/// The owner of the NSEC record whose span covers `owner`.
+fn covering(zone: &Zone, owner: &Name) -> Option<Name> {
+    let mut owners: Vec<&Name> = zone
+        .sets
+        .keys()
+        .filter(|(_, t)| *t == RecordType::NSEC)
+        .map(|(n, _)| n)
+        .collect();
+    owners.sort();
+    owners
+        .iter()
+        .rev()
+        .find(|n| **n < owner)
+        .or(owners.last())
+        .map(|n| (*n).clone())
+}
+
+/// The NSEC owners that prove the negative answer about `owner` (RFC
+/// 4035, section 3.1.3): the name's own NSEC for NODATA (the covering one
+/// at an empty non-terminal); for NXDOMAIN, the one covering the name and
+/// the one covering the wildcard at its closest encloser.
+fn denial(zone: &Zone, owner: &Name, exists: bool) -> Vec<Name> {
+    if exists {
+        let own = zone.sets.contains_key(&(owner.clone(), RecordType::NSEC));
+        return if own {
+            vec![owner.clone()]
+        } else {
+            covering(zone, owner).into_iter().collect()
+        };
+    }
+    let mut encloser = owner.base_name();
+    while !exists_in(zone, &encloser) && !encloser.is_root() {
+        encloser = encloser.base_name();
+    }
+    let wildcard = Name::from_ascii("*")
+        .expect("label")
+        .append_domain(&encloser)
+        .expect("name");
+    let mut proofs: Vec<Name> = [covering(zone, owner), covering(zone, &wildcard)]
+        .into_iter()
+        .flatten()
+        .collect();
+    proofs.dedup();
+    proofs
+}
+
 fn push(into: &mut Vec<Record>, set: &Set) {
     into.extend(set.records.iter().cloned());
     into.extend(set.rrsigs.iter().cloned());
@@ -429,10 +483,7 @@ fn respond(zones: &[Zone], query: &[u8], udp: bool) -> Option<Vec<u8>> {
             owner = target.0.to_lowercase();
             continue;
         }
-        let exists = zone
-            .sets
-            .keys()
-            .any(|(n, _)| *n == owner || owner.zone_of(n));
+        let exists = exists_in(zone, &owner);
         if !exists {
             response.metadata.response_code = ResponseCode::NXDomain;
         }
@@ -440,8 +491,8 @@ fn respond(zones: &[Zone], query: &[u8], udp: bool) -> Option<Vec<u8>> {
             push(&mut response.authorities, soa);
         }
         if zone.signed {
-            for ((_, t), set) in &zone.sets {
-                if *t == RecordType::NSEC {
+            for proof in denial(zone, &owner, exists) {
+                if let Some(set) = zone.sets.get(&(proof, RecordType::NSEC)) {
                     push(&mut response.authorities, set);
                 }
             }

@@ -3396,6 +3396,7 @@ dependencies = [
  "rp-antispam",
  "rp-blob",
  "rp-core",
+ "rp-dane",
  "rp-mail",
  "rp-mime",
  "rp-net",

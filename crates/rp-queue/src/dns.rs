@@ -2,10 +2,9 @@
 //! network.
 
 use async_trait::async_trait;
-use hickory_resolver::TokioResolver;
-use hickory_resolver::config::{ConnectionConfig, NameServerConfig, ResolverConfig};
-use hickory_resolver::net::runtime::TokioRuntimeProvider;
-use hickory_resolver::proto::rr::RData;
+use hickory_resolver::proto::rr::{RData, RecordType};
+use rp_dane::{Found, Tlsa};
+pub use rp_dane::{LookupError, Status};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 
@@ -21,40 +20,147 @@ pub enum MxAnswer {
     NxDomain,
 }
 
+/// An answer and how far DNSSEC vouches for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Validated<T> {
+    pub value: T,
+    pub status: Status,
+}
+
+impl<T> Validated<T> {
+    pub fn insecure(value: T) -> Self {
+        Self {
+            value,
+            status: Status::Insecure,
+        }
+    }
+
+    pub fn secure(value: T) -> Self {
+        Self {
+            value,
+            status: Status::Secure,
+        }
+    }
+}
+
+/// The addresses of a host. `status` covers the address records found
+/// (a family without any does not count) and any CNAME on the way.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HostAddresses {
+    pub ips: Vec<IpAddr>,
+    /// Where a CNAME chain led, without the trailing dot, and the status
+    /// of the CNAME records alone. `None` when the name had none.
+    pub cname: Option<(String, Status)>,
+}
+
 #[async_trait]
 pub trait Resolve: Send + Sync + 'static {
     /// MX lookup. `Err` is a temporary failure (timeout, SERVFAIL).
     async fn mx(&self, domain: &str) -> Result<MxAnswer, String>;
     /// A and AAAA lookup. An empty list means the name has no address.
     async fn ips(&self, host: &str) -> Result<Vec<IpAddr>, String>;
-}
 
-/// The system resolver (`/etc/resolv.conf`), through hickory.
-pub struct HickoryResolver(TokioResolver);
-
-impl HickoryResolver {
-    pub fn from_system() -> anyhow::Result<Self> {
-        Ok(Self(TokioResolver::builder_tokio()?.build()?))
+    /// MX lookup with its DNSSEC status, for DANE. The default is what a
+    /// resolver without validation knows: everything is insecure.
+    async fn mx_validated(&self, domain: &str) -> Result<Validated<MxAnswer>, LookupError> {
+        self.mx(domain)
+            .await
+            .map(Validated::insecure)
+            .map_err(LookupError::Failed)
     }
 
-    /// Asks only these servers (UDP, then TCP), for closed networks and
-    /// tests.
+    /// A and AAAA lookup with its DNSSEC status.
+    async fn ips_validated(&self, host: &str) -> Result<Validated<HostAddresses>, LookupError> {
+        self.ips(host)
+            .await
+            .map(|ips| Validated::insecure(HostAddresses { ips, cname: None }))
+            .map_err(LookupError::Failed)
+    }
+
+    /// The TLSA RRset at `name` (`_25._tcp.<host>`), empty when there is
+    /// none, with its status.
+    async fn tlsa(&self, name: &str) -> Result<Validated<Vec<Tlsa>>, LookupError> {
+        let _ = name;
+        Ok(Validated::insecure(Vec::new()))
+    }
+}
+
+/// The system resolver (`/etc/resolv.conf`) or configured name servers,
+/// through hickory, with DNSSEC validation as `rp_dane` does it.
+pub struct HickoryResolver(rp_dane::Resolver);
+
+impl HickoryResolver {
+    pub fn new(settings: &rp_dane::Settings) -> anyhow::Result<Self> {
+        Ok(Self(rp_dane::Resolver::new(settings)?))
+    }
+
+    /// The system resolver, without validation.
+    pub fn from_system() -> anyhow::Result<Self> {
+        Self::new(&rp_dane::Settings {
+            mode: rp_dane::Mode::Off,
+            cache: true,
+            ..rp_dane::Settings::default()
+        })
+    }
+
+    /// Asks only these servers (UDP, then TCP), without validation, for
+    /// closed networks and tests.
     pub fn with_nameservers(servers: &[SocketAddr]) -> anyhow::Result<Self> {
-        let servers = servers
-            .iter()
-            .map(|server| {
-                let mut udp = ConnectionConfig::udp();
-                udp.port = server.port();
-                let mut tcp = ConnectionConfig::tcp();
-                tcp.port = server.port();
-                NameServerConfig::new(server.ip(), true, vec![udp, tcp])
-            })
-            .collect();
-        let config = ResolverConfig::from_parts(None, Vec::new(), servers);
-        let provider = TokioRuntimeProvider::default();
-        Ok(Self(
-            TokioResolver::builder_with_config(config, provider).build()?,
-        ))
+        Self::new(&rp_dane::Settings {
+            nameservers: servers.to_vec(),
+            mode: rp_dane::Mode::Off,
+            cache: true,
+            ..rp_dane::Settings::default()
+        })
+    }
+
+    /// Validates and gathers one address family. An empty answer counts as
+    /// secure: only the records found decide.
+    async fn family(&self, host: &str, kind: RecordType) -> Result<Family, LookupError> {
+        let answer = self.0.lookup(host, kind).await?;
+        let mut family = Family::default();
+        for record in answer.records() {
+            match &record.data {
+                RData::A(a) => family.ips.push(IpAddr::V4(a.0)),
+                RData::AAAA(aaaa) => family.ips.push(IpAddr::V6(aaaa.0)),
+                RData::CNAME(target) => {
+                    family.cname = Some(
+                        target
+                            .0
+                            .to_ascii()
+                            .trim_end_matches('.')
+                            .to_ascii_lowercase(),
+                    );
+                    family.cname_secure &= record.proof.is_secure();
+                }
+                _ => {}
+            }
+        }
+        family.status = if family.ips.is_empty() {
+            Status::Secure
+        } else {
+            answer.status
+        };
+        Ok(family)
+    }
+}
+
+/// One address family of a validated lookup.
+struct Family {
+    ips: Vec<IpAddr>,
+    status: Status,
+    cname: Option<String>,
+    cname_secure: bool,
+}
+
+impl Default for Family {
+    fn default() -> Self {
+        Self {
+            ips: Vec::new(),
+            status: Status::Secure,
+            cname: None,
+            cname_secure: true,
+        }
     }
 }
 
@@ -70,7 +176,7 @@ fn absolute(name: &str) -> String {
 #[async_trait]
 impl Resolve for HickoryResolver {
     async fn mx(&self, domain: &str) -> Result<MxAnswer, String> {
-        match self.0.mx_lookup(absolute(domain)).await {
+        match self.0.plain().mx_lookup(absolute(domain)).await {
             Ok(lookup) => {
                 let records: Vec<_> = lookup
                     .answers()
@@ -93,11 +199,83 @@ impl Resolve for HickoryResolver {
     }
 
     async fn ips(&self, host: &str) -> Result<Vec<IpAddr>, String> {
-        match self.0.lookup_ip(absolute(host)).await {
+        match self.0.plain().lookup_ip(absolute(host)).await {
             Ok(lookup) => Ok(lookup.iter().collect()),
             Err(error) if error.is_nx_domain() || error.is_no_records_found() => Ok(Vec::new()),
             Err(error) => Err(error.to_string()),
         }
+    }
+
+    async fn mx_validated(&self, domain: &str) -> Result<Validated<MxAnswer>, LookupError> {
+        let answer = self.0.lookup(domain, RecordType::MX).await?;
+        let value = match &answer.found {
+            Found::NxDomain => MxAnswer::NxDomain,
+            Found::NoData => MxAnswer::NoRecords,
+            Found::Records(records) => {
+                let records: Vec<_> = records
+                    .iter()
+                    .filter_map(|record| match &record.data {
+                        RData::MX(mx) => Some((mx.preference, mx.exchange.to_ascii())),
+                        _ => None,
+                    })
+                    .collect();
+                if records.is_empty() {
+                    MxAnswer::NoRecords
+                } else {
+                    MxAnswer::Records(records)
+                }
+            }
+        };
+        Ok(Validated {
+            value,
+            status: answer.status,
+        })
+    }
+
+    async fn ips_validated(&self, host: &str) -> Result<Validated<HostAddresses>, LookupError> {
+        let (a, aaaa) = tokio::join!(
+            self.family(host, RecordType::A),
+            self.family(host, RecordType::AAAA)
+        );
+        // A family that fails is left out while the other gives addresses,
+        // as delivery without DANE does; a bogus one never is.
+        let families: Vec<Family> = match (a, aaaa) {
+            (Err(e), _) | (_, Err(e)) if e.is_bogus() => return Err(e),
+            (Err(e), Err(_)) => return Err(e),
+            (Ok(a), Ok(aaaa)) => vec![a, aaaa],
+            (Ok(one), Err(_)) | (Err(_), Ok(one)) => vec![one],
+        };
+        let status = families
+            .iter()
+            .map(|f| f.status)
+            .min()
+            .unwrap_or(Status::Insecure);
+        let cname = families.iter().find_map(|f| {
+            f.cname.clone().map(|target| {
+                let secure = families.iter().all(|f| f.cname_secure);
+                (
+                    target,
+                    if secure {
+                        Status::Secure
+                    } else {
+                        Status::Insecure
+                    },
+                )
+            })
+        });
+        let ips = families.into_iter().flat_map(|f| f.ips).collect();
+        Ok(Validated {
+            value: HostAddresses { ips, cname },
+            status,
+        })
+    }
+
+    async fn tlsa(&self, name: &str) -> Result<Validated<Vec<Tlsa>>, LookupError> {
+        let answer = self.0.lookup(name, RecordType::TLSA).await?;
+        Ok(Validated {
+            value: rp_dane::tlsa_records(answer.records()),
+            status: answer.status,
+        })
     }
 }
 

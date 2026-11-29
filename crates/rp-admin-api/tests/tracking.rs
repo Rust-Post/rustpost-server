@@ -236,6 +236,7 @@ async fn seed(env: &Env) -> String {
         remote_host: None,
         remote_ip: None,
         tls: None,
+        tls_policy: None,
         reply: "250 2.0.0 delivered to mailbox",
     });
     mail.trace_attempt(AttemptTrace {
@@ -249,6 +250,7 @@ async fn seed(env: &Env) -> String {
         remote_host: Some("mx.far.test"),
         remote_ip: Some("192.0.2.25".parse().unwrap()),
         tls: Some(Some(("TLSv1.3".into(), Some(true)))),
+        tls_policy: Some("dane"),
         reply: "451 4.7.1 greylisted",
     });
     mail.flush_traces().await;
@@ -442,14 +444,15 @@ async fn one_trace_has_its_whole_timeline() {
         events[2],
         json!({"time": "2027-01-15T08:00:00Z", "kind": "attempt", "recipient": "otto@other.org",
             "result": "delivered", "local": true, "remoteHost": null, "remoteIp": null,
-            "tls": null, "reply": "250 2.0.0 delivered to mailbox", "nextAttemptAt": null})
+            "tls": null, "tlsPolicy": null, "reply": "250 2.0.0 delivered to mailbox",
+            "nextAttemptAt": null})
     );
     assert_eq!(
         events[3],
         json!({"time": "2027-01-15T08:00:00Z", "kind": "attempt", "recipient": "bob@far.test",
             "result": "deferred", "local": false, "remoteHost": "mx.far.test",
             "remoteIp": "192.0.2.25", "tls": {"version": "TLSv1.3", "verified": true},
-            "reply": "451 4.7.1 greylisted", "nextAttemptAt": "2027-01-15T08:05:00Z"})
+            "tlsPolicy": "dane", "reply": "451 4.7.1 greylisted", "nextAttemptAt": "2027-01-15T08:05:00Z"})
     );
 
     for unknown in [

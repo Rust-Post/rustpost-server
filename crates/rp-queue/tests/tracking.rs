@@ -195,7 +195,8 @@ async fn a_submission_is_traced_from_queue_to_delivery() {
     assert_eq!(
         of("bob@example.org"),
         json!({ "result": "delivered", "local": true, "remoteHost": null, "remoteIp": null,
-            "tls": null, "reply": "250 2.0.0 delivered to mailbox", "nextAttemptAt": null })
+            "tls": null, "tlsPolicy": null, "reply": "250 2.0.0 delivered to mailbox",
+            "nextAttemptAt": null })
     );
     let remote = of("eva@remote.test");
     assert_eq!(remote["result"], "delivered");
@@ -203,6 +204,7 @@ async fn a_submission_is_traced_from_queue_to_delivery() {
     assert_eq!(remote["remoteHost"], "mx.remote.test");
     assert_eq!(remote["remoteIp"], "127.0.0.1");
     assert_eq!(remote["tls"]["verified"], true);
+    assert_eq!(remote["tlsPolicy"], "opportunistic");
     assert!(
         remote["tls"]["version"]
             .as_str()
@@ -292,5 +294,6 @@ async fn a_destination_that_cannot_be_reached_is_traced_without_a_host() {
     assert_eq!(attempt["local"], false);
     assert_eq!(attempt["remoteHost"], Value::Null);
     assert_eq!(attempt["tls"], Value::Null);
+    assert_eq!(attempt["tlsPolicy"], Value::Null, "no host was tried");
     assert!(attempt["reply"].as_str().unwrap().contains("null MX"));
 }
