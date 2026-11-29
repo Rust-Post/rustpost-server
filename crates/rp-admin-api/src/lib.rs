@@ -10,6 +10,7 @@
 mod antispam;
 mod auth;
 mod check;
+mod crypto;
 mod dns;
 mod error;
 mod extract;
@@ -49,6 +50,10 @@ pub struct Admin {
     antispam: Option<Arc<AntispamFilter>>,
     /// This process's recent log lines, for the log page.
     logs: LogBuffer,
+    /// OpenPGP and S/MIME. `None`: the crypto endpoints answer 404.
+    crypto: Option<rp_crypto::Crypto>,
+    /// The names of the server's TLS certificate (the WKD DNS check).
+    tls_names: Vec<String>,
 }
 
 impl Admin {
@@ -61,7 +66,22 @@ impl Admin {
             resolver: Arc::new(SystemResolver::new()),
             antispam: None,
             logs: LogBuffer::new(hostname, DEFAULT_LOG_LINES),
+            crypto: None,
+            tls_names: Vec::new(),
         }
+    }
+
+    /// The crypto domain (docs/crypto.md 6).
+    pub fn with_crypto(mut self, crypto: rp_crypto::Crypto) -> Self {
+        self.crypto = Some(crypto);
+        self
+    }
+
+    /// The DNS names the server's TLS certificate covers, from
+    /// `rp_crypto::x509::dns_names`.
+    pub fn with_tls_names(mut self, names: Vec<String>) -> Self {
+        self.tls_names = names;
+        self
     }
 
     /// The inbound filter this server runs.
@@ -91,7 +111,12 @@ pub fn router<S: Clone + Send + Sync + 'static>(admin: Admin) -> Router<S> {
         .route("/me", get(me))
         .route("/overview", get(overview))
         .route("/domains", get(list_domains).post(create_domain))
-        .route("/domains/{name}", get(get_domain).delete(delete_domain))
+        .route(
+            "/domains/{name}",
+            get(get_domain)
+                .delete(delete_domain)
+                .patch(crypto::update_domain),
+        )
         .route("/domains/{name}/dns", get(domain_dns))
         .route("/domains/{name}/dns/check", get(domain_dns_check))
         .route(
@@ -138,6 +163,17 @@ pub fn router<S: Clone + Send + Sync + 'static>(admin: Admin) -> Router<S> {
         .route("/tracking/messages", get(tracking::search_traces))
         .route("/tracking/messages/{id}", get(tracking::get_trace))
         .route("/logs", get(logs::logs))
+        .route(
+            "/crypto/policy",
+            get(crypto::get_policy).patch(crypto::update_policy),
+        )
+        .route("/crypto/escrow/purge", post(crypto::purge_escrow))
+        .route("/crypto/stats", get(crypto::stats))
+        .route(
+            "/crypto/roots",
+            get(crypto::list_roots).post(crypto::create_root),
+        )
+        .route("/crypto/roots/{id}", delete(crypto::delete_root))
         .route("/openapi.json", get(openapi_json))
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
@@ -208,6 +244,14 @@ impl Modify for Security {
         tracking::search_traces,
         tracking::get_trace,
         logs::logs,
+        crypto::update_domain,
+        crypto::get_policy,
+        crypto::update_policy,
+        crypto::purge_escrow,
+        crypto::stats,
+        crypto::list_roots,
+        crypto::create_root,
+        crypto::delete_root,
     ),
     components(schemas(
         model::GrantDto,
@@ -255,6 +299,16 @@ impl Modify for Security {
         tracking::TraceEvent,
         logs::Logs,
         logs::LogLine,
+        crypto::CryptoPolicy,
+        crypto::UpdateCryptoPolicy,
+        crypto::PurgeEscrow,
+        crypto::PurgedEscrow,
+        crypto::DomainCryptoStats,
+        crypto::DomainCryptoStatsList,
+        crypto::TrustRoot,
+        crypto::CreateTrustRoot,
+        crypto::UpdateDomain,
+        crypto::UserKeys,
     )),
     modifiers(&Security),
     security(("session" = [])),
@@ -268,6 +322,7 @@ impl Modify for Security {
         (name = "antispam", description = "The inbound filter: settings, blocklists, senders"),
         (name = "tracking", description = "What happened to each message"),
         (name = "logs", description = "Recent log lines of the node that answers"),
+        (name = "crypto", description = "OpenPGP and S/MIME: policy, escrow, counts, trust roots"),
     )
 )]
 struct ApiDoc;

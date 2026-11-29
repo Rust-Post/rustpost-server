@@ -13,6 +13,7 @@ base64.workspace = true
 hickory-resolver.workspace = true
 rp-antispam.workspace = true
 rp-core.workspace = true
+rp-crypto.workspace = true
 rp-mail.workspace = true
 serde.workspace = true
 serde_json.workspace = true

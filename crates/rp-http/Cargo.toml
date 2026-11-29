@@ -19,6 +19,7 @@ percent-encoding.workspace = true
 rp-admin-api.workspace = true
 rp-calendar.workspace = true
 rp-core.workspace = true
+rp-crypto.workspace = true
 rp-dav.workspace = true
 rp-jmap.workspace = true
 rp-mail.workspace = true

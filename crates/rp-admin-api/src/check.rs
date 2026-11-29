@@ -115,12 +115,25 @@ pub async fn run(
     resolver: &Arc<dyn DnsResolver>,
     hostname: &str,
     records: Vec<DnsRecord>,
+    tls_names: &[String],
 ) -> (Vec<DnsRecordCheck>, Vec<DnsRecordCheck>) {
     let lookups: Vec<_> = records
         .iter()
         .map(|record| {
             RecordKind::parse(record.kind)
                 .map(|kind| spawn_lookup(resolver, record.name.clone(), kind))
+        })
+        .collect();
+    // WKD's name may hold the server's addresses instead of a CNAME.
+    let wkd_addresses: Vec<_> = records
+        .iter()
+        .map(|record| {
+            (record.purpose == "wkd").then(|| {
+                (
+                    spawn_lookup(resolver, record.name.clone(), RecordKind::A),
+                    spawn_lookup(resolver, record.name.clone(), RecordKind::Aaaa),
+                )
+            })
         })
         .collect();
     // The server's own chain (addresses, then their reverse names) runs
@@ -147,11 +160,16 @@ pub async fn run(
         addresses,
     };
     let mut checks = Vec::with_capacity(records.len());
-    for (record, lookup) in records.into_iter().zip(lookups) {
+    for ((record, lookup), addresses) in records.into_iter().zip(lookups).zip(wkd_addresses) {
         let answer = match lookup {
             Some(handle) => finish(handle).await,
             None => Err(DnsError::Failed),
         };
+        if let Some((a, aaaa)) = addresses {
+            let (a, aaaa) = (finish(a).await, finish(aaaa).await);
+            checks.push(wkd(record, answer, a, aaaa, &server, tls_names));
+            continue;
+        }
         checks.push(judge_record(record, answer, &server));
     }
 
@@ -236,6 +254,54 @@ fn judge_record(record: DnsRecord, answer: Answer, server: &Server) -> DnsRecord
             })
         }
     }
+}
+
+/// The WKD name (docs/crypto.md 6.2): a CNAME to the hostname, or address
+/// records equal to the hostname's; and the TLS certificate must name it.
+fn wkd(
+    record: DnsRecord,
+    cname: Answer,
+    a: Answer,
+    aaaa: Answer,
+    server: &Server,
+    tls_names: &[String],
+) -> DnsRecordCheck {
+    let name = norm(&record.name);
+    let certified = rp_crypto::x509::names_cover(tls_names, &name);
+    let cname = match cname {
+        Ok(found) => found,
+        Err(error) => return checked(record, Err(error), |_| OK),
+    };
+    if !cname.is_empty() {
+        return checked(record, Ok(cname), |found| {
+            if !found.iter().any(|target| norm(target) == server.hostname) {
+                mismatch("wkd.other_host")
+            } else if !certified {
+                warning("wkd.no_certificate")
+            } else {
+                OK
+            }
+        });
+    }
+    let addresses: Vec<String> = match (a, aaaa) {
+        (Err(error), _) | (_, Err(error)) => return checked(record, Err(error), |_| OK),
+        (Ok(a), Ok(aaaa)) => a.into_iter().chain(aaaa).collect(),
+    };
+    checked(record, Ok(addresses), |found| {
+        let ips: Vec<IpAddr> = found.iter().filter_map(|ip| ip.parse().ok()).collect();
+        if found.is_empty() {
+            MISSING
+        } else if server.addresses.is_empty()
+            || ips.len() != found.len()
+            || !ips.iter().all(|ip| server.addresses.contains(ip))
+        {
+            mismatch("wkd.other_host")
+        } else if !certified {
+            warning("wkd.no_certificate")
+        } else {
+            OK
+        }
+    })
 }
 
 /// A record value with trailing dots, case and spacing out of the way.

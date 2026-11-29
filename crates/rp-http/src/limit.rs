@@ -76,7 +76,7 @@ impl MemoryLimiter {
 
 /// One IPv6 host usually owns a whole /64, so counting single addresses
 /// would let it rotate past any limit.
-fn network_of(ip: IpAddr) -> IpAddr {
+pub(crate) fn network_of(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V4(_) => ip,
         IpAddr::V6(v6) => match v6.to_ipv4_mapped() {

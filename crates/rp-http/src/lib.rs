@@ -16,6 +16,9 @@ mod problem;
 mod routes;
 #[cfg(test)]
 mod tests;
+mod wkd;
+#[cfg(test)]
+mod wkd_tests;
 
 pub use limit::{LoginLimiter, LoginLimits, MemoryLimiter};
 
@@ -76,6 +79,12 @@ pub struct Config {
     pub admin_logs: Option<rp_admin_api::LogBuffer>,
     /// Calendars. `None` (calendars disabled): `/dav/` answers 404.
     pub calendars: Option<rp_calendar::Calendars>,
+    /// OpenPGP and S/MIME. `None` (`[crypto] enabled = false`): WKD answers
+    /// 404 and the admin API's crypto endpoints 404.
+    pub crypto: Option<rp_crypto::Crypto>,
+    /// The names of the server's TLS certificate, for the admin DNS check
+    /// of WKD (docs/crypto.md 6.2).
+    pub tls_names: Vec<String>,
 }
 
 impl Config {
@@ -96,6 +105,8 @@ impl Config {
             antispam: None,
             admin_logs: None,
             calendars: None,
+            crypto: None,
+            tls_names: Vec::new(),
         }
     }
 }
@@ -132,6 +143,9 @@ pub(crate) struct Inner {
     /// CalDAV; its `calendars()` is the calendar domain.
     pub dav: Option<rp_dav::Dav>,
     pub dav_auth: dav::AuthCache,
+    pub crypto: Option<rp_crypto::Crypto>,
+    /// WKD requests per client network (docs/crypto.md 2.4).
+    pub wkd_limiter: rp_mail::MemoryRateLimiter,
 }
 
 impl App {
@@ -162,6 +176,8 @@ impl App {
                 limiter: config.limiter.clone(),
                 dav: config.calendars.clone().map(rp_dav::Dav::new),
                 dav_auth: dav::AuthCache::new(),
+                crypto: config.crypto.clone(),
+                wkd_limiter: rp_mail::MemoryRateLimiter::new(120, Duration::from_secs(60)),
             }),
         })
     }
@@ -234,14 +250,20 @@ pub fn router(mail: Mail, config: &Config) -> anyhow::Result<Router> {
     if let Some(logs) = &config.admin_logs {
         admin = admin.with_logs(logs.clone());
     }
+    if let Some(crypto) = &config.crypto {
+        admin = admin.with_crypto(crypto.clone());
+    }
+    admin = admin.with_tls_names(config.tls_names.clone());
     let admin = rp_admin_api::router(admin)
         .layer(middleware::from_fn_with_state(app.clone(), admin_session));
-    // CalDAV is merged after the CSRF layer: DAV clients send no CSRF
-    // header, and the DAV routes check Origin themselves.
+    // CalDAV and WKD are merged after the CSRF layer: DAV clients send no
+    // CSRF header, the DAV routes check Origin themselves, and WKD has no
+    // session and changes nothing.
     Ok(routes::routes()
         .nest("/api/admin", admin)
         .layer(middleware::from_fn_with_state(app.clone(), csrf))
         .merge(dav::routes())
+        .merge(wkd::routes())
         .layer(middleware::from_fn(common_headers))
         .with_state(app))
 }
