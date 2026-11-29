@@ -16,14 +16,11 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Map, Value, json};
 
-pub(crate) const KIND_KEY: &str = "crypto_key";
+pub(crate) const KIND_KEY: &str = rp_crypto::KIND_CRYPTO_KEY;
 
 /// Limits announced in the session (docs/crypto.md section 2.4).
-pub(crate) const MAX_KEYS: u64 = 20;
-pub(crate) const MAX_KEY_SIZE: u64 = 256 * 1024;
-pub(crate) const MAX_PEER_KEYS: u64 = 5000;
-pub(crate) const MAX_LOOKUP_ADDRESSES: usize = 50;
-const MAX_LABEL_CHARS: usize = 100;
+pub(crate) use rp_crypto::{MAX_KEY_SIZE, MAX_KEYS, MAX_LOOKUP_ADDRESSES, MAX_PEER_KEYS};
+const MAX_LABEL_CHARS: usize = rp_crypto::MAX_LABEL;
 
 const KEY_PROPERTIES: &[&str] = &[
     "id",
@@ -162,21 +159,7 @@ pub(crate) fn info_fields(object: &mut Map<String, Value>, info: &KeyInfo, now: 
 
 /// The stable `description` code of a refusal (section 5.9).
 pub(crate) fn refusal_code(refusal: &Refusal) -> &'static str {
-    match refusal {
-        Refusal::TooManyKeys => "crypto.tooManyKeys",
-        Refusal::TooLarge => "crypto.tooLarge",
-        Refusal::NoOwnAddress => "crypto.noOwnAddress",
-        Refusal::SecretPacketInPublic => "crypto.secretInPublic",
-        Refusal::UnprotectedSecret => "crypto.unprotectedSecret",
-        Refusal::FingerprintMismatch => "crypto.fingerprintMismatch",
-        Refusal::AlreadyExists { .. } => "crypto.alreadyExists",
-        Refusal::EscrowDisabled => "crypto.escrowDisabled",
-        Refusal::CannotEncrypt => "crypto.cannotEncrypt",
-        Refusal::NotEmailCert => "crypto.notEmailCert",
-        Refusal::TooManyPeerKeys => "crypto.tooManyPeerKeys",
-        Refusal::KeyserverDisabled => "crypto.keyserverDisabled",
-        Refusal::LookupDisabled => "crypto.lookupDisabled",
-    }
+    refusal.code()
 }
 
 /// A crypto error as the `SetError` of one object (section 5.9), or a
@@ -199,6 +182,9 @@ pub(crate) fn set_error_of(
             };
             set_error("invalidProperties", error.code(), &[property])
         }
+        CryptoError::Refused(Refusal::InvalidValue(named)) => {
+            set_error("invalidProperties", "crypto.invalidValue", &[named])
+        }
         CryptoError::Refused(refusal) => {
             let code = refusal_code(&refusal);
             match refusal {
@@ -215,6 +201,14 @@ pub(crate) fn set_error_of(
                     set_error("overQuota", code, &[])
                 }
                 Refusal::UnprotectedSecret => set_error("invalidProperties", code, &["secretKey"]),
+                Refusal::NoUserIdForEmail => set_error("invalidProperties", code, &["email"]),
+                Refusal::RequestTooLarge => {
+                    return Err(method_error(CryptoError::Refused(refusal)));
+                }
+                Refusal::InvalidValue(named) => set_error("invalidProperties", code, &[named]),
+                Refusal::RootTaken | Refusal::RootExpired => {
+                    set_error("invalidProperties", code, &[property])
+                }
                 Refusal::NoOwnAddress
                 | Refusal::SecretPacketInPublic
                 | Refusal::FingerprintMismatch
@@ -233,6 +227,7 @@ pub(crate) fn method_error(error: CryptoError) -> MethodError {
             Refusal::EscrowDisabled | Refusal::KeyserverDisabled | Refusal::LookupDisabled => {
                 MethodError::new("forbidden", refusal_code(&refusal))
             }
+            Refusal::RequestTooLarge => MethodError::new("requestTooLarge", refusal.code()),
             other => MethodError::invalid(refusal_code(&other)),
         },
         CryptoError::Forbidden => MethodError::new("forbidden", "crypto.forbidden"),
@@ -247,7 +242,12 @@ pub(crate) fn method_error(error: CryptoError) -> MethodError {
 }
 
 pub(crate) async fn state(ctx: &Ctx<'_>, kind: &str) -> Result<String, MethodError> {
-    Ok(ctx.mail.state(ctx.account.id, kind).await?.to_string())
+    let state = ctx
+        .crypto()
+        .state(ctx.account, kind)
+        .await
+        .map_err(method_error)?;
+    Ok(state.to_string())
 }
 
 pub(crate) fn too_many(args_len: usize, method: &str) -> Result<(), MethodError> {

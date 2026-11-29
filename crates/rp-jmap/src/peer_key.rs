@@ -14,7 +14,7 @@ use crate::request::{
 use rp_core::normalize_address;
 use serde_json::{Map, Value, json};
 
-pub(crate) const KIND_PEER_KEY: &str = "crypto_peer_key";
+pub(crate) const KIND_PEER_KEY: &str = rp_crypto::KIND_CRYPTO_PEER_KEY;
 
 const PEER_PROPERTIES: &[&str] = &[
     "id",

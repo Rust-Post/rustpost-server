@@ -76,6 +76,10 @@ pub struct Config {
     pub admin_logs: Option<rp_admin_api::LogBuffer>,
     /// Calendars. `None` (calendars disabled): `/dav/` answers 404.
     pub calendars: Option<rp_calendar::Calendars>,
+    /// OpenPGP and S/MIME (docs/crypto.md). `None` (`[crypto] enabled =
+    /// false`): the session has no crypto capability and its methods are
+    /// unknown.
+    pub crypto: Option<rp_crypto::Crypto>,
 }
 
 impl Config {
@@ -96,6 +100,7 @@ impl Config {
             antispam: None,
             admin_logs: None,
             calendars: None,
+            crypto: None,
         }
     }
 }
@@ -132,6 +137,7 @@ pub(crate) struct Inner {
     /// CalDAV; its `calendars()` is the calendar domain.
     pub dav: Option<rp_dav::Dav>,
     pub dav_auth: dav::AuthCache,
+    pub crypto: Option<rp_crypto::Crypto>,
 }
 
 impl App {
@@ -162,6 +168,7 @@ impl App {
                 limiter: config.limiter.clone(),
                 dav: config.calendars.clone().map(rp_dav::Dav::new),
                 dav_auth: dav::AuthCache::new(),
+                crypto: config.crypto.clone(),
             }),
         })
     }
@@ -169,6 +176,18 @@ impl App {
     /// The calendar domain, when calendars are enabled.
     pub fn calendars(&self) -> Option<&rp_calendar::Calendars> {
         self.inner.dav.as_ref().map(rp_dav::Dav::calendars)
+    }
+
+    /// The domains besides mail that the JMAP API reaches.
+    pub fn jmap_services(&self) -> rp_jmap::Services<'_> {
+        rp_jmap::Services {
+            calendars: self.calendars(),
+            crypto: self
+                .inner
+                .crypto
+                .as_ref()
+                .map(|crypto| crypto as &dyn rp_jmap::CryptoApi),
+        }
     }
 
     pub fn cookie_name(&self) -> &'static str {

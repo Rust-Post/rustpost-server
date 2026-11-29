@@ -10,7 +10,7 @@ use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 
 /// Requests per call (section 2.4).
-pub(crate) const MAX_PKI_REQUESTS: usize = 10;
+pub(crate) use rp_crypto::MAX_PKI_REQUESTS;
 /// The longest URL accepted; CA URLs are short.
 const MAX_URL: usize = 2048;
 

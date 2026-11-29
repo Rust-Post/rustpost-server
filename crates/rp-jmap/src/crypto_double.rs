@@ -131,7 +131,7 @@ fn inspect(data: &[u8]) -> Result<(String, KeyInfo, Vec<u8>)> {
             "expires" => info.expires_at = value.parse().ok(),
             "revoked" => info.revoked_at = value.parse().ok(),
             "encrypt" => info.can_encrypt = value != "no",
-            "secret" => return Err(CryptoError::Invalid(KeyError::SecretPacketInPublic)),
+            "secret" => return Err(CryptoError::Refused(Refusal::SecretPacketInPublic)),
             _ => {}
         }
     }
@@ -161,7 +161,7 @@ fn check_secret(secret: &SecretBundle, fingerprint: &str, allowed: bool) -> Resu
     }
     let text = String::from_utf8_lossy(&secret.data);
     if text.contains("unprotected") {
-        return Err(CryptoError::Invalid(KeyError::UnprotectedSecret));
+        return Err(CryptoError::Refused(Refusal::UnprotectedSecret));
     }
     if let Some(line) = text.lines().find_map(|l| l.strip_prefix("fpr:"))
         && line.trim().to_ascii_uppercase() != fingerprint
@@ -179,6 +179,21 @@ fn make_default(keys: &mut [(OwnKey, Option<SecretBundle>)], kind: KeyKind, id: 
 
 #[async_trait]
 impl CryptoApi for Double {
+    async fn state(&self, _actor: &Account, _kind: &str) -> Result<rp_core::Seq> {
+        Ok(self.state.lock().unwrap().next)
+    }
+
+    async fn wkd_domains(&self, actor: &Account) -> Result<Vec<String>> {
+        let state = self.state.lock().unwrap();
+        let own = rp_core::domain_of(&actor.login).map(normalize_address);
+        Ok(state
+            .wkd_domains
+            .iter()
+            .filter(|d| own.as_deref() == Some(d.as_str()))
+            .cloned()
+            .collect())
+    }
+
     async fn keys(&self, actor: &Account) -> Result<Vec<OwnKey>> {
         let mut state = self.state.lock().unwrap();
         Ok(state.own(actor).iter().map(|(k, _)| k.clone()).collect())
@@ -246,6 +261,7 @@ impl CryptoApi for Double {
 
     async fn update_key(&self, actor: &Account, id: KeyId, change: KeyChange) -> Result<OwnKey> {
         let mut state = self.state.lock().unwrap();
+        state.next += 1;
         let allowed = state.policy.allow_escrow;
         let keys = state.own(actor);
         let index = keys
@@ -283,6 +299,7 @@ impl CryptoApi for Double {
 
     async fn remove_key(&self, actor: &Account, id: KeyId) -> Result<()> {
         let mut state = self.state.lock().unwrap();
+        state.next += 1;
         let keys = state.own(actor);
         let index = keys
             .iter()
@@ -338,7 +355,7 @@ impl CryptoApi for Double {
         }
         let (fingerprint, info, public) = inspect(&public)?;
         if !info.emails.iter().any(|e| e == address) {
-            return Err(CryptoError::Invalid(KeyError::NoUserIdForAddress));
+            return Err(CryptoError::Refused(Refusal::NoUserIdForEmail));
         }
         let mut state = self.state.lock().unwrap();
         let id = state.id();
@@ -385,6 +402,7 @@ impl CryptoApi for Double {
         verified: bool,
     ) -> Result<PeerKey> {
         let mut state = self.state.lock().unwrap();
+        state.next += 1;
         let key = state
             .peers
             .get_mut(&actor.id)
@@ -396,6 +414,7 @@ impl CryptoApi for Double {
 
     async fn remove_peer_key(&self, actor: &Account, id: PeerKeyId) -> Result<()> {
         let mut state = self.state.lock().unwrap();
+        state.next += 1;
         let peers = state.peers.entry(actor.id).or_default();
         let before = peers.len();
         peers.retain(|k| k.id != id);
@@ -556,6 +575,7 @@ impl CryptoApi for Double {
         if change.lookup_keyserver == Some(true) && !state.policy.allow_keyserver {
             return Err(CryptoError::Refused(Refusal::KeyserverDisabled));
         }
+        state.next += 1;
         let settings = state
             .settings
             .entry(actor.id)

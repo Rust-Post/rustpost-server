@@ -1795,26 +1795,27 @@ translates, like the problem codes of `docs/web-api.md`.
 **Settled during implementation (package B).**
 
 - `rp-jmap` calls the crypto domain through a trait, `rp_jmap::CryptoApi`,
-  with the section 3 signatures it needs (`keys`, `add_key`,
-  `update_key`, `remove_key`, `secret`, `peer_keys`, `add_peer_key`,
-  `set_peer_verified`, `remove_peer_key`, `lookup`,
+  with the section 3 signatures it needs (`state`, `wkd_domains`, `keys`,
+  `add_key`, `update_key`, `remove_key`, `secret`, `peer_keys`,
+  `add_peer_key`, `set_peer_verified`, `remove_peer_key`, `lookup`,
   `lookup_fingerprints`, `wkd_enabled`, `settings`, `set_settings`,
   `policy`, `trust_roots`, `pki_fetch`), implemented for
-  `rp_crypto::Crypto` and by the in-memory test double. The HTTP layer
-  passes it in `rp_jmap::Services { calendars, crypto }` to
-  `session_for` and `api_for` (`session_with` and `api_with` stay, without
-  crypto).
-- Every refusal has a `description` code, also those the table does not
-  name: `crypto.tooLarge`, `crypto.tooManyKeys`, `crypto.tooManyPeerKeys`,
-  `crypto.alreadyExists`; `Forbidden` is `crypto.forbidden`. `properties`
-  names `publicKey`, except `secretKey` for `UnprotectedSecret` and for a
-  `FingerprintMismatch` of an escrow (on create whenever `secretKey` is
-  given; on update when `publicKey` is not), and `email` for
-  `crypto.noUserIdForEmail`. `CryptoError::Invalid` carries
-  `rp_crypto::KeyError`, whose `code()` is the description
-  (`crypto.secretInPublic`, `crypto.unprotectedSecret`,
-  `crypto.noUserIdForEmail`, `crypto.notEmailCert`, else
-  `crypto.invalidKey`).
+  `rp_crypto::Crypto` by plain forwarding and by the in-memory test
+  double. JMAP states come from `Crypto::state` (the `KIND_CRYPTO_*`
+  kinds), `wkdDomains` from `Crypto::wkd_domains`. `rp_http::Config`
+  gains `crypto: Option<rp_crypto::Crypto>`; the HTTP layer passes it in
+  `rp_jmap::Services { calendars, crypto }` to `session_for` and
+  `api_for` (`session_with` and `api_with` stay, without crypto).
+- The `description` is `Refusal::code()` or `KeyError::code()` of
+  rp-crypto, so it also covers codes the table does not name
+  (`crypto.tooLarge`, `crypto.overQuota`, `crypto.alreadyExists`,
+  `crypto.invalidValue`); `Forbidden` is `crypto.forbidden`.
+  `Refusal::InvalidValue(p)` is `invalidProperties` naming `p`;
+  `Refusal::RequestTooLarge` the method error `requestTooLarge`.
+  `properties` names `publicKey`, except `secretKey` for
+  `UnprotectedSecret` and for a `FingerprintMismatch` of an escrow (on
+  create whenever `secretKey` is given; on update when `publicKey` is
+  not), and `email` for `crypto.noUserIdForEmail`.
 - `created` and `updated` of `CryptoKey/set` answer every property but
   `type`, `publicKey`, `chain` and `secretKey`; `PeerKey/set` `updated`
   is `null`. Unchanged `id`, `type` (and for peer keys `email`) may be

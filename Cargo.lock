@@ -3175,6 +3175,7 @@ dependencies = [
  "rp-blob",
  "rp-calendar",
  "rp-core",
+ "rp-crypto",
  "rp-dav",
  "rp-jmap",
  "rp-mail",

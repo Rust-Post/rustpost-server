@@ -193,7 +193,7 @@ pub async fn session_with(mail: &Mail, calendars: Option<&Calendars>, account: &
 }
 
 /// The crypto capability of the user's own account (docs/crypto.md 5.1).
-async fn crypto_capability(mail: &Mail, crypto: &dyn CryptoApi, account: &Account) -> Value {
+async fn crypto_capability(crypto: &dyn CryptoApi, account: &Account) -> Value {
     let policy = match crypto.policy().await {
         Ok(policy) => Some(policy),
         Err(error) => {
@@ -202,23 +202,10 @@ async fn crypto_capability(mail: &Mail, crypto: &dyn CryptoApi, account: &Accoun
         }
     };
     let may = |f: fn(&crypto_api::Policy) -> bool| policy.as_ref().is_some_and(f);
-    let mut domains: Vec<String> = mail
-        .identities(account)
-        .await
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|identity| {
-            rp_core::domain_of(&identity.address).map(rp_core::normalize_address)
-        })
-        .collect();
-    domains.sort();
-    domains.dedup();
-    let mut wkd_domains = Vec::new();
-    for domain in domains {
-        if crypto.wkd_enabled(&domain).await.unwrap_or(false) {
-            wkd_domains.push(domain);
-        }
-    }
+    let wkd_domains = crypto.wkd_domains(account).await.unwrap_or_else(|error| {
+        tracing::error!(%error, "reading the WKD domains for the session failed");
+        Vec::new()
+    });
     json!({
         "openpgp": true,
         "smime": true,
@@ -286,7 +273,7 @@ pub async fn session_for(mail: &Mail, services: Services<'_>, account: &Account)
     if let Some(crypto) = services.crypto {
         session["capabilities"][RUSTPOST_CRYPTO] = json!({});
         session["accounts"][&id]["accountCapabilities"][RUSTPOST_CRYPTO] =
-            crypto_capability(mail, crypto, account).await;
+            crypto_capability(crypto, account).await;
         session["primaryAccounts"][RUSTPOST_CRYPTO] = json!(&id);
     }
     let Some(calendars) = calendars else {
@@ -659,6 +646,8 @@ mod calendar_tests;
 mod compose_tests;
 #[cfg(test)]
 mod crypto_double;
+#[cfg(test)]
+mod crypto_real_tests;
 #[cfg(test)]
 mod crypto_tests;
 #[cfg(test)]

@@ -9,7 +9,7 @@ use crate::request::{
 };
 use serde_json::{Map, Value, json};
 
-pub(crate) const KIND_SETTINGS: &str = "crypto_settings";
+pub(crate) const KIND_SETTINGS: &str = rp_crypto::KIND_CRYPTO_SETTINGS;
 const SINGLETON: &str = "singleton";
 const UNLOCK_MINUTES: [u32; 4] = [5, 15, 60, 0];
 

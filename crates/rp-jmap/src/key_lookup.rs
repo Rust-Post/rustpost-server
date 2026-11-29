@@ -13,7 +13,7 @@ use rp_core::normalize_address;
 use serde_json::{Map, Value, json};
 
 /// Fingerprints per call (section 5.7).
-pub(crate) const MAX_LOOKUP_FINGERPRINTS: usize = 10;
+pub(crate) use rp_crypto::MAX_LOOKUP_FINGERPRINTS;
 
 pub(crate) fn remote_name(status: RemoteStatus) -> &'static str {
     match status {
