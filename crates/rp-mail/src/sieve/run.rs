@@ -381,19 +381,22 @@ impl Mail {
         row: &rp_store::MessageRow,
     ) -> Result<bool> {
         let raw = self.raw(account.org_id, row).await?;
-        let view = MessageView::new(&raw);
-        let boxes = MailboxView(mailboxes);
-        let ctx = rp_sieve::Context {
-            message: &view,
-            mailboxes: &boxes,
-            envelope: None,
-            spam: None,
-            now: jiff::Timestamp::from_second(unix_now()).unwrap_or(jiff::Timestamp::UNIX_EPOCH),
-            zone: jiff::tz::TimeZone::system(),
-            max_steps: MAX_STEPS,
-            max_actions: MAX_ACTIONS,
+        let outcome = {
+            let view = MessageView::new(&raw);
+            let boxes = MailboxView(mailboxes);
+            let ctx = rp_sieve::Context {
+                message: &view,
+                mailboxes: &boxes,
+                envelope: None,
+                spam: None,
+                now: jiff::Timestamp::from_second(unix_now())
+                    .unwrap_or(jiff::Timestamp::UNIX_EPOCH),
+                zone: jiff::tz::TimeZone::system(),
+                max_steps: MAX_STEPS,
+                max_actions: MAX_ACTIONS,
+            };
+            rp_sieve::run(compiled, &ctx)
         };
-        let outcome = rp_sieve::run(compiled, &ctx);
         if outcome.error.is_some() {
             return Ok(false);
         }
