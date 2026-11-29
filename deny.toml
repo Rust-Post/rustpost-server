@@ -64,11 +64,11 @@ ignore = [
     # inside rp-ical's recurrence expansion, which computes in jiff). Drop this
     # once those crates move off chrono or rp-ical gets its own expander.
     { id = "RUSTSEC-2026-0543", reason = "unmaintained only; needed by imap-codec and rrule, no replacement yet" },
-    # The Marvin timing attack on RSA decryption in rsa 0.9, which rPGP
-    # depends on (docs/crypto.md 2.1 and 8.2).
     # Timing side channels in crypto-bigint 0.5, which rPGP's elliptic-curve
     # crates (p256/p384/p521/k256, cx448) depend on. They matter for secret
     # integers; rp-crypto only parses public keys and verifies signatures.
     { id = "RUSTSEC-2026-0387", reason = "rp-crypto handles no secret keys: public-key parsing and signature verification only; remove when rPGP moves to crypto-bigint 0.7" },
-    { id = "RUSTSEC-2023-0071", reason ="rp-crypto never decrypts with RSA: it parses certificates and verifies self-signatures; remove when rPGP moves to rsa 0.10" },
+    # The Marvin timing attack on RSA decryption in rsa 0.9, which rPGP
+    # depends on (docs/crypto.md 2.1 and 8.2).
+    { id = "RUSTSEC-2023-0071", reason = "rp-crypto never decrypts with RSA: it parses certificates and verifies self-signatures; remove when rPGP moves to rsa 0.10" },
 ]
