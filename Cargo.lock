@@ -3080,6 +3080,7 @@ dependencies = [
  "rp-core",
  "rp-ical",
  "rp-mail",
+ "rp-mailauth",
  "rp-mime",
  "rp-store",
  "rp-store-postgres",

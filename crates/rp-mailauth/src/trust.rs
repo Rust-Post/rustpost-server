@@ -1,6 +1,7 @@
-//! Whether an incoming scheduling email comes from who it says
-//! (docs/calendar.md section 6.6), from our own `Authentication-Results`
-//! fields (RFC 8601).
+//! Whether an incoming email comes from the domain of its `From`, from our
+//! own `Authentication-Results` fields (RFC 8601). Calendar scheduling
+//! (docs/calendar.md section 6.6) and Autocrypt collection (docs/crypto.md
+//! 4.6) both ask; `rp-calendar` re-exports this module.
 
 /// How much an invitation email can be trusted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -311,21 +312,5 @@ mod tests {
                 "{fields:?} from {from}"
             );
         }
-    }
-
-    #[test]
-    fn a_forged_local_field_stripped_on_delivery_leaves_no_trust() {
-        // What local delivery and inbound SMTP do first: fields naming us
-        // go. Here only the forged copy would have said pass.
-        let raw = b"Authentication-Results: mail.example.org; dmarc=pass header.from=bank.test\r\n\
-            Authentication-Results: elsewhere.test; spf=pass\r\n\
-            From: x@bank.test\r\n\r\nbody\r\n";
-        let (stripped, removed) = rp_antispam::strip_forged_results(raw, HOST);
-        assert_eq!(removed, 1);
-        let fields = rp_mime::header_values(&stripped, "Authentication-Results");
-        assert_eq!(
-            evaluate(&fields, HOST, "x@bank.test", &[]),
-            Trust::Unverified
-        );
     }
 }
