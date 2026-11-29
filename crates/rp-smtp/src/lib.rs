@@ -851,12 +851,15 @@ impl Session {
                 return Ok(Flow::Continue);
             }
         };
+        // The login a failed attempt used, for the log (never the password).
+        let mut attempted = String::new();
         let account = match credentials {
             Some((user, pass)) => {
                 let (user, pass) = (
                     String::from_utf8_lossy(&user).into_owned(),
                     String::from_utf8_lossy(&pass).into_owned(),
                 );
+                attempted = log_login(&user);
                 match self.mail.authenticate(&user, pass).await {
                     Ok(account) => account,
                     Err(error) => {
@@ -878,8 +881,8 @@ impl Session {
             }
             None => {
                 self.auth_failures += 1;
-                tracing::info!(peer = %self.peer, failures = self.auth_failures,
-                    "smtp login failed");
+                tracing::info!(peer = %self.peer, login = %attempted,
+                    failures = self.auth_failures, "smtp login failed");
                 if self.auth_failures >= MAX_AUTH_FAILURES {
                     self.reply("421 4.7.0 too many failed logins").await?;
                     return Ok(Flow::Close);
@@ -1038,6 +1041,16 @@ fn header_safe(value: &str) -> String {
     value
         .chars()
         .map(|c| if c.is_ascii_graphic() { c } else { '?' })
+        .collect()
+}
+
+/// A login as typed, made safe for one log line: control characters
+/// escaped and at most 128 characters.
+fn log_login(login: &str) -> String {
+    login
+        .chars()
+        .take(128)
+        .flat_map(char::escape_debug)
         .collect()
 }
 

@@ -628,7 +628,12 @@ impl Session {
                 Ok(Flow::Continue)
             }
             Ok(None) => {
-                tracing::info!(peer = %self.peer, "imap login failed");
+                let login: String = user
+                    .chars()
+                    .take(128)
+                    .flat_map(char::escape_debug)
+                    .collect();
+                tracing::info!(peer = %self.peer, %login, "imap login failed");
                 self.auth_failures += 1;
                 self.line(&format!(
                     "{tag} NO [AUTHENTICATIONFAILED] invalid credentials"
