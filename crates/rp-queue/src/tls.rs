@@ -73,6 +73,17 @@ struct Recording {
     result: Verification,
 }
 
+/// A failed check in words: rustls shows errors of its own kind well, and
+/// those of other verifiers (DANE's) only as a debug dump.
+fn describe(error: &rustls::Error) -> String {
+    match error {
+        rustls::Error::InvalidCertificate(rustls::CertificateError::Other(other)) => {
+            other.0.to_string()
+        }
+        other => other.to_string(),
+    }
+}
+
 impl ServerCertVerifier for Recording {
     fn verify_server_cert(
         &self,
@@ -90,7 +101,7 @@ impl ServerCertVerifier for Recording {
             now,
         );
         if let Ok(mut slot) = self.result.lock() {
-            *slot = Some(checked.as_ref().map(|_| ()).map_err(|e| e.to_string()));
+            *slot = Some(checked.as_ref().map(|_| ()).map_err(describe));
         }
         match checked {
             Ok(verified) => Ok(verified),

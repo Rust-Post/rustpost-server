@@ -279,17 +279,22 @@ impl Conn {
         let Some(Io::Plain(tcp)) = self.io.take() else {
             return Err("connection is not plain".into());
         };
+        let recorded = || verification.lock().ok().and_then(|v| v.clone());
         let tls = timeout(self.timeouts.command, connector.connect(name, tcp))
             .await
             .map_err(|_| "TLS handshake timed out".to_owned())?
-            .map_err(|e| e.to_string())?;
+            // An enforced check that failed says best why.
+            .map_err(|e| match recorded() {
+                Some(Err(why)) => why,
+                _ => e.to_string(),
+            })?;
         let version = tls
             .get_ref()
             .1
             .protocol_version()
             .map(|v| format!("{v:?}").replace('_', "."));
         self.io = Some(Io::Tls(Box::new(tls)));
-        let verification = verification.lock().ok().and_then(|v| v.clone());
+        let verification = recorded();
         Ok(TlsInfo {
             version,
             verification,
