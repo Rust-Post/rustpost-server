@@ -1563,8 +1563,6 @@ only `header:` property in v1; others stay `invalidArguments`.
   RustPost capability is `invalidProperties`.
 - `SieveRun/get` with explicit ids also answers runs older than 7 days that
   still exist; `ids: null` gives the last 7 days, newest first.
-  `not_allowed_in_run` diagnostics come in `invalidSieve` like compile
-  errors.
 
 ### 5.6 Diagnostic codes
 

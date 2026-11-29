@@ -126,21 +126,6 @@ fn read_create(object: &Value) -> Result<(i64, String, String), Value> {
 fn refusal_error(refusal: RunRefusal, max_bytes: u64) -> Value {
     match refusal {
         RunRefusal::Invalid(errors) => invalid_sieve(&errors),
-        RunRefusal::NotAllowed(found) => {
-            let diagnostics: Vec<Value> = found
-                .iter()
-                .map(|f| {
-                    json!({ "line": f.line, "column": f.column,
-                            "code": "not_allowed_in_run", "message": f.message })
-                })
-                .collect();
-            let description = found
-                .first()
-                .map(|f| format!("line {}, column {}: {}", f.line, f.column, f.message))
-                .unwrap_or_default();
-            json!({ "type": "invalidSieve", "description": description,
-                    "rustpostDiagnostics": diagnostics })
-        }
         RunRefusal::InvalidName => set_error(
             "invalidProperties",
             "a name is 1 to 255 characters",
