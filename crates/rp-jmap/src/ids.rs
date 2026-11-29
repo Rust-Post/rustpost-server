@@ -14,6 +14,8 @@
 //!   event `K<n>~<YYYYMMDDTHHMMSS>` (its recurrence id in the event's local
 //!   time), principal `P<account id>`, participant identity `Q<h>`
 //!   (docs/calendar.md section 5.1).
+//! - Own key `W<n>`, peer key `Z<n>`; crypto settings are `singleton`
+//!   (docs/crypto.md section 5.1).
 //!
 //! Parsing accepts only the canonical form (no leading zeros), so every
 //! object has exactly one id.
@@ -183,6 +185,22 @@ pub(crate) fn participant(address: &str) -> String {
         .collect()
 }
 
+pub(crate) fn crypto_key(id: i64) -> String {
+    format!("W{id}")
+}
+
+pub(crate) fn parse_crypto_key(id: &str) -> Option<i64> {
+    number(id.strip_prefix('W')?)
+}
+
+pub(crate) fn peer_key(id: i64) -> String {
+    format!("Z{id}")
+}
+
+pub(crate) fn parse_peer_key(id: &str) -> Option<i64> {
+    number(id.strip_prefix('Z')?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -247,6 +265,16 @@ mod tests {
     }
 
     #[test]
+    fn crypto_ids_round_trip() {
+        assert_eq!(parse_crypto_key(&crypto_key(4411)), Some(4411));
+        assert_eq!(parse_peer_key(&peer_key(77)), Some(77));
+        assert_eq!(parse_crypto_key("Z77"), None);
+        assert_eq!(parse_peer_key("W77"), None);
+        assert_eq!(parse_crypto_key("W077"), None);
+        assert_eq!(parse_peer_key("Z"), None);
+    }
+
+    #[test]
     fn ids_follow_the_jmap_id_syntax() {
         let hash = BlobHash("0".repeat(64));
         for id in [
@@ -257,6 +285,8 @@ mod tests {
             submission(1),
             identity("a@b"),
             upload_blob(&hash),
+            crypto_key(1),
+            peer_key(1),
         ] {
             assert!(
                 id.bytes()

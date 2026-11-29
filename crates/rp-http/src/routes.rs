@@ -191,7 +191,7 @@ async fn me(State(app): State<App>, authed: Authed) -> Result<Json<Me>, Problem>
 }
 
 async fn session(State(app): State<App>, authed: Authed) -> Json<Value> {
-    Json(rp_jmap::session_with(&app.mail, app.calendars(), &authed.account).await)
+    Json(rp_jmap::session_for(&app.mail, app.jmap_services(), &authed.account).await)
 }
 
 async fn well_known(_authed: Authed) -> Response {
@@ -223,7 +223,7 @@ async fn api(
             )
             .with("limit", "maxSizeRequest".into()),
         })?;
-    rp_jmap::api_with(&app.mail, app.calendars(), &authed.account, request)
+    rp_jmap::api_for(&app.mail, app.jmap_services(), &authed.account, request)
         .await
         .map(Json)
         .map_err(|error| Problem::jmap(error.status, error.kind, &error.detail))

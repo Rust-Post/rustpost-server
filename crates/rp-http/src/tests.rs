@@ -75,6 +75,8 @@ fn web_root(dir: &Path) -> PathBuf {
     std::fs::create_dir_all(root.join("assets")).unwrap();
     std::fs::write(root.join("index.html"), INDEX).unwrap();
     std::fs::write(root.join("assets/app.js"), "console.log(1)").unwrap();
+    std::fs::write(root.join("assets/worker.mjs"), "onmessage = () => {}").unwrap();
+    std::fs::write(root.join("assets/app.css"), "body{}").unwrap();
     std::fs::write(root.join("favicon.ico"), [0u8, 0, 1, 0]).unwrap();
     std::fs::write(root.join(".env"), "SECRET=1").unwrap();
     std::fs::write(dir.join("secret.txt"), "top secret").unwrap();
@@ -84,10 +86,15 @@ fn web_root(dir: &Path) -> PathBuf {
 }
 
 async fn env_with(configure: impl FnOnce(&mut Config, &Path)) -> Env {
+    env_full(false, configure).await
+}
+
+/// With `crypto`, the crypto domain on the same store.
+async fn env_full(crypto: bool, configure: impl FnOnce(&mut Config, &Path)) -> Env {
     let dir = tempfile::tempdir().unwrap();
-    let store = rp_store_postgres::testing::store().await;
+    let store = Arc::new(rp_store_postgres::testing::store().await);
     let blobs = FsBlobStore::new(dir.path().join("blobs"));
-    let mail = Mail::new(Arc::new(store), Arc::new(blobs));
+    let mail = Mail::new(store.clone(), Arc::new(blobs));
     let org = mail.create_org("o").await.unwrap();
     mail.add_domain(org, "example.org").await.unwrap();
     mail.create_user(org, USER, "Ana", PASSWORD.into())
@@ -97,6 +104,10 @@ async fn env_with(configure: impl FnOnce(&mut Config, &Path)) -> Env {
     let mut config = Config::new();
     config.tls = Some(acceptor(dir.path()));
     config.web_root = Some(web_root(dir.path()));
+    if crypto {
+        let settings = rp_crypto::Config::new("mail.example.org");
+        config.crypto = Some(rp_crypto::Crypto::new(store, mail.clone(), settings).unwrap());
+    }
     configure(&mut config, dir.path());
     let router = router(mail.clone(), &config).unwrap();
     Env { dir, mail, router }
@@ -400,6 +411,39 @@ async fn jmap_needs_a_session() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn jmap_reaches_the_crypto_domain_when_enabled() {
+    let crypto = rp_jmap::RUSTPOST_CRYPTO;
+    let call = json!({
+        "using": ["urn:ietf:params:jmap:core", crypto],
+        "methodCalls": [["CryptoSettings/get", { "accountId": "ACCOUNT" }, "0"]],
+    });
+    for enabled in [false, true] {
+        let env = env_full(enabled, |_, _| {}).await;
+        let cookie = env.session().await;
+        let session = env.get("/jmap/session", Some(&cookie)).await.json();
+        assert_eq!(
+            session["capabilities"].get(crypto).is_some(),
+            enabled,
+            "{session}"
+        );
+        let account = session["primaryAccounts"]["urn:ietf:params:jmap:core"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let body: Value =
+            serde_json::from_str(&call.to_string().replace("ACCOUNT", &account)).unwrap();
+        let reply = env.post("/jmap/api", body, Some(&cookie)).await.json();
+        let answer = &reply["methodResponses"][0];
+        if enabled {
+            assert_eq!(answer[0], "CryptoSettings/get", "{reply}");
+            assert_eq!(answer[1]["list"][0]["id"], "singleton");
+        } else {
+            assert_eq!(answer[1]["type"], "unknownMethod");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn jmap_passes_through_to_rm_jmap() {
     let env = env().await;
     let cookie = env.session().await;
@@ -492,10 +536,15 @@ async fn index_gets_a_fresh_nonce_each_time() {
 fn csp_matches_the_contract() {
     assert_eq!(
         files::csp("N"),
-        "default-src 'self'; script-src 'self' 'nonce-N'; style-src 'self' 'nonce-N'; \
-         style-src-attr 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; \
-         connect-src 'self'; frame-src 'self' blob:; object-src 'none'; base-uri 'none'; \
+        "default-src 'self'; script-src 'self' 'nonce-N' 'wasm-unsafe-eval'; \
+         style-src 'self' 'nonce-N'; style-src-attr 'unsafe-inline'; \
+         img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; \
+         frame-src 'self' blob:; worker-src 'self'; object-src 'none'; base-uri 'none'; \
          frame-ancestors 'none'; form-action 'self'"
+    );
+    assert_eq!(
+        files::WORKER_CSP,
+        "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'"
     );
 }
 
@@ -510,10 +559,18 @@ async fn assets_are_immutable_and_typed() {
         "public, max-age=31536000, immutable"
     );
     assert_eq!(js.text(), "console.log(1)");
+    // The policy a Worker started from a built script gets (crypto 8.6).
+    assert_eq!(js.header("content-security-policy"), files::WORKER_CSP);
+    let worker = env.get("/assets/worker.mjs", None).await;
+    assert_eq!(worker.header("content-security-policy"), files::WORKER_CSP);
+    let style = env.get("/assets/app.css", None).await;
+    assert_eq!(style.status, StatusCode::OK);
+    assert_eq!(style.header("content-security-policy"), "");
 
     let icon = env.get("/favicon.ico", None).await;
     assert_eq!(icon.header("content-type"), "image/x-icon");
     assert_eq!(icon.header("cache-control"), "no-cache");
+    assert_eq!(icon.header("content-security-policy"), "");
 
     assert_eq!(
         env.get("/assets/missing.js", None).await.status,

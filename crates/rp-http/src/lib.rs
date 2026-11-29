@@ -79,8 +79,9 @@ pub struct Config {
     pub admin_logs: Option<rp_admin_api::LogBuffer>,
     /// Calendars. `None` (calendars disabled): `/dav/` answers 404.
     pub calendars: Option<rp_calendar::Calendars>,
-    /// OpenPGP and S/MIME. `None` (`[crypto] enabled = false`): WKD answers
-    /// 404 and the admin API's crypto endpoints 404.
+    /// OpenPGP and S/MIME (docs/crypto.md). `None` (`[crypto] enabled =
+    /// false`): the session has no crypto capability and its methods are
+    /// unknown, WKD answers 404 and so do the admin API's crypto endpoints.
     pub crypto: Option<rp_crypto::Crypto>,
     /// The names of the server's TLS certificate, for the admin DNS check
     /// of WKD (docs/crypto.md 6.2).
@@ -185,6 +186,18 @@ impl App {
     /// The calendar domain, when calendars are enabled.
     pub fn calendars(&self) -> Option<&rp_calendar::Calendars> {
         self.inner.dav.as_ref().map(rp_dav::Dav::calendars)
+    }
+
+    /// The domains besides mail that the JMAP API reaches.
+    pub fn jmap_services(&self) -> rp_jmap::Services<'_> {
+        rp_jmap::Services {
+            calendars: self.calendars(),
+            crypto: self
+                .inner
+                .crypto
+                .as_ref()
+                .map(|crypto| crypto as &dyn rp_jmap::CryptoApi),
+        }
     }
 
     pub fn cookie_name(&self) -> &'static str {

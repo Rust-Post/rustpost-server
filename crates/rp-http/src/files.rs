@@ -28,14 +28,23 @@ pub struct Roots<'a> {
     pub admin: Option<&'a Path>,
 }
 
+/// The policy of `index.html`. `'wasm-unsafe-eval'` lets the scripts it
+/// already allows compile WebAssembly (OpenPGP.js's Argon2) and nothing
+/// else; `worker-src` admits the crypto Worker (docs/crypto.md 8.6).
 pub fn csp(nonce: &str) -> String {
     format!(
-        "default-src 'self'; script-src 'self' 'nonce-{nonce}'; style-src 'self' 'nonce-{nonce}'; \
-         style-src-attr 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; \
-         connect-src 'self'; frame-src 'self' blob:; object-src 'none'; base-uri 'none'; \
+        "default-src 'self'; script-src 'self' 'nonce-{nonce}' 'wasm-unsafe-eval'; \
+         style-src 'self' 'nonce-{nonce}'; style-src-attr 'unsafe-inline'; \
+         img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; \
+         frame-src 'self' blob:; worker-src 'self'; object-src 'none'; base-uri 'none'; \
          frame-ancestors 'none'; form-action 'self'"
     )
 }
+
+/// The policy sent with every built script: a browser applies it to a
+/// Worker started from that script and ignores it for a classic one.
+pub const WORKER_CSP: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; \
+     connect-src 'self'";
 
 /// Splits and decodes a request path. Fails on anything that could name
 /// something other than a plain entry below the root: `.` and `..`,
@@ -120,7 +129,7 @@ pub async fn serve(roots: Roots<'_>, method: &Method, uri: &Uri) -> Response {
         "no-cache"
     };
     let content_type = content_type(extension.as_deref().unwrap_or(""));
-    (
+    let mut response = (
         StatusCode::OK,
         [
             (header::CONTENT_TYPE, HeaderValue::from_static(content_type)),
@@ -128,7 +137,15 @@ pub async fn serve(roots: Roots<'_>, method: &Method, uri: &Uri) -> Response {
         ],
         Body::from(bytes),
     )
-        .into_response()
+        .into_response();
+    let script = matches!(extension.as_deref(), Some("js" | "mjs"));
+    if script && segments[0] == "assets" {
+        response.headers_mut().insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(WORKER_CSP),
+        );
+    }
+    response
 }
 
 /// Reads `path` only if, with every symlink resolved, it is a regular file

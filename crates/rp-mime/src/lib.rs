@@ -6,6 +6,7 @@
 
 mod build;
 mod decode;
+mod protection;
 
 pub use build::{
     Attachment, Body, Mailbox, Message, build, date_rfc5322, parse_rfc3339, remove_header,
@@ -14,6 +15,7 @@ pub use decode::{
     DecodedText, charset, date_rfc3339, decoded_size, html_to_text, message_ids, part_bytes,
     part_name, part_text, preview, references, timestamp_rfc3339,
 };
+pub use protection::{Protection, protection};
 
 use mail_parser::{AddressList, HeaderName, MessageParser, MessagePart, MessageRef};
 use serde::{Deserialize, Serialize};
@@ -64,6 +66,15 @@ pub struct BodyNode {
 pub struct MessageMeta {
     pub envelope: Envelope,
     pub body: BodyNode,
+    /// Whether the message is signed or encrypted (docs/crypto.md section
+    /// 4.1). Metadata cached before this field existed reads as `None`.
+    /// Only the top-level message carries it; attached messages say `None`.
+    #[serde(default, skip_serializing_if = "is_plain")]
+    pub protection: Protection,
+}
+
+fn is_plain(protection: &Protection) -> bool {
+    !protection.is_protected()
 }
 
 impl BodyNode {
@@ -206,6 +217,7 @@ fn meta_of(message: MessageRef<'_>) -> MessageMeta {
             message_id: raw_header(message, HeaderName::MessageId),
         },
         body: node_of(message.root_part()),
+        protection: Protection::None,
     }
 }
 
@@ -213,7 +225,11 @@ fn meta_of(message: MessageRef<'_>) -> MessageMeta {
 /// not a message at all, the result describes them as one plain text body.
 pub fn parse(raw: &[u8]) -> MessageMeta {
     match MessageParser::new().parse(raw) {
-        Some(message) => meta_of(message.root_part().message()),
+        Some(message) => {
+            let mut meta = meta_of(message.root_part().message());
+            meta.protection = protection(raw, &meta);
+            meta
+        }
         None => MessageMeta {
             envelope: Envelope::default(),
             body: BodyNode {
@@ -224,6 +240,7 @@ pub fn parse(raw: &[u8]) -> MessageMeta {
                 offset_end: raw.len() as u32,
                 ..BodyNode::default()
             },
+            protection: Protection::None,
         },
     }
 }

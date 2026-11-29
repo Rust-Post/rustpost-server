@@ -8,7 +8,7 @@ use crate::request::{
 };
 use rp_core::{EmailId, MailboxId};
 use rp_mail::{EmailChange, EmailRecord, KeywordSet, MessageMeta, Refusal, header_block, keyword};
-use rp_mime::Addr;
+use rp_mime::{Addr, Protection};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 
@@ -37,6 +37,8 @@ const EMAIL_PROPERTIES: &[&str] = &[
     "textBody",
     "htmlBody",
     "attachments",
+    // Only with the crypto capability in `using` (docs/crypto.md 5.2).
+    "security",
 ];
 
 /// Properties answered from the email row alone.
@@ -110,8 +112,15 @@ pub(crate) async fn get(ctx: &Ctx<'_>, args: &Args) -> MethodResult {
         return Err(MethodError::invalid("ids is required for Email/get"));
     };
     crate::check_get_limit(Some(&ids))?;
-    let wanted = properties(args, "properties", EMAIL_PROPERTIES)?
-        .unwrap_or_else(|| EMAIL_PROPERTIES.iter().map(|p| (*p).to_owned()).collect());
+    // Without the crypto capability, `security` does not exist (RFC 8620
+    // §3.3: properties of capabilities not in `using` are unknown).
+    let known = if ctx.crypto_on() {
+        EMAIL_PROPERTIES
+    } else {
+        &EMAIL_PROPERTIES[..EMAIL_PROPERTIES.len() - 1]
+    };
+    let wanted = properties(args, "properties", known)?
+        .unwrap_or_else(|| known.iter().map(|p| (*p).to_owned()).collect());
     let body_wanted = properties(args, "bodyProperties", BODY_PROPERTIES)?
         .unwrap_or_else(|| BODY_PROPERTIES.iter().map(|p| (*p).to_owned()).collect());
     let options = BodyOptions {
@@ -152,13 +161,17 @@ async fn email_object(
     body_wanted: &[String],
     options: &BodyOptions,
 ) -> Result<Value, MethodError> {
-    let needs = |set: &[&str]| wanted.iter().any(|p| set.contains(&p.as_str()));
     let meta = if wanted.iter().any(|p| !ROW_PROPERTIES.contains(&p.as_str())) {
         ctx.mail.email_meta(ctx.account.id, record.id).await?
     } else {
         MessageMeta::default()
     };
-    let raw = if needs(RAW_PROPERTIES) {
+    // The preview of an encrypted message is empty, so it needs no bytes.
+    let encrypted = meta.protection.is_encrypted();
+    let needs_raw = wanted
+        .iter()
+        .any(|p| RAW_PROPERTIES.contains(&p.as_str()) && (p != "preview" || !encrypted));
+    let raw = if needs_raw {
         ctx.mail.email_raw(ctx.account.org_id, record).await?
     } else {
         Vec::new()
@@ -211,8 +224,9 @@ async fn email_object(
             "replyTo" => addresses(&envelope.reply_to),
             "subject" => json!(envelope.subject),
             "sentAt" => json!(envelope.date.as_deref().and_then(rp_mime::date_rfc3339)),
-            "hasAttachment" => json!(structure.has_attachment()),
-            "preview" => json!(preview(&structure, &raw)),
+            "hasAttachment" => json!(has_attachment(&meta, &structure)),
+            "preview" => json!(preview(&meta, &structure, &raw)),
+            "security" => json!(meta.protection.as_str()),
             "textBody" => parts(&structure.text),
             "htmlBody" => parts(&structure.html),
             "attachments" => parts(&structure.attachments),
@@ -228,9 +242,44 @@ fn is_html(part: &Part<'_>) -> bool {
     part.node.media_subtype == "html"
 }
 
+/// Whether the message has attachments a person would call so
+/// (docs/crypto.md section 4.1). Encrypted and opaque-signed messages have
+/// none that the server can see: their parts are the protocol's, and the
+/// real ones show only after decryption or unwrapping. Signature parts of
+/// signed messages are not attachments.
+fn has_attachment(meta: &MessageMeta, structure: &Structure<'_>) -> bool {
+    match meta.protection {
+        Protection::None | Protection::PgpInlineSigned => structure.has_attachment(),
+        Protection::PgpSigned | Protection::SmimeSigned => structure
+            .attachments
+            .iter()
+            .filter(|part| !is_signature(part))
+            .any(Part::is_real_attachment),
+        Protection::PgpEncrypted
+        | Protection::PgpInlineEncrypted
+        | Protection::SmimeEncrypted
+        | Protection::SmimeSignedOpaque => false,
+    }
+}
+
+fn is_signature(part: &Part<'_>) -> bool {
+    let media = part.media();
+    [
+        "application/pgp-signature",
+        "application/pkcs7-signature",
+        "application/x-pkcs7-signature",
+    ]
+    .iter()
+    .any(|signature| media.eq_ignore_ascii_case(signature))
+}
+
 /// Plain text from the first text part: the plain body if there is one,
-/// else the HTML body without its markup.
-fn preview(structure: &Structure<'_>, raw: &[u8]) -> String {
+/// else the HTML body without its markup. Empty for encrypted messages,
+/// whose text the server cannot read.
+fn preview(meta: &MessageMeta, structure: &Structure<'_>, raw: &[u8]) -> String {
+    if meta.protection.is_encrypted() {
+        return String::new();
+    }
     let Some(part) = structure
         .text
         .iter()
