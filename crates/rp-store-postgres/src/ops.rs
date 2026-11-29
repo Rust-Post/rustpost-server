@@ -815,6 +815,23 @@ pub async fn delete_account(conn: &mut Conn, account: AccountId) -> Result<()> {
     }
 
     crate::calendar::delete_account_calendars(conn, account).await?;
+    // docs/crypto.md 2.5: in this order, and WKD stops answering for the
+    // account's addresses with this transaction.
+    for table in [
+        "crypto_inbox",
+        "crypto_autocrypt_peer",
+        "crypto_peer_key",
+        "crypto_key_address",
+        "crypto_key",
+        "crypto_settings",
+    ] {
+        let sql = format!("DELETE FROM {table} WHERE account_id = $1");
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(account.to_string())
+            .execute(&mut *conn)
+            .await
+            .map_err(map_err)?;
+    }
 
     // Every table with a foreign key to `account` must be here,
     // and tables keyed by account without one (queue_message).
@@ -1430,6 +1447,32 @@ pub async fn deliver(conn: &mut Conn, email: NewEmail) -> Result<Delivered> {
         sqlx::query(
             "INSERT INTO calendar_imip_inbox (account_id, email_id, created_at) \
              VALUES ($1, $2, $3)",
+        )
+        .bind(account.to_string())
+        .bind(email_id)
+        .bind(now())
+        .execute(&mut *conn)
+        .await
+        .map_err(map_err)?;
+    }
+
+    // The Autocrypt worker picks it up when it has the field, or when the
+    // account keeps state for its sender (docs/crypto.md 2.3).
+    let mut crypto_inbox = email.crypto_inbox;
+    if !crypto_inbox && let Some(from) = &email.autocrypt_from {
+        let known: Option<i64> = sqlx::query_scalar(
+            "SELECT 1::BIGINT FROM crypto_autocrypt_peer WHERE account_id = $1 AND address = $2",
+        )
+        .bind(account.to_string())
+        .bind(from)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(map_err)?;
+        crypto_inbox = known.is_some();
+    }
+    if crypto_inbox {
+        sqlx::query(
+            "INSERT INTO crypto_inbox (account_id, email_id, created_at) VALUES ($1, $2, $3)",
         )
         .bind(account.to_string())
         .bind(email_id)

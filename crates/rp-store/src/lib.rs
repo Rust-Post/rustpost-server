@@ -10,6 +10,7 @@ mod antispam;
 pub mod calendar;
 mod compose;
 pub mod conformance;
+pub mod crypto;
 mod trace;
 
 pub use antispam::{
@@ -19,6 +20,7 @@ pub use antispam::{
 };
 pub use calendar::CalendarStore;
 pub use compose::{IdentityRecord, NewSubmission, NewUpload, Submission, Upload};
+pub use crypto::CryptoStore;
 pub use trace::{
     NewTrace, TRACE_BOUNCED, TRACE_DEFERRED, TRACE_DELIVERED, TRACE_INBOUND, TRACE_JUNK,
     TRACE_OUTBOUND, TRACE_QUEUED, TRACE_REJECTED, Trace, TraceEvent, TracePage, TraceQuery,
@@ -159,6 +161,15 @@ pub struct NewEmail {
     /// Queue the message for the iMIP worker: it has a calendar part and
     /// arrived through `Mail::deliver`.
     pub imip: bool,
+    /// Queue the message for the Autocrypt worker: it has a top-level
+    /// `Autocrypt` field and arrived through `Mail::deliver`
+    /// (docs/crypto.md 2.3).
+    pub crypto_inbox: bool,
+    /// The lowercase single `From` address of a message that arrived through
+    /// `Mail::deliver`. When the account keeps Autocrypt state for it, the
+    /// message is queued for the worker even without the field (it moves
+    /// `last_seen`). `None` everywhere else.
+    pub autocrypt_from: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
