@@ -1,0 +1,172 @@
+//! What a text search (IMAP SEARCH, RFC 3501 section 6.4.4) looks at:
+//! the day a `Date:` header names, the header fields as text, and the
+//! decoded text of the body.
+
+use crate::{BodyNode, MessageMeta, html_to_text, part_text};
+use mail_parser::{DateTime, HeaderForm, MessageParser};
+
+/// The Julian day number of 1970-01-01.
+const UNIX_EPOCH_JULIAN_DAY: i64 = 2_440_588;
+
+/// The calendar day an RFC 5322 date names, as days since 1970-01-01, in
+/// the date's own zone: `Mon, 2 Mar 2026 23:30:00 -0800` is 2 March even
+/// though it is already 3 March in UTC. This is what SENTBEFORE, SENTON
+/// and SENTSINCE compare ("disregarding time and timezone"). `None` when
+/// the value is not a valid date.
+pub fn date_day(value: &str) -> Option<i64> {
+    let date = DateTime::parse_rfc822(value).filter(DateTime::is_valid)?;
+    Some(date.julian_day() - UNIX_EPOCH_JULIAN_DAY)
+}
+
+/// The top-level header fields of `raw` as text, one `Name: value` per
+/// line: unfolded, with RFC 2047 encoded words decoded. Fields inside body
+/// parts are not included.
+pub fn header_text(raw: &[u8]) -> String {
+    let Some(message) = MessageParser::new().parse(crate::top_header(raw)) else {
+        return String::new();
+    };
+    let mut out = String::new();
+    for header in message.headers().iter() {
+        let parsed = header.parse_as(HeaderForm::Text);
+        let value = parsed.value().as_text().unwrap_or_default();
+        out.push_str(header.raw_name());
+        out.push_str(": ");
+        out.push_str(&crate::unfold(value));
+        out.push('\n');
+    }
+    out
+}
+
+/// The decoded text of every `text/*` part of the message, attached
+/// messages included, in message order, one part per paragraph. Transfer
+/// encodings and charsets are decoded and HTML is reduced to its text.
+/// Parts of other types (images, PDF, ...) are skipped.
+///
+/// At most `limit` bytes of the parts' bodies, counted before decoding,
+/// are looked at: a part that crosses the limit is cut there and later
+/// parts are skipped. That bounds the work one message can cost.
+pub fn body_text(raw: &[u8], meta: &MessageMeta, limit: usize) -> String {
+    let mut out = String::new();
+    let mut budget = limit;
+    collect(raw, &meta.body, &mut budget, &mut out);
+    out
+}
+
+fn collect(raw: &[u8], node: &BodyNode, budget: &mut usize, out: &mut String) {
+    if *budget == 0 {
+        return;
+    }
+    if let Some(nested) = &node.nested {
+        collect(raw, &nested.body, budget, out);
+        return;
+    }
+    if node.is_multipart() {
+        for child in &node.children {
+            collect(raw, child, budget, out);
+        }
+        return;
+    }
+    if !node.is_text() {
+        return;
+    }
+    let length = node.offset_end.saturating_sub(node.offset_body) as usize;
+    let taken = length.min(*budget);
+    *budget -= taken;
+    let clipped = BodyNode {
+        offset_end: node.offset_body.saturating_add(taken as u32),
+        children: Vec::new(),
+        nested: None,
+        ..node.clone()
+    };
+    let text = part_text(raw, &clipped).text;
+    if node.media_subtype.eq_ignore_ascii_case("html") {
+        out.push_str(&html_to_text(&text));
+    } else {
+        out.push_str(&text);
+    }
+    out.push_str("\n\n");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parse;
+
+    #[test]
+    fn date_day_keeps_the_date_zone() {
+        assert_eq!(date_day("Thu, 1 Jan 1970 00:00:00 +0000"), Some(0));
+        // 23:30 west of UTC is the next day in UTC; the header's day counts.
+        assert_eq!(date_day("Mon, 2 Mar 2026 23:30:00 -0800"), Some(20_514));
+        assert_eq!(date_day("Tue, 3 Mar 2026 00:10:00 +0900"), Some(20_515));
+        assert_eq!(date_day("yesterday"), None);
+        assert_eq!(date_day(""), None);
+    }
+
+    #[test]
+    fn header_text_decodes_encoded_words() {
+        let raw = b"Subject: =?utf-8?B?Q2FuY2nDs24=?=\r\n\
+            From: =?iso-8859-1?Q?Jos=E9?= <jose@example.net>\r\n\
+            X-Long: one\r\n two\r\n\
+            \r\n\
+            X-Body: not a header\r\n";
+        let text = header_text(raw);
+        assert!(text.contains("Subject: Canción\n"), "{text}");
+        assert!(text.contains("José"), "{text}");
+        assert!(text.contains("X-Long: one two\n"), "{text}");
+        assert!(!text.contains("X-Body"), "{text}");
+    }
+
+    #[test]
+    fn body_text_decodes_parts_and_skips_binaries() {
+        let raw = b"Content-Type: multipart/mixed; boundary=b\r\n\
+            \r\n\
+            --b\r\n\
+            Content-Type: text/plain; charset=iso-8859-1\r\n\
+            Content-Transfer-Encoding: quoted-printable\r\n\
+            \r\n\
+            caf=E9 con le=\r\nche\r\n\
+            --b\r\n\
+            Content-Type: text/html; charset=utf-8\r\n\
+            Content-Transfer-Encoding: base64\r\n\
+            \r\n\
+            PGI+bmnDsW88L2I+\r\n\
+            --b\r\n\
+            Content-Type: image/png\r\n\
+            Content-Transfer-Encoding: base64\r\n\
+            \r\n\
+            c2VjcmV0bw==\r\n\
+            --b--\r\n";
+        let meta = parse(raw);
+        let text = body_text(raw, &meta, 1 << 20);
+        assert!(text.contains("café con leche"), "{text}");
+        assert!(text.contains("niño"), "{text}");
+        assert!(!text.contains("<b>"), "{text}");
+        assert!(!text.contains("secreto"), "{text}");
+
+        // The limit cuts the first part and skips the rest.
+        let text = body_text(raw, &meta, 4);
+        assert!(text.starts_with("caf"), "{text}");
+        assert!(!text.contains("niño"), "{text}");
+    }
+
+    #[test]
+    fn body_text_reads_attached_messages() {
+        let raw = b"Content-Type: multipart/mixed; boundary=b\r\n\
+            \r\n\
+            --b\r\n\
+            Content-Type: text/plain\r\n\
+            \r\n\
+            outer\r\n\
+            --b\r\n\
+            Content-Type: message/rfc822\r\n\
+            \r\n\
+            Subject: inner\r\n\
+            \r\n\
+            forwarded words\r\n\
+            --b--\r\n";
+        let meta = parse(raw);
+        let text = body_text(raw, &meta, 1 << 20);
+        assert!(text.contains("outer"), "{text}");
+        assert!(text.contains("forwarded words"), "{text}");
+    }
+}
