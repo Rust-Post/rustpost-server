@@ -839,7 +839,7 @@ are additions and decisions made in `rp-store`, `rp-store-postgres`,
   keywords (`Refusal::TooManyKeywords`).
 - *Script `modseq`* moves only when the content changes: a rename or an
   activation logs a `sieve_script` change but keeps the blob id
-  `G<id>-<modseq>`. `SieveStore::sieve_scripts` returns content too (it
+  `H<id>-<modseq>`. `SieveStore::sieve_scripts` returns content too (it
   decides `generated`).
 - *Settings are not cached.* Each delivery reads the settings, the
   domain's overrides, the suspension, the active script and out of office

@@ -24,7 +24,8 @@ its iMIP structure. A REPLY from the outside domain that passes DMARC
 updates the organizer's event; a forged one does not. Deleting the event
 cancels it for both.
 
-Mail filters (docs/sieve.md): scripts stored for a few users file mail
+Mail filters (docs/sieve.md): scripts saved over JMAP for a few users
+(out of office and runs on a folder too, as the webmail does) file mail
 into folders with flags (checked over IMAP), redirect to the SMTP sink
 with Delivered-To and a DKIM signature, refuse with 550 at DATA, stop a
 loop between two local users with one error notice, and a run moves
@@ -1428,42 +1429,76 @@ LOOP1 = f"loop1@{DOMAIN}"
 LOOP2 = f"loop2@{DOMAIN}"
 
 
-def sql(server, statement):
-    """Runs statements in this run's schema. Scripts, out of office and
-    runs are written here directly until ManageSieve and JMAP (package C)
-    are in this branch, as caldav.py first did for shares."""
-    db = Postgres(server.db_url)
-    try:
-        db.execute(f"SET search_path TO {server.db_schema}; {statement}")
-    finally:
-        db.close()
+SIEVE_USING = [
+    "urn:ietf:params:jmap:core",
+    "urn:ietf:params:jmap:mail",
+    "urn:ietf:params:jmap:sieve",
+    "urn:ietf:params:jmap:vacationresponse",
+    "https://rustpost.org/ns/jmap/sieve",
+]
+
+
+def jmap_sieve(server, login, calls):
+    """Logs `login` in to the webmail API and makes JMAP filter calls with
+    its account id in every call: the webmail's path to scripts, out of
+    office and runs (docs/sieve.md section 5)."""
+    cookie, account = web_login(server, login)
+    for call in calls:
+        call[1]["accountId"] = account
+    body = {"using": SIEVE_USING, "methodCalls": calls}
+    response, data = https(server, "POST", "/jmap/api", body, cookie=cookie)
+    if response.status != 200:
+        raise AssertionError(f"JMAP answered {response.status}: {data[:200]}")
+    return cookie, account, json.loads(data)["methodResponses"]
+
+
+def jmap_upload(server, cookie, account, data, content_type="application/sieve"):
+    connection = http.client.HTTPSConnection(HOST, server.http_port, context=tls_context(), timeout=10)
+    connection.request("POST", f"/jmap/upload/{account}/", body=data, headers={
+        "Cookie": cookie, "Content-Type": content_type, "X-RustPost-Request": "1",
+    })
+    response = connection.getresponse()
+    body = response.read()
+    connection.close()
+    if response.status not in (200, 201):
+        raise AssertionError(f"upload answered {response.status}: {body[:200]}")
+    return json.loads(body)["blobId"]
 
 
 def store_script(server, login, script):
-    """Stores `script` as the account's active script, the way rp-mail
-    would: an id from the account's change sequence, CRLF line ends."""
-    script = script.replace("\r\n", "\n").replace("\n", "\r\n")
-    assert "$sv$" not in script
-    sql(server, f"""
-        UPDATE account SET change_seq = change_seq + 1 WHERE login = '{login}';
-        UPDATE sieve_script SET is_active = FALSE
-            WHERE account_id = (SELECT id FROM account WHERE login = '{login}');
-        INSERT INTO sieve_script (account_id, id, name, content, size, is_active, modseq,
-                                  created_at, updated_at)
-            SELECT id, change_seq, 'e2e-' || change_seq, $sv${script}$sv$,
-                   octet_length($sv${script}$sv$), TRUE, change_seq, 0, 0
-            FROM account WHERE login = '{login}';
-    """)
+    """Uploads `script` and makes it the account's active script over
+    JMAP, as the webmail's raw editor does."""
+    cookie, account = web_login(server, login)
+    blob = jmap_upload(server, cookie, account, script.encode())
+    _, _, responses = jmap_sieve(server, login, [["SieveScript/set", {
+        "create": {"s": {"blobId": blob}}, "onSuccessActivateScript": "#s",
+    }, "0"]])
+    created = responses[0][1].get("created") or {}
+    if not created.get("s", {}).get("isActive"):
+        raise AssertionError(f"SieveScript/set did not store an active script: {responses}")
 
 
 def enable_vacation(server, login, days=7):
-    sql(server, f"""
-        UPDATE account SET change_seq = change_seq + 1 WHERE login = '{login}';
-        INSERT INTO vacation_response (account_id, is_enabled, subject, text_body,
-                                       interval_days, modseq, updated_at)
-            SELECT id, TRUE, 'Away', 'I am away until Monday.', {days}, change_seq, 0
-            FROM account WHERE login = '{login}';
-    """)
+    _, _, responses = jmap_sieve(server, login, [["VacationResponse/set", {
+        "update": {"singleton": {
+            "isEnabled": True, "subject": "Away", "textBody": "I am away until Monday.",
+            "replyIntervalDays": days,
+        }},
+    }, "0"]])
+    if responses[0][1].get("updated") != {"singleton": None}:
+        raise AssertionError(f"VacationResponse/set failed: {responses}")
+
+
+def start_run(server, login, folder, name, script):
+    """Runs a one-rule script on `folder` through SieveRun/set."""
+    _, _, responses = jmap_sieve(server, login, [["Mailbox/get", {}, "0"]])
+    mailbox = next(m["id"] for m in responses[0][1]["list"] if m["name"] == folder)
+    _, _, responses = jmap_sieve(server, login, [["SieveRun/set", {
+        "create": {"r": {"mailboxId": mailbox, "name": name, "script": script}},
+    }, "0"]])
+    created = responses[0][1].get("created") or {}
+    if "r" not in created:
+        raise AssertionError(f"SieveRun/set did not start a run: {responses}")
 
 
 def folder_messages(server, user, folder):
@@ -1599,13 +1634,7 @@ if header :contains "subject" "refuse-me" {
     run_script = ('require ["fileinto", "imap4flags"];\r\n'
                   'if header :contains "subject" "old-news" '
                   '{ addflag "\\\\Seen"; fileinto "Archive"; }\r\n')
-    sql(server, f"""
-        UPDATE account SET change_seq = change_seq + 1 WHERE login = '{SIEVE_USER}';
-        INSERT INTO sieve_run (account_id, id, mailbox_id, name, script, created_at, modseq)
-            SELECT a.id, a.change_seq, m.id, 'Old news', $sv${run_script}$sv$, 0, a.change_seq
-            FROM account a JOIN mailbox m ON m.account_id = a.id AND m.name = 'INBOX'
-            WHERE a.login = '{SIEVE_USER}';
-    """)
+    start_run(server, SIEVE_USER, "INBOX", "Old news", run_script)
     moved = eventually(lambda: len(folder_messages(server, SIEVE_USER, "Archive")) == 2, 20)
     check(moved, "a run moves the matching messages")
     left = [email.message_from_bytes(raw)["Subject"]
@@ -1715,7 +1744,6 @@ def main():
     try:
         with tempfile.TemporaryDirectory() as workdir:
             server = Server(os.path.abspath(args.binary), workdir, schema.server_url)
-            server.db_url, server.db_schema = args.postgres, schema.name
             try:
                 server.admin("domain", "add", DOMAIN)
                 server.admin("user", "add", USER, env={"RUSTPOST_PASSWORD": PASSWORD})

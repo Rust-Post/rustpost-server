@@ -523,6 +523,7 @@ async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<
         web.web_root = http.web_root.clone();
         web.admin_root = http.admin_root.clone();
         web.hostname = config.hostname.clone();
+        web.managesieve_listen = config.managesieve.listen.clone();
         web.admin_logs = Some(logs);
         web.allow_insecure_http = http.allow_insecure_http;
         web.antispam = filter.as_ref().map(|(filter, _)| filter.clone());
