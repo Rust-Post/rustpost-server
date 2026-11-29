@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 
 pub(crate) const KIND_SETTINGS: &str = "crypto_settings";
 const SINGLETON: &str = "singleton";
-const UNLOCK_MINUTES: [i64; 4] = [5, 15, 60, 0];
+const UNLOCK_MINUTES: [u32; 4] = [5, 15, 60, 0];
 
 const SETTINGS_PROPERTIES: &[&str] = &[
     "id",
@@ -107,7 +107,8 @@ fn parse_patch(patch: &Value) -> Result<SettingsChange, Value> {
             "unlockMinutes" => {
                 change.unlock_minutes = Some(
                     value
-                        .as_i64()
+                        .as_u64()
+                        .and_then(|m| u32::try_from(m).ok())
                         .filter(|m| UNLOCK_MINUTES.contains(m))
                         .ok_or_else(|| invalid(key, "unlockMinutes is 5, 15, 60 or 0"))?,
                 );

@@ -25,6 +25,7 @@ pub(crate) fn remote_name(status: RemoteStatus) -> &'static str {
         RemoteStatus::Skipped => "skipped",
         RemoteStatus::Disabled => "disabled",
         RemoteStatus::Cached => "cached",
+        RemoteStatus::Forbidden => "forbidden",
     }
 }
 
@@ -157,8 +158,13 @@ pub(crate) async fn get(ctx: &Ctx<'_>, args: &Args) -> MethodResult {
             .lookup_fingerprints(ctx.account, &fingerprints)
             .await
             .map_err(method_error)?;
-        for (fingerprint, lookup) in fingerprints.iter().zip(&found) {
-            list.push(lookup_json("fingerprint", fingerprint, lookup, now));
+        for fingerprint in &fingerprints {
+            if let Some(lookup) = found
+                .iter()
+                .find(|l| l.by_fingerprint && l.address == *fingerprint)
+            {
+                list.push(lookup_json("fingerprint", fingerprint, lookup, now));
+            }
         }
     }
     Ok(json!({

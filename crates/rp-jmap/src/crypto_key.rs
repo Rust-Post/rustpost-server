@@ -4,8 +4,8 @@
 //! section 5.9).
 
 use crate::crypto_api::{
-    CryptoError, KeyChange, KeyInfo, KeyKind, KeyStatus, NewKey, OwnKey, Refusal, SecretBundle,
-    SecretFormat,
+    CryptoError, KeyChange, KeyError, KeyInfo, KeyKind, KeyStatus, NewKey, OwnKey, Refusal,
+    SecretBundle, SecretFormat,
 };
 use crate::ids;
 use crate::request::{
@@ -176,7 +176,6 @@ pub(crate) fn refusal_code(refusal: &Refusal) -> &'static str {
         Refusal::TooManyPeerKeys => "crypto.tooManyPeerKeys",
         Refusal::KeyserverDisabled => "crypto.keyserverDisabled",
         Refusal::LookupDisabled => "crypto.lookupDisabled",
-        Refusal::NoUserIdForEmail => "crypto.noUserIdForEmail",
     }
 }
 
@@ -192,7 +191,14 @@ pub(crate) fn set_error_of(
     Ok(match error {
         CryptoError::NotFound => set_error("notFound", "no such key", &[]),
         CryptoError::Forbidden => set_error("forbidden", "crypto.forbidden", &[]),
-        CryptoError::Invalid(_) => set_error("invalidProperties", "crypto.invalidKey", &[property]),
+        CryptoError::Invalid(error) => {
+            let property = match error {
+                KeyError::UnprotectedSecret => "secretKey",
+                KeyError::NoUserIdForAddress => "email",
+                _ => property,
+            };
+            set_error("invalidProperties", error.code(), &[property])
+        }
         CryptoError::Refused(refusal) => {
             let code = refusal_code(&refusal);
             match refusal {
@@ -209,7 +215,6 @@ pub(crate) fn set_error_of(
                     set_error("overQuota", code, &[])
                 }
                 Refusal::UnprotectedSecret => set_error("invalidProperties", code, &["secretKey"]),
-                Refusal::NoUserIdForEmail => set_error("invalidProperties", code, &["email"]),
                 Refusal::NoOwnAddress
                 | Refusal::SecretPacketInPublic
                 | Refusal::FingerprintMismatch
@@ -231,7 +236,7 @@ pub(crate) fn method_error(error: CryptoError) -> MethodError {
             other => MethodError::invalid(refusal_code(&other)),
         },
         CryptoError::Forbidden => MethodError::new("forbidden", "crypto.forbidden"),
-        CryptoError::Invalid(_) => MethodError::invalid("crypto.invalidKey"),
+        CryptoError::Invalid(error) => MethodError::invalid(error.code()),
         CryptoError::NotFound => MethodError::invalid("not found"),
         CryptoError::Store(error) => {
             tracing::error!(%error, "jmap crypto method failed");

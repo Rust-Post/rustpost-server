@@ -70,6 +70,21 @@ impl Double {
 
 const NOW: i64 = 1_800_000_000;
 
+fn default_settings() -> Settings {
+    Settings {
+        default_kind: KeyKind::OpenPgp,
+        sign_by_default: false,
+        encrypt_by_default: false,
+        autocrypt_send: true,
+        autocrypt_collect: true,
+        lookup_wkd: true,
+        lookup_keyserver: false,
+        unlock_minutes: 15,
+        smime_hide_subject: false,
+        modseq: 0,
+    }
+}
+
 fn text_of(data: &[u8]) -> String {
     let text = String::from_utf8_lossy(data).into_owned();
     if !text.trim_start().starts_with("-----BEGIN ") {
@@ -116,13 +131,14 @@ fn inspect(data: &[u8]) -> Result<(String, KeyInfo, Vec<u8>)> {
             "expires" => info.expires_at = value.parse().ok(),
             "revoked" => info.revoked_at = value.parse().ok(),
             "encrypt" => info.can_encrypt = value != "no",
-            "secret" => return Err(CryptoError::Refused(Refusal::SecretPacketInPublic)),
+            "secret" => return Err(CryptoError::Invalid(KeyError::SecretPacketInPublic)),
             _ => {}
         }
     }
-    let fingerprint = fingerprint.ok_or_else(|| CryptoError::Invalid("no fpr".into()))?;
+    let fingerprint =
+        fingerprint.ok_or_else(|| CryptoError::Invalid(KeyError::Malformed("no fpr".into())))?;
     if info.user_ids.is_empty() {
-        return Err(CryptoError::Invalid("no user id".into()));
+        return Err(CryptoError::Invalid(KeyError::NoVerifiedUserId));
     }
     Ok((fingerprint, info, text.into_bytes()))
 }
@@ -145,7 +161,7 @@ fn check_secret(secret: &SecretBundle, fingerprint: &str, allowed: bool) -> Resu
     }
     let text = String::from_utf8_lossy(&secret.data);
     if text.contains("unprotected") {
-        return Err(CryptoError::Refused(Refusal::UnprotectedSecret));
+        return Err(CryptoError::Invalid(KeyError::UnprotectedSecret));
     }
     if let Some(line) = text.lines().find_map(|l| l.strip_prefix("fpr:"))
         && line.trim().to_ascii_uppercase() != fingerprint
@@ -322,7 +338,7 @@ impl CryptoApi for Double {
         }
         let (fingerprint, info, public) = inspect(&public)?;
         if !info.emails.iter().any(|e| e == address) {
-            return Err(CryptoError::Refused(Refusal::NoUserIdForEmail));
+            return Err(CryptoError::Invalid(KeyError::NoUserIdForAddress));
         }
         let mut state = self.state.lock().unwrap();
         let id = state.id();
@@ -465,6 +481,7 @@ impl CryptoApi for Double {
             };
             out.push(Lookup {
                 address: address.clone(),
+                by_fingerprint: false,
                 candidates,
                 wkd,
                 vks: RemoteStatus::Skipped,
@@ -504,6 +521,7 @@ impl CryptoApi for Double {
                     .collect();
                 Lookup {
                     address: fingerprint.clone(),
+                    by_fingerprint: true,
                     candidates,
                     wkd: RemoteStatus::Skipped,
                     vks: RemoteStatus::Disabled,
@@ -526,7 +544,11 @@ impl CryptoApi for Double {
 
     async fn settings(&self, actor: &Account) -> Result<Settings> {
         let state = self.state.lock().unwrap();
-        Ok(state.settings.get(&actor.id).cloned().unwrap_or_default())
+        Ok(state
+            .settings
+            .get(&actor.id)
+            .cloned()
+            .unwrap_or_else(default_settings))
     }
 
     async fn set_settings(&self, actor: &Account, change: SettingsChange) -> Result<Settings> {
@@ -534,7 +556,10 @@ impl CryptoApi for Double {
         if change.lookup_keyserver == Some(true) && !state.policy.allow_keyserver {
             return Err(CryptoError::Refused(Refusal::KeyserverDisabled));
         }
-        let settings = state.settings.entry(actor.id).or_default();
+        let settings = state
+            .settings
+            .entry(actor.id)
+            .or_insert_with(default_settings);
         macro_rules! apply {
             ($($field:ident),*) => { $( if let Some(v) = change.$field { settings.$field = v; } )* };
         }
@@ -570,7 +595,7 @@ impl CryptoApi for Double {
             .map(|request| {
                 if request.url.contains("127.0.0.1") {
                     PkiResponse {
-                        status: RemoteStatus::Disabled,
+                        status: RemoteStatus::Forbidden,
                         content_type: None,
                         data: None,
                     }

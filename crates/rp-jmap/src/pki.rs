@@ -14,14 +14,13 @@ pub(crate) const MAX_PKI_REQUESTS: usize = 10;
 /// The longest URL accepted; CA URLs are short.
 const MAX_URL: usize = 2048;
 
-/// The per-request status of section 5.8. A URL the SSRF rules refuse is
-/// reported by rp-crypto as `Disabled` (nothing was fetched on purpose).
+/// The per-request status of section 5.8.
 fn status_name(status: RemoteStatus) -> &'static str {
     match status {
         RemoteStatus::Found | RemoteStatus::Cached => "ok",
         RemoteStatus::TooLarge => "tooLarge",
         RemoteStatus::RateLimited => "rateLimited",
-        RemoteStatus::Disabled | RemoteStatus::Skipped => "forbidden",
+        RemoteStatus::Forbidden | RemoteStatus::Disabled | RemoteStatus::Skipped => "forbidden",
         RemoteStatus::NotFound | RemoteStatus::Error => "error",
     }
 }

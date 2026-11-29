@@ -12,6 +12,7 @@ base64.workspace = true
 rp-calendar.workspace = true
 rp-ical.workspace = true
 rp-core.workspace = true
+rp-crypto.workspace = true
 rp-mail.workspace = true
 rp-mime.workspace = true
 serde_json.workspace = true

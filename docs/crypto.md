@@ -1810,8 +1810,11 @@ translates, like the problem codes of `docs/web-api.md`.
   names `publicKey`, except `secretKey` for `UnprotectedSecret` and for a
   `FingerprintMismatch` of an escrow (on create whenever `secretKey` is
   given; on update when `publicKey` is not), and `email` for
-  `crypto.noUserIdForEmail`, which comes from rp-crypto as its own
-  refusal `NoUserIdForEmail`.
+  `crypto.noUserIdForEmail`. `CryptoError::Invalid` carries
+  `rp_crypto::KeyError`, whose `code()` is the description
+  (`crypto.secretInPublic`, `crypto.unprotectedSecret`,
+  `crypto.noUserIdForEmail`, `crypto.notEmailCert`, else
+  `crypto.invalidKey`).
 - `created` and `updated` of `CryptoKey/set` answer every property but
   `type`, `publicKey`, `chain` and `secretKey`; `PeerKey/set` `updated`
   is `null`. Unchanged `id`, `type` (and for peer keys `email`) may be
@@ -1833,8 +1836,10 @@ translates, like the problem codes of `docs/web-api.md`.
 - `CryptoSettings/set` answers `forbidden` with `properties:
   ["lookupKeyserver"]` for the key-server refusal.
 - `CryptoPki/fetch` statuses: `Found`/`Cached` → `ok`, `NotFound`/`Error`
-  → `error`, `TooLarge`, `RateLimited`, and `Disabled`/`Skipped` (a URL the
-  SSRF rules refuse) → `forbidden`. An OCSP request needs a `body`; other
+  → `error`, `TooLarge`, `RateLimited`, and `Forbidden` (a URL the SSRF
+  rules refuse; rp-crypto added this `RemoteStatus`) as well as
+  `Disabled`/`Skipped` → `forbidden`. `KeyLookup/get` matches answers to
+  the request by `Lookup.address` and `Lookup.by_fingerprint`. An OCSP request needs a `body`; other
   kinds must not have one (`invalidArguments`).
 
 ---
