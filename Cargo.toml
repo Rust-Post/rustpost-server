@@ -26,6 +26,7 @@ rp-imap-wire = { path = "crates/rp-imap-wire" }
 rp-jmap = { path = "crates/rp-jmap" }
 rp-mail = { path = "crates/rp-mail" }
 rp-mailauth = { path = "crates/rp-mailauth" }
+rp-managesieve = { path = "crates/rp-managesieve" }
 rp-mime = { path = "crates/rp-mime" }
 rp-net = { path = "crates/rp-net" }
 rp-queue = { path = "crates/rp-queue" }

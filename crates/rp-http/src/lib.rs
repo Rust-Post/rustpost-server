@@ -80,6 +80,8 @@ pub struct Config {
     pub calendars: Option<rp_calendar::Calendars>,
     /// Contacts. `None` (contacts disabled): CardDAV paths answer 404.
     pub contacts: Option<rp_contacts::Contacts>,
+    /// This node's ManageSieve listen address, for the admin console.
+    pub managesieve_listen: Option<String>,
 }
 
 impl Config {
@@ -101,6 +103,7 @@ impl Config {
             admin_logs: None,
             calendars: None,
             contacts: None,
+            managesieve_listen: None,
         }
     }
 }
@@ -251,6 +254,7 @@ pub fn router(mail: Mail, config: &Config) -> anyhow::Result<Router> {
     if let Some(filter) = &config.antispam {
         admin = admin.with_antispam(filter.clone());
     }
+    admin = admin.with_sieve_listener(config.managesieve_listen.clone());
     if let Some(logs) = &config.admin_logs {
         admin = admin.with_logs(logs.clone());
     }

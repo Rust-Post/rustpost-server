@@ -166,7 +166,26 @@ async fn a_submission_is_traced_from_queue_to_delivery() {
             ("eva@remote.test", "delivered")
         ]
     );
-    let attempts: Vec<_> = events(&done).into_iter().skip(2).collect();
+    let after: Vec<_> = events(&done).into_iter().skip(2).collect();
+    // The local recipient's filter events, then the attempts.
+    let filter: Vec<_> = after.iter().filter(|e| e.0 != "attempt").collect();
+    let kinds: Vec<_> = filter
+        .iter()
+        .map(|e| (e.0.as_str(), e.1.as_str()))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            ("sieve", "bob@example.org"),
+            ("delivered", "bob@example.org")
+        ]
+    );
+    assert_eq!(filter[0].2["result"], "skipped");
+    assert_eq!(
+        filter[1].2,
+        json!({ "mailbox": "inbox", "path": "INBOX", "local": true })
+    );
+    let attempts: Vec<_> = after.into_iter().filter(|e| e.0 == "attempt").collect();
     assert_eq!(attempts.len(), 2);
     let of = |rcpt: &str| {
         let found = attempts.iter().find(|(_, r, _)| r == rcpt).unwrap();

@@ -260,6 +260,38 @@ impl Verdict {
         let names: Vec<&str> = self.tests.iter().map(|test| test.name()).collect();
         names.join(",")
     }
+
+    /// The verdict as the Sieve `spamtest` value 1 to 10 (RFC 5235) and
+    /// its text, `score=<s> required=<junk threshold>` as in
+    /// `X-Spam-Status` (docs/sieve.md 3.4). The value is 6 or more exactly
+    /// when the verdict is junk. 0, "not tested", is the caller's to give
+    /// when no filter ran.
+    pub fn spamtest(&self, junk_threshold: f64, reject_threshold: f64) -> (u8, String) {
+        let text = format!("score={:.1} required={junk_threshold:.1}", self.score);
+        let scaled = |value: f64, low: u8, high: u8| {
+            let value = if value.is_finite() {
+                value.floor()
+            } else {
+                0.0
+            };
+            (value.max(0.0).min(f64::from(high - low)) as u8) + low
+        };
+        let value = match (self.action, self.reason) {
+            (Action::Accept, _) if self.sender_rule.is_some() => 1,
+            (Action::Accept, _) if junk_threshold > 0.0 => {
+                scaled(4.0 * self.score / junk_threshold, 1, 5)
+            }
+            (Action::Accept, _) => 1,
+            (Action::Junk, Some(Reason::Score)) if reject_threshold > junk_threshold => scaled(
+                4.0 * (self.score - junk_threshold) / (reject_threshold - junk_threshold),
+                6,
+                9,
+            ),
+            (Action::Junk, Some(Reason::Score)) => 6,
+            (Action::Junk | Action::Reject, _) => 10,
+        };
+        (value, text)
+    }
 }
 
 fn signals(facts: &Facts) -> Vec<Signal> {
@@ -365,6 +397,31 @@ pub fn decide(scoring: &Scoring, facts: Facts) -> Verdict {
 pub(crate) mod tests {
     use super::*;
     use rp_mailauth::verify::{Dkim, Dmarc, Spf};
+
+    #[test]
+    fn spamtest_values_follow_the_verdict() {
+        let verdict = |action, reason, score| Verdict {
+            action,
+            reason,
+            score,
+            ..decide(&Scoring::default(), clean())
+        };
+        let (junk, reject) = (5.0, 10.0);
+        let value = |v: Verdict| v.spamtest(junk, reject).0;
+        assert_eq!(value(verdict(Action::Accept, None, 0.0)), 1);
+        assert_eq!(value(verdict(Action::Accept, None, 1.3)), 2);
+        assert_eq!(value(verdict(Action::Accept, None, 4.9)), 4);
+        assert_eq!(value(verdict(Action::Junk, Some(Reason::Score), 5.0)), 6);
+        assert_eq!(value(verdict(Action::Junk, Some(Reason::Score), 7.6)), 8);
+        assert_eq!(value(verdict(Action::Junk, Some(Reason::Score), 50.0)), 9);
+        assert_eq!(
+            value(verdict(Action::Junk, Some(Reason::DmarcQuarantine), 0.0)),
+            10
+        );
+        assert_eq!(value(verdict(Action::Junk, Some(Reason::Dnsbl), 1.0)), 10);
+        let text = verdict(Action::Accept, None, 1.25).spamtest(junk, reject).1;
+        assert_eq!(text, "score=1.2 required=5.0");
+    }
 
     /// A message nothing is wrong with.
     pub(crate) fn clean() -> Facts {

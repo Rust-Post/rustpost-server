@@ -19,6 +19,7 @@ rp-core.workspace = true
 rp-http.workspace = true
 rp-ical.workspace = true
 rp-imap.workspace = true
+rp-managesieve.workspace = true
 rp-mail.workspace = true
 rp-net.workspace = true
 rp-queue.workspace = true

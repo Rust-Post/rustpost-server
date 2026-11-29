@@ -4,9 +4,13 @@
 //! [`parse`] produces [`MessageMeta`], the cached form of a message that both
 //! IMAP and JMAP read without touching the blob.
 
+mod as_text;
 mod build;
 mod decode;
 mod protection;
+mod structure;
+
+pub use as_text::header_as_text;
 
 pub use build::{
     Attachment, Body, Mailbox, Message, build, date_rfc5322, parse_rfc3339, remove_header,
@@ -17,7 +21,9 @@ pub use decode::{
 };
 pub use protection::{Protection, protection};
 
-use mail_parser::{AddressList, HeaderName, MessageParser, MessagePart, MessageRef};
+pub use structure::{Part, Structure, has_attachment};
+
+use mail_parser::{AddressList, HeaderForm, HeaderName, MessageParser, MessagePart, MessageRef};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -324,29 +330,69 @@ pub fn header_values(raw: &[u8], name: &str) -> Vec<String> {
     values
 }
 
-/// The mailboxes of the top-level address fields `names` (such as `To` and
-/// `Cc`), in field order and in order within each field, with display
-/// names decoded. Groups give their members. Fields that do not parse as
-/// addresses give nothing.
-pub fn header_addresses(raw: &[u8], names: &[&str]) -> Vec<Addr> {
-    let Some(message) = MessageParser::new().parse_headers(raw) else {
+/// The top-level header block of `raw`, up to and including the blank
+/// line (or everything, if there is none).
+fn top_header(raw: &[u8]) -> &[u8] {
+    let crlf = raw.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4);
+    let lf = raw.windows(2).position(|w| w == b"\n\n").map(|i| i + 2);
+    let end = match (crlf, lf) {
+        (Some(a), Some(b)) => a.min(b),
+        (a, b) => a.or(b).unwrap_or(raw.len()),
+    };
+    &raw[..end]
+}
+
+/// Every value of the top-level header field `name` (case-insensitive), in
+/// order, as text: unfolded, RFC 2047 encoded words decoded, trimmed.
+/// This is what a Sieve `header` test compares (RFC 5228 §5.7).
+pub fn decoded_header_values(raw: &[u8], name: &str) -> Vec<String> {
+    let Some(message) = MessageParser::new().parse(top_header(raw)) else {
         return Vec::new();
     };
-    let headers = message.root_part().message().headers();
-    let mut out = Vec::new();
-    for header in headers.iter() {
-        let listed = names
-            .iter()
-            .any(|n| n.eq_ignore_ascii_case(header.raw_name().trim()));
-        if !listed {
+    let headers = message.headers();
+    headers
+        .all(name)
+        .map(|header| {
+            let parsed = header.parse_as(HeaderForm::Text);
+            let text = parsed.value().as_text().unwrap_or_default().to_owned();
+            unfold(&text)
+        })
+        .collect()
+}
+
+fn unfold(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\r' || c == '\n' {
+            // A fold is the line break; the whitespace after it stays.
+            while matches!(chars.peek(), Some('\r' | '\n')) {
+                chars.next();
+            }
             continue;
         }
-        let parsed = header.parse_as(mail_parser::HeaderForm::Addresses);
+        out.push(c);
+    }
+    out.trim().to_owned()
+}
+
+/// The mailboxes in every top-level field `name`, parsed as an address
+/// list whatever the field is (RFC 5228 §5.1 lets a script name any
+/// field), groups flattened. Mailboxes without an address are skipped.
+pub fn header_addresses(raw: &[u8], name: &str) -> Vec<Addr> {
+    let Some(message) = MessageParser::new().parse(top_header(raw)) else {
+        return Vec::new();
+    };
+    let headers = message.headers();
+    let mut out = Vec::new();
+    for header in headers.all(name) {
+        let parsed = header.parse_as(HeaderForm::Addresses);
         if let Some(list) = parsed.value().as_address() {
-            out.extend(list.mailboxes().map(|m| Addr {
-                name: m.name().map(str::to_owned).filter(|n| !n.trim().is_empty()),
-                address: m.address().map(str::to_owned),
-            }));
+            out.extend(
+                addresses(Some(list))
+                    .into_iter()
+                    .filter(|a| a.address.is_some()),
+            );
         }
     }
     out
@@ -365,7 +411,8 @@ mod tests {
             Bcc: hidden@example.net\r\n\
             \r\n\
             To: body@example.net\r\n";
-        let found = header_addresses(raw, &["To", "Cc"]);
+        let mut found = header_addresses(raw, "To");
+        found.extend(header_addresses(raw, "cc"));
         let pairs: Vec<(Option<&str>, Option<&str>)> = found
             .iter()
             .map(|a| (a.name.as_deref(), a.address.as_deref()))
@@ -379,8 +426,8 @@ mod tests {
                 (None, Some("z@example.net")),
             ]
         );
-        assert!(header_addresses(b"no headers", &["To"]).is_empty());
-        assert!(header_addresses(b"Subject: x\r\n\r\n", &["To"]).is_empty());
+        assert!(header_addresses(b"no headers", "To").is_empty());
+        assert!(header_addresses(b"Subject: x\r\n\r\n", "To").is_empty());
     }
 
     const SIMPLE: &[u8] = b"From: =?utf-8?Q?Jos=C3=A9?= <jose@example.org>\r\n\
@@ -493,5 +540,34 @@ mod tests {
             header_values(b"X-A: caf\xe9\n continued", "x-a"),
             ["caf\u{fffd} continued"]
         );
+    }
+
+    #[test]
+    fn decoded_headers_and_any_field_as_addresses() {
+        let raw = b"Subject: =?utf-8?q?Caf=C3=A9?=\r\n =?utf-8?q?_au_lait?=\r\n\
+            X-Owner: Ana <ana@example.org>, team: bo@example.org, luis@example.org;\r\n\
+            Subject: second\r\n\
+            Delivered-To: ana@example.org\r\n\
+            \r\n\
+            Subject: body\r\n";
+        assert_eq!(
+            decoded_header_values(raw, "subject"),
+            ["Caf\u{e9} au lait", "second"]
+        );
+        let owners: Vec<_> = header_addresses(raw, "x-owner")
+            .into_iter()
+            .map(|a| (a.name, a.address.unwrap()))
+            .collect();
+        assert_eq!(
+            owners,
+            [
+                (Some("Ana".to_owned()), "ana@example.org".to_owned()),
+                (None, "bo@example.org".to_owned()),
+                (None, "luis@example.org".to_owned()),
+            ]
+        );
+        assert_eq!(header_addresses(raw, "delivered-to").len(), 1);
+        assert!(decoded_header_values(raw, "from").is_empty());
+        assert!(decoded_header_values(b"", "x").is_empty());
     }
 }

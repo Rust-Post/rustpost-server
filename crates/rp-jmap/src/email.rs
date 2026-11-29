@@ -98,6 +98,30 @@ fn id_list(ids: Vec<String>) -> Value {
     }
 }
 
+/// The one `header:` property of v1 (docs/sieve.md section 5.5): the
+/// header name is case-insensitive, the form is not.
+fn header_property(property: &str) -> Option<&'static str> {
+    let rest = property.strip_prefix("header:")?;
+    let name = rest.strip_suffix(":asText")?;
+    name.eq_ignore_ascii_case("List-Id").then_some("List-Id")
+}
+
+/// `properties` of `Email/get`: the listed ones plus `header:List-Id:asText`.
+fn email_properties(args: &Args, known: &[&str]) -> Result<Option<Vec<String>>, MethodError> {
+    let Some(list) = opt_ids(args, "properties")? else {
+        return Ok(None);
+    };
+    if let Some(unknown) = list
+        .iter()
+        .find(|p| !known.contains(&p.as_str()) && header_property(p).is_none())
+    {
+        return Err(MethodError::invalid(format!(
+            "unknown or unsupported property {unknown}"
+        )));
+    }
+    Ok(Some(list))
+}
+
 struct BodyOptions {
     text: bool,
     html: bool,
@@ -119,7 +143,7 @@ pub(crate) async fn get(ctx: &Ctx<'_>, args: &Args) -> MethodResult {
     } else {
         &EMAIL_PROPERTIES[..EMAIL_PROPERTIES.len() - 1]
     };
-    let wanted = properties(args, "properties", known)?
+    let wanted = email_properties(args, known)?
         .unwrap_or_else(|| known.iter().map(|p| (*p).to_owned()).collect());
     let body_wanted = properties(args, "bodyProperties", BODY_PROPERTIES)?
         .unwrap_or_else(|| BODY_PROPERTIES.iter().map(|p| (*p).to_owned()).collect());
@@ -171,7 +195,8 @@ async fn email_object(
     let needs_raw = wanted
         .iter()
         .any(|p| RAW_PROPERTIES.contains(&p.as_str()) && (p != "preview" || !encrypted));
-    let raw = if needs_raw {
+    let wants_header = wanted.iter().any(|p| header_property(p).is_some());
+    let raw = if needs_raw || wants_header {
         ctx.mail.email_raw(ctx.account.org_id, record).await?
     } else {
         Vec::new()
@@ -231,7 +256,10 @@ async fn email_object(
             "htmlBody" => parts(&structure.html),
             "attachments" => parts(&structure.attachments),
             "bodyValues" => body_values(&structure, &raw, options),
-            _ => continue,
+            other => match header_property(other) {
+                Some(name) => json!(rp_mime::header_as_text(&header_block(&raw, &meta), name)),
+                None => continue,
+            },
         };
         object.insert(property.clone(), value);
     }

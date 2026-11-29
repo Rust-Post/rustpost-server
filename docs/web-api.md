@@ -314,3 +314,16 @@ messages through untouched. In short:
   `CryptoTrust`**, under the capability
   `https://rustpost.org/ns/jmap/crypto`, which the session announces when
   encryption is enabled on the server.
+
+## Mail filters
+
+Server-side filters (JMAP for Sieve Scripts, RFC 9661), out of office
+(`VacationResponse`, RFC 8621 §8) and running a rule on a folder
+(`SieveRun`) are specified in [docs/sieve.md](sieve.md), section 5, with
+`header:List-Id:asText` in `Email/get` (section 5.5). Everything above
+still holds for them. `SieveScript/*` needs `urn:ietf:params:jmap:sieve`
+in `using`, `VacationResponse/*` needs
+`urn:ietf:params:jmap:vacationresponse`, and `SieveRun/*` and the extra
+script and vacation properties need `https://rustpost.org/ns/jmap/sieve`.
+Script content is uploaded and downloaded as a blob: ids `F<n>` (script),
+`H<n>-<modseq>` (its content), `R<n>` (run), `singleton` (out of office).

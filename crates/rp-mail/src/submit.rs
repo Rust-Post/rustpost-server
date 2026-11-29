@@ -95,6 +95,31 @@ fn crlf(raw: &[u8]) -> Vec<u8> {
 }
 
 impl Mail {
+    /// Normalises line ends and DKIM-signs an outgoing message: for the
+    /// author's domain when it is ours (that is what DMARC aligns on),
+    /// else for the envelope sender's (none for a null sender).
+    pub(crate) async fn sign_outbound(&self, raw: Vec<u8>, from: &str) -> Result<Vec<u8>> {
+        let mut message = crlf(&raw);
+        if self.policy.dkim {
+            let author = rp_mime::parse(&message)
+                .envelope
+                .from
+                .first()
+                .and_then(|a| a.address.clone())
+                .and_then(|a| domain_of(&a).map(normalize_address))
+                .filter(|d| !d.is_empty());
+            let author = match author {
+                Some(domain) if self.store.domain_exists(&domain).await? => Some(domain),
+                _ => None,
+            };
+            let domain = author.or_else(|| domain_of(from).map(str::to_owned));
+            if let Some(domain) = domain {
+                message = self.dkim_sign(&domain, message).await?;
+            }
+        }
+        Ok(message)
+    }
+
     /// Accepts a message for delivery on behalf of `account`. When this
     /// returns, the message is durable: the outbound engine delivers it,
     /// local recipients included, retries remote recipients and reports
@@ -174,26 +199,7 @@ impl Mail {
             return Err(MailError::RateLimited);
         }
 
-        let mut message = crlf(&raw);
-        if self.policy.dkim {
-            // Sign for the author's domain when it is ours (that is what
-            // DMARC aligns on), else for the envelope sender's.
-            let author = rp_mime::parse(&message)
-                .envelope
-                .from
-                .first()
-                .and_then(|a| a.address.clone())
-                .and_then(|a| domain_of(&a).map(normalize_address))
-                .filter(|d| !d.is_empty());
-            let author = match author {
-                Some(domain) if self.store.domain_exists(&domain).await? => Some(domain),
-                _ => None,
-            };
-            let domain = author.or_else(|| domain_of(&from).map(str::to_owned));
-            if let Some(domain) = domain {
-                message = self.dkim_sign(&domain, message).await?;
-            }
-        }
+        let message = self.sign_outbound(raw.to_vec(), &from).await?;
 
         let size = message.len() as u64;
         let message = Arc::new(message);
@@ -252,7 +258,8 @@ fn sent_recipients(
     recipients: &[(String, String)],
     own: &[String],
 ) -> Vec<SentRecipient> {
-    let named = rp_mime::header_addresses(message, &["To", "Cc"]);
+    let mut named = rp_mime::header_addresses(message, "To");
+    named.extend(rp_mime::header_addresses(message, "Cc"));
     recipients
         .iter()
         .map(|(rcpt, _)| normalize_address(rcpt))
@@ -265,7 +272,7 @@ fn sent_recipients(
                         .as_deref()
                         .is_some_and(|x| normalize_address(x) == address)
                 })
-                .find_map(|a| a.name.clone());
+                .find_map(|a| a.name.clone().filter(|n| !n.trim().is_empty()));
             SentRecipient { address, name }
         })
         .collect()
