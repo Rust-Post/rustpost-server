@@ -274,6 +274,22 @@ errors. Calendar methods need `urn:ietf:params:jmap:calendars` in `using`,
 `Principal/*` needs `urn:ietf:params:jmap:principals`, and `FreeBusy/get`
 and `CalendarInvite/*` need `https://rustpost.org/ns/jmap/calendars`.
 
+
+## Contacts
+
+The webmail's contacts API (a subset of JMAP for Contacts, RFC 9610, with
+JSContact cards, RFC 9553; the shared `dir-<org>` directory account; and
+RustPost's methods for recipient suggestions, group expansion, `.vcf`
+import, the letter index and key lookup) is specified in
+[docs/contacts.md](contacts.md), section 5. Everything above still holds
+for it: cookie session, CSRF header, opaque ids, method errors as JMAP
+errors. `AddressBook/*`, `ContactCard/*` need `urn:ietf:params:jmap:contacts`
+in `using`; `Recipient/*`, `ContactGroup/expand`, `ContactCard/import`,
+`ContactIndex/get` and `ContactKey/get` need
+`https://rustpost.org/ns/jmap/contacts`. `Principal/*` is available whenever
+calendars or contacts are enabled. Downloads and uploads accept the id of a
+shared account (and downloads the directory account's) as section 5.8 says.
+
 ## Encryption
 
 OpenPGP and S/MIME in the webmail are specified in

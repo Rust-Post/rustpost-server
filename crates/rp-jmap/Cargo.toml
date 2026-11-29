@@ -10,11 +10,13 @@ publish.workspace = true
 async-trait.workspace = true
 base64.workspace = true
 rp-calendar.workspace = true
+rp-contacts.workspace = true
 rp-ical.workspace = true
 rp-core.workspace = true
 rp-crypto.workspace = true
 rp-mail.workspace = true
 rp-mime.workspace = true
+rp-vcard.workspace = true
 rp-sieve.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -26,6 +28,8 @@ uuid.workspace = true
 workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
+rp-bus.workspace = true
 rp-blob.workspace = true
 rp-queue.workspace = true
 rp-store.workspace = true

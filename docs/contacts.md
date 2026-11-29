@@ -714,6 +714,18 @@ those users' data.
 - The directory token job and the purge are idempotent and run on every node. Tombstones older than 30 days are purged and raise `tombstone_floor`, for books and for the directory.
 - After a commit, `rp-contacts` publishes the owner's account id on the bus, as a wake-up without data. Directory changes publish nothing: nothing listens for them in v1.
 
+### 2.14 Settled during implementation (package A)
+
+- **Marked tokens.** `contact_token` and `directory_token` hold, next to the plain tokens of 2.9, copies behind one-character marks: U+0001 for tokens that start the display name, the given name, the surname or an address (rule 3 of 2.9: a query of one or two characters looks only at those), and, for cards, U+0002 for name words, U+0003 for organization words and U+0004 for phone digits. The `name`, `organization` and `phone` filters of 5.4 use them. No schema change was needed.
+- **Sort keys of new and changed directory entries.** Folding lives in `rp-vcard`, not in the store, so the account transactions write `lower(display_name)` as the migration does, and the token job (at most 10 seconds later) writes the folded keys.
+- **`create_account_with` with directory fields** makes two directory changes (the entry, then its fields), both in the account's transaction.
+- **`delete_account`** now locks its own account row first (`FOR UPDATE`), so the directory row stays the last lock it takes; without that, an `add_address` racing the delete could hold the account row while waiting for the directory.
+- **The me card** (`set_me_card`) changes no card and logs nothing: it is a property of the home, not of the card.
+- **Imports** are one transaction per card, not batches of 200: the store has no batch write, and a card's transaction holds the account lock only for that card. The report and the partial-failure behaviour are as in 5.7.
+- **`email` filter without `@`** matches a prefix of an address (`contact_email`), not a prefix of the address's pieces.
+- **Store additions for package B**, so it does not have to touch `ContactStore`: `contact_states` (the three JMAP states), `record_recipients`, `recent_recipients`, `recent_by_addresses`, `forget_recent`, `card_emails`, `cards_with_email` and `cards_by_uids`.
+- **`?directory=hidden|visible`** on the admin user list is not in `ListQuery` yet: adding it there touches `rp-admin-api` and `rp-jmap`, so package B adds the field with its admin API change. `AccountInfo.directory` (`DirectoryFields`) and `directory: Option<DirectoryUpdate>` on `NewAccount` and `AccountUpdate` are in place.
+
 ---
 
 ## 3. Domain API
@@ -826,6 +838,17 @@ JSContact shapes of section 5.3.
 | `Syntax`, `TooManyLines`, `TooManyMembers`, `Reserved` (the placeholder name), `MissingVersion`, `NotOneCard` | `valid-address-data` |
 | `TooLarge` | `max-resource-size` |
 | `UnsupportedVersion` | `supported-address-data` |
+
+**Settled during implementation (package A, `rp-vcard`).** The API above
+exists as written; these are the details it left open:
+
+- **Extra variants.** `VCardError::Invalid(&'static str)` (an unusable UID, two `VERSION` lines; `valid-address-data`) and `VCardError::TooManyCards` (the outer error of `parse_many`). `VCardError::precondition()` returns the CardDAV element name.
+- **Shapes.** `Card::lines` is a public `Vec<Line>`, with `prop`, `props`, `value`, `set`, `push`, `remove`, `set_uid`, `set_kind` and `prop_ids(name)` (the RFC 9554 `PROP-ID` of each line, for JMAP map keys). `Name` is `{ full: Option<String>, components: Vec<NameComponent { kind: NameKind, value }> }`, with `NameKind` `Title | Given | Given2 | Surname | Surname2 | Generation | Credential`. `Email`, `Phone` and `Address` carry `contexts: Contexts { work, private }`, `pref: Option<u32>`, `label` and `prop_id`; `Phone` has `features: Features { mobile, voice, fax, pager, text, video, textphone }`; `Address` has the seven fields (`po_box`, `extended`, `street`, `locality`, `region`, `postcode`, `country`) and `country_code`.
+- **Editors.** Entries are paired first by equal value (those lines are kept byte for byte) and then in order, so a changed entry is written over the line it replaces and keeps that line's unknown parameters and group. `prop_id` is ignored when comparing and written only on new 4.0 lines. A changed line is written from its fields: parameter names come out uppercase, the property name keeps its spelling (`X-ABLabel`). `set_name` with `full: None` builds `FN` from the components (3.0 requires one); no components removes `N`. Labels go to `itemN.X-ABLabel` in 3.0 and to the `LABEL` parameter in 4.0, except on `ADR`, where 4.0's `LABEL` is the formatted address, so an `ADR` label always uses a group. Apple's `_$!<Other>!$_` reads as `Other`.
+- **Conversion.** `TYPE=pref` ↔ `PREF=1` uses the parameter's position to remember whether `pref` had a `TYPE` of its own (Apple) or shared one (`TYPE=WORK,PREF`), so both come back as written. `PREF` values other than 1 are kept as they are in 3.0. `PROFILE` joins the 3.0-only list. A 3.0 `TEL` becomes a `tel:` URI only when it has no `VALUE` parameter. Round trips are exact for the corpus; parameter case and order may otherwise be normalised.
+- **Placeholders.** `parse` accepts an `X-RUSTPOST-BLOB` line and `validate_stored` refuses it (`Reserved`): stored text is expanded before it is parsed, so nothing else ever sees one.
+- **Tokens.** `query_terms(text)` gives the prefixes to look up. Tokens that start the display name, the given name, the surname or an address are stored a second time behind the marker `rp_vcard::START` (U+0001), and a query of one or two characters looks only at those: that is how rule 3 of section 2.9 is kept without a column. `Tokens` builds the tokens of a directory entry the same way.
+- **Imports.** In 2.1 and in quoted-printable 3.0 values, a soft line break (`=` at the end of a line) takes precedence over folding.
 
 ### 3.2 `rp-contacts`
 
@@ -1075,6 +1098,27 @@ source: 40 own book · 30 recent · 20 shared book · 10 directory
 - Group candidates are matched on the group name, with `match` as for a name, and come after individuals of the same score.
 - Disabled or hidden directory entries never appear.
 
+**Settled during implementation (package B, 3.4).** The `match` term
+gets a fourth value, **1**, for a candidate the search found through a
+token the table does not name (organization, nickname, phone): so every
+candidate scores. Every query word must match for 3 and 2; 3 is the
+whole text starting the address, or the first query word starting the
+name's first word with the others in the name. Groups are matched on
+their name only. `Suggestion` names its object with `card: Option<(owner,
+card id)>` and `entry: Option<(org, entry id)>`, as package A's stub had
+it. Recent candidates come from `ContactStore::recent_recipients` (address
+or a word of the name starting with the text, lowercase, not
+accent-folded); the usage of every candidate address from
+`recent_by_addresses`. The 120-a-minute limit of `Recipient/suggest` is a
+token bucket per user in a process-wide `MemoryRateLimiter` in `rp-jmap`.
+`Contacts` implements `rp_mail::SubmitObserver` itself
+(`rp-contacts/src/recent.rs`), so `rp-contacts` depends on `rp-mail`;
+`Mail::submit_from` leaves out recipients that are the sender's own
+addresses (checked for local domains, where it looks recipients up
+anyway) and awaits the observer after `enqueue`, which logs its own
+failures. `rp_mime::header_addresses(raw, names)` returns `Addr`s of the
+named top-level fields, groups flattened, blank names as `None`.
+
 ### 3.5 Seams with other packages and designs
 
 **Crypto design (`docs/crypto.md`): key lookup.** This is the interface that
@@ -1147,6 +1191,18 @@ The contacts design does not create that shell.
 pane. Crypto's per-address badges must be rendered **next to** the chip
 through its `adornment` slot, not inside it, so the two packages touch one
 line each in `ReadingPane.tsx`.
+
+### 3.6 Settled during implementation (package A)
+
+The signatures of 3.2 and 3.3 exist as written. What they left open:
+
+- **Extra methods.** `Contacts::states(actor, owner)` (the `ContactStates` for JMAP), `account(id)` (an enabled local account), `addresses(id)`, `cards(actor, owner, ids)` (several by id, unreadable ones left out), `can_write`, and `directory_view(actor)` (the `View::Authenticated` of the actor's organization). `Directory::entry_of(view, account)` finds an account's entry.
+- **Shapes.** `CardMeta` also has `has_key`. `CardQuery { filter: Option<CardFilter>, sort: SortBy, ascending, position, limit, calculate_total }` with `CardFilter` `And | Or | Not | InBook | Uid | HasMember | Kind | Text | Name | Organization | Email | Phone`; `query` only searches the books the actor can read in that account. `QueryPage { ids, position, total }`. `SortBy` is `Given | Surname | Created | Updated`; the directory sorts the last two as `Given`. `NewBook { name, slug, description, sort_order }`; `BookChange { name: Option<Option<String>>, description, sort_order, is_subscribed }`. `ImportReport { created: [(index, CardId)], skipped: [Skipped { index, uid, existing }], not_created: [(index, ContactsErrorKind)], old_state, new_state }`. `Expansion { members: [Member { name, email, card }], unresolved }`. `Entry` also carries `organization` (for `ORG`) and both sort keys, which `Query::after` uses as the cursor.
+- **`letters`** returns `(letter, position)` only; a letter's count is the next letter's position (or the total) minus its own.
+- **Stubs for B.** `suggest` returns nothing and `forget_recent` returns 0. `Suggestion` and `SuggestionSource` are defined in `suggest.rs` as a starting shape B may change. `rp-contacts` does not depend on `rp-mail`; B adds that dependency with `SubmitObserver`.
+- **Directory search planning.** `Text`, `Prefix` and `Equals` (other than on Email and Uid) go to the token index; `Equals` on Email and Uid are exact lookups; `And` intersects the planned parts, `Or` needs every part planned. On a directory over 2,000 entries, `Contains` of two or more characters is looked up as the start of a word (what people type into Apple's search) rather than refused; the exact filter is still checked on the candidates.
+- **Published keys** may have any media type; it is stored lowercase. The crypto design decides which it publishes.
+- **Helpers exported** for the protocol layers: `valid_name`, `valid_slug`, `valid_resource_name`, `derived_uid`, `resource_name_for`.
 
 ---
 
@@ -1415,6 +1471,22 @@ package A's manual pass, and this section corrected if wrong.
 - **Version.** It writes vCard 3.0 with `ENCODING=b` and `X-` properties (`X-AIM` and so on, unless IMPP is chosen).
 - **Distribution lists** ("Map Distribution Lists"). "vCard with KIND:group" writes a 3.0 card with `X-ADDRESSBOOKSERVER-KIND` and `X-ADDRESSBOOKSERVER-MEMBER` (as its README says, "since vCard in version 3.0 doesn't support contact groups"). "iCloud groups" writes member UIDs. Both index as groups. With the first, members are `mailto:` values; whether they carry a `CN` that the webmail can show is **(verify)**.
 
+### 4.11 Settled during implementation (package A)
+
+- **Home listing.** Own books (the default first, then by order), then shared books (by the sharee's order, then owner), then `directory/` last.
+- **The principal** shows `R:addressbook-home-set`, `R:directory-gateway` and `R:principal-address` (the gateway href of the user's own card) on the user's own principal only. With calendars off it shows no CalDAV properties except `calendar-user-address-set`; with contacts off, no CardDAV ones.
+- **With calendars off**, `PROPPATCH` on the root or a principal answers 403 per property, and `expand-property` and `principal-property-search` (still calendar code) are 404. With contacts off, every CardDAV path is 404.
+- **MKCOL** of a plain collection is 403 with `D:valid-resourcetype` (RFC 5689).
+- **`Accept`** also takes `text/x-vcard` and `text/directory` as vCard; a GET answers `Vary: Accept`.
+- **PUT and ETag.** The comparison is with the request body after line ends are normalised; a body the parser changes (blank lines, a BOM) gets no `ETag`.
+- **UID conflicts** name the existing card's href only when the caller can address it (a conflict inside a shared book can point into a book the sharee does not see; then the element is empty).
+- **`R:prop`** keeps `VERSION`, `UID`, `FN` and the named properties; the other lines of their `itemN` groups are not kept.
+- **`addressbook-query` in a book** narrows through the token index only for a required `equals` or `starts-with` on `FN`, `N`, `NICKNAME`, `EMAIL` or `ORG` with at least three characters after folding; everything else scans the book. In the directory, `FN` and `N` look at the names, `EMAIL`, `TEL`, `TITLE` and `UID` at those fields, `ORG` at the department, and any other property matches nothing.
+- **Sync of the directory.** From an empty token it lists the visible entries only; removed entries are reported only after a token. A token below the floor, of another organization or above the current sequence is 403 `D:valid-sync-token`; the same holds for book tokens.
+- **MOVE** to the same name in the same book is 403; across owners 403.
+- **DELETE of an own book** removes its cards with it (RFC 4918); the default book is 403.
+- **The interop script** hides a user through the admin API's `directory` object when the server has it, and otherwise makes the same change in the database; shares go through JMAP `AddressBook/set` when it is there, and otherwise through the database (as `caldav.py` did before package B of the calendar design).
+
 ---
 
 ## 5. Webmail API
@@ -1480,6 +1552,21 @@ calendar methods do. While the People module is open, every 30 seconds and
 when the window regains focus, the webmail repeats `AddressBook/get` and
 `ContactCard/get` with `"ids": []` per account and compares the `state`
 strings. When one moved, it re-runs the visible query window.
+
+**Settled during implementation (package B, 5.1).** `rp_jmap` takes the
+optional domains as one value, `Domains { calendars, contacts }`, through
+`session_in`, `api_in`, `download_in`, `may_upload` and `upload_in`
+(`session_with` and `api_with` stay for calendars only). With contacts the
+state is always `1-<c>-<a>`, `c` being `0` when calendars are off.
+`urn:ietf:params:jmap:principals:owner` is given to every shared account,
+calendar-only ones included. A principal's `capabilities` carry
+`urn:ietf:params:jmap:calendars` only when calendars are on, and
+`urn:ietf:params:jmap:contacts` (`{"accountId": null, "mayShareWith":
+true}`) when contacts are. A calendar method on an account that only
+shares books, or on the directory account, answers
+`accountNotSupportedByMethod`. JMAP states of books and cards are the
+owner's `account_state` of `address_book` and `contact_card`, read as for
+calendars.
 
 ### 5.2 AddressBook
 
@@ -1580,6 +1667,21 @@ JSContact properties not in the table (`localizations`, `onlineServices`,
 `personalInfo`, `cryptoKeys`, `preferredLanguages`, `language`,
 `vCardProps`…) are not returned. Writing them is `invalidProperties`.
 
+**Settled during implementation (package B, 5.3).** Without
+`serde_json`'s `preserve_order` (the workspace does not enable it) the
+order of a map's keys is lost on the way in, so the entries of `emails`,
+`phones`, `addresses` and `links` are written in natural key order (`e2`
+before `e10`); `pref` says which is preferred. Map keys from the client are
+never written as `PROP-ID`s. `nicknames`, `organizations`, `titles`,
+`notes`, `anniversaries`, `keywords` and `media` are `null` when the card
+has none; the four maps above are `{}`; `members` is `null` except on
+groups. Apple's `_$!<Other>!$_` labels read as `Other` (package A's
+accessors). A new card without name components gets `N:;;;;`, and `FN`
+falls back to the organization or first email, because 3.0 requires both.
+A JMAP create of an individual needs a `name` (full or components), an
+organization or an email; a group needs a name. Writing `media` takes an
+upload (`U…`) or the card's own `Y<card>` (no change).
+
 ### 5.4 Reading cards
 
 **`ContactCard/query`**
@@ -1630,6 +1732,22 @@ The list window and its letter index, in one round trip:
      "letters": [{ "letter": "A", "position": 0, "count": 31 }, { "letter": "B", "position": 31, "count": 12 }] }, "i"]]
 ```
 
+**Settled during implementation (package B, 5.4). Two narrowings of this
+section, compatible with the webmail as section 7 uses it:**
+
+- **`email` without an `@` is a prefix of a whole address**, not of an
+  address token: that is how package A's index stores addresses
+  (`contact_email`), separate from the name tokens. `carlos.men` finds
+  `carlos.mendez@example.net`; `mendez` does not.
+- In the directory account, `sort` is `name/given` or `name/surname` only
+  (`created` and `updated` are `unsupportedSort`), and `hasMember` and
+  `organization` are `unsupportedFilter`.
+
+`ContactCard/get` with `ids: null` returns every card when there are at
+most 500, else `requestTooLarge` (query instead). `NOT` takes the OR of its
+conditions. A query in a personal or shared account is always limited to
+the books the actor can read there.
+
 ### 5.5 Writing cards
 
 **`ContactCard/set`**
@@ -1675,6 +1793,15 @@ Adding and removing group members:
 
 `ContactCard/copy` is not implemented (`unknownMethod`). Copying a card
 between accounts means creating it with a new UID.
+
+**Settled during implementation (package B, 5.5).** An update answers
+`{"updated": <time>}` when it changed the card, `null` when it only moved
+it. A move (`addressBookIds`) keeps the resource name. A card stored
+without a `UID` gets its derived UID written by the first JMAP edit. A
+member added through JMAP must be a `mailto:` address or the UID (with or
+without `urn:uuid:`) of a card in the group's book (`invalidProperties`
+on `members` otherwise); members already on the card are not checked
+again.
 
 ### 5.6 The directory account
 
@@ -1761,6 +1888,22 @@ a `Key` is `{ "source", "accountId", "contactId", "mediaType", "data",
 
 Addresses with nothing found map to `[]`.
 
+**Settled during implementation (package B, 5.7). One narrowing of this
+section:** in a personal or shared account, **`ContactIndex/get` takes
+book selections only** — no filter, `inAddressBook`, or an `OR` of
+`inAddressBook` conditions (the People list's own request, section 5.4's
+example) — because the letter index is kept per book; anything else is
+`unsupportedFilter`. In the directory account any query filter works.
+`total` is the query total for the same filter.
+
+`ContactCard/import` answers `skipped` as an array (possibly empty) and
+`created`/`notCreated` as maps or `null`; `oldState`/`newState` are the
+card state before and after, as the import measured them.
+`Recipient/forget` with a list deletes each address and counts the rows
+that existed. `ContactKey/get` answers every address asked for,
+lowercased, with `[]` when nothing was found; a directory key's
+`accountId` is the viewer's `dir-<org>` account.
+
 ### 5.8 Blobs: photos and export
 
 `GET /jmap/download/{accountId}/{blobId}/{name}?type={type}` serves:
@@ -1776,6 +1919,14 @@ Addresses with nothing found map to `[]`.
 - The webmail shows a photo by fetching `Y<card>` and showing an object URL (`img-src blob:` is allowed). Each fetched photo is cached in memory for the session, keyed by `(blobId, card state)`.
 - There is **no export of the whole directory**. Section 8 explains why.
 - Uploads (photos, `.vcf` files) use the existing `POST /jmap/upload/{accountId}/`. An upload into a shared account's id is accepted when the user may write one of its books.
+
+**Settled during implementation (package B, 5.8).** Uploads are always
+recorded for the user who sends them; `may_upload` lets the HTTP layer
+accept a shared account's id when the user may write one of its books, and
+the answer echoes that `accountId`. A photo's download type is sniffed
+from its bytes. `XG<entry>` is answered only under the viewer's own
+`dir-<org>` account id; the other contacts blobs under the owner's account
+id (own or shared). Other accounts' ids are 404.
 
 ### 5.9 Error mapping
 
@@ -1826,6 +1977,14 @@ settings:
 
 - `enabled` (default true). Off: CardDAV contacts paths are 404 and the JMAP capabilities are absent.
 - `dav_directory` (default true; section 4.1).
+
+**Settled during implementation (package B, 6.1).** `User.directory` is
+always present (every account has an entry). The patch object refuses
+unknown fields (422). `hidden: null` leaves it alone. Values are trimmed
+before they are checked; a blank value clears. `?directory=` is checked
+(`value.invalid`) and maps to `ListQuery::hidden`, which the store answers
+with an `EXISTS` on `directory_entry`. Validation lives in
+`rp_mail::admin` (`check_directory`), next to the other user fields.
 
 ### 6.2 Console
 

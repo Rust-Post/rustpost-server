@@ -35,6 +35,10 @@ pub struct Config {
     /// Calendars (CalDAV and the webmail's). Absent means on.
     #[serde(default)]
     pub calendar: CalendarConfig,
+    /// Contacts (CardDAV, the webmail's People, the directory). Absent
+    /// means on.
+    #[serde(default)]
+    pub contacts: ContactsConfig,
     /// ManageSieve (docs/sieve.md section 4.1). Absent: no listener.
     #[serde(default)]
     pub managesieve: ManageSieveConfig,
@@ -74,6 +78,25 @@ impl Default for CryptoConfig {
             nameservers: Vec::new(),
             fetch_port: None,
             keyserver: None,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContactsConfig {
+    #[serde(default = "enabled")]
+    pub enabled: bool,
+    /// Whether CardDAV homes list the directory (docs/contacts.md 4.1).
+    #[serde(default = "enabled")]
+    pub dav_directory: bool,
+}
+
+impl Default for ContactsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            dav_directory: true,
         }
     }
 }
@@ -724,6 +747,23 @@ mod tests {
         assert!(!config.crypto.enabled && config.crypto.allow_private_fetch);
         assert_eq!(config.crypto.fetch_port, Some(8443));
         let text = format!("{without}[crypto]\nwkd = true\n");
+        assert!(toml::from_str::<Config>(&text).is_err());
+    }
+
+    #[test]
+    fn contacts_section() {
+        for text in [SAMPLE, DOCKER] {
+            let config: Config = toml::from_str(text).unwrap();
+            assert!(config.contacts.enabled && config.contacts.dav_directory);
+        }
+        let without = SAMPLE.replace("[contacts]\nenabled = true\ndav_directory = true\n", "");
+        assert_ne!(without, SAMPLE, "the example shows the section");
+        let config: Config = toml::from_str(&without).unwrap();
+        assert!(config.contacts.enabled, "on when the section is absent");
+        let text = format!("{without}\n[contacts]\nenabled = false\ndav_directory = false\n");
+        let config: Config = toml::from_str(&text).unwrap();
+        assert!(!config.contacts.enabled && !config.contacts.dav_directory);
+        let text = format!("{without}\n[contacts]\ngal = true\n");
         assert!(toml::from_str::<Config>(&text).is_err());
     }
 

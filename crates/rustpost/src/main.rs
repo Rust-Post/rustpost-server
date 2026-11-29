@@ -1,6 +1,7 @@
 //! The `rustpost` binary. Every role runs in this one process.
 
 mod config;
+mod directory;
 
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
@@ -36,6 +37,12 @@ const CRYPTO_WORK_EVERY: Duration = Duration::from_secs(5);
 /// The crypto purge is daily (docs/crypto.md 2.6); its lease lets one node
 /// at a time do it.
 const CRYPTO_PURGE_EVERY: Duration = Duration::from_secs(24 * 3600);
+/// How often the directory's token index is brought up to date, and how
+/// many entries one round takes (docs/contacts.md 2.9).
+const DIRECTORY_INDEX_EVERY: Duration = Duration::from_secs(10);
+const DIRECTORY_INDEX_BATCH: usize = 500;
+/// Contact tombstones and old recent recipients; hourly.
+const CONTACTS_PURGE_EVERY: Duration = Duration::from_secs(3600);
 /// How often "run on a folder" jobs are looked for.
 const SIEVE_RUNS_EVERY: Duration = Duration::from_secs(5);
 /// Reply records, counters and finished runs: hourly (docs/sieve.md 2.7).
@@ -130,6 +137,7 @@ async fn open_crypto(
     config: &Config,
     mail: &Mail,
     postgres: Arc<PostgresStore>,
+    contacts: Option<&rp_contacts::Contacts>,
 ) -> anyhow::Result<rp_crypto::Crypto> {
     let section = &config.crypto;
     let mut crypto = rp_crypto::Config::new(&config.hostname);
@@ -171,11 +179,14 @@ async fn open_crypto(
         );
     }
     let store: Arc<dyn rp_store::CryptoStore> = postgres;
-    // The contacts design's directory is not on this branch yet: lookups say
-    // `contacts: unavailable`, and directory publication waits (the keys
-    // stay unsynced and the purge publishes them once contacts exist).
-    Ok(rp_crypto::Crypto::new(store, mail.clone(), crypto)?
-        .with_directory(Arc::new(rp_crypto::directory::Unavailable)))
+    // Contacts and the directory through the seam of docs/crypto.md 3.4;
+    // without contacts, lookups say `contacts: unavailable` and directory
+    // publication waits (keys stay unsynced for the purge).
+    let directory: Arc<dyn rp_crypto::Directory> = match contacts {
+        Some(contacts) => Arc::new(directory::ContactsDirectory(contacts.clone())),
+        None => Arc::new(rp_crypto::directory::Unavailable),
+    };
+    Ok(rp_crypto::Crypto::new(store, mail.clone(), crypto)?.with_directory(directory))
 }
 
 /// The DNS names of the configured TLS certificate (the WKD DNS check).
@@ -199,6 +210,51 @@ async fn purge_calendars(calendars: rp_calendar::Calendars) -> anyhow::Result<()
             Ok(removed) => tracing::info!(removed, "old calendar tombstones deleted"),
             Err(error) => tracing::warn!(%error, "deleting old calendar tombstones failed"),
         }
+    }
+}
+
+/// The directory's token job. Idempotent, so every node runs it.
+async fn index_directory(contacts: rp_contacts::Contacts) -> anyhow::Result<()> {
+    let mut tick = tokio::time::interval(DIRECTORY_INDEX_EVERY);
+    loop {
+        tick.tick().await;
+        loop {
+            match contacts.index_directory(DIRECTORY_INDEX_BATCH).await {
+                Ok(n) if n == DIRECTORY_INDEX_BATCH => continue,
+                Ok(_) => break,
+                Err(error) => {
+                    tracing::warn!(%error, "indexing the directory failed");
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Deletes old contact tombstones and recent recipients. Idempotent.
+async fn purge_contacts(contacts: rp_contacts::Contacts) -> anyhow::Result<()> {
+    let mut tick = tokio::time::interval(CONTACTS_PURGE_EVERY);
+    loop {
+        tick.tick().await;
+        match contacts.purge(unix_now()).await {
+            Ok(0) => {}
+            Ok(removed) => tracing::info!(removed, "old contact tombstones deleted"),
+            Err(error) => tracing::warn!(%error, "deleting old contact tombstones failed"),
+        }
+    }
+}
+
+/// The mail domain's bus, for the contacts domain: one bus for everything
+/// an account holds.
+struct MailBus(Mail);
+
+impl rp_bus::Bus for MailBus {
+    fn publish(&self, account: rp_core::AccountId) {
+        self.0.publish(account);
+    }
+
+    fn subscribe(&self, account: rp_core::AccountId) -> rp_bus::Subscription {
+        self.0.subscribe(account)
     }
 }
 
@@ -488,15 +544,35 @@ async fn inbound_filter(
 async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<()> {
     let trace_retention = config.tracking.retention()?;
     let (mail, postgres) = open_stores(&config).await?;
+    let contacts = if config.contacts.enabled {
+        Some(rp_contacts::Contacts::new(
+            postgres.clone() as Arc<dyn rp_store::ContactStore>,
+            Arc::new(FsBlobStore::new(&config.blobs.path)),
+            Arc::new(MailBus(mail.clone())),
+            rp_contacts::Config {
+                dav_directory: config.contacts.dav_directory,
+            },
+        ))
+    } else {
+        tracing::warn!("[contacts] is disabled: CardDAV answers 404");
+        None
+    };
+    // Every accepted submission (web, SMTP, iMIP) records its recipients
+    // for suggestions (docs/contacts.md 2.10). This comes before anything
+    // else takes a copy of the mail domain, so every copy reports.
+    let mail = match &contacts {
+        Some(contacts) => mail.with_submit_observer(Arc::new(contacts.clone())),
+        None => mail,
+    };
     let crypto = if config.crypto.enabled {
-        Some(open_crypto(&config, &mail, postgres.clone()).await?)
+        Some(open_crypto(&config, &mail, postgres.clone(), contacts.as_ref()).await?)
     } else {
         tracing::warn!("[crypto] is disabled: WKD answers 404 and no keys are stored");
         None
     };
     let calendars = if config.calendar.enabled {
         let calendars = rp_calendar::Calendars::new(
-            postgres as Arc<dyn rp_store::CalendarStore>,
+            postgres.clone() as Arc<dyn rp_store::CalendarStore>,
             mail.clone(),
             rp_calendar::Config {
                 default_time_zone: config.calendar.default_time_zone.clone(),
@@ -570,6 +646,10 @@ async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<
     if let Some(crypto) = &crypto {
         tasks.spawn(purge_crypto(crypto.clone()));
     }
+    if let Some(contacts) = &contacts {
+        tasks.spawn(index_directory(contacts.clone()));
+        tasks.spawn(purge_contacts(contacts.clone()));
+    }
     if config.outbound.queue_worker {
         let queue = rp_queue::Queue::new(mail.clone(), queue_config(&config)?);
         tasks.spawn(queue.run());
@@ -640,6 +720,7 @@ async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<
         web.calendars = calendars.clone();
         web.crypto = crypto.clone();
         web.tls_names = tls_names(&config);
+        web.contacts = contacts.clone();
         if web.tls.is_none() && !web.allow_insecure_http {
             bail!("[http] needs a [tls] section (or allow_insecure_http for development)");
         }

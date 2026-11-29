@@ -82,6 +82,7 @@ async fn session_announces_crypto_only_when_enabled() {
     let plain = session(&t.env.mail, &t.env.ana).await;
     assert!(plain["capabilities"].get(RUSTPOST_CRYPTO).is_none());
     let services = Services {
+        contacts: None,
         calendars: None,
         crypto: Some(&t.double),
     };
@@ -603,6 +604,7 @@ async fn key_lookup_answers_in_order_with_every_source() {
     // Eva publishes a key; Ana keeps one for Bo; a remote key for Cy.
     let eva = key("E7A0", &["Eva <eva@example.org>"], "");
     let services = Services {
+        contacts: None,
         calendars: None,
         crypto: Some(&t.double),
     };

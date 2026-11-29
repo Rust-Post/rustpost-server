@@ -53,8 +53,9 @@ CARL = "carl@partner.test"
 PASSWORD = e2e.PASSWORD
 check = e2e.check
 CRYPTO = "https://rustpost.org/ns/jmap/crypto"
+CONTACTS = ["urn:ietf:params:jmap:contacts", "https://rustpost.org/ns/jmap/contacts"]
 USING = ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail",
-         "urn:ietf:params:jmap:submission", CRYPTO]
+         "urn:ietf:params:jmap:submission", CRYPTO, *CONTACTS]
 MESSAGES = {
     "pgp-signed": "pgp-signed",
     "pgp-encrypted": "pgp-encrypted",
@@ -356,6 +357,21 @@ def test_wkd(server, ana, root):
     check(any(r["purpose"] == "wkd" for r in json.loads(data)), "the DNS list has the wkd record")
 
 
+def test_directory(server, bob):
+    print("the directory: Ana's published key reaches the GAL")
+    cookie, account = bob
+
+    def published():
+        found = jmap(server, cookie, [["ContactKey/get", {"accountId": account,
+                                                          "addresses": [ANA]}, "0"]])[0][1]
+        return [k for k in found["list"][ANA] if k["source"] == "directory"]
+
+    keys = eventually(published, "Bob sees a directory key for Ana")
+    check(keys[0]["mediaType"] == "application/pgp-keys", "as application/pgp-keys")
+    data = base64.b64decode(keys[0]["data"])
+    check(user_ids(data) == [f"Ana García <{ANA}>"], "cut to her login")
+
+
 def test_lookup(server, bob, wkd):
     print("KeyLookup/get: a local user and a remote WKD")
     cookie, account = bob
@@ -364,6 +380,7 @@ def test_lookup(server, bob, wkd):
     local, remote = found
     check([c["source"] for c in local["candidates"]] == ["local"], "Ana: the local key")
     check(local["wkd"] == "skipped", "Ana: no remote lookup for a local user")
+    check(local["contacts"] == "used", "contacts are consulted")
     check(remote["wkd"] == "found", "Bo: WKD found")
     sources = [c["source"] for c in remote["candidates"]]
     check("wkd" in sources, f"Bo: a WKD candidate ({sources})")
@@ -520,6 +537,7 @@ fetch_roots = ["{wkd.ca}"]
                 root = e2e.web_login(server, ROOT)
                 test_session(server, ana)
                 test_wkd(server, ana, root)
+                test_directory(server, bob)
                 test_lookup(server, bob, wkd)
                 test_autocrypt(server, ana, bob)
                 test_pass_through(server, ana, bob)

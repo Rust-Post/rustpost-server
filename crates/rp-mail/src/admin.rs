@@ -14,9 +14,14 @@ use rp_store::{
 use thiserror::Error;
 
 pub use rp_store::{
-    AccountInfo, AliasInfo, DomainInfo, Grant, ListQuery, Page, ROLE_DOMAIN_ADMIN,
-    ROLE_SERVER_ADMIN, SCOPE_ALL, Totals,
+    AccountInfo, AliasInfo, DirectoryFields, DirectoryUpdate, DomainInfo, Grant, ListQuery, Page,
+    ROLE_DOMAIN_ADMIN, ROLE_SERVER_ADMIN, SCOPE_ALL, Totals,
 };
+
+/// Longest directory text field, in characters (docs/contacts.md 6.1).
+pub const MAX_DIRECTORY_FIELD_CHARS: usize = 100;
+/// Longest directory phone number, in characters.
+pub const MAX_DIRECTORY_PHONE_CHARS: usize = 40;
 
 /// Shorter passwords are refused with `password.weak`.
 pub const MIN_PASSWORD_CHARS: usize = 10;
@@ -89,6 +94,8 @@ pub struct NewUser {
     pub password: String,
     pub quota_bytes: Option<u64>,
     pub grants: Vec<Grant>,
+    /// What the directory shows about the user besides name and addresses.
+    pub directory: Option<DirectoryUpdate>,
 }
 
 /// Fields left `None` keep their value. `quota_bytes: Some(None)` makes the
@@ -100,6 +107,50 @@ pub struct UserUpdate {
     pub disabled: Option<bool>,
     pub quota_bytes: Option<Option<u64>>,
     pub grants: Option<Vec<Grant>>,
+    pub directory: Option<DirectoryUpdate>,
+}
+
+/// Checks and normalises the directory fields (docs/contacts.md 6.1): text
+/// at most 100 characters without control characters, phones at most 40 of
+/// digits, spaces and `+()-./`. A blank value clears the field.
+fn check_directory(
+    update: Option<DirectoryUpdate>,
+    errors: &mut Vec<FieldError>,
+) -> Option<DirectoryUpdate> {
+    let mut update = update?;
+    let text =
+        |value: &mut Option<Option<String>>, field: &'static str, errors: &mut Vec<FieldError>| {
+            if let Some(Some(v)) = value {
+                let trimmed = v.trim().to_owned();
+                if trimmed.chars().count() > MAX_DIRECTORY_FIELD_CHARS
+                    || trimmed.chars().any(char::is_control)
+                {
+                    errors.push(FieldError::new(field, "value.invalid"));
+                }
+                *value = Some(Some(trimmed).filter(|t| !t.is_empty()));
+            }
+        };
+    text(&mut update.given_name, "directory.givenName", errors);
+    text(&mut update.surname, "directory.surname", errors);
+    text(&mut update.title, "directory.title", errors);
+    text(&mut update.department, "directory.department", errors);
+    for (value, field) in [
+        (&mut update.work_phone, "directory.workPhone"),
+        (&mut update.mobile_phone, "directory.mobilePhone"),
+    ] {
+        if let Some(Some(v)) = value {
+            let trimmed = v.trim().to_owned();
+            let ok = trimmed.chars().count() <= MAX_DIRECTORY_PHONE_CHARS
+                && trimmed
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || " +()-./".contains(c));
+            if !ok {
+                errors.push(FieldError::new(field, "phone.invalid"));
+            }
+            *value = Some(Some(trimmed).filter(|t| !t.is_empty()));
+        }
+    }
+    (!update.is_empty()).then_some(update)
 }
 
 fn is_label(label: &str) -> bool {
@@ -236,6 +287,7 @@ impl Mail {
         let display_name = check_display_name(&new.display_name, &mut errors);
         check_password(&new.password, "password", &mut errors);
         let grants = self.check_grants(&new.grants, &mut errors).await?;
+        let directory = check_directory(new.directory, &mut errors);
         let (Some(address), Some(org), true) = (address, org, errors.is_empty()) else {
             return Err(AdminError::Invalid(errors));
         };
@@ -252,6 +304,7 @@ impl Mail {
                 password_hash,
                 quota_bytes: new.quota_bytes,
                 grants,
+                directory,
             })
             .await;
         let account = match created {
@@ -292,6 +345,7 @@ impl Mail {
             Some(grants) => Some(self.check_grants(grants, &mut errors).await?),
             None => None,
         };
+        let directory = check_directory(update.directory.clone(), &mut errors);
         if !errors.is_empty() {
             return Err(AdminError::Invalid(errors));
         }
@@ -329,6 +383,7 @@ impl Mail {
                     quota_bytes: update.quota_bytes,
                     grants,
                     keep_session,
+                    directory,
                 },
             )
             .await?;
@@ -460,7 +515,81 @@ mod tests {
             password: PASSWORD.into(),
             quota_bytes: None,
             grants: vec![],
+            directory: None,
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn directory_fields_are_checked_set_and_cleared() {
+        let (_dir, mail) = mail().await;
+        let info = mail
+            .add_user(NewUser {
+                directory: Some(DirectoryUpdate {
+                    given_name: Some(Some(" Ana ".into())),
+                    work_phone: Some(Some("+34 (91) 000-00.00".into())),
+                    ..DirectoryUpdate::default()
+                }),
+                ..new_user("ana@example.org")
+            })
+            .await
+            .unwrap();
+        assert_eq!(info.directory.given_name.as_deref(), Some("Ana"));
+        assert_eq!(
+            info.directory.work_phone.as_deref(),
+            Some("+34 (91) 000-00.00")
+        );
+        assert!(!info.directory.hidden);
+        let bad = DirectoryUpdate {
+            title: Some(Some("x".repeat(101))),
+            department: Some(Some("a\u{7}b".into())),
+            mobile_phone: Some(Some("call me".into())),
+            work_phone: Some(Some("1".repeat(41))),
+            ..DirectoryUpdate::default()
+        };
+        let update = UserUpdate {
+            directory: Some(bad),
+            ..UserUpdate::default()
+        };
+        let error = mail
+            .update_user(None, info.account.id, update)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            codes(error),
+            [
+                ("directory.title", "value.invalid"),
+                ("directory.department", "value.invalid"),
+                ("directory.workPhone", "phone.invalid"),
+                ("directory.mobilePhone", "phone.invalid"),
+            ]
+        );
+        // Hide, and clear with null or "": the rest stays.
+        let update = UserUpdate {
+            directory: Some(DirectoryUpdate {
+                hidden: Some(true),
+                given_name: Some(Some("  ".into())),
+                work_phone: Some(None),
+                title: Some(Some("Engineer".into())),
+                ..DirectoryUpdate::default()
+            }),
+            ..UserUpdate::default()
+        };
+        let info = mail
+            .update_user(None, info.account.id, update)
+            .await
+            .unwrap();
+        assert!(info.directory.hidden);
+        assert_eq!(info.directory.given_name, None);
+        assert_eq!(info.directory.work_phone, None);
+        assert_eq!(info.directory.title.as_deref(), Some("Engineer"));
+        let hidden = |hidden| ListQuery {
+            limit: 10,
+            hidden: Some(hidden),
+            ..ListQuery::default()
+        };
+        let page = mail.users(hidden(true)).await.unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert!(mail.users(hidden(false)).await.unwrap().items.is_empty());
     }
 
     fn codes(error: AdminError) -> Vec<(&'static str, &'static str)> {
@@ -483,6 +612,7 @@ mod tests {
                     role: "root".into(),
                     scope: "*".into(),
                 }],
+                directory: None,
             })
             .await
             .unwrap_err();

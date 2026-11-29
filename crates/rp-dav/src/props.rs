@@ -1,7 +1,7 @@
 //! Properties of each resource (docs/calendar.md 4.4).
 
 use crate::path;
-use crate::xml::{APPLE, CALDAV, CS, DAV, element, escape, href};
+use crate::xml::{APPLE, CALDAV, CARDDAV, CS, DAV, element, escape, href};
 use rp_calendar::{Access, Account, Availability, CalendarView, ObjectMeta};
 use rp_ical::jiff::Timestamp;
 
@@ -29,6 +29,11 @@ pub enum Resource {
         account: Account,
         /// Lowercase, the login first.
         addresses: Vec<String>,
+        /// Which home-sets the principal shows.
+        calendars: bool,
+        contacts: bool,
+        /// The href of the user's own directory card, when visible.
+        principal_address: Option<String>,
     },
     CalendarsRoot,
     Home,
@@ -46,6 +51,8 @@ pub enum Resource {
         /// A scheduling object: it gets a Schedule-Tag.
         scheduling: Option<bool>,
     },
+    /// A CardDAV resource (docs/contacts.md 4.4).
+    Contacts(crate::carddav::Res),
 }
 
 /// The server's limits, as CalDAV reports them.
@@ -76,14 +83,14 @@ pub fn http_date(seconds: i64) -> String {
         .to_string()
 }
 
-fn privileges(names: &[(&str, &str)]) -> String {
+pub(crate) fn privileges(names: &[(&str, &str)]) -> String {
     names
         .iter()
         .map(|(ns, n)| format!("<D:privilege>{}</D:privilege>", element(ns, n, "")))
         .collect()
 }
 
-const WRITE_PRIVILEGES: [(&str, &str); 8] = [
+pub(crate) const WRITE_PRIVILEGES: [(&str, &str); 8] = [
     (DAV, "read"),
     (DAV, "write"),
     (DAV, "write-properties"),
@@ -100,7 +107,7 @@ const READ_PRIVILEGES: [(&str, &str); 3] = [
     (CALDAV, "read-free-busy"),
 ];
 
-fn reports(names: &[(&str, &str)]) -> String {
+pub(crate) fn reports(names: &[(&str, &str)]) -> String {
     names
         .iter()
         .map(|(ns, n)| {
@@ -112,7 +119,7 @@ fn reports(names: &[(&str, &str)]) -> String {
         .collect()
 }
 
-fn ace(principal: &str, grant: &[(&str, &str)]) -> String {
+pub(crate) fn ace(principal: &str, grant: &[(&str, &str)]) -> String {
     let grant: String = grant
         .iter()
         .map(|(ns, n)| format!("<D:privilege>{}</D:privilege>", element(ns, n, "")))
@@ -158,8 +165,31 @@ pub fn value(me: &Account, resource: &Resource, ns: &str, local: &str) -> Option
             (DAV, "acl") => Some(String::new()),
             _ => None,
         },
-        Resource::Principal { account, addresses } => {
+        Resource::Principal {
+            account,
+            addresses,
+            calendars,
+            contacts,
+            principal_address,
+        } => {
             let own = account.id == me.id;
+            let calendar_prop = ns == CALDAV || (ns == CS && local == "email-address-set");
+            if calendar_prop && !calendars && local != "calendar-user-address-set" {
+                return None;
+            }
+            match (ns, local) {
+                (CARDDAV, "addressbook-home-set") if *contacts && own => {
+                    return Some(href(&path::book_home(account.id)));
+                }
+                (CARDDAV, "directory-gateway") if *contacts && own => {
+                    return Some(href(path::GATEWAY));
+                }
+                (CARDDAV, "principal-address") if *contacts && own => {
+                    return principal_address.as_deref().map(href);
+                }
+                (CARDDAV, _) => return None,
+                _ => {}
+            }
             // Other users' principals show only who they are.
             if !own
                 && !matches!(
@@ -253,6 +283,7 @@ pub fn value(me: &Account, resource: &Resource, ns: &str, local: &str) -> Option
             _ => None,
         },
         Resource::Calendar(cal) => calendar_value(cal, ns, local),
+        Resource::Contacts(res) => crate::carddav::value(me, res, ns, local),
         Resource::Object {
             cal,
             meta,
@@ -364,6 +395,9 @@ fn calendar_value(cal: &Cal, ns: &str, local: &str) -> Option<String> {
 /// The properties `allprop` returns: the WebDAV live ones (RFC 4791 keeps
 /// CalDAV properties out of it).
 pub fn allprop(resource: &Resource) -> Vec<Name> {
+    if let Resource::Contacts(res) = resource {
+        return crate::carddav::allprop(res);
+    }
     let mut names = vec![name(DAV, "resourcetype"), name(DAV, "displayname")];
     if matches!(resource, Resource::Object { .. }) {
         names = vec![
@@ -380,6 +414,9 @@ pub fn allprop(resource: &Resource) -> Vec<Name> {
 
 /// Every property a resource has, for `propname`.
 pub fn propnames(me: &Account, resource: &Resource) -> Vec<Name> {
+    if let Resource::Contacts(res) = resource {
+        return crate::carddav::propnames(me, res);
+    }
     const CANDIDATES: [(&str, &str); 37] = [
         (DAV, "resourcetype"),
         (DAV, "displayname"),

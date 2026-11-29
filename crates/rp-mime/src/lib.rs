@@ -402,6 +402,34 @@ pub fn header_addresses(raw: &[u8], name: &str) -> Vec<Addr> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn header_addresses_reads_names_from_to_and_cc() {
+        let raw = b"From: Ana <ana@example.org>\r\n\
+            To: =?utf-8?Q?Jos=C3=A9?= <jose@example.net>, bob@example.net\r\n\
+            Subject: x\r\n\
+            cc: Team: Eva <eva@example.net>;, \"\" <z@example.net>\r\n\
+            Bcc: hidden@example.net\r\n\
+            \r\n\
+            To: body@example.net\r\n";
+        let mut found = header_addresses(raw, "To");
+        found.extend(header_addresses(raw, "cc"));
+        let pairs: Vec<(Option<&str>, Option<&str>)> = found
+            .iter()
+            .map(|a| (a.name.as_deref(), a.address.as_deref()))
+            .collect();
+        assert_eq!(
+            pairs,
+            [
+                (Some("José"), Some("jose@example.net")),
+                (None, Some("bob@example.net")),
+                (Some("Eva"), Some("eva@example.net")),
+                (None, Some("z@example.net")),
+            ]
+        );
+        assert!(header_addresses(b"no headers", "To").is_empty());
+        assert!(header_addresses(b"Subject: x\r\n\r\n", "To").is_empty());
+    }
+
     const SIMPLE: &[u8] = b"From: =?utf-8?Q?Jos=C3=A9?= <jose@example.org>\r\n\
         To: Ana <ana@example.net>, bob@example.net\r\n\
         Subject: Hola\r\n\

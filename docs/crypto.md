@@ -2511,12 +2511,19 @@ fixture CA (`allow_private_fetch`, `fetch_roots`).
 - *WKD (4.2).* Methods other than GET and HEAD answer 405. The per-IP limit
   is `rp_http::Config.wkd_per_minute` (120), counted per IPv6 /64 as the
   login limiter does.
-- *Directory (3.4).* `contacts-a` was not on main when package A finished,
-  so the binary uses `rp_crypto::directory::Unavailable`: lookups say
-  `contacts: unavailable`, keys stay unsynced, and the daily purge (up to
-  500 accounts a run) publishes them once a real adapter is wired. Known
-  gap: an account whose last key is removed while publication fails keeps
-  its old directory keys, since no unsynced row remains to retry.
+- *Directory (3.4).* The adapter is `crates/rustpost/src/directory.rs`
+  over `Contacts::keys_for` and `publish_directory_keys`: KEY values given
+  by URI are skipped (never fetched), a missing media type is sniffed (DER
+  certificate or OpenPGP), and publication keeps contacts' limits (4 keys
+  of at most 64 KiB, the default keys first, as rp-crypto orders them).
+  With `[contacts] enabled = false` the binary uses
+  `rp_crypto::directory::Unavailable`: lookups say `contacts: unavailable`
+  and keys stay unsynced for the daily purge (up to 500 accounts a run).
+  Known gap: an account whose last key is removed while publication fails
+  keeps its old directory keys, since no unsynced row remains to retry.
+- *JMAP plumbing.* Package B's `Services` and the contacts design's
+  `Domains` are one struct, `rp_jmap::Domains { calendars, contacts,
+  crypto }`; `Services`, `session_for` and `api_for` remain as aliases.
 - *Admin (6).* `Domain.wkd` and `User.keys` are absent when encryption is
   off. In the `wkd` check, address records count only if every one is among
   the hostname's addresses; a failed A or AAAA lookup makes the record

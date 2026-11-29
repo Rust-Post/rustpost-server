@@ -191,7 +191,7 @@ async fn me(State(app): State<App>, authed: Authed) -> Result<Json<Me>, Problem>
 }
 
 async fn session(State(app): State<App>, authed: Authed) -> Json<Value> {
-    Json(rp_jmap::session_for(&app.mail, app.jmap_services(), &authed.account).await)
+    Json(rp_jmap::session_in(&app.mail, app.domains(), &authed.account).await)
 }
 
 async fn well_known(_authed: Authed) -> Response {
@@ -223,7 +223,7 @@ async fn api(
             )
             .with("limit", "maxSizeRequest".into()),
         })?;
-    rp_jmap::api_for(&app.mail, app.jmap_services(), &authed.account, request)
+    rp_jmap::api_in(&app.mail, app.domains(), &authed.account, request)
         .await
         .map(Json)
         .map_err(|error| Problem::jmap(error.status, error.kind, &error.detail))
@@ -237,14 +237,18 @@ async fn download(
 ) -> Result<Response, Problem> {
     let Path((account_id, blob_id, name)) = path.map_err(|_| Problem::invalid("Invalid path"))?;
     let Query(query) = query.map_err(|_| Problem::invalid("Invalid query"))?;
-    // Only the caller's own account exists for them; others look missing.
-    if account_id != authed.account.id.to_string() {
-        return Err(Problem::not_found());
-    }
-    let blob = rp_jmap::download(&app.mail, &authed.account, &blob_id)
-        .await
-        .map_err(|error| Problem::jmap(error.status, error.kind, &error.detail))?
-        .ok_or_else(Problem::not_found)?;
+    // The caller's own account, and the shared and directory accounts it
+    // can see for contacts blobs; any other looks missing.
+    let blob = rp_jmap::download_in(
+        &app.mail,
+        app.domains(),
+        &authed.account,
+        &account_id,
+        &blob_id,
+    )
+    .await
+    .map_err(|error| Problem::jmap(error.status, error.kind, &error.detail))?
+    .ok_or_else(Problem::not_found)?;
 
     let content_type = query
         .get("type")
@@ -279,7 +283,9 @@ async fn upload(
     mut body: Body,
 ) -> Result<Response, Problem> {
     let Path(account_id) = path.map_err(|_| Problem::invalid("Invalid path"))?;
-    if account_id != authed.account.id.to_string() {
+    // The caller's own account, or one whose address books it may write
+    // (docs/contacts.md 5.8). The upload is always recorded for the caller.
+    if !rp_jmap::may_upload(app.domains(), &authed.account, &account_id).await {
         return Err(Problem::not_found());
     }
     let limit = app.inner.max_upload_size;
@@ -316,9 +322,16 @@ async fn upload(
         writer.write(&data).await.map_err(Problem::server_error)?;
     }
     let (hash, size) = writer.finish().await.map_err(Problem::server_error)?;
-    let answer = rp_jmap::upload(&app.mail, &authed.account, hash, content_type, size)
-        .await
-        .map_err(|error| Problem::jmap(error.status, error.kind, &error.detail))?;
+    let answer = rp_jmap::upload_in(
+        &app.mail,
+        &authed.account,
+        &account_id,
+        hash,
+        content_type,
+        size,
+    )
+    .await
+    .map_err(|error| Problem::jmap(error.status, error.kind, &error.detail))?;
     Ok((StatusCode::CREATED, Json(answer)).into_response())
 }
 

@@ -69,6 +69,7 @@ impl World {
 
     fn services(&self) -> Services<'_> {
         Services {
+            contacts: None,
             calendars: None,
             crypto: Some(&self.crypto),
         }

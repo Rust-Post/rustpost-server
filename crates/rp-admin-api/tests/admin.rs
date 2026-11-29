@@ -137,6 +137,7 @@ async fn env() -> Env {
             password: PASSWORD.into(),
             quota_bytes: None,
             grants,
+            directory: None,
         })
         .await
         .unwrap();
@@ -2003,4 +2004,121 @@ async fn dkim_keys_can_be_forced_active_and_dropped_while_pending() {
     let fresh = fresh.body.as_array().unwrap();
     assert_eq!(fresh.len(), 2);
     assert!(fresh.iter().all(|k| k["state"] == "active"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn directory_fields_are_set_validated_scoped_and_filtered() {
+    let env = env().await;
+    let root = env.login("root").await;
+    let dana = env.login("dana").await;
+    let otto = env.login("otto").await;
+    let ana_id = env.id_of("ana@example.org").await;
+    let ana = format!("/api/admin/users/{ana_id}");
+
+    // Every user shows a directory entry, shown and empty at first.
+    let user = env.get(&ana, &root).await;
+    assert_eq!(
+        user.body["directory"],
+        json!({ "hidden": false, "givenName": null, "surname": null, "title": null,
+                "department": null, "workPhone": null, "mobilePhone": null })
+    );
+
+    // A domain admin fills it in for a user of their domain.
+    let set = env
+        .patch(
+            &ana,
+            json!({ "directory": { "givenName": "Ana", "surname": "García",
+            "title": "Account manager", "department": "Sales", "workPhone": "+34 910 000 000" } }),
+            &dana,
+        )
+        .await;
+    assert_eq!(set.status, StatusCode::OK, "{:?}", set.body);
+    assert_eq!(
+        set.body["directory"],
+        json!({ "hidden": false, "givenName": "Ana", "surname": "García", "title": "Account manager",
+                "department": "Sales", "workPhone": "+34 910 000 000", "mobilePhone": null })
+    );
+    // ... and not for another domain's.
+    let other = env
+        .patch(&ana, json!({ "directory": { "hidden": true } }), &otto)
+        .await;
+    assert_eq!(other.status, StatusCode::FORBIDDEN);
+
+    // Fields left out stay; null and "" clear.
+    let cleared = env
+        .patch(
+            &ana,
+            json!({ "directory": { "hidden": true, "title": null, "department": "" } }),
+            &dana,
+        )
+        .await;
+    assert_eq!(cleared.body["directory"]["hidden"], true);
+    assert_eq!(cleared.body["directory"]["title"], Value::Null);
+    assert_eq!(cleared.body["directory"]["department"], Value::Null);
+    assert_eq!(cleared.body["directory"]["givenName"], "Ana");
+
+    // Validation.
+    let bad = env
+        .patch(
+            &ana,
+            json!({ "directory": { "title": "x".repeat(101), "mobilePhone": "call me" } }),
+            &dana,
+        )
+        .await;
+    assert_eq!(
+        bad.errors(),
+        [
+            pair("directory.title", "value.invalid"),
+            pair("directory.mobilePhone", "phone.invalid")
+        ]
+    );
+    let bad = env
+        .patch(&ana, json!({ "directory": { "hidden": "yes" } }), &dana)
+        .await;
+    assert_eq!(bad.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let bad = env
+        .patch(&ana, json!({ "directory": { "nickname": "x" } }), &dana)
+        .await;
+    assert_eq!(bad.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // The list filters by it.
+    let addresses = |reply: &Reply| -> Vec<String> {
+        reply.body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|u| u["address"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let hidden = env.get("/api/admin/users?directory=hidden", &root).await;
+    assert_eq!(addresses(&hidden), ["ana@example.org"]);
+    assert_eq!(hidden.body["total"], 1);
+    let visible = env.get("/api/admin/users?directory=visible", &dana).await;
+    assert_eq!(
+        addresses(&visible),
+        ["dana@example.org", "root@example.org"]
+    );
+    let wrong = env.get("/api/admin/users?directory=maybe", &root).await;
+    assert_eq!(wrong.errors(), [pair("directory", "value.invalid")]);
+
+    // Created with the fields.
+    let mut body = user_body("nina@example.org");
+    body["directory"] = json!({ "hidden": true, "mobilePhone": "+34 600 000 000" });
+    let created = env.post("/api/admin/users", body, &dana).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+    assert_eq!(created.body["directory"]["hidden"], true);
+    assert_eq!(created.body["directory"]["mobilePhone"], "+34 600 000 000");
+
+    // The OpenAPI document describes it.
+    let doc = env
+        .send("GET", "/api/admin/openapi.json", None, None)
+        .await
+        .body;
+    let schemas = &doc["components"]["schemas"];
+    assert!(schemas["User"]["properties"]["directory"].is_object());
+    assert!(schemas["DirectoryPatch"]["properties"]["workPhone"].is_object());
+    let params = doc["paths"]["/api/admin/users"]["get"]["parameters"]
+        .as_array()
+        .unwrap();
+    assert!(params.iter().any(|p| p["name"] == "directory"));
 }

@@ -297,6 +297,8 @@ impl Modify for Security {
         model::ActivateDkimKey,
         model::User,
         model::UserList,
+        model::UserDirectory,
+        model::DirectoryPatch,
         model::Alias,
         model::AliasList,
         model::CreateDomain,

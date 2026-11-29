@@ -148,6 +148,7 @@ impl Env {
         body: Value,
     ) -> Value {
         let services = Services {
+            contacts: None,
             calendars: None,
             crypto: Some(crypto),
         };

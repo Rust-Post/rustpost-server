@@ -16,6 +16,7 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 
 mod antispam_ops;
 mod calendar;
+mod contacts;
 mod crypto;
 mod ops;
 mod sieve;

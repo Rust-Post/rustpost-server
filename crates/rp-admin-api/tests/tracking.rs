@@ -46,6 +46,7 @@ async fn env() -> Env {
             password: PASSWORD.into(),
             quota_bytes: None,
             grants,
+            directory: None,
         })
         .await
         .unwrap();

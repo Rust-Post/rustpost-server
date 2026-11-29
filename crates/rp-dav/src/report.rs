@@ -321,7 +321,10 @@ impl Ctx<'_> {
         expand: Option<(i64, i64)>,
     ) -> String {
         let href = format!("{}{}", cal.href, path::encode(&object.meta.resource_name));
-        let zone = self.calendars.floating_zone(&cal.view);
+        let zone = self
+            .calendars
+            .map(|c| c.floating_zone(&cal.view))
+            .unwrap_or(rp_ical::TimeZone::UTC);
         let text = calendar_data(&object, expand, &zone);
         let mut resource = object_resource(cal, object);
         if let Resource::Object { text: t, .. } = &mut resource {
@@ -345,13 +348,13 @@ impl Ctx<'_> {
         let (owner, id) = (cal.view.owner, cal.view.id);
         let objects: Vec<StoredObject> = match query.range {
             Some((from, to)) => self
-                .calendars
+                .cals()?
                 .in_range(&self.actor, owner, id, from, to)
                 .await
                 .map_err(|e| self.fail(e))?,
             None => {
                 let names: Vec<String> = self
-                    .calendars
+                    .cals()?
                     .list(&self.actor, owner, id)
                     .await
                     .map_err(|e| self.fail(e))?
@@ -361,7 +364,7 @@ impl Ctx<'_> {
                 let mut all = Vec::new();
                 for chunk in names.chunks(500) {
                     all.extend(
-                        self.calendars
+                        self.cals()?
                             .objects_by_names(&self.actor, owner, id, chunk)
                             .await
                             .map_err(|e| self.fail(e))?,
@@ -370,7 +373,7 @@ impl Ctx<'_> {
                 all
             }
         };
-        let zone = self.calendars.floating_zone(&cal.view);
+        let zone = self.cals()?.floating_zone(&cal.view);
         let mut responses = Vec::new();
         for object in objects {
             let matches = match query.event {
@@ -415,7 +418,7 @@ impl Ctx<'_> {
                 Some(Path::Object(account, collection, name)) => {
                     match self.calendar(account, &collection).await? {
                         Some(cal) => match self
-                            .calendars
+                            .cals()?
                             .object_by_name(&self.actor, cal.view.owner, cal.view.id, &name)
                             .await
                         {
@@ -469,7 +472,7 @@ impl Ctx<'_> {
             .unwrap_or(MAX_SYNC_PAGE)
             .clamp(1, MAX_SYNC_PAGE);
         let page = match self
-            .calendars
+            .cals()?
             .changes(&self.actor, cal.view.owner, cal.view.id, since, limit)
             .await
         {
@@ -491,7 +494,7 @@ impl Ctx<'_> {
             let mut objects = Vec::new();
             for chunk in names.chunks(500) {
                 objects.extend(
-                    self.calendars
+                    self.cals()?
                         .objects_by_names(&self.actor, cal.view.owner, cal.view.id, chunk)
                         .await
                         .map_err(|e| self.fail(e))?,
@@ -536,7 +539,7 @@ impl Ctx<'_> {
             .ok_or_else(DavError::bad_request)?;
         let (from, to) = time_range(range)?;
         let periods = match self
-            .calendars
+            .cals()?
             .calendar_free_busy(&self.actor, cal.view.owner, cal.view.id, from, to)
             .await
         {
@@ -624,7 +627,7 @@ impl Ctx<'_> {
                 .or_else(|| raw.strip_prefix("MAILTO:"))
                 .unwrap_or(raw);
             let found = self
-                .calendars
+                .cals()?
                 .search_principals(&self.actor, text, MAX_PRINCIPALS)
                 .await
                 .map_err(|e| self.fail(e))?;
@@ -706,7 +709,7 @@ impl Ctx<'_> {
             .next()
             .ok_or_else(invalid)?;
         let addresses = self
-            .calendars
+            .cals()?
             .addresses(self.me.id)
             .await
             .map_err(|e| self.fail(e))?;
@@ -732,7 +735,7 @@ impl Ctx<'_> {
             let address = value::cal_address(&recipient);
             let busy = match &address {
                 Some(address) => match self
-                    .calendars
+                    .cals()?
                     .free_busy(&self.actor, address, from, to, None)
                     .await
                 {

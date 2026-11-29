@@ -3077,6 +3077,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "rp-contacts"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "rp-blob",
+ "rp-bus",
+ "rp-core",
+ "rp-mail",
+ "rp-store",
+ "rp-store-postgres",
+ "rp-vcard",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "rp-core"
 version = "0.1.0"
 dependencies = [
@@ -3130,12 +3150,15 @@ dependencies = [
  "http-body-util",
  "percent-encoding",
  "rp-blob",
+ "rp-bus",
  "rp-calendar",
+ "rp-contacts",
  "rp-core",
  "rp-ical",
  "rp-mail",
  "rp-store",
  "rp-store-postgres",
+ "rp-vcard",
  "tempfile",
  "tokio",
  "tower",
@@ -3158,7 +3181,9 @@ dependencies = [
  "rcgen",
  "rp-admin-api",
  "rp-blob",
+ "rp-bus",
  "rp-calendar",
+ "rp-contacts",
  "rp-core",
  "rp-crypto",
  "rp-dav",
@@ -3167,6 +3192,7 @@ dependencies = [
  "rp-net",
  "rp-store",
  "rp-store-postgres",
+ "rp-vcard",
  "rustls",
  "rustls-pki-types",
  "serde",
@@ -3236,7 +3262,9 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "rp-blob",
+ "rp-bus",
  "rp-calendar",
+ "rp-contacts",
  "rp-core",
  "rp-crypto",
  "rp-ical",
@@ -3246,6 +3274,7 @@ dependencies = [
  "rp-sieve",
  "rp-store",
  "rp-store-postgres",
+ "rp-vcard",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
@@ -3259,6 +3288,7 @@ dependencies = [
 name = "rp-mail"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "base64 0.22.1",
  "getrandom 0.4.3",
  "jiff",
@@ -3433,6 +3463,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rp-vcard"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "unicode-normalization",
+]
+
+[[package]]
 name = "rrule"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3537,11 +3575,14 @@ name = "rustpost"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "clap",
  "rp-admin-api",
  "rp-antispam",
  "rp-blob",
+ "rp-bus",
  "rp-calendar",
+ "rp-contacts",
  "rp-core",
  "rp-crypto",
  "rp-http",

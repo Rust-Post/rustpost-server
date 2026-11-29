@@ -16,6 +16,7 @@ rp-blob = { path = "crates/rp-blob" }
 rp-bus = { path = "crates/rp-bus" }
 rp-calendar = { path = "crates/rp-calendar" }
 rp-crypto = { path = "crates/rp-crypto" }
+rp-contacts = { path = "crates/rp-contacts" }
 rp-core = { path = "crates/rp-core" }
 rp-http = { path = "crates/rp-http" }
 rp-ical = { path = "crates/rp-ical" }
@@ -35,6 +36,7 @@ rp-smtp = { path = "crates/rp-smtp" }
 rp-smtp-wire = { path = "crates/rp-smtp-wire" }
 rp-store = { path = "crates/rp-store" }
 rp-store-postgres = { path = "crates/rp-store-postgres" }
+rp-vcard = { path = "crates/rp-vcard" }
 
 anyhow = "1"
 argon2 = "0.6"

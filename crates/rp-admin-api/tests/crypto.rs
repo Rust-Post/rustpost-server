@@ -81,6 +81,7 @@ async fn env_with(tls_names: Vec<String>) -> Env {
             password: PASSWORD.into(),
             quota_bytes: None,
             grants,
+            directory: Default::default(),
         })
         .await
         .unwrap();

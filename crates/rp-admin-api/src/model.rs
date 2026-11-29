@@ -2,7 +2,7 @@
 
 use crate::extract::double_option;
 use rp_mail::DkimKeyInfo;
-use rp_mail::admin::{AccountInfo, AliasInfo, DomainInfo, Grant};
+use rp_mail::admin::{AccountInfo, AliasInfo, DirectoryFields, DirectoryUpdate, DomainInfo, Grant};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -203,7 +203,10 @@ impl DkimKey {
     "displayName": "Ana", "disabled": false, "quotaBytes": null,
     "usedBytes": 1048576, "aliases": ["sales@example.org"],
     "grants": [{"role": "domain_admin", "scope": "example.org"}],
-    "createdAt": "2026-11-27T10:00:00Z", "lastLoginAt": null
+    "createdAt": "2026-11-27T10:00:00Z", "lastLoginAt": null,
+    "directory": {"hidden": false, "givenName": "Ana", "surname": "García",
+                  "title": "Account manager", "department": "Sales",
+                  "workPhone": "+34 910 000 000", "mobilePhone": null}
 }))]
 pub struct User {
     pub id: String,
@@ -225,6 +228,87 @@ pub struct User {
     /// encryption off.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub keys: Option<crate::crypto::UserKeys>,
+    /// What the global address list shows about the user besides the name
+    /// and addresses (docs/contacts.md section 6).
+    pub directory: UserDirectory,
+}
+
+/// A user's entry in the global address list.
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct UserDirectory {
+    /// Hidden users still sign in and receive mail; other users cannot find
+    /// them in the directory.
+    pub hidden: bool,
+    #[schema(required = true)]
+    pub given_name: Option<String>,
+    #[schema(required = true)]
+    pub surname: Option<String>,
+    #[schema(required = true)]
+    pub title: Option<String>,
+    #[schema(required = true)]
+    pub department: Option<String>,
+    #[schema(required = true)]
+    pub work_phone: Option<String>,
+    #[schema(required = true)]
+    pub mobile_phone: Option<String>,
+}
+
+impl From<DirectoryFields> for UserDirectory {
+    fn from(fields: DirectoryFields) -> Self {
+        Self {
+            hidden: fields.hidden,
+            given_name: fields.given_name,
+            surname: fields.surname,
+            title: fields.title,
+            department: fields.department,
+            work_phone: fields.work_phone,
+            mobile_phone: fields.mobile_phone,
+        }
+    }
+}
+
+/// A change to a user's directory entry. Fields left out keep their value;
+/// `null` or `""` clears a text field. Text fields are at most 100
+/// characters (`value.invalid`), phones at most 40 of digits, spaces and
+/// `+()-./` (`phone.invalid`).
+#[derive(Debug, Default, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DirectoryPatch {
+    #[serde(default)]
+    pub hidden: Option<bool>,
+    #[serde(default, deserialize_with = "double_option")]
+    #[schema(value_type = Option<String>)]
+    pub given_name: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    #[schema(value_type = Option<String>)]
+    pub surname: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    #[schema(value_type = Option<String>)]
+    pub title: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    #[schema(value_type = Option<String>)]
+    pub department: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    #[schema(value_type = Option<String>)]
+    pub work_phone: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    #[schema(value_type = Option<String>)]
+    pub mobile_phone: Option<Option<String>>,
+}
+
+impl From<DirectoryPatch> for DirectoryUpdate {
+    fn from(patch: DirectoryPatch) -> Self {
+        Self {
+            hidden: patch.hidden,
+            given_name: patch.given_name,
+            surname: patch.surname,
+            title: patch.title,
+            department: patch.department,
+            work_phone: patch.work_phone,
+            mobile_phone: patch.mobile_phone,
+        }
+    }
 }
 
 impl From<AccountInfo> for User {
@@ -241,6 +325,7 @@ impl From<AccountInfo> for User {
             created_at: timestamp(info.created_at),
             last_login_at: info.last_login_at.map(timestamp),
             keys: None,
+            directory: info.directory.into(),
         }
     }
 }
@@ -304,6 +389,9 @@ pub struct CreateUser {
     /// Only a server_admin may set grants.
     #[serde(default)]
     pub grants: Option<Vec<GrantDto>>,
+    /// The user's directory entry; absent fields start empty, shown.
+    #[serde(default)]
+    pub directory: Option<DirectoryPatch>,
 }
 
 /// Fields left out keep their value.
@@ -326,6 +414,10 @@ pub struct UpdateUser {
     /// Replaces every grant. Only a server_admin may change grants.
     #[serde(default)]
     pub grants: Option<Vec<GrantDto>>,
+    /// Changes the user's directory entry; takes effect at once for every
+    /// user of the organization.
+    #[serde(default)]
+    pub directory: Option<DirectoryPatch>,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]

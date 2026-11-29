@@ -7,6 +7,8 @@
 //! The browser never holds a token it can read. Sessions are server-side
 //! rows keyed by the hash of an HttpOnly cookie (docs/web-api.md).
 
+#[cfg(test)]
+mod contacts_tests;
 mod dav;
 #[cfg(test)]
 mod dav_tests;
@@ -77,7 +79,7 @@ pub struct Config {
     /// The buffer behind the admin console's log page, filled by the
     /// process's log layer. `None` leaves the page empty.
     pub admin_logs: Option<rp_admin_api::LogBuffer>,
-    /// Calendars. `None` (calendars disabled): `/dav/` answers 404.
+    /// Calendars. `None` (calendars disabled): CalDAV paths answer 404.
     pub calendars: Option<rp_calendar::Calendars>,
     /// OpenPGP and S/MIME (docs/crypto.md). `None` (`[crypto] enabled =
     /// false`): the session has no crypto capability and its methods are
@@ -88,6 +90,8 @@ pub struct Config {
     pub tls_names: Vec<String>,
     /// WKD requests per minute per client network (docs/crypto.md 2.4).
     pub wkd_per_minute: u32,
+    /// Contacts. `None` (contacts disabled): CardDAV paths answer 404.
+    pub contacts: Option<rp_contacts::Contacts>,
     /// This node's ManageSieve listen address, for the admin console.
     pub managesieve_listen: Option<String>,
 }
@@ -113,6 +117,7 @@ impl Config {
             crypto: None,
             tls_names: Vec::new(),
             wkd_per_minute: 120,
+            contacts: None,
             managesieve_listen: None,
         }
     }
@@ -147,7 +152,8 @@ pub(crate) struct Inner {
     pub max_request_size: usize,
     pub max_upload_size: u64,
     pub limiter: Arc<dyn LoginLimiter>,
-    /// CalDAV; its `calendars()` is the calendar domain.
+    /// CalDAV and CardDAV; its `calendars()` and `contacts()` are the
+    /// domains, when enabled.
     pub dav: Option<rp_dav::Dav>,
     pub dav_auth: dav::AuthCache,
     pub crypto: Option<rp_crypto::Crypto>,
@@ -181,7 +187,8 @@ impl App {
                 max_request_size: config.max_request_size,
                 max_upload_size: config.max_upload_size,
                 limiter: config.limiter.clone(),
-                dav: config.calendars.clone().map(rp_dav::Dav::new),
+                dav: (config.calendars.is_some() || config.contacts.is_some())
+                    .then(|| rp_dav::Dav::new(config.calendars.clone(), config.contacts.clone())),
                 dav_auth: dav::AuthCache::new(),
                 crypto: config.crypto.clone(),
                 wkd_limiter: rp_mail::MemoryRateLimiter::new(
@@ -194,13 +201,19 @@ impl App {
 
     /// The calendar domain, when calendars are enabled.
     pub fn calendars(&self) -> Option<&rp_calendar::Calendars> {
-        self.inner.dav.as_ref().map(rp_dav::Dav::calendars)
+        self.inner.dav.as_ref().and_then(rp_dav::Dav::calendars)
     }
 
-    /// The domains besides mail that the JMAP API reaches.
-    pub fn jmap_services(&self) -> rp_jmap::Services<'_> {
-        rp_jmap::Services {
+    /// The contacts domain, when contacts are enabled.
+    pub fn contacts(&self) -> Option<&rp_contacts::Contacts> {
+        self.inner.dav.as_ref().and_then(rp_dav::Dav::contacts)
+    }
+
+    /// The optional domains, for JMAP.
+    pub fn domains(&self) -> rp_jmap::Domains<'_> {
+        rp_jmap::Domains {
             calendars: self.calendars(),
+            contacts: self.contacts(),
             crypto: self
                 .inner
                 .crypto

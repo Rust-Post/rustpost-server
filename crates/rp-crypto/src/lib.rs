@@ -715,7 +715,9 @@ impl Crypto {
         let now = unix_now();
         for _ in 0..3 {
             let state = self.store.crypto_state(account.id, KIND_CRYPTO_KEY).await?;
-            let keys = self.keys(account).await?;
+            let mut keys = self.keys(account).await?;
+            // Defaults first, then the newest: a directory may keep only a few.
+            keys.sort_by_key(|k| (!k.is_default, std::cmp::Reverse(k.info.created_at)));
             let login = rp_core::normalize_address(&account.login);
             let mut published = Vec::new();
             for key in keys
