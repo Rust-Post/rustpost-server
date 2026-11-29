@@ -9,7 +9,8 @@ pub mod invite;
 pub mod itip;
 mod message;
 mod planner;
-pub mod trust;
+/// Moved to `rp_mailauth::trust` (docs/crypto.md 3.3); re-exported here.
+pub use rp_mailauth::trust;
 pub mod wording;
 mod worker;
 

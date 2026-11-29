@@ -110,8 +110,9 @@ pub async fn list_domains(
 ) -> Result<Json<DomainList>> {
     authz.require_server_admin()?;
     let page = admin.mail.domains(params.query()?).await?;
+    let items = page.items.into_iter().map(Domain::from).collect();
     Ok(Json(DomainList {
-        items: page.items.into_iter().map(Domain::from).collect(),
+        items: admin.with_wkd(items).await?,
         next_cursor: cursor(page.next),
         total: page.total,
     }))
@@ -139,7 +140,7 @@ pub async fn create_domain(
 ) -> Result<Response> {
     authz.require_server_admin()?;
     let info = admin.mail.create_domain(&body.name).await?;
-    Ok(created(Domain::from(info)))
+    Ok(created(admin.with_wkd_one(Domain::from(info)).await?))
 }
 
 /// One domain with its counts (server_admin).
@@ -167,7 +168,7 @@ pub async fn get_domain(
         .domain(&name)
         .await?
         .ok_or_else(ApiError::not_found)?;
-    Ok(Json(info.into()))
+    Ok(Json(admin.with_wkd_one(info.into()).await?))
 }
 
 /// Deletes an empty domain (server_admin). Domain admin grants for it go
@@ -232,6 +233,12 @@ async fn dns_records(admin: &Admin, name: &str) -> Result<Vec<DnsRecord>> {
         .await?
         .ok_or_else(ApiError::not_found)?;
     let mut records = dns::records(&info.name, &admin.hostname);
+    // docs/crypto.md 6.2: after the SRV records, before DKIM.
+    if let Some(crypto) = &admin.crypto
+        && crypto.domain_wkd(&info.name).await.ok().flatten() == Some(true)
+    {
+        records.push(dns::wkd_record(&info.name, &admin.hostname));
+    }
     let keys = admin.mail.dkim_key_list(&info.name).await?;
     records.extend(dns::dkim_records(&info.name, &keys));
     Ok(records)
@@ -269,7 +276,7 @@ pub async fn domain_dns_check(
     authz.require_domain(&name)?;
     let wanted = dns_records(&admin, &name).await?;
     let (records, server): (Vec<DnsRecordCheck>, Vec<DnsRecordCheck>) =
-        check::run(&admin.resolver, &admin.hostname, wanted).await;
+        check::run(&admin.resolver, &admin.hostname, wanted, admin.tls_names()).await;
     Ok(Json(DnsCheck {
         checked_at: timestamp(unix_now()),
         records,
@@ -460,8 +467,9 @@ pub async fn list_users(
     let (domain, mut query) = params.split()?;
     query.domains = authz.list_domains(domain)?;
     let page = admin.mail.users(query).await?;
+    let items = page.items.into_iter().map(User::from).collect();
     Ok(Json(UserList {
-        items: page.items.into_iter().map(User::from).collect(),
+        items: admin.with_keys(items).await?,
         next_cursor: cursor(page.next),
         total: page.total,
     }))
@@ -507,7 +515,7 @@ pub async fn create_user(
             directory: body.directory.map(Into::into),
         })
         .await?;
-    Ok(created(User::from(info)))
+    Ok(created(admin.with_keys_one(User::from(info)).await?))
 }
 
 /// One user.
@@ -529,7 +537,8 @@ pub async fn get_user(
     authz: Authz,
     Path(id): Path<String>,
 ) -> Result<Json<User>> {
-    Ok(Json(user_for(&admin, &authz, &id).await?.into()))
+    let user = User::from(user_for(&admin, &authz, &id).await?);
+    Ok(Json(admin.with_keys_one(user).await?))
 }
 
 /// Changes a user. Only a server_admin may change grants, and nobody can
@@ -597,7 +606,7 @@ pub async fn update_user(
             },
         )
         .await?;
-    Ok(Json(info.into()))
+    Ok(Json(admin.with_keys_one(User::from(info)).await?))
 }
 
 /// Deletes a user with their aliases, mail and sessions.

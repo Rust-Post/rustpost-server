@@ -42,6 +42,44 @@ pub struct Config {
     /// ManageSieve (docs/sieve.md section 4.1). Absent: no listener.
     #[serde(default)]
     pub managesieve: ManageSieveConfig,
+    /// OpenPGP and S/MIME (docs/crypto.md). Absent means on.
+    #[serde(default)]
+    pub crypto: CryptoConfig,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CryptoConfig {
+    #[serde(default = "enabled")]
+    pub enabled: bool,
+    /// Key lookups may reach loopback and private addresses, and any port
+    /// given by `fetch_port`. Tests only: it opens the server to SSRF.
+    #[serde(default)]
+    pub allow_private_fetch: bool,
+    /// PEM files with extra roots for key lookups (closed networks, tests),
+    /// besides the built-in web roots.
+    #[serde(default)]
+    pub fetch_roots: Vec<PathBuf>,
+    /// Name servers for key lookups (`ip:port`), instead of the system's.
+    #[serde(default)]
+    pub nameservers: Vec<String>,
+    /// Tests only: key lookups connect to this port instead of 443 and 80.
+    pub fetch_port: Option<u16>,
+    /// The key server; tests point it at a fake.
+    pub keyserver: Option<String>,
+}
+
+impl Default for CryptoConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            allow_private_fetch: false,
+            fetch_roots: Vec::new(),
+            nameservers: Vec::new(),
+            fetch_port: None,
+            keyserver: None,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -687,6 +725,28 @@ mod tests {
         assert!(!config.calendar.enabled);
         assert_eq!(config.calendar.default_time_zone, "Europe/Madrid");
         let text = format!("{without}[calendar]\nzone = \"x\"\n");
+        assert!(toml::from_str::<Config>(&text).is_err());
+    }
+
+    #[test]
+    fn crypto_section() {
+        for text in [SAMPLE, DOCKER] {
+            let config: Config = toml::from_str(text).unwrap();
+            assert!(config.crypto.enabled);
+            assert!(!config.crypto.allow_private_fetch);
+        }
+        let without = SAMPLE.split("[crypto]").next().unwrap();
+        assert_ne!(without, SAMPLE, "the example shows the section");
+        let config: Config = toml::from_str(without).unwrap();
+        assert!(config.crypto.enabled, "on when the section is absent");
+        let text = format!(
+            "{without}[crypto]\nenabled = false\nallow_private_fetch = true\n\
+             nameservers = [\"127.0.0.1:53\"]\nfetch_port = 8443\n"
+        );
+        let config: Config = toml::from_str(&text).unwrap();
+        assert!(!config.crypto.enabled && config.crypto.allow_private_fetch);
+        assert_eq!(config.crypto.fetch_port, Some(8443));
+        let text = format!("{without}[crypto]\nwkd = true\n");
         assert!(toml::from_str::<Config>(&text).is_err());
     }
 

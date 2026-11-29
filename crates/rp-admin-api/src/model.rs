@@ -75,6 +75,10 @@ pub struct Domain {
     pub users: u64,
     pub aliases: u64,
     pub created_at: String,
+    /// Users' OpenPGP keys are published through WKD (docs/crypto.md 6.1).
+    /// Absent when the server has encryption off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wkd: Option<bool>,
 }
 
 impl From<DomainInfo> for Domain {
@@ -84,6 +88,7 @@ impl From<DomainInfo> for Domain {
             users: info.users,
             aliases: info.aliases,
             created_at: timestamp(info.created_at),
+            wkd: None,
         }
     }
 }
@@ -104,7 +109,7 @@ pub struct DnsRecord {
     /// In zone-file syntax: for MX the preference and host, for SRV the
     /// priority, weight, port and target.
     pub value: String,
-    /// `mx`, `spf`, `dmarc`, `dkim`, `autoconfig` or `srv`; in a check's
+    /// `mx`, `spf`, `dmarc`, `dkim`, `autoconfig`, `srv` or `wkd`; in a check's
     /// `server` list `host` or `ptr`.
     pub purpose: &'static str,
     /// Mail does not work as it should without it.
@@ -134,6 +139,7 @@ pub struct DnsRecordCheck {
     /// `spf.multiple`, `spf.not_authorized`, `spf.soft_fail`, `spf.neutral`,
     /// `spf.pass_all`, `spf.unverified_include`, `dmarc.policy_none`,
     /// `dmarc.no_reports`, `dmarc.multiple`, `dmarc.invalid`,
+    /// `wkd.no_certificate`, `wkd.other_host`,
     /// `dkim.other_key`, `dkim.revoked`, `ptr.other_name`, `dns.timeout` or
     /// `dns.failed`.
     #[schema(required = true)]
@@ -218,6 +224,10 @@ pub struct User {
     /// `null` until the first successful login (web, IMAP or submission).
     #[schema(required = true)]
     pub last_login_at: Option<String>,
+    /// Encryption key counts, read-only. Absent when the server has
+    /// encryption off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keys: Option<crate::crypto::UserKeys>,
     /// What the global address list shows about the user besides the name
     /// and addresses (docs/contacts.md section 6).
     pub directory: UserDirectory,
@@ -314,6 +324,7 @@ impl From<AccountInfo> for User {
             grants: info.grants.iter().map(GrantDto::from).collect(),
             created_at: timestamp(info.created_at),
             last_login_at: info.last_login_at.map(timestamp),
+            keys: None,
             directory: info.directory.into(),
         }
     }

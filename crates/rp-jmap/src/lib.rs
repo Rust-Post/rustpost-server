@@ -17,6 +17,10 @@ mod contact_group;
 mod contact_import;
 mod contact_index;
 mod contact_key;
+mod crypto_api;
+mod crypto_key;
+mod crypto_settings;
+mod crypto_trust;
 mod directory;
 mod email;
 mod freebusy;
@@ -26,8 +30,11 @@ mod import;
 mod invite;
 mod jscalendar;
 mod jscontact;
+mod key_lookup;
 mod mailbox;
 mod participant_identity;
+mod peer_key;
+mod pki;
 mod principal;
 mod recipient;
 mod request;
@@ -42,7 +49,11 @@ use rp_core::BlobHash;
 use rp_mail::{Account, Mail, MailError};
 use serde_json::{Map, Value, json};
 
+pub use crypto_api::CryptoApi;
 pub use email::MAX_QUERY_LIMIT;
+
+/// Package B's name for [`Domains`].
+pub type Services<'a> = Domains<'a>;
 
 pub const CORE: &str = "urn:ietf:params:jmap:core";
 pub const MAIL: &str = "urn:ietf:params:jmap:mail";
@@ -66,6 +77,9 @@ pub const PRINCIPALS_OWNER: &str = "urn:ietf:params:jmap:principals:owner";
 pub struct Domains<'a> {
     pub calendars: Option<&'a Calendars>,
     pub contacts: Option<&'a rp_contacts::Contacts>,
+    /// OpenPGP and S/MIME (docs/crypto.md section 5); `None` when
+    /// `[crypto] enabled = false`.
+    pub crypto: Option<&'a dyn CryptoApi>,
 }
 /// RustPost's OpenPGP and S/MIME methods (docs/crypto.md section 5).
 pub const RUSTPOST_CRYPTO: &str = "https://rustpost.org/ns/jmap/crypto";
@@ -209,13 +223,48 @@ pub async fn session_with(mail: &Mail, calendars: Option<&Calendars>, account: &
     let domains = Domains {
         calendars,
         contacts: None,
+        crypto: None,
     };
     session_in(mail, domains, account).await
+}
+
+/// The crypto capability of the user's own account (docs/crypto.md 5.1).
+async fn crypto_capability(crypto: &dyn CryptoApi, account: &Account) -> Value {
+    let policy = match crypto.policy().await {
+        Ok(policy) => Some(policy),
+        Err(error) => {
+            tracing::error!(%error, "reading the crypto policy for the session failed");
+            None
+        }
+    };
+    let may = |f: fn(&crypto_api::Policy) -> bool| policy.as_ref().is_some_and(f);
+    let wkd_domains = crypto.wkd_domains(account).await.unwrap_or_else(|error| {
+        tracing::error!(%error, "reading the WKD domains for the session failed");
+        Vec::new()
+    });
+    json!({
+        "openpgp": true,
+        "smime": true,
+        "mayEscrow": may(|p| p.allow_escrow),
+        "mayLookupExternal": may(|p| p.allow_external_lookup),
+        "mayUseKeyserver": may(|p| p.allow_external_lookup && p.allow_keyserver),
+        "wkdDomains": wkd_domains,
+        "maxKeys": crypto_key::MAX_KEYS,
+        "maxKeySize": crypto_key::MAX_KEY_SIZE,
+        "maxPeerKeys": crypto_key::MAX_PEER_KEYS,
+        "maxLookupAddresses": crypto_key::MAX_LOOKUP_ADDRESSES,
+    })
 }
 
 /// The contacts capability of one account (section 5.1).
 fn contacts_capability(may_create: bool) -> Value {
     json!({ "maxAddressBooksPerCard": 1, "mayCreateAddressBook": may_create })
+}
+
+/// The JMAP Session resource with every enabled domain's capabilities
+/// (the name package B's callers use).
+pub async fn session_for(mail: &Mail, services: Services<'_>, account: &Account) -> Value {
+    session_in(mail, services, account).await
 }
 
 /// The JMAP Session resource with whatever `domains` are enabled.
@@ -267,6 +316,12 @@ pub async fn session_in(mail: &Mail, domains: Domains<'_>, account: &Account) ->
         "eventSourceUrl": "/jmap/eventsource?types={types}&closeafter={closeafter}&ping={ping}",
         "state": session_state(mail, domains, account).await,
     });
+    if let Some(crypto) = domains.crypto {
+        session["capabilities"][RUSTPOST_CRYPTO] = json!({});
+        session["accounts"][&id]["accountCapabilities"][RUSTPOST_CRYPTO] =
+            crypto_capability(crypto, account).await;
+        session["primaryAccounts"][RUSTPOST_CRYPTO] = json!(&id);
+    }
     add_sieve_capabilities(mail, account, &mut session).await;
     if domains.calendars.is_none() && domains.contacts.is_none() {
         return session;
@@ -447,8 +502,19 @@ pub async fn api_with(
     let domains = Domains {
         calendars,
         contacts: None,
+        crypto: None,
     };
     api_in(mail, domains, account, request).await
+}
+
+/// Handles one JMAP API request body (the name package B's callers use).
+pub async fn api_for(
+    mail: &Mail,
+    services: Services<'_>,
+    account: &Account,
+    request: Value,
+) -> Result<Value, RequestError> {
+    api_in(mail, services, account, request).await
 }
 
 /// Handles one JMAP API request body with whatever `domains` are enabled.
@@ -484,6 +550,7 @@ pub async fn api_in(
         using: request.using,
         account,
         calendars,
+        crypto: domains.crypto,
         shared,
         contacts: domains.contacts,
         book_sharers,
@@ -559,6 +626,9 @@ async fn dispatch(
         };
     }
     if let Some(answer) = dispatch_calendar(ctx, using, name, &args).await {
+        return one(answer);
+    }
+    if let Some(answer) = dispatch_crypto(ctx, using, name, &args).await {
         return one(answer);
     }
     if let Some(answer) = dispatch_contacts(ctx, using, name, &args).await {
@@ -638,6 +708,43 @@ async fn dispatch_calendar(
         "FreeBusy/get" => freebusy::get(ctx, args).await,
         "CalendarInvite/get" => invite::get(ctx, args).await,
         "CalendarInvite/act" => invite::act(ctx, args).await,
+        _ => Err(unknown_method(name)),
+    })
+}
+
+/// The crypto methods (docs/crypto.md section 5), or `None` for any other
+/// method.
+async fn dispatch_crypto(
+    ctx: &Ctx<'_>,
+    using: Using,
+    name: &str,
+    args: &Args,
+) -> Option<MethodResult> {
+    let family = matches!(
+        name.split('/').next().unwrap_or(""),
+        "CryptoKey" | "PeerKey" | "KeyLookup" | "CryptoSettings" | "CryptoPki" | "CryptoTrust"
+    );
+    if !family {
+        return None;
+    }
+    if !using.crypto || ctx.crypto.is_none() {
+        return Some(Err(unknown_method(name)));
+    }
+    Some(match name {
+        "CryptoKey/get" => crypto_key::get(ctx, args).await,
+        "CryptoKey/set" => crypto_key::set(ctx, args).await,
+        "PeerKey/get" => peer_key::get(ctx, args).await,
+        "PeerKey/query" => peer_key::query(ctx, args).await,
+        "PeerKey/set" => peer_key::set(ctx, args).await,
+        "KeyLookup/get" => key_lookup::get(ctx, args).await,
+        "CryptoSettings/get" => crypto_settings::get(ctx, args).await,
+        "CryptoSettings/set" => crypto_settings::set(ctx, args).await,
+        "CryptoPki/fetch" => pki::fetch(ctx, args).await,
+        "CryptoTrust/get" => crypto_trust::get(ctx, args).await,
+        "CryptoKey/changes"
+        | "PeerKey/changes"
+        | "PeerKey/queryChanges"
+        | "CryptoSettings/changes" => cannot_calculate(ctx, args),
         _ => Err(unknown_method(name)),
     })
 }
@@ -920,6 +1027,12 @@ mod calendar_tests;
 mod compose_tests;
 #[cfg(test)]
 mod contacts_tests;
+#[cfg(test)]
+mod crypto_double;
+#[cfg(test)]
+mod crypto_real_tests;
+#[cfg(test)]
+mod crypto_tests;
 #[cfg(test)]
 mod import_tests;
 #[cfg(test)]

@@ -7,17 +7,20 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+async-trait.workspace = true
 base64.workspace = true
 rp-calendar.workspace = true
 rp-contacts.workspace = true
 rp-ical.workspace = true
 rp-core.workspace = true
+rp-crypto.workspace = true
 rp-mail.workspace = true
 rp-mime.workspace = true
 rp-vcard.workspace = true
 rp-sieve.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+thiserror.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 

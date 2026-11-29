@@ -15,6 +15,7 @@ rp-antispam = { path = "crates/rp-antispam" }
 rp-blob = { path = "crates/rp-blob" }
 rp-bus = { path = "crates/rp-bus" }
 rp-calendar = { path = "crates/rp-calendar" }
+rp-crypto = { path = "crates/rp-crypto" }
 rp-contacts = { path = "crates/rp-contacts" }
 rp-core = { path = "crates/rp-core" }
 rp-http = { path = "crates/rp-http" }
@@ -43,12 +44,15 @@ async-trait = "0.1"
 aws-lc-rs = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "http2", "json", "query"] }
 clap = { version = "4", features = ["derive", "env"] }
+der = { version = "0.8", features = ["alloc", "oid", "pem", "std"] }
 getrandom = "0.4"
 hickory-resolver = { version = "0.26", default-features = false, features = ["system-config", "tokio"] }
 http-body-util = "0.1"
-hyper = { version = "1", features = ["http1", "http2", "server"] }
+hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
 hyper-util = { version = "0.1", features = ["server-auto", "service", "tokio"] }
 percent-encoding = "2"
+# Keys hold no compressed data: bzip2 (and its non-SPDX licence) stays out.
+pgp = { version = "0.21", default-features = false }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 imap-codec = { version = "=2.0.0-alpha.10", features = ["starttls", "ext_id", "ext_namespace"] }
 mail-auth = { version = "0.16", default-features = false, features = ["arc", "aws-lc-rs"] }
@@ -59,6 +63,7 @@ rustls-pki-types = { version = "1", features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_path_to_error = "0.1"
+sha1 = "0.11"
 sha2 = "0.10"
 smtp-proto = "=0.2.5"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "macros", "migrate"] }
@@ -74,6 +79,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 utoipa = { version = "5", features = ["preserve_order", "preserve_path_order"] }
 uuid = { version = "1", features = ["v7", "serde"] }
 webpki-roots = "1"
+x509-cert = { version = "0.3", features = ["pem", "std"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

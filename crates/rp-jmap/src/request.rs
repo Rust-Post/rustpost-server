@@ -185,6 +185,8 @@ pub(crate) struct Ctx<'a> {
     pub account: &'a Account,
     /// The calendar domain, when calendars are enabled.
     pub calendars: Option<&'a rp_calendar::Calendars>,
+    /// The crypto domain, when encryption is enabled.
+    pub crypto: Option<&'a dyn crate::CryptoApi>,
     /// Accounts that share calendars with this user: they answer only the
     /// calendar methods (docs/calendar.md section 5.1).
     pub shared: Vec<Account>,
@@ -319,6 +321,17 @@ impl Ctx<'_> {
         rp_calendar::Actor {
             account: self.account,
         }
+    }
+
+    pub fn crypto(&self) -> &dyn crate::CryptoApi {
+        // Crypto methods are only dispatched when the domain exists.
+        self.crypto.expect("crypto methods need the crypto domain")
+    }
+
+    /// Whether the crypto capability applies to this request: declared in
+    /// `using` and enabled on the server.
+    pub fn crypto_on(&self) -> bool {
+        self.using.crypto && self.crypto.is_some()
     }
 
     pub fn calendars(&self) -> &rp_calendar::Calendars {

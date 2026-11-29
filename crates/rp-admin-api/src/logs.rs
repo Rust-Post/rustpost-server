@@ -33,7 +33,16 @@ const DEFAULT_LIMIT: usize = 200;
 const MAX_LIMIT: usize = 1000;
 /// Fields whose name contains one of these never reach the buffer. The
 /// server does not log secrets; this is for the day someone does.
-const SECRET_NAMES: [&str; 5] = ["password", "secret", "token", "cookie", "authorization"];
+/// `passphrase` and `secret_key` (the latter covered by `secret`) come from
+/// docs/crypto.md 8.4.
+const SECRET_NAMES: [&str; 6] = [
+    "password",
+    "secret",
+    "token",
+    "cookie",
+    "authorization",
+    "passphrase",
+];
 const REDACTED: &str = "[redacted]";
 
 #[derive(Clone, Debug)]

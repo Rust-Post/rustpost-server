@@ -56,6 +56,19 @@ pub fn records(domain: &str, hostname: &str) -> Vec<DnsRecord> {
     ]
 }
 
+/// The record WKD's advanced method needs (docs/crypto.md 4.2 and 6.2):
+/// `openpgpkey.<domain>` pointing at this server. Not required: mail works
+/// without it.
+pub fn wkd_record(domain: &str, hostname: &str) -> DnsRecord {
+    DnsRecord {
+        kind: "CNAME",
+        name: format!("openpgpkey.{}.", domain.trim_end_matches('.')),
+        value: format!("{}.", hostname.trim_end_matches('.')),
+        purpose: "wkd",
+        required: false,
+    }
+}
+
 /// The DKIM record of one key. Only the RSA key that signs is required:
 /// the Ed25519 one only matters to verifiers that support it, and a pending
 /// or retired key does not sign.

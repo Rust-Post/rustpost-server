@@ -38,6 +38,8 @@ fn email(account: &Account, mailbox: MailboxId, tag: &str) -> NewEmail {
         sys_flags: 0,
         meta: "{}".into(),
         imip: false,
+        crypto_inbox: false,
+        autocrypt_from: None,
     }
 }
 

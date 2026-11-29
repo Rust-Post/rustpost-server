@@ -1792,6 +1792,57 @@ roots (section 6.1). `state` is `crypto_policy.revision`.
 The `description` codes are stable (`crypto.*`) and are what the webmail
 translates, like the problem codes of `docs/web-api.md`.
 
+**Settled during implementation (package B).**
+
+- `rp-jmap` calls the crypto domain through a trait, `rp_jmap::CryptoApi`,
+  with the section 3 signatures it needs (`state`, `wkd_domains`, `keys`,
+  `add_key`, `update_key`, `remove_key`, `secret`, `peer_keys`,
+  `add_peer_key`, `set_peer_verified`, `remove_peer_key`, `lookup`,
+  `lookup_fingerprints`, `wkd_enabled`, `settings`, `set_settings`,
+  `policy`, `trust_roots`, `pki_fetch`), implemented for
+  `rp_crypto::Crypto` by plain forwarding and by the in-memory test
+  double. JMAP states come from `Crypto::state` (the `KIND_CRYPTO_*`
+  kinds), `wkdDomains` from `Crypto::wkd_domains`. `rp_http::Config`
+  gains `crypto: Option<rp_crypto::Crypto>`; the HTTP layer passes it in
+  `rp_jmap::Services { calendars, crypto }` to `session_for` and
+  `api_for` (`session_with` and `api_with` stay, without crypto).
+- The `description` is `Refusal::code()` or `KeyError::code()` of
+  rp-crypto, so it also covers codes the table does not name
+  (`crypto.tooLarge`, `crypto.overQuota`, `crypto.alreadyExists`,
+  `crypto.invalidValue`); `Forbidden` is `crypto.forbidden`.
+  `Refusal::InvalidValue(p)` is `invalidProperties` naming `p`;
+  `Refusal::RequestTooLarge` the method error `requestTooLarge`.
+  `properties` names `publicKey`, except `secretKey` for
+  `UnprotectedSecret` and for a `FingerprintMismatch` of an escrow (on
+  create whenever `secretKey` is given; on update when `publicKey` is
+  not), and `email` for `crypto.noUserIdForEmail`.
+- `created` and `updated` of `CryptoKey/set` answer every property but
+  `type`, `publicKey`, `chain` and `secretKey`; `PeerKey/set` `updated`
+  is `null`. Unchanged `id`, `type` (and for peer keys `email`) may be
+  sent back in a patch; any other property is `invalidProperties` naming
+  it. `label` is checked here (100 characters, no control characters;
+  `null` is `""`). An OpenPGP key with a `chain` is `invalidProperties`.
+- `publicKey` comes back armored without the optional CRC24 line, lines of
+  64 characters, LF ends, as in the examples; S/MIME as one base64 line.
+- `mayUseKeyserver` is `allowExternalLookup && allowKeyserver`: the key
+  server is an external lookup. If the policy cannot be read, the `may*`
+  are false and the session still answers.
+- `KeyLookup/get` candidates also carry `userIds`. Addresses are
+  lowercased and deduplicated, and must be addresses
+  (`invalidArguments`); fingerprints are uppercased and must be 40 or 64
+  hex digits; an empty `types` is `invalidArguments`.
+- `PeerKey/query` without a filter lists every key; without a sort, in id
+  order; `anchor` is not supported (`unsupportedFilter`); `limit` at most
+  256.
+- `CryptoSettings/set` answers `forbidden` with `properties:
+  ["lookupKeyserver"]` for the key-server refusal.
+- `CryptoPki/fetch` statuses: `Found`/`Cached` → `ok`, `NotFound`/`Error`
+  → `error`, `TooLarge`, `RateLimited`, and `Forbidden` (a URL the SSRF
+  rules refuse; rp-crypto added this `RemoteStatus`) as well as
+  `Disabled`/`Skipped` → `forbidden`. `KeyLookup/get` matches answers to
+  the request by `Lookup.address` and `Lookup.by_fingerprint`. An OCSP request needs a `body`; other
+  kinds must not have one (`invalidArguments`).
+
 ---
 
 ## 6. Admin console and admin API
@@ -2397,6 +2448,93 @@ fixture CA (`allow_private_fetch`, `fetch_roots`).
   `EmailSubmission/set` to a local mailbox and to the SMTP sink, comparing
   the bytes after the top-level header block; `security` values and empty
   previews.
+
+**Settled during implementation (package A).**
+
+- *Store (2.3).* `NewEmail` gains `autocrypt_from: Option<String>` next to
+  `crypto_inbox`: the store needs the lowercase single `From` address for
+  the known-peer check, and only `Mail::deliver` sets either. `Mail` gains
+  `with_crypto_inbox(bool)` (on by default; the binary turns it off with
+  `[crypto] enabled = false`). `CryptoStore` methods that would clash with
+  `Store` are prefixed `crypto_`; the account behind an inbox row is found
+  through its addresses. `remove_peer_key` also deletes the Autocrypt state
+  that held the key. A peer-key refresh keeps `verified` once true and only
+  changes the source to `import`.
+  With Sieve (docs/sieve.md) delivery is planned: the fields go on the
+  first copy filed outside Junk and Trash, as for iMIP; Sieve notices and
+  redirect fallbacks never get a row.
+- *Defaults (3.1, 5.3).* `is_default: false` on the default is ignored: a
+  kind with keys always has one default. Removing the default promotes the
+  newest (by key creation) other key that is neither expired nor revoked,
+  or none. `CannotEncrypt` is refused only for keys that are active; an
+  expired or revoked key may be imported.
+- *Normalising OpenPGP keys (3.2).* What is stored and served keeps the
+  primary key, user IDs and subkeys with the self-signatures that verify;
+  third-party certifications and unverifiable signatures are dropped. The
+  primary self-signature that gives expiry and flags is the direct-key
+  signature for v6 keys, and for v4 the newest of the direct-key
+  signatures and the primary user ID's binding (a direct-key signature
+  wins a tie). A key whose every user ID certification fails is
+  `BadSelfSignature`; one without user IDs `NoVerifiedUserId`.
+  `openpgp::split` cuts a key ring (a WKD answer may hold several keys).
+- *Crates (2.1).* `pkcs12` 0.1 is built on `der` 0.7, `x509-cert` 0.2 and
+  `cms` 0.2; rather than a second copy of that stack, `check_protected_pkcs12`
+  walks the PFX with a 100-line BER reader of ours (`asn1.rs`), which also
+  handles the indefinite lengths some exporters write. `der` is used through
+  `x509_cert::der`. rPGP is built without its default `bzip2` feature (keys
+  hold no compressed data, and `libbz2-rs-sys`'s licence is not on the
+  allowlist). `deny.toml` also keeps `x509-cert` behind `rp-crypto`.
+- *API additions (3.1).* `Crypto::state(actor, kind)`, `wkd_domains`,
+  `domain_wkd`, `peer_key`, `escrow_count`, `inbox_state`, `with_resolver`
+  and `with_fetcher` (tests). `Lookup` gains `by_fingerprint`;
+  `RemoteStatus` gains `Forbidden` (the PKI relay's `forbidden`);
+  `Refusal` gains `NoUserIdForEmail`, `InvalidValue(field)`,
+  `RequestTooLarge`, `RootTaken` and `RootExpired`; `KeyCounts.escrowed`
+  is a boolean, as `User.keys` shows it.
+- *Config (3.1).* `rp_crypto::Config` gains `fetch_port` (tests only: every
+  lookup connects to that port, while URLs must still use 443 or 80),
+  `keyserver` (the key server's URL, for tests) and `own_addresses` (the
+  binary resolves its hostname at start). `[crypto]` has `enabled`,
+  `allow_private_fetch`, `fetch_roots` (PEM files), `nameservers`, and the
+  test-only `fetch_port` and `keyserver`.
+- *Lookups (4.3).* A WKD answer with no key for the address is cached as
+  `not_found`; a rate-limited attempt is not cached. A cached answer is
+  `cached` also with `remote: false`. A DNS failure (not NXDOMAIN or
+  NODATA) of `openpgpkey.<domain>` is an `error`, with no fall back.
+- *Autocrypt (4.6).* A header counts only with an active key that binds the
+  `From` address. The effective date is the earlier of `Date` and the
+  delivery time. When every peer key is protected (`TooManyPeerKeys`) the
+  message is done without collecting.
+- *PKI relay (4.7).* Failures are not cached; an answer without a
+  `nextUpdate` is kept an hour. An OCSP request without a body is an
+  `error`.
+- *WKD (4.2).* Methods other than GET and HEAD answer 405. The per-IP limit
+  is `rp_http::Config.wkd_per_minute` (120), counted per IPv6 /64 as the
+  login limiter does.
+- *Directory (3.4).* The adapter is `crates/rustpost/src/directory.rs`
+  over `Contacts::keys_for` and `publish_directory_keys`: KEY values given
+  by URI are skipped (never fetched), a missing media type is sniffed (DER
+  certificate or OpenPGP), and publication keeps contacts' limits (4 keys
+  of at most 64 KiB, the default keys first, as rp-crypto orders them).
+  With `[contacts] enabled = false` the binary uses
+  `rp_crypto::directory::Unavailable`: lookups say `contacts: unavailable`
+  and keys stay unsynced for the daily purge (up to 500 accounts a run).
+  Known gap: an account whose last key is removed while publication fails
+  keeps its old directory keys, since no unsynced row remains to retry.
+- *JMAP plumbing.* Package B's `Services` and the contacts design's
+  `Domains` are one struct, `rp_jmap::Domains { calendars, contacts,
+  crypto }`; `Services`, `session_for` and `api_for` remain as aliases.
+- *Admin (6).* `Domain.wkd` and `User.keys` are absent when encryption is
+  off. In the `wkd` check, address records count only if every one is among
+  the hostname's addresses; a failed A or AAAA lookup makes the record
+  `error`.
+- *Trust (3.3).* The test joining delivery's forgery stripping with the
+  rules stays in `rp-calendar` (`rp-antispam` depends on `rp-mailauth`).
+- *Fixtures (9.1).* No Sequoia or Thunderbird exports: neither was
+  available. The v6 key comes from OpenPGP.js; the broken self-signature
+  is built in the test. Messages come from `make-messages.py` (GnuPG and
+  OpenSSL), with the 4.4 (a) and (b) structures built by hand, not by the
+  webmail's builder.
 
 ### 9.2 Package B — JMAP surface, MIME detection, CSP (server)
 

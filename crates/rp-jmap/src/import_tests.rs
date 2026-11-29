@@ -140,6 +140,21 @@ impl Env {
         api(&self.mail, account, body).await.unwrap()
     }
 
+    /// A request with the crypto domain `crypto` enabled.
+    pub async fn request_with(
+        &self,
+        crypto: &dyn CryptoApi,
+        account: &Account,
+        body: Value,
+    ) -> Value {
+        let services = Services {
+            contacts: None,
+            calendars: None,
+            crypto: Some(crypto),
+        };
+        api_for(&self.mail, services, account, body).await.unwrap()
+    }
+
     pub async fn calls(&self, calls: Value) -> Vec<Value> {
         let r = self
             .request(&self.ana, json!({ "using": ALL, "methodCalls": calls }))
@@ -678,11 +693,13 @@ async fn security_preview_and_attachments_follow_protection() {
         )
         .await;
     let crypto = [CORE, MAIL, RUSTPOST_CRYPTO];
+    let double = crate::crypto_double::Double::new();
     let properties = json!(["security", "preview", "hasAttachment", "attachments"]);
     for (i, (_, security, preview, has_attachment, attachments)) in cases.iter().enumerate() {
         let id = r[1]["created"][format!("m{i}")]["id"].clone();
         let got = env
-            .request(
+            .request_with(
+                &double,
                 &env.ana,
                 json!({ "using": crypto, "methodCalls": [["Email/get",
                     { "accountId": env.id(), "ids": [id], "properties": properties }, "0"]] }),
@@ -699,8 +716,17 @@ async fn security_preview_and_attachments_follow_protection() {
         );
     }
 
-    // Without the capability `security` is unknown; the preview rules stay.
+    // Without the capability, or with it on a server without crypto,
+    // `security` is unknown; the preview rules stay.
     let id = r[1]["created"]["m1"]["id"].clone();
+    let got = env
+        .request(
+            &env.ana,
+            json!({ "using": crypto, "methodCalls": [["Email/get",
+                { "accountId": env.id(), "ids": [id.clone()], "properties": ["security"] }, "0"]] }),
+        )
+        .await;
+    assert_eq!(got["methodResponses"][0][1]["type"], "invalidArguments");
     let got = env
         .call(
             "Email/get",

@@ -5,6 +5,7 @@
 //! `aws-lc-rs` directly; `mail-auth` only canonicalizes and signs.
 //! Verification (SPF, DKIM, DMARC, ARC) lives in [`verify`].
 
+pub mod trust;
 pub mod verify;
 
 use aws_lc_rs::encoding::AsDer;

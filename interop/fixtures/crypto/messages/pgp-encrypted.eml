@@ -1,0 +1,57 @@
+From: Ana Garcia <ana@example.test>
+To: Bob <bob@example.test>
+Subject: [...]
+Date: Sat, 28 Nov 2026 10:00:00 +0000
+Message-ID: <fixture-pgp-encrypted@example.test>
+MIME-Version: 1.0
+Content-Type: multipart/encrypted; boundary="rp-e-0c4d1a2b3c4d5e6f";
+ protocol="application/pgp-encrypted"
+
+This is an OpenPGP/MIME encrypted message (RFC 3156 and RFC 9788).
+--rp-e-0c4d1a2b3c4d5e6f
+Content-Type: application/pgp-encrypted
+Content-Description: PGP/MIME version identification
+
+Version: 1
+
+--rp-e-0c4d1a2b3c4d5e6f
+Content-Type: application/octet-stream; name="encrypted.asc"
+Content-Disposition: inline; filename="encrypted.asc"
+Content-Description: OpenPGP encrypted message
+
+-----BEGIN PGP MESSAGE-----
+
+hF4DLEzupHayWj4SAQdASPQZgkL+fHww3atraK6t8goGz2CghABl5RPljKg7chcw
+LOJg74tNcxg8IrPfIugsucRClS3EWf59ODPfbpOX9Q+k+1EsfrDG2CnZ6nvr7K1O
+1OoBCQIQqu+Wtnv5KajpbL2Efyen4t0sciNfe6rQqFITGOx51CwiIpraS/JZyRBD
+cRDykZydZkpYWsOFG+Rut96ZZ8uPe5kuWTnFpbQS+lWW2OUbKvzL9rE2EfuSUoDo
+u9OB01Q80Vz/PBo4JQADHjTPituvKxi+JvjuxpL0abjuZOSTdAO535sAM8Lpmybl
+6KZtFEKUjhk80TIcwwepzWADSxVCEyZ+4WfBan9C/1Kc/93gVKHhpq0nIjDFGA21
+XYcvacOK1ehye0RkfwcRcYwsrImbiTq7BfN01FYIWlMizo2klJewr4Jo9cOXgI4w
+1ncyqEtoA/JOX2bAvEDRYAhxhmw4hGDEMVYP2TvL7LDyY/9vdj4nzKI9l/EsQ8D+
+aqiyxC1wt7E/Z8xnwQGPx1T4GyMdNO2RLQ+RbON7pFSpiVP2IiDcPrhdssrGtgxL
+81VYPAq8XeV+920R1JYVQb9UvRGN67LH3b+/hHEwJLC0imy0OSomZk4VmmeR5LhM
+GWxh4V5838+mA7p0IcpNl2jMp0ZOKpUYiQw0DDuVN31XQYJzglWvUOJtRqiZiiLo
+d58b5TViF1VPfzFfHpnpyXK5B3tZdPfyWp7qYtpQD0tViSkAEJiEkeCC403/7h/r
+Koay1xaLkVCqYV0zDDMbdRP3Uer1/kS8C+xhO9R2eclLHpnYn/TpsFBoIePspvG+
+F2tljZoXSsrXEyoPTE1SSj6J4ztipvK6OOENv5ius2PO3BhUFaZ5kwiX6oIRqiek
+q9fXVCSVGPF6uYBraGQmQ/SKlUxBSD8EnJkD5vOrReEeJj0G1MaXdowHMS0CzUvL
+t94xDow83bRQDZTLz6w6Oj2JJHBxfb/n0J4el7/4DqNxbtbCT0PNihVSMzAQswRG
+n22IZOrdwu2R/fvSCcdIFMr7zP1BbEoVxnfZmeRUYGT+qiKJf3sb6GDtonRjbzG3
+TL7iBToe5PTuqJNIPs8NzhGFjSIHZjFEuN+8vUxpmkczt2KibwjmC1iG7mHWuahq
+iv8MBEcoxIsPEwaixNG/avaUAdLfx7HjdShXIdXa12GPFoSsEgf4OIo76SmF1Kyb
+ojbEn9dLPHukXKQLl4jKRpPmWiIV5ES+8V67Sq3DjqMT3xqezgS68M1Mb7bq0S0U
+zWux9ty0aYBkq/r8Bs2LxMCBGqHmUkq0OngFj6lKPS110ybBfADBLNDe1fyommjT
+D5ZfVMeodGLl//Ff7wMtvN0fZtQ2T/RmbMlJb3PTRUrTZoOBykd6KUuozIGE86Xi
++2RC8yEAdkK5agVrhBe10qy/W4V9VJ+ZrVHi7IwKUh5tjxr2LvifNjsYVJdFhzgX
+wou7UfRU98Pg1GGlC+ZIjlKEwGUVw9+Ttlw8F1Swsz7gNCYyZMosC/09p29uggnE
+2sYjEojWSp3nBg3dpItFuywWLRdB7EWkCXDhNlCRZ/GnrKXpYjti6zphLHMJ3qcQ
+Q70n5XY9x46K3ogh9afSx3yTVxvvnvnb3GkhDjEwAHUPaKwONbEfGrUIb37S+ILe
+5BxYQOAKXOvQJC6ECl8CSQMKc7RIwfoo0LCt47tWa8T0MzUZpdKNRsoOh2y3csHY
+b1QrK21jNlPX0wbRduZimz7kedFaD7aQjZZ/af0ZYZtdzBsOq+haJF93mJbrn7u+
+jAixC0eREp/aj737Y6QtT8k53RuNVz1M+dkzovkIfyxXwyQPAL+KaaV+ZtmfpO8B
+tyu7H7pBS+xXNKTHnFKsUixT1NVfJCFauw==
+=CsId
+-----END PGP MESSAGE-----
+
+--rp-e-0c4d1a2b3c4d5e6f--

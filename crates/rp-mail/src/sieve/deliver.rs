@@ -169,25 +169,58 @@ impl Mail {
         } else {
             (None, String::new())
         };
-        let new_email = |mailboxes: &[MailboxId], keywords: &KeywordSet, imip: bool| NewEmail {
-            org_id: account.org_id,
-            account_id: account.id,
-            mailbox_id: mailboxes[0],
-            extra_mailboxes: mailboxes[1..].to_vec(),
-            keywords: keywords.clone(),
-            blob_hash: blob_hash
-                .clone()
-                .unwrap_or(rp_core::BlobHash(String::new())),
-            size: inbound.raw.len() as u64,
-            internal_date: now,
-            sys_flags: 0,
-            meta: meta.clone(),
-            imip,
+        // The Autocrypt worker (docs/crypto.md 2.3) sees the first copy
+        // filed outside Junk and Trash, when the message has the field or
+        // comes from a sender the account keeps state for (the store checks
+        // that in the delivery's transaction).
+        let excluded: Vec<MailboxId> = mailboxes
+            .iter()
+            .filter(|m| matches!(m.role.as_deref(), Some("junk" | "trash")))
+            .map(|m| m.id)
+            .collect();
+        let crypto_group = if self.crypto_inbox && !plan.junk {
+            groups
+                .iter()
+                .position(|(_, ids)| ids.iter().any(|id| !excluded.contains(id)))
+        } else {
+            None
         };
+        let autocrypt_field = !rp_mime::header_values(&inbound.raw, "Autocrypt").is_empty();
+        let parsed = rp_mime::parse(&inbound.raw);
+        let senders: Vec<&str> = parsed
+            .envelope
+            .from
+            .iter()
+            .filter_map(|a| a.address.as_deref())
+            .collect();
+        let autocrypt_from = match senders.as_slice() {
+            [one] => Some(normalize_address(one)),
+            _ => None,
+        };
+        let new_email =
+            |mailboxes: &[MailboxId], keywords: &KeywordSet, imip: bool, crypto: bool| NewEmail {
+                org_id: account.org_id,
+                account_id: account.id,
+                mailbox_id: mailboxes[0],
+                extra_mailboxes: mailboxes[1..].to_vec(),
+                keywords: keywords.clone(),
+                blob_hash: blob_hash
+                    .clone()
+                    .unwrap_or(rp_core::BlobHash(String::new())),
+                size: inbound.raw.len() as u64,
+                internal_date: now,
+                sys_flags: 0,
+                meta: meta.clone(),
+                imip,
+                crypto_inbox: crypto && autocrypt_field,
+                autocrypt_from: if crypto { autocrypt_from.clone() } else { None },
+            };
         let emails: Vec<NewEmail> = groups
             .iter()
             .enumerate()
-            .map(|(i, (keywords, ids))| new_email(ids, keywords, plan.imip && i == 0))
+            .map(|(i, (keywords, ids))| {
+                new_email(ids, keywords, plan.imip && i == 0, crypto_group == Some(i))
+            })
             .collect();
 
         // Redirects: one queue message for every target.
@@ -197,7 +230,7 @@ impl Mail {
                 TargetMailbox::Id(id) => id,
                 TargetMailbox::Create(_) => default,
             };
-            new_email(&[id], &t.keywords, plan.imip)
+            new_email(&[id], &t.keywords, plan.imip, false)
         });
         let mut emails = emails;
         if !plan.redirects.is_empty() {
@@ -504,6 +537,8 @@ impl Mail {
                 sys_flags: 0,
                 meta: rp_mime::encode_meta(&rp_mime::parse(&raw)),
                 imip: false,
+                crypto_inbox: false,
+                autocrypt_from: None,
             };
             lift(
                 self.sieve_store()

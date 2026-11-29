@@ -18,6 +18,9 @@ mod problem;
 mod routes;
 #[cfg(test)]
 mod tests;
+mod wkd;
+#[cfg(test)]
+mod wkd_tests;
 
 pub use limit::{LoginLimiter, LoginLimits, MemoryLimiter};
 
@@ -78,6 +81,15 @@ pub struct Config {
     pub admin_logs: Option<rp_admin_api::LogBuffer>,
     /// Calendars. `None` (calendars disabled): CalDAV paths answer 404.
     pub calendars: Option<rp_calendar::Calendars>,
+    /// OpenPGP and S/MIME (docs/crypto.md). `None` (`[crypto] enabled =
+    /// false`): the session has no crypto capability and its methods are
+    /// unknown, WKD answers 404 and so do the admin API's crypto endpoints.
+    pub crypto: Option<rp_crypto::Crypto>,
+    /// The names of the server's TLS certificate, for the admin DNS check
+    /// of WKD (docs/crypto.md 6.2).
+    pub tls_names: Vec<String>,
+    /// WKD requests per minute per client network (docs/crypto.md 2.4).
+    pub wkd_per_minute: u32,
     /// Contacts. `None` (contacts disabled): CardDAV paths answer 404.
     pub contacts: Option<rp_contacts::Contacts>,
     /// This node's ManageSieve listen address, for the admin console.
@@ -102,6 +114,9 @@ impl Config {
             antispam: None,
             admin_logs: None,
             calendars: None,
+            crypto: None,
+            tls_names: Vec::new(),
+            wkd_per_minute: 120,
             contacts: None,
             managesieve_listen: None,
         }
@@ -141,6 +156,9 @@ pub(crate) struct Inner {
     /// domains, when enabled.
     pub dav: Option<rp_dav::Dav>,
     pub dav_auth: dav::AuthCache,
+    pub crypto: Option<rp_crypto::Crypto>,
+    /// WKD requests per client network (docs/crypto.md 2.4).
+    pub wkd_limiter: rp_mail::MemoryRateLimiter,
 }
 
 impl App {
@@ -172,6 +190,11 @@ impl App {
                 dav: (config.calendars.is_some() || config.contacts.is_some())
                     .then(|| rp_dav::Dav::new(config.calendars.clone(), config.contacts.clone())),
                 dav_auth: dav::AuthCache::new(),
+                crypto: config.crypto.clone(),
+                wkd_limiter: rp_mail::MemoryRateLimiter::new(
+                    config.wkd_per_minute,
+                    Duration::from_secs(60),
+                ),
             }),
         })
     }
@@ -191,6 +214,11 @@ impl App {
         rp_jmap::Domains {
             calendars: self.calendars(),
             contacts: self.contacts(),
+            crypto: self
+                .inner
+                .crypto
+                .as_ref()
+                .map(|crypto| crypto as &dyn rp_jmap::CryptoApi),
         }
     }
 
@@ -258,14 +286,20 @@ pub fn router(mail: Mail, config: &Config) -> anyhow::Result<Router> {
     if let Some(logs) = &config.admin_logs {
         admin = admin.with_logs(logs.clone());
     }
+    if let Some(crypto) = &config.crypto {
+        admin = admin.with_crypto(crypto.clone());
+    }
+    admin = admin.with_tls_names(config.tls_names.clone());
     let admin = rp_admin_api::router(admin)
         .layer(middleware::from_fn_with_state(app.clone(), admin_session));
-    // CalDAV is merged after the CSRF layer: DAV clients send no CSRF
-    // header, and the DAV routes check Origin themselves.
+    // CalDAV and WKD are merged after the CSRF layer: DAV clients send no
+    // CSRF header, the DAV routes check Origin themselves, and WKD has no
+    // session and changes nothing.
     Ok(routes::routes()
         .nest("/api/admin", admin)
         .layer(middleware::from_fn_with_state(app.clone(), csrf))
         .merge(dav::routes())
+        .merge(wkd::routes())
         .layer(middleware::from_fn(common_headers))
         .with_state(app))
 }

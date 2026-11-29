@@ -642,6 +642,8 @@ mod tests {
             sys_flags: 0,
             meta: "{}".into(),
             imip,
+            crypto_inbox: false,
+            autocrypt_from: None,
         }
     }
 

@@ -90,6 +90,7 @@ impl Env {
 
     fn domains(&self) -> Domains<'_> {
         Domains {
+            crypto: None,
             calendars: None,
             contacts: Some(&self.contacts),
         }

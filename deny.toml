@@ -44,6 +44,9 @@ deny = [
     # it and its zone data is never consulted (docs/calendar.md 2.1).
     { crate = "rrule", wrappers = ["rp-ical"] },
     { crate = "chrono-tz", wrappers = ["rrule"] },
+    # OpenPGP and X.509 parsing stay behind rp-crypto (docs/crypto.md 2.1).
+    { crate = "pgp", wrappers = ["rp-crypto"] },
+    { crate = "x509-cert", wrappers = ["rp-crypto"] },
     # OpenSSL would break the single static crypto stack.
     { crate = "openssl" },
     { crate = "openssl-sys" },
@@ -61,4 +64,7 @@ ignore = [
     # inside rp-ical's recurrence expansion, which computes in jiff). Drop this
     # once those crates move off chrono or rp-ical gets its own expander.
     { id = "RUSTSEC-2026-0543", reason = "unmaintained only; needed by imap-codec and rrule, no replacement yet" },
+    # The Marvin timing attack on RSA decryption in rsa 0.9, which rPGP
+    # depends on (docs/crypto.md 2.1 and 8.2).
+    { id = "RUSTSEC-2023-0071", reason = "rp-crypto never decrypts with RSA: it parses certificates and verifies self-signatures; remove when rPGP moves to rsa 0.10" },
 ]

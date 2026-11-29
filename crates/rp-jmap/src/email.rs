@@ -138,7 +138,7 @@ pub(crate) async fn get(ctx: &Ctx<'_>, args: &Args) -> MethodResult {
     crate::check_get_limit(Some(&ids))?;
     // Without the crypto capability, `security` does not exist (RFC 8620
     // §3.3: properties of capabilities not in `using` are unknown).
-    let known = if ctx.using.crypto {
+    let known = if ctx.crypto_on() {
         EMAIL_PROPERTIES
     } else {
         &EMAIL_PROPERTIES[..EMAIL_PROPERTIES.len() - 1]

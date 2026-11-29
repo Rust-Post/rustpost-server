@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+async-trait.workspace = true
 clap.workspace = true
 rp-admin-api.workspace = true
 rp-antispam.workspace = true
@@ -16,6 +17,7 @@ rp-bus.workspace = true
 rp-calendar.workspace = true
 rp-contacts.workspace = true
 rp-core.workspace = true
+rp-crypto.workspace = true
 rp-http.workspace = true
 rp-ical.workspace = true
 rp-imap.workspace = true
@@ -26,6 +28,7 @@ rp-queue.workspace = true
 rp-smtp.workspace = true
 rp-store.workspace = true
 rp-store-postgres.workspace = true
+rustls-pki-types.workspace = true
 serde.workspace = true
 tokio.workspace = true
 toml.workspace = true
