@@ -7,6 +7,8 @@
 //! The browser never holds a token it can read. Sessions are server-side
 //! rows keyed by the hash of an HttpOnly cookie (docs/web-api.md).
 
+#[cfg(test)]
+mod contacts_tests;
 mod dav;
 #[cfg(test)]
 mod dav_tests;
@@ -177,9 +179,16 @@ impl App {
     }
 
     /// The contacts domain, when contacts are enabled.
-    #[allow(dead_code)]
     pub fn contacts(&self) -> Option<&rp_contacts::Contacts> {
         self.inner.dav.as_ref().and_then(rp_dav::Dav::contacts)
+    }
+
+    /// The optional domains, for JMAP.
+    pub fn domains(&self) -> rp_jmap::Domains<'_> {
+        rp_jmap::Domains {
+            calendars: self.calendars(),
+            contacts: self.contacts(),
+        }
     }
 
     pub fn cookie_name(&self) -> &'static str {

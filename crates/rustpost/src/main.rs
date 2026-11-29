@@ -411,6 +411,26 @@ async fn inbound_filter(
 async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<()> {
     let trace_retention = config.tracking.retention()?;
     let (mail, postgres) = open_stores(&config).await?;
+    let contacts = if config.contacts.enabled {
+        Some(rp_contacts::Contacts::new(
+            postgres.clone() as Arc<dyn rp_store::ContactStore>,
+            Arc::new(FsBlobStore::new(&config.blobs.path)),
+            Arc::new(MailBus(mail.clone())),
+            rp_contacts::Config {
+                dav_directory: config.contacts.dav_directory,
+            },
+        ))
+    } else {
+        tracing::warn!("[contacts] is disabled: CardDAV answers 404");
+        None
+    };
+    // Every accepted submission (web, SMTP, iMIP) records its recipients
+    // for suggestions (docs/contacts.md 2.10). This comes before anything
+    // else takes a copy of the mail domain, so every copy reports.
+    let mail = match &contacts {
+        Some(contacts) => mail.with_submit_observer(Arc::new(contacts.clone())),
+        None => mail,
+    };
     let calendars = if config.calendar.enabled {
         let calendars = rp_calendar::Calendars::new(
             postgres.clone() as Arc<dyn rp_store::CalendarStore>,
@@ -426,19 +446,6 @@ async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<
         Some(calendars)
     } else {
         tracing::warn!("[calendar] is disabled: CalDAV answers 404");
-        None
-    };
-    let contacts = if config.contacts.enabled {
-        Some(rp_contacts::Contacts::new(
-            postgres.clone() as Arc<dyn rp_store::ContactStore>,
-            Arc::new(FsBlobStore::new(&config.blobs.path)),
-            Arc::new(MailBus(mail.clone())),
-            rp_contacts::Config {
-                dav_directory: config.contacts.dav_directory,
-            },
-        ))
-    } else {
-        tracing::warn!("[contacts] is disabled: CardDAV answers 404");
         None
     };
     let tls = config
