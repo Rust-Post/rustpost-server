@@ -376,6 +376,55 @@ parallel with a 5 s limit each.
 - `GET` takes `?list=allow|block` and `?q=` (substring of `value` or
   `note`).
 
+### Mail filters
+
+Server defaults and per-domain overrides for Sieve filters, ManageSieve
+and out of office, a read-only view of a user's filters, and pausing them.
+docs/sieve.md section 6 is the design; the shapes are its section 6.1.
+
+| Request | Who | Result |
+|---|---|---|
+| `GET /api/admin/sieve/settings` | server_admin | `SieveSettings` |
+| `PATCH /api/admin/sieve/settings` `{ "enabled"?, "manageSieve"?, "maxScriptBytes"?, "maxScripts"?, "redirect"?, "maxRedirectsPerMessage"?, "maxRedirectsPerDay"?, "vacation"? }` | server_admin | `SieveSettings`; 422 `value.invalid` (redirect not `any`, `local` or `off`), `value.range` (`maxScriptBytes` 1024 to 1048576, `maxScripts` 1 to 100, `maxRedirectsPerMessage` 0 to 10, `maxRedirectsPerDay` 0 to 10000) |
+| `GET /api/admin/domains/{name}/sieve` | server_admin; domain_admin of it | `DomainSieveSettings`; 404 for an unknown domain |
+| `PATCH /api/admin/domains/{name}/sieve` `{ "enabled"?, "redirect"?, "maxRedirectsPerDay"?, "vacation"? }`, each `null` for the server value | server_admin | `DomainSieveSettings`; 422 as above |
+| `GET /api/admin/users/{id}/sieve` | server_admin; domain_admin of the user's domain | `UserFilters` |
+| `PUT /api/admin/users/{id}/sieve/suspension` `{ "reason"? }` (body optional) | the same | `UserFilters`; pauses the user's filters and out of office; 422 `value.invalid` for a reason over 200 characters or with control characters |
+| `DELETE /api/admin/users/{id}/sieve/suspension` | the same | `UserFilters`; resumes |
+
+```json
+// SieveSettings
+{ "enabled": true, "manageSieve": true, "maxScriptBytes": 65536, "maxScripts": 20,
+  "redirect": "any", "maxRedirectsPerMessage": 4, "maxRedirectsPerDay": 100,
+  "vacation": true,
+  "listener": "0.0.0.0:4190" }       // read-only: this node's [managesieve] listen, or null
+
+// DomainSieveSettings
+{ "domain": "example.org",
+  "enabled": null, "redirect": "local", "maxRedirectsPerDay": null, "vacation": null,
+  "effective": { "enabled": true, "redirect": "local", "maxRedirectsPerDay": 100, "vacation": true } }
+
+// UserFilters
+{ "userId": "0193…",
+  "suspended": false, "suspendedBy": null, "suspendedAt": null, "suspendReason": null,
+  "effective": { "enabled": true, "redirect": "local", "vacation": true },
+  "scripts": [ { "name": "rustpost-rules", "active": true, "size": 812, "generated": true,
+                 "updatedAt": "2026-11-28T09:00:00Z" } ],
+  "active": { "name": "rustpost-rules", "content": "# rustpost-rules v1 …",
+              "errorCount": 0, "lastError": null, "lastErrorAt": null },   // null when none is active
+  "vacation": { "enabled": true, "fromDate": null, "toDate": "2026-12-05T00:00:00Z",
+                "subject": "Out of office" } }
+```
+
+- Administrators read the active script and pause; they never edit it.
+  The out-of-office body is not shown. Pausing and resuming log a `warn`
+  line with the actor, the user and the reason, and store the actor's
+  login and the time.
+- Changes are read by every delivery from the database, so they apply at
+  once on every node.
+- Folder paths and forwarding targets appear in traces (below) for the
+  retention period; that is what the trace is for.
+
 ### Tracking center and logs
 
 The tracking center answers "what happened to this message". The server
@@ -451,6 +500,7 @@ left out of what they get.
 | `deferred` | both | inbound: we answered 4xx, the sending server will retry; outbound: at least one recipient waits for another attempt |
 | `queued` | outbound | accepted, no attempt has finished for at least one recipient (and none is deferred) |
 | `bounced` | outbound | nothing left to try and at least one recipient failed for good |
+| `discarded` | inbound | accepted, and every recipient's mail filter discarded it or refused it after the others accepted (docs/sieve.md 3.9); a recipient has this status when its own filter did, and the message is `delivered` when any copy was stored |
 
 ```json
 // Trace = TraceSummary plus:
@@ -462,7 +512,7 @@ left out of what they get.
   "events": [ TraceEvent ] }                 // oldest first
 // Delivery
 { "recipient": "ana@example.org",
-  "status": "junk",                          // inbound: delivered | junk | rejected | deferred
+  "status": "junk",                          // inbound: delivered | junk | rejected | deferred | discarded
                                              // outbound: queued | delivered | deferred | bounced
   "reply": "250 2.0.0 message accepted",     // the last SMTP reply about this recipient (ours
                                              // inbound, the remote server's outbound); null while queued
@@ -493,13 +543,16 @@ belong to a kind are absent. Clients ignore kinds they do not know.
 |---|---|---|---|
 | `received` | inbound | `clientIp`, `helo`, `tls` (bool) | the message came in from that host |
 | `filtered` | inbound | `action`, `score` | the filter decided; the details are in `verdict` |
-| `delivered` | inbound | `recipient`, `mailbox` (`inbox` \| `junk`) | stored in that folder |
-| `rejected` | inbound | `recipient` (null after DATA), `stage` (`rcpt` \| `data`), `reason`, `reply` | refused with `reply`. `reason`: `unknown_recipient`, `relay_denied`, `dnsbl`, `blocked` (stage `rcpt`), `spam`, `dmarc`, `dnsbl`, `blocked` (stage `data`); `blocked` is the administrator's block list |
+| `sieve` | both | `recipient`, `script` (name, null when none ran), `result` (`kept` \| `filed` \| `discarded` \| `rejected` \| `error` \| `skipped`), `mailboxes` (`[{ "path", "role" }]`), `notes` (`missing_mailbox`, `create_limit`, `junk_kept`, `redirect_policy`, `redirect_limit`, `redirect_daily_limit`, `redirect_junk`, `suspended`, `disabled`), `error` (`line L, column C: …` or null), `steps` | what the recipient's mail filter decided (docs/sieve.md 3.9). Outbound: for local recipients of the queue |
+| `delivered` | both | `recipient`, `mailbox` (the folder's role: `inbox`, `junk`, `trash`, `archive`, … or `other`), `path`, and `local: true` in outbound traces | stored in that folder; one event per folder. Traces written before mail filters have `inbox` or `junk` and no `path` |
+| `redirected` | both | `recipient`, `to` (addresses), `queueId` | the filter queued a redirected copy; the copy has its own outbound trace with `submitted.source: "filter"` |
+| `autoreply` | both | `recipient`, `source` (`vacation_response` \| `script`), `to`, `sent` (bool), `reason` (`not_stored`, `spam`, `null_sender`, `own_address`, `auto_submitted`, `list`, `bulk`, `automated_sender`, `not_addressed`, `recent`, `limit`; null when sent), `queueId` | an automatic reply was or was not sent; a sent one has its own outbound trace with `submitted.source: "autoreply"` and a null sender |
+| `rejected` | inbound | `recipient` (null after DATA), `stage` (`rcpt` \| `data`), `reason`, `reply` | refused with `reply`. `reason`: `unknown_recipient`, `relay_denied`, `dnsbl`, `blocked` (stage `rcpt`), `spam`, `dmarc`, `dnsbl`, `blocked`, `sieve` (stage `data`); `blocked` is the administrator's block list, `sieve` means every recipient's filter refused it |
 | `deferred` | inbound | `recipient`, `reply` | we could not store it and answered 4xx |
 | `submitted` | outbound | `account`, `source`, `clientIp` (null for web), `tls` (bool) | a signed-in user handed it in |
 | `queued` | outbound | `queueId` | it is in the outbound queue |
 | `attempt` | outbound | `recipient`, `result` (`delivered` \| `deferred` \| `bounced`), `local` (bool), `remoteHost`, `remoteIp`, `tls`, `reply`, `nextAttemptAt` | one delivery attempt. `local: true` is a mailbox on this server. `remoteHost` and `remoteIp` are null when local or when no server could be reached; `tls` is null then, else `{ "version": "TLSv1.3", "verified": true }` or `false` for a plaintext session (`verified` is null when the certificate was not checked). `nextAttemptAt` is set when `result` is `deferred` |
-| `dsn` | outbound | `recipient`, `notice` (`failure` \| `delay`), `to` | a delivery status notification about that recipient went to the sender's mailbox |
+| `dsn` | both | outbound: `recipient`, `notice` (`failure` \| `delay`), `to`; inbound: `recipient`, `notice` (`ereject` \| `reject`), `to` | outbound: a delivery status notification about that recipient went to the sender's mailbox; inbound: a recipient's filter refused a message the others accepted, and a DSN (`ereject`) or MDN (`reject`) was queued to the verified sender |
 
 Logs (server admins only; 403 `admin.forbidden` for anyone else):
 

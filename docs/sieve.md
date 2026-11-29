@@ -827,6 +827,97 @@ claim or a counter cap fails inside the transaction, that part is dropped
 (the reply or the extra redirects are not queued) and the rest commits;
 the outcome says so for the trace.
 
+**Settled during implementation (package B).** The API above holds; these
+are additions and decisions made in `rp-store`, `rp-store-postgres`,
+`rp-mail` and the hooks:
+
+- *Reaching the store.* `Store` gains `fn sieve(&self) -> &dyn SieveStore`
+  (PostgreSQL returns itself), so `Mail::new(store, blobs)` and every
+  existing constructor stay as they are. Only `rp_mail::sieve` calls it.
+- *`NewEmail`.* The system flags of `keywords` are added to `sys_flags`;
+  the store dedups `extra_mailboxes` and refuses more than 30 user
+  keywords (`Refusal::TooManyKeywords`).
+- *Script `modseq`* moves only when the content changes: a rename or an
+  activation logs a `sieve_script` change but keeps the blob id
+  `G<id>-<modseq>`. `SieveStore::sieve_scripts` returns content too (it
+  decides `generated`).
+- *Settings are not cached.* Each delivery reads the settings, the
+  domain's overrides, the suspension, the active script and out of office
+  in one `sieve_delivery_context` call, so an admin change applies at once
+  on every node; there is no `SIEVE_CHANNEL` and no 30-second poll.
+  `sieve_settings.revision` still grows with every change. Compiled
+  scripts are cached as written (2.7).
+- *Policy at delivery.* A stored script is compiled with every extension;
+  policy applies to its actions (vacation off ignores `vacation`; redirect
+  policy and limits as 3.5). A stored script that no longer compiles is
+  ignored (logged, the trace says `skipped`).
+- *Additions to the `Mail` API.* `script_state`, `vacation_state` and
+  `run_state` (the JMAP states, from the `sieve_script`,
+  `vacation_response` and `sieve_run` change kinds), `run(account, id)`,
+  `user_filters(account)` for the admin view. `ScriptRefusal::Disabled`
+  also covers a suspended account (every write is refused while
+  suspended). `VacationResponse` has `reply_interval_days` and `modseq`;
+  `VacationChange` uses `Option<Option<_>>` per property;
+  `VacationRefusal` is `InvalidProperty(<JMAP property name>)` or
+  `Disabled` (suspended, or out of office not allowed). The admin
+  updates return `AdminResult` (their 422s); `suspend_filters` too, and
+  `Some("")` pauses without a reason (`None` resumes).
+- *Runs.* `RunRefusal` is `Invalid(diagnostics)` (with
+  `not_allowed_in_run` from `rp_sieve::compile_run`), `TooLarge`,
+  `InvalidName`, `UnknownMailbox`, `Busy`, `Disabled`; `RunMeta` carries
+  `modseq`. `total` is the folder's count at the start (at most 50,000);
+  `matched` counts messages the rule did anything to, flags included; a
+  `fileinto` of the run's own folder only adds flags. A stored run script
+  that no longer compiles ends `failed` with `error: "invalid_script"`.
+- *Delivery types.* `Inbound.trace` is the queue id (`Option<String>`):
+  the queue's local delivery adds its filter events to that outbound trace
+  itself; inbound SMTP passes `DeliveryOutcome.trace` (a `FilterTrace`, a
+  field added to the outcome) to `InboundTrace.filters`. `DeliveryPlan`
+  gains `script_name`, `skipped`, `steps`, `redirect_fallback` (stored
+  when the daily cap stops the redirects of a message nothing else keeps),
+  `reply_declined`, `imip`, `redirect_from` and `error_count`.
+  `NewDelivery` has `redirect_fallback`, `notices` and `script_error`;
+  the error notice is stored right after, in its own transaction with its
+  once-a-day claim (`store_sieve_notice`), so a crash in between loses
+  only the notice. It says how many messages failed since the script last
+  changed (the table has no count since the last notice).
+- *Errors.* A loop is `RuntimeError { code: Loop, line: 0, column: 0 }`
+  and shows as its message alone; a `:mime` reason that is not a MIME
+  entity with an ASCII header is code `IncompatibleActions` (there is no
+  closer `RuntimeCode`) with a message saying so. Both are atomic like any
+  runtime error. `Delivered-To` naming the `rcpt` address counts as this
+  account too.
+- *Refusals.* The mixed-recipient DSN and MDN are built in
+  `rp_mail::sieve` (`rp-queue` depends on `rp-mail`, so its `dsn` builder
+  cannot be used) and queued with a null sender. A `reject` of a DSN
+  (source `Dsn`) is a discard: nobody can be told.
+- *Out of office* still answers when filters are off for the account but
+  out of office is allowed; never while suspended.
+- *Redirects* consume the per-account submission rate limiter; when it
+  refuses, the message is kept with `redirect_limit`. The copy is signed
+  by the same code as submission (an extra DKIM signature of ours on top;
+  the sender's stays as it was). With several targets the `Received`
+  field says `for <multiple recipients>`.
+- *`:create`* that fails (invalid path, a race) delivers to the default
+  destination with `create_limit`.
+- *Traces.* A recipient with no active script gets a `sieve` event with
+  `result: "skipped"` and `script: null`. In outbound traces the filter's
+  `delivered` events carry `local: true`. Automatic replies are traced with
+  `submitted.source: "autoreply"`, redirected copies and refusal notices
+  with `"filter"`. When every recipient refuses, the `sieve` events come
+  before the `rejected` one.
+- *`rp-mime`.* `decoded_header_values` and `header_addresses` (any field
+  as an address list through mail-parser's `parse_as`: risk 6 is
+  answered yes); the RFC 8621 `Structure`/`Part` walk moved from
+  `rp-jmap/src/body.rs` to `rp-mime`, with `has_attachment`.
+- *The admin console's `listener`* comes from
+  `rp_http::Config::managesieve_listen`; `main.rs` sets it from
+  `[managesieve] listen` once package C's configuration is merged (not
+  wired in this branch, so it reads `null` until then).
+- *E2E.* `test_sieve_delivery` writes scripts, out of office and the run
+  straight into the database until package C's ManageSieve and JMAP are
+  merged into this branch.
+
 ### 3.3 Delivery: the hook point and the algorithm
 
 **Hook point.** `rp_smtp::Session::finish_message`
