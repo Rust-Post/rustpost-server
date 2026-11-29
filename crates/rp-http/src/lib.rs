@@ -76,6 +76,8 @@ pub struct Config {
     pub admin_logs: Option<rp_admin_api::LogBuffer>,
     /// Calendars. `None` (calendars disabled): `/dav/` answers 404.
     pub calendars: Option<rp_calendar::Calendars>,
+    /// This node's ManageSieve listen address, for the admin console.
+    pub managesieve_listen: Option<String>,
 }
 
 impl Config {
@@ -96,6 +98,7 @@ impl Config {
             antispam: None,
             admin_logs: None,
             calendars: None,
+            managesieve_listen: None,
         }
     }
 }
@@ -231,6 +234,7 @@ pub fn router(mail: Mail, config: &Config) -> anyhow::Result<Router> {
     if let Some(filter) = &config.antispam {
         admin = admin.with_antispam(filter.clone());
     }
+    admin = admin.with_sieve_listener(config.managesieve_listen.clone());
     if let Some(logs) = &config.admin_logs {
         admin = admin.with_logs(logs.clone());
     }
