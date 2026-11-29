@@ -1,0 +1,2 @@
+# Sieve scripts are CRLF and the webmail marker hashes their bytes.
+*.sieve -text
