@@ -1,4 +1,4 @@
-//! The URL layout (docs/calendar.md 4.1) and hrefs.
+//! The URL layout (docs/calendar.md 4.1, docs/contacts.md 4.1) and hrefs.
 
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
 use rp_core::{AccountId, CalendarId};
@@ -6,6 +6,11 @@ use rp_core::{AccountId, CalendarId};
 pub const ROOT: &str = "/dav/";
 pub const PRINCIPALS: &str = "/dav/principals/";
 pub const CALENDARS: &str = "/dav/calendars/";
+pub const ADDRESSBOOKS: &str = "/dav/addressbooks/";
+/// The search-only directory gateway (docs/contacts.md 4.8).
+pub const GATEWAY: &str = "/dav/directory/";
+/// The directory's collection in an address book home.
+pub const DIRECTORY_SEGMENT: &str = "directory";
 
 /// What a request path names, before any lookup.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,6 +25,56 @@ pub enum Path {
     /// A collection in a home: an own calendar's slug or a shared alias.
     Collection(AccountId, Collection),
     Object(AccountId, Collection, String),
+    AddressbooksRoot,
+    BookHome(AccountId),
+    /// A collection in an address book home: an own book's slug, a shared
+    /// alias, or `directory`.
+    Book(AccountId, BookCollection),
+    Card(AccountId, BookCollection, String),
+    Gateway,
+    GatewayCard(String),
+}
+
+impl Path {
+    /// A CardDAV path.
+    pub fn is_contacts(&self) -> bool {
+        matches!(
+            self,
+            Path::AddressbooksRoot
+                | Path::BookHome(_)
+                | Path::Book(..)
+                | Path::Card(..)
+                | Path::Gateway
+                | Path::GatewayCard(_)
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BookCollection {
+    Own(String),
+    Shared { owner: AccountId, id: i64 },
+    Directory,
+}
+
+impl BookCollection {
+    pub fn segment(&self) -> String {
+        match self {
+            BookCollection::Own(slug) => slug.clone(),
+            BookCollection::Shared { owner, id } => format!("shared.{owner}.{id}"),
+            BookCollection::Directory => DIRECTORY_SEGMENT.to_owned(),
+        }
+    }
+
+    fn parse(segment: &str) -> BookCollection {
+        if segment == DIRECTORY_SEGMENT {
+            return BookCollection::Directory;
+        }
+        match Collection::parse(segment) {
+            Collection::Own(slug) => BookCollection::Own(slug),
+            Collection::Shared { owner, id } => BookCollection::Shared { owner, id },
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -93,6 +148,18 @@ impl Path {
                 Collection::parse(collection),
                 (*name).to_owned(),
             ),
+            ["addressbooks"] => Path::AddressbooksRoot,
+            ["addressbooks", acct] => Path::BookHome(account(acct)?),
+            ["addressbooks", acct, collection] => {
+                Path::Book(account(acct)?, BookCollection::parse(collection))
+            }
+            ["addressbooks", acct, collection, name] => Path::Card(
+                account(acct)?,
+                BookCollection::parse(collection),
+                (*name).to_owned(),
+            ),
+            ["directory"] => Path::Gateway,
+            ["directory", name] => Path::GatewayCard((*name).to_owned()),
             _ => return None,
         })
     }
@@ -146,6 +213,22 @@ pub fn object(home_of: AccountId, collection: &Collection, name: &str) -> String
     format!("{}{}", self::collection(home_of, collection), encode(name))
 }
 
+pub fn book_home(account: AccountId) -> String {
+    format!("{ADDRESSBOOKS}{account}/")
+}
+
+pub fn book(home_of: AccountId, collection: &BookCollection) -> String {
+    format!("{ADDRESSBOOKS}{home_of}/{}/", encode(&collection.segment()))
+}
+
+pub fn card(home_of: AccountId, collection: &BookCollection, name: &str) -> String {
+    format!("{}{}", book(home_of, collection), encode(name))
+}
+
+pub fn gateway_card(name: &str) -> String {
+    format!("{GATEWAY}{}", encode(name))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -187,5 +270,29 @@ mod tests {
         assert_eq!(Path::parse(&format!("/dav/calendars/{a}/%2e%2e/")), None);
         assert_eq!(path_of("https://mail.example.org:8443/dav/x"), "/dav/x");
         assert_eq!(path_of("/dav/x"), "/dav/x");
+        // CardDAV.
+        assert_eq!(
+            Path::parse("/dav/addressbooks/"),
+            Some(Path::AddressbooksRoot)
+        );
+        assert_eq!(Path::parse(&book_home(a)), Some(Path::BookHome(a)));
+        let dir = BookCollection::Directory;
+        assert_eq!(
+            Path::parse(&book(a, &dir)),
+            Some(Path::Book(a, dir.clone()))
+        );
+        let shared = BookCollection::Shared { owner: b, id: 7 };
+        let href = card(a, &shared, "x y.vcf");
+        assert_eq!(
+            Path::parse(&href),
+            Some(Path::Card(a, shared, "x y.vcf".into()))
+        );
+        assert_eq!(Path::parse(GATEWAY), Some(Path::Gateway));
+        assert_eq!(
+            Path::parse(&gateway_card(&format!("{a}.vcf"))),
+            Some(Path::GatewayCard(format!("{a}.vcf")))
+        );
+        assert!(Path::parse(GATEWAY).unwrap().is_contacts());
+        assert!(!Path::Root.is_contacts());
     }
 }

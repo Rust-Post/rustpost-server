@@ -63,7 +63,7 @@ async fn env() -> Env {
     .unwrap();
     Env {
         _dir: dir,
-        dav: Dav::new(calendars),
+        dav: Dav::new(Some(calendars), None),
         ana,
         bo,
     }
@@ -134,7 +134,7 @@ fn event(uid: &str, start: &str, extra: &str) -> String {
 
 const ERROR_HEAD: &str = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<D:error xmlns:D=\"DAV:\" \
     xmlns:C=\"urn:ietf:params:xml:ns:caldav\" xmlns:CS=\"http://calendarserver.org/ns/\" \
-    xmlns:A=\"http://apple.com/ns/ical/\">";
+    xmlns:A=\"http://apple.com/ns/ical/\" xmlns:R=\"urn:ietf:params:xml:ns:carddav\">";
 
 fn error_body(inner: &str) -> String {
     format!("{ERROR_HEAD}{inner}</D:error>")
@@ -162,7 +162,8 @@ async fn options_and_well_known() {
             .call(&env.ana, method, &env.default(&env.ana), &[], "")
             .await;
         assert_eq!(reply.status, StatusCode::METHOD_NOT_ALLOWED, "{method}");
-        assert_eq!(reply.header("dav"), DAV_HEADER);
+        // Contacts are off here, so `addressbook` is not announced.
+        assert_eq!(reply.header("dav"), dav_header(true, false));
     }
 }
 
@@ -861,7 +862,7 @@ async fn sync_collection() {
 async fn shared_calendars_in_the_sharees_home() {
     let env = env().await;
     let (ana, bo) = (&env.ana, &env.bo);
-    let calendars = env.dav.calendars();
+    let calendars = env.dav.calendars().unwrap();
     let actor = rp_calendar::Actor::new(ana);
     let home = calendars
         .calendars_of(&actor, ana.id)

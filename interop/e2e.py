@@ -33,6 +33,15 @@ matching messages out of the INBOX. Out of office replies once to a
 sender, never to lists or automated mail, and once only when two server
 processes on the same database deliver to that user at the same moment.
 
+Contacts (docs/contacts.md): a card created through JMAP is read over
+CardDAV and one PUT over CardDAV appears in JMAP; an Apple-style 3.0 group
+edited through JMAP keeps its X- form; a three-card .vcf with a duplicate
+is imported; a send over SMTP submission makes a recent suggestion that
+forgetting removes; a user an administrator hides leaves the suggestions
+and the directory account; ContactKey/get finds a card's KEY and a key
+published in the directory (written into the database, as no API
+publishes one before the crypto design).
+
 The server runs on PostgreSQL. Give the URL of a database the test may use
 with --postgres or RUSTPOST_E2E_POSTGRES_URL; each run creates a schema of
 its own there and drops it at the end, so runs never see each other's data.
@@ -1673,6 +1682,245 @@ def workdir_for_second_node(workdir):
     return path
 
 
+CONTACTS_USING = [
+    "urn:ietf:params:jmap:core",
+    "urn:ietf:params:jmap:mail",
+    "urn:ietf:params:jmap:contacts",
+    "https://rustpost.org/ns/jmap/contacts",
+]
+
+
+def jmap_contacts(server, cookie, calls):
+    body = {"using": CONTACTS_USING, "methodCalls": calls}
+    response, data = https(server, "POST", "/jmap/api", body, cookie=cookie)
+    if response.status != 200:
+        raise AssertionError(f"JMAP answered {response.status}: {data[:200]}")
+    return json.loads(data)["methodResponses"]
+
+
+def contacts_call(server, cookie, name, args):
+    answer = jmap_contacts(server, cookie, [[name, args, "c"]])[0]
+    if answer[0] == "error":
+        raise AssertionError(f"{name} failed: {answer[1]}")
+    return answer[1]
+
+
+def dav(server, user, method, path, body=None, headers=None):
+    """A CardDAV request with Basic authentication, as a client sends it."""
+    connection = http.client.HTTPSConnection(
+        HOST, server.http_port, context=tls_context(), timeout=10
+    )
+    token = base64.b64encode(f"{user}:{PASSWORD}".encode()).decode()
+    all_headers = {"Authorization": f"Basic {token}", **(headers or {})}
+    payload = body.encode() if isinstance(body, str) else body
+    connection.request(method, path, body=payload, headers=all_headers)
+    response = connection.getresponse()
+    data = response.read()
+    connection.close()
+    return response, data.decode(errors="replace")
+
+
+def vcard_lines(text):
+    """The unfolded content lines of a vCard."""
+    return text.replace("\r\n ", "").replace("\r\n\t", "").split("\r\n")
+
+
+def upload(server, cookie, account, data, content_type):
+    connection = http.client.HTTPSConnection(
+        HOST, server.http_port, context=tls_context(), timeout=10
+    )
+    connection.request("POST", f"/jmap/upload/{account}/", body=data, headers={
+        "Cookie": cookie, "Content-Type": content_type, "X-RustPost-Request": "1",
+    })
+    response = connection.getresponse()
+    answer = json.loads(response.read())
+    connection.close()
+    if response.status != 201:
+        raise AssertionError(f"upload answered {response.status}: {answer}")
+    return answer["blobId"]
+
+
+def suggest(server, cookie, account, text):
+    return contacts_call(server, cookie, "Recipient/suggest", {
+        "accountId": account, "text": text, "limit": 20})["list"]
+
+
+def test_contacts(server, schema):
+    print("contacts: JMAP and CardDAV on the same cards, suggestions, the directory")
+    ana_cookie, ana = web_login(server, USER)
+    session = json.loads(https(server, "GET", "/jmap/session", cookie=ana_cookie)[1])
+    caps = session["accounts"][ana]["accountCapabilities"]
+    check("urn:ietf:params:jmap:contacts" in session["capabilities"]
+          and "https://rustpost.org/ns/jmap/contacts" in caps,
+          "the session announces contacts")
+    directory = caps["https://rustpost.org/ns/jmap/contacts"]["directoryAccountId"]
+    check(directory.startswith("dir-") and session["accounts"][directory]["isReadOnly"],
+          "and the organization's read-only directory account")
+
+    books = contacts_call(server, ana_cookie, "AddressBook/get", {"accountId": ana})["list"]
+    book = next(b for b in books if b["isDefault"])["id"]
+    home = f"/dav/addressbooks/{ana}/default/"
+
+    # JMAP to CardDAV.
+    created = contacts_call(server, ana_cookie, "ContactCard/set", {
+        "accountId": ana, "create": {"c": {
+            "addressBookIds": {book: True},
+            "name": {"components": [{"kind": "given", "value": "Bo"},
+                                    {"kind": "surname", "value": "Lind"}], "full": "Bo Lind"},
+            "emails": {"x": {"address": "bo@example.net", "contexts": {"private": True}}},
+        }}})["created"]["c"]
+    resource = created["uid"].removeprefix("urn:uuid:") + ".vcf"
+    response, text = dav(server, USER, "GET", home + resource)
+    lines = vcard_lines(text)
+    check(response.status == 200 and "VERSION:3.0" in lines and "FN:Bo Lind" in lines
+          and any(l.startswith("EMAIL") and l.endswith(":bo@example.net") for l in lines),
+          "a contact created through JMAP is read over CardDAV as vCard 3.0")
+
+    # CardDAV to JMAP.
+    uid = f"urn:uuid:{uuid.uuid4()}"
+    card = ("BEGIN:VCARD\r\nVERSION:4.0\r\nUID:" + uid + "\r\nFN:Cleo Thunder\r\n"
+            "N:Thunder;Cleo;;;\r\nEMAIL;PREF=1:cleo@example.net\r\n"
+            "X-THUNDERBIRD-ETAG:abc\r\nEND:VCARD\r\n")
+    response, _ = dav(server, USER, "PUT", home + "cleo.vcf", card, {
+        "Content-Type": "text/vcard; charset=utf-8", "If-None-Match": "*"})
+    check(response.status == 201, "a vCard 4.0 card is PUT over CardDAV")
+    found = jmap_contacts(server, ana_cookie, [
+        ["ContactCard/query", {"accountId": ana, "filter": {"uid": uid}}, "q"],
+        ["ContactCard/get", {"accountId": ana,
+            "#ids": {"resultOf": "q", "name": "ContactCard/query", "path": "/ids"}}, "g"],
+    ])[1][1]["list"]
+    check(len(found) == 1 and found[0]["name"]["full"] == "Cleo Thunder"
+          and [e["address"] for e in found[0]["emails"].values()] == ["cleo@example.net"],
+          "and appears in JMAP")
+    cleo = found[0]["id"]
+
+    # An Apple group edited through JMAP keeps its X- form.
+    group_uid = str(uuid.uuid4()).upper()
+    group = ("BEGIN:VCARD\r\nVERSION:3.0\r\nPRODID:-//Apple Inc.//macOS 15.0//EN\r\n"
+             f"N:Friends\r\nFN:Friends\r\nX-ADDRESSBOOKSERVER-KIND:group\r\n"
+             f"X-ADDRESSBOOKSERVER-MEMBER:{uid}\r\nUID:{group_uid}\r\n"
+             "REV:2026-11-28T10:00:00Z\r\nEND:VCARD\r\n")
+    response, _ = dav(server, USER, "PUT", home + f"{group_uid}.vcf", group, {
+        "Content-Type": "text/vcard", "If-None-Match": "*"})
+    check(response.status == 201, "an Apple-style group is PUT")
+    groups = contacts_call(server, ana_cookie, "ContactCard/query", {
+        "accountId": ana, "filter": {"uid": group_uid}})["ids"]
+    updated = contacts_call(server, ana_cookie, "ContactCard/set", {
+        "accountId": ana, "update": {groups[0]: {f"members/{created['uid']}": True}}})
+    check(groups and groups[0] in (updated.get("updated") or {}),
+          "a member is added to it through JMAP")
+    _, text = dav(server, USER, "GET", home + f"{group_uid}.vcf")
+    lines = vcard_lines(text)
+    members = sorted(l.split(":", 1)[1] for l in lines
+                     if l.startswith("X-ADDRESSBOOKSERVER-MEMBER"))
+    check(members == sorted([uid, created["uid"]])
+          and "X-ADDRESSBOOKSERVER-KIND:group" in lines
+          and not any(l.startswith(("KIND", "MEMBER")) for l in lines)
+          and "PRODID:-//Apple Inc.//macOS 15.0//EN" in lines,
+          "and keeps the Apple form and its other lines")
+    expanded = contacts_call(server, ana_cookie, "ContactGroup/expand", {
+        "accountId": ana, "id": groups[0]})
+    check(sorted(m["email"] for m in expanded["members"])
+          == ["bo@example.net", "cleo@example.net"] and expanded["unresolved"] == 0,
+          "the group expands to its members' addresses")
+
+    # Import with a duplicate.
+    vcf = ("BEGIN:VCARD\r\nVERSION:3.0\r\nUID:imp-1\r\nFN:Imported One\r\n"
+           "EMAIL:one@import.test\r\nEND:VCARD\r\n"
+           "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:" + uid + "\r\nFN:Cleo Again\r\nEND:VCARD\r\n"
+           "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:imp-3\r\nFN:Imported Three\r\nEND:VCARD\r\n")
+    blob = upload(server, ana_cookie, ana, vcf.encode(), "text/vcard")
+    report = contacts_call(server, ana_cookie, "ContactCard/import", {
+        "accountId": ana, "addressBookId": book, "blobId": blob})
+    check(sorted((report.get("created") or {}).keys()) == ["0", "2"]
+          and [s["index"] for s in report.get("skipped") or []] == [1]
+          and report["skipped"][0]["existingId"] == cleo,
+          "an import of three cards stores two and skips the duplicate")
+
+    # A send to a new address makes it a suggestion; forgetting removes it.
+    stranger = f"zed{uuid.uuid4().hex[:6]}@remote.test"
+    message = (f"From: Ana <{USER}>\r\nTo: Zed Stranger <{stranger}>\r\n"
+               "Subject: hello\r\n\r\nhi\r\n")
+    with smtplib.SMTP(HOST, server.submission_port, local_hostname="client.test",
+                      timeout=10) as smtp:
+        smtp.starttls(context=tls_context())
+        smtp.login(USER, PASSWORD)
+        smtp.sendmail(USER, [stranger], message.encode())
+    recent = [s for s in suggest(server, ana_cookie, ana, stranger[:6]) if s["email"] == stranger]
+    check(len(recent) == 1 and recent[0]["source"] == "recent"
+          and recent[0]["name"] == "Zed Stranger",
+          "a send over SMTP submission makes the address a recent suggestion")
+    in_cards = contacts_call(server, ana_cookie, "ContactCard/query", {
+        "accountId": ana, "filter": {"email": stranger}})["ids"]
+    check(in_cards == [], "recent recipients are not contacts")
+    forgotten = contacts_call(server, ana_cookie, "Recipient/forget", {
+        "accountId": ana, "addresses": [stranger]})
+    check(forgotten["forgotten"] == 1
+          and not any(s["email"] == stranger
+                      for s in suggest(server, ana_cookie, ana, stranger[:6])),
+          "forgetting it removes the suggestion")
+
+    # The directory: Bob is found until an administrator hides him.
+    def bob_in_directory():
+        ids = contacts_call(server, ana_cookie, "ContactCard/query", {
+            "accountId": directory, "filter": {"email": BOB}})["ids"]
+        return ids
+    found = eventually(bob_in_directory, 30)
+    check(len(found) == 1, "another user of the organization is in the directory")
+    # Earlier tests sent to Bob, and a recent recipient outranks the
+    # directory; forgetting them all leaves the directory's suggestion.
+    cleared = contacts_call(server, ana_cookie, "Recipient/forget", {
+        "accountId": ana, "addresses": None})
+    check(cleared["forgotten"] >= 1, "forgetting every recent recipient")
+    check(any(s["email"] == BOB and s["source"] == "directory"
+              for s in suggest(server, ana_cookie, ana, "bob")),
+          "and suggested from it")
+    response, _ = https(server, "POST", "/api/auth/login",
+                        {"username": ADMIN, "password": PASSWORD})
+    admin = (response.getheader("Set-Cookie") or "").split(";")[0]
+    bob_id = web_login(server, BOB)[1]
+    response, data = https(server, "PATCH", f"/api/admin/users/{bob_id}",
+                           {"directory": {"hidden": True, "title": "Engineer"}}, admin)
+    user = json.loads(data)
+    check(response.status == 200 and user["directory"]["hidden"] is True
+          and user["directory"]["title"] == "Engineer",
+          "an administrator hides a user from the directory")
+    check(not any(s["email"] == BOB for s in suggest(server, ana_cookie, ana, "bob"))
+          and bob_in_directory() == [],
+          "a hidden user is in neither the suggestions nor the directory")
+    response, data = https(server, "GET", "/api/admin/users?directory=hidden", cookie=admin)
+    check([u["address"] for u in json.loads(data)["items"]] == [BOB],
+          "the users list filters hidden users")
+    https(server, "PATCH", f"/api/admin/users/{bob_id}", {"directory": {"hidden": False}}, admin)
+
+    # Keys: one from a personal card, one Bob published in the directory.
+    key = base64.b64encode(b"personal key bytes").decode()
+    keyed = ("BEGIN:VCARD\r\nVERSION:3.0\r\nUID:keyed-bob\r\nFN:Bob Keyed\r\n"
+             f"EMAIL:{BOB}\r\nKEY;ENCODING=b;TYPE=PGP-KEYS:{key}\r\nEND:VCARD\r\n")
+    response, _ = dav(server, USER, "PUT", home + "keyed-bob.vcf", keyed, {
+        "Content-Type": "text/vcard", "If-None-Match": "*"})
+    check(response.status == 201, "a card with a KEY is PUT")
+    published = b"directory key bytes"
+    # No API publishes directory keys yet (the crypto design will call
+    # Contacts::publish_directory_keys), so the row is written directly.
+    db = Postgres(schema.url)
+    try:
+        db.execute(
+            f"INSERT INTO {schema.name}.directory_key "
+            "(org_id, entry_id, n, media_type, data, created_at) "
+            f"SELECT org_id, id, 0, 'application/pgp-keys', '\\x{published.hex()}'::bytea, 0 "
+            f"FROM {schema.name}.directory_entry WHERE account_id = '{bob_id}'"
+        )
+    finally:
+        db.close()
+    keys = contacts_call(server, ana_cookie, "ContactKey/get", {
+        "accountId": ana, "addresses": [BOB, "nobody@remote.test"]})["list"]
+    sources = sorted((k["source"], base64.b64decode(k["data"])) for k in keys[BOB])
+    check(sources == [("directory", published), ("personal", b"personal key bytes")]
+          and keys["nobody@remote.test"] == [],
+          "ContactKey/get returns the card's KEY and the published directory key")
+
+
 def test_restart_keeps_data(server):
     print("clean restart")
     before = set(subjects(server))
@@ -1764,6 +2012,7 @@ def main():
                 test_antispam_admin(server)
                 test_tracking(server)
                 test_calendar_scheduling(server)
+                test_contacts(server, schema)
                 test_sieve_delivery(server, os.path.abspath(args.binary), workdir)
                 test_restart_keeps_data(server)
                 test_kill9(server, args.rounds, args.senders)

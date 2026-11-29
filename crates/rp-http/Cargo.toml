@@ -18,6 +18,7 @@ hyper-util.workspace = true
 percent-encoding.workspace = true
 rp-admin-api.workspace = true
 rp-calendar.workspace = true
+rp-contacts.workspace = true
 rp-core.workspace = true
 rp-dav.workspace = true
 rp-jmap.workspace = true
@@ -35,6 +36,8 @@ tracing.workspace = true
 workspace = true
 
 [dev-dependencies]
+rp-bus.workspace = true
+rp-vcard.workspace = true
 rcgen.workspace = true
 rp-blob.workspace = true
 rp-store.workspace = true

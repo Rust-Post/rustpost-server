@@ -1,5 +1,6 @@
-//! CalDAV's door (docs/calendar.md 4.2): `/dav/` and `/.well-known/caldav`,
-//! outside the CSRF layer, with HTTP Basic authentication.
+//! The DAV door (docs/calendar.md 4.2, docs/contacts.md 4.2): `/dav/`,
+//! `/.well-known/caldav` and `/.well-known/carddav`, outside the CSRF
+//! layer, with HTTP Basic authentication.
 //!
 //! The session cookie is ignored here, and a request whose `Origin` is not
 //! ours is refused, so a web page cannot ride on Basic credentials a browser
@@ -29,6 +30,7 @@ const RETRY_AFTER: &str = "60";
 pub(crate) fn routes() -> Router<App> {
     Router::new()
         .route("/.well-known/caldav", any(well_known))
+        .route("/.well-known/carddav", any(well_known))
         .route("/dav", any(dav))
         .route("/dav/", any(dav))
         .route("/dav/{*rest}", any(dav))
@@ -100,14 +102,14 @@ impl AuthCache {
     }
 }
 
-fn unauthorized() -> Response {
+fn unauthorized(header_value: &'static str) -> Response {
     let mut response = (StatusCode::UNAUTHORIZED, "Authentication required\n").into_response();
     response
         .headers_mut()
         .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static(REALM));
     response
         .headers_mut()
-        .insert("dav", HeaderValue::from_static(rp_dav::DAV_HEADER));
+        .insert("dav", HeaderValue::from_static(header_value));
     response
 }
 
@@ -146,10 +148,10 @@ async fn dav(State(app): State<App>, request: Request) -> Response {
             .into_response();
     }
     if request.method() == Method::OPTIONS {
-        return rp_dav::options();
+        return dav.options();
     }
     let Some((login, password)) = basic(&request) else {
-        return unauthorized();
+        return unauthorized(dav.header());
     };
     let cache = &app.inner.dav_auth;
     let tag = cache.tag(&login, &password);
@@ -161,7 +163,7 @@ async fn dav(State(app): State<App>, request: Request) -> Response {
             };
             let limiter = &app.inner.limiter;
             if !limiter.begin(peer.ip(), &login).await {
-                tracing::info!(%peer, "caldav login rate limited");
+                tracing::info!(%peer, "dav login rate limited");
                 let mut response =
                     (StatusCode::TOO_MANY_REQUESTS, "Too many failed logins\n").into_response();
                 response
@@ -176,11 +178,11 @@ async fn dav(State(app): State<App>, request: Request) -> Response {
                     account
                 }
                 Ok(None) => {
-                    tracing::info!(%peer, "caldav login failed");
-                    return unauthorized();
+                    tracing::info!(%peer, "dav login failed");
+                    return unauthorized(dav.header());
                 }
                 Err(error) => {
-                    tracing::warn!(%error, "caldav login failed");
+                    tracing::warn!(%error, "dav login failed");
                     return StatusCode::INTERNAL_SERVER_ERROR.into_response();
                 }
             }

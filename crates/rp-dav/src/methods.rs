@@ -101,7 +101,7 @@ pub(crate) fn object_resource(cal: &Cal, object: StoredObject) -> Resource {
     }
 }
 
-fn parse_body(body: &Bytes) -> DavResult<Option<Element>> {
+pub(crate) fn parse_body(body: &Bytes) -> DavResult<Option<Element>> {
     if body.iter().all(u8::is_ascii_whitespace) {
         return Ok(None);
     }
@@ -227,13 +227,15 @@ impl Ctx<'_> {
                     .await?
                     .ok_or(DavError::Status(StatusCode::NOT_FOUND))?;
                 let object = self
-                    .calendars
+                    .cals()?
                     .object_by_name(&self.actor, cal.view.owner, cal.view.id, &name)
                     .await
                     .map_err(|e| self.fail(e))?;
                 let href = path::object(account, &collection, &name);
                 out.push((href, object_resource(&cal, object)));
             }
+            // CardDAV paths are answered by the carddav module.
+            _ => return Err(DavError::Status(StatusCode::NOT_FOUND)),
         }
         Ok(out)
     }
@@ -245,7 +247,7 @@ impl Ctx<'_> {
         needs_text: bool,
     ) -> DavResult<Vec<(String, Resource)>> {
         let metas = self
-            .calendars
+            .cals()?
             .list(&self.actor, cal.view.owner, cal.view.id)
             .await
             .map_err(|e| self.fail(e))?;
@@ -254,7 +256,7 @@ impl Ctx<'_> {
             let names: Vec<String> = metas.iter().map(|m| m.resource_name.clone()).collect();
             for chunk in names.chunks(500) {
                 let objects = self
-                    .calendars
+                    .cals()?
                     .objects_by_names(&self.actor, cal.view.owner, cal.view.id, chunk)
                     .await
                     .map_err(|e| self.fail(e))?;
@@ -412,7 +414,7 @@ impl Ctx<'_> {
                 }
                 if !ok.is_empty()
                     && let Err(error) = self
-                        .calendars
+                        .cals()?
                         .update_calendar(&self.actor, cal.view.owner, cal.view.id, change)
                         .await
                 {
@@ -436,7 +438,7 @@ impl Ctx<'_> {
                         && let Some(cal) = self.calendar(home, &collection).await?
                         && cal.view.access == Access::Owner
                     {
-                        self.calendars
+                        self.cals()?
                             .set_default_calendar(&self.actor, cal.view.id)
                             .await
                             .map_err(|e| self.fail(e))?;
@@ -461,6 +463,7 @@ impl Ctx<'_> {
                 }
                 refused = updates.iter().map(|(p, _)| *p).collect();
             }
+            _ => refused = updates.iter().map(|(p, _)| *p).collect(),
         }
         let mut response = format!("<D:response>{}", xml::href(&href));
         for (props, code) in [(ok, StatusCode::OK), (refused, StatusCode::FORBIDDEN)] {
@@ -551,7 +554,7 @@ impl Ctx<'_> {
                 _ => {}
             }
         }
-        match self.calendars.create_calendar(&self.actor, new).await {
+        match self.cals()?.create_calendar(&self.actor, new).await {
             Ok(_) => Ok((StatusCode::CREATED, [(header::CONTENT_LENGTH, "0")]).into_response()),
             Err(CalendarError::PreconditionFailed) => {
                 Err(DavError::Status(StatusCode::METHOD_NOT_ALLOWED))
@@ -582,13 +585,14 @@ impl Ctx<'_> {
             | Path::Principals
             | Path::Principal(_)
             | Path::CalendarsRoot => Err(DavError::Status(StatusCode::METHOD_NOT_ALLOWED)),
+            _ => Err(DavError::Status(StatusCode::NOT_FOUND)),
         }
     }
 
     pub(crate) async fn get(&self, head: bool) -> DavResult<Response> {
         let (cal, name) = self.located_object().await?;
         let object = self
-            .calendars
+            .cals()?
             .object_by_name(&self.actor, cal.view.owner, cal.view.id, &name)
             .await
             .map_err(|e| self.fail(e))?;
@@ -659,9 +663,15 @@ impl Ctx<'_> {
     /// The href of an object by id, for UID conflicts.
     async fn href_of_object(&self, owner: rp_calendar::AccountId, id: &str) -> Option<String> {
         let id = id.parse().ok()?;
-        let object = self.calendars.object(&self.actor, owner, id).await.ok()?;
+        let object = self
+            .cals()
+            .ok()?
+            .object(&self.actor, owner, id)
+            .await
+            .ok()?;
         let view = self
-            .calendars
+            .cals()
+            .ok()?
             .calendar(&self.actor, owner, object.meta.calendar)
             .await
             .ok()?;
@@ -698,7 +708,7 @@ impl Ctx<'_> {
         let options = PutOptions::with(self.precondition());
         let owner = cal.view.owner;
         let result = self
-            .calendars
+            .cals()?
             .put(&self.actor, owner, cal.view.id, &name, object, options)
             .await;
         let result = match result {
@@ -768,7 +778,7 @@ impl Ctx<'_> {
                 {
                     options.schedule_reply = false;
                 }
-                self.calendars
+                self.cals()?
                     .delete(&self.actor, cal.view.owner, cal.view.id, &name, options)
                     .await
                     .map_err(|e| self.fail(e))?;
@@ -783,7 +793,7 @@ impl Ctx<'_> {
                     if cal.view.is_default {
                         return Err(DavError::Status(StatusCode::FORBIDDEN));
                     }
-                    self.calendars
+                    self.cals()?
                         .destroy_calendar(&self.actor, cal.view.id, true)
                         .await
                         .map_err(|e| self.fail(e))?;
@@ -792,7 +802,7 @@ impl Ctx<'_> {
                         is_subscribed: Some(false),
                         ..CalendarChange::default()
                     };
-                    self.calendars
+                    self.cals()?
                         .update_calendar(&self.actor, cal.view.owner, cal.view.id, change)
                         .await
                         .map_err(|e| self.fail(e))?;
@@ -837,7 +847,7 @@ impl Ctx<'_> {
             Some(tags) => Precondition::IfMatch(tags.to_owned()),
             None => Precondition::None,
         };
-        self.calendars
+        self.cals()?
             .move_object(
                 &self.actor,
                 source.view.owner,

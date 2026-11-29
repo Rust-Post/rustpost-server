@@ -16,6 +16,7 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 
 mod antispam_ops;
 mod calendar;
+mod contacts;
 mod ops;
 mod sieve;
 #[cfg(any(test, feature = "test-support"))]

@@ -1,6 +1,7 @@
 //! `Principal/get` and `Principal/query` (docs/calendar.md section 5.3): a
 //! minimal slice of RFC 9670, on the own account only, for the sharing
-//! dialog and attendee autocomplete.
+//! dialogs of calendars and address books and attendee autocomplete. It
+//! exists whenever calendars or contacts are enabled.
 
 use crate::ids;
 use crate::request::{
@@ -22,8 +23,26 @@ const PRINCIPAL_PROPERTIES: &[&str] = &[
 
 const MAX_RESULTS: u64 = 20;
 
-fn principal_object(info: &AccountInfo) -> serde_json::Map<String, Value> {
+fn principal_object(ctx: &Ctx<'_>, info: &AccountInfo) -> serde_json::Map<String, Value> {
     let email = &info.account.login;
+    let mut capabilities = serde_json::Map::new();
+    if ctx.calendars.is_some() {
+        capabilities.insert(
+            crate::CALENDARS.into(),
+            json!({
+                "accountId": null,
+                "mayGetAvailability": true,
+                "mayShareWith": true,
+                "calendarAddress": rp_ical::value::mailto(email),
+            }),
+        );
+    }
+    if ctx.contacts.is_some() {
+        capabilities.insert(
+            crate::CONTACTS.into(),
+            json!({ "accountId": null, "mayShareWith": true }),
+        );
+    }
     into_map(json!({
         "id": ids::principal(info.account.id),
         "type": "individual",
@@ -31,14 +50,7 @@ fn principal_object(info: &AccountInfo) -> serde_json::Map<String, Value> {
         "email": email,
         "description": null,
         "timeZone": null,
-        "capabilities": {
-            crate::CALENDARS: {
-                "accountId": null,
-                "mayGetAvailability": true,
-                "mayShareWith": true,
-                "calendarAddress": rp_ical::value::mailto(email),
-            }
-        },
+        "capabilities": capabilities,
         "accounts": null,
     }))
 }
@@ -60,7 +72,7 @@ pub(crate) async fn get(ctx: &Ctx<'_>, args: &Args) -> MethodResult {
             None => None,
         };
         match info.filter(|info| !info.disabled) {
-            Some(info) => list.push(select(principal_object(&info), wanted.as_deref())),
+            Some(info) => list.push(select(principal_object(ctx, &info), wanted.as_deref())),
             None => not_found.push(json!(id)),
         }
     }
@@ -116,6 +128,7 @@ pub(crate) async fn query(ctx: &Ctx<'_>, args: &Args) -> MethodResult {
                 q: Some(text.to_owned()),
                 after: None,
                 limit: 100,
+                hidden: None,
             };
             for info in ctx.mail.users(query.clone()).await?.items {
                 add(info);

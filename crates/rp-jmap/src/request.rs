@@ -2,8 +2,9 @@
 //! (RFC 8620 §3).
 
 use crate::{
-    CALENDARS, CORE, MAIL, MAX_CALLS_IN_REQUEST, PRINCIPALS, RUSTPOST_CALENDARS, RUSTPOST_CRYPTO,
-    RUSTPOST_SIEVE, RequestError, SIEVE, SUBMISSION, VACATION_RESPONSE,
+    CALENDARS, CONTACTS, CORE, MAIL, MAX_CALLS_IN_REQUEST, PRINCIPALS, RUSTPOST_CALENDARS,
+    RUSTPOST_CONTACTS, RUSTPOST_CRYPTO, RUSTPOST_SIEVE, RequestError, SIEVE, SUBMISSION,
+    VACATION_RESPONSE,
 };
 use rp_mail::{Account, Mail, MailError};
 use serde_json::{Map, Value, json};
@@ -25,6 +26,8 @@ pub(crate) struct Using {
     pub calendars: bool,
     pub principals: bool,
     pub rustpost_calendars: bool,
+    pub contacts: bool,
+    pub rustpost_contacts: bool,
     /// docs/crypto.md section 5.
     pub crypto: bool,
     /// docs/sieve.md section 5.1.
@@ -57,6 +60,7 @@ impl Request {
         };
         let (mut using_core, mut using_mail, mut using_submission) = (false, false, false);
         let (mut calendars, mut principals, mut rustpost) = (false, false, false);
+        let (mut contacts, mut rustpost_contacts) = (false, false);
         let mut crypto = false;
         let (mut sieve, mut vacation, mut rustpost_sieve) = (false, false, false);
         for capability in using {
@@ -67,6 +71,8 @@ impl Request {
                 Some(CALENDARS) => calendars = true,
                 Some(PRINCIPALS) => principals = true,
                 Some(RUSTPOST_CALENDARS) => rustpost = true,
+                Some(CONTACTS) => contacts = true,
+                Some(RUSTPOST_CONTACTS) => rustpost_contacts = true,
                 Some(RUSTPOST_CRYPTO) => crypto = true,
                 Some(SIEVE) => sieve = true,
                 Some(VACATION_RESPONSE) => vacation = true,
@@ -124,6 +130,8 @@ impl Request {
                 calendars,
                 principals,
                 rustpost_calendars: rustpost,
+                contacts,
+                rustpost_contacts,
                 crypto,
                 sieve,
                 vacation,
@@ -180,6 +188,11 @@ pub(crate) struct Ctx<'a> {
     /// Accounts that share calendars with this user: they answer only the
     /// calendar methods (docs/calendar.md section 5.1).
     pub shared: Vec<Account>,
+    /// The contacts domain, when contacts are enabled.
+    pub contacts: Option<&'a rp_contacts::Contacts>,
+    /// Accounts that share address books with this user: they answer only
+    /// the contacts methods (docs/contacts.md section 5.1).
+    pub book_sharers: Vec<Account>,
     /// Creation id to the id of what it created, for `#creationId`
     /// references (RFC 8620 §5.3). Never locked across an await.
     pub created: std::sync::Mutex<Map<String, Value>>,
@@ -207,12 +220,10 @@ impl Ctx<'_> {
     pub fn check_account(&self, args: &Args) -> Result<(), MethodError> {
         match args.get("accountId") {
             Some(Value::String(id)) if *id == self.account.id.to_string() => Ok(()),
-            Some(Value::String(id)) if self.shared.iter().any(|a| a.id.to_string() == *id) => {
-                Err(MethodError::new(
-                    "accountNotSupportedByMethod",
-                    "this account only answers calendar methods",
-                ))
-            }
+            Some(Value::String(id)) if self.is_shared_account(id) => Err(MethodError::new(
+                "accountNotSupportedByMethod",
+                "this account only answers calendar and contacts methods",
+            )),
             Some(Value::String(_)) => Err(MethodError::new(
                 "accountNotFound",
                 "no such account for this user",
@@ -223,19 +234,84 @@ impl Ctx<'_> {
 }
 
 impl Ctx<'_> {
+    /// A shared or directory account this user may name.
+    fn is_shared_account(&self, id: &str) -> bool {
+        self.shared.iter().any(|a| a.id.to_string() == id)
+            || self.book_sharers.iter().any(|a| a.id.to_string() == id)
+            || (self.contacts.is_some()
+                && crate::ids::parse_directory_account(id) == Some(self.account.org_id))
+    }
+
     /// The account a calendar method works on: the user's own or one that
     /// shares calendars with them.
     pub fn calendar_account(&self, args: &Args) -> Result<&Account, MethodError> {
         match args.get("accountId") {
             Some(Value::String(id)) if *id == self.account.id.to_string() => Ok(self.account),
-            Some(Value::String(id)) => self
-                .shared
-                .iter()
-                .find(|a| a.id.to_string() == *id)
-                .ok_or_else(|| {
-                    MethodError::new("accountNotFound", "no such account for this user")
-                }),
+            Some(Value::String(id)) => match self.shared.iter().find(|a| a.id.to_string() == *id) {
+                Some(account) => Ok(account),
+                None if self.is_shared_account(id) => Err(MethodError::new(
+                    "accountNotSupportedByMethod",
+                    "this account does not share calendars",
+                )),
+                None => Err(MethodError::new(
+                    "accountNotFound",
+                    "no such account for this user",
+                )),
+            },
             _ => Err(MethodError::invalid("accountId is required")),
+        }
+    }
+
+    /// The account a contacts method works on: the user's own, one that
+    /// shares address books with them, or (when `directory`) the
+    /// organization's directory account.
+    pub fn contacts_account(
+        &self,
+        args: &Args,
+        directory: bool,
+    ) -> Result<ContactsAccount<'_>, MethodError> {
+        let Some(Value::String(id)) = args.get("accountId") else {
+            return Err(MethodError::invalid("accountId is required"));
+        };
+        if *id == self.account.id.to_string() {
+            return Ok(ContactsAccount::Own(self.account));
+        }
+        if let Some(account) = self.book_sharers.iter().find(|a| a.id.to_string() == *id) {
+            return Ok(ContactsAccount::Shared(account));
+        }
+        let unsupported = || {
+            MethodError::new(
+                "accountNotSupportedByMethod",
+                "this account does not answer this method",
+            )
+        };
+        if let Some(org) = crate::ids::parse_directory_account(id)
+            && org == self.account.org_id
+        {
+            return if directory {
+                Ok(ContactsAccount::Directory(org))
+            } else {
+                Err(unsupported())
+            };
+        }
+        if self.shared.iter().any(|a| a.id.to_string() == *id) {
+            return Err(unsupported());
+        }
+        Err(MethodError::new(
+            "accountNotFound",
+            "no such account for this user",
+        ))
+    }
+
+    pub fn contacts(&self) -> &rp_contacts::Contacts {
+        // Contacts methods are only dispatched when contacts exist.
+        self.contacts
+            .expect("contacts methods need the contacts domain")
+    }
+
+    pub fn contacts_actor(&self) -> rp_contacts::Actor<'_> {
+        rp_contacts::Actor {
+            account: self.account,
         }
     }
 
@@ -249,6 +325,24 @@ impl Ctx<'_> {
         // Calendar methods are only dispatched when calendars exist.
         self.calendars
             .expect("calendar methods need the calendar domain")
+    }
+}
+
+/// What a contacts method works on (docs/contacts.md section 5.1).
+#[derive(Clone, Copy)]
+pub(crate) enum ContactsAccount<'a> {
+    Own(&'a Account),
+    Shared(&'a Account),
+    Directory(rp_core::OrgId),
+}
+
+impl ContactsAccount<'_> {
+    /// The `accountId` to answer with.
+    pub fn id(&self) -> String {
+        match self {
+            Self::Own(a) | Self::Shared(a) => a.id.to_string(),
+            Self::Directory(org) => crate::ids::directory_account(*org),
+        }
     }
 }
 

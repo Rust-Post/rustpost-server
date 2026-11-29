@@ -150,6 +150,52 @@ impl DomainListParams {
     }
 }
 
+/// The users list query: the domain list query plus the directory filter.
+#[derive(Debug, Default, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct UserListParams {
+    /// Only users in this domain.
+    pub domain: Option<String>,
+    /// Case-insensitive substring.
+    pub q: Option<String>,
+    /// `hidden`: only users hidden from the directory; `visible`: only
+    /// users shown in it.
+    #[param(value_type = Option<String>, pattern = "^(hidden|visible)$")]
+    pub directory: Option<String>,
+    /// Page size, 1 to 500 (larger values count as 500). Default 50.
+    #[param(value_type = Option<u32>, minimum = 1, maximum = 500)]
+    pub limit: Option<String>,
+    /// `nextCursor` of the previous page.
+    pub cursor: Option<String>,
+}
+
+impl UserListParams {
+    /// The domain, the list query (with `hidden` set) and its errors.
+    pub fn split(self) -> Result<(Option<String>, ListQuery), ApiError> {
+        let hidden = match self.directory.as_deref().map(str::trim) {
+            None | Some("") => None,
+            Some("hidden") => Some(true),
+            Some("visible") => Some(false),
+            Some(_) => {
+                return Err(ApiError::invalid(vec![FieldError::new(
+                    "directory",
+                    "value.invalid",
+                )]));
+            }
+        };
+        let (domain, list) = DomainListParams {
+            domain: self.domain,
+            q: self.q,
+            limit: self.limit,
+            cursor: self.cursor,
+        }
+        .split();
+        let mut query = list.query()?;
+        query.hidden = hidden;
+        Ok((domain, query))
+    }
+}
+
 /// A query string that failed to parse is a 400, like a body that is not
 /// JSON.
 pub struct Params<T>(pub T);
@@ -213,6 +259,7 @@ impl ListParams {
             q,
             after,
             limit,
+            hidden: None,
         })
     }
 }

@@ -118,6 +118,7 @@ async fn env_with(defaults: Defaults, with_filter: bool) -> Env {
             password: PASSWORD.into(),
             quota_bytes: None,
             grants,
+            directory: None,
         })
         .await
         .unwrap();

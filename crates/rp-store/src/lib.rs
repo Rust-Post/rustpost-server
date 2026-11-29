@@ -10,6 +10,7 @@ mod antispam;
 pub mod calendar;
 mod compose;
 pub mod conformance;
+pub mod contacts;
 pub mod sieve;
 mod trace;
 
@@ -20,6 +21,7 @@ pub use antispam::{
 };
 pub use calendar::CalendarStore;
 pub use compose::{IdentityRecord, NewSubmission, NewUpload, Submission, Upload};
+pub use contacts::{ContactStore, DirectoryFields, DirectoryUpdate};
 pub use sieve::SieveStore;
 pub use trace::{
     NewTrace, TRACE_BOUNCED, TRACE_DEFERRED, TRACE_DELIVERED, TRACE_DISCARDED, TRACE_INBOUND,
@@ -447,6 +449,9 @@ pub struct AccountInfo {
     pub grants: Vec<Grant>,
     pub created_at: i64,
     pub last_login_at: Option<i64>,
+    /// What the directory shows besides the name and addresses
+    /// (docs/contacts.md 6.1).
+    pub directory: DirectoryFields,
 }
 
 /// An address that is not its account's login.
@@ -468,6 +473,9 @@ pub struct ListQuery {
     pub q: Option<String>,
     pub after: Option<String>,
     pub limit: u32,
+    /// Accounts only: `Some(true)` those hidden from the directory,
+    /// `Some(false)` those shown in it (docs/contacts.md 6.1).
+    pub hidden: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -488,6 +496,8 @@ pub struct NewAccount {
     pub password_hash: String,
     pub quota_bytes: Option<u64>,
     pub grants: Vec<Grant>,
+    /// Directory fields to set on the new account's entry.
+    pub directory: Option<DirectoryUpdate>,
 }
 
 /// Fields left `None` keep their value.
@@ -502,6 +512,8 @@ pub struct AccountUpdate {
     /// When the password changes or the account is disabled, its web
     /// sessions end, except the one with this token hash.
     pub keep_session: Option<String>,
+    /// Changes to the account's directory entry (docs/contacts.md 6.1).
+    pub directory: Option<DirectoryUpdate>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

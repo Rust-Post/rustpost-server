@@ -141,10 +141,10 @@ week or so.
 
 | Request | Result |
 |---|---|
-| `GET /api/admin/users?domain=&q=` | list of `User` |
-| `POST /api/admin/users` `{ "address", "displayName", "password", "quotaBytes"?, "grants"? }` | 201 `User`; 422 `address.taken`, `address.invalid`, `domain.unknown`, `password.weak` (under 10 characters) |
+| `GET /api/admin/users?domain=&q=&directory=` | list of `User`; `directory=hidden` lists only users hidden from the directory, `directory=visible` only those shown (422 `value.invalid` on `directory` otherwise) |
+| `POST /api/admin/users` `{ "address", "displayName", "password", "quotaBytes"?, "grants"?, "directory"? }` | 201 `User`; 422 `address.taken`, `address.invalid`, `domain.unknown`, `password.weak` (under 10 characters) |
 | `GET /api/admin/users/{id}` | `User` |
-| `PATCH /api/admin/users/{id}` `{ "displayName"?, "password"?, "disabled"?, "quotaBytes"?, "grants"? }` | `User` |
+| `PATCH /api/admin/users/{id}` `{ "displayName"?, "password"?, "disabled"?, "quotaBytes"?, "grants"?, "directory"? }` | `User` |
 | `DELETE /api/admin/users/{id}` | 204; deletes the account, its aliases and its mail |
 
 ```json
@@ -153,8 +153,22 @@ week or so.
   "disabled": false, "quotaBytes": null, "usedBytes": 1048576,
   "aliases": ["sales@example.org"],
   "grants": [{ "role": "domain_admin", "scope": "example.org" }],
-  "createdAt": "2026-11-27T10:00:00Z", "lastLoginAt": null }
+  "createdAt": "2026-11-27T10:00:00Z", "lastLoginAt": null,
+  "directory": { "hidden": false, "givenName": "Ana", "surname": "García",
+                 "title": "Account manager", "department": "Sales",
+                 "workPhone": "+34 910 000 000", "mobilePhone": null } }
 ```
+
+- **`directory`** is what the global address list shows about the user
+  besides the display name and addresses (docs/contacts.md section 6). In
+  `POST` and `PATCH` it takes any of its fields; a field left out keeps its
+  value, and `null` or `""` clears a text field. Text fields are at most 100
+  characters without control characters (422 `value.invalid` on
+  `directory.title` and so on); phones are at most 40 characters of
+  digits, spaces and `+()-./` (`phone.invalid`); `hidden` is a boolean. A
+  hidden user still signs in and receives mail, but other users cannot find
+  them in the directory. Changes take effect at once for every user of the
+  organization. Domain admins may change it for users of their domains.
 
 - `quotaBytes: null` means unlimited. v1 stores and shows quota; delivery does
   not enforce it yet.

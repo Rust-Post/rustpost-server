@@ -10,8 +10,10 @@ publish.workspace = true
 axum.workspace = true
 percent-encoding.workspace = true
 rp-calendar.workspace = true
+rp-contacts.workspace = true
 rp-core.workspace = true
 rp-ical.workspace = true
+rp-vcard.workspace = true
 tracing.workspace = true
 
 [lints]
@@ -20,6 +22,7 @@ workspace = true
 [dev-dependencies]
 http-body-util.workspace = true
 rp-blob.workspace = true
+rp-bus.workspace = true
 rp-mail.workspace = true
 rp-store.workspace = true
 rp-store-postgres = { workspace = true, features = ["test-support"] }
