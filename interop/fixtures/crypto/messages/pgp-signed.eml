@@ -1,0 +1,56 @@
+From: Ana Garcia <ana@example.test>
+To: Bob <bob@example.test>
+Subject: Contract draft
+Date: Sat, 28 Nov 2026 10:00:00 +0000
+Message-ID: <fixture-pgp-signed@example.test>
+MIME-Version: 1.0
+Content-Type: multipart/signed; boundary="rp-s-5f2c0a1b2c3d4e5f";
+ micalg="pgp-sha512"; protocol="application/pgp-signature"
+
+This is an OpenPGP/MIME signed message (RFC 3156 and RFC 9788).
+--rp-s-5f2c0a1b2c3d4e5f
+Content-Type: multipart/mixed; boundary="rp-m-91ab0c1d2e3f4a5b"; hp="clear"
+From: Ana Garcia <ana@example.test>
+To: Bob <bob@example.test>
+Subject: Contract draft
+Date: Sat, 28 Nov 2026 10:00:00 +0000
+Message-ID: <fixture-pgp-signed@example.test>
+
+--rp-m-91ab0c1d2e3f4a5b
+Content-Type: multipart/alternative; boundary="rp-a-77d00a1b2c3d4e5f"
+
+--rp-a-77d00a1b2c3d4e5f
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: quoted-printable
+
+Hola Bob, aqu=C3=AD va el borrador.
+--rp-a-77d00a1b2c3d4e5f
+Content-Type: text/html; charset=utf-8
+Content-Transfer-Encoding: quoted-printable
+
+<!DOCTYPE html><html><body><p>Hola Bob, aqu=C3=AD va el borrador.</p></body></html>
+--rp-a-77d00a1b2c3d4e5f--
+
+--rp-m-91ab0c1d2e3f4a5b
+Content-Type: application/pdf; name="contract.pdf"
+Content-Disposition: attachment; filename="contract.pdf"
+Content-Transfer-Encoding: base64
+
+JVBERi0xLjcKJeLjz9MKMSAwIG9iago8PCAvVHlwZSAvQ2F0YWxvZyA+PgplbmRvYmoKJSVFT0YK
+--rp-m-91ab0c1d2e3f4a5b--
+
+--rp-s-5f2c0a1b2c3d4e5f
+Content-Type: application/pgp-signature; name="OpenPGP_signature.asc"
+Content-Disposition: attachment; filename="OpenPGP_signature.asc"
+Content-Description: OpenPGP digital signature
+
+-----BEGIN PGP SIGNATURE-----
+
+iKMEABYKAEsWIQSUzLwxkAlJTHr8s1G/MQEFq9r9tgUCawu4GBsUgAAAAAAEAA5t
+YW51MiwyLjUrMS4xMiwwLDMRHGFuYUBleGFtcGxlLnRlc3QACgkQvzEBBava/bYo
+ZQEAkCCcyqsv8rgrNjxZTQhQzzRNdEpPB2kuCUoQ2HlBMGwBAOQQwNGWklFX070f
+adG4yQg3+R+eHPnlLTcN5JTkzv8D
+=6qgu
+-----END PGP SIGNATURE-----
+
+--rp-s-5f2c0a1b2c3d4e5f--

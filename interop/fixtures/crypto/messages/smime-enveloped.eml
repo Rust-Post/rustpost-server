@@ -1,0 +1,23 @@
+From: Ana Garcia <ana@example.test>
+To: Bob <bob@example.test>
+Subject: S/MIME encrypted
+Date: Sat, 28 Nov 2026 10:00:00 +0000
+Message-ID: <fixture-smime-enveloped@example.test>
+MIME-Version: 1.0
+Content-Disposition: attachment; filename="smime.p7m"
+Content-Type: application/x-pkcs7-mime; smime-type=enveloped-data; name="smime.p7m"
+Content-Transfer-Encoding: base64
+
+MIICJAYJKoZIhvcNAQcDoIICFTCCAhECAQAxggFaMIIBVgIBADA+MDExGjAYBgNV
+BAoMEVJ1c3RQb3N0IEZpeHR1cmVzMRMwEQYDVQQDDApGaXh0dXJlIENBAgkA8qng
+xca7DOwwDQYJKoZIhvcNAQEBBQAEggEAbqDpki2Tskoj8axh0kezBeC2H9HJ5hOK
+K7IWOZHf6Zom4SpFWy22nwWMhzWry69t60lTcBW1emZSB9cTj/UguV5TpMS6pBot
+bzJwwGMCCjd9JZSTh1Cv2PME7++P7niYjyoJnNH+x9AixNE4kGmEFS1MXI2DYOLZ
+tpo7qNscViM1B92+7DxZv2264qo5p8WQxIDkU+n5fBsbq2Ce6V98RyJFtyI2PQqZ
+PLKRpafxQVnhOkXjj9ti6LRuWdmPw+vnku/MBcfozr1NIHNzg+BPbTxbe8ob8A76
+5XsJHIcuR3lKd3mpXn7XOUS/9UE7qhQOjVruItfCvZYjLMOgFN3iijCBrQYJKoZI
+hvcNAQcBMB0GCWCGSAFlAwQBKgQQZW4nbUM07fcPQRtbkpV0voCBgDFGEq3NRjEC
+/p+eo5XtwZ6EF2LM3zV3pA3QSJxYqqiWG3WiUqeKo2C3uKAi5LWK8x9hGfjknRkW
+zlmXrR0wsufEDVtpuWz3KMPGo0Pf1LRG1LV/FwzLBgy4hnvlTkICgWoV2RdBxf5t
+xHxCWC+2s7u1wqODcIz/tcbC+ZsdDPpR
+
