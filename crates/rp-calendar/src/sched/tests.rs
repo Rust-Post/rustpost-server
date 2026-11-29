@@ -839,3 +839,21 @@ mod live {
         );
     }
 }
+
+/// The trust rules moved to `rp_mailauth::trust`; this is how delivery and
+/// the rules meet.
+#[test]
+fn a_forged_local_field_stripped_on_delivery_leaves_no_trust() {
+    // What local delivery and inbound SMTP do first: fields naming us
+    // go. Here only the forged copy would have said pass.
+    let raw = b"Authentication-Results: mail.example.org; dmarc=pass header.from=bank.test\r\n\
+        Authentication-Results: elsewhere.test; spf=pass\r\n\
+        From: x@bank.test\r\n\r\nbody\r\n";
+    let (stripped, removed) = rp_antispam::strip_forged_results(raw, "mail.example.org");
+    assert_eq!(removed, 1);
+    let fields = rp_mime::header_values(&stripped, "Authentication-Results");
+    assert_eq!(
+        super::trust::evaluate(&fields, "mail.example.org", "x@bank.test", &[]),
+        super::Trust::Unverified
+    );
+}
