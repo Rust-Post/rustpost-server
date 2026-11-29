@@ -2449,6 +2449,83 @@ fixture CA (`allow_private_fetch`, `fetch_roots`).
   the bytes after the top-level header block; `security` values and empty
   previews.
 
+**Settled during implementation (package A).**
+
+- *Store (2.3).* `NewEmail` gains `autocrypt_from: Option<String>` next to
+  `crypto_inbox`: the store needs the lowercase single `From` address for
+  the known-peer check, and only `Mail::deliver` sets either. `Mail` gains
+  `with_crypto_inbox(bool)` (on by default; the binary turns it off with
+  `[crypto] enabled = false`). `CryptoStore` methods that would clash with
+  `Store` are prefixed `crypto_`; the account behind an inbox row is found
+  through its addresses. `remove_peer_key` also deletes the Autocrypt state
+  that held the key. A peer-key refresh keeps `verified` once true and only
+  changes the source to `import`.
+- *Defaults (3.1, 5.3).* `is_default: false` on the default is ignored: a
+  kind with keys always has one default. Removing the default promotes the
+  newest (by key creation) other key that is neither expired nor revoked,
+  or none. `CannotEncrypt` is refused only for keys that are active; an
+  expired or revoked key may be imported.
+- *Normalising OpenPGP keys (3.2).* What is stored and served keeps the
+  primary key, user IDs and subkeys with the self-signatures that verify;
+  third-party certifications and unverifiable signatures are dropped. The
+  primary self-signature that gives expiry and flags is the direct-key
+  signature for v6 keys, and for v4 the newest of the direct-key
+  signatures and the primary user ID's binding (a direct-key signature
+  wins a tie). A key whose every user ID certification fails is
+  `BadSelfSignature`; one without user IDs `NoVerifiedUserId`.
+  `openpgp::split` cuts a key ring (a WKD answer may hold several keys).
+- *Crates (2.1).* `pkcs12` 0.1 is built on `der` 0.7, `x509-cert` 0.2 and
+  `cms` 0.2; rather than a second copy of that stack, `check_protected_pkcs12`
+  walks the PFX with a 100-line BER reader of ours (`asn1.rs`), which also
+  handles the indefinite lengths some exporters write. `der` is used through
+  `x509_cert::der`. rPGP is built without its default `bzip2` feature (keys
+  hold no compressed data, and `libbz2-rs-sys`'s licence is not on the
+  allowlist). `deny.toml` also keeps `x509-cert` behind `rp-crypto`.
+- *API additions (3.1).* `Crypto::state(actor, kind)`, `wkd_domains`,
+  `domain_wkd`, `peer_key`, `escrow_count`, `inbox_state`, `with_resolver`
+  and `with_fetcher` (tests). `Lookup` gains `by_fingerprint`;
+  `RemoteStatus` gains `Forbidden` (the PKI relay's `forbidden`);
+  `Refusal` gains `NoUserIdForEmail`, `InvalidValue(field)`,
+  `RequestTooLarge`, `RootTaken` and `RootExpired`; `KeyCounts.escrowed`
+  is a boolean, as `User.keys` shows it.
+- *Config (3.1).* `rp_crypto::Config` gains `fetch_port` (tests only: every
+  lookup connects to that port, while URLs must still use 443 or 80),
+  `keyserver` (the key server's URL, for tests) and `own_addresses` (the
+  binary resolves its hostname at start). `[crypto]` has `enabled`,
+  `allow_private_fetch`, `fetch_roots` (PEM files), `nameservers`, and the
+  test-only `fetch_port` and `keyserver`.
+- *Lookups (4.3).* A WKD answer with no key for the address is cached as
+  `not_found`; a rate-limited attempt is not cached. A cached answer is
+  `cached` also with `remote: false`. A DNS failure (not NXDOMAIN or
+  NODATA) of `openpgpkey.<domain>` is an `error`, with no fall back.
+- *Autocrypt (4.6).* A header counts only with an active key that binds the
+  `From` address. The effective date is the earlier of `Date` and the
+  delivery time. When every peer key is protected (`TooManyPeerKeys`) the
+  message is done without collecting.
+- *PKI relay (4.7).* Failures are not cached; an answer without a
+  `nextUpdate` is kept an hour. An OCSP request without a body is an
+  `error`.
+- *WKD (4.2).* Methods other than GET and HEAD answer 405. The per-IP limit
+  is `rp_http::Config.wkd_per_minute` (120), counted per IPv6 /64 as the
+  login limiter does.
+- *Directory (3.4).* `contacts-a` was not on main when package A finished,
+  so the binary uses `rp_crypto::directory::Unavailable`: lookups say
+  `contacts: unavailable`, keys stay unsynced, and the daily purge (up to
+  500 accounts a run) publishes them once a real adapter is wired. Known
+  gap: an account whose last key is removed while publication fails keeps
+  its old directory keys, since no unsynced row remains to retry.
+- *Admin (6).* `Domain.wkd` and `User.keys` are absent when encryption is
+  off. In the `wkd` check, address records count only if every one is among
+  the hostname's addresses; a failed A or AAAA lookup makes the record
+  `error`.
+- *Trust (3.3).* The test joining delivery's forgery stripping with the
+  rules stays in `rp-calendar` (`rp-antispam` depends on `rp-mailauth`).
+- *Fixtures (9.1).* No Sequoia or Thunderbird exports: neither was
+  available. The v6 key comes from OpenPGP.js; the broken self-signature
+  is built in the test. Messages come from `make-messages.py` (GnuPG and
+  OpenSSL), with the 4.4 (a) and (b) structures built by hand, not by the
+  webmail's builder.
+
 ### 9.2 Package B — JMAP surface, MIME detection, CSP (server)
 
 **Owns**
