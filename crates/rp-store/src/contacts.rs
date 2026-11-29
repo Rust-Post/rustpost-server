@@ -286,6 +286,15 @@ pub struct CardQueryPage {
     pub total: Option<u64>,
 }
 
+/// The JMAP states of one account's contact kinds (`account_state`), 0
+/// where nothing was logged yet.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ContactStates {
+    pub address_book: Seq,
+    pub contact_card: Seq,
+    pub address_book_share: Seq,
+}
+
 /// A recent recipient (docs/contacts.md 2.10).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecentRecord {
@@ -415,6 +424,7 @@ pub trait ContactStore: Send + Sync + 'static {
     async fn contact_account_addresses(&self, id: AccountId) -> ContactResult<Vec<String>>;
     /// The organization's name (today the domain it was created for).
     async fn org_name(&self, org: OrgId) -> ContactResult<Option<String>>;
+    async fn contact_states(&self, account: AccountId) -> ContactResult<ContactStates>;
 
     // --- address books ---------------------------------------------------
     /// The owner's books: the default first, then by sort order and id.

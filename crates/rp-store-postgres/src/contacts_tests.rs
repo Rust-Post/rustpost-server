@@ -73,6 +73,8 @@ async fn new_accounts_get_a_book_and_a_directory_entry() {
         ("default", "Contacts")
     );
     assert_eq!(store.state(ana, KIND_ADDRESS_BOOK).await.unwrap(), book.id);
+    let states = store.contact_states(ana).await.unwrap();
+    assert_eq!((states.address_book, states.contact_card), (book.id, 0));
     let entry = store
         .directory_entry_by_account(ana)
         .await

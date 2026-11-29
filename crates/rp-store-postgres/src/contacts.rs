@@ -679,6 +679,30 @@ async fn org_name(conn: &mut Conn, org: OrgId) -> ContactResult<Option<String>> 
         .map_err(e)
 }
 
+async fn contact_states(conn: &mut Conn, account: AccountId) -> ContactResult<ContactStates> {
+    let rows: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT kind, state_seq FROM account_state WHERE account_id = $1 AND kind = ANY($2)",
+    )
+    .bind(account.to_string())
+    .bind(vec![
+        KIND_ADDRESS_BOOK.to_owned(),
+        KIND_CONTACT_CARD.to_owned(),
+        KIND_ADDRESS_BOOK_SHARE.to_owned(),
+    ])
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(e)?;
+    let mut states = ContactStates::default();
+    for (kind, seq) in rows {
+        match kind.as_str() {
+            KIND_ADDRESS_BOOK => states.address_book = seq,
+            KIND_CONTACT_CARD => states.contact_card = seq,
+            _ => states.address_book_share = seq,
+        }
+    }
+    Ok(states)
+}
+
 // --- books ---------------------------------------------------------------
 
 async fn book_row(
@@ -2318,6 +2342,10 @@ impl ContactStore for PostgresStore {
 
     async fn org_name(&self, org: OrgId) -> ContactResult<Option<String>> {
         rd!(self, |c| org_name(c, org))
+    }
+
+    async fn contact_states(&self, account: AccountId) -> ContactResult<ContactStates> {
+        rd!(self, |c| contact_states(c, account))
     }
 
     async fn books(&self, owner: AccountId) -> ContactResult<Vec<AddressBookRecord>> {

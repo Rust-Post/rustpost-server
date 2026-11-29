@@ -1,0 +1,27 @@
+[package]
+name = "rp-contacts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+base64.workspace = true
+rp-blob.workspace = true
+rp-bus.workspace = true
+rp-core.workspace = true
+rp-store.workspace = true
+rp-vcard.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid = { workspace = true, features = ["v4"] }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+rp-store-postgres = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true
