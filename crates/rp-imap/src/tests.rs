@@ -300,7 +300,7 @@ async fn store_search_and_expunge() {
 
     let reply = client.run("UID STORE 2 +FLAGS (\\Flagged \\Deleted)").await;
     assert!(
-        reply.contains("* 2 FETCH (FLAGS (\\Flagged \\Deleted) UID 2)"),
+        reply.contains("* 2 FETCH (UID 2 FLAGS (\\Flagged \\Deleted))"),
         "{reply}"
     );
     let reply = client.run("STORE 1 +FLAGS.SILENT (\\Seen)").await;
@@ -1028,4 +1028,321 @@ fn imap_date(day: i64) -> String {
         MONTHS[usize::from(u8::from(date.month())) - 1],
         date.year()
     )
+}
+
+/// The number after `marker` in `text`, such as a HIGHESTMODSEQ value.
+fn number_after(text: &str, marker: &str) -> i64 {
+    let start = text
+        .find(marker)
+        .unwrap_or_else(|| panic!("{marker} missing: {text}"))
+        + marker.len();
+    text[start..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>()
+        .parse()
+        .unwrap()
+}
+
+async fn deliver_n(server: &Server, n: usize) {
+    for _ in 0..n {
+        server
+            .mail
+            .deliver(&server.account, Arc::new(MESSAGE.to_vec()))
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn condstore_reports_mod_sequences() {
+    let server = start(true).await;
+    deliver_n(&server, 3).await;
+    let mut client = Client::login(server.addr).await;
+    let caps = client.run("CAPABILITY").await;
+    for cap in ["CONDSTORE", "QRESYNC", "ENABLE"] {
+        assert!(caps.contains(cap), "{caps}");
+    }
+
+    let reply = client.run("SELECT INBOX (CONDSTORE)").await;
+    let highest = number_after(&reply, "[HIGHESTMODSEQ ");
+    assert!(highest > 0, "{reply}");
+
+    let reply = client.run("FETCH 1:* (FLAGS)").await;
+    assert_eq!(reply.matches("MODSEQ (").count(), 3, "{reply}");
+
+    let reply = client.run("STORE 2 +FLAGS (\\Flagged)").await;
+    let after = number_after(&reply, "MODSEQ (");
+    assert!(after > highest, "{reply}");
+    assert!(
+        reply.contains("* 2 FETCH (FLAGS (\\Flagged) MODSEQ ("),
+        "{reply}"
+    );
+
+    // .SILENT still reports the new mod-sequence under CONDSTORE.
+    let reply = client.run("STORE 3 +FLAGS.SILENT (\\Seen)").await;
+    assert!(reply.contains("* 3 FETCH (MODSEQ ("), "{reply}");
+    assert!(!reply.contains("FLAGS ("), "{reply}");
+
+    let reply = client
+        .run(
+            "FETCH 1:* (FLAGS) (CHANGEDSINCE {highest})"
+                .replace("{highest}", &highest.to_string())
+                .as_str(),
+        )
+        .await;
+    assert!(
+        reply.contains("* 2 FETCH") && reply.contains("* 3 FETCH"),
+        "{reply}"
+    );
+    assert!(!reply.contains("* 1 FETCH"), "{reply}");
+
+    let reply = client.run(&format!("SEARCH MODSEQ {}", highest + 1)).await;
+    assert!(reply.contains("* SEARCH 2 3 (MODSEQ "), "{reply}");
+    let reply = client.run(&format!("SEARCH MODSEQ {}", i64::MAX - 1)).await;
+    assert!(reply.contains("* SEARCH\r\n"), "{reply}");
+
+    let reply = client.run("STATUS INBOX (HIGHESTMODSEQ MESSAGES)").await;
+    assert!(number_after(&reply, "HIGHESTMODSEQ ") >= after, "{reply}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn conditional_store_refuses_messages_changed_since() {
+    let server = start(true).await;
+    deliver_n(&server, 2).await;
+    let mut client = Client::login(server.addr).await;
+    client.run("SELECT INBOX").await;
+    let reply = client.run("FETCH 1:2 (MODSEQ)").await;
+    // The newer of the two: neither message changed after it.
+    let since = number_after(&reply, "* 2 FETCH (MODSEQ (");
+
+    // Another session changes message 1.
+    let mut other = Client::login(server.addr).await;
+    other.run("SELECT INBOX").await;
+    other.run("STORE 1 +FLAGS (\\Answered)").await;
+
+    let reply = client
+        .run(&format!(
+            "STORE 1:2 (UNCHANGEDSINCE {since}) +FLAGS (\\Flagged)"
+        ))
+        .await;
+    assert!(reply.contains("OK [MODIFIED 1]"), "{reply}");
+    assert!(
+        reply.contains("* 2 FETCH (FLAGS (\\Flagged) MODSEQ ("),
+        "{reply}"
+    );
+    let rows = server
+        .mail
+        .messages(server.account.id, inbox(&server).await)
+        .await
+        .unwrap();
+    assert_eq!(rows[0].sys_flags & flags::FLAGGED, 0, "message 1 untouched");
+    assert_ne!(rows[1].sys_flags & flags::FLAGGED, 0);
+
+    // UID STORE answers with UIDs; 0 never matches an existing message.
+    let reply = client
+        .run("UID STORE 1:* (UNCHANGEDSINCE 0) -FLAGS (\\Flagged)")
+        .await;
+    assert!(reply.contains("OK [MODIFIED 1:2]"), "{reply}");
+}
+
+async fn inbox(server: &Server) -> rp_core::MailboxId {
+    server
+        .mail
+        .mailbox_by_path(server.account.id, "INBOX")
+        .await
+        .unwrap()
+        .unwrap()
+        .id
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn qresync_reports_what_vanished_and_changed() {
+    let server = start(true).await;
+    deliver_n(&server, 4).await;
+    let mut client = Client::login(server.addr).await;
+
+    // QRESYNC must be enabled first.
+    let reply = client.run("SELECT INBOX (QRESYNC (1 1))").await;
+    assert!(reply.contains(" BAD "), "{reply}");
+
+    let reply = client.run("ENABLE QRESYNC").await;
+    assert!(reply.contains("* ENABLED QRESYNC"), "{reply}");
+    let reply = client.run("SELECT INBOX").await;
+    let uidvalidity = number_after(&reply, "[UIDVALIDITY ");
+    let highest = number_after(&reply, "[HIGHESTMODSEQ ");
+    client.run("LOGOUT").await;
+
+    // While the client is away: 2 and 3 are expunged, 4 is flagged.
+    let mut other = Client::login(server.addr).await;
+    other.run("SELECT INBOX").await;
+    other.run("UID STORE 2:3 +FLAGS (\\Deleted)").await;
+    let reply = other.run("UID EXPUNGE 2:3").await;
+    assert!(
+        reply.contains("* 3 EXPUNGE") && reply.contains("* 2 EXPUNGE"),
+        "{reply}"
+    );
+    other.run("UID STORE 4 +FLAGS (\\Flagged)").await;
+
+    let mut client = Client::login(server.addr).await;
+    client.run("ENABLE QRESYNC").await;
+    let reply = client
+        .run(&format!(
+            "SELECT INBOX (QRESYNC ({uidvalidity} {highest} 1:4))"
+        ))
+        .await;
+    assert!(reply.contains("* VANISHED (EARLIER) 2:3"), "{reply}");
+    assert!(
+        reply.contains("* 2 FETCH (UID 4 FLAGS (\\Flagged) MODSEQ ("),
+        "{reply}"
+    );
+    assert!(
+        !reply.contains("UID 1 "),
+        "unchanged message reported: {reply}"
+    );
+
+    // A wrong UIDVALIDITY gets nothing: the client must start over.
+    let reply = client
+        .run(&format!(
+            "EXAMINE INBOX (QRESYNC ({} {highest}))",
+            uidvalidity + 1
+        ))
+        .await;
+    assert!(reply.contains("* OK [CLOSED]"), "{reply}");
+    assert!(!reply.contains("VANISHED"), "{reply}");
+
+    // UID FETCH ... VANISHED, and expunges as VANISHED.
+    client.run("SELECT INBOX").await;
+    let reply = client
+        .run(&format!(
+            "UID FETCH 1:* (FLAGS) (CHANGEDSINCE {highest} VANISHED)"
+        ))
+        .await;
+    assert!(reply.contains("* VANISHED (EARLIER) 2:3"), "{reply}");
+    assert!(reply.contains("UID 4"), "{reply}");
+    let reply = client
+        .run(&format!(
+            "FETCH 1 (FLAGS) (CHANGEDSINCE {highest} VANISHED)"
+        ))
+        .await;
+    assert!(reply.contains(" BAD "), "VANISHED needs UID FETCH: {reply}");
+
+    client.run("STORE 1 +FLAGS (\\Deleted)").await;
+    let reply = client.run("EXPUNGE").await;
+    assert!(reply.contains("* VANISHED 1\r\n"), "{reply}");
+    assert!(!reply.contains("EXPUNGE\r\n"), "{reply}");
+    assert!(reply.contains("OK [HIGHESTMODSEQ "), "{reply}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn other_sessions_changes_carry_uid_and_modseq_under_qresync() {
+    let server = start(true).await;
+    deliver_n(&server, 1).await;
+    let mut client = Client::login(server.addr).await;
+    client.run("ENABLE QRESYNC").await;
+    client.run("SELECT INBOX").await;
+    let mut other = Client::login(server.addr).await;
+    other.run("SELECT INBOX").await;
+    other.run("STORE 1 +FLAGS (\\Seen)").await;
+    let reply = client.run("NOOP").await;
+    assert!(
+        reply.contains("* 1 FETCH (UID 1 FLAGS (\\Seen) MODSEQ ("),
+        "{reply}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fetch_and_store_hold_expunges_back_but_uid_forms_do_not() {
+    let server = start(true).await;
+    deliver_n(&server, 3).await;
+    let mut client = Client::login(server.addr).await;
+    client.run("SELECT INBOX").await;
+    let mut other = Client::login(server.addr).await;
+    other.run("SELECT INBOX").await;
+    other.run("STORE 1 +FLAGS (\\Deleted)").await;
+    other.run("EXPUNGE").await;
+
+    // RFC 3501 7.4.1: no EXPUNGE while answering FETCH, STORE or SEARCH.
+    let reply = client.run("FETCH 1:3 (FLAGS)").await;
+    assert!(!reply.contains("EXPUNGE"), "{reply}");
+    assert!(
+        reply.contains("* 3 FETCH"),
+        "sequence numbers hold: {reply}"
+    );
+    let reply = client.run("STORE 2 +FLAGS (\\Seen)").await;
+    assert!(!reply.contains("EXPUNGE"), "{reply}");
+    // A command that may report it does.
+    let reply = client.run("NOOP").await;
+    assert!(reply.contains("* 1 EXPUNGE"), "{reply}");
+
+    other.run("STORE 1 +FLAGS (\\Deleted)").await;
+    other.run("EXPUNGE").await;
+    let reply = client.run("UID FETCH 1:* (FLAGS)").await;
+    assert!(reply.contains("* 1 EXPUNGE"), "UID FETCH may: {reply}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fetching_a_message_another_session_destroyed_says_so() {
+    let server = start(true).await;
+    deliver_n(&server, 2).await;
+    let mut client = Client::login(server.addr).await;
+    client.run("SELECT INBOX").await;
+    // Destroyed elsewhere (as JMAP Email/set destroy does): row and blob go.
+    let rows = server
+        .mail
+        .messages(server.account.id, inbox(&server).await)
+        .await
+        .unwrap();
+    server
+        .store
+        .destroy_emails(server.account.id, vec![rows[0].email_id])
+        .await
+        .unwrap();
+
+    let reply = client.run("FETCH 1:2 (UID BODY.PEEK[HEADER])").await;
+    assert!(
+        reply.contains("* 2 FETCH"),
+        "the other message is sent: {reply}"
+    );
+    assert!(reply.contains("NO [EXPUNGEISSUED]"), "{reply}");
+    let reply = client.run("SEARCH BODY primero").await;
+    assert!(reply.contains("* SEARCH 2\r\n"), "{reply}");
+    let reply = client.run("NOOP").await;
+    assert!(
+        reply.contains("* 1 EXPUNGE"),
+        "the session lives on: {reply}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_expunges_of_one_message_both_succeed() {
+    let server = start(true).await;
+    deliver_n(&server, 1).await;
+    let mut first = Client::login(server.addr).await;
+    first.run("SELECT INBOX").await;
+    first.run("STORE 1 +FLAGS (\\Deleted)").await;
+    let mut clients = Vec::new();
+    for _ in 0..4 {
+        let mut client = Client::login(server.addr).await;
+        client.run("SELECT INBOX").await;
+        clients.push(client);
+    }
+    let [a, b, c, d] = &mut clients[..] else {
+        panic!()
+    };
+    let (ra, rb, rc, rd) = tokio::join!(
+        a.run("EXPUNGE"),
+        b.run("EXPUNGE"),
+        c.run("EXPUNGE"),
+        d.run("EXPUNGE")
+    );
+    let replies = [ra, rb, rc, rd];
+    for reply in &replies {
+        assert!(reply.contains(" OK "), "{reply}");
+    }
+    assert_eq!(
+        replies.iter().filter(|r| r.contains("* 1 EXPUNGE")).count(),
+        4,
+        "each session hears of it once: {replies:?}"
+    );
 }

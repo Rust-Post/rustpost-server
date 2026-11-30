@@ -1,6 +1,7 @@
 //! IMAP server. The session loop is ours; parsing and encoding live in
 //! `rp-imap-wire`, and all data access goes through `rp-mail`.
 
+mod condstore;
 mod fetch;
 mod logging;
 mod organize;
@@ -11,7 +12,7 @@ use base64::Engine;
 use rp_bus::Subscription;
 use rp_core::flags;
 use rp_imap_wire::decode::{Decoder, Event};
-use rp_imap_wire::{Command, Flags, NumSet, StatusItem, StoreKind, Tagged, encode};
+use rp_imap_wire::{Command, Flags, NumSet, QResync, StatusItem, StoreKind, Tagged, encode};
 use rp_mail::{Account, FlagOp, FlagUpdate, Mail, MailError, Mailbox, MessageRow, Refusal};
 use rp_net::Stream;
 use std::collections::{BTreeSet, HashMap};
@@ -203,6 +204,10 @@ struct Session {
     pending_auth: Option<String>,
     auth_failures: u32,
     idle: Option<Idling>,
+    /// CONDSTORE is on for this session (see `condstore`).
+    condstore: bool,
+    /// QRESYNC is on; it implies `condstore`.
+    qresync: bool,
 }
 
 enum Flow {
@@ -224,6 +229,8 @@ impl Session {
             pending_auth: None,
             auth_failures: 0,
             idle: None,
+            condstore: false,
+            qresync: false,
         }
     }
 
@@ -277,8 +284,10 @@ impl Session {
     }
 
     fn capabilities(&mut self) -> anyhow::Result<String> {
-        let mut list =
-            String::from("IMAP4rev1 CHILDREN ID IDLE MOVE NAMESPACE SPECIAL-USE UIDPLUS UNSELECT");
+        let mut list = String::from(
+            "IMAP4rev1 CHILDREN CONDSTORE ENABLE ID IDLE MOVE NAMESPACE QRESYNC SPECIAL-USE \
+             UIDPLUS UNSELECT",
+        );
         if self.config.tls.is_some() && !self.stream()?.is_tls() {
             list.push_str(" STARTTLS");
         }
@@ -449,7 +458,8 @@ impl Session {
                 | Command::Expunge { .. }
                 | Command::Fetch { .. }
                 | Command::Store { .. }
-                | Command::Search { .. },
+                | Command::Search { .. }
+                | Command::Enable { .. },
             ) => {
                 self.line(&format!("{tag} NO authenticate first")).await?;
                 return Ok(Flow::Continue);
@@ -482,7 +492,15 @@ impl Session {
             Command::Authenticate { mechanism, initial } => {
                 return self.authenticate(tag, mechanism, initial).await;
             }
-            Command::Select { mailbox, read_only } => self.select(tag, mailbox, read_only).await?,
+            Command::Select {
+                mailbox,
+                read_only,
+                condstore,
+                qresync,
+            } => {
+                self.select(tag, mailbox, read_only, condstore, qresync)
+                    .await?
+            }
             Command::Unselect => {
                 self.selected = None;
                 self.ok(&tag, "UNSELECT").await?;
@@ -505,15 +523,33 @@ impl Session {
             } => {
                 self.append(tag, mailbox, flags, date, message).await?;
             }
-            Command::Fetch { set, items, uid } => self.fetch(tag, set, items, uid).await?,
+            Command::Fetch {
+                set,
+                items,
+                uid,
+                changed_since,
+                vanished,
+            } => {
+                self.fetch(tag, set, items, uid, changed_since, vanished)
+                    .await?;
+            }
             Command::Store {
                 set,
                 kind,
                 flags,
                 silent,
                 uid,
+                unchanged_since,
             } => {
-                self.store(tag, set, kind, flags, silent, uid).await?;
+                let request = StoreRequest {
+                    set,
+                    kind,
+                    flags,
+                    silent,
+                    uid,
+                    unchanged_since,
+                };
+                self.store(tag, request).await?;
             }
             Command::Search { charset, keys, uid } => {
                 self.search(tag, charset, keys, uid).await?;
@@ -536,6 +572,7 @@ impl Session {
             Command::Delete { mailbox } => self.delete(tag, mailbox).await?,
             Command::Rename { from, to } => self.rename(tag, from, to).await?,
             Command::Idle => self.idle(tag).await?,
+            Command::Enable { capabilities } => self.enable(tag, capabilities).await?,
             Command::Unsupported => {
                 self.line(&format!("{tag} NO command not supported yet"))
                     .await?;
@@ -693,8 +730,27 @@ impl Session {
         self.account.clone().context("not authenticated")
     }
 
-    async fn select(&mut self, tag: String, name: String, read_only: bool) -> anyhow::Result<()> {
-        self.selected = None;
+    async fn select(
+        &mut self,
+        tag: String,
+        name: String,
+        read_only: bool,
+        condstore: bool,
+        qresync: Option<QResync>,
+    ) -> anyhow::Result<()> {
+        if qresync.is_some() && !self.qresync {
+            return self
+                .line(&format!("{tag} BAD QRESYNC is not enabled"))
+                .await;
+        }
+        // RFC 7162 3.2.11: the old mailbox's responses end here.
+        if self.selected.take().is_some() {
+            self.line("* OK [CLOSED] previous mailbox closed").await?;
+        }
+        if condstore {
+            // Nothing is selected, so this only sets the flag.
+            self.enable_condstore().await?;
+        }
         let account = self.account()?;
         let Some(mailbox) = self.mail.mailbox_by_path(account.id, &name).await? else {
             return self
@@ -729,21 +785,70 @@ impl Session {
         .await?;
         self.line(&format!("* OK [UIDNEXT {}] next", mailbox.uid_next))
             .await?;
+        // Sent whether or not CONDSTORE is on: a client that does not know
+        // the code ignores it, and the mailbox is read before its messages,
+        // so the value never claims a change the client was not shown.
+        self.line(&format!(
+            "* OK [HIGHESTMODSEQ {}] highest",
+            condstore::modseq(mailbox.highest_modseq)
+        ))
+        .await?;
         let mode = if read_only { "READ-ONLY" } else { "READ-WRITE" };
+        let uidvalidity = mailbox.uidvalidity;
         self.selected = Some(Selected {
             mailbox,
             read_only,
             rows,
             keywords,
         });
+        if let Some(q) = qresync
+            && q.uidvalidity == uidvalidity
+        {
+            self.resync(q).await?;
+        }
         self.line(&format!("{tag} OK [{mode}] SELECT completed"))
             .await
+    }
+
+    /// QRESYNC's part of SELECT (RFC 7162 3.2.5): what left the mailbox and
+    /// what changed since the client's mod-sequence. With a different
+    /// UIDVALIDITY the client must start over, so nothing is sent.
+    async fn resync(&mut self, q: QResync) -> anyhow::Result<()> {
+        let since = condstore::to_seq(q.modseq);
+        self.vanished_earlier(q.known_uids.as_ref(), since).await?;
+        let Some(selected) = self.selected.as_ref() else {
+            return Ok(());
+        };
+        let lines: Vec<String> = selected
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.modseq > since)
+            .map(|(i, row)| self.flag_fetch(i, row, true, true))
+            .collect();
+        for line in lines {
+            self.line(&line).await?;
+        }
+        Ok(())
     }
 
     /// Brings the session's view up to date, telling the client what changed.
     /// Removals go highest first so each sequence number is still correct
     /// when the client applies it.
     pub(crate) async fn sync(&mut self) -> anyhow::Result<()> {
+        self.sync_with(true).await
+    }
+
+    /// `sync` for the end of FETCH, STORE and SEARCH, during which RFC 3501
+    /// 7.4.1 forbids EXPUNGE (and RFC 7162 3.2.10 VANISHED): the client may
+    /// still be using the sequence numbers it sent. Messages that left stay
+    /// in the view, so their sequence numbers hold, until a later command
+    /// may report them. The UID forms of those commands may.
+    pub(crate) async fn sync_keeping_expunged(&mut self) -> anyhow::Result<()> {
+        self.sync_with(false).await
+    }
+
+    async fn sync_with(&mut self, expunge: bool) -> anyhow::Result<()> {
         let account = self.account.as_ref().map(|a| a.id);
         let (Some(account), Some(selected)) = (account, self.selected.as_ref()) else {
             return Ok(());
@@ -756,28 +861,56 @@ impl Session {
 
         let by_uid: HashMap<u32, &MessageRow> = fresh.iter().map(|r| (r.uid, r)).collect();
         let mut lines: Vec<String> = selected.announce(&fresh).into_iter().collect();
-        for (i, row) in selected.rows.iter().enumerate().rev() {
-            if !by_uid.contains_key(&row.uid) {
-                lines.push(format!("* {} EXPUNGE", i + 1));
+        if !expunge {
+            // Nothing is removed from the view.
+        } else if self.qresync {
+            // RFC 7162 3.2.10: one VANISHED instead of EXPUNGEs.
+            let gone: Vec<u32> = selected
+                .rows
+                .iter()
+                .map(|row| row.uid)
+                .filter(|uid| !by_uid.contains_key(uid))
+                .collect();
+            if !gone.is_empty() {
+                lines.push(format!("* VANISHED {}", condstore::uid_ranges(&gone)));
+            }
+        } else {
+            for (i, row) in selected.rows.iter().enumerate().rev() {
+                if !by_uid.contains_key(&row.uid) {
+                    lines.push(format!("* {} EXPUNGE", i + 1));
+                }
             }
         }
-        selected.rows.retain(|row| by_uid.contains_key(&row.uid));
+        if expunge {
+            selected.rows.retain(|row| by_uid.contains_key(&row.uid));
+        }
 
+        let mut changed = Vec::new();
         for (i, row) in selected.rows.iter_mut().enumerate() {
             let Some(current) = by_uid.get(&row.uid) else {
                 continue;
             };
             if current.modseq != row.modseq {
                 *row = (*current).clone();
-                let list = encode::flag_list(&row_flags(row));
-                lines.push(format!("* {} FETCH (FLAGS {list})", i + 1));
+                changed.push((i, row.clone()));
             }
         }
 
+        // New messages have UIDs above every one in the view.
         let known = selected.rows.len();
-        selected.rows = fresh;
-        if selected.rows.len() != known {
-            lines.push(format!("* {} EXISTS", selected.rows.len()));
+        let largest = selected.largest_uid();
+        selected
+            .rows
+            .extend(fresh.iter().filter(|row| row.uid > largest).cloned());
+        let total = selected.rows.len();
+        let session = &*self;
+        lines.extend(
+            changed
+                .iter()
+                .map(|(i, row)| session.flag_fetch(*i, row, true, false)),
+        );
+        if total != known {
+            lines.push(format!("* {total} EXISTS"));
             lines.push("* 0 RECENT".to_owned());
         }
         for line in lines {
@@ -817,7 +950,9 @@ impl Session {
         let mailbox = selected.mailbox.id;
         self.mail.expunge(account.id, mailbox, only).await?;
         self.sync().await?;
-        self.ok(&tag, "EXPUNGE").await
+        let code = self.highest_code().await?;
+        self.line(&format!("{tag} OK {code}EXPUNGE completed"))
+            .await
     }
 
     async fn status(
@@ -832,6 +967,9 @@ impl Session {
                 .line(&format!("{tag} NO [NONEXISTENT] no such mailbox"))
                 .await;
         };
+        if items.contains(&StatusItem::HighestModSeq) {
+            self.enable_condstore().await?;
+        }
         let values: Vec<String> = items
             .iter()
             .map(|item| match item {
@@ -840,6 +978,10 @@ impl Session {
                 StatusItem::UidNext => format!("UIDNEXT {}", mailbox.uid_next),
                 StatusItem::UidValidity => format!("UIDVALIDITY {}", mailbox.uidvalidity),
                 StatusItem::Unseen => format!("UNSEEN {}", mailbox.unseen),
+                StatusItem::HighestModSeq => format!(
+                    "HIGHESTMODSEQ {}",
+                    condstore::modseq(mailbox.highest_modseq)
+                ),
             })
             .collect();
         let mut out = b"* STATUS ".to_vec();
@@ -894,15 +1036,15 @@ impl Session {
         .await
     }
 
-    async fn store(
-        &mut self,
-        tag: String,
-        set: NumSet,
-        kind: StoreKind,
-        flags: Flags,
-        silent: bool,
-        uid: bool,
-    ) -> anyhow::Result<()> {
+    async fn store(&mut self, tag: String, request: StoreRequest) -> anyhow::Result<()> {
+        let StoreRequest {
+            set,
+            kind,
+            flags,
+            silent,
+            uid,
+            unchanged_since,
+        } = request;
         let account = self.account()?;
         let Some(selected) = self.selected.as_ref() else {
             return self.no_selected(&tag).await;
@@ -912,6 +1054,7 @@ impl Session {
         }
         let indexes = selected.matching(&set, uid);
         let uids: Vec<u32> = indexes.iter().map(|&i| selected.rows[i].uid).collect();
+        let mailbox = selected.mailbox.id;
         let op = match kind {
             StoreKind::Add => FlagOp::Add,
             StoreKind::Remove => FlagOp::Remove,
@@ -920,42 +1063,106 @@ impl Session {
         let Some(change) = flag_update(op, flags) else {
             return self.line(&format!("{tag} BAD invalid keyword")).await;
         };
-        let mailbox = selected.mailbox.id;
-        if let Err(error) = self
-            .mail
-            .update_flags(account.id, mailbox, uids, change)
-            .await
-        {
-            return self.refused(&tag, error).await;
+        if unchanged_since.is_some() {
+            self.enable_condstore().await?;
         }
+        let result = match unchanged_since {
+            None => self
+                .mail
+                .update_flags(account.id, mailbox, uids, change)
+                .await
+                .map(|changed| (changed, Vec::new())),
+            Some(since) => self
+                .mail
+                .update_flags_unchanged_since(
+                    account.id,
+                    mailbox,
+                    uids,
+                    change,
+                    condstore::to_seq(since),
+                )
+                .await
+                .map(|result| (result.changed, result.modified)),
+        };
+        let (changed, modified) = match result {
+            Ok(result) => result,
+            Err(error) => return self.refused(&tag, error).await,
+        };
 
         let fresh = self.mail.messages(account.id, mailbox).await?;
         let Some(selected) = self.selected.as_mut() else {
             return Ok(());
         };
         let mut lines: Vec<String> = selected.announce(&fresh).into_iter().collect();
+        let mut updated = Vec::new();
         for index in indexes {
             let row = &mut selected.rows[index];
+            if modified.contains(&row.uid) {
+                continue;
+            }
             let Some(current) = fresh.iter().find(|r| r.uid == row.uid) else {
                 continue;
             };
             *row = current.clone();
+            updated.push((index, row.clone()));
+        }
+        // RFC 7162 3.1.3: under CONDSTORE a message this STORE changed is
+        // reported even with .SILENT, so the client learns its new
+        // mod-sequence.
+        let changed: Vec<u32> = changed.iter().map(|row| row.uid).collect();
+        for (index, row) in &updated {
             if !silent {
-                let list = encode::flag_list(&row_flags(row));
-                let uid_item = if uid {
-                    format!(" UID {}", row.uid)
-                } else {
-                    String::new()
-                };
-                lines.push(format!("* {} FETCH (FLAGS {list}{uid_item})", index + 1));
+                lines.push(self.flag_fetch(*index, row, true, uid));
+            } else if self.condstore && changed.contains(&row.uid) {
+                lines.push(self.flag_fetch(*index, row, false, uid));
             }
         }
         for line in lines {
             self.line(&line).await?;
         }
-        self.sync().await?;
-        self.ok(&tag, "STORE").await
+        if uid {
+            self.sync().await?;
+        } else {
+            self.sync_keeping_expunged().await?;
+        }
+        if modified.is_empty() {
+            return self.ok(&tag, "STORE").await;
+        }
+        let set = if uid {
+            condstore::uid_ranges(&modified)
+        } else {
+            let Some(selected) = self.selected.as_ref() else {
+                return self.ok(&tag, "STORE").await;
+            };
+            let mut numbers: Vec<u32> = selected
+                .rows
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| modified.contains(&row.uid))
+                .map(|(i, _)| i as u32 + 1)
+                .collect();
+            numbers.sort_unstable();
+            condstore::uid_ranges(&numbers)
+        };
+        if set.is_empty() {
+            // Every refused message was expunged meanwhile.
+            return self.ok(&tag, "STORE").await;
+        }
+        self.line(&format!(
+            "{tag} OK [MODIFIED {set}] conditional STORE failed for some messages"
+        ))
+        .await
     }
+}
+
+/// A STORE command's arguments.
+struct StoreRequest {
+    set: NumSet,
+    kind: StoreKind,
+    flags: Flags,
+    silent: bool,
+    uid: bool,
+    unchanged_since: Option<u64>,
 }
 
 /// A STORE or APPEND flag list as the store takes it. Keywords that name a

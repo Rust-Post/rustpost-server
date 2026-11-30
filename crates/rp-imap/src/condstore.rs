@@ -1,0 +1,247 @@
+//! CONDSTORE and QRESYNC (RFC 7162).
+//!
+//! Every message row carries the account-wide sequence of its last change
+//! as its mod-sequence, and every mailbox the highest one it has seen
+//! (`docs/plan.md` 3). That is all CONDSTORE needs. QRESYNC adds VANISHED,
+//! which comes from the mailbox's tombstones.
+//!
+//! A session starts with neither enabled. CONDSTORE turns on with the first
+//! command that uses it (RFC 7162 3.1); QRESYNC only with ENABLE, and it
+//! implies CONDSTORE. Once on, they change what this session sends:
+//! CONDSTORE adds MODSEQ to FETCH responses that carry flags and
+//! HIGHESTMODSEQ to the tagged OK of commands that expunge; QRESYNC adds UID
+//! to unsolicited FETCH responses and reports removals as VANISHED instead
+//! of EXPUNGE.
+
+use crate::{Session, row_flags};
+use rp_core::{Seq, Uid};
+use rp_imap_wire::{NumSet, encode};
+use rp_mail::MessageRow;
+
+/// Client mod-sequences are unsigned 63-bit values; ours are `i64`.
+pub(crate) fn to_seq(value: u64) -> Seq {
+    Seq::try_from(value).unwrap_or(Seq::MAX)
+}
+
+/// `value` as a mod-sequence-value, which RFC 7162 requires to be positive.
+pub(crate) fn modseq(value: Seq) -> Seq {
+    value.max(1)
+}
+
+/// A UID set for ascending, distinct `uids`, with runs as ranges.
+pub(crate) fn uid_ranges(uids: &[Uid]) -> String {
+    let mut out = String::new();
+    let mut i = 0;
+    while i < uids.len() {
+        let start = uids[i];
+        let mut end = start;
+        while i + 1 < uids.len() && uids[i + 1] == end.wrapping_add(1) {
+            i += 1;
+            end = uids[i];
+        }
+        if !out.is_empty() {
+            out.push(',');
+        }
+        if start == end {
+            out.push_str(&start.to_string());
+        } else {
+            out.push_str(&format!("{start}:{end}"));
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Ranges of UIDs below `uid_next` that are neither in `present` (ascending)
+/// nor outside `known`: the fallback VANISHED answer when tombstones are no
+/// longer complete. It may name UIDs the client never saw, which RFC 7162
+/// 3.2.5.2 allows.
+fn gaps(present: &[Uid], uid_next: Uid, known: &NumSet) -> Vec<Uid> {
+    let largest = uid_next.saturating_sub(1);
+    let mut gone = Vec::new();
+    let mut next = 1;
+    for &uid in present.iter().chain(std::iter::once(&uid_next)) {
+        for candidate in next..uid.min(uid_next) {
+            if known.contains(candidate, largest) {
+                gone.push(candidate);
+            }
+        }
+        next = uid.saturating_add(1);
+    }
+    gone
+}
+
+impl Session {
+    /// Turns CONDSTORE on. If a mailbox is selected and it was off, the
+    /// client has not been told the mailbox's HIGHESTMODSEQ by a SELECT that
+    /// asked for it, so it is told now (RFC 7162 3.1).
+    pub(crate) async fn enable_condstore(&mut self) -> anyhow::Result<()> {
+        if self.condstore {
+            return Ok(());
+        }
+        self.condstore = true;
+        if self.selected.is_some() {
+            let highest = self.highest_modseq().await?;
+            self.line(&format!("* OK [HIGHESTMODSEQ {highest}] highest"))
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// The selected mailbox's HIGHESTMODSEQ, read now.
+    pub(crate) async fn highest_modseq(&mut self) -> anyhow::Result<Seq> {
+        let account = self.account()?;
+        let Some(selected) = self.selected.as_ref() else {
+            return Ok(1);
+        };
+        let id = selected.mailbox.id;
+        let fresh = self
+            .mail
+            .mailboxes(account.id)
+            .await?
+            .into_iter()
+            .find(|mailbox| mailbox.id == id);
+        let highest = match fresh {
+            Some(mailbox) => mailbox.highest_modseq,
+            None => selected.mailbox.highest_modseq,
+        };
+        Ok(modseq(highest))
+    }
+
+    /// The response code for the tagged OK of a command that expunged, if
+    /// CONDSTORE is on: `[HIGHESTMODSEQ n] `, or nothing.
+    pub(crate) async fn highest_code(&mut self) -> anyhow::Result<String> {
+        if !self.condstore {
+            return Ok(String::new());
+        }
+        let highest = self.highest_modseq().await?;
+        Ok(format!("[HIGHESTMODSEQ {highest}] "))
+    }
+
+    /// ENABLE (RFC 5161). Only CONDSTORE and QRESYNC are known; others are
+    /// ignored, as the RFC asks. ENABLED lists what this command turned on.
+    pub(crate) async fn enable(
+        &mut self,
+        tag: String,
+        capabilities: Vec<String>,
+    ) -> anyhow::Result<()> {
+        let mut enabled = Vec::new();
+        for capability in capabilities {
+            match capability.as_str() {
+                "CONDSTORE" if !self.condstore => {
+                    self.enable_condstore().await?;
+                    enabled.push(capability);
+                }
+                "QRESYNC" if !self.qresync => {
+                    self.qresync = true;
+                    self.enable_condstore().await?;
+                    enabled.push(capability);
+                }
+                _ => {}
+            }
+        }
+        let mut line = String::from("* ENABLED");
+        for capability in &enabled {
+            line.push(' ');
+            line.push_str(capability);
+        }
+        self.line(&line).await?;
+        self.ok(&tag, "ENABLE").await
+    }
+
+    /// `* VANISHED (EARLIER) ...` for UIDs in `set` that left the selected
+    /// mailbox after `since`, or nothing if there are none.
+    pub(crate) async fn vanished_earlier(
+        &mut self,
+        set: Option<&NumSet>,
+        since: Seq,
+    ) -> anyhow::Result<()> {
+        let account = self.account()?;
+        let Some(selected) = self.selected.as_ref() else {
+            return Ok(());
+        };
+        let all = NumSet(vec![(
+            rp_imap_wire::Bound::Value(1),
+            rp_imap_wire::Bound::Star,
+        )]);
+        let set = set.unwrap_or(&all).clone();
+        let mailbox = selected.mailbox.id;
+        // `*` is the largest UID ever given out, so that `1:*` also covers
+        // messages expunged after the last one now present.
+        let largest = selected
+            .mailbox
+            .uid_next
+            .saturating_sub(1)
+            .max(selected.largest_uid());
+        let present: Vec<Uid> = selected.rows.iter().map(|row| row.uid).collect();
+        let uid_next = selected.mailbox.uid_next.max(largest.saturating_add(1));
+        let gone = match self.mail.vanished(account.id, mailbox, since).await? {
+            Some(uids) => uids
+                .into_iter()
+                .filter(|&uid| set.contains(uid, largest))
+                // A message that came back under the same UID cannot
+                // happen (UIDs are never reused), but the session's view
+                // is what the client is told about, so it wins.
+                .filter(|uid| present.binary_search(uid).is_err())
+                .collect(),
+            None => gaps(&present, uid_next, &set),
+        };
+        if gone.is_empty() {
+            return Ok(());
+        }
+        self.line(&format!("* VANISHED (EARLIER) {}", uid_ranges(&gone)))
+            .await
+    }
+
+    /// A FETCH response telling the client of a message's new flags, or
+    /// with `flags` false of its new mod-sequence only (STORE .SILENT under
+    /// CONDSTORE, RFC 7162 3.1.3).
+    pub(crate) fn flag_fetch(
+        &self,
+        index: usize,
+        row: &MessageRow,
+        flags: bool,
+        uid: bool,
+    ) -> String {
+        let mut items = Vec::new();
+        if uid || self.qresync {
+            items.push(format!("UID {}", row.uid));
+        }
+        if flags {
+            items.push(format!("FLAGS {}", encode::flag_list(&row_flags(row))));
+        }
+        if self.condstore {
+            items.push(format!("MODSEQ ({})", modseq(row.modseq)));
+        }
+        format!("* {} FETCH ({})", index + 1, items.join(" "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rp_imap_wire::Bound;
+
+    #[test]
+    fn uid_ranges_collapse_runs() {
+        assert_eq!(uid_ranges(&[]), "");
+        assert_eq!(uid_ranges(&[4]), "4");
+        assert_eq!(uid_ranges(&[1, 2, 3, 7, 9, 10]), "1:3,7,9:10");
+    }
+
+    #[test]
+    fn gaps_are_the_uids_not_present_below_uid_next() {
+        let all = NumSet(vec![(Bound::Value(1), Bound::Star)]);
+        assert_eq!(gaps(&[2, 5], 7, &all), vec![1, 3, 4, 6]);
+        assert_eq!(gaps(&[], 1, &all), Vec::<Uid>::new());
+        let some = NumSet(vec![(Bound::Value(3), Bound::Value(4))]);
+        assert_eq!(gaps(&[2, 5], 7, &some), vec![3, 4]);
+    }
+
+    #[test]
+    fn modseqs_are_positive_and_fit() {
+        assert_eq!(modseq(0), 1);
+        assert_eq!(to_seq(u64::MAX), Seq::MAX);
+        assert_eq!(to_seq(42), 42);
+    }
+}

@@ -40,7 +40,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
 pub use rp_mime::{BodyNode, Envelope, MessageMeta, filter_headers, header_block};
-pub use rp_store::{Account, EmailRecord, FlagChange, FlagOp, InMailbox, Mailbox, MessageRow};
+pub use rp_store::{
+    Account, ConditionalFlags, EmailRecord, FlagChange, FlagOp, InMailbox, Mailbox, MessageRow,
+};
 pub use rp_store::{
     DELIMITER, EmailChange, FlagUpdate, KeywordSet, MAX_KEYWORDS, MailboxChange, Refusal,
 };
@@ -78,6 +80,15 @@ impl MailError {
     /// The object the change named does not exist (any more).
     pub fn is_not_found(&self) -> bool {
         matches!(self, MailError::Store(StoreError::NotFound(_)))
+    }
+
+    /// A message's data could not be read because the message is gone:
+    /// another session or protocol removed it after this one listed it.
+    pub fn is_gone(&self) -> bool {
+        matches!(
+            self,
+            MailError::Store(StoreError::NotFound(_)) | MailError::Blob(BlobError::NotFound(_))
+        )
     }
 }
 
@@ -439,6 +450,17 @@ impl Mail {
     /// whenever an object of that kind changes.
     pub async fn state(&self, account: AccountId, kind: &str) -> Result<Seq> {
         Ok(self.store.state(account, kind).await?)
+    }
+
+    /// Entries of the account's change log after `after`, in order, at
+    /// most `limit` of them: what JMAP `/changes` is computed from.
+    pub async fn changes_since(
+        &self,
+        account: AccountId,
+        after: Seq,
+        limit: i64,
+    ) -> Result<Vec<rp_store::Change>> {
+        Ok(self.store.changes_since(account, after, limit).await?)
     }
 
     pub async fn store_flags(

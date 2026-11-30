@@ -135,6 +135,7 @@ fn matches(key: &SearchKey, row: &MessageRow, ctx: &Context, data: &Data) -> Opt
         SearchKey::Old => true,
         SearchKey::Seq(set) => set.contains(ctx.seq, ctx.largest_seq),
         SearchKey::Uid(set) => set.contains(row.uid, ctx.largest_uid),
+        SearchKey::ModSeq(value) => u64::try_from(row.modseq).unwrap_or(0) >= *value,
         SearchKey::SentBefore(day) => sent(*day, Ordering::is_lt)?,
         SearchKey::SentOn(day) => sent(*day, Ordering::is_eq)?,
         SearchKey::SentSince(day) => sent(*day, Ordering::is_ge)?,
@@ -215,6 +216,17 @@ impl Needs {
     }
 }
 
+/// Whether a MODSEQ key appears anywhere in the query.
+fn uses_modseq(key: &SearchKey) -> bool {
+    match key {
+        SearchKey::ModSeq(_) => true,
+        SearchKey::And(keys) => keys.iter().any(uses_modseq),
+        SearchKey::Or(a, b) => uses_modseq(a) || uses_modseq(b),
+        SearchKey::Not(inner) => uses_modseq(inner),
+        _ => false,
+    }
+}
+
 fn unsupported(key: &SearchKey) -> bool {
     match key {
         SearchKey::Unsupported => true,
@@ -253,17 +265,25 @@ impl Session {
                 .await;
         }
         let account = self.account()?;
-        let Some(selected) = self.selected.as_ref() else {
+        if self.selected.is_none() {
             return self
                 .send(format!("{tag} BAD no mailbox selected\r\n").as_bytes())
                 .await;
-        };
+        }
         let all_keys = SearchKey::And(keys);
+        let modseq = uses_modseq(&all_keys);
+        if modseq {
+            self.enable_condstore().await?;
+        }
+        let Some(selected) = self.selected.as_ref() else {
+            return Ok(());
+        };
         let mut needs = Needs::default();
         needs.add(&all_keys);
         let largest_seq = selected.rows.len() as u32;
         let largest_uid = selected.largest_uid();
         let mut line = String::from("* SEARCH");
+        let mut highest: Option<rp_core::Seq> = None;
         for (i, row) in selected.rows.iter().enumerate() {
             let seq = i as u32 + 1;
             let ctx = Context {
@@ -273,18 +293,33 @@ impl Session {
             };
             let mut data = Data::default();
             let mut found = matches(&all_keys, row, &ctx, &data);
+            // A message removed meanwhile matches nothing.
             if found.is_none() && needs.meta {
-                data.meta = Some(self.mail.meta(account.id, row).await?);
+                match self.mail.meta(account.id, row).await {
+                    Ok(meta) => data.meta = Some(meta),
+                    Err(error) if error.is_gone() => continue,
+                    Err(error) => return Err(error.into()),
+                }
                 found = matches(&all_keys, row, &ctx, &data);
             }
             if found.is_none() && needs.raw {
-                data.raw = Some(self.mail.raw(account.org_id, row).await?);
+                match self.mail.raw(account.org_id, row).await {
+                    Ok(raw) => data.raw = Some(raw),
+                    Err(error) if error.is_gone() => continue,
+                    Err(error) => return Err(error.into()),
+                }
                 found = matches(&all_keys, row, &ctx, &data);
             }
             if found == Some(true) {
                 let value = if uid { row.uid } else { seq };
                 line.push_str(&format!(" {value}"));
+                highest = highest.max(Some(row.modseq));
             }
+        }
+        // RFC 7162 3.1.5: with MODSEQ in the query, the highest
+        // mod-sequence of the messages found, if any were.
+        if modseq && let Some(highest) = highest {
+            line.push_str(&format!(" (MODSEQ {})", crate::condstore::modseq(highest)));
         }
         line.push_str("\r\n");
         self.send(line.as_bytes()).await?;

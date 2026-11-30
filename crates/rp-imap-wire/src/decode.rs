@@ -1,14 +1,14 @@
 //! Client-to-server decoding, on top of `imap-codec`'s fragmentizer.
 
 use crate::{
-    Bound, Command, FetchItem, Flags, NumSet, SearchKey, Section, SectionKind, StatusItem,
+    Bound, Command, FetchItem, Flags, NumSet, QResync, SearchKey, Section, SectionKind, StatusItem,
     StoreKind, Tagged,
 };
 use imap_codec::fragmentizer::{
     DecodeMessageError, FragmentInfo, Fragmentizer, LiteralAnnouncement,
 };
 use imap_codec::imap_types::auth::AuthenticateData;
-use imap_codec::imap_types::command::CommandBody;
+use imap_codec::imap_types::command::{CommandBody, FetchModifier, SelectParameter, StoreModifier};
 use imap_codec::imap_types::core::{AString, LiteralMode};
 use imap_codec::imap_types::extensions::binary::LiteralOrLiteral8;
 use imap_codec::imap_types::fetch::{
@@ -282,6 +282,7 @@ fn fetch_item(item: &MessageDataItemName<'_>) -> Option<FetchItem> {
         MessageDataItemName::Rfc822 => FetchItem::Rfc822,
         MessageDataItemName::Rfc822Header => FetchItem::Rfc822Header,
         MessageDataItemName::Rfc822Text => FetchItem::Rfc822Text,
+        MessageDataItemName::ModSeq => FetchItem::ModSeq,
         _ => return None,
     })
 }
@@ -348,9 +349,10 @@ fn search_key(key: &WireKey<'_>) -> Option<SearchKey> {
         WireKey::And(keys) => SearchKey::And(search_keys(keys.as_ref())?),
         WireKey::Or(a, b) => SearchKey::Or(Box::new(search_key(a)?), Box::new(search_key(b)?)),
         WireKey::Not(inner) => SearchKey::Not(Box::new(search_key(inner)?)),
-        // Extension keys (WITHIN's OLDER and YOUNGER, CONDSTORE's MODSEQ)
-        // exist only when the codec is built with those features; they
-        // are refused rather than guessed at.
+        WireKey::ModSequence { modseq, .. } => SearchKey::ModSeq(*modseq),
+        // Extension keys (WITHIN's OLDER and YOUNGER) exist only when the
+        // codec is built with those features; they are refused rather than
+        // guessed at.
         #[allow(unreachable_patterns)]
         _ => SearchKey::Unsupported,
     })
@@ -358,6 +360,38 @@ fn search_key(key: &WireKey<'_>) -> Option<SearchKey> {
 
 fn search_keys(keys: &[WireKey<'_>]) -> Option<Vec<SearchKey>> {
     keys.iter().map(search_key).collect()
+}
+
+/// `None` if the parameters are contradictory (QRESYNC given twice).
+fn select(name: &Mailbox<'_>, read_only: bool, parameters: &[SelectParameter]) -> Option<Command> {
+    let mut condstore = false;
+    let mut qresync = None;
+    for parameter in parameters {
+        match parameter {
+            SelectParameter::CondStore => condstore = true,
+            SelectParameter::QResync {
+                uid_validity,
+                mod_sequence_value,
+                known_uids,
+                ..
+            } => {
+                if qresync.is_some() {
+                    return None;
+                }
+                qresync = Some(QResync {
+                    uidvalidity: uid_validity.get(),
+                    modseq: mod_sequence_value.get(),
+                    known_uids: known_uids.as_ref().map(num_set),
+                });
+            }
+        }
+    }
+    Some(Command::Select {
+        mailbox: mailbox(name)?,
+        read_only,
+        condstore,
+        qresync,
+    })
 }
 
 fn convert(body: CommandBody<'_>) -> Option<Command> {
@@ -377,14 +411,14 @@ fn convert(body: CommandBody<'_>) -> Option<Command> {
             mechanism: mechanism.as_ref().to_ascii_uppercase(),
             initial: initial_response.map(|data| data.declassify().to_vec()),
         },
-        CommandBody::Select { mailbox: name, .. } => Command::Select {
-            mailbox: mailbox(&name)?,
-            read_only: false,
-        },
-        CommandBody::Examine { mailbox: name, .. } => Command::Select {
-            mailbox: mailbox(&name)?,
-            read_only: true,
-        },
+        CommandBody::Select {
+            mailbox: name,
+            parameters,
+        } => select(&name, false, &parameters)?,
+        CommandBody::Examine {
+            mailbox: name,
+            parameters,
+        } => select(&name, true, &parameters)?,
         CommandBody::Unselect => Command::Unselect,
         CommandBody::Close => Command::Close,
         CommandBody::Check => Command::Check,
@@ -421,6 +455,7 @@ fn convert(body: CommandBody<'_>) -> Option<Command> {
                     StatusDataItemName::UidNext => Some(StatusItem::UidNext),
                     StatusDataItemName::UidValidity => Some(StatusItem::UidValidity),
                     StatusDataItemName::Unseen => Some(StatusItem::Unseen),
+                    StatusDataItemName::HighestModSeq => Some(StatusItem::HighestModSeq),
                     _ => None,
                 })
                 .collect(),
@@ -443,7 +478,16 @@ fn convert(body: CommandBody<'_>) -> Option<Command> {
             sequence_set,
             macro_or_item_names,
             uid,
+            modifiers,
         } => {
+            let mut changed_since = None;
+            let mut vanished = false;
+            for modifier in &modifiers {
+                match modifier {
+                    FetchModifier::ChangedSince(value) => changed_since = Some(value.get()),
+                    FetchModifier::Vanished => vanished = true,
+                }
+            }
             let items = match &macro_or_item_names {
                 MacroOrMessageDataItemNames::Macro(m) => {
                     m.expand().iter().filter_map(fetch_item).collect()
@@ -456,6 +500,8 @@ fn convert(body: CommandBody<'_>) -> Option<Command> {
                 set: num_set(&sequence_set),
                 items,
                 uid,
+                changed_since,
+                vanished,
             }
         }
         CommandBody::Store {
@@ -464,6 +510,7 @@ fn convert(body: CommandBody<'_>) -> Option<Command> {
             response,
             flags,
             uid,
+            modifiers,
         } => Command::Store {
             set: num_set(&sequence_set),
             kind: match kind {
@@ -474,6 +521,10 @@ fn convert(body: CommandBody<'_>) -> Option<Command> {
             flags: store_flags(&flags),
             silent: matches!(response, StoreResponse::Silent),
             uid,
+            unchanged_since: modifiers
+                .iter()
+                .map(|StoreModifier::UnchangedSince(value)| *value)
+                .next(),
         },
         CommandBody::Search {
             charset,
@@ -523,6 +574,13 @@ fn convert(body: CommandBody<'_>) -> Option<Command> {
             to: mailbox(&to)?,
         },
         CommandBody::Idle => Command::Idle,
+        CommandBody::Enable { capabilities } => Command::Enable {
+            capabilities: capabilities
+                .as_ref()
+                .iter()
+                .map(|capability| capability.to_string().to_ascii_uppercase())
+                .collect(),
+        },
         _ => Command::Unsupported,
     })
 }
@@ -561,16 +619,21 @@ mod tests {
             command("a SELECT inbox\r\n"),
             Command::Select {
                 mailbox: "INBOX".into(),
-                read_only: false
+                read_only: false,
+                condstore: false,
+                qresync: None,
             }
         );
     }
 
     #[test]
     fn decodes_uid_fetch_like_thunderbird() {
-        let Command::Fetch { set, items, uid } = command(
+        let Command::Fetch {
+            set, items, uid, ..
+        } = command(
             "a UID FETCH 1:* (UID RFC822.SIZE FLAGS BODY.PEEK[HEADER.FIELDS (From To)])\r\n",
-        ) else {
+        )
+        else {
             panic!()
         };
         assert!(uid);
@@ -818,6 +881,73 @@ mod tests {
                 SearchKey::Unkeyword("work".into())
             ]
         );
+    }
+
+    #[test]
+    fn decodes_condstore_and_qresync_syntax() {
+        // Examples from RFC 7162.
+        assert_eq!(
+            command("a SELECT INBOX (QRESYNC (67890007 20050715194045000 41,43:211))\r\n"),
+            Command::Select {
+                mailbox: "INBOX".into(),
+                read_only: false,
+                condstore: false,
+                qresync: Some(QResync {
+                    uidvalidity: 67_890_007,
+                    modseq: 20_050_715_194_045_000,
+                    known_uids: Some(NumSet(vec![
+                        (Bound::Value(41), Bound::Value(41)),
+                        (Bound::Value(43), Bound::Value(211)),
+                    ])),
+                }),
+            }
+        );
+        assert!(matches!(
+            command("a EXAMINE INBOX (CONDSTORE)\r\n"),
+            Command::Select {
+                read_only: true,
+                condstore: true,
+                qresync: None,
+                ..
+            }
+        ));
+        assert!(matches!(
+            command("a UID FETCH 300:500 (FLAGS) (CHANGEDSINCE 12345 VANISHED)\r\n"),
+            Command::Fetch {
+                uid: true,
+                changed_since: Some(12_345),
+                vanished: true,
+                ..
+            }
+        ));
+        let Command::Fetch { items, .. } = command("a FETCH 1 (MODSEQ FLAGS)\r\n") else {
+            panic!()
+        };
+        assert_eq!(items, vec![FetchItem::ModSeq, FetchItem::Flags]);
+        assert!(matches!(
+            command("a STORE 7,5,9 (UNCHANGEDSINCE 320172338) +FLAGS.SILENT (\\Deleted)\r\n"),
+            Command::Store {
+                silent: true,
+                unchanged_since: Some(320_172_338),
+                ..
+            }
+        ));
+        let (_, keys) = search("a SEARCH MODSEQ \"/flags/\\\\draft\" all 620162338\r\n");
+        assert_eq!(keys, vec![SearchKey::ModSeq(620_162_338)]);
+        let (_, keys) = search("a SEARCH OR NOT MODSEQ 720162338 LARGER 50000\r\n");
+        assert!(
+            matches!(&keys[0], SearchKey::Or(a, _) if **a == SearchKey::Not(Box::new(SearchKey::ModSeq(720_162_338))))
+        );
+        assert_eq!(
+            command("a ENABLE condstore QRESYNC X-UNKNOWN\r\n"),
+            Command::Enable {
+                capabilities: vec!["CONDSTORE".into(), "QRESYNC".into(), "X-UNKNOWN".into()]
+            }
+        );
+        assert!(matches!(
+            command("a STATUS INBOX (HIGHESTMODSEQ)\r\n"),
+            Command::Status { items, .. } if items == vec![StatusItem::HighestModSeq]
+        ));
     }
 
     #[test]

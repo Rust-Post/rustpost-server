@@ -8,8 +8,8 @@
 //! which create missing parents the way RFC 3501 suggests.
 
 use crate::{DELIMITER, EmailChange, FlagUpdate, Mail, MailError, MailboxChange, Refusal, Result};
-use rp_core::{AccountId, EmailId, MailboxId, Uid};
-use rp_store::{Mailbox, MessageRow, NewMailbox, StoreError};
+use rp_core::{AccountId, EmailId, MailboxId, Seq, Uid};
+use rp_store::{ConditionalFlags, Mailbox, MessageRow, NewMailbox, StoreError};
 
 /// Longest name of one folder, in characters; announced to JMAP clients.
 pub const MAX_MAILBOX_NAME: usize = 255;
@@ -75,6 +75,36 @@ impl Mail {
             self.changed(account);
         }
         Ok(changed)
+    }
+
+    /// IMAP STORE UNCHANGEDSINCE (RFC 7162): only messages whose modseq is
+    /// at most `unchanged_since` change.
+    pub async fn update_flags_unchanged_since(
+        &self,
+        account: AccountId,
+        mailbox: MailboxId,
+        uids: Vec<Uid>,
+        change: FlagUpdate,
+        unchanged_since: Seq,
+    ) -> Result<ConditionalFlags> {
+        let result = self
+            .store
+            .update_flags_unchanged_since(account, mailbox, uids, change, unchanged_since)
+            .await?;
+        if !result.changed.is_empty() {
+            self.changed(account);
+        }
+        Ok(result)
+    }
+
+    /// UIDs that left the mailbox after `since`; `None` if not known.
+    pub async fn vanished(
+        &self,
+        account: AccountId,
+        mailbox: MailboxId,
+        since: Seq,
+    ) -> Result<Option<Vec<Uid>>> {
+        Ok(self.store.vanished(account, mailbox, since).await?)
     }
 
     /// Returns `(source uid, new uid)` pairs, for COPYUID.

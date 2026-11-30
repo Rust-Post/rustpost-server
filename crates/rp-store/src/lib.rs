@@ -215,6 +215,17 @@ pub struct FlagUpdate {
     pub keywords: Vec<String>,
 }
 
+/// The result of a conditional flag change (STORE UNCHANGEDSINCE,
+/// RFC 7162 3.1.3).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConditionalFlags {
+    /// Rows that changed, with their new modseq.
+    pub changed: Vec<MessageRow>,
+    /// UIDs left alone because their modseq was above the given one,
+    /// ascending.
+    pub modified: Vec<Uid>,
+}
+
 /// Everything an email's keywords can say: system flags plus user keywords.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct KeywordSet {
@@ -656,6 +667,28 @@ pub trait Store: Send + Sync + 'static {
         uids: Vec<Uid>,
         change: FlagUpdate,
     ) -> Result<Vec<MessageRow>>;
+    /// `update_flags` for the messages whose modseq is at most
+    /// `unchanged_since`; the others are reported in `modified` and not
+    /// touched. The check and the change are atomic with respect to every
+    /// other change to the account.
+    async fn update_flags_unchanged_since(
+        &self,
+        account: AccountId,
+        mailbox: MailboxId,
+        uids: Vec<Uid>,
+        change: FlagUpdate,
+        unchanged_since: Seq,
+    ) -> Result<ConditionalFlags>;
+    /// UIDs that left `mailbox` (expunged, moved or destroyed) with a
+    /// modseq above `since`, ascending: what QRESYNC reports as VANISHED.
+    /// `None` if tombstones that old may have been purged, so the answer
+    /// is not known.
+    async fn vanished(
+        &self,
+        account: AccountId,
+        mailbox: MailboxId,
+        since: Seq,
+    ) -> Result<Option<Vec<Uid>>>;
     /// Puts the messages at `uids` in `to` as well, under new UIDs, and
     /// returns `(source uid, new uid)` pairs in the order given. The email
     /// is shared, so flags stay in step; only when `to` already holds it

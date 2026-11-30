@@ -87,6 +87,8 @@ where
     state_follows_the_change_log(make().await).await;
     copy_shares_the_email_under_new_uids(make().await).await;
     move_keeps_the_email_and_leaves_a_tombstone(make().await).await;
+    conditional_flags_skip_messages_changed_since(make().await).await;
+    vanished_lists_tombstones_after_a_modseq(make().await).await;
     keywords_change_like_flags(make().await).await;
     email_mailboxes_follow_the_given_set(make().await).await;
     destroyed_emails_release_their_blobs(make().await).await;
@@ -675,6 +677,88 @@ async fn copy_shares_the_email_under_new_uids(store: Arc<dyn Store>) {
         .copy_messages(account.id, inbox.id, vec![a.uid], 999_999)
         .await;
     assert_eq!(refusal(missing), Refusal::NoMailbox);
+}
+
+fn flag_update(sys_flags: i64) -> crate::FlagUpdate {
+    crate::FlagUpdate {
+        op: FlagOp::Add,
+        sys_flags,
+        deleted: false,
+        keywords: Vec::new(),
+    }
+}
+
+async fn conditional_flags_skip_messages_changed_since(store: Arc<dyn Store>) {
+    let (account, inbox) = fixture(&*store).await;
+    let a = store.deliver(email(&account, inbox.id, "a")).await.unwrap();
+    let b = store.deliver(email(&account, inbox.id, "b")).await.unwrap();
+    let rows = store.messages(account.id, inbox.id).await.unwrap();
+    let since = rows.iter().map(|r| r.modseq).max().unwrap();
+    // `a` changes after `since`.
+    store
+        .store_flags(account.id, inbox.id, vec![a.uid], seen(FlagOp::Add))
+        .await
+        .unwrap();
+
+    let result = store
+        .update_flags_unchanged_since(
+            account.id,
+            inbox.id,
+            vec![b.uid, a.uid, 999],
+            flag_update(flags::FLAGGED),
+            since,
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.modified, vec![a.uid]);
+    assert_eq!(result.changed.len(), 1);
+    assert_eq!(result.changed[0].uid, b.uid);
+    assert!(result.changed[0].modseq > since);
+    let rows = store.messages(account.id, inbox.id).await.unwrap();
+    assert_eq!(rows[0].sys_flags & flags::FLAGGED, 0, "a untouched");
+    assert_ne!(rows[1].sys_flags & flags::FLAGGED, 0);
+
+    // A limit of 0 is below every message's modseq.
+    let result = store
+        .update_flags_unchanged_since(
+            account.id,
+            inbox.id,
+            vec![a.uid, b.uid],
+            flag_update(flags::DRAFT),
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.modified, vec![a.uid, b.uid]);
+    assert!(result.changed.is_empty());
+}
+
+async fn vanished_lists_tombstones_after_a_modseq(store: Arc<dyn Store>) {
+    let (account, inbox) = fixture(&*store).await;
+    let trash = mailbox(&*store, &account, "Trash").await;
+    let a = store.deliver(email(&account, inbox.id, "a")).await.unwrap();
+    let b = store.deliver(email(&account, inbox.id, "b")).await.unwrap();
+    let c = store.deliver(email(&account, inbox.id, "c")).await.unwrap();
+    store
+        .store_flags(account.id, inbox.id, vec![a.uid], deleted())
+        .await
+        .unwrap();
+    store.expunge(account.id, inbox.id, None).await.unwrap();
+    let after_a = mailbox(&*store, &account, "INBOX").await.highest_modseq;
+    store
+        .move_messages(account.id, inbox.id, vec![c.uid], trash.id)
+        .await
+        .unwrap();
+
+    let all = store.vanished(account.id, inbox.id, 0).await.unwrap();
+    assert_eq!(all, Some(vec![a.uid, c.uid]));
+    let recent = store.vanished(account.id, inbox.id, after_a).await.unwrap();
+    assert_eq!(recent, Some(vec![c.uid]), "only what left after the modseq");
+    let highest = mailbox(&*store, &account, "INBOX").await.highest_modseq;
+    let none = store.vanished(account.id, inbox.id, highest).await.unwrap();
+    assert_eq!(none, Some(Vec::new()));
+    assert!(store.vanished(account.id, trash.id, 0).await.unwrap() == Some(Vec::new()));
+    let _ = b;
 }
 
 async fn move_keeps_the_email_and_leaves_a_tombstone(store: Arc<dyn Store>) {
