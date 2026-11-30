@@ -412,15 +412,55 @@ pub async fn serve(listener: TcpListener, mail: Mail, config: Config) -> anyhow:
              allow_insecure_http is for local development only !!!"
         );
     }
-    let slots = Arc::new(Semaphore::new(config.max_connections));
+    serve_router(listener, router, config.tls, config.max_connections).await
+}
+
+/// The admin console's built files under `/admin/`, with the headers and
+/// CSP that [`serve`] gives them, and nothing else: what the first-run
+/// setup wizard serves (docs/setup.md). Other paths say the webmail is not
+/// installed.
+pub fn admin_files(admin_root: Option<&std::path::Path>) -> anyhow::Result<Router> {
+    let root = admin_root
+        .map(|root| {
+            std::fs::canonicalize(root)
+                .with_context(|| format!("opening the admin console build {}", root.display()))
+        })
+        .transpose()?
+        .map(Arc::new);
+    Ok(Router::new()
+        .fallback(move |method: Method, uri: axum::http::Uri| {
+            let root = root.clone();
+            async move {
+                let roots = files::Roots {
+                    web: None,
+                    admin: root.as_deref().map(PathBuf::as_path),
+                };
+                files::serve(roots, &method, &uri).await
+            }
+        })
+        .layer(middleware::from_fn(common_headers)))
+}
+
+/// Accepts connections for `router` until the listener fails, over TLS
+/// when `tls` is given. Dropping (or aborting) the future closes the
+/// listener and every connection it accepted.
+pub async fn serve_router(
+    listener: TcpListener,
+    router: Router,
+    tls: Option<TlsAcceptor>,
+    max_connections: usize,
+) -> anyhow::Result<()> {
+    let slots = Arc::new(Semaphore::new(max_connections));
+    let mut connections = tokio::task::JoinSet::new();
     loop {
         let (tcp, peer) = listener.accept().await.context("accepting HTTP")?;
+        while connections.try_join_next().is_some() {}
         let Ok(permit) = slots.clone().try_acquire_owned() else {
             drop(tcp);
             continue;
         };
-        let (router, tls) = (router.clone(), config.tls.clone());
-        tokio::spawn(async move {
+        let (router, tls) = (router.clone(), tls.clone());
+        connections.spawn(async move {
             let _permit = permit;
             let mut stream = Stream::Plain(tcp);
             if let Some(acceptor) = tls {
