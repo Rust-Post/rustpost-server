@@ -1,0 +1,126 @@
+# IMAP and JMAP synchronization
+
+How the server keeps a client's copy of a mailbox in step: the IMAP
+session view, the rules for reporting removals, CONDSTORE and QRESYNC
+(RFC 7162), and JMAP's `/changes`. Code: `crates/rp-imap` (`lib.rs`, `condstore.rs`), with the
+parser in `crates/rp-imap-wire` and storage in `crates/rp-store-postgres`.
+
+## 1. The model underneath
+
+Every change to an account's mail takes the next number of the account's
+change sequence (`docs/plan.md` 3). A message row in a mailbox carries the
+number of its last change as its mod-sequence, a mailbox carries the
+highest one it has seen (`HIGHESTMODSEQ`), and a message leaving a mailbox
+(expunge, move, JMAP destroy) leaves a tombstone with the number of that
+change. UIDs are never reused and UIDVALIDITY never changes.
+
+Changes to one account are serialized: a write locks the account row
+before it reads anything, and reserves its sequence numbers on that row, so
+commit order is sequence order and two sessions cannot both act on the same
+message (two concurrent EXPUNGEs of one message used to fail one session).
+
+## 2. The session view
+
+A selected session keeps its own list of the mailbox's messages in sequence
+order, and changes it only where the protocol lets it tell the client:
+
+- `NOOP`, `CHECK`, `IDLE`, `EXPUNGE`, `SELECT`, `APPEND`, `COPY`, `MOVE` and
+  the UID forms of `FETCH`, `STORE` and `SEARCH` report everything: flag
+  changes, new messages (`EXISTS`), and removals.
+- `FETCH`, `STORE` and `SEARCH` by sequence number report flag changes and
+  new messages but never removals (RFC 3501 7.4.1): the client may still be
+  using the numbers it sent. A removed message stays in the view, keeping
+  every number valid, until a later command reports it.
+
+A `FETCH` of a message that was removed and whose data is gone sends what it
+can for the others and ends `NO [EXPUNGEISSUED]` (RFC 5530); a `SEARCH`
+treats such a message as not matching. Neither ends the session.
+
+## 3. CONDSTORE
+
+Announced always; on for a session from its first use (RFC 7162 3.1):
+`ENABLE CONDSTORE`, `SELECT ... (CONDSTORE)`, `FETCH` with `MODSEQ` or
+`CHANGEDSINCE`, `STORE ... (UNCHANGEDSINCE n)`, `SEARCH MODSEQ`, or
+`STATUS ... (HIGHESTMODSEQ)`. When it turns on with a mailbox selected, the
+mailbox's `HIGHESTMODSEQ` is sent at once.
+
+- `SELECT` and `EXAMINE` always send `OK [HIGHESTMODSEQ n]`: clients that do
+  not know the code ignore it. The mailbox is read before its messages, so
+  the value never covers a change the client was not shown.
+- Once on, every `FETCH` response with flags carries `MODSEQ`, including
+  those for other sessions' changes; `STORE .SILENT` still answers with the
+  new `MODSEQ` of each message it changed (RFC 7162 3.1.3).
+- `FETCH ... (CHANGEDSINCE n)` returns only messages changed after `n`.
+- `STORE ... (UNCHANGEDSINCE n)` changes only messages whose mod-sequence is
+  at most `n`, atomically with the check; the others are listed in
+  `OK [MODIFIED set]` (UIDs for `UID STORE`, sequence numbers otherwise).
+- `SEARCH MODSEQ n` matches messages changed at or after `n` and adds
+  `(MODSEQ m)`, the highest among the results. Per-flag entries are
+  accepted and ignored: all of a message's flags share its mod-sequence,
+  which RFC 7162 3.1.5 allows.
+- The tagged OK of `EXPUNGE` and `UID EXPUNGE` carries `[HIGHESTMODSEQ n]`.
+
+## 4. QRESYNC
+
+On only with `ENABLE QRESYNC`, and it implies CONDSTORE.
+
+- `SELECT box (QRESYNC (uidvalidity modseq [known-uids]))`: if UIDVALIDITY
+  matches, the normal responses are followed by `VANISHED (EARLIER)` for the
+  known UIDs removed after `modseq`, from the tombstones, and a `FETCH (UID
+  FLAGS MODSEQ)` for each message changed after it. A different UIDVALIDITY
+  gets neither: the client must start over. The sequence match data only
+  narrows the answer and is not used; the tombstones are exact.
+- `UID FETCH ... (CHANGEDSINCE n VANISHED)` sends `VANISHED (EARLIER)` first.
+  `VANISHED` without `UID`, `CHANGEDSINCE` or QRESYNC is `BAD`.
+- Removals are reported as one `VANISHED` instead of `EXPUNGE`s, and every
+  unsolicited `FETCH` carries the UID.
+- `SELECT` with a mailbox already selected sends `OK [CLOSED]` first.
+
+If tombstones older than the client's mod-sequence were ever purged (the
+mailbox's `tombstone_floor`; nothing purges them yet), the answer falls back
+to every UID below UIDNEXT that is not in the mailbox, which RFC 7162
+3.2.5.2 allows.
+
+## 5. JMAP changes
+
+`Email/changes` and `Mailbox/changes` (RFC 8620 5.2) read the same change
+log (`crates/rp-jmap/src/changes.rs`). A state is a position in the
+account's sequence: the Email state is the last email change, the Mailbox
+state the last mailbox or email change, since a mailbox's counts move with
+its mail. The current state is read before the log, so `newState` never
+covers a change the answer left out. Entries for one object collapse:
+created then changed is created, changed then destroyed is destroyed,
+created then destroyed is left out. `maxChanges` (at most 5000) pages
+through the log with `hasMoreChanges`. A state that is not a number, or is
+ahead of the current one, gets `cannotCalculateChanges`; the log is never
+purged, so every past state can be answered.
+
+`Mailbox/changes` names every mailbox as updated when mail changed in the
+window, because any count may have moved, and leaves `updatedProperties`
+null: the log does not tell a count change from a rename.
+`Email/queryChanges` answers `cannotCalculateChanges`: clients run the
+query again.
+
+## 6. Tests
+
+- `crates/rp-imap-wire`: the RFC 7162 syntax examples.
+- `crates/rp-store` conformance: conditional flag changes and tombstones.
+- `crates/rp-imap` tests: CONDSTORE, conditional STORE, QRESYNC SELECT and
+  FETCH, VANISHED, the expunge rules, a destroyed message, concurrent
+  EXPUNGEs.
+- `interop/e2e.py`: the same flows through Python's `imaplib` against the
+  binary.
+- `crates/rp-jmap` tests: `Email/changes` and `Mailbox/changes`, paging
+  with `maxChanges`, and states that cannot be answered.
+- `interop/sync.py`, the M2 exit test: a seeded random mix of SMTP
+  deliveries, IMAP APPEND, STORE, COPY, MOVE and EXPUNGE, and JMAP keyword,
+  mailbox and destroy changes. Every ten steps five views must agree: IMAP
+  read afresh; JMAP read afresh, with Mailbox/get counts against IMAP
+  STATUS; a QRESYNC client coming back with its old copy; a JMAP client
+  applying `Email/changes` page by page; and an IMAP session that stayed
+  on INBOX and only applied what NOOP told it. A failure prints the seed to
+  rerun it with.
+- `interop/imaptest.py`: Dovecot's imaptest, as a black box from a pinned
+  Docker image, with concurrent clients plainly (it uses CONDSTORE) and with
+  QRESYNC; in CI with 10 clients. Running it found the three concurrency
+  bugs described in sections 1 and 2.
