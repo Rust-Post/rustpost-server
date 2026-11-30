@@ -60,7 +60,11 @@ rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "
 imap-codec = { version = "=2.0.0-alpha.10", features = ["starttls", "ext_condstore_qresync", "ext_id", "ext_namespace"] }
 mail-auth = { version = "0.16", default-features = false, features = ["arc", "aws-lc-rs"] }
 mail-parser = "1"
+# S3 and S3-compatible blob storage (docs/storage.md). Only the AWS client:
+# reqwest with rustls on aws-lc-rs, no OpenSSL and no ring.
+object_store = { version = "0.14", default-features = false, features = ["aws"] }
 base64 = "0.22"
+bytes = "1"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "tls12", "std", "logging"] }
 rustls-pki-types = { version = "1", features = ["std"] }
 serde = { version = "1", features = ["derive"] }
