@@ -50,6 +50,23 @@ pub struct Config {
     /// means on.
     #[serde(default)]
     pub autoconfig: AutoconfigConfig,
+    /// `done = false` sends `rustpost serve` to the setup wizard
+    /// (docs/setup.md); a file that loads has it true or absent.
+    #[serde(default)]
+    pub setup: SetupConfig,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetupConfig {
+    #[serde(default = "enabled")]
+    pub done: bool,
+}
+
+impl Default for SetupConfig {
+    fn default() -> Self {
+        Self { done: true }
+    }
 }
 
 /// What mail clients are told (docs/autoconfig.md 1). The ports are the
@@ -649,9 +666,26 @@ impl Config {
     }
 
     pub fn load(path: &Path) -> anyhow::Result<Self> {
-        let text =
-            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => bail!(
+                "there is no configuration at {}: run `rustpost serve` to set the server up \
+                 in a browser, or `rustpost setup --non-interactive` (docs/setup.md)",
+                path.display()
+            ),
+            Err(error) => {
+                return Err(error).with_context(|| format!("reading {}", path.display()));
+            }
+        };
+        let config: Self =
+            toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        if !config.setup.done {
+            bail!(
+                "{} says [setup] done = false: finish setup first (`rustpost serve`)",
+                path.display()
+            );
+        }
+        Ok(config)
     }
 }
 

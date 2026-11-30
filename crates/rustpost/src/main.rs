@@ -3,6 +3,7 @@
 mod blobs;
 mod config;
 mod directory;
+mod setup;
 
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
@@ -307,8 +308,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Top {
-    /// Run the mail server
-    Serve,
+    /// Run the mail server. Without a configuration file (or with one
+    /// that says [setup] done = false) it starts the setup wizard instead:
+    /// HTTPS only, with a one-time link in the log (docs/setup.md)
+    Serve(setup::cli::WizardArgs),
+    /// First-run setup: the browser wizard, exiting when done, or with
+    /// --non-interactive every answer from flags and the environment
+    Setup(Box<setup::cli::SetupArgs>),
     /// Manage mail domains
     #[command(subcommand)]
     Domain(DomainCommand),
@@ -419,6 +425,18 @@ fn describe(grant: &Grant) -> String {
 /// A record as a zone file line. TXT values are quoted, in strings of at
 /// most 255 bytes; a record without a value (DNSSEC, which the zone's
 /// signer produces) is a comment saying what to do.
+/// What goes to the console also goes to a ring buffer in memory, which
+/// the admin console's log page reads (per node, not durable).
+fn init_logs(hostname: &str) -> rp_admin_api::LogBuffer {
+    let logs = rp_admin_api::LogBuffer::new(hostname, rp_admin_api::DEFAULT_LOG_LINES);
+    tracing_subscriber::registry()
+        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .with(tracing_subscriber::fmt::layer())
+        .with(logs.layer())
+        .init();
+    logs
+}
+
 fn zone_line(record: &rp_admin_api::DnsRecord) -> String {
     let rp_admin_api::DnsRecord {
         kind, name, value, ..
@@ -900,18 +918,33 @@ async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    let command = match cli.command {
+        Top::Serve(wizard) => {
+            let state = setup::config_state(&cli.config)?;
+            if matches!(state, setup::ConfigState::Done) {
+                let config = Config::load(&cli.config)?;
+                let logs = init_logs(&config.hostname);
+                return serve(config, logs).await;
+            }
+            // Setup mode, then on into the server in this process: no
+            // supervisor has to restart it (docs/setup.md section 5).
+            let logs = init_logs(&setup::system_hostname().unwrap_or_else(|| "setup".into()));
+            setup::web::run(wizard.options(&cli.config, &state)).await?;
+            tracing::info!(config = %cli.config.display(), "setup is done: starting the server");
+            let config = Config::load(&cli.config)?;
+            return serve(config, logs).await;
+        }
+        Top::Setup(args) => {
+            init_logs("setup");
+            return setup::cli::run(&cli.config, *args).await;
+        }
+        command => command,
+    };
     let config = Config::load(&cli.config)?;
-    // What goes to the console also goes to a ring buffer in memory, which
-    // the admin console's log page reads (per node, not durable).
-    let logs = rp_admin_api::LogBuffer::new(&config.hostname, rp_admin_api::DEFAULT_LOG_LINES);
-    tracing_subscriber::registry()
-        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
-        .with(tracing_subscriber::fmt::layer())
-        .with(logs.layer())
-        .init();
+    init_logs(&config.hostname);
 
-    match cli.command {
-        Top::Serve => serve(config, logs).await,
+    match command {
+        Top::Serve(_) | Top::Setup(_) => unreachable!("handled above"),
         Top::Domain(DomainCommand::Add { domain }) => {
             let mail = open_mail(&config).await?;
             let org = mail.create_org(&domain).await?;

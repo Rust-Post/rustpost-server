@@ -5,7 +5,11 @@
 # Before starting, copy .env.example to .env and set POSTGRES_PASSWORD, and
 # put rustpost.toml, fullchain.pem and privkey.pem in ./config (see
 # rustpost.docker.toml; the files must be readable by uid 999, the
-# container's user). Then:
+# container's user). Or create ./config empty and owned by uid 999
+# (mkdir config && sudo chown 999:999 config): without rustpost.toml the
+# server starts the setup wizard, whose one-time link
+# `docker compose -f compose.image.yaml logs rustpost` shows
+# (docs/setup.md). Then:
 #
 #   docker compose -f compose.image.yaml up -d
 #   docker compose -f compose.image.yaml pull && docker compose -f compose.image.yaml up -d   # update
@@ -50,7 +54,10 @@ services:
       - "4190:14190"
       - "443:1443"
     volumes:
-      - ./config:/etc/rustpost:ro
+      # Writable so the first-run setup wizard can write rustpost.toml here
+      # (the directory must belong to uid 999, the container's user). Once
+      # set up, :ro may be added back.
+      - ./config:/etc/rustpost
       - data:/var/lib/rustpost
 
 volumes:

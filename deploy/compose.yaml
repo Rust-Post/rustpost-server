@@ -1,8 +1,11 @@
 # Runs one RustPost node and the PostgreSQL database it keeps its metadata
 # in. Before starting:
 #   - copy .env.example to .env and set POSTGRES_PASSWORD;
-#   - put rustpost.toml, fullchain.pem and privkey.pem in ./config; see
-#     rustpost.docker.toml;
+#   - put rustpost.toml, fullchain.pem and privkey.pem in ./config (see
+#     rustpost.docker.toml), or leave ./config without rustpost.toml, owned
+#     by uid 999 (mkdir config && sudo chown 999:999 config), and the server
+#     starts the setup wizard: `docker compose logs rustpost` shows its
+#     link (docs/setup.md);
 #   - put the webmail build (the directory with index.html) in ./webmail; it
 #     is served at https://<host>:8443/. The admin console build goes in
 #     ./admin and is served at https://<host>:8443/admin/.
@@ -48,7 +51,10 @@ services:
       - "4190:14190"
       - "8443:1443"
     volumes:
-      - ./config:/etc/rustpost:ro
+      # Writable so the first-run setup wizard can write rustpost.toml here
+      # (the directory must belong to uid 999, the container's user). Once
+      # set up, :ro may be added back.
+      - ./config:/etc/rustpost
       - ./webmail:/srv/webmail:ro
       - ./admin:/srv/admin:ro
       - data:/var/lib/rustpost

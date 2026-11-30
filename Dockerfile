@@ -21,12 +21,18 @@ FROM debian:trixie-slim
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd --system --home /var/lib/rustpost --create-home rustpost
+    && useradd --system --home /var/lib/rustpost --create-home rustpost \
+    && mkdir -p /etc/rustpost && chown rustpost:rustpost /etc/rustpost
 COPY --from=build /rustpost /usr/local/bin/rustpost
 COPY --from=web /webmail /srv/webmail
 COPY --from=web /admin /srv/admin
 USER rustpost
 VOLUME /var/lib/rustpost
 ENV RUSTPOST_CONFIG=/etc/rustpost/rustpost.toml
+# Without a configuration, `rustpost serve` starts the setup wizard
+# (docs/setup.md): on the container's HTTPS port, with the console build
+# above, writing a configuration with this image's ports and paths.
+ENV RUSTPOST_SETUP_LAYOUT=container \
+    RUSTPOST_ADMIN_ROOT=/srv/admin
 ENTRYPOINT ["rustpost"]
 CMD ["serve"]

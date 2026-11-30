@@ -42,7 +42,8 @@ pub const BACKENDS: [&str; 2] = ["fs", "s3"];
 
 /// A value that must not be printed. `Debug` and `Display` say
 /// `<redacted>`; only [`Secret::expose`] gives the value.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[serde(transparent)]
 pub struct Secret(String);
 
 impl Secret {
