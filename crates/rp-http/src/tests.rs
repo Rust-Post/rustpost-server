@@ -203,7 +203,8 @@ async fn login_sets_a_strict_host_only_cookie() {
 #[tokio::test(flavor = "multi_thread")]
 async fn wrong_password_and_unknown_user_are_the_same_401() {
     let env = env().await;
-    let wrong = env.login("mal").await;
+    let wrong_password = rp_core::AccountId::generate().to_string();
+    let wrong = env.login(&wrong_password).await;
     assert_eq!(wrong.status, StatusCode::UNAUTHORIZED);
     assert_eq!(wrong.code(), "auth.invalid_credentials");
     assert_eq!(wrong.json()["type"], "about:blank");
@@ -388,8 +389,12 @@ async fn repeated_failures_are_rate_limited() {
         }));
     })
     .await;
+    let wrong_password = rp_core::AccountId::generate().to_string();
     for _ in 0..3 {
-        assert_eq!(env.login("mal").await.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            env.login(&wrong_password).await.status,
+            StatusCode::UNAUTHORIZED
+        );
     }
     // Even the right password waits out the window now.
     let limited = env.login(test_password()).await;
