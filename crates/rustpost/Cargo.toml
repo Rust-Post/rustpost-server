@@ -38,3 +38,8 @@ tracing-subscriber.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+rp-store-postgres = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true
+uuid.workspace = true

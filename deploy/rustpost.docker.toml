@@ -10,7 +10,13 @@ hostname = "mail.example.org"
 [store]
 url = "postgres://rustpost@postgres:5432/rustpost"
 
+# Message bodies, in the data volume. For an S3 bucket instead, see
+# deploy/rustpost.example.toml and docs/storage.md; the secret can come from
+# RUSTPOST_S3_SECRET_ACCESS_KEY in the service's environment.
 [blobs]
+backend = "fs"
+
+[blobs.fs]
 path = "/var/lib/rustpost/blobs"
 
 [tls]
