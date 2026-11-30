@@ -36,8 +36,11 @@ What works today:
   shared read-only or read-write with other users, with free/busy
   ([docs/calendar.md](docs/calendar.md)); invitations and the webmail
   calendar are next
-- Metadata in PostgreSQL and message bodies on the filesystem, with one
-  change-tracking model behind IMAP and JMAP
+- Metadata in PostgreSQL and message bodies on the filesystem or in an S3
+  bucket (AWS or S3-compatible: Garage, SeaweedFS, Cloudflare R2, Backblaze
+  B2), with one change-tracking model behind IMAP and JMAP;
+  `rustpost blobs migrate` moves the bodies from one to the other
+  ([docs/storage.md](docs/storage.md))
 - A message is acknowledged only after it is durable
 - A message trace for administrators: what happened to every message that
   came in or went out, searchable from the admin console, and the server's
@@ -118,6 +121,7 @@ email addresses, so turn them off again once done.
 | Check | Command |
 |---|---|
 | Rust tests | `RUSTPOST_TEST_POSTGRES_URL=postgres://user:password@localhost/rustpost_test cargo test --workspace` |
+| S3 blob backend tests too | `eval "$(scripts/s3-test.sh)"` first (SeaweedFS in Docker; `scripts/s3-test.sh stop` removes it) |
 | End-to-end, including `kill -9` | `cargo build -p rustpost && python3 -I interop/e2e.py target/debug/rustpost --postgres postgres://user:password@localhost/rustpost_test` |
 | CalDAV, as the clients use it | `python3 -I interop/caldav.py target/debug/rustpost --postgres postgres://user:password@localhost/rustpost_test` |
 | CardDAV, as the clients use it | `python3 -I interop/carddav.py target/debug/rustpost --postgres postgres://user:password@localhost/rustpost_test` |
@@ -130,7 +134,8 @@ The tests need a PostgreSQL database they may use. Each test, and each
 end-to-end run, creates a schema of its own there and drops it when done, so
 they run in parallel and leave nothing behind. Without
 `RUSTPOST_TEST_POSTGRES_URL` the tests that need the database fail with a
-message saying so; they never skip.
+message saying so; they never skip. The S3 tests are the exception: S3 is
+optional, so without `RUSTPOST_TEST_S3_URL` they say they are skipped.
 
 The webmail and admin panel live in a separate repository, `rustpost-web`.
 
