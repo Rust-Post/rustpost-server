@@ -39,6 +39,12 @@ fn announced() -> Autoconfig {
     auto
 }
 
+fn test_password() -> &'static str {
+    static PASSWORD: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| rp_core::AccountId::generate().to_string());
+    PASSWORD.as_str()
+}
+
 async fn env_with(autoconfig: Option<Autoconfig>, per_minute: u32) -> Env {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(rp_store_postgres::testing::store().await);
@@ -50,7 +56,7 @@ async fn env_with(autoconfig: Option<Autoconfig>, per_minute: u32) -> Env {
         org,
         "jorge@rustpost.org",
         "Jorge",
-        rp_core::AccountId::generate().to_string(),
+        test_password().to_owned(),
     )
     .await
     .unwrap();
@@ -589,7 +595,8 @@ async fn apple_profile_needs_a_session() {
         .header("content-type", "application/json")
         .header("x-rustpost-request", "1")
         .body(Body::from(
-            r#"{"username":"jorge@rustpost.org","password":"x"}"#,
+            serde_json::json!({"username": "jorge@rustpost.org", "password": test_password()})
+                .to_string(),
         ))
         .unwrap();
     login

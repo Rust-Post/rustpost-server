@@ -8,9 +8,9 @@
 use crate::map_err;
 use rp_core::{AccountId, BlobHash, EmailId, MailboxId, OrgId, Seq, Uid, flags, normalize_address};
 use rp_store::{
-    Account, Change, DELIMITER, Delivered, EmailChange, FlagChange, FlagOp, FlagUpdate,
-    MAX_KEYWORDS, Mailbox, MailboxChange, MessageRow, NewEmail, NewMailbox, Refusal, Result,
-    StoreError,
+    Account, Change, ConditionalFlags, DELIMITER, Delivered, EmailChange, FlagChange, FlagOp,
+    FlagUpdate, MAX_KEYWORDS, Mailbox, MailboxChange, MessageRow, NewEmail, NewMailbox, Refusal,
+    Result, StoreError,
 };
 use sqlx::Row;
 
@@ -49,6 +49,20 @@ pub(crate) async fn reserve(conn: &mut Conn, account: AccountId, n: i64) -> Resu
     .map_err(map_err)?
     .ok_or(StoreError::NotFound("account"))?;
     Ok(last - n + 1)
+}
+
+/// Locks the account row until the transaction ends. Every change to an
+/// account's mail reserves its sequence on that row, so taking it first
+/// serializes the whole operation, reads included, with every other
+/// change: two sessions expunging the same message cannot both see it.
+pub(crate) async fn lock_account(conn: &mut Conn, account: AccountId) -> Result<()> {
+    sqlx::query("SELECT 1 FROM account WHERE id = $1 FOR UPDATE")
+        .bind(account.to_string())
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(map_err)?
+        .ok_or(StoreError::NotFound("account"))?;
+    Ok(())
 }
 
 pub(crate) async fn log_change(
@@ -1614,6 +1628,7 @@ pub async fn expunge(
     mailbox: MailboxId,
     only: Option<Vec<Uid>>,
 ) -> Result<Vec<Uid>> {
+    lock_account(conn, account).await?;
     let mut targets: Vec<MessageRow> = sqlx::query(
         "SELECT m.uid, m.email_id, m.modseq, m.deleted, e.sys_flags, \
          e.internal_date, e.size, e.blob_hash \
@@ -1764,6 +1779,66 @@ pub async fn update_flags(
     .await
 }
 
+/// STORE UNCHANGEDSINCE. The account row is locked before anything is
+/// read: every change reserves its sequence on that row, so no other
+/// change can commit between the modseq check and this one's update.
+pub async fn update_flags_unchanged_since(
+    conn: &mut Conn,
+    account: AccountId,
+    mailbox: MailboxId,
+    uids: Vec<Uid>,
+    change: FlagUpdate,
+    unchanged_since: Seq,
+) -> Result<ConditionalFlags> {
+    lock_account(conn, account).await?;
+    let mut allowed = Vec::with_capacity(uids.len());
+    let mut modified = Vec::new();
+    for uid in uids {
+        match message_by_uid(conn, account, mailbox, uid).await? {
+            Some(row) if row.modseq > unchanged_since => modified.push(uid),
+            Some(_) => allowed.push(uid),
+            None => {}
+        }
+    }
+    modified.sort_unstable();
+    modified.dedup();
+    let changed = update_flags(conn, account, mailbox, allowed, change).await?;
+    Ok(ConditionalFlags { changed, modified })
+}
+
+pub async fn vanished(
+    conn: &mut Conn,
+    account: AccountId,
+    mailbox: MailboxId,
+    since: Seq,
+) -> Result<Option<Vec<Uid>>> {
+    let floor: Option<i64> =
+        sqlx::query_scalar("SELECT tombstone_floor FROM mailbox WHERE account_id = $1 AND id = $2")
+            .bind(account.to_string())
+            .bind(mailbox)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(map_err)?;
+    let Some(floor) = floor else {
+        return Err(StoreError::NotFound("mailbox"));
+    };
+    // Tombstones at or below the floor may have been purged.
+    if since < floor {
+        return Ok(None);
+    }
+    let uids: Vec<i64> = sqlx::query_scalar(
+        "SELECT uid FROM mailbox_tombstone \
+         WHERE account_id = $1 AND mailbox_id = $2 AND modseq > $3 ORDER BY uid",
+    )
+    .bind(account.to_string())
+    .bind(mailbox)
+    .bind(since)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(map_err)?;
+    Ok(Some(uids.into_iter().map(|uid| uid as Uid).collect()))
+}
+
 fn merge_keywords(current: &[String], given: &[String], op: FlagOp) -> Vec<String> {
     let mut set: std::collections::BTreeSet<String> = match op {
         FlagOp::Replace => std::collections::BTreeSet::new(),
@@ -1872,6 +1947,7 @@ async fn apply_flags(
     deleted_flag: bool,
     keywords: Option<Vec<String>>,
 ) -> Result<Vec<MessageRow>> {
+    lock_account(conn, account).await?;
     let mut changes = Vec::new();
     for uid in uids {
         let Some(mut row) = message_by_uid(conn, account, mailbox, uid).await? else {
@@ -2210,6 +2286,7 @@ pub async fn copy_messages(
     uids: Vec<Uid>,
     to: MailboxId,
 ) -> Result<Vec<(Uid, Uid)>> {
+    lock_account(conn, account).await?;
     if mailbox_row(conn, account, to).await?.is_none() {
         return Err(refused(Refusal::NoMailbox));
     }
@@ -2248,6 +2325,7 @@ pub async fn move_messages(
     uids: Vec<Uid>,
     to: MailboxId,
 ) -> Result<Vec<(Uid, Uid)>> {
+    lock_account(conn, account).await?;
     if mailbox_row(conn, account, to).await?.is_none() {
         return Err(refused(Refusal::NoMailbox));
     }
@@ -2278,6 +2356,7 @@ pub async fn update_email(
     id: EmailId,
     change: EmailChange,
 ) -> Result<bool> {
+    lock_account(conn, account).await?;
     let current = self::email(conn, account, id)
         .await?
         .ok_or(StoreError::NotFound("email"))?;
@@ -2360,6 +2439,7 @@ pub async fn destroy_emails(
     account: AccountId,
     emails: Vec<EmailId>,
 ) -> Result<Vec<EmailId>> {
+    lock_account(conn, account).await?;
     let mut destroyed = Vec::with_capacity(emails.len());
     let mut touched = Vec::new();
     for id in emails {

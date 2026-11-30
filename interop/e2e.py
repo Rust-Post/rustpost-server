@@ -595,6 +595,56 @@ def test_search(server):
     client.logout()
 
 
+def test_condstore_qresync(server):
+    print("CONDSTORE and QRESYNC (RFC 7162) with imaplib")
+    for n in range(3):
+        send(server, f"qresync-check {n}")
+    client = imap(server)
+    check("CONDSTORE" in client.capabilities and "QRESYNC" in client.capabilities,
+          "CONDSTORE and QRESYNC are advertised")
+    status, _ = client.enable("QRESYNC")
+    enabled = client.untagged_responses.get("ENABLED", [b""])[0]
+    check(status == "OK" and b"QRESYNC" in enabled, "ENABLE QRESYNC")
+    client.select("INBOX")
+    uidvalidity = int(client.response("UIDVALIDITY")[1][0])
+    highest = int(client.response("HIGHESTMODSEQ")[1][0])
+    _, data = client.uid("SEARCH", None, "SUBJECT", "qresync-check")
+    ours = [int(uid) for uid in data[0].split()]
+    check(len(ours) == 3, "the three test messages are in INBOX")
+    client.logout()
+
+    # Another client deletes the first message and flags the second.
+    other = imap(server)
+    other.select("INBOX")
+    other.uid("STORE", str(ours[0]), "+FLAGS", r"(\Deleted)")
+    other.uid("EXPUNGE", str(ours[0]))
+    other.uid("STORE", str(ours[1]), "+FLAGS", r"(\Flagged)")
+    other.logout()
+
+    client = imap(server)
+    client.enable("QRESYNC")
+    status, _ = client._simple_command("SELECT", f"INBOX (QRESYNC ({uidvalidity} {highest}))")
+    check(status == "OK", "SELECT with QRESYNC parameters")
+    vanished = b" ".join(client.untagged_responses.get("VANISHED", []))
+    check(f"(EARLIER) {ours[0]}".encode() in vanished, "the expunged message is VANISHED")
+    fetched = b" ".join(x if isinstance(x, bytes) else x[0]
+                        for x in client.untagged_responses.get("FETCH", []))
+    check(f"UID {ours[1]} ".encode() in fetched and b"\\Flagged" in fetched,
+          "the flagged message comes back with its new flags")
+    check(f"UID {ours[2]} ".encode() not in fetched, "the unchanged message does not")
+
+    client.select("INBOX")
+    status, data = client.uid("FETCH", "1:*", f"(FLAGS) (CHANGEDSINCE {highest})")
+    lines = b" ".join(x if isinstance(x, bytes) else x[0] for x in data if x)
+    check(status == "OK" and b"MODSEQ (" in lines and f"UID {ours[1]} ".encode() in lines,
+          "UID FETCH CHANGEDSINCE returns the change with MODSEQ")
+    status, data = client.uid("STORE", f"{ours[2]} (UNCHANGEDSINCE 1)", "+FLAGS", r"(\Seen)")
+    code = client.response("MODIFIED")[1]
+    check(status == "OK" and code and str(ours[2]).encode() in code[0],
+          "STORE UNCHANGEDSINCE refuses a message changed since")
+    client.logout()
+
+
 def test_inbound_protection(server):
     print("inbound protection: SPF, DMARC, Junk")
     hostname = f"mail.{DOMAIN}"
@@ -2071,6 +2121,7 @@ def main():
                 server.start()
                 test_round_trip(server)
                 test_search(server)
+                test_condstore_qresync(server)
                 test_inbound_protection(server)
                 test_starttls(server)
                 test_starttls_reply_in_one_piece(server)

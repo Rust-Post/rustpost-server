@@ -1,4 +1,4 @@
-use crate::{Session, row_flags};
+use crate::{Session, condstore, row_flags};
 use rp_core::flags;
 use rp_imap_wire::{FetchItem, NumSet, Section, SectionKind, encode};
 use rp_mail::{
@@ -101,14 +101,47 @@ impl Session {
         set: NumSet,
         mut items: Vec<FetchItem>,
         uid: bool,
+        changed_since: Option<u64>,
+        vanished: bool,
     ) -> anyhow::Result<()> {
         let account = self.account()?;
+        if self.selected.is_none() {
+            return self.line_bad(&tag).await;
+        }
+        // RFC 7162 3.2.6: VANISHED needs UID FETCH, CHANGEDSINCE and QRESYNC.
+        if vanished && (!uid || changed_since.is_none() || !self.qresync) {
+            return self
+                .send(
+                    format!("{tag} BAD VANISHED needs UID FETCH, CHANGEDSINCE and QRESYNC\r\n")
+                        .as_bytes(),
+                )
+                .await;
+        }
+        if changed_since.is_some() || items.contains(&FetchItem::ModSeq) {
+            self.enable_condstore().await?;
+        }
+        let since = changed_since.map(condstore::to_seq);
+        if vanished && let Some(since) = since {
+            self.vanished_earlier(Some(&set), since).await?;
+        }
         let Some(selected) = self.selected.as_ref() else {
             return self.line_bad(&tag).await;
         };
         let (mailbox, read_only) = (selected.mailbox.id, selected.read_only);
-        let indexes = selected.matching(&set, uid);
+        let mut indexes = selected.matching(&set, uid);
+        if let Some(since) = since {
+            indexes.retain(|&i| selected.rows[i].modseq > since);
+        }
 
+        // Each item is answered once, however often it was asked for.
+        let mut seen_items = Vec::with_capacity(items.len());
+        items.retain(|item| {
+            let fresh = !seen_items.contains(item);
+            if fresh {
+                seen_items.push(item.clone());
+            }
+            fresh
+        });
         if uid && !items.contains(&FetchItem::Uid) {
             items.insert(0, FetchItem::Uid);
         }
@@ -116,7 +149,14 @@ impl Session {
         if set_seen && !items.contains(&FetchItem::Flags) {
             items.push(FetchItem::Flags);
         }
+        // Under CONDSTORE, flags travel with their mod-sequence, and
+        // CHANGEDSINCE asks for it outright (RFC 7162 3.1.4.1).
+        let wants_modseq = since.is_some() || (self.condstore && items.contains(&FetchItem::Flags));
+        if wants_modseq && !items.contains(&FetchItem::ModSeq) {
+            items.push(FetchItem::ModSeq);
+        }
 
+        let mut expunged = false;
         for index in indexes {
             let Some(mut row) = self
                 .selected
@@ -142,10 +182,24 @@ impl Session {
                     }
                 }
             }
-            let line = self.render(index, &row, &items).await?;
-            self.send(&line).await?;
+            match self.render(index, &row, &items).await? {
+                Some(line) => self.send(&line).await?,
+                None => expunged = true,
+            }
         }
-        self.sync().await?;
+        if uid {
+            self.sync().await?;
+        } else {
+            self.sync_keeping_expunged().await?;
+        }
+        if expunged {
+            // RFC 5530: what still existed was sent.
+            return self
+                .send(
+                    format!("{tag} NO [EXPUNGEISSUED] some messages were expunged\r\n").as_bytes(),
+                )
+                .await;
+        }
         self.ok(&tag, "FETCH").await
     }
 
@@ -154,20 +208,29 @@ impl Session {
             .await
     }
 
+    /// One FETCH response, or `None` if the message is gone.
     async fn render(
         &mut self,
         index: usize,
         row: &MessageRow,
         items: &[FetchItem],
-    ) -> anyhow::Result<Vec<u8>> {
+    ) -> anyhow::Result<Option<Vec<u8>>> {
         let account = self.account()?;
         let meta = if needs_meta(items) {
-            Some(self.mail.meta(account.id, row).await?)
+            match self.mail.meta(account.id, row).await {
+                Ok(meta) => Some(meta),
+                Err(error) if error.is_gone() => return Ok(None),
+                Err(error) => return Err(error.into()),
+            }
         } else {
             None
         };
         let raw = if needs_raw(items) {
-            Some(self.mail.raw(account.org_id, row).await?)
+            match self.mail.raw(account.org_id, row).await {
+                Ok(raw) => Some(raw),
+                Err(error) if error.is_gone() => return Ok(None),
+                Err(error) => return Err(error.into()),
+            }
         } else {
             None
         };
@@ -181,7 +244,7 @@ impl Session {
             render_item(&mut out, row, item, meta.as_ref(), data);
         }
         out.extend_from_slice(b")\r\n");
-        Ok(out)
+        Ok(Some(out))
     }
 }
 
@@ -196,6 +259,7 @@ fn render_item(
     match item {
         FetchItem::Flags => put(format!("FLAGS {}", encode::flag_list(&row_flags(row)))),
         FetchItem::Uid => put(format!("UID {}", row.uid)),
+        FetchItem::ModSeq => put(format!("MODSEQ ({})", condstore::modseq(row.modseq))),
         FetchItem::InternalDate => put(format!(
             "INTERNALDATE {}",
             encode::internal_date(row.internal_date)

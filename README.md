@@ -25,7 +25,13 @@ What works today:
   the admin console without a restart
 - IMAP with TLS and STARTTLS: login, mailbox listing, fetch, flags, APPEND,
   expunge and SEARCH with every RFC 3501 key (flags, dates, addresses,
-  subject, any header field, decoded body text)
+  subject, any header field, decoded body text); IDLE, MOVE, UIDPLUS,
+  folder management, and CONDSTORE and QRESYNC (RFC 7162) so clients
+  resynchronize only what changed ([docs/imap.md](docs/imap.md)); checked
+  under concurrent load with imaptest (`interop/imaptest.py`)
+- JMAP for the webmail, with `Email/changes` and `Mailbox/changes`; IMAP
+  and JMAP are checked to converge under random operations
+  (`interop/sync.py`)
 - Calendars over CalDAV at `/dav/` (Apple Calendar, Thunderbird, DAVx5),
   shared read-only or read-write with other users, with free/busy
   ([docs/calendar.md](docs/calendar.md)); invitations and the webmail
@@ -41,7 +47,6 @@ What works today:
   authenticate; `rustpost dns` and the admin console's DNS check say what
   to publish for mail coming in ([docs/dane.md](docs/dane.md))
 
-The next steps are IDLE, CONDSTORE/QRESYNC, COPY/MOVE and folder management.
 Server-side mail filters (Sieve, ManageSieve, webmail rules and out of
 office) are designed in [docs/sieve.md](docs/sieve.md).
 OpenPGP and S/MIME in the webmail are designed in [docs/crypto.md](docs/crypto.md).

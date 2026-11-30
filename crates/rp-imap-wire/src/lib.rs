@@ -63,6 +63,8 @@ pub enum FetchItem {
     Rfc822,
     Rfc822Header,
     Rfc822Text,
+    /// CONDSTORE's `MODSEQ` (RFC 7162 3.1.4.1).
+    ModSeq,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,6 +74,7 @@ pub enum StatusItem {
     UidNext,
     UidValidity,
     Unseen,
+    HighestModSeq,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -139,6 +142,10 @@ pub enum SearchKey {
     Recent,
     Seq(NumSet),
     Uid(NumSet),
+    /// CONDSTORE's `MODSEQ`: a mod-sequence of at least this value. A
+    /// per-flag entry, if given, is ignored: every flag of a message shares
+    /// the message's mod-sequence, which RFC 7162 3.1.5 allows.
+    ModSeq(u64),
     And(Vec<SearchKey>),
     Or(Box<SearchKey>, Box<SearchKey>),
     Not(Box<SearchKey>),
@@ -160,9 +167,14 @@ pub enum Command {
         mechanism: String,
         initial: Option<Vec<u8>>,
     },
+    /// SELECT, or EXAMINE with `read_only`.
     Select {
         mailbox: String,
         read_only: bool,
+        /// The `CONDSTORE` parameter (RFC 7162 3.1.8).
+        condstore: bool,
+        /// The `QRESYNC` parameter (RFC 7162 3.2.5).
+        qresync: Option<QResync>,
     },
     Unselect,
     Close,
@@ -189,6 +201,10 @@ pub enum Command {
         set: NumSet,
         items: Vec<FetchItem>,
         uid: bool,
+        /// `CHANGEDSINCE` (RFC 7162 3.1.4.1).
+        changed_since: Option<u64>,
+        /// `VANISHED` (RFC 7162 3.2.6); only valid with UID FETCH.
+        vanished: bool,
     },
     Store {
         set: NumSet,
@@ -196,6 +212,8 @@ pub enum Command {
         flags: Flags,
         silent: bool,
         uid: bool,
+        /// `UNCHANGEDSINCE` (RFC 7162 3.1.3).
+        unchanged_since: Option<u64>,
     },
     Search {
         /// The `CHARSET` argument, as given.
@@ -230,7 +248,22 @@ pub enum Command {
         to: String,
     },
     Idle,
+    /// ENABLE (RFC 5161), with the capability names uppercased.
+    Enable {
+        capabilities: Vec<String>,
+    },
     Unsupported,
+}
+
+/// The QRESYNC SELECT parameter. The optional sequence match data only
+/// narrows what the server must report, so it is not kept: VANISHED is
+/// computed from tombstones, which are exact.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QResync {
+    pub uidvalidity: u32,
+    pub modseq: u64,
+    /// The UIDs the client knows about; all of them if absent.
+    pub known_uids: Option<NumSet>,
 }
 
 #[derive(Debug, PartialEq, Eq)]

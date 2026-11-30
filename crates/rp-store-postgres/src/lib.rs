@@ -342,6 +342,33 @@ impl Store for PostgresStore {
         ))
     }
 
+    async fn update_flags_unchanged_since(
+        &self,
+        account: AccountId,
+        mailbox: MailboxId,
+        uids: Vec<Uid>,
+        change: rp_store::FlagUpdate,
+        unchanged_since: Seq,
+    ) -> Result<rp_store::ConditionalFlags> {
+        write!(self, |c| ops::update_flags_unchanged_since(
+            c,
+            account,
+            mailbox,
+            uids,
+            change,
+            unchanged_since
+        ))
+    }
+
+    async fn vanished(
+        &self,
+        account: AccountId,
+        mailbox: MailboxId,
+        since: Seq,
+    ) -> Result<Option<Vec<Uid>>> {
+        read!(self, |c| ops::vanished(c, account, mailbox, since))
+    }
+
     async fn copy_messages(
         &self,
         account: AccountId,

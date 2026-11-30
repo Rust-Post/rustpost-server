@@ -59,10 +59,25 @@ pub(crate) fn summary(command: &Command) -> (&'static str, String) {
         Command::StartTls => ("STARTTLS", String::new()),
         Command::Login { .. } => ("LOGIN", REDACTED.to_owned()),
         Command::Authenticate { .. } => ("AUTHENTICATE", REDACTED.to_owned()),
-        Command::Select { mailbox, read_only } => (
-            if *read_only { "EXAMINE" } else { "SELECT" },
-            format!("{mailbox:?}"),
-        ),
+        Command::Select {
+            mailbox,
+            read_only,
+            condstore,
+            qresync,
+        } => {
+            let mut args = format!("{mailbox:?}");
+            if *condstore {
+                args.push_str(" (CONDSTORE)");
+            }
+            if let Some(q) = qresync {
+                let _ = write!(args, " (QRESYNC {} {}", q.uidvalidity, q.modseq);
+                if let Some(known) = &q.known_uids {
+                    let _ = write!(args, " {}", set(known));
+                }
+                args.push(')');
+            }
+            (if *read_only { "EXAMINE" } else { "SELECT" }, args)
+        }
         Command::Unselect => ("UNSELECT", String::new()),
         Command::Close => ("CLOSE", String::new()),
         Command::Check => ("CHECK", String::new()),
@@ -91,16 +106,29 @@ pub(crate) fn summary(command: &Command) -> (&'static str, String) {
             let _ = write!(args, " {{{} bytes}}", message.len());
             ("APPEND", args)
         }
-        Command::Fetch { set: s, items, uid } => (
-            uid_name(*uid, "FETCH", "UID FETCH"),
-            format!("{} {items:?}", set(s)),
-        ),
+        Command::Fetch {
+            set: s,
+            items,
+            uid,
+            changed_since,
+            vanished,
+        } => {
+            let mut args = format!("{} {items:?}", set(s));
+            if let Some(since) = changed_since {
+                let _ = write!(args, " CHANGEDSINCE {since}");
+            }
+            if *vanished {
+                args.push_str(" VANISHED");
+            }
+            (uid_name(*uid, "FETCH", "UID FETCH"), args)
+        }
         Command::Store {
             set: s,
             kind,
             flags,
             silent,
             uid,
+            unchanged_since,
         } => {
             let kind = match kind {
                 StoreKind::Add => "+FLAGS",
@@ -108,10 +136,13 @@ pub(crate) fn summary(command: &Command) -> (&'static str, String) {
                 StoreKind::Replace => "FLAGS",
             };
             let silent = if *silent { ".SILENT" } else { "" };
-            (
-                uid_name(*uid, "STORE", "UID STORE"),
-                format!("{} {kind}{silent} {flags:?}", set(s)),
-            )
+            let mut args = String::new();
+            let _ = write!(args, "{}", set(s));
+            if let Some(since) = unchanged_since {
+                let _ = write!(args, " (UNCHANGEDSINCE {since})");
+            }
+            let _ = write!(args, " {kind}{silent} {flags:?}");
+            (uid_name(*uid, "STORE", "UID STORE"), args)
         }
         Command::Search { charset, keys, uid } => {
             let mut args = String::new();
@@ -151,6 +182,7 @@ pub(crate) fn summary(command: &Command) -> (&'static str, String) {
         Command::Delete { mailbox } => ("DELETE", format!("{mailbox:?}")),
         Command::Rename { from, to } => ("RENAME", format!("{from:?} {to:?}")),
         Command::Idle => ("IDLE", String::new()),
+        Command::Enable { capabilities } => ("ENABLE", capabilities.join(" ")),
         Command::Unsupported => ("<unsupported>", String::new()),
     };
     (name, truncate(args))
@@ -248,12 +280,16 @@ mod tests {
             ]),
             items: vec![],
             uid: false,
+            changed_since: None,
+            vanished: false,
         };
         assert_eq!(summary(&fetch), ("FETCH", "1:*,7 []".to_owned()));
         // A hostile name stays on one line.
         let select = Command::Select {
             mailbox: "a\r\nb".into(),
             read_only: true,
+            condstore: false,
+            qresync: None,
         };
         assert_eq!(summary(&select), ("EXAMINE", "\"a\\r\\nb\"".to_owned()));
         let long = Command::Create {

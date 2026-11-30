@@ -11,6 +11,7 @@ mod address_book;
 mod body;
 mod calendar;
 mod calendar_event;
+mod changes;
 mod compose;
 mod contact_card;
 mod contact_group;
@@ -652,7 +653,9 @@ async fn dispatch(
             compose::resolve_set_references(ctx, args);
             email::set(ctx, args).await
         }
-        "Mailbox/changes" | "Email/changes" | "Email/queryChanges" => cannot_calculate(ctx, args),
+        "Mailbox/changes" => changes::mailbox_changes(ctx, args).await,
+        "Email/changes" => changes::email_changes(ctx, args).await,
+        "Email/queryChanges" => cannot_calculate(ctx, args),
         _ => Err(unknown_method(name)),
     })
 }
@@ -848,7 +851,7 @@ fn cannot_calculate(ctx: &Ctx<'_>, args: &Args) -> MethodResult {
     ctx.check_account(args)?;
     Err(MethodError::new(
         "cannotCalculateChanges",
-        "changes are not tracked in v1: refetch and compare states",
+        "query changes are not tracked: run the query again",
     ))
 }
 
