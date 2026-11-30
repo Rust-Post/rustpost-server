@@ -68,10 +68,45 @@ together; the comments at its top list the files to put in place.
 To build it yourself you need Rust (`rust-toolchain.toml` selects the right
 version) and a PostgreSQL database the server may create tables in.
 
+### Set up in a browser
+
+Started without a configuration file, the server opens a setup wizard
+instead of the mail ports ([docs/setup.md](docs/setup.md)):
+
+```sh
+cargo build --release
+export PGPASSWORD='the-database-password'
+./target/release/rustpost --config /etc/rustpost/rustpost.toml serve
+```
+
+The log shows a one-time link, `https://<this server>/admin/setup#token=…`,
+and the fingerprint of the temporary certificate the page uses; check it
+against the browser's before going on. The wizard asks for the database,
+the host name and first mail domain, where to keep message bodies (a
+directory or an S3 bucket, each with a test), the TLS certificate (files you
+have, or a self-signed one for now: automatic certificates are not built
+yet) and the first administrator. Finishing writes the configuration (mode
+0600), creates the domain and the administrator, shows the DNS records to
+publish and starts the mail server. It needs the admin console build
+(`--admin-root`, or `RUSTPOST_ADMIN_ROOT`); the Docker image has it.
+
+With Docker, leave `./config` without `rustpost.toml`, owned by uid 999,
+and read the link with `docker compose logs rustpost`.
+
+### Set up from the command line
+
+```sh
+RUSTPOST_SETUP_ADMIN_PASSWORD='choose-one' ./target/release/rustpost setup --non-interactive \
+  --store-url postgres://rustpost@localhost/rustpost \
+  --hostname mail.example.org --domain example.org \
+  --tls-cert /etc/rustpost/fullchain.pem --tls-key /etc/rustpost/privkey.pem \
+  --admin-email admin@example.org
+```
+
+Or by hand, from the sample:
+
 ```sh
 cp deploy/rustpost.example.toml rustpost.toml   # then edit [store] url, paths and hostname
-export PGPASSWORD='the-database-password'       # if the url has none
-cargo build --release
 ./target/release/rustpost domain add example.org
 RUSTPOST_PASSWORD='choose-one' ./target/release/rustpost user add ana@example.org
 ./target/release/rustpost serve
