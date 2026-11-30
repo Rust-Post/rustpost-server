@@ -8,9 +8,32 @@ hostname = "mail.example.org"
 [store]
 url = "postgres://rustpost@localhost/rustpost"
 
-# Message bodies, stored once per organization and addressed by hash.
+# Message bodies, stored once per organization and addressed by hash
+# (docs/storage.md). backend = "fs" keeps them in a directory on this
+# server: the simplest choice, for one node. backend = "s3" keeps them in
+# an S3 bucket (AWS, or an S3-compatible service such as Garage, SeaweedFS,
+# Cloudflare R2 or Backblaze B2), which several nodes can share. To move
+# from one to the other, add the other section, run
+# `rustpost blobs migrate --to s3` (or --to fs), then change backend.
+# Older files that set only `path = ...` in this section still work (fs).
 [blobs]
+backend = "fs"
+
+[blobs.fs]
 path = "/var/lib/rustpost/blobs"
+
+# [blobs.s3]
+# bucket = "rustpost-mail"
+# region = "eu-west-1"                  # "auto" for Cloudflare R2
+# endpoint = "https://s3.example.net"   # leave out for AWS
+# prefix = "mail"                       # keys start with mail/
+# force_path_style = true               # default: true with an endpoint
+# access_key_id = "AKIA..."
+# The secret never goes in this file: put it alone in a file of its own
+# (chmod 600) and name it here, or set RUSTPOST_S3_SECRET_ACCESS_KEY (and
+# RUSTPOST_S3_ACCESS_KEY_ID). With no key at all, the EC2 instance's role is
+# used. `rustpost blobs check --backend s3` tests the settings.
+# secret_access_key_file = "/etc/rustpost/s3-secret"
 
 [tls]
 cert = "/etc/rustpost/fullchain.pem"

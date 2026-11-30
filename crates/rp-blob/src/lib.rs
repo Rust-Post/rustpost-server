@@ -1,14 +1,30 @@
-//! Immutable, content-addressed message storage.
+//! Immutable, content-addressed message storage (docs/storage.md).
 //!
 //! The durability contract: when `put` returns, the bytes survive a power
 //! cut. The filesystem backend implements this itself because
-//! `object_store`'s local backend does not fsync by default.
+//! `object_store`'s local backend does not fsync by default; the S3 backend
+//! gets it from the service, which answers a PUT only once the object is
+//! stored durably.
+//!
+//! Blobs are addressed by organization and SHA-256 hash, never by a path
+//! or URL, so the database holds nothing that ties it to one backend and
+//! `rustpost blobs migrate` can move them without touching a row.
+
+mod config;
+mod fs;
+mod s3;
+#[cfg(test)]
+mod suite;
+
+pub use config::{Backend, BlobsConfig, FsConfig, S3Config, S3Credentials, Secret};
+pub use fs::FsBlobStore;
+pub use s3::S3BlobStore;
 
 use async_trait::async_trait;
 use rp_core::{BlobHash, OrgId};
 use sha2::{Digest, Sha256};
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -19,6 +35,16 @@ pub enum BlobError {
     Corrupt(BlobHash),
     #[error("invalid blob hash")]
     InvalidHash,
+    /// The configuration cannot work: a missing setting, a credential that
+    /// cannot be read. Says which in a sentence for the operator.
+    #[error("{0}")]
+    Config(String),
+    /// The backend failed: a network error, a refused request.
+    #[error("{0}")]
+    Backend(String),
+    /// The backend cannot do this.
+    #[error("not supported by this blob store")]
+    Unsupported,
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
@@ -30,6 +56,8 @@ pub trait BlobStore: Send + Sync + 'static {
     /// Durably stores `data`, returning its hash. Storing the same content
     /// twice is a no-op.
     async fn put(&self, org: OrgId, data: Arc<Vec<u8>>) -> Result<BlobHash>;
+
+    /// The blob's bytes, after checking that they still hash to `hash`.
     async fn get(&self, org: OrgId, hash: &BlobHash) -> Result<Vec<u8>>;
 
     /// Starts a blob whose content arrives in pieces, such as an upload, so
@@ -42,6 +70,23 @@ pub trait BlobStore: Send + Sync + 'static {
             org,
             data: Vec::new(),
         }))
+    }
+
+    /// Whether the blob is stored, without reading it. The default reads
+    /// it.
+    async fn exists(&self, org: OrgId, hash: &BlobHash) -> Result<bool> {
+        match self.get(org, hash).await {
+            Ok(_) => Ok(true),
+            Err(BlobError::NotFound(_)) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Removes a blob; removing one that is not there succeeds. Only the
+    /// backend probe ([`check`]) and, later, garbage collection call this:
+    /// the caller must know that no row refers to the blob any more.
+    async fn delete(&self, _org: OrgId, _hash: &BlobHash) -> Result<()> {
+        Err(BlobError::Unsupported)
     }
 }
 
@@ -78,31 +123,6 @@ pub fn hash_of(data: &[u8]) -> BlobHash {
     hex(&Sha256::digest(data))
 }
 
-/// Stores blobs under `<root>/<org>/<aa>/<bb>/<hash>`.
-pub struct FsBlobStore {
-    root: PathBuf,
-}
-
-impl FsBlobStore {
-    pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
-    }
-
-    fn path_of(&self, org: OrgId, hash: &BlobHash) -> Result<PathBuf> {
-        let h = &hash.0;
-        // The hash ends up in a path, so reject anything that is not hex.
-        if h.len() != 64 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(BlobError::InvalidHash);
-        }
-        Ok(self
-            .root
-            .join(org.to_string())
-            .join(&h[..2])
-            .join(&h[2..4])
-            .join(h))
-    }
-}
-
 fn hex(digest: &[u8]) -> BlobHash {
     let mut hex = String::with_capacity(digest.len() * 2);
     for byte in digest {
@@ -112,230 +132,105 @@ fn hex(digest: &[u8]) -> BlobHash {
     BlobHash(hex)
 }
 
-fn sync_dir(dir: &Path) -> std::io::Result<()> {
-    std::fs::File::open(dir)?.sync_all()
+/// The hash as it may appear in a path or key: 64 lowercase-or-uppercase
+/// hex digits, nothing else.
+fn checked(hash: &BlobHash) -> Result<&str> {
+    let h = hash.0.as_str();
+    if h.len() != 64 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(BlobError::InvalidHash);
+    }
+    Ok(h)
 }
 
-/// Temp file, fsync, rename, then fsync the directories the entry depends on.
-fn write_durable(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-
-    let dir = path
-        .parent()
-        .ok_or_else(|| std::io::Error::other("blob path has no parent"))?;
-    if path.exists() {
-        // An earlier writer may have crashed between rename and directory
-        // sync, so a duplicate still has to reach disk before we report it.
-        return sync_dir(dir);
-    }
-    std::fs::create_dir_all(dir)?;
-
-    let tmp = dir.join(format!(".tmp-{}", uuid::Uuid::now_v7()));
-    let result = (|| {
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(data)?;
-        file.sync_all()?;
-        std::fs::rename(&tmp, path)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    result?;
-
-    sync_parents(dir)
+/// The blob store a configuration describes. Credentials are resolved now,
+/// from the environment and the files the configuration names.
+pub fn open(backend: &Backend) -> Result<Arc<dyn BlobStore>> {
+    Ok(match backend {
+        Backend::Fs(fs) => Arc::new(FsBlobStore::new(&fs.path)),
+        Backend::S3(s3) => Arc::new(S3BlobStore::open(s3, &config::process_env)?),
+    })
 }
 
-/// New directories must be synced too, or the entry can vanish on crash.
-fn sync_parents(dir: &Path) -> std::io::Result<()> {
-    let mut current = Some(dir);
-    for _ in 0..4 {
-        let Some(d) = current else { break };
-        sync_dir(d)?;
-        current = d.parent();
-    }
-    Ok(())
+/// The organization probes write under. No real organization has the nil
+/// id, and the probe's content is random, so it collides with nothing.
+pub const PROBE_ORG: OrgId = OrgId(uuid::Uuid::nil());
+
+/// How long [`check`] waits for the whole round trip.
+pub const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// What [`check`] found.
+#[derive(Clone, Debug)]
+pub struct Probe {
+    /// `fs` or `s3`.
+    pub backend: &'static str,
+    /// Where blobs go: the directory, or `s3://bucket/prefix` and the
+    /// endpoint. Never a credential.
+    pub location: String,
+    /// The time the round trip took.
+    pub elapsed: Duration,
 }
 
-/// Moves a finished temporary file to its content address, durably.
-fn settle(tmp: &Path, path: &Path) -> std::io::Result<()> {
-    let dir = path
-        .parent()
-        .ok_or_else(|| std::io::Error::other("blob path has no parent"))?;
-    if path.exists() {
-        std::fs::remove_file(tmp)?;
-        return sync_dir(dir);
-    }
-    std::fs::create_dir_all(dir)?;
-    std::fs::rename(tmp, path)?;
-    sync_parents(dir)
+/// Probes a backend the way the server will use it: writes a small random
+/// blob, reads it back, checks its hash, and deletes it again. The setup
+/// wizard's "Test" button and `rustpost setup` run this before they write
+/// a configuration.
+pub async fn check(backend: &Backend) -> Result<Probe> {
+    let started = Instant::now();
+    let store: Arc<dyn BlobStore> = match backend {
+        Backend::Fs(fs) => Arc::new(FsBlobStore::new(&fs.path)),
+        Backend::S3(s3) => Arc::new(S3BlobStore::open_for_probe(s3, &config::process_env)?),
+    };
+    tokio::time::timeout(CHECK_TIMEOUT, probe(store.as_ref()))
+        .await
+        .map_err(|_| {
+            BlobError::Backend(format!(
+                "no answer within {} seconds",
+                CHECK_TIMEOUT.as_secs()
+            ))
+        })??;
+    Ok(Probe {
+        backend: backend.name(),
+        location: backend.location(),
+        elapsed: started.elapsed(),
+    })
 }
 
-/// Streams into a temporary file beside the org's blobs, hashing as it
-/// goes; `finish` renames it to its content address.
-struct FsWriter {
-    root: PathBuf,
-    org: OrgId,
-    tmp: PathBuf,
-    file: Option<tokio::fs::File>,
-    hasher: Sha256,
-    size: u64,
-}
-
-impl Drop for FsWriter {
-    fn drop(&mut self) {
-        if self.file.is_some() {
-            let _ = std::fs::remove_file(&self.tmp);
-        }
-    }
-}
-
-#[async_trait]
-impl BlobWriter for FsWriter {
-    async fn write(&mut self, chunk: &[u8]) -> Result<()> {
-        use tokio::io::AsyncWriteExt;
-
-        let file = self
-            .file
-            .as_mut()
-            .ok_or_else(|| std::io::Error::other("blob writer already finished"))?;
-        file.write_all(chunk).await?;
-        self.hasher.update(chunk);
-        self.size += chunk.len() as u64;
-        Ok(())
-    }
-
-    async fn finish(mut self: Box<Self>) -> Result<(BlobHash, u64)> {
-        let Some(mut file) = self.file.take() else {
-            return Err(std::io::Error::other("blob writer already finished").into());
-        };
-        let result = async {
-            use tokio::io::AsyncWriteExt;
-            file.flush().await?;
-            file.sync_all().await?;
-            drop(file);
-            let hash = hex(&std::mem::take(&mut self.hasher).finalize());
-            let path = FsBlobStore::new(self.root.clone()).path_of(self.org, &hash)?;
-            let tmp = self.tmp.clone();
-            tokio::task::spawn_blocking(move || settle(&tmp, &path))
-                .await
-                .map_err(std::io::Error::other)??;
-            Ok((hash, self.size))
-        }
-        .await;
-        if result.is_err() {
-            let _ = std::fs::remove_file(&self.tmp);
-        }
-        result
-    }
-}
-
-#[async_trait]
-impl BlobStore for FsBlobStore {
-    async fn put(&self, org: OrgId, data: Arc<Vec<u8>>) -> Result<BlobHash> {
-        let hash = hash_of(&data);
-        let path = self.path_of(org, &hash)?;
-        tokio::task::spawn_blocking(move || write_durable(&path, &data))
-            .await
-            .map_err(std::io::Error::other)??;
-        Ok(hash)
-    }
-
-    async fn writer(&self, org: OrgId) -> Result<Box<dyn BlobWriter + '_>> {
-        let dir = self.root.join(org.to_string());
-        tokio::fs::create_dir_all(&dir).await?;
-        let tmp = dir.join(format!(".tmp-{}", uuid::Uuid::now_v7()));
-        let file = tokio::fs::File::create(&tmp).await?;
-        Ok(Box::new(FsWriter {
-            root: self.root.clone(),
-            org,
-            tmp,
-            file: Some(file),
-            hasher: Sha256::new(),
-            size: 0,
-        }))
-    }
-
-    async fn get(&self, org: OrgId, hash: &BlobHash) -> Result<Vec<u8>> {
-        let path = self.path_of(org, hash)?;
-        let data = match tokio::fs::read(&path).await {
-            Ok(data) => data,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(BlobError::NotFound(hash.clone()));
-            }
-            Err(e) => return Err(e.into()),
-        };
-        if hash_of(&data) != *hash {
+async fn probe(store: &dyn BlobStore) -> Result<()> {
+    let mut data = vec![0u8; 1024];
+    getrandom::fill(&mut data).map_err(|e| BlobError::Backend(e.to_string()))?;
+    data.extend_from_slice(b"\r\nRustPost blob store probe; safe to delete.\r\n");
+    let expected = hash_of(&data);
+    let hash = store.put(PROBE_ORG, Arc::new(data.clone())).await?;
+    let result = async {
+        if hash != expected {
             return Err(BlobError::Corrupt(hash.clone()));
         }
-        Ok(data)
+        let back = store.get(PROBE_ORG, &hash).await?;
+        if back != data {
+            return Err(BlobError::Corrupt(hash.clone()));
+        }
+        if !store.exists(PROBE_ORG, &hash).await? {
+            return Err(BlobError::Backend(
+                "the probe was written but is not listed".into(),
+            ));
+        }
+        Ok(())
     }
+    .await;
+    // Deleted whatever happened, and a failure here is a failure too: the
+    // server never deletes, but garbage collection will.
+    let deleted = store.delete(PROBE_ORG, &hash).await;
+    result?;
+    deleted?;
+    if store.exists(PROBE_ORG, &hash).await? {
+        return Err(BlobError::Backend("the probe could not be deleted".into()));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn store() -> (tempfile::TempDir, FsBlobStore) {
-        let dir = tempfile::tempdir().unwrap();
-        let store = FsBlobStore::new(dir.path());
-        (dir, store)
-    }
-
-    #[tokio::test]
-    async fn round_trips_and_deduplicates() {
-        let (_dir, store) = store();
-        let org = OrgId::generate();
-        let a = store.put(org, Arc::new(b"hello".to_vec())).await.unwrap();
-        let b = store.put(org, Arc::new(b"hello".to_vec())).await.unwrap();
-        assert_eq!(a, b);
-        assert_eq!(store.get(org, &a).await.unwrap(), b"hello");
-    }
-
-    #[tokio::test]
-    async fn organizations_are_isolated() {
-        let (_dir, store) = store();
-        let hash = store
-            .put(OrgId::generate(), Arc::new(b"secret".to_vec()))
-            .await
-            .unwrap();
-        assert!(matches!(
-            store.get(OrgId::generate(), &hash).await,
-            Err(BlobError::NotFound(_))
-        ));
-    }
-
-    #[tokio::test]
-    async fn streamed_blobs_match_put() {
-        let (dir, store) = store();
-        let org = OrgId::generate();
-        let mut writer = store.writer(org).await.unwrap();
-        for chunk in [&b"hel"[..], b"", b"lo"] {
-            writer.write(chunk).await.unwrap();
-        }
-        let (hash, size) = writer.finish().await.unwrap();
-        assert_eq!((hash.clone(), size), (hash_of(b"hello"), 5));
-        assert_eq!(store.get(org, &hash).await.unwrap(), b"hello");
-
-        // The same content again, then an abandoned writer: neither leaves a
-        // temporary file behind.
-        let mut again = store.writer(org).await.unwrap();
-        again.write(b"hello").await.unwrap();
-        assert_eq!(again.finish().await.unwrap().0, hash);
-        let mut abandoned = store.writer(org).await.unwrap();
-        abandoned.write(b"partial").await.unwrap();
-        drop(abandoned);
-        let leftovers = std::fs::read_dir(dir.path().join(org.to_string()))
-            .unwrap()
-            .filter(|e| {
-                e.as_ref()
-                    .unwrap()
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with(".tmp")
-            })
-            .count();
-        assert_eq!(leftovers, 0);
-    }
 
     #[tokio::test]
     async fn default_writer_buffers_into_put() {
@@ -356,34 +251,51 @@ mod tests {
         writer.write(b"c").await.unwrap();
         assert_eq!(writer.finish().await.unwrap(), (hash_of(b"abc"), 3));
         assert_eq!(*store.0.lock().unwrap(), vec![b"abc".to_vec()]);
-    }
-
-    #[tokio::test]
-    async fn rejects_path_traversal_in_hash() {
-        let (_dir, store) = store();
-        let hash = BlobHash("../../../../etc/passwd".into());
+        // The defaults of the newer methods.
+        assert!(
+            !store
+                .exists(OrgId::generate(), &hash_of(b"x"))
+                .await
+                .unwrap()
+        );
         assert!(matches!(
-            store.get(OrgId::generate(), &hash).await,
-            Err(BlobError::InvalidHash)
+            store.delete(OrgId::generate(), &hash_of(b"x")).await,
+            Err(BlobError::Unsupported)
         ));
     }
 
     #[tokio::test]
-    async fn detects_corruption() {
-        let (dir, store) = store();
-        let org = OrgId::generate();
-        let hash = store.put(org, Arc::new(b"payload".to_vec())).await.unwrap();
-        let h = &hash.0;
-        let path = dir
-            .path()
-            .join(org.to_string())
-            .join(&h[..2])
-            .join(&h[2..4])
-            .join(h);
-        std::fs::write(path, b"tampered").unwrap();
-        assert!(matches!(
-            store.get(org, &hash).await,
-            Err(BlobError::Corrupt(_))
-        ));
+    async fn check_probes_a_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Backend::Fs(FsConfig {
+            path: dir.path().join("blobs"),
+        });
+        let probe = check(&backend).await.unwrap();
+        assert_eq!(probe.backend, "fs");
+        assert!(probe.location.contains("blobs"), "{}", probe.location);
+        // Nothing is left behind but empty directories.
+        let leftovers = walk(&dir.path().join("blobs"));
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+
+        // A path that cannot be a directory fails with a reason.
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"x").unwrap();
+        let error = check(&Backend::Fs(FsConfig { path: file }))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, BlobError::Io(_)), "{error}");
+    }
+
+    fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                files.extend(walk(&path));
+            } else {
+                files.push(path);
+            }
+        }
+        files
     }
 }

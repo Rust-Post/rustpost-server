@@ -73,6 +73,24 @@ pub async fn store() -> PostgresStore {
     store
 }
 
+/// Like [`store`], with a URL that names the same schema, for code that
+/// opens the database itself from a URL (the setup wizard's tests). The
+/// schema still goes when the store does.
+pub async fn store_and_url() -> (PostgresStore, String) {
+    let store = store().await;
+    let url = std::env::var(URL_VAR).unwrap_or_default();
+    let name = store
+        .schema
+        .as_ref()
+        .map(|s| s.name.clone())
+        .unwrap_or_default();
+    let separator = if url.contains('?') { '&' } else { '?' };
+    (
+        store,
+        format!("{url}{separator}options[search_path]={name}"),
+    )
+}
+
 impl PostgresStore {
     /// Opens the same schema again, as a restarted node would. The copy
     /// does not own the schema: it goes when the original store does.

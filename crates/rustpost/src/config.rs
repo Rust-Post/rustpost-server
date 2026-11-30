@@ -12,7 +12,8 @@ use std::path::{Path, PathBuf};
 pub struct Config {
     pub hostname: String,
     pub store: StoreConfig,
-    pub blobs: BlobConfig,
+    /// Where message bodies go: `fs` or `s3` (docs/storage.md).
+    pub blobs: rp_blob::BlobsConfig,
     pub tls: Option<TlsConfig>,
     pub smtp: SmtpConfig,
     /// Authenticated submission for mail clients. Absent: no listeners.
@@ -49,6 +50,23 @@ pub struct Config {
     /// means on.
     #[serde(default)]
     pub autoconfig: AutoconfigConfig,
+    /// `done = false` sends `rustpost serve` to the setup wizard
+    /// (docs/setup.md); a file that loads has it true or absent.
+    #[serde(default)]
+    pub setup: SetupConfig,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetupConfig {
+    #[serde(default = "enabled")]
+    pub done: bool,
+}
+
+impl Default for SetupConfig {
+    fn default() -> Self {
+        Self { done: true }
+    }
 }
 
 /// What mail clients are told (docs/autoconfig.md 1). The ports are the
@@ -273,12 +291,6 @@ impl TryFrom<StoreSection> for StoreConfig {
             .ok_or("[store] needs url, a PostgreSQL URL such as postgres://rustpost@db/rustpost")?;
         Ok(Self { url })
     }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct BlobConfig {
-    pub path: PathBuf,
 }
 
 #[derive(Debug, Deserialize)]
@@ -654,9 +666,26 @@ impl Config {
     }
 
     pub fn load(path: &Path) -> anyhow::Result<Self> {
-        let text =
-            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => bail!(
+                "there is no configuration at {}: run `rustpost serve` to set the server up \
+                 in a browser, or `rustpost setup --non-interactive` (docs/setup.md)",
+                path.display()
+            ),
+            Err(error) => {
+                return Err(error).with_context(|| format!("reading {}", path.display()));
+            }
+        };
+        let config: Self =
+            toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        if !config.setup.done {
+            bail!(
+                "{} says [setup] done = false: finish setup first (`rustpost serve`)",
+                path.display()
+            );
+        }
+        Ok(config)
     }
 }
 
@@ -970,6 +999,38 @@ mod tests {
         ] {
             assert!(toml::from_str::<Config>(&with(bad)).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn blobs_section() {
+        let fs = rp_blob::Backend::Fs(rp_blob::FsConfig {
+            path: "/var/lib/rustpost/blobs".into(),
+        });
+        for text in [SAMPLE, DOCKER] {
+            let config: Config = toml::from_str(text).unwrap();
+            assert_eq!(config.blobs.selected().unwrap(), fs);
+        }
+        let (head, tail) = SAMPLE.split_once("\n[blobs]\n").unwrap();
+        let tail = tail.split_once("\n[tls]\n").unwrap().1;
+        let with = |blobs: &str| format!("{head}\n{blobs}\n[tls]\n{tail}");
+        // Files from before the choice existed, the live servers' among
+        // them, say only `path`.
+        let old = with("[blobs]\npath = \"/var/lib/rustpost/blobs\"\n");
+        let config: Config = toml::from_str(&old).unwrap();
+        assert_eq!(config.blobs.selected().unwrap(), fs);
+        let s3 = with(
+            "[blobs]\nbackend = \"s3\"\n[blobs.s3]\nbucket = \"mail\"\n\
+             endpoint = \"https://s3.example.net\"\naccess_key_id = \"AK\"\n\
+             secret_access_key_file = \"/etc/rustpost/s3-secret\"\n",
+        );
+        let config: Config = toml::from_str(&s3).unwrap();
+        assert_eq!(config.blobs.backend_name(), "s3");
+        let error = toml::from_str::<Config>(&with("[blobs]\nbackend = \"s3\"\n")).unwrap_err();
+        assert!(error.to_string().contains("[blobs.s3]"), "{error}");
+        // The rendered section is what the file would say.
+        let rendered = with(&config.blobs.render());
+        let again: Config = toml::from_str(&rendered).unwrap();
+        assert_eq!(again.blobs, config.blobs);
     }
 
     #[test]

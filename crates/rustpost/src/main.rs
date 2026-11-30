@@ -1,12 +1,14 @@
 //! The `rustpost` binary. Every role runs in this one process.
 
+mod blobs;
 mod config;
 mod directory;
+mod setup;
 
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
 use config::{Config, SmarthostTls};
-use rp_blob::FsBlobStore;
+use rp_blob::BlobStore;
 use rp_mail::admin::Grant;
 use rp_mail::{AdminError, Mail, MemoryRateLimiter, OutboundPolicy};
 use rp_store::Store;
@@ -306,8 +308,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Top {
-    /// Run the mail server
-    Serve,
+    /// Run the mail server. Without a configuration file (or with one
+    /// that says [setup] done = false) it starts the setup wizard instead:
+    /// HTTPS only, with a one-time link in the log (docs/setup.md)
+    Serve(setup::cli::WizardArgs),
+    /// First-run setup: the browser wizard, exiting when done, or with
+    /// --non-interactive every answer from flags and the environment
+    Setup(Box<setup::cli::SetupArgs>),
     /// Manage mail domains
     #[command(subcommand)]
     Domain(DomainCommand),
@@ -323,6 +330,41 @@ enum Top {
         domain: String,
         #[arg(long)]
         check: bool,
+    },
+    /// Check or move the message store (docs/storage.md)
+    #[command(subcommand)]
+    Blobs(BlobsCommand),
+}
+
+#[derive(Subcommand)]
+enum BlobsCommand {
+    /// Write, read back and delete a probe in a blob backend: the one
+    /// [blobs] backend selects, or the one named
+    Check {
+        /// fs or s3: the [blobs.fs] or [blobs.s3] section of the
+        /// configuration file
+        #[arg(long)]
+        backend: Option<String>,
+    },
+    /// Copy every blob the database refers to from the backend in use to
+    /// another one, checking each copy. Safe to interrupt and run again;
+    /// the source is never changed
+    Migrate {
+        /// The target: fs or s3, from the same configuration file (add its
+        /// [blobs.fs] or [blobs.s3] section first), or the backend of
+        /// --to-config
+        #[arg(long)]
+        to: Option<String>,
+        /// A TOML file whose [blobs] section describes the target
+        #[arg(long)]
+        to_config: Option<PathBuf>,
+        /// Blobs copied at the same time
+        #[arg(long, default_value_t = 8)]
+        concurrency: usize,
+        /// Also read back blobs already in the target, and copy again those
+        /// that are damaged there
+        #[arg(long)]
+        verify_existing: bool,
     },
 }
 
@@ -383,6 +425,18 @@ fn describe(grant: &Grant) -> String {
 /// A record as a zone file line. TXT values are quoted, in strings of at
 /// most 255 bytes; a record without a value (DNSSEC, which the zone's
 /// signer produces) is a comment saying what to do.
+/// What goes to the console also goes to a ring buffer in memory, which
+/// the admin console's log page reads (per node, not durable).
+fn init_logs(hostname: &str) -> rp_admin_api::LogBuffer {
+    let logs = rp_admin_api::LogBuffer::new(hostname, rp_admin_api::DEFAULT_LOG_LINES);
+    tracing_subscriber::registry()
+        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .with(tracing_subscriber::fmt::layer())
+        .with(logs.layer())
+        .init();
+    logs
+}
+
 fn zone_line(record: &rp_admin_api::DnsRecord) -> String {
     let rp_admin_api::DnsRecord {
         kind, name, value, ..
@@ -405,7 +459,7 @@ fn zone_line(record: &rp_admin_api::DnsRecord) -> String {
 
 /// `rustpost dns`: the records to publish, or with `check` how they stand.
 async fn print_dns(config: &Config, domain: &str, check: bool) -> anyhow::Result<()> {
-    let (mail, postgres) = open_stores(config).await?;
+    let (mail, postgres, _) = open_stores(config).await?;
     let mut admin = rp_admin_api::Admin::new(mail.clone(), &config.hostname)
         .with_tls_names(tls_names(config))
         .with_tls_certificate(
@@ -513,15 +567,26 @@ async fn open_mail(config: &Config) -> anyhow::Result<Mail> {
     Ok(open_stores(config).await?.0)
 }
 
-/// The mail domain and the store behind it, which also holds calendars.
-async fn open_stores(config: &Config) -> anyhow::Result<(Mail, Arc<PostgresStore>)> {
+/// The blob store `[blobs]` selects.
+fn open_blobs(config: &Config) -> anyhow::Result<Arc<dyn BlobStore>> {
+    let backend = config.blobs.selected()?;
+    let blobs = rp_blob::open(&backend).context("opening the blob store in [blobs]")?;
+    tracing::info!(backend = backend.name(), location = %backend.location(), "blob store");
+    Ok(blobs)
+}
+
+/// The mail domain, the store behind it (which also holds calendars) and
+/// the blob store.
+async fn open_stores(
+    config: &Config,
+) -> anyhow::Result<(Mail, Arc<PostgresStore>, Arc<dyn BlobStore>)> {
     let postgres = Arc::new(
         PostgresStore::open(&config.store.url)
             .await
             .context("opening the PostgreSQL database in [store] url")?,
     );
     let store: Arc<dyn Store> = postgres.clone();
-    let blobs = FsBlobStore::new(&config.blobs.path);
+    let blobs = open_blobs(config)?;
     let outbound = &config.outbound;
     let policy = OutboundPolicy {
         dkim_ed25519: outbound.dkim_ed25519,
@@ -533,12 +598,12 @@ async fn open_stores(config: &Config) -> anyhow::Result<(Mail, Arc<PostgresStore
         ..OutboundPolicy::default()
     };
     let antispam = config.antispam.defaults(&config.hostname)?;
-    let mail = Mail::new(store, Arc::new(blobs))
+    let mail = Mail::new(store, blobs.clone())
         .with_outbound_policy(policy)
         .with_antispam_defaults(antispam)
         .with_tracing(config.tracking.enabled)
         .with_crypto_inbox(config.crypto.enabled);
-    Ok((mail, postgres))
+    Ok((mail, postgres, blobs))
 }
 
 fn queue_config(config: &Config) -> anyhow::Result<rp_queue::Config> {
@@ -639,11 +704,11 @@ async fn inbound_filter(
 
 async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<()> {
     let trace_retention = config.tracking.retention()?;
-    let (mail, postgres) = open_stores(&config).await?;
+    let (mail, postgres, blobs) = open_stores(&config).await?;
     let contacts = if config.contacts.enabled {
         Some(rp_contacts::Contacts::new(
             postgres.clone() as Arc<dyn rp_store::ContactStore>,
-            Arc::new(FsBlobStore::new(&config.blobs.path)),
+            blobs.clone(),
             Arc::new(MailBus(mail.clone())),
             rp_contacts::Config {
                 dav_directory: config.contacts.dav_directory,
@@ -853,18 +918,33 @@ async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    let command = match cli.command {
+        Top::Serve(wizard) => {
+            let state = setup::config_state(&cli.config)?;
+            if matches!(state, setup::ConfigState::Done) {
+                let config = Config::load(&cli.config)?;
+                let logs = init_logs(&config.hostname);
+                return serve(config, logs).await;
+            }
+            // Setup mode, then on into the server in this process: no
+            // supervisor has to restart it (docs/setup.md section 5).
+            let logs = init_logs(&setup::system_hostname().unwrap_or_else(|| "setup".into()));
+            setup::web::run(wizard.options(&cli.config, &state)).await?;
+            tracing::info!(config = %cli.config.display(), "setup is done: starting the server");
+            let config = Config::load(&cli.config)?;
+            return serve(config, logs).await;
+        }
+        Top::Setup(args) => {
+            init_logs("setup");
+            return setup::cli::run(&cli.config, *args).await;
+        }
+        command => command,
+    };
     let config = Config::load(&cli.config)?;
-    // What goes to the console also goes to a ring buffer in memory, which
-    // the admin console's log page reads (per node, not durable).
-    let logs = rp_admin_api::LogBuffer::new(&config.hostname, rp_admin_api::DEFAULT_LOG_LINES);
-    tracing_subscriber::registry()
-        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
-        .with(tracing_subscriber::fmt::layer())
-        .with(logs.layer())
-        .init();
+    init_logs(&config.hostname);
 
-    match cli.command {
-        Top::Serve => serve(config, logs).await,
+    match command {
+        Top::Serve(_) | Top::Setup(_) => unreachable!("handled above"),
         Top::Domain(DomainCommand::Add { domain }) => {
             let mail = open_mail(&config).await?;
             let org = mail.create_org(&domain).await?;
@@ -915,5 +995,130 @@ async fn main() -> anyhow::Result<()> {
             change_grant(&config, &address, domain.as_deref(), false).await
         }
         Top::Dns { domain, check } => print_dns(&config, &domain, check).await,
+        Top::Blobs(BlobsCommand::Check { backend }) => {
+            let backend = match backend {
+                Some(name) => config.blobs.named(&name)?,
+                None => config.blobs.selected()?,
+            };
+            println!("probing {} ({})", backend.location(), backend.name());
+            let probe = rp_blob::check(&backend).await?;
+            println!(
+                "ok: wrote, read back and deleted a probe in {} ms",
+                probe.elapsed.as_millis()
+            );
+            Ok(())
+        }
+        Top::Blobs(BlobsCommand::Migrate {
+            to,
+            to_config,
+            concurrency,
+            verify_existing,
+        }) => {
+            let options = blobs::Options {
+                concurrency,
+                verify_existing,
+            };
+            migrate_blobs(&config, to.as_deref(), to_config.as_deref(), options).await
+        }
     }
+}
+
+/// A file with a `[blobs]` section, for `blobs migrate --to-config`. Any
+/// other section (a whole configuration file) is ignored.
+#[derive(serde::Deserialize)]
+struct BlobsFile {
+    blobs: rp_blob::BlobsConfig,
+}
+
+async fn migrate_blobs(
+    config: &Config,
+    to: Option<&str>,
+    to_config: Option<&std::path::Path>,
+    options: blobs::Options,
+) -> anyhow::Result<()> {
+    let source = config.blobs.selected()?;
+    let target = match (to, to_config) {
+        (None, None) => bail!("say where to copy to: --to fs|s3, or --to-config FILE"),
+        (Some(name), None) => config.blobs.named(name)?,
+        (name, Some(path)) => {
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("reading {}", path.display()))?;
+            let file: BlobsFile =
+                toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+            match name {
+                Some(name) => file.blobs.named(name)?,
+                None => file.blobs.selected()?,
+            }
+        }
+    };
+    if source.same_place(&target) {
+        bail!(
+            "the target is the backend in use ({}): nothing to copy",
+            source.location()
+        );
+    }
+    println!(
+        "copying blobs from {} ({}) to {} ({})",
+        source.location(),
+        source.name(),
+        target.location(),
+        target.name()
+    );
+    // Fail before the first page if the target cannot take a blob at all.
+    rp_blob::check(&target)
+        .await
+        .context("the target did not pass the probe")?;
+    let postgres = PostgresStore::open(&config.store.url)
+        .await
+        .context("opening the PostgreSQL database in [store] url")?;
+    let from = rp_blob::open(&source)?;
+    let into = rp_blob::open(&target)?;
+    let started = std::time::Instant::now();
+    let totals = blobs::migrate(&postgres, from, into, options, &mut |totals| {
+        eprintln!(
+            "  {} checked: {} copied, {} already there, {} missing, {} failed",
+            totals.checked,
+            totals.copied,
+            totals.present,
+            totals.missing.len(),
+            totals.failed.len()
+        );
+    })
+    .await?;
+    println!(
+        "done in {}s: {} blobs checked, {} copied, {} already in the target",
+        started.elapsed().as_secs(),
+        totals.checked,
+        totals.copied,
+        totals.present
+    );
+    for (org, hash) in &totals.missing {
+        println!("missing in the source: {org}/{hash}");
+    }
+    for (org, hash, why) in &totals.failed {
+        println!("failed: {org}/{hash}: {why}");
+    }
+    if !totals.failed.is_empty() {
+        bail!(
+            "{} blobs could not be copied; fix the cause and run the same command again \
+             (it skips what is already copied). Do not switch backends yet.",
+            totals.failed.len()
+        );
+    }
+    if !totals.missing.is_empty() {
+        println!(
+            "{} blobs the database refers to are not in the source either; the messages \
+             they belong to cannot be read with either backend.",
+            totals.missing.len()
+        );
+    }
+    println!(
+        "The source was not changed. To switch: stop the server, run this command once more \
+         (it copies what arrived meanwhile), make [blobs] in the configuration file say \
+         what follows, and start the server.\n"
+    );
+    let mut switched = config.blobs.clone();
+    switched.select(target);
+    println!("{}", switched.render());
+    Ok(())
 }

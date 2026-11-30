@@ -85,7 +85,7 @@ v1 priorities:
 **Outside the core.** MAPI and EWS are out of scope because the cost is enormous and new Outlook would not use them with self-hosted servers either. ActiveSync would only arrive as a separate package, disabled by default, and after a written legal opinion on Microsoft's patents.
 
 ## 3. Storage and scaling
-**Backends.** Metadata lives in PostgreSQL, the only database, from a single node to a cluster; deployments run it as a compose service next to the server. Blobs go through a trait: own filesystem with fsync, or S3 through `object_store` (later). The S3 reference will be Garage (to be validated, because the MinIO community edition is archived), and SeaweedFS will also pass the conformance suite.
+**Backends.** Metadata lives in PostgreSQL, the only database, from a single node to a cluster; deployments run it as a compose service next to the server. Blobs go through a trait: own filesystem with fsync, or S3 through `object_store` (docs/storage.md). The S3 reference will be Garage (to be validated, because the MinIO community edition is archived), and SeaweedFS will also pass the conformance suite.
 
 **Change tracking (the central point of the design).** Each account has its own sequence. Each `rp-mail` transaction reserves a range in the account row, so that commit order matches sequence order. That sequence feeds IMAP MODSEQ and JMAP `state` values.
 
@@ -107,7 +107,7 @@ Rules:
 8. Migrations are expand-then-contract, and a node rejects a schema newer than its own
 9. PROXY protocol support
 
-`rustpost store migrate` copies blobs from the filesystem to S3 under the same addresses, so clients do not have to resync.
+`rustpost blobs migrate` copies blobs from the filesystem to S3 (or back) under the same addresses, so clients do not have to resync (docs/storage.md section 5).
 
 | Stage | Backends | Design target (unmeasured) | When |
 |---|---|---|---|

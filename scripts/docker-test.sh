@@ -12,9 +12,10 @@ RUST_IMAGE="rust:$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
 # are never removed by mistake.
 NET="rustpost-test-$$"
 PG="rustpost-test-pg-$$"
+S3="rustpost-test-s3-$$"
 
 cleanup() {
-    docker rm -f "$PG" >/dev/null 2>&1 || true
+    docker rm -f "$PG" "$S3" >/dev/null 2>&1 || true
     docker network rm "$NET" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
@@ -26,6 +27,11 @@ docker run -d --name "$PG" --network "$NET" \
     postgres:17 >/dev/null
 until docker exec "$PG" pg_isready -q -h 127.0.0.1 -U postgres -d rustpost_test; do sleep 1; done
 
+# The S3 blob backend's tests run against SeaweedFS on the same network.
+S3_LOCAL=$(RUSTPOST_S3_CONTAINER="$S3" RUSTPOST_S3_PORT=0 scripts/s3-test.sh)
+docker network connect "$NET" "$S3"
+S3_URL=$(echo "$S3_LOCAL" | sed "s|^RUSTPOST_TEST_S3_URL=||; s|@127.0.0.1:[0-9]*/|@$S3:8333/|")
+
 # Tests and the end-to-end run each work in schemas of their own.
 PG_URL="postgres://postgres:rustpost@$PG:5432/rustpost_test"
 docker run --rm --network "$NET" \
@@ -36,6 +42,7 @@ docker run --rm --network "$NET" \
     -e CI=1 \
     -e RUSTPOST_TEST_POSTGRES_URL="$PG_URL" \
     -e RUSTPOST_E2E_POSTGRES_URL="$PG_URL" \
+    -e RUSTPOST_TEST_S3_URL="$S3_URL" \
     "$RUST_IMAGE" sh -euc "
         cargo test --workspace --no-fail-fast --locked
         cargo build -p rustpost --locked
