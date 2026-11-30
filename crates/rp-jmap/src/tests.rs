@@ -1231,8 +1231,8 @@ async fn method_errors_stay_inside_their_call() {
                 ["Email/get", { "accountId": id,
                     "#ids": { "resultOf": "0", "name": "Email/query", "path": "/ids" } }, "4"],
                 ["Email/get", { "accountId": id, "ids": [], "#ids": {} }, "5"],
-                ["Mailbox/changes", { "accountId": id, "sinceState": "1" }, "6"],
-                ["Email/changes", { "accountId": id, "sinceState": "1" }, "7"],
+                ["Mailbox/changes", { "accountId": id, "sinceState": "x" }, "6"],
+                ["Email/changes", { "accountId": id, "sinceState": "99999999999" }, "7"],
                 ["Email/queryChanges", { "accountId": id, "sinceQueryState": "1" }, "8"],
                 ["Email/get", { "accountId": id, "ids": null }, "9"],
                 ["Email/get", { "accountId": id, "ids": [], "properties": ["header:X"] }, "10"],
@@ -1291,4 +1291,111 @@ async fn method_errors_stay_inside_their_call() {
         .call("Email/get", json!({ "accountId": id, "ids": ids }))
         .await;
     assert_eq!(r[1]["type"], "requestTooLarge");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn changes_say_what_happened_since_a_state() {
+    let env = Env::new().await;
+    env.deliver(SIMPLE, 1_000).await;
+    env.deliver(SIMPLE, 2_000).await;
+    let ids = env.inbox_ids().await;
+    let (newer, older) = (ids[0].clone(), ids[1].clone());
+    let email_state = env.state("Email/get").await;
+    let mailbox_state = env.state("Mailbox/get").await;
+
+    // Nothing since now.
+    let r = env.changes("Email/changes", &email_state, None).await;
+    assert_eq!(r["newState"], email_state, "{r}");
+    assert_eq!(r["created"], json!([]));
+    assert_eq!(r["hasMoreChanges"], false);
+
+    // One changed, one created then changed, one created then destroyed.
+    env.email_set(json!({ "update": { older.clone(): { "keywords/$flagged": true } } }))
+        .await;
+    env.deliver(SIMPLE, 3_000).await;
+    let third = env.inbox_ids().await[0].clone();
+    env.email_set(json!({ "update": { third.clone(): { "keywords/$seen": true } } }))
+        .await;
+    env.deliver(SIMPLE, 4_000).await;
+    let gone = env.inbox_ids().await[0].clone();
+    env.email_set(json!({ "destroy": [gone.clone(), newer.clone()] }))
+        .await;
+
+    let r = env.changes("Email/changes", &email_state, None).await;
+    assert_eq!(r["oldState"], email_state);
+    assert_eq!(r["newState"], env.state("Email/get").await);
+    assert_eq!(r["created"], json!([third]), "{r}");
+    assert_eq!(r["updated"], json!([older]), "{r}");
+    assert_eq!(r["destroyed"], json!([newer]), "{r}");
+
+    // maxChanges pages through the same answer.
+    let mut seen = Vec::new();
+    let mut state = email_state.clone();
+    for _ in 0..10 {
+        let r = env.changes("Email/changes", &state, Some(1)).await;
+        for key in ["created", "updated", "destroyed"] {
+            seen.extend(r[key].as_array().unwrap().iter().cloned());
+        }
+        let total = ["created", "updated", "destroyed"]
+            .iter()
+            .map(|k| r[*k].as_array().unwrap().len())
+            .sum::<usize>();
+        assert!(total <= 1, "{r}");
+        state = r["newState"].clone();
+        if r["hasMoreChanges"] == false {
+            break;
+        }
+    }
+    assert_eq!(state, env.state("Email/get").await);
+    assert!(seen.len() >= 3, "{seen:?}");
+
+    // The inbox's counts moved.
+    let boxes = env.mailbox_ids().await;
+    let r = env.changes("Mailbox/changes", &mailbox_state, None).await;
+    assert!(
+        r["updated"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(boxes["inbox"])),
+        "{r}"
+    );
+    // A new mailbox is created, and a rename is not just counts.
+    let created = env
+        .mailbox_set(json!({ "create": { "n": { "name": "Proyectos" } } }))
+        .await["created"]["n"]["id"]
+        .clone();
+    let r = env.changes("Mailbox/changes", &mailbox_state, None).await;
+    assert!(r["created"].as_array().unwrap().contains(&created), "{r}");
+    env.mailbox_set(
+        json!({ "update": { created.as_str().unwrap(): { "name": "Proyectos 2026" } } }),
+    )
+    .await;
+    let r = env.changes("Mailbox/changes", &mailbox_state, None).await;
+    assert_eq!(r["updatedProperties"], Value::Null, "{r}");
+
+    // States from the future, or that are not states, cannot be answered.
+    let r = env
+        .call(
+            "Email/changes",
+            json!({ "accountId": env.id(), "sinceState": "99999999999" }),
+        )
+        .await;
+    assert_eq!(r[1]["type"], "cannotCalculateChanges", "{r}");
+    let r = env
+        .call(
+            "Email/changes",
+            json!({ "accountId": env.id(), "sinceState": "0", "maxChanges": 0 }),
+        )
+        .await;
+    assert_eq!(r[1]["type"], "invalidArguments", "{r}");
+}
+
+impl Env {
+    async fn changes(&self, method: &str, since: &Value, max: Option<u64>) -> Value {
+        let mut args = json!({ "accountId": self.id(), "sinceState": since });
+        if let Some(max) = max {
+            args["maxChanges"] = json!(max);
+        }
+        self.call(method, args).await[1].clone()
+    }
 }
