@@ -1,0 +1,166 @@
+# RustPost Helm chart. One server pod (several active nodes are not
+# supported yet), with its configuration and message bodies on persistent
+# volumes, and PostgreSQL either in this release or your own.
+# docs: https://www.rustpost.org/en/docs/kubernetes/
+
+image:
+  repository: public.ecr.aws/u7v0p2s3/rustpost-server
+  # edge follows the main branch. Version tags come with the first releases.
+  tag: edge
+  # Pin a build: "sha256:…". Takes precedence over the tag.
+  digest: ""
+  pullPolicy: Always
+imagePullSecrets: []
+
+nameOverride: ""
+fullnameOverride: ""
+
+# The mail host name, for example mail.example.org. It is offered to the
+# setup wizard, and required with setup.mode "cli".
+hostname: ""
+
+setup:
+  # What happens on the first start, while the configuration volume has no
+  # rustpost.toml:
+  #   wizard: the pod starts the browser setup wizard, with this release's
+  #           database URL, the hostname and the TLS secret's paths offered
+  #           as defaults. `kubectl logs` shows its one-time link.
+  #   cli:    an init container runs `rustpost setup --non-interactive` with
+  #           the values below, and the server starts set up.
+  # Once rustpost.toml exists, neither runs again.
+  mode: wizard
+  # Used with mode "cli":
+  domain: ""          # the first mail domain, example.org
+  adminEmail: ""      # the first administrator, admin@example.org
+  adminName: ""
+  # A Secret holding the administrator's password (10 characters or more).
+  adminPasswordSecret:
+    name: ""
+    key: password
+
+# The certificate for the mail host. Name a kubernetes.io/tls Secret, for
+# example one cert-manager keeps renewed; it is mounted at
+# /etc/rustpost/tls/tls.crt and tls.key. Without one, the wizard (or
+# mode "cli") makes a self-signed certificate to replace later.
+# The server reads the certificate when it starts: restart the pod after a
+# renewal (kubectl rollout restart), or let a tool such as Reloader do it
+# through podAnnotations.
+tls:
+  secretName: ""
+
+# /etc/rustpost: rustpost.toml, written by the wizard, and the keys it
+# makes. Small, but keep it: it is the server's configuration.
+config:
+  persistence:
+    existingClaim: ""
+    storageClass: ""
+    size: 64Mi
+    accessModes: [ReadWriteOnce]
+
+# /var/lib/rustpost: message bodies, when they are stored on the filesystem
+# (the default). With S3 storage it can be disabled.
+data:
+  persistence:
+    enabled: true
+    existingClaim: ""
+    storageClass: ""
+    size: 20Gi
+    accessModes: [ReadWriteOnce]
+
+# S3-compatible blob storage, instead of the data volume. The bucket and
+# endpoint are answered in the wizard (or below for mode "cli"); the keys
+# come from a Secret as RUSTPOST_S3_ACCESS_KEY_ID and
+# RUSTPOST_S3_SECRET_ACCESS_KEY.
+s3:
+  enabled: false
+  bucket: ""
+  endpoint: ""        # leave empty for AWS
+  region: ""
+  prefix: ""
+  credentialsSecret:
+    name: ""
+    accessKeyIdKey: access-key-id
+    secretAccessKeyKey: secret-access-key
+
+# PostgreSQL in this release: the official postgres image in a StatefulSet
+# with its own volume. Set enabled: false to use your own database
+# (externalDatabase).
+postgresql:
+  enabled: true
+  image:
+    repository: postgres
+    tag: "17"
+    pullPolicy: IfNotPresent
+  username: rustpost
+  database: rustpost
+  # A Secret with the password under "password". Empty: the chart makes a
+  # random one on install and keeps it across upgrades.
+  existingSecret: ""
+  persistence:
+    storageClass: ""
+    size: 10Gi
+  resources: {}
+
+externalDatabase:
+  # postgres://user@host:5432/database, without the password.
+  url: ""
+  passwordSecret:
+    name: ""
+    key: password
+
+service:
+  # LoadBalancer gives the mail ports a public address: k3s's ServiceLB,
+  # MetalLB or a cloud load balancer.
+  type: LoadBalancer
+  # Local keeps the client's real address, which SPF, blocklists, rate
+  # limits and the logs rely on. Traffic then only reaches nodes running the
+  # pod.
+  externalTrafficPolicy: Local
+  loadBalancerIP: ""
+  annotations: {}
+  # Public port of each service; 0 leaves it out. The container listens on
+  # the high ports of the image's layout.
+  ports:
+    smtp: 25
+    submissions: 465
+    submission: 587
+    imap: 143
+    imaps: 993
+    managesieve: 4190
+    https: 443
+
+# Extra environment variables for the server container.
+extraEnv: []
+
+podAnnotations: {}
+podLabels: {}
+
+resources: {}
+#  requests:
+#    cpu: 100m
+#    memory: 256Mi
+#  limits:
+#    memory: 1Gi
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 999
+  runAsGroup: 999
+  fsGroup: 999
+  fsGroupChangePolicy: OnRootMismatch
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: [ALL]
+
+# Mail is acknowledged only once stored, so a stop loses nothing; this is
+# the time open IMAP and SMTP sessions get.
+terminationGracePeriodSeconds: 30
+
+nodeSelector: {}
+tolerations: []
+affinity: {}

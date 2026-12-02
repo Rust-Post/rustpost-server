@@ -14,6 +14,11 @@ use std::path::{Component, Path, PathBuf};
 
 const NONCE_MARK: &str = "__CSP_NONCE__";
 
+/// What `/robots.txt` says unless the webmail build brings its own. A mail
+/// server has nothing for a search engine: its pages are a sign-in form and
+/// people's mail.
+pub const ROBOTS_TXT: &str = "User-agent: *\nDisallow: /\n";
+
 /// Prefixes that belong to the API. A typo there must be a 404, not the
 /// webmail's page.
 const RESERVED: [&str; 4] = ["api", "jmap", "dav", ".well-known"];
@@ -72,6 +77,9 @@ pub async fn serve(roots: Roots<'_>, method: &Method, uri: &Uri) -> Response {
     let Some(mut segments) = segments(uri.path()) else {
         return Problem::invalid("Invalid path").into_response();
     };
+    if segments == ["robots.txt"] {
+        return robots(roots.web).await;
+    }
     let (root, app) = if segments.first().is_some_and(|first| first == ADMIN_PREFIX) {
         segments.remove(0);
         (roots.admin, "admin console")
@@ -188,6 +196,26 @@ async fn index(root: &Path, app: &str) -> Response {
             (header::CONTENT_SECURITY_POLICY, policy),
         ],
         html.replace(NONCE_MARK, &nonce),
+    )
+        .into_response()
+}
+
+/// A `robots.txt` in the webmail build wins, so an operator can replace it.
+async fn robots(root: Option<&Path>) -> Response {
+    let own = match root {
+        Some(root) => read_inside(root, &root.join("robots.txt")).await,
+        None => None,
+    };
+    (
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/plain; charset=utf-8"),
+            ),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
+        ],
+        Body::from(own.unwrap_or_else(|| ROBOTS_TXT.as_bytes().to_vec())),
     )
         .into_response()
 }

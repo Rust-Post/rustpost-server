@@ -1,0 +1,32 @@
+{{- $targets := dict "smtp" "smtp" "submissions" "submissions" "submission" "submission" "imap" "imap" "imaps" "imaps" "managesieve" "managesieve" "https" "https" }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "rustpost.fullname" . }}
+  labels:
+    {{- include "rustpost.labels" . | nindent 4 }}
+    app.kubernetes.io/component: server
+  {{- with .Values.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.type }}
+  {{- if and (ne .Values.service.type "ClusterIP") .Values.service.externalTrafficPolicy }}
+  externalTrafficPolicy: {{ .Values.service.externalTrafficPolicy }}
+  {{- end }}
+  {{- with .Values.service.loadBalancerIP }}
+  loadBalancerIP: {{ . }}
+  {{- end }}
+  selector:
+    {{- include "rustpost.selectorLabels" . | nindent 4 }}
+  ports:
+    {{- range $name := list "smtp" "submissions" "submission" "imap" "imaps" "managesieve" "https" }}
+    {{- $port := int (index $.Values.service.ports $name) }}
+    {{- if gt $port 0 }}
+    - name: {{ $name }}
+      port: {{ $port }}
+      targetPort: {{ index $targets $name }}
+      protocol: TCP
+    {{- end }}
+    {{- end }}

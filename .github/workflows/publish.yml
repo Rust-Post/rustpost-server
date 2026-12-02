@@ -2,6 +2,10 @@ name: Publish image
 
 # Images are only built from commits that passed CI, from version tags, and
 # nightly so they pick up the latest webmail build.
+#
+# Each architecture builds natively on its own runner (amd64 and arm64, both
+# free for public repositories), pushes by digest only, and a last job joins
+# the two into one multi-platform image, tags it and signs it.
 on:
   workflow_run:
     workflows: [CI]
@@ -19,9 +23,19 @@ permissions:
   id-token: write
 
 jobs:
-  image:
+  build:
     if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+            arch: amd64
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -50,32 +64,95 @@ jobs:
           images: |
             ${{ vars.ECR_PUBLIC_REGISTRY }}/rustpost-server
             ghcr.io/${{ env.GHCR_OWNER }}/rustpost-server
+      # Untagged: the merge job below tags the multi-platform index.
+      - id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          # Public, so no package permission is needed to read it. It is a
+          # multi-platform image as well.
+          build-args: WEB_IMAGE=${{ vars.ECR_PUBLIC_REGISTRY }}/rustpost-web:edge
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: |
+            type=image,name=${{ vars.ECR_PUBLIC_REGISTRY }}/rustpost-server,push-by-digest=true,name-canonical=true,push=true
+            type=image,name=ghcr.io/${{ env.GHCR_OWNER }}/rustpost-server,push-by-digest=true,name-canonical=true,push=true
+          sbom: true
+          provenance: mode=max
+          cache-from: type=gha,scope=${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
+      - name: Keep the digest for the merge job
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/digests"
+          touch "$RUNNER_TEMP/digests/${DIGEST#sha256:}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: digest-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digest-*
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@v3
+      - name: Lowercase owner for GHCR
+        run: echo "GHCR_OWNER=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_ENV"
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ECR_ROLE_ARN }}
+          aws-region: us-east-1
+      - uses: aws-actions/amazon-ecr-login@v2
+        with:
+          registry-type: public
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: |
+            ${{ vars.ECR_PUBLIC_REGISTRY }}/rustpost-server
+            ghcr.io/${{ env.GHCR_OWNER }}/rustpost-server
           tags: |
             type=edge,branch=main
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}
             type=sha
-      # arm64 is left out while the repository is private: emulated Rust
-      # builds take hours, and native arm64 runners are free only for public
-      # repositories.
-      - id: build
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          push: true
-          platforms: linux/amd64
-          # Public, so no package permission is needed to read it.
-          build-args: WEB_IMAGE=${{ vars.ECR_PUBLIC_REGISTRY }}/rustpost-web:edge
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          sbom: true
-          provenance: mode=max
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+      - name: Create the multi-platform image in both registries
+        working-directory: ${{ runner.temp }}/digests
+        env:
+          ECR: ${{ vars.ECR_PUBLIC_REGISTRY }}/rustpost-server
+          GHCR: ghcr.io/${{ env.GHCR_OWNER }}/rustpost-server
+        run: |
+          for image in "$ECR" "$GHCR"; do
+            tags=$(jq -cr --arg image "$image" '.tags | map(select(startswith($image + ":"))) | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON")
+            # shellcheck disable=SC2086
+            docker buildx imagetools create $tags $(printf "$image@sha256:%s " *)
+          done
+      - name: Read the index digest
+        id: index
+        env:
+          ECR: ${{ vars.ECR_PUBLIC_REGISTRY }}/rustpost-server
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          digest=$(docker buildx imagetools inspect "$ECR:$VERSION" --format '{{json .Manifest}}' | jq -r .digest)
+          docker buildx imagetools inspect "$ECR:$VERSION"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
       - uses: sigstore/cosign-installer@v3
       - name: Sign the image
         env:
-          DIGEST: ${{ steps.build.outputs.digest }}
+          DIGEST: ${{ steps.index.outputs.digest }}
         run: |
           cosign sign --yes "${{ vars.ECR_PUBLIC_REGISTRY }}/rustpost-server@$DIGEST"
           cosign sign --yes "ghcr.io/${{ env.GHCR_OWNER }}/rustpost-server@$DIGEST"

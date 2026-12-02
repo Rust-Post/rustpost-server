@@ -59,3 +59,23 @@ jobs:
       - name: Dependency provenance
         run: cargo metadata --format-version 1 | python3 -I scripts/check_provenance.py
 
+
+  # The Helm chart renders in both setup modes and with an external
+  # database and S3 (helm is preinstalled on the runner image).
+  helm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lint and render the chart
+        working-directory: deploy/helm
+        run: |
+          helm version --short
+          helm lint --strict rustpost
+          helm template t rustpost > /dev/null
+          helm template t rustpost --set setup.mode=cli --set hostname=mail.example.org \
+            --set setup.domain=example.org --set setup.adminEmail=admin@example.org \
+            --set setup.adminPasswordSecret.name=admin --set tls.secretName=mail-tls > /dev/null
+          helm template t rustpost --set postgresql.enabled=false \
+            --set externalDatabase.url=postgres://rustpost@db:5432/rustpost \
+            --set externalDatabase.passwordSecret.name=db --set s3.enabled=true \
+            --set s3.credentialsSecret.name=s3 --set data.persistence.enabled=false > /dev/null

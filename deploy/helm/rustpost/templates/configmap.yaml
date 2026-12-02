@@ -1,0 +1,56 @@
+{{- $tlsCert := "" -}}
+{{- if .Values.tls.secretName -}}{{- $tlsCert = "/etc/rustpost/tls/tls.crt" -}}{{- end -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "rustpost.fullname" . }}-setup
+  labels:
+    {{- include "rustpost.labels" . | nindent 4 }}
+data:
+  # Copied to /etc/rustpost/rustpost.toml on the first start with
+  # setup.mode "wizard": "[setup] done = false" makes the server open the
+  # setup wizard and offer these values as defaults (docs/setup.md 1).
+  prepared.toml: |
+    # Prepared by the Helm chart for the setup wizard; the wizard replaces
+    # this file with the server's configuration when it finishes.
+    {{- with .Values.hostname }}
+    hostname = {{ . | quote }}
+    {{- end }}
+
+    [setup]
+    done = false
+
+    [store]
+    url = {{ include "rustpost.storeUrl" . | quote }}
+    {{- if $tlsCert }}
+
+    [tls]
+    cert = "/etc/rustpost/tls/tls.crt"
+    key = "/etc/rustpost/tls/tls.key"
+    {{- end }}
+  # The init container: prepares the wizard, or runs the setup command,
+  # only while there is no finished configuration.
+  init.sh: |
+    set -eu
+    config=/etc/rustpost/rustpost.toml
+    if [ -f "$config" ] && ! grep -Eq '^[[:space:]]*done[[:space:]]*=[[:space:]]*false' "$config"; then
+      echo "rustpost.toml exists: nothing to set up"
+      exit 0
+    fi
+    {{- if eq .Values.setup.mode "cli" }}
+    rm -f "$config"
+    # PostgreSQL may still be starting.
+    tries=0
+    until rustpost setup --non-interactive "$@"; do
+      tries=$((tries + 1))
+      if [ "$tries" -ge 30 ]; then
+        echo "setup failed 30 times; giving up" >&2
+        exit 1
+      fi
+      echo "setup failed; trying again in 10 seconds" >&2
+      sleep 10
+    done
+    {{- else }}
+    cp /setup/prepared.toml "$config"
+    echo "prepared rustpost.toml for the setup wizard"
+    {{- end }}

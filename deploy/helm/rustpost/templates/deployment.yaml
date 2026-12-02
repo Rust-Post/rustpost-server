@@ -1,0 +1,162 @@
+{{- if not (has .Values.setup.mode (list "wizard" "cli")) }}
+{{- fail "setup.mode must be wizard or cli" }}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "rustpost.fullname" . }}
+  labels:
+    {{- include "rustpost.labels" . | nindent 4 }}
+    app.kubernetes.io/component: server
+spec:
+  # One active node: several are not supported yet, and the volumes are
+  # ReadWriteOnce. Recreate stops the old pod before the new one starts.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "rustpost.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "rustpost.selectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        checksum/setup: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      initContainers:
+        - name: setup
+          image: {{ include "rustpost.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["/bin/sh", "/setup/init.sh"]
+          {{- if eq .Values.setup.mode "cli" }}
+          args:
+            - --store-url={{ include "rustpost.storeUrl" . }}
+            - --hostname={{ required "hostname is required with setup.mode cli" .Values.hostname }}
+            - --domain={{ required "setup.domain is required with setup.mode cli" .Values.setup.domain }}
+            - --admin-email={{ required "setup.adminEmail is required with setup.mode cli" .Values.setup.adminEmail }}
+            {{- with .Values.setup.adminName }}
+            - --admin-name={{ . }}
+            {{- end }}
+            {{- if .Values.s3.enabled }}
+            - --blobs=s3
+            - --s3-bucket={{ required "s3.bucket is required with setup.mode cli and s3.enabled" .Values.s3.bucket }}
+            {{- with .Values.s3.endpoint }}
+            - --s3-endpoint={{ . }}
+            {{- end }}
+            {{- with .Values.s3.region }}
+            - --s3-region={{ . }}
+            {{- end }}
+            {{- with .Values.s3.prefix }}
+            - --s3-prefix={{ . }}
+            {{- end }}
+            {{- else }}
+            - --blobs=fs
+            - --blobs-path=/var/lib/rustpost/blobs
+            {{- end }}
+            {{- if .Values.tls.secretName }}
+            - --tls-cert=/etc/rustpost/tls/tls.crt
+            - --tls-key=/etc/rustpost/tls/tls.key
+            {{- else }}
+            - --tls-self-signed
+            {{- end }}
+          {{- end }}
+          env:
+            {{- include "rustpost.env" . | nindent 12 }}
+            {{- if eq .Values.setup.mode "cli" }}
+            - name: RUSTPOST_SETUP_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "setup.adminPasswordSecret.name is required with setup.mode cli" .Values.setup.adminPasswordSecret.name }}
+                  key: {{ .Values.setup.adminPasswordSecret.key }}
+            {{- end }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          volumeMounts:
+            {{- include "rustpost.volumeMounts" . | nindent 12 }}
+            - name: setup
+              mountPath: /setup
+              readOnly: true
+      containers:
+        - name: rustpost
+          image: {{ include "rustpost.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["serve"]
+          env:
+            {{- include "rustpost.env" . | nindent 12 }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - { name: smtp, containerPort: 2525, protocol: TCP }
+            - { name: submissions, containerPort: 1465, protocol: TCP }
+            - { name: submission, containerPort: 1587, protocol: TCP }
+            - { name: imap, containerPort: 1143, protocol: TCP }
+            - { name: imaps, containerPort: 1993, protocol: TCP }
+            - { name: managesieve, containerPort: 14190, protocol: TCP }
+            - { name: https, containerPort: 1443, protocol: TCP }
+          # HTTPS is the one port open both in setup mode and when serving.
+          startupProbe:
+            tcpSocket: { port: https }
+            periodSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            tcpSocket: { port: https }
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket: { port: https }
+            periodSeconds: 20
+            failureThreshold: 6
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          volumeMounts:
+            {{- include "rustpost.volumeMounts" . | nindent 12 }}
+      volumes:
+        - name: config
+          persistentVolumeClaim:
+            claimName: {{ default (printf "%s-config" (include "rustpost.fullname" .)) .Values.config.persistence.existingClaim }}
+        - name: data
+          {{- if .Values.data.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ default (printf "%s-data" (include "rustpost.fullname" .)) .Values.data.persistence.existingClaim }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        - name: tmp
+          emptyDir: {}
+        - name: setup
+          configMap:
+            name: {{ include "rustpost.fullname" . }}-setup
+        {{- if .Values.tls.secretName }}
+        - name: tls
+          secret:
+            secretName: {{ .Values.tls.secretName }}
+            defaultMode: 0440
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

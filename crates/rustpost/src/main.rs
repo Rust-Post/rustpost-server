@@ -906,12 +906,38 @@ async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<
             Some(result) => result?.context("server stopped"),
             None => bail!("nothing to serve"),
         },
-        _ = tokio::signal::ctrl_c() => {
-            tracing::info!("shutting down");
+        signal = shutdown_signal() => {
+            tracing::info!(signal, "shutting down");
             // Trace records still in memory; not worth a long wait.
             let _ = tokio::time::timeout(Duration::from_secs(2), mail.flush_traces()).await;
             Ok(())
         }
+    }
+}
+
+/// Waits for Ctrl+C (SIGINT) or SIGTERM, which is what `docker stop` and
+/// Kubernetes send. Without a SIGTERM handler a process that is PID 1 in a
+/// container ignores it, and is killed only when the grace period ends.
+pub(crate) async fn shutdown_signal() -> &'static str {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => tokio::select! {
+                _ = tokio::signal::ctrl_c() => "SIGINT",
+                _ = term.recv() => "SIGTERM",
+            },
+            Err(error) => {
+                tracing::warn!(%error, "cannot listen for SIGTERM; only Ctrl+C stops the server cleanly");
+                let _ = tokio::signal::ctrl_c().await;
+                "SIGINT"
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+        "SIGINT"
     }
 }
 

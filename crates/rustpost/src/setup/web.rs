@@ -480,7 +480,7 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
             result??;
             anyhow::bail!("the setup wizard stopped");
         }
-        _ = tokio::signal::ctrl_c() => anyhow::bail!("setup interrupted; nothing was written"),
+        _ = crate::shutdown_signal() => anyhow::bail!("setup interrupted; nothing was written"),
     }
     // The browser still has to receive the last answer.
     tokio::time::sleep(Duration::from_secs(1)).await;

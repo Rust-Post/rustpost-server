@@ -147,7 +147,10 @@ redraw.
   every occurrence of `__CSP_NONCE__` in `index.html` with the nonce. The
   webmail reads it from that meta tag for its Emotion style cache.
 - Other headers on every response: `X-Content-Type-Options: nosniff`,
-  `Referrer-Policy: no-referrer`, `Strict-Transport-Security: max-age=31536000`.
+  `Referrer-Policy: no-referrer`, `Strict-Transport-Security: max-age=31536000`,
+  `X-Robots-Tag: noindex, nofollow`.
+- `GET /robots.txt` answers `User-agent: *` / `Disallow: /`: a mail server has
+  nothing for a search engine. A `robots.txt` in the webmail build replaces it.
 - Remote images in email are blocked by `img-src`. Loading them on request
   needs an image proxy, which is not in v1.
 

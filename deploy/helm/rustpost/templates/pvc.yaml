@@ -1,0 +1,44 @@
+{{- /*
+  Both claims are kept when the release is uninstalled ("helm.sh/resource-policy:
+  keep"): they hold the configuration and the mail. Delete them by hand
+  (kubectl delete pvc) once you are sure.
+*/ -}}
+{{- if not .Values.config.persistence.existingClaim }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "rustpost.fullname" . }}-config
+  labels:
+    {{- include "rustpost.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  accessModes:
+    {{- toYaml .Values.config.persistence.accessModes | nindent 4 }}
+  {{- with .Values.config.persistence.storageClass }}
+  storageClassName: {{ . }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.config.persistence.size }}
+{{- end }}
+{{- if and .Values.data.persistence.enabled (not .Values.data.persistence.existingClaim) }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "rustpost.fullname" . }}-data
+  labels:
+    {{- include "rustpost.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  accessModes:
+    {{- toYaml .Values.data.persistence.accessModes | nindent 4 }}
+  {{- with .Values.data.persistence.storageClass }}
+  storageClassName: {{ . }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.data.persistence.size }}
+{{- end }}

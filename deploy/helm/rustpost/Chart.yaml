@@ -1,0 +1,20 @@
+apiVersion: v2
+name: rustpost
+description: RustPost, a free and open-source mail server with webmail, calendars, contacts and an admin console, on PostgreSQL.
+type: application
+# The chart's own version; appVersion is the image tag it installs by default.
+version: 0.1.0
+appVersion: "edge"
+home: https://www.rustpost.org
+icon: https://www.rustpost.org/icon-192.png
+sources:
+  - https://github.com/Rust-Post/rustpost-server
+keywords:
+  - mail
+  - smtp
+  - imap
+  - webmail
+  - caldav
+  - carddav
+annotations:
+  artifacthub.io/license: AGPL-3.0-or-later

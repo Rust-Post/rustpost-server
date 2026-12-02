@@ -1,0 +1,47 @@
+RustPost is starting. It is in early development: do not trust it with real mail yet.
+{{- $name := include "rustpost.fullname" . }}
+
+{{- if eq .Values.setup.mode "wizard" }}
+
+On the first start the server opens the setup wizard, not the mail ports.
+
+1. Get the one-time link and the certificate fingerprint:
+
+     kubectl -n {{ .Release.Namespace }} logs deploy/{{ $name }} | grep -A1 -E "setup wizard|fingerprint"
+
+2. Reach the wizard without exposing it, through a port-forward:
+
+     kubectl -n {{ .Release.Namespace }} port-forward svc/{{ $name }} 8443:{{ .Values.service.ports.https | default 443 }}
+
+   and open the link with https://localhost:8443 in place of its host and port.
+   Check the certificate's SHA-256 fingerprint against the log before typing anything.
+
+3. The database URL is filled in ({{ include "rustpost.storeUrl" . }}); its password is already
+   in the pod's environment.
+{{- if .Values.tls.secretName }}
+   The certificate is the Secret {{ .Values.tls.secretName }}: /etc/rustpost/tls/tls.crt and tls.key.
+{{- else }}
+   No TLS Secret is set: choose a self-signed certificate in the wizard, and replace it later.
+{{- end }}
+
+When the wizard finishes, the same pod starts the mail server.
+{{- else }}
+
+The setup init container configures the server from the chart's values; follow it with:
+
+     kubectl -n {{ .Release.Namespace }} logs deploy/{{ $name }} -c setup
+
+It prints the DNS records to publish.
+{{- end }}
+
+Public address of the mail ports:
+
+     kubectl -n {{ .Release.Namespace }} get svc {{ $name }}
+
+Point the mail host's A/AAAA records and its reverse DNS (PTR) at it, then publish the
+records the admin console's Domains page lists. Manage domains and users with:
+
+     kubectl -n {{ .Release.Namespace }} exec deploy/{{ $name }} -- rustpost --help
+
+The configuration and data volumes{{ if .Values.postgresql.enabled }}, the database volume and its password Secret{{ end }} are kept by
+`helm uninstall`; delete them yourself to remove the mail for good.

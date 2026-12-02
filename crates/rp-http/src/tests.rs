@@ -582,6 +582,13 @@ async fn assets_are_immutable_and_typed() {
     assert_eq!(icon.header("cache-control"), "no-cache");
     assert_eq!(icon.header("content-security-policy"), "");
 
+    // Built in: the web root has no robots.txt of its own.
+    let robots = env.get("/robots.txt", None).await;
+    assert_eq!(robots.status, StatusCode::OK);
+    assert_eq!(robots.header("content-type"), "text/plain; charset=utf-8");
+    assert_eq!(robots.text(), files::ROBOTS_TXT);
+    assert_eq!(robots.text(), "User-agent: *\nDisallow: /\n");
+
     assert_eq!(
         env.get("/assets/missing.js", None).await.status,
         StatusCode::NOT_FOUND
@@ -639,6 +646,7 @@ async fn every_response_has_the_security_headers() {
         env.post("/api/auth/logout", json!({}), None).await,
     ];
     for reply in replies {
+        assert_eq!(reply.header("x-robots-tag"), "noindex, nofollow");
         assert_eq!(reply.header("x-content-type-options"), "nosniff");
         assert_eq!(reply.header("referrer-policy"), "no-referrer");
         assert_eq!(
