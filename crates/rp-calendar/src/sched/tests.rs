@@ -20,14 +20,14 @@ fn parse(text: &str) -> IcalObject {
     rp_ical::parse(text, &rp_ical::Limits::STORED).unwrap()
 }
 
-/// An event on 2026-12-01 10:00 Madrid organized by Ana, with `lines`
+/// An event on 2037-12-01 10:00 Madrid organized by Ana, with `lines`
 /// added to the VEVENT and `extra` components after it.
 fn event(lines: &str, extra: &str) -> IcalObject {
     let text = format!(
         "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n\
-         BEGIN:VEVENT\r\nUID:u1\r\nDTSTAMP:20261101T000000Z\r\n\
-         DTSTART;TZID=Europe/Madrid:20261201T100000\r\n\
-         DTEND;TZID=Europe/Madrid:20261201T110000\r\n\
+         BEGIN:VEVENT\r\nUID:u1\r\nDTSTAMP:20371101T000000Z\r\n\
+         DTSTART;TZID=Europe/Madrid:20371201T100000\r\n\
+         DTEND;TZID=Europe/Madrid:20371201T110000\r\n\
          SUMMARY:Planning\r\nORGANIZER;CN=Ana:mailto:{ANA}\r\n\
          {lines}END:VEVENT\r\n{extra}END:VCALENDAR\r\n"
     );
@@ -157,10 +157,10 @@ fn moving_an_event_raises_the_sequence_and_asks_everyone_again() {
     let mut new = old.clone();
     for line in &mut new.root.children[0].lines {
         if line.name == "DTSTART" {
-            line.value = "20261201T120000".into();
+            line.value = "20371201T120000".into();
         }
         if line.name == "DTEND" {
-            line.value = "20261201T130000".into();
+            line.value = "20371201T130000".into();
         }
     }
     let plan = plan(ANA, Some(&old), Some(&new)).unwrap();
@@ -176,8 +176,8 @@ fn moving_an_event_raises_the_sequence_and_asks_everyone_again() {
 fn the_clients_own_higher_sequence_wins() {
     let old = event(&format!("SEQUENCE:2\r\n{ATTENDEES}"), "");
     let mut new = event(&format!("SEQUENCE:7\r\n{ATTENDEES}"), "");
-    ic::set_value(&mut new.root.children[0], "DTSTART", "20261202T100000");
-    ic::set_value(&mut new.root.children[0], "DTEND", "20261202T110000");
+    ic::set_value(&mut new.root.children[0], "DTSTART", "20371202T100000");
+    ic::set_value(&mut new.root.children[0], "DTEND", "20371202T110000");
     let plan = plan(ANA, Some(&old), Some(&new)).unwrap();
     assert_eq!(ic::sequence(stored(&plan, &new).master().unwrap()), 7);
 }
@@ -239,7 +239,7 @@ fn excluding_an_instance_cancels_it_for_everyone() {
     let rule = format!("RRULE:FREQ=WEEKLY;COUNT=5\r\n{ATTENDEES}");
     let old = event(&rule, "");
     let new = event(
-        &format!("{rule}EXDATE;TZID=Europe/Madrid:20261208T100000\r\n"),
+        &format!("{rule}EXDATE;TZID=Europe/Madrid:20371208T100000\r\n"),
         "",
     );
     let plan = plan(ANA, Some(&old), Some(&new)).unwrap();
@@ -248,7 +248,7 @@ fn excluding_an_instance_cancels_it_for_everyone() {
     let cancel = itip(&plan, BOB);
     let instance = ic::events(&cancel).next().unwrap();
     let rid = ic::prop(instance, "RECURRENCE-ID").unwrap();
-    assert_eq!(rid.value, "20261208T100000");
+    assert_eq!(rid.value, "20371208T100000");
     assert_eq!(rid.param("TZID"), Some("Europe/Madrid"));
 }
 
@@ -310,10 +310,10 @@ fn an_attendee_removed_from_one_instance_gets_a_cancel_for_it() {
     let rule = format!("RRULE:FREQ=WEEKLY;COUNT=5\r\n{ATTENDEES}");
     let override_with = |attendees: &str| {
         format!(
-            "BEGIN:VEVENT\r\nUID:u1\r\nDTSTAMP:20261101T000000Z\r\n\
-             RECURRENCE-ID;TZID=Europe/Madrid:20261208T100000\r\n\
-             DTSTART;TZID=Europe/Madrid:20261208T100000\r\n\
-             DTEND;TZID=Europe/Madrid:20261208T110000\r\nSUMMARY:Planning\r\n\
+            "BEGIN:VEVENT\r\nUID:u1\r\nDTSTAMP:20371101T000000Z\r\n\
+             RECURRENCE-ID;TZID=Europe/Madrid:20371208T100000\r\n\
+             DTSTART;TZID=Europe/Madrid:20371208T100000\r\n\
+             DTEND;TZID=Europe/Madrid:20371208T110000\r\nSUMMARY:Planning\r\n\
              ORGANIZER:mailto:{ANA}\r\n{attendees}END:VEVENT\r\n"
         )
     };
@@ -331,7 +331,7 @@ fn an_attendee_removed_from_one_instance_gets_a_cancel_for_it() {
     let instance = ic::events(&cancel).next().unwrap();
     assert_eq!(
         ic::prop_value(instance, "RECURRENCE-ID"),
-        Some("20261208T100000")
+        Some("20371208T100000")
     );
 }
 
@@ -340,10 +340,10 @@ fn a_request_carries_only_the_instances_an_attendee_is_in() {
     let master = "ATTENDEE;PARTSTAT=ACCEPTED:mailto:ana@example.org\r\n\
         ATTENDEE:mailto:bob@example.org\r\nRRULE:FREQ=WEEKLY;COUNT=3\r\n";
     let extra = format!(
-        "BEGIN:VEVENT\r\nUID:u1\r\nDTSTAMP:20261101T000000Z\r\n\
-         RECURRENCE-ID;TZID=Europe/Madrid:20261208T100000\r\n\
-         DTSTART;TZID=Europe/Madrid:20261208T100000\r\n\
-         DTEND;TZID=Europe/Madrid:20261208T110000\r\nORGANIZER:mailto:{ANA}\r\n\
+        "BEGIN:VEVENT\r\nUID:u1\r\nDTSTAMP:20371101T000000Z\r\n\
+         RECURRENCE-ID;TZID=Europe/Madrid:20371208T100000\r\n\
+         DTSTART;TZID=Europe/Madrid:20371208T100000\r\n\
+         DTEND;TZID=Europe/Madrid:20371208T110000\r\nORGANIZER:mailto:{ANA}\r\n\
          ATTENDEE:mailto:bob@example.org\r\nATTENDEE:mailto:carl@partner.test\r\n\
          END:VEVENT\r\n"
     );
@@ -437,7 +437,7 @@ fn an_attendee_may_change_alarms_and_transparency_but_nothing_else() {
     assert!(!plan_own.schedule_changed);
 
     let mut moved = old.clone();
-    ic::set_value(&mut moved.root.children[0], "DTSTART", "20261201T090000");
+    ic::set_value(&mut moved.root.children[0], "DTSTART", "20371201T090000");
     assert_eq!(
         plan(BOB, Some(&old), Some(&moved)).unwrap_err(),
         Refusal::NotOrganizerChange
@@ -460,10 +460,10 @@ fn an_attendee_declining_one_instance_replies_for_it() {
     let new = event(
         &rule,
         &format!(
-            "BEGIN:VEVENT\r\nUID:u1\r\nDTSTAMP:20261101T000000Z\r\n\
-             RECURRENCE-ID;TZID=Europe/Madrid:20261208T100000\r\n\
-             DTSTART;TZID=Europe/Madrid:20261208T100000\r\n\
-             DTEND;TZID=Europe/Madrid:20261208T110000\r\nSUMMARY:Planning\r\n\
+            "BEGIN:VEVENT\r\nUID:u1\r\nDTSTAMP:20371101T000000Z\r\n\
+             RECURRENCE-ID;TZID=Europe/Madrid:20371208T100000\r\n\
+             DTSTART;TZID=Europe/Madrid:20371208T100000\r\n\
+             DTEND;TZID=Europe/Madrid:20371208T110000\r\nSUMMARY:Planning\r\n\
              ORGANIZER;CN=Ana:mailto:{ANA}\r\n{declined}END:VEVENT\r\n"
         ),
     );
@@ -473,7 +473,7 @@ fn an_attendee_declining_one_instance_replies_for_it() {
     let vevent = ic::events(&reply).next().unwrap();
     assert_eq!(
         ic::prop_value(vevent, "RECURRENCE-ID"),
-        Some("20261208T100000")
+        Some("20371208T100000")
     );
 }
 
@@ -579,7 +579,7 @@ fn cancels_mark_the_event_or_exclude_the_instance() {
         Some("CANCELLED")
     );
 
-    let local = jiff::civil::date(2026, 12, 8).at(10, 0, 0, 0);
+    let local = jiff::civil::date(2037, 12, 8).at(10, 0, 0, 0);
     let instance = super::itip::instance_of(&copy, local).unwrap();
     let one = super::itip::cancel(&copy, BOB, &[instance], 1, NOW);
     let applied = apply::apply(&one, Some(&copy), &mine(BOB));
@@ -587,7 +587,7 @@ fn cancels_mark_the_event_or_exclude_the_instance() {
         panic!("{applied:?}")
     };
     let exdate = ic::prop(result.master().unwrap(), "EXDATE").unwrap();
-    assert_eq!(exdate.value, "20261208T100000");
+    assert_eq!(exdate.value, "20371208T100000");
     assert!(!rp_ical::recur::is_instance(&result, &local));
     // Twice is once.
     let again = apply::apply(&one, Some(&result), &mine(BOB));
@@ -669,7 +669,7 @@ fn replies_set_the_attendees_status_once_and_in_order() {
 #[test]
 fn a_reply_for_one_instance_creates_its_override() {
     let organizer = event(&format!("RRULE:FREQ=WEEKLY;COUNT=5\r\n{ATTENDEES}"), "");
-    let reply = reply_of(CARL, "DECLINED", 0, NOW, Some("20261215T100000"));
+    let reply = reply_of(CARL, "DECLINED", 0, NOW, Some("20371215T100000"));
     let applied = apply::apply(&reply, Some(&organizer), &mine(ANA));
     let Change::Replace(result) = applied.change else {
         panic!("{applied:?}")
@@ -682,17 +682,17 @@ fn a_reply_for_one_instance_creates_its_override() {
     let instance = result.overrides().next().unwrap();
     assert_eq!(
         ic::prop_value(instance, "RECURRENCE-ID"),
-        Some("20261215T100000")
+        Some("20371215T100000")
     );
-    assert_eq!(ic::prop_value(instance, "DTSTART"), Some("20261215T100000"));
-    assert_eq!(ic::prop_value(instance, "DTEND"), Some("20261215T110000"));
+    assert_eq!(ic::prop_value(instance, "DTSTART"), Some("20371215T100000"));
+    assert_eq!(ic::prop_value(instance, "DTEND"), Some("20371215T110000"));
     assert_eq!(
         ic::partstat(ic::attendee(instance, CARL).unwrap()),
         "DECLINED"
     );
     assert!(ic::prop(instance, "RRULE").is_none());
     // Not an instance of the rule.
-    let wrong = reply_of(CARL, "DECLINED", 0, NOW, Some("20261216T100000"));
+    let wrong = reply_of(CARL, "DECLINED", 0, NOW, Some("20371216T100000"));
     assert_eq!(
         apply::apply(&wrong, Some(&organizer), &mine(ANA)).outcome,
         Outcome::UnknownInstance
@@ -830,7 +830,7 @@ mod live {
         // Free/busy sees Bob's accepted event.
         let busy = env
             .calendars
-            .free_busy(&ana, BOB, 1_796_112_000, 1_796_198_400, None)
+            .free_busy(&ana, BOB, 2_143_267_200, 2_143_353_600, None)
             .await
             .unwrap()
             .unwrap();
