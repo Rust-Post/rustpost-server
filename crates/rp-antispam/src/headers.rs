@@ -2,6 +2,7 @@
 
 use crate::score::{Action, Verdict};
 use rp_mailauth::verify::{AuthResults, Outcome};
+use std::collections::HashSet;
 use std::net::IpAddr;
 
 /// Splits a message into its header block and the rest, which starts with
@@ -125,21 +126,21 @@ pub(crate) fn from_address(block: &[u8]) -> Option<String> {
     valid.then(|| extract_from_cleaned(&cleaned)).flatten()
 }
 
-/// All candidate addresses claimed by the first `From` field for blocklist
-/// matching. Valid syntax returns the single parsed address; malformed syntax
-/// with unterminated comments or quotes still surfaces claimed addresses so
-/// sender blocking cannot be bypassed.
-pub(crate) fn claimed_from_addresses(block: &[u8]) -> Vec<String> {
+/// Candidate addresses claimed by a malformed first `From` field (for
+/// blocklist matching only), deduplicated in O(N) time when `from_address`
+/// returned `None` due to unterminated comments or quotes.
+pub(crate) fn malformed_from_candidates(block: &[u8]) -> Vec<String> {
     let Some(unfolded) = first_unfolded_from(block) else {
         return Vec::new();
     };
     let (cleaned, valid) = strip_comments_and_quotes(&unfolded);
     if valid {
-        return extract_from_cleaned(&cleaned).into_iter().collect();
+        return Vec::new();
     }
     let mut found = Vec::new();
+    let mut seen = HashSet::new();
     let mut push_unique = |addr: String| {
-        if !found.contains(&addr) {
+        if seen.insert(addr.clone()) {
             found.push(addr);
         }
     };
@@ -518,12 +519,13 @@ mod tests {
         assert_eq!(from_address(b"From: bad@evil.com (unterminated\r\n"), None);
         assert_eq!(from_address(b"From: \"unterminated bad@evil.com\r\n"), None);
         assert_eq!(
-            claimed_from_addresses(b"From: <spammer@evil.com> (unterminated\r\n"),
+            malformed_from_candidates(b"From: <spammer@evil.com> (unterminated\r\n"),
             vec!["spammer@evil.com".to_string()]
         );
         assert_eq!(
-            claimed_from_addresses(b"From: \"unterminated bad@evil.com\r\n"),
+            malformed_from_candidates(b"From: \"unterminated bad@evil.com\r\n"),
             vec!["bad@evil.com".to_string()]
         );
+        assert!(malformed_from_candidates(b"From: good@safe.org\r\n").is_empty());
     }
 }

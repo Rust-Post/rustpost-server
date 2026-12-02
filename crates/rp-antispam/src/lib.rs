@@ -558,16 +558,36 @@ impl Filter {
             .map(|found| found.listings.clone())
             .unwrap_or_default();
         if rule.is_none() {
-            let mut claimed: Vec<String> = Vec::new();
-            if !envelope.is_empty() {
-                claimed.push(envelope.clone());
-            }
-            claimed.extend(headers::claimed_from_addresses(block));
-            let claimed_refs: Vec<&str> = claimed.iter().map(String::as_str).collect();
             let proven = proven_senders(&auth, &envelope, from.as_deref());
-            rule = policy
-                .allowed_sender(&proven)
-                .or_else(|| policy.blocked_sender(&claimed_refs));
+            rule = policy.allowed_sender(&proven).or_else(|| {
+                if !policy.senders.iter().any(|entry| !entry.allows()) {
+                    return None;
+                }
+                let primary: Vec<&str> = [Some(envelope.as_str()), from.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .filter(|address| !address.is_empty())
+                    .collect();
+                let direct = policy.blocked_sender(&primary);
+                if direct
+                    .as_ref()
+                    .is_some_and(|matched| matched.action == Action::Reject)
+                    || from.is_some()
+                {
+                    return direct;
+                }
+                let recovered = headers::malformed_from_candidates(block);
+                if recovered.is_empty() {
+                    return direct;
+                }
+                let recovered_refs: Vec<&str> = recovered.iter().map(String::as_str).collect();
+                let recovered_match = policy.blocked_sender(&recovered_refs);
+                match (direct, recovered_match) {
+                    (Some(_), Some(r)) if r.action == Action::Reject => Some(r),
+                    (Some(d), _) => Some(d),
+                    (None, r) => r,
+                }
+            });
         }
         if rule.is_none() {
             let domains = Self::session_domains(client);
@@ -1452,5 +1472,31 @@ mod tests {
             assert_eq!(checked.verdict.action, Action::Reject);
             assert_eq!(checked.verdict.reason, Some(Reason::Blocked));
         }
+
+        // Recovered malformed tokens must not downgrade a primary Reject to Junk.
+        let strict_policy = Policy {
+            senders: vec![
+                SenderRule {
+                    matcher: Matcher::Domain("decoy.test".into()),
+                    action: Action::Junk,
+                },
+                SenderRule {
+                    matcher: Matcher::Domain("evil.com".into()),
+                    action: Action::Reject,
+                },
+            ],
+            ..Policy::default()
+        };
+        let strict_filter = with_policy(StaticDns::new(), strict_policy);
+        let mut evil_sender = client("192.0.2.10", "mta.sender.test");
+        evil_sender.mail_from = "bounce@evil.com";
+        let checked = strict_filter
+            .check(
+                &evil_sender,
+                b"From: decoy@decoy.test (unterminated\r\n\r\nhi\r\n",
+            )
+            .await;
+        assert_eq!(checked.verdict.action, Action::Reject);
+        assert_eq!(checked.verdict.reason, Some(Reason::Blocked));
     }
 }
