@@ -558,15 +558,16 @@ impl Filter {
             .map(|found| found.listings.clone())
             .unwrap_or_default();
         if rule.is_none() {
-            let claimed: Vec<&str> = [Some(envelope.as_str()), from.as_deref()]
-                .into_iter()
-                .flatten()
-                .filter(|address| !address.is_empty())
-                .collect();
+            let mut claimed: Vec<String> = Vec::new();
+            if !envelope.is_empty() {
+                claimed.push(envelope.clone());
+            }
+            claimed.extend(headers::claimed_from_addresses(block));
+            let claimed_refs: Vec<&str> = claimed.iter().map(String::as_str).collect();
             let proven = proven_senders(&auth, &envelope, from.as_deref());
             rule = policy
                 .allowed_sender(&proven)
-                .or_else(|| policy.blocked_sender(&claimed));
+                .or_else(|| policy.blocked_sender(&claimed_refs));
         }
         if rule.is_none() {
             let domains = Self::session_domains(client);
@@ -1444,6 +1445,8 @@ mod tests {
             b"From: <spammer@evil.com> (<innocent@safe.org>)\r\n\r\nhi\r\n".as_slice(),
             b"From: \"Trusted <innocent@safe.org>\" spammer@evil.com\r\n\r\nhi\r\n".as_slice(),
             b"From: <spammer(note)@evil.com>\r\n\r\nhi\r\n".as_slice(),
+            b"From: <spammer@evil.com> (unterminated\r\n\r\nhi\r\n".as_slice(),
+            b"From: \"unterminated bad@evil.com\r\n\r\nhi\r\n".as_slice(),
         ] {
             let checked = filter.check(&sender, header).await;
             assert_eq!(checked.verdict.action, Action::Reject);

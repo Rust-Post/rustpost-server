@@ -43,8 +43,8 @@ fn name_and_value(field: &[u8]) -> Option<(&[u8], &[u8])> {
 
 /// Strips RFC 5322 `(comment)` spans (omitting them cleanly even inside an
 /// address around `@`) and replaces `"quoted-string"` display phrases with
-/// a separating space, rejecting unterminated comments or quotes.
-fn strip_comments_and_quotes(value: &str) -> Option<String> {
+/// a separating space, also reporting whether all comments and quotes closed.
+fn strip_comments_and_quotes(value: &str) -> (String, bool) {
     let mut out = String::with_capacity(value.len());
     let mut chars = value.chars();
     let mut comment_depth = 0u32;
@@ -81,33 +81,79 @@ fn strip_comments_and_quotes(value: &str) -> Option<String> {
             _ => out.push(c),
         }
     }
-    (comment_depth == 0 && !in_quotes).then_some(out)
+    (out, comment_depth == 0 && !in_quotes)
 }
 
-/// The address in the first `From` field of a header block, lowercase:
-/// what is inside the last unquoted, un-commented `<>`, or else the bare
-/// value after stripping RFC 5322 comments and quoted display strings.
-pub(crate) fn from_address(block: &[u8]) -> Option<String> {
+fn first_unfolded_from(block: &[u8]) -> Option<String> {
     let value = fields(block).into_iter().find_map(|field| {
         name_and_value(field)
             .filter(|(name, _)| name.eq_ignore_ascii_case(b"From"))
             .map(|(_, value)| String::from_utf8_lossy(value).into_owned())
     })?;
-    let unfolded: String = value
-        .chars()
-        .filter(|c| !matches!(c, '\r' | '\n'))
-        .collect();
-    let cleaned = strip_comments_and_quotes(&unfolded)?;
-    let address = match (cleaned.rfind('<'), cleaned.rfind('>')) {
-        (Some(open), Some(close)) if open < close => &cleaned[open + 1..close],
-        _ => cleaned.as_str(),
-    };
-    let address = address.trim().to_ascii_lowercase();
+    Some(
+        value
+            .chars()
+            .filter(|c| !matches!(c, '\r' | '\n'))
+            .collect(),
+    )
+}
+
+fn normalize_plain_address(candidate: &str) -> Option<String> {
+    let address = candidate.trim().to_ascii_lowercase();
     let (local, domain) = address.rsplit_once('@')?;
     let plain = |part: &str| {
         !part.is_empty() && !part.contains(|c: char| c.is_whitespace() || "<>(),;:\"".contains(c))
     };
     (plain(local) && plain(domain)).then_some(address)
+}
+
+fn extract_from_cleaned(cleaned: &str) -> Option<String> {
+    let address = match (cleaned.rfind('<'), cleaned.rfind('>')) {
+        (Some(open), Some(close)) if open < close => &cleaned[open + 1..close],
+        _ => cleaned,
+    };
+    normalize_plain_address(address)
+}
+
+/// The address in the first `From` field of a header block, lowercase:
+/// what is inside the last unquoted, un-commented `<>`, or else the bare
+/// value after stripping RFC 5322 comments and quoted display strings.
+/// Returns `None` when comments or quotes are unterminated.
+pub(crate) fn from_address(block: &[u8]) -> Option<String> {
+    let unfolded = first_unfolded_from(block)?;
+    let (cleaned, valid) = strip_comments_and_quotes(&unfolded);
+    valid.then(|| extract_from_cleaned(&cleaned)).flatten()
+}
+
+/// All candidate addresses claimed by the first `From` field for blocklist
+/// matching. Valid syntax returns the single parsed address; malformed syntax
+/// with unterminated comments or quotes still surfaces claimed addresses so
+/// sender blocking cannot be bypassed.
+pub(crate) fn claimed_from_addresses(block: &[u8]) -> Vec<String> {
+    let Some(unfolded) = first_unfolded_from(block) else {
+        return Vec::new();
+    };
+    let (cleaned, valid) = strip_comments_and_quotes(&unfolded);
+    if valid {
+        return extract_from_cleaned(&cleaned).into_iter().collect();
+    }
+    let mut found = Vec::new();
+    let mut push_unique = |addr: String| {
+        if !found.contains(&addr) {
+            found.push(addr);
+        }
+    };
+    if let Some(addr) = extract_from_cleaned(&cleaned) {
+        push_unique(addr);
+    }
+    for source in [cleaned.as_str(), unfolded.as_str()] {
+        for token in source.split(|c: char| c.is_whitespace() || "<>(),;:\"".contains(c)) {
+            if let Some(addr) = normalize_plain_address(token) {
+                push_unique(addr);
+            }
+        }
+    }
+    found
 }
 
 pub(crate) fn has_field(block: &[u8], name: &str) -> bool {
@@ -471,5 +517,13 @@ mod tests {
         );
         assert_eq!(from_address(b"From: bad@evil.com (unterminated\r\n"), None);
         assert_eq!(from_address(b"From: \"unterminated bad@evil.com\r\n"), None);
+        assert_eq!(
+            claimed_from_addresses(b"From: <spammer@evil.com> (unterminated\r\n"),
+            vec!["spammer@evil.com".to_string()]
+        );
+        assert_eq!(
+            claimed_from_addresses(b"From: \"unterminated bad@evil.com\r\n"),
+            vec!["bad@evil.com".to_string()]
+        );
     }
 }
