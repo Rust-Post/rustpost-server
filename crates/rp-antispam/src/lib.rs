@@ -1443,6 +1443,7 @@ mod tests {
         for header in [
             b"From: <spammer@evil.com> (<innocent@safe.org>)\r\n\r\nhi\r\n".as_slice(),
             b"From: \"Trusted <innocent@safe.org>\" spammer@evil.com\r\n\r\nhi\r\n".as_slice(),
+            b"From: <spammer(note)@evil.com>\r\n\r\nhi\r\n".as_slice(),
         ] {
             let checked = filter.check(&sender, header).await;
             assert_eq!(checked.verdict.action, Action::Reject);

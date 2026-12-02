@@ -41,9 +41,12 @@ fn name_and_value(field: &[u8]) -> Option<(&[u8], &[u8])> {
     Some((field[..colon].trim_ascii_end(), &field[colon + 1..]))
 }
 
-fn strip_comments_and_quotes(value: &str) -> String {
+/// Strips RFC 5322 `(comment)` spans (omitting them cleanly even inside an
+/// address around `@`) and replaces `"quoted-string"` display phrases with
+/// a separating space, rejecting unterminated comments or quotes.
+fn strip_comments_and_quotes(value: &str) -> Option<String> {
     let mut out = String::with_capacity(value.len());
-    let mut chars = value.chars().peekable();
+    let mut chars = value.chars();
     let mut comment_depth = 0u32;
     let mut in_quotes = false;
 
@@ -56,9 +59,6 @@ fn strip_comments_and_quotes(value: &str) -> String {
                 '(' => comment_depth += 1,
                 ')' => comment_depth -= 1,
                 _ => {}
-            }
-            if comment_depth == 0 {
-                out.push(' ');
             }
             continue;
         }
@@ -81,7 +81,7 @@ fn strip_comments_and_quotes(value: &str) -> String {
             _ => out.push(c),
         }
     }
-    out
+    (comment_depth == 0 && !in_quotes).then_some(out)
 }
 
 /// The address in the first `From` field of a header block, lowercase:
@@ -97,7 +97,7 @@ pub(crate) fn from_address(block: &[u8]) -> Option<String> {
         .chars()
         .filter(|c| !matches!(c, '\r' | '\n'))
         .collect();
-    let cleaned = strip_comments_and_quotes(&unfolded);
+    let cleaned = strip_comments_and_quotes(&unfolded)?;
     let address = match (cleaned.rfind('<'), cleaned.rfind('>')) {
         (Some(open), Some(close)) if open < close => &cleaned[open + 1..close],
         _ => cleaned.as_str(),
@@ -461,5 +461,15 @@ mod tests {
             from_address(b"From: spammer@evil.com (see (nested <innocent@other.org>))\r\n"),
             Some("spammer@evil.com".into())
         );
+        assert_eq!(
+            from_address(b"From: <spammer(note)@evil.com>\r\n"),
+            Some("spammer@evil.com".into())
+        );
+        assert_eq!(
+            from_address(b"From: spammer@(note)evil.com\r\n"),
+            Some("spammer@evil.com".into())
+        );
+        assert_eq!(from_address(b"From: bad@evil.com (unterminated\r\n"), None);
+        assert_eq!(from_address(b"From: \"unterminated bad@evil.com\r\n"), None);
     }
 }
