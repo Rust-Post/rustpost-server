@@ -35,26 +35,21 @@ fn captured() -> &'static Mutex<Vec<u8>> {
 }
 
 /// A value generated for this test run, so no password or key is written
-/// in the source; `label` keeps failures readable.
-fn generated(label: &str) -> String {
-    format!("{label}-{}", rp_core::AccountId::generate())
+/// in the source.
+fn generated() -> String {
+    rp_core::AccountId::generate().to_string()
 }
 
 /// The administrator's password most tests use: long enough to pass.
 fn test_password() -> &'static str {
     static PASSWORD: OnceLock<String> = OnceLock::new();
-    PASSWORD.get_or_init(|| generated("admin"))
+    PASSWORD.get_or_init(generated)
 }
 
 /// The database URL of `answers`, with a generated password in it.
 fn db_url() -> &'static str {
     static URL: OnceLock<String> = OnceLock::new();
-    URL.get_or_init(|| {
-        format!(
-            "postgres://rustpost:{}@db.example/rustpost",
-            generated("db")
-        )
-    })
+    URL.get_or_init(|| format!("postgres://rustpost:{}@db.example/rustpost", generated()))
 }
 
 fn answers(storage: StorageAnswer, password: &str) -> Answers {
@@ -89,8 +84,8 @@ fn passwords_stay_out_of_debug_output() {
         "postgres://u:<redacted>@h:5432/db?sslmode=require"
     );
     assert_eq!(redact_url("postgres://u@h/db"), "postgres://u@h/db");
-    let s3_secret = generated("s3");
-    let admin_password = generated("admin");
+    let s3_secret = generated();
+    let admin_password = generated();
     let mut a = answers(
         StorageAnswer::S3 {
             bucket: "b".into(),
