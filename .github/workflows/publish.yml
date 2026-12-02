@@ -74,9 +74,9 @@ jobs:
           # multi-platform image as well.
           build-args: WEB_IMAGE=${{ vars.ECR_PUBLIC_REGISTRY }}/rustpost-web:edge
           labels: ${{ steps.meta.outputs.labels }}
-          outputs: |
-            type=image,name=${{ vars.ECR_PUBLIC_REGISTRY }}/rustpost-server,push-by-digest=true,name-canonical=true,push=true
-            type=image,name=ghcr.io/${{ env.GHCR_OWNER }}/rustpost-server,push-by-digest=true,name-canonical=true,push=true
+          # One image exporter for both registries (two exporters pushed to
+          # only one of them).
+          outputs: type=image,"name=${{ vars.ECR_PUBLIC_REGISTRY }}/rustpost-server,ghcr.io/${{ env.GHCR_OWNER }}/rustpost-server",push-by-digest=true,name-canonical=true,push=true
           sbom: true
           provenance: mode=max
           cache-from: type=gha,scope=${{ matrix.arch }}
