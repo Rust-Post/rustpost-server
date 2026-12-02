@@ -1427,4 +1427,26 @@ mod tests {
         );
         assert_eq!(checked.message, MESSAGE);
     }
+
+    #[tokio::test]
+    async fn from_comments_or_quotes_cannot_bypass_blocked_sender() {
+        let policy = Policy {
+            senders: vec![SenderRule {
+                matcher: Matcher::Domain("evil.com".into()),
+                action: Action::Reject,
+            }],
+            ..Policy::default()
+        };
+        let filter = with_policy(StaticDns::new(), policy);
+        let sender = client("192.0.2.10", "mta.sender.test");
+
+        for header in [
+            b"From: <spammer@evil.com> (<innocent@safe.org>)\r\n\r\nhi\r\n".as_slice(),
+            b"From: \"Trusted <innocent@safe.org>\" spammer@evil.com\r\n\r\nhi\r\n".as_slice(),
+        ] {
+            let checked = filter.check(&sender, header).await;
+            assert_eq!(checked.verdict.action, Action::Reject);
+            assert_eq!(checked.verdict.reason, Some(Reason::Blocked));
+        }
+    }
 }

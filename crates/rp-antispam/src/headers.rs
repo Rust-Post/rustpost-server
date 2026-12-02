@@ -41,9 +41,52 @@ fn name_and_value(field: &[u8]) -> Option<(&[u8], &[u8])> {
     Some((field[..colon].trim_ascii_end(), &field[colon + 1..]))
 }
 
+fn strip_comments_and_quotes(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars().peekable();
+    let mut comment_depth = 0u32;
+    let mut in_quotes = false;
+
+    while let Some(c) = chars.next() {
+        if comment_depth > 0 {
+            match c {
+                '\\' => {
+                    chars.next();
+                }
+                '(' => comment_depth += 1,
+                ')' => comment_depth -= 1,
+                _ => {}
+            }
+            if comment_depth == 0 {
+                out.push(' ');
+            }
+            continue;
+        }
+        if in_quotes {
+            match c {
+                '\\' => {
+                    chars.next();
+                }
+                '"' => {
+                    in_quotes = false;
+                    out.push(' ');
+                }
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            '(' => comment_depth = 1,
+            '"' => in_quotes = true,
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 /// The address in the first `From` field of a header block, lowercase:
-/// what is inside the last `<>`, or else the bare value. Good enough to
-/// compare with an administrator's list; DMARC parses it properly.
+/// what is inside the last unquoted, un-commented `<>`, or else the bare
+/// value after stripping RFC 5322 comments and quoted display strings.
 pub(crate) fn from_address(block: &[u8]) -> Option<String> {
     let value = fields(block).into_iter().find_map(|field| {
         name_and_value(field)
@@ -54,9 +97,10 @@ pub(crate) fn from_address(block: &[u8]) -> Option<String> {
         .chars()
         .filter(|c| !matches!(c, '\r' | '\n'))
         .collect();
-    let address = match (unfolded.rfind('<'), unfolded.rfind('>')) {
-        (Some(open), Some(close)) if open < close => &unfolded[open + 1..close],
-        _ => unfolded.as_str(),
+    let cleaned = strip_comments_and_quotes(&unfolded);
+    let address = match (cleaned.rfind('<'), cleaned.rfind('>')) {
+        (Some(open), Some(close)) if open < close => &cleaned[open + 1..close],
+        _ => cleaned.as_str(),
     };
     let address = address.trim().to_ascii_lowercase();
     let (local, domain) = address.rsplit_once('@')?;
@@ -396,6 +440,26 @@ mod tests {
             spam_status(&junk, 5.0),
             "X-Spam-Status: Yes, score=5.0 required=5.0 \
              tests=DMARC_FAIL,NO_DKIM,MISSING_DATE reason=dmarc-quarantine\r\n"
+        );
+    }
+
+    #[test]
+    fn from_address_ignores_comments_and_quoted_display_names() {
+        assert_eq!(
+            from_address(b"From: \"Bob <fake@safe.org>\" <Real@Example.ORG>\r\n"),
+            Some("real@example.org".into())
+        );
+        assert_eq!(
+            from_address(b"From: \"Escaped \\\" <fake@safe.org>\" spammer@evil.com\r\n"),
+            Some("spammer@evil.com".into())
+        );
+        assert_eq!(
+            from_address(b"From: <spammer@evil.com> (<innocent@other.org>)\r\n"),
+            Some("spammer@evil.com".into())
+        );
+        assert_eq!(
+            from_address(b"From: spammer@evil.com (see (nested <innocent@other.org>))\r\n"),
+            Some("spammer@evil.com".into())
         );
     }
 }
