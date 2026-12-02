@@ -14,6 +14,7 @@ use super::{
 use anyhow::Context;
 use axum::Router;
 use axum::body::Bytes;
+use axum::extract::DefaultBodyLimit;
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
@@ -362,6 +363,9 @@ async fn finish(State(wizard): State<Arc<Wizard>>, body: Bytes) -> Result<Respon
     Ok(json(&done))
 }
 
+/// The largest request body a setup step accepts.
+pub(crate) const MAX_BODY: usize = 64 * 1024;
+
 /// Everything setup mode answers.
 pub(crate) fn router(wizard: Arc<Wizard>, admin_root: Option<&Path>) -> anyhow::Result<Router> {
     let api = Router::new()
@@ -372,6 +376,9 @@ pub(crate) fn router(wizard: Arc<Wizard>, admin_root: Option<&Path>) -> anyhow::
         .route("/tls", post(tls))
         .route("/admin", post(admin))
         .route("/finish", post(finish))
+        // The answers are a few short strings; anything bigger is refused
+        // (413) before it is read, instead of axum's 2 MiB default.
+        .layer(DefaultBodyLimit::max(MAX_BODY))
         .layer(middleware::from_fn_with_state(wizard.clone(), guard))
         .with_state(wizard);
     let to_wizard = || async { Redirect::to("/admin/setup") };

@@ -34,10 +34,33 @@ fn captured() -> &'static Mutex<Vec<u8>> {
     })
 }
 
+/// A value generated for this test run, so no password or key is written
+/// in the source; `label` keeps failures readable.
+fn generated(label: &str) -> String {
+    format!("{label}-{}", rp_core::AccountId::generate())
+}
+
+/// The administrator's password most tests use: long enough to pass.
+fn test_password() -> &'static str {
+    static PASSWORD: OnceLock<String> = OnceLock::new();
+    PASSWORD.get_or_init(|| generated("admin"))
+}
+
+/// The database URL of `answers`, with a generated password in it.
+fn db_url() -> &'static str {
+    static URL: OnceLock<String> = OnceLock::new();
+    URL.get_or_init(|| {
+        format!(
+            "postgres://rustpost:{}@db.example/rustpost",
+            generated("db")
+        )
+    })
+}
+
 fn answers(storage: StorageAnswer, password: &str) -> Answers {
     Answers {
         database: DatabaseAnswer {
-            url: "postgres://rustpost:db-secret-pw@db.example/rustpost".into(),
+            url: db_url().into(),
         },
         server: ServerAnswer {
             hostname: "Mail.Example.org.".into(),
@@ -66,6 +89,8 @@ fn passwords_stay_out_of_debug_output() {
         "postgres://u:<redacted>@h:5432/db?sslmode=require"
     );
     assert_eq!(redact_url("postgres://u@h/db"), "postgres://u@h/db");
+    let s3_secret = generated("s3");
+    let admin_password = generated("admin");
     let mut a = answers(
         StorageAnswer::S3 {
             bucket: "b".into(),
@@ -74,15 +99,25 @@ fn passwords_stay_out_of_debug_output() {
             prefix: None,
             force_path_style: None,
             access_key_id: Some("AK".into()),
-            secret_access_key: Some(Secret::new("s3-secret-value")),
+            secret_access_key: Some(Secret::new(&s3_secret)),
             secret_access_key_file: None,
         },
-        "admin-secret-pw",
+        &admin_password,
     );
     a.tls = TlsAnswer::SelfSigned;
     let text = format!("{a:?} {:?}", plan(&a).unwrap());
-    for secret in ["db-secret-pw", "s3-secret-value", "admin-secret-pw"] {
-        assert!(!text.contains(secret), "{secret} in {text}");
+    let db_password = db_url()
+        .strip_prefix("postgres://rustpost:")
+        .and_then(|rest| rest.split_once('@'))
+        .map(|(password, _)| password)
+        .unwrap();
+    // The failure message names the secret's kind, never the text holding it.
+    for (kind, secret) in [
+        ("database password", db_password),
+        ("S3 secret", s3_secret.as_str()),
+        ("administrator password", admin_password.as_str()),
+    ] {
+        assert!(!text.contains(secret), "the {kind} is in the Debug output");
     }
     assert_eq!(
         redact("failed for p4ssw0rd!", &["p4ssw0rd!", ""]),
@@ -93,7 +128,7 @@ fn passwords_stay_out_of_debug_output() {
 #[test]
 fn answers_are_validated_together() {
     let dir = tempfile::tempdir().unwrap();
-    let plan = plan(&answers(fs_storage(dir.path()), "long enough password")).unwrap();
+    let plan = plan(&answers(fs_storage(dir.path()), test_password())).unwrap();
     assert_eq!(plan.hostname, "mail.example.org");
     assert_eq!(plan.admin_email, "admin@example.org");
     assert_eq!(plan.admin_name, "admin@example.org");
@@ -102,7 +137,7 @@ fn answers_are_validated_together() {
         StorageAnswer::Fs {
             path: "relative/blobs".into(),
         },
-        "short",
+        &test_password()[..5],
     );
     bad.server.hostname = "not a host".into();
     bad.admin.email = "admin@elsewhere.org".into();
@@ -126,7 +161,7 @@ fn answers_are_validated_together() {
     ] {
         assert!(fields.contains(&expected), "{expected:?} in {fields:?}");
     }
-    let mut url = answers(fs_storage(dir.path()), "long enough password");
+    let mut url = answers(fs_storage(dir.path()), test_password());
     url.database.url = "mysql://x".into();
     assert_eq!(super::plan(&url).unwrap_err().errors[0].code, "url.invalid");
     // An S3 mistake is explained, not just flagged.
@@ -141,7 +176,7 @@ fn answers_are_validated_together() {
             secret_access_key: None,
             secret_access_key_file: None,
         },
-        "long enough password",
+        test_password(),
     );
     let failure = super::plan(&s3).unwrap_err();
     assert_eq!(failure.code, "storage.invalid");
@@ -165,7 +200,7 @@ fn the_config_file_parses_back_in_both_layouts() {
                 secret_access_key_file: Some("/etc/rustpost/s3-secret".into()),
             },
         ] {
-            let plan = plan(&answers(storage, "long enough password")).unwrap();
+            let plan = plan(&answers(storage, test_password())).unwrap();
             let target = Target::new(dir.path().join("rustpost.toml"), layout, None);
             let text = render_config(
                 &plan,
@@ -176,10 +211,7 @@ fn the_config_file_parses_back_in_both_layouts() {
             );
             let config: crate::config::Config = toml::from_str(&text).unwrap();
             assert_eq!(config.hostname, "mail.example.org");
-            assert_eq!(
-                config.store.url,
-                "postgres://rustpost:db-secret-pw@db.example/rustpost"
-            );
+            assert_eq!(config.store.url, db_url());
             assert_eq!(config.smtp.listen, layout.listeners().smtp);
             assert_eq!(config.http.unwrap().listen, layout.listeners().http);
             assert_eq!(config.blobs.selected().unwrap(), plan.storage);
@@ -318,6 +350,23 @@ async fn call(
         headers,
         body,
     }
+}
+
+#[tokio::test]
+async fn an_oversized_body_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = web::router(wizard(dir.path().join("rustpost.toml")), None).unwrap();
+    let big = serde_json::json!({"hostname": "x".repeat(web::MAX_BODY), "domain": "example.org"});
+    let answer = call(
+        &router,
+        "POST",
+        "/api/setup/server",
+        Some(TOKEN),
+        "192.0.2.1",
+        Some(big),
+    )
+    .await;
+    assert_eq!(answer.status, StatusCode::PAYLOAD_TOO_LARGE);
 }
 
 #[tokio::test]
@@ -589,10 +638,7 @@ async fn finishing_writes_everything_and_logs_no_secret() {
 async fn a_retry_reuses_only_its_own_administrator() {
     let dir = tempfile::tempdir().unwrap();
     let (_store, url) = rp_store_postgres::testing::store_and_url().await;
-    let mut a = answers(
-        fs_storage(&dir.path().join("blobs")),
-        "long enough password",
-    );
+    let mut a = answers(fs_storage(&dir.path().join("blobs")), test_password());
     a.database.url = url;
     let plan = plan(&a).unwrap();
 

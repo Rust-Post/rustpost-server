@@ -252,10 +252,12 @@ mod tests {
         };
         let (name, args) = summary(&append);
         assert_eq!(name, "APPEND");
-        assert!(args.contains("{31 bytes}"), "{args}");
+        // The messages do not print `args`: if the test fails, it is
+        // because the summary holds message text, which a log must not.
+        assert!(args.contains("{31 bytes}"), "the summary lacks the size");
         assert!(
             !args.contains("secret") && !args.contains("private"),
-            "{args}"
+            "the summary holds message text"
         );
     }
 
