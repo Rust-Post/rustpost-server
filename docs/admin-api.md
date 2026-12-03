@@ -379,8 +379,13 @@ parallel with a 5 s limit each.
   and the score. A blocked one is refused at RCPT (554) or, with
   `action: "junk"`, its mail goes to Junk.
 - `address` and `domain` entries compare with the envelope sender and with
-  the address in the `From` header; a `domain` entry also covers its
-  subdomains.
+  the addresses in the `From` header, read as a mail client shows them (a
+  comment or a quoted display name is not an address); a `domain` entry also
+  covers its subdomains. A block entry compares with every address of the
+  header; where a `From` field is not a well-formed address list, also with
+  the addresses found in it as plain text. An allow entry compares with the
+  `From` address only when the message has one `From` field naming one
+  address.
 - **An allow entry for an address or a domain only applies when the message
   proves it comes from that domain**: SPF passes and the envelope sender is
   in it, or a DKIM signature verifies whose domain is the `From` address's
@@ -392,7 +397,8 @@ parallel with a 5 s limit each.
   DMARC are still verified and recorded in `Authentication-Results`, and
   `X-Spam-Status` says `allow=<kind>`.
 - Block entries need no proof. `action` defaults to `reject` (550 after
-  DATA for `address` and `domain`).
+  DATA for `address` and `domain`). When several block entries cover the
+  addresses of a message, one with `reject` decides.
 - Order: allowed IP, blocked IP, allowed sender, blocked sender, then the
   filter. The first that matches decides.
 - The same `kind` and `value` cannot be in both lists or twice in one

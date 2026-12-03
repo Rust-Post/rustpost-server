@@ -451,12 +451,17 @@ impl Policy {
     }
 
     /// The block entry that covers one of `claimed`, the addresses the
-    /// message says it is from.
+    /// message says it is from: one that rejects before one that sends to
+    /// Junk, so that claiming more addresses never softens the outcome.
     pub fn blocked_sender(&self, claimed: &[&str]) -> Option<RuleMatch> {
-        self.senders
-            .iter()
-            .filter(|rule| !rule.allows())
-            .find(|rule| claimed.iter().any(|a| rule.matcher.covers_address(a)))
+        let matching = || {
+            self.senders.iter().filter(|rule| {
+                !rule.allows() && claimed.iter().any(|a| rule.matcher.covers_address(a))
+            })
+        };
+        matching()
+            .find(|rule| rule.action == Action::Reject)
+            .or_else(|| matching().next())
             .map(SenderRule::matched)
     }
 }

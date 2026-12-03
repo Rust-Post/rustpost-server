@@ -1457,10 +1457,31 @@ mod tests {
             assert_eq!(checked.verdict.action, Action::Reject, "{from}");
             assert_eq!(checked.verdict.reason, Some(Reason::Blocked), "{from}");
         }
+        // The entry that rejects decides, wherever it is in the list and
+        // whichever address it covers.
+        let policy = Policy {
+            senders: vec![
+                sender(Matcher::Domain("sender.test".into()), Action::Junk),
+                sender(Matcher::Domain("evil.test".into()), Action::Reject),
+            ],
+            ..Policy::default()
+        };
+        let mixed = with_policy(zone(), policy);
+        for from in [
+            "eva@sender.test, eve@evil.test",
+            "<eve@evil.test> <eva@sender.test>",
+        ] {
+            let raw = format!("From: {from}\r\nSubject: Hi\r\n\r\nBody\r\n");
+            let checked = mixed.check(&other, raw.as_bytes()).await;
+            assert_eq!(checked.verdict.action, Action::Reject, "{from}");
+        }
+        let checked = mixed.check(&other, MESSAGE).await;
+        assert_eq!(checked.verdict.action, Action::Junk);
         // What a comment or a display name mentions is not a claim.
         for from in [
             "Eva <eva@sender.test> (not eve@evil.test)",
             "\"eve@evil.test\" <eva@sender.test>",
+            "Eva <eva@sender.test> (not eve@evil.test)\r\nFrom: ana@sender.test",
         ] {
             let raw = format!("From: {from}\r\nSubject: Hi\r\n\r\nBody\r\n");
             let checked = filter.check(&other, raw.as_bytes()).await;
