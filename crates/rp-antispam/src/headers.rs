@@ -41,29 +41,76 @@ fn name_and_value(field: &[u8]) -> Option<(&[u8], &[u8])> {
     Some((field[..colon].trim_ascii_end(), &field[colon + 1..]))
 }
 
-/// The address in the first `From` field of a header block, lowercase:
-/// what is inside the last `<>`, or else the bare value. Good enough to
-/// compare with an administrator's list; DMARC parses it properly.
-pub(crate) fn from_address(block: &[u8]) -> Option<String> {
-    let value = fields(block).into_iter().find_map(|field| {
-        name_and_value(field)
-            .filter(|(name, _)| name.eq_ignore_ascii_case(b"From"))
-            .map(|(_, value)| String::from_utf8_lossy(value).into_owned())
-    })?;
-    let unfolded: String = value
-        .chars()
-        .filter(|c| !matches!(c, '\r' | '\n'))
-        .collect();
-    let address = match (unfolded.rfind('<'), unfolded.rfind('>')) {
-        (Some(open), Some(close)) if open < close => &unfolded[open + 1..close],
-        _ => unfolded.as_str(),
-    };
-    let address = address.trim().to_ascii_lowercase();
+/// Who the `From` fields of a header block say the message is from.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Authors {
+    /// The addresses `rp-mime` reads in the fields, as an administrator's
+    /// list holds them: lowercase, the domain without its final dot. These
+    /// are the ones a mail client shows, so a comment or a quoted display
+    /// name can neither hide one nor stand in for it.
+    pub read: Vec<String>,
+    /// Addresses found as bare text in fields that are not a well-formed
+    /// address list, where clients disagree on the author. A guess: good
+    /// for refusing a sender, never for trusting one.
+    pub loose: Vec<String>,
+}
+
+impl Authors {
+    /// The author, when the fields name exactly one and nothing else.
+    pub(crate) fn only(&self) -> Option<&str> {
+        match (self.read.as_slice(), self.loose.is_empty()) {
+            ([only], true) => Some(only),
+            _ => None,
+        }
+    }
+
+    /// Every address the fields may be claiming.
+    pub(crate) fn claimed(&self) -> impl Iterator<Item = &str> {
+        self.read.iter().chain(&self.loose).map(String::as_str)
+    }
+}
+
+/// `text` as a list entry, when it is one plain address.
+fn plain_address(text: &str) -> Option<String> {
+    let address = text.trim().trim_end_matches('.').to_ascii_lowercase();
     let (local, domain) = address.rsplit_once('@')?;
     let plain = |part: &str| {
-        !part.is_empty() && !part.contains(|c: char| c.is_whitespace() || "<>(),;:\"".contains(c))
+        !part.is_empty() && !part.contains(|c: char| c.is_whitespace() || SPECIALS.contains(c))
     };
     (plain(local) && plain(domain)).then_some(address)
+}
+
+/// What cannot be part of a plain address.
+const SPECIALS: &str = "<>(),;:\"@\\";
+
+/// Reads the `From` fields of a header block.
+pub(crate) fn authors(block: &[u8]) -> Authors {
+    let mut authors = Authors::default();
+    let mut odd = false;
+    for mailbox in rp_mime::header_addresses(block, "From") {
+        match mailbox.address.as_deref().map(plain_address) {
+            Some(Some(address)) => authors.read.push(address),
+            Some(None) => odd = true,
+            None => {}
+        }
+    }
+    if odd || authors.read.is_empty() {
+        for field in fields(block) {
+            let Some((_, value)) =
+                name_and_value(field).filter(|(name, _)| name.eq_ignore_ascii_case(b"From"))
+            else {
+                continue;
+            };
+            // A quoted local part counts with its quotes off.
+            let value = String::from_utf8_lossy(value).replace('"', "");
+            authors.loose.extend(
+                value
+                    .split(|c: char| c.is_whitespace() || (c != '@' && SPECIALS.contains(c)))
+                    .filter_map(plain_address),
+            );
+        }
+    }
+    authors
 }
 
 pub(crate) fn has_field(block: &[u8], name: &str) -> bool {
@@ -397,5 +444,87 @@ mod tests {
             "X-Spam-Status: Yes, score=5.0 required=5.0 \
              tests=DMARC_FAIL,NO_DKIM,MISSING_DATE reason=dmarc-quarantine\r\n"
         );
+    }
+
+    fn read(field: &str) -> Authors {
+        authors(format!("{field}\r\nSubject: x\r\n").as_bytes())
+    }
+
+    #[test]
+    fn authors_are_the_addresses_a_client_shows() {
+        for (field, address) in [
+            ("From: Ana <Ana@Example.ORG>", "ana@example.org"),
+            ("From: ana@example.org", "ana@example.org"),
+            ("From: <ana@example.org.>", "ana@example.org"),
+            // Not what a comment or a quoted display name says.
+            ("From: <eve@evil.test> (<ana@example.org>)", "eve@evil.test"),
+            (
+                "From: eve@evil.test (see (nested <ana@example.org>))",
+                "eve@evil.test",
+            ),
+            (
+                "From: \"Trusted <ana@example.org>\" eve@evil.test",
+                "eve@evil.test",
+            ),
+            (
+                "From: \"Escaped \\\" <ana@example.org>\" <eve@evil.test>",
+                "eve@evil.test",
+            ),
+            (
+                "From: =?utf-8?q?ana@example.org?= <eve@evil.test>",
+                "eve@evil.test",
+            ),
+            ("From: <eve(note)@evil.test>", "eve@evil.test"),
+            (
+                "From: <eve@evil.test>\r\n (ana@example.org)",
+                "eve@evil.test",
+            ),
+            ("From: <eve@evil.test> (unterminated", "eve@evil.test"),
+        ] {
+            let found = read(field);
+            assert_eq!(found.read, [address], "{field}");
+            assert!(found.loose.is_empty(), "{field}");
+            assert_eq!(found.only(), Some(address), "{field}");
+        }
+    }
+
+    #[test]
+    fn several_authors_are_all_claimed_and_none_is_the_only_one() {
+        for field in [
+            "From: ana@example.org, Eve <eve@evil.test>",
+            "From: team: ana@example.org, eve@evil.test;",
+            "From: ana@example.org\r\nFrom: eve@evil.test",
+        ] {
+            let found = read(field);
+            assert_eq!(found.read, ["ana@example.org", "eve@evil.test"], "{field}");
+            assert_eq!(found.only(), None, "{field}");
+        }
+    }
+
+    #[test]
+    fn a_broken_from_field_has_no_author_but_still_claims_its_addresses() {
+        for (field, loose) in [
+            (
+                "From: <eve@evil.test> <ana@example.org>",
+                &["eve@evil.test", "ana@example.org"][..],
+            ),
+            (
+                "From: eve@evil.test (a) <ana@example.org>",
+                &["eve@evil.test", "ana@example.org"],
+            ),
+            ("From: eve@evil.test <>", &["eve@evil.test"]),
+            ("From: eve@evil.test>", &["eve@evil.test"]),
+            ("From: \"unterminated eve@evil.test", &["eve@evil.test"]),
+            ("From: \"eve\"@evil.test", &["eve@evil.test"]),
+            ("From: <@route.test:eve@evil.test>", &["eve@evil.test"]),
+            ("From: eve", &[]),
+            ("From:", &[]),
+        ] {
+            let found = read(field);
+            assert!(found.read.is_empty(), "{field}: {found:?}");
+            assert_eq!(found.loose, loose, "{field}");
+            assert_eq!(found.only(), None, "{field}");
+        }
+        assert_eq!(authors(b"Subject: x\r\n"), Authors::default());
     }
 }

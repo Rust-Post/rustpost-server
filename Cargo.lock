@@ -3254,6 +3254,7 @@ name = "rp-antispam"
 version = "0.1.0"
 dependencies = [
  "rp-mailauth",
+ "rp-mime",
  "tokio",
  "tracing",
 ]

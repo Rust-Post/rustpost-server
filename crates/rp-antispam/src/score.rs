@@ -181,6 +181,7 @@ pub struct Facts {
     pub helo: Helo,
     pub has_date: bool,
     pub has_message_id: bool,
+    /// Whether a `From` field names an author that can be read.
     pub has_from: bool,
 }
 

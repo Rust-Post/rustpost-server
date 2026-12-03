@@ -551,19 +551,21 @@ impl Filter {
 
         let (block, _) = headers::split(raw);
         let envelope = client.mail_from.to_ascii_lowercase();
-        let from = headers::from_address(block);
+        let from = headers::authors(block);
         let mut rule = client.screening.and_then(|found| found.rule.clone());
         let mut listings = client
             .screening
             .map(|found| found.listings.clone())
             .unwrap_or_default();
         if rule.is_none() {
-            let claimed: Vec<&str> = [Some(envelope.as_str()), from.as_deref()]
-                .into_iter()
-                .flatten()
+            // A block entry applies to every address the message may be
+            // claiming; an allow entry only to its one certain author.
+            let claimed: Vec<&str> = std::iter::once(envelope.as_str())
+                .chain(from.claimed())
                 .filter(|address| !address.is_empty())
                 .collect();
-            let proven = proven_senders(&auth, &envelope, from.as_deref());
+            let author = from.only();
+            let proven = proven_senders(&auth, &envelope, author);
             rule = policy
                 .allowed_sender(&proven)
                 .or_else(|| policy.blocked_sender(&claimed));
@@ -579,7 +581,7 @@ impl Filter {
             helo,
             has_date: headers::has_field(block, "Date"),
             has_message_id: headers::has_field(block, "Message-ID"),
-            has_from: headers::has_field(block, "From"),
+            has_from: !from.read.is_empty(),
         };
         let verdict = decide(&policy.scoring, facts);
 
@@ -1426,5 +1428,63 @@ mod tests {
                 .contains("tests=NO_DKIM,DNSBL_LISTED reason=dnsbl")
         );
         assert_eq!(checked.message, MESSAGE);
+    }
+
+    #[tokio::test]
+    async fn a_from_field_cannot_hide_a_blocked_sender() {
+        let policy = Policy {
+            senders: vec![sender(Matcher::Domain("evil.test".into()), Action::Reject)],
+            ..Policy::default()
+        };
+        let filter = with_policy(zone(), policy);
+        let mut other = client("192.0.2.10", "mta.sender.test");
+        other.mail_from = "bounce@elsewhere.test";
+        for from in [
+            "<eve@evil.test> (<eva@sender.test>)",
+            "\"Trusted <eva@sender.test>\" eve@evil.test",
+            "<eve(note)@evil.test>",
+            "<eve@evil.test> (unterminated",
+            "eva@sender.test, eve@evil.test",
+            "<eve@evil.test> <eva@sender.test>",
+            "\"unterminated eve@evil.test",
+            "\"eve\"@evil.test",
+            "eve@evil.test <>",
+            "<eve@EVIL.test.>",
+        ] {
+            let raw = format!("From: {from}\r\nSubject: Hi\r\n\r\nBody\r\n");
+            let checked = filter.check(&other, raw.as_bytes()).await;
+            assert_eq!(checked.verdict.action, Action::Reject, "{from}");
+            assert_eq!(checked.verdict.reason, Some(Reason::Blocked), "{from}");
+        }
+        // What a comment or a display name mentions is not a claim.
+        for from in [
+            "Eva <eva@sender.test> (not eve@evil.test)",
+            "\"eve@evil.test\" <eva@sender.test>",
+        ] {
+            let raw = format!("From: {from}\r\nSubject: Hi\r\n\r\nBody\r\n");
+            let checked = filter.check(&other, raw.as_bytes()).await;
+            assert_eq!(checked.verdict.sender_rule, None, "{from}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_from_field_without_a_readable_author_counts_as_missing() {
+        let filter = filter(zone());
+        let sender = client("192.0.2.10", "mta.sender.test");
+        for (from, missing) in [
+            ("Eva <eva@sender.test>", false),
+            ("eva@sender.test, ana@sender.test", false),
+            ("<eva@sender.test> <ana@sender.test>", true),
+            ("Eva", true),
+        ] {
+            let raw = format!("From: {from}\r\nSubject: Hi\r\n\r\nBody\r\n");
+            let checked = filter.check(&sender, raw.as_bytes()).await;
+            assert_eq!(
+                checked.headers.contains("MISSING_FROM"),
+                missing,
+                "{from}: {}",
+                checked.headers
+            );
+        }
     }
 }
