@@ -1450,6 +1450,7 @@ mod tests {
             "\"eve\"@evil.test",
             "eve@evil.test <>",
             "<eve@EVIL.test.>",
+            "eve@evil.test <>\r\nFrom: eva@sender.test",
         ] {
             let raw = format!("From: {from}\r\nSubject: Hi\r\n\r\nBody\r\n");
             let checked = filter.check(&other, raw.as_bytes()).await;
