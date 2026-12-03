@@ -49,17 +49,20 @@ pub(crate) struct Authors {
     /// are the ones a mail client shows, so a comment or a quoted display
     /// name can neither hide one nor stand in for it.
     pub read: Vec<String>,
-    /// Addresses found as bare text when the fields are not one well-formed
-    /// address list, where clients disagree on the author; some may repeat
-    /// `read`. A guess: good for refusing a sender, never for trusting one.
+    /// Addresses found as bare text in the fields that are not a
+    /// well-formed address list, where clients disagree on the author. A
+    /// guess: good for refusing a sender, never for trusting one.
     pub loose: Vec<String>,
+    /// How many `From` fields there are, empty ones too. A message has one
+    /// (RFC 5322, section 3.6).
+    pub fields: usize,
 }
 
 impl Authors {
-    /// The author, when the fields name exactly one and nothing else.
+    /// The author, when one field names exactly one and nothing else.
     pub(crate) fn only(&self) -> Option<&str> {
-        match (self.read.as_slice(), self.loose.is_empty()) {
-            ([only], true) => Some(only),
+        match self.read.as_slice() {
+            [only] if self.fields == 1 && self.loose.is_empty() => Some(only),
             _ => None,
         }
     }
@@ -83,27 +86,27 @@ fn plain_address(text: &str) -> Option<String> {
 /// What cannot be part of a plain address.
 const SPECIALS: &str = "<>(),;:\"@\\";
 
-/// Reads the `From` fields of a header block.
+/// Reads the `From` fields of a header block, each on its own: one that
+/// cannot be read does not hide behind another that can.
 pub(crate) fn authors(block: &[u8]) -> Authors {
     let mut authors = Authors::default();
-    let mut odd = false;
-    for mailbox in rp_mime::header_addresses(block, "From") {
-        match mailbox.address.as_deref().map(plain_address) {
-            Some(Some(address)) => authors.read.push(address),
-            Some(None) => odd = true,
-            None => {}
+    for field in fields(block) {
+        let Some((_, value)) =
+            name_and_value(field).filter(|(name, _)| name.eq_ignore_ascii_case(b"From"))
+        else {
+            continue;
+        };
+        authors.fields += 1;
+        let before = authors.read.len();
+        let mut odd = false;
+        for mailbox in rp_mime::header_addresses(field, "From") {
+            match mailbox.address.as_deref().map(plain_address) {
+                Some(Some(address)) => authors.read.push(address),
+                Some(None) => odd = true,
+                None => {}
+            }
         }
-    }
-    let values: Vec<&[u8]> = fields(block)
-        .into_iter()
-        .filter_map(name_and_value)
-        .filter(|(name, _)| name.eq_ignore_ascii_case(b"From"))
-        .map(|(_, value)| value)
-        .collect();
-    // A message has one From field (RFC 5322, section 3.6): with more,
-    // the parser does not say which of them it could not read.
-    if odd || authors.read.is_empty() || values.len() > 1 {
-        for value in values {
+        if odd || authors.read.len() == before {
             // A quoted local part counts with its quotes off.
             let value = String::from_utf8_lossy(value).replace('"', "");
             authors.loose.extend(
@@ -449,7 +452,7 @@ mod tests {
         );
     }
 
-    fn read(field: &str) -> Authors {
+    fn read_from(field: &str) -> Authors {
         authors(format!("{field}\r\nSubject: x\r\n").as_bytes())
     }
 
@@ -484,7 +487,7 @@ mod tests {
             ),
             ("From: <eve@evil.test> (unterminated", "eve@evil.test"),
         ] {
-            let found = read(field);
+            let found = read_from(field);
             assert_eq!(found.read, [address], "{field}");
             assert!(found.loose.is_empty(), "{field}");
             assert_eq!(found.only(), Some(address), "{field}");
@@ -497,7 +500,7 @@ mod tests {
             "From: ana@example.org, Eve <eve@evil.test>",
             "From: team: ana@example.org, eve@evil.test;",
         ] {
-            let found = read(field);
+            let found = read_from(field);
             assert_eq!(found.read, ["ana@example.org", "eve@evil.test"], "{field}");
             assert!(found.loose.is_empty(), "{field}");
             assert_eq!(found.only(), None, "{field}");
@@ -506,18 +509,45 @@ mod tests {
 
     #[test]
     fn a_second_from_field_leaves_no_certain_author() {
-        // Also when it repeats the first.
-        let found = read("From: ana@example.org\r\nFrom: Ana <ana@example.org>");
-        assert_eq!(found.read, ["ana@example.org", "ana@example.org"]);
-        assert_eq!(found.only(), None);
-        // A field the parser reads nothing in still claims its address.
-        for field in [
-            "From: eve@evil.test <>\r\nFrom: ana@example.org",
-            "From: ana@example.org\r\nFrom: \"eve\"@evil.test",
+        for (field, read, loose) in [
+            // Also when it repeats the first, or says nothing.
+            (
+                "From: ana@example.org\r\nFrom: Ana <ana@example.org>",
+                &["ana@example.org", "ana@example.org"][..],
+                &[][..],
+            ),
+            (
+                "From: <ana@example.org>\r\nFrom:",
+                &["ana@example.org"],
+                &[],
+            ),
+            (
+                "From: ana@example.org\r\nFrom: eve@evil.test",
+                &["ana@example.org", "eve@evil.test"],
+                &[],
+            ),
+            // A field the parser reads nothing in still claims its address.
+            (
+                "From: eve@evil.test <>\r\nFrom: ana@example.org",
+                &["ana@example.org"],
+                &["eve@evil.test"],
+            ),
+            (
+                "From: ana@example.org\r\nFrom: \"eve\"@evil.test",
+                &["ana@example.org"],
+                &["eve@evil.test"],
+            ),
+            // What a readable field only mentions stays a mention.
+            (
+                "From: Ana <ana@example.org> (not eve@evil.test)\r\nFrom: bob@example.org",
+                &["ana@example.org", "bob@example.org"],
+                &[],
+            ),
         ] {
-            let found = read(field);
-            assert_eq!(found.read, ["ana@example.org"], "{field}");
-            assert!(found.claimed().any(|a| a == "eve@evil.test"), "{field}");
+            let found = read_from(field);
+            assert_eq!(found.read, read, "{field}");
+            assert_eq!(found.loose, loose, "{field}");
+            assert_eq!(found.fields, 2, "{field}");
             assert_eq!(found.only(), None, "{field}");
         }
     }
@@ -541,7 +571,7 @@ mod tests {
             ("From: eve", &[]),
             ("From:", &[]),
         ] {
-            let found = read(field);
+            let found = read_from(field);
             assert!(found.read.is_empty(), "{field}: {found:?}");
             assert_eq!(found.loose, loose, "{field}");
             assert_eq!(found.only(), None, "{field}");
