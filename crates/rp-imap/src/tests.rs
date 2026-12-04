@@ -1524,8 +1524,11 @@ async fn address_groups_show_in_envelope_and_search() {
 async fn lsub_lists_unsubscribed_parents_that_a_percent_stops_at() {
     let server = start(true).await;
     let mut client = Client::login(server.addr).await;
+    // CREATE subscribes to nothing; that is the client's to ask for.
     client.run("CREATE news/comp/mail").await;
-    client.run("UNSUBSCRIBE news/comp").await;
+    let reply = client.run("LSUB \"\" \"news*\"").await;
+    assert!(!reply.contains("news"), "{reply}");
+    client.run("SUBSCRIBE news/comp/mail").await;
 
     // RFC 3501 6.3.9: `%` does not reach news/comp/mail, so its parent
     // stands in for it.

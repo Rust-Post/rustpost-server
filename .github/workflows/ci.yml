@@ -47,6 +47,16 @@ jobs:
         run: python3 -I interop/autoconfig.py target/debug/rustpost
       - name: imaptest stress (CONDSTORE and QRESYNC)
         run: python3 -I interop/imaptest.py target/debug/rustpost
+      # imaptest's own test scripts, which are not in its Docker image.
+      # They are data for the pinned image: nothing from the clone runs.
+      - name: imaptest scripted tests
+        run: |
+          git init -q "$RUNNER_TEMP/imaptest"
+          git -C "$RUNNER_TEMP/imaptest" fetch -q --depth 1 \
+            https://github.com/dovecot/imaptest.git f0fbd425be10348a5fc95abdd440fc65d1aaedea
+          git -C "$RUNNER_TEMP/imaptest" checkout -q FETCH_HEAD
+          python3 -I interop/imaptest.py target/debug/rustpost \
+            --tests "$RUNNER_TEMP/imaptest/src/tests"
       - name: IMAP and JMAP converge under random operations
         run: python3 -I interop/sync.py target/debug/rustpost --steps 300
 

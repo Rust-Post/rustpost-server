@@ -130,7 +130,13 @@ impl Session {
 
     pub(crate) async fn create(&mut self, tag: String, name: String) -> anyhow::Result<()> {
         let account = self.account()?;
-        match self.mail.create_mailbox_path(account.id, &name).await {
+        // Not subscribed: RFC 3501 leaves the subscription list to SUBSCRIBE,
+        // and clients that use it subscribe to what they create.
+        match self
+            .mail
+            .create_mailbox_path(account.id, &name, false)
+            .await
+        {
             Ok(_) => self.ok(&tag, "CREATE").await,
             Err(error) => self.refused(&tag, error).await,
         }
@@ -190,7 +196,7 @@ impl Session {
                 .line(&format!("{tag} NO [NONEXISTENT] no such mailbox"))
                 .await;
         };
-        let target = match self.mail.create_mailbox_path(account.id, &to).await {
+        let target = match self.mail.create_mailbox_path(account.id, &to, false).await {
             Ok(target) => target,
             Err(error) => return self.refused(&tag, error).await,
         };

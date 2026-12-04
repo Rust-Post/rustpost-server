@@ -212,7 +212,15 @@ impl Mail {
 
     /// IMAP CREATE: creates the folder at `path` and any missing parents.
     /// Fails with [`Refusal::NameTaken`] if the folder itself exists.
-    pub async fn create_mailbox_path(&self, account: AccountId, path: &str) -> Result<Mailbox> {
+    /// `subscribed` is for every folder this creates: an IMAP client
+    /// subscribes to what it wants listed, while a folder made for the user
+    /// (by a mail filter) should show up in every client.
+    pub async fn create_mailbox_path(
+        &self,
+        account: AccountId,
+        path: &str,
+        subscribed: bool,
+    ) -> Result<Mailbox> {
         let path = canonical(path);
         let parts = segments(&path)?;
         let mut parent: Option<Mailbox> = None;
@@ -224,7 +232,10 @@ impl Mail {
                 Some(existing) => parent = Some(existing),
                 None => {
                     let parent_id = parent.as_ref().map(|p| p.id);
-                    parent = Some(self.create_mailbox(account, parent_id, part, true).await?);
+                    let created = self
+                        .create_mailbox(account, parent_id, part, subscribed)
+                        .await?;
+                    parent = Some(created);
                 }
             }
         }
@@ -273,7 +284,7 @@ impl Mail {
             let path = parents.join(&DELIMITER.to_string());
             match self.store.mailbox_by_name(account, &path).await? {
                 Some(parent) => Some(parent.id),
-                None => Some(self.create_mailbox_path(account, &path).await?.id),
+                None => Some(self.create_mailbox_path(account, &path, false).await?.id),
             }
         };
         let change = MailboxChange {
