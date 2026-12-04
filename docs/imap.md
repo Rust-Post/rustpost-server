@@ -110,7 +110,9 @@ been shown yet; the messages from it up are recent.
 there; INBOX stays, empty, with the mailboxes under it. The new mailbox
 and the move are one transaction: if it fails there is no `x`, and the
 command can be retried. Only parents of `x` that had to be created may
-stay.
+stay. The transaction also checks that the new mailbox has the name asked
+for: if another session renamed a parent of `x` meanwhile, the command is
+refused instead of moving the mail somewhere else.
 
 Known departures from RFC 3501, both of which RFC 9051 allows:
 
