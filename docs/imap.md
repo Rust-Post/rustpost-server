@@ -165,7 +165,59 @@ null: the log does not tell a count change from a rename.
 `Email/queryChanges` answers `cannotCalculateChanges`: clients run the
 query again.
 
-## 7. Tests
+## 7. Limits on connections and logins
+
+What keeps one client from using the server up. The same three limits
+hold for IMAP, SMTP (inbound and submission) and ManageSieve; the code
+they share is in `crates/rp-net` (`slots.rs`, `limit.rs`).
+
+**Connections per client.** Each listener holds a fixed number of
+connections, and one client network holds only a share of them, so a
+single address cannot take every slot. An IPv4 address is one client; an
+IPv6 `/64` is one client, since a host usually owns the whole of it.
+
+| Listener | In total | Per client |
+|---|---|---|
+| IMAP | 2048 | 128 |
+| SMTP, submission | 512 | 50 |
+| ManageSieve | 1024 | 16 |
+
+The share per client is `max_connections_per_client` in the `[imap]`,
+`[smtp]`, `[submission]` and `[managesieve]` sections of the
+configuration; the other limits here are not settings. The default is
+generous because people behind one address (an office, a
+mobile carrier) count as one client, and a mail client opens several
+connections for each account. A connection over the limit is told so where
+the protocol can still be read (`* BYE too many connections`, `421 4.3.2`,
+`BYE (TRYLATER)`) and closed; on a port that starts with TLS it is closed.
+
+**Time before login.** A connection that has not logged in holds a slot
+anyone can take, so it gets little patience: 60 seconds for the TLS
+handshake and for each wait for a command, on IMAP and ManageSieve. Once
+logged in, the idle timeout (30 minutes) applies. SMTP allows 5 minutes
+at every step, as RFC 5321 asks.
+
+**Failed logins.** Wrong passwords are counted across connections and
+across protocols, the web login and CalDAV included: 10 for one username
+and 30 from one client, in 15 minutes. Past either, a login is refused
+without checking the password and the connection is closed (`NO [LIMIT]`
+then `* BYE`; `421 4.7.0`; `BYE (TRYLATER)`). The three tries one
+connection is allowed still hold, but no longer multiply by the number of
+connections. A right password forgives the username's failures, not the
+client's: otherwise one valid account would wipe out the guesses made at
+others from the same place.
+
+The mail protocols count a failure after it happens, where the web login
+reserves each attempt before checking it. Several logins of one user at
+the same moment are normal for mail (a client opens a handful of
+connections at once, and every device reconnects together after a
+restart), and reserving would refuse them. A burst of parallel guesses is
+bounded instead by the connections one client may hold.
+
+The counters are in memory, per node: with several nodes each counts on
+its own, and a restart clears them.
+
+## 8. Tests
 
 - `crates/rp-imap-wire`: the RFC 7162 syntax examples.
 - `crates/rp-store` conformance: conditional flag changes, tombstones, and

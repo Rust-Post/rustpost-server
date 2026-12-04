@@ -58,6 +58,20 @@ async fn server_filtered(
     policy: OutboundPolicy,
     filter: Option<Arc<Filter>>,
 ) -> Server {
+    server_configured(implicit_tls, policy, filter, |_| {}).await
+}
+
+/// Implicit TLS, unless `configure` says otherwise.
+async fn server_limited(configure: impl FnOnce(&mut Config)) -> Server {
+    server_configured(true, OutboundPolicy::default(), None, configure).await
+}
+
+async fn server_configured(
+    implicit_tls: bool,
+    policy: OutboundPolicy,
+    filter: Option<Arc<Filter>>,
+    configure: impl FnOnce(&mut Config),
+) -> Server {
     let dir = tempfile::tempdir().unwrap();
     let store = rp_store_postgres::testing::store().await;
     let blobs = FsBlobStore::new(dir.path().join("blobs"));
@@ -76,6 +90,7 @@ async fn server_filtered(
     let mut config = Config::submission("mail.example.org", acceptor);
     config.implicit_tls = implicit_tls;
     config.filter = filter;
+    configure(&mut config);
     tokio::spawn(serve(listener, mail.clone(), config));
     Server {
         _dir: dir,
@@ -376,4 +391,45 @@ async fn sending_rate_is_limited_per_account() {
         let reply = c.send("Subject: x\r\n\r\nhi\r\n.\r\n").await;
         assert!(reply.starts_with(expected), "{reply}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_logins_count_across_connections() {
+    let server = server_limited(|config| {
+        config.limiter = Arc::new(MemoryLimiter::new(LoginLimits {
+            per_ip: 100,
+            per_user: 2,
+            window: Duration::from_secs(60),
+        }));
+    })
+    .await;
+    let bad = STANDARD.encode("\0ana@example.org\0nope");
+    for _ in 0..2 {
+        let mut c = Client::connect(&server, true).await;
+        c.send("EHLO laptop\r\n").await;
+        let reply = c.send(&format!("AUTH PLAIN {bad}\r\n")).await;
+        assert!(reply.starts_with("535"), "{reply}");
+    }
+    // Now even the right password is not checked.
+    let mut c = Client::connect(&server, true).await;
+    c.send("EHLO laptop\r\n").await;
+    let reply = c.login("ana@example.org").await;
+    assert!(
+        reply.starts_with("421 4.7.0 too many login attempts"),
+        "{reply}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_client_holds_only_its_share_of_connections() {
+    let server = server_limited(|config| {
+        config.implicit_tls = false;
+        config.max_connections_per_client = 1;
+    })
+    .await;
+    let _held = Client::connect(&server, false).await;
+    let mut tcp = TcpStream::connect(server.addr).await.unwrap();
+    let mut refused = String::new();
+    tcp.read_to_string(&mut refused).await.unwrap();
+    assert_eq!(refused, "421 4.3.2 too many connections\r\n");
 }
