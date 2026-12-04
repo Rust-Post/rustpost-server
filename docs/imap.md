@@ -180,7 +180,10 @@ IPv6 `/64` is one client, since a host usually owns the whole of it.
 | SMTP, submission | 512 | 50 |
 | ManageSieve | 1024 | 16 |
 
-The share is generous because people behind one address (an office, a
+The share per client is `max_connections_per_client` in the `[imap]`,
+`[smtp]`, `[submission]` and `[managesieve]` sections of the
+configuration; the other limits here are not settings. The default is
+generous because people behind one address (an office, a
 mobile carrier) count as one client, and a mail client opens several
 connections for each account. A connection over the limit is told so where
 the protocol can still be read (`* BYE too many connections`, `421 4.3.2`,
