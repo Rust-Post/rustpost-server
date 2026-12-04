@@ -12,8 +12,14 @@ Any imaptest error fails the run, except one: a FETCH that names a message
 another client already expunged and destroyed is answered
 `NO [EXPUNGEISSUED]` (RFC 5530), which imaptest counts as a failed command.
 
+With --tests DIR it runs imaptest's scripted tests instead: DIR is the
+`src/tests` directory of imaptest's source (github.com/dovecot/imaptest).
+Each sends fixed commands and compares the replies, which checks what the
+random run cannot: the exact form of ENVELOPE, SEARCH, LIST and LSUB
+answers. Tests for capabilities the server does not announce are skipped.
+
 Usage: interop/imaptest.py path/to/rustpost [--postgres URL]
-       [--clients N] [--seconds S]
+       [--clients N] [--seconds S] [--tests DIR]
 Needs Docker; the `openssl` command, like interop/e2e.py.
 """
 
@@ -82,6 +88,31 @@ def run_imaptest(port, data, clients, seconds, extra):
     return out.stdout + out.stderr
 
 
+def run_scripts(port, tests):
+    """imaptest's scripted tests (the `src/tests` directory of its source):
+    each sends fixed commands and compares the replies."""
+    network, host = docker_network()
+    command = [
+        "docker", "run", "--rm", *network, "-v", f"{tests}:/tests:ro", IMAGE,
+        f"host={host}", f"port={port}", "ssl=any-cert",
+        f"user={e2e.USER}", f"pass={e2e.PASSWORD}", "test=/tests",
+    ]
+    out = subprocess.run(command, capture_output=True, text=True, timeout=1800)
+    return out.stdout + out.stderr
+
+
+def check_scripts(output):
+    groups = re.search(r"(\d+) test groups: (\d+) failed", output)
+    base = re.search(r"base protocol: (\d+)/(\d+) individual commands failed", output)
+    if not groups or not base:
+        print(output[-8000:])
+        raise AssertionError("scripted tests: imaptest printed no summary")
+    if int(groups.group(2)) or int(base.group(1)):
+        print(output)
+        raise AssertionError(f"scripted tests: {groups.group(0)}; {base.group(0)}")
+    print(f"  ok: scripted tests: {groups.group(0)}; {base.group(0)}")
+
+
 def check(output, label):
     lines = output.splitlines()
     problems = [
@@ -118,6 +149,11 @@ def main():
     default_clients = 10 if platform.system() == "Linux" else 5
     parser.add_argument("--clients", type=int, default=default_clients)
     parser.add_argument("--seconds", type=int, default=30)
+    parser.add_argument(
+        "--tests", metavar="DIR",
+        help="run imaptest's scripted tests from DIR (src/tests of its "
+             "source) instead of the stress test",
+    )
     args = parser.parse_args()
     if not args.postgres:
         parser.error("needs PostgreSQL: pass --postgres URL or set RUSTPOST_E2E_POSTGRES_URL")
@@ -132,6 +168,11 @@ def main():
                 server.admin("domain", "add", e2e.DOMAIN)
                 server.admin("user", "add", e2e.USER, env={"RUSTPOST_PASSWORD": e2e.PASSWORD})
                 server.start()
+                if args.tests:
+                    print("imaptest scripted tests")
+                    check_scripts(run_scripts(server.imaps_port, os.path.abspath(args.tests)))
+                    print("imaptest passed")
+                    return
                 for label, extra in [("imaptest with CONDSTORE", []),
                                      ("imaptest with QRESYNC", ["qresync"])]:
                     print(label)

@@ -100,6 +100,31 @@ impl Session {
             out.extend_from_slice(b"\r\n");
             self.send(&out).await?;
         }
+        if lsub {
+            // RFC 3501 6.3.9: a name that matches the pattern, is not
+            // subscribed itself and has a subscribed mailbox under it that
+            // the pattern does not reach (`%` stops at the delimiter) is
+            // listed too, as `\Noselect`.
+            let mut parents = std::collections::BTreeSet::new();
+            for mailbox in mailboxes.iter().filter(|m| m.subscribed) {
+                if wildcard_match(full.as_bytes(), mailbox.name.as_bytes()) {
+                    continue;
+                }
+                for (at, _) in mailbox.name.match_indices(DELIMITER) {
+                    let parent = &mailbox.name[..at];
+                    let subscribed = mailboxes.iter().any(|m| m.subscribed && m.name == parent);
+                    if !subscribed && wildcard_match(full.as_bytes(), parent.as_bytes()) {
+                        parents.insert(parent);
+                    }
+                }
+            }
+            for parent in parents {
+                let mut out = format!("* LSUB (\\Noselect) \"{DELIMITER}\" ").into_bytes();
+                encode::mailbox(&mut out, parent);
+                out.extend_from_slice(b"\r\n");
+                self.send(&out).await?;
+            }
+        }
         self.ok(&tag, command).await
     }
 

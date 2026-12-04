@@ -86,9 +86,16 @@ fn contains_any(haystack: &str, needle: &str) -> bool {
 }
 
 /// An address field as text: `Name <address>` per mailbox, so a search
-/// string can match the display name, the address or both.
-fn addresses(list: &[rp_mime::Addr], needle: &str) -> bool {
-    let text: Vec<String> = list
+/// string can match the display name, the address or both, and after them
+/// the names of the field's groups.
+fn addresses(envelope: &rp_mime::Envelope, field: &str, needle: &str) -> bool {
+    let list = match field {
+        "from" => &envelope.from,
+        "to" => &envelope.to,
+        "cc" => &envelope.cc,
+        _ => &envelope.bcc,
+    };
+    let mut text: Vec<String> = list
         .iter()
         .map(|addr| {
             format!(
@@ -98,6 +105,9 @@ fn addresses(list: &[rp_mime::Addr], needle: &str) -> bool {
             )
         })
         .collect();
+    // A group's name is part of the field too.
+    let groups = envelope.groups_of(field).unwrap_or_default();
+    text.extend(groups.iter().filter_map(|group| group.name.clone()));
     contains_any(&text.join(", "), needle)
 }
 
@@ -142,10 +152,10 @@ fn matches(key: &SearchKey, row: &MessageRow, ctx: &Context, data: &Data) -> Opt
         SearchKey::SentBefore(day) => sent(*day, Ordering::is_lt)?,
         SearchKey::SentOn(day) => sent(*day, Ordering::is_eq)?,
         SearchKey::SentSince(day) => sent(*day, Ordering::is_ge)?,
-        SearchKey::From(needle) => addresses(&meta()?.envelope.from, needle),
-        SearchKey::To(needle) => addresses(&meta()?.envelope.to, needle),
-        SearchKey::Cc(needle) => addresses(&meta()?.envelope.cc, needle),
-        SearchKey::Bcc(needle) => addresses(&meta()?.envelope.bcc, needle),
+        SearchKey::From(needle) => addresses(&meta()?.envelope, "from", needle),
+        SearchKey::To(needle) => addresses(&meta()?.envelope, "to", needle),
+        SearchKey::Cc(needle) => addresses(&meta()?.envelope, "cc", needle),
+        SearchKey::Bcc(needle) => addresses(&meta()?.envelope, "bcc", needle),
         SearchKey::Subject(needle) => contains_any(
             meta()?.envelope.subject.as_deref().unwrap_or_default(),
             needle,
