@@ -117,6 +117,17 @@ Known departures from RFC 3501, both of which RFC 9051 allows:
 - `SUBSCRIBE` insists that the mailbox exists, and `LSUB` lists only
   mailboxes that do.
 
+`LSUB` with `%` follows RFC 3501 6.3.9: a name that is not subscribed but
+has a subscribed mailbox under it, which the pattern does not reach, is
+listed as `\Noselect`.
+
+`ENVELOPE` writes an address group (RFC 5322 3.4) as RFC 3501 7.4.2 asks: the
+group's name as a mailbox without a host, its members, and an address that
+is all NIL; an obsolete source route is the address's second field. `SEARCH
+FROM`, `TO`, `CC` and `BCC` match group names too. The groups are kept in
+the message's cached metadata beside the flat address lists, so a message
+stored before this shows its members without their groups.
+
 ## 6. JMAP changes
 
 `Email/changes` and `Mailbox/changes` (RFC 8620 5.2) read the same change
@@ -157,6 +168,10 @@ query again.
   applying `Email/changes` page by page; and an IMAP session that stayed
   on INBOX and only applied what NOOP told it. A failure prints the seed to
   rerun it with.
+- `interop/imaptest.py --tests DIR`: imaptest's scripted tests (`src/tests`
+  of its source), which compare exact replies. Not in CI yet: the tests are
+  not in the Docker image, and one group, `subscribe`, expects `CREATE` not
+  to subscribe the new mailbox, which this server does.
 - `interop/imaptest.py`: Dovecot's imaptest, as a black box from a pinned
   Docker image, with concurrent clients plainly (it uses CONDSTORE) and with
   QRESYNC; in CI with 10 clients. Running it found the three concurrency

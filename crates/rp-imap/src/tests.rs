@@ -1478,3 +1478,75 @@ async fn renaming_inbox_moves_its_messages_and_keeps_it() {
     assert!(reply.contains("NO [ALREADYEXISTS]"), "{reply}");
     assert!(client.run("SEARCH ALL").await.contains("* SEARCH 1\r\n"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn address_groups_show_in_envelope_and_search() {
+    let server = start(true).await;
+    let raw = b"From: Eva <eva@example.net>\r\n\
+        To: team: a@d1.org, Be <b@d2.org>;, c@d3.org, empty:;\r\n\
+        Cc: undisclosed-recipients:;\r\n\
+        \r\n\
+        x\r\n";
+    server
+        .mail
+        .deliver(&server.account, Arc::new(raw.to_vec()))
+        .await
+        .unwrap();
+    let mut client = Client::login(server.addr).await;
+    client.run("SELECT INBOX").await;
+
+    let reply = client.run("FETCH 1 ENVELOPE").await;
+    let to = "((NIL NIL \"team\" NIL)(NIL NIL \"a\" \"d1.org\")(\"Be\" NIL \"b\" \"d2.org\")\
+        (NIL NIL NIL NIL)(NIL NIL \"c\" \"d3.org\")(NIL NIL \"empty\" NIL)(NIL NIL NIL NIL))";
+    let cc = "((NIL NIL \"undisclosed-recipients\" NIL)(NIL NIL NIL NIL))";
+    assert!(reply.contains(&format!("{to} {cc} NIL")), "{reply}");
+
+    for (query, found) in [
+        ("TO team", true),
+        ("TO empty", true),
+        ("TO b@d2", true),
+        ("TO c@d3.org", true),
+        ("CC undisclosed", true),
+        ("CC team", false),
+        ("FROM team", false),
+    ] {
+        let reply = client.run(&format!("SEARCH {query}")).await;
+        let expected = if found {
+            "* SEARCH 1\r\n"
+        } else {
+            "* SEARCH\r\n"
+        };
+        assert!(reply.contains(expected), "{query}: {reply}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lsub_lists_unsubscribed_parents_that_a_percent_stops_at() {
+    let server = start(true).await;
+    let mut client = Client::login(server.addr).await;
+    client.run("CREATE news/comp/mail").await;
+    client.run("UNSUBSCRIBE news/comp").await;
+
+    // RFC 3501 6.3.9: `%` does not reach news/comp/mail, so its parent
+    // stands in for it.
+    let reply = client.run("LSUB \"\" \"news/%\"").await;
+    assert!(
+        reply.contains("* LSUB (\\Noselect) \"/\" \"news/comp\"\r\n"),
+        "{reply}"
+    );
+    assert!(!reply.contains("news/comp/mail"), "{reply}");
+    // `*` reaches the mailbox itself, so nothing stands in.
+    let reply = client.run("LSUB \"\" \"news/*\"").await;
+    assert!(reply.contains("\"news/comp/mail\""), "{reply}");
+    assert!(!reply.contains("\\Noselect"), "{reply}");
+    // LIST is about mailboxes, not subscriptions.
+    let reply = client.run("LIST \"\" \"news/%\"").await;
+    assert!(
+        reply.contains("(\\HasChildren) \"/\" \"news/comp\""),
+        "{reply}"
+    );
+
+    client.run("UNSUBSCRIBE news/comp/mail").await;
+    let reply = client.run("LSUB \"\" \"news/%\"").await;
+    assert!(!reply.contains("news/comp"), "{reply}");
+}

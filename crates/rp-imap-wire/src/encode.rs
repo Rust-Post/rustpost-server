@@ -3,7 +3,7 @@
 use crate::{Flags, Section, SectionKind};
 use base64::Engine;
 use rp_core::flags;
-use rp_mime::{Addr, BodyNode, Envelope};
+use rp_mime::{Addr, AddrGroup, BodyNode, Envelope};
 use std::fmt::Write;
 use time::OffsetDateTime;
 
@@ -57,24 +57,51 @@ fn header_text(out: &mut Vec<u8>, value: Option<&str>) {
     }
 }
 
-fn addresses(out: &mut Vec<u8>, list: &[Addr]) {
-    if list.is_empty() {
+fn address(out: &mut Vec<u8>, addr: &Addr) {
+    let (mailbox, host) = match addr.address.as_deref().and_then(|a| a.rsplit_once('@')) {
+        Some((mailbox, host)) => (Some(mailbox), Some(host)),
+        None => (addr.address.as_deref(), None),
+    };
+    // An obsolete source route (RFC 5322 4.4), `<@a,@b:user@host>`, is the
+    // address's second field.
+    let (route, mailbox) = match mailbox.and_then(|m| m.split_once(':')) {
+        Some((route, rest)) if route.starts_with('@') => (Some(route), Some(rest)),
+        _ => (None, mailbox),
+    };
+    out.push(b'(');
+    header_text(out, addr.name.as_deref());
+    out.push(b' ');
+    nstring(out, route);
+    out.push(b' ');
+    nstring(out, mailbox);
+    out.push(b' ');
+    nstring(out, host);
+    out.push(b')');
+}
+
+/// An ENVELOPE address list. A group is its name as a mailbox without a
+/// host, its members, then an address that is all NIL (RFC 3501 7.4.2).
+fn addresses(out: &mut Vec<u8>, list: &[Addr], groups: Option<&[AddrGroup]>) {
+    if list.is_empty() && groups.is_none() {
         out.extend_from_slice(b"NIL");
         return;
     }
     out.push(b'(');
-    for addr in list {
-        let (mailbox, host) = match addr.address.as_deref().and_then(|a| a.rsplit_once('@')) {
-            Some((mailbox, host)) => (Some(mailbox), Some(host)),
-            None => (addr.address.as_deref(), None),
-        };
-        out.push(b'(');
-        header_text(out, addr.name.as_deref());
-        out.extend_from_slice(b" NIL ");
-        nstring(out, mailbox);
-        out.push(b' ');
-        nstring(out, host);
-        out.push(b')');
+    match groups {
+        None => list.iter().for_each(|addr| address(out, addr)),
+        Some(groups) => {
+            for group in groups {
+                if let Some(name) = &group.name {
+                    out.extend_from_slice(b"(NIL NIL ");
+                    header_text(out, Some(name));
+                    out.extend_from_slice(b" NIL)");
+                }
+                group.members.iter().for_each(|addr| address(out, addr));
+                if group.name.is_some() {
+                    out.extend_from_slice(b"(NIL NIL NIL NIL)");
+                }
+            }
+        }
     }
     out.push(b')');
 }
@@ -85,29 +112,20 @@ pub fn envelope(out: &mut Vec<u8>, value: &Envelope) {
     out.push(b' ');
     header_text(out, value.subject.as_deref());
     out.push(b' ');
-    addresses(out, &value.from);
-    out.push(b' ');
+    let from = (&value.from, value.groups_of("from"));
+    addresses(out, from.0, from.1);
     // Per RFC 3501, sender and reply-to default to from.
-    addresses(
-        out,
-        if value.sender.is_empty() {
-            &value.from
-        } else {
-            &value.sender
-        },
-    );
-    out.push(b' ');
-    addresses(
-        out,
-        if value.reply_to.is_empty() {
-            &value.from
-        } else {
-            &value.reply_to
-        },
-    );
-    for list in [&value.to, &value.cc, &value.bcc] {
+    for (list, field) in [(&value.sender, "sender"), (&value.reply_to, "reply_to")] {
+        let (list, groups) = match value.groups_of(field) {
+            None if list.is_empty() => from,
+            groups => (list, groups),
+        };
         out.push(b' ');
-        addresses(out, list);
+        addresses(out, list, groups);
+    }
+    for (list, field) in [(&value.to, "to"), (&value.cc, "cc"), (&value.bcc, "bcc")] {
+        out.push(b' ');
+        addresses(out, list, value.groups_of(field));
     }
     out.push(b' ');
     nstring(out, value.in_reply_to.as_deref());
@@ -321,6 +339,26 @@ mod tests {
         let rendered = text(out);
         assert!(rendered.contains("=?UTF-8?B?QcOxbw==?="), "{rendered}");
         assert_eq!(rendered.matches("\"j\" \"e.org\"").count(), 3, "{rendered}");
+    }
+
+    #[test]
+    fn envelope_shows_groups_and_source_routes() {
+        let raw = b"From: <@relay.org:user@host.org>\r\n\
+            To: team: a@d1.org;, c@d2.org\r\n\r\nx";
+        let mut out = Vec::new();
+        envelope(&mut out, &rp_mime::parse(raw).envelope);
+        let rendered = text(out);
+        assert!(
+            rendered.contains("((NIL \"@relay.org\" \"user\" \"host.org\"))"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "((NIL NIL \"team\" NIL)(NIL NIL \"a\" \"d1.org\")(NIL NIL NIL NIL)\
+                 (NIL NIL \"c\" \"d2.org\"))"
+            ),
+            "{rendered}"
+        );
     }
 
     #[test]

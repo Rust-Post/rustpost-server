@@ -27,6 +27,7 @@ pub use structure::{Part, Structure, has_attachment};
 
 use mail_parser::{AddressList, HeaderForm, HeaderName, MessageParser, MessagePart, MessageRef};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Addr {
@@ -46,6 +47,28 @@ pub struct Envelope {
     pub bcc: Vec<Addr>,
     pub in_reply_to: Option<String>,
     pub message_id: Option<String>,
+    /// The address fields written with group syntax (RFC 5322 3.4), by
+    /// field (`from`, `sender`, `reply_to`, `to`, `cc`, `bcc`). The lists
+    /// above flatten groups, which is what most readers want; IMAP's
+    /// ENVELOPE shows them. A field without a group is not listed, and
+    /// metadata cached before this existed lists none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub groups: BTreeMap<String, Vec<AddrGroup>>,
+}
+
+/// One group of an address field, or with no name a run of mailboxes
+/// outside any group.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddrGroup {
+    pub name: Option<String>,
+    pub members: Vec<Addr>,
+}
+
+impl Envelope {
+    /// The groups of `field`, if it was written with group syntax.
+    pub fn groups_of(&self, field: &str) -> Option<&[AddrGroup]> {
+        self.groups.get(field).map(Vec::as_slice)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,6 +170,40 @@ fn addresses(list: Option<AddressList<'_>>) -> Vec<Addr> {
     .unwrap_or_default()
 }
 
+/// The address fields that use group syntax, as [`Envelope::groups`] keeps
+/// them. A group member without an address (a stray comment) is dropped.
+fn groups(message: MessageRef<'_>) -> BTreeMap<String, Vec<AddrGroup>> {
+    let fields = [
+        ("from", message.from()),
+        ("sender", message.sender()),
+        ("reply_to", message.reply_to()),
+        ("to", message.to()),
+        ("cc", message.cc()),
+        ("bcc", message.bcc()),
+    ];
+    let mut out = BTreeMap::new();
+    for (field, list) in fields {
+        let Some(list) = list else { continue };
+        let found: Vec<AddrGroup> = list
+            .groups()
+            .map(|(name, run)| AddrGroup {
+                name: name.map(str::to_owned),
+                members: run
+                    .map(|m| Addr {
+                        name: m.name().map(str::to_owned),
+                        address: m.address().map(str::to_owned),
+                    })
+                    .filter(|addr| name.is_none() || addr.address.is_some())
+                    .collect(),
+            })
+            .collect();
+        if found.iter().any(|group| group.name.is_some()) {
+            out.insert(field.to_owned(), found);
+        }
+    }
+    out
+}
+
 fn raw_header(message: MessageRef<'_>, name: HeaderName<'_>) -> Option<String> {
     let header = message.headers().get(name)?;
     let raw = String::from_utf8_lossy(header.raw_value());
@@ -221,6 +278,7 @@ fn meta_of(message: MessageRef<'_>) -> MessageMeta {
             to: addresses(message.to()),
             cc: addresses(message.cc()),
             bcc: addresses(message.bcc()),
+            groups: groups(message),
             in_reply_to: raw_header(message, HeaderName::InReplyTo),
             message_id: raw_header(message, HeaderName::MessageId),
         },
@@ -571,5 +629,35 @@ mod tests {
         assert_eq!(header_addresses(raw, "delivered-to").len(), 1);
         assert!(decoded_header_values(raw, "from").is_empty());
         assert!(decoded_header_values(b"", "x").is_empty());
+    }
+
+    #[test]
+    fn groups_are_kept_beside_the_flat_lists() {
+        let raw = b"From: a@x.org\r\n\
+            To: team: a@d1.org, Be <b@d2.org>;, c@d3.org\r\n\
+            Cc: none:;, other: (just a comment) ;\r\n\r\nx";
+        let envelope = parse(raw).envelope;
+        assert_eq!(envelope.to.len(), 3, "the flat list has every mailbox");
+        assert!(envelope.groups_of("from").is_none());
+        let to = envelope.groups_of("to").unwrap();
+        let shape: Vec<_> = to
+            .iter()
+            .map(|group| (group.name.as_deref(), group.members.len()))
+            .collect();
+        assert_eq!(shape, vec![(Some("team"), 2), (None, 1)]);
+        let cc = envelope.groups_of("cc").unwrap();
+        let shape: Vec<_> = cc
+            .iter()
+            .map(|group| (group.name.as_deref(), group.members.len()))
+            .collect();
+        assert_eq!(shape, vec![(Some("none"), 0), (Some("other"), 0)]);
+
+        // Metadata cached before groups were kept still reads.
+        let mut json = serde_json::to_value(&envelope).unwrap();
+        json.as_object_mut().unwrap().remove("groups");
+        let old: Envelope = serde_json::from_value(json).unwrap();
+        assert!(old.groups.is_empty());
+        let plain = parse(b"To: a@x.org\r\n\r\nx").envelope;
+        assert!(!serde_json::to_string(&plain).unwrap().contains("groups"));
     }
 }
