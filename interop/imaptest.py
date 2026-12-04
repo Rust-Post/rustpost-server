@@ -89,15 +89,19 @@ class PeakMemory:
     def __init__(self, pid):
         self.pid = pid
         self.peak_kb = 0
+        self.error = None
         self.done = threading.Event()
         self.thread = threading.Thread(target=self.watch, daemon=True)
 
     def watch(self):
-        while not self.done.wait(0.2):
-            out = subprocess.run(["ps", "-o", "rss=", "-p", str(self.pid)],
-                                 capture_output=True, text=True).stdout.strip()
-            if out.isdigit():
-                self.peak_kb = max(self.peak_kb, int(out))
+        try:
+            while not self.done.wait(0.2):
+                out = subprocess.run(["ps", "-o", "rss=", "-p", str(self.pid)],
+                                     capture_output=True, text=True).stdout.strip()
+                if out.isdigit():
+                    self.peak_kb = max(self.peak_kb, int(out))
+        except OSError as error:
+            self.error = error
 
     def __enter__(self):
         self.thread.start()
@@ -106,6 +110,21 @@ class PeakMemory:
     def __exit__(self, *exc):
         self.done.set()
         self.thread.join()
+
+    def check(self, label, max_mb):
+        """Fails over `max_mb`, and when there is nothing to compare."""
+        if self.error or not self.peak_kb:
+            if max_mb:
+                raise AssertionError(
+                    f"{label}: the server's memory could not be read"
+                    + (f": {self.error}" if self.error else ""))
+            print("  server memory peak: not measured")
+            return
+        print(f"  server memory peak: {self.peak_kb // 1024} MB")
+        if max_mb and self.peak_kb > max_mb * 1024:
+            raise AssertionError(
+                f"{label}: server used {self.peak_kb / 1024:.1f} MB, "
+                f"over the {max_mb} MB allowed")
 
 
 def run_imaptest(port, data, clients, seconds, extra):
@@ -227,12 +246,8 @@ def main():
                     with PeakMemory(server.process.pid) as memory:
                         output = run_imaptest(server.imaps_port, data, args.clients,
                                               args.seconds, extra)
-                    print(f"  server memory peak: {memory.peak_kb // 1024} MB")
                     check(output, label)
-                    if args.max_rss_mb and memory.peak_kb // 1024 > args.max_rss_mb:
-                        raise AssertionError(
-                            f"{label}: server used {memory.peak_kb // 1024} MB, "
-                            f"over the {args.max_rss_mb} MB allowed")
+                    memory.check(label, args.max_rss_mb)
             finally:
                 server.stop()
     finally:
