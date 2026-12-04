@@ -1842,18 +1842,58 @@ pub async fn recent_from(conn: &mut Conn, account: AccountId, mailbox: MailboxId
         .ok_or(StoreError::NotFound("mailbox"))
 }
 
-pub async fn recent_count(conn: &mut Conn, account: AccountId, mailbox: MailboxId) -> Result<u32> {
-    let count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM mailbox_message m JOIN mailbox b \
-           ON b.account_id = m.account_id AND b.id = m.mailbox_id \
-         WHERE m.account_id = $1 AND m.mailbox_id = $2 AND m.uid >= b.recent_uid",
+/// One statement, so the count and the mailbox's counters are one state.
+pub async fn mailbox_recent(
+    conn: &mut Conn,
+    account: AccountId,
+    mailbox: MailboxId,
+) -> Result<(Mailbox, u32)> {
+    let row = sqlx::query(
+        "SELECT b.id, b.parent_id, b.name, b.role, b.uidvalidity, b.uid_next, \
+           b.highest_modseq, b.total, b.unseen, b.subscribed, \
+           (SELECT count(*) FROM mailbox_message m \
+             WHERE m.account_id = b.account_id AND m.mailbox_id = b.id \
+               AND m.uid >= b.recent_uid) AS recent \
+         FROM mailbox b WHERE b.account_id = $1 AND b.id = $2",
     )
     .bind(account.to_string())
     .bind(mailbox)
-    .fetch_one(&mut *conn)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(map_err)?
+    .ok_or(StoreError::NotFound("mailbox"))?;
+    let recent: i64 = row.try_get("recent").map_err(map_err)?;
+    Ok((mailbox_from(&row)?, recent as u32))
+}
+
+/// In the caller's transaction: the mailbox is not left behind if the move
+/// fails.
+pub async fn create_mailbox_from(
+    conn: &mut Conn,
+    account: AccountId,
+    new: NewMailbox,
+    from: MailboxId,
+) -> Result<Mailbox> {
+    lock_account(conn, account).await?;
+    let created = create_mailbox(conn, account, new).await?;
+    if mailbox_row(conn, account, from).await?.is_none() {
+        return Err(refused(Refusal::NoMailbox));
+    }
+    let uids: Vec<i64> = sqlx::query_scalar(
+        "SELECT uid FROM mailbox_message WHERE account_id = $1 AND mailbox_id = $2 ORDER BY uid",
+    )
+    .bind(account.to_string())
+    .bind(from)
+    .fetch_all(&mut *conn)
     .await
     .map_err(map_err)?;
-    Ok(count as u32)
+    if !uids.is_empty() {
+        let uids = uids.into_iter().map(|uid| uid as Uid).collect();
+        move_messages(conn, account, from, uids, created.id).await?;
+    }
+    mailbox_row(conn, account, created.id)
+        .await?
+        .ok_or(StoreError::NotFound("mailbox"))
 }
 
 pub async fn vanished(

@@ -188,41 +188,10 @@ impl Session {
 
     /// RENAME of INBOX (RFC 3501 6.3.5): INBOX stays, with the folders
     /// under it, and its messages move to a new mailbox with the name
-    /// given.
+    /// given. The new mailbox and the move are one change in the store.
     async fn rename_inbox(&mut self, tag: String, to: String) -> anyhow::Result<()> {
         let account = self.account()?;
-        let Some(inbox) = self.mail.mailbox_by_path(account.id, "INBOX").await? else {
-            return self
-                .line(&format!("{tag} NO [NONEXISTENT] no such mailbox"))
-                .await;
-        };
-        let target = match self.mail.create_mailbox_path(account.id, &to, false).await {
-            Ok(target) => target,
-            Err(error) => return self.refused(&tag, error).await,
-        };
-        let uids: Vec<u32> = self
-            .mail
-            .messages(account.id, inbox.id)
-            .await?
-            .iter()
-            .map(|row| row.uid)
-            .collect();
-        if !uids.is_empty()
-            && let Err(error) = self
-                .mail
-                .move_messages(account.id, inbox.id, uids, target.id)
-                .await
-        {
-            // The move is one transaction, so nothing moved: take the new
-            // mailbox away again, or the same RENAME could not be retried.
-            // It is removed only while still empty.
-            if let Err(undo) = self
-                .mail
-                .destroy_mailbox(account.id, target.id, false)
-                .await
-            {
-                tracing::warn!(%undo, "could not remove the mailbox of a failed RENAME INBOX");
-            }
+        if let Err(error) = self.mail.rename_inbox(account.id, &to).await {
             return self.refused(&tag, error).await;
         }
         // If INBOX is the selected mailbox, its messages just left it.

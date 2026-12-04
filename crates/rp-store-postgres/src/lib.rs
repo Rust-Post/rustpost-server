@@ -383,8 +383,12 @@ impl Store for PostgresStore {
         read!(self, |c| ops::recent_from(c, account, mailbox))
     }
 
-    async fn recent_count(&self, account: AccountId, mailbox: MailboxId) -> Result<u32> {
-        read!(self, |c| ops::recent_count(c, account, mailbox))
+    async fn mailbox_recent(
+        &self,
+        account: AccountId,
+        mailbox: MailboxId,
+    ) -> Result<(Mailbox, u32)> {
+        read!(self, |c| ops::mailbox_recent(c, account, mailbox))
     }
 
     async fn copy_messages(
@@ -430,6 +434,17 @@ impl Store for PostgresStore {
         mailbox: rp_store::NewMailbox,
     ) -> Result<Mailbox> {
         write!(self, |c| ops::create_mailbox(c, account, mailbox))
+    }
+
+    async fn create_mailbox_from(
+        &self,
+        account: AccountId,
+        mailbox: rp_store::NewMailbox,
+        from: MailboxId,
+    ) -> Result<Mailbox> {
+        write!(self, |c| ops::create_mailbox_from(
+            c, account, mailbox, from
+        ))
     }
 
     async fn update_mailbox(
