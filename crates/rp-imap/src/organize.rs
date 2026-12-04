@@ -100,11 +100,11 @@ impl Session {
             out.extend_from_slice(b"\r\n");
             self.send(&out).await?;
         }
-        if lsub {
-            // RFC 3501 6.3.9: a name that matches the pattern, is not
-            // subscribed itself and has a subscribed mailbox under it that
-            // the pattern does not reach (`%` stops at the delimiter) is
-            // listed too, as `\Noselect`.
+        if lsub && full.contains('%') {
+            // RFC 3501 6.3.9, for patterns with `%` only: a name that
+            // matches the pattern, is not subscribed itself and has a
+            // subscribed mailbox under it that the pattern does not reach
+            // (`%` stops at the delimiter) is listed too, as `\Noselect`.
             let mut parents = std::collections::BTreeSet::new();
             for mailbox in mailboxes.iter().filter(|m| m.subscribed) {
                 if wildcard_match(full.as_bytes(), mailbox.name.as_bytes()) {
@@ -213,6 +213,16 @@ impl Session {
                 .move_messages(account.id, inbox.id, uids, target.id)
                 .await
         {
+            // The move is one transaction, so nothing moved: take the new
+            // mailbox away again, or the same RENAME could not be retried.
+            // It is removed only while still empty.
+            if let Err(undo) = self
+                .mail
+                .destroy_mailbox(account.id, target.id, false)
+                .await
+            {
+                tracing::warn!(%undo, "could not remove the mailbox of a failed RENAME INBOX");
+            }
             return self.refused(&tag, error).await;
         }
         // If INBOX is the selected mailbox, its messages just left it.

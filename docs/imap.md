@@ -107,7 +107,9 @@ been shown yet; the messages from it up are recent.
   mail over JMAP claims nothing.
 
 `RENAME INBOX x` (RFC 3501 6.3.5) creates `x` and moves INBOX's messages
-there; INBOX stays, empty, with the mailboxes under it.
+there; INBOX stays, empty, with the mailboxes under it. The move is one
+transaction; if it fails, `x` is removed again so the command can be
+retried.
 
 Known departures from RFC 3501, both of which RFC 9051 allows:
 

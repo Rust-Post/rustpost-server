@@ -1538,6 +1538,9 @@ async fn lsub_lists_unsubscribed_parents_that_a_percent_stops_at() {
         "{reply}"
     );
     assert!(!reply.contains("news/comp/mail"), "{reply}");
+    // The rule is for `%`: an exact name lists only what is subscribed.
+    let reply = client.run("LSUB \"\" \"news/comp\"").await;
+    assert!(!reply.contains("* LSUB"), "{reply}");
     // `*` reaches the mailbox itself, so nothing stands in.
     let reply = client.run("LSUB \"\" \"news/*\"").await;
     assert!(reply.contains("\"news/comp/mail\""), "{reply}");
