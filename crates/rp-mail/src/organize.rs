@@ -316,6 +316,8 @@ impl Mail {
             .split_last()
             .ok_or_else(|| refused(Refusal::InvalidName))?;
         check_name(leaf)?;
+        // The name the mailbox will have: `to` may end in the delimiter.
+        let to = parts.join(&DELIMITER.to_string());
         if self.store.mailbox_by_name(account, &to).await?.is_some() {
             // Checked before creating parents, which would be left behind.
             return Err(refused(Refusal::NameTaken));
