@@ -15,13 +15,14 @@ use rp_imap_wire::decode::{Decoder, Event};
 use rp_imap_wire::{Command, Flags, NumSet, QResync, StatusItem, StoreKind, Tagged, encode};
 use rp_mail::{Account, FlagOp, FlagUpdate, Mail, MailError, Mailbox, MessageRow, Refusal};
 use rp_net::Stream;
+use rp_net::limit::{LoginLimiter, LoginLimits, MemoryLimiter};
+use rp_net::slots::ClientSlots;
 use std::collections::{BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::Semaphore;
 use tokio::time::{Instant, timeout};
 use tokio_rustls::TlsAcceptor;
 
@@ -33,7 +34,14 @@ const SYSTEM_FLAGS: &str = "\\Answered \\Flagged \\Deleted \\Seen \\Draft";
 pub struct Config {
     pub max_message_size: u32,
     pub max_connections: usize,
+    /// Of `max_connections`, how many one client network may hold.
+    pub max_connections_per_client: usize,
     pub idle_timeout: Duration,
+    /// How long a connection may take over each step before it has logged
+    /// in: the TLS handshake, and each wait for a command.
+    pub login_timeout: Duration,
+    /// Counts login attempts across connections and protocols.
+    pub limiter: Arc<dyn LoginLimiter>,
     /// How often an idling session looks for changes even without a
     /// notice from the bus, in case one was lost.
     pub idle_poll: Duration,
@@ -48,7 +56,10 @@ impl Config {
         Self {
             max_message_size: 25 * 1024 * 1024,
             max_connections: 2048,
+            max_connections_per_client: 128,
             idle_timeout: Duration::from_secs(30 * 60),
+            login_timeout: Duration::from_secs(60),
+            limiter: Arc::new(MemoryLimiter::new(LoginLimits::default())),
             idle_poll: Duration::from_secs(30),
             tls: None,
             allow_plaintext_auth: false,
@@ -70,25 +81,37 @@ pub async fn serve(
     config: Config,
     implicit_tls: bool,
 ) -> anyhow::Result<()> {
-    let slots = Arc::new(Semaphore::new(config.max_connections));
+    let slots = ClientSlots::new(config.max_connections, config.max_connections_per_client);
     loop {
-        let (mut tcp, peer) = listener.accept().await.context("accepting IMAP")?;
-        let Ok(permit) = slots.clone().try_acquire_owned() else {
-            let _ = tcp.write_all(b"* BYE too many connections\r\n").await;
-            continue;
+        let (tcp, peer) = listener.accept().await.context("accepting IMAP")?;
+        let slot = match slots.admit(peer.ip()) {
+            Ok(slot) => slot,
+            Err(full) => {
+                tracing::debug!(%peer, ?full, "imap connection refused: no slot");
+                // Said only where it can be read: before TLS there is no
+                // way to, and the write must not hold up the accept loop.
+                if !implicit_tls {
+                    let _ = tcp.try_write(b"* BYE too many connections\r\n");
+                }
+                continue;
+            }
         };
         let (mail, config) = (mail.clone(), config.clone());
         tokio::spawn(async move {
-            let _permit = permit;
+            let _slot = slot;
             let mut stream = Stream::Plain(tcp);
             if implicit_tls {
                 let Some(acceptor) = config.tls.clone() else {
                     return;
                 };
-                stream = match stream.upgrade(&acceptor).await {
-                    Ok(stream) => stream,
-                    Err(error) => {
+                stream = match timeout(config.login_timeout, stream.upgrade(&acceptor)).await {
+                    Ok(Ok(stream)) => stream,
+                    Ok(Err(error)) => {
                         tracing::debug!(%peer, %error, "imap tls handshake failed");
+                        return;
+                    }
+                    Err(_) => {
+                        tracing::debug!(%peer, "imap tls handshake timed out");
                         return;
                     }
                 };
@@ -347,7 +370,14 @@ impl Session {
                     }
                 }
             } else {
-                let read = timeout(idle, self.stream()?.read(&mut chunk)).await;
+                // Until it logs in, a connection gets less patience: it
+                // holds a slot that anyone can take.
+                let wait = if self.account.is_some() {
+                    idle
+                } else {
+                    self.config.login_timeout
+                };
+                let read = timeout(wait, self.stream()?.read(&mut chunk)).await;
                 match read {
                     Ok(result) => result?,
                     Err(_) => {
@@ -617,7 +647,10 @@ impl Session {
         // is what stops STARTTLS command injection.
         self.decoder = Decoder::new(self.config.max_message_size);
         let stream = self.stream.take().context("connection is gone")?;
-        self.stream = Some(stream.upgrade(&acceptor).await?);
+        let upgraded = timeout(self.config.login_timeout, stream.upgrade(&acceptor))
+            .await
+            .context("TLS handshake timed out")??;
+        self.stream = Some(upgraded);
         Ok(Flow::Continue)
     }
 
@@ -694,8 +727,20 @@ impl Session {
         user: String,
         password: String,
     ) -> anyhow::Result<Flow> {
+        // Failures are counted across connections and protocols: three
+        // tries per connection would otherwise be as many as connections.
+        if self.config.limiter.blocked(self.peer.ip(), &user).await {
+            tracing::info!(peer = %self.peer, "imap login refused: too many attempts");
+            self.line(&format!(
+                "{tag} NO [LIMIT] too many login attempts, try again later"
+            ))
+            .await?;
+            self.line("* BYE too many login attempts").await?;
+            return Ok(Flow::Close);
+        }
         match self.mail.authenticate(&user, password).await {
             Ok(Some(account)) => {
+                self.config.limiter.recovered(&user).await;
                 tracing::info!(peer = %self.peer, account = %account.id, "imap login");
                 self.account = Some(account);
                 let list = self.capabilities()?;
@@ -710,6 +755,7 @@ impl Session {
                     .flat_map(char::escape_debug)
                     .collect();
                 tracing::info!(peer = %self.peer, %login, "imap login failed");
+                self.config.limiter.failed(self.peer.ip(), &user).await;
                 self.auth_failures += 1;
                 self.line(&format!(
                     "{tag} NO [AUTHENTICATIONFAILED] invalid credentials"

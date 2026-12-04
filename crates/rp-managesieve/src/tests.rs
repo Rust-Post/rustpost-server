@@ -942,3 +942,45 @@ async fn suspended_accounts_cannot_change_scripts() {
         "NO \"Your mail filters were paused by an administrator: forwarding loop\"\r\n"
     );
 }
+
+#[tokio::test]
+async fn failed_logins_count_across_connections() {
+    let harness = start(|config| {
+        config.allow_plaintext_auth = true;
+        config.limiter = Arc::new(MemoryLimiter::new(LoginLimits {
+            per_ip: 100,
+            per_user: 2,
+            window: Duration::from_secs(60),
+        }));
+    })
+    .await;
+    let wrong_password = format!("{}-wrong", std::process::id());
+    let wrong = rp_identity::sasl::encode_plain(ANA, &wrong_password);
+    for _ in 0..2 {
+        let (mut client, _) = Client::connect(harness.addr).await;
+        assert_eq!(
+            client
+                .run(&format!("AUTHENTICATE \"PLAIN\" \"{wrong}\""))
+                .await,
+            "NO \"Authentication failed\"\r\n"
+        );
+    }
+    // Now even the right password is not checked.
+    let right = rp_identity::sasl::encode_plain(ANA, test_password());
+    let (mut client, _) = Client::connect(harness.addr).await;
+    assert_eq!(
+        client
+            .run(&format!("AUTHENTICATE \"PLAIN\" \"{right}\""))
+            .await,
+        "BYE (TRYLATER) \"Too many login attempts\"\r\n"
+    );
+    assert!(client.closed().await);
+}
+
+#[tokio::test]
+async fn one_client_holds_only_its_share_of_connections() {
+    let harness = start(|config| config.max_connections_per_client = 1).await;
+    let (_held, _) = Client::connect(harness.addr).await;
+    let (_, refused) = Client::connect(harness.addr).await;
+    assert_eq!(refused, "BYE (TRYLATER) \"Too many connections\"\r\n");
+}
