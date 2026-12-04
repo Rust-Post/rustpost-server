@@ -1025,8 +1025,11 @@ impl Session {
         if items.contains(&StatusItem::HighestModSeq) {
             self.enable_condstore().await?;
         }
+        // Counted after the mailbox was read: a message that arrived in
+        // between must not make RECENT exceed the MESSAGES sent with it.
         let recent = if items.contains(&StatusItem::Recent) {
-            self.mail.recent_count(account.id, mailbox.id).await?
+            let count = self.mail.recent_count(account.id, mailbox.id).await?;
+            count.min(mailbox.total)
         } else {
             0
         };
