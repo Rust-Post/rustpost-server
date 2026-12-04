@@ -1872,11 +1872,14 @@ pub async fn create_mailbox_from(
     conn: &mut Conn,
     account: AccountId,
     new: NewMailbox,
+    path: String,
     from: MailboxId,
 ) -> Result<Mailbox> {
     lock_account(conn, account).await?;
     let created = create_mailbox(conn, account, new).await?;
-    if mailbox_row(conn, account, from).await?.is_none() {
+    // Under the account lock the parent's name is final: if it is not the
+    // one the caller resolved, the mailbox is not where it was asked for.
+    if created.name != path || mailbox_row(conn, account, from).await?.is_none() {
         return Err(refused(Refusal::NoMailbox));
     }
     let uids: Vec<i64> = sqlx::query_scalar(

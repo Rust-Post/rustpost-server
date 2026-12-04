@@ -748,7 +748,7 @@ async fn a_mailbox_made_from_another_takes_its_messages_or_is_not_made(store: Ar
     // A source that does not exist fails after the mailbox was created in
     // the transaction, which must take the mailbox back.
     let failed = store
-        .create_mailbox_from(account.id, new("Old"), MailboxId::MAX)
+        .create_mailbox_from(account.id, new("Old"), "Old".into(), MailboxId::MAX)
         .await;
     assert!(failed.is_err());
     let names = |store: Arc<dyn Store>| async move {
@@ -758,8 +758,20 @@ async fn a_mailbox_made_from_another_takes_its_messages_or_is_not_made(store: Ar
     assert!(!names(store.clone()).await.contains(&"Old".to_owned()));
     assert_eq!(mailbox(&*store, &account, "INBOX").await.total, 2);
 
+    // So does a name that is not the one the caller resolved: its parent
+    // was renamed in between.
+    let moved = store
+        .create_mailbox_from(account.id, new("Old"), "Was/Old".into(), inbox.id)
+        .await;
+    assert!(matches!(
+        moved,
+        Err(StoreError::Refused(Refusal::NoMailbox))
+    ));
+    assert!(!names(store.clone()).await.contains(&"Old".to_owned()));
+    assert_eq!(mailbox(&*store, &account, "INBOX").await.total, 2);
+
     let old = store
-        .create_mailbox_from(account.id, new("Old"), inbox.id)
+        .create_mailbox_from(account.id, new("Old"), "Old".into(), inbox.id)
         .await
         .unwrap();
     assert_eq!((old.total, old.subscribed), (2, false));
@@ -771,7 +783,7 @@ async fn a_mailbox_made_from_another_takes_its_messages_or_is_not_made(store: Ar
     assert_eq!((seen.total, recent), (2, 2));
 
     let taken = store
-        .create_mailbox_from(account.id, new("Old"), inbox.id)
+        .create_mailbox_from(account.id, new("Old"), "Old".into(), inbox.id)
         .await;
     assert!(matches!(
         taken,
@@ -779,7 +791,7 @@ async fn a_mailbox_made_from_another_takes_its_messages_or_is_not_made(store: Ar
     ));
     // An empty source still makes the mailbox.
     let empty = store
-        .create_mailbox_from(account.id, new("Older"), inbox.id)
+        .create_mailbox_from(account.id, new("Older"), "Older".into(), inbox.id)
         .await
         .unwrap();
     assert_eq!(empty.total, 0);

@@ -440,10 +440,11 @@ impl Store for PostgresStore {
         &self,
         account: AccountId,
         mailbox: rp_store::NewMailbox,
+        path: String,
         from: MailboxId,
     ) -> Result<Mailbox> {
         write!(self, |c| ops::create_mailbox_from(
-            c, account, mailbox, from
+            c, account, mailbox, path, from
         ))
     }
 

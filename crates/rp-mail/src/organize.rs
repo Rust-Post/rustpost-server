@@ -336,7 +336,7 @@ impl Mail {
         };
         let created = self
             .store
-            .create_mailbox_from(account, new, inbox.id)
+            .create_mailbox_from(account, new, to, inbox.id)
             .await?;
         self.changed(account);
         Ok(created)

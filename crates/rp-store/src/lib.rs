@@ -752,10 +752,15 @@ pub trait Store: Send + Sync + 'static {
     async fn create_mailbox(&self, account: AccountId, mailbox: NewMailbox) -> Result<Mailbox>;
     /// Creates `mailbox` and moves every message of `from` into it, as one
     /// change: both happen or neither does. IMAP's RENAME of INBOX.
+    /// `path` is the full name the caller expects the new mailbox to have.
+    /// If its parent was renamed since the caller looked the path up, the
+    /// name would differ, and the change is refused with
+    /// [`Refusal::NoMailbox`] rather than made somewhere else.
     async fn create_mailbox_from(
         &self,
         account: AccountId,
         mailbox: NewMailbox,
+        path: String,
         from: MailboxId,
     ) -> Result<Mailbox>;
     /// Renames and moves carry the mailbox's descendants along.
