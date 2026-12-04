@@ -89,6 +89,7 @@ where
     move_keeps_the_email_and_leaves_a_tombstone(make().await).await;
     conditional_flags_skip_messages_changed_since(make().await).await;
     vanished_lists_tombstones_after_a_modseq(make().await).await;
+    recent_messages_are_claimed_once(make().await).await;
     keywords_change_like_flags(make().await).await;
     email_mailboxes_follow_the_given_set(make().await).await;
     destroyed_emails_release_their_blobs(make().await).await;
@@ -731,6 +732,49 @@ async fn conditional_flags_skip_messages_changed_since(store: Arc<dyn Store>) {
         .unwrap();
     assert_eq!(result.modified, vec![a.uid, b.uid]);
     assert!(result.changed.is_empty());
+}
+
+async fn recent_messages_are_claimed_once(store: Arc<dyn Store>) {
+    let (account, inbox) = fixture(&*store).await;
+    let recent = |store: Arc<dyn Store>| async move {
+        (
+            store.recent_from(account.id, inbox.id).await.unwrap(),
+            store.recent_count(account.id, inbox.id).await.unwrap(),
+        )
+    };
+    assert_eq!(recent(store.clone()).await, (1, 0));
+    assert_eq!(
+        store.claim_recent(account.id, inbox.id, 0).await.unwrap(),
+        None,
+        "an empty mailbox has nothing to claim"
+    );
+    let a = store.deliver(email(&account, inbox.id, "a")).await.unwrap();
+    let b = store.deliver(email(&account, inbox.id, "b")).await.unwrap();
+    assert_eq!(recent(store.clone()).await, (a.uid, 2));
+
+    // A session that has read only `a` claims only `a`.
+    let first = store.claim_recent(account.id, inbox.id, a.uid).await;
+    assert_eq!(first.unwrap(), Some(a.uid));
+    assert_eq!(recent(store.clone()).await, (b.uid, 1));
+    let again = store.claim_recent(account.id, inbox.id, a.uid).await;
+    assert_eq!(again.unwrap(), None, "claimed once");
+
+    // Of sessions asking at once, one gets the message.
+    let asks = (0..8).map(|_| {
+        let store = store.clone();
+        tokio::spawn(async move { store.claim_recent(account.id, inbox.id, b.uid).await })
+    });
+    let mut won = Vec::new();
+    for ask in asks.collect::<Vec<_>>() {
+        won.extend(ask.await.unwrap().unwrap());
+    }
+    assert_eq!(won, vec![b.uid]);
+    assert_eq!(recent(store.clone()).await, (b.uid + 1, 0));
+
+    let c = store.deliver(email(&account, inbox.id, "c")).await.unwrap();
+    assert_eq!(recent(store.clone()).await, (c.uid, 1));
+    let missing = store.recent_from(account.id, MailboxId::MAX).await;
+    assert!(matches!(missing, Err(StoreError::NotFound(_))));
 }
 
 async fn vanished_lists_tombstones_after_a_modseq(store: Arc<dyn Store>) {

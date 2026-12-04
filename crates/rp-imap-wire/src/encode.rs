@@ -218,6 +218,12 @@ pub fn mailbox(out: &mut Vec<u8>, name: &str) {
 }
 
 pub fn flag_list(value: &Flags) -> String {
+    flag_list_with(value, false)
+}
+
+/// A message's flags in a FETCH response. `\\Recent` is the session's, not
+/// the message's (RFC 3501 2.3.2), so it is passed separately.
+pub fn flag_list_with(value: &Flags, recent: bool) -> String {
     let names = [
         (flags::ANSWERED, "\\Answered"),
         (flags::FLAGGED, "\\Flagged"),
@@ -231,6 +237,9 @@ pub fn flag_list(value: &Flags) -> String {
         .collect();
     if value.deleted {
         list.push("\\Deleted");
+    }
+    if recent {
+        list.push("\\Recent");
     }
     list.extend(value.keywords.iter().map(String::as_str));
     format!("({})", list.join(" "))
@@ -340,6 +349,10 @@ mod tests {
         };
         assert_eq!(flag_list(&value), "(\\Flagged \\Seen \\Deleted $junk)");
         assert_eq!(flag_list(&Flags::default()), "()");
+        assert_eq!(
+            flag_list_with(&value, true),
+            "(\\Flagged \\Seen \\Deleted \\Recent $junk)"
+        );
         let mut out = Vec::new();
         mailbox(&mut out, "Año");
         assert_eq!(text(out), "\"A&APE-o\"");

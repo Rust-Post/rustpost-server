@@ -235,13 +235,14 @@ impl Session {
             None
         };
 
+        let recent = self.is_recent(row.uid);
         let mut out = format!("* {} FETCH (", index + 1).into_bytes();
         for (i, item) in items.iter().enumerate() {
             if i > 0 {
                 out.push(b' ');
             }
             let data = raw.as_deref().zip(meta.as_ref());
-            render_item(&mut out, row, item, meta.as_ref(), data);
+            render_item(&mut out, row, recent, item, meta.as_ref(), data);
         }
         out.extend_from_slice(b")\r\n");
         Ok(Some(out))
@@ -251,13 +252,17 @@ impl Session {
 fn render_item(
     out: &mut Vec<u8>,
     row: &MessageRow,
+    recent: bool,
     item: &FetchItem,
     meta: Option<&MessageMeta>,
     data: Option<(&[u8], &MessageMeta)>,
 ) {
     let mut put = |text: String| out.extend_from_slice(text.as_bytes());
     match item {
-        FetchItem::Flags => put(format!("FLAGS {}", encode::flag_list(&row_flags(row)))),
+        FetchItem::Flags => put(format!(
+            "FLAGS {}",
+            encode::flag_list_with(&row_flags(row), recent)
+        )),
         FetchItem::Uid => put(format!("UID {}", row.uid)),
         FetchItem::ModSeq => put(format!("MODSEQ ({})", condstore::modseq(row.modseq))),
         FetchItem::InternalDate => put(format!(

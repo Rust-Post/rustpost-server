@@ -370,6 +370,23 @@ impl Store for PostgresStore {
         read!(self, |c| ops::vanished(c, account, mailbox, since))
     }
 
+    async fn claim_recent(
+        &self,
+        account: AccountId,
+        mailbox: MailboxId,
+        through: Uid,
+    ) -> Result<Option<Uid>> {
+        write!(self, |c| ops::claim_recent(c, account, mailbox, through))
+    }
+
+    async fn recent_from(&self, account: AccountId, mailbox: MailboxId) -> Result<Uid> {
+        read!(self, |c| ops::recent_from(c, account, mailbox))
+    }
+
+    async fn recent_count(&self, account: AccountId, mailbox: MailboxId) -> Result<u32> {
+        read!(self, |c| ops::recent_count(c, account, mailbox))
+    }
+
     async fn copy_messages(
         &self,
         account: AccountId,

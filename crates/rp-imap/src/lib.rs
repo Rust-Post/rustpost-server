@@ -110,6 +110,10 @@ pub(crate) struct Selected {
     /// Keywords the client was told about in a FLAGS response. A client
     /// may expect to hear of a keyword there before it shows on a message.
     pub keywords: BTreeSet<String>,
+    /// UIDs of the messages that are `\\Recent` in this session: the ones
+    /// it was the first to be shown (RFC 3501 2.3.2). A read-only session
+    /// shows them without claiming them, so they stay recent for the next.
+    pub recent: BTreeSet<u32>,
 }
 
 /// The FLAGS list: system flags plus the keywords in use.
@@ -772,8 +776,11 @@ impl Session {
             self.line(&format!("* OK [PERMANENTFLAGS {permanent}] stored"))
                 .await?;
         }
+        let recent = self
+            .recent_among(account.id, mailbox.id, read_only, &rows, 0)
+            .await?;
         self.line(&format!("* {} EXISTS", rows.len())).await?;
-        self.line("* 0 RECENT").await?;
+        self.line(&format!("* {} RECENT", recent.len())).await?;
         if let Some(first) = rows.iter().position(|r| r.sys_flags & flags::SEEN == 0) {
             self.line(&format!("* OK [UNSEEN {}] first unseen", first + 1))
                 .await?;
@@ -800,6 +807,7 @@ impl Session {
             read_only,
             rows,
             keywords,
+            recent,
         });
         if let Some(q) = qresync
             && q.uidvalidity == uidvalidity
@@ -832,6 +840,44 @@ impl Session {
         Ok(())
     }
 
+    /// Whether the message is `\\Recent` in this session.
+    pub(crate) fn is_recent(&self, uid: u32) -> bool {
+        self.selected
+            .as_ref()
+            .is_some_and(|selected| selected.recent.contains(&uid))
+    }
+
+    /// Which of `rows` above UID `known` are `\\Recent` for this session.
+    /// A read-write session claims them, so no later session is shown them
+    /// as recent; a read-only one only looks. The claim stops at the
+    /// largest UID in `rows`: a message that arrives meanwhile is left for
+    /// whichever session reads it first.
+    async fn recent_among(
+        &self,
+        account: rp_core::AccountId,
+        mailbox: rp_core::MailboxId,
+        read_only: bool,
+        rows: &[MessageRow],
+        known: u32,
+    ) -> anyhow::Result<BTreeSet<u32>> {
+        let Some(largest) = rows.last().map(|row| row.uid).filter(|&uid| uid > known) else {
+            return Ok(BTreeSet::new());
+        };
+        let from = if read_only {
+            Some(self.mail.recent_from(account, mailbox).await?)
+        } else {
+            self.mail.claim_recent(account, mailbox, largest).await?
+        };
+        let Some(from) = from else {
+            return Ok(BTreeSet::new());
+        };
+        Ok(rows
+            .iter()
+            .map(|row| row.uid)
+            .filter(|&uid| uid > known && uid >= from)
+            .collect())
+    }
+
     /// Brings the session's view up to date, telling the client what changed.
     /// Removals go highest first so each sequence number is still correct
     /// when the client applies it.
@@ -853,11 +899,17 @@ impl Session {
         let (Some(account), Some(selected)) = (account, self.selected.as_ref()) else {
             return Ok(());
         };
-        let mailbox = selected.mailbox.id;
+        let (mailbox, read_only) = (selected.mailbox.id, selected.read_only);
         let fresh = self.mail.messages(account, mailbox).await?;
+        // New messages have UIDs above every one in the view.
+        let largest = selected.largest_uid();
+        let newly_recent = self
+            .recent_among(account, mailbox, read_only, &fresh, largest)
+            .await?;
         let Some(selected) = self.selected.as_mut() else {
             return Ok(());
         };
+        let was_recent = selected.recent.len();
 
         let by_uid: HashMap<u32, &MessageRow> = fresh.iter().map(|r| (r.uid, r)).collect();
         let mut lines: Vec<String> = selected.announce(&fresh).into_iter().collect();
@@ -883,6 +935,7 @@ impl Session {
         }
         if expunge {
             selected.rows.retain(|row| by_uid.contains_key(&row.uid));
+            selected.recent.retain(|uid| by_uid.contains_key(uid));
         }
 
         let mut changed = Vec::new();
@@ -896,13 +949,12 @@ impl Session {
             }
         }
 
-        // New messages have UIDs above every one in the view.
         let known = selected.rows.len();
-        let largest = selected.largest_uid();
         selected
             .rows
             .extend(fresh.iter().filter(|row| row.uid > largest).cloned());
-        let total = selected.rows.len();
+        selected.recent.extend(newly_recent);
+        let (total, recent) = (selected.rows.len(), selected.recent.len());
         let session = &*self;
         lines.extend(
             changed
@@ -911,7 +963,10 @@ impl Session {
         );
         if total != known {
             lines.push(format!("* {total} EXISTS"));
-            lines.push("* 0 RECENT".to_owned());
+        }
+        // With every EXISTS, and when an expunge took recent messages away.
+        if total != known || recent != was_recent {
+            lines.push(format!("* {recent} RECENT"));
         }
         for line in lines {
             self.line(&line).await?;
@@ -970,11 +1025,16 @@ impl Session {
         if items.contains(&StatusItem::HighestModSeq) {
             self.enable_condstore().await?;
         }
+        let recent = if items.contains(&StatusItem::Recent) {
+            self.mail.recent_count(account.id, mailbox.id).await?
+        } else {
+            0
+        };
         let values: Vec<String> = items
             .iter()
             .map(|item| match item {
                 StatusItem::Messages => format!("MESSAGES {}", mailbox.total),
-                StatusItem::Recent => "RECENT 0".to_owned(),
+                StatusItem::Recent => format!("RECENT {recent}"),
                 StatusItem::UidNext => format!("UIDNEXT {}", mailbox.uid_next),
                 StatusItem::UidValidity => format!("UIDVALIDITY {}", mailbox.uidvalidity),
                 StatusItem::Unseen => format!("UNSEEN {}", mailbox.unseen),
