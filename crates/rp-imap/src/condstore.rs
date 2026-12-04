@@ -208,7 +208,8 @@ impl Session {
             items.push(format!("UID {}", row.uid));
         }
         if flags {
-            items.push(format!("FLAGS {}", encode::flag_list(&row_flags(row))));
+            let list = encode::flag_list_with(&row_flags(row), self.is_recent(row.uid));
+            items.push(format!("FLAGS {list}"));
         }
         if self.condstore {
             items.push(format!("MODSEQ ({})", modseq(row.modseq)));

@@ -239,7 +239,7 @@ async fn fetch_returns_what_thunderbird_asks_for() {
     assert!(reply.contains("Subject: Hola\r\n"), "{reply}");
     assert!(!reply.contains("To: ana"), "{reply}");
     assert!(
-        reply.contains("FLAGS ()"),
+        reply.contains("FLAGS (\\Recent)"),
         "peek must not set \\Seen: {reply}"
     );
 
@@ -300,7 +300,7 @@ async fn store_search_and_expunge() {
 
     let reply = client.run("UID STORE 2 +FLAGS (\\Flagged \\Deleted)").await;
     assert!(
-        reply.contains("* 2 FETCH (UID 2 FLAGS (\\Flagged \\Deleted))"),
+        reply.contains("* 2 FETCH (UID 2 FLAGS (\\Flagged \\Deleted \\Recent))"),
         "{reply}"
     );
     let reply = client.run("STORE 1 +FLAGS.SILENT (\\Seen)").await;
@@ -341,10 +341,14 @@ async fn store_search_and_expunge() {
     assert!(reply.contains("* SEARCH\r\n"), "{reply}");
     let reply = client.run(&format!("SEARCH ON {}", imap_date(today))).await;
     assert!(reply.contains("* SEARCH 1 2 3\r\n"), "{reply}");
+    // This session was the first to see all three, so they are recent to
+    // it; NEW leaves out the one it has seen.
     let reply = client.run("SEARCH NEW").await;
-    assert!(reply.contains("* SEARCH\r\n"), "{reply}");
-    let reply = client.run("SEARCH OLD UNDELETED").await;
+    assert!(reply.contains("* SEARCH 2 3\r\n"), "{reply}");
+    let reply = client.run("SEARCH RECENT UNDELETED").await;
     assert!(reply.contains("* SEARCH 1 3\r\n"), "{reply}");
+    let reply = client.run("SEARCH OLD").await;
+    assert!(reply.contains("* SEARCH\r\n"), "{reply}");
 
     let reply = client.run("EXPUNGE").await;
     assert!(reply.contains("* 2 EXPUNGE"), "{reply}");
@@ -719,7 +723,10 @@ async fn append_answers_with_appenduid_and_keeps_keywords() {
 
     client.run("SELECT Drafts").await;
     let reply = client.run("FETCH 1 FLAGS").await;
-    assert!(reply.contains("FLAGS (\\Draft $forwarded)"), "{reply}");
+    assert!(
+        reply.contains("FLAGS (\\Draft \\Recent $forwarded)"),
+        "{reply}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -766,7 +773,7 @@ async fn folders_nest_rename_and_delete() {
     assert!(reply.contains("(\\HasNoChildren) \"/\" \"Job\""), "{reply}");
 
     for (command, code) in [
-        ("RENAME INBOX Old", "NO [CANNOT]"),
+        ("RENAME INBOX Sent", "NO [ALREADYEXISTS]"),
         ("RENAME Trash Bin", "NO [CANNOT]"),
         ("RENAME Job Job/Sub", "NO [CANNOT]"),
         ("RENAME Nope Other", "NO [NONEXISTENT]"),
@@ -841,7 +848,7 @@ async fn keywords_show_in_flags_store_and_search() {
         "new keywords are announced: {reply}"
     );
     assert!(
-        reply.contains("* 1 FETCH (FLAGS ($forwarded work))"),
+        reply.contains("* 1 FETCH (FLAGS (\\Recent $forwarded work))"),
         "{reply}"
     );
     let reply = client.run("SEARCH KEYWORD WORK").await;
@@ -851,7 +858,7 @@ async fn keywords_show_in_flags_store_and_search() {
     // The four system names are the system flags.
     client.run("STORE 2 +FLAGS ($seen)").await;
     let reply = client.run("FETCH 2 FLAGS").await;
-    assert!(reply.contains("FLAGS (\\Seen)"), "{reply}");
+    assert!(reply.contains("FLAGS (\\Seen \\Recent)"), "{reply}");
     let reply = client.run("SEARCH KEYWORD $Seen").await;
     assert!(reply.contains("* SEARCH 2\r\n"), "{reply}");
 
@@ -863,7 +870,10 @@ async fn keywords_show_in_flags_store_and_search() {
     );
 
     let reply = client.run("STORE 1 FLAGS (\\Flagged)").await;
-    assert!(reply.contains("* 1 FETCH (FLAGS (\\Flagged))"), "{reply}");
+    assert!(
+        reply.contains("* 1 FETCH (FLAGS (\\Flagged \\Recent))"),
+        "{reply}"
+    );
     let many: Vec<String> = (0..=rp_mail::MAX_KEYWORDS)
         .map(|i| format!("k{i}"))
         .collect();
@@ -889,7 +899,9 @@ async fn idle_pushes_changes_from_other_sessions() {
     deliver(&server, 1).await;
     idler.expect("* 2 EXISTS", soon).await;
     other.run("STORE 1 +FLAGS (\\Flagged)").await;
-    idler.expect("* 1 FETCH (FLAGS (\\Flagged))", soon).await;
+    idler
+        .expect("* 1 FETCH (FLAGS (\\Flagged \\Recent))", soon)
+        .await;
     other.run("MOVE 1 Trash").await;
     idler.expect("* 1 EXPUNGE", soon).await;
 
@@ -1075,7 +1087,7 @@ async fn condstore_reports_mod_sequences() {
     let after = number_after(&reply, "MODSEQ (");
     assert!(after > highest, "{reply}");
     assert!(
-        reply.contains("* 2 FETCH (FLAGS (\\Flagged) MODSEQ ("),
+        reply.contains("* 2 FETCH (FLAGS (\\Flagged \\Recent) MODSEQ ("),
         "{reply}"
     );
 
@@ -1128,7 +1140,7 @@ async fn conditional_store_refuses_messages_changed_since() {
         .await;
     assert!(reply.contains("OK [MODIFIED 1]"), "{reply}");
     assert!(
-        reply.contains("* 2 FETCH (FLAGS (\\Flagged) MODSEQ ("),
+        reply.contains("* 2 FETCH (FLAGS (\\Flagged \\Recent) MODSEQ ("),
         "{reply}"
     );
     let rows = server
@@ -1246,7 +1258,7 @@ async fn other_sessions_changes_carry_uid_and_modseq_under_qresync() {
     other.run("STORE 1 +FLAGS (\\Seen)").await;
     let reply = client.run("NOOP").await;
     assert!(
-        reply.contains("* 1 FETCH (UID 1 FLAGS (\\Seen) MODSEQ ("),
+        reply.contains("* 1 FETCH (UID 1 FLAGS (\\Seen \\Recent) MODSEQ ("),
         "{reply}"
     );
 }
@@ -1345,4 +1357,124 @@ async fn concurrent_expunges_of_one_message_both_succeed() {
         4,
         "each session hears of it once: {replies:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn recent_goes_to_the_first_session_that_sees_a_message() {
+    let server = start(true).await;
+    deliver(&server, 2).await;
+    let mut first = Client::login(server.addr).await;
+
+    // Nobody has selected the mailbox yet, and STATUS does not claim.
+    let reply = first.run("STATUS INBOX (MESSAGES RECENT)").await;
+    assert!(reply.contains("(MESSAGES 2 RECENT 2)"), "{reply}");
+    let reply = first.run("STATUS INBOX (RECENT)").await;
+    assert!(reply.contains("(RECENT 2)"), "{reply}");
+
+    // Nor does EXAMINE, though it shows them.
+    let reply = first.run("EXAMINE INBOX").await;
+    assert!(reply.contains("* 2 RECENT"), "{reply}");
+    let reply = first.run("FETCH 1 FLAGS").await;
+    assert!(reply.contains("FLAGS (\\Recent)"), "{reply}");
+
+    // SELECT claims them: this session keeps seeing them as recent.
+    let reply = first.run("SELECT INBOX").await;
+    assert!(reply.contains("* 2 RECENT"), "{reply}");
+    let reply = first.run("FETCH 1:2 FLAGS").await;
+    assert_eq!(reply.matches("\\Recent").count(), 2, "{reply}");
+    assert!(
+        first
+            .run("SEARCH RECENT")
+            .await
+            .contains("* SEARCH 1 2\r\n")
+    );
+    assert!(first.run("SEARCH NEW").await.contains("* SEARCH 1 2\r\n"));
+    assert!(first.run("SEARCH OLD").await.contains("* SEARCH\r\n"));
+    // NEW is RECENT and UNSEEN; \Recent itself is not the client's to change.
+    first.run("STORE 1 FLAGS (\\Seen)").await;
+    assert!(first.run("SEARCH NEW").await.contains("* SEARCH 2\r\n"));
+    let reply = first.run("FETCH 1 FLAGS").await;
+    assert!(reply.contains("FLAGS (\\Seen \\Recent)"), "{reply}");
+
+    // A later session is not shown them as recent.
+    let mut second = Client::login(server.addr).await;
+    let reply = second.run("SELECT INBOX").await;
+    assert!(reply.contains("* 0 RECENT"), "{reply}");
+    let reply = second.run("FETCH 1:2 FLAGS").await;
+    assert!(!reply.contains("\\Recent"), "{reply}");
+    assert!(second.run("SEARCH RECENT").await.contains("* SEARCH\r\n"));
+    assert!(second.run("SEARCH OLD").await.contains("* SEARCH 1 2\r\n"));
+    let reply = second.run("STATUS Drafts (RECENT)").await;
+    assert!(reply.contains("(RECENT 0)"), "{reply}");
+
+    // A message that arrives is recent for exactly one of the two.
+    deliver(&server, 1).await;
+    let reply = second.run("NOOP").await;
+    assert!(reply.contains("* 3 EXISTS\r\n* 1 RECENT"), "{reply}");
+    let reply = first.run("NOOP").await;
+    assert!(reply.contains("* 3 EXISTS\r\n* 2 RECENT"), "{reply}");
+    assert!(second.run("SEARCH RECENT").await.contains("* SEARCH 3\r\n"));
+    assert!(
+        first
+            .run("SEARCH RECENT")
+            .await
+            .contains("* SEARCH 1 2\r\n")
+    );
+
+    // Expunging a recent message lowers the count of the session it was
+    // recent in.
+    second.run("STORE 1 +FLAGS (\\Deleted)").await;
+    second.run("EXPUNGE").await;
+    let reply = first.run("NOOP").await;
+    assert!(reply.contains("* 1 EXPUNGE\r\n* 1 RECENT"), "{reply}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn copied_and_appended_messages_are_recent_where_they_land() {
+    let server = start(true).await;
+    let mut client = select_with_message(&server).await;
+    client.run("COPY 1 Archive").await;
+    let reply = client.run("STATUS Archive (RECENT)").await;
+    assert!(reply.contains("(RECENT 1)"), "{reply}");
+    let reply = client
+        .run_literal("APPEND INBOX", "Subject: x\r\n\r\ny")
+        .await;
+    assert!(reply.contains("* 2 EXISTS\r\n* 2 RECENT"), "{reply}");
+    let reply = client.run("SELECT Archive").await;
+    assert!(reply.contains("* 1 RECENT"), "{reply}");
+    let reply = client.run("STATUS Archive (RECENT)").await;
+    assert!(reply.contains("(RECENT 0)"), "{reply}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn renaming_inbox_moves_its_messages_and_keeps_it() {
+    let server = start(true).await;
+    deliver(&server, 2).await;
+    let mut client = Client::login(server.addr).await;
+    client.run("CREATE INBOX/sub").await;
+    client.run("SELECT INBOX").await;
+
+    let reply = client.run("RENAME inbox Old/2026").await;
+    assert!(reply.contains("* 2 EXPUNGE\r\n* 1 EXPUNGE"), "{reply}");
+    assert!(reply.contains("OK RENAME"), "{reply}");
+    let reply = client
+        .run("STATUS INBOX (MESSAGES UIDNEXT UIDVALIDITY)")
+        .await;
+    let validity = uidvalidity(&server, "INBOX").await;
+    assert!(
+        reply.contains(&format!("(MESSAGES 0 UIDNEXT 3 UIDVALIDITY {validity})")),
+        "INBOX is the same mailbox, now empty: {reply}"
+    );
+    let reply = client.run("STATUS Old/2026 (MESSAGES)").await;
+    assert!(reply.contains("(MESSAGES 2)"), "{reply}");
+    let reply = client.run("LIST \"\" \"*\"").await;
+    assert!(reply.contains("\"INBOX/sub\""), "{reply}");
+    assert!(!reply.contains("Old/2026/sub"), "{reply}");
+
+    // New mail still lands in INBOX.
+    deliver(&server, 1).await;
+    assert!(client.run("NOOP").await.contains("* 1 EXISTS"));
+    let reply = client.run("RENAME INBOX Old/2026").await;
+    assert!(reply.contains("NO [ALREADYEXISTS]"), "{reply}");
+    assert!(client.run("SEARCH ALL").await.contains("* SEARCH 1\r\n"));
 }

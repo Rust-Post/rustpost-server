@@ -107,6 +107,27 @@ impl Mail {
         Ok(self.store.vanished(account, mailbox, since).await?)
     }
 
+    /// Claims the mailbox's recent messages up to `through` for one IMAP
+    /// session; see [`rp_store::Store::claim_recent`].
+    pub async fn claim_recent(
+        &self,
+        account: AccountId,
+        mailbox: MailboxId,
+        through: Uid,
+    ) -> Result<Option<Uid>> {
+        Ok(self.store.claim_recent(account, mailbox, through).await?)
+    }
+
+    /// The lowest UID still recent, claiming nothing.
+    pub async fn recent_from(&self, account: AccountId, mailbox: MailboxId) -> Result<Uid> {
+        Ok(self.store.recent_from(account, mailbox).await?)
+    }
+
+    /// How many messages are still recent.
+    pub async fn recent_count(&self, account: AccountId, mailbox: MailboxId) -> Result<u32> {
+        Ok(self.store.recent_count(account, mailbox).await?)
+    }
+
     /// Returns `(source uid, new uid)` pairs, for COPYUID.
     pub async fn copy_messages(
         &self,

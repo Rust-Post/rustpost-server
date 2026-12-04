@@ -689,6 +689,24 @@ pub trait Store: Send + Sync + 'static {
         mailbox: MailboxId,
         since: Seq,
     ) -> Result<Option<Vec<Uid>>>;
+    /// IMAP's `\\Recent` (RFC 3501 2.3.2). A mailbox keeps the lowest UID no
+    /// IMAP session has been shown yet; the messages from it up are recent.
+    /// This claims them for one session, up to `through`, the largest UID
+    /// that session has read: it returns the UID they start at and moves
+    /// the mark past `through`, or returns `None` if nothing up to
+    /// `through` was left to claim. Of two sessions asking at once, only
+    /// one is given each message.
+    async fn claim_recent(
+        &self,
+        account: AccountId,
+        mailbox: MailboxId,
+        through: Uid,
+    ) -> Result<Option<Uid>>;
+    /// The lowest UID of `mailbox` that is still recent, without claiming
+    /// anything: what a read-only session shows.
+    async fn recent_from(&self, account: AccountId, mailbox: MailboxId) -> Result<Uid>;
+    /// How many messages of `mailbox` are still recent (STATUS RECENT).
+    async fn recent_count(&self, account: AccountId, mailbox: MailboxId) -> Result<u32>;
     /// Puts the messages at `uids` in `to` as well, under new UIDs, and
     /// returns `(source uid, new uid)` pairs in the order given. The email
     /// is shared, so flags stay in step; only when `to` already holds it

@@ -29,6 +29,8 @@ pub(crate) const MAX_BODY_SCAN: usize = 4 * 1024 * 1024;
 const CHARSETS: [&str; 2] = ["US-ASCII", "UTF-8"];
 
 struct Context {
+    /// The message is `\\Recent` in this session.
+    recent: bool,
     seq: u32,
     largest_seq: u32,
     largest_uid: u32,
@@ -131,8 +133,9 @@ fn matches(key: &SearchKey, row: &MessageRow, ctx: &Context, data: &Data) -> Opt
         SearchKey::Before(day) => row.internal_date.div_euclid(86_400) < *day,
         SearchKey::On(day) => row.internal_date.div_euclid(86_400) == *day,
         SearchKey::Since(day) => row.internal_date.div_euclid(86_400) >= *day,
-        SearchKey::New | SearchKey::Recent => false,
-        SearchKey::Old => true,
+        SearchKey::Recent => ctx.recent,
+        SearchKey::New => ctx.recent && !has(row, flags::SEEN),
+        SearchKey::Old => !ctx.recent,
         SearchKey::Seq(set) => set.contains(ctx.seq, ctx.largest_seq),
         SearchKey::Uid(set) => set.contains(row.uid, ctx.largest_uid),
         SearchKey::ModSeq(value) => u64::try_from(row.modseq).unwrap_or(0) >= *value,
@@ -287,6 +290,7 @@ impl Session {
         for (i, row) in selected.rows.iter().enumerate() {
             let seq = i as u32 + 1;
             let ctx = Context {
+                recent: selected.recent.contains(&row.uid),
                 seq,
                 largest_seq,
                 largest_uid,
@@ -346,6 +350,7 @@ mod tests {
     }
 
     const CTX: Context = Context {
+        recent: false,
         seq: 1,
         largest_seq: 1,
         largest_uid: 1,

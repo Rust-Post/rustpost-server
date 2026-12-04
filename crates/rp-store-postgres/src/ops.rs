@@ -1806,6 +1806,56 @@ pub async fn update_flags_unchanged_since(
     Ok(ConditionalFlags { changed, modified })
 }
 
+/// One statement, so no account lock is needed: the row lock decides which
+/// of two sessions asking at once gets the messages, and the loser's
+/// condition is checked again against the winner's mark.
+pub async fn claim_recent(
+    conn: &mut Conn,
+    account: AccountId,
+    mailbox: MailboxId,
+    through: Uid,
+) -> Result<Option<Uid>> {
+    let from: Option<i64> = sqlx::query_scalar(
+        "WITH old AS (SELECT recent_uid FROM mailbox \
+           WHERE account_id = $1 AND id = $2 AND recent_uid <= $3 FOR UPDATE) \
+         UPDATE mailbox SET recent_uid = $3 + 1 FROM old \
+         WHERE account_id = $1 AND id = $2 RETURNING old.recent_uid",
+    )
+    .bind(account.to_string())
+    .bind(mailbox)
+    .bind(i64::from(through))
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(map_err)?;
+    Ok(from.map(|uid| uid as Uid))
+}
+
+pub async fn recent_from(conn: &mut Conn, account: AccountId, mailbox: MailboxId) -> Result<Uid> {
+    let from: Option<i64> =
+        sqlx::query_scalar("SELECT recent_uid FROM mailbox WHERE account_id = $1 AND id = $2")
+            .bind(account.to_string())
+            .bind(mailbox)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(map_err)?;
+    from.map(|uid| uid as Uid)
+        .ok_or(StoreError::NotFound("mailbox"))
+}
+
+pub async fn recent_count(conn: &mut Conn, account: AccountId, mailbox: MailboxId) -> Result<u32> {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM mailbox_message m JOIN mailbox b \
+           ON b.account_id = m.account_id AND b.id = m.mailbox_id \
+         WHERE m.account_id = $1 AND m.mailbox_id = $2 AND m.uid >= b.recent_uid",
+    )
+    .bind(account.to_string())
+    .bind(mailbox)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(map_err)?;
+    Ok(count as u32)
+}
+
 pub async fn vanished(
     conn: &mut Conn,
     account: AccountId,

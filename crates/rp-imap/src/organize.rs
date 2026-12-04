@@ -146,10 +146,47 @@ impl Session {
         to: String,
     ) -> anyhow::Result<()> {
         let account = self.account()?;
+        if from.eq_ignore_ascii_case("INBOX") {
+            return self.rename_inbox(tag, to).await;
+        }
         match self.mail.rename_mailbox_path(account.id, &from, &to).await {
             Ok(_) => self.ok(&tag, "RENAME").await,
             Err(error) => self.refused(&tag, error).await,
         }
+    }
+
+    /// RENAME of INBOX (RFC 3501 6.3.5): INBOX stays, with the folders
+    /// under it, and its messages move to a new mailbox with the name
+    /// given.
+    async fn rename_inbox(&mut self, tag: String, to: String) -> anyhow::Result<()> {
+        let account = self.account()?;
+        let Some(inbox) = self.mail.mailbox_by_path(account.id, "INBOX").await? else {
+            return self
+                .line(&format!("{tag} NO [NONEXISTENT] no such mailbox"))
+                .await;
+        };
+        let target = match self.mail.create_mailbox_path(account.id, &to).await {
+            Ok(target) => target,
+            Err(error) => return self.refused(&tag, error).await,
+        };
+        let uids: Vec<u32> = self
+            .mail
+            .messages(account.id, inbox.id)
+            .await?
+            .iter()
+            .map(|row| row.uid)
+            .collect();
+        if !uids.is_empty()
+            && let Err(error) = self
+                .mail
+                .move_messages(account.id, inbox.id, uids, target.id)
+                .await
+        {
+            return self.refused(&tag, error).await;
+        }
+        // If INBOX is the selected mailbox, its messages just left it.
+        self.sync().await?;
+        self.ok(&tag, "RENAME").await
     }
 
     pub(crate) async fn subscribe(

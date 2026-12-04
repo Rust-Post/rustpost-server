@@ -2,7 +2,7 @@
 
 How the server keeps a client's copy of a mailbox in step: the IMAP
 session view, the rules for reporting removals, CONDSTORE and QRESYNC
-(RFC 7162), and JMAP's `/changes`. Code: `crates/rp-imap` (`lib.rs`, `condstore.rs`), with the
+(RFC 7162), `\Recent`, and JMAP's `/changes`. Code: `crates/rp-imap` (`lib.rs`, `condstore.rs`), with the
 parser in `crates/rp-imap-wire` and storage in `crates/rp-store-postgres`.
 
 ## 1. The model underneath
@@ -81,7 +81,43 @@ mailbox's `tombstone_floor`; nothing purges them yet), the answer falls back
 to every UID below UIDNEXT that is not in the mailbox, which RFC 7162
 3.2.5.2 allows.
 
-## 5. JMAP changes
+## 5. `\Recent`
+
+`\Recent` (RFC 3501 2.3.2) marks a message for the first session that is
+shown it. A mailbox keeps `recent_uid`, the lowest UID no IMAP session has
+been shown yet; the messages from it up are recent.
+
+- A read-write session claims them when it reads the mailbox: at `SELECT`,
+  and whenever it learns of new messages (`NOOP`, `IDLE`, the end of any
+  command that reports `EXISTS`). The claim is one statement that moves
+  `recent_uid` past the largest UID the session has read and returns where
+  it was, so of two sessions that see a message at once exactly one is
+  given it, and a message that arrives during the claim is left for whoever
+  reads it first.
+- The session keeps the UIDs it claimed until it closes the mailbox. They
+  show as `\Recent` in every `FLAGS` it is sent, are counted in `RECENT`
+  (sent with every `EXISTS`, and when an expunge takes one away), and are
+  what `SEARCH RECENT`, `NEW` (recent and unseen) and `OLD` (not recent)
+  look at.
+- `EXAMINE` shows the recent messages without claiming them, and `STATUS
+  (RECENT)` counts them: both leave them recent for the next session.
+- Mail is recent wherever it lands: delivered, appended, copied or moved.
+- It is not stored on the message, has no mod-sequence, and a client cannot
+  set or clear it: `STORE` ignores it. JMAP has no such flag, and reading
+  mail over JMAP claims nothing.
+
+`RENAME INBOX x` (RFC 3501 6.3.5) creates `x` and moves INBOX's messages
+there; INBOX stays, empty, with the mailboxes under it.
+
+Known departures from RFC 3501, both of which RFC 9051 allows:
+
+- `DELETE` of a mailbox that has mailboxes under it is refused
+  (`NO [CANNOT]`) instead of leaving a `\Noselect` name: every mailbox here
+  can hold mail.
+- `SUBSCRIBE` insists that the mailbox exists, and `LSUB` lists only
+  mailboxes that do.
+
+## 6. JMAP changes
 
 `Email/changes` and `Mailbox/changes` (RFC 8620 5.2) read the same change
 log (`crates/rp-jmap/src/changes.rs`). A state is a position in the
@@ -101,13 +137,14 @@ null: the log does not tell a count change from a rename.
 `Email/queryChanges` answers `cannotCalculateChanges`: clients run the
 query again.
 
-## 6. Tests
+## 7. Tests
 
 - `crates/rp-imap-wire`: the RFC 7162 syntax examples.
-- `crates/rp-store` conformance: conditional flag changes and tombstones.
+- `crates/rp-store` conformance: conditional flag changes, tombstones, and
+  recent messages claimed once, also by sessions asking at once.
 - `crates/rp-imap` tests: CONDSTORE, conditional STORE, QRESYNC SELECT and
   FETCH, VANISHED, the expunge rules, a destroyed message, concurrent
-  EXPUNGEs.
+  EXPUNGEs, `\Recent` across sessions, `RENAME INBOX`.
 - `interop/e2e.py`: the same flows through Python's `imaplib` against the
   binary.
 - `crates/rp-jmap` tests: `Email/changes` and `Mailbox/changes`, paging

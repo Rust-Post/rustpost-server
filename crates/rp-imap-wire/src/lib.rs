@@ -135,8 +135,9 @@ pub enum SearchKey {
     Body(String),
     /// A substring of the header fields or the decoded text parts.
     Text(String),
-    /// This server keeps no \Recent flag, so NEW and RECENT match nothing
-    /// and OLD matches everything (RFC 3501 6.4.4).
+    /// `\Recent` belongs to the session (RFC 3501 2.3.2): RECENT is a
+    /// message this session was the first to be shown, NEW one of those
+    /// that is unseen, OLD any other.
     New,
     Old,
     Recent,
