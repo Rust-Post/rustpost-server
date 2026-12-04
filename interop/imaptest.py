@@ -18,8 +18,13 @@ Each sends fixed commands and compares the replies, which checks what the
 random run cannot: the exact form of ENVELOPE, SEARCH, LIST and LSUB
 answers. Tests for capabilities the server does not announce are skipped.
 
+The stress run prints the most memory the server held. --mbox FILE gives
+imaptest other messages to APPEND than the generated ones, and
+--max-rss-mb N fails the run if the server went over N MB.
+
 Usage: interop/imaptest.py path/to/rustpost [--postgres URL]
-       [--clients N] [--seconds S] [--tests DIR]
+       [--clients N] [--seconds S] [--tests DIR] [--mbox FILE]
+       [--max-rss-mb N]
 Needs Docker; the `openssl` command, like interop/e2e.py.
 """
 
@@ -29,8 +34,10 @@ import os
 import platform
 import re
 import subprocess
+import shutil
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -74,6 +81,31 @@ def docker_network():
         capture_output=True, text=True, check=True,
     ).stdout.split()
     return [], found[0]
+
+
+class PeakMemory:
+    """Samples the server's resident memory while imaptest runs."""
+
+    def __init__(self, pid):
+        self.pid = pid
+        self.peak_kb = 0
+        self.done = threading.Event()
+        self.thread = threading.Thread(target=self.watch, daemon=True)
+
+    def watch(self):
+        while not self.done.wait(0.2):
+            out = subprocess.run(["ps", "-o", "rss=", "-p", str(self.pid)],
+                                 capture_output=True, text=True).stdout.strip()
+            if out.isdigit():
+                self.peak_kb = max(self.peak_kb, int(out))
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.done.set()
+        self.thread.join()
 
 
 def run_imaptest(port, data, clients, seconds, extra):
@@ -158,6 +190,14 @@ def main():
         help="run imaptest's scripted tests from DIR (src/tests of its "
              "source) instead of the stress test",
     )
+    parser.add_argument(
+        "--mbox", metavar="FILE",
+        help="messages for imaptest to APPEND (default: generated ones)",
+    )
+    parser.add_argument(
+        "--max-rss-mb", type=int, default=0,
+        help="fail if the server's resident memory goes over this",
+    )
     args = parser.parse_args()
     if not args.postgres:
         parser.error("needs PostgreSQL: pass --postgres URL or set RUSTPOST_E2E_POSTGRES_URL")
@@ -166,7 +206,11 @@ def main():
     try:
         with tempfile.TemporaryDirectory() as workdir, tempfile.TemporaryDirectory() as data:
             os.chmod(data, 0o755)
-            write_mbox(Path(data) / "test.mbox")
+            if args.mbox:
+                shutil.copyfile(args.mbox, Path(data) / "test.mbox")
+                os.chmod(Path(data) / "test.mbox", 0o644)
+            else:
+                write_mbox(Path(data) / "test.mbox")
             server = e2e.Server(os.path.abspath(args.binary), workdir, schema.server_url)
             try:
                 server.admin("domain", "add", e2e.DOMAIN)
@@ -180,9 +224,15 @@ def main():
                 for label, extra in [("imaptest with CONDSTORE", []),
                                      ("imaptest with QRESYNC", ["qresync"])]:
                     print(label)
-                    output = run_imaptest(server.imaps_port, data, args.clients,
-                                          args.seconds, extra)
+                    with PeakMemory(server.process.pid) as memory:
+                        output = run_imaptest(server.imaps_port, data, args.clients,
+                                              args.seconds, extra)
+                    print(f"  server memory peak: {memory.peak_kb // 1024} MB")
                     check(output, label)
+                    if args.max_rss_mb and memory.peak_kb // 1024 > args.max_rss_mb:
+                        raise AssertionError(
+                            f"{label}: server used {memory.peak_kb // 1024} MB, "
+                            f"over the {args.max_rss_mb} MB allowed")
             finally:
                 server.stop()
     finally:
