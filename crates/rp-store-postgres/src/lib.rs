@@ -436,16 +436,33 @@ impl Store for PostgresStore {
         write!(self, |c| ops::create_mailbox(c, account, mailbox))
     }
 
+    async fn create_mailbox_path(
+        &self,
+        account: AccountId,
+        path: Vec<String>,
+        subscribed: bool,
+    ) -> Result<Mailbox> {
+        write!(self, |c| ops::create_mailbox_path(
+            c, account, path, subscribed
+        ))
+    }
+
+    async fn rename_mailbox_path(
+        &self,
+        account: AccountId,
+        from: String,
+        to: Vec<String>,
+    ) -> Result<Mailbox> {
+        write!(self, |c| ops::rename_mailbox_path(c, account, from, to))
+    }
+
     async fn create_mailbox_from(
         &self,
         account: AccountId,
-        mailbox: rp_store::NewMailbox,
-        path: String,
+        path: Vec<String>,
         from: MailboxId,
     ) -> Result<Mailbox> {
-        write!(self, |c| ops::create_mailbox_from(
-            c, account, mailbox, path, from
-        ))
+        write!(self, |c| ops::create_mailbox_from(c, account, path, from))
     }
 
     async fn update_mailbox(

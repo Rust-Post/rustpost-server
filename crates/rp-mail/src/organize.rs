@@ -39,6 +39,10 @@ fn segments(path: &str) -> Result<Vec<&str>> {
     Ok(parts)
 }
 
+fn owned(parts: Vec<&str>) -> Vec<String> {
+    parts.into_iter().map(str::to_owned).collect()
+}
+
 /// INBOX is case-insensitive at the top of the tree, wherever it appears.
 fn canonical(path: &str) -> String {
     match path.split_once(DELIMITER) {
@@ -215,7 +219,8 @@ impl Mail {
         Ok(mailbox)
     }
 
-    /// IMAP CREATE: creates the folder at `path` and any missing parents.
+    /// IMAP CREATE: creates the folder at `path` and any missing parents,
+    /// all of them or none.
     /// Fails with [`Refusal::NameTaken`] if the folder itself exists.
     /// `subscribed` is for every folder this creates: an IMAP client
     /// subscribes to what it wants listed, while a folder made for the user
@@ -226,25 +231,13 @@ impl Mail {
         path: &str,
         subscribed: bool,
     ) -> Result<Mailbox> {
-        let path = canonical(path);
-        let parts = segments(&path)?;
-        let mut parent: Option<Mailbox> = None;
-        for (i, part) in parts.iter().enumerate() {
-            let prefix = parts[..=i].join(&DELIMITER.to_string());
-            let last = i + 1 == parts.len();
-            match self.store.mailbox_by_name(account, &prefix).await? {
-                Some(_) if last => return Err(refused(Refusal::NameTaken)),
-                Some(existing) => parent = Some(existing),
-                None => {
-                    let parent_id = parent.as_ref().map(|p| p.id);
-                    let created = self
-                        .create_mailbox(account, parent_id, part, subscribed)
-                        .await?;
-                    parent = Some(created);
-                }
-            }
-        }
-        parent.ok_or_else(|| refused(Refusal::InvalidName))
+        let path = owned(segments(&canonical(path))?);
+        let created = self
+            .store
+            .create_mailbox_path(account, path, subscribed)
+            .await?;
+        self.changed(account);
+        Ok(created)
     }
 
     pub async fn update_mailbox(
@@ -261,84 +254,38 @@ impl Mail {
         Ok(updated)
     }
 
-    /// IMAP RENAME: the folder and everything under it get the new path;
-    /// missing parents of the new path are created first.
+    /// IMAP RENAME: the folder and everything under it get the new path.
+    /// Missing parents of the new path are created in the same change, so
+    /// a refusal leaves none behind.
     pub async fn rename_mailbox_path(
         &self,
         account: AccountId,
         from: &str,
         to: &str,
     ) -> Result<Mailbox> {
-        let (from, to) = (canonical(from), canonical(to));
-        let source = self
+        let to = owned(segments(&canonical(to))?);
+        let renamed = self
             .store
-            .mailbox_by_name(account, &from)
-            .await?
-            .ok_or_else(|| refused(Refusal::NoMailbox))?;
-        let parts = segments(&to)?;
-        if to.starts_with(&format!("{from}{DELIMITER}")) {
-            // Checked before creating parents, which would be left behind.
-            return Err(refused(Refusal::ParentCycle));
-        }
-        let (leaf, parents) = parts
-            .split_last()
-            .ok_or_else(|| refused(Refusal::InvalidName))?;
-        let parent = if parents.is_empty() {
-            None
-        } else {
-            let path = parents.join(&DELIMITER.to_string());
-            match self.store.mailbox_by_name(account, &path).await? {
-                Some(parent) => Some(parent.id),
-                None => Some(self.create_mailbox_path(account, &path, false).await?.id),
-            }
-        };
-        let change = MailboxChange {
-            name: Some((*leaf).to_owned()),
-            parent_id: Some(parent),
-            subscribed: None,
-        };
-        self.update_mailbox(account, source.id, change).await
+            .rename_mailbox_path(account, canonical(from), to)
+            .await?;
+        self.changed(account);
+        Ok(renamed)
     }
 
     /// IMAP RENAME of INBOX (RFC 3501 6.3.5): a new folder at `to` takes
-    /// every message of the inbox, which stays. The folder and the move
-    /// are one change; missing parents of `to` are created first, and may
-    /// stay if it fails. Folders it creates are not subscribed.
+    /// every message of the inbox, which stays. The folder, its missing
+    /// parents and the move are one change. Folders it creates are not
+    /// subscribed.
     pub async fn rename_inbox(&self, account: AccountId, to: &str) -> Result<Mailbox> {
-        let to = canonical(to);
+        let to = owned(segments(&canonical(to))?);
         let inbox = self
             .store
             .mailbox_by_name(account, "INBOX")
             .await?
             .ok_or_else(|| refused(Refusal::NoMailbox))?;
-        let parts = segments(&to)?;
-        let (leaf, parents) = parts
-            .split_last()
-            .ok_or_else(|| refused(Refusal::InvalidName))?;
-        check_name(leaf)?;
-        // The name the mailbox will have: `to` may end in the delimiter.
-        let to = parts.join(&DELIMITER.to_string());
-        if self.store.mailbox_by_name(account, &to).await?.is_some() {
-            // Checked before creating parents, which would be left behind.
-            return Err(refused(Refusal::NameTaken));
-        }
-        let parent_id = if parents.is_empty() {
-            None
-        } else {
-            let path = parents.join(&DELIMITER.to_string());
-            match self.store.mailbox_by_name(account, &path).await? {
-                Some(parent) => Some(parent.id),
-                None => Some(self.create_mailbox_path(account, &path, false).await?.id),
-            }
-        };
-        let new = NewMailbox {
-            parent_id,
-            name: (*leaf).to_owned(),
-            subscribed: false,
-        };
         let created = self
             .store
-            .create_mailbox_from(account, new, to, inbox.id)
+            .create_mailbox_from(account, to, inbox.id)
             .await?;
         self.changed(account);
         Ok(created)
