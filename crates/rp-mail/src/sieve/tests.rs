@@ -817,7 +817,10 @@ const NEWS: &[u8] = b"From: news@list.example\r\nTo: ana@example.org\r\n\
 #[tokio::test(flavor = "multi_thread")]
 async fn a_script_files_flags_and_creates_folders() {
     let (_dir, mail, ana) = mail().await;
-    let work = mail.create_mailbox_path(ana.id, "Lists").await.unwrap();
+    let work = mail
+        .create_mailbox_path(ana.id, "Lists", true)
+        .await
+        .unwrap();
     let script = format!(
         "require [\"copy\", \"fileinto\", \"imap4flags\", \"mailbox\", \"mailboxid\"];\r\n\
          if header :contains \"list-id\" \"news.list.example\" {{\r\n\
@@ -1008,7 +1011,10 @@ async fn reject_discard_and_local_rules() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_moves_matching_messages() {
     let (_dir, mail, ana) = mail().await;
-    let news = mail.create_mailbox_path(ana.id, "News").await.unwrap();
+    let news = mail
+        .create_mailbox_path(ana.id, "News", true)
+        .await
+        .unwrap();
     for raw in [NEWS, TO_ANA, NEWS] {
         mail.deliver(&ana, Arc::new(raw.to_vec())).await.unwrap();
     }

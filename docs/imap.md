@@ -117,6 +117,12 @@ Known departures from RFC 3501, both of which RFC 9051 allows:
 - `SUBSCRIBE` insists that the mailbox exists, and `LSUB` lists only
   mailboxes that do.
 
+`CREATE` subscribes to nothing, and neither do the parents it or `RENAME`
+make: the subscription list is the client's, changed by `SUBSCRIBE` and
+`UNSUBSCRIBE`. Mailboxes made for the user, in the webmail or by a mail
+filter's `fileinto :create`, are subscribed, so that clients which list
+only subscribed mailboxes show them.
+
 `LSUB` with `%` follows RFC 3501 6.3.9: a name that is not subscribed but
 has a subscribed mailbox under it, which the pattern does not reach, is
 listed as `\Noselect`.
@@ -169,9 +175,9 @@ query again.
   on INBOX and only applied what NOOP told it. A failure prints the seed to
   rerun it with.
 - `interop/imaptest.py --tests DIR`: imaptest's scripted tests (`src/tests`
-  of its source), which compare exact replies. Not in CI yet: the tests are
-  not in the Docker image, and one group, `subscribe`, expects `CREATE` not
-  to subscribe the new mailbox, which this server does.
+  of its source), which compare exact replies; in CI from a pinned commit
+  of imaptest. Tests for extensions the server does not announce are
+  skipped.
 - `interop/imaptest.py`: Dovecot's imaptest, as a black box from a pinned
   Docker image, with concurrent clients plainly (it uses CONDSTORE) and with
   QRESYNC; in CI with 10 clients. Running it found the three concurrency

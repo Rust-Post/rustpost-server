@@ -118,7 +118,7 @@ impl Mail {
             let id = match &target.mailbox {
                 TargetMailbox::Id(id) => *id,
                 TargetMailbox::Create(path) => {
-                    match self.create_mailbox_path(account.id, path).await {
+                    match self.create_mailbox_path(account.id, path, true).await {
                         Ok(mailbox) => mailbox.id,
                         Err(error) if error.refusal() == Some(Refusal::NameTaken) => {
                             // Made by a delivery in between.
