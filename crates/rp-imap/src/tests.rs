@@ -1477,6 +1477,14 @@ async fn renaming_inbox_moves_its_messages_and_keeps_it() {
     let reply = client.run("RENAME INBOX Old/2026").await;
     assert!(reply.contains("NO [ALREADYEXISTS]"), "{reply}");
     assert!(client.run("SEARCH ALL").await.contains("* SEARCH 1\r\n"));
+
+    // A name may end in the delimiter, here and in CREATE.
+    let reply = client.run("RENAME INBOX Old/2026/").await;
+    assert!(reply.contains("NO [ALREADYEXISTS]"), "{reply}");
+    let reply = client.run("RENAME INBOX Older/2027/").await;
+    assert!(reply.contains("OK RENAME"), "{reply}");
+    let reply = client.run("STATUS Older/2027 (MESSAGES)").await;
+    assert!(reply.contains("(MESSAGES 1)"), "{reply}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
