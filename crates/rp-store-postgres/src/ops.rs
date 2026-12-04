@@ -1866,20 +1866,89 @@ pub async fn mailbox_recent(
     Ok((mailbox_from(&row)?, recent as u32))
 }
 
-/// In the caller's transaction: the mailbox is not left behind if the move
-/// fails.
+/// The mailbox at `parts`, made with every ancestor that is missing; `None`
+/// for no parts. The caller holds the account lock, so the names it finds
+/// stay as they are until the transaction ends.
+async fn ensure_path(
+    conn: &mut Conn,
+    account: AccountId,
+    parts: &[String],
+    subscribed: bool,
+) -> Result<Option<Mailbox>> {
+    let mut parent: Option<Mailbox> = None;
+    for part in parts {
+        // Checked here too: a lookup by a name with the delimiter in one
+        // part would find a mailbox further down.
+        check_mailbox_name(part)?;
+        let name = match &parent {
+            Some(parent) => format!("{}{DELIMITER}{part}", parent.name),
+            None => part.clone(),
+        };
+        parent = Some(match mailbox_by_name(conn, account, &name).await? {
+            Some(existing) => existing,
+            None => {
+                let new = NewMailbox {
+                    parent_id: parent.as_ref().map(|p| p.id),
+                    name: part.clone(),
+                    subscribed,
+                };
+                create_mailbox(conn, account, new).await?
+            }
+        });
+    }
+    Ok(parent)
+}
+
+/// In the caller's transaction: a refusal takes back the parents made.
+pub async fn create_mailbox_path(
+    conn: &mut Conn,
+    account: AccountId,
+    path: Vec<String>,
+    subscribed: bool,
+) -> Result<Mailbox> {
+    lock_account(conn, account).await?;
+    let (leaf, parents) = path.split_last().ok_or(refused(Refusal::InvalidName))?;
+    let parent = ensure_path(conn, account, parents, subscribed).await?;
+    let new = NewMailbox {
+        parent_id: parent.map(|p| p.id),
+        name: leaf.clone(),
+        subscribed,
+    };
+    create_mailbox(conn, account, new).await
+}
+
+/// In the caller's transaction, as [`create_mailbox_path`].
+pub async fn rename_mailbox_path(
+    conn: &mut Conn,
+    account: AccountId,
+    from: String,
+    to: Vec<String>,
+) -> Result<Mailbox> {
+    lock_account(conn, account).await?;
+    let source = mailbox_by_name(conn, account, &from)
+        .await?
+        .ok_or(refused(Refusal::NoMailbox))?;
+    let (leaf, parents) = to.split_last().ok_or(refused(Refusal::InvalidName))?;
+    // A parent made under the source is refused by the update as a cycle.
+    let parent = ensure_path(conn, account, parents, false).await?;
+    let change = MailboxChange {
+        name: Some(leaf.clone()),
+        parent_id: Some(parent.map(|p| p.id)),
+        subscribed: None,
+    };
+    update_mailbox(conn, account, source.id, change).await
+}
+
+/// In the caller's transaction: neither the mailbox nor the parents made
+/// for it are left behind if the move fails.
 pub async fn create_mailbox_from(
     conn: &mut Conn,
     account: AccountId,
-    new: NewMailbox,
-    path: String,
+    path: Vec<String>,
     from: MailboxId,
 ) -> Result<Mailbox> {
-    lock_account(conn, account).await?;
-    let created = create_mailbox(conn, account, new).await?;
-    // Under the account lock the parent's name is final: if it is not the
-    // one the caller resolved, the mailbox is not where it was asked for.
-    if created.name != path || mailbox_row(conn, account, from).await?.is_none() {
+    let created = create_mailbox_path(conn, account, path, false).await?;
+    if mailbox_row(conn, account, from).await?.is_none() {
         return Err(refused(Refusal::NoMailbox));
     }
     let uids: Vec<i64> = sqlx::query_scalar(

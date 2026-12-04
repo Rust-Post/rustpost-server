@@ -750,17 +750,35 @@ pub trait Store: Send + Sync + 'static {
         emails: Vec<EmailId>,
     ) -> Result<Vec<EmailId>>;
     async fn create_mailbox(&self, account: AccountId, mailbox: NewMailbox) -> Result<Mailbox>;
-    /// Creates `mailbox` and moves every message of `from` into it, as one
-    /// change: both happen or neither does. IMAP's RENAME of INBOX.
-    /// `path` is the full name the caller expects the new mailbox to have.
-    /// If its parent was renamed since the caller looked the path up, the
-    /// name would differ, and the change is refused with
-    /// [`Refusal::NoMailbox`] rather than made somewhere else.
+    /// Creates the mailbox whose path has the segments `path`, with every
+    /// ancestor that is missing, as one change: under the account's lock,
+    /// so no ancestor is renamed halfway, and a refusal leaves nothing
+    /// behind. [`Refusal::NameTaken`] if the mailbox itself exists.
+    /// `subscribed` is for every mailbox this creates.
+    async fn create_mailbox_path(
+        &self,
+        account: AccountId,
+        path: Vec<String>,
+        subscribed: bool,
+    ) -> Result<Mailbox>;
+    /// Gives the mailbox named `from`, and everything under it, the path
+    /// with the segments `to`. Missing ancestors of `to` are created, not
+    /// subscribed, in the same change, as in
+    /// [`create_mailbox_path`](Self::create_mailbox_path).
+    async fn rename_mailbox_path(
+        &self,
+        account: AccountId,
+        from: String,
+        to: Vec<String>,
+    ) -> Result<Mailbox>;
+    /// Creates the mailbox at `path`, as
+    /// [`create_mailbox_path`](Self::create_mailbox_path) does and not
+    /// subscribed, and moves every message of `from` into it, as one
+    /// change: all of it happens or none does. IMAP's RENAME of INBOX.
     async fn create_mailbox_from(
         &self,
         account: AccountId,
-        mailbox: NewMailbox,
-        path: String,
+        path: Vec<String>,
         from: MailboxId,
     ) -> Result<Mailbox>;
     /// Renames and moves carry the mailbox's descendants along.
