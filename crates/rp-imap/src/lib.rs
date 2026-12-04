@@ -1046,7 +1046,13 @@ impl Session {
                         .line(&format!("{tag} NO [NONEXISTENT] no such mailbox"))
                         .await;
                 }
-                Err(error) => return Err(error.into()),
+                // Only this command fails; the session goes on.
+                Err(error) => {
+                    tracing::error!(peer = %self.peer, %error, "STATUS could not count recent messages");
+                    return self
+                        .line(&format!("{tag} NO [UNAVAILABLE] try again later"))
+                        .await;
+                }
             }
         } else {
             (mailbox, 0)
