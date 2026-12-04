@@ -94,6 +94,10 @@ been shown yet; the messages from it up are recent.
   it was, so of two sessions that see a message at once exactly one is
   given it, and a message that arrives during the claim is left for whoever
   reads it first.
+- The claim comes after the command's own work (an `APPEND` has stored its
+  message by then), so it never fails the command: if the store cannot
+  answer, the new messages count as recent for this session, as RFC 3501
+  asks when a session cannot tell whether it is the first.
 - The session keeps the UIDs it claimed until it closes the mailbox. They
   show as `\Recent` in every `FLAGS` it is sent, are counted in `RECENT`
   (sent with every `EXISTS`, and when an expunge takes one away), and are

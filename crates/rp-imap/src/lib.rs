@@ -778,7 +778,7 @@ impl Session {
         }
         let recent = self
             .recent_among(account.id, mailbox.id, read_only, &rows, 0)
-            .await?;
+            .await;
         self.line(&format!("* {} EXISTS", rows.len())).await?;
         self.line(&format!("* {} RECENT", recent.len())).await?;
         if let Some(first) = rows.iter().position(|r| r.sys_flags & flags::SEEN == 0) {
@@ -852,6 +852,12 @@ impl Session {
     /// as recent; a read-only one only looks. The claim stops at the
     /// largest UID in `rows`: a message that arrives meanwhile is left for
     /// whichever session reads it first.
+    ///
+    /// This runs at the end of commands that have already done their work
+    /// (an APPEND has stored its message), so it never fails them: if the
+    /// store cannot answer, the messages count as recent, which is what
+    /// RFC 3501 2.3.2 asks for when a session cannot tell whether it is
+    /// the first to see them.
     async fn recent_among(
         &self,
         account: rp_core::AccountId,
@@ -859,23 +865,27 @@ impl Session {
         read_only: bool,
         rows: &[MessageRow],
         known: u32,
-    ) -> anyhow::Result<BTreeSet<u32>> {
+    ) -> BTreeSet<u32> {
         let Some(largest) = rows.last().map(|row| row.uid).filter(|&uid| uid > known) else {
-            return Ok(BTreeSet::new());
+            return BTreeSet::new();
         };
         let from = if read_only {
-            Some(self.mail.recent_from(account, mailbox).await?)
+            self.mail.recent_from(account, mailbox).await.map(Some)
         } else {
-            self.mail.claim_recent(account, mailbox, largest).await?
+            self.mail.claim_recent(account, mailbox, largest).await
         };
-        let Some(from) = from else {
-            return Ok(BTreeSet::new());
+        let from = match from {
+            Ok(Some(from)) => from,
+            Ok(None) => return BTreeSet::new(),
+            Err(error) => {
+                tracing::warn!(peer = %self.peer, %error, "could not read the mailbox's recent mark");
+                0
+            }
         };
-        Ok(rows
-            .iter()
+        rows.iter()
             .map(|row| row.uid)
             .filter(|&uid| uid > known && uid >= from)
-            .collect())
+            .collect()
     }
 
     /// Brings the session's view up to date, telling the client what changed.
@@ -905,7 +915,7 @@ impl Session {
         let largest = selected.largest_uid();
         let newly_recent = self
             .recent_among(account, mailbox, read_only, &fresh, largest)
-            .await?;
+            .await;
         let Some(selected) = self.selected.as_mut() else {
             return Ok(());
         };
