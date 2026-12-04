@@ -705,8 +705,14 @@ pub trait Store: Send + Sync + 'static {
     /// The lowest UID of `mailbox` that is still recent, without claiming
     /// anything: what a read-only session shows.
     async fn recent_from(&self, account: AccountId, mailbox: MailboxId) -> Result<Uid>;
-    /// How many messages of `mailbox` are still recent (STATUS RECENT).
-    async fn recent_count(&self, account: AccountId, mailbox: MailboxId) -> Result<u32>;
+    /// The mailbox and how many of its messages are still recent, read
+    /// together so that the count belongs to the mailbox's other counters
+    /// (STATUS RECENT).
+    async fn mailbox_recent(
+        &self,
+        account: AccountId,
+        mailbox: MailboxId,
+    ) -> Result<(Mailbox, u32)>;
     /// Puts the messages at `uids` in `to` as well, under new UIDs, and
     /// returns `(source uid, new uid)` pairs in the order given. The email
     /// is shared, so flags stay in step; only when `to` already holds it
@@ -744,6 +750,14 @@ pub trait Store: Send + Sync + 'static {
         emails: Vec<EmailId>,
     ) -> Result<Vec<EmailId>>;
     async fn create_mailbox(&self, account: AccountId, mailbox: NewMailbox) -> Result<Mailbox>;
+    /// Creates `mailbox` and moves every message of `from` into it, as one
+    /// change: both happen or neither does. IMAP's RENAME of INBOX.
+    async fn create_mailbox_from(
+        &self,
+        account: AccountId,
+        mailbox: NewMailbox,
+        from: MailboxId,
+    ) -> Result<Mailbox>;
     /// Renames and moves carry the mailbox's descendants along.
     async fn update_mailbox(
         &self,

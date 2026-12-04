@@ -1025,13 +1025,21 @@ impl Session {
         if items.contains(&StatusItem::HighestModSeq) {
             self.enable_condstore().await?;
         }
-        // Counted after the mailbox was read: a message that arrived in
-        // between must not make RECENT exceed the MESSAGES sent with it.
-        let recent = if items.contains(&StatusItem::Recent) {
-            let count = self.mail.recent_count(account.id, mailbox.id).await?;
-            count.min(mailbox.total)
+        // RECENT is read together with the other counters, so the answer
+        // describes one state of the mailbox.
+        let (mailbox, recent) = if items.contains(&StatusItem::Recent) {
+            match self.mail.mailbox_recent(account.id, mailbox.id).await {
+                Ok(found) => found,
+                // Deleted since it was looked up.
+                Err(error) if error.is_gone() => {
+                    return self
+                        .line(&format!("{tag} NO [NONEXISTENT] no such mailbox"))
+                        .await;
+                }
+                Err(error) => return Err(error.into()),
+            }
         } else {
-            0
+            (mailbox, 0)
         };
         let values: Vec<String> = items
             .iter()

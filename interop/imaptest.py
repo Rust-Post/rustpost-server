@@ -104,13 +104,17 @@ def run_scripts(port, tests):
 def check_scripts(output):
     groups = re.search(r"(\d+) test groups: (\d+) failed", output)
     base = re.search(r"base protocol: (\d+)/(\d+) individual commands failed", output)
-    if not groups or not base:
+    extensions = re.search(r"extensions: (\d+)/(\d+) individual commands failed", output)
+    if not groups or not base or not extensions:
         print(output[-8000:])
         raise AssertionError("scripted tests: imaptest printed no summary")
-    if int(groups.group(2)) or int(base.group(1)):
+    summary = f"{groups.group(0)}; {base.group(0)}; {extensions.group(0)}"
+    if int(groups.group(2)) or int(base.group(1)) or int(extensions.group(1)):
         print(output)
-        raise AssertionError(f"scripted tests: {groups.group(0)}; {base.group(0)}")
-    print(f"  ok: scripted tests: {groups.group(0)}; {base.group(0)}")
+        raise AssertionError(f"scripted tests: {summary}")
+    if int(base.group(2)) == 0:
+        raise AssertionError("scripted tests: imaptest ran no commands")
+    print(f"  ok: scripted tests: {summary}")
 
 
 def check(output, label):

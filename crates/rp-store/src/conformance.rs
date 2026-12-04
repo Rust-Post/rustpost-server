@@ -90,6 +90,7 @@ where
     conditional_flags_skip_messages_changed_since(make().await).await;
     vanished_lists_tombstones_after_a_modseq(make().await).await;
     recent_messages_are_claimed_once(make().await).await;
+    a_mailbox_made_from_another_takes_its_messages_or_is_not_made(make().await).await;
     keywords_change_like_flags(make().await).await;
     email_mailboxes_follow_the_given_set(make().await).await;
     destroyed_emails_release_their_blobs(make().await).await;
@@ -734,12 +735,62 @@ async fn conditional_flags_skip_messages_changed_since(store: Arc<dyn Store>) {
     assert!(result.changed.is_empty());
 }
 
+async fn a_mailbox_made_from_another_takes_its_messages_or_is_not_made(store: Arc<dyn Store>) {
+    let (account, inbox) = fixture(&*store).await;
+    store.deliver(email(&account, inbox.id, "a")).await.unwrap();
+    store.deliver(email(&account, inbox.id, "b")).await.unwrap();
+    let new = |name: &str| NewMailbox {
+        parent_id: None,
+        name: name.to_owned(),
+        subscribed: false,
+    };
+
+    // A source that does not exist fails after the mailbox was created in
+    // the transaction, which must take the mailbox back.
+    let failed = store
+        .create_mailbox_from(account.id, new("Old"), MailboxId::MAX)
+        .await;
+    assert!(failed.is_err());
+    let names = |store: Arc<dyn Store>| async move {
+        let all = store.mailboxes(account.id).await.unwrap();
+        all.into_iter().map(|m| m.name).collect::<Vec<_>>()
+    };
+    assert!(!names(store.clone()).await.contains(&"Old".to_owned()));
+    assert_eq!(mailbox(&*store, &account, "INBOX").await.total, 2);
+
+    let old = store
+        .create_mailbox_from(account.id, new("Old"), inbox.id)
+        .await
+        .unwrap();
+    assert_eq!((old.total, old.subscribed), (2, false));
+    let inbox_after = mailbox(&*store, &account, "INBOX").await;
+    assert_eq!(inbox_after.total, 0);
+    assert_eq!(inbox_after.uidvalidity, inbox.uidvalidity);
+    // The messages are recent where they landed, and counted with it.
+    let (seen, recent) = store.mailbox_recent(account.id, old.id).await.unwrap();
+    assert_eq!((seen.total, recent), (2, 2));
+
+    let taken = store
+        .create_mailbox_from(account.id, new("Old"), inbox.id)
+        .await;
+    assert!(matches!(
+        taken,
+        Err(StoreError::Refused(Refusal::NameTaken))
+    ));
+    // An empty source still makes the mailbox.
+    let empty = store
+        .create_mailbox_from(account.id, new("Older"), inbox.id)
+        .await
+        .unwrap();
+    assert_eq!(empty.total, 0);
+}
+
 async fn recent_messages_are_claimed_once(store: Arc<dyn Store>) {
     let (account, inbox) = fixture(&*store).await;
     let recent = |store: Arc<dyn Store>| async move {
         (
             store.recent_from(account.id, inbox.id).await.unwrap(),
-            store.recent_count(account.id, inbox.id).await.unwrap(),
+            store.mailbox_recent(account.id, inbox.id).await.unwrap().1,
         )
     };
     assert_eq!(recent(store.clone()).await, (1, 0));

@@ -123,9 +123,14 @@ impl Mail {
         Ok(self.store.recent_from(account, mailbox).await?)
     }
 
-    /// How many messages are still recent.
-    pub async fn recent_count(&self, account: AccountId, mailbox: MailboxId) -> Result<u32> {
-        Ok(self.store.recent_count(account, mailbox).await?)
+    /// The mailbox and how many of its messages are still recent, as one
+    /// state.
+    pub async fn mailbox_recent(
+        &self,
+        account: AccountId,
+        mailbox: MailboxId,
+    ) -> Result<(Mailbox, u32)> {
+        Ok(self.store.mailbox_recent(account, mailbox).await?)
     }
 
     /// Returns `(source uid, new uid)` pairs, for COPYUID.
@@ -293,6 +298,48 @@ impl Mail {
             subscribed: None,
         };
         self.update_mailbox(account, source.id, change).await
+    }
+
+    /// IMAP RENAME of INBOX (RFC 3501 6.3.5): a new folder at `to` takes
+    /// every message of the inbox, which stays. The folder and the move
+    /// are one change; missing parents of `to` are created first, and may
+    /// stay if it fails. Folders it creates are not subscribed.
+    pub async fn rename_inbox(&self, account: AccountId, to: &str) -> Result<Mailbox> {
+        let to = canonical(to);
+        let inbox = self
+            .store
+            .mailbox_by_name(account, "INBOX")
+            .await?
+            .ok_or_else(|| refused(Refusal::NoMailbox))?;
+        let parts = segments(&to)?;
+        let (leaf, parents) = parts
+            .split_last()
+            .ok_or_else(|| refused(Refusal::InvalidName))?;
+        check_name(leaf)?;
+        if self.store.mailbox_by_name(account, &to).await?.is_some() {
+            // Checked before creating parents, which would be left behind.
+            return Err(refused(Refusal::NameTaken));
+        }
+        let parent_id = if parents.is_empty() {
+            None
+        } else {
+            let path = parents.join(&DELIMITER.to_string());
+            match self.store.mailbox_by_name(account, &path).await? {
+                Some(parent) => Some(parent.id),
+                None => Some(self.create_mailbox_path(account, &path, false).await?.id),
+            }
+        };
+        let new = NewMailbox {
+            parent_id,
+            name: (*leaf).to_owned(),
+            subscribed: false,
+        };
+        let created = self
+            .store
+            .create_mailbox_from(account, new, inbox.id)
+            .await?;
+        self.changed(account);
+        Ok(created)
     }
 
     /// With `remove_emails`, emails only in this mailbox are destroyed and
