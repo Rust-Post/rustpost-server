@@ -332,6 +332,11 @@ impl Env {
     }
 }
 
+const NOT_OWN_ADDRESS: &str =
+    "from is not one of the user's own addresses. Omit it to use the main one.";
+const NOT_ANSWERABLE: &str = "in_reply_to_id is not the id of an email that can be answered. \
+     Use an id from search_emails, or omit it.";
+
 fn tool_names(result: &Value) -> Vec<&str> {
     result["tools"]
         .as_array()
@@ -1790,11 +1795,11 @@ async fn create_draft_saves_in_drafts() {
         ),
         (
             json!({ "body": "x", "from": "eva@example.org" }),
-            "from must be one of the user's own addresses: ana@example.org.",
+            NOT_OWN_ADDRESS,
         ),
         (
             json!({ "body": "x", "in_reply_to_id": "E999999" }),
-            "No email has the id in in_reply_to_id. Use an id from search_emails.",
+            NOT_ANSWERABLE,
         ),
     ];
     for (arguments, message) in cases {
@@ -1869,11 +1874,11 @@ async fn send_email_refusals_leave_nothing_behind() {
         ),
         (
             json!({ "to": ["eva@example.org"], "subject": "s", "body": "x", "from": "eva@example.org" }),
-            "from must be one of the user's own addresses: ana@example.org.",
+            NOT_OWN_ADDRESS,
         ),
         (
             json!({ "to": ["eva@example.org"], "subject": "s", "body": "x", "in_reply_to_id": "E999999" }),
-            "No email has the id in in_reply_to_id. Use an id from search_emails.",
+            NOT_ANSWERABLE,
         ),
     ];
     for (arguments, message) in cases {
@@ -1941,4 +1946,221 @@ async fn a_sent_reply_marks_the_original_only_with_the_write_scope() {
         env.tool("get_email", json!({ "id": second })).await
     ));
     assert_eq!(env.delivered_to(&env.eva).await.len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn get_email_stops_at_the_limit_whatever_the_parts() {
+    let env = Env::new().await;
+    let message = |subject: &str, parts: &str| {
+        format!(
+            "From: a@example.com\r\nTo: ana@example.org\r\nSubject: {subject}\r\n\
+             MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n\
+             {parts}--b--\r\n"
+        )
+    };
+    let html_part = |text: &str| {
+        format!("--b\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<div><b>{text}</b></div>\r\n")
+    };
+    // Thousands of HTML parts, each a numbered line.
+    let numbered: String = (0..3_000)
+        .map(|i| html_part(&format!("part-{i:04} {}", "x".repeat(40))))
+        .collect();
+    env.deliver(message("Numbered", &numbered).as_bytes(), 1_000)
+        .await;
+    // Thousands of parts that are all markup: they convert to nothing, so
+    // the text never fills and only the input bound stops the work.
+    let hollow: String = (0..3_000)
+        .map(|_| {
+            format!(
+                "--b\r\nContent-Type: text/html\r\n\r\n{}\r\n",
+                "<i></i>".repeat(40)
+            )
+        })
+        .collect();
+    let hollow = format!("{hollow}{}", html_part("the-very-end"));
+    env.deliver(message("Hollow", &hollow).as_bytes(), 2_000)
+        .await;
+    // A few parts that fit: nothing is cut, and they come in order.
+    let few: String = (0..5).map(|i| html_part(&format!("few-{i}"))).collect();
+    env.deliver(message("Few", &few).as_bytes(), 3_000).await;
+    // One HTML part whose first 32 KiB are markup around little text: the
+    // larger read finds the rest.
+    let padded = format!(
+        "{}{}",
+        html_part(&format!("start{}", "<i></i>".repeat(6_000))),
+        ""
+    )
+    .replace("</b></div>", "</b><p>after-the-padding</p></div>");
+    env.deliver(message("Padded", &padded).as_bytes(), 4_000)
+        .await;
+
+    let get = |subject: &'static str| {
+        let env = &env;
+        async move {
+            env.tool("get_email", json!({ "id": found_id(env, subject).await }))
+                .await
+        }
+    };
+    let email = get("Numbered").await;
+    let body = email["body_text"].as_str().unwrap();
+    assert_eq!(email["body_truncated"], true);
+    assert_eq!(email["body_converted_from_html"], true);
+    assert!(body.len() <= mail::MAX_BODY_BYTES);
+    // Nearly full: it stopped because it was full, not earlier.
+    assert!(body.len() > mail::MAX_BODY_BYTES - 100, "{}", body.len());
+    // The beginning of the message, in order, without gaps or markup.
+    let lines: Vec<&str> = body
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    assert!(lines.len() > 500, "{}", lines.len());
+    for (index, line) in lines.iter().enumerate().take(lines.len() - 1) {
+        assert_eq!(line.trim(), format!("part-{index:04} {}", "x".repeat(40)));
+    }
+    assert!(!body.contains('<'));
+
+    let email = get("Hollow").await;
+    assert_eq!(email["body_truncated"], true);
+    assert!(
+        !email["body_text"]
+            .as_str()
+            .unwrap()
+            .contains("the-very-end")
+    );
+
+    let email = get("Few").await;
+    assert_eq!(email["body_truncated"], false);
+    let body = email["body_text"].as_str().unwrap();
+    let words: Vec<&str> = body.split_whitespace().collect();
+    assert_eq!(words, ["few-0", "few-1", "few-2", "few-3", "few-4"]);
+
+    let email = get("Padded").await;
+    let body = email["body_text"].as_str().unwrap();
+    assert!(
+        body.contains("start") && body.contains("after-the-padding"),
+        "{body}"
+    );
+    assert_eq!(email["body_truncated"], false);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn search_of_all_mailboxes_is_bounded_and_still_in_order() {
+    let env = Env::new().await;
+    // More folders than one search covers.
+    let create: serde_json::Map<String, Value> = (0..105)
+        .map(|i| {
+            (
+                format!("c{i}"),
+                json!({ "name": format!("Folder-{i:03}"), "parentId": null }),
+            )
+        })
+        .collect();
+    let made = env
+        .jmap(&env.ana, "Mailbox/set", json!({ "create": create }))
+        .await;
+    assert_eq!(made["created"].as_object().unwrap().len(), 105, "{made}");
+    let listed = env.tool("list_mailboxes", json!({})).await;
+    let searchable = listed["mailboxes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] != "junk" && m["role"] != "trash")
+        .count();
+    let left_out = searchable - mail::MAX_SEARCHED_MAILBOXES;
+    assert!(left_out > 0);
+
+    // 120 emails over the inbox and three folders, the dates interleaved
+    // so that the merge has to go back and forth and refill its lookahead.
+    let folders = ["INBOX", "Folder-000", "Folder-001", "Folder-002"];
+    for i in 0..120_usize {
+        let folder = folders[(i * 7 + i / 5) % folders.len()];
+        let raw = plain("eva@example.org", &format!("Seq-{i:03}"), "text");
+        env.deliver_to(folder, &raw, 10_000 + i as i64).await;
+    }
+    // And one in the folder made last, which is past the cap.
+    let last = listed["mailboxes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .max_by_key(|m| {
+            let id = m["id"].as_str().unwrap();
+            (id.len(), id.to_owned())
+        })
+        .unwrap();
+    let last_name = last["name"].as_str().unwrap();
+    assert!(last_name.starts_with("Folder-"));
+    let raw = plain("eva@example.org", "Beyond", "x");
+    env.deliver_to(last_name, &raw, 99_000).await;
+
+    let mut subjects = Vec::new();
+    let mut position = json!(0);
+    while !position.is_null() {
+        let page = env
+            .tool(
+                "search_emails",
+                json!({ "limit": 50, "position": position }),
+            )
+            .await;
+        assert_eq!(page["mailboxes_not_searched"], left_out);
+        subjects.extend(
+            page["emails"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e["subject"].as_str().unwrap().to_owned()),
+        );
+        position = page["next_position"].clone();
+    }
+    let expected: Vec<String> = (0..120).rev().map(|i| format!("Seq-{i:03}")).collect();
+    assert_eq!(subjects, expected);
+
+    // The folder past the cap is reached by name, and says nothing of a cap.
+    let beyond = last["id"].clone();
+    let found = env
+        .tool("search_emails", json!({ "mailbox_id": beyond }))
+        .await;
+    assert_eq!(found["emails"][0]["subject"], "Beyond");
+    assert_eq!(found["mailboxes_not_searched"], 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn composing_reveals_nothing_the_scope_does_not_cover() {
+    let env = Env::new().await;
+    env.deliver(&plain("Eva <eva@example.org>", "Secret", "1"), 1_000)
+        .await;
+    for (scopes, tool) in [
+        (&["mail:send"][..], "send_email"),
+        (&["mail:write"][..], "create_draft"),
+        (ALL, "send_email"),
+        (ALL, "create_draft"),
+    ] {
+        let call = |extra: Value| {
+            let mut arguments = json!({ "to": ["eva@example.org"], "subject": "s", "body": "b" });
+            arguments
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let env = &env;
+            async move {
+                let result = env.call_result(scopes, tool, arguments).await;
+                assert_eq!(result["isError"], true, "{result}");
+                result["content"][0]["text"].as_str().unwrap().to_owned()
+            }
+        };
+        // A wrong sender: the answer names no address of the user.
+        for from in ["eva@example.org", "nobody@example.com", "ana@example.orgx"] {
+            let message = call(json!({ "from": from })).await;
+            assert_eq!(message, NOT_OWN_ADDRESS, "{tool}");
+            assert!(!message.contains('@'));
+        }
+        // An id that cannot be answered: one message, whatever the reason.
+        for id in ["E999999", "nope", "M1", "#draft", "E1x"] {
+            let message = call(json!({ "in_reply_to_id": id })).await;
+            assert_eq!(message, NOT_ANSWERABLE, "{tool} {id}");
+        }
+    }
+    // Nothing was stored or sent by any of it.
+    assert_eq!(env.ids_in("drafts").await, Vec::<String>::new());
+    assert_eq!(env.ids_in("sent").await, Vec::<String>::new());
+    assert_eq!(env.delivered_to(&env.eva).await.len(), 0);
 }

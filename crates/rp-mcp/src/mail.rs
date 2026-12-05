@@ -18,7 +18,7 @@
 use crate::schema::integer;
 use crate::tool::{Annotations, Args, Tool, ToolCtx, ToolError, ToolFuture, ToolResult};
 use serde_json::{Map, Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 const MAIL_READ: &str = "mail:read";
 const MAIL_WRITE: &str = "mail:write";
@@ -29,12 +29,20 @@ const DEFAULT_PAGE: u64 = 20;
 const MAX_PAGE: u64 = 50;
 /// How many emails one `update_emails` call may name.
 const MAX_UPDATE: u64 = 50;
+/// How many mailboxes a search without `mailbox_id` looks into. Each one
+/// is a query of its own, so an account with thousands of folders must not
+/// turn one tool call into thousands of them.
+pub(crate) const MAX_SEARCHED_MAILBOXES: usize = 100;
+/// How many dates the merge of a search across mailboxes reads ahead in
+/// each mailbox (see `merge_newest`).
+const MERGE_LOOKAHEAD: usize = 16;
 /// The body `get_email` returns is cut here (bytes of UTF-8, at a
 /// character boundary): enough for a long message, small enough that one
 /// call cannot fill a model's context.
 pub(crate) const MAX_BODY_BYTES: usize = 32 * 1024;
-/// How much of a body part is read before conversion. HTML is several
-/// times larger than its text, so this is well above [`MAX_BODY_BYTES`].
+/// How much of an HTML body part is read when [`MAX_BODY_BYTES`] of it did
+/// not fill the text (HTML is several times larger than its text), and how
+/// much input one call converts in all.
 const FETCH_BODY_BYTES: usize = 256 * 1024;
 /// Addresses listed per header, and attachments listed per message.
 const MAX_ADDRESSES: usize = 50;
@@ -212,7 +220,8 @@ fn search_emails_input() -> Value {
     object(
         json!({
             "mailbox_id": id_schema(
-                "A mailbox id from list_mailboxes. Omit to search every mailbox except junk and trash."
+                "A mailbox id from list_mailboxes. Omit to search every mailbox except junk and \
+                 trash (the first 100 mailboxes; mailboxes_not_searched says if any were left out)."
             ),
             "text": {
                 "type": "string",
@@ -318,8 +327,19 @@ fn search_emails_output() -> Value {
                 "type": ["integer", "null"],
                 "description": "Pass as position to get the next page; null when there are no more.",
             },
+            "mailboxes_not_searched": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "0 unless the account has more mailboxes than one search covers; \
+                    then search the others one by one with mailbox_id.",
+            },
         }),
-        &["emails", "position", "next_position"],
+        &[
+            "emails",
+            "position",
+            "next_position",
+            "mailboxes_not_searched",
+        ],
     )
 }
 
@@ -655,11 +675,102 @@ fn unknown_mailbox() -> ToolError {
     ToolError::failed("Unknown mailbox_id. Call list_mailboxes for the mailbox ids.")
 }
 
-/// Orders email ids as `Email/query` does within one mailbox: newest
-/// first, and among emails of the same second the one stored last.
-fn newest_first(a: &(String, String), b: &(String, String)) -> std::cmp::Ordering {
-    let key = |entry: &(String, String)| (entry.1.clone(), entry.0.len(), entry.0.clone());
-    key(b).cmp(&key(a))
+/// What orders emails as `Email/query` does within one mailbox: the
+/// greatest key is the newest email, and among emails of the same second
+/// the one stored last.
+fn recency<'a>(id: &'a str, received_at: &'a str) -> (&'a str, usize, &'a str) {
+    (received_at, id.len(), id)
+}
+
+/// The `receivedAt` of these emails, by id.
+async fn received_at(
+    ctx: &ToolCtx<'_>,
+    ids: &[String],
+    dates: &mut HashMap<String, String>,
+) -> Result<(), ToolError> {
+    for chunk in ids.chunks(rp_jmap::MAX_OBJECTS_IN_GET) {
+        let get = call(
+            ctx,
+            "Email/get",
+            json!({ "ids": chunk, "properties": ["id", "receivedAt"] }),
+            "g",
+        );
+        let answers = jmap(ctx, vec![get]).await?;
+        for email in list_of(answers.get("g", "Email/get")?) {
+            if let (Some(id), Some(date)) = (email["id"].as_str(), email["receivedAt"].as_str()) {
+                dates.insert(id.to_owned(), date.to_owned());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The newest `wanted` distinct emails of several mailboxes, given each
+/// mailbox's ids newest first.
+///
+/// The lists hold ids, not dates, and a date costs a lookup. A k-way merge
+/// needs the date of each list's head only, so dates are read a few ids
+/// ahead of each head ([`MERGE_LOOKAHEAD`]) and again when a list's
+/// lookahead is used up. Every refill follows that many emails taken from
+/// one list, so with `m` lists and no email in two of them this reads at
+/// most `m * MERGE_LOOKAHEAD + wanted + MERGE_LOOKAHEAD` dates: with the
+/// caps of this module, under 2,000, where dating every candidate would
+/// read 25,600. An email that several mailboxes hold is taken once from
+/// each and counted once, so each such copy can add one date to that.
+async fn merge_newest(
+    ctx: &ToolCtx<'_>,
+    lists: &[Vec<String>],
+    wanted: usize,
+) -> Result<Vec<String>, ToolError> {
+    let mut dates: HashMap<String, String> = HashMap::new();
+    // Per list: the head, and how far its dates were read.
+    let mut head = vec![0_usize; lists.len()];
+    let mut dated = vec![0_usize; lists.len()];
+    let ahead = |list: &[String], from: usize| -> Vec<String> {
+        list.iter()
+            .skip(from)
+            .take(MERGE_LOOKAHEAD)
+            .cloned()
+            .collect()
+    };
+    let first: Vec<String> = lists.iter().flat_map(|list| ahead(list, 0)).collect();
+    received_at(ctx, &first, &mut dates).await?;
+    for (index, list) in lists.iter().enumerate() {
+        dated[index] = list.len().min(MERGE_LOOKAHEAD);
+    }
+
+    let mut seen = HashSet::new();
+    let mut merged = Vec::new();
+    while merged.len() < wanted {
+        let mut newest: Option<(usize, (&str, usize, &str))> = None;
+        for (index, list) in lists.iter().enumerate() {
+            // An email that went away since the query has no date.
+            while head[index] < dated[index] && !dates.contains_key(&list[head[index]]) {
+                head[index] += 1;
+            }
+            let Some(id) = list.get(head[index]).filter(|_| head[index] < dated[index]) else {
+                continue;
+            };
+            let key = recency(id, &dates[id]);
+            if newest.is_none_or(|(_, best)| key > best) {
+                newest = Some((index, key));
+            }
+        }
+        let Some((index, (_, _, id))) = newest else {
+            break;
+        };
+        // An email in two mailboxes is one result.
+        if seen.insert(id.to_owned()) {
+            merged.push(id.to_owned());
+        }
+        head[index] += 1;
+        if head[index] == dated[index] && dated[index] < lists[index].len() {
+            let more = ahead(&lists[index], dated[index]);
+            dated[index] += more.len();
+            received_at(ctx, &more, &mut dates).await?;
+        }
+    }
+    Ok(merged)
 }
 
 async fn search_emails(ctx: &ToolCtx<'_>, args: Args) -> ToolResult {
@@ -697,6 +808,7 @@ async fn search_emails(ctx: &ToolCtx<'_>, args: Args) -> ToolResult {
     };
 
     let all = mailboxes(ctx).await?;
+    let mut not_searched = 0;
     // One more than the page, to know whether another page follows.
     let (mut page, more): (Vec<String>, bool) = match str_arg(&args, "mailbox_id") {
         Some(mailbox) => {
@@ -721,48 +833,36 @@ async fn search_emails(ctx: &ToolCtx<'_>, args: Args) -> ToolResult {
                     rp_jmap::MAX_QUERY_LIMIT - 1
                 )));
             }
-            let targets: Vec<&str> = all
+            // The mailboxes with a role first, then the user's own in
+            // the order they were made: a stable order, so the same ones
+            // are searched on every page.
+            let mut targets: Vec<(u64, usize, &str)> = all
                 .iter()
                 .filter(|m| m["role"] != "junk" && m["role"] != "trash")
-                .filter_map(|m| m["id"].as_str())
+                .filter_map(|m| {
+                    let id = m["id"].as_str()?;
+                    Some((m["sortOrder"].as_u64().unwrap_or(u64::MAX), id.len(), id))
+                })
                 .collect();
-            let mut seen = HashSet::new();
-            let mut candidates: Vec<String> = Vec::new();
+            targets.sort_unstable();
+            not_searched = targets.len().saturating_sub(MAX_SEARCHED_MAILBOXES);
+            targets.truncate(MAX_SEARCHED_MAILBOXES);
+            let mut lists: Vec<Vec<String>> = Vec::with_capacity(targets.len());
             for chunk in targets.chunks(rp_jmap::MAX_CALLS_IN_REQUEST) {
                 let calls = chunk
                     .iter()
                     .enumerate()
-                    .map(|(index, mailbox)| query(mailbox, 0, wanted, &format!("q{index}")))
+                    .map(|(index, (_, _, mailbox))| query(mailbox, 0, wanted, &format!("q{index}")))
                     .collect();
                 let answers = jmap(ctx, calls).await?;
                 for index in 0..chunk.len() {
-                    let ids = ids_of(answers.get(&format!("q{index}"), "Email/query")?);
-                    // An email in two mailboxes is one result.
-                    candidates.extend(ids.into_iter().filter(|id| seen.insert(id.clone())));
+                    lists.push(ids_of(answers.get(&format!("q{index}"), "Email/query")?));
                 }
             }
-            let mut dated: Vec<(String, String)> = Vec::with_capacity(candidates.len());
-            for chunk in candidates.chunks(rp_jmap::MAX_OBJECTS_IN_GET) {
-                let get = call(
-                    ctx,
-                    "Email/get",
-                    json!({ "ids": chunk, "properties": ["id", "receivedAt"] }),
-                    "g",
-                );
-                let answers = jmap(ctx, vec![get]).await?;
-                for email in list_of(answers.get("g", "Email/get")?) {
-                    if let (Some(id), Some(date)) =
-                        (email["id"].as_str(), email["receivedAt"].as_str())
-                    {
-                        dated.push((id.to_owned(), date.to_owned()));
-                    }
-                }
-            }
-            dated.sort_by(newest_first);
-            let start = (position as usize).min(dated.len());
-            let more = dated.len() > start + limit;
-            let ids = dated.into_iter().skip(start).map(|(id, _)| id).collect();
-            (ids, more)
+            let merged = merge_newest(ctx, &lists, wanted as usize).await?;
+            let start = (position as usize).min(merged.len());
+            let more = merged.len() > start + limit;
+            (merged.into_iter().skip(start).collect(), more)
         }
     };
     page.truncate(limit);
@@ -791,15 +891,96 @@ async fn search_emails(ctx: &ToolCtx<'_>, args: Args) -> ToolResult {
             .collect()
     };
     let next = more.then(|| position + limit as u64);
-    Ok(json!({ "emails": emails, "position": position, "next_position": next }))
+    Ok(json!({
+        "emails": emails,
+        "position": position,
+        "next_position": next,
+        "mailboxes_not_searched": not_searched,
+    }))
 }
 
 fn unknown_email() -> ToolError {
     ToolError::failed("No email has this id. Use an id from search_emails.")
 }
 
+/// The text of a message, as far as `get_email` returns it.
+struct BodyText {
+    text: String,
+    truncated: bool,
+    from_html: bool,
+    /// The text stopped short of the limit only because an HTML part was
+    /// fetched cut: reading more of that part would give more text.
+    starved: bool,
+}
+
+/// Joins the fetched `textBody` parts of a JMAP Email into one text of at
+/// most [`MAX_BODY_BYTES`]. `textBody` is the message as text: its plain
+/// parts, or the HTML ones when the sender wrote no plain version.
+///
+/// The work is bounded whatever the message looks like: it stops at the
+/// first part that fills the text, and it never reads more than
+/// [`FETCH_BODY_BYTES`] of input plus one part, so a message of thousands
+/// of parts that convert to nothing costs no more than one large part.
+fn body_text(email: &Value) -> BodyText {
+    let mut body = BodyText {
+        text: String::new(),
+        truncated: false,
+        from_html: false,
+        starved: false,
+    };
+    let mut read = 0;
+    for part in email["textBody"].as_array().into_iter().flatten() {
+        let Some(key) = part["partId"].as_str() else {
+            continue;
+        };
+        let value = &email["bodyValues"][key];
+        let Some(input) = value["value"].as_str() else {
+            // Not a text part (an inline image between two paragraphs).
+            continue;
+        };
+        if input.is_empty() {
+            continue;
+        }
+        if body.text.len() >= MAX_BODY_BYTES || read >= FETCH_BODY_BYTES {
+            // There is more, and it is not looked at.
+            body.truncated = true;
+            break;
+        }
+        read += input.len();
+        if !body.text.is_empty() && !body.text.ends_with('\n') {
+            body.text.push('\n');
+        }
+        let html = part["type"] == "text/html";
+        let converted;
+        let piece = if html {
+            body.from_html = true;
+            converted = rp_mime::html_to_text(input);
+            converted.as_str()
+        } else {
+            input
+        };
+        let room = MAX_BODY_BYTES.saturating_sub(body.text.len());
+        if piece.len() > room {
+            body.text
+                .push_str(&piece[..piece.floor_char_boundary(room)]);
+            body.truncated = true;
+            break;
+        }
+        body.text.push_str(piece);
+        if value["isTruncated"] == true {
+            // What follows the cut is missing, so nothing is appended
+            // after it.
+            body.truncated = true;
+            body.starved = html;
+            break;
+        }
+    }
+    body
+}
+
 async fn get_email(ctx: &ToolCtx<'_>, args: Args) -> ToolResult {
     let id = str_arg(&args, "id").unwrap_or_default();
+    // No more of each part than the result can hold.
     let get = call(
         ctx,
         "Email/get",
@@ -812,7 +993,7 @@ async fn get_email(ctx: &ToolCtx<'_>, args: Args) -> ToolResult {
             ],
             "bodyProperties": ["partId", "type", "name", "size"],
             "fetchTextBodyValues": true,
-            "maxBodyValueBytes": FETCH_BODY_BYTES,
+            "maxBodyValueBytes": MAX_BODY_BYTES,
         }),
         "g",
     );
@@ -822,34 +1003,26 @@ async fn get_email(ctx: &ToolCtx<'_>, args: Args) -> ToolResult {
         return Err(unknown_email());
     };
 
-    // `textBody` is the message as text: its plain parts, or the HTML ones
-    // when the sender wrote no plain version.
-    let mut body = String::new();
-    let mut truncated = false;
-    let mut from_html = false;
-    for part in email["textBody"].as_array().into_iter().flatten() {
-        let Some(key) = part["partId"].as_str() else {
-            continue;
-        };
-        let value = &email["bodyValues"][key];
-        let Some(text) = value["value"].as_str() else {
-            // Not a text part (an inline image between two paragraphs).
-            continue;
-        };
-        truncated |= value["isTruncated"] == true;
-        if !body.is_empty() && !body.ends_with('\n') {
-            body.push('\n');
+    let mut body = body_text(email);
+    if body.starved {
+        // HTML is several times larger than its text, so the first cut of
+        // an HTML part can leave room. One more read, of a fixed size.
+        let get = call(
+            ctx,
+            "Email/get",
+            json!({
+                "ids": [id],
+                "properties": ["textBody", "bodyValues"],
+                "bodyProperties": ["partId", "type"],
+                "fetchTextBodyValues": true,
+                "maxBodyValueBytes": FETCH_BODY_BYTES,
+            }),
+            "g",
+        );
+        let answers = jmap(ctx, vec![get]).await?;
+        if let Some(larger) = list_of(answers.get("g", "Email/get")?).first() {
+            body = body_text(larger);
         }
-        if part["type"] == "text/html" {
-            from_html = true;
-            body.push_str(&rp_mime::html_to_text(text));
-        } else {
-            body.push_str(text);
-        }
-    }
-    if body.len() > MAX_BODY_BYTES {
-        body.truncate(body.floor_char_boundary(MAX_BODY_BYTES));
-        truncated = true;
     }
 
     let parts = email["attachments"].as_array().cloned().unwrap_or_default();
@@ -871,9 +1044,9 @@ async fn get_email(ctx: &ToolCtx<'_>, args: Args) -> ToolResult {
         "cc": address_list(&email["cc"]),
         "bcc": address_list(&email["bcc"]),
         "reply_to": address_list(&email["replyTo"]),
-        "body_text": body,
-        "body_truncated": truncated,
-        "body_converted_from_html": from_html,
+        "body_text": body.text,
+        "body_truncated": body.truncated,
+        "body_converted_from_html": body.from_html,
         "attachments": attachments,
         "attachments_omitted": parts.len().saturating_sub(MAX_ATTACHMENTS),
     }) else {
@@ -1009,14 +1182,11 @@ async fn compose(ctx: &ToolCtx<'_>, args: &Args) -> Result<Composed, ToolError> 
         None => identities.first(),
     };
     let Some(identity) = identity else {
-        let own: Vec<&str> = identities
-            .iter()
-            .filter_map(|identity| identity["email"].as_str())
-            .collect();
-        return Err(ToolError::failed(format!(
-            "from must be one of the user's own addresses: {}.",
-            own.join(", ")
-        )));
+        // The addresses are not listed: a token that may only send or
+        // write has no business learning them.
+        return Err(ToolError::failed(
+            "from is not one of the user's own addresses. Omit it to use the main one.",
+        ));
     };
 
     let mailboxes = list_of(answers.get("m", "Mailbox/get")?);
@@ -1042,8 +1212,12 @@ async fn compose(ctx: &ToolCtx<'_>, args: &Args) -> Result<Composed, ToolError> 
     if reply_to.is_some() {
         let list = list_of(answers.get("r", "Email/get")?);
         let Some(original) = list.first() else {
+            // One answer for every way the lookup can fail (no such
+            // email, someone else's, not an id at all), so that a token
+            // without mail:read learns nothing more than "not usable".
             return Err(ToolError::failed(
-                "No email has the id in in_reply_to_id. Use an id from search_emails.",
+                "in_reply_to_id is not the id of an email that can be answered. \
+                 Use an id from search_emails, or omit it.",
             ));
         };
         let ids = |value: &Value| value.as_array().cloned().unwrap_or_default();
