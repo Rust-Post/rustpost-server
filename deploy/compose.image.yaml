@@ -39,6 +39,16 @@ services:
   rustpost:
     image: ${RUSTPOST_IMAGE:-public.ecr.aws/u7v0p2s3/rustpost-server:edge}
     restart: unless-stopped
+    # Public resolvers that pass DNSSEC records along. The server validates
+    # them itself, for DANE on outgoing mail and for the admin console's
+    # DNSSEC, DS and DANE checks. Many hosting resolvers strip those records,
+    # the AWS VPC resolver among them, and then DANE is silently off
+    # (docs/dane.md). Docker's embedded DNS still answers the service names.
+    # Replace them with your own resolver if you have one, which you need
+    # anyway for antispam blocklists.
+    dns:
+      - 1.1.1.1
+      - 9.9.9.9
     depends_on:
       postgres:
         condition: service_healthy
