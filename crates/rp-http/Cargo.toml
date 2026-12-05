@@ -24,6 +24,7 @@ rp-crypto.workspace = true
 rp-dav.workspace = true
 rp-jmap.workspace = true
 rp-mail.workspace = true
+rp-mcp.workspace = true
 rp-net.workspace = true
 serde.workspace = true
 serde_json.workspace = true

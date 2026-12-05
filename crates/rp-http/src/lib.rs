@@ -17,6 +17,10 @@ mod dav;
 mod dav_tests;
 mod files;
 mod limit;
+mod mcp;
+mod oauth;
+#[cfg(test)]
+mod oauth_tests;
 mod problem;
 mod routes;
 #[cfg(test)]
@@ -27,6 +31,7 @@ mod wkd_tests;
 
 pub use autoconfig::{Autoconfig, Endpoint, Security};
 pub use limit::{LoginLimiter, LoginLimits, MemoryLimiter};
+pub use oauth::{HttpsClientDocuments, parse_public_url};
 
 use anyhow::{Context, bail};
 use axum::Router;
@@ -107,6 +112,45 @@ pub struct Config {
     pub autoconfig: Option<Autoconfig>,
     /// Autoconfiguration requests per minute per client network.
     pub autoconfig_per_minute: u32,
+    /// The MCP endpoint and its OAuth sign-in (docs/mcp.md). `None`
+    /// (`[mcp] enabled = false`): `/mcp`, `/oauth/*`, their well-known
+    /// documents and `/api/oauth/*` answer 404.
+    pub mcp: Option<Mcp>,
+}
+
+/// What `[mcp]` says, and the limits of docs/mcp.md.
+#[derive(Clone)]
+pub struct Mcp {
+    /// The origin users and assistants reach the server at: the OAuth
+    /// issuer, from which every metadata URL is built.
+    pub public_url: String,
+    /// Fetches Client ID Metadata Documents. `None` is the SSRF-safe
+    /// fetcher with the system's resolver; tests serve documents themselves.
+    pub documents: Option<Arc<dyn rp_mail::oauth::ClientDocuments>>,
+    /// Requests to `/mcp` per minute per grant.
+    pub requests_per_minute: u32,
+    /// Client registrations per hour per client network.
+    pub registrations_per_hour: u32,
+    /// Token and revocation requests per minute per client network.
+    pub token_requests_per_minute: u32,
+    /// Client document fetches per minute per account.
+    pub document_fetches_per_minute: u32,
+    /// Tests only: the authorization server's time, in Unix seconds.
+    pub clock: Option<Arc<dyn Fn() -> i64 + Send + Sync>>,
+}
+
+impl Mcp {
+    pub fn new(public_url: &str) -> Self {
+        Self {
+            public_url: public_url.to_owned(),
+            documents: None,
+            requests_per_minute: 120,
+            registrations_per_hour: 20,
+            token_requests_per_minute: 120,
+            document_fetches_per_minute: 10,
+            clock: None,
+        }
+    }
 }
 
 impl Config {
@@ -136,6 +180,7 @@ impl Config {
             managesieve_listen: None,
             autoconfig: None,
             autoconfig_per_minute: 120,
+            mcp: None,
         }
     }
 }
@@ -179,6 +224,8 @@ pub(crate) struct Inner {
     /// What autoconfiguration announces; `None` when it is off.
     pub autoconfig: Option<autoconfig::Settings>,
     pub autoconfig_limiter: rp_mail::MemoryRateLimiter,
+    /// The MCP endpoint and its authorization server; `None` when off.
+    pub mcp: Option<oauth::McpState>,
 }
 
 impl App {
@@ -196,6 +243,15 @@ impl App {
         };
         let web_root = canonical(&config.web_root, "web_root")?;
         let admin_root = canonical(&config.admin_root, "admin_root")?;
+        // The consent page is the webmail's (docs/mcp.md 2).
+        if config.mcp.is_some() && web_root.is_none() {
+            bail!("[mcp] enabled needs the webmail build: set web_root in [http]");
+        }
+        let mcp = config
+            .mcp
+            .as_ref()
+            .map(|mcp| oauth::McpState::new(mcp, config.allow_insecure_http))
+            .transpose()?;
         Ok(Self {
             mail,
             inner: Arc::new(Inner {
@@ -233,6 +289,7 @@ impl App {
                     config.autoconfig_per_minute,
                     Duration::from_secs(60),
                 ),
+                mcp,
             }),
         })
     }
@@ -334,12 +391,17 @@ pub fn router(mail: Mail, config: &Config) -> anyhow::Result<Router> {
     // CalDAV and WKD are merged after the CSRF layer: DAV clients send no
     // CSRF header, the DAV routes check Origin themselves, and WKD has no
     // session and changes nothing. Autoconfiguration, outside it too, is a
-    // layer because its paths are matched without regard to case.
+    // layer because its paths are matched without regard to case. The
+    // OAuth endpoints and `/mcp` are outside as well: their callers hold
+    // no session, and those handlers never read the cookie (docs/mcp.md 4).
     Ok(routes::routes()
+        .merge(oauth::cookie_routes())
         .nest("/api/admin", admin)
         .layer(middleware::from_fn_with_state(app.clone(), csrf))
         .merge(dav::routes())
         .merge(wkd::routes())
+        .merge(oauth::public_routes())
+        .merge(mcp::routes())
         .layer(middleware::from_fn_with_state(
             app.clone(),
             autoconfig::dispatch,
@@ -506,6 +568,27 @@ pub async fn expire_sessions(mail: Mail, config: Config, every: Duration) -> any
             Ok(0) => {}
             Ok(removed) => tracing::info!(removed, "expired web sessions deleted"),
             Err(error) => tracing::warn!(%error, "could not delete expired web sessions"),
+        }
+    }
+}
+
+/// Deletes expired authorization codes and tokens, grants left without
+/// any and abandoned clients (docs/mcp.md 4.7), every `every`. Any node may
+/// run it. Returns at once when MCP is off.
+pub async fn expire_oauth(mail: Mail, config: Config, every: Duration) -> anyhow::Result<()> {
+    let Some(mcp) = &config.mcp else {
+        return std::future::pending().await;
+    };
+    let issuer = parse_public_url(&mcp.public_url, config.allow_insecure_http)
+        .map_err(|why| anyhow::anyhow!("[mcp] public_url {:?}: {why}", mcp.public_url))?;
+    let server = oauth::auth_server(&issuer, mcp);
+    let mut tick = tokio::time::interval(every);
+    loop {
+        tick.tick().await;
+        match mail.oauth_purge(&server).await {
+            Ok(0) => {}
+            Ok(removed) => tracing::info!(removed, "expired oauth rows deleted"),
+            Err(error) => tracing::warn!(%error, "could not delete expired oauth rows"),
         }
     }
 }

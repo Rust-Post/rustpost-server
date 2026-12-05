@@ -39,6 +39,8 @@ pub(crate) fn routes() -> Router<App> {
 /// A request with a live session.
 pub(crate) struct Authed {
     pub account: Account,
+    /// The session's token, for what must end with the session.
+    pub session_token: String,
 }
 
 impl FromRequestParts<App> for Authed {
@@ -49,7 +51,10 @@ impl FromRequestParts<App> for Authed {
             .session_token(&parts.headers)
             .ok_or_else(Problem::auth_required)?;
         match app.mail.web_session(&token, app.inner.session_idle).await {
-            Ok(Some(account)) => Ok(Self { account }),
+            Ok(Some(account)) => Ok(Self {
+                account,
+                session_token: token,
+            }),
             Ok(None) => Err(Problem::auth_required()),
             Err(error) => Err(Problem::server_error(error)),
         }
@@ -64,6 +69,9 @@ struct Me {
     display_name: String,
     /// The account holds an admin role, so the webmail links to the console.
     admin: bool,
+    /// MCP is enabled, so the webmail shows "Connected apps" (docs/mcp.md
+    /// 6.1).
+    mcp: bool,
 }
 
 impl Me {
@@ -78,11 +86,12 @@ impl Me {
             username: account.login.clone(),
             display_name: account.display_name.clone(),
             admin: !grants.is_empty(),
+            mcp: app.inner.mcp.is_some(),
         })
     }
 }
 
-enum BodyError {
+pub(crate) enum BodyError {
     NotJson,
     TooLarge,
 }
@@ -95,7 +104,11 @@ fn is_json(headers: &HeaderMap) -> bool {
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"))
 }
 
-async fn read_json(headers: &HeaderMap, body: Body, limit: usize) -> Result<Value, BodyError> {
+pub(crate) async fn read_json(
+    headers: &HeaderMap,
+    body: Body,
+    limit: usize,
+) -> Result<Value, BodyError> {
     if !is_json(headers) {
         return Err(BodyError::NotJson);
     }
@@ -416,7 +429,7 @@ pub(crate) fn disposition(name: &str) -> String {
     format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{encoded}")
 }
 
-async fn fallback(State(app): State<App>, method: Method, uri: Uri) -> Response {
+pub(crate) async fn fallback(State(app): State<App>, method: Method, uri: Uri) -> Response {
     let roots = files::Roots {
         web: app.inner.web_root.as_deref(),
         admin: app.inner.admin_root.as_deref(),

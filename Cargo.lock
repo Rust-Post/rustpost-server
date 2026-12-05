@@ -3435,6 +3435,7 @@ dependencies = [
  "rp-dav",
  "rp-jmap",
  "rp-mail",
+ "rp-mcp",
  "rp-net",
  "rp-store",
  "rp-store-postgres",
