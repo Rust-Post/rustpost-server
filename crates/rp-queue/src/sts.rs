@@ -31,6 +31,17 @@ pub const RECHECK_AFTER: i64 = 5 * 60;
 /// Above this many domains, entries with nothing to remember are dropped.
 const PRUNE_AT: usize = 50_000;
 
+/// Seconds since the Unix epoch. Read again after every network call, so
+/// that a slow lookup neither shortens a policy nor stretches one.
+pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     /// Deliver only to matching MX hosts with a valid certificate.
@@ -74,13 +85,15 @@ pub fn mx_matches(pattern: &str, host: &str) -> bool {
 
 /// The policy id the TXT records at `_mta-sts.<domain>` announce (section
 /// 3.1). `None` means the domain does not use MTA-STS: no record starting
-/// with `v=STSv1;`, more than one, or one without a valid `id`.
+/// with `v=STSv1` and a `;`, more than one, or one without a valid `id`.
+/// Records that do not start that way, a bare `v=STSv1` included, are left
+/// out before counting.
 pub fn record_id(records: &[String]) -> Option<String> {
     let mut ours = records.iter().filter(|record| {
-        let record = record.trim_start();
         record
+            .trim_start()
             .strip_prefix("v=STSv1")
-            .is_some_and(|rest| rest.trim_start().starts_with(';') || rest.trim().is_empty())
+            .is_some_and(|rest| rest.trim_start().starts_with(';'))
     });
     let record = ours.next()?;
     if ours.next().is_some() {
@@ -243,15 +256,26 @@ pub struct MtaSts {
     cache: Mutex<HashMap<String, Entry>>,
     /// The last fetch sequence number given out.
     issued: AtomicU64,
+    clock: Clock,
 }
 
 impl MtaSts {
     pub fn new(resolver: Arc<dyn Resolve>, fetch: Arc<dyn PolicyFetch>) -> Self {
+        Self::with_clock(resolver, fetch, Arc::new(unix_now))
+    }
+
+    /// With another clock than the system's, for tests.
+    pub fn with_clock(
+        resolver: Arc<dyn Resolve>,
+        fetch: Arc<dyn PolicyFetch>,
+        clock: Clock,
+    ) -> Self {
         Self {
             resolver,
             fetch,
             cache: Mutex::new(HashMap::new()),
             issued: AtomicU64::new(0),
+            clock,
         }
     }
 
@@ -286,11 +310,12 @@ impl MtaSts {
         ours
     }
 
-    /// The policy to apply to `domain` at `now`, `None` when it has none.
+    /// The policy to apply to `domain` now, `None` when it has none.
     /// Never fails: without a policy we can trust, mail goes as it would
     /// to a domain without MTA-STS (section 3.3).
-    pub async fn policy_at(&self, domain: &str, now: i64) -> Option<Arc<Policy>> {
+    pub async fn lookup(&self, domain: &str) -> Option<Arc<Policy>> {
         let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+        let now = (self.clock)();
         let known = self.cached(&domain);
         if let Some(entry) = &known
             && now.saturating_sub(entry.checked_at) < RECHECK_AFTER
@@ -310,21 +335,24 @@ impl MtaSts {
         let live = known.as_ref().filter(|entry| entry.live(now).is_some());
         let held = live.and_then(|entry| entry.policy.clone());
         let refresh_due = live.is_some_and(|entry| entry.refresh_due(now));
-        let keep = || {
-            Found::Kept(Entry {
-                policy: held.clone(),
-                seq: live.map_or(0, |entry| entry.seq),
-                fetched_at: live.map_or(0, |entry| entry.fetched_at),
-                expires_at: live.map_or(0, |entry| entry.expires_at),
-                checked_at: now,
-            })
-        };
         let announced = match self.resolver.txt(&format!("_mta-sts.{domain}")).await {
             Ok(records) => record_id(&records),
             Err(error) => {
                 tracing::debug!(%domain, %error, "MTA-STS record lookup failed");
                 None
             }
+        };
+        let checked = (self.clock)();
+        // What was held keeps its own dates: a failed refresh never makes
+        // a policy last longer.
+        let keep = || {
+            Found::Kept(Entry {
+                policy: held.clone(),
+                seq: live.map_or(0, |entry| entry.seq),
+                fetched_at: live.map_or(0, |entry| entry.fetched_at),
+                expires_at: live.map_or(0, |entry| entry.expires_at),
+                checked_at: checked,
+            })
         };
         // The id to fetch the file under, if it is to be fetched: a new
         // id, or the held policy halfway through its life. That refresh
@@ -348,12 +376,14 @@ impl MtaSts {
                             tracing::info!(%domain, %id, mode = ?policy.mode,
                                 max_age = policy.max_age, "MTA-STS policy fetched");
                             let max_age = i64::try_from(policy.max_age).unwrap_or(i64::MAX);
+                            // max_age counts from when the policy arrived.
+                            let fetched = (self.clock)();
                             Found::Fetched(Entry {
                                 policy: Some((id, Arc::new(policy))),
                                 seq,
-                                fetched_at: now,
-                                expires_at: now.saturating_add(max_age),
-                                checked_at: now,
+                                fetched_at: fetched,
+                                expires_at: fetched.saturating_add(max_age),
+                                checked_at: checked,
                             })
                         }
                         Err(error) => {
@@ -368,18 +398,16 @@ impl MtaSts {
                 }
             }
         };
-        self.store(&domain, found, now)
+        // Whether a policy is in force is judged when the answer is known,
+        // not when the question was asked.
+        self.store(&domain, found, (self.clock)())
     }
 }
 
 #[async_trait]
 impl TlsPolicySource for MtaSts {
     async fn policy(&self, domain: &str) -> TlsPolicy {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        match self.policy_at(domain, now).await {
+        match self.lookup(domain).await {
             Some(policy) if policy.mode != Mode::None => TlsPolicy::Sts(policy),
             _ => TlsPolicy::Opportunistic,
         }
@@ -391,7 +419,7 @@ mod tests {
     use super::*;
     use crate::dns::MxAnswer;
     use std::net::IpAddr;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicI64, AtomicUsize};
 
     #[test]
     fn mx_patterns_match_one_label() {
@@ -426,6 +454,9 @@ mod tests {
         assert_eq!(id(&["v=STSv1; id=not-valid"]), None);
         assert_eq!(id(&[&format!("v=STSv1; id={}", "a".repeat(33))]), None);
         assert_eq!(id(&["v=STSv10; id=1"]), None);
+        // A bare version is not an announcement and does not mask one.
+        assert_eq!(id(&["v=STSv1", "v=STSv1; id=7"]).unwrap(), "7");
+        assert_eq!(id(&["v=STSv1"]), None);
     }
 
     #[test]
@@ -477,9 +508,18 @@ mod tests {
         file: Mutex<Result<String, String>>,
         lookups: AtomicUsize,
         fetches: AtomicUsize,
+        /// The time the cache sees.
+        clock: AtomicI64,
+        /// How many seconds a policy fetch takes.
+        fetch_takes: AtomicI64,
     }
 
     impl World {
+        /// The cache's answer for `domain` when asked at `now`.
+        async fn at(&self, sts: &MtaSts, domain: &str, now: i64) -> Option<Arc<Policy>> {
+            self.clock.store(now, Ordering::SeqCst);
+            sts.lookup(domain).await
+        }
         fn set_txt(&self, record: Option<&str>) {
             *self.txt.lock().unwrap() = Ok(record.iter().map(|r| r.to_string()).collect());
         }
@@ -518,6 +558,8 @@ mod tests {
         async fn fetch(&self, domain: &str) -> Result<String, String> {
             assert_eq!(domain, "example.com");
             self.0.fetches.fetch_add(1, Ordering::SeqCst);
+            let takes = self.0.fetch_takes.load(Ordering::SeqCst);
+            self.0.clock.fetch_add(takes, Ordering::SeqCst);
             self.0.file.lock().unwrap().clone()
         }
     }
@@ -528,8 +570,15 @@ mod tests {
             file: Mutex::new(Err("no such host".into())),
             lookups: AtomicUsize::new(0),
             fetches: AtomicUsize::new(0),
+            clock: AtomicI64::new(0),
+            fetch_takes: AtomicI64::new(0),
         });
-        let sts = MtaSts::new(Arc::new(Dns(world.clone())), Arc::new(Web(world.clone())));
+        let clock = world.clone();
+        let sts = MtaSts::with_clock(
+            Arc::new(Dns(world.clone())),
+            Arc::new(Web(world.clone())),
+            Arc::new(move || clock.clock.load(Ordering::SeqCst)),
+        );
         (world, sts)
     }
 
@@ -539,15 +588,17 @@ mod tests {
     #[tokio::test]
     async fn a_domain_without_a_record_has_no_policy_and_is_asked_rarely() {
         let (world, sts) = world();
-        assert!(sts.policy_at("Example.COM.", 1000).await.is_none());
+        assert!(world.at(&sts, "Example.COM.", 1000).await.is_none());
         assert!(
-            sts.policy_at("example.com", 1000 + RECHECK_AFTER - 1)
+            world
+                .at(&sts, "example.com", 1000 + RECHECK_AFTER - 1)
                 .await
                 .is_none()
         );
         assert_eq!(world.counts(), (1, 0), "no fetch without a record");
         assert!(
-            sts.policy_at("example.com", 1000 + RECHECK_AFTER)
+            world
+                .at(&sts, "example.com", 1000 + RECHECK_AFTER)
                 .await
                 .is_none()
         );
@@ -559,18 +610,19 @@ mod tests {
         let (world, sts) = world();
         world.set_txt(Some("v=STSv1; id=1"));
         world.set_file(Ok(ENFORCE));
-        let policy = sts.policy_at("example.com", 1000).await.unwrap();
+        let policy = world.at(&sts, "example.com", 1000).await.unwrap();
         assert_eq!(policy.mode, Mode::Enforce);
         // Same id: looked up again after the interval, not fetched again.
-        sts.policy_at("example.com", 1000 + RECHECK_AFTER)
+        world
+            .at(&sts, "example.com", 1000 + RECHECK_AFTER)
             .await
             .unwrap();
         assert_eq!(world.counts(), (2, 1));
         // A new id brings the new policy in.
         world.set_txt(Some("v=STSv1; id=2"));
         world.set_file(Ok(TESTING));
-        let policy = sts
-            .policy_at("example.com", 1000 + 2 * RECHECK_AFTER)
+        let policy = world
+            .at(&sts, "example.com", 1000 + 2 * RECHECK_AFTER)
             .await
             .unwrap();
         assert_eq!(policy.mode, Mode::Testing);
@@ -582,11 +634,11 @@ mod tests {
         let (world, sts) = world();
         world.set_txt(Some("v=STSv1; id=1"));
         world.set_file(Ok(ENFORCE));
-        sts.policy_at("example.com", 0).await.unwrap();
+        world.at(&sts, "example.com", 0).await.unwrap();
         let mut now = 0;
         let mut ask = async || {
             now += RECHECK_AFTER;
-            let policy = sts.policy_at("example.com", now).await;
+            let policy = world.at(&sts, "example.com", now).await;
             policy.map(|p| p.mode)
         };
         // The record is gone.
@@ -602,10 +654,10 @@ mod tests {
         world.set_file(Ok("<html>"));
         assert_eq!(ask().await, Some(Mode::Enforce));
         // It still ends when max_age is over.
-        assert!(sts.policy_at("example.com", 3600).await.is_none());
+        assert!(world.at(&sts, "example.com", 3600).await.is_none());
         // And comes back once the file can be fetched.
         world.set_file(Ok(TESTING));
-        let policy = sts.policy_at("example.com", 3600 + RECHECK_AFTER).await;
+        let policy = world.at(&sts, "example.com", 3600 + RECHECK_AFTER).await;
         assert_eq!(policy.unwrap().mode, Mode::Testing);
     }
 
@@ -616,11 +668,11 @@ mod tests {
         world.set_file(Ok(
             "version: STSv1\nmode: enforce\nmx: a.test\nmax_age: 60\n",
         ));
-        sts.policy_at("example.com", 0).await.unwrap();
+        world.at(&sts, "example.com", 0).await.unwrap();
         // Inside the recheck interval, but the policy is over: asked again.
-        assert!(sts.policy_at("example.com", 59).await.is_some());
+        assert!(world.at(&sts, "example.com", 59).await.is_some());
         assert_eq!(world.counts(), (1, 1));
-        assert!(sts.policy_at("example.com", 60).await.is_some());
+        assert!(world.at(&sts, "example.com", 60).await.is_some());
         assert_eq!(world.counts(), (2, 2));
     }
 
@@ -629,32 +681,32 @@ mod tests {
         let (world, sts) = world();
         world.set_txt(Some("v=STSv1; id=1"));
         world.set_file(Ok(ENFORCE));
-        sts.policy_at("example.com", 0).await.unwrap();
-        sts.policy_at("example.com", 1500).await.unwrap();
+        world.at(&sts, "example.com", 0).await.unwrap();
+        world.at(&sts, "example.com", 1500).await.unwrap();
         assert_eq!(world.counts(), (2, 1), "not yet");
         // The same id, half of max_age gone: fetched, and it lasts longer.
-        sts.policy_at("example.com", 1800).await.unwrap();
+        world.at(&sts, "example.com", 1800).await.unwrap();
         assert_eq!(world.counts(), (3, 2));
-        assert!(sts.policy_at("example.com", 3600 + 1700).await.is_some());
+        assert!(world.at(&sts, "example.com", 3600 + 1700).await.is_some());
         // The refresh does not need the record: with DNS blocked the file
         // is still fetched, and the policy outlives its first expiry.
         let (world, sts) = self::world();
         world.set_txt(Some("v=STSv1; id=1"));
         world.set_file(Ok(ENFORCE));
-        sts.policy_at("example.com", 0).await.unwrap();
+        world.at(&sts, "example.com", 0).await.unwrap();
         *world.txt.lock().unwrap() = Err("SERVFAIL".into());
-        sts.policy_at("example.com", 2000).await.unwrap();
+        world.at(&sts, "example.com", 2000).await.unwrap();
         assert_eq!(world.counts().1, 2);
-        assert!(sts.policy_at("example.com", 3600 + 1900).await.is_some());
+        assert!(world.at(&sts, "example.com", 3600 + 1900).await.is_some());
         // A refresh that fails leaves the policy its original expiry.
         let (world, sts) = self::world();
         world.set_txt(Some("v=STSv1; id=1"));
         world.set_file(Ok(ENFORCE));
-        sts.policy_at("example.com", 0).await.unwrap();
+        world.at(&sts, "example.com", 0).await.unwrap();
         world.set_file(Err("connection refused"));
-        assert!(sts.policy_at("example.com", 2000).await.is_some());
-        assert!(sts.policy_at("example.com", 3599).await.is_some());
-        assert!(sts.policy_at("example.com", 3600).await.is_none());
+        assert!(world.at(&sts, "example.com", 2000).await.is_some());
+        assert!(world.at(&sts, "example.com", 3599).await.is_some());
+        assert!(world.at(&sts, "example.com", 3600).await.is_none());
     }
 
     fn entry(file: &str, seq: u64, fetched_at: i64) -> Entry {
@@ -671,7 +723,7 @@ mod tests {
 
     #[tokio::test]
     async fn overlapping_lookups_keep_the_latest_fetch() {
-        let (_world, sts) = world();
+        let (world, sts) = world();
         let nothing = Entry {
             policy: None,
             seq: 0,
@@ -684,7 +736,7 @@ mod tests {
         // A slower lookup that found nothing gets the stored policy.
         let kept = sts.store("example.com", Found::Kept(nothing.clone()), 11);
         assert_eq!(kept.unwrap().mode, Mode::Enforce);
-        assert!(sts.policy_at("example.com", 12).await.is_some());
+        assert!(world.at(&sts, "example.com", 12).await.is_some());
         // A fetch issued earlier does not displace it, whenever its lookup
         // started.
         let earlier = sts.store("example.com", Found::Fetched(entry(TESTING, 1, 12)), 12);
@@ -704,16 +756,17 @@ mod tests {
         let (world, sts) = world();
         world.set_txt(Some("v=STSv1; id=1"));
         world.set_file(Ok(ENFORCE));
-        sts.policy_at("example.com", 0).await.unwrap();
+        world.at(&sts, "example.com", 0).await.unwrap();
         // The domain withdraws with a policy that lasts no time at all.
         world.set_txt(Some("v=STSv1; id=2"));
         world.set_file(Ok("version: STSv1\nmode: none\nmax_age: 0\n"));
-        assert!(sts.policy_at("example.com", RECHECK_AFTER).await.is_none());
+        assert!(world.at(&sts, "example.com", RECHECK_AFTER).await.is_none());
         assert_eq!(world.counts(), (2, 2));
         // The old enforce policy does not come back, and the domain is not
         // fetched again for every message.
         assert!(
-            sts.policy_at("example.com", RECHECK_AFTER + 10)
+            world
+                .at(&sts, "example.com", RECHECK_AFTER + 10)
                 .await
                 .is_none()
         );
@@ -721,16 +774,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_slow_lookup_neither_shortens_nor_stretches_a_policy() {
+        let (world, sts) = world();
+        world.set_txt(Some("v=STSv1; id=1"));
+        world.set_file(Ok(
+            "version: STSv1\nmode: enforce\nmx: a.test\nmax_age: 120\n",
+        ));
+        // Asked at 100, the policy arrives at 110: it lasts until 230.
+        world.fetch_takes.store(10, Ordering::SeqCst);
+        world.at(&sts, "example.com", 100).await.unwrap();
+        *world.txt.lock().unwrap() = Err("SERVFAIL".into());
+        world.fetch_takes.store(0, Ordering::SeqCst);
+        world.set_file(Err("connection refused"));
+        assert!(world.at(&sts, "example.com", 225).await.is_some());
+        assert!(world.at(&sts, "example.com", 230).await.is_none());
+
+        // A refresh that starts just before the end and fails just after
+        // it does not keep the policy alive.
+        let (world, sts) = self::world();
+        world.set_txt(Some("v=STSv1; id=1"));
+        world.set_file(Ok(ENFORCE));
+        world.at(&sts, "example.com", 0).await.unwrap();
+        world.set_file(Err("connection refused"));
+        world.fetch_takes.store(2, Ordering::SeqCst);
+        assert!(world.at(&sts, "example.com", 2000).await.is_some());
+        assert!(world.at(&sts, "example.com", 3599).await.is_none());
+    }
+
+    #[tokio::test]
     async fn a_record_without_a_usable_policy_means_no_mta_sts() {
         let (world, sts) = world();
         world.set_txt(Some("v=STSv1; id=1"));
-        assert!(sts.policy_at("example.com", 0).await.is_none());
+        assert!(world.at(&sts, "example.com", 0).await.is_none());
         // Not fetched again for every message.
-        assert!(sts.policy_at("example.com", 10).await.is_none());
+        assert!(world.at(&sts, "example.com", 10).await.is_none());
         assert_eq!(world.counts(), (1, 1));
         // "none" is a policy, and the queue sees no MTA-STS.
         world.set_file(Ok("version: STSv1\nmode: none\nmax_age: 60\n"));
-        let policy = sts.policy_at("example.com", RECHECK_AFTER).await.unwrap();
+        let policy = world.at(&sts, "example.com", RECHECK_AFTER).await.unwrap();
         assert_eq!(policy.mode, Mode::None);
         assert_eq!(sts.policy("example.com").await, TlsPolicy::Opportunistic);
     }

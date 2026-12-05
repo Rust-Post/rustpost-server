@@ -42,7 +42,9 @@ DNS or HTTPS no longer switches it off (section 3).
 policy exists and which version of it is current. The domain uses
 MTA-STS only when exactly one TXT record at that name starts with
 `v=STSv1;` and it has an `id` of 1 to 32 letters and digits. Anything
-else, two such records included, reads as "no MTA-STS".
+else, two such records included, reads as "no MTA-STS". Records that do
+not start with `v=STSv1` and a `;`, a bare `v=STSv1` among them, are left
+out before counting.
 
 **The file.** `https://mta-sts.<domain>/.well-known/mta-sts.txt`:
 
@@ -59,7 +61,7 @@ max_age: 604800
 | `version` | must be `STSv1` |
 | `mode` | `enforce`, `testing` or `none` |
 | `mx` | an MX host name, or `*.` and a name: any host with exactly one more label on the left. One or more, except in mode `none` |
-| `max_age` | seconds the policy may be used after it was fetched; values above 31,557,600 (about a year) count as that |
+| `max_age` | seconds the policy may be used, counted from when the fetch completed; values above 31,557,600 (about a year) count as that |
 
 Lines end in CRLF or LF. Unknown keys are skipped; of a repeated key
 other than `mx`, the first counts. A file that breaks any of this is not
@@ -214,7 +216,8 @@ Tested:
   a scripted DNS and policy host (`crates/rp-queue/src/sts.rs`, unit
   tests): a record removed, DNS failing, a new id whose file cannot be
   fetched or is not a policy, expiry and renewal at once, the refresh
-  halfway with and without DNS, overlapping lookups, mode `none`.
+  halfway with and without DNS, overlapping lookups, a slow fetch and a
+  policy that runs out during a failed refresh, mode `none`.
 - The table of section 4 with the fake MX (`crates/rp-queue/tests/sts.rs`):
   a named host with a valid certificate; a certificate from an unknown
   issuer and one for another name; no STARTTLS; an MX host the policy
