@@ -17,6 +17,9 @@ pub use protocol::{
 use rp_mail::{Account, Mail};
 use serde_json::Value;
 
+#[cfg(test)]
+mod tests;
+
 /// One OAuth scope of the MCP resource.
 pub struct ScopeInfo {
     pub name: &'static str,
