@@ -102,7 +102,15 @@ minutes say, and so is one whose refresh came due and has not been
 tried yet, so a policy shorter than five minutes is refreshed in time
 too. Both wait, though, while a fetch failed less than five minutes ago:
 a policy whose refresh failed then lapses until that time is over, even
-if its host is back sooner.
+if its host is back sooner. A fetch given up before it finished, because
+the delivery that asked ran out of time, counts as failed.
+
+Two cases get no refresh before they run out. A policy with `max_age` 0
+or 1 is never refreshed: its halfway point is when it arrived, and
+refreshing it would mean a fetch per message. And once a policy has run
+out, nothing is held to refresh by: renewing it needs the record to
+announce an id, so with DNS failing at that moment the domain has no
+policy until the record can be read again.
 
 When the file is fetched:
 

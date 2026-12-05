@@ -267,6 +267,43 @@ impl Entry {
     }
 }
 
+/// A fetch under way. Dropped before it finishes, because the delivery
+/// that asked gave up, it counts as a failed fetch, so the next lookup
+/// waits the interval instead of asking again at once.
+struct InFlight<'a> {
+    cache: &'a Mutex<HashMap<String, Entry>>,
+    domain: &'a str,
+    /// The policy held when the fetch went out.
+    held_seq: u64,
+    asked: i64,
+    finished: bool,
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let Ok(mut cache) = self.cache.lock() else {
+            return;
+        };
+        let entry = cache
+            .entry(self.domain.to_owned())
+            .or_insert_with(|| Entry {
+                policy: None,
+                seq: 0,
+                fetched_at: 0,
+                expires_at: 0,
+                checked_at: self.asked,
+                failed_at: None,
+            });
+        if entry.seq == self.held_seq {
+            entry.checked_at = entry.checked_at.max(self.asked);
+            entry.failed_at = entry.failed_at.max(Some(self.asked));
+        }
+    }
+}
+
 /// What one lookup ends with.
 enum Found {
     /// A policy file was fetched and parsed: it replaces what was held,
@@ -469,7 +506,16 @@ impl MtaSts {
                 // the later one saw the domain as it is now.
                 let seq = self.issued.fetch_add(1, Ordering::Relaxed) + 1;
                 let asked = (self.clock)();
-                match self.fetch.fetch(domain).await {
+                let mut in_flight = InFlight {
+                    cache: &self.cache,
+                    domain,
+                    held_seq: live.map_or(0, |entry| entry.seq),
+                    asked,
+                    finished: false,
+                };
+                let fetched = self.fetch.fetch(domain).await;
+                in_flight.finished = true;
+                match fetched {
                     Ok(text) => match parse_policy(&text) {
                         Ok(policy) => {
                             tracing::info!(%domain, %id, mode = ?policy.mode,
@@ -615,6 +661,8 @@ mod tests {
         clock: AtomicI64,
         /// How many seconds a policy fetch takes.
         fetch_takes: AtomicI64,
+        /// Policy fetches never answer.
+        hang: std::sync::atomic::AtomicBool,
         /// How many seconds a TXT lookup takes.
         txt_takes: AtomicI64,
     }
@@ -668,6 +716,9 @@ mod tests {
             assert_eq!(domain, "example.com");
             self.0.fetches.fetch_add(1, Ordering::SeqCst);
             tokio::task::yield_now().await;
+            if self.0.hang.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
             let takes = self.0.fetch_takes.load(Ordering::SeqCst);
             self.0.clock.fetch_add(takes, Ordering::SeqCst);
             self.0.file.lock().unwrap().clone()
@@ -682,6 +733,7 @@ mod tests {
             fetches: AtomicUsize::new(0),
             clock: AtomicI64::new(0),
             fetch_takes: AtomicI64::new(0),
+            hang: false.into(),
             txt_takes: AtomicI64::new(0),
         });
         let clock = world.clone();
@@ -1008,6 +1060,47 @@ mod tests {
         assert_eq!(world.counts(), (2, 2));
         world.at(&sts, "example.com", 799).await.unwrap();
         assert_eq!(world.counts(), (3, 3));
+    }
+
+    #[tokio::test]
+    async fn a_fetch_given_up_counts_as_failed() {
+        let (world, sts) = world();
+        world.set_txt(Some("v=STSv1; id=1"));
+        world.set_file(Ok(ENFORCE));
+        world.at(&sts, "example.com", 0).await.unwrap();
+        // The refresh halfway hangs, and the delivery that asked gives up.
+        world.hang.store(true, Ordering::SeqCst);
+        world.clock.store(1800, Ordering::SeqCst);
+        let gave_up = tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            sts.lookup("example.com"),
+        )
+        .await;
+        assert!(gave_up.is_err());
+        assert_eq!(world.counts(), (2, 2));
+        // The next message uses the held policy and does not ask again.
+        world.hang.store(false, Ordering::SeqCst);
+        assert!(world.at(&sts, "example.com", 1801).await.is_some());
+        assert_eq!(world.counts(), (2, 2));
+        // Once the interval is over, it does.
+        assert!(world.at(&sts, "example.com", 2100).await.is_some());
+        assert_eq!(world.counts(), (3, 3));
+
+        // Cold: a domain whose first fetch was given up is not asked
+        // again for every message either.
+        let (world, sts) = self::world();
+        world.set_txt(Some("v=STSv1; id=1"));
+        world.set_file(Ok(ENFORCE));
+        world.hang.store(true, Ordering::SeqCst);
+        let gave_up = tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            sts.lookup("example.com"),
+        )
+        .await;
+        assert!(gave_up.is_err());
+        world.hang.store(false, Ordering::SeqCst);
+        assert!(world.at(&sts, "example.com", 10).await.is_none());
+        assert_eq!(world.counts(), (1, 1));
     }
 
     #[tokio::test]
