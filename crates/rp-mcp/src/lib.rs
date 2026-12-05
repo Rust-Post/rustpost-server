@@ -3,6 +3,8 @@
 //! nothing about HTTP, OAuth or tokens: `rp-http` authenticates the request
 //! and hands it over with the [`Caller`] it found.
 
+pub mod schema;
+
 use rp_mail::{Account, Mail};
 use serde_json::{Value, json};
 
