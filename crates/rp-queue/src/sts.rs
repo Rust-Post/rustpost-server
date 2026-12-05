@@ -273,8 +273,9 @@ impl Entry {
 struct InFlight<'a> {
     cache: &'a Mutex<HashMap<String, Entry>>,
     domain: &'a str,
-    /// The policy held when the fetch went out.
-    held_seq: u64,
+    /// The entry the lookup started from, live or not: the one the
+    /// failure is recorded on, unless another lookup replaced it.
+    known_seq: u64,
     asked: i64,
     finished: bool,
 }
@@ -297,7 +298,7 @@ impl Drop for InFlight<'_> {
                 checked_at: self.asked,
                 failed_at: None,
             });
-        if entry.seq == self.held_seq {
+        if entry.seq == self.known_seq {
             entry.checked_at = entry.checked_at.max(self.asked);
             entry.failed_at = entry.failed_at.max(Some(self.asked));
         }
@@ -509,7 +510,7 @@ impl MtaSts {
                 let mut in_flight = InFlight {
                     cache: &self.cache,
                     domain,
-                    held_seq: live.map_or(0, |entry| entry.seq),
+                    known_seq: known.as_ref().map_or(0, |entry| entry.seq),
                     asked,
                     finished: false,
                 };
@@ -1085,6 +1086,26 @@ mod tests {
         // Once the interval is over, it does.
         assert!(world.at(&sts, "example.com", 2100).await.is_some());
         assert_eq!(world.counts(), (3, 3));
+
+        // A renewal after expiry given up: not repeated at once either.
+        let (world, sts) = self::world();
+        world.set_txt(Some("v=STSv1; id=1"));
+        world.set_file(Ok(
+            "version: STSv1\nmode: enforce\nmx: a.test\nmax_age: 60\n",
+        ));
+        world.at(&sts, "example.com", 0).await.unwrap();
+        world.hang.store(true, Ordering::SeqCst);
+        world.clock.store(70, Ordering::SeqCst);
+        let gave_up = tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            sts.lookup("example.com"),
+        )
+        .await;
+        assert!(gave_up.is_err());
+        assert_eq!(world.counts(), (2, 2));
+        world.hang.store(false, Ordering::SeqCst);
+        assert!(world.at(&sts, "example.com", 71).await.is_none());
+        assert_eq!(world.counts(), (2, 2));
 
         // Cold: a domain whose first fetch was given up is not asked
         // again for every message either.
