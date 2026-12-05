@@ -37,7 +37,7 @@ pub const REFRESH_GRACE: i64 = 60;
 pub const CLIENT_DOCUMENT_TTL: i64 = 3_600;
 /// A client without grants goes this long after it was created, if it never
 /// had one, or this long after its last use.
-pub const UNUSED_CLIENT_TTL: i64 = 86_400;
+pub const UNUSED_CLIENT_TTL: i64 = 3_600;
 pub const IDLE_CLIENT_TTL: i64 = 30 * 86_400;
 /// A grant's use is written at most this often.
 const TOUCH_SECS: i64 = 60;
@@ -97,7 +97,8 @@ impl AuthServer {
         self
     }
 
-    fn now(&self) -> i64 {
+    /// The time, in Unix seconds: the system's unless a test set a clock.
+    pub fn now(&self) -> i64 {
         self.clock
             .as_ref()
             .map_or_else(crate::unix_now, |clock| clock())
@@ -118,6 +119,9 @@ pub trait ClientDocuments: Send + Sync + 'static {
 pub enum DocumentError {
     /// The account made the server fetch too often; nothing was sent.
     RateLimited,
+    /// The fetcher's own allowance for that host, shared by every account,
+    /// is used up; nothing was sent.
+    Busy,
     Failed(String),
 }
 
@@ -418,12 +422,26 @@ pub fn valid_client_id_url(id: &str) -> bool {
     !dots.split('/').any(|segment| matches!(segment, "." | ".."))
 }
 
-/// An absolute `https` URL without user info, fit to be shown as a link
-/// (`client_uri`).
-fn valid_https_url(url: &str) -> bool {
-    uri_chars(url)
-        && matches!(split_uri(url), Some(("https", Some(authority), _))
-            if authority_host(authority).is_some())
+/// The host, in lowercase and without the port, of an absolute `https` URL
+/// without user info.
+fn https_host(url: &str) -> Option<String> {
+    if !uri_chars(url) {
+        return None;
+    }
+    match split_uri(url) {
+        Some(("https", Some(authority), _)) => {
+            authority_host(authority).map(str::to_ascii_lowercase)
+        }
+        _ => None,
+    }
+}
+
+/// The `client_uri` to keep: the consent page shows it as the app's
+/// website, so it is kept only if it is an `https` link to one of `hosts`,
+/// the hosts the client is known to answer from. Anything else is dropped,
+/// not refused.
+fn vouched_uri(uri: Option<String>, hosts: &[String]) -> Option<String> {
+    uri.filter(|uri| https_host(uri).is_some_and(|host| hosts.contains(&host)))
 }
 
 /// The scopes a request names: each a known scope, each once, in the order
@@ -654,12 +672,8 @@ fn client_fields(
     }) {
         return Err(InvalidMetadata("client_name must be 1 to 200 characters"));
     }
-    // Shown as a link, so kept only if it is one that is safe to show;
-    // anything else is dropped, not refused.
-    let uri = object
-        .get("client_uri")
-        .and_then(Value::as_str)
-        .filter(|uri| valid_https_url(uri));
+    // Whether it is kept depends on who the client is: `vouched_uri`.
+    let uri = object.get("client_uri").and_then(Value::as_str);
     let auth_method = text(
         object,
         "token_endpoint_auth_method",
@@ -715,7 +729,8 @@ fn document_client(
         id: url.to_owned(),
         kind: OAUTH_CLIENT_METADATA.into(),
         name: fields.name.ok_or("client_name is required")?,
-        uri: fields.uri,
+        // The document's host is the one thing proven about this client.
+        uri: vouched_uri(fields.uri, &https_host(url).into_iter().collect::<Vec<_>>()),
         redirect_uris: fields.redirect_uris,
         auth_method: AUTH_NONE.into(),
         secret_hash: None,
@@ -816,6 +831,14 @@ impl Mail {
             AUTH_NONE => None,
             _ => Some(random(32).map_err(failed)?),
         };
+        let redirect_hosts: Vec<String> = fields
+            .redirect_uris
+            .iter()
+            .filter_map(|uri| match redirect(uri) {
+                Some(Redirect::Https { .. }) => https_host(uri),
+                _ => None,
+            })
+            .collect();
         // A client that names nothing is called by where its answer goes,
         // which is the one thing about it that is known to be true.
         let name = match fields.name {
@@ -826,7 +849,10 @@ impl Mail {
             id: random(16).map_err(failed)?,
             kind: OAUTH_CLIENT_REGISTERED.into(),
             name,
-            uri: fields.uri,
+            // A website is believed only where the client's answers go:
+            // never for a client with loopback or private-scheme
+            // redirects alone.
+            uri: vouched_uri(fields.uri, &redirect_hosts),
             redirect_uris: fields.redirect_uris,
             auth_method: fields.auth_method,
             secret_hash: secret.as_deref().map(token_hash),
@@ -871,7 +897,9 @@ impl Mail {
                 _ => Err(AuthorizeError::InvalidClient),
             };
         }
-        if !valid_client_id_url(id) {
+        // A document on this server's own host would be this server
+        // vouching for a client: nobody publishes one there.
+        if !valid_client_id_url(id) || https_host(id) == https_host(&server.issuer) {
             return Err(AuthorizeError::InvalidClient);
         }
         let now = server.now();
@@ -885,15 +913,22 @@ impl Mail {
                 return Ok(client.clone());
             }
         }
-        // A failure is not remembered, and a stale copy is not used: the
-        // host may have withdrawn the client.
-        let body = documents.fetch(id).await.map_err(|error| match error {
-            DocumentError::RateLimited => AuthorizeError::RateLimited,
-            DocumentError::Failed(error) => {
-                tracing::info!(client_id = %id, %error, "oauth: client document not fetched");
-                AuthorizeError::ClientUnreachable
+        // A stale copy is not used when the host fails to answer: it may
+        // have withdrawn the client. It is used when the fetch was never
+        // sent because the fetcher's allowance for that host, which all
+        // accounts share, ran out: otherwise a few accounts could block a
+        // popular client for everyone.
+        let body = match documents.fetch(id).await {
+            Ok(body) => body,
+            Err(DocumentError::Busy) => {
+                return stored.ok_or(AuthorizeError::RateLimited);
             }
-        })?;
+            Err(DocumentError::RateLimited) => return Err(AuthorizeError::RateLimited),
+            Err(DocumentError::Failed(error)) => {
+                tracing::info!(client_id = %id, %error, "oauth: client document not fetched");
+                return Err(AuthorizeError::ClientUnreachable);
+            }
+        };
         let mut client = document_client(server, id, &body, now).map_err(|error| {
             tracing::info!(client_id = %id, error, "oauth: client document refused");
             AuthorizeError::InvalidClient
@@ -1108,7 +1143,14 @@ impl Mail {
         };
         match self.store.oauth().rotate_oauth_token(request).await? {
             OauthRotated::Rotated(_) => Ok(minted.tokens(access_scope)),
-            OauthRotated::Invalid | OauthRotated::Retried => Err(TokenError::InvalidGrant),
+            OauthRotated::Invalid => Err(TokenError::InvalidGrant),
+            OauthRotated::Retried => {
+                log_grant(
+                    &token.grant,
+                    "refresh token used again within the grace period",
+                );
+                Err(TokenError::InvalidGrant)
+            }
             OauthRotated::Replayed(grant) => {
                 log_grant(&grant, "refresh token replayed, grant revoked");
                 Err(TokenError::InvalidGrant)

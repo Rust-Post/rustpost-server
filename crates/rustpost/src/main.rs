@@ -906,6 +906,13 @@ async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<
         web.contacts = contacts.clone();
         web.autoconfig = config.autoconfig();
         web.mcp = mcp;
+        // Client documents must never be fetched from this server itself
+        // (docs/mcp.md 4.2), as with key lookups.
+        if let Some(mcp) = web.mcp.as_mut()
+            && let Ok(addresses) = tokio::net::lookup_host((config.hostname.as_str(), 0)).await
+        {
+            mcp.own_addresses = addresses.map(|a| a.ip()).collect();
+        }
         if web.tls.is_none() && !web.allow_insecure_http {
             bail!("[http] needs a [tls] section (or allow_insecure_http for development)");
         }

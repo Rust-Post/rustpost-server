@@ -526,19 +526,41 @@ fn client_metadata_is_checked_field_by_field() {
         let error = fields(bad.clone()).unwrap_err();
         assert!(matches!(error, RegisterError::InvalidMetadata(_)), "{bad}");
     }
-    // A client_uri that is not a plain https URL is dropped, not refused.
-    for uri in [
-        json!("http://app.example"),
-        json!("javascript:alert(1)"),
-        json!("https://user@app.example"),
-        json!(["https://app.example"]),
-        json!(format!("https://app.example/{}", "a".repeat(2000))),
-    ] {
-        let kept = fields(base(json!({"client_uri": uri}))).unwrap();
-        assert_eq!(kept.uri, None, "{uri}");
-    }
     // 200 characters, not bytes.
     assert!(fields(base(json!({"client_name": "ñ".repeat(200)}))).is_ok());
+}
+
+#[test]
+fn a_client_uri_is_kept_only_on_a_host_the_client_answers_from() {
+    let hosts = ["app.example".to_owned(), "[2001:db8::1]".to_owned()];
+    let keep = |uri: &str| vouched_uri(Some(uri.to_owned()), &hosts);
+    for good in [
+        "https://app.example",
+        "https://app.example/about?x=1",
+        "https://APP.Example:8443/",
+        "https://[2001:db8::1]/",
+    ] {
+        assert_eq!(keep(good).as_deref(), Some(good));
+    }
+    let long = format!("https://app.example/{}", "a".repeat(2000));
+    for bad in [
+        "https://claude.ai",
+        "https://www.app.example",
+        "https://app.example.evil.test",
+        "https://evil.test/app.example",
+        "https://app.example@evil.test/",
+        "https://user@app.example/",
+        "http://app.example",
+        "javascript:alert(1)",
+        "//app.example",
+        "app.example",
+        "",
+        long.as_str(),
+    ] {
+        assert_eq!(keep(bad), None, "{bad}");
+    }
+    assert_eq!(vouched_uri(None, &hosts), None);
+    assert_eq!(vouched_uri(Some("https://app.example".into()), &[]), None);
 }
 
 #[test]
@@ -562,6 +584,19 @@ fn a_client_document_must_describe_its_own_url() {
     );
     assert_eq!(client.secret_hash, None);
     assert_eq!((client.created_at, client.fetched_at), (500, Some(500)));
+    // Its website is believed on its own host only, whatever its
+    // redirect URIs are.
+    assert_eq!(client.uri.as_deref(), Some("https://app.example"));
+    for elsewhere in [
+        "https://claude.ai",
+        "https://www.app.example",
+        "http://app.example",
+    ] {
+        let mut claims = good.clone();
+        claims["client_uri"] = json!(elsewhere);
+        claims["redirect_uris"] = json!(["https://claude.ai/cb"]);
+        assert_eq!(document(claims).unwrap().uri, None, "{elsewhere}");
+    }
 
     let change = |key: &str, value: Value| {
         let mut changed = good.clone();
@@ -837,6 +872,45 @@ async fn a_client_document_is_fetched_once_an_hour_and_failures_are_not_kept() {
         w.check(&request).await,
         Err(AuthorizeError::RateLimited)
     ));
+
+    // The fetcher's own allowance for the host, which all accounts share,
+    // ran out: the stored copy serves, however old. A client never seen
+    // has none, and waits.
+    let busy = Err(DocumentError::Busy);
+    w.docs
+        .pages
+        .lock()
+        .unwrap()
+        .insert(url.to_owned(), busy.clone());
+    // (The stored copy no longer has this request's redirect URI, which
+    // is how its use shows.)
+    assert!(matches!(
+        w.check(&request).await,
+        Err(AuthorizeError::InvalidRedirectUri)
+    ));
+    let unseen = "https://app.example/unseen.json";
+    w.docs.pages.lock().unwrap().insert(unseen.to_owned(), busy);
+    let unseen = request_for(unseen, &"v".repeat(43), "mail:read");
+    assert!(matches!(
+        w.check(&unseen).await,
+        Err(AuthorizeError::RateLimited)
+    ));
+
+    // A document on the issuer's own host is nobody's client.
+    let before = w.docs.fetches();
+    for own in [
+        "https://mail.example.org/client.json",
+        "https://MAIL.example.org/client.json",
+        "https://mail.example.org:8443/client.json",
+    ] {
+        w.docs.serve(own, document(own, "Own", REDIRECT));
+        let request = request_for(own, &"v".repeat(43), "mail:read");
+        assert!(
+            matches!(w.check(&request).await, Err(AuthorizeError::InvalidClient)),
+            "{own}"
+        );
+    }
+    assert_eq!(w.docs.fetches(), before);
 
     // Ids that are not document URLs are never fetched.
     let before = w.docs.fetches();

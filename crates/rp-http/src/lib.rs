@@ -135,6 +135,14 @@ pub struct Mcp {
     pub token_requests_per_minute: u32,
     /// Client document fetches per minute per account.
     pub document_fetches_per_minute: u32,
+    /// Client registrations per hour on this node, whatever their network.
+    pub node_registrations_per_hour: u32,
+    /// Bearer tokens that are nobody's, per minute per client network,
+    /// before `/mcp` answers that network 429.
+    pub failed_tokens_per_minute: u32,
+    /// The server's own addresses, which client documents are never
+    /// fetched from.
+    pub own_addresses: Vec<std::net::IpAddr>,
     /// Tests only: the authorization server's time, in Unix seconds.
     pub clock: Option<Arc<dyn Fn() -> i64 + Send + Sync>>,
 }
@@ -148,6 +156,9 @@ impl Mcp {
             registrations_per_hour: 20,
             token_requests_per_minute: 120,
             document_fetches_per_minute: 10,
+            node_registrations_per_hour: 500,
+            failed_tokens_per_minute: 60,
+            own_addresses: Vec::new(),
             clock: None,
         }
     }

@@ -157,6 +157,8 @@ async fn env_with(configure: impl FnOnce(&mut Config)) -> Env {
     mcp.registrations_per_hour = 100_000;
     mcp.token_requests_per_minute = 100_000;
     mcp.document_fetches_per_minute = 100_000;
+    mcp.node_registrations_per_hour = 100_000;
+    mcp.failed_tokens_per_minute = 100_000;
     config.mcp = Some(mcp);
     configure(&mut config);
     let router = router(mail.clone(), &config).unwrap();
@@ -1111,6 +1113,9 @@ async fn a_metadata_document_client_is_fetched_from_its_own_url() {
         "https://client.example/",
         "https://client.example/a/../client.json",
         "http://client.example/c.json",
+        // This server's own host publishes no client.
+        "https://mail.example.org/client.json",
+        "https://Mail.Example.org:8443/oauth/client.json",
     ] {
         let reply = env
             .check(&cookie, &authorization(id, &verifier, "mail:read"))
@@ -1146,13 +1151,22 @@ async fn a_client_document_must_be_json_and_fetches_are_limited_per_account() {
     .await;
     let (ana, eva) = (env.login("ana").await, env.login("eva").await);
     let asked = authorization(url, &verifier("limited"), "mail:read");
-    // Not served as JSON: unreachable, and since failures are not kept,
-    // every attempt is a fetch that counts against the account.
-    for _ in 0..3 {
+    // Not served as JSON: unreachable. The failure stands for a minute,
+    // for every account, without a new fetch and without using anyone's
+    // allowance up.
+    for cookie in [&ana, &ana, &eva, &ana] {
+        let reply = env.check(cookie, &asked).await;
+        assert_eq!(reply.code(), "oauth.client_unreachable");
+    }
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    // After it, every attempt is a fetch that counts against the account.
+    for _ in 0..2 {
+        env.advance(60);
         let reply = env.check(&ana, &asked).await;
         assert_eq!(reply.code(), "oauth.client_unreachable");
     }
     assert_eq!(requests.lock().unwrap().len(), 3);
+    env.advance(60);
     for decide in [false, true] {
         let reply = match decide {
             false => env.check(&ana, &asked).await,
@@ -1171,6 +1185,66 @@ async fn a_client_document_must_be_json_and_fetches_are_limited_per_account() {
     assert_eq!(
         env.check(&eva, &asked).await.code(),
         "oauth.client_unreachable"
+    );
+    assert_eq!(requests.lock().unwrap().len(), 4);
+}
+
+/// Serves one document, until told that the fetcher's allowance for its
+/// host is used up.
+struct BusyDocs {
+    document: Value,
+    busy: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl ClientDocuments for BusyDocs {
+    async fn fetch(&self, _: &str) -> Result<Vec<u8>, DocumentError> {
+        match self.busy.load(Ordering::SeqCst) {
+            true => Err(DocumentError::Busy),
+            false => Ok(self.document.to_string().into_bytes()),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_fetcher_does_not_block_a_client_that_is_already_known() {
+    let url = "https://client.example/client.json";
+    let document = json!({"client_id": url, "client_name": "Known", "redirect_uris": [REDIRECT]});
+    let docs = Arc::new(BusyDocs {
+        document,
+        busy: std::sync::atomic::AtomicBool::new(false),
+    });
+    let documents = docs.clone();
+    let env = env_with(|config| {
+        if let Some(mcp) = config.mcp.as_mut() {
+            mcp.documents = Some(documents);
+        }
+    })
+    .await;
+    let cookie = env.login("ana").await;
+    let verifier = verifier("busy");
+    let asked = authorization(url, &verifier, "mail:read");
+    assert_eq!(env.check(&cookie, &asked).await.status, StatusCode::OK);
+
+    // Other accounts used the host's allowance up, and the stored copy is
+    // older than an hour: it serves all the same, for the whole flow.
+    docs.busy.store(true, Ordering::SeqCst);
+    env.advance(2 * 3600);
+    let shown = env.check(&cookie, &asked).await;
+    assert_eq!(shown.status, StatusCode::OK, "{:?}", shown.json());
+    assert_eq!(shown.json()["client"]["name"], "Known");
+    let code = env.approve(&cookie, &asked, &["mail:read"]).await;
+    pair(&env.redeem(url, &code, &verifier).await);
+    // A client never seen has no copy, and waits.
+    let unseen = authorization("https://client.example/unseen.json", &verifier, "mail:read");
+    let reply = env.check(&cookie, &unseen).await;
+    assert_eq!(reply.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(reply.code(), "auth.rate_limited");
+    // When the fetcher has room again, the document is read again.
+    docs.busy.store(false, Ordering::SeqCst);
+    assert_eq!(
+        env.check(&cookie, &unseen).await.code(),
+        "oauth.invalid_client"
     );
 }
 
@@ -2242,15 +2316,38 @@ async fn registration_is_open_and_bounded() {
         StatusCode::METHOD_NOT_ALLOWED
     );
 
-    // A client_uri that is not a plain https link is dropped, not refused.
-    let reply = env
-        .register_raw(json!({"redirect_uris": [REDIRECT], "client_uri": "javascript:alert(1)"}))
+    // A client_uri is the app's website to the user, so it is kept only
+    // on the host of one of the client's https redirect URIs; anything
+    // else is dropped, not refused.
+    let dropped = [
+        json!({"redirect_uris": [REDIRECT], "client_uri": "javascript:alert(1)"}),
+        json!({"redirect_uris": [REDIRECT], "client_uri": "https://claude.ai"}),
+        json!({"redirect_uris": [REDIRECT], "client_uri": "https://www.app.example"}),
+        json!({"redirect_uris": [REDIRECT], "client_uri": "http://app.example"}),
+        json!({"redirect_uris": ["http://127.0.0.1/cb"], "client_uri": "https://claude.ai"}),
+        json!({"redirect_uris": ["http://127.0.0.1/cb"], "client_uri": "https://127.0.0.1"}),
+        json!({"redirect_uris": ["http://localhost/cb"], "client_uri": "https://localhost"}),
+        json!({"redirect_uris": ["com.example.app:/cb"], "client_uri": "https://com.example.app"}),
+    ];
+    for metadata in dropped {
+        let reply = env.register_raw(metadata.clone()).await;
+        assert_eq!(reply.status, StatusCode::CREATED, "{metadata}");
+        let body = reply.json();
+        assert!(body.get("client_uri").is_none(), "{metadata}");
+        let id = body["client_id"].as_str().unwrap();
+        let stored = env.mail.oauth_client(id).await.unwrap().unwrap();
+        assert_eq!(stored.uri, None, "{metadata}");
+    }
+    let kept = env
+        .register_raw(json!({
+            "redirect_uris": ["http://127.0.0.1/cb", "https://other.example/cb", REDIRECT],
+            "client_uri": "https://APP.example/about",
+        }))
         .await;
-    assert_eq!(reply.status, StatusCode::CREATED);
-    assert!(reply.json().get("client_uri").is_none());
+    assert_eq!(kept.json()["client_uri"], "https://APP.example/about");
 
-    // 30 an hour per client network: 16 requests reached the limiter so
-    // far (the form and the oversized body among them).
+    // 30 an hour per client network: 24 requests reached the limiter so
+    // far (the oversized body among them).
     let mut created = 1;
     loop {
         let reply = env.register_raw(json!({"redirect_uris": [REDIRECT]})).await;
@@ -2274,6 +2371,93 @@ async fn registration_is_open_and_bounded() {
         .insert(Peer("198.51.100.7:1".parse().unwrap()));
     let response = env.router.clone().oneshot(elsewhere).await.unwrap();
     assert_eq!(response.status(), StatusCode::CREATED);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn registrations_are_bounded_for_the_whole_node() {
+    let env = env_with(|config| {
+        if let Some(mcp) = config.mcp.as_mut() {
+            mcp.node_registrations_per_hour = 4;
+        }
+    })
+    .await;
+    // Every request from another network: the per-network limit never
+    // applies, the node's does.
+    let register = |network: u8, metadata: Value| {
+        let mut request = HttpRequest::post("/oauth/register")
+            .header("host", HOST)
+            .header("content-type", "application/json")
+            .body(Body::from(metadata.to_string()))
+            .unwrap();
+        let peer = format!("198.51.100.{network}:4000").parse().unwrap();
+        request.extensions_mut().insert(Peer(peer));
+        let router = env.router.clone();
+        async move { router.oneshot(request).await.unwrap() }
+    };
+    let good = json!({"redirect_uris": [REDIRECT]});
+    for network in 1..=4 {
+        let response = register(network, good.clone()).await;
+        assert_eq!(response.status(), StatusCode::CREATED, "network {network}");
+    }
+    for network in [5, 6, 1] {
+        let response = register(network, good.clone()).await;
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()["retry-after"], "60");
+        assert_eq!(response.headers()["access-control-allow-origin"], "*");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tokens_that_are_nobodys_are_limited_per_client_network() {
+    let env = env_with(|config| {
+        if let Some(mcp) = config.mcp.as_mut() {
+            mcp.failed_tokens_per_minute = 5;
+        }
+    })
+    .await;
+    let (_, _, tokens) = env.connect("ana", "mail:read").await;
+    let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+    let from = |network: u8, token: String| {
+        let mut request = HttpRequest::post("/mcp")
+            .header("host", HOST)
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(ping))
+            .unwrap();
+        let peer = format!("198.51.100.{network}:4000").parse().unwrap();
+        request.extensions_mut().insert(Peer(peer));
+        let router = env.router.clone();
+        async move { router.oneshot(request).await.unwrap() }
+    };
+    let unknown = |n: usize| format!("rpat_{}{n:03}", "A".repeat(40));
+
+    // Tokens that work are never charged, however many.
+    for _ in 0..12 {
+        let response = from(1, tokens.access.clone()).await;
+        assert!(![401, 429].contains(&response.status().as_u16()));
+    }
+    // Requests without a token cost no lookup and are not charged either.
+    for _ in 0..12 {
+        let reply = env.mcp_with(None, ping).await;
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+    }
+    // Five that are nobody's: 401 each. Then the network waits, whatever
+    // it sends, and no lookup is made for it.
+    for n in 0..5 {
+        let response = from(1, unknown(n)).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "token {n}");
+    }
+    for token in [unknown(9), tokens.refresh.clone(), tokens.access.clone()] {
+        let response = from(1, token).await;
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()["retry-after"], "60");
+        assert!(response.headers().get("www-authenticate").is_none());
+    }
+    // Another network is not affected, with a good token or a bad one.
+    let response = from(2, tokens.access.clone()).await;
+    assert!(![401, 429].contains(&response.status().as_u16()));
+    let response = from(2, unknown(10)).await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test(flavor = "multi_thread")]

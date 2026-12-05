@@ -35,8 +35,8 @@ use rp_mail::oauth::{
 use rp_mail::{MemoryRateLimiter, RateLimiter};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// Registrations are a handful of short fields (docs/mcp.md 4.2).
 const MAX_REGISTRATION_BODY: usize = 16 * 1024;
@@ -49,14 +49,70 @@ const MAX_CONSENT_BODY: usize = 16 * 1024;
 const ALLOWED_HEADERS: &str =
     "Authorization, Content-Type, MCP-Protocol-Version, Mcp-Method, Mcp-Name, Mcp-Session-Id";
 
+/// How long a failed fetch of a client document stands in for a new one.
+const FAILED_FETCH_SECS: i64 = 60;
+/// Failed fetches remembered at once.
+const MAX_FAILED_FETCHES: usize = 1_000;
+
+/// Counts failures per key in fixed windows. Unlike a token bucket it can
+/// be asked without being charged, so a caller over the limit is turned
+/// away before the work that would fail, and one under it pays only for
+/// what did fail.
+pub(crate) struct Failures {
+    limit: u32,
+    window: Duration,
+    seen: Mutex<HashMap<String, (Instant, u32)>>,
+}
+
+impl Failures {
+    fn new(limit: u32, window: Duration) -> Self {
+        Self {
+            limit: limit.max(1),
+            window,
+            seen: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Whether `key` has used its failures up for the current window.
+    pub(crate) fn exhausted(&self, key: &str) -> bool {
+        let Ok(seen) = self.seen.lock() else {
+            return true;
+        };
+        seen.get(key)
+            .is_some_and(|(started, count)| started.elapsed() < self.window && *count >= self.limit)
+    }
+
+    pub(crate) fn record(&self, key: &str) {
+        let Ok(mut seen) = self.seen.lock() else {
+            return;
+        };
+        if seen.len() > 10_000 {
+            seen.retain(|_, (started, _)| started.elapsed() < self.window);
+        }
+        let entry = seen.entry(key.to_owned()).or_insert((Instant::now(), 0));
+        if entry.0.elapsed() >= self.window {
+            *entry = (Instant::now(), 0);
+        }
+        entry.1 = entry.1.saturating_add(1);
+    }
+}
+
 /// Everything the endpoints need when MCP is on.
 pub(crate) struct McpState {
     pub server: AuthServer,
     documents: Arc<dyn ClientDocuments>,
     /// Client document fetches, per account.
     fetches: MemoryRateLimiter,
+    /// Fetches that failed, by client id URL, with the time until which
+    /// the failure stands in for a new fetch.
+    failed_fetches: Mutex<HashMap<String, (i64, String)>>,
     /// Registrations, per client network.
     registrations: MemoryRateLimiter,
+    /// Registrations, on this node: what bounds an attacker with many
+    /// networks.
+    node_registrations: MemoryRateLimiter,
+    /// Bearer tokens on `/mcp` that were nobody's, per client network.
+    pub failed_tokens: Failures,
     /// Token and revocation requests, per client network.
     token_requests: MemoryRateLimiter,
     /// Requests to `/mcp`, per grant.
@@ -69,20 +125,47 @@ impl McpState {
             .map_err(|why| anyhow::anyhow!("[mcp] public_url {:?}: {why}", mcp.public_url))?;
         let documents = match &mcp.documents {
             Some(documents) => documents.clone(),
-            None => Arc::new(HttpsClientDocuments::system()?),
+            None => Arc::new(HttpsClientDocuments::system(mcp.own_addresses.clone())?),
         };
+        let hour = Duration::from_secs(3600);
         let minute = Duration::from_secs(60);
         Ok(Self {
             server: auth_server(&issuer, mcp),
             documents,
             fetches: MemoryRateLimiter::new(mcp.document_fetches_per_minute, minute),
-            registrations: MemoryRateLimiter::new(
-                mcp.registrations_per_hour,
-                Duration::from_secs(3600),
-            ),
+            failed_fetches: Mutex::new(HashMap::new()),
+            registrations: MemoryRateLimiter::new(mcp.registrations_per_hour, hour),
+            node_registrations: MemoryRateLimiter::new(mcp.node_registrations_per_hour, hour),
+            failed_tokens: Failures::new(mcp.failed_tokens_per_minute, minute),
             token_requests: MemoryRateLimiter::new(mcp.token_requests_per_minute, minute),
             requests: MemoryRateLimiter::new(mcp.requests_per_minute, minute),
         })
+    }
+
+    /// The failure of a recent fetch of `url`, if one still stands.
+    fn failed_fetch(&self, url: &str, now: i64) -> Option<String> {
+        let failed = self.failed_fetches.lock().ok()?;
+        failed
+            .get(url)
+            .filter(|(until, _)| *until > now)
+            .map(|(_, error)| error.clone())
+    }
+
+    /// Lets the failure stand for [`FAILED_FETCH_SECS`], so that checking
+    /// the same client again does not fetch again. Bounded: what expired
+    /// goes first, and then everything.
+    fn remember_failed_fetch(&self, url: &str, now: i64, error: &str) {
+        let Ok(mut failed) = self.failed_fetches.lock() else {
+            return;
+        };
+        if failed.len() >= MAX_FAILED_FETCHES {
+            failed.retain(|_, (until, _)| *until > now);
+        }
+        if failed.len() >= MAX_FAILED_FETCHES {
+            failed.clear();
+        }
+        let until = now.saturating_add(FAILED_FETCH_SECS);
+        failed.insert(url.to_owned(), (until, error.to_owned()));
     }
 
     /// Where the protected resource's metadata lives, for `WWW-Authenticate`.
@@ -166,10 +249,12 @@ impl HttpsClientDocuments {
     }
 
     /// With the system's resolver and the built-in web roots. Loopback,
-    /// private and reserved addresses are never fetched from.
-    pub fn system() -> anyhow::Result<Self> {
+    /// private and reserved addresses are never fetched from, nor is this
+    /// server itself (`own_addresses`).
+    pub fn system(own_addresses: Vec<std::net::IpAddr>) -> anyhow::Result<Self> {
         let resolver = Arc::new(HickoryResolve::system()?);
-        Ok(Self::new(Fetcher::new(resolver, &[], false)?))
+        let fetcher = Fetcher::new(resolver, &[], false)?.with_own_addresses(own_addresses);
+        Ok(Self::new(fetcher))
     }
 }
 
@@ -186,7 +271,8 @@ impl ClientDocuments for HttpsClientDocuments {
         };
         let failed = |why: String| DocumentError::Failed(why);
         let response = self.0.fetch(&request).await.map_err(|error| match error {
-            FetchError::RateLimited => DocumentError::RateLimited,
+            // The fetcher's allowance per host, shared by every account.
+            FetchError::RateLimited => DocumentError::Busy,
             other => failed(other.to_string()),
         })?;
         if response.status != 200 {
@@ -217,10 +303,18 @@ impl ClientDocuments for AccountDocuments {
         let Some(mcp) = self.app.inner.mcp.as_ref() else {
             return Err(DocumentError::Failed("MCP is off".into()));
         };
+        let now = mcp.server.now();
+        if let Some(error) = mcp.failed_fetch(url, now) {
+            return Err(DocumentError::Failed(error));
+        }
         if !mcp.fetches.try_acquire(&self.account, 1) {
             return Err(DocumentError::RateLimited);
         }
-        mcp.documents.fetch(url).await
+        let fetched = mcp.documents.fetch(url).await;
+        if let Err(DocumentError::Failed(error)) = &fetched {
+            mcp.remember_failed_fetch(url, now, error);
+        }
+        fetched
     }
 }
 
@@ -470,6 +564,11 @@ async fn register(State(app): State<App>, request: Request) -> Response {
     }
     if !network_allowed(&mcp.registrations, &request) {
         return too_many("180");
+    }
+    // After the network's own limit, so that one network cannot use the
+    // node's allowance up with requests that are refused anyway.
+    if !mcp.node_registrations.try_acquire("node", 1) {
+        return too_many("60");
     }
     let (parts, body) = request.into_parts();
     let Some(bytes) = body_within(&parts.headers, body, MAX_REGISTRATION_BODY).await else {
