@@ -748,4 +748,14 @@ Open questions for its own design document (`docs/virtual-folders.md`):
   tool against a seeded mailbox, scope filtering, limits.
 - **Interop**: `interop/mcp.py`, a black-box client that runs discovery,
   registration, the browser steps through the webmail API, and a tool call,
-  against a running server.
+  against a running server. Python standard library only, run as
+  `python3 -I interop/mcp.py target/debug/rustpost --postgres <url>` and in
+  CI. It plays the assistant and the user's browser: both protocol eras,
+  every tool the granted scopes allow against a message delivered over
+  SMTP, the 403 for a scope the user did not grant, and what must not
+  work (a wrong verifier, a code used twice, an unregistered redirect URI,
+  a replayed refresh token, a removed or revoked grant, the cookie on
+  `/mcp` and a token on the webmail API). Its web root is a directory with
+  a one-line `index.html`, or a real build with `--web-root`. It has no
+  metadata-document client: the fetcher only goes to port 443 of public
+  addresses, so that flow stays with the `rp-http` tests.

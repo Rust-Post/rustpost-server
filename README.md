@@ -171,6 +171,7 @@ email addresses, so turn them off again once done.
 | CardDAV, as the clients use it | `python3 -I interop/carddav.py target/debug/rustpost --postgres postgres://user:password@localhost/rustpost_test` |
 | Autodiscover and autoconfig, as the clients use them | `python3 -I interop/autoconfig.py target/debug/rustpost --postgres postgres://user:password@localhost/rustpost_test` |
 | DANE against a DNSSEC-signed test tree | `python3 -I interop/dane.py target/debug/rustpost --postgres postgres://user:password@localhost/rustpost_test` |
+| MCP and its OAuth sign-in, as an assistant and the user's browser | `python3 -I interop/mcp.py target/debug/rustpost --postgres postgres://user:password@localhost/rustpost_test` |
 | All of them, on Linux, with only Docker | `scripts/docker-test.sh` |
 | Dependency policy | `cargo deny check` |
 
