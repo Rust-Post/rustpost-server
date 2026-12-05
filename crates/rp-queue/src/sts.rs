@@ -376,14 +376,17 @@ impl MtaSts {
                             tracing::info!(%domain, %id, mode = ?policy.mode,
                                 max_age = policy.max_age, "MTA-STS policy fetched");
                             let max_age = i64::try_from(policy.max_age).unwrap_or(i64::MAX);
-                            // max_age counts from when the policy arrived.
+                            // max_age counts from when the policy arrived,
+                            // and so does the recheck interval: a policy
+                            // over on arrival (max_age 0) is not taken for
+                            // one that ran out later and fetched again.
                             let fetched = (self.clock)();
                             Found::Fetched(Entry {
                                 policy: Some((id, Arc::new(policy))),
                                 seq,
                                 fetched_at: fetched,
                                 expires_at: fetched.saturating_add(max_age),
-                                checked_at: checked,
+                                checked_at: fetched,
                             })
                         }
                         Err(error) => {
@@ -757,9 +760,11 @@ mod tests {
         world.set_txt(Some("v=STSv1; id=1"));
         world.set_file(Ok(ENFORCE));
         world.at(&sts, "example.com", 0).await.unwrap();
-        // The domain withdraws with a policy that lasts no time at all.
+        // The domain withdraws with a policy that lasts no time at all,
+        // and the fetch takes a second.
         world.set_txt(Some("v=STSv1; id=2"));
         world.set_file(Ok("version: STSv1\nmode: none\nmax_age: 0\n"));
+        world.fetch_takes.store(1, Ordering::SeqCst);
         assert!(world.at(&sts, "example.com", RECHECK_AFTER).await.is_none());
         assert_eq!(world.counts(), (2, 2));
         // The old enforce policy does not come back, and the domain is not
