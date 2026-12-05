@@ -159,13 +159,16 @@ A client is known in one of two ways.
 
 **Client ID Metadata Document.** The `client_id` is an `https` URL with a
 path, no query, no fragment, no user info and no dot segments, at most
-2,000 bytes. The server fetches it when an authorization request names it:
+2,000 bytes, on a host other than the issuer's own (a document there would
+be this server vouching for a client: `oauth.invalid_client`). The server
+fetches it when an authorization request names it:
 
 - With the SSRF-safe fetcher that already serves key lookup and MTA-STS
   (`rp-crypto`'s `fetch`: HTTPS only, addresses checked and pinned, timeouts).
   No redirects. Body limit 64 KiB. Its own User-Agent, `RustPost-OAuth/1`.
   The answer must be a 200 of type `application/json`. Like every fetch of
-  that fetcher it goes to port 443 only.
+  that fetcher it goes to port 443 only, and never to this server's own
+  addresses.
 - Only for a signed-in user (the fetch happens in
   `/api/oauth/authorize/check` and `decide`), and rate-limited per account:
   10 fetches a minute, then 429 (section 6.2). The public endpoints never
@@ -175,10 +178,19 @@ path, no query, no fragment, no user info and no dot segments, at most
   must be absent or `none`: a metadata-document client is a public client
   (`private_key_jwt` is not supported yet). `grant_types` and
   `response_types`, if present, must allow the code flow.
-- The result is stored as a client row and reused for one hour; failures
-  are not cached, and a copy older than an hour is not used when the fetch
-  fails. A refresh that changes `redirect_uris` takes effect at once.
-  Grants keep pointing at the same client id.
+- The result is stored as a client row and reused for one hour. A refresh
+  that changes `redirect_uris` takes effect at once. Grants keep pointing at
+  the same client id.
+- A fetch that fails is never stored as a client, and a copy older than an
+  hour is not used when the host fails to answer: it may have withdrawn the
+  client. The failure itself is remembered per URL for 60 seconds, in the
+  node's memory (at most 1,000 URLs), so checking again does not fetch again
+  and costs the account nothing.
+- The fetcher also limits itself per destination host, for all accounts
+  together (20 a minute per node). When that limit, not the host, is why a
+  fetch was not sent, a stored copy is used however old it is, so that a few
+  accounts cannot block a popular client for everyone; a client without a
+  stored copy gets the 429 of section 6.2.
 
 **Dynamic registration.** `POST /oauth/register` with a JSON body (RFC 7591).
 Read fields: `redirect_uris` (required), `client_name`, `client_uri`,
@@ -197,14 +209,21 @@ present, must name known scopes; it is echoed and not stored, and limits
 nothing. A `client_name` has 1 to 200 characters, none of them a control, zero-width
 or bidirectional-control character;
 a registration without one is named by the host of its first redirect URI.
-A `client_uri` is kept only if it is an absolute `https` URL without user
-info, at most 2,000 bytes; otherwise it is stored and returned as null.
+
+A `client_uri` is shown to the user as the app's website, so it is not a
+free claim. It is kept only if it is an absolute `https` URL without user
+info, at most 2,000 bytes, on a host the client is known to answer from
+(port and case aside): for a metadata-document client the host of its
+`client_id` URL, for a registered client the host of one of its `https`
+redirect URIs, so never for a client with only loopback or private-scheme
+redirects. Otherwise it is stored and returned as null, not refused.
 
 Registration is open, so it is bounded: 20 registrations per hour per client
 network (the limiter that WKD uses), body limit 16 KiB, at most 10 redirect
-URIs of 2,000 bytes, names of 200. Over the limit the answer is 429 with
-`Retry-After`. A client that no grant refers to is deleted 24 hours after it
-was created; one whose grants are all gone is deleted 30 days after its last
+URIs of 2,000 bytes, names of 200, and 500 registrations per hour per node
+whatever their network. Over a limit the answer is 429 with `Retry-After`.
+A client that no grant ever referred to is deleted one hour after it was
+created; one whose grants are all gone is deleted 30 days after its last
 use. The same goes for the stored row of a metadata-document client, which
 is fetched again when it is next named.
 
@@ -312,7 +331,7 @@ the new access token only) and `resource`.
 - Reuse: a refresh token used again within 60 seconds of its rotation gets
   `invalid_grant` and nothing else happens (a retry after a lost response).
   Used again later, the grant is revoked with every token: either the client
-  or a thief is replaying it.
+  or a thief is replaying it. Both cases are logged (4.7).
 - Refresh tokens expire 30 days after they were issued, so a connection idle
   for 30 days ends.
 
@@ -329,8 +348,11 @@ ones recognisable: `rpat_` for access tokens, `rprt_` for refresh tokens.
 ### 4.6 Revocation
 
 `POST /oauth/revoke` (RFC 7009) with `token` and the client's credentials.
-Revoking either kind of token deletes the whole grant. Always 200, also for
-unknown tokens and for tokens of another client, which are left alone.
+The client authenticates as at the token endpoint; one that does not (a
+confidential client without its secret, or with a wrong one) gets
+`invalid_client`, 401. Once the client is authenticated the answer is 200
+for any token: revoking either kind deletes the whole grant, and unknown
+tokens and tokens of another client, which are left alone, are 200 too.
 
 A grant also ends, with all its tokens, when:
 
@@ -405,8 +427,9 @@ codes and tokens, grants left without any (a grant always has a code or a
 token while it can still be used, so this is how an idle connection leaves
 the list of connected apps) and the abandoned clients of 4.2.
 
-Every grant, revocation and replay detection is logged at `info` with the
-account, the client id and name, and the scopes. Tokens, codes and secrets
+Every grant, revocation and replay detection, and every refresh token used
+again within its grace period, is logged at `info` with the account, the
+client id and name, and the scopes. Tokens, codes and secrets
 are never logged.
 
 ## 5. MCP endpoint
@@ -421,6 +444,7 @@ session cookie is ignored: only a bearer token authenticates.
 | No `Authorization: Bearer`, or the token is unknown, expired, not an access token, or not for this resource | 401, `WWW-Authenticate: Bearer resource_metadata="<public_url>/.well-known/oauth-protected-resource/mcp", scope="mail:read"` (with `error="invalid_token"` first when an `Authorization` header was sent) |
 | The token lacks the scope a tool needs | 403, `WWW-Authenticate: Bearer error="insufficient_scope", scope="<all needed>", resource_metadata="..."` |
 | `GET`, `DELETE`, any other method | 405 with `Allow: POST` |
+| The client network sent 60 tokens within a minute that were unknown, expired, of the wrong kind or for another resource | 429 with `Retry-After`, for every request with a token from that network until the minute is over; no token is looked up meanwhile. Tokens that work are never counted |
 | More than 120 requests a minute with one grant | 429 with `Retry-After` |
 | Body over 1 MiB | 413 |
 | An `MCP-Protocol-Version`, `Mcp-Method` or `Mcp-Name` header that is repeated or is not UTF-8 | 400 |
@@ -610,7 +634,9 @@ parameters of the page, as strings.
 
   `kind` is `metadata` (the name comes from a document served by the host in
   `id`) or `registered` (the name is whatever the client said). `uri` is
-  null unless the client gave an `https` link (4.2). `redirectHost` is the
+  null unless the client gave an `https` link on a host it is known to
+  answer from (4.2); for a `metadata` client the page can show the host of
+  `id` as who published it. `redirectHost` is the
   host of the redirect URI, with its port when that is not the scheme's own;
   for a private-use scheme it is the scheme followed by a colon
   (`com.example.app:`). `loopback` is true when the redirect goes to this
@@ -654,7 +680,7 @@ which returns to the login page on the same URL).
 ```
 
 Newest first. `lastUsedAt` is `null` when the grant was never used, and
-`client.uri` is null when the client gave no link.
+`client.uri` is null when the client gave no link that 4.2 keeps.
 
 `DELETE /api/oauth/grants/{id}`: 204, also if it was already gone or is
 someone else's, which is left alone. Only the caller's own grants are
