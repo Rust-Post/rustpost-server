@@ -8,7 +8,7 @@
 //!   certificate verification against the host name. DNS rebinding cannot
 //!   switch an approved name to an internal address.
 //! - Redirects are followed at most three times, each re-checked from
-//!   scratch.
+//!   scratch, or not at all when the request says so.
 //! - Bodies are read up to a limit and then the connection is dropped;
 //!   DNS, connect and the whole request have timeouts.
 
@@ -31,6 +31,8 @@ pub const MAX_REDIRECTS: usize = 3;
 /// Fetches per destination host per minute, per node (docs/crypto.md 2.4).
 pub const PER_HOST_PER_MINUTE: u32 = 20;
 const USER_AGENT: &str = "RustPost-KeyLookup/1";
+/// What the queue's MTA-STS policy fetches call themselves.
+pub const MTA_STS_USER_AGENT: &str = "RustPost-MTA-STS/1";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FetchError {
@@ -301,6 +303,9 @@ pub struct Request {
     pub max_size: usize,
     /// Refuse `http`, also in redirects (WKD and VKS).
     pub https_only: bool,
+    /// Follow redirects. When false a redirect is the answer, with its
+    /// status and no body (MTA-STS: RFC 8461, section 3.3).
+    pub follow_redirects: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -321,6 +326,7 @@ pub struct Fetcher {
     /// Tests only: addresses allowed although the rules refuse them.
     exempt: Arc<Vec<IpAddr>>,
     per_host: Arc<MemoryRateLimiter>,
+    user_agent: &'static str,
 }
 
 impl Fetcher {
@@ -351,7 +357,15 @@ impl Fetcher {
                 PER_HOST_PER_MINUTE,
                 Duration::from_secs(60),
             )),
+            user_agent: USER_AGENT,
         })
+    }
+
+    /// The `User-Agent` of every request, for a fetcher that does not
+    /// look keys up.
+    pub fn with_user_agent(mut self, user_agent: &'static str) -> Self {
+        self.user_agent = user_agent;
+        self
     }
 
     /// The server's own addresses, which are refused too.
@@ -422,6 +436,13 @@ impl Fetcher {
             };
             match response {
                 Hop::Done(response) => return Ok(response),
+                Hop::Redirect(status, _) if !request.follow_redirects => {
+                    return Ok(Response {
+                        status,
+                        content_type: None,
+                        body: Vec::new(),
+                    });
+                }
                 Hop::Redirect(status, location) => {
                     url = parsed.join(&location);
                     if status == 303 {
@@ -469,7 +490,7 @@ impl Fetcher {
         let mut builder = hyper::Request::builder()
             .uri(url.target.as_str())
             .header(hyper::header::HOST, host_header)
-            .header(hyper::header::USER_AGENT, USER_AGENT)
+            .header(hyper::header::USER_AGENT, self.user_agent)
             .header(hyper::header::ACCEPT, request.accept);
         let body = match post {
             Some((body, content_type)) => {
