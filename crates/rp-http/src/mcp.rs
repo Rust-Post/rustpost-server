@@ -4,8 +4,8 @@
 //! nothing about JSON-RPC: it finds out who is calling and hands the body
 //! to `rp-mcp`.
 
+use crate::App;
 use crate::oauth::{McpState, admit, cors};
-use crate::{App, Peer, limit};
 use axum::Router;
 use axum::body::to_bytes;
 use axum::extract::{Request, State};
@@ -129,32 +129,12 @@ async fn mcp(State(app): State<App>, request: Request) -> Response {
         Ok(None) => return unauthorized(state, false),
         Err(()) => return unauthorized(state, true),
     };
-    // A token that is nobody's costs a lookup, so each client network
-    // gets only so many of them; tokens that work cost it nothing.
-    let network = parts
-        .extensions
-        .get::<Peer>()
-        .map(|Peer(peer)| limit::network_of(peer.ip()).to_string());
-    if network
-        .as_deref()
-        .is_some_and(|network| state.failed_tokens.exhausted(network))
-    {
-        let mut response = problem(
-            StatusCode::TOO_MANY_REQUESTS,
-            "rate_limited",
-            "Too many requests with tokens that do not work",
-        );
-        response
-            .headers_mut()
-            .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
-        return response;
-    }
+    // No limit on tokens that do not work: an expired token is how every
+    // client learns to refresh, and assistants reach us from addresses
+    // their users share. An unknown token costs one primary-key miss.
     let access = match app.mail.oauth_access(&state.server, token).await {
         Ok(Some(access)) => access,
         Ok(None) => {
-            if let Some(network) = &network {
-                state.failed_tokens.record(network);
-            }
             return unauthorized(state, true);
         }
         Err(error) => {

@@ -158,7 +158,6 @@ async fn env_with(configure: impl FnOnce(&mut Config)) -> Env {
     mcp.token_requests_per_minute = 100_000;
     mcp.document_fetches_per_minute = 100_000;
     mcp.node_registrations_per_hour = 100_000;
-    mcp.failed_tokens_per_minute = 100_000;
     config.mcp = Some(mcp);
     configure(&mut config);
     let router = router(mail.clone(), &config).unwrap();
@@ -2405,59 +2404,6 @@ async fn registrations_are_bounded_for_the_whole_node() {
         assert_eq!(response.headers()["retry-after"], "60");
         assert_eq!(response.headers()["access-control-allow-origin"], "*");
     }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn tokens_that_are_nobodys_are_limited_per_client_network() {
-    let env = env_with(|config| {
-        if let Some(mcp) = config.mcp.as_mut() {
-            mcp.failed_tokens_per_minute = 5;
-        }
-    })
-    .await;
-    let (_, _, tokens) = env.connect("ana", "mail:read").await;
-    let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
-    let from = |network: u8, token: String| {
-        let mut request = HttpRequest::post("/mcp")
-            .header("host", HOST)
-            .header("authorization", format!("Bearer {token}"))
-            .header("content-type", "application/json")
-            .body(Body::from(ping))
-            .unwrap();
-        let peer = format!("198.51.100.{network}:4000").parse().unwrap();
-        request.extensions_mut().insert(Peer(peer));
-        let router = env.router.clone();
-        async move { router.oneshot(request).await.unwrap() }
-    };
-    let unknown = |n: usize| format!("rpat_{}{n:03}", "A".repeat(40));
-
-    // Tokens that work are never charged, however many.
-    for _ in 0..12 {
-        let response = from(1, tokens.access.clone()).await;
-        assert!(![401, 429].contains(&response.status().as_u16()));
-    }
-    // Requests without a token cost no lookup and are not charged either.
-    for _ in 0..12 {
-        let reply = env.mcp_with(None, ping).await;
-        assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
-    }
-    // Five that are nobody's: 401 each. Then the network waits, whatever
-    // it sends, and no lookup is made for it.
-    for n in 0..5 {
-        let response = from(1, unknown(n)).await;
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "token {n}");
-    }
-    for token in [unknown(9), tokens.refresh.clone(), tokens.access.clone()] {
-        let response = from(1, token).await;
-        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(response.headers()["retry-after"], "60");
-        assert!(response.headers().get("www-authenticate").is_none());
-    }
-    // Another network is not affected, with a good token or a bad one.
-    let response = from(2, tokens.access.clone()).await;
-    assert!(![401, 429].contains(&response.status().as_u16()));
-    let response = from(2, unknown(10)).await;
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -444,7 +444,6 @@ session cookie is ignored: only a bearer token authenticates.
 | No `Authorization: Bearer`, or the token is unknown, expired, not an access token, or not for this resource | 401, `WWW-Authenticate: Bearer resource_metadata="<public_url>/.well-known/oauth-protected-resource/mcp", scope="mail:read"` (with `error="invalid_token"` first when an `Authorization` header was sent) |
 | The token lacks the scope a tool needs | 403, `WWW-Authenticate: Bearer error="insufficient_scope", scope="<all needed>", resource_metadata="..."` |
 | `GET`, `DELETE`, any other method | 405 with `Allow: POST` |
-| The client network sent 60 tokens within a minute that were unknown, expired, of the wrong kind or for another resource | 429 with `Retry-After`, for every request with a token from that network until the minute is over; no token is looked up meanwhile. Tokens that work are never counted |
 | More than 120 requests a minute with one grant | 429 with `Retry-After` |
 | Body over 1 MiB | 413 |
 | An `MCP-Protocol-Version`, `Mcp-Method` or `Mcp-Name` header that is repeated or is not UTF-8 | 400 |
@@ -565,7 +564,7 @@ for both.
 | Tool | Scope | What it does |
 |---|---|---|
 | `list_mailboxes` | `mail:read` | Mailboxes with role and counts |
-| `search_emails` | `mail:read` | Summaries (id, from, to, subject, date, preview, flags) in one mailbox or in all but junk and trash, filtered by text (subject and people, as `Email/query` does; not bodies), newest first, paged by position, at most 50 a page |
+| `search_emails` | `mail:read` | Summaries (id, from, to, subject, date, preview, flags) in one mailbox or in all but junk and trash, filtered by text (subject and people, as `Email/query` does; not bodies), newest first, paged by position, at most 50 a page. Without a mailbox it looks into at most 100 mailboxes and says how many it left out (`mailboxes_not_searched`) |
 | `get_email` | `mail:read` | Headers, the text body (HTML converted to text when there is no text part), and the list of attachments. Bodies are cut at 32 KiB and say so |
 | `update_emails` | `mail:write` | Set or clear seen and flagged, and move to a mailbox, for up to 50 messages |
 | `create_draft` | `mail:write` | Save a draft in Drafts: recipients, subject, text body, optional reply-to message |

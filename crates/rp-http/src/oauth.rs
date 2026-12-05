@@ -36,7 +36,7 @@ use rp_mail::{MemoryRateLimiter, RateLimiter};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Registrations are a handful of short fields (docs/mcp.md 4.2).
 const MAX_REGISTRATION_BODY: usize = 16 * 1024;
@@ -54,49 +54,6 @@ const FAILED_FETCH_SECS: i64 = 60;
 /// Failed fetches remembered at once.
 const MAX_FAILED_FETCHES: usize = 1_000;
 
-/// Counts failures per key in fixed windows. Unlike a token bucket it can
-/// be asked without being charged, so a caller over the limit is turned
-/// away before the work that would fail, and one under it pays only for
-/// what did fail.
-pub(crate) struct Failures {
-    limit: u32,
-    window: Duration,
-    seen: Mutex<HashMap<String, (Instant, u32)>>,
-}
-
-impl Failures {
-    fn new(limit: u32, window: Duration) -> Self {
-        Self {
-            limit: limit.max(1),
-            window,
-            seen: Mutex::new(HashMap::new()),
-        }
-    }
-
-    /// Whether `key` has used its failures up for the current window.
-    pub(crate) fn exhausted(&self, key: &str) -> bool {
-        let Ok(seen) = self.seen.lock() else {
-            return true;
-        };
-        seen.get(key)
-            .is_some_and(|(started, count)| started.elapsed() < self.window && *count >= self.limit)
-    }
-
-    pub(crate) fn record(&self, key: &str) {
-        let Ok(mut seen) = self.seen.lock() else {
-            return;
-        };
-        if seen.len() > 10_000 {
-            seen.retain(|_, (started, _)| started.elapsed() < self.window);
-        }
-        let entry = seen.entry(key.to_owned()).or_insert((Instant::now(), 0));
-        if entry.0.elapsed() >= self.window {
-            *entry = (Instant::now(), 0);
-        }
-        entry.1 = entry.1.saturating_add(1);
-    }
-}
-
 /// Everything the endpoints need when MCP is on.
 pub(crate) struct McpState {
     pub server: AuthServer,
@@ -111,8 +68,6 @@ pub(crate) struct McpState {
     /// Registrations, on this node: what bounds an attacker with many
     /// networks.
     node_registrations: MemoryRateLimiter,
-    /// Bearer tokens on `/mcp` that were nobody's, per client network.
-    pub failed_tokens: Failures,
     /// Token and revocation requests, per client network.
     token_requests: MemoryRateLimiter,
     /// Requests to `/mcp`, per grant.
@@ -136,7 +91,6 @@ impl McpState {
             failed_fetches: Mutex::new(HashMap::new()),
             registrations: MemoryRateLimiter::new(mcp.registrations_per_hour, hour),
             node_registrations: MemoryRateLimiter::new(mcp.node_registrations_per_hour, hour),
-            failed_tokens: Failures::new(mcp.failed_tokens_per_minute, minute),
             token_requests: MemoryRateLimiter::new(mcp.token_requests_per_minute, minute),
             requests: MemoryRateLimiter::new(mcp.requests_per_minute, minute),
         })
