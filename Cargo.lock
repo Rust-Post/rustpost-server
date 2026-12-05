@@ -3598,6 +3598,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rp-mcp"
+version = "0.1.0"
+dependencies = [
+ "rp-jmap",
+ "rp-mail",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
 name = "rp-mime"
 version = "0.1.0"
 dependencies = [

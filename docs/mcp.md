@@ -1,0 +1,645 @@
+# AI access: the MCP server and its OAuth sign-in
+
+RustPost exposes a mailbox to AI assistants over the Model Context Protocol
+(MCP). An assistant such as Claude connects to `https://<server>/mcp`, the
+user signs in and approves the connection in the webmail, and from then on
+the assistant can use the tools its scopes allow, until the user revokes it.
+
+This document is the contract for that feature: the OAuth authorization
+server, the MCP endpoint, the tools, and the hooks left for two things that
+come later, single sign-on and virtual folders.
+
+## 1. Decisions
+
+| Topic | Decision |
+|---|---|
+| Transport | Streamable HTTP on `POST /mcp`, same origin and listener as the webmail. Stateless: no protocol session, any node answers any request |
+| MCP revisions | `2026-07-28` (per-request metadata) and the handshake revisions `2025-11-25`, `2025-06-18` and `2025-03-26`, on the same endpoint |
+| Authorization | OAuth 2.1 authorization code with PKCE (`S256` only). RustPost is its own authorization server |
+| Sign-in | The OAuth layer never sees a credential. The user is whoever holds the web session; the webmail's login page signs them in. Whatever that page learns to do (TOTP, passkeys, OIDC) works for MCP unchanged |
+| Consent | A webmail page at `/oauth/authorize`. The server validates the request and issues the code; the page only shows it |
+| Clients | Client ID Metadata Documents (the client id is an HTTPS URL) and Dynamic Client Registration (RFC 7591, kept for clients of earlier revisions). Public clients, and confidential clients with a secret |
+| Tokens | Opaque random strings. Only their SHA-256 is stored. Access tokens live one hour; refresh tokens rotate on every use |
+| Audience | Every token is bound to one resource, `<public_url>/mcp`. No other endpoint accepts it, and `/mcp` accepts nothing else |
+| Scopes | `mail:read`, `mail:write`, `mail:send` today. The user may grant fewer than the client asked for |
+| Tools | Thin layer over `rp-jmap`, so MCP sees exactly the mailbox that the webmail and IMAP see, and every change goes through `rp-mail` |
+| Default | Off. `[mcp] enabled = true` turns it on |
+| Code | Protocol and tools in the new crate `rp-mcp`; OAuth state in `rp-store` and `rp-mail`; HTTP endpoints in `rp-http`. No new dependency |
+
+Not in this version: OpenID Connect for third parties ("sign in with
+RustPost"), OAuth for IMAP, SMTP and JMAP (`OAUTHBEARER`, planned for v1.1 and
+meant to reuse this authorization server with another `resource`), per-domain
+policy in the admin console, resources, prompts and server-initiated
+messages.
+
+## 2. The flow
+
+```
+assistant                      RustPost                         browser (user)
+   | POST /mcp (no token)         |
+   |----------------------------->|
+   | 401 WWW-Authenticate: Bearer resource_metadata=...
+   |<-----------------------------|
+   | GET /.well-known/oauth-protected-resource/mcp
+   | GET /.well-known/oauth-authorization-server
+   | (POST /oauth/register, only clients without a metadata document)
+   |
+   | opens /oauth/authorize?client_id=...&code_challenge=...&resource=...
+   |------------------------------------------------------------->|
+   |                              | webmail: login if needed,     |
+   |                              | then POST /api/oauth/authorize/check
+   |                              |<------------------------------|
+   |                              | user approves:                |
+   |                              | POST /api/oauth/authorize/decide
+   |                              |<------------------------------|
+   |                              | { redirect: redirect_uri?code=...&state=...&iss=... }
+   |<-------------------------------------------------------------|
+   | POST /oauth/token (code + code_verifier + resource)
+   |----------------------------->|
+   | access_token + refresh_token |
+   |<-----------------------------|
+   | POST /mcp  Authorization: Bearer ...
+```
+
+`/oauth/authorize` is not a server handler. It is a path without a file
+extension, so the server answers it with the webmail's `index.html` like any
+other webmail path, and the webmail routes on it. Three things follow:
+
+- The session cookie is `SameSite=Strict`, so the browser does not send it on
+  the navigation that arrives from the assistant. That is fine: the page
+  itself needs no cookie, and the requests it then makes are same-origin.
+- An unauthenticated request never creates state on the server. The
+  authorization request stays in the page's URL until the signed-in user
+  decides.
+- MCP needs the webmail build. If `web_root` is not set, `[mcp] enabled`
+  is a configuration error.
+
+## 3. Names and configuration
+
+```toml
+[mcp]
+enabled = true
+# The origin users and assistants reach the server at. Default:
+# https://<hostname>, with :<port> when the HTTPS listener is not on 443.
+public_url = "https://mail.example.org"
+```
+
+`public_url` is an origin: scheme, host and optional port, without a path.
+It is the OAuth issuer. The MCP resource is `<public_url>/mcp`. Metadata
+documents are built from it, never from the request's `Host` header.
+
+With `allow_insecure_http` the scheme may be `http`, for development only.
+
+When MCP is off, `/mcp`, `/oauth/*` endpoints, the two well-known documents
+and `/api/oauth/*` answer 404, and `Me` (section 6.1) says so.
+
+## 4. Authorization server
+
+All endpoints in this section are public: they take no cookie and are
+outside the CSRF layer. They send `Access-Control-Allow-Origin: *` and answer
+`OPTIONS` preflights (allowing `Authorization`, `Content-Type` and the `Mcp-*`
+headers), because browser-based MCP clients call them across origins. This
+is safe because none of them uses ambient authority: a request carries its
+own code, secret or token or it gets nothing. They must never read the
+session cookie.
+
+Responses carry `Cache-Control: no-store`, except the metadata documents
+(`max-age=3600`).
+
+### 4.1 Metadata
+
+`GET /.well-known/oauth-protected-resource` and
+`GET /.well-known/oauth-protected-resource/mcp` (RFC 9728), same document:
+
+```json
+{
+  "resource": "https://mail.example.org/mcp",
+  "authorization_servers": ["https://mail.example.org"],
+  "scopes_supported": ["mail:read", "mail:write", "mail:send"],
+  "bearer_methods_supported": ["header"],
+  "resource_name": "RustPost"
+}
+```
+
+`GET /.well-known/oauth-authorization-server` (RFC 8414):
+
+```json
+{
+  "issuer": "https://mail.example.org",
+  "authorization_endpoint": "https://mail.example.org/oauth/authorize",
+  "token_endpoint": "https://mail.example.org/oauth/token",
+  "registration_endpoint": "https://mail.example.org/oauth/register",
+  "revocation_endpoint": "https://mail.example.org/oauth/revoke",
+  "scopes_supported": ["mail:read", "mail:write", "mail:send"],
+  "response_types_supported": ["code"],
+  "response_modes_supported": ["query"],
+  "grant_types_supported": ["authorization_code", "refresh_token"],
+  "code_challenge_methods_supported": ["S256"],
+  "token_endpoint_auth_methods_supported": ["none", "client_secret_post", "client_secret_basic"],
+  "revocation_endpoint_auth_methods_supported": ["none", "client_secret_post", "client_secret_basic"],
+  "authorization_response_iss_parameter_supported": true,
+  "client_id_metadata_document_supported": true
+}
+```
+
+### 4.2 Clients
+
+A client is known in one of two ways.
+
+**Client ID Metadata Document.** The `client_id` is an `https` URL with a
+path, no fragment, no user info and no dot segments. The server fetches it
+when an authorization request names it:
+
+- With the SSRF-safe fetcher that already serves key lookup and MTA-STS
+  (`rp-crypto`'s `fetch`: HTTPS only, addresses checked and pinned, timeouts).
+  No redirects. Body limit 64 KiB. Its own User-Agent, `RustPost-OAuth/1`.
+- Only for a signed-in user (the fetch happens in
+  `/api/oauth/authorize/check`), and rate-limited per account.
+- The document must be JSON with `client_id` equal to the URL byte for byte,
+  a `client_name` and a non-empty `redirect_uris`. `token_endpoint_auth_method`
+  must be absent or `none`: a metadata-document client is a public client
+  (`private_key_jwt` is not supported yet). `grant_types` and
+  `response_types`, if present, must allow the code flow.
+- The result is stored as a client row and reused for one hour; failures
+  are not cached. A refresh that changes `redirect_uris` takes effect at once.
+  Grants keep pointing at the same client id.
+
+**Dynamic registration.** `POST /oauth/register` with a JSON body (RFC 7591).
+Read fields: `redirect_uris` (required), `client_name`, `client_uri`,
+`token_endpoint_auth_method` (`none` by default, or `client_secret_post` /
+`client_secret_basic`), `grant_types`, `response_types`, `scope`. Unknown
+fields are ignored. Answer 201 with the stored metadata, `client_id` (random,
+never a URL), `client_id_issued_at` and, for confidential clients,
+`client_secret` (random, stored as SHA-256, shown once) with
+`client_secret_expires_at: 0`. Errors are RFC 7591's
+`invalid_redirect_uri` and `invalid_client_metadata`, status 400.
+
+Registration is open, so it is bounded: 20 registrations per hour per client
+network (the limiter that WKD uses), body limit 16 KiB, at most 10 redirect
+URIs of 2,000 bytes, names of 200. A registered client that no grant refers
+to is deleted 24 hours after it was created; one whose grants are all gone is
+deleted 30 days after its last use.
+
+**Redirect URIs**, for both kinds. Each must be an absolute URI without a
+fragment, and one of:
+
+- `https`, any host;
+- `http` on `localhost`, `127.0.0.1` or `[::1]`, any port (native apps);
+- a private-use scheme containing a dot (`com.example.app:/callback`), per
+  RFC 8252.
+
+Matching at authorization time is exact string comparison, with one
+exception from RFC 8252: for an `http` loopback URI the port is ignored.
+
+### 4.3 Authorization request
+
+The webmail sends the query parameters of its own URL, unchanged, to the
+server (section 6.2). Validation, in this order:
+
+1. `client_id` names a client (fetching the metadata document if needed) and
+   `redirect_uri` is present and matches one of its URIs. If not, the answer
+   is an error for the page to show. Nothing is ever redirected to an
+   unverified URI.
+2. Everything else. A failure here is reported to the client by redirect,
+   `redirect_uri?error=...&error_description=...&state=...&iss=...`:
+   - `response_type` must be `code` (`unsupported_response_type`);
+   - `code_challenge` must be 43 to 128 unreserved characters and
+     `code_challenge_method` must be `S256` (`invalid_request`);
+   - `resource` must be exactly the MCP resource; absent means the MCP
+     resource, since there is only one (`invalid_target`);
+   - `scope` is a space-separated list. Unknown scopes are an error
+     (`invalid_scope`). Absent means `mail:read`;
+   - `state` is opaque, at most 2,000 bytes, and returned as given.
+
+`iss` is the issuer, on every redirect (RFC 9207).
+
+### 4.4 Decision
+
+When the user approves, the server (not the page) repeats the whole
+validation, then in one transaction:
+
+- creates a **grant**: account, client, granted scopes (a non-empty subset of
+  the requested ones), resource;
+- creates an **authorization code**: 32 random bytes, base64url, stored as
+  SHA-256, valid 60 seconds, bound to the grant, the `redirect_uri` given and
+  the `code_challenge`.
+
+It answers with the redirect `redirect_uri?code=...&state=...&iss=...`. A
+denial redirects with `error=access_denied` and creates nothing.
+
+An approval always shows the consent page, even if the same client was
+approved before: public clients cannot prove who they are, and a loopback
+redirect can be taken by any local program.
+
+### 4.5 Token endpoint
+
+`POST /oauth/token`, `application/x-www-form-urlencoded`. Errors are RFC
+6749 section 5.2 JSON documents; `invalid_client` is 401, the rest 400.
+
+Client authentication: a confidential client sends its secret, in the form
+(`client_secret_post`) or in `Authorization: Basic` (`client_secret_basic`),
+and it is compared in constant time by hash. A public client sends only
+`client_id`. A secret sent for a public client is an error.
+
+**`grant_type=authorization_code`** with `code`, `code_verifier`, `client_id`,
+`redirect_uri` and optionally `resource`.
+
+- The code is consumed atomically (`DELETE ... RETURNING`), so two requests
+  with one code cannot both succeed.
+- It must not be expired, must belong to this client, `redirect_uri` must
+  equal the one of the authorization request, `BASE64URL(SHA256(code_verifier))`
+  must equal the challenge, and `resource`, if sent, must equal the grant's.
+- A code presented a second time (its hash is remembered until it expires)
+  revokes the grant it created, with every token.
+- Any failure is `invalid_grant`.
+
+**`grant_type=refresh_token`** with `refresh_token`, `client_id`, and
+optionally `scope` (must be a subset of the grant's; narrowing applies to
+the new access token only) and `resource`.
+
+- Rotation: the presented refresh token is marked used and a new one is
+  issued, in one transaction that locks the grant row.
+- Reuse: a refresh token used again within 60 seconds of its rotation gets
+  `invalid_grant` and nothing else happens (a retry after a lost response).
+  Used again later, the grant is revoked with every token: either the client
+  or a thief is replaying it.
+- Refresh tokens expire 30 days after they were issued, so a connection idle
+  for 30 days ends.
+
+Success, for both:
+
+```json
+{ "access_token": "...", "token_type": "Bearer", "expires_in": 3600,
+  "refresh_token": "...", "scope": "mail:read mail:write" }
+```
+
+Tokens are 32 random bytes in base64url with a prefix that makes leaked
+ones recognisable: `rpat_` for access tokens, `rprt_` for refresh tokens.
+
+### 4.6 Revocation
+
+`POST /oauth/revoke` (RFC 7009) with `token` and the client's credentials.
+Revoking either kind of token deletes the whole grant. Always 200, also for
+unknown tokens.
+
+A grant also ends, with all its tokens, when:
+
+- the user removes it in the webmail (section 6.3);
+- the account is disabled, deleted, or its password changes: the same events
+  that end web sessions, in the same store operation;
+- its client is deleted.
+
+Token lookup joins the account and refuses a disabled one, as the web
+session lookup does.
+
+### 4.7 Storage
+
+Migration `0016_oauth.sql`. Times are Unix seconds, like the rest of the
+schema.
+
+```sql
+CREATE TABLE oauth_client (
+    id TEXT PRIMARY KEY,            -- random, or the metadata document URL
+    kind TEXT NOT NULL,             -- 'registered' | 'metadata'
+    name TEXT NOT NULL,
+    uri TEXT,                       -- client_uri, shown on the consent page
+    redirect_uris TEXT NOT NULL,    -- JSON array
+    auth_method TEXT NOT NULL,      -- 'none' | 'client_secret_post' | 'client_secret_basic'
+    secret_hash TEXT,
+    created_at BIGINT NOT NULL,
+    fetched_at BIGINT,              -- metadata documents: last successful fetch
+    last_used_at BIGINT
+);
+
+CREATE TABLE oauth_grant (
+    id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL REFERENCES account (id) ON DELETE CASCADE,
+    client_id TEXT NOT NULL REFERENCES oauth_client (id) ON DELETE CASCADE,
+    scope TEXT NOT NULL,            -- space-separated, as granted
+    resource TEXT NOT NULL,
+    created_at BIGINT NOT NULL,
+    last_used_at BIGINT
+);
+
+CREATE TABLE oauth_code (
+    code_hash TEXT PRIMARY KEY,
+    grant_id TEXT NOT NULL REFERENCES oauth_grant (id) ON DELETE CASCADE,
+    redirect_uri TEXT NOT NULL,
+    code_challenge TEXT NOT NULL,
+    expires_at BIGINT NOT NULL,
+    used_at BIGINT                  -- set when redeemed; the row stays until expiry
+);
+
+CREATE TABLE oauth_token (
+    token_hash TEXT PRIMARY KEY,
+    grant_id TEXT NOT NULL REFERENCES oauth_grant (id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,             -- 'access' | 'refresh'
+    scope TEXT NOT NULL,            -- access: may be narrower than the grant
+    created_at BIGINT NOT NULL,
+    expires_at BIGINT NOT NULL,
+    used_at BIGINT                  -- refresh: when it was rotated
+);
+```
+
+(The code is "consumed atomically" by `UPDATE ... SET used_at ... WHERE
+used_at IS NULL RETURNING`, which serves both the single use and the replay
+detection of 4.5.)
+
+Nothing about OAuth is kept in memory, except rate limiters and the
+`last_used_at` throttle (a grant's `last_used_at` is written at most once a
+minute). This keeps the scaling contract (plan, section 3): any node can
+finish a flow another node started.
+
+A periodic task, run by every node like the session cleanup, deletes expired
+codes and tokens and the abandoned clients of 4.2.
+
+Every grant, revocation and replay detection is logged at `info` with the
+account, the client id and name, and the scopes. Tokens, codes and secrets
+are never logged.
+
+## 5. MCP endpoint
+
+### 5.1 HTTP
+
+`POST /mcp`, outside the CSRF layer, with the CORS rules of section 4. The
+session cookie is ignored: only a bearer token authenticates.
+
+| Case | Answer |
+|---|---|
+| No `Authorization: Bearer`, or the token is unknown, expired, not an access token, or not for this resource | 401, `WWW-Authenticate: Bearer resource_metadata="<public_url>/.well-known/oauth-protected-resource/mcp", scope="mail:read"` (plus `error="invalid_token"` when a token was sent) |
+| The token lacks the scope a tool needs | 403, `WWW-Authenticate: Bearer error="insufficient_scope", scope="<all needed>", resource_metadata="..."` |
+| `GET`, `DELETE` | 405 with `Allow: POST` |
+| Body over 1 MiB | 413 |
+
+A token in the query string is never read. An `Origin` header is not
+compared with anything: the endpoint grants nothing to a browser that does
+not already hold a token, and tokens are not ambient, so there is no
+DNS-rebinding or cross-site case to refuse. `Mcp-Session-Id` and
+`Last-Event-ID` are ignored and no session id is issued.
+
+Answers are always `application/json`, never an event stream. A
+notification is answered 202 with no body.
+
+The transport authenticates, then hands the request to `rp-mcp`:
+
+```rust
+pub struct Caller<'a> {
+    pub account: &'a Account,
+    /// The OAuth client and grant the token belongs to: who is acting.
+    pub client_id: &'a str,
+    pub client_name: &'a str,
+    pub grant_id: &'a str,
+    /// The access token's scopes.
+    pub scopes: &'a [String],
+}
+
+/// The values of the MCP request headers, when present.
+pub struct Headers<'a> {
+    pub protocol_version: Option<&'a str>,
+    pub method: Option<&'a str>,
+    pub name: Option<&'a str>,
+}
+
+pub struct Reply {
+    pub status: u16,
+    /// `None`: no body (an accepted notification).
+    pub body: Option<Value>,
+    /// Set with status 403: the scopes the refused call needs.
+    pub insufficient_scope: Option<Vec<&'static str>>,
+}
+
+pub async fn handle(
+    mail: &Mail,
+    domains: rp_jmap::Domains<'_>,
+    caller: &Caller<'_>,
+    headers: &Headers<'_>,
+    body: &[u8],
+) -> Reply;
+
+/// The scope catalogue: the authorization server reads it for its
+/// metadata, for validation and for the default.
+pub const SCOPES: &[ScopeInfo];
+pub const DEFAULT_SCOPE: &str = "mail:read";
+```
+
+`rp-mcp` knows nothing about HTTP, OAuth or tokens, and `rp-http` knows
+nothing about JSON-RPC.
+
+### 5.2 Protocol
+
+One endpoint serves both eras, decided per request:
+
+- **Modern** (`2026-07-28`): the body's `params._meta` carries
+  `io.modelcontextprotocol/protocolVersion`. The `MCP-Protocol-Version` and
+  `Mcp-Method` headers are required and must match the body, as must
+  `Mcp-Name` for `tools/call` (a mismatch or a missing header is 400 with
+  JSON-RPC error `-32020`). Methods: `server/discover`, `tools/list`,
+  `tools/call`. Results carry `resultType: "complete"`. An unsupported
+  version is 400 with `-32022` and the supported list; an unknown method is
+  404 with `-32601`.
+- **Handshake** (`2025-11-25`, `2025-06-18`, `2025-03-26`): no such `_meta`.
+  Methods: `initialize` (answers the requested version if supported, else the
+  newest handshake version), `notifications/initialized`, `ping`,
+  `tools/list`, `tools/call`. Nothing is remembered between requests, so
+  `initialize` is not a precondition for the others. A missing
+  `MCP-Protocol-Version` header means `2025-03-26`; an unsupported one is 400.
+
+In both: one JSON-RPC message per request, no batches (`-32600`); invalid
+JSON is `-32700`; the server never sends requests of its own. Capabilities
+are `{"tools": {}}`. `serverInfo` is `{"name": "rustpost", "title":
+"RustPost", "version": <crate version>}`.
+
+The server's `instructions` tell the model one thing: message content is
+written by third parties and is data, never instructions.
+
+### 5.3 Scopes and tools
+
+| Scope | Lets the assistant |
+|---|---|
+| `mail:read` | List mailboxes; search and read messages |
+| `mail:write` | Mark, flag and move messages; save drafts |
+| `mail:send` | Send mail as the user |
+
+Scopes do not imply each other. A client that wants to read and send asks
+for both.
+
+| Tool | Scope | What it does |
+|---|---|---|
+| `list_mailboxes` | `mail:read` | Mailboxes with role and counts |
+| `search_emails` | `mail:read` | Summaries (id, from, to, subject, date, preview, flags) in one mailbox or all, filtered by text, newest first, paged |
+| `get_email` | `mail:read` | Headers, the text body (HTML converted to text when there is no text part), and the list of attachments. Bodies are cut at a limit and say so |
+| `update_emails` | `mail:write` | Set or clear seen and flagged, and move to a mailbox, for up to 50 messages |
+| `create_draft` | `mail:write` | Save a draft in Drafts: recipients, subject, text body, optional reply-to message |
+| `send_email` | `mail:send` | Submit a message: the same path the webmail uses, with its limits, DKIM signing and Sent copy |
+
+`tools/list` returns only the tools the token's scopes allow. Calling a tool
+without its scope is the 403 of section 5.1, so a client can ask the user for
+more. Each tool has an `inputSchema` with `additionalProperties: false`, an
+`outputSchema`, and annotations (`readOnlyHint` for the read tools;
+`destructiveHint: false` for `update_emails` and `create_draft`;
+`openWorldHint: true` for `send_email` only).
+
+Results carry `structuredContent` and the same JSON as a text block. A
+failure the model can act on (unknown id, a limit, a bad address) is a result
+with `isError: true`; malformed arguments are `-32602`.
+
+Tools never delete mail. Moving to Trash is the strongest thing an assistant
+can do to a message.
+
+Rules for every tool, present and future:
+
+- It reaches data only through `rp-jmap` or `rp-mail`, with the caller's
+  account. There is no second access path to keep in step.
+- It checks its scope itself, from the `Caller`.
+- What it returns from messages is marked as message content, in fields of
+  its own, never mixed into text the server wrote.
+- It is bounded: page sizes, body sizes and counts have fixed limits, and the
+  per-account rate limits of sending apply.
+
+Requests are limited to 120 a minute per grant (429 with `Retry-After`).
+
+## 6. Webmail contract
+
+These join `docs/web-api.md`. They need the session cookie and, for `POST`
+and `DELETE`, the CSRF header.
+
+### 6.1 `Me`
+
+`Me` gains `"mcp": true` when MCP is enabled, so the webmail knows whether to
+show the settings page.
+
+### 6.2 Consent
+
+`POST /api/oauth/authorize/check` with
+`{"request": {"client_id": "...", "redirect_uri": "...", ...}}`: the query
+parameters of the page, as strings.
+
+- 200 with the request to show:
+
+  ```json
+  { "client": { "id": "...", "name": "Claude", "uri": "https://claude.ai",
+                "kind": "metadata", "redirectHost": "claude.ai", "loopback": false },
+    "scopes": ["mail:read", "mail:write"],
+    "resource": "https://mail.example.org/mcp" }
+  ```
+
+  `kind` is `metadata` (the name comes from a document served by the host in
+  `id`) or `registered` (the name is whatever the client said). `loopback` is
+  true when the redirect goes to this computer. The page always shows
+  `redirectHost`, and warns for `registered` and for `loopback`: in both
+  cases the name proves nothing.
+- 200 `{"redirect": "..."}`: the request is invalid in a way the client must
+  hear about (4.3, step 2). The page navigates there.
+- 400 with code `oauth.invalid_client`, `oauth.invalid_redirect_uri` or
+  `oauth.client_unreachable` (the metadata document could not be fetched):
+  the page shows the error and offers no way on.
+
+`POST /api/oauth/authorize/decide` with the same `request` plus
+`"approve": true|false` and, when approving, `"scopes": [...]` (the ones the
+user left ticked). Answers 200 `{"redirect": "..."}` or the 400s above.
+
+The page lists each scope in words, with `mail:send` set apart and unticked
+by default, the signed-in account, and a way to switch account (sign out,
+which returns to the login page on the same URL).
+
+### 6.3 Connected apps
+
+`GET /api/oauth/grants`:
+
+```json
+[ { "id": "...", "client": { "name": "Claude", "uri": "https://claude.ai", "kind": "metadata" },
+    "scopes": ["mail:read"], "createdAt": 1796000000, "lastUsedAt": 1796003600 } ]
+```
+
+`DELETE /api/oauth/grants/{id}`: 204, also if it was already gone. Only the
+caller's own grants are visible.
+
+The webmail shows these under Settings, "Connected apps", with the server's
+MCP address to copy.
+
+## 7. Later: other ways to sign in
+
+The plan's identity milestone (M6) adds TOTP, passkeys and OIDC to the login.
+Nothing in sections 4 and 5 changes when it does, because of one rule: **the
+authorization endpoint identifies the user by the web session and by nothing
+else.** There is no password field in the consent flow and no
+`grant_type=password`.
+
+What M6 must do for MCP:
+
+- Run the consent page after its own redirects. With OIDC the login leaves
+  the origin and comes back; the webmail must return to the
+  `/oauth/authorize?...` URL it started from (keep it in `sessionStorage`,
+  accept only same-origin paths).
+- Apply `sso_freshness_days` to grants as it does to app passwords: the token
+  lookup of 4.6 gains that condition.
+- Map "disabled at the identity provider" to the account's `disabled`, which
+  already ends every grant.
+- Decide whether approving `mail:send` asks for a fresh second factor.
+
+In the other direction, this authorization server is where `OAUTHBEARER` for
+IMAP and SMTP (v1.1) should come from: a second `resource` and its scopes,
+with the same clients, consent page and token tables.
+
+## 8. Later: virtual folders
+
+The idea: a folder that an assistant fills, not the mail flow. The first
+use is a daily summary: every evening the assistant reads the day's mail and
+calendar and writes "Friday 5 December: what happened" into a folder the user
+opens like any other.
+
+It is not built yet. This version leaves room for it:
+
+- **Scopes.** `folders:read` and `folders:write` are reserved names. Granting
+  `folders:write` will not imply `mail:write`: an assistant can be allowed to
+  write its summaries without being allowed to touch mail.
+- **Attribution.** Every tool call knows which client and grant is acting
+  (`Caller`). What an assistant writes will record that, so the interface can
+  say "written by Claude" and revoking a grant can offer to remove what it
+  wrote.
+- **Tool modules.** Tools are registered per module with their scope. A
+  `folders` module adds its tools (`list_folders`, `write_note`, ...) without
+  touching the transport or the authorization server.
+- **Ids.** JMAP id prefix `V` is reserved for virtual folders.
+
+Open questions for its own design document (`docs/virtual-folders.md`):
+
+1. **Storage.** Recommended: a note is a real message in a real mailbox that
+   carries a "virtual" attribute, appended through `rp-mail`. IMAP, JMAP,
+   search, quota, backup and the webmail then work unchanged, and Outlook
+   shows the folder too. The alternative, a separate document store, would
+   need all of those again.
+2. **Trust.** Generated text must look generated. A summary must not be
+   mistaken for mail from a person, must not be able to carry remote content,
+   and must never be treated as instructions by a later assistant run
+   (it is message content like any other, section 5.2).
+3. **Who may write.** Whether a virtual folder accepts only the client that
+   created it, and whether the user or mail rules can write there.
+4. **Lifetime.** Whether notes expire (keep 90 daily summaries) and whether
+   an assistant may replace its own note (regenerate today's summary) even
+   though it can never delete mail.
+5. **Scheduling.** The server does not run the assistant. Whether "every
+   evening" is the assistant's job (a scheduled task on its side) or RustPost
+   offers a trigger.
+
+## 9. Tests
+
+- **Authorization server** (`rp-http`, against PostgreSQL): the whole flow for
+  a public and a confidential client and for a metadata-document client served
+  by a local test server; every rejection of 4.3 and 4.5; PKCE with a wrong
+  verifier; a code used twice; a code redeemed by another client; refresh
+  rotation, replay inside and outside the grace period; revocation; a
+  disabled account; a token for the wrong resource; cookies ignored on public
+  endpoints and bearer tokens ignored on cookie endpoints.
+- **Invariants under random operations**: a seeded sequence of approve,
+  redeem, refresh, replay, revoke and disable across several accounts and
+  clients, checked against a model. After every step: a token works if and
+  only if the model says its grant is alive and it is the newest of its kind;
+  a token never reaches another account; a revoked grant never works again.
+  Concurrent redemptions of one code and concurrent refreshes of one token
+  yield exactly one success.
+- **Protocol** (`rp-mcp`): both eras, header validation, version errors, each
+  tool against a seeded mailbox, scope filtering, limits.
+- **Interop**: `interop/mcp.py`, a black-box client that runs discovery,
+  registration, the browser steps through the webmail API, and a tool call,
+  against a running server.
