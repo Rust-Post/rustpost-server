@@ -3602,9 +3602,17 @@ dependencies = [
 name = "rp-mcp"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
+ "rp-blob",
+ "rp-core",
  "rp-jmap",
  "rp-mail",
+ "rp-mime",
+ "rp-queue",
+ "rp-store-postgres",
  "serde_json",
+ "tempfile",
+ "tokio",
  "tracing",
 ]
 
