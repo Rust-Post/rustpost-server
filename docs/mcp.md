@@ -84,14 +84,24 @@ enabled = true
 public_url = "https://mail.example.org"
 ```
 
+`[mcp] enabled` without the `[http]` section, without `web_root`, or with a
+`public_url` that is not an origin stops the server at startup.
+
 `public_url` is an origin: scheme, host and optional port, without a path.
 It is the OAuth issuer. The MCP resource is `<public_url>/mcp`. Metadata
 documents are built from it, never from the request's `Host` header.
 
 With `allow_insecure_http` the scheme may be `http`, for development only.
+A server without `[tls]` (which only starts with `allow_insecure_http`)
+defaults to `http://<hostname>`, with the port when it is not 80.
 
-When MCP is off, `/mcp`, `/oauth/*` endpoints, the two well-known documents
-and `/api/oauth/*` answer 404, and `Me` (section 6.1) says so.
+When MCP is off, `/mcp`, the `/oauth/*` endpoints, the consent page
+`/oauth/authorize`, the two well-known documents and `/api/oauth/*` answer
+404, no token works, and `Me` (section 6.1) says so. Grants are kept: they
+work again if MCP is turned back on.
+
+A grant belongs to the resource it was made for. If `public_url` changes,
+the tokens of the old address stop working and users connect again.
 
 ## 4. Authorization server
 
@@ -101,7 +111,8 @@ outside the CSRF layer. They send `Access-Control-Allow-Origin: *` and answer
 headers), because browser-based MCP clients call them across origins. This
 is safe because none of them uses ambient authority: a request carries its
 own code, secret or token or it gets nothing. They must never read the
-session cookie.
+session cookie. `Access-Control-Allow-Credentials` is never sent, and
+`WWW-Authenticate` is exposed to scripts.
 
 Responses carry `Cache-Control: no-store`, except the metadata documents
 (`max-age=3600`).
@@ -147,21 +158,26 @@ Responses carry `Cache-Control: no-store`, except the metadata documents
 A client is known in one of two ways.
 
 **Client ID Metadata Document.** The `client_id` is an `https` URL with a
-path, no fragment, no user info and no dot segments. The server fetches it
-when an authorization request names it:
+path, no query, no fragment, no user info and no dot segments, at most
+2,000 bytes. The server fetches it when an authorization request names it:
 
 - With the SSRF-safe fetcher that already serves key lookup and MTA-STS
   (`rp-crypto`'s `fetch`: HTTPS only, addresses checked and pinned, timeouts).
   No redirects. Body limit 64 KiB. Its own User-Agent, `RustPost-OAuth/1`.
+  The answer must be a 200 of type `application/json`. Like every fetch of
+  that fetcher it goes to port 443 only.
 - Only for a signed-in user (the fetch happens in
-  `/api/oauth/authorize/check`), and rate-limited per account.
+  `/api/oauth/authorize/check` and `decide`), and rate-limited per account:
+  10 fetches a minute, then 429 (section 6.2). The public endpoints never
+  fetch: a URL they have not seen is an unknown client to them.
 - The document must be JSON with `client_id` equal to the URL byte for byte,
   a `client_name` and a non-empty `redirect_uris`. `token_endpoint_auth_method`
   must be absent or `none`: a metadata-document client is a public client
   (`private_key_jwt` is not supported yet). `grant_types` and
   `response_types`, if present, must allow the code flow.
 - The result is stored as a client row and reused for one hour; failures
-  are not cached. A refresh that changes `redirect_uris` takes effect at once.
+  are not cached, and a copy older than an hour is not used when the fetch
+  fails. A refresh that changes `redirect_uris` takes effect at once.
   Grants keep pointing at the same client id.
 
 **Dynamic registration.** `POST /oauth/register` with a JSON body (RFC 7591).
@@ -174,14 +190,26 @@ never a URL), `client_id_issued_at` and, for confidential clients,
 `client_secret_expires_at: 0`. Errors are RFC 7591's
 `invalid_redirect_uri` and `invalid_client_metadata`, status 400.
 
+For both kinds of client: `grant_types` and `response_types`, if present,
+must include `authorization_code` and `code`; the answer always says
+`["authorization_code", "refresh_token"]` and `["code"]`. `scope`, if
+present, must name known scopes; it is echoed and not stored, and limits
+nothing. A `client_name` has 1 to 200 characters and no control characters;
+a registration without one is named by the host of its first redirect URI.
+A `client_uri` is kept only if it is an absolute `https` URL without user
+info, at most 2,000 bytes; otherwise it is stored and returned as null.
+
 Registration is open, so it is bounded: 20 registrations per hour per client
 network (the limiter that WKD uses), body limit 16 KiB, at most 10 redirect
-URIs of 2,000 bytes, names of 200. A registered client that no grant refers
-to is deleted 24 hours after it was created; one whose grants are all gone is
-deleted 30 days after its last use.
+URIs of 2,000 bytes, names of 200. Over the limit the answer is 429 with
+`Retry-After`. A client that no grant refers to is deleted 24 hours after it
+was created; one whose grants are all gone is deleted 30 days after its last
+use. The same goes for the stored row of a metadata-document client, which
+is fetched again when it is next named.
 
 **Redirect URIs**, for both kinds. Each must be an absolute URI without a
-fragment, and one of:
+fragment, of printable ASCII, with its scheme in lowercase and no user info,
+and one of:
 
 - `https`, any host;
 - `http` on `localhost`, `127.0.0.1` or `[::1]`, any port (native apps);
@@ -209,7 +237,8 @@ server (section 6.2). Validation, in this order:
      resource, since there is only one (`invalid_target`);
    - `scope` is a space-separated list. Unknown scopes are an error
      (`invalid_scope`). Absent means `mail:read`;
-   - `state` is opaque, at most 2,000 bytes, and returned as given.
+   - `state` is opaque, at most 2,000 bytes, and returned as given. A
+     longer one is `invalid_request`, and is not returned.
 
 `iss` is the issuer, on every redirect (RFC 9207).
 
@@ -224,8 +253,16 @@ validation, then in one transaction:
   SHA-256, valid 60 seconds, bound to the grant, the `redirect_uri` given and
   the `code_challenge`.
 
+The grant is made only while the web session that approved still exists and
+its account is enabled, checked in that same transaction: a session ended by
+a password change or by disabling the account cannot leave a grant behind.
+
 It answers with the redirect `redirect_uri?code=...&state=...&iss=...`. A
 denial redirects with `error=access_denied` and creates nothing.
+
+Each approval creates its own grant, even for a client the account already
+approved: installations of one app share a client id, and each must be
+revocable on its own.
 
 An approval always shows the consent page, even if the same client was
 approved before: public clients cannot prove who they are, and a loopback
@@ -238,8 +275,14 @@ redirect can be taken by any local program.
 
 Client authentication: a confidential client sends its secret, in the form
 (`client_secret_post`) or in `Authorization: Basic` (`client_secret_basic`),
-and it is compared in constant time by hash. A public client sends only
-`client_id`. A secret sent for a public client is an error.
+the way it registered and no other, and it is compared in constant time by
+hash. A public client sends only `client_id`. A secret sent for a public
+client is an error (`invalid_client`). Both ways at once, or a parameter
+named twice, is `invalid_request`. A failed `Basic` authentication answers
+with `WWW-Authenticate: Basic`.
+
+The token and revocation endpoints accept 120 requests a minute per client
+network (429 with `Retry-After`) and bodies up to 16 KiB.
 
 **`grant_type=authorization_code`** with `code`, `code_verifier`, `client_id`,
 `redirect_uri` and optionally `resource`.
@@ -251,6 +294,8 @@ and it is compared in constant time by hash. A public client sends only
   must equal the challenge, and `resource`, if sent, must equal the grant's.
 - A code presented a second time (its hash is remembered until it expires)
   revokes the grant it created, with every token.
+- A code that fails any of these checks is used up all the same, and its
+  grant, which can no longer get tokens, is deleted.
 - Any failure is `invalid_grant`.
 
 **`grant_type=refresh_token`** with `refresh_token`, `client_id`, and
@@ -258,7 +303,11 @@ optionally `scope` (must be a subset of the grant's; narrowing applies to
 the new access token only) and `resource`.
 
 - Rotation: the presented refresh token is marked used and a new one is
-  issued, in one transaction that locks the grant row.
+  issued, in one transaction that locks the grant row. The grant's earlier
+  access tokens are deleted in it: only the newest access token works.
+- A `scope` that is not a subset of the grant's is `invalid_scope` and a
+  `resource` that is not the grant's is `invalid_target`; neither uses the
+  token up. Everything else is `invalid_grant`.
 - Reuse: a refresh token used again within 60 seconds of its rotation gets
   `invalid_grant` and nothing else happens (a retry after a lost response).
   Used again later, the grant is revoked with every token: either the client
@@ -280,7 +329,7 @@ ones recognisable: `rpat_` for access tokens, `rprt_` for refresh tokens.
 
 `POST /oauth/revoke` (RFC 7009) with `token` and the client's credentials.
 Revoking either kind of token deletes the whole grant. Always 200, also for
-unknown tokens.
+unknown tokens and for tokens of another client, which are left alone.
 
 A grant also ends, with all its tokens, when:
 
@@ -345,13 +394,15 @@ CREATE TABLE oauth_token (
 used_at IS NULL RETURNING`, which serves both the single use and the replay
 detection of 4.5.)
 
-Nothing about OAuth is kept in memory, except rate limiters and the
-`last_used_at` throttle (a grant's `last_used_at` is written at most once a
-minute). This keeps the scaling contract (plan, section 3): any node can
-finish a flow another node started.
+Nothing about OAuth is kept in memory, except rate limiters. A grant's
+`last_used_at` is written at most once a minute, decided by comparing with
+the stored value. This keeps the scaling contract (plan, section 3): any
+node can finish a flow another node started.
 
 A periodic task, run by every node like the session cleanup, deletes expired
-codes and tokens and the abandoned clients of 4.2.
+codes and tokens, grants left without any (a grant always has a code or a
+token while it can still be used, so this is how an idle connection leaves
+the list of connected apps) and the abandoned clients of 4.2.
 
 Every grant, revocation and replay detection is logged at `info` with the
 account, the client id and name, and the scopes. Tokens, codes and secrets
@@ -366,10 +417,18 @@ session cookie is ignored: only a bearer token authenticates.
 
 | Case | Answer |
 |---|---|
-| No `Authorization: Bearer`, or the token is unknown, expired, not an access token, or not for this resource | 401, `WWW-Authenticate: Bearer resource_metadata="<public_url>/.well-known/oauth-protected-resource/mcp", scope="mail:read"` (plus `error="invalid_token"` when a token was sent) |
+| No `Authorization: Bearer`, or the token is unknown, expired, not an access token, or not for this resource | 401, `WWW-Authenticate: Bearer resource_metadata="<public_url>/.well-known/oauth-protected-resource/mcp", scope="mail:read"` (with `error="invalid_token"` first when an `Authorization` header was sent) |
 | The token lacks the scope a tool needs | 403, `WWW-Authenticate: Bearer error="insufficient_scope", scope="<all needed>", resource_metadata="..."` |
-| `GET`, `DELETE` | 405 with `Allow: POST` |
+| `GET`, `DELETE`, any other method | 405 with `Allow: POST` |
+| More than 120 requests a minute with one grant | 429 with `Retry-After` |
 | Body over 1 MiB | 413 |
+| An `MCP-Protocol-Version`, `Mcp-Method` or `Mcp-Name` header that is repeated or is not UTF-8 | 400 |
+
+The method is checked first, then the token, the rate, the body size and
+the headers, so only an authenticated caller is told about its body or
+counted against a grant. The three MCP headers reach `rp-mcp` exactly as
+received; `Reply.status` goes out unchanged, except that a reply with
+`insufficient_scope` is always 403.
 
 A token in the query string is never read. An `Origin` header is not
 compared with anything: the endpoint grants nothing to a browser that does
@@ -505,8 +564,8 @@ and `DELETE`, the CSRF header.
 
 ### 6.1 `Me`
 
-`Me` gains `"mcp": true` when MCP is enabled, so the webmail knows whether to
-show the settings page.
+`Me` gains `"mcp"`: `true` when MCP is enabled and `false` when it is not,
+so the webmail knows whether to show the settings page.
 
 ### 6.2 Consent
 
@@ -524,19 +583,35 @@ parameters of the page, as strings.
   ```
 
   `kind` is `metadata` (the name comes from a document served by the host in
-  `id`) or `registered` (the name is whatever the client said). `loopback` is
-  true when the redirect goes to this computer. The page always shows
-  `redirectHost`, and warns for `registered` and for `loopback`: in both
-  cases the name proves nothing.
+  `id`) or `registered` (the name is whatever the client said). `uri` is
+  null unless the client gave an `https` link (4.2). `redirectHost` is the
+  host of the redirect URI, with its port when that is not the scheme's own;
+  for a private-use scheme it is the scheme followed by a colon
+  (`com.example.app:`). `loopback` is true when the redirect goes to this
+  computer: `http` on loopback, or a private-use scheme. The page always
+  shows `redirectHost`, and warns for `registered` and for `loopback`: in
+  both cases the name proves nothing.
 - 200 `{"redirect": "..."}`: the request is invalid in a way the client must
   hear about (4.3, step 2). The page navigates there.
 - 400 with code `oauth.invalid_client`, `oauth.invalid_redirect_uri` or
   `oauth.client_unreachable` (the metadata document could not be fetched):
   the page shows the error and offers no way on.
+- 429 with code `auth.rate_limited` and `Retry-After`: the account made the
+  server fetch metadata documents too often (4.2).
+
+`request` is an object of strings, so the page refuses a URL in which a
+parameter appears twice. A `request` that is not one is 400
+`request.invalid`.
 
 `POST /api/oauth/authorize/decide` with the same `request` plus
 `"approve": true|false` and, when approving, `"scopes": [...]` (the ones the
-user left ticked). Answers 200 `{"redirect": "..."}` or the 400s above.
+user left ticked). Answers 200 `{"redirect": "..."}`, the 400s and the 429
+above, 400 `request.invalid` when approving with an empty `scopes` or with
+scopes that are not a subset of the requested ones, or 401 `auth.required`
+when the session ended meanwhile (4.4).
+
+`decide` validates against the stored client row, so within the one-hour
+reuse window of 4.2 it sees the same client the user was shown.
 
 The page lists each scope in words, with `mail:send` set apart and unticked
 by default, the signed-in account, and a way to switch account (sign out,
@@ -547,12 +622,17 @@ which returns to the login page on the same URL).
 `GET /api/oauth/grants`:
 
 ```json
-[ { "id": "...", "client": { "name": "Claude", "uri": "https://claude.ai", "kind": "metadata" },
+[ { "id": "...", "client": { "id": "https://claude.ai/oauth/client.json", "name": "Claude",
+                             "uri": "https://claude.ai", "kind": "metadata" },
     "scopes": ["mail:read"], "createdAt": 1796000000, "lastUsedAt": 1796003600 } ]
 ```
 
-`DELETE /api/oauth/grants/{id}`: 204, also if it was already gone. Only the
-caller's own grants are visible.
+Newest first. `lastUsedAt` is `null` when the grant was never used, and
+`client.uri` is null when the client gave no link.
+
+`DELETE /api/oauth/grants/{id}`: 204, also if it was already gone or is
+someone else's, which is left alone. Only the caller's own grants are
+visible.
 
 The webmail shows these under Settings, "Connected apps", with the server's
 MCP address to copy.
