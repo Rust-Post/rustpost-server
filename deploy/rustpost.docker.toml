@@ -34,7 +34,8 @@ tls_listen = "[::]:1465"
 queue_worker = true
 # DANE for outgoing mail, with DNSSEC validated in the server; "auto" falls
 # back to no DANE (and says so in the log) when the container's resolver
-# strips DNSSEC records. See deploy/rustpost.example.toml and docs/dane.md.
+# strips DNSSEC records. The compose files set public resolvers that pass
+# them along (`dns:`). See deploy/rustpost.example.toml and docs/dane.md.
 dane = true
 dnssec = "auto"
 

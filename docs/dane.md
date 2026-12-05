@@ -75,6 +75,15 @@ forwards to whatever the host uses. Validating here works with any of them
 as long as they pass the records along, and the result does not depend on
 how a resolver we do not control is configured.
 
+The AWS VPC resolver does not pass them along. Asked for `. DNSKEY` with
+the DO bit, it answers the keys without their RRSIG, and with neither the
+DO nor the AD flag. Through Docker's embedded resolver the server got
+SERVFAIL. Either way the probe in 2.3 fails and DANE is off. For that
+reason the compose files in `deploy/` set the container's resolvers to
+1.1.1.1 and 9.9.9.9. Docker's embedded resolver forwards to them with the
+records intact. `[outbound] nameservers` alone is not enough, because the
+admin console's DNS check (section 6) uses the system resolver.
+
 ### 2.3 Modes and the probe
 
 `[outbound] dnssec`:
@@ -326,11 +335,19 @@ Tested:
   `posteo.de`, `mailbox.org` and `freebsd.org` (one with a secure
   NXDOMAIN that needs TCP); `dnssec-failed.org` failing (SERVFAIL from
   the validating upstream).
+- The resolvers on the AWS test host (EC2, Ubuntu 24.04, checked on
+  2026-12-05). The VPC resolver strips DNSSEC: `dig +dnssec . DNSKEY
+  @172.31.0.2` answers 3 records, with no RRSIG and neither `do` nor `ad`.
+  The container logged `DNSSEC validation is unavailable` with SERVFAIL.
+  1.1.1.1 passes the records along, both directly and through Docker's
+  embedded resolver (`--dns 1.1.1.1` on the compose network): 4 records,
+  with `do` and `ad`. After `dns:` was set in compose, both the queue and
+  the admin console logged `DNSSEC validation is available`.
 
 Unverified, and how to check:
 
-- **(unverified)** Delivery to real DANE MX hosts, and the AWS resolver.
-  Check: run the server with `dnssec = "validate"` on the test host; the
+- **(unverified)** Delivery to real DANE MX hosts. Check: run the server
+  with `dnssec = "validate"` on the test host; the
   startup line `DNSSEC validation is available` must appear; send to
   domains of the DANE SMTP community's list and of internet.nl's test
   (mail test, "DANE existence/validity") and to `posteo.de` or
@@ -338,9 +355,6 @@ Unverified, and how to check:
   send to `dnssec-failed.org` (deliberately bogus) and see it deferred.
 - **(unverified)** NSEC3 zones with opt-out and high iteration counts
   beyond hickory's own tests.
-- **(unverified)** That the AWS VPC resolver and Docker's embedded
-  resolver pass DNSSEC records along. Check: the startup log line, or
-  `dig +dnssec . DNSKEY` against them showing RRSIGs.
 - **(unverified)** Inbound: that DANE senders authenticate
   `mail.rustpost.org` with the published `3 1 1` record. Check: internet.nl
   mail test, or `posttls-finger -t30 -c -l dane -P /etc/ssl/certs
