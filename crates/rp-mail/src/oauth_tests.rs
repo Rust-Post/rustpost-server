@@ -510,6 +510,8 @@ fn client_metadata_is_checked_field_by_field() {
         base(json!({"client_name": "   "})),
         base(json!({"client_name": "a".repeat(201)})),
         base(json!({"client_name": "line\nbreak"})),
+        base(json!({"client_name": "Claude\u{202e}evil"})),
+        base(json!({"client_name": "Cl\u{200b}aude"})),
         base(json!({"token_endpoint_auth_method": "private_key_jwt"})),
         base(json!({"token_endpoint_auth_method": "client_secret_jwt"})),
         base(json!({"token_endpoint_auth_method": 1})),

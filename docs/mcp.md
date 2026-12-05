@@ -194,7 +194,8 @@ For both kinds of client: `grant_types` and `response_types`, if present,
 must include `authorization_code` and `code`; the answer always says
 `["authorization_code", "refresh_token"]` and `["code"]`. `scope`, if
 present, must name known scopes; it is echoed and not stored, and limits
-nothing. A `client_name` has 1 to 200 characters and no control characters;
+nothing. A `client_name` has 1 to 200 characters, none of them a control, zero-width
+or bidirectional-control character;
 a registration without one is named by the host of its first redirect URI.
 A `client_uri` is kept only if it is an absolute `https` URL without user
 info, at most 2,000 bytes; otherwise it is stored and returned as null.
@@ -287,8 +288,8 @@ network (429 with `Retry-After`) and bodies up to 16 KiB.
 **`grant_type=authorization_code`** with `code`, `code_verifier`, `client_id`,
 `redirect_uri` and optionally `resource`.
 
-- The code is consumed atomically (`DELETE ... RETURNING`), so two requests
-  with one code cannot both succeed.
+- The code is consumed atomically (4.7), so two requests with one code
+  cannot both succeed.
 - It must not be expired, must belong to this client, `redirect_uri` must
   equal the one of the authorization request, `BASE64URL(SHA256(code_verifier))`
   must equal the challenge, and `resource`, if sent, must equal the grant's.

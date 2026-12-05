@@ -582,6 +582,13 @@ fn validate_request(
     }))
 }
 
+/// Characters that change how a name reads without showing: zero-width
+/// ones and the bidirectional controls. A client's name is shown to the
+/// user who decides, so it may not hide or reorder anything.
+fn is_invisible(c: char) -> bool {
+    matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')
+}
+
 /// What a client says about itself, in a registration or in its metadata
 /// document.
 #[derive(Debug, PartialEq, Eq)]
@@ -643,7 +650,7 @@ fn client_fields(
     if name.is_some_and(|name| {
         name.trim().is_empty()
             || name.chars().count() > MAX_NAME
-            || name.chars().any(char::is_control)
+            || name.chars().any(|c| c.is_control() || is_invisible(c))
     }) {
         return Err(InvalidMetadata("client_name must be 1 to 200 characters"));
     }
