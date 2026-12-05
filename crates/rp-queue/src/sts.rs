@@ -225,8 +225,19 @@ impl Entry {
     /// does not run out while someone blocks the way to a new one
     /// (section 10.2).
     fn refresh_due(&self, now: i64) -> bool {
+        now >= self.refresh_at()
+    }
+
+    fn refresh_at(&self) -> i64 {
         let life = self.expires_at.saturating_sub(self.fetched_at);
-        now.saturating_sub(self.fetched_at) >= life / 2
+        self.fetched_at.saturating_add(life / 2)
+    }
+
+    /// The refresh came due after the record was last looked at, so it
+    /// has not been tried yet. A policy shorter than the recheck interval
+    /// would otherwise never be refreshed before it ran out.
+    fn refresh_due_since_checked(&self, now: i64) -> bool {
+        self.refresh_due(now) && self.refresh_at() > self.checked_at
     }
 
     /// A policy ran out after the record was last looked at, so nobody
@@ -320,13 +331,16 @@ impl MtaSts {
         if let Some(entry) = &known
             && now.saturating_sub(entry.checked_at) < RECHECK_AFTER
         {
-            if let Some((_, policy)) = entry.live(now) {
+            if let Some((_, policy)) = entry.live(now)
+                && !entry.refresh_due_since_checked(now)
+            {
                 return Some(policy.clone());
             }
             // A policy that ran out since the last look is renewed now,
             // not after the interval: until then the domain would be
-            // unprotected. Anything else was looked at a moment ago.
-            if !entry.ran_out_since_checked(now) {
+            // unprotected. So is one whose refresh just came due. Anything
+            // else was looked at a moment ago.
+            if entry.live(now).is_none() && !entry.ran_out_since_checked(now) {
                 return None;
             }
         }
@@ -672,11 +686,17 @@ mod tests {
             "version: STSv1\nmode: enforce\nmx: a.test\nmax_age: 60\n",
         ));
         world.at(&sts, "example.com", 0).await.unwrap();
-        // Inside the recheck interval, but the policy is over: asked again.
+        // The refresh halfway fails, and is not tried again at once.
+        world.set_file(Err("connection refused"));
+        assert!(world.at(&sts, "example.com", 30).await.is_some());
         assert!(world.at(&sts, "example.com", 59).await.is_some());
-        assert_eq!(world.counts(), (1, 1));
-        assert!(world.at(&sts, "example.com", 60).await.is_some());
         assert_eq!(world.counts(), (2, 2));
+        // Inside the recheck interval, but the policy is over: asked again.
+        world.set_file(Ok(
+            "version: STSv1\nmode: enforce\nmx: a.test\nmax_age: 60\n",
+        ));
+        assert!(world.at(&sts, "example.com", 60).await.is_some());
+        assert_eq!(world.counts(), (3, 3));
     }
 
     #[tokio::test]
@@ -710,6 +730,34 @@ mod tests {
         assert!(world.at(&sts, "example.com", 2000).await.is_some());
         assert!(world.at(&sts, "example.com", 3599).await.is_some());
         assert!(world.at(&sts, "example.com", 3600).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_policy_shorter_than_the_recheck_interval_is_refreshed_in_time() {
+        let (world, sts) = world();
+        world.set_txt(Some("v=STSv1; id=1"));
+        world.set_file(Ok(
+            "version: STSv1\nmode: enforce\nmx: a.test\nmax_age: 60\n",
+        ));
+        world.at(&sts, "example.com", 0).await.unwrap();
+        world.at(&sts, "example.com", 20).await.unwrap();
+        assert_eq!(world.counts(), (1, 1));
+        // Halfway: refreshed although the record was looked at a moment ago.
+        world.at(&sts, "example.com", 30).await.unwrap();
+        assert_eq!(world.counts(), (2, 2));
+        // With DNS gone, the next refresh still happens, by the held id.
+        *world.txt.lock().unwrap() = Err("SERVFAIL".into());
+        world.at(&sts, "example.com", 60).await.unwrap();
+        assert_eq!(world.counts(), (3, 3));
+        // A refresh that fails is not tried again for every message, and
+        // the policy ends when its time is up.
+        world.set_file(Err("connection refused"));
+        assert!(world.at(&sts, "example.com", 90).await.is_some());
+        assert_eq!(world.counts(), (4, 4));
+        assert!(world.at(&sts, "example.com", 100).await.is_some());
+        assert!(world.at(&sts, "example.com", 119).await.is_some());
+        assert_eq!(world.counts(), (4, 4));
+        assert!(world.at(&sts, "example.com", 120).await.is_none());
     }
 
     fn entry(file: &str, seq: u64, fetched_at: i64) -> Entry {

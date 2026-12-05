@@ -97,7 +97,9 @@ The refresh in the second half of a policy's life (RFC 8461, section
 10.2) does not depend on the record: someone who blocks DNS for a moment
 when a policy runs out would otherwise get opportunistic TLS back. A
 policy that does run out is asked for again at once, whatever the five
-minutes say.
+minutes say, and so is one whose refresh came due since the last look,
+so a policy shorter than five minutes is refreshed in time too. A refresh
+that fails waits for the next five minutes.
 
 When the file is fetched:
 
