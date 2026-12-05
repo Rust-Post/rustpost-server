@@ -39,7 +39,7 @@ Subcommands: `quickstart`, `serve`, `doctor`, `dns`, `backup`, `restore`, `store
   - Storage: `rp-store` (traits and conformance suite), `rp-store-postgres`, `rp-blob`, `rp-search`
   - Domain: `rp-mail` (the only mutation API), `rp-directory`, `rp-identity`
   - Third-party wrappers: `rp-smtp-wire`, `rp-imap-wire`, `rp-mime`, `rp-mailauth`, `rp-sieve`. No other crate imports those libraries, which isolates the dependency on crates maintained by Stalwart
-  - Protocols: `rp-smtp`, `rp-queue`, `rp-filter`, `rp-imap`, `rp-pop3`, `rp-jmap`, `rp-ldap`, `rp-dav`, `rp-autoconfig`
+  - Protocols: `rp-smtp`, `rp-queue`, `rp-filter`, `rp-imap`, `rp-pop3`, `rp-jmap`, `rp-ldap`, `rp-dav`, `rp-autoconfig`, `rp-mcp`
   - Edge and operations: `rp-http`, `rp-admin-api`, `rp-acme`, `rp-ops`, `rustpost` binary
 - `apps/webmail`, `apps/admin`
 - `packages/{ui,jmap-client,api-types,i18n}`
@@ -168,6 +168,8 @@ SAML waits because the pure-Rust crates are very new and XML signatures are a cl
 
 **Roles.** `server_admin`, `org_admin`, `domain_admin`, `helpdesk`, `auditor` and `user`, mapped from IdP groups. If the groups claim is missing, no access is granted. `server_admin` is never mapped without explicitly enabling it.
 
+**AI assistants.** An assistant connects over MCP with OAuth (docs/mcp.md). RustPost is the authorization server, and its authorization endpoint identifies the user by the web session only, so every login method in the table above works for assistants without further work. The same authorization server is the base for OAUTHBEARER in v1.1.
+
 **Emergency administrator.** `quickstart` creates a local admin with mandatory passkey or TOTP, which works even if the IdP goes down. Every use generates an alert and an audit entry. "Force SSO" is not enabled until a test login completes.
 
 ## 7. Outlook-style webmail and languages
@@ -212,6 +214,8 @@ Original design inspired by that pattern, without Microsoft logos, icons or type
 | **M10** Full webmail | Conversations, rules, search, signatures, GAL picker | Scope of section 7 passes Playwright and axe |
 | **M11** Scale readiness | `store migrate`, S3, two-process test, load | S0→S1 migration without resync; targets measured or lowered |
 | **M12** 1.0 close-out | Security audit, upgrades, restore, translations | Upgrade from each beta, restore drill and audit findings resolved |
+| **AI-1** AI access (parallel, added 2026-12) | MCP server at `/mcp`, OAuth 2.1 authorization server, consent and connected apps in the webmail, mail tools (docs/mcp.md) | An assistant connects with the OAuth flow, reads and drafts mail within its scopes, and stops working the moment the user revokes it |
+| **AI-2** Virtual folders | Folders that an assistant fills, such as a daily activity summary; attribution and lifetime of what it writes (docs/mcp.md section 8) | A scheduled assistant writes the day's summary and every mail client shows it |
 
 **After 1.0**
 - v1.1: importer, SCIM, SAML, OAUTHBEARER
@@ -231,6 +235,7 @@ Original design inspired by that pattern, without Microsoft logos, icons or type
 | Stalwart crates change | Wrappers and a fork of the last permissively licensed version |
 | Microsoft changes its relay without notice | Quirks layer and continuous tests against a real account |
 | XSS in the webmail | Isolated rendering, attack corpus and external pentest |
+| An assistant is steered by the mail it reads (prompt injection) | Scopes the user picks, sending kept apart, no deletion, message content marked as data, revocation in one click |
 | Accusation of cloning Stalwart | Provenance policy: no use of its code or its tests |
 | Poor deliverability | `doctor`, warm-up and smarthost |
 
