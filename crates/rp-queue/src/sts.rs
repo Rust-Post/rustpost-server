@@ -189,6 +189,8 @@ struct Entry {
     /// The policy and the id it was fetched under, usable until
     /// `expires_at`. `None`: the domain had no policy when last asked.
     policy: Option<(String, Arc<Policy>)>,
+    /// When the policy file was fetched.
+    fetched_at: i64,
     expires_at: i64,
     /// When the TXT record was last looked up.
     checked_at: i64,
@@ -200,6 +202,14 @@ impl Entry {
             .as_ref()
             .filter(|_| self.expires_at > now)
             .map(|(id, policy)| (id.as_str(), policy))
+    }
+
+    /// Half the policy's life is over: time to fetch it again, so that it
+    /// does not run out while someone blocks the way to a new one
+    /// (section 10.2).
+    fn refresh_due(&self, now: i64) -> bool {
+        let life = self.expires_at.saturating_sub(self.fetched_at);
+        now.saturating_sub(self.fetched_at) >= life / 2
     }
 }
 
@@ -226,14 +236,28 @@ impl MtaSts {
         self.cache.lock().ok()?.get(domain).cloned()
     }
 
-    fn store(&self, domain: &str, entry: Entry, now: i64) {
+    /// Records what a lookup found and returns the policy now in force.
+    /// Lookups for one domain can overlap: one that found nothing, or
+    /// that carries an older policy, never displaces a live policy
+    /// another one stored meanwhile.
+    fn store(&self, domain: &str, entry: Entry, now: i64) -> Option<Arc<Policy>> {
+        let ours = entry.live(now).map(|(_, policy)| policy.clone());
         let Ok(mut cache) = self.cache.lock() else {
-            return;
+            return ours;
         };
+        if let Some(current) = cache.get_mut(domain)
+            && let Some((_, policy)) = current.live(now)
+            && (ours.is_none() || entry.fetched_at < current.fetched_at)
+        {
+            let policy = policy.clone();
+            current.checked_at = current.checked_at.max(entry.checked_at);
+            return Some(policy);
+        }
         if cache.len() >= PRUNE_AT {
             cache.retain(|_, e| e.live(now).is_some());
         }
         cache.insert(domain.to_owned(), entry);
+        ours
     }
 
     /// The policy to apply to `domain` at `now`, `None` when it has none.
@@ -245,17 +269,24 @@ impl MtaSts {
         if let Some(entry) = &known
             && now.saturating_sub(entry.checked_at) < RECHECK_AFTER
         {
-            return entry.live(now).map(|(_, policy)| policy.clone());
+            match (&entry.policy, entry.live(now)) {
+                (_, Some((_, policy))) => return Some(policy.clone()),
+                // Nothing was found a moment ago: not asked again yet.
+                (None, None) => return None,
+                // A policy that just ran out is renewed now, not after
+                // the interval: until then the domain would be unprotected.
+                (Some(_), None) => {}
+            }
         }
         // A policy that has not expired stays in force whatever DNS says
         // now: removing or blocking the TXT record must not switch it off.
-        let live = known
-            .as_ref()
-            .and_then(|entry| entry.live(now))
-            .map(|(id, policy)| (id.to_owned(), policy.clone()));
-        let keep = |live: Option<(String, Arc<Policy>)>| Entry {
-            expires_at: known.as_ref().map_or(0, |entry| entry.expires_at),
-            policy: live,
+        let live = known.as_ref().filter(|entry| entry.live(now).is_some());
+        let held = live.and_then(|entry| entry.policy.clone());
+        let refresh_due = live.is_some_and(|entry| entry.refresh_due(now));
+        let keep = || Entry {
+            policy: held.clone(),
+            fetched_at: live.map_or(0, |entry| entry.fetched_at),
+            expires_at: live.map_or(0, |entry| entry.expires_at),
             checked_at: now,
         };
         let announced = match self.resolver.txt(&format!("_mta-sts.{domain}")).await {
@@ -265,9 +296,18 @@ impl MtaSts {
                 None
             }
         };
-        let entry = match announced {
-            None => keep(live),
-            Some(id) if live.as_ref().is_some_and(|(held, _)| *held == id) => keep(live),
+        // The id to fetch the file under, if it is to be fetched: a new
+        // id, or the held policy halfway through its life. That refresh
+        // does not depend on the record, which an attacker could block.
+        let held_id = held.as_ref().map(|(id, _)| id.as_str());
+        let fetch_as = match (announced, held_id) {
+            (Some(id), Some(held)) if id == held && !refresh_due => None,
+            (Some(id), _) => Some(id),
+            (None, Some(held)) if refresh_due => Some(held.to_owned()),
+            (None, _) => None,
+        };
+        let entry = match fetch_as {
+            None => keep(),
             Some(id) => match self.fetch.fetch(&domain).await {
                 Ok(text) => match parse_policy(&text) {
                     Ok(policy) => {
@@ -276,24 +316,23 @@ impl MtaSts {
                         let max_age = i64::try_from(policy.max_age).unwrap_or(i64::MAX);
                         Entry {
                             policy: Some((id, Arc::new(policy))),
+                            fetched_at: now,
                             expires_at: now.saturating_add(max_age),
                             checked_at: now,
                         }
                     }
                     Err(error) => {
                         tracing::warn!(%domain, %error, "MTA-STS policy is not valid");
-                        keep(live)
+                        keep()
                     }
                 },
                 Err(error) => {
                     tracing::warn!(%domain, %error, "MTA-STS policy could not be fetched");
-                    keep(live)
+                    keep()
                 }
             },
         };
-        let policy = entry.live(now).map(|(_, policy)| policy.clone());
-        self.store(&domain, entry, now);
-        policy
+        self.store(&domain, entry, now)
     }
 }
 
@@ -532,6 +571,88 @@ mod tests {
         world.set_file(Ok(TESTING));
         let policy = sts.policy_at("example.com", 3600 + RECHECK_AFTER).await;
         assert_eq!(policy.unwrap().mode, Mode::Testing);
+    }
+
+    #[tokio::test]
+    async fn a_policy_that_runs_out_is_renewed_at_once() {
+        let (world, sts) = world();
+        world.set_txt(Some("v=STSv1; id=1"));
+        world.set_file(Ok(
+            "version: STSv1\nmode: enforce\nmx: a.test\nmax_age: 60\n",
+        ));
+        sts.policy_at("example.com", 0).await.unwrap();
+        // Inside the recheck interval, but the policy is over: asked again.
+        assert!(sts.policy_at("example.com", 59).await.is_some());
+        assert_eq!(world.counts(), (1, 1));
+        assert!(sts.policy_at("example.com", 60).await.is_some());
+        assert_eq!(world.counts(), (2, 2));
+    }
+
+    #[tokio::test]
+    async fn a_held_policy_is_fetched_again_halfway_through_its_life() {
+        let (world, sts) = world();
+        world.set_txt(Some("v=STSv1; id=1"));
+        world.set_file(Ok(ENFORCE));
+        sts.policy_at("example.com", 0).await.unwrap();
+        sts.policy_at("example.com", 1500).await.unwrap();
+        assert_eq!(world.counts(), (2, 1), "not yet");
+        // The same id, half of max_age gone: fetched, and it lasts longer.
+        sts.policy_at("example.com", 1800).await.unwrap();
+        assert_eq!(world.counts(), (3, 2));
+        assert!(sts.policy_at("example.com", 3600 + 1700).await.is_some());
+        // The refresh does not need the record: with DNS blocked the file
+        // is still fetched, and the policy outlives its first expiry.
+        let (world, sts) = self::world();
+        world.set_txt(Some("v=STSv1; id=1"));
+        world.set_file(Ok(ENFORCE));
+        sts.policy_at("example.com", 0).await.unwrap();
+        *world.txt.lock().unwrap() = Err("SERVFAIL".into());
+        sts.policy_at("example.com", 2000).await.unwrap();
+        assert_eq!(world.counts().1, 2);
+        assert!(sts.policy_at("example.com", 3600 + 1900).await.is_some());
+        // A refresh that fails leaves the policy its original expiry.
+        let (world, sts) = self::world();
+        world.set_txt(Some("v=STSv1; id=1"));
+        world.set_file(Ok(ENFORCE));
+        sts.policy_at("example.com", 0).await.unwrap();
+        world.set_file(Err("connection refused"));
+        assert!(sts.policy_at("example.com", 2000).await.is_some());
+        assert!(sts.policy_at("example.com", 3599).await.is_some());
+        assert!(sts.policy_at("example.com", 3600).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_overlapping_lookup_that_found_nothing_keeps_the_stored_policy() {
+        let (_world, sts) = world();
+        let policy = Arc::new(parse_policy(ENFORCE).unwrap());
+        let found = Entry {
+            policy: Some(("1".into(), policy)),
+            fetched_at: 10,
+            expires_at: 3610,
+            checked_at: 10,
+        };
+        let nothing = Entry {
+            policy: None,
+            fetched_at: 0,
+            expires_at: 0,
+            checked_at: 11,
+        };
+        assert!(sts.store("example.com", found.clone(), 10).is_some());
+        // The slower lookup lost the race: it gets the policy too.
+        assert!(sts.store("example.com", nothing.clone(), 11).is_some());
+        assert!(sts.policy_at("example.com", 12).await.is_some());
+        // An older policy does not displace a newer one either.
+        let older = Entry {
+            policy: Some(("0".into(), Arc::new(parse_policy(TESTING).unwrap()))),
+            fetched_at: 5,
+            ..found.clone()
+        };
+        assert_eq!(
+            sts.store("example.com", older, 12).unwrap().mode,
+            Mode::Enforce
+        );
+        // Once it is over, nothing is what there is.
+        assert!(sts.store("example.com", nothing, 3610).is_none());
     }
 
     #[tokio::test]

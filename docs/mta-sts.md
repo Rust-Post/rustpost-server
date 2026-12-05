@@ -86,9 +86,16 @@ five minutes. Otherwise the TXT record is looked up:
 | Record now | Policy held (not expired) | What happens |
 |---|---|---|
 | none, or the lookup failed | no | no MTA-STS for this domain |
-| none, or the lookup failed | yes | the held policy stays in force |
-| an id | yes, same id | the held policy stays in force |
+| none, or the lookup failed | yes, in the first half of its life | the held policy stays in force |
+| an id | yes, same id, in the first half of its life | the held policy stays in force |
+| any of the above | yes, in the second half of its life | the file is fetched again |
 | an id | no, or another id | the file is fetched |
+
+The refresh in the second half of a policy's life (RFC 8461, section
+10.2) does not depend on the record: someone who blocks DNS for a moment
+when a policy runs out would otherwise get opportunistic TLS back. A
+policy that does run out is asked for again at once, whatever the five
+minutes say.
 
 When the file is fetched:
 
@@ -107,14 +114,21 @@ A failed fetch is not repeated for five minutes, so a domain with a
 record and a broken policy host costs one request per interval, not one
 per message.
 
+Deliveries to one domain can ask at the same time. A lookup that found
+nothing, or an older policy, never displaces a live policy another one
+stored meanwhile, and gets that policy for its own message.
+
 **Limits.**
 
 - Policies are held in memory, per node. A restart forgets them, and the
   next message to a domain learns its policy again; until then that
   domain is in the "first lookup" position of section 1. Storing them in
   the database would close that and is not built.
-- A held policy is not refreshed ahead of its expiry. A domain that gets
-  mail less often than its `max_age` is learned anew each time.
+- Policies are only looked at when there is mail for the domain. One
+  that gets mail less often than half its `max_age` is not refreshed in
+  time and is learned anew.
+- A domain that removes its record but keeps serving the file keeps its
+  policy here, through the refresh. `mode: none` is the way out.
 - The record lookup is not DNSSEC-validated; RFC 8461 does not ask for it.
 - TLS-RPT (RFC 8460) reports are not sent.
 
@@ -140,10 +154,12 @@ Under `enforce`, a host that offers no STARTTLS, fails the handshake or
 presents a certificate that is expired, from an unknown issuer or for
 another name is skipped like one that does not answer. When no host takes
 the message it waits for the next attempt (`4.7.5`, or `4.7.10` without
-STARTTLS) and bounces after the usual five days. Mail is never sent in
-plaintext or to an unnamed host while an enforced policy is held. Each
-attempt asks for the policy again, so a corrected policy is picked up
-within five minutes.
+STARTTLS) and bounces after the usual five days. While an enforced policy
+is held, mail is never sent in plaintext, and never to a host the policy
+does not name unless DANE covers that host (the first row of the table).
+Each attempt asks for the policy again, so a corrected policy is picked up
+by the first attempt made five minutes or more after the last look at the
+record; the retry schedule decides when that attempt is.
 
 Under `testing`, the log says what enforcing would have refused
 (`MTA-STS (testing)`, at `info`): an MX host the policy does not name, or
@@ -175,12 +191,14 @@ resolver of `[outbound] nameservers`, or the system's.
 
 Not built. By hand, for `example.org` with mail on `mail.example.org`:
 
-1. Serve the file of section 2 with `mx: mail.example.org` from any web
-   server at `https://mta-sts.example.org/.well-known/mta-sts.txt`, with
-   a certificate for that name.
-2. Publish `_mta-sts.example.org TXT "v=STSv1; id=20261204"`, and change
-   the id whenever the file changes.
-3. Start with `mode: testing`.
+1. Serve a file like the one in section 2, with `mode: testing` and
+   `mx: mail.example.org`, from any web server at
+   `https://mta-sts.example.org/.well-known/mta-sts.txt`, with a
+   certificate for that name.
+2. Only then publish `_mta-sts.example.org TXT "v=STSv1; id=20261204"`.
+3. Once senders report no failures, change the file to `mode: enforce`
+   and change the id in the record. The id changes whenever the file
+   does.
 
 ## 8. Tests, and what is unverified
 
@@ -189,7 +207,8 @@ Tested:
 - Record and file parsing, MX patterns, and the tables of section 3 with
   a scripted DNS and policy host (`crates/rp-queue/src/sts.rs`, unit
   tests): a record removed, DNS failing, a new id whose file cannot be
-  fetched or is not a policy, expiry, mode `none`.
+  fetched or is not a policy, expiry and renewal at once, the refresh
+  halfway with and without DNS, overlapping lookups, mode `none`.
 - The table of section 4 with the fake MX (`crates/rp-queue/tests/sts.rs`):
   a named host with a valid certificate; a certificate from an unknown
   issuer and one for another name; no STARTTLS; an MX host the policy
