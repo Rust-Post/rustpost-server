@@ -1157,6 +1157,8 @@ impl Model {
                 self.issued(index, result.expect("a valid code was refused"), &scope);
             } else {
                 assert!(result.is_err(), "a wrong or expired code was redeemed");
+                // A grant whose only code failed has nothing left.
+                self.grants[index].alive = false;
             }
         }
     }

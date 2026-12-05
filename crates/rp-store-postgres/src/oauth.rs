@@ -346,7 +346,9 @@ async fn redeem_code(conn: &mut Conn, redeem: RedeemOauthCode) -> Result<OauthRe
             .as_ref()
             .is_none_or(|r| *r == grant.resource);
     if !matches {
-        // The code stays used: the transaction commits.
+        // The code is used up and can never give tokens, so its grant has
+        // nothing left to stand for. The transaction commits.
+        delete_grant(conn, &grant.id, None).await?;
         return Ok(OauthRedeemed::Invalid);
     }
     let scope = grant.scope.clone();

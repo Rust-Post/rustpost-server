@@ -109,7 +109,8 @@ pub enum OauthRedeemed {
     /// The tokens were stored, with the grant's scope.
     Issued(OauthGrant),
     /// Unknown, expired, or not what the request said. If the code existed
-    /// it is used up all the same.
+    /// it is used up all the same, and its grant, which can no longer get
+    /// tokens, is deleted.
     Invalid,
     /// The code had been presented before: its grant was deleted.
     Replayed(OauthGrant),
@@ -159,7 +160,8 @@ pub trait OauthStore: Send + Sync + 'static {
     async fn create_oauth_grant(&self, grant: NewOauthGrant) -> Result<bool>;
     /// Uses the code up and, if everything matches, stores the tokens: one
     /// transaction, so of several requests with one code at most one gets
-    /// tokens, and the others find it used.
+    /// tokens, and the others find it used. A code that does not match
+    /// takes its grant with it.
     async fn redeem_oauth_code(&self, redeem: RedeemOauthCode) -> Result<OauthRedeemed>;
     /// Rotates a refresh token under a lock on its grant.
     async fn rotate_oauth_token(&self, rotate: RotateOauthToken) -> Result<OauthRotated>;
@@ -520,13 +522,14 @@ pub(crate) mod conformance {
             assert_eq!(refused, OauthRedeemed::Invalid);
             assert!(!alive(&*store, &wrong.access.token_hash).await);
             assert!(!alive(&*store, &wrong.refresh.token_hash).await);
-            // The right request comes too late: the code was presented.
+            // The grant went with its only code, so the right request
+            // comes too late.
+            assert!(oauth.oauth_grants(account.id).await.unwrap().is_empty());
             let right = oauth
                 .redeem_oauth_code(redeem(&grant, 2_011))
                 .await
                 .unwrap();
-            assert!(matches!(right, OauthRedeemed::Replayed(_)));
-            assert!(oauth.oauth_grants(account.id).await.unwrap().is_empty());
+            assert_eq!(right, OauthRedeemed::Invalid);
         }
 
         // The grant's own resource is accepted.
