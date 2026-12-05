@@ -4,6 +4,7 @@ mod blobs;
 mod config;
 mod directory;
 mod setup;
+mod sts;
 
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
@@ -623,8 +624,22 @@ fn queue_config(config: &Config) -> anyhow::Result<rp_queue::Config> {
     } else {
         tracing::warn!("[outbound] dane is off: TLSA records of MX hosts are ignored");
     }
-    let mut queue = rp_queue::Config::new(hostname, resolver);
+    let mut queue = rp_queue::Config::new(hostname, resolver.clone());
     queue.dane = outbound.dane;
+    if outbound.mta_sts {
+        // The policy host is looked up where MX hosts are.
+        let web: Arc<dyn rp_crypto::fetch::Resolve> = if settings.nameservers.is_empty() {
+            Arc::new(rp_crypto::fetch::HickoryResolve::system()?)
+        } else {
+            Arc::new(rp_crypto::fetch::HickoryResolve::with_nameservers(
+                &settings.nameservers,
+            )?)
+        };
+        let policies = sts::HttpsPolicies::new(web).context("setting up MTA-STS")?;
+        queue.tls_policy = Arc::new(rp_queue::MtaSts::new(resolver, Arc::new(policies)));
+    } else {
+        tracing::warn!("[outbound] mta_sts is off: MTA-STS policies are ignored");
+    }
     // Local delivery's Authentication-Results carry the name inbound SMTP
     // uses, which is what the iMIP trust checks read.
     queue.authserv_id = config.hostname.clone();

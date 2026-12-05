@@ -137,6 +137,7 @@ impl Crypto {
                 accept,
                 max_size: max,
                 https_only: false,
+                follow_redirects: true,
             })
             .await;
         let response = match fetched {

@@ -315,8 +315,10 @@ pub struct AttemptTrace<'a> {
     /// version and whether the certificate verified, if it was checked.
     pub tls: Option<Option<(String, Option<bool>)>>,
     /// The TLS policy the last host tried was under: `opportunistic`,
-    /// `dane`, `dane-encrypt-only`, `required`, `smarthost`, or
-    /// `dane-fail: <why>` (docs/dane.md). `None` for local delivery.
+    /// `dane`, `dane-encrypt-only`, `required` (an enforced MTA-STS
+    /// policy), `mta-sts-testing`, `smarthost`, or `dane-fail: <why>` and
+    /// `mta-sts-fail: <why>` (docs/dane.md, docs/mta-sts.md). `None` for
+    /// local delivery.
     pub tls_policy: Option<&'a str>,
     pub reply: &'a str,
 }

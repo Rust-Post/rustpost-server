@@ -15,6 +15,7 @@ pub mod dns;
 pub mod dsn;
 mod outcome;
 pub mod schedule;
+pub mod sts;
 pub mod tls;
 
 pub use client::{Credentials, Timeouts};
@@ -24,6 +25,7 @@ pub use dns::{
 };
 pub use outcome::{Class, Outcome, classify};
 pub use schedule::RetrySchedule;
+pub use sts::{MtaSts, PolicyFetch};
 pub use tls::{OpportunisticForAll, TlsPolicy, TlsPolicySource, default_roots};
 
 use client::{Attempt, Security};
@@ -70,7 +72,8 @@ pub struct Config {
     pub authserv_id: String,
     pub smarthosts: Vec<Smarthost>,
     pub resolver: Arc<dyn Resolve>,
-    /// Per destination domain; MTA-STS plugs in here.
+    /// Per destination domain: MTA-STS ([`MtaSts`], docs/mta-sts.md). The
+    /// default knows no policy, so every domain is opportunistic.
     pub tls_policy: Arc<dyn TlsPolicySource>,
     /// Apply DANE (RFC 7672, docs/dane.md) to MX hosts whose TLSA records
     /// are DNSSEC-signed. Needs a resolver that validates; with one that
@@ -163,6 +166,8 @@ impl Route {
         let dane = match policy {
             Some("dane") => " (DANE)",
             Some("dane-encrypt-only") => " (DANE, encryption only)",
+            Some("required") => " (MTA-STS)",
+            Some("mta-sts-testing") => " (MTA-STS, testing)",
             _ => "",
         };
         format!(
@@ -187,9 +192,10 @@ enum Via {
 struct Remote {
     outcomes: Vec<Outcome>,
     route: Option<Route>,
-    /// `opportunistic`, `dane`, `dane-encrypt-only`, `required`,
-    /// `smarthost`, or `dane-fail: <why>` when DANE ruled the last host
-    /// out. `None` when no host was tried.
+    /// `opportunistic`, `dane`, `dane-encrypt-only`, `required` (an
+    /// enforced MTA-STS policy), `mta-sts-testing`, `smarthost`, or
+    /// `dane-fail: <why>` and `mta-sts-fail: <why>` when DANE or MTA-STS
+    /// ruled the last host out. `None` when no host was tried.
     policy: Option<String>,
 }
 
@@ -832,6 +838,8 @@ impl Queue {
         }
         let sender_domain = domain_of(&message.mail_from).unwrap_or_default();
         let relay = self.smarthost_for(sender_domain);
+        // The domain's MTA-STS policy, for the hosts DANE does not decide.
+        let mut sts: Option<Arc<sts::Policy>> = None;
         let (hosts, mx_status, security, credentials, port) = match relay {
             Some(relay) => {
                 let security = match relay.tls {
@@ -850,14 +858,26 @@ impl Queue {
                 let security = match self.config.tls_policy.policy(domain).await {
                     TlsPolicy::Opportunistic => Security::Opportunistic,
                     TlsPolicy::Required => Security::RequireStartTls,
+                    TlsPolicy::Sts(policy) => {
+                        let security = match policy.mode {
+                            sts::Mode::Enforce => Security::RequireStartTls,
+                            sts::Mode::Testing | sts::Mode::None => Security::Opportunistic,
+                        };
+                        sts = Some(policy).filter(|policy| policy.mode != sts::Mode::None);
+                        security
+                    }
                 };
                 (hosts, status, security, None, self.config.smtp_port)
             }
         };
         let implicit_mx = relay.is_none() && hosts.len() == 1 && hosts[0] == domain;
+        let enforced = sts
+            .as_ref()
+            .is_some_and(|policy| policy.mode == sts::Mode::Enforce);
         let default_policy = match (relay, security) {
             (Some(_), _) => "smarthost",
             (None, Security::RequireStartTls) => "required",
+            (None, _) if sts.is_some() => "mta-sts-testing",
             (None, _) => "opportunistic",
         };
 
@@ -898,6 +918,22 @@ impl Queue {
                 last = Outcome::temporary("4.4.4", &text);
                 continue;
             }
+            // RFC 8461, section 4.1: under an enforced policy a host the
+            // policy does not name gets nothing. A host DANE covers was
+            // named by signed DNS, which is what the list stands in for.
+            if let (Some(sts), dane::HostTls::Default) = (&sts, &host_tls)
+                && !sts.allows(host)
+            {
+                if enforced {
+                    let text =
+                        format!("{host} is not an MX host the MTA-STS policy of {domain} names");
+                    policy = Some(format!("mta-sts-fail: {text}"));
+                    last = Outcome::temporary("4.7.5", &text);
+                    continue;
+                }
+                tracing::info!(%domain, %host,
+                    "MTA-STS (testing): this MX host is not in the policy; enforced, it would be skipped");
+            }
             let (security, target, sni, host_policy) = match &host_tls {
                 dane::HostTls::Default => (security, None, None, default_policy),
                 dane::HostTls::Dane(target) => (
@@ -935,6 +971,12 @@ impl Queue {
                     };
                     match client::deliver(attempt).await {
                         client::Delivery::Transaction { outcomes, tls } => {
+                            if host_policy == "mta-sts-testing"
+                                && !matches!(tls.verification, Some(Ok(())))
+                            {
+                                tracing::info!(%domain, %host, tls = %tls.describe(),
+                                    "MTA-STS (testing): enforced, this host would have been refused");
+                            }
                             let route = Route {
                                 host: host.clone(),
                                 ip,
@@ -960,6 +1002,13 @@ impl Queue {
                             policy = Some(match security {
                                 Security::Dane | Security::EncryptOnly => {
                                     format!("dane-fail: {}", outcome.detail)
+                                }
+                                // What the policy asked for and the host
+                                // could not do: TLS, a valid certificate.
+                                Security::RequireStartTls
+                                    if enforced && outcome.status.starts_with("4.7.") =>
+                                {
+                                    format!("mta-sts-fail: {}", outcome.detail)
                                 }
                                 _ => host_policy.to_owned(),
                             });

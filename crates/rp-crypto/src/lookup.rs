@@ -418,6 +418,7 @@ impl Crypto {
                 accept,
                 max_size: MAX_REMOTE_KEY,
                 https_only: true,
+                follow_redirects: true,
             })
             .await
     }

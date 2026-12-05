@@ -34,8 +34,9 @@ certificate is genuine. A downgrade to plaintext or a forged certificate
 becomes a delivery failure that is retried, not a silent leak.
 
 DANE does not encrypt end to end and says nothing about the mailbox owner;
-it protects the hop between two mail servers. MTA-STS (RFC 8461, a later
-milestone) covers domains without DNSSEC; where both exist, DANE wins.
+it protects the hop between two mail servers. MTA-STS (RFC 8461,
+[mta-sts.md](mta-sts.md)) covers domains without DNSSEC; where both exist,
+DANE wins.
 
 ## 2. DNSSEC validation
 
@@ -195,7 +196,8 @@ they bounce like any other undeliverable mail.
 The `attempt` event of the tracking center carries `tlsPolicy`, the
 policy of the host the transaction ran with or, if none did, of the last
 host tried: `opportunistic`, `dane`, `dane-encrypt-only`, `required`
-(MTA-STS, later), `smarthost`, or `dane-fail: <why>` (bogus MX or
+and the other MTA-STS values ([mta-sts.md](mta-sts.md) 5), `smarthost`,
+or `dane-fail: <why>` (bogus MX or
 addresses, a failed TLSA lookup, no STARTTLS, a certificate that matches
 nothing). It is null for local delivery and when no host was tried. The
 note on the reply of a DANE delivery says `(DANE)` or `(DANE, encryption

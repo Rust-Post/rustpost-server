@@ -83,6 +83,15 @@ pub trait Resolve: Send + Sync + 'static {
         let _ = name;
         Ok(Validated::insecure(Vec::new()))
     }
+
+    /// The TXT records at `name`, each with its strings joined; empty when
+    /// there are none or the name does not exist. `Err` is a temporary
+    /// failure. MTA-STS asks for `_mta-sts.<domain>`; a resolver that does
+    /// not answer TXT finds no policy anywhere.
+    async fn txt(&self, name: &str) -> Result<Vec<String>, String> {
+        let _ = name;
+        Ok(Vec::new())
+    }
 }
 
 /// The system resolver (`/etc/resolv.conf`) or configured name servers,
@@ -283,6 +292,26 @@ impl Resolve for HickoryResolver {
             status: answer.status,
         })
     }
+
+    async fn txt(&self, name: &str) -> Result<Vec<String>, String> {
+        match self.0.plain().txt_lookup(absolute(name)).await {
+            Ok(lookup) => Ok(lookup
+                .answers()
+                .iter()
+                .filter_map(|record| match &record.data {
+                    RData::TXT(txt) => Some(
+                        txt.txt_data
+                            .iter()
+                            .map(|part| String::from_utf8_lossy(part))
+                            .collect(),
+                    ),
+                    _ => None,
+                })
+                .collect()),
+            Err(error) if error.is_nx_domain() || error.is_no_records_found() => Ok(Vec::new()),
+            Err(error) => Err(error.to_string()),
+        }
+    }
 }
 
 /// Fixed answers, for tests and closed networks. Names are matched without
@@ -291,6 +320,7 @@ impl Resolve for HickoryResolver {
 pub struct StaticResolver {
     pub mx: HashMap<String, MxAnswer>,
     pub hosts: HashMap<String, Vec<IpAddr>>,
+    pub txt: HashMap<String, Vec<String>>,
 }
 
 fn key(name: &str) -> String {
@@ -308,6 +338,12 @@ impl StaticResolver {
         self.hosts.insert(key(host), ips.to_vec());
         self
     }
+
+    pub fn with_txt(mut self, name: &str, records: &[&str]) -> Self {
+        let records = records.iter().map(|r| r.to_string()).collect();
+        self.txt.insert(key(name), records);
+        self
+    }
 }
 
 #[async_trait]
@@ -323,6 +359,10 @@ impl Resolve for StaticResolver {
 
     async fn ips(&self, host: &str) -> Result<Vec<IpAddr>, String> {
         Ok(self.hosts.get(&key(host)).cloned().unwrap_or_default())
+    }
+
+    async fn txt(&self, name: &str) -> Result<Vec<String>, String> {
+        Ok(self.txt.get(&key(name)).cloned().unwrap_or_default())
     }
 }
 

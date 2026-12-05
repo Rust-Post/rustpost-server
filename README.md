@@ -45,6 +45,15 @@ What works today:
 - A message trace for administrators: what happened to every message that
   came in or went out, searchable from the admin console, and the server's
   recent log lines
+- Outgoing mail: authenticated submission on ports 465 and 587, a durable
+  queue that retries for five days, DKIM signatures (RSA and Ed25519),
+  delay and failure notices (DSNs) in the sender's inbox, and a smarthost
+  per sender domain for hosts whose port 25 is blocked
+- MTA-STS for outgoing mail (RFC 8461): once the server has learned a
+  domain's policy in `enforce` mode, that domain only gets mail on the MX
+  hosts the policy names, over TLS with a valid certificate; hosts with
+  DANE records follow DANE instead, and mail sent through a smarthost is
+  left to the relay ([docs/mta-sts.md](docs/mta-sts.md))
 - DANE for outgoing mail (RFC 7672), with DNSSEC validated in the server:
   MX hosts with signed TLSA records only get mail over TLS they
   authenticate; `rustpost dns` and the admin console's DNS check say what

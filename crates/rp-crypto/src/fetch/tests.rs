@@ -198,6 +198,7 @@ fn get(url: &str) -> Request {
         accept: "application/octet-stream",
         max_size: 256 * 1024,
         https_only: true,
+        follow_redirects: true,
     }
 }
 
@@ -217,6 +218,14 @@ async fn fetches_follows_redirects_and_enforces_limits() {
         .await
         .unwrap();
     assert_eq!(followed.body, b"key bytes");
+
+    // A request that follows no redirect gets the redirect as its answer.
+    let stay = Request {
+        follow_redirects: false,
+        ..get("https://keys.test/to-ok")
+    };
+    let redirect = fetcher.fetch(&stay).await.unwrap();
+    assert_eq!((redirect.status, redirect.body.len()), (302, 0));
 
     // A redirect to a private address is checked like the first request.
     assert!(matches!(

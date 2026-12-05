@@ -74,6 +74,11 @@ dnssec = "auto"
 # For closed networks and tests only: DNSKEY records (zone-file syntax) to
 # trust instead of the root zone's built-in keys.
 # dnssec_trust_anchor = "/etc/rustpost/trust-anchor.txt"
+# MTA-STS (RFC 8461, docs/mta-sts.md): a destination domain that publishes
+# a policy in "enforce" mode only gets mail on the MX hosts the policy
+# names, over TLS with a valid certificate. Policies are fetched over HTTPS
+# from mta-sts.<domain>.
+mta_sts = true
 
 # Relay through a smarthost when port 25 is blocked. Smarthosts always get
 # TLS with a verified certificate. sender_domains limits a relay to those

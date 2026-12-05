@@ -359,6 +359,12 @@ pub struct OutboundConfig {
     /// DNSKEY records (zone-file syntax) to trust instead of the root
     /// zone's built-in keys. Only for closed networks and tests.
     pub dnssec_trust_anchor: Option<PathBuf>,
+    /// MTA-STS (RFC 8461, docs/mta-sts.md): a destination domain that
+    /// publishes a policy in `enforce` mode only gets mail on the MX
+    /// hosts the policy names, over TLS with a valid certificate. Policies
+    /// are fetched over HTTPS from `mta-sts.<domain>`.
+    #[serde(default = "enabled")]
+    pub mta_sts: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -434,6 +440,7 @@ impl Default for OutboundConfig {
             dane: true,
             dnssec: DnssecMode::Auto,
             dnssec_trust_anchor: None,
+            mta_sts: true,
         }
     }
 }
@@ -785,6 +792,10 @@ mod tests {
         let without = SAMPLE.split("[outbound]").next().unwrap();
         let config: Config = toml::from_str(without).unwrap();
         assert!(config.outbound.dane, "on when absent");
+        assert!(config.outbound.mta_sts, "on when absent");
+        let no_sts = format!("{without}\n[outbound]\nmta_sts = false\n");
+        let config: Config = toml::from_str(&no_sts).unwrap();
+        assert!(!config.outbound.mta_sts);
         let off = format!("{without}\n[outbound]\ndane = false\ndnssec = \"validate\"\n");
         let config: Config = toml::from_str(&off).unwrap();
         assert_eq!(
