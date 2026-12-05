@@ -574,7 +574,7 @@ pub async fn expire_sessions(mail: Mail, config: Config, every: Duration) -> any
 
 /// Deletes expired authorization codes and tokens, grants left without
 /// any and abandoned clients (docs/mcp.md 4.7), every `every`. Any node may
-/// run it. Returns at once when MCP is off.
+/// run it. Does nothing while MCP is off.
 pub async fn expire_oauth(mail: Mail, config: Config, every: Duration) -> anyhow::Result<()> {
     let Some(mcp) = &config.mcp else {
         return std::future::pending().await;

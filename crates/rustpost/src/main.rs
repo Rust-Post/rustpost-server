@@ -28,6 +28,9 @@ use tracing_subscriber::util::SubscriberInitExt;
 const SESSION_CLEANUP_EVERY: Duration = Duration::from_secs(15 * 60);
 /// Uploads expire after a day, so an hour late is soon enough.
 const UPLOAD_CLEANUP_EVERY: Duration = Duration::from_secs(3600);
+/// Authorization codes live a minute and access tokens an hour
+/// (docs/mcp.md 4.7).
+const OAUTH_CLEANUP_EVERY: Duration = Duration::from_secs(15 * 60);
 /// Traces are kept for days, so an hour late is soon enough.
 const TRACE_CLEANUP_EVERY: Duration = Duration::from_secs(3600);
 /// How often the scheduling queues are looked at. Rows wait at most this
@@ -719,6 +722,8 @@ async fn inbound_filter(
 
 async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<()> {
     let trace_retention = config.tracking.retention()?;
+    // Before anything is opened: a mistake in [mcp] stops the start.
+    let mcp = config.mcp()?;
     let (mail, postgres, blobs) = open_stores(&config).await?;
     let contacts = if config.contacts.enabled {
         Some(rp_contacts::Contacts::new(
@@ -900,6 +905,7 @@ async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<
         web.tls_cert_path = config.tls.as_ref().map(|tls| tls.cert.clone());
         web.contacts = contacts.clone();
         web.autoconfig = config.autoconfig();
+        web.mcp = mcp;
         if web.tls.is_none() && !web.allow_insecure_http {
             bail!("[http] needs a [tls] section (or allow_insecure_http for development)");
         }
@@ -913,6 +919,14 @@ async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<
             SESSION_CLEANUP_EVERY,
         ));
         tasks.spawn(rp_http::expire_uploads(mail.clone(), UPLOAD_CLEANUP_EVERY));
+        if let Some(mcp) = &web.mcp {
+            tracing::info!(public_url = %mcp.public_url, "mcp enabled");
+            tasks.spawn(rp_http::expire_oauth(
+                mail.clone(),
+                web.clone(),
+                OAUTH_CLEANUP_EVERY,
+            ));
+        }
         tasks.spawn(rp_http::serve(listener, mail.clone(), web));
     }
 

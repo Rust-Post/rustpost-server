@@ -50,6 +50,10 @@ pub struct Config {
     /// means on.
     #[serde(default)]
     pub autoconfig: AutoconfigConfig,
+    /// The MCP endpoint and its OAuth sign-in (docs/mcp.md). Absent means
+    /// off.
+    #[serde(default)]
+    pub mcp: McpConfig,
     /// `done = false` sends `rustpost serve` to the setup wizard
     /// (docs/setup.md); a file that loads has it true or absent.
     #[serde(default)]
@@ -123,6 +127,17 @@ impl Default for AutoconfigConfig {
             autodiscover_host: None,
         }
     }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// The origin users and assistants reach the server at. Absent:
+    /// `https://<hostname>`, with the port of the `[http]` listener when
+    /// that is not the scheme's own.
+    pub public_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -672,6 +687,45 @@ impl Config {
         Some(announced)
     }
 
+    /// What `[mcp]` asks of the web server, checked: `None` when off, an
+    /// error when it is on without the webmail that shows its consent page
+    /// or with a `public_url` that is not an origin (docs/mcp.md 3).
+    pub fn mcp(&self) -> anyhow::Result<Option<rp_http::Mcp>> {
+        if !self.mcp.enabled {
+            return Ok(None);
+        }
+        let Some(http) = &self.http else {
+            bail!("[mcp] enabled needs the [http] section: MCP is served by the web server");
+        };
+        if http.web_root.is_none() {
+            bail!("[mcp] enabled needs web_root in [http]: the approval page is the webmail's");
+        }
+        let public_url = match &self.mcp.public_url {
+            Some(url) => url.clone(),
+            None => {
+                // Without [tls] the server only starts with
+                // allow_insecure_http, and then it speaks plain HTTP.
+                let (scheme, default_port) = match self.tls {
+                    Some(_) => ("https", 443),
+                    None => ("http", 80),
+                };
+                let port = http
+                    .listen
+                    .rsplit_once(':')
+                    .and_then(|(_, port)| port.parse::<u16>().ok())
+                    .with_context(|| format!("[http] listen {:?} has no port", http.listen))?;
+                let host = self.hostname.trim().trim_end_matches('.');
+                match port == default_port {
+                    true => format!("{scheme}://{host}"),
+                    false => format!("{scheme}://{host}:{port}"),
+                }
+            }
+        };
+        let public_url = rp_http::parse_public_url(&public_url, http.allow_insecure_http)
+            .map_err(|why| anyhow::anyhow!("[mcp] public_url {public_url:?}: {why}"))?;
+        Ok(Some(rp_http::Mcp::new(&public_url)))
+    }
+
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
@@ -1085,6 +1139,72 @@ mod tests {
         assert_eq!(config.crypto.fetch_port, Some(8443));
         let text = format!("{without}[crypto]\nwkd = true\n");
         assert!(toml::from_str::<Config>(&text).is_err());
+    }
+
+    #[test]
+    fn mcp_section() {
+        for text in [SAMPLE, DOCKER] {
+            let config: Config = toml::from_str(text).unwrap();
+            assert!(!config.mcp.enabled, "off in the examples");
+            assert!(config.mcp().unwrap().is_none());
+        }
+        let without = SAMPLE.split("[mcp]").next().unwrap();
+        assert_ne!(without, SAMPLE, "the example shows the section");
+        let config: Config = toml::from_str(without).unwrap();
+        assert!(!config.mcp.enabled, "off when the section is absent");
+        let url = |text: &str| -> anyhow::Result<String> {
+            let config: Config = toml::from_str(text).unwrap();
+            Ok(config.mcp()?.expect("enabled").public_url)
+        };
+
+        // The default follows the hostname and the HTTPS listener.
+        let on = format!("{without}[mcp]\nenabled = true\n");
+        assert_eq!(url(&on).unwrap(), "https://mail.example.org");
+        let other_port = on.replace("listen = \"0.0.0.0:443\"", "listen = \"[::]:8443\"");
+        assert_ne!(other_port, on);
+        assert_eq!(url(&other_port).unwrap(), "https://mail.example.org:8443");
+        // Given, it is used as it is, in lowercase.
+        let given = format!("{on}public_url = \"https://Mail.Example.net:444\"\n");
+        assert_eq!(url(&given).unwrap(), "https://mail.example.net:444");
+
+        // Not an origin, or plain HTTP on a server that is not.
+        for bad in [
+            "https://mail.example.org/",
+            "https://mail.example.org/mcp",
+            "mail.example.org",
+            "http://mail.example.org",
+        ] {
+            let text = format!("{on}public_url = \"{bad}\"\n");
+            let error = url(&text).unwrap_err().to_string();
+            assert!(error.contains("public_url"), "{bad}: {error}");
+        }
+        // The consent page is the webmail's.
+        let no_webmail = on.replace("web_root = \"/usr/share/rustpost/webmail\"\n", "");
+        assert_ne!(no_webmail, on);
+        let error = url(&no_webmail).unwrap_err().to_string();
+        assert!(error.contains("web_root"), "{error}");
+        let no_http = format!(
+            "{}[mcp]\nenabled = true\n",
+            SAMPLE.split("[http]").next().unwrap()
+        );
+        let error = url(&no_http).unwrap_err().to_string();
+        assert!(error.contains("[http]"), "{error}");
+
+        // Development: plain HTTP on another port, when the server is.
+        let dev = on
+            .replace("[http]\n", "[http]\nallow_insecure_http = true\n")
+            .replace("listen = \"0.0.0.0:443\"", "listen = \"127.0.0.1:8080\"");
+        let tls = dev.find("[tls]").unwrap();
+        let after = dev[tls..].find("\n[").unwrap();
+        let dev = format!("{}{}", &dev[..tls], &dev[tls + after..]);
+        let config: Config = toml::from_str(&dev).unwrap();
+        assert!(config.tls.is_none());
+        assert_eq!(url(&dev).unwrap(), "http://mail.example.org:8080");
+        let given = format!("{dev}public_url = \"http://localhost:8080\"\n");
+        assert_eq!(url(&given).unwrap(), "http://localhost:8080");
+
+        let typo = format!("{without}[mcp]\nenabled = true\npublic = \"x\"\n");
+        assert!(toml::from_str::<Config>(&typo).is_err());
     }
 
     #[test]
