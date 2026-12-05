@@ -37,6 +37,8 @@ queue_worker = true
 # strips DNSSEC records. See deploy/rustpost.example.toml and docs/dane.md.
 dane = true
 dnssec = "auto"
+# MTA-STS for outgoing mail (docs/mta-sts.md).
+mta_sts = true
 
 [imap]
 listen = "[::]:1143"
