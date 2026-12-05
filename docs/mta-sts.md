@@ -98,8 +98,11 @@ The refresh in the second half of a policy's life (RFC 8461, section
 10.2) does not depend on the record: someone who blocks DNS for a moment
 when a policy runs out would otherwise get opportunistic TLS back. A
 policy that does run out is asked for again at once, whatever the five
-minutes say, and so is one whose refresh came due and has not failed
-yet, so a policy shorter than five minutes is refreshed in time too.
+minutes say, and so is one whose refresh came due and has not been
+tried yet, so a policy shorter than five minutes is refreshed in time
+too. Both wait, though, while a fetch failed less than five minutes ago:
+a policy whose refresh failed then lapses until that time is over, even
+if its host is back sooner.
 
 When the file is fetched:
 
@@ -114,12 +117,10 @@ record, breaking DNS or blocking the policy host does not bring back
 plaintext. A domain that wants to stop publishes a policy with
 `mode: none` first.
 
-A failed fetch is not repeated for five minutes, not even when the held
-policy runs out in the meantime (RFC 8461, section 3.3). The one
-exception is the refresh halfway through a held policy's life, which is
-tried once even if a fetch failed less than five minutes before. A domain
-with a record and a broken policy host costs one request per interval,
-not one per message.
+A failed fetch is not repeated for five minutes, neither for the refresh
+halfway through a held policy's life nor when the policy runs out in the
+meantime (RFC 8461, section 3.3). A domain with a record and a broken
+policy host costs one request per interval, not one per message.
 
 Deliveries to one domain can ask at the same time. Only one of them goes
 to the network; the others use the live policy if there is one, and

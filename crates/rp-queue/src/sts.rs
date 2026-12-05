@@ -241,12 +241,19 @@ impl Entry {
     /// it is still to be tried. A policy shorter than the recheck interval
     /// would otherwise never be refreshed before it ran out. One so short
     /// that its halfway point is when it arrived (max_age 0 or 1) is not
-    /// refreshed: it would be fetched for every message.
+    /// refreshed: it would be fetched for every message. After a failed
+    /// fetch, not before the interval is over (section 3.3).
     fn refresh_untried(&self, now: i64) -> bool {
         let last_fetch = self
             .failed_at
             .map_or(self.fetched_at, |failed| failed.max(self.fetched_at));
-        self.refresh_due(now) && self.refresh_at() > last_fetch
+        self.refresh_due(now) && self.refresh_at() > last_fetch && self.may_fetch_again(now)
+    }
+
+    /// No fetch failed in the last interval.
+    fn may_fetch_again(&self, now: i64) -> bool {
+        self.failed_at
+            .is_none_or(|failed| now.saturating_sub(failed) >= RECHECK_AFTER)
     }
 
     /// The policy ran out after the record was last looked at, and no
@@ -256,9 +263,7 @@ impl Entry {
         self.policy.is_some()
             && self.expires_at <= now
             && self.expires_at > self.checked_at
-            && self
-                .failed_at
-                .is_none_or(|failed| now.saturating_sub(failed) >= RECHECK_AFTER)
+            && self.may_fetch_again(now)
     }
 }
 
@@ -982,6 +987,27 @@ mod tests {
         // Not kept, and not fetched again for every message.
         assert!(world.at(&sts, "example.com", 1).await.is_none());
         assert_eq!(world.counts(), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn the_refresh_halfway_waits_for_the_interval_after_a_failed_fetch() {
+        let (world, sts) = world();
+        world.set_txt(Some("v=STSv1; id=1"));
+        world.set_file(Ok(
+            "version: STSv1\nmode: enforce\nmx: a.test\nmax_age: 1000\n",
+        ));
+        world.at(&sts, "example.com", 0).await.unwrap();
+        // A new id whose file cannot be fetched, just before halfway.
+        world.set_txt(Some("v=STSv1; id=2"));
+        world.set_file(Err("connection refused"));
+        world.at(&sts, "example.com", 499).await.unwrap();
+        assert_eq!(world.counts(), (2, 2));
+        // Halfway, a second later: not fetched again yet.
+        world.at(&sts, "example.com", 500).await.unwrap();
+        world.at(&sts, "example.com", 798).await.unwrap();
+        assert_eq!(world.counts(), (2, 2));
+        world.at(&sts, "example.com", 799).await.unwrap();
+        assert_eq!(world.counts(), (3, 3));
     }
 
     #[tokio::test]
