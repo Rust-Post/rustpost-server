@@ -3,22 +3,43 @@
 //! nothing about HTTP, OAuth or tokens: `rp-http` authenticates the request
 //! and hands it over with the [`Caller`] it found.
 
+mod mail;
+mod protocol;
 pub mod schema;
+pub mod tool;
+
+pub use protocol::{
+    HANDSHAKE_VERSIONS, HEADER_MISMATCH, INSTRUCTIONS, INSUFFICIENT_SCOPE, INTERNAL_ERROR,
+    INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, MODERN_VERSION, PARSE_ERROR,
+    UNSUPPORTED_PROTOCOL_VERSION, supported_versions,
+};
 
 use rp_mail::{Account, Mail};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 /// One OAuth scope of the MCP resource.
 pub struct ScopeInfo {
     pub name: &'static str,
+    /// What granting it allows, in words for the consent page.
+    pub description: &'static str,
 }
 
 /// The scope catalogue (docs/mcp.md 5.3). The authorization server reads it
-/// for its metadata, for validation and for the default.
+/// for its metadata, for validation and for the default. Scopes do not
+/// imply each other.
 pub const SCOPES: &[ScopeInfo] = &[
-    ScopeInfo { name: "mail:read" },
-    ScopeInfo { name: "mail:write" },
-    ScopeInfo { name: "mail:send" },
+    ScopeInfo {
+        name: "mail:read",
+        description: "List mailboxes; search and read messages",
+    },
+    ScopeInfo {
+        name: "mail:write",
+        description: "Mark, flag and move messages; save drafts",
+    },
+    ScopeInfo {
+        name: "mail:send",
+        description: "Send mail as the user",
+    },
 ];
 
 /// What an authorization request without `scope` asks for.
@@ -56,21 +77,16 @@ pub struct Reply {
     pub insufficient_scope: Option<Vec<&'static str>>,
 }
 
-/// Answers one MCP request body.
+/// Answers one MCP request body: one JSON-RPC request or notification of
+/// either protocol era (docs/mcp.md 5.2). It never fails: whatever is wrong
+/// with the request becomes the JSON-RPC error and HTTP status of the
+/// [`Reply`].
 pub async fn handle(
-    _mail: &Mail,
-    _domains: rp_jmap::Domains<'_>,
-    _caller: &Caller<'_>,
-    _headers: &Headers<'_>,
-    _body: &[u8],
+    mail: &Mail,
+    domains: rp_jmap::Domains<'_>,
+    caller: &Caller<'_>,
+    headers: &Headers<'_>,
+    body: &[u8],
 ) -> Reply {
-    Reply {
-        status: 501,
-        body: Some(json!({
-            "jsonrpc": "2.0",
-            "id": null,
-            "error": { "code": -32601, "message": "Not implemented" },
-        })),
-        insufficient_scope: None,
-    }
+    protocol::handle(mail, domains, caller, headers, body).await
 }
