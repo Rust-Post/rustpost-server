@@ -16,6 +16,7 @@ use crate::dns::Resolve;
 use crate::tls::{TlsPolicy, TlsPolicySource};
 use async_trait::async_trait;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -189,6 +190,9 @@ struct Entry {
     /// The policy and the id it was fetched under, usable until
     /// `expires_at`. `None`: the domain had no policy when last asked.
     policy: Option<(String, Arc<Policy>)>,
+    /// The order of the fetch the policy came from: a fetch issued later
+    /// has a larger number. 0 without a policy.
+    seq: u64,
     /// When the policy file was fetched.
     fetched_at: i64,
     expires_at: i64,
@@ -211,6 +215,22 @@ impl Entry {
         let life = self.expires_at.saturating_sub(self.fetched_at);
         now.saturating_sub(self.fetched_at) >= life / 2
     }
+
+    /// A policy ran out after the record was last looked at, so nobody
+    /// has tried to renew it yet.
+    fn ran_out_since_checked(&self, now: i64) -> bool {
+        self.policy.is_some() && self.expires_at <= now && self.expires_at > self.checked_at
+    }
+}
+
+/// What one lookup ends with.
+enum Found {
+    /// A policy file was fetched and parsed: it replaces what was held,
+    /// even one that is over at once (`max_age: 0`).
+    Fetched(Entry),
+    /// Nothing new: no record, the same id, or a failed fetch. What was
+    /// held, if anything, stays.
+    Kept(Entry),
 }
 
 /// The MTA-STS policies of destination domains, learned on demand and kept
@@ -221,6 +241,8 @@ pub struct MtaSts {
     resolver: Arc<dyn Resolve>,
     fetch: Arc<dyn PolicyFetch>,
     cache: Mutex<HashMap<String, Entry>>,
+    /// The last fetch sequence number given out.
+    issued: AtomicU64,
 }
 
 impl MtaSts {
@@ -229,6 +251,7 @@ impl MtaSts {
             resolver,
             fetch,
             cache: Mutex::new(HashMap::new()),
+            issued: AtomicU64::new(0),
         }
     }
 
@@ -237,25 +260,28 @@ impl MtaSts {
     }
 
     /// Records what a lookup found and returns the policy now in force.
-    /// Lookups for one domain can overlap: one that found nothing, or
-    /// that carries an older policy, never displaces a live policy
-    /// another one stored meanwhile.
-    fn store(&self, domain: &str, entry: Entry, now: i64) -> Option<Arc<Policy>> {
-        let ours = entry.live(now).map(|(_, policy)| policy.clone());
+    /// Lookups for one domain can overlap, so the cache is checked again
+    /// here: a policy from a fetch issued later always wins, and a lookup
+    /// that fetched nothing never displaces a live policy another one
+    /// stored meanwhile.
+    fn store(&self, domain: &str, found: Found, now: i64) -> Option<Arc<Policy>> {
+        let (entry, fetched) = match found {
+            Found::Fetched(entry) => (entry, true),
+            Found::Kept(entry) => (entry, false),
+        };
         let Ok(mut cache) = self.cache.lock() else {
-            return ours;
+            return entry.live(now).map(|(_, policy)| policy.clone());
         };
         if let Some(current) = cache.get_mut(domain)
-            && let Some((_, policy)) = current.live(now)
-            && (ours.is_none() || entry.fetched_at < current.fetched_at)
+            && (current.seq > entry.seq || (!fetched && current.live(now).is_some()))
         {
-            let policy = policy.clone();
             current.checked_at = current.checked_at.max(entry.checked_at);
-            return Some(policy);
+            return current.live(now).map(|(_, policy)| policy.clone());
         }
         if cache.len() >= PRUNE_AT {
             cache.retain(|_, e| e.live(now).is_some());
         }
+        let ours = entry.live(now).map(|(_, policy)| policy.clone());
         cache.insert(domain.to_owned(), entry);
         ours
     }
@@ -269,13 +295,14 @@ impl MtaSts {
         if let Some(entry) = &known
             && now.saturating_sub(entry.checked_at) < RECHECK_AFTER
         {
-            match (&entry.policy, entry.live(now)) {
-                (_, Some((_, policy))) => return Some(policy.clone()),
-                // Nothing was found a moment ago: not asked again yet.
-                (None, None) => return None,
-                // A policy that just ran out is renewed now, not after
-                // the interval: until then the domain would be unprotected.
-                (Some(_), None) => {}
+            if let Some((_, policy)) = entry.live(now) {
+                return Some(policy.clone());
+            }
+            // A policy that ran out since the last look is renewed now,
+            // not after the interval: until then the domain would be
+            // unprotected. Anything else was looked at a moment ago.
+            if !entry.ran_out_since_checked(now) {
+                return None;
             }
         }
         // A policy that has not expired stays in force whatever DNS says
@@ -283,11 +310,14 @@ impl MtaSts {
         let live = known.as_ref().filter(|entry| entry.live(now).is_some());
         let held = live.and_then(|entry| entry.policy.clone());
         let refresh_due = live.is_some_and(|entry| entry.refresh_due(now));
-        let keep = || Entry {
-            policy: held.clone(),
-            fetched_at: live.map_or(0, |entry| entry.fetched_at),
-            expires_at: live.map_or(0, |entry| entry.expires_at),
-            checked_at: now,
+        let keep = || {
+            Found::Kept(Entry {
+                policy: held.clone(),
+                seq: live.map_or(0, |entry| entry.seq),
+                fetched_at: live.map_or(0, |entry| entry.fetched_at),
+                expires_at: live.map_or(0, |entry| entry.expires_at),
+                checked_at: now,
+            })
         };
         let announced = match self.resolver.txt(&format!("_mta-sts.{domain}")).await {
             Ok(records) => record_id(&records),
@@ -306,33 +336,39 @@ impl MtaSts {
             (None, Some(held)) if refresh_due => Some(held.to_owned()),
             (None, _) => None,
         };
-        let entry = match fetch_as {
+        let found = match fetch_as {
             None => keep(),
-            Some(id) => match self.fetch.fetch(&domain).await {
-                Ok(text) => match parse_policy(&text) {
-                    Ok(policy) => {
-                        tracing::info!(%domain, %id, mode = ?policy.mode,
-                            max_age = policy.max_age, "MTA-STS policy fetched");
-                        let max_age = i64::try_from(policy.max_age).unwrap_or(i64::MAX);
-                        Entry {
-                            policy: Some((id, Arc::new(policy))),
-                            fetched_at: now,
-                            expires_at: now.saturating_add(max_age),
-                            checked_at: now,
+            Some(id) => {
+                // Numbered as it is issued: of two overlapping fetches,
+                // the later one saw the domain as it is now.
+                let seq = self.issued.fetch_add(1, Ordering::Relaxed) + 1;
+                match self.fetch.fetch(&domain).await {
+                    Ok(text) => match parse_policy(&text) {
+                        Ok(policy) => {
+                            tracing::info!(%domain, %id, mode = ?policy.mode,
+                                max_age = policy.max_age, "MTA-STS policy fetched");
+                            let max_age = i64::try_from(policy.max_age).unwrap_or(i64::MAX);
+                            Found::Fetched(Entry {
+                                policy: Some((id, Arc::new(policy))),
+                                seq,
+                                fetched_at: now,
+                                expires_at: now.saturating_add(max_age),
+                                checked_at: now,
+                            })
                         }
-                    }
+                        Err(error) => {
+                            tracing::warn!(%domain, %error, "MTA-STS policy is not valid");
+                            keep()
+                        }
+                    },
                     Err(error) => {
-                        tracing::warn!(%domain, %error, "MTA-STS policy is not valid");
+                        tracing::warn!(%domain, %error, "MTA-STS policy could not be fetched");
                         keep()
                     }
-                },
-                Err(error) => {
-                    tracing::warn!(%domain, %error, "MTA-STS policy could not be fetched");
-                    keep()
                 }
-            },
+            }
         };
-        self.store(&domain, entry, now)
+        self.store(&domain, found, now)
     }
 }
 
@@ -355,7 +391,7 @@ mod tests {
     use super::*;
     use crate::dns::MxAnswer;
     use std::net::IpAddr;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
 
     #[test]
     fn mx_patterns_match_one_label() {
@@ -621,38 +657,67 @@ mod tests {
         assert!(sts.policy_at("example.com", 3600).await.is_none());
     }
 
+    fn entry(file: &str, seq: u64, fetched_at: i64) -> Entry {
+        let policy = Arc::new(parse_policy(file).unwrap());
+        let max_age = i64::try_from(policy.max_age).unwrap();
+        Entry {
+            policy: Some((seq.to_string(), policy)),
+            seq,
+            fetched_at,
+            expires_at: fetched_at + max_age,
+            checked_at: fetched_at,
+        }
+    }
+
     #[tokio::test]
-    async fn an_overlapping_lookup_that_found_nothing_keeps_the_stored_policy() {
+    async fn overlapping_lookups_keep_the_latest_fetch() {
         let (_world, sts) = world();
-        let policy = Arc::new(parse_policy(ENFORCE).unwrap());
-        let found = Entry {
-            policy: Some(("1".into(), policy)),
-            fetched_at: 10,
-            expires_at: 3610,
-            checked_at: 10,
-        };
         let nothing = Entry {
             policy: None,
+            seq: 0,
             fetched_at: 0,
             expires_at: 0,
             checked_at: 11,
         };
-        assert!(sts.store("example.com", found.clone(), 10).is_some());
-        // The slower lookup lost the race: it gets the policy too.
-        assert!(sts.store("example.com", nothing.clone(), 11).is_some());
+        let stored = sts.store("example.com", Found::Fetched(entry(ENFORCE, 2, 10)), 10);
+        assert!(stored.is_some());
+        // A slower lookup that found nothing gets the stored policy.
+        let kept = sts.store("example.com", Found::Kept(nothing.clone()), 11);
+        assert_eq!(kept.unwrap().mode, Mode::Enforce);
         assert!(sts.policy_at("example.com", 12).await.is_some());
-        // An older policy does not displace a newer one either.
-        let older = Entry {
-            policy: Some(("0".into(), Arc::new(parse_policy(TESTING).unwrap()))),
-            fetched_at: 5,
-            ..found.clone()
-        };
-        assert_eq!(
-            sts.store("example.com", older, 12).unwrap().mode,
-            Mode::Enforce
-        );
+        // A fetch issued earlier does not displace it, whenever its lookup
+        // started.
+        let earlier = sts.store("example.com", Found::Fetched(entry(TESTING, 1, 12)), 12);
+        assert_eq!(earlier.unwrap().mode, Mode::Enforce);
+        // A fetch issued later does, though its lookup started first.
+        let later = sts.store("example.com", Found::Fetched(entry(TESTING, 3, 5)), 12);
+        assert_eq!(later.unwrap().mode, Mode::Testing);
         // Once it is over, nothing is what there is.
-        assert!(sts.store("example.com", nothing, 3610).is_none());
+        assert!(
+            sts.store("example.com", Found::Kept(nothing), 3605)
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_policy_over_at_once_still_replaces_the_held_one() {
+        let (world, sts) = world();
+        world.set_txt(Some("v=STSv1; id=1"));
+        world.set_file(Ok(ENFORCE));
+        sts.policy_at("example.com", 0).await.unwrap();
+        // The domain withdraws with a policy that lasts no time at all.
+        world.set_txt(Some("v=STSv1; id=2"));
+        world.set_file(Ok("version: STSv1\nmode: none\nmax_age: 0\n"));
+        assert!(sts.policy_at("example.com", RECHECK_AFTER).await.is_none());
+        assert_eq!(world.counts(), (2, 2));
+        // The old enforce policy does not come back, and the domain is not
+        // fetched again for every message.
+        assert!(
+            sts.policy_at("example.com", RECHECK_AFTER + 10)
+                .await
+                .is_none()
+        );
+        assert_eq!(world.counts(), (2, 2));
     }
 
     #[tokio::test]

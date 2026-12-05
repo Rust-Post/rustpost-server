@@ -114,9 +114,12 @@ A failed fetch is not repeated for five minutes, so a domain with a
 record and a broken policy host costs one request per interval, not one
 per message.
 
-Deliveries to one domain can ask at the same time. A lookup that found
-nothing, or an older policy, never displaces a live policy another one
-stored meanwhile, and gets that policy for its own message.
+Deliveries to one domain can ask at the same time. Of two policies
+fetched at once, the one whose request went out later is kept, whichever
+lookup started first. A lookup that fetched nothing never displaces a
+live policy another one stored meanwhile, and gets that policy for its
+own message. A fetched policy replaces the held one even when it is over
+at once (`max_age: 0`).
 
 **Limits.**
 
@@ -157,9 +160,12 @@ the message it waits for the next attempt (`4.7.5`, or `4.7.10` without
 STARTTLS) and bounces after the usual five days. While an enforced policy
 is held, mail is never sent in plaintext, and never to a host the policy
 does not name unless DANE covers that host (the first row of the table).
-Each attempt asks for the policy again, so a corrected policy is picked up
-by the first attempt made five minutes or more after the last look at the
-record; the retry schedule decides when that attempt is.
+Each attempt asks for the policy again. A corrected policy is picked up
+promptly only when the domain also changes the id in its record: then the
+first attempt made five minutes or more after the last look at the record
+fetches it, if the fetch succeeds, and the retry schedule decides when
+that attempt is. A file changed under the same id is only fetched by the
+refresh in the second half of the held policy's life (section 3).
 
 Under `testing`, the log says what enforcing would have refused
 (`MTA-STS (testing)`, at `info`): an MX host the policy does not name, or
