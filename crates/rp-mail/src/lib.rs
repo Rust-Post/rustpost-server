@@ -8,6 +8,7 @@ mod compose;
 mod dkim;
 pub mod keyword;
 mod limit;
+pub mod oauth;
 mod organize;
 mod queue;
 pub mod sieve;

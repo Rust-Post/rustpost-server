@@ -1,0 +1,1210 @@
+//! The OAuth 2.1 authorization server behind the MCP endpoint
+//! (docs/mcp.md 4): clients, authorization requests, grants, codes and
+//! tokens. `rp-http` owns the endpoints and their wire formats; everything
+//! that decides who may do what is here, so that it is decided once.
+//!
+//! The rules that are plain functions of their input (redirect URIs, client
+//! id URLs, scopes, PKCE, client documents) are free functions, tested
+//! without a database. What must hold under concurrency is the store's
+//! (`rp_store::OauthStore`).
+//!
+//! No credential passes through this module. A grant is made for the
+//! account of a web session, and only while that session exists.
+
+use crate::{Account, Mail, MailError, token_hash};
+use async_trait::async_trait;
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use rp_store::{
+    NewOauthGrant, NewOauthToken, OAUTH_CLIENT_METADATA, OAUTH_CLIENT_REGISTERED,
+    OAUTH_TOKEN_ACCESS, OAUTH_TOKEN_REFRESH, OauthRedeemed, OauthRotated, RedeemOauthCode,
+    RotateOauthToken, StoreError,
+};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+pub use rp_store::{OauthClient, OauthGrant};
+
+/// Lifetimes, in seconds (docs/mcp.md 4.4 and 4.5).
+pub const ACCESS_TOKEN_TTL: i64 = 3_600;
+pub const REFRESH_TOKEN_TTL: i64 = 30 * 86_400;
+pub const CODE_TTL: i64 = 60;
+/// A refresh token used again this soon after its rotation is a retry.
+pub const REFRESH_GRACE: i64 = 60;
+/// How long a fetched client document is reused.
+pub const CLIENT_DOCUMENT_TTL: i64 = 3_600;
+/// A client without grants goes this long after it was created, if it never
+/// had one, or this long after its last use.
+pub const UNUSED_CLIENT_TTL: i64 = 86_400;
+pub const IDLE_CLIENT_TTL: i64 = 30 * 86_400;
+/// A grant's use is written at most this often.
+const TOUCH_SECS: i64 = 60;
+
+/// Limits of 4.2 and 4.3.
+pub const MAX_CLIENT_DOCUMENT: usize = 64 * 1024;
+pub const MAX_REDIRECT_URIS: usize = 10;
+pub const MAX_URI: usize = 2_000;
+pub const MAX_NAME: usize = 200;
+pub const MAX_STATE: usize = 2_000;
+
+/// What the fetch of a client document calls itself.
+pub const CLIENT_DOCUMENT_USER_AGENT: &str = "RustPost-OAuth/1";
+
+/// Prefixes that make a leaked token recognisable.
+pub const ACCESS_TOKEN_PREFIX: &str = "rpat_";
+pub const REFRESH_TOKEN_PREFIX: &str = "rprt_";
+
+pub const AUTH_NONE: &str = "none";
+pub const AUTH_SECRET_POST: &str = "client_secret_post";
+pub const AUTH_SECRET_BASIC: &str = "client_secret_basic";
+
+/// Length of 32 random bytes in base64url: codes, secrets and the random
+/// part of tokens.
+const SECRET_LEN: usize = 43;
+
+/// The authorization server's identity: what it is called, what it
+/// protects and which scopes exist. `rp-http` builds it from `[mcp]` and
+/// from the scope catalogue of `rp-mcp`.
+#[derive(Clone)]
+pub struct AuthServer {
+    /// The issuer: the public origin, without a trailing slash.
+    pub issuer: String,
+    /// The one resource tokens are for.
+    pub resource: String,
+    pub scopes: Vec<String>,
+    /// What a request without `scope` asks for.
+    pub default_scope: String,
+    clock: Option<Arc<dyn Fn() -> i64 + Send + Sync>>,
+}
+
+impl AuthServer {
+    /// For the origin `issuer`, protecting `<issuer>/mcp`.
+    pub fn new(issuer: &str, scopes: &[&str], default_scope: &str) -> Self {
+        Self {
+            issuer: issuer.to_owned(),
+            resource: format!("{issuer}/mcp"),
+            scopes: scopes.iter().map(|scope| (*scope).to_owned()).collect(),
+            default_scope: default_scope.to_owned(),
+            clock: None,
+        }
+    }
+
+    /// Tests only: the time, in Unix seconds, instead of the system's.
+    pub fn with_clock(mut self, clock: Arc<dyn Fn() -> i64 + Send + Sync>) -> Self {
+        self.clock = Some(clock);
+        self
+    }
+
+    fn now(&self) -> i64 {
+        self.clock
+            .as_ref()
+            .map_or_else(crate::unix_now, |clock| clock())
+    }
+}
+
+/// Fetches Client ID Metadata Documents. `rp-http` implements it with the
+/// SSRF-safe fetcher; tests answer from memory.
+#[async_trait]
+pub trait ClientDocuments: Send + Sync + 'static {
+    /// The body of the document at `url`, at most [`MAX_CLIENT_DOCUMENT`]
+    /// bytes, or why there is none.
+    async fn fetch(&self, url: &str) -> std::result::Result<Vec<u8>, DocumentError>;
+}
+
+/// Why a client document was not fetched.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DocumentError {
+    /// The account made the server fetch too often; nothing was sent.
+    RateLimited,
+    Failed(String),
+}
+
+/// The parameters of an authorization request, as the consent page got
+/// them in its URL.
+pub type Params = BTreeMap<String, String>;
+
+/// A valid authorization request, for the consent page to show.
+#[derive(Clone, Debug)]
+pub struct Consent {
+    pub client: OauthClient,
+    /// As the request gave it: where the answer goes.
+    pub redirect_uri: String,
+    /// The requested scopes, each once, in the order asked.
+    pub scopes: Vec<String>,
+    pub resource: String,
+    state: Option<String>,
+    code_challenge: String,
+}
+
+#[derive(Clone, Debug)]
+pub enum Checked {
+    Consent(Box<Consent>),
+    /// The request is invalid in a way its client must hear about: the
+    /// error redirect to its verified redirect URI.
+    Redirect(String),
+}
+
+#[derive(Debug)]
+pub enum AuthorizeError {
+    /// `client_id` is missing or names no client.
+    InvalidClient,
+    /// `redirect_uri` is missing or not one of the client's.
+    InvalidRedirectUri,
+    /// The client's metadata document could not be fetched.
+    ClientUnreachable,
+    /// The account made the server fetch client documents too often.
+    RateLimited,
+    /// The approved scopes are empty or were not requested.
+    InvalidScopes,
+    /// The approving session ended, or its account was disabled.
+    SignedOut,
+    Failed(MailError),
+}
+
+impl From<MailError> for AuthorizeError {
+    fn from(error: MailError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl From<StoreError> for AuthorizeError {
+    fn from(error: StoreError) -> Self {
+        Self::Failed(error.into())
+    }
+}
+
+/// What the user decided on the consent page.
+#[derive(Clone, Debug)]
+pub enum Decision {
+    Deny,
+    /// With the scopes left ticked.
+    Approve(Vec<String>),
+}
+
+/// How a token request authenticated its client.
+#[derive(Clone, Copy)]
+pub enum ClientAuth<'a> {
+    /// Only `client_id`.
+    None,
+    /// `client_secret` in the form.
+    Post(&'a str),
+    /// `Authorization: Basic`.
+    Basic(&'a str),
+}
+
+/// A token response. No `Debug`: it holds live tokens.
+pub struct Tokens {
+    pub access_token: String,
+    pub refresh_token: String,
+    pub expires_in: i64,
+    /// The access token's scope.
+    pub scope: String,
+}
+
+#[derive(Debug)]
+pub enum TokenError {
+    InvalidGrant,
+    InvalidScope,
+    InvalidTarget,
+    Failed(MailError),
+}
+
+impl From<MailError> for TokenError {
+    fn from(error: MailError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl From<StoreError> for TokenError {
+    fn from(error: StoreError) -> Self {
+        Self::Failed(error.into())
+    }
+}
+
+/// Whom an access token stands for.
+#[derive(Clone, Debug)]
+pub struct Access {
+    pub account: Account,
+    pub client_id: String,
+    pub client_name: String,
+    pub grant_id: String,
+    /// The access token's scopes.
+    pub scopes: Vec<String>,
+}
+
+/// A client registered through RFC 7591.
+pub struct Registered {
+    pub client: OauthClient,
+    /// Shown once; only its hash is stored.
+    pub secret: Option<String>,
+    /// The `scope` the registration named, validated and not stored.
+    pub scope: Option<String>,
+}
+
+#[derive(Debug)]
+pub enum RegisterError {
+    /// RFC 7591 `invalid_redirect_uri`.
+    InvalidRedirectUri(&'static str),
+    /// RFC 7591 `invalid_client_metadata`.
+    InvalidMetadata(&'static str),
+    Failed(MailError),
+}
+
+// ---------------------------------------------------------------------
+// Pure rules.
+
+/// Printable ASCII without the characters that are never literal in a URI.
+/// Everything this module stores or redirects to passes this, so nothing
+/// here can carry a control character, a space or a quote into a header,
+/// a log line or a page.
+fn uri_chars(uri: &str) -> bool {
+    !uri.is_empty()
+        && uri.len() <= MAX_URI
+        && uri
+            .bytes()
+            .all(|b| (0x21..=0x7e).contains(&b) && !b"\"<>\\^`{|}".contains(&b))
+}
+
+/// `scheme`, then the authority if the URI has `//`, then the rest.
+fn split_uri(uri: &str) -> Option<(&str, Option<&str>, &str)> {
+    let (scheme, rest) = uri.split_once(':')?;
+    let mut chars = scheme.bytes();
+    let lower_alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    if !chars.next().is_some_and(|b| b.is_ascii_lowercase())
+        || !chars.all(|b| lower_alnum(b) || b"+-.".contains(&b))
+    {
+        return None;
+    }
+    match rest.strip_prefix("//") {
+        Some(rest) => {
+            let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+            Some((scheme, Some(&rest[..end]), &rest[end..]))
+        }
+        None => Some((scheme, None, rest)),
+    }
+}
+
+/// The host of an authority without user info, if host and port are well
+/// formed: a name or IPv4 address, or a bracketed IPv6 address.
+fn authority_host(authority: &str) -> Option<&str> {
+    let (host, port) = match authority.strip_prefix('[') {
+        Some(rest) => {
+            let (inner, after) = rest.split_once(']')?;
+            if inner.is_empty() || !inner.bytes().all(|b| b.is_ascii_hexdigit() || b == b':') {
+                return None;
+            }
+            (&authority[..inner.len() + 2], after)
+        }
+        None => {
+            let end = authority.find(':').unwrap_or(authority.len());
+            let host = &authority[..end];
+            if host.is_empty()
+                || !host
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-.".contains(&b))
+            {
+                return None;
+            }
+            (host, &authority[end..])
+        }
+    };
+    let port_ok = match port.strip_prefix(':') {
+        None => port.is_empty(),
+        Some(digits) => {
+            !digits.is_empty() && digits.len() <= 5 && digits.bytes().all(|b| b.is_ascii_digit())
+        }
+    };
+    port_ok.then_some(host)
+}
+
+/// The kinds of redirect URI a client may have (docs/mcp.md 4.2).
+#[derive(Debug, PartialEq, Eq)]
+enum Redirect<'a> {
+    /// `https`, any host.
+    Https { authority: &'a str },
+    /// `http` on this computer; `rest` is everything after the port.
+    Loopback {
+        host: &'a str,
+        authority: &'a str,
+        rest: &'a str,
+    },
+    /// A private-use scheme (RFC 8252 7.1): an app on this computer.
+    Private { scheme: &'a str },
+}
+
+fn redirect(uri: &str) -> Option<Redirect<'_>> {
+    if !uri_chars(uri) || uri.contains('#') {
+        return None;
+    }
+    let (scheme, authority, rest) = split_uri(uri)?;
+    match scheme {
+        "https" => {
+            let authority = authority?;
+            authority_host(authority).map(|_| Redirect::Https { authority })
+        }
+        "http" => {
+            let authority = authority?;
+            let host = authority_host(authority)?;
+            ["localhost", "127.0.0.1", "[::1]"]
+                .contains(&host)
+                .then_some(Redirect::Loopback {
+                    host,
+                    authority,
+                    rest,
+                })
+        }
+        // The dot keeps every scheme a browser acts on (javascript, data,
+        // file, ...) out.
+        _ if scheme.contains('.') => Some(Redirect::Private { scheme }),
+        _ => None,
+    }
+}
+
+/// Whether a client may register `uri` as a redirect URI.
+pub fn valid_redirect_uri(uri: &str) -> bool {
+    redirect(uri).is_some()
+}
+
+/// Whether the `redirect_uri` of a request is the registered one: the same
+/// string, or for `http` on loopback the same but for the port (RFC 8252
+/// 7.3: a native app listens on whatever port it got).
+pub fn redirect_matches(registered: &str, presented: &str) -> bool {
+    if registered == presented {
+        return true;
+    }
+    match (redirect(registered), redirect(presented)) {
+        (
+            Some(Redirect::Loopback {
+                host: a, rest: x, ..
+            }),
+            Some(Redirect::Loopback {
+                host: b, rest: y, ..
+            }),
+        ) => a == b && x == y,
+        _ => false,
+    }
+}
+
+/// What the consent page shows of a redirect URI: where the answer goes
+/// (the host, with its port unless that is the scheme's own, or a
+/// private-use scheme with its colon), and whether that is a program on
+/// the user's own computer, which could be any program.
+pub fn redirect_target(uri: &str) -> (String, bool) {
+    let without =
+        |authority: &str, port: &str| authority.strip_suffix(port).unwrap_or(authority).to_owned();
+    match redirect(uri) {
+        Some(Redirect::Https { authority }) => (without(authority, ":443"), false),
+        Some(Redirect::Loopback { authority, .. }) => (without(authority, ":80"), true),
+        Some(Redirect::Private { scheme }) => (format!("{scheme}:"), true),
+        None => (String::new(), false),
+    }
+}
+
+/// Whether `id` may be the URL of a Client ID Metadata Document: `https`,
+/// a path, and no user info, query, fragment or dot segments.
+pub fn valid_client_id_url(id: &str) -> bool {
+    if !uri_chars(id) {
+        return false;
+    }
+    let Some(("https", Some(authority), path)) = split_uri(id) else {
+        return false;
+    };
+    if authority_host(authority).is_none() || path.len() < 2 || path.contains(['?', '#']) {
+        return false;
+    }
+    let dots = path.to_ascii_lowercase().replace("%2e", ".");
+    !dots.split('/').any(|segment| matches!(segment, "." | ".."))
+}
+
+/// An absolute `https` URL without user info, fit to be shown as a link
+/// (`client_uri`).
+fn valid_https_url(url: &str) -> bool {
+    uri_chars(url)
+        && matches!(split_uri(url), Some(("https", Some(authority), _))
+            if authority_host(authority).is_some())
+}
+
+/// The scopes a request names: each a known scope, each once, in the order
+/// given. Absent means the default scope. `None` if any is unknown or the
+/// list is empty.
+pub fn parse_scopes(server: &AuthServer, scope: Option<&str>) -> Option<Vec<String>> {
+    let Some(scope) = scope else {
+        return Some(vec![server.default_scope.clone()]);
+    };
+    let mut scopes: Vec<String> = Vec::new();
+    for name in scope.split(' ') {
+        if !server.scopes.iter().any(|known| known == name) {
+            return None;
+        }
+        if !scopes.iter().any(|seen| seen == name) {
+            scopes.push(name.to_owned());
+        }
+    }
+    Some(scopes)
+}
+
+/// The shape of a PKCE verifier or challenge (RFC 7636 4.1 and 4.2).
+pub fn valid_pkce_value(value: &str) -> bool {
+    (43..=128).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
+}
+
+/// The `S256` challenge of a verifier; `None` for a malformed verifier,
+/// which therefore matches no challenge.
+pub fn pkce_challenge(verifier: &str) -> Option<String> {
+    valid_pkce_value(verifier).then(|| URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes())))
+}
+
+/// Compares without telling, by timing, where two strings differ. Used on
+/// hashes of secrets, so the lengths are equal and public.
+fn same(a: &str, b: &str) -> bool {
+    a.len() == b.len()
+        && a.bytes()
+            .zip(b.bytes())
+            .fold(0u8, |diff, (x, y)| diff | (x ^ y))
+            == 0
+}
+
+/// Whether the request authenticated as `client` with the method the
+/// client registered. A public client sends no secret, and one that does
+/// is refused: whoever sends it is confused about which client it is.
+pub fn client_authenticates(client: &OauthClient, auth: ClientAuth<'_>) -> bool {
+    let secret = match (client.auth_method.as_str(), auth) {
+        (AUTH_NONE, ClientAuth::None) => return client.secret_hash.is_none(),
+        (AUTH_SECRET_POST, ClientAuth::Post(secret)) => secret,
+        (AUTH_SECRET_BASIC, ClientAuth::Basic(secret)) => secret,
+        _ => return false,
+    };
+    client
+        .secret_hash
+        .as_deref()
+        .is_some_and(|stored| same(stored, &token_hash(secret)))
+}
+
+/// `%XX` for everything but unreserved characters.
+fn encode_component(value: &str, out: &mut String) {
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+}
+
+/// `uri` with the pairs added to its query.
+fn with_query(uri: &str, pairs: &[(&str, &str)]) -> String {
+    let mut out = uri.to_owned();
+    for (name, value) in pairs {
+        let separator = match out.chars().last() {
+            Some('?' | '&') => "",
+            _ if out.contains('?') => "&",
+            _ => "?",
+        };
+        out.push_str(separator);
+        out.push_str(name);
+        out.push('=');
+        encode_component(value, &mut out);
+    }
+    out
+}
+
+/// The redirect that tells a client its request failed (RFC 6749 4.1.2.1),
+/// with `iss` (RFC 9207).
+fn error_redirect(
+    server: &AuthServer,
+    redirect_uri: &str,
+    state: Option<&str>,
+    error: &str,
+    description: &str,
+) -> String {
+    let mut pairs = vec![("error", error), ("error_description", description)];
+    if let Some(state) = state {
+        pairs.push(("state", state));
+    }
+    pairs.push(("iss", &server.issuer));
+    with_query(redirect_uri, &pairs)
+}
+
+/// Step 2 of 4.3: everything about the request but its client and
+/// redirect URI, which the caller has verified. A failure is the redirect
+/// that reports it.
+fn validate_request(
+    server: &AuthServer,
+    client: OauthClient,
+    redirect_uri: &str,
+    params: &Params,
+) -> Checked {
+    let param = |name: &str| params.get(name).map(String::as_str);
+    // A state too long to carry is not echoed.
+    let state = param("state").filter(|state| state.len() <= MAX_STATE);
+    let fail = |error: &str, description: &str| {
+        Checked::Redirect(error_redirect(
+            server,
+            redirect_uri,
+            state,
+            error,
+            description,
+        ))
+    };
+    if param("state").is_some() && state.is_none() {
+        return fail("invalid_request", "state is too long");
+    }
+    if param("response_type") != Some("code") {
+        return fail("unsupported_response_type", "response_type must be code");
+    }
+    let Some(challenge) = param("code_challenge").filter(|c| valid_pkce_value(c)) else {
+        return fail("invalid_request", "code_challenge is required (PKCE)");
+    };
+    if param("code_challenge_method") != Some("S256") {
+        return fail("invalid_request", "code_challenge_method must be S256");
+    }
+    if param("resource").is_some_and(|resource| resource != server.resource) {
+        return fail(
+            "invalid_target",
+            "resource is not this server's MCP endpoint",
+        );
+    }
+    let Some(scopes) = parse_scopes(server, param("scope")) else {
+        return fail("invalid_scope", "scope names an unknown scope");
+    };
+    Checked::Consent(Box::new(Consent {
+        client,
+        redirect_uri: redirect_uri.to_owned(),
+        scopes,
+        resource: server.resource.clone(),
+        state: state.map(str::to_owned),
+        code_challenge: challenge.to_owned(),
+    }))
+}
+
+/// What a client says about itself, in a registration or in its metadata
+/// document.
+#[derive(Debug, PartialEq, Eq)]
+struct ClientFields {
+    name: Option<String>,
+    uri: Option<String>,
+    redirect_uris: Vec<String>,
+    auth_method: String,
+    scope: Option<String>,
+}
+
+fn text<'a>(
+    object: &'a serde_json::Map<String, Value>,
+    field: &str,
+    problem: &'static str,
+) -> std::result::Result<Option<&'a str>, RegisterError> {
+    match object.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value)),
+        Some(_) => Err(RegisterError::InvalidMetadata(problem)),
+    }
+}
+
+/// Whether the list `field`, if present, has `needed` among its strings.
+fn lists(object: &serde_json::Map<String, Value>, field: &str, needed: &str) -> bool {
+    match object.get(field) {
+        None | Some(Value::Null) => true,
+        Some(Value::Array(items)) => items.iter().any(|item| item.as_str() == Some(needed)),
+        Some(_) => false,
+    }
+}
+
+fn client_fields(
+    server: &AuthServer,
+    metadata: &Value,
+) -> std::result::Result<ClientFields, RegisterError> {
+    use RegisterError::{InvalidMetadata, InvalidRedirectUri};
+    let object = metadata
+        .as_object()
+        .ok_or(InvalidMetadata("the client metadata must be a JSON object"))?;
+    let Some(Value::Array(uris)) = object.get("redirect_uris") else {
+        return Err(InvalidRedirectUri("redirect_uris is required"));
+    };
+    if uris.is_empty() || uris.len() > MAX_REDIRECT_URIS {
+        return Err(InvalidRedirectUri("between 1 and 10 redirect URIs"));
+    }
+    let mut redirect_uris = Vec::new();
+    for uri in uris {
+        let uri = uri
+            .as_str()
+            .filter(|uri| valid_redirect_uri(uri))
+            .ok_or(InvalidRedirectUri(
+                "a redirect URI must be https, http on loopback, or a private-use scheme \
+                 with a dot, without a fragment",
+            ))?;
+        redirect_uris.push(uri.to_owned());
+    }
+    let name = text(object, "client_name", "client_name must be a string")?;
+    if name.is_some_and(|name| {
+        name.trim().is_empty()
+            || name.chars().count() > MAX_NAME
+            || name.chars().any(char::is_control)
+    }) {
+        return Err(InvalidMetadata("client_name must be 1 to 200 characters"));
+    }
+    // Shown as a link, so kept only if it is one that is safe to show;
+    // anything else is dropped, not refused.
+    let uri = object
+        .get("client_uri")
+        .and_then(Value::as_str)
+        .filter(|uri| valid_https_url(uri));
+    let auth_method = text(
+        object,
+        "token_endpoint_auth_method",
+        "token_endpoint_auth_method must be a string",
+    )?
+    .unwrap_or(AUTH_NONE);
+    if ![AUTH_NONE, AUTH_SECRET_POST, AUTH_SECRET_BASIC].contains(&auth_method) {
+        return Err(InvalidMetadata(
+            "token_endpoint_auth_method must be none, client_secret_post or client_secret_basic",
+        ));
+    }
+    if !lists(object, "grant_types", "authorization_code") {
+        return Err(InvalidMetadata(
+            "grant_types must include authorization_code",
+        ));
+    }
+    if !lists(object, "response_types", "code") {
+        return Err(InvalidMetadata("response_types must include code"));
+    }
+    let scope = text(object, "scope", "scope must be a string")?;
+    if scope.is_some_and(|scope| parse_scopes(server, Some(scope)).is_none()) {
+        return Err(InvalidMetadata("scope names an unknown scope"));
+    }
+    Ok(ClientFields {
+        name: name.map(|name| name.trim().to_owned()),
+        uri: uri.map(str::to_owned),
+        redirect_uris,
+        auth_method: auth_method.to_owned(),
+        scope: scope.map(str::to_owned),
+    })
+}
+
+/// The client a metadata document at `url` describes (docs/mcp.md 4.2), or
+/// what is wrong with the document.
+fn document_client(
+    server: &AuthServer,
+    url: &str,
+    body: &[u8],
+    now: i64,
+) -> std::result::Result<OauthClient, &'static str> {
+    let document: Value = serde_json::from_slice(body).map_err(|_| "the document is not JSON")?;
+    if document.get("client_id").and_then(Value::as_str) != Some(url) {
+        return Err("client_id is not the document's URL");
+    }
+    let fields = client_fields(server, &document).map_err(|error| match error {
+        RegisterError::InvalidRedirectUri(why) | RegisterError::InvalidMetadata(why) => why,
+        RegisterError::Failed(_) => "the document could not be read",
+    })?;
+    if fields.auth_method != AUTH_NONE {
+        return Err("a metadata-document client is a public client");
+    }
+    Ok(OauthClient {
+        id: url.to_owned(),
+        kind: OAUTH_CLIENT_METADATA.into(),
+        name: fields.name.ok_or("client_name is required")?,
+        uri: fields.uri,
+        redirect_uris: fields.redirect_uris,
+        auth_method: AUTH_NONE.into(),
+        secret_hash: None,
+        created_at: now,
+        fetched_at: Some(now),
+        last_used_at: None,
+    })
+}
+
+/// A token, code or secret of ours has this shape; anything else is not
+/// worth a database lookup.
+fn well_formed(value: &str, prefix: &str) -> bool {
+    value.strip_prefix(prefix).is_some_and(|random| {
+        random.len() == SECRET_LEN
+            && random
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+    })
+}
+
+fn random(bytes: usize) -> crate::Result<String> {
+    let mut buffer = [0u8; 32];
+    let buffer = &mut buffer[..bytes.min(32)];
+    getrandom::fill(buffer).map_err(|e| MailError::Random(e.to_string()))?;
+    Ok(URL_SAFE_NO_PAD.encode(buffer))
+}
+
+/// A new token pair and the rows that stand for it.
+struct Minted {
+    access: String,
+    refresh: String,
+    access_row: NewOauthToken,
+    refresh_row: NewOauthToken,
+}
+
+fn mint(now: i64) -> crate::Result<Minted> {
+    let access = format!("{ACCESS_TOKEN_PREFIX}{}", random(32)?);
+    let refresh = format!("{REFRESH_TOKEN_PREFIX}{}", random(32)?);
+    Ok(Minted {
+        access_row: NewOauthToken {
+            token_hash: token_hash(&access),
+            expires_at: now.saturating_add(ACCESS_TOKEN_TTL),
+        },
+        refresh_row: NewOauthToken {
+            token_hash: token_hash(&refresh),
+            expires_at: now.saturating_add(REFRESH_TOKEN_TTL),
+        },
+        access,
+        refresh,
+    })
+}
+
+impl Minted {
+    fn tokens(self, scope: String) -> Tokens {
+        Tokens {
+            access_token: self.access,
+            refresh_token: self.refresh,
+            expires_in: ACCESS_TOKEN_TTL,
+            scope,
+        }
+    }
+}
+
+fn scope_list(scope: &str) -> Vec<String> {
+    scope
+        .split(' ')
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// One line per grant, revocation and replay (docs/mcp.md 4.7). Never a
+/// token, a code or a secret.
+fn log_grant(grant: &OauthGrant, event: &'static str) {
+    tracing::info!(
+        account = %grant.account_id,
+        client_id = %grant.client_id,
+        client_name = ?grant.client_name,
+        scopes = %grant.scope,
+        "oauth: {event}"
+    );
+}
+
+// ---------------------------------------------------------------------
+// The domain.
+
+impl Mail {
+    /// Registers a client (RFC 7591). Open to anyone: the caller limits how
+    /// often.
+    pub async fn oauth_register(
+        &self,
+        server: &AuthServer,
+        metadata: &Value,
+    ) -> std::result::Result<Registered, RegisterError> {
+        let fields = client_fields(server, metadata)?;
+        let failed = |error: MailError| RegisterError::Failed(error);
+        let secret = match fields.auth_method.as_str() {
+            AUTH_NONE => None,
+            _ => Some(random(32).map_err(failed)?),
+        };
+        // A client that names nothing is called by where its answer goes,
+        // which is the one thing about it that is known to be true.
+        let name = match fields.name {
+            Some(name) => name,
+            None => redirect_target(&fields.redirect_uris[0]).0,
+        };
+        let client = OauthClient {
+            id: random(16).map_err(failed)?,
+            kind: OAUTH_CLIENT_REGISTERED.into(),
+            name,
+            uri: fields.uri,
+            redirect_uris: fields.redirect_uris,
+            auth_method: fields.auth_method,
+            secret_hash: secret.as_deref().map(token_hash),
+            created_at: server.now(),
+            fetched_at: None,
+            last_used_at: None,
+        };
+        self.store
+            .oauth()
+            .create_oauth_client(client.clone())
+            .await
+            .map_err(|error| failed(error.into()))?;
+        tracing::info!(client_id = %client.id, client_name = ?client.name, "oauth: client registered");
+        Ok(Registered {
+            client,
+            secret,
+            scope: fields.scope,
+        })
+    }
+
+    /// The stored client with this id. Never fetches: the token endpoint
+    /// is public, and only a signed-in user makes the server fetch.
+    pub async fn oauth_client(&self, id: &str) -> crate::Result<Option<OauthClient>> {
+        if id.is_empty() || id.len() > MAX_URI {
+            return Ok(None);
+        }
+        Ok(self.store.oauth().oauth_client(id).await?)
+    }
+
+    /// The client an authorization request names: a registered one, or the
+    /// one its metadata document describes, fetched unless a fetch of the
+    /// last hour is stored.
+    async fn oauth_resolve_client(
+        &self,
+        server: &AuthServer,
+        documents: &dyn ClientDocuments,
+        id: &str,
+    ) -> std::result::Result<OauthClient, AuthorizeError> {
+        if !id.starts_with("https://") {
+            return match self.oauth_client(id).await? {
+                Some(client) if client.kind == OAUTH_CLIENT_REGISTERED => Ok(client),
+                _ => Err(AuthorizeError::InvalidClient),
+            };
+        }
+        if !valid_client_id_url(id) {
+            return Err(AuthorizeError::InvalidClient);
+        }
+        let now = server.now();
+        let stored = self.store.oauth().oauth_client(id).await?;
+        if let Some(client) = &stored {
+            if client.kind != OAUTH_CLIENT_METADATA {
+                return Err(AuthorizeError::InvalidClient);
+            }
+            let age = client.fetched_at.map(|at| now.saturating_sub(at));
+            if age.is_some_and(|age| (0..CLIENT_DOCUMENT_TTL).contains(&age)) {
+                return Ok(client.clone());
+            }
+        }
+        // A failure is not remembered, and a stale copy is not used: the
+        // host may have withdrawn the client.
+        let body = documents.fetch(id).await.map_err(|error| match error {
+            DocumentError::RateLimited => AuthorizeError::RateLimited,
+            DocumentError::Failed(error) => {
+                tracing::info!(client_id = %id, %error, "oauth: client document not fetched");
+                AuthorizeError::ClientUnreachable
+            }
+        })?;
+        let mut client = document_client(server, id, &body, now).map_err(|error| {
+            tracing::info!(client_id = %id, error, "oauth: client document refused");
+            AuthorizeError::InvalidClient
+        })?;
+        self.store
+            .oauth()
+            .save_oauth_metadata_client(client.clone())
+            .await?;
+        if let Some(stored) = stored {
+            client.created_at = stored.created_at;
+            client.last_used_at = stored.last_used_at;
+        }
+        Ok(client)
+    }
+
+    /// Validates an authorization request (docs/mcp.md 4.3). An error means
+    /// the request names no verified place to answer to, so the page shows
+    /// it; everything else is `Checked`.
+    pub async fn oauth_check(
+        &self,
+        server: &AuthServer,
+        documents: &dyn ClientDocuments,
+        params: &Params,
+    ) -> std::result::Result<Checked, AuthorizeError> {
+        let id = params
+            .get("client_id")
+            .ok_or(AuthorizeError::InvalidClient)?;
+        let client = self.oauth_resolve_client(server, documents, id).await?;
+        let redirect_uri = params
+            .get("redirect_uri")
+            .filter(|presented| {
+                client
+                    .redirect_uris
+                    .iter()
+                    .any(|registered| redirect_matches(registered, presented))
+            })
+            .ok_or(AuthorizeError::InvalidRedirectUri)?;
+        Ok(validate_request(server, client, redirect_uri, params))
+    }
+
+    /// Records the user's decision and returns where the browser goes next
+    /// (docs/mcp.md 4.4). The whole request is validated again: what the
+    /// page showed is not trusted. `session_token` is the web session that
+    /// decides; the grant is made for `account` only while it exists.
+    pub async fn oauth_decide(
+        &self,
+        server: &AuthServer,
+        documents: &dyn ClientDocuments,
+        account: &Account,
+        session_token: &str,
+        params: &Params,
+        decision: Decision,
+    ) -> std::result::Result<String, AuthorizeError> {
+        let consent = match self.oauth_check(server, documents, params).await? {
+            Checked::Redirect(redirect) => return Ok(redirect),
+            Checked::Consent(consent) => consent,
+        };
+        let state = consent.state.as_deref();
+        let approved = match decision {
+            Decision::Deny => {
+                return Ok(error_redirect(
+                    server,
+                    &consent.redirect_uri,
+                    state,
+                    "access_denied",
+                    "The user denied the request",
+                ));
+            }
+            Decision::Approve(approved) => approved,
+        };
+        // In the order asked, each once; nothing that was not asked.
+        if approved.is_empty() || approved.iter().any(|s| !consent.scopes.contains(s)) {
+            return Err(AuthorizeError::InvalidScopes);
+        }
+        let scopes: Vec<&str> = consent
+            .scopes
+            .iter()
+            .filter(|scope| approved.contains(scope))
+            .map(String::as_str)
+            .collect();
+        let now = server.now();
+        let code = random(32)?;
+        let grant = NewOauthGrant {
+            id: random(16)?,
+            account_id: account.id,
+            client_id: consent.client.id.clone(),
+            scope: scopes.join(" "),
+            resource: consent.resource.clone(),
+            now,
+            session_hash: token_hash(session_token),
+            code_hash: token_hash(&code),
+            redirect_uri: consent.redirect_uri.clone(),
+            code_challenge: consent.code_challenge.clone(),
+            code_expires_at: now.saturating_add(CODE_TTL),
+        };
+        let scope = grant.scope.clone();
+        if !self.store.oauth().create_oauth_grant(grant).await? {
+            return Err(AuthorizeError::SignedOut);
+        }
+        tracing::info!(
+            account = %account.id,
+            client_id = %consent.client.id,
+            client_name = ?consent.client.name,
+            scopes = %scope,
+            "oauth: access granted"
+        );
+        let mut pairs = vec![("code", code.as_str())];
+        if let Some(state) = state {
+            pairs.push(("state", state));
+        }
+        pairs.push(("iss", &server.issuer));
+        Ok(with_query(&consent.redirect_uri, &pairs))
+    }
+
+    /// The client a token request comes from, if it authenticated as the
+    /// client registered (docs/mcp.md 4.5).
+    pub async fn oauth_authenticate(
+        &self,
+        client_id: &str,
+        auth: ClientAuth<'_>,
+    ) -> crate::Result<Option<OauthClient>> {
+        Ok(self
+            .oauth_client(client_id)
+            .await?
+            .filter(|client| client_authenticates(client, auth)))
+    }
+
+    /// `grant_type=authorization_code` for an authenticated client. The
+    /// code is used up whatever happens; presented a second time, it takes
+    /// its grant with it.
+    pub async fn oauth_redeem(
+        &self,
+        server: &AuthServer,
+        client: &OauthClient,
+        code: &str,
+        verifier: &str,
+        redirect_uri: &str,
+        resource: Option<&str>,
+    ) -> std::result::Result<Tokens, TokenError> {
+        if !well_formed(code, "") {
+            return Err(TokenError::InvalidGrant);
+        }
+        let now = server.now();
+        let minted = mint(now)?;
+        let request = RedeemOauthCode {
+            code_hash: token_hash(code),
+            client_id: client.id.clone(),
+            redirect_uri: redirect_uri.to_owned(),
+            code_challenge: pkce_challenge(verifier),
+            // A grant made for another resource (the public URL changed)
+            // is not redeemed either.
+            resource: Some(resource.unwrap_or(&server.resource).to_owned()),
+            now,
+            access: minted.access_row.clone(),
+            refresh: minted.refresh_row.clone(),
+        };
+        match self.store.oauth().redeem_oauth_code(request).await? {
+            OauthRedeemed::Issued(grant) => Ok(minted.tokens(grant.scope)),
+            OauthRedeemed::Invalid => Err(TokenError::InvalidGrant),
+            OauthRedeemed::Replayed(grant) => {
+                log_grant(&grant, "authorization code replayed, grant revoked");
+                Err(TokenError::InvalidGrant)
+            }
+        }
+    }
+
+    /// `grant_type=refresh_token` for an authenticated client: rotation,
+    /// with the grace period and the replay rule of 4.5.
+    pub async fn oauth_refresh(
+        &self,
+        server: &AuthServer,
+        client: &OauthClient,
+        refresh_token: &str,
+        scope: Option<&str>,
+        resource: Option<&str>,
+    ) -> std::result::Result<Tokens, TokenError> {
+        if !well_formed(refresh_token, REFRESH_TOKEN_PREFIX) {
+            return Err(TokenError::InvalidGrant);
+        }
+        let hash = token_hash(refresh_token);
+        // What the token's grant allows never changes, so it can be read
+        // before the rotation takes its lock.
+        let token = self
+            .store
+            .oauth()
+            .oauth_token(&hash)
+            .await?
+            .filter(|token| token.kind == OAUTH_TOKEN_REFRESH)
+            .filter(|token| token.grant.client_id == client.id)
+            .filter(|token| token.grant.resource == server.resource)
+            .ok_or(TokenError::InvalidGrant)?;
+        if resource.is_some_and(|resource| resource != token.grant.resource) {
+            return Err(TokenError::InvalidTarget);
+        }
+        let granted = scope_list(&token.grant.scope);
+        let access_scope = match scope {
+            None => token.grant.scope.clone(),
+            Some(scope) => parse_scopes(server, Some(scope))
+                .filter(|asked| asked.iter().all(|s| granted.contains(s)))
+                .ok_or(TokenError::InvalidScope)?
+                .join(" "),
+        };
+        let now = server.now();
+        let minted = mint(now)?;
+        let request = RotateOauthToken {
+            token_hash: hash,
+            now,
+            grace: REFRESH_GRACE,
+            access_scope: access_scope.clone(),
+            access: minted.access_row.clone(),
+            refresh: minted.refresh_row.clone(),
+        };
+        match self.store.oauth().rotate_oauth_token(request).await? {
+            OauthRotated::Rotated(_) => Ok(minted.tokens(access_scope)),
+            OauthRotated::Invalid | OauthRotated::Retried => Err(TokenError::InvalidGrant),
+            OauthRotated::Replayed(grant) => {
+                log_grant(&grant, "refresh token replayed, grant revoked");
+                Err(TokenError::InvalidGrant)
+            }
+        }
+    }
+
+    /// Whom the bearer token of a request to the resource stands for:
+    /// `None` unless it is a live access token for this resource whose
+    /// account is enabled.
+    pub async fn oauth_access(
+        &self,
+        server: &AuthServer,
+        token: &str,
+    ) -> crate::Result<Option<Access>> {
+        if !well_formed(token, ACCESS_TOKEN_PREFIX) {
+            return Ok(None);
+        }
+        let now = server.now();
+        let found = self
+            .store
+            .oauth()
+            .oauth_token(&token_hash(token))
+            .await?
+            .filter(|token| token.kind == OAUTH_TOKEN_ACCESS)
+            .filter(|token| token.expires_at > now)
+            .filter(|token| token.grant.resource == server.resource);
+        let Some(token) = found else {
+            return Ok(None);
+        };
+        let last = token.grant.last_used_at;
+        if last.is_none_or(|last| now.saturating_sub(last) >= TOUCH_SECS) {
+            self.store
+                .oauth()
+                .touch_oauth_grant(&token.grant.id, now)
+                .await?;
+        }
+        Ok(Some(Access {
+            account: token.account,
+            client_id: token.grant.client_id,
+            client_name: token.grant.client_name,
+            grant_id: token.grant.id,
+            scopes: scope_list(&token.scope),
+        }))
+    }
+
+    /// RFC 7009: ends the grant of a token of either kind, if the token is
+    /// this client's. Says nothing about whether it was.
+    pub async fn oauth_revoke(&self, client: &OauthClient, token: &str) -> crate::Result<()> {
+        if !well_formed(token, ACCESS_TOKEN_PREFIX) && !well_formed(token, REFRESH_TOKEN_PREFIX) {
+            return Ok(());
+        }
+        let found = self.store.oauth().oauth_token(&token_hash(token)).await?;
+        let Some(found) = found.filter(|found| found.grant.client_id == client.id) else {
+            return Ok(());
+        };
+        let deleted = self
+            .store
+            .oauth()
+            .delete_oauth_grant(&found.grant.id, None)
+            .await?;
+        if let Some(grant) = deleted {
+            log_grant(&grant, "grant revoked by its client");
+        }
+        Ok(())
+    }
+
+    /// The account's connected apps, newest first.
+    pub async fn oauth_grants(&self, account: &Account) -> crate::Result<Vec<OauthGrant>> {
+        Ok(self.store.oauth().oauth_grants(account.id).await?)
+    }
+
+    /// Ends one of the account's own grants, with its tokens. A grant that
+    /// is gone, or someone else's, changes nothing.
+    pub async fn oauth_delete_grant(&self, account: &Account, grant: &str) -> crate::Result<()> {
+        let deleted = self
+            .store
+            .oauth()
+            .delete_oauth_grant(grant, Some(account.id))
+            .await?;
+        if let Some(grant) = deleted {
+            log_grant(&grant, "grant revoked by its user");
+        }
+        Ok(())
+    }
+
+    /// Deletes expired codes and tokens, grants left without any, and
+    /// abandoned clients, and returns how many rows went. Any node may run
+    /// it.
+    pub async fn oauth_purge(&self, server: &AuthServer) -> crate::Result<u64> {
+        let now = server.now();
+        Ok(self
+            .store
+            .oauth()
+            .purge_oauth(
+                now,
+                now.saturating_sub(UNUSED_CLIENT_TTL),
+                now.saturating_sub(IDLE_CLIENT_TTL),
+            )
+            .await?)
+    }
+}
+
+#[cfg(test)]
+#[path = "oauth_tests.rs"]
+mod tests;
