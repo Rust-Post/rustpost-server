@@ -211,6 +211,9 @@ struct Entry {
     expires_at: i64,
     /// When the TXT record was last looked up.
     checked_at: i64,
+    /// When the policy file was last fetched or asked for, successfully or
+    /// not. Kept apart from `checked_at`: a TXT lookup is not a refresh.
+    tried_at: i64,
 }
 
 impl Entry {
@@ -233,11 +236,11 @@ impl Entry {
         self.fetched_at.saturating_add(life / 2)
     }
 
-    /// The refresh came due after the record was last looked at, so it
-    /// has not been tried yet. A policy shorter than the recheck interval
-    /// would otherwise never be refreshed before it ran out.
-    fn refresh_due_since_checked(&self, now: i64) -> bool {
-        self.refresh_due(now) && self.refresh_at() > self.checked_at
+    /// The refresh came due after the file was last asked for, so it has
+    /// not been tried yet. A policy shorter than the recheck interval would
+    /// otherwise never be refreshed before it ran out.
+    fn refresh_due_since_tried(&self, now: i64) -> bool {
+        self.refresh_due(now) && self.refresh_at() > self.tried_at
     }
 
     /// A policy ran out after the record was last looked at, so nobody
@@ -311,6 +314,11 @@ impl MtaSts {
             && (current.seq > entry.seq || (!fetched && current.live(now).is_some()))
         {
             current.checked_at = current.checked_at.max(entry.checked_at);
+            // A failed refresh of this same policy counts as tried; a
+            // lookup that held another policy, or none, tried nothing here.
+            if current.seq == entry.seq {
+                current.tried_at = current.tried_at.max(entry.tried_at);
+            }
             return current.live(now).map(|(_, policy)| policy.clone());
         }
         if cache.len() >= PRUNE_AT {
@@ -332,7 +340,7 @@ impl MtaSts {
             && now.saturating_sub(entry.checked_at) < RECHECK_AFTER
         {
             if let Some((_, policy)) = entry.live(now)
-                && !entry.refresh_due_since_checked(now)
+                && !entry.refresh_due_since_tried(now)
             {
                 return Some(policy.clone());
             }
@@ -348,7 +356,6 @@ impl MtaSts {
         // now: removing or blocking the TXT record must not switch it off.
         let live = known.as_ref().filter(|entry| entry.live(now).is_some());
         let held = live.and_then(|entry| entry.policy.clone());
-        let refresh_due = live.is_some_and(|entry| entry.refresh_due(now));
         let announced = match self.resolver.txt(&format!("_mta-sts.{domain}")).await {
             Ok(records) => record_id(&records),
             Err(error) => {
@@ -357,15 +364,20 @@ impl MtaSts {
             }
         };
         let checked = (self.clock)();
+        // Judged after the TXT lookup, which may have taken the policy
+        // past its halfway point.
+        let refresh_due = live.is_some_and(|entry| entry.refresh_due(checked));
         // What was held keeps its own dates: a failed refresh never makes
-        // a policy last longer.
-        let keep = || {
+        // a policy last longer. `tried` is when this lookup asked for the
+        // file, if it did.
+        let keep = |tried: Option<i64>| {
             Found::Kept(Entry {
                 policy: held.clone(),
                 seq: live.map_or(0, |entry| entry.seq),
                 fetched_at: live.map_or(0, |entry| entry.fetched_at),
                 expires_at: live.map_or(0, |entry| entry.expires_at),
                 checked_at: checked,
+                tried_at: tried.unwrap_or_else(|| live.map_or(0, |entry| entry.tried_at)),
             })
         };
         // The id to fetch the file under, if it is to be fetched: a new
@@ -379,11 +391,12 @@ impl MtaSts {
             (None, _) => None,
         };
         let found = match fetch_as {
-            None => keep(),
+            None => keep(None),
             Some(id) => {
                 // Numbered as it is issued: of two overlapping fetches,
                 // the later one saw the domain as it is now.
                 let seq = self.issued.fetch_add(1, Ordering::Relaxed) + 1;
+                let tried = Some((self.clock)());
                 match self.fetch.fetch(&domain).await {
                     Ok(text) => match parse_policy(&text) {
                         Ok(policy) => {
@@ -401,16 +414,17 @@ impl MtaSts {
                                 fetched_at: fetched,
                                 expires_at: fetched.saturating_add(max_age),
                                 checked_at: fetched,
+                                tried_at: fetched,
                             })
                         }
                         Err(error) => {
                             tracing::warn!(%domain, %error, "MTA-STS policy is not valid");
-                            keep()
+                            keep(tried)
                         }
                     },
                     Err(error) => {
                         tracing::warn!(%domain, %error, "MTA-STS policy could not be fetched");
-                        keep()
+                        keep(tried)
                     }
                 }
             }
@@ -529,6 +543,8 @@ mod tests {
         clock: AtomicI64,
         /// How many seconds a policy fetch takes.
         fetch_takes: AtomicI64,
+        /// How many seconds a TXT lookup takes.
+        txt_takes: AtomicI64,
     }
 
     impl World {
@@ -564,6 +580,8 @@ mod tests {
         async fn txt(&self, name: &str) -> Result<Vec<String>, String> {
             assert_eq!(name, "_mta-sts.example.com");
             self.0.lookups.fetch_add(1, Ordering::SeqCst);
+            let takes = self.0.txt_takes.load(Ordering::SeqCst);
+            self.0.clock.fetch_add(takes, Ordering::SeqCst);
             self.0.txt.lock().unwrap().clone()
         }
     }
@@ -589,6 +607,7 @@ mod tests {
             fetches: AtomicUsize::new(0),
             clock: AtomicI64::new(0),
             fetch_takes: AtomicI64::new(0),
+            txt_takes: AtomicI64::new(0),
         });
         let clock = world.clone();
         let sts = MtaSts::with_clock(
@@ -760,6 +779,39 @@ mod tests {
         assert!(world.at(&sts, "example.com", 120).await.is_none());
     }
 
+    #[tokio::test]
+    async fn neither_a_slow_nor_an_overlapping_lookup_skips_the_refresh() {
+        const SHORT: &str = "version: STSv1\nmode: enforce\nmx: a.test\nmax_age: 60\n";
+        // A lookup that held no policy and found nothing finishes at 40,
+        // after another one stored a policy fetched at 0.
+        let (world, sts) = world();
+        world.set_txt(Some("v=STSv1; id=1"));
+        world.set_file(Ok(SHORT));
+        sts.store("example.com", Found::Fetched(entry(SHORT, 1, 0)), 0);
+        let nothing = Entry {
+            policy: None,
+            seq: 0,
+            fetched_at: 0,
+            expires_at: 0,
+            checked_at: 40,
+            tried_at: 0,
+        };
+        sts.store("example.com", Found::Kept(nothing), 40);
+        // The refresh due at 30 was never tried: it is, at the next message.
+        world.at(&sts, "example.com", 45).await.unwrap();
+        assert_eq!(world.counts().1, 1);
+
+        // A TXT lookup that takes the policy past its halfway point is
+        // followed by the refresh, not taken for one.
+        let (world, sts) = self::world();
+        world.set_txt(Some("v=STSv1; id=1"));
+        world.set_file(Ok(ENFORCE));
+        world.at(&sts, "example.com", 0).await.unwrap();
+        world.txt_takes.store(1500, Ordering::SeqCst);
+        world.at(&sts, "example.com", 400).await.unwrap();
+        assert_eq!(world.counts(), (2, 2));
+    }
+
     fn entry(file: &str, seq: u64, fetched_at: i64) -> Entry {
         let policy = Arc::new(parse_policy(file).unwrap());
         let max_age = i64::try_from(policy.max_age).unwrap();
@@ -769,6 +821,7 @@ mod tests {
             fetched_at,
             expires_at: fetched_at + max_age,
             checked_at: fetched_at,
+            tried_at: fetched_at,
         }
     }
 
@@ -781,6 +834,7 @@ mod tests {
             fetched_at: 0,
             expires_at: 0,
             checked_at: 11,
+            tried_at: 0,
         };
         let stored = sts.store("example.com", Found::Fetched(entry(ENFORCE, 2, 10)), 10);
         assert!(stored.is_some());
