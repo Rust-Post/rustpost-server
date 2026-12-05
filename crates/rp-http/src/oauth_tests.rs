@@ -2367,17 +2367,29 @@ async fn the_transport_authenticates_limits_and_hands_over() {
     ])
     .await;
     assert_eq!(twice.status, StatusCode::BAD_REQUEST);
-    let fine = with_headers(vec![
-        ("mcp-protocol-version", b"2026-07-28".to_vec()),
-        ("mcp-method", b"tools/call".to_vec()),
-        ("mcp-name", "=?base64?c2VuZA==?=".as_bytes().to_vec()),
-    ])
-    .await;
-    assert!(
-        ![400, 401, 413, 429].contains(&fine.status.as_u16()),
-        "{}",
-        fine.status
-    );
+    // Headers that are fine reach rp-mcp as they came: it checks them
+    // against the body and answers.
+    let request = HttpRequest::post("/mcp")
+        .header("host", HOST)
+        .header("authorization", &bearer)
+        .header("mcp-protocol-version", "2026-07-28")
+        .header("mcp-method", "tools/list")
+        .body(Body::from(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/list",
+                "params": { "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                } },
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let fine = env.call(request).await;
+    assert_eq!(fine.status, StatusCode::OK);
+    assert!(fine.json()["result"]["tools"].is_array());
 
     // What rp-mcp answers comes back as JSON, uncached, for any origin.
     let reply = env.mcp(&tokens.access).await;
