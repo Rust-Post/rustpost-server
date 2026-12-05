@@ -211,9 +211,10 @@ struct Entry {
     expires_at: i64,
     /// When the TXT record was last looked up.
     checked_at: i64,
-    /// When the policy file was last fetched or asked for, successfully or
-    /// not. Kept apart from `checked_at`: a TXT lookup is not a refresh.
-    tried_at: i64,
+    /// When a fetch of the policy file last failed while this policy was
+    /// held, if one did. Kept apart from `checked_at`: a TXT lookup is not
+    /// a fetch.
+    failed_at: Option<i64>,
 }
 
 impl Entry {
@@ -236,17 +237,28 @@ impl Entry {
         self.fetched_at.saturating_add(life / 2)
     }
 
-    /// The refresh came due after the file was last asked for, so it has
-    /// not been tried yet. A policy shorter than the recheck interval would
-    /// otherwise never be refreshed before it ran out.
-    fn refresh_due_since_tried(&self, now: i64) -> bool {
-        self.refresh_due(now) && self.refresh_at() > self.tried_at
+    /// The refresh came due after the last fetch, successful or failed, so
+    /// it is still to be tried. A policy shorter than the recheck interval
+    /// would otherwise never be refreshed before it ran out. One so short
+    /// that its halfway point is when it arrived (max_age 0 or 1) is not
+    /// refreshed: it would be fetched for every message.
+    fn refresh_untried(&self, now: i64) -> bool {
+        let last_fetch = self
+            .failed_at
+            .map_or(self.fetched_at, |failed| failed.max(self.fetched_at));
+        self.refresh_due(now) && self.refresh_at() > last_fetch
     }
 
-    /// A policy ran out after the record was last looked at, so nobody
-    /// has tried to renew it yet.
-    fn ran_out_since_checked(&self, now: i64) -> bool {
-        self.policy.is_some() && self.expires_at <= now && self.expires_at > self.checked_at
+    /// The policy ran out after the record was last looked at, and no
+    /// fetch failed in the last interval (section 3.3 asks for no more than
+    /// one failed fetch per interval): renew it now.
+    fn renewal_due(&self, now: i64) -> bool {
+        self.policy.is_some()
+            && self.expires_at <= now
+            && self.expires_at > self.checked_at
+            && self
+                .failed_at
+                .is_none_or(|failed| now.saturating_sub(failed) >= RECHECK_AFTER)
     }
 }
 
@@ -268,6 +280,8 @@ pub struct MtaSts {
     resolver: Arc<dyn Resolve>,
     fetch: Arc<dyn PolicyFetch>,
     cache: Mutex<HashMap<String, Entry>>,
+    /// One lookup on the network per domain at a time.
+    gates: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// The last fetch sequence number given out.
     issued: AtomicU64,
     clock: Clock,
@@ -288,6 +302,7 @@ impl MtaSts {
             resolver,
             fetch,
             cache: Mutex::new(HashMap::new()),
+            gates: Mutex::new(HashMap::new()),
             issued: AtomicU64::new(0),
             clock,
         }
@@ -297,8 +312,19 @@ impl MtaSts {
         self.cache.lock().ok()?.get(domain).cloned()
     }
 
-    /// Records what a lookup found and returns the policy now in force.
-    /// Lookups for one domain can overlap, so the cache is checked again
+    fn gate(&self, domain: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let Ok(mut gates) = self.gates.lock() else {
+            return Arc::default();
+        };
+        if gates.len() >= PRUNE_AT {
+            gates.retain(|_, gate| Arc::strong_count(gate) > 1);
+        }
+        gates.entry(domain.to_owned()).or_default().clone()
+    }
+
+    /// Records what a lookup found and returns the policy for its caller.
+    /// Lookups for one domain can still overlap (a waiting one gives up
+    /// its turn only to the one ahead), so the cache is checked again
     /// here: a policy from a fetch issued later always wins, and a lookup
     /// that fetched nothing never displaces a live policy another one
     /// stored meanwhile.
@@ -307,26 +333,56 @@ impl MtaSts {
             Found::Fetched(entry) => (entry, true),
             Found::Kept(entry) => (entry, false),
         };
+        // A policy just fetched applies to the message that fetched it,
+        // even one with max_age 0 (section 5.1: valid until its age
+        // exceeds max_age).
+        let ours = if fetched {
+            entry.policy.as_ref().map(|(_, policy)| policy.clone())
+        } else {
+            entry.live(now).map(|(_, policy)| policy.clone())
+        };
         let Ok(mut cache) = self.cache.lock() else {
-            return entry.live(now).map(|(_, policy)| policy.clone());
+            return ours;
         };
         if let Some(current) = cache.get_mut(domain)
             && (current.seq > entry.seq || (!fetched && current.live(now).is_some()))
         {
             current.checked_at = current.checked_at.max(entry.checked_at);
-            // A failed refresh of this same policy counts as tried; a
-            // lookup that held another policy, or none, tried nothing here.
+            // A failed fetch while this same policy was held counts; a
+            // lookup that held another policy, or none, says nothing of it.
             if current.seq == entry.seq {
-                current.tried_at = current.tried_at.max(entry.tried_at);
+                current.failed_at = current.failed_at.max(entry.failed_at);
             }
             return current.live(now).map(|(_, policy)| policy.clone());
         }
         if cache.len() >= PRUNE_AT {
-            cache.retain(|_, e| e.live(now).is_some());
+            // What was looked at recently stays, so that a lookup still
+            // under way cannot bring back what it replaced.
+            cache.retain(|_, e| {
+                e.live(now).is_some() || now.saturating_sub(e.checked_at) < RECHECK_AFTER
+            });
         }
-        let ours = entry.live(now).map(|(_, policy)| policy.clone());
         cache.insert(domain.to_owned(), entry);
         ours
+    }
+
+    /// The answer from memory, when the record was looked at recently
+    /// enough and nothing is due. `None`: go to the network.
+    fn remembered(&self, domain: &str) -> Option<Option<Arc<Policy>>> {
+        let now = (self.clock)();
+        let entry = self.cached(domain)?;
+        if now.saturating_sub(entry.checked_at) >= RECHECK_AFTER {
+            return None;
+        }
+        match entry.live(now) {
+            Some((_, policy)) if !entry.refresh_untried(now) => Some(Some(policy.clone())),
+            Some(_) => None,
+            // A policy that ran out since the last look is renewed now,
+            // not after the interval: until then the domain would be
+            // unprotected. Anything else was looked at a moment ago.
+            None if entry.renewal_due(now) => None,
+            None => Some(None),
+        }
     }
 
     /// The policy to apply to `domain` now, `None` when it has none.
@@ -334,24 +390,35 @@ impl MtaSts {
     /// to a domain without MTA-STS (section 3.3).
     pub async fn lookup(&self, domain: &str) -> Option<Arc<Policy>> {
         let domain = domain.trim_end_matches('.').to_ascii_lowercase();
-        let now = (self.clock)();
-        let known = self.cached(&domain);
-        if let Some(entry) = &known
-            && now.saturating_sub(entry.checked_at) < RECHECK_AFTER
-        {
-            if let Some((_, policy)) = entry.live(now)
-                && !entry.refresh_due_since_tried(now)
-            {
-                return Some(policy.clone());
-            }
-            // A policy that ran out since the last look is renewed now,
-            // not after the interval: until then the domain would be
-            // unprotected. So is one whose refresh just came due. Anything
-            // else was looked at a moment ago.
-            if entry.live(now).is_none() && !entry.ran_out_since_checked(now) {
-                return None;
-            }
+        if let Some(answer) = self.remembered(&domain) {
+            return answer;
         }
+        // One lookup goes to the network for a domain at a time. Others
+        // meanwhile use the live policy if there is one, and otherwise
+        // wait for the answer instead of asking again.
+        let gate = self.gate(&domain);
+        let _turn = match gate.clone().try_lock_owned() {
+            Ok(turn) => turn,
+            Err(_) => {
+                let now = (self.clock)();
+                if let Some(entry) = self.cached(&domain)
+                    && let Some((_, policy)) = entry.live(now)
+                {
+                    return Some(policy.clone());
+                }
+                gate.lock_owned().await
+            }
+        };
+        if let Some(answer) = self.remembered(&domain) {
+            return answer;
+        }
+        self.discover(&domain).await
+    }
+
+    /// Looks the record up and fetches the policy file if needed.
+    async fn discover(&self, domain: &str) -> Option<Arc<Policy>> {
+        let now = (self.clock)();
+        let known = self.cached(domain);
         // A policy that has not expired stays in force whatever DNS says
         // now: removing or blocking the TXT record must not switch it off.
         let live = known.as_ref().filter(|entry| entry.live(now).is_some());
@@ -368,16 +435,16 @@ impl MtaSts {
         // past its halfway point.
         let refresh_due = live.is_some_and(|entry| entry.refresh_due(checked));
         // What was held keeps its own dates: a failed refresh never makes
-        // a policy last longer. `tried` is when this lookup asked for the
-        // file, if it did.
-        let keep = |tried: Option<i64>| {
+        // a policy last longer. `failed` is when this lookup's fetch
+        // failed, if it did.
+        let keep = |failed: Option<i64>| {
             Found::Kept(Entry {
                 policy: held.clone(),
                 seq: live.map_or(0, |entry| entry.seq),
                 fetched_at: live.map_or(0, |entry| entry.fetched_at),
                 expires_at: live.map_or(0, |entry| entry.expires_at),
                 checked_at: checked,
-                tried_at: tried.unwrap_or_else(|| live.map_or(0, |entry| entry.tried_at)),
+                failed_at: failed.or_else(|| live.and_then(|entry| entry.failed_at)),
             })
         };
         // The id to fetch the file under, if it is to be fetched: a new
@@ -396,8 +463,8 @@ impl MtaSts {
                 // Numbered as it is issued: of two overlapping fetches,
                 // the later one saw the domain as it is now.
                 let seq = self.issued.fetch_add(1, Ordering::Relaxed) + 1;
-                let tried = Some((self.clock)());
-                match self.fetch.fetch(&domain).await {
+                let asked = (self.clock)();
+                match self.fetch.fetch(domain).await {
                     Ok(text) => match parse_policy(&text) {
                         Ok(policy) => {
                             tracing::info!(%domain, %id, mode = ?policy.mode,
@@ -414,24 +481,24 @@ impl MtaSts {
                                 fetched_at: fetched,
                                 expires_at: fetched.saturating_add(max_age),
                                 checked_at: fetched,
-                                tried_at: fetched,
+                                failed_at: None,
                             })
                         }
                         Err(error) => {
                             tracing::warn!(%domain, %error, "MTA-STS policy is not valid");
-                            keep(tried)
+                            keep(Some(asked))
                         }
                     },
                     Err(error) => {
                         tracing::warn!(%domain, %error, "MTA-STS policy could not be fetched");
-                        keep(tried)
+                        keep(Some(asked))
                     }
                 }
             }
         };
         // Whether a policy is in force is judged when the answer is known,
         // not when the question was asked.
-        self.store(&domain, found, (self.clock)())
+        self.store(domain, found, (self.clock)())
     }
 }
 
@@ -580,6 +647,8 @@ mod tests {
         async fn txt(&self, name: &str) -> Result<Vec<String>, String> {
             assert_eq!(name, "_mta-sts.example.com");
             self.0.lookups.fetch_add(1, Ordering::SeqCst);
+            // Lets overlapping lookups run in between.
+            tokio::task::yield_now().await;
             let takes = self.0.txt_takes.load(Ordering::SeqCst);
             self.0.clock.fetch_add(takes, Ordering::SeqCst);
             self.0.txt.lock().unwrap().clone()
@@ -593,6 +662,7 @@ mod tests {
         async fn fetch(&self, domain: &str) -> Result<String, String> {
             assert_eq!(domain, "example.com");
             self.0.fetches.fetch_add(1, Ordering::SeqCst);
+            tokio::task::yield_now().await;
             let takes = self.0.fetch_takes.load(Ordering::SeqCst);
             self.0.clock.fetch_add(takes, Ordering::SeqCst);
             self.0.file.lock().unwrap().clone()
@@ -705,16 +775,34 @@ mod tests {
             "version: STSv1\nmode: enforce\nmx: a.test\nmax_age: 60\n",
         ));
         world.at(&sts, "example.com", 0).await.unwrap();
+        // No mail at the halfway point. Inside the recheck interval, but
+        // the policy is over: asked for again at once.
+        assert!(world.at(&sts, "example.com", 70).await.is_some());
+        assert_eq!(world.counts(), (2, 2));
+    }
+
+    #[tokio::test]
+    async fn a_failed_fetch_is_not_repeated_within_the_interval() {
+        let (world, sts) = world();
+        world.set_txt(Some("v=STSv1; id=1"));
+        world.set_file(Ok(
+            "version: STSv1\nmode: enforce\nmx: a.test\nmax_age: 60\n",
+        ));
+        world.at(&sts, "example.com", 0).await.unwrap();
         // The refresh halfway fails, and is not tried again at once.
         world.set_file(Err("connection refused"));
         assert!(world.at(&sts, "example.com", 30).await.is_some());
         assert!(world.at(&sts, "example.com", 59).await.is_some());
         assert_eq!(world.counts(), (2, 2));
-        // Inside the recheck interval, but the policy is over: asked again.
+        // Nor when the policy runs out: one failed fetch per interval
+        // (section 3.3).
         world.set_file(Ok(
             "version: STSv1\nmode: enforce\nmx: a.test\nmax_age: 60\n",
         ));
-        assert!(world.at(&sts, "example.com", 60).await.is_some());
+        assert!(world.at(&sts, "example.com", 60).await.is_none());
+        assert!(world.at(&sts, "example.com", 329).await.is_none());
+        assert_eq!(world.counts(), (2, 2));
+        assert!(world.at(&sts, "example.com", 330).await.is_some());
         assert_eq!(world.counts(), (3, 3));
     }
 
@@ -794,7 +882,7 @@ mod tests {
             fetched_at: 0,
             expires_at: 0,
             checked_at: 40,
-            tried_at: 0,
+            failed_at: None,
         };
         sts.store("example.com", Found::Kept(nothing), 40);
         // The refresh due at 30 was never tried: it is, at the next message.
@@ -821,7 +909,7 @@ mod tests {
             fetched_at,
             expires_at: fetched_at + max_age,
             checked_at: fetched_at,
-            tried_at: fetched_at,
+            failed_at: None,
         }
     }
 
@@ -834,7 +922,7 @@ mod tests {
             fetched_at: 0,
             expires_at: 0,
             checked_at: 11,
-            tried_at: 0,
+            failed_at: None,
         };
         let stored = sts.store("example.com", Found::Fetched(entry(ENFORCE, 2, 10)), 10);
         assert!(stored.is_some());
@@ -867,7 +955,9 @@ mod tests {
         world.set_txt(Some("v=STSv1; id=2"));
         world.set_file(Ok("version: STSv1\nmode: none\nmax_age: 0\n"));
         world.fetch_takes.store(1, Ordering::SeqCst);
-        assert!(world.at(&sts, "example.com", RECHECK_AFTER).await.is_none());
+        // The message that fetched it gets it: the queue sees no MTA-STS.
+        let none = world.at(&sts, "example.com", RECHECK_AFTER).await.unwrap();
+        assert_eq!(none.mode, Mode::None);
         assert_eq!(world.counts(), (2, 2));
         // The old enforce policy does not come back, and the domain is not
         // fetched again for every message.
@@ -877,6 +967,79 @@ mod tests {
                 .await
                 .is_none()
         );
+        assert_eq!(world.counts(), (2, 2));
+    }
+
+    #[tokio::test]
+    async fn an_enforced_policy_over_at_once_applies_to_the_message_that_fetched_it() {
+        let (world, sts) = world();
+        world.set_txt(Some("v=STSv1; id=1"));
+        world.set_file(Ok(
+            "version: STSv1\nmode: enforce\nmx: a.test\nmax_age: 0\n",
+        ));
+        let policy = world.at(&sts, "example.com", 0).await.unwrap();
+        assert_eq!(policy.mode, Mode::Enforce);
+        // Not kept, and not fetched again for every message.
+        assert!(world.at(&sts, "example.com", 1).await.is_none());
+        assert_eq!(world.counts(), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn a_one_second_policy_is_not_fetched_for_every_message() {
+        let (world, sts) = world();
+        world.set_txt(Some("v=STSv1; id=1"));
+        world.set_file(Ok(
+            "version: STSv1\nmode: enforce\nmx: a.test\nmax_age: 1\n",
+        ));
+        for _ in 0..3 {
+            world.at(&sts, "example.com", 100).await.unwrap();
+        }
+        assert_eq!(world.counts(), (1, 1));
+        // Cold and concurrent: the waiters do not repeat the trip.
+        let (world, sts) = self::world();
+        world.set_txt(Some("v=STSv1; id=1"));
+        world.set_file(Ok(
+            "version: STSv1\nmode: enforce\nmx: a.test\nmax_age: 1\n",
+        ));
+        world.clock.store(100, Ordering::SeqCst);
+        let sts = Arc::new(sts);
+        let lookups: Vec<_> = (0..5)
+            .map(|_| {
+                let sts = sts.clone();
+                tokio::spawn(async move { sts.lookup("example.com").await })
+            })
+            .collect();
+        for lookup in lookups {
+            assert!(lookup.await.unwrap().is_some());
+        }
+        assert_eq!(world.counts(), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn overlapping_lookups_share_one_trip_to_the_network() {
+        let (world, sts) = world();
+        world.set_txt(Some("v=STSv1; id=1"));
+        world.set_file(Ok(ENFORCE));
+        world.clock.store(0, Ordering::SeqCst);
+        let sts = Arc::new(sts);
+        // Cold: the others wait for the first one's answer.
+        let ask = || {
+            let sts = sts.clone();
+            tokio::spawn(async move { sts.lookup("example.com").await })
+        };
+        let cold: Vec<_> = (0..5).map(|_| ask()).collect();
+        for lookup in cold {
+            assert!(lookup.await.unwrap().is_some());
+        }
+        assert_eq!(world.counts(), (1, 1));
+        // Halfway, with the policy host hanging: one refresh goes out, the
+        // others use the policy held.
+        world.clock.store(1800, Ordering::SeqCst);
+        world.set_file(Err("timed out"));
+        let busy: Vec<_> = (0..5).map(|_| ask()).collect();
+        for lookup in busy {
+            assert!(lookup.await.unwrap().is_some());
+        }
         assert_eq!(world.counts(), (2, 2));
     }
 
@@ -921,5 +1084,308 @@ mod tests {
         let policy = world.at(&sts, "example.com", RECHECK_AFTER).await.unwrap();
         assert_eq!(policy.mode, Mode::None);
         assert_eq!(sts.policy("example.com").await, TlsPolicy::Opportunistic);
+    }
+
+    /// The world of the randomized tests: one domain whose DNS and policy
+    /// host answer after random delays, or not at all. Every network call
+    /// moves the shared clock forward, and lookups overlap.
+    struct Sim {
+        clock: AtomicI64,
+        rng: Mutex<u64>,
+        /// The policy version published now, which is also its id.
+        version: AtomicU64,
+        max_age: i64,
+        /// Most seconds one network call takes.
+        delay: i64,
+        /// TXT lookups and policy fetches that fail, per thousand.
+        txt_fails: AtomicU64,
+        file_fails: AtomicU64,
+        /// Policy fetches that succeeded.
+        delivered: Mutex<Vec<Delivery>>,
+        /// Fetches asked for, in the order they were.
+        calls: AtomicUsize,
+        /// One order for deliveries and answers alike.
+        events: AtomicUsize,
+        /// Publish new versions now and then, also while lookups are out.
+        bumps: std::sync::atomic::AtomicBool,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct Delivery {
+        call: usize,
+        event: usize,
+        at: i64,
+        version: u64,
+    }
+
+    impl Sim {
+        fn roll(&self, below: u64) -> u64 {
+            let mut state = self.rng.lock().unwrap();
+            *state ^= *state << 13;
+            *state ^= *state >> 7;
+            *state ^= *state << 17;
+            *state % below.max(1)
+        }
+
+        fn now(&self) -> i64 {
+            self.clock.load(Ordering::SeqCst)
+        }
+
+        /// Lets other lookups run, then takes up to `delay` seconds.
+        async fn wait(&self) {
+            for _ in 0..self.roll(3) {
+                tokio::task::yield_now().await;
+            }
+            let took = self.roll(self.delay as u64 + 1) as i64;
+            self.clock.fetch_add(took, Ordering::SeqCst);
+            if self.bumps.load(Ordering::SeqCst) && self.roll(30) == 0 {
+                self.version.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        fn fails(&self, per_mille: &AtomicU64) -> bool {
+            self.roll(1000) < per_mille.load(Ordering::SeqCst)
+        }
+
+        /// The delivery from the latest fetch asked for, among those that
+        /// arrived before `event`: the one the cache must hold.
+        fn newest_before(&self, event: usize) -> Option<Delivery> {
+            let delivered = self.delivered.lock().unwrap();
+            delivered
+                .iter()
+                .filter(|d| d.event < event)
+                .max_by_key(|d| d.call)
+                .copied()
+        }
+    }
+
+    struct SimDns(Arc<Sim>);
+
+    #[async_trait]
+    impl Resolve for SimDns {
+        async fn mx(&self, _: &str) -> Result<MxAnswer, String> {
+            Err("unused".into())
+        }
+        async fn ips(&self, _: &str) -> Result<Vec<IpAddr>, String> {
+            Err("unused".into())
+        }
+        async fn txt(&self, _: &str) -> Result<Vec<String>, String> {
+            self.0.wait().await;
+            if self.0.fails(&self.0.txt_fails) {
+                return Err("SERVFAIL".into());
+            }
+            let version = self.0.version.load(Ordering::SeqCst);
+            Ok(vec![format!("v=STSv1; id={version}")])
+        }
+    }
+
+    struct SimWeb(Arc<Sim>);
+
+    #[async_trait]
+    impl PolicyFetch for SimWeb {
+        async fn fetch(&self, _: &str) -> Result<String, String> {
+            // Runs as soon as the cache asks, so calls are numbered in the
+            // order the cache numbers its fetches. The host answers with
+            // what it published when the request came in.
+            let call = self.0.calls.fetch_add(1, Ordering::SeqCst);
+            let version = self.0.version.load(Ordering::SeqCst);
+            self.0.wait().await;
+            if self.0.fails(&self.0.file_fails) {
+                return Err("connection refused".into());
+            }
+            let event = self.0.events.fetch_add(1, Ordering::SeqCst);
+            let at = self.0.now();
+            self.0.delivered.lock().unwrap().push(Delivery {
+                call,
+                event,
+                at,
+                version,
+            });
+            Ok(format!(
+                "version: STSv1\nmode: enforce\nmx: v{version}.test\nmax_age: {}\n",
+                self.0.max_age
+            ))
+        }
+    }
+
+    fn sim(seed: u64, max_age: i64, delay: i64) -> (Arc<Sim>, Arc<MtaSts>) {
+        let sim = Arc::new(Sim {
+            clock: AtomicI64::new(1_000_000),
+            rng: Mutex::new(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1),
+            version: AtomicU64::new(1),
+            max_age,
+            delay,
+            txt_fails: AtomicU64::new(0),
+            file_fails: AtomicU64::new(0),
+            delivered: Mutex::new(Vec::new()),
+            calls: AtomicUsize::new(0),
+            events: AtomicUsize::new(0),
+            bumps: false.into(),
+        });
+        let clock = sim.clone();
+        let sts = MtaSts::with_clock(
+            Arc::new(SimDns(sim.clone())),
+            Arc::new(SimWeb(sim.clone())),
+            Arc::new(move || clock.now()),
+        );
+        (sim, Arc::new(sts))
+    }
+
+    /// One answer: its place among events, when, and which version.
+    type Answer = (usize, i64, Option<u64>);
+
+    /// Rounds of one to four overlapping lookups, a pause of up to `gap`
+    /// seconds after each, and with `bumps` now and then a new version.
+    async fn run(
+        sim: &Arc<Sim>,
+        sts: &Arc<MtaSts>,
+        rounds: usize,
+        gap: i64,
+        bumps: bool,
+    ) -> Vec<Answer> {
+        let mut answers = Vec::new();
+        sim.bumps.store(bumps, Ordering::SeqCst);
+        for _ in 0..rounds {
+            if bumps && sim.roll(20) == 0 {
+                sim.version.fetch_add(1, Ordering::SeqCst);
+            }
+            let mut lookups = tokio::task::JoinSet::new();
+            for _ in 0..=sim.roll(4) {
+                let (sim, sts) = (sim.clone(), sts.clone());
+                lookups.spawn(async move {
+                    for _ in 0..sim.roll(3) {
+                        tokio::task::yield_now().await;
+                    }
+                    let policy = sts.lookup("example.com").await;
+                    let event = sim.events.fetch_add(1, Ordering::SeqCst);
+                    let version = policy.map(|p| {
+                        p.mx[0][1..]
+                            .split('.')
+                            .next()
+                            .unwrap()
+                            .parse::<u64>()
+                            .unwrap()
+                    });
+                    (event, sim.now(), version)
+                });
+            }
+            while let Some(answer) = lookups.join_next().await {
+                answers.push(answer.unwrap());
+            }
+            let pause = sim.roll(gap as u64 + 1) as i64;
+            sim.clock.fetch_add(pause, Ordering::SeqCst);
+        }
+        answers.sort_by_key(|(event, _, _)| *event);
+        answers
+    }
+
+    /// The two rules every answer keeps: the policy from the latest fetch
+    /// is in force until its time is up, and no version is served after
+    /// its time is up.
+    fn check_answers(seed: u64, sim: &Sim, answers: &[Answer]) {
+        let max_age = sim.max_age;
+        for (event, at, version) in answers {
+            if let Some(newest) = sim.newest_before(*event)
+                && *at < newest.at + max_age
+            {
+                assert_eq!(
+                    *version,
+                    Some(newest.version),
+                    "seed {seed}, max_age {max_age}: answer {event} at {at} does not hold \
+                     version {} fetched at {}",
+                    newest.version,
+                    newest.at
+                );
+            }
+            if let Some(version) = version {
+                let delivered = sim.delivered.lock().unwrap();
+                let last = delivered
+                    .iter()
+                    .filter(|d| d.version == *version && d.event < *event)
+                    .map(|d| d.at)
+                    .max()
+                    .unwrap();
+                assert!(
+                    *at < last + max_age,
+                    "seed {seed}: answer {event} at {at} served version {version} after it ran out"
+                );
+            }
+        }
+    }
+
+    /// Whatever the overlaps, delays, versions and failures of DNS and of
+    /// the policy host, the cache holds the newest policy it fetched for
+    /// as long as that policy lasts, and nothing longer.
+    #[tokio::test]
+    async fn random_overlaps_and_failures_never_forget_the_newest_policy() {
+        for seed in 1..=300u64 {
+            let max_age = 40 + (seed * 37 % 2000) as i64;
+            let (sim, sts) = sim(seed, max_age, max_age / 50);
+            sim.txt_fails.store(300, Ordering::SeqCst);
+            sim.file_fails.store(300, Ordering::SeqCst);
+            let answers = run(&sim, &sts, 200, max_age / 20, true).await;
+            check_answers(seed, &sim, &answers);
+        }
+    }
+
+    /// While mail keeps coming, the policy is fetched again in time: when
+    /// DNS and the policy host both go down at a random moment, the policy
+    /// in force is at most about half a lifetime old (plus one round), and
+    /// it is never lost before that while the host was reachable.
+    #[tokio::test]
+    async fn random_outages_find_a_recently_refreshed_policy() {
+        for seed in 1..=300u64 {
+            let max_age = 40 + (seed * 53 % 3000) as i64;
+            let (sim, sts) = sim(seed, max_age, max_age / 50);
+            let mut answers = run(&sim, &sts, 3, max_age / 20, false).await;
+            // Half the time DNS works throughout: then only the refresh
+            // halfway, not a failed TXT lookup, can renew the policy.
+            sim.txt_fails
+                .store(if seed % 2 == 0 { 300 } else { 0 }, Ordering::SeqCst);
+            let rounds = 40 + usize::try_from(sim.roll(200)).unwrap();
+            answers.extend(run(&sim, &sts, rounds, max_age / 20, false).await);
+            let first = answers.iter().position(|(_, _, v)| v.is_some());
+            let first = first.unwrap_or_else(|| panic!("seed {seed}: never learned"));
+            assert!(
+                answers[first..].iter().all(|(_, _, v)| v.is_some()),
+                "seed {seed}: lost while the policy host was reachable"
+            );
+            // The outage.
+            let outage = sim.now();
+            let newest = sim.newest_before(usize::MAX).unwrap();
+            assert!(
+                outage - newest.at <= max_age * 3 / 4,
+                "seed {seed}, max_age {max_age}: the policy in force at {outage} was \
+                 fetched at {}, not refreshed in time",
+                newest.at
+            );
+            sim.txt_fails.store(1000, Ordering::SeqCst);
+            sim.file_fails.store(1000, Ordering::SeqCst);
+            answers.extend(run(&sim, &sts, 100, max_age / 20, false).await);
+            check_answers(seed, &sim, &answers);
+        }
+    }
+
+    /// With the policy host down, lookups do not turn into a fetch per
+    /// message: a few per recheck interval at most, one per overlapping
+    /// lookup.
+    #[tokio::test]
+    async fn random_overlaps_with_the_host_down_do_not_fetch_per_message() {
+        for seed in 1..=100u64 {
+            let max_age = 60 + (seed * 53 % 4000) as i64;
+            let (sim, sts) = sim(seed, max_age, 3);
+            sim.txt_fails.store(300, Ordering::SeqCst);
+            run(&sim, &sts, 30, 10, false).await;
+            sim.file_fails.store(1000, Ordering::SeqCst);
+            let (start, before) = (sim.now(), sim.calls.load(Ordering::SeqCst));
+            let answers = run(&sim, &sts, 400, 60, false).await;
+            let fetched = sim.calls.load(Ordering::SeqCst) - before;
+            let intervals = usize::try_from((sim.now() - start) / RECHECK_AFTER).unwrap();
+            assert!(
+                fetched <= 4 * (intervals + 4),
+                "seed {seed}: {fetched} fetches for {} lookups in {intervals} intervals",
+                answers.len()
+            );
+        }
     }
 }

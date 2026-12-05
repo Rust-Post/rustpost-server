@@ -82,8 +82,9 @@ The request (RFC 8461, section 3.3):
 ## 3. Learning and keeping policies
 
 The queue asks for a domain's policy before each delivery round to it.
-The answer comes from memory when the domain was asked about in the last
-five minutes. Otherwise the TXT record is looked up:
+The answer comes from memory when the domain's TXT record was looked up
+in the last five minutes and nothing below is due. Otherwise the record
+is looked up:
 
 | Record now | Policy held (not expired) | What happens |
 |---|---|---|
@@ -97,15 +98,14 @@ The refresh in the second half of a policy's life (RFC 8461, section
 10.2) does not depend on the record: someone who blocks DNS for a moment
 when a policy runs out would otherwise get opportunistic TLS back. A
 policy that does run out is asked for again at once, whatever the five
-minutes say, and so is one whose refresh came due since the last look,
-so a policy shorter than five minutes is refreshed in time too. A refresh
-that fails waits for the next five minutes.
+minutes say, and so is one whose refresh came due and has not failed
+yet, so a policy shorter than five minutes is refreshed in time too.
 
 When the file is fetched:
 
 | Fetch | What happens |
 |---|---|
-| a valid policy | it replaces what was held, and lasts `max_age` from now |
+| a valid policy | it replaces what was held, and lasts `max_age` from when it arrived; it applies to the message that fetched it even with `max_age: 0` (RFC 8461, section 5.1) |
 | fails, or not a valid policy | a held policy stays in force until it expires; without one, no MTA-STS |
 
 A held policy only ends by expiring or by being replaced with a valid
@@ -114,15 +114,20 @@ record, breaking DNS or blocking the policy host does not bring back
 plaintext. A domain that wants to stop publishes a policy with
 `mode: none` first.
 
-A failed fetch is not repeated for five minutes, so a domain with a
-record and a broken policy host costs one request per interval, not one
-per message.
+A failed fetch is not repeated for five minutes, not even when the held
+policy runs out in the meantime (RFC 8461, section 3.3). The one
+exception is the refresh halfway through a held policy's life, which is
+tried once even if a fetch failed less than five minutes before. A domain
+with a record and a broken policy host costs one request per interval,
+not one per message.
 
-Deliveries to one domain can ask at the same time. Of two policies
-fetched at once, the one whose request went out later is kept, whichever
-lookup started first. A lookup that fetched nothing never displaces a
-live policy another one stored meanwhile, and gets that policy for its
-own message. A fetched policy replaces the held one even when it is over
+Deliveries to one domain can ask at the same time. Only one of them goes
+to the network; the others use the live policy if there is one, and
+otherwise wait for its answer. A slow or hanging policy host therefore
+costs one request, not one per message waiting. Should two lookups still
+overlap, the policy whose request went out later is kept, and a lookup
+that fetched nothing never displaces a live policy another one stored
+meanwhile. A fetched policy replaces the held one even when it is over
 at once (`max_age: 0`).
 
 **Limits.**
@@ -137,6 +142,8 @@ at once (`max_age: 0`).
 - A domain that removes its record but keeps serving the file keeps its
   policy here, through the refresh. `mode: none` is the way out.
 - The record lookup is not DNSSEC-validated; RFC 8461 does not ask for it.
+- Ages are measured with the system clock. A clock stepped backwards
+  makes held policies last longer and rechecks come later.
 - TLS-RPT (RFC 8460) reports are not sent.
 
 ## 4. The decision per MX host
@@ -218,8 +225,16 @@ Tested:
   a scripted DNS and policy host (`crates/rp-queue/src/sts.rs`, unit
   tests): a record removed, DNS failing, a new id whose file cannot be
   fetched or is not a policy, expiry and renewal at once, the refresh
-  halfway with and without DNS, overlapping lookups, a slow fetch and a
-  policy that runs out during a failed refresh, mode `none`.
+  halfway with and without DNS, overlapping lookups sharing one trip to
+  the network, a slow fetch and a policy that runs out during a failed
+  refresh, one failed fetch per interval, `max_age: 0`, mode `none`.
+- Randomized runs of the cache (same file, `random_*`): hundreds of
+  seeds of overlapping lookups with random delays, version changes, and
+  DNS and policy-host failures, checking at every answer that the policy
+  from the latest fetch is in force until its time is up and nothing
+  longer; that a policy is refreshed in time while mail keeps coming, so
+  an outage at a random moment finds it at most about half a lifetime
+  old; and that a dead policy host is not asked once per message.
 - The table of section 4 with the fake MX (`crates/rp-queue/tests/sts.rs`):
   a named host with a valid certificate; a certificate from an unknown
   issuer and one for another name; no STARTTLS; an MX host the policy
