@@ -11,9 +11,9 @@
 //! DANE (RFC 7672) provide.
 //!
 //! DANE is decided per MX host from DNSSEC-signed TLSA records
-//! ([`crate::dane`]) and takes precedence. MTA-STS, a later milestone, is
-//! per destination domain: it plugs in through [`TlsPolicySource`] and maps
-//! to [`TlsPolicy::Required`] for the hosts DANE does not cover.
+//! ([`crate::dane`]) and takes precedence. MTA-STS ([`crate::sts`]) is per
+//! destination domain: it comes in through [`TlsPolicySource`] as
+//! [`TlsPolicy::Sts`] and decides for the hosts DANE does not cover.
 //!
 //! Smarthosts carry credentials, so they always require TLS with a
 //! verified certificate.
@@ -27,16 +27,20 @@ use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme
 use std::sync::{Arc, Mutex};
 use tokio_rustls::TlsConnector;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TlsPolicy {
     /// STARTTLS when offered; certificate checked and traced, not enforced.
     Opportunistic,
     /// TLS with a certificate valid for the host name, or no delivery.
     Required,
+    /// The domain's MTA-STS policy, in `enforce` or `testing` mode (RFC
+    /// 8461). Enforced: only the MX hosts it names, and as `Required`.
+    /// Testing: as `Opportunistic`, and what would have failed is logged.
+    Sts(Arc<crate::sts::Policy>),
 }
 
-/// Decides the TLS policy for a destination domain. MTA-STS implements
-/// this later; until then every domain is opportunistic.
+/// Decides the TLS policy for a destination domain: [`crate::sts::MtaSts`]
+/// in production, [`OpportunisticForAll`] where MTA-STS is switched off.
 #[async_trait]
 pub trait TlsPolicySource: Send + Sync + 'static {
     async fn policy(&self, domain: &str) -> TlsPolicy;

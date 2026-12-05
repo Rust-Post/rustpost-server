@@ -1,0 +1,551 @@
+//! MTA-STS for outgoing mail (RFC 8461, docs/mta-sts.md).
+//!
+//! A domain without DNSSEC can still say "my mail servers speak TLS with
+//! valid certificates, and these are their names": a TXT record at
+//! `_mta-sts.<domain>` announces a policy, and the policy itself is a small
+//! text file served over HTTPS from `mta-sts.<domain>`. Once we hold a
+//! policy in `enforce` mode, mail for that domain only goes to MX hosts the
+//! policy names, over TLS with a certificate the web PKI vouches for.
+//!
+//! This module parses both halves, keeps the policies it learned and
+//! answers the queue's question, [`TlsPolicySource::policy`]. The HTTPS
+//! request is behind [`PolicyFetch`], so nothing here touches the network
+//! in tests.
+
+use crate::dns::Resolve;
+use crate::tls::{TlsPolicy, TlsPolicySource};
+use async_trait::async_trait;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// The largest `max_age` a policy may ask for: about a year (section 3.2).
+pub const MAX_AGE_LIMIT: u64 = 31_557_600;
+/// The largest policy file read. Real ones are a few hundred bytes.
+pub const MAX_POLICY_SIZE: usize = 64 * 1024;
+/// How long an answer stands before the TXT record is looked at again.
+/// A new policy id is noticed within this time, and a domain without
+/// MTA-STS costs one TXT lookup per interval, not one per message.
+pub const RECHECK_AFTER: i64 = 5 * 60;
+/// Above this many domains, entries with nothing to remember are dropped.
+const PRUNE_AT: usize = 50_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// Deliver only to matching MX hosts with a valid certificate.
+    Enforce,
+    /// Deliver as without a policy; failures are only noted.
+    Testing,
+    /// The domain withdrew its policy.
+    None,
+}
+
+/// A policy file's content (section 3.2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Policy {
+    pub mode: Mode,
+    /// Host names or `*.` wildcards, lowercase, without a trailing dot.
+    pub mx: Vec<String>,
+    /// Seconds the policy may be used after it was fetched.
+    pub max_age: u64,
+}
+
+impl Policy {
+    /// Whether `host` is one of the policy's MX hosts.
+    pub fn allows(&self, host: &str) -> bool {
+        self.mx.iter().any(|pattern| mx_matches(pattern, host))
+    }
+}
+
+/// Whether an `mx` pattern covers `host` (section 4.1): the same name, or
+/// with `*.` in front the same name with exactly one more label on the
+/// left. Case and a trailing dot do not count.
+pub fn mx_matches(pattern: &str, host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let pattern = pattern.trim_end_matches('.').to_ascii_lowercase();
+    match pattern.strip_prefix("*.") {
+        Some(suffix) => host
+            .split_once('.')
+            .is_some_and(|(label, rest)| !label.is_empty() && rest == suffix),
+        None => host == pattern,
+    }
+}
+
+/// The policy id the TXT records at `_mta-sts.<domain>` announce (section
+/// 3.1). `None` means the domain does not use MTA-STS: no record starting
+/// with `v=STSv1;`, more than one, or one without a valid `id`.
+pub fn record_id(records: &[String]) -> Option<String> {
+    let mut ours = records.iter().filter(|record| {
+        let record = record.trim_start();
+        record
+            .strip_prefix("v=STSv1")
+            .is_some_and(|rest| rest.trim_start().starts_with(';') || rest.trim().is_empty())
+    });
+    let record = ours.next()?;
+    if ours.next().is_some() {
+        return None;
+    }
+    let mut id = None;
+    for field in record.split(';').skip(1) {
+        let Some((name, value)) = field.split_once('=') else {
+            continue;
+        };
+        if name.trim() == "id" {
+            // The first one counts, like any repeated field.
+            id.get_or_insert(value.trim());
+        }
+    }
+    let id = id?;
+    let valid = (1..=32).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric());
+    valid.then(|| id.to_owned())
+}
+
+/// Reads a policy file (section 3.2): `key: value` lines ending in CRLF or
+/// LF. Unknown keys are skipped; of a repeated key other than `mx` the
+/// first counts.
+pub fn parse_policy(text: &str) -> Result<Policy, String> {
+    let mut version = None;
+    let mut mode = None;
+    let mut max_age = None;
+    let mut mx = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((key, value)) = line.split_once(':') else {
+            return Err(format!("line without a colon: {line:?}"));
+        };
+        let value = value.trim();
+        match key.trim() {
+            "version" => {
+                version.get_or_insert(value);
+            }
+            "mode" => {
+                mode.get_or_insert(value);
+            }
+            "max_age" => {
+                max_age.get_or_insert(value);
+            }
+            "mx" => {
+                let pattern = value.trim_end_matches('.').to_ascii_lowercase();
+                if !valid_pattern(&pattern) {
+                    return Err(format!("not an MX pattern: {value:?}"));
+                }
+                if !mx.contains(&pattern) {
+                    mx.push(pattern);
+                }
+            }
+            _ => {}
+        }
+    }
+    if version != Some("STSv1") {
+        return Err("version is not STSv1".into());
+    }
+    let mode = match mode {
+        Some("enforce") => Mode::Enforce,
+        Some("testing") => Mode::Testing,
+        Some("none") => Mode::None,
+        Some(other) => return Err(format!("unknown mode {other:?}")),
+        None => return Err("no mode".into()),
+    };
+    let max_age = max_age
+        .filter(|value| !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|value| value.parse::<u64>().ok())
+        .ok_or("no valid max_age")?
+        .min(MAX_AGE_LIMIT);
+    if mx.is_empty() && mode != Mode::None {
+        return Err("no mx".into());
+    }
+    Ok(Policy { mode, mx, max_age })
+}
+
+/// A host name, or one with `*.` in front.
+fn valid_pattern(pattern: &str) -> bool {
+    let name = pattern.strip_prefix("*.").unwrap_or(pattern);
+    !name.is_empty()
+        && name.len() <= 253
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
+}
+
+/// Gets a domain's policy file. Implementations make one HTTPS GET of
+/// `https://mta-sts.<domain>/.well-known/mta-sts.txt` with a certificate
+/// valid for that name, follow no redirect, accept only a 200 answer of
+/// type `text/plain`, and stop reading at [`MAX_POLICY_SIZE`] (section 3.3).
+#[async_trait]
+pub trait PolicyFetch: Send + Sync + 'static {
+    async fn fetch(&self, domain: &str) -> Result<String, String>;
+}
+
+/// What is known about one domain.
+#[derive(Clone)]
+struct Entry {
+    /// The policy and the id it was fetched under, usable until
+    /// `expires_at`. `None`: the domain had no policy when last asked.
+    policy: Option<(String, Arc<Policy>)>,
+    expires_at: i64,
+    /// When the TXT record was last looked up.
+    checked_at: i64,
+}
+
+impl Entry {
+    fn live(&self, now: i64) -> Option<(&str, &Arc<Policy>)> {
+        self.policy
+            .as_ref()
+            .filter(|_| self.expires_at > now)
+            .map(|(id, policy)| (id.as_str(), policy))
+    }
+}
+
+/// The MTA-STS policies of destination domains, learned on demand and kept
+/// in memory until they expire. Each node learns them for itself, and a
+/// restart forgets them: the next message to a domain fetches its policy
+/// again.
+pub struct MtaSts {
+    resolver: Arc<dyn Resolve>,
+    fetch: Arc<dyn PolicyFetch>,
+    cache: Mutex<HashMap<String, Entry>>,
+}
+
+impl MtaSts {
+    pub fn new(resolver: Arc<dyn Resolve>, fetch: Arc<dyn PolicyFetch>) -> Self {
+        Self {
+            resolver,
+            fetch,
+            cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn cached(&self, domain: &str) -> Option<Entry> {
+        self.cache.lock().ok()?.get(domain).cloned()
+    }
+
+    fn store(&self, domain: &str, entry: Entry, now: i64) {
+        let Ok(mut cache) = self.cache.lock() else {
+            return;
+        };
+        if cache.len() >= PRUNE_AT {
+            cache.retain(|_, e| e.live(now).is_some());
+        }
+        cache.insert(domain.to_owned(), entry);
+    }
+
+    /// The policy to apply to `domain` at `now`, `None` when it has none.
+    /// Never fails: without a policy we can trust, mail goes as it would
+    /// to a domain without MTA-STS (section 3.3).
+    pub async fn policy_at(&self, domain: &str, now: i64) -> Option<Arc<Policy>> {
+        let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+        let known = self.cached(&domain);
+        if let Some(entry) = &known
+            && now.saturating_sub(entry.checked_at) < RECHECK_AFTER
+        {
+            return entry.live(now).map(|(_, policy)| policy.clone());
+        }
+        // A policy that has not expired stays in force whatever DNS says
+        // now: removing or blocking the TXT record must not switch it off.
+        let live = known
+            .as_ref()
+            .and_then(|entry| entry.live(now))
+            .map(|(id, policy)| (id.to_owned(), policy.clone()));
+        let keep = |live: Option<(String, Arc<Policy>)>| Entry {
+            expires_at: known.as_ref().map_or(0, |entry| entry.expires_at),
+            policy: live,
+            checked_at: now,
+        };
+        let announced = match self.resolver.txt(&format!("_mta-sts.{domain}")).await {
+            Ok(records) => record_id(&records),
+            Err(error) => {
+                tracing::debug!(%domain, %error, "MTA-STS record lookup failed");
+                None
+            }
+        };
+        let entry = match announced {
+            None => keep(live),
+            Some(id) if live.as_ref().is_some_and(|(held, _)| *held == id) => keep(live),
+            Some(id) => match self.fetch.fetch(&domain).await {
+                Ok(text) => match parse_policy(&text) {
+                    Ok(policy) => {
+                        tracing::info!(%domain, %id, mode = ?policy.mode,
+                            max_age = policy.max_age, "MTA-STS policy fetched");
+                        let max_age = i64::try_from(policy.max_age).unwrap_or(i64::MAX);
+                        Entry {
+                            policy: Some((id, Arc::new(policy))),
+                            expires_at: now.saturating_add(max_age),
+                            checked_at: now,
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(%domain, %error, "MTA-STS policy is not valid");
+                        keep(live)
+                    }
+                },
+                Err(error) => {
+                    tracing::warn!(%domain, %error, "MTA-STS policy could not be fetched");
+                    keep(live)
+                }
+            },
+        };
+        let policy = entry.live(now).map(|(_, policy)| policy.clone());
+        self.store(&domain, entry, now);
+        policy
+    }
+}
+
+#[async_trait]
+impl TlsPolicySource for MtaSts {
+    async fn policy(&self, domain: &str) -> TlsPolicy {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        match self.policy_at(domain, now).await {
+            Some(policy) if policy.mode != Mode::None => TlsPolicy::Sts(policy),
+            _ => TlsPolicy::Opportunistic,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dns::MxAnswer;
+    use std::net::IpAddr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn mx_patterns_match_one_label() {
+        assert!(mx_matches("mx.example.com", "MX.Example.com."));
+        assert!(!mx_matches("mx.example.com", "mx2.example.com"));
+        assert!(mx_matches("*.example.com", "mx.example.com"));
+        // A wildcard stands for exactly one label.
+        assert!(!mx_matches("*.example.com", "example.com"));
+        assert!(!mx_matches("*.example.com", "a.b.example.com"));
+        assert!(!mx_matches("*.example.com", ".example.com"));
+        assert!(!mx_matches("*.example.com", "mx.example.com.evil.test"));
+    }
+
+    #[test]
+    fn txt_records_announce_one_id() {
+        let id = |records: &[&str]| {
+            let records: Vec<String> = records.iter().map(|r| r.to_string()).collect();
+            record_id(&records)
+        };
+        assert_eq!(
+            id(&["v=STSv1; id=20160831085700Z;"]).unwrap(),
+            "20160831085700Z"
+        );
+        assert_eq!(id(&["v=STSv1;id=a1 ; ext=x"]).unwrap(), "a1");
+        // Other TXT records at the name are not ours.
+        assert_eq!(id(&["v=spf1 -all", "v=STSv1; id=7"]).unwrap(), "7");
+        assert_eq!(id(&[]), None);
+        assert_eq!(id(&["v=spf1 -all"]), None);
+        // Two records: as if there were none.
+        assert_eq!(id(&["v=STSv1; id=1", "v=STSv1; id=2"]), None);
+        assert_eq!(id(&["v=STSv1;"]), None);
+        assert_eq!(id(&["v=STSv1; id=not-valid"]), None);
+        assert_eq!(id(&[&format!("v=STSv1; id={}", "a".repeat(33))]), None);
+        assert_eq!(id(&["v=STSv10; id=1"]), None);
+    }
+
+    #[test]
+    fn policies_parse_as_rfc_8461_writes_them() {
+        let policy = parse_policy(
+            "version: STSv1\r\nmode: enforce\r\nmx: mail.example.com\r\n\
+             mx: *.Example.net.\r\nmx: backupmx.example.com\r\nmax_age: 604800\r\n",
+        )
+        .unwrap();
+        assert_eq!(policy.mode, Mode::Enforce);
+        assert_eq!(
+            policy.mx,
+            ["mail.example.com", "*.example.net", "backupmx.example.com"]
+        );
+        assert_eq!(policy.max_age, 604_800);
+        assert!(policy.allows("mx1.example.net") && !policy.allows("example.net"));
+
+        // LF line endings, unknown keys, and a max_age above the limit.
+        let policy = parse_policy(
+            "version: STSv1\nmode: testing\nfuture: x\nmx: a.test\nmax_age: 99999999999\n",
+        )
+        .unwrap();
+        assert_eq!(
+            (policy.mode, policy.max_age),
+            (Mode::Testing, MAX_AGE_LIMIT)
+        );
+        // "none" needs no mx.
+        let none = parse_policy("version: STSv1\nmode: none\nmax_age: 86400\n").unwrap();
+        assert_eq!(none.mode, Mode::None);
+
+        for bad in [
+            "version: STSv2\nmode: enforce\nmx: a.test\nmax_age: 1\n",
+            "mode: enforce\nmx: a.test\nmax_age: 1\n",
+            "version: STSv1\nmode: strict\nmx: a.test\nmax_age: 1\n",
+            "version: STSv1\nmode: enforce\nmax_age: 1\n",
+            "version: STSv1\nmode: enforce\nmx: a.test\n",
+            "version: STSv1\nmode: enforce\nmx: a.test\nmax_age: -1\n",
+            "version: STSv1\nmode: enforce\nmx: a.*.test\nmax_age: 1\n",
+            "version: STSv1\nmode: enforce\nmx: \nmax_age: 1\n",
+            "<html>not a policy</html>",
+        ] {
+            assert!(parse_policy(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// DNS and the policy host of one domain, both changeable.
+    struct World {
+        txt: Mutex<Result<Vec<String>, String>>,
+        file: Mutex<Result<String, String>>,
+        lookups: AtomicUsize,
+        fetches: AtomicUsize,
+    }
+
+    impl World {
+        fn set_txt(&self, record: Option<&str>) {
+            *self.txt.lock().unwrap() = Ok(record.iter().map(|r| r.to_string()).collect());
+        }
+        fn set_file(&self, file: Result<&str, &str>) {
+            *self.file.lock().unwrap() = file.map(str::to_owned).map_err(str::to_owned);
+        }
+        fn counts(&self) -> (usize, usize) {
+            (
+                self.lookups.load(Ordering::SeqCst),
+                self.fetches.load(Ordering::SeqCst),
+            )
+        }
+    }
+
+    struct Dns(Arc<World>);
+
+    #[async_trait]
+    impl Resolve for Dns {
+        async fn mx(&self, _: &str) -> Result<MxAnswer, String> {
+            Err("unused".into())
+        }
+        async fn ips(&self, _: &str) -> Result<Vec<IpAddr>, String> {
+            Err("unused".into())
+        }
+        async fn txt(&self, name: &str) -> Result<Vec<String>, String> {
+            assert_eq!(name, "_mta-sts.example.com");
+            self.0.lookups.fetch_add(1, Ordering::SeqCst);
+            self.0.txt.lock().unwrap().clone()
+        }
+    }
+
+    struct Web(Arc<World>);
+
+    #[async_trait]
+    impl PolicyFetch for Web {
+        async fn fetch(&self, domain: &str) -> Result<String, String> {
+            assert_eq!(domain, "example.com");
+            self.0.fetches.fetch_add(1, Ordering::SeqCst);
+            self.0.file.lock().unwrap().clone()
+        }
+    }
+
+    fn world() -> (Arc<World>, MtaSts) {
+        let world = Arc::new(World {
+            txt: Mutex::new(Ok(Vec::new())),
+            file: Mutex::new(Err("no such host".into())),
+            lookups: AtomicUsize::new(0),
+            fetches: AtomicUsize::new(0),
+        });
+        let sts = MtaSts::new(Arc::new(Dns(world.clone())), Arc::new(Web(world.clone())));
+        (world, sts)
+    }
+
+    const ENFORCE: &str = "version: STSv1\nmode: enforce\nmx: mx.example.com\nmax_age: 3600\n";
+    const TESTING: &str = "version: STSv1\nmode: testing\nmx: mx.example.com\nmax_age: 3600\n";
+
+    #[tokio::test]
+    async fn a_domain_without_a_record_has_no_policy_and_is_asked_rarely() {
+        let (world, sts) = world();
+        assert!(sts.policy_at("Example.COM.", 1000).await.is_none());
+        assert!(
+            sts.policy_at("example.com", 1000 + RECHECK_AFTER - 1)
+                .await
+                .is_none()
+        );
+        assert_eq!(world.counts(), (1, 0), "no fetch without a record");
+        assert!(
+            sts.policy_at("example.com", 1000 + RECHECK_AFTER)
+                .await
+                .is_none()
+        );
+        assert_eq!(world.counts(), (2, 0));
+    }
+
+    #[tokio::test]
+    async fn a_policy_is_fetched_once_and_kept_until_its_id_changes() {
+        let (world, sts) = world();
+        world.set_txt(Some("v=STSv1; id=1"));
+        world.set_file(Ok(ENFORCE));
+        let policy = sts.policy_at("example.com", 1000).await.unwrap();
+        assert_eq!(policy.mode, Mode::Enforce);
+        // Same id: looked up again after the interval, not fetched again.
+        sts.policy_at("example.com", 1000 + RECHECK_AFTER)
+            .await
+            .unwrap();
+        assert_eq!(world.counts(), (2, 1));
+        // A new id brings the new policy in.
+        world.set_txt(Some("v=STSv1; id=2"));
+        world.set_file(Ok(TESTING));
+        let policy = sts
+            .policy_at("example.com", 1000 + 2 * RECHECK_AFTER)
+            .await
+            .unwrap();
+        assert_eq!(policy.mode, Mode::Testing);
+        assert_eq!(world.counts(), (3, 2));
+    }
+
+    #[tokio::test]
+    async fn a_held_policy_survives_whatever_an_attacker_can_break() {
+        let (world, sts) = world();
+        world.set_txt(Some("v=STSv1; id=1"));
+        world.set_file(Ok(ENFORCE));
+        sts.policy_at("example.com", 0).await.unwrap();
+        let mut now = 0;
+        let mut ask = async || {
+            now += RECHECK_AFTER;
+            let policy = sts.policy_at("example.com", now).await;
+            policy.map(|p| p.mode)
+        };
+        // The record is gone.
+        world.set_txt(None);
+        assert_eq!(ask().await, Some(Mode::Enforce));
+        // DNS fails.
+        *world.txt.lock().unwrap() = Err("SERVFAIL".into());
+        assert_eq!(ask().await, Some(Mode::Enforce));
+        // A new id whose policy cannot be fetched, or is rubbish.
+        world.set_txt(Some("v=STSv1; id=2"));
+        world.set_file(Err("connection refused"));
+        assert_eq!(ask().await, Some(Mode::Enforce));
+        world.set_file(Ok("<html>"));
+        assert_eq!(ask().await, Some(Mode::Enforce));
+        // It still ends when max_age is over.
+        assert!(sts.policy_at("example.com", 3600).await.is_none());
+        // And comes back once the file can be fetched.
+        world.set_file(Ok(TESTING));
+        let policy = sts.policy_at("example.com", 3600 + RECHECK_AFTER).await;
+        assert_eq!(policy.unwrap().mode, Mode::Testing);
+    }
+
+    #[tokio::test]
+    async fn a_record_without_a_usable_policy_means_no_mta_sts() {
+        let (world, sts) = world();
+        world.set_txt(Some("v=STSv1; id=1"));
+        assert!(sts.policy_at("example.com", 0).await.is_none());
+        // Not fetched again for every message.
+        assert!(sts.policy_at("example.com", 10).await.is_none());
+        assert_eq!(world.counts(), (1, 1));
+        // "none" is a policy, and the queue sees no MTA-STS.
+        world.set_file(Ok("version: STSv1\nmode: none\nmax_age: 60\n"));
+        let policy = sts.policy_at("example.com", RECHECK_AFTER).await.unwrap();
+        assert_eq!(policy.mode, Mode::None);
+        assert_eq!(sts.policy("example.com").await, TlsPolicy::Opportunistic);
+    }
+}
