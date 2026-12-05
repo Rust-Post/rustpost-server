@@ -127,6 +127,17 @@ where
     trace_state_follows_its_recipients(make().await).await;
     traces_are_purged_oldest_first(make().await).await;
     job_lease_has_one_holder(make().await).await;
+    use crate::oauth::conformance as oauth;
+    oauth::clients_are_stored_and_metadata_clients_refreshed(make().await).await;
+    oauth::a_grant_needs_a_session_an_enabled_account_and_a_client(make().await).await;
+    oauth::a_code_is_redeemed_once(make().await).await;
+    oauth::a_code_that_does_not_match_is_used_up(make().await).await;
+    oauth::concurrent_redemptions_have_one_winner(make().await).await;
+    oauth::a_refresh_token_rotates_once(make().await).await;
+    oauth::concurrent_rotations_have_one_winner(make().await).await;
+    oauth::grants_are_listed_touched_and_deleted_per_account(make().await).await;
+    oauth::account_changes_end_grants(make().await).await;
+    oauth::purge_removes_what_expired_and_was_abandoned(make().await).await;
 }
 
 async fn lookups_ignore_case(store: Arc<dyn Store>) {

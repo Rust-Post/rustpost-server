@@ -94,12 +94,17 @@ macro_rules! read {
     }};
 }
 
-// After the macros above, which it uses.
+// After the macros above, which they use.
+mod oauth;
 mod sched_queue;
 
 #[async_trait]
 impl Store for PostgresStore {
     fn sieve(&self) -> &dyn rp_store::SieveStore {
+        self
+    }
+
+    fn oauth(&self) -> &dyn rp_store::OauthStore {
         self
     }
 

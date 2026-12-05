@@ -706,11 +706,14 @@ pub async fn update_account(
     update: rp_store::AccountUpdate,
 ) -> Result<()> {
     lock_admins(conn).await?;
-    let exists: Option<i64> = sqlx::query_scalar("SELECT disabled FROM account WHERE id = $1")
-        .bind(account.to_string())
-        .fetch_optional(&mut *conn)
-        .await
-        .map_err(map_err)?;
+    // Locked, so that an OAuth grant being made for the account (which
+    // holds the row shared) is either deleted below or made afterwards.
+    let exists: Option<i64> =
+        sqlx::query_scalar("SELECT disabled FROM account WHERE id = $1 FOR UPDATE")
+            .bind(account.to_string())
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(map_err)?;
     if exists.is_none() {
         return Err(StoreError::NotFound("account"));
     }
@@ -762,6 +765,15 @@ pub async fn update_account(
         sqlx::query("DELETE FROM web_session WHERE account_id = $1 AND token_hash <> $2")
             .bind(account.to_string())
             .bind(update.keep_session.unwrap_or_default())
+            .execute(&mut *conn)
+            .await
+            .map_err(map_err)?;
+    }
+    // Every OAuth grant ends with the sessions, the kept session's too: an
+    // assistant holds a token, not the new password (docs/mcp.md 4.6).
+    if update.disabled == Some(true) || update.password_hash.is_some() {
+        sqlx::query("DELETE FROM oauth_grant WHERE account_id = $1")
+            .bind(account.to_string())
             .execute(&mut *conn)
             .await
             .map_err(map_err)?;
@@ -912,6 +924,7 @@ pub async fn delete_account(conn: &mut Conn, account: AccountId) -> Result<()> {
         "account_state",
         "credential",
         "web_session",
+        "oauth_grant",
         "role_grant",
         "address",
     ] {

@@ -12,6 +12,7 @@ mod compose;
 pub mod conformance;
 pub mod contacts;
 pub mod crypto;
+mod oauth;
 pub mod sieve;
 mod trace;
 
@@ -24,6 +25,11 @@ pub use calendar::CalendarStore;
 pub use compose::{IdentityRecord, NewSubmission, NewUpload, Submission, Upload};
 pub use contacts::{ContactStore, DirectoryFields, DirectoryUpdate};
 pub use crypto::CryptoStore;
+pub use oauth::{
+    NewOauthGrant, NewOauthToken, OAUTH_CLIENT_METADATA, OAUTH_CLIENT_REGISTERED,
+    OAUTH_TOKEN_ACCESS, OAUTH_TOKEN_REFRESH, OauthClient, OauthGrant, OauthRedeemed, OauthRotated,
+    OauthStore, OauthToken, RedeemOauthCode, RotateOauthToken,
+};
 pub use sieve::SieveStore;
 pub use trace::{
     NewTrace, TRACE_BOUNCED, TRACE_DEFERRED, TRACE_DELIVERED, TRACE_DISCARDED, TRACE_INBOUND,
@@ -532,7 +538,8 @@ pub struct AccountUpdate {
     /// Replaces every grant.
     pub grants: Option<Vec<Grant>>,
     /// When the password changes or the account is disabled, its web
-    /// sessions end, except the one with this token hash.
+    /// sessions end, except the one with this token hash, and so does every
+    /// OAuth grant (docs/mcp.md 4.6).
     pub keep_session: Option<String>,
     /// Changes to the account's directory entry (docs/contacts.md 6.1).
     pub directory: Option<DirectoryUpdate>,
@@ -551,6 +558,9 @@ pub trait Store: Send + Sync + 'static {
     /// The mail filter half of the same store (docs/sieve.md 3), which
     /// only `rp-mail`'s filter code calls.
     fn sieve(&self) -> &dyn SieveStore;
+    /// The OAuth authorization server's half (docs/mcp.md 4.7), which only
+    /// `rp-mail`'s OAuth code calls.
+    fn oauth(&self) -> &dyn OauthStore;
 
     async fn create_org(&self, name: &str) -> Result<OrgId>;
     async fn add_domain(&self, org: OrgId, domain: &str) -> Result<()>;
@@ -575,8 +585,8 @@ pub trait Store: Send + Sync + 'static {
     /// display name.
     async fn list_accounts(&self, query: ListQuery) -> Result<Page<AccountInfo>>;
     async fn update_account(&self, account: AccountId, update: AccountUpdate) -> Result<()>;
-    /// Deletes the account with its mail, addresses, credentials, grants and
-    /// sessions. Blob references drop as on expunge.
+    /// Deletes the account with its mail, addresses, credentials, grants,
+    /// sessions and OAuth grants. Blob references drop as on expunge.
     async fn delete_account(&self, account: AccountId) -> Result<()>;
     /// `domains` filters by the alias's domain; `q` matches the alias and
     /// its account's login.
