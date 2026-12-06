@@ -21,6 +21,7 @@ use imap_codec::imap_types::sequence::{SeqOrUid, Sequence, SequenceSet};
 use imap_codec::imap_types::status::StatusDataItemName;
 use imap_codec::{AuthenticateDataCodec, CommandCodec, IdleDoneCodec};
 use rp_core::flags;
+use std::num::NonZeroU32;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Event {
@@ -353,6 +354,13 @@ fn section(value: Option<&WireSection<'_>>) -> Section {
     Section { path, kind }
 }
 
+fn part_path(section: &[NonZeroU32]) -> Vec<u32> {
+    section.iter().map(|n| n.get()).collect()
+}
+
+/// `None` for an item this crate does not know, which makes the command
+/// BAD: answering without it would send a FETCH response that leaves out
+/// what was asked, or, if nothing else was asked, the invalid `FETCH ()`.
 fn fetch_item(item: &MessageDataItemName<'_>) -> Option<FetchItem> {
     Some(match item {
         MessageDataItemName::Flags => FetchItem::Flags,
@@ -375,6 +383,19 @@ fn fetch_item(item: &MessageDataItemName<'_>) -> Option<FetchItem> {
         MessageDataItemName::Rfc822Header => FetchItem::Rfc822Header,
         MessageDataItemName::Rfc822Text => FetchItem::Rfc822Text,
         MessageDataItemName::ModSeq => FetchItem::ModSeq,
+        MessageDataItemName::Binary {
+            section,
+            partial,
+            peek,
+        } => FetchItem::Binary {
+            section: part_path(section),
+            partial: partial.map(|(start, len)| (start, len.get())),
+            peek: *peek,
+        },
+        MessageDataItemName::BinarySize { section } => FetchItem::BinarySize(part_path(section)),
+        // Every item the codec reads today is mapped above; one that a
+        // later codec, or a feature turned on, adds is refused until it is.
+        #[allow(unreachable_patterns)]
         _ => return None,
     })
 }
@@ -565,7 +586,11 @@ fn convert(body: CommandBody<'_>) -> Option<Command> {
             date: date.map(|date| date.as_ref().timestamp()),
             message: match &message {
                 LiteralOrLiteral8::Literal(literal) => literal.as_ref().to_vec(),
-                LiteralOrLiteral8::Literal8(literal) => literal.data.to_vec(),
+                // A `~{n}` message is RFC 3516's APPEND, which IMAP4rev2
+                // leaves out (RFC 9051 Appendix B: its `append` takes a
+                // `literal`). It comes with the BINARY capability, which
+                // this server does not announce, so it is a syntax error.
+                LiteralOrLiteral8::Literal8(_) => return None,
             },
         },
         CommandBody::Fetch {
@@ -584,10 +609,10 @@ fn convert(body: CommandBody<'_>) -> Option<Command> {
             }
             let items = match &macro_or_item_names {
                 MacroOrMessageDataItemNames::Macro(m) => {
-                    m.expand().iter().filter_map(fetch_item).collect()
+                    m.expand().iter().map(fetch_item).collect::<Option<_>>()?
                 }
                 MacroOrMessageDataItemNames::MessageDataItemNames(items) => {
-                    items.iter().filter_map(fetch_item).collect()
+                    items.iter().map(fetch_item).collect::<Option<_>>()?
                 }
             };
             Command::Fetch {
@@ -741,6 +766,109 @@ mod tests {
             partial: None,
             peek: true,
         }));
+    }
+
+    #[test]
+    fn fetch_keeps_every_item_it_reads() {
+        // RFC 9051 6.4.5; each used to be dropped, so `FETCH 1 (BINARY[1])`
+        // was answered `* 1 FETCH ()`.
+        let Command::Fetch { items, .. } = command(
+            "a FETCH 1 (BINARY[1] BINARY.PEEK[1.2]<0.10> BINARY.SIZE[2] binary.peek[] FLAGS)\r\n",
+        ) else {
+            panic!()
+        };
+        assert_eq!(
+            items,
+            vec![
+                FetchItem::Binary {
+                    section: vec![1],
+                    partial: None,
+                    peek: false,
+                },
+                FetchItem::Binary {
+                    section: vec![1, 2],
+                    partial: Some((0, 10)),
+                    peek: true,
+                },
+                FetchItem::BinarySize(vec![2]),
+                FetchItem::Binary {
+                    section: vec![],
+                    partial: None,
+                    peek: true,
+                },
+                FetchItem::Flags,
+            ]
+        );
+        // An item that is not mapped would make the command BAD; none of
+        // what Thunderbird, Apple Mail, Outlook or imaplib send is.
+        for (fetch, count) in [
+            (
+                "UID FETCH 1:* (UID RFC822.SIZE FLAGS BODY.PEEK[HEADER.FIELDS \
+                 (From To Cc Bcc Subject Date Message-ID Priority X-Priority \
+                 References Newsgroups In-Reply-To Content-Type Reply-To)])",
+                4,
+            ),
+            ("UID FETCH 1:* (FLAGS) (CHANGEDSINCE 7)", 1),
+            ("UID FETCH 5 (UID RFC822.SIZE BODY.PEEK[])", 3),
+            (
+                "UID FETCH 1:* (INTERNALDATE UID RFC822.SIZE FLAGS MODSEQ \
+                 BODY.PEEK[HEADER.FIELDS (date subject from to cc message-id \
+                 in-reply-to references content-type x-priority list-id)])",
+                6,
+            ),
+            (
+                "UID FETCH 9 (BODYSTRUCTURE BODY.PEEK[1.MIME] BODY.PEEK[1]<0.4096>)",
+                3,
+            ),
+            (
+                "UID FETCH 1:* (UID FLAGS RFC822.SIZE BODY.PEEK[HEADER] INTERNALDATE)",
+                5,
+            ),
+            (
+                "FETCH 1:* (FLAGS INTERNALDATE RFC822.SIZE ENVELOPE BODY)",
+                5,
+            ),
+            (
+                "FETCH 1 (RFC822 RFC822.HEADER RFC822.TEXT BODY[TEXT]<0.2048>)",
+                4,
+            ),
+            (
+                "FETCH 1 (BODY[2.HEADER.FIELDS.NOT (Received)] BODY[3.TEXT])",
+                2,
+            ),
+            ("FETCH 1:2 ALL", 4),
+            ("FETCH 1 FULL", 5),
+            ("FETCH 1 UID", 1),
+        ] {
+            match command(&format!("a {fetch}\r\n")) {
+                Command::Fetch { items, .. } => assert_eq!(items.len(), count, "{fetch}"),
+                other => panic!("{fetch}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn append_with_a_literal8_is_bad() {
+        // RFC 9051 Appendix B: IMAP4rev2 takes BINARY's FETCH items but not
+        // its APPEND, which needs the BINARY capability.
+        assert_eq!(
+            events(b"a APPEND INBOX ~{5}\r\nhello\r\n"),
+            vec![Event::SendContinuation, Event::Bad { tag: "a".into() }]
+        );
+        assert_eq!(
+            events(b"a APPEND INBOX (\\Seen) ~{3+}\r\nh\x00i\r\n"),
+            vec![Event::Bad { tag: "a".into() }]
+        );
+        assert!(matches!(
+            events(b"a APPEND INBOX {5}\r\nhello\r\n").as_slice(),
+            [
+                Event::SendContinuation,
+                Event::Command(Tagged {
+                    command: Command::Append { .. },
+                    ..
+                })
+            ]
+        ));
     }
 
     #[test]
@@ -1155,12 +1283,18 @@ mod tests {
                 let literal = Literal::random(rng, limit);
                 let eight = rng.below(4) == 0;
                 let line = format!("{tag} APPEND INBOX {}\r\n", literal.announcement(eight));
-                message.decoded = decoded(Command::Append {
-                    mailbox: "INBOX".into(),
-                    flags: Flags::default(),
-                    date: None,
-                    message: literal.octets.clone(),
-                });
+                // A literal8 is framed as any literal, and the APPEND it
+                // ends is BAD once read: see `append_with_a_literal8_is_bad`.
+                message.decoded = if eight {
+                    Event::Bad { tag: tag.into() }
+                } else {
+                    decoded(Command::Append {
+                        mailbox: "INBOX".into(),
+                        flags: Flags::default(),
+                        date: None,
+                        message: literal.octets.clone(),
+                    })
+                };
                 message.parts = vec![
                     Part::new(line, Some(literal)),
                     Part::new("\r\n".into(), None),

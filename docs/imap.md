@@ -300,15 +300,103 @@ lets a 7-bit hop encode a `message/global` part in base64 or
 quoted-printable, and some senders do it to `message/rfc822` too. The
 parser then reads the message inside from the decoded body, and the
 sections under the part are cut from there, while `BODY[2]` is the part as
-written. `SEARCH BODY` and `TEXT`, and Sieve's `body :content`, read the
-text of the parts inside from there too. Whether it did is read from the cached offsets rather than from
-the field: it decodes `base64 (7-bit hop)`, since a comment means nothing
-(RFC 2045 3), but not `=?us-ascii?q?base64?=`, an encoded word RFC 2047 5
-does not allow there, which the field is stored with decoded. A transfer
-encoding can hide a NUL, which a literal cannot carry (RFC 9051 4.3), so a
-NUL in decoded bytes is sent as 0x80, which is what Dovecot sends for any
-NUL in a `BODY[]` literal; one stored in the message itself is still sent
-as it is.
+written. `SEARCH BODY` and `TEXT`, Sieve's `body :content` and `BINARY`
+read the parts inside from there too. Whether the parser decoded is read
+from the cached offsets rather than from the field: it decodes `base64
+(7-bit hop)`, since a comment means nothing (RFC 2045 3), but not
+`=?us-ascii?q?base64?=`, an encoded word RFC 2047 5 does not allow there,
+which the field is stored with decoded. Which mechanism the field names is
+read one way, here, for `BINARY` and for the other readers of a part's
+body (`SEARCH`, Sieve, JMAP): without case (RFC 2045 6.1) and without
+comments, the first token left, so `BASE64 (7-bit hop)` is base64. That is
+the parser's reading of every field it decodes, as it takes the value up
+to its first comment: `base64 (x) y`, no valid field, is base64 to both.
+Before, `SEARCH`, Sieve and JMAP took a leaf's field only when it was
+exactly `base64` or `quoted-printable`. A transfer encoding can hide a
+NUL, which a literal cannot carry (RFC 9051 4.3), so a NUL in decoded
+bytes is sent as 0x80, which is what Dovecot sends for any NUL in a
+`BODY[]` literal; one stored in the message itself is still sent as it
+is.
+
+`FETCH` answers `BINARY[part]`, `BINARY.PEEK[part]` and `BINARY.SIZE[part]`
+(RFC 9051 6.4.5 and 7.5.2, which take them from RFC 3516) in every
+session. Neither `BINARY` nor `IMAP4rev2` is announced yet, so clients have
+no reason to ask for them.
+
+- The part's body is sent with its Content-Transfer-Encoding removed:
+  `7bit`, `8bit` and `binary` (or no field) leave it as it is; `base64`
+  and `quoted-printable` are decoded, malformed data the way RFC 2045 6.7
+  and 6.8 ask of a robust decoder. The mechanism is read as for the
+  sections under a message part (see above). Any other mechanism, an empty
+  field included, fails the command with `NO [UNKNOWN-CTE]`, for
+  `BINARY.SIZE` too (7.5.2, MUST). `BODY` still sends such a part as it is
+  stored.
+- A `text/*` part is sent with CRLF line breaks: a bare LF or CR becomes
+  CRLF (7.5.2: "servers MUST ensure that textual line-oriented sections
+  are always transmitted using the IMAP CRLF line termination syntax").
+  Nothing else is converted, the charset included. Two kinds of `text/*`
+  part are not line-oriented in octets and are sent as stored, as a client
+  decoding `BODY` itself would get them: one in UTF-16 or UTF-32 (or
+  UCS-2, UCS-4 and their aliases), whose line breaks are not the octets CR
+  LF and where 0x0A and 0x0D occur inside other characters (RFC 2781
+  Appendix A: UTF-16 is "NOT suitable for use in media types under the
+  "text" top-level type"), and one whose decoded data holds NUL, which no
+  MIME text has (RFC 2045 2.7 and 2.8) and which is mostly UTF-16 sent
+  without its charset.
+- The data is a literal, or a literal8 (`~{n}`) when it holds NUL, the one
+  octet a literal cannot carry (4.3.1); a bare CR or LF is fine in a
+  literal. The choice is made on the octets sent, after `<partial>`.
+- `<start.length>` counts decoded octets, and the reply echoes the start,
+  as for `BODY`: `BINARY[2]<0>`. RFC 9051's text (7.5.2) has that number
+  and its ABNF does not; Dovecot sends it and imaptest expects it.
+- `BINARY.SIZE` is the length of the data `BINARY` would send, computed by
+  the same decoding, so the two always agree (7.5.2, MUST).
+- Only leaf parts can be asked for (6.4.5): a multipart, a
+  `message/rfc822` or `message/global` part, and the empty section, which
+  is the whole message with its header (6.4.5.1), get `NO`. A part that
+  does not exist is `NIL` (4.5: "the non-existence of a particular data
+  item that is represented as a string, as distinct from the empty
+  string"), and its `BINARY.SIZE` 0; `BODY` sends it empty.
+- A part inside an attached message that was base64 or quoted-printable
+  (a `message/global` in base64, which RFC 6532 3.5 allows, or a
+  `message/rfc822`, which RFC 2046 5.2.1 forbids but senders do) is read
+  from the decoded body, as the sections under it are for `BODY` (see
+  above): RFC 9051 6.4.5.1 numbers the parts of the message inside, which
+  only the decoded body holds. A body in another mechanism is parsed still
+  encoded, and its parts are read where they are stored.
+- A message that cannot be answered gets no FETCH response and is not
+  marked `\Seen`; the others are answered, and the command ends with `NO`,
+  `[UNKNOWN-CTE]` if any message had that reason, which wins over the
+  others: the empty section beside a part whose encoding the server cannot
+  remove still gets `[UNKNOWN-CTE]`, so every message is looked at.
+  `BINARY` without `.PEEK` sets `\Seen` as `BODY` does, except in a mailbox
+  opened with `EXAMINE`.
+- `APPEND` with a `~{n}` literal is RFC 3516's extension, which IMAP4rev2
+  leaves out (RFC 9051 Appendix B); without the `BINARY` capability it
+  gets `BAD`.
+
+Every FETCH item the parser reads is answered. One it could not map would
+make the command `BAD` rather than be left out of the reply. An item named
+more than once is answered once; repeats are found with a set, as a FETCH
+line can be as long as a message and name a million items. A message's
+FETCH response is written in pieces of about 64 KiB, cut between items,
+so a FETCH that names one large part many times, with different
+`<partial>` origins say, does not make the server hold every copy at
+once. Nor does it copy the part once per item: a `BINARY` part is decoded
+once per message, and so is a message part whose decoded body the items
+read under; a `BODY` section is cut from the stored message, or from that
+decoded body, where it lies, so an item costs the octets it sends (a NUL
+in decoded bytes is made 0x80 in the window sent). Only a `HEADER.FIELDS`
+or `HEADER.FIELDS.NOT` section is filtered anew for each item that names
+it.
+
+Dovecot reads RFC 3516 without RFC 9051's leaf rule and leaves decoded
+text as it is, and imaptest's `fetch-binary-*` scripts expect that:
+`BINARY[]` and a `message/rfc822` part are sent as stored, and a text part
+keeps its bare CR and LF. Those scripts need the `BINARY` capability, so
+they are skipped here; run anyway, they fail on exactly these points (14
+commands of `fetch-binary-mime` and `fetch-binary-mime-base64`), and
+`fetch-binary-mime-qp` passes.
 
 ## 6. JMAP changes
 
@@ -480,6 +568,17 @@ is accepted anyway, up to the limit.
   of a refused name does.
 - `interop/e2e.py`: the same flows through Python's `imaplib` against the
   binary.
+- `BINARY`: each transfer encoding with NUL, bare line breaks and
+  malformed data, unknown mechanisms, leaf parts, parts that do not exist
+  (`NIL`), UTF-16 and UTF-32 text, parts of a transfer-encoded attached
+  message, and `BINARY.SIZE` against the octets `BINARY` writes on random
+  data (`crates/rp-mime`,
+  `crates/rp-imap` `fetch.rs`); partial windows, literal8, `\Seen`,
+  `EXAMINE`, the refusals, `[UNKNOWN-CTE]` beside the empty section and
+  APPEND with a literal8 through a session (`crates/rp-imap` tests). A
+  large response in pieces, repeated items dropped in linear time, and the
+  sections inside an encoded attached message cut from a body decoded once
+  (`fetch.rs`).
 - `crates/rp-jmap` tests: `Email/changes` and `Mailbox/changes`, paging
   with `maxChanges`, and states that cannot be answered; `Mailbox/set`
   holds names to the same rule as IMAP, and lets an update send back a

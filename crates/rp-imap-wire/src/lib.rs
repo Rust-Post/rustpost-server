@@ -31,7 +31,7 @@ impl NumSet {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum SectionKind {
     Full,
     Header,
@@ -41,13 +41,13 @@ pub enum SectionKind {
     Mime,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Section {
     pub path: Vec<u32>,
     pub kind: SectionKind,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum FetchItem {
     Flags,
     Uid,
@@ -66,6 +66,17 @@ pub enum FetchItem {
     Rfc822Text,
     /// CONDSTORE's `MODSEQ` (RFC 7162 3.1.4.1).
     ModSeq,
+    /// `BINARY[part]` or, with `peek`, `BINARY.PEEK[part]` (RFC 9051
+    /// 6.4.5, from RFC 3516): a part with its Content-Transfer-Encoding
+    /// removed. `partial` counts decoded octets. An empty `section` names
+    /// the whole message.
+    Binary {
+        section: Vec<u32>,
+        partial: Option<(u32, u32)>,
+        peek: bool,
+    },
+    /// `BINARY.SIZE[part]`: the length of what `Binary` would send.
+    BinarySize(Vec<u32>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

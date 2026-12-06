@@ -18,7 +18,8 @@ pub use build::{
 };
 pub use decode::{
     DecodedText, charset, date_rfc3339, decoded_size, html_to_text, message_ids, nested_source,
-    part_bytes, part_name, part_text, preview, references, timestamp_rfc3339,
+    part_bytes, part_name, part_text, preview, references, timestamp_rfc3339, transfer_decoded,
+    wide_charset,
 };
 pub use protection::{Protection, protection};
 pub use search::{body_text, date_day, header_text};
@@ -143,31 +144,6 @@ impl MessageMeta {
     /// Finds a part by IMAP section path, such as `[2, 1]`. A message that is
     /// not multipart has a single part, numbered 1.
     pub fn part(&self, path: &[u32]) -> Option<&BodyNode> {
-        self.walk(path, &mut |_| {})
-    }
-
-    /// Finds a part as [`MessageMeta::part`] does, with the bytes its
-    /// offsets count in, given `raw`, the message's own. Those are `raw`
-    /// unless the path goes into a message part that was base64 or
-    /// quoted-printable: the message inside was read from the decoded body
-    /// (see [`nested_source`]).
-    pub fn part_in<'r>(&self, raw: &'r [u8], path: &[u32]) -> Option<(Cow<'r, [u8]>, &BodyNode)> {
-        let mut source = Cow::Borrowed(raw);
-        let node = self.walk(path, &mut |container| {
-            if let Some(decoded) = decode::decoded_message(&source, container) {
-                source = Cow::Owned(decoded);
-            }
-        })?;
-        Some((source, node))
-    }
-
-    /// The part at `path`, calling `enter` with each part whose nested
-    /// message the path goes into, outermost first.
-    fn walk<'m>(
-        &'m self,
-        path: &[u32],
-        enter: &mut dyn FnMut(&'m BodyNode),
-    ) -> Option<&'m BodyNode> {
         let (&first, rest) = path.split_first()?;
         let node = if self.body.is_multipart() {
             self.body.children.get(first.checked_sub(1)? as usize)?
@@ -176,24 +152,90 @@ impl MessageMeta {
         } else {
             return None;
         };
-        descend(node, rest, enter)
+        descend(node, rest)
+    }
+
+    /// Finds a part as [`MessageMeta::part`] does, with the bytes its
+    /// offsets count in, given `raw`, the message's own. Those are `raw`
+    /// unless the path goes into a message part that was base64 or
+    /// quoted-printable: the message inside was read from the decoded body
+    /// (see [`nested_source`]). A reader that cuts many sections from one
+    /// message decodes each such part once with [`MessageMeta::decode_into`].
+    pub fn part_in<'r>(&self, raw: &'r [u8], path: &[u32]) -> Option<(Cow<'r, [u8]>, &BodyNode)> {
+        let node = self.part(path)?;
+        let mut decoded = DecodedParts::default();
+        self.decode_into(raw, path, false, &mut decoded);
+        let innermost = (1..path.len())
+            .rev()
+            .find_map(|end| decoded.0.remove(&path[..end]));
+        Some((innermost.map_or(Cow::Borrowed(raw), Cow::Owned), node))
+    }
+
+    /// Adds to `decoded` the decoded body of each message part on the way to
+    /// the part at `path`, and with `inside` of that part too, whose message
+    /// the parser read from it ([`nested_source`]). A part already there is
+    /// not decoded again. The parts on the way to a part are those its path
+    /// begins with: the message inside a part is numbered under it.
+    pub fn decode_into(&self, raw: &[u8], path: &[u32], inside: bool, decoded: &mut DecodedParts) {
+        let last = if inside {
+            path.len()
+        } else {
+            path.len().saturating_sub(1)
+        };
+        for end in 1..=last {
+            let at = &path[..end];
+            if decoded.0.contains_key(at) {
+                continue;
+            }
+            let Some(node) = self.part(at) else {
+                return;
+            };
+            if node.nested.is_none() {
+                continue;
+            }
+            let source = decoded.get(at, false).unwrap_or(raw);
+            if let Some(body) = decode::decoded_message(source, node) {
+                decoded.0.insert(at.to_vec(), body);
+            }
+        }
     }
 }
 
-fn descend<'m>(
-    node: &'m BodyNode,
-    path: &[u32],
-    enter: &mut dyn FnMut(&'m BodyNode),
-) -> Option<&'m BodyNode> {
+/// The decoded bodies the messages inside base64 or quoted-printable
+/// message parts were read from, by the path of the part, so that a reader
+/// that cuts many sections from one message decodes each part once. Filled
+/// by [`MessageMeta::decode_into`].
+#[derive(Clone, Debug, Default)]
+pub struct DecodedParts(BTreeMap<Vec<u32>, Vec<u8>>);
+
+impl DecodedParts {
+    /// The bytes the offsets of the part at `path` count in, or with
+    /// `inside` those of the message inside it, if they are a decoded body:
+    /// that of the innermost decoded message part on the way. `None` means
+    /// the message's own bytes. [`MessageMeta::decode_into`] must have
+    /// decoded the way first.
+    pub fn get(&self, path: &[u32], inside: bool) -> Option<&[u8]> {
+        let last = if inside {
+            path.len()
+        } else {
+            path.len().saturating_sub(1)
+        };
+        (1..=last)
+            .rev()
+            .find_map(|end| self.0.get(&path[..end]))
+            .map(Vec::as_slice)
+    }
+}
+
+fn descend<'m>(node: &'m BodyNode, path: &[u32]) -> Option<&'m BodyNode> {
     let Some((&first, rest)) = path.split_first() else {
         return Some(node);
     };
     if let Some(nested) = &node.nested {
-        enter(node);
-        return nested.walk(path, enter);
+        return nested.part(path);
     }
     let child = node.children.get(first.checked_sub(1)? as usize)?;
-    descend(child, rest, enter)
+    descend(child, rest)
 }
 
 fn addresses(list: Option<AddressList<'_>>) -> Vec<Addr> {
@@ -591,6 +633,42 @@ mod tests {
     }
 
     #[test]
+    fn parts_of_a_transfer_encoded_message_count_in_its_decoded_body() {
+        use base64::Engine;
+        let inner = b"Subject: dentro\r\nContent-Type: text/plain\r\n\r\nINNER BODY TEXT\r\n";
+        let encoded = base64::engine::general_purpose::STANDARD.encode(inner);
+        let raw = format!(
+            "From: a@example.org\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n\
+             --b\r\nContent-Type: message/rfc822\r\n\r\nSubject: plano\r\n\r\nplain body\r\n\
+             --b\r\nContent-Type: message/global\r\n\
+             Content-Transfer-Encoding: BASE64 (sent so)\r\n\r\n{encoded}\r\n--b--\r\n"
+        )
+        .into_bytes();
+        let meta = parse(&raw);
+        let body = |bytes: &[u8], node: &BodyNode| {
+            bytes[node.offset_body as usize..node.offset_end as usize].to_vec()
+        };
+        // An attached message stored as it is: its parts count in `raw`.
+        let (source, plain) = meta.part_in(&raw, &[1, 1]).unwrap();
+        assert!(matches!(source, Cow::Borrowed(_)));
+        assert_eq!(body(&source, plain), b"plain body");
+        // One in base64, the mechanism in capitals and with a comment, was
+        // decoded and parsed: its parts count in what was decoded.
+        let (source, leaf) = meta.part_in(&raw, &[2, 1]).unwrap();
+        assert_eq!(&source[..], inner);
+        assert_eq!(body(&source, leaf), b"INNER BODY TEXT\r\n");
+        // The attached messages themselves are cut from the message, and a
+        // path that leads nowhere finds nothing.
+        for path in [&[1][..], &[2]] {
+            let (source, _) = meta.part_in(&raw, path).unwrap();
+            assert!(matches!(source, Cow::Borrowed(_)), "{path:?}");
+        }
+        for path in [&[][..], &[3, 1], &[2, 2]] {
+            assert!(meta.part_in(&raw, path).is_none(), "{path:?}");
+        }
+    }
+
+    #[test]
     fn rfc822_and_global_parts_are_messages() {
         for (media, message) in [
             ("message/rfc822", true),
@@ -741,6 +819,25 @@ mod tests {
             assert!(matches!(source, Cow::Borrowed(_)), "{subtype}");
             let body = &source[text.offset_body as usize..text.offset_end as usize];
             assert_eq!(body, "Feliz a\u{f1}o".as_bytes(), "{subtype}");
+        }
+    }
+
+    #[test]
+    fn a_message_is_read_as_the_parser_read_a_field_with_more_after_a_comment() {
+        // The parser reads the field up to its first comment, and decoded
+        // these as base64, though what follows makes them no valid field.
+        // The mechanism is read the same way, so the sections inside are
+        // cut from the same decoded body.
+        for field in ["base64 (hop) junk", "base64(x)y", "BASE64 (a))"] {
+            let raw = attach("global", field, &base64_lines(GLOBAL));
+            let meta = parse(&raw);
+            let part = meta.part(&[2]).unwrap();
+            let nested = &part.nested.as_ref().unwrap().body;
+            assert_eq!(nested.offset_header, 0, "{field}: the parser decoded");
+            assert_eq!(&nested_source(&raw, part)[..], GLOBAL.as_bytes(), "{field}");
+            let (source, text) = meta.part_in(&raw, &[2, 1]).unwrap();
+            let body = &source[text.offset_body as usize..text.offset_end as usize];
+            assert_eq!(body, "Feliz a\u{f1}o".as_bytes(), "{field}");
         }
     }
 
