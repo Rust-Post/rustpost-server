@@ -12,7 +12,9 @@ use base64::Engine;
 use rp_bus::Subscription;
 use rp_core::flags;
 use rp_imap_wire::decode::{Decoder, Event};
-use rp_imap_wire::{Command, Flags, NumSet, QResync, StatusItem, StoreKind, Tagged, encode};
+use rp_imap_wire::{
+    Command, Flags, NumSet, QResync, SeqSet, StatusItem, StoreKind, Tagged, encode,
+};
 use rp_mail::{Account, FlagOp, FlagUpdate, Mail, MailError, Mailbox, MessageRow, Refusal};
 use rp_net::Stream;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -536,6 +538,10 @@ impl Session {
     }
 
     async fn handle(&mut self, tag: String, command: Command) -> anyhow::Result<Flow> {
+        if let Some(why) = search::not_yet(&command) {
+            self.line(&format!("{tag} BAD {why}")).await?;
+            return Ok(Flow::Continue);
+        }
         match (&self.account, &command) {
             (
                 None,
@@ -605,7 +611,10 @@ impl Session {
                 self.ok(&tag, "UNSELECT").await?;
             }
             Command::Close => self.close(tag).await?,
-            Command::Expunge { uids } => self.expunge(tag, uids).await?,
+            Command::Expunge { uids: None } => self.expunge(tag, None).await?,
+            Command::Expunge {
+                uids: Some(SeqSet::Set(uids)),
+            } => self.expunge(tag, Some(uids)).await?,
             Command::List {
                 reference,
                 patterns,
@@ -624,7 +633,7 @@ impl Session {
                 self.append(tag, mailbox, flags, date, message).await?;
             }
             Command::Fetch {
-                set,
+                set: SeqSet::Set(set),
                 items,
                 uid,
                 changed_since,
@@ -634,7 +643,7 @@ impl Session {
                     .await?;
             }
             Command::Store {
-                set,
+                set: SeqSet::Set(set),
                 kind,
                 flags,
                 silent,
@@ -651,7 +660,12 @@ impl Session {
                 };
                 self.store(tag, request).await?;
             }
-            Command::Search { charset, keys, uid } => {
+            Command::Search {
+                charset,
+                keys,
+                uid,
+                ret: None,
+            } => {
                 self.search(tag, charset, keys, uid).await?;
             }
             Command::Id => {
@@ -666,8 +680,36 @@ impl Session {
             Command::Subscribe { mailbox, subscribe } => {
                 self.subscribe(tag, mailbox, subscribe).await?;
             }
-            Command::Copy { set, mailbox, uid } => self.copy(tag, set, mailbox, uid, false).await?,
-            Command::Move { set, mailbox, uid } => self.copy(tag, set, mailbox, uid, true).await?,
+            Command::Copy {
+                set: SeqSet::Set(set),
+                mailbox,
+                uid,
+            } => self.copy(tag, set, mailbox, uid, false).await?,
+            Command::Move {
+                set: SeqSet::Set(set),
+                mailbox,
+                uid,
+            } => self.copy(tag, set, mailbox, uid, true).await?,
+            // Refused by `search::not_yet` above, until ESEARCH and
+            // SEARCHRES are in.
+            Command::Search { ret: Some(_), .. }
+            | Command::Fetch {
+                set: SeqSet::Saved, ..
+            }
+            | Command::Store {
+                set: SeqSet::Saved, ..
+            }
+            | Command::Copy {
+                set: SeqSet::Saved, ..
+            }
+            | Command::Move {
+                set: SeqSet::Saved, ..
+            }
+            | Command::Expunge {
+                uids: Some(SeqSet::Saved),
+            } => {
+                self.line(&format!("{tag} BAD {}", search::NOT_YET)).await?;
+            }
             Command::Create { mailbox } => self.create(tag, mailbox).await?,
             Command::Delete { mailbox } => self.delete(tag, mailbox).await?,
             Command::Rename { from, to } => self.rename(tag, from, to).await?,

@@ -1,8 +1,8 @@
 //! Client-to-server decoding, on top of `imap-codec`'s fragmentizer.
 
 use crate::{
-    Bound, Command, FetchItem, Flags, NumSet, QResync, SearchKey, Section, SectionKind, StatusItem,
-    StoreKind, Tagged,
+    Bound, Command, FetchItem, Flags, NumSet, QResync, SearchKey, Section, SectionKind, SeqSet,
+    StatusItem, StoreKind, Tagged,
 };
 use imap_codec::fragmentizer::{
     DecodeMessageError, FragmentInfo, Fragmentizer, LiteralAnnouncement,
@@ -216,9 +216,16 @@ impl Decoder {
             Err(DecodeMessageError::DecodingFailure(_))
             | Err(DecodeMessageError::DecodingRemainder { .. }) => {
                 let tag = self.fragmentizer.decode_tag();
-                // imap-codec reads only the basic LIST; the extended one
-                // (RFC 5258) is read here.
-                match (tag, crate::list::parse(self.fragmentizer.message_bytes())) {
+                let message = self.fragmentizer.message_bytes();
+                // What imap-codec cannot read: the extended LIST (RFC
+                // 5258), SEARCH with result options, `$` or `number64`
+                // (RFC 9051), and `$` as the set of other commands (RFC
+                // 5182). Each gives a command only when it uses one of
+                // those, so imap-codec decides everything else.
+                let command = crate::list::parse(message)
+                    .or_else(|| crate::search::parse(message))
+                    .or_else(|| saved_set(message));
+                match (tag, command) {
                     (Some(tag), Some(command)) => Event::Command(Tagged {
                         tag: tag.as_ref().to_owned(),
                         command,
@@ -240,6 +247,95 @@ impl Decoder {
             }
         }
     }
+}
+
+/// The commands whose set may be `$` (RFC 5182): FETCH, STORE, COPY and
+/// MOVE, with UID or without, and UID EXPUNGE. The `$` stands where the set
+/// does, right after the name, so it is swapped for `1`, which takes as
+/// many octets and leaves any literal where it was announced; imap-codec
+/// reads the rest, and the set it reads, `1`, becomes [`SeqSet::Saved`].
+/// `None` if the message is none of those with `$` as its set, or if
+/// imap-codec refuses the rest.
+fn saved_set(message: &[u8]) -> Option<Command> {
+    let mut input = crate::cursor::Cursor::new(message);
+    input.tag()?;
+    input.sp()?;
+    let mut name = input.atom()?;
+    let uid = name.eq_ignore_ascii_case("UID");
+    if uid {
+        input.sp()?;
+        name = input.atom()?;
+    }
+    let expunge = uid && name.eq_ignore_ascii_case("EXPUNGE");
+    if !expunge
+        && !["FETCH", "STORE", "COPY", "MOVE"]
+            .iter()
+            .any(|n| name.eq_ignore_ascii_case(n))
+    {
+        return None;
+    }
+    input.sp()?;
+    let at = input.at;
+    input.expect(b'$')?;
+    // `$` is the whole set: `$,1` is no set.
+    match input.peek()? {
+        b' ' => {}
+        b'\r' if expunge => {}
+        _ => return None,
+    }
+    let mut swapped = message.to_vec();
+    swapped[at] = b'1';
+    let (rest, command) =
+        imap_codec::decode::Decoder::decode(&CommandCodec::default(), &swapped).ok()?;
+    if !rest.is_empty() {
+        return None;
+    }
+    let one = SeqSet::Set(NumSet(vec![(Bound::Value(1), Bound::Value(1))]));
+    let saved = |set: SeqSet| (set == one).then_some(SeqSet::Saved);
+    Some(match convert(command.body)? {
+        Command::Fetch {
+            set,
+            items,
+            uid,
+            changed_since,
+            vanished,
+        } => Command::Fetch {
+            set: saved(set)?,
+            items,
+            uid,
+            changed_since,
+            vanished,
+        },
+        Command::Store {
+            set,
+            kind,
+            flags,
+            silent,
+            uid,
+            unchanged_since,
+        } => Command::Store {
+            set: saved(set)?,
+            kind,
+            flags,
+            silent,
+            uid,
+            unchanged_since,
+        },
+        Command::Copy { set, mailbox, uid } => Command::Copy {
+            set: saved(set)?,
+            mailbox,
+            uid,
+        },
+        Command::Move { set, mailbox, uid } => Command::Move {
+            set: saved(set)?,
+            mailbox,
+            uid,
+        },
+        Command::Expunge { uids: Some(set) } => Command::Expunge {
+            uids: Some(saved(set)?),
+        },
+        _ => return None,
+    })
 }
 
 /// Whether `line` ends with `{n+}` before its line ending: RFC 7888 3 makes
@@ -438,8 +534,8 @@ fn search_key(key: &WireKey<'_>) -> Option<SearchKey> {
         WireKey::Unseen => SearchKey::Unseen,
         WireKey::Keyword(atom) => SearchKey::Keyword(atom.as_ref().to_ascii_lowercase()),
         WireKey::Unkeyword(atom) => SearchKey::Unkeyword(atom.as_ref().to_ascii_lowercase()),
-        WireKey::Larger(size) => SearchKey::Larger(*size),
-        WireKey::Smaller(size) => SearchKey::Smaller(*size),
+        WireKey::Larger(size) => SearchKey::Larger(u64::from(*size)),
+        WireKey::Smaller(size) => SearchKey::Smaller(u64::from(*size)),
         WireKey::Before(d) => date(d, SearchKey::Before),
         WireKey::On(d) => date(d, SearchKey::On),
         WireKey::Since(d) => date(d, SearchKey::Since),
@@ -507,7 +603,7 @@ fn select(name: &Mailbox<'_>, read_only: bool, parameters: &[SelectParameter]) -
     })
 }
 
-fn convert(body: CommandBody<'_>) -> Option<Command> {
+pub(crate) fn convert(body: CommandBody<'_>) -> Option<Command> {
     Some(match body {
         CommandBody::Capability => Command::Capability,
         CommandBody::Noop => Command::Noop,
@@ -537,7 +633,7 @@ fn convert(body: CommandBody<'_>) -> Option<Command> {
         CommandBody::Check => Command::Check,
         CommandBody::Expunge => Command::Expunge { uids: None },
         CommandBody::ExpungeUid { sequence_set } => Command::Expunge {
-            uids: Some(num_set(&sequence_set)),
+            uids: Some(SeqSet::Set(num_set(&sequence_set))),
         },
         CommandBody::List {
             reference,
@@ -616,7 +712,7 @@ fn convert(body: CommandBody<'_>) -> Option<Command> {
                 }
             };
             Command::Fetch {
-                set: num_set(&sequence_set),
+                set: SeqSet::Set(num_set(&sequence_set)),
                 items,
                 uid,
                 changed_since,
@@ -631,7 +727,7 @@ fn convert(body: CommandBody<'_>) -> Option<Command> {
             uid,
             modifiers,
         } => Command::Store {
-            set: num_set(&sequence_set),
+            set: SeqSet::Set(num_set(&sequence_set)),
             kind: match kind {
                 StoreType::Add => StoreKind::Add,
                 StoreType::Remove => StoreKind::Remove,
@@ -653,6 +749,7 @@ fn convert(body: CommandBody<'_>) -> Option<Command> {
             charset: charset.map(|charset| charset.as_ref().to_owned()),
             keys: search_keys(criteria.as_ref())?,
             uid,
+            ret: None,
         },
         CommandBody::Id { .. } => Command::Id,
         CommandBody::Namespace => Command::Namespace,
@@ -669,7 +766,7 @@ fn convert(body: CommandBody<'_>) -> Option<Command> {
             mailbox: name,
             uid,
         } => Command::Copy {
-            set: num_set(&sequence_set),
+            set: SeqSet::Set(num_set(&sequence_set)),
             mailbox: mailbox(&name)?,
             uid,
         },
@@ -678,7 +775,7 @@ fn convert(body: CommandBody<'_>) -> Option<Command> {
             mailbox: name,
             uid,
         } => Command::Move {
-            set: num_set(&sequence_set),
+            set: SeqSet::Set(num_set(&sequence_set)),
             mailbox: mailbox(&name)?,
             uid,
         },
@@ -705,7 +802,7 @@ fn convert(body: CommandBody<'_>) -> Option<Command> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn events(input: &[u8]) -> Vec<Event> {
@@ -756,7 +853,10 @@ mod tests {
             panic!()
         };
         assert!(uid);
-        assert_eq!(set, NumSet(vec![(Bound::Value(1), Bound::Star)]));
+        assert_eq!(
+            set,
+            SeqSet::Set(NumSet(vec![(Bound::Value(1), Bound::Star)]))
+        );
         assert!(items.contains(&FetchItem::Size));
         assert!(items.contains(&FetchItem::Body {
             section: Section {
@@ -1552,9 +1652,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn decodes_every_rfc3501_search_key() {
-        let cases: Vec<(&str, SearchKey)> = vec![
+    /// Every search key of RFC 3501, with what it decodes to; also read by
+    /// the differential tests of `crate::search`.
+    pub(crate) fn rfc3501_search_keys() -> Vec<(&'static str, SearchKey)> {
+        vec![
             ("ALL", SearchKey::All),
             ("ANSWERED", SearchKey::Answered),
             ("BCC ana", SearchKey::Bcc("ana".into())),
@@ -1617,8 +1718,25 @@ mod tests {
                 "(SEEN FLAGGED)",
                 SearchKey::And(vec![SearchKey::Seen, SearchKey::Flagged]),
             ),
-        ];
-        for (key, expected) in cases {
+        ]
+    }
+
+    /// The other SEARCH commands these tests decode, whole; also read by
+    /// the differential tests of `crate::search`.
+    pub(crate) const SEARCH_COMMANDS: &[&[u8]] = &[
+        b"a UID SEARCH UNSEEN NOT DELETED\r\n",
+        b"a SEARCH SINCE 1-Jan-1970 BEFORE 2-Jan-1970 ON 29-Nov-2026 OLD\r\n",
+        b"a SEARCH CHARSET UTF-8 SUBJECT {8}\r\nCanci\xc3\xb3n\r\n",
+        b"a UID SEARCH CHARSET \"iso-8859-1\" ALL\r\n",
+        b"a SEARCH CHARSET UTF-8 BODY {2}\r\n\xff\xfe\r\n",
+        b"a SEARCH KEYWORD $Junk UNKEYWORD Work\r\n",
+        b"a SEARCH MODSEQ \"/flags/\\\\draft\" all 620162338\r\n",
+        b"a SEARCH OR NOT MODSEQ 720162338 LARGER 50000\r\n",
+    ];
+
+    #[test]
+    fn decodes_every_rfc3501_search_key() {
+        for (key, expected) in rfc3501_search_keys() {
             let (charset, keys) = search(&format!("a SEARCH {key}\r\n"));
             assert_eq!(charset, None, "{key}");
             assert_eq!(keys, vec![expected], "{key}");
@@ -1644,7 +1762,7 @@ mod tests {
         assert_eq!(
             command("a UID MOVE 1:3 Trash\r\n"),
             Command::Move {
-                set: NumSet(vec![(Bound::Value(1), Bound::Value(3))]),
+                set: SeqSet::Set(NumSet(vec![(Bound::Value(1), Bound::Value(3))])),
                 mailbox: "Trash".into(),
                 uid: true,
             }

@@ -12,6 +12,7 @@
 //!                    "STATUS" SP "(" status-att *(SP status-att) ")"
 //! ```
 
+use crate::cursor::{Cursor, atom_char};
 use crate::{Command, ListOptions, StatusItem};
 
 /// Most patterns one LIST may carry. RFC 5258 sets no limit, but each one
@@ -36,10 +37,7 @@ pub const MAX_PATTERN_BYTES: usize = 16 * 1024;
 /// 7-bit quoted strings and literals without NUL. UTF-8 quoted strings
 /// (RFC 9051 4.3) come for every command at once, not here first.
 pub(crate) fn parse(message: &[u8]) -> Option<Command> {
-    let mut input = Cursor {
-        bytes: message,
-        at: 0,
-    };
+    let mut input = Cursor::new(message);
     input.tag()?;
     input.sp()?;
     if !input.atom()?.eq_ignore_ascii_case("LIST") {
@@ -77,11 +75,8 @@ pub(crate) fn parse(message: &[u8]) -> Option<Command> {
         input.sp()?;
         input.returns(extended.get_or_insert_with(ListOptions::default))?;
     }
-    input.expect(b'\r')?;
-    input.expect(b'\n')?;
-    if input.at != message.len() || extended.is_none() {
-        return None;
-    }
+    input.end()?;
+    extended.as_ref()?;
     let compiled: usize = patterns.iter().map(|p| reference.len() + p.len()).sum();
     if compiled > MAX_PATTERN_BYTES {
         return None;
@@ -110,62 +105,7 @@ fn pattern(bytes: Vec<u8>) -> Option<String> {
         .map(|name| crate::mutf7::decode(&name))
 }
 
-/// `ATOM-CHAR`: any CHAR but the atom-specials of RFC 3501.
-fn atom_char(byte: u8) -> bool {
-    byte.is_ascii()
-        && !byte.is_ascii_control()
-        && !matches!(
-            byte,
-            b'(' | b')' | b'{' | b' ' | b'%' | b'*' | b'"' | b'\\' | b']'
-        )
-}
-
-struct Cursor<'a> {
-    bytes: &'a [u8],
-    at: usize,
-}
-
 impl Cursor<'_> {
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.at).copied()
-    }
-
-    fn expect(&mut self, byte: u8) -> Option<()> {
-        (self.peek()? == byte).then(|| self.at += 1)
-    }
-
-    fn sp(&mut self) -> Option<()> {
-        self.expect(b' ')
-    }
-
-    /// Takes the longest run of bytes that pass `keep`, if not empty.
-    fn run(&mut self, keep: impl Fn(u8) -> bool) -> Option<&[u8]> {
-        let start = self.at;
-        while self.peek().is_some_and(&keep) {
-            self.at += 1;
-        }
-        (self.at > start).then(|| &self.bytes[start..self.at])
-    }
-
-    /// `tag`: ASTRING-CHARs other than `+`.
-    fn tag(&mut self) -> Option<()> {
-        self.run(|b| (atom_char(b) || b == b']') && b != b'+')
-            .map(|_| ())
-    }
-
-    fn atom(&mut self) -> Option<&str> {
-        // ATOM-CHARs are ASCII, so this cannot fail.
-        std::str::from_utf8(self.run(atom_char)?).ok()
-    }
-
-    /// `astring`: ASTRING-CHARs, a quoted string or a literal.
-    fn astring(&mut self) -> Option<Vec<u8>> {
-        match self.peek()? {
-            b'"' | b'{' => self.string(),
-            _ => self.run(|b| atom_char(b) || b == b']').map(<[u8]>::to_vec),
-        }
-    }
-
     /// `list-mailbox`: list-chars (ATOM-CHARs, `%`, `*` and `]`), a
     /// quoted string or a literal.
     fn list_mailbox(&mut self) -> Option<Vec<u8>> {
@@ -175,72 +115,6 @@ impl Cursor<'_> {
                 .run(|b| atom_char(b) || matches!(b, b'%' | b'*' | b']'))
                 .map(<[u8]>::to_vec),
         }
-    }
-
-    fn string(&mut self) -> Option<Vec<u8>> {
-        if self.peek()? == b'{' {
-            return self.literal();
-        }
-        self.expect(b'"')?;
-        let mut out = Vec::new();
-        loop {
-            match self.peek()? {
-                b'"' => {
-                    self.at += 1;
-                    return Some(out);
-                }
-                b'\\' => {
-                    self.at += 1;
-                    let escaped = self.peek()?;
-                    if !matches!(escaped, b'"' | b'\\') {
-                        return None;
-                    }
-                    out.push(escaped);
-                }
-                // TEXT-CHAR: 7-bit, without NUL, CR and LF.
-                b'\r' | b'\n' | 0 | 0x80.. => return None,
-                byte => out.push(byte),
-            }
-            self.at += 1;
-        }
-    }
-
-    /// `{n}` or `{n+}`, CRLF, then n bytes.
-    fn literal(&mut self) -> Option<Vec<u8>> {
-        self.expect(b'{')?;
-        let digits = std::str::from_utf8(self.run(|b| b.is_ascii_digit())?).ok()?;
-        let length: usize = digits.parse().ok()?;
-        if self.peek()? == b'+' {
-            self.at += 1;
-        }
-        self.expect(b'}')?;
-        self.expect(b'\r')?;
-        self.expect(b'\n')?;
-        let end = self.at.checked_add(length)?;
-        let bytes = self.bytes.get(self.at..end)?;
-        // CHAR8 excludes NUL.
-        if bytes.contains(&0) {
-            return None;
-        }
-        self.at = end;
-        Some(bytes.to_vec())
-    }
-
-    /// The parenthesized list of options, each an atom, calling `option`
-    /// with each name uppercased; `option` reads any value that follows.
-    fn options(&mut self, mut option: impl FnMut(&mut Self, &str) -> Option<()>) -> Option<()> {
-        self.expect(b'(')?;
-        if self.peek()? != b')' {
-            loop {
-                let name = self.atom()?.to_ascii_uppercase();
-                option(self, &name)?;
-                if self.peek()? == b')' {
-                    break;
-                }
-                self.sp()?;
-            }
-        }
-        self.expect(b')')
     }
 
     fn selection(&mut self) -> Option<ListOptions> {

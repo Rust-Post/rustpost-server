@@ -528,18 +528,67 @@ The server announces neither `LITERAL+` nor `LITERAL-` yet, so clients that
 follow the RFCs send only synchronizing literals; the non-synchronizing form
 is accepted anyway, up to the limit.
 
-## 9. Tests
+## 9. SEARCH syntax
+
+`imap-codec` reads SEARCH as RFC 3501 has it, with CONDSTORE's `MODSEQ`.
+What RFC 9051 adds to it is read by `crates/rp-imap-wire/src/search.rs`,
+which runs only on a SEARCH imap-codec refused, as the extended LIST does:
+
+- Result options, `RETURN (MIN MAX ALL COUNT SAVE)` (RFC 9051 6.4.4, from
+  ESEARCH, RFC 4731, and SEARCHRES, RFC 5182), in any order and case.
+  `RETURN ()` is read as `RETURN (ALL)`, as 6.4.4 says. Any other option
+  (`PARTIAL`, `X-...`) gets BAD, which 6.4.4 requires.
+- `$`, the result a `SEARCH RETURN (SAVE)` kept, as a key or after `UID`
+  (both name the same messages), anywhere a key may stand.
+- `LARGER` and `SMALLER` with RFC 9051's `number64`, up to 2^63 - 1.
+
+It gives a command only when one of those is used; a SEARCH without them
+stays imap-codec's to accept or refuse, so plain SEARCH behaves exactly as
+before. Everything else follows imap-codec's grammar: keys and names in any
+case, 7-bit quoted strings, literals without NUL, search strings that must
+be UTF-8, dates that must exist, leading zeros in numbers, and the same
+nesting limit. A differential test holds the two parsers to the same
+`Command` on every SEARCH case of the decoder's tests and on random
+programs, whole and with octets changed.
+
+`$` as the set of FETCH, STORE, COPY, MOVE (with UID or without) and UID
+EXPUNGE stands right after the command name, so the decoder swaps it for
+`1` in a copy of the command, lets imap-codec read the rest, and marks the
+set as `SeqSet::Saved`. The copy is as large as the command, which the size
+limit of section 8 bounds.
+
+The session does not do ESEARCH or SEARCHRES yet and announces neither: any
+command with result options or `$` gets `BAD SEARCH RETURN and $ are not
+supported yet`, before anything else is looked at, logged in or not. It is
+the BAD such a command got when the decoder could not read it, and nothing
+runs. LARGER and SMALLER past 32 bits do run.
+
+SEARCH is read before the session knows who the client is, so the parser's
+work and memory are bounded: one pass over the command, which the size
+limit of section 8 bounds; nesting (parentheses, `NOT`, `OR`) at most 9
+levels deep, as in imap-codec; at most 1024 keys, 65536 ranges in its
+sequence sets together, and 64 KiB in its strings together (search
+strings, header names and keywords). Past any of them the command gets
+BAD.
+
+## 10. Tests
 
 - `crates/rp-imap-wire`: the RFC 7162 syntax examples; the extended LIST
-  forms with the ones RFC 5258 refuses; literals over the limit or without
-  room in every state of the decoder, a command of exactly the limit, and
+  forms with the ones RFC 5258 refuses; SEARCH's result options and `$`
+  in the examples of RFC 9051 6.4.4, RFC 4731 and RFC 5182, literals inside
+  SEARCH, `number64`, the refusals and each limit, and the differential
+  tests against imap-codec described in section 9; literals over the
+  limit or without room in every state of the decoder, a command of
+  exactly the limit, and
   a client that keeps the protocol sending random literals around the
   limit and the room left, pipelined and in random pieces, whose octets
   must never be decoded as input.
 - `crates/rp-store` conformance: conditional flag changes, tombstones (and
   the first removal among some UIDs), and recent messages claimed once,
   also by sessions asking at once.
-- `crates/rp-imap` tests: CONDSTORE, conditional STORE, the UID in every
+- `crates/rp-imap` tests: result options and `$` refused before and
+  after login, pipelined too, with nothing run; `LARGER` and `SMALLER`
+  past 32 bits; CONDSTORE, conditional STORE, the UID in every
   unsolicited `FETCH` (from `IDLE` and from commands) and, under CONDSTORE,
   in the answers of `STORE` and of a `FETCH` that sets `\Seen`, what
   `STORE .SILENT` tells of another session's change (also in a seeded
