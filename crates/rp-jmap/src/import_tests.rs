@@ -547,7 +547,14 @@ async fn imported_messages_are_sent_untouched_with_explicit_envelopes() {
     for raw in [&eva[0], &luis[0]] {
         let meta = rp_mime::parse(raw);
         assert!(meta.envelope.bcc.is_empty());
-        assert!(!String::from_utf8_lossy(&rp_mime::header_block(raw, &meta)).contains("Bcc"));
+        // A Bcc field, not the letters, which a signature's base64 can spell.
+        let header = String::from_utf8_lossy(&rp_mime::header_block(raw, &meta)).into_owned();
+        assert!(
+            !header.lines().any(|line| line
+                .get(..4)
+                .is_some_and(|n| n.eq_ignore_ascii_case("bcc:"))),
+            "{header}"
+        );
         assert_eq!(meta.protection, rp_mime::Protection::PgpEncrypted);
     }
     // The Sent copy remembers who was Bcc'd, byte for byte.
