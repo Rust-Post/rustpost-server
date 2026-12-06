@@ -8,9 +8,9 @@
 use crate::map_err;
 use rp_core::{AccountId, BlobHash, EmailId, MailboxId, OrgId, Seq, Uid, flags, normalize_address};
 use rp_store::{
-    Account, Change, ConditionalFlags, DELIMITER, Delivered, EmailChange, FlagChange, FlagOp,
-    FlagUpdate, MAX_KEYWORDS, Mailbox, MailboxChange, MessageRow, NewEmail, NewMailbox, Refusal,
-    Result, StoreError,
+    Account, Change, ConditionalFlags, CountsWanted, DELIMITER, Delivered, EmailChange, FlagChange,
+    FlagOp, FlagUpdate, MAX_KEYWORDS, Mailbox, MailboxChange, MailboxCounts, MessageRow, NewEmail,
+    NewMailbox, Refusal, Result, StoreError,
 };
 use sqlx::Row;
 
@@ -920,6 +920,7 @@ pub async fn delete_account(conn: &mut Conn, account: AccountId) -> Result<()> {
         "sieve_account",
         "sieve_script",
         "mailbox",
+        "lost_subscription",
         "change_log",
         "account_state",
         "credential",
@@ -1472,6 +1473,9 @@ pub async fn deliver(conn: &mut Conn, email: NewEmail) -> Result<Delivered> {
     let (email_id, modseq) = (first, first + 1);
     let unseen = i64::from(sys_flags & flags::SEEN == 0);
 
+    // A mailbox that is gone is refused, as for the other mailboxes
+    // (`add_placement`) and for a copy: the caller named it, maybe after
+    // looking it up just before another session deleted it.
     let uid: i64 = sqlx::query_scalar(
         "UPDATE mailbox SET uid_next = uid_next + 1, highest_modseq = $1, \
          total = total + 1, unseen = unseen + $2 \
@@ -1484,7 +1488,7 @@ pub async fn deliver(conn: &mut Conn, email: NewEmail) -> Result<Delivered> {
     .fetch_optional(&mut *conn)
     .await
     .map_err(map_err)?
-    .ok_or(StoreError::NotFound("mailbox"))?;
+    .ok_or(refused(Refusal::NoMailbox))?;
 
     sqlx::query(
         "INSERT INTO email (account_id, id, org_id, blob_hash, thread_id, \
@@ -1855,28 +1859,60 @@ pub async fn recent_from(conn: &mut Conn, account: AccountId, mailbox: MailboxId
         .ok_or(StoreError::NotFound("mailbox"))
 }
 
-/// One statement, so the count and the mailbox's counters are one state.
-pub async fn mailbox_recent(
+/// The columns `recent`, `deleted` and `size` for the mailbox `b` of a
+/// query, each counted only if wanted and zero otherwise. Only these
+/// fixed fragments go into the SQL.
+fn count_columns(wanted: CountsWanted) -> String {
+    let recent = "(SELECT count(*) FROM mailbox_message m \
+         WHERE m.account_id = b.account_id AND m.mailbox_id = b.id \
+           AND m.uid >= b.recent_uid)";
+    let deleted = "(SELECT count(*) FROM mailbox_message m \
+         WHERE m.account_id = b.account_id AND m.mailbox_id = b.id AND m.deleted <> 0)";
+    // `sum` of a bigint is a numeric; it fits a bigint for any mailbox
+    // the size limit lets through.
+    let size = "(SELECT coalesce(sum(e.size), 0)::bigint FROM mailbox_message m \
+         JOIN email e ON e.account_id = m.account_id AND e.id = m.email_id \
+         WHERE m.account_id = b.account_id AND m.mailbox_id = b.id)";
+    let pick = |on: bool, column: &'static str| if on { column } else { "0::bigint" };
+    format!(
+        "{} AS recent, {} AS deleted, {} AS size",
+        pick(wanted.recent, recent),
+        pick(wanted.deleted, deleted),
+        pick(wanted.size, size),
+    )
+}
+
+fn counts_from(row: &sqlx::postgres::PgRow) -> Result<MailboxCounts> {
+    let count = |column: &str| -> Result<i64> { row.try_get(column).map_err(map_err) };
+    Ok(MailboxCounts {
+        recent: count("recent")? as u32,
+        deleted: count("deleted")? as u32,
+        size: count("size")? as u64,
+    })
+}
+
+/// One statement, so the counts and the mailbox's counters are one state.
+pub async fn mailbox_counts(
     conn: &mut Conn,
     account: AccountId,
     mailbox: MailboxId,
-) -> Result<(Mailbox, u32)> {
-    let row = sqlx::query(
+    wanted: CountsWanted,
+) -> Result<(Mailbox, MailboxCounts)> {
+    let sql = format!(
         "SELECT b.id, b.parent_id, b.name, b.role, b.uidvalidity, b.uid_next, \
-           b.highest_modseq, b.total, b.unseen, b.subscribed, \
-           (SELECT count(*) FROM mailbox_message m \
-             WHERE m.account_id = b.account_id AND m.mailbox_id = b.id \
-               AND m.uid >= b.recent_uid) AS recent \
+           b.highest_modseq, b.total, b.unseen, b.subscribed, {} \
          FROM mailbox b WHERE b.account_id = $1 AND b.id = $2",
-    )
-    .bind(account.to_string())
-    .bind(mailbox)
-    .fetch_optional(&mut *conn)
-    .await
-    .map_err(map_err)?
-    .ok_or(StoreError::NotFound("mailbox"))?;
-    let recent: i64 = row.try_get("recent").map_err(map_err)?;
-    Ok((mailbox_from(&row)?, recent as u32))
+        count_columns(wanted)
+    );
+    // Fixed fragments only: see `count_columns`.
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(account.to_string())
+        .bind(mailbox)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(map_err)?
+        .ok_or(StoreError::NotFound("mailbox"))?;
+    Ok((mailbox_from(&row)?, counts_from(&row)?))
 }
 
 /// The mailbox at `parts`, made with every ancestor that is missing; `None`
@@ -1905,7 +1941,7 @@ async fn ensure_path(
                     name: part.clone(),
                     subscribed,
                 };
-                create_mailbox(conn, account, new).await?
+                insert_mailbox(conn, account, new, Subscriptions::ByName).await?
             }
         });
     }
@@ -1927,7 +1963,7 @@ pub async fn create_mailbox_path(
         name: leaf.clone(),
         subscribed,
     };
-    create_mailbox(conn, account, new).await
+    insert_mailbox(conn, account, new, Subscriptions::ByName).await
 }
 
 /// In the caller's transaction, as [`create_mailbox_path`].
@@ -1941,6 +1977,11 @@ pub async fn rename_mailbox_path(
     let source = mailbox_by_name(conn, account, &from)
         .await?
         .ok_or(refused(Refusal::NoMailbox))?;
+    // Renaming to the name it has is renaming to a name that exists
+    // (RFC 9051 6.3.6).
+    if to.join(&DELIMITER.to_string()) == source.name {
+        return Err(refused(Refusal::NameTaken));
+    }
     let (leaf, parents) = to.split_last().ok_or(refused(Refusal::InvalidName))?;
     // A parent made under the source is refused by the update as a cycle.
     let parent = ensure_path(conn, account, parents, false).await?;
@@ -1949,7 +1990,7 @@ pub async fn rename_mailbox_path(
         parent_id: Some(parent.map(|p| p.id)),
         subscribed: None,
     };
-    update_mailbox(conn, account, source.id, change).await
+    relocate_mailbox(conn, account, source.id, change, Subscriptions::ByName).await
 }
 
 /// In the caller's transaction: neither the mailbox nor the parents made
@@ -2012,6 +2053,36 @@ pub async fn vanished(
     .await
     .map_err(map_err)?;
     Ok(Some(uids.into_iter().map(|uid| uid as Uid).collect()))
+}
+
+pub async fn first_removal(
+    conn: &mut Conn,
+    account: AccountId,
+    mailbox: MailboxId,
+    uids: &[Uid],
+) -> Result<Option<Seq>> {
+    if uids.is_empty() {
+        return Ok(None);
+    }
+    let wanted: Vec<i64> = uids.iter().map(|&uid| i64::from(uid)).collect();
+    // A UID has at most one tombstone in a mailbox (the primary key).
+    let (found, lowest): (i64, Option<i64>) = sqlx::query_as(
+        "SELECT count(*), min(modseq) FROM mailbox_tombstone \
+         WHERE account_id = $1 AND mailbox_id = $2 AND uid = ANY($3)",
+    )
+    .bind(account.to_string())
+    .bind(mailbox)
+    .bind(&wanted)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(map_err)?;
+    let mut distinct = wanted;
+    distinct.sort_unstable();
+    distinct.dedup();
+    if found < distinct.len() as i64 {
+        return Ok(None);
+    }
+    Ok(lowest)
 }
 
 fn merge_keywords(current: &[String], given: &[String], op: FlagOp) -> Vec<String> {
@@ -2666,10 +2737,36 @@ fn full_name(parent: Option<&Mailbox>, name: &str) -> Result<String> {
     }
 }
 
+/// Who owns a subscription when a mailbox is made, renamed or deleted
+/// (see migration 0017).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Subscriptions {
+    /// IMAP: subscriptions belong to names (RFC 9051 6.3.7). A mailbox
+    /// made at a name that stayed subscribed takes the subscription back;
+    /// a rename leaves the old names subscribed (RFC 9051 6.3.6) and
+    /// carries the subscription to the new ones, which 6.3.6 allows; a
+    /// delete leaves the name subscribed.
+    ByName,
+    /// JMAP: `isSubscribed` belongs to the mailbox and is what the client
+    /// asked for. A subscription left at a name the mailbox now takes is
+    /// dropped, and nothing stays behind at an old name.
+    ByMailbox,
+}
+
+/// JMAP's create: see [`Subscriptions::ByMailbox`].
 pub async fn create_mailbox(
     conn: &mut Conn,
     account: AccountId,
     new: NewMailbox,
+) -> Result<Mailbox> {
+    insert_mailbox(conn, account, new, Subscriptions::ByMailbox).await
+}
+
+async fn insert_mailbox(
+    conn: &mut Conn,
+    account: AccountId,
+    new: NewMailbox,
+    subscriptions: Subscriptions,
 ) -> Result<Mailbox> {
     check_mailbox_name(&new.name)?;
     let id = next_seq(conn, account).await?;
@@ -2685,6 +2782,8 @@ pub async fn create_mailbox(
     if mailbox_by_name(conn, account, &name).await?.is_some() {
         return Err(refused(Refusal::NameTaken));
     }
+    let lost = take_lost_subscription(conn, account, &name).await?;
+    let subscribed = new.subscribed || (lost && subscriptions == Subscriptions::ByName);
     sqlx::query(
         "INSERT INTO mailbox (account_id, id, parent_id, name, role, uidvalidity, \
          uid_next, highest_modseq, tombstone_floor, total, unseen, subscribed) \
@@ -2695,7 +2794,7 @@ pub async fn create_mailbox(
     .bind(new.parent_id)
     .bind(&name)
     .bind(uidvalidity_for(id))
-    .bind(i64::from(new.subscribed))
+    .bind(i64::from(subscribed))
     .execute(&mut *conn)
     .await
     .map_err(map_err)?;
@@ -2705,11 +2804,148 @@ pub async fn create_mailbox(
         .ok_or(StoreError::NotFound("mailbox"))
 }
 
+/// Removes `name` from the subscribed names that have no mailbox, because
+/// a mailbox is taking it; true if it was there (see migration 0017).
+async fn take_lost_subscription(conn: &mut Conn, account: AccountId, name: &str) -> Result<bool> {
+    let found = sqlx::query("DELETE FROM lost_subscription WHERE account_id = $1 AND name = $2")
+        .bind(account.to_string())
+        .bind(name)
+        .execute(&mut *conn)
+        .await
+        .map_err(map_err)?;
+    Ok(found.rows_affected() > 0)
+}
+
+pub async fn lost_subscriptions(conn: &mut Conn, account: AccountId) -> Result<Vec<String>> {
+    sqlx::query_scalar("SELECT name FROM lost_subscription WHERE account_id = $1 ORDER BY name")
+        .bind(account.to_string())
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(map_err)
+}
+
+/// IMAP's SUBSCRIBE and UNSUBSCRIBE: the name is looked up under the
+/// account's lock, so a RENAME or DELETE in another session happens wholly
+/// before or after. A mailbox gets its subscription changed; a name without
+/// one stays or stops being a lost subscription. False only for SUBSCRIBE
+/// of a name that is neither a mailbox nor subscribed already (RFC 9051
+/// 6.3.7 lets the server refuse it); UNSUBSCRIBE of any name succeeds
+/// (6.3.8).
+pub async fn set_subscription(
+    conn: &mut Conn,
+    account: AccountId,
+    name: &str,
+    subscribed: bool,
+) -> Result<bool> {
+    lock_account(conn, account).await?;
+    if let Some(mailbox) = mailbox_by_name(conn, account, name).await? {
+        if mailbox.subscribed != subscribed {
+            let change = MailboxChange {
+                subscribed: Some(subscribed),
+                ..MailboxChange::default()
+            };
+            relocate_mailbox(conn, account, mailbox.id, change, Subscriptions::ByName).await?;
+        }
+        return Ok(true);
+    }
+    if subscribed {
+        let lost: Option<i32> = sqlx::query_scalar(
+            "SELECT 1 FROM lost_subscription WHERE account_id = $1 AND name = $2",
+        )
+        .bind(account.to_string())
+        .bind(name)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(map_err)?;
+        return Ok(lost.is_some());
+    }
+    take_lost_subscription(conn, account, name).await?;
+    Ok(true)
+}
+
+/// Keeps `name` subscribed now that it has no mailbox, up to
+/// [`rp_store::MAX_LOST_SUBSCRIPTIONS`] names per account: past that, a
+/// name is not kept, so a client cannot grow the table without end.
+async fn keep_lost_subscription(conn: &mut Conn, account: AccountId, name: &str) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO lost_subscription (account_id, name) \
+         SELECT $1, $2 \
+         WHERE (SELECT count(*) FROM lost_subscription WHERE account_id = $1) < $3 \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(account.to_string())
+    .bind(name)
+    .bind(rp_store::MAX_LOST_SUBSCRIPTIONS as i64)
+    .execute(&mut *conn)
+    .await
+    .map_err(map_err)?;
+    Ok(())
+}
+
+/// What IMAP's LIST and LSUB read. Run inside one snapshot (see
+/// `PostgresStore::mailbox_listing`).
+pub async fn mailbox_listing(
+    conn: &mut Conn,
+    account: AccountId,
+    wanted: CountsWanted,
+    counted: &(dyn Fn(&Mailbox) -> bool + Sync),
+) -> Result<rp_store::MailboxListing> {
+    let mailboxes = mailboxes(conn, account).await?;
+    let lost_subscriptions = lost_subscriptions(conn, account).await?;
+    let mut counts = std::collections::HashMap::new();
+    // Picked from the mailboxes read in this snapshot, so the counts are
+    // of the mailboxes as listed; not looked at when nothing is counted,
+    // to hold the connection no longer than the reads take.
+    let ids: Vec<MailboxId> = if wanted.any() {
+        mailboxes
+            .iter()
+            .filter(|mailbox| counted(mailbox))
+            .map(|mailbox| mailbox.id)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if !ids.is_empty() {
+        // One statement for every mailbox, instead of one per mailbox.
+        let sql = format!(
+            "SELECT b.id, {} FROM mailbox b WHERE b.account_id = $1 AND b.id = ANY($2)",
+            count_columns(wanted)
+        );
+        // Fixed fragments only: see `count_columns`.
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(account.to_string())
+            .bind(ids)
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(map_err)?;
+        for row in rows {
+            let id: i64 = row.try_get("id").map_err(map_err)?;
+            counts.insert(id, counts_from(&row)?);
+        }
+    }
+    Ok(rp_store::MailboxListing {
+        mailboxes,
+        lost_subscriptions,
+        counts,
+    })
+}
+
+/// JMAP's update, and IMAP's SUBSCRIBE: see [`Subscriptions::ByMailbox`].
 pub async fn update_mailbox(
     conn: &mut Conn,
     account: AccountId,
     id: MailboxId,
     change: MailboxChange,
+) -> Result<Mailbox> {
+    relocate_mailbox(conn, account, id, change, Subscriptions::ByMailbox).await
+}
+
+async fn relocate_mailbox(
+    conn: &mut Conn,
+    account: AccountId,
+    id: MailboxId,
+    change: MailboxChange,
+    subscriptions: Subscriptions,
 ) -> Result<Mailbox> {
     if let Some(name) = &change.name {
         check_mailbox_name(name)?;
@@ -2723,13 +2959,15 @@ pub async fn update_mailbox(
         .ok_or(StoreError::NotFound("mailbox"))?;
     let leaf = change.name.unwrap_or_else(|| current.leaf().to_owned());
     let parent_id = change.parent_id.unwrap_or(current.parent_id);
-    let subscribed = change.subscribed.unwrap_or(current.subscribed);
+    let mut subscribed = change.subscribed.unwrap_or(current.subscribed);
     let relocated = leaf != current.leaf() || parent_id != current.parent_id;
     if !relocated && subscribed == current.subscribed {
         return Ok(current);
     }
 
     let mut name = current.name.clone();
+    // Descendants, with their new names.
+    let mut children: Vec<(&Mailbox, String)> = Vec::new();
     if relocated {
         if current.role.is_some() {
             return Err(refused(Refusal::RoleMailbox));
@@ -2756,14 +2994,13 @@ pub async fn update_mailbox(
         // taken: these renames cannot collide.
         for child in all.iter().filter(|m| m.name.starts_with(&prefix)) {
             let renamed = format!("{name}{}", &child.name[current.name.len()..]);
-            sqlx::query("UPDATE mailbox SET name = $1 WHERE account_id = $2 AND id = $3")
-                .bind(renamed)
-                .bind(account.to_string())
-                .bind(child.id)
-                .execute(&mut *conn)
-                .await
-                .map_err(map_err)?;
+            children.push((child, renamed));
         }
+    }
+    let moved = name != current.name;
+    let by_name = subscriptions == Subscriptions::ByName;
+    if moved && take_lost_subscription(conn, account, &name).await? && by_name {
+        subscribed = true;
     }
     sqlx::query(
         "UPDATE mailbox SET name = $1, parent_id = $2, subscribed = $3 \
@@ -2777,17 +3014,65 @@ pub async fn update_mailbox(
     .execute(&mut *conn)
     .await
     .map_err(map_err)?;
+    // Logged before the descendants' changes, which take later numbers:
+    // logs of one kind must use increasing numbers (see `next_seq`).
     log_change(conn, account, seq, "mailbox", id, "u").await?;
+    for (child, renamed) in &children {
+        let taken = take_lost_subscription(conn, account, renamed).await? && by_name;
+        sqlx::query(
+            "UPDATE mailbox SET name = $1, subscribed = subscribed | $2 \
+             WHERE account_id = $3 AND id = $4",
+        )
+        .bind(renamed)
+        .bind(i64::from(taken))
+        .bind(account.to_string())
+        .bind(child.id)
+        .execute(&mut *conn)
+        .await
+        .map_err(map_err)?;
+        if taken && !child.subscribed {
+            let seq = next_seq(conn, account).await?;
+            log_change(conn, account, seq, "mailbox", child.id, "u").await?;
+        }
+    }
+    // RFC 9051 6.3.6: a rename does not change the subscription of the
+    // old names, which no longer have a mailbox.
+    if moved && by_name {
+        let old = std::iter::once(&current).chain(children.iter().map(|(child, _)| *child));
+        for mailbox in old.filter(|m| m.subscribed) {
+            keep_lost_subscription(conn, account, &mailbox.name).await?;
+        }
+    }
     mailbox_row(conn, account, id)
         .await?
         .ok_or(StoreError::NotFound("mailbox"))
 }
 
+/// IMAP's DELETE: the name is looked up under the account's lock, so a
+/// RENAME in another session cannot make it delete the renamed mailbox,
+/// and the name of a subscribed mailbox stays subscribed. Returns the id
+/// of the mailbox deleted.
+pub async fn destroy_mailbox_path(
+    conn: &mut Conn,
+    account: AccountId,
+    name: &str,
+) -> Result<MailboxId> {
+    lock_account(conn, account).await?;
+    let mailbox = mailbox_by_name(conn, account, name)
+        .await?
+        .ok_or(refused(Refusal::NoMailbox))?;
+    destroy_mailbox(conn, account, mailbox.id, true, true).await?;
+    Ok(mailbox.id)
+}
+
+/// With `keep_subscription` (IMAP's DELETE), a subscribed mailbox leaves
+/// its name subscribed; JMAP's destroy does not (see [`Subscriptions`]).
 pub async fn destroy_mailbox(
     conn: &mut Conn,
     account: AccountId,
     id: MailboxId,
     remove_emails: bool,
+    keep_subscription: bool,
 ) -> Result<()> {
     // Taken first for the account lock; the log below needs a
     // number after those of the emails.
@@ -2829,6 +3114,10 @@ pub async fn destroy_mailbox(
     for email in held {
         let seq = next_seq(conn, account).await?;
         release_email(conn, account, email, seq).await?;
+    }
+    // The name stays subscribed without its mailbox (see migration 0017).
+    if keep_subscription && current.subscribed {
+        keep_lost_subscription(conn, account, &current.name).await?;
     }
     // The mailbox id is never reused, so its tombstones are dead.
     for table in [

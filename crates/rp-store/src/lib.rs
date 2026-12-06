@@ -64,7 +64,10 @@ pub type Result<T> = std::result::Result<T, StoreError>;
 pub enum Refusal {
     /// A sibling already has this name, or it would clash with INBOX.
     NameTaken,
-    /// Empty, or contains the hierarchy delimiter or a control character.
+    /// Empty, too long, holds the hierarchy delimiter, or is not Net-Unicode
+    /// (RFC 5198): a control character, a line or paragraph separator, an
+    /// unassigned code point, a byte order mark in front, or text not in
+    /// Normalization Form C.
     InvalidName,
     /// Mailboxes with a role cannot be renamed, moved or destroyed.
     RoleMailbox,
@@ -87,6 +90,50 @@ pub const DELIMITER: char = '/';
 /// User keywords per email, not counting the four system ones (RFC 8621
 /// lets the server choose a limit).
 pub const MAX_KEYWORDS: usize = 30;
+
+/// Subscribed names without a mailbox kept per account (see
+/// [`Store::lost_subscriptions`]); past this, DELETE and RENAME no longer
+/// keep the old names subscribed.
+pub const MAX_LOST_SUBSCRIPTIONS: usize = 1000;
+
+/// What IMAP's LIST and LSUB read, at one moment.
+#[derive(Clone, Debug, Default)]
+pub struct MailboxListing {
+    pub mailboxes: Vec<Mailbox>,
+    /// Subscribed names without a mailbox (see [`Store::lost_subscriptions`]).
+    pub lost_subscriptions: Vec<String>,
+    /// Each mailbox's counts, with what was asked for filled in; empty
+    /// when nothing was.
+    pub counts: std::collections::HashMap<MailboxId, MailboxCounts>,
+}
+
+/// Counts of a mailbox that are not kept on [`Mailbox`], so each takes a
+/// pass over its messages when asked for. Nothing is stored for them: no
+/// counter can drift from the messages.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CountsWanted {
+    pub recent: bool,
+    pub deleted: bool,
+    pub size: bool,
+}
+
+impl CountsWanted {
+    pub fn any(&self) -> bool {
+        self.recent || self.deleted || self.size
+    }
+}
+
+/// See [`CountsWanted`]; a count that was not asked for is zero.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MailboxCounts {
+    /// Messages still recent (IMAP's `\Recent`).
+    pub recent: u32,
+    /// Messages with `\Deleted` in this mailbox.
+    pub deleted: u32,
+    /// The sum of the messages' sizes in octets, each as `MessageRow::size`
+    /// gives it (IMAP's STATUS SIZE, RFC 8438).
+    pub size: u64,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Account {
@@ -649,7 +696,10 @@ pub trait Store: Send + Sync + 'static {
     async fn state(&self, account: AccountId, kind: &str) -> Result<Seq>;
 
     /// Stores one email in its mailbox and its `extra_mailboxes`, with its
-    /// keywords. `Refused(TooManyKeywords)` over [`MAX_KEYWORDS`].
+    /// keywords. `Refused(TooManyKeywords)` over [`MAX_KEYWORDS`], and
+    /// `Refused(NoMailbox)` if one of those mailboxes does not exist (any
+    /// more): the caller may have looked it up just before another session
+    /// deleted it.
     async fn deliver(&self, email: NewEmail) -> Result<Delivered>;
     /// Applies `change` to `uids` and returns the rows that actually changed.
     async fn store_flags(
@@ -699,6 +749,16 @@ pub trait Store: Send + Sync + 'static {
         mailbox: MailboxId,
         since: Seq,
     ) -> Result<Option<Vec<Uid>>>;
+    /// The lowest modseq at which any of `uids` left `mailbox`, from its
+    /// tombstones. `None` if `uids` is empty or one of them has no
+    /// tombstone (it is still there, or its tombstone was purged), so the
+    /// answer is not known.
+    async fn first_removal(
+        &self,
+        account: AccountId,
+        mailbox: MailboxId,
+        uids: Vec<Uid>,
+    ) -> Result<Option<Seq>>;
     /// IMAP's `\\Recent` (RFC 3501 2.3.2). A mailbox keeps the lowest UID no
     /// IMAP session has been shown yet; the messages from it up are recent.
     /// This claims them for one session, up to `through`, the largest UID
@@ -715,14 +775,14 @@ pub trait Store: Send + Sync + 'static {
     /// The lowest UID of `mailbox` that is still recent, without claiming
     /// anything: what a read-only session shows.
     async fn recent_from(&self, account: AccountId, mailbox: MailboxId) -> Result<Uid>;
-    /// The mailbox and how many of its messages are still recent, read
-    /// together so that the count belongs to the mailbox's other counters
-    /// (STATUS RECENT).
-    async fn mailbox_recent(
+    /// The mailbox and the counts in `wanted`, read together so that they
+    /// belong to the mailbox's other counters (IMAP's STATUS).
+    async fn mailbox_counts(
         &self,
         account: AccountId,
         mailbox: MailboxId,
-    ) -> Result<(Mailbox, u32)>;
+        wanted: CountsWanted,
+    ) -> Result<(Mailbox, MailboxCounts)>;
     /// Puts the messages at `uids` in `to` as well, under new UIDs, and
     /// returns `(source uid, new uid)` pairs in the order given. The email
     /// is shared, so flags stay in step; only when `to` already holds it
@@ -759,12 +819,16 @@ pub trait Store: Send + Sync + 'static {
         account: AccountId,
         emails: Vec<EmailId>,
     ) -> Result<Vec<EmailId>>;
+    /// JMAP's create. Subscriptions follow JMAP here: `subscribed` is the
+    /// mailbox's, as asked, and a subscription left at its name (see
+    /// [`Store::lost_subscriptions`]) is dropped.
     async fn create_mailbox(&self, account: AccountId, mailbox: NewMailbox) -> Result<Mailbox>;
     /// Creates the mailbox whose path has the segments `path`, with every
     /// ancestor that is missing, as one change: under the account's lock,
     /// so no ancestor is renamed halfway, and a refusal leaves nothing
     /// behind. [`Refusal::NameTaken`] if the mailbox itself exists.
-    /// `subscribed` is for every mailbox this creates.
+    /// `subscribed` is for every mailbox this creates; one made at a name
+    /// that stayed subscribed is subscribed too (IMAP subscribes names).
     async fn create_mailbox_path(
         &self,
         account: AccountId,
@@ -774,7 +838,10 @@ pub trait Store: Send + Sync + 'static {
     /// Gives the mailbox named `from`, and everything under it, the path
     /// with the segments `to`. Missing ancestors of `to` are created, not
     /// subscribed, in the same change, as in
-    /// [`create_mailbox_path`](Self::create_mailbox_path).
+    /// [`create_mailbox_path`](Self::create_mailbox_path). IMAP's RENAME:
+    /// the old names stay subscribed (RFC 9051 6.3.6), the subscriptions
+    /// also go to the new names, and a new name that stayed subscribed
+    /// is subscribed.
     async fn rename_mailbox_path(
         &self,
         account: AccountId,
@@ -791,7 +858,9 @@ pub trait Store: Send + Sync + 'static {
         path: Vec<String>,
         from: MailboxId,
     ) -> Result<Mailbox>;
-    /// Renames and moves carry the mailbox's descendants along.
+    /// Renames and moves carry the mailbox's descendants along. JMAP's
+    /// update (and IMAP's SUBSCRIBE): subscriptions follow the mailbox, as
+    /// in [`Store::create_mailbox`], and none stays at the old names.
     async fn update_mailbox(
         &self,
         account: AccountId,
@@ -799,12 +868,45 @@ pub trait Store: Send + Sync + 'static {
         change: MailboxChange,
     ) -> Result<Mailbox>;
     /// With `remove_emails`, emails left in no mailbox are destroyed.
+    /// JMAP's destroy: the subscription goes with the mailbox.
     async fn destroy_mailbox(
         &self,
         account: AccountId,
         mailbox: MailboxId,
         remove_emails: bool,
     ) -> Result<()>;
+    /// IMAP's DELETE of the mailbox named `name`, looked up under the
+    /// account's lock: as [`Store::destroy_mailbox`] with `remove_emails`,
+    /// but a subscribed mailbox leaves its name subscribed (RFC 9051
+    /// 6.3.7; see [`Store::lost_subscriptions`]). Returns the id deleted;
+    /// [`Refusal::NoMailbox`] if there is no such mailbox.
+    async fn destroy_mailbox_path(&self, account: AccountId, name: String) -> Result<MailboxId>;
+    /// The subscribed names that have no mailbox, sorted. IMAP subscribes
+    /// to names (RFC 9051 6.3.7): DELETE and RENAME leave the old names
+    /// subscribed. A mailbox made at such a name takes the subscription
+    /// (IMAP) or drops it (JMAP), and the name leaves this list: a name is
+    /// never both a mailbox and in this list.
+    async fn lost_subscriptions(&self, account: AccountId) -> Result<Vec<String>>;
+    /// The mailboxes, the subscribed names without one and the counts in
+    /// `wanted` for each mailbox `counted` picks, all read at one moment:
+    /// no name is both a mailbox and lost, and no count is from another
+    /// moment. Mailboxes `counted` leaves out cost nothing to count.
+    async fn mailbox_listing(
+        &self,
+        account: AccountId,
+        wanted: CountsWanted,
+        counted: &(dyn for<'m> Fn(&'m Mailbox) -> bool + Sync),
+    ) -> Result<MailboxListing>;
+    /// IMAP's SUBSCRIBE and UNSUBSCRIBE of `name`, looked up under the
+    /// account's lock. False only for SUBSCRIBE of a name that is neither a
+    /// mailbox nor subscribed already; UNSUBSCRIBE of any name succeeds
+    /// (RFC 9051 6.3.7, 6.3.8).
+    async fn set_subscription(
+        &self,
+        account: AccountId,
+        name: String,
+        subscribed: bool,
+    ) -> Result<bool>;
 
     async fn changes_since(
         &self,

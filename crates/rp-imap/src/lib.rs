@@ -12,10 +12,15 @@ use base64::Engine;
 use rp_bus::Subscription;
 use rp_core::flags;
 use rp_imap_wire::decode::{Decoder, Event};
-use rp_imap_wire::{Command, Flags, NumSet, QResync, StatusItem, StoreKind, Tagged, encode};
-use rp_mail::{Account, FlagOp, FlagUpdate, Mail, MailError, Mailbox, MessageRow, Refusal};
+use rp_imap_wire::{
+    Command, Flags, NumSet, QResync, SeqSet, StatusItem, StoreKind, Tagged, encode,
+};
+use rp_mail::{
+    Account, CountsWanted, FlagOp, FlagUpdate, Mail, MailError, Mailbox, MailboxCounts, MessageRow,
+    Refusal,
+};
 use rp_net::Stream;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -31,16 +36,27 @@ const SYSTEM_FLAGS: &str = "\\Answered \\Flagged \\Deleted \\Seen \\Draft";
 
 #[derive(Clone)]
 pub struct Config {
+    /// The largest message APPEND takes, announced as APPENDLIMIT (RFC
+    /// 7889). A command may be `rp_imap_wire::decode::COMMAND_ROOM`
+    /// octets longer, for its other arguments.
     pub max_message_size: u32,
     pub max_connections: usize,
     pub idle_timeout: Duration,
     /// How often an idling session looks for changes even without a
     /// notice from the bus, in case one was lost.
     pub idle_poll: Duration,
+    /// How often an idling session sends an untagged OK, counted from the
+    /// start of the IDLE or the last one, so NAT and mobile networks that
+    /// forget quiet connections keep this one open and a change still
+    /// reaches the client.
+    pub idle_keepalive: Duration,
     pub tls: Option<TlsAcceptor>,
     /// Allows passwords on unencrypted connections. Only for tests on
     /// loopback: this exposes credentials on any real network.
     pub allow_plaintext_auth: bool,
+    /// Announces IMAP4rev2 (RFC 9051) and lets `ENABLE IMAP4rev2` turn it
+    /// on. Off until every behaviour IMAP4rev2 asks for is in place.
+    pub imap4rev2: bool,
 }
 
 impl Config {
@@ -50,8 +66,10 @@ impl Config {
             max_connections: 2048,
             idle_timeout: Duration::from_secs(30 * 60),
             idle_poll: Duration::from_secs(30),
+            idle_keepalive: Duration::from_secs(2 * 60),
             tls: None,
             allow_plaintext_auth: false,
+            imap4rev2: false,
         }
     }
 }
@@ -171,13 +189,17 @@ pub(crate) fn row_flags(row: &MessageRow) -> Flags {
     }
 }
 
-/// The text of a NO for a change the mail model refused (RFC 5530 codes).
+/// The text of a NO for a change the mail model refused (RFC 5530 codes,
+/// and HASCHILDREN from RFC 9051 7.1).
 pub(crate) fn refusal_text(why: Refusal) -> &'static str {
     match why {
         Refusal::NameTaken => "NO [ALREADYEXISTS] mailbox already exists",
         Refusal::InvalidName => "NO [CANNOT] invalid mailbox name",
         Refusal::RoleMailbox => "NO [CANNOT] special-use mailboxes cannot be renamed or deleted",
-        Refusal::HasChild => "NO [CANNOT] mailbox has children",
+        // Only DELETE meets this, and deleting the children first lets it
+        // succeed: the store checks for a role first, so a role mailbox
+        // with children still gets CANNOT.
+        Refusal::HasChild => "NO [HASCHILDREN] mailbox has children",
         Refusal::HasEmail => "NO [CANNOT] mailbox is not empty",
         Refusal::ParentCycle => "NO [CANNOT] a mailbox cannot move under itself",
         Refusal::NoMailbox | Refusal::NoMailboxes => "NO [NONEXISTENT] no such mailbox",
@@ -185,16 +207,50 @@ pub(crate) fn refusal_text(why: Refusal) -> &'static str {
     }
 }
 
+/// `refusal_text` for APPEND, COPY and MOVE. Their target is looked up by
+/// name before the change, so a target that another session deletes in
+/// between is only found missing by the change itself. It is still a
+/// target that does not exist, which RFC 9051 (6.3.12, 6.4.7, 6.4.8)
+/// answers with TRYCREATE, not NONEXISTENT.
+pub(crate) fn target_refusal_text(why: Refusal) -> &'static str {
+    match why {
+        Refusal::NoMailbox => "NO [TRYCREATE] no such mailbox",
+        other => refusal_text(other),
+    }
+}
+
+/// The NO for a STORE or APPEND keyword that `rp_mail::keyword` refuses.
+/// The parser lets only atoms through as keywords, so the only reason left
+/// is the length: an implementation limit (RFC 5530 LIMIT), not the
+/// protocol error that BAD reports (RFC 9051 7.1.3).
+const KEYWORD_TOO_LONG: &str = "NO [LIMIT] keyword too long";
+
+/// A name the client sent, for a log line: at most 128 characters,
+/// escaped so that it cannot forge another line.
+fn loggable(text: &str) -> String {
+    text.chars()
+        .take(128)
+        .flat_map(char::escape_debug)
+        .collect()
+}
+
 /// An IDLE in progress: the tag to complete and the account's notices.
 struct Idling {
     tag: String,
     events: Subscription,
+    /// When the session started idling or last sent a keepalive.
+    spoke: Instant,
+    /// When the session started idling or last looked for changes.
+    looked: Instant,
 }
 
 enum Wake {
     Input(std::io::Result<usize>),
     Notice(bool),
+    /// The poll interval passed: look for changes.
     Tick,
+    /// The keepalive interval passed: speak up, without reading the mailbox.
+    Ping,
 }
 
 struct Session {
@@ -212,6 +268,10 @@ struct Session {
     condstore: bool,
     /// QRESYNC is on; it implies `condstore`.
     qresync: bool,
+    /// The client sent `ENABLE IMAP4rev2` (RFC 9051 Appendix A): until it
+    /// does, answers follow IMAP4rev1, as RFC 9051 7.2.2 asks of a server
+    /// that announces both.
+    rev2: bool,
 }
 
 enum Flow {
@@ -235,6 +295,7 @@ impl Session {
             idle: None,
             condstore: false,
             qresync: false,
+            rev2: false,
         }
     }
 
@@ -287,20 +348,43 @@ impl Session {
         Ok(is_tls || self.config.allow_plaintext_auth)
     }
 
+    /// The same before and after ENABLE (RFC 9051 6.3.1): only the
+    /// connection's TLS and the configuration change it.
     fn capabilities(&mut self) -> anyhow::Result<String> {
-        let mut list = String::from(
-            "IMAP4rev1 CHILDREN CONDSTORE ENABLE ID IDLE MOVE NAMESPACE QRESYNC SPECIAL-USE \
-             UIDPLUS UNSELECT",
-        );
-        if self.config.tls.is_some() && !self.stream()?.is_tls() {
-            list.push_str(" STARTTLS");
+        let append_limit = format!("APPENDLIMIT={}", self.config.max_message_size);
+        let mut list = vec!["IMAP4rev1"];
+        if self.config.imap4rev2 {
+            list.push("IMAP4rev2");
         }
-        list.push_str(if self.can_authenticate()? {
-            " AUTH=PLAIN SASL-IR"
+        list.extend([
+            append_limit.as_str(),
+            "CHILDREN",
+            "CONDSTORE",
+            "ENABLE",
+            "ID",
+            "IDLE",
+            "LIST-EXTENDED",
+            "LIST-STATUS",
+            // Not LITERAL+: RFC 7888 5 forbids announcing both, and
+            // IMAP4rev2 has LITERAL- (RFC 9051 Appendix E).
+            "LITERAL-",
+            "MOVE",
+            "NAMESPACE",
+            "QRESYNC",
+            "SPECIAL-USE",
+            "STATUS=SIZE",
+            "UIDPLUS",
+            "UNSELECT",
+        ]);
+        if self.config.tls.is_some() && !self.stream()?.is_tls() {
+            list.push("STARTTLS");
+        }
+        if self.can_authenticate()? {
+            list.extend(["AUTH=PLAIN", "SASL-IR"]);
         } else {
-            " LOGINDISABLED"
-        });
-        Ok(list)
+            list.push("LOGINDISABLED");
+        }
+        Ok(list.join(" "))
     }
 
     async fn run(&mut self) -> anyhow::Result<()> {
@@ -332,16 +416,23 @@ impl Session {
                             }
                         }
                         self.sync().await?;
+                        self.mark_looked();
                         self.flush().await?;
                         continue;
                     }
-                    Wake::Tick if last_input.elapsed() >= idle => {
+                    Wake::Tick | Wake::Ping if last_input.elapsed() >= idle => {
                         self.line("* BYE idle timeout").await?;
                         self.flush().await?;
                         return Ok(());
                     }
                     Wake::Tick => {
                         self.sync().await?;
+                        self.mark_looked();
+                        self.flush().await?;
+                        continue;
+                    }
+                    Wake::Ping => {
+                        self.keep_alive().await?;
                         self.flush().await?;
                         continue;
                     }
@@ -365,17 +456,52 @@ impl Session {
         }
     }
 
-    /// Waits for client input, a notice that the account changed, or the
-    /// poll interval, whichever comes first.
+    /// Waits for client input, a notice that the account changed, the
+    /// poll interval or the keepalive, whichever comes first. Each timer
+    /// counts from its own last run, so neither delays the other, and a
+    /// keepalive never reads the mailbox.
     async fn wait_while_idle(&mut self, chunk: &mut [u8]) -> anyhow::Result<Wake> {
-        let poll = self.config.idle_poll;
         let stream = self.stream.as_mut().context("connection is gone")?;
         let idling = self.idle.as_mut().context("not idling")?;
+        let poll = self
+            .config
+            .idle_poll
+            .saturating_sub(idling.looked.elapsed());
+        let ping = self
+            .config
+            .idle_keepalive
+            .saturating_sub(idling.spoke.elapsed());
         Ok(tokio::select! {
             read = stream.read(chunk) => Wake::Input(read),
             alive = idling.events.changed() => Wake::Notice(alive),
             _ = tokio::time::sleep(poll) => Wake::Tick,
+            _ = tokio::time::sleep(ping) => Wake::Ping,
         })
+    }
+
+    fn mark_looked(&mut self) {
+        if let Some(idling) = self.idle.as_mut() {
+            idling.looked = Instant::now();
+        }
+    }
+
+    /// Sends an untagged OK when the keepalive interval has passed since
+    /// the IDLE started or the last one (RFC 2177 lets the server send
+    /// untagged responses at any time), so the network along the way
+    /// keeps treating the connection as in use.
+    async fn keep_alive(&mut self) -> anyhow::Result<()> {
+        let keepalive = self.config.idle_keepalive;
+        let due = self
+            .idle
+            .as_ref()
+            .is_some_and(|idling| idling.spoke.elapsed() >= keepalive);
+        if due {
+            self.line("* OK Still here").await?;
+            if let Some(idling) = self.idle.as_mut() {
+                idling.spoke = Instant::now();
+            }
+        }
+        Ok(())
     }
 
     /// IDLE (RFC 2177): from here until DONE, changes to the account are
@@ -386,7 +512,12 @@ impl Session {
         let events = self.mail.subscribe(account.id);
         self.line("+ idling").await?;
         self.sync().await?;
-        self.idle = Some(Idling { tag, events });
+        self.idle = Some(Idling {
+            tag,
+            events,
+            spoke: Instant::now(),
+            looked: Instant::now(),
+        });
         self.decoder.expect_idle_done();
         Ok(())
     }
@@ -428,12 +559,33 @@ impl Session {
                 tracing::debug!(peer = %self.peer, %tag, command = "<invalid>", "imap command");
                 self.line(&format!("{tag} BAD invalid command")).await?;
             }
+            Event::AppendTooBig { tag } => {
+                tracing::debug!(peer = %self.peer, %tag, command = "<append too big>", "imap command");
+                // RFC 7889 4: a message over APPENDLIMIT gets TOOBIG.
+                self.line(&format!("{tag} NO [TOOBIG] message too large"))
+                    .await?;
+            }
+            Event::NonSyncTooBig { tag } => {
+                let tag = tag.as_deref().unwrap_or("*");
+                tracing::debug!(peer = %self.peer, %tag, command = "<literal too big>", "imap command");
+                // RFC 7888 5 asks for BAD with TOOBIG for an APPEND; any
+                // other command gets the same.
+                let max = rp_imap_wire::decode::MAX_NONSYNC_LITERAL;
+                self.line(&format!(
+                    "{tag} BAD [TOOBIG] non-synchronizing literal over {max} octets"
+                ))
+                .await?;
+            }
             Event::Malformed => {
                 tracing::debug!(peer = %self.peer, command = "<malformed>", "imap command");
                 self.line("* BAD invalid command").await?;
             }
             Event::TooLarge => {
-                self.line("* BYE message too large").await?;
+                tracing::debug!(peer = %self.peer, command = "<too large>", "imap command");
+                // TOOBIG is for what passes the server's size limit (RFC
+                // 4469 4.2), and RFC 7888 5 asks for it on a BYE that
+                // refuses a literal.
+                self.line("* BYE [TOOBIG] message too large").await?;
                 return Ok(Flow::Close);
             }
         }
@@ -441,6 +593,10 @@ impl Session {
     }
 
     async fn handle(&mut self, tag: String, command: Command) -> anyhow::Result<Flow> {
+        if let Some(why) = search::not_yet(&command) {
+            self.line(&format!("{tag} BAD {why}")).await?;
+            return Ok(Flow::Continue);
+        }
         match (&self.account, &command) {
             (
                 None,
@@ -505,18 +661,23 @@ impl Session {
                 self.select(tag, mailbox, read_only, condstore, qresync)
                     .await?
             }
-            Command::Unselect => {
-                self.selected = None;
-                self.ok(&tag, "UNSELECT").await?;
-            }
+            // RFC 9051 6.4.2 (and RFC 3691): BAD with no mailbox selected.
+            Command::Unselect => match self.selected.take() {
+                Some(_) => self.ok(&tag, "UNSELECT").await?,
+                None => self.no_selected(&tag).await?,
+            },
             Command::Close => self.close(tag).await?,
-            Command::Expunge { uids } => self.expunge(tag, uids).await?,
+            Command::Expunge { uids: None } => self.expunge(tag, None).await?,
+            Command::Expunge {
+                uids: Some(SeqSet::Set(uids)),
+            } => self.expunge(tag, Some(uids)).await?,
             Command::List {
                 reference,
-                pattern,
+                patterns,
                 lsub,
+                extended,
             } => {
-                self.list(tag, reference, pattern, lsub).await?;
+                self.list(tag, reference, patterns, lsub, extended).await?;
             }
             Command::Status { mailbox, items } => self.status(tag, mailbox, items).await?,
             Command::Append {
@@ -528,7 +689,7 @@ impl Session {
                 self.append(tag, mailbox, flags, date, message).await?;
             }
             Command::Fetch {
-                set,
+                set: SeqSet::Set(set),
                 items,
                 uid,
                 changed_since,
@@ -538,7 +699,7 @@ impl Session {
                     .await?;
             }
             Command::Store {
-                set,
+                set: SeqSet::Set(set),
                 kind,
                 flags,
                 silent,
@@ -555,7 +716,12 @@ impl Session {
                 };
                 self.store(tag, request).await?;
             }
-            Command::Search { charset, keys, uid } => {
+            Command::Search {
+                charset,
+                keys,
+                uid,
+                ret: None,
+            } => {
                 self.search(tag, charset, keys, uid).await?;
             }
             Command::Id => {
@@ -570,8 +736,36 @@ impl Session {
             Command::Subscribe { mailbox, subscribe } => {
                 self.subscribe(tag, mailbox, subscribe).await?;
             }
-            Command::Copy { set, mailbox, uid } => self.copy(tag, set, mailbox, uid, false).await?,
-            Command::Move { set, mailbox, uid } => self.copy(tag, set, mailbox, uid, true).await?,
+            Command::Copy {
+                set: SeqSet::Set(set),
+                mailbox,
+                uid,
+            } => self.copy(tag, set, mailbox, uid, false).await?,
+            Command::Move {
+                set: SeqSet::Set(set),
+                mailbox,
+                uid,
+            } => self.copy(tag, set, mailbox, uid, true).await?,
+            // Refused by `search::not_yet` above, until ESEARCH and
+            // SEARCHRES are in.
+            Command::Search { ret: Some(_), .. }
+            | Command::Fetch {
+                set: SeqSet::Saved, ..
+            }
+            | Command::Store {
+                set: SeqSet::Saved, ..
+            }
+            | Command::Copy {
+                set: SeqSet::Saved, ..
+            }
+            | Command::Move {
+                set: SeqSet::Saved, ..
+            }
+            | Command::Expunge {
+                uids: Some(SeqSet::Saved),
+            } => {
+                self.line(&format!("{tag} BAD {}", search::NOT_YET)).await?;
+            }
             Command::Create { mailbox } => self.create(tag, mailbox).await?,
             Command::Delete { mailbox } => self.delete(tag, mailbox).await?,
             Command::Rename { from, to } => self.rename(tag, from, to).await?,
@@ -593,6 +787,27 @@ impl Session {
     pub(crate) async fn refused(&mut self, tag: &str, error: MailError) -> anyhow::Result<()> {
         match error.refusal() {
             Some(why) => self.line(&format!("{tag} {}", refusal_text(why))).await,
+            // Deleted by another session between the lookup and the
+            // change: a NO, not the end of the session.
+            None if error.is_not_found() => {
+                self.line(&format!("{tag} NO [NONEXISTENT] no such mailbox"))
+                    .await
+            }
+            None => Err(error.into()),
+        }
+    }
+
+    /// `refused` for APPEND, COPY and MOVE (see `target_refusal_text`).
+    pub(crate) async fn refused_target(
+        &mut self,
+        tag: &str,
+        error: MailError,
+    ) -> anyhow::Result<()> {
+        match error.refusal() {
+            Some(why) => {
+                self.line(&format!("{tag} {}", target_refusal_text(why)))
+                    .await
+            }
             None => Err(error.into()),
         }
     }
@@ -616,6 +831,9 @@ impl Session {
         // A new decoder discards anything sent before the handshake, which
         // is what stops STARTTLS command injection.
         self.decoder = Decoder::new(self.config.max_message_size);
+        if self.rev2 {
+            self.decoder.utf8_names();
+        }
         let stream = self.stream.take().context("connection is gone")?;
         self.stream = Some(stream.upgrade(&acceptor).await?);
         Ok(Flow::Continue)
@@ -629,7 +847,7 @@ impl Session {
             .await?;
             return Ok(Flow::Continue);
         }
-        self.check_credentials(tag, user, password).await
+        self.check_credentials(tag, user, password, None).await
     }
 
     async fn authenticate(
@@ -659,8 +877,10 @@ impl Session {
         }
     }
 
-    /// SASL PLAIN is `authzid NUL authcid NUL password`. Acting as another
-    /// user is not supported, so authzid must be empty or match.
+    /// SASL PLAIN is `authzid NUL authcid NUL password` (RFC 4616). Acting
+    /// as another user is not supported, so an authzid that names anyone
+    /// but the user the credentials log in is refused, once they are
+    /// checked (see `check_credentials`).
     async fn finish_plain(&mut self, tag: String, data: &[u8]) -> anyhow::Result<Flow> {
         let parts: Vec<&[u8]> = data.split(|&b| b == 0).collect();
         let parsed = match parts.as_slice() {
@@ -669,65 +889,91 @@ impl Session {
                 std::str::from_utf8(user),
                 std::str::from_utf8(password),
             ) {
-                (Ok(authz), Ok(user), Ok(password)) if authz.is_empty() || authz == user => {
-                    Some((user.to_owned(), password.to_owned()))
-                }
+                (Ok(authz), Ok(user), Ok(password)) => Some((authz, user, password)),
                 _ => None,
             },
             _ => None,
         };
-        match parsed {
-            Some((user, password)) => self.check_credentials(tag, user, password).await,
-            None => {
-                self.line(&format!(
-                    "{tag} NO [AUTHENTICATIONFAILED] invalid credentials"
-                ))
-                .await?;
-                Ok(Flow::Continue)
-            }
-        }
+        let Some((authz, user, password)) = parsed else {
+            self.line(&format!(
+                "{tag} NO [AUTHENTICATIONFAILED] invalid credentials"
+            ))
+            .await?;
+            return Ok(Flow::Continue);
+        };
+        // An empty authzid asks to act as the authcid itself (RFC 4422
+        // 3.4.1).
+        let act_as = (!authz.is_empty()).then_some(authz);
+        self.check_credentials(tag, user.to_owned(), password.to_owned(), act_as)
+            .await
     }
 
+    /// Logs in as `user`, unless `act_as` (a SASL authzid) names someone
+    /// else: a user name other than the account's login, compared as
+    /// `user` is, without case or surrounding spaces. That is refused with
+    /// AUTHORIZATIONFAILED only after the password is checked: RFC 9051
+    /// 7.1 gives that code for when "authentication succeeded", "only
+    /// applicable when the authentication and authorization identities are
+    /// different", and RFC 4616 checks the credentials before the authzid.
+    /// So only a client that sent the account's right password learns that
+    /// it was right, which the same password without an authzid would have
+    /// told it by logging in. A wrong password gets AUTHENTICATIONFAILED as
+    /// from LOGIN and counts toward the failures that end the session, and
+    /// a right one is recorded as a login is (`Mail::authenticate`), so an
+    /// authzid is no quieter a way to test passwords than LOGIN.
     async fn check_credentials(
         &mut self,
         tag: String,
         user: String,
         password: String,
+        act_as: Option<&str>,
     ) -> anyhow::Result<Flow> {
-        match self.mail.authenticate(&user, password).await {
-            Ok(Some(account)) => {
-                tracing::info!(peer = %self.peer, account = %account.id, "imap login");
-                self.account = Some(account);
-                let list = self.capabilities()?;
-                self.line(&format!("{tag} OK [CAPABILITY {list}] logged in"))
-                    .await?;
-                Ok(Flow::Continue)
-            }
+        let account = match self.mail.authenticate(&user, password).await {
+            Ok(Some(account)) => account,
             Ok(None) => {
-                let login: String = user
-                    .chars()
-                    .take(128)
-                    .flat_map(char::escape_debug)
-                    .collect();
-                tracing::info!(peer = %self.peer, %login, "imap login failed");
-                self.auth_failures += 1;
-                self.line(&format!(
-                    "{tag} NO [AUTHENTICATIONFAILED] invalid credentials"
-                ))
-                .await?;
-                if self.auth_failures >= MAX_AUTH_FAILURES {
-                    self.line("* BYE too many failed logins").await?;
-                    return Ok(Flow::Close);
-                }
-                Ok(Flow::Continue)
+                tracing::info!(peer = %self.peer, login = %loggable(&user), "imap login failed");
+                return self
+                    .auth_failed(&tag, "[AUTHENTICATIONFAILED] invalid credentials")
+                    .await;
             }
             Err(error) => {
                 tracing::error!(%error, "authentication failed");
                 self.line(&format!("{tag} NO [UNAVAILABLE] try again later"))
                     .await?;
-                Ok(Flow::Continue)
+                return Ok(Flow::Continue);
             }
+        };
+        if let Some(authz) = act_as
+            && rp_core::normalize_address(authz) != account.login
+        {
+            tracing::info!(
+                peer = %self.peer,
+                account = %account.id,
+                authzid = %loggable(authz),
+                "imap login refused: acting as another user"
+            );
+            return self
+                .auth_failed(&tag, "[AUTHORIZATIONFAILED] cannot act as another user")
+                .await;
         }
+        tracing::info!(peer = %self.peer, account = %account.id, "imap login");
+        self.account = Some(account);
+        let list = self.capabilities()?;
+        self.line(&format!("{tag} OK [CAPABILITY {list}] logged in"))
+            .await?;
+        Ok(Flow::Continue)
+    }
+
+    /// Answers a LOGIN or AUTHENTICATE that failed; the third failure in a
+    /// session ends it.
+    async fn auth_failed(&mut self, tag: &str, text: &str) -> anyhow::Result<Flow> {
+        self.auth_failures += 1;
+        self.line(&format!("{tag} NO {text}")).await?;
+        if self.auth_failures >= MAX_AUTH_FAILURES {
+            self.line("* BYE too many failed logins").await?;
+            return Ok(Flow::Close);
+        }
+        Ok(Flow::Continue)
     }
 
     pub(crate) fn account(&self) -> anyhow::Result<Account> {
@@ -763,6 +1009,13 @@ impl Session {
         };
         let rows = self.mail.messages(account.id, mailbox.id).await?;
         let keywords = keywords_of(&rows);
+        // Read before anything is sent, so a failure cannot cut the
+        // answer off halfway.
+        let list = if self.rev2 {
+            Some(self.select_list_line(account.id, &mailbox).await?)
+        } else {
+            None
+        };
 
         self.line(&format!("* FLAGS {}", flags_list(&keywords)))
             .await?;
@@ -780,10 +1033,17 @@ impl Session {
             .recent_among(account.id, mailbox.id, read_only, &rows, 0)
             .await;
         self.line(&format!("* {} EXISTS", rows.len())).await?;
-        self.line(&format!("* {} RECENT", recent.len())).await?;
-        if let Some(first) = rows.iter().position(|r| r.sys_flags & flags::SEEN == 0) {
-            self.line(&format!("* OK [UNSEEN {}] first unseen", first + 1))
-                .await?;
+        if let Some(line) = list {
+            // RFC 9051 6.3.2: a LIST response with the mailbox's name and
+            // accurate attributes, which IMAP4rev2 asks for in place of
+            // RECENT and the UNSEEN code it dropped.
+            self.send(&line).await?;
+        } else {
+            self.line(&format!("* {} RECENT", recent.len())).await?;
+            if let Some(first) = rows.iter().position(|r| r.sys_flags & flags::SEEN == 0) {
+                self.line(&format!("* OK [UNSEEN {}] first unseen", first + 1))
+                    .await?;
+            }
         }
         self.line(&format!(
             "* OK [UIDVALIDITY {}] stable",
@@ -866,7 +1126,14 @@ impl Session {
         rows: &[MessageRow],
         known: u32,
     ) -> BTreeSet<u32> {
-        let Some(largest) = rows.last().map(|row| row.uid).filter(|&uid| uid > known) else {
+        // IMAP4rev2 has no `\Recent` (RFC 9051 Appendix E): a session that
+        // enabled it neither claims nor shows any, so the messages stay
+        // recent for the next IMAP4rev1 session.
+        let Some(largest) = rows
+            .last()
+            .map(|row| row.uid)
+            .filter(|&uid| uid > known && !self.rev2)
+        else {
             return BTreeSet::new();
         };
         let from = if read_only {
@@ -895,11 +1162,12 @@ impl Session {
         self.sync_with(true).await
     }
 
-    /// `sync` for the end of FETCH, STORE and SEARCH, during which RFC 3501
-    /// 7.4.1 forbids EXPUNGE (and RFC 7162 3.2.10 VANISHED): the client may
-    /// still be using the sequence numbers it sent. Messages that left stay
-    /// in the view, so their sequence numbers hold, until a later command
-    /// may report them. The UID forms of those commands may.
+    /// `sync` for the end of FETCH and STORE, during which RFC 3501 7.4.1
+    /// forbids EXPUNGE (and RFC 7162 3.2.10 VANISHED): the client may still
+    /// be using the sequence numbers it sent. Messages that left stay in the
+    /// view, so their sequence numbers hold, until a later command may
+    /// report them. The UID forms of those commands may. SEARCH, which the
+    /// same rule covers, does not sync at all: it answers from the view.
     pub(crate) async fn sync_keeping_expunged(&mut self) -> anyhow::Result<()> {
         self.sync_with(false).await
     }
@@ -913,6 +1181,11 @@ impl Session {
         let fresh = self.mail.messages(account, mailbox).await?;
         // New messages have UIDs above every one in the view.
         let largest = selected.largest_uid();
+        let held_back = if expunge || !self.condstore {
+            None
+        } else {
+            self.held_back_checkpoint(account, mailbox, &fresh).await?
+        };
         let newly_recent = self
             .recent_among(account, mailbox, read_only, &fresh, largest)
             .await;
@@ -966,22 +1239,68 @@ impl Session {
         selected.recent.extend(newly_recent);
         let (total, recent) = (selected.rows.len(), selected.recent.len());
         let session = &*self;
+        // These FETCHes are unsolicited, so they carry the UID (RFC 9051
+        // 7.5.2). RFC 3501's grammar allows it in any FETCH, so rev1
+        // clients get it too.
         lines.extend(
             changed
                 .iter()
-                .map(|(i, row)| session.flag_fetch(*i, row, true, false)),
+                .map(|(i, row)| session.flag_fetch(*i, row, true, true)),
         );
         if total != known {
             lines.push(format!("* {total} EXISTS"));
         }
-        // With every EXISTS, and when an expunge took recent messages away.
-        if total != known || recent != was_recent {
+        // With every EXISTS, and when an expunge took recent messages away;
+        // never to an IMAP4rev2 client, which has no RECENT response.
+        if (total != known || recent != was_recent) && !self.rev2 {
             lines.push(format!("* {recent} RECENT"));
+        }
+        if let Some(checkpoint) = held_back {
+            lines.push(format!(
+                "* OK [HIGHESTMODSEQ {checkpoint}] removals held back"
+            ));
         }
         for line in lines {
             self.line(&line).await?;
         }
         Ok(())
+    }
+
+    /// While the view holds back removals (FETCH and STORE by sequence
+    /// number, above), a HIGHESTMODSEQ below the first of them, or `None`
+    /// if there are none. The MODSEQ of a FETCH sent meanwhile may pass a
+    /// held-back removal, and a client takes the highest such MODSEQ as its
+    /// HIGHESTMODSEQ at the tagged reply unless the server sends that code
+    /// (RFC 7162 6), so the server must send one "with a lower value than
+    /// the EXPUNGE's mod-sequence" (3.2): resynchronizing from it, the
+    /// client still hears of the removal. Every change below the first
+    /// removal was made before it, so `fresh`, which lacks the removal, has
+    /// it, and this command reports it. With a removal whose tombstone is
+    /// gone the value is 1, below any purged tombstone, which makes QRESYNC
+    /// answer with every UID that is missing.
+    async fn held_back_checkpoint(
+        &self,
+        account: rp_core::AccountId,
+        mailbox: rp_core::MailboxId,
+        fresh: &[MessageRow],
+    ) -> anyhow::Result<Option<rp_core::Seq>> {
+        let Some(selected) = self.selected.as_ref() else {
+            return Ok(None);
+        };
+        let present: HashSet<u32> = fresh.iter().map(|row| row.uid).collect();
+        let gone: Vec<u32> = selected
+            .rows
+            .iter()
+            .map(|row| row.uid)
+            .filter(|uid| !present.contains(uid))
+            .collect();
+        if gone.is_empty() {
+            return Ok(None);
+        }
+        let first = self.mail.first_removal(account, mailbox, gone).await?;
+        Ok(Some(condstore::modseq(
+            first.map_or(0, |modseq| modseq.saturating_sub(1)),
+        )))
     }
 
     async fn close(&mut self, tag: String) -> anyhow::Result<()> {
@@ -1014,8 +1333,13 @@ impl Session {
         });
         let mailbox = selected.mailbox.id;
         self.mail.expunge(account.id, mailbox, only).await?;
-        self.sync().await?;
+        // Read before the view catches up: a removal made after the sync
+        // below has read the mailbox must not be covered by a value the
+        // client is told while it has not heard of that removal (RFC 7162
+        // 3.2). Whatever comes in between is reported with a higher MODSEQ,
+        // which the client then fetches again at worst.
         let code = self.highest_code().await?;
+        self.sync().await?;
         self.line(&format!("{tag} OK {code}EXPUNGE completed"))
             .await
     }
@@ -1035,10 +1359,15 @@ impl Session {
         if items.contains(&StatusItem::HighestModSeq) {
             self.enable_condstore().await?;
         }
-        // RECENT is read together with the other counters, so the answer
-        // describes one state of the mailbox.
-        let (mailbox, recent) = if items.contains(&StatusItem::Recent) {
-            match self.mail.mailbox_recent(account.id, mailbox.id).await {
+        // RECENT, DELETED and SIZE are counted together with the other
+        // counters, so the answer describes one state of the mailbox.
+        let wanted = counts_wanted(&items);
+        let (current, counts) = if wanted.any() {
+            match self
+                .mail
+                .mailbox_counts(account.id, mailbox.id, wanted)
+                .await
+            {
                 Ok(found) => found,
                 // Deleted since it was looked up.
                 Err(error) if error.is_gone() => {
@@ -1048,33 +1377,25 @@ impl Session {
                 }
                 // Only this command fails; the session goes on.
                 Err(error) => {
-                    tracing::error!(peer = %self.peer, %error, "STATUS could not count recent messages");
+                    tracing::error!(peer = %self.peer, %error, "STATUS could not count messages");
                     return self
                         .line(&format!("{tag} NO [UNAVAILABLE] try again later"))
                         .await;
                 }
             }
         } else {
-            (mailbox, 0)
+            (mailbox.clone(), MailboxCounts::default())
         };
-        let values: Vec<String> = items
-            .iter()
-            .map(|item| match item {
-                StatusItem::Messages => format!("MESSAGES {}", mailbox.total),
-                StatusItem::Recent => format!("RECENT {recent}"),
-                StatusItem::UidNext => format!("UIDNEXT {}", mailbox.uid_next),
-                StatusItem::UidValidity => format!("UIDVALIDITY {}", mailbox.uidvalidity),
-                StatusItem::Unseen => format!("UNSEEN {}", mailbox.unseen),
-                StatusItem::HighestModSeq => format!(
-                    "HIGHESTMODSEQ {}",
-                    condstore::modseq(mailbox.highest_modseq)
-                ),
-            })
-            .collect();
-        let mut out = b"* STATUS ".to_vec();
-        encode::mailbox(&mut out, &mailbox.name);
-        out.extend_from_slice(format!(" ({})\r\n", values.join(" ")).as_bytes());
-        self.send(&out).await?;
+        // Under the name it was looked up by: a RENAME in another session
+        // between the two reads must not change the answer's name.
+        self.send(&status_line(
+            &mailbox.name,
+            &current,
+            &counts,
+            &items,
+            self.rev2,
+        ))
+        .await?;
         self.ok(&tag, "STATUS").await
     }
 
@@ -1093,17 +1414,21 @@ impl Session {
                 .await;
         };
         let Some(change) = flag_update(FlagOp::Add, flags) else {
-            return self.line(&format!("{tag} BAD invalid keyword")).await;
+            return self.line(&format!("{tag} {KEYWORD_TOO_LONG}")).await;
         };
         if change.keywords.len() > rp_mail::MAX_KEYWORDS {
             let text = refusal_text(Refusal::TooManyKeywords);
             return self.line(&format!("{tag} {text}")).await;
         }
         let raw = Arc::new(message);
-        let delivered = self
+        let delivered = match self
             .mail
             .append(&account, mailbox.id, raw, change.sys_flags, date)
-            .await?;
+            .await
+        {
+            Ok(delivered) => delivered,
+            Err(error) => return self.refused_target(&tag, error).await,
+        };
         // `\Deleted` is per mailbox and keywords have their own table, so
         // both are set after the message exists.
         if change.deleted || !change.keywords.is_empty() {
@@ -1148,8 +1473,10 @@ impl Session {
             StoreKind::Replace => FlagOp::Replace,
         };
         let Some(change) = flag_update(op, flags) else {
-            return self.line(&format!("{tag} BAD invalid keyword")).await;
+            return self.line(&format!("{tag} {KEYWORD_TOO_LONG}")).await;
         };
+        // Kept to tell another session's changes from this one's (below).
+        let asked = change.clone();
         if unchanged_since.is_some() {
             self.enable_condstore().await?;
         }
@@ -1190,18 +1517,41 @@ impl Session {
             let Some(current) = fresh.iter().find(|r| r.uid == row.uid) else {
                 continue;
             };
+            // The view takes in the message as it is now, so whatever the
+            // client is not told here it never hears of.
+            let elsewhere = silent && changed_elsewhere(row, &asked, current);
+            // Also when the flags are what the client works out: another
+            // session may have made this STORE's change first, and only
+            // the MODSEQ tells of it.
+            let moved = current.modseq != row.modseq;
             *row = current.clone();
-            updated.push((index, row.clone()));
+            updated.push((index, row.clone(), elsewhere, moved));
         }
         // RFC 7162 3.1.3: under CONDSTORE a message this STORE changed is
         // reported even with .SILENT, so the client learns its new
         // mod-sequence.
         let changed: Vec<u32> = changed.iter().map(|row| row.uid).collect();
-        for (index, row) in &updated {
+        for (index, row, elsewhere, moved) in &updated {
             if !silent {
                 lines.push(self.flag_fetch(*index, row, true, uid));
+            } else if *elsewhere {
+                // RFC 9051 6.4.6: "Regardless of whether or not the
+                // ".SILENT" suffix was used, the server SHOULD send an
+                // untagged FETCH response if a change to a message's flags
+                // from an external source is observed." The client asked
+                // for no answer, so this one is unsolicited and carries the
+                // UID (7.5.2).
+                lines.push(self.flag_fetch(*index, row, true, true));
             } else if self.condstore && changed.contains(&row.uid) {
                 lines.push(self.flag_fetch(*index, row, false, uid));
+            } else if self.condstore && *moved {
+                // RFC 7162 3.1: the client keeps each message's MODSEQ and
+                // takes the highest it has seen as its HIGHESTMODSEQ (6),
+                // so it must hear of another session's change even when
+                // the flags came out as it works them out. The MODSEQ
+                // alone says it, with no flags that this STORE's own
+                // change would show; unsolicited, it carries the UID.
+                lines.push(self.flag_fetch(*index, row, false, true));
             }
         }
         for line in lines {
@@ -1270,20 +1620,206 @@ fn flag_update(op: FlagOp, flags: Flags) -> Option<FlagUpdate> {
     })
 }
 
-/// IMAP mailbox patterns: `*` matches anything, `%` stops at the delimiter.
-fn wildcard_match(pattern: &[u8], name: &[u8]) -> bool {
-    match pattern.split_first() {
-        None => name.is_empty(),
-        Some((b'*', rest)) => (0..=name.len()).any(|i| wildcard_match(rest, &name[i..])),
-        Some((b'%', rest)) => {
-            let stop = name
-                .iter()
-                .position(|&b| b == DELIMITER as u8)
-                .unwrap_or(name.len());
-            (0..=stop).any(|i| wildcard_match(rest, &name[i..]))
+/// Whether `current` has other flags than a client that knew `view` and
+/// sent `change` with .SILENT works out for itself, applying the change as
+/// the store does: if so, another session changed them too. Keywords are
+/// compared as sets, as the store sorts them by the database's collation.
+fn changed_elsewhere(view: &MessageRow, change: &FlagUpdate, current: &MessageRow) -> bool {
+    let mut keywords: BTreeSet<&str> = view.keywords.iter().map(String::as_str).collect();
+    let given = change.keywords.iter().map(String::as_str);
+    let (sys, deleted) = match change.op {
+        FlagOp::Add => {
+            keywords.extend(given);
+            (
+                view.sys_flags | change.sys_flags,
+                view.deleted || change.deleted,
+            )
         }
-        Some((c, rest)) => name.first() == Some(c) && wildcard_match(rest, &name[1..]),
+        FlagOp::Remove => {
+            for keyword in given {
+                keywords.remove(keyword);
+            }
+            (
+                view.sys_flags & !change.sys_flags,
+                view.deleted && !change.deleted,
+            )
+        }
+        FlagOp::Replace => {
+            keywords = given.collect();
+            (change.sys_flags, change.deleted)
+        }
+    };
+    let now: BTreeSet<&str> = current.keywords.iter().map(String::as_str).collect();
+    (sys, deleted, keywords) != (current.sys_flags, current.deleted, now)
+}
+
+/// The counts STATUS `items` need beyond those kept on the mailbox.
+pub(crate) fn counts_wanted(items: &[StatusItem]) -> CountsWanted {
+    CountsWanted {
+        recent: items.contains(&StatusItem::Recent),
+        deleted: items.contains(&StatusItem::Deleted),
+        size: items.contains(&StatusItem::Size),
     }
+}
+
+/// The `* STATUS` line, with its CRLF, for `mailbox` under the name
+/// `name`, as STATUS and LIST's STATUS return option (RFC 5819) send it.
+/// `counts` has what [`counts_wanted`] asks for `items`.
+pub(crate) fn status_line(
+    name: &str,
+    mailbox: &Mailbox,
+    counts: &MailboxCounts,
+    items: &[StatusItem],
+    utf8: bool,
+) -> Vec<u8> {
+    let values: Vec<String> = items
+        .iter()
+        .map(|item| match item {
+            StatusItem::Messages => format!("MESSAGES {}", mailbox.total),
+            StatusItem::Recent => format!("RECENT {}", counts.recent),
+            StatusItem::Deleted => format!("DELETED {}", counts.deleted),
+            StatusItem::Size => format!("SIZE {}", counts.size),
+            StatusItem::UidNext => format!("UIDNEXT {}", mailbox.uid_next),
+            StatusItem::UidValidity => format!("UIDVALIDITY {}", mailbox.uidvalidity),
+            StatusItem::Unseen => format!("UNSEEN {}", mailbox.unseen),
+            StatusItem::HighestModSeq => format!(
+                "HIGHESTMODSEQ {}",
+                condstore::modseq(mailbox.highest_modseq)
+            ),
+        })
+        .collect();
+    let mut out = b"* STATUS ".to_vec();
+    encode::mailbox(&mut out, name, utf8);
+    out.extend_from_slice(format!(" ({})\r\n", values.join(" ")).as_bytes());
+    out
+}
+
+/// An IMAP mailbox pattern (RFC 9051 6.3.9): `*` matches anything, `%`
+/// anything but the hierarchy delimiter. It runs as a set of positions in
+/// the pattern, one bit each, advanced a whole word at a time for every
+/// byte of the name: the cost is the name's length times the pattern's in
+/// 64-bit words, whatever the pattern, where trying every split of the
+/// name at each wildcard would be exponential.
+pub(crate) struct Wildcard {
+    /// Pattern bytes; a run of wildcards is one (`*` if it has one).
+    len: usize,
+    /// Bytes that are not wildcards, each needing one byte of the name.
+    literals: usize,
+    words: usize,
+    star: Vec<u64>,
+    percent: Vec<u64>,
+    /// For each byte value: the positions that hold it.
+    by_byte: Vec<Option<Vec<u64>>>,
+}
+
+impl Wildcard {
+    /// Longest pattern, wildcard runs counted as one, that can match: the
+    /// masks take memory in proportion to it, and patterns are read before
+    /// login. A longer one matches nothing, which RFC 5258 section 3 allows
+    /// ("If a server doesn't accept a particular pattern, it MUST silently
+    /// ignore it").
+    pub(crate) const MAX_LEN: usize = 4096;
+
+    pub(crate) fn new(pattern: &[u8]) -> Self {
+        let mut bytes: Vec<u8> = Vec::new();
+        for &b in pattern {
+            let full = bytes.len() == Self::MAX_LEN;
+            match (b, bytes.last_mut()) {
+                (b'*' | b'%', Some(last @ (b'*' | b'%'))) => {
+                    if b == b'*' {
+                        *last = b'*';
+                    }
+                }
+                _ if full => return Self::nothing(),
+                _ => bytes.push(b),
+            }
+        }
+        // Positions 0..=len, the last one meaning "all of the pattern".
+        let words = bytes.len() / 64 + 1;
+        let mut star = vec![0; words];
+        let mut percent = vec![0; words];
+        let mut by_byte: Vec<Option<Vec<u64>>> = vec![None; 256];
+        let mut literals = 0;
+        for (i, &b) in bytes.iter().enumerate() {
+            let set = |mask: &mut Vec<u64>| mask[i / 64] |= 1 << (i % 64);
+            match b {
+                b'*' => set(&mut star),
+                b'%' => set(&mut percent),
+                _ => {
+                    literals += 1;
+                    set(by_byte[usize::from(b)].get_or_insert_with(|| vec![0; words]));
+                }
+            }
+        }
+        Self {
+            len: bytes.len(),
+            literals,
+            words,
+            star,
+            percent,
+            by_byte,
+        }
+    }
+
+    /// A pattern that matches no name.
+    fn nothing() -> Self {
+        Self {
+            len: 0,
+            literals: usize::MAX,
+            words: 1,
+            star: vec![0],
+            percent: vec![0],
+            by_byte: vec![None; 256],
+        }
+    }
+
+    pub(crate) fn matches(&self, name: &[u8]) -> bool {
+        if self.literals > name.len() {
+            return false;
+        }
+        let mut state = vec![0u64; self.words];
+        state[0] = 1;
+        self.skip_wildcards(&mut state);
+        let mut next = vec![0u64; self.words];
+        for &byte in name {
+            let literal = self.by_byte[usize::from(byte)].as_deref();
+            let mut carry = 0;
+            for w in 0..self.words {
+                // A wildcard takes the byte and stays; `%` not the
+                // delimiter. A literal equal to the byte moves on one.
+                let mut stay = state[w] & self.star[w];
+                if byte != DELIMITER as u8 {
+                    stay |= state[w] & self.percent[w];
+                }
+                let moved = literal.map_or(0, |mask| state[w] & mask[w]);
+                next[w] = stay | (moved << 1) | carry;
+                carry = moved >> 63;
+            }
+            std::mem::swap(&mut state, &mut next);
+            self.skip_wildcards(&mut state);
+            if state.iter().all(|&w| w == 0) {
+                return false;
+            }
+        }
+        state[self.len / 64] & (1 << (self.len % 64)) != 0
+    }
+
+    /// A wildcard may take no bytes: from its position, the next one is
+    /// reached too. Wildcards never follow each other, so once is enough.
+    fn skip_wildcards(&self, state: &mut [u64]) {
+        let mut carry = 0;
+        for (w, word) in state.iter_mut().enumerate() {
+            let wild = *word & (self.star[w] | self.percent[w]);
+            *word |= (wild << 1) | carry;
+            carry = wild >> 63;
+        }
+    }
+}
+
+/// One pattern against one name; see [`Wildcard`].
+#[cfg(test)]
+fn wildcard_match(pattern: &[u8], name: &[u8]) -> bool {
+    Wildcard::new(pattern).matches(name)
 }
 
 /// Decodes a base64 SASL response; exposed for tests.

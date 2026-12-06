@@ -137,7 +137,8 @@ fn mailbox_refusal(why: Refusal) -> Value {
         ),
         Refusal::InvalidName => set_error(
             "invalidProperties",
-            "names are 1 to 255 characters, without / or control characters",
+            "names are 1 to 255 assigned Unicode characters in NFC, \
+             without /, control characters or line separators",
             Some("name"),
         ),
         Refusal::NoMailbox => set_error("invalidProperties", "no such parent", Some("parentId")),

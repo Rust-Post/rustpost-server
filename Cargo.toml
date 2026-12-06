@@ -58,7 +58,7 @@ percent-encoding = "2"
 # Keys hold no compressed data: bzip2 (and its non-SPDX licence) stays out.
 pgp = { version = "0.21", default-features = false }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
-imap-codec = { version = "=2.0.0-alpha.10", features = ["starttls", "ext_condstore_qresync", "ext_id", "ext_namespace"] }
+imap-codec = { version = "=2.0.0-alpha.10", features = ["starttls", "ext_condstore_qresync", "ext_id", "ext_namespace", "ext_status_size", "ext_utf8"] }
 mail-auth = { version = "0.16", default-features = false, features = ["arc", "aws-lc-rs"] }
 mail-parser = "1"
 # S3 and S3-compatible blob storage (docs/storage.md). Only the AWS client:
@@ -84,6 +84,7 @@ toml = "1"
 tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+unicode-normalization = "0.1"
 utoipa = { version = "5", features = ["preserve_order", "preserve_path_order"] }
 uuid = { version = "1", features = ["v7", "serde"] }
 webpki-roots = "1"

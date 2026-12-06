@@ -7,7 +7,7 @@
 //! it. Client-supplied strings are written with `{:?}`, so a mailbox name
 //! cannot forge a log line.
 
-use rp_imap_wire::{Bound, Command, NumSet, StoreKind};
+use rp_imap_wire::{Bound, Command, NumSet, SearchReturn, SeqSet, StoreKind};
 use std::fmt::Write;
 
 /// Longest argument summary written, in characters.
@@ -35,6 +35,31 @@ fn set(value: &NumSet) -> String {
         })
         .collect();
     parts.join(",")
+}
+
+/// A set, or `$` for the saved search result.
+fn seq_set(value: &SeqSet) -> String {
+    match value {
+        SeqSet::Set(value) => set(value),
+        SeqSet::Saved => "$".to_owned(),
+    }
+}
+
+/// SEARCH's result options, as RFC 9051 writes them.
+fn returns(value: &SearchReturn) -> String {
+    let options = [
+        (value.min, "MIN"),
+        (value.max, "MAX"),
+        (value.all, "ALL"),
+        (value.count, "COUNT"),
+        (value.save, "SAVE"),
+    ];
+    let names: Vec<&str> = options
+        .iter()
+        .filter(|(on, _)| *on)
+        .map(|&(_, name)| name)
+        .collect();
+    format!("RETURN ({})", names.join(" "))
 }
 
 fn uid_name(uid: bool, name: &'static str, uid_variant: &'static str) -> &'static str {
@@ -82,14 +107,18 @@ pub(crate) fn summary(command: &Command) -> (&'static str, String) {
         Command::Close => ("CLOSE", String::new()),
         Command::Check => ("CHECK", String::new()),
         Command::Expunge { uids: None } => ("EXPUNGE", String::new()),
-        Command::Expunge { uids: Some(uids) } => ("UID EXPUNGE", set(uids)),
+        Command::Expunge { uids: Some(uids) } => ("UID EXPUNGE", seq_set(uids)),
         Command::List {
             reference,
-            pattern,
+            patterns,
             lsub,
+            extended,
         } => (
             if *lsub { "LSUB" } else { "LIST" },
-            format!("{reference:?} {pattern:?}"),
+            match extended {
+                None => format!("{reference:?} {:?}", patterns.join(" ")),
+                Some(options) => format!("{reference:?} {patterns:?} {options:?}"),
+            },
         ),
         Command::Status { mailbox, items } => ("STATUS", format!("{mailbox:?} {items:?}")),
         Command::Append {
@@ -113,7 +142,7 @@ pub(crate) fn summary(command: &Command) -> (&'static str, String) {
             changed_since,
             vanished,
         } => {
-            let mut args = format!("{} {items:?}", set(s));
+            let mut args = format!("{} {items:?}", seq_set(s));
             if let Some(since) = changed_since {
                 let _ = write!(args, " CHANGEDSINCE {since}");
             }
@@ -137,15 +166,23 @@ pub(crate) fn summary(command: &Command) -> (&'static str, String) {
             };
             let silent = if *silent { ".SILENT" } else { "" };
             let mut args = String::new();
-            let _ = write!(args, "{}", set(s));
+            let _ = write!(args, "{}", seq_set(s));
             if let Some(since) = unchanged_since {
                 let _ = write!(args, " (UNCHANGEDSINCE {since})");
             }
             let _ = write!(args, " {kind}{silent} {flags:?}");
             (uid_name(*uid, "STORE", "UID STORE"), args)
         }
-        Command::Search { charset, keys, uid } => {
+        Command::Search {
+            charset,
+            keys,
+            uid,
+            ret,
+        } => {
             let mut args = String::new();
+            if let Some(ret) = ret {
+                let _ = write!(args, "{} ", returns(ret));
+            }
             if let Some(charset) = charset {
                 let _ = write!(args, "CHARSET {charset:?} ");
             }
@@ -168,7 +205,7 @@ pub(crate) fn summary(command: &Command) -> (&'static str, String) {
             uid,
         } => (
             uid_name(*uid, "COPY", "UID COPY"),
-            format!("{} {mailbox:?}", set(s)),
+            format!("{} {mailbox:?}", seq_set(s)),
         ),
         Command::Move {
             set: s,
@@ -176,7 +213,7 @@ pub(crate) fn summary(command: &Command) -> (&'static str, String) {
             uid,
         } => (
             uid_name(*uid, "MOVE", "UID MOVE"),
-            format!("{} {mailbox:?}", set(s)),
+            format!("{} {mailbox:?}", seq_set(s)),
         ),
         Command::Create { mailbox } => ("CREATE", format!("{mailbox:?}")),
         Command::Delete { mailbox } => ("DELETE", format!("{mailbox:?}")),
@@ -267,6 +304,7 @@ mod tests {
             charset: Some("UTF-8".into()),
             keys: vec![SearchKey::Since(20_786), SearchKey::Unseen],
             uid: true,
+            ret: None,
         };
         assert_eq!(
             summary(&search),
@@ -276,10 +314,10 @@ mod tests {
             )
         );
         let fetch = Command::Fetch {
-            set: NumSet(vec![
+            set: SeqSet::Set(NumSet(vec![
                 (Bound::Value(1), Bound::Star),
                 (Bound::Value(7), Bound::Value(7)),
-            ]),
+            ])),
             items: vec![],
             uid: false,
             changed_since: None,
@@ -300,6 +338,60 @@ mod tests {
         let (_, args) = summary(&long);
         assert_eq!(args.chars().count(), MAX_SUMMARY + 3);
         assert!(args.ends_with("..."));
+    }
+
+    #[test]
+    fn summaries_show_result_options_and_the_saved_result() {
+        let search = Command::Search {
+            charset: None,
+            keys: vec![SearchKey::Saved, SearchKey::Larger(5_000_000_000)],
+            uid: false,
+            ret: Some(SearchReturn {
+                min: true,
+                save: true,
+                ..SearchReturn::default()
+            }),
+        };
+        assert_eq!(
+            summary(&search),
+            (
+                "SEARCH",
+                "RETURN (MIN SAVE) [Saved, Larger(5000000000)]".to_owned()
+            )
+        );
+        let fetch = Command::Fetch {
+            set: SeqSet::Saved,
+            items: vec![],
+            uid: true,
+            changed_since: None,
+            vanished: false,
+        };
+        assert_eq!(summary(&fetch), ("UID FETCH", "$ []".to_owned()));
+        let store = Command::Store {
+            set: SeqSet::Saved,
+            kind: StoreKind::Add,
+            flags: Flags::default(),
+            silent: true,
+            uid: false,
+            unchanged_since: None,
+        };
+        assert!(summary(&store).1.starts_with("$ +FLAGS.SILENT"));
+        let copy = Command::Copy {
+            set: SeqSet::Saved,
+            mailbox: "Junk".into(),
+            uid: false,
+        };
+        assert_eq!(summary(&copy), ("COPY", "$ \"Junk\"".to_owned()));
+        let moved = Command::Move {
+            set: SeqSet::Saved,
+            mailbox: "Junk".into(),
+            uid: true,
+        };
+        assert_eq!(summary(&moved), ("UID MOVE", "$ \"Junk\"".to_owned()));
+        let expunge = Command::Expunge {
+            uids: Some(SeqSet::Saved),
+        };
+        assert_eq!(summary(&expunge), ("UID EXPUNGE", "$".to_owned()));
     }
 
     #[test]

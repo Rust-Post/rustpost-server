@@ -372,7 +372,26 @@ impl Store for PostgresStore {
         mailbox: MailboxId,
         since: Seq,
     ) -> Result<Option<Vec<Uid>>> {
-        read!(self, |c| ops::vanished(c, account, mailbox, since))
+        // The floor and the tombstones from one snapshot: a DELETE between
+        // two reads would leave an empty history instead of `None`, and
+        // the caller's fallback for a deleted mailbox would not run.
+        let mut tx = self.pool.begin().await.map_err(map_err)?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *tx)
+            .await
+            .map_err(map_err)?;
+        let vanished = ops::vanished(&mut tx, account, mailbox, since).await?;
+        tx.commit().await.map_err(map_err)?;
+        Ok(vanished)
+    }
+
+    async fn first_removal(
+        &self,
+        account: AccountId,
+        mailbox: MailboxId,
+        uids: Vec<Uid>,
+    ) -> Result<Option<Seq>> {
+        read!(self, |c| ops::first_removal(c, account, mailbox, &uids))
     }
 
     async fn claim_recent(
@@ -388,12 +407,13 @@ impl Store for PostgresStore {
         read!(self, |c| ops::recent_from(c, account, mailbox))
     }
 
-    async fn mailbox_recent(
+    async fn mailbox_counts(
         &self,
         account: AccountId,
         mailbox: MailboxId,
-    ) -> Result<(Mailbox, u32)> {
-        read!(self, |c| ops::mailbox_recent(c, account, mailbox))
+        wanted: rp_store::CountsWanted,
+    ) -> Result<(Mailbox, rp_store::MailboxCounts)> {
+        read!(self, |c| ops::mailbox_counts(c, account, mailbox, wanted))
     }
 
     async fn copy_messages(
@@ -489,7 +509,45 @@ impl Store for PostgresStore {
             c,
             account,
             mailbox,
-            remove_emails
+            remove_emails,
+            false
+        ))
+    }
+
+    async fn destroy_mailbox_path(&self, account: AccountId, name: String) -> Result<MailboxId> {
+        write!(self, |c| ops::destroy_mailbox_path(c, account, &name))
+    }
+
+    async fn mailbox_listing(
+        &self,
+        account: AccountId,
+        wanted: rp_store::CountsWanted,
+        counted: &(dyn for<'m> Fn(&'m Mailbox) -> bool + Sync),
+    ) -> Result<rp_store::MailboxListing> {
+        // One snapshot for every read: a mailbox deleted or made in
+        // between would otherwise show up twice, or not at all.
+        let mut tx = self.pool.begin().await.map_err(map_err)?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *tx)
+            .await
+            .map_err(map_err)?;
+        let listing = ops::mailbox_listing(&mut tx, account, wanted, counted).await?;
+        tx.commit().await.map_err(map_err)?;
+        Ok(listing)
+    }
+
+    async fn lost_subscriptions(&self, account: AccountId) -> Result<Vec<String>> {
+        read!(self, |c| ops::lost_subscriptions(c, account))
+    }
+
+    async fn set_subscription(
+        &self,
+        account: AccountId,
+        name: String,
+        subscribed: bool,
+    ) -> Result<bool> {
+        write!(self, |c| ops::set_subscription(
+            c, account, &name, subscribed
         ))
     }
 

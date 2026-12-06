@@ -1,6 +1,7 @@
 use super::*;
 use rp_blob::{BlobStore, FsBlobStore};
 use rp_store::Store;
+use rp_store_postgres::PostgresStore;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::TcpStream;
 
@@ -29,6 +30,8 @@ struct Server {
     _dir: tempfile::TempDir,
     mail: Mail,
     store: Arc<dyn Store>,
+    /// The same store, for what only a test may do to it.
+    pg: Arc<PostgresStore>,
     blobs: Arc<dyn BlobStore>,
     addr: SocketAddr,
     account: Account,
@@ -40,7 +43,8 @@ async fn start(plaintext: bool) -> Server {
 
 async fn start_with(plaintext: bool, configure: impl FnOnce(&mut Config)) -> Server {
     let dir = tempfile::tempdir().unwrap();
-    let store: Arc<dyn Store> = Arc::new(rp_store_postgres::testing::store().await);
+    let pg = Arc::new(rp_store_postgres::testing::store().await);
+    let store: Arc<dyn Store> = pg.clone();
     let blobs: Arc<dyn BlobStore> = Arc::new(FsBlobStore::new(dir.path().join("blobs")));
     let mail = Mail::new(store.clone(), blobs.clone());
     let org = mail.create_org("o").await.unwrap();
@@ -59,6 +63,7 @@ async fn start_with(plaintext: bool, configure: impl FnOnce(&mut Config)) -> Ser
         _dir: dir,
         mail,
         store,
+        pg,
         blobs,
         addr,
         account,
@@ -201,6 +206,78 @@ async fn sasl_plain_login_works_inline_and_after_continuation() {
     assert!(line.starts_with("a OK"), "{line}");
 }
 
+/// A SASL PLAIN response that asks to act as `authzid`.
+fn sasl_plain_as(authzid: &str, user: &str, password: &str) -> String {
+    base64::engine::general_purpose::STANDARD.encode(format!("{authzid}\0{user}\0{password}"))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sasl_plain_refuses_to_act_as_another_user() {
+    let server = start(true).await;
+    let ana = "ana@example.org";
+    let (mut client, _) = Client::connect(server.addr).await;
+
+    // The right password for ana, asking to act as eva: authentication
+    // succeeded, authorization did not (RFC 9051 7.1). Nobody logs in.
+    let as_eva = sasl_plain_as("eva@example.org", ana, test_password());
+    let reply = client.run(&format!("AUTHENTICATE PLAIN {as_eva}")).await;
+    assert!(reply.contains("NO [AUTHORIZATIONFAILED]"), "{reply}");
+    let reply = client.run("SELECT INBOX").await;
+    assert!(reply.contains("NO authenticate first"), "{reply}");
+
+    // A wrong password or an unknown user gets what LOGIN gets, so the
+    // authzid does not tell a right password from a wrong one for free:
+    // these failures count, and the third ends the session.
+    let wrong_password = rp_core::AccountId::generate().to_string();
+    let wrong = sasl_plain_as("eva@example.org", ana, &wrong_password);
+    let reply = client.run(&format!("AUTHENTICATE PLAIN {wrong}")).await;
+    assert!(reply.contains("NO [AUTHENTICATIONFAILED]"), "{reply}");
+    let unknown = sasl_plain_as("eva@example.org", "nadie@example.org", &wrong_password);
+    let reply = client.run(&format!("AUTHENTICATE PLAIN {unknown}")).await;
+    assert!(reply.contains("NO [AUTHENTICATIONFAILED]"), "{reply}");
+    client.expect("* BYE", Duration::from_secs(5)).await;
+    // And the server closes the connection after it.
+    let mut rest = String::new();
+    let closed = timeout(Duration::from_secs(5), client.io.read_to_string(&mut rest)).await;
+    assert!(
+        matches!(closed, Ok(Ok(_))),
+        "no clean close after BYE: {closed:?}; got: {rest}"
+    );
+
+    // An authzid that is the authcid itself is no other user, and neither
+    // is one that names the same account in another case: logins ignore
+    // case, so both identities are ana's (RFC 9051 7.1: AUTHORIZATIONFAILED
+    // "is only applicable when the authentication and authorization
+    // identities are different").
+    for (authzid, authcid) in [
+        (ana, ana),
+        (ana, "Ana@Example.ORG"),
+        ("ANA@example.org", ana),
+    ] {
+        let (mut client, _) = Client::connect(server.addr).await;
+        let as_self = sasl_plain_as(authzid, authcid, test_password());
+        let reply = client.run(&format!("AUTHENTICATE PLAIN {as_self}")).await;
+        assert!(
+            reply.contains("OK [CAPABILITY"),
+            "{authzid}/{authcid}: {reply}"
+        );
+    }
+
+    // A disabled account's right password is not confirmed either.
+    let disable = rp_mail::admin::UserUpdate {
+        disabled: Some(true),
+        ..Default::default()
+    };
+    server
+        .mail
+        .update_user(None, server.account.id, disable)
+        .await
+        .unwrap();
+    let (mut client, _) = Client::connect(server.addr).await;
+    let reply = client.run(&format!("AUTHENTICATE PLAIN {as_eva}")).await;
+    assert!(reply.contains("NO [AUTHENTICATIONFAILED]"), "{reply}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn list_reports_special_use() {
     let server = start(true).await;
@@ -285,6 +362,592 @@ async fn fetch_parts_and_partial() {
     assert!(reply.contains("{0}\r\n"), "{reply}");
 }
 
+/// A message for BINARY (RFC 9051 6.4.5): text in quoted-printable, octets
+/// with NUL in base64, text with LF line breaks in base64, then an attached
+/// message and a nested multipart, which are not leaf parts.
+const BINARY_MESSAGE: &[u8] = b"From: Eva <eva@example.net>\r\n\
+    To: ana@example.org\r\n\
+    Subject: Adjuntos\r\n\
+    Content-Type: multipart/mixed; boundary=b\r\n\
+    \r\n\
+    --b\r\n\
+    Content-Type: text/plain; charset=utf-8\r\n\
+    Content-Transfer-Encoding: quoted-printable\r\n\
+    \r\n\
+    Caf=C3=A9 con le=\r\n\
+    che\r\n\
+    --b\r\n\
+    Content-Type: application/octet-stream\r\n\
+    Content-Transfer-Encoding: base64\r\n\
+    \r\n\
+    AAECA3+A/w==\r\n\
+    --b\r\n\
+    Content-Type: text/plain\r\n\
+    Content-Transfer-Encoding: base64\r\n\
+    \r\n\
+    dW5vCmRvcw0KdHJlcw==\r\n\
+    --b\r\n\
+    Content-Type: message/rfc822\r\n\
+    \r\n\
+    Subject: dentro\r\n\
+    \r\n\
+    hola\r\n\
+    --b\r\n\
+    Content-Type: multipart/alternative; boundary=c\r\n\
+    \r\n\
+    --c\r\n\
+    Content-Type: text/plain\r\n\
+    \r\n\
+    alt\r\n\
+    --c--\r\n\
+    --b--\r\n";
+
+/// A part in a transfer encoding the server cannot remove.
+const UUENCODED: &[u8] = b"From: Eva <eva@example.net>\r\n\
+    To: ana@example.org\r\n\
+    Subject: Viejo\r\n\
+    Content-Type: application/octet-stream\r\n\
+    Content-Transfer-Encoding: x-uuencode\r\n\
+    \r\n\
+    begin 644 a.bin\r\n\
+    end\r\n";
+
+impl Client {
+    /// Like `run`, but the reply as bytes, with each literal read by its
+    /// length, so binary data (NUL, bare CR or LF) arrives exactly.
+    async fn run_bytes(&mut self, command: &str) -> Vec<u8> {
+        let tag = format!("t{}", self.next);
+        self.next += 1;
+        self.send_line(&format!("{tag} {command}")).await;
+        let mut all = Vec::new();
+        loop {
+            let mut line = Vec::new();
+            let n = self.io.read_until(b'\n', &mut line).await.unwrap();
+            assert!(n > 0, "connection closed; so far: {}", shown(&all));
+            all.extend_from_slice(&line);
+            if line.starts_with(format!("{tag} ").as_bytes()) {
+                return all;
+            }
+            if let Some(length) = literal_length(&line) {
+                let mut data = vec![0; length];
+                self.io.read_exact(&mut data).await.unwrap();
+                all.extend_from_slice(&data);
+            }
+        }
+    }
+}
+
+/// The length of the literal, `{n}` or `~{n}`, that ends `line`, if any.
+fn literal_length(line: &[u8]) -> Option<usize> {
+    let line = line.strip_suffix(b"}\r\n")?;
+    let open = line.iter().rposition(|&b| b == b'{')?;
+    std::str::from_utf8(&line[open + 1..]).ok()?.parse().ok()
+}
+
+fn has(reply: &[u8], needle: &[u8]) -> bool {
+    reply.windows(needle.len()).any(|w| w == needle)
+}
+
+fn shown(reply: &[u8]) -> String {
+    String::from_utf8_lossy(reply).into_owned()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn binary_fetch_sends_parts_decoded() {
+    let server = start(true).await;
+    server
+        .mail
+        .deliver(&server.account, Arc::new(BINARY_MESSAGE.to_vec()))
+        .await
+        .unwrap();
+    let mut client = Client::login(server.addr).await;
+    client.run("SELECT INBOX").await;
+
+    let cases: [(&str, &[u8]); 11] = [
+        // Quoted-printable text, decoded: 8-bit but no NUL, so a literal.
+        (
+            "BINARY.PEEK[1]",
+            b"BINARY[1] {15}\r\nCaf\xc3\xa9 con leche)",
+        ),
+        // NUL needs a literal8 (RFC 9051 4.3.1); a window without one does
+        // not. Offsets count decoded octets.
+        (
+            "BINARY.PEEK[2]",
+            b"BINARY[2] ~{7}\r\n\x00\x01\x02\x03\x7f\x80\xff)",
+        ),
+        ("BINARY.PEEK[2]<1.3>", b"BINARY[2]<1> {3}\r\n\x01\x02\x03)"),
+        (
+            "BINARY.PEEK[2]<4.100>",
+            b"BINARY[2]<4> {3}\r\n\x7f\x80\xff)",
+        ),
+        ("BINARY.PEEK[2]<0.1>", b"BINARY[2]<0> ~{1}\r\n\x00)"),
+        ("BINARY.PEEK[1]<10.100>", b"BINARY[1]<10> {5}\r\nleche)"),
+        ("BINARY.PEEK[1]<15.1>", b"BINARY[1]<15> {0}\r\n)"),
+        // Text whose line breaks were LF before base64: sent with CRLF
+        // (RFC 9051 7.5.2).
+        ("BINARY.PEEK[3]", b"BINARY[3] {14}\r\nuno\r\ndos\r\ntres)"),
+        // The leaves of an attached message and of a nested multipart.
+        ("BINARY.PEEK[4.1]", b"BINARY[4.1] {4}\r\nhola)"),
+        ("BINARY.PEEK[5.1]", b"BINARY[5.1] {3}\r\nalt)"),
+        // A part that does not exist is NIL (RFC 9051 4.5 and 7.5.2), not
+        // an empty part.
+        ("BINARY.PEEK[9]", b"BINARY[9] NIL)"),
+    ];
+    for (item, expected) in cases {
+        let reply = client.run_bytes(&format!("FETCH 1 ({item})")).await;
+        assert!(has(&reply, expected), "{item}: {}", shown(&reply));
+        assert!(has(&reply, b" OK FETCH completed"), "{}", shown(&reply));
+    }
+
+    // BINARY.SIZE is the length of what BINARY sends (RFC 9051 7.5.2).
+    for (part, size) in [("1", 15), ("2", 7), ("3", 14), ("4.1", 4), ("5.1", 3)] {
+        let reply = client
+            .run_bytes(&format!(
+                "FETCH 1 (BINARY.SIZE[{part}] BINARY.PEEK[{part}])"
+            ))
+            .await;
+        let literal = format!("BINARY.SIZE[{part}] {size} BINARY[{part}] {{{size}}}\r\n");
+        let literal8 = format!("BINARY.SIZE[{part}] {size} BINARY[{part}] ~{{{size}}}\r\n");
+        assert!(
+            has(&reply, literal.as_bytes()) || has(&reply, literal8.as_bytes()),
+            "{part}: {}",
+            shown(&reply)
+        );
+    }
+    // A part that does not exist: BINARY is NIL and its size 0.
+    let reply = client
+        .run_bytes("FETCH 1 (BINARY.SIZE[9] BINARY.PEEK[9]<0.5>)")
+        .await;
+    assert!(
+        has(&reply, b"BINARY.SIZE[9] 0 BINARY[9]<0> NIL)"),
+        "{}",
+        shown(&reply)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn binary_fetch_sets_seen_unless_peek_or_read_only() {
+    let server = start(true).await;
+    for _ in 0..2 {
+        server
+            .mail
+            .deliver(&server.account, Arc::new(BINARY_MESSAGE.to_vec()))
+            .await
+            .unwrap();
+    }
+    let mut client = Client::login(server.addr).await;
+    client.run("SELECT INBOX").await;
+
+    // BINARY.PEEK and BINARY.SIZE leave `\Seen` alone.
+    let reply = client.run("FETCH 1 (BINARY.PEEK[1] BINARY.SIZE[2])").await;
+    assert!(reply.contains("BINARY.SIZE[2] 7"), "{reply}");
+    assert!(!reply.contains("FLAGS"), "{reply}");
+    let reply = client.run("FETCH 1 (FLAGS)").await;
+    assert!(!reply.contains("\\Seen"), "{reply}");
+
+    // BINARY sets it, and the response says so.
+    let reply = client.run("FETCH 1 (BINARY[2]<1.2>)").await;
+    assert!(reply.contains("FLAGS (\\Seen"), "{reply}");
+    let reply = client.run("STATUS INBOX (UNSEEN)").await;
+    assert!(reply.contains("UNSEEN 1"), "{reply}");
+
+    // A mailbox opened read-only changes nothing.
+    let mut reader = Client::login(server.addr).await;
+    reader.run("EXAMINE INBOX").await;
+    let reply = reader.run("FETCH 2 (BINARY[1])").await;
+    assert!(reply.contains("BINARY[1] {15}"), "{reply}");
+    assert!(!reply.contains("\\Seen"), "{reply}");
+    let reply = reader.run("FETCH 2 (FLAGS)").await;
+    assert!(!reply.contains("\\Seen"), "{reply}");
+    let reply = client.run("STATUS INBOX (UNSEEN)").await;
+    assert!(reply.contains("UNSEEN 1"), "{reply}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn binary_fetch_refuses_unknown_encodings_and_parts_that_are_not_leaves() {
+    let server = start(true).await;
+    for raw in [BINARY_MESSAGE, UUENCODED] {
+        server
+            .mail
+            .deliver(&server.account, Arc::new(raw.to_vec()))
+            .await
+            .unwrap();
+    }
+    let mut client = Client::login(server.addr).await;
+    client.run("SELECT INBOX").await;
+
+    // RFC 9051 7.5.2: an encoding the server cannot remove fails the
+    // request with UNKNOWN-CTE, for BINARY.SIZE too; nothing of the
+    // message is sent and it is not marked `\Seen`.
+    for item in ["BINARY.PEEK[1]", "BINARY.SIZE[1]", "BINARY[1]<0.4>"] {
+        let reply = client.run(&format!("FETCH 2 (FLAGS {item})")).await;
+        assert!(reply.contains(" NO [UNKNOWN-CTE] "), "{item}: {reply}");
+        assert!(!reply.contains("* 2 FETCH"), "{item}: {reply}");
+    }
+
+    // RFC 9051 6.4.5: leaf parts only. The empty section is the whole
+    // message.
+    for item in [
+        "BINARY.PEEK[4]",
+        "BINARY[5]",
+        "BINARY.SIZE[4]",
+        "BINARY.PEEK[]",
+        "BINARY.SIZE[]",
+    ] {
+        let reply = client.run(&format!("FETCH 1 (UID {item})")).await;
+        assert!(
+            reply.contains(" NO BINARY needs a body part"),
+            "{item}: {reply}"
+        );
+        assert!(!reply.contains("* 1 FETCH"), "{item}: {reply}");
+    }
+    // An unknown encoding is the one reported when both happen.
+    let reply = client
+        .run("FETCH 1:2 (BINARY.PEEK[4] BINARY.PEEK[1])")
+        .await;
+    assert!(reply.contains(" NO [UNKNOWN-CTE] "), "{reply}");
+    assert!(!reply.contains(" FETCH ("), "{reply}");
+
+    // The other messages are answered; the one refused stays unseen.
+    let reply = client.run("FETCH 1:2 (BINARY[1])").await;
+    assert!(reply.contains("* 1 FETCH (BINARY[1] {15}"), "{reply}");
+    assert!(reply.contains("FLAGS (\\Seen"), "{reply}");
+    assert!(!reply.contains("* 2 FETCH"), "{reply}");
+    assert!(reply.contains(" NO [UNKNOWN-CTE] "), "{reply}");
+    let reply = client.run("FETCH 1:2 (FLAGS)").await;
+    assert!(reply.contains("* 1 FETCH (FLAGS (\\Seen"), "{reply}");
+    assert!(reply.contains("* 2 FETCH (FLAGS (\\Recent))"), "{reply}");
+
+    // BODY still sends the part as stored.
+    let reply = client.run("FETCH 2 (BODY.PEEK[1])").await;
+    assert!(reply.contains("begin 644 a.bin"), "{reply}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn binary_of_the_whole_message_does_not_hide_an_unknown_encoding() {
+    let server = start(true).await;
+    for raw in [BINARY_MESSAGE, UUENCODED] {
+        server
+            .mail
+            .deliver(&server.account, Arc::new(raw.to_vec()))
+            .await
+            .unwrap();
+    }
+    let mut client = Client::login(server.addr).await;
+    client.run("SELECT INBOX").await;
+
+    // The empty section is refused for every message, but a part named
+    // beside it whose encoding the server cannot remove still makes the
+    // NO an UNKNOWN-CTE (RFC 9051 7.5.2, MUST).
+    for command in [
+        "FETCH 2 (BINARY.PEEK[] BINARY.PEEK[1])",
+        "FETCH 2 (BINARY.SIZE[1] BINARY.SIZE[])",
+        "FETCH 1:2 (BINARY[] BINARY[1])",
+    ] {
+        let reply = client.run(command).await;
+        assert!(reply.contains(" NO [UNKNOWN-CTE] "), "{command}: {reply}");
+        assert!(!reply.contains(" FETCH ("), "{command}: {reply}");
+    }
+    // Without one, the empty section is the reason, also when no message
+    // matches.
+    for command in [
+        "FETCH 1 (BINARY.PEEK[] BINARY.PEEK[1])",
+        "UID FETCH 99 (BINARY[] BINARY[1])",
+    ] {
+        let reply = client.run(command).await;
+        assert!(
+            reply.contains(" NO BINARY needs a body part"),
+            "{command}: {reply}"
+        );
+        assert!(!reply.contains(" FETCH ("), "{command}: {reply}");
+    }
+    let reply = client.run("FETCH 1:2 (FLAGS)").await;
+    assert!(!reply.contains("\\Seen"), "{reply}");
+}
+
+/// A FETCH with MODSEQ enables CONDSTORE (RFC 7162 3.1) even when BINARY
+/// of the empty section refuses it: later flag answers carry the UID and
+/// MODSEQ.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_binary_fetch_with_modseq_still_enables_condstore() {
+    let server = start(true).await;
+    server
+        .mail
+        .deliver(&server.account, Arc::new(BINARY_MESSAGE.to_vec()))
+        .await
+        .unwrap();
+    let mut client = Client::login(server.addr).await;
+    client.run("SELECT INBOX").await;
+    let reply = client.run("FETCH 1 (MODSEQ BINARY.PEEK[])").await;
+    assert!(reply.contains(" NO BINARY needs a body part"), "{reply}");
+    assert!(reply.contains("* OK [HIGHESTMODSEQ "), "{reply}");
+    let reply = client.run("STORE 1 +FLAGS (\\Flagged)").await;
+    assert!(reply.contains("UID 1"), "{reply}");
+    assert!(reply.contains("MODSEQ ("), "{reply}");
+}
+
+/// Parts BINARY sends as stored or cannot reach: text in UTF-16LE, whose
+/// line breaks are not the octets CR LF, and an attached message in
+/// base64, whose parts are not among the stored octets.
+const ODD_PARTS: &[u8] = b"From: Eva <eva@example.net>\r\n\
+    To: ana@example.org\r\n\
+    Subject: Raros\r\n\
+    Content-Type: multipart/mixed; boundary=b\r\n\
+    \r\n\
+    --b\r\n\
+    Content-Type: text/plain; charset=utf-16le; name=a.txt\r\n\
+    Content-Transfer-Encoding: base64\r\n\
+    \r\n\
+    CgEgAG8AawANAAoAbABpAG4AZQAyAA0ACgA=\r\n\
+    --b\r\n\
+    Content-Type: message/rfc822\r\n\
+    Content-Transfer-Encoding: base64\r\n\
+    \r\n\
+    U3ViamVjdDogZGVudHJvDQoNCmhvbGENCg==\r\n\
+    --b--\r\n";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn binary_sends_wide_text_as_stored_and_reads_parts_of_an_encoded_message() {
+    let server = start(true).await;
+    server
+        .mail
+        .deliver(&server.account, Arc::new(ODD_PARTS.to_vec()))
+        .await
+        .unwrap();
+    let mut client = Client::login(server.addr).await;
+    client.run("SELECT INBOX").await;
+
+    // "\u{10a} ok\r\nline2\r\n" in UTF-16LE: 26 octets, 0x0A and 0x0D among
+    // them, which are not line breaks of their own.
+    let utf16: Vec<u8> = "\u{10a} ok\r\nline2\r\n"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let reply = client
+        .run_bytes("FETCH 1 (BINARY.SIZE[1] BINARY.PEEK[1])")
+        .await;
+    let mut expected = b"BINARY.SIZE[1] 26 BINARY[1] ~{26}\r\n".to_vec();
+    expected.extend_from_slice(&utf16);
+    expected.push(b')');
+    assert!(has(&reply, &expected), "{}", shown(&reply));
+
+    // Part 2.1 is inside part 2's base64. The message there was parsed
+    // from the decoded body, and RFC 9051 6.4.5.1 numbers its parts, so
+    // BINARY reads 2.1 from there, as BODY does.
+    let reply = client
+        .run("FETCH 1 (BINARY.SIZE[2.1] BINARY.PEEK[2.1] BODY.PEEK[2.1])")
+        .await;
+    assert!(
+        reply.contains("BINARY.SIZE[2.1] 6 BINARY[2.1] {6}\r\nhola\r\n BODY[2.1] {6}\r\nhola\r\n)"),
+        "{reply}"
+    );
+    let reply = client.run("FETCH 1 (FLAGS)").await;
+    assert!(!reply.contains("\\Seen"), "{reply}");
+    let reply = client.run("FETCH 1 (BINARY[2.1])").await;
+    assert!(reply.contains("FLAGS (\\Seen"), "{reply}");
+    assert!(reply.contains("BINARY[2.1] {6}\r\nhola\r\n"), "{reply}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn append_refuses_a_literal8_without_the_binary_capability() {
+    let server = start(true).await;
+    let mut client = Client::login(server.addr).await;
+    let reply = client.run("CAPABILITY").await;
+    assert!(!reply.contains("BINARY"), "{reply}");
+
+    // RFC 9051 Appendix B: IMAP4rev2 has BINARY's FETCH items but not its
+    // APPEND, which comes with the BINARY capability.
+    client.send_line("a APPEND INBOX ~{5}").await;
+    client.expect("+", Duration::from_secs(5)).await;
+    client.send_line("h\0llo").await;
+    let reply = client.expect("a ", Duration::from_secs(5)).await;
+    assert!(reply.contains("a BAD"), "{reply}");
+    let reply = client.run("STATUS INBOX (MESSAGES)").await;
+    assert!(reply.contains("MESSAGES 0"), "{reply}");
+
+    let reply = client.run_literal("APPEND INBOX", "hello").await;
+    assert!(reply.contains(" OK [APPENDUID"), "{reply}");
+}
+
+/// `body` attached as the second part of a forwarded message, as
+/// `message/{subtype}` with `encoding` in its Content-Transfer-Encoding.
+fn attached_message(subtype: &str, encoding: &str, body: &str) -> Vec<u8> {
+    format!(
+        "From: Eva <eva@example.net>\r\n\
+         To: ana@example.org\r\n\
+         Subject: Fwd\r\n\
+         Content-Type: multipart/mixed; boundary=b\r\n\
+         \r\n\
+         --b\r\n\
+         Content-Type: text/plain\r\n\
+         \r\n\
+         see attached\r\n\
+         --b\r\n\
+         Content-Type: message/{subtype}\r\n\
+         Content-Transfer-Encoding: {encoding}\r\n\
+         \r\n\
+         {body}\r\n\
+         --b--\r\n"
+    )
+    .into_bytes()
+}
+
+/// `data` in base64, in lines of 76 characters.
+fn base64_wrapped(data: &[u8]) -> String {
+    use base64::Engine;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(data);
+    let lines: Vec<&str> = encoded
+        .as_bytes()
+        .chunks(76)
+        .map(|line| std::str::from_utf8(line).unwrap())
+        .collect();
+    lines.join("\r\n")
+}
+
+/// A forwarded message whose header is UTF-8 is attached as
+/// `message/global` (RFC 6532 3.7): 8-bit as it crosses 8BITMIME hops, or
+/// base64 after a 7-bit hop (RFC 6532 3.5). This session speaks IMAP4rev1,
+/// whose BODYSTRUCTURE has such a part as a basic one (RFC 3501's
+/// `media-message` is `message/rfc822` alone), but the parts of the
+/// message inside are numbered under it, as RFC 9051 6.4.5.1 has them, and
+/// cut from the decoded body when the part was encoded. A comment in the
+/// field means nothing (RFC 2045 3). An encoded word there, which RFC 2047
+/// 5 does not allow, left the message as written; that one is attached as
+/// `message/rfc822`, whose BODYSTRUCTURE carries the message as it always
+/// did.
+#[tokio::test(flavor = "multi_thread")]
+async fn message_global_parts_show_the_message_inside() {
+    let server = start(true).await;
+    let header = "From: Jos\u{e9} <jose@example.org>\r\n\
+        To: ana@example.org\r\n\
+        Subject: A\u{f1}o nuevo\r\n\
+        Message-ID: <g1@example.org>\r\n\
+        Content-Type: text/plain; charset=utf-8\r\n\
+        \r\n";
+    let text = "Feliz a\u{f1}o\r\n";
+    let inner = format!("{header}{text}");
+    let encoded = base64_wrapped(inner.as_bytes());
+    // The subtype, the field, the field as BODYSTRUCTURE shows it, the body.
+    let parts = [
+        ("global", "8bit", "8bit", inner.as_str()),
+        ("global", "base64", "base64", encoded.as_str()),
+        (
+            "global",
+            "base64 (7-bit hop)",
+            "base64 (7-bit hop)",
+            encoded.as_str(),
+        ),
+        ("rfc822", "=?us-ascii?q?base64?=", "base64", inner.as_str()),
+    ];
+    for (subtype, field, _, body) in parts {
+        let raw = attached_message(subtype, field, body);
+        server
+            .mail
+            .deliver(&server.account, Arc::new(raw))
+            .await
+            .unwrap();
+    }
+    let mut client = Client::login(server.addr).await;
+    client.run("SELECT INBOX").await;
+
+    let from = "((\"=?UTF-8?B?Sm9zw6k=?=\" NIL \"jose\" \"example.org\"))";
+    let envelope = format!(
+        "(NIL \"=?UTF-8?B?QcOxbyBudWV2bw==?=\" {from} {from} {from} \
+         ((NIL NIL \"ana\" \"example.org\")) NIL NIL NIL \"<g1@example.org>\")"
+    );
+    let inside = format!(
+        "(\"text\" \"plain\" (\"charset\" \"utf-8\") NIL NIL \"7bit\" {} 1",
+        text.len()
+    );
+    for (n, (subtype, field, shown, body)) in (1..).zip(parts) {
+        // Size and lines are those of the part as written.
+        let (size, lines) = (body.len(), body.matches('\n').count());
+        let head = format!("(\"message\" \"{subtype}\" NIL NIL NIL \"{shown}\" {size}");
+        let (basic, extended) = match subtype {
+            "global" => (format!("{head})"), format!("{head} NIL NIL NIL NIL)")),
+            _ => (
+                format!("{head} {envelope} {inside}) {lines})"),
+                format!("{head} {envelope} {inside} NIL NIL NIL NIL) {lines} NIL NIL NIL NIL)"),
+            ),
+        };
+        let reply = client.run(&format!("FETCH {n} (BODY BODYSTRUCTURE)")).await;
+        assert!(reply.contains(&basic), "{field}: {reply}");
+        assert!(reply.contains(&extended), "{field}: {reply}");
+        if subtype == "global" {
+            assert!(!reply.contains("<g1@example.org>"), "{field}: {reply}");
+        }
+
+        // The sections inside come from the decoded body when the part was
+        // encoded; the part itself is sent as written.
+        let mime = format!(
+            "Content-Type: message/{subtype}\r\nContent-Transfer-Encoding: {field}\r\n\r\n"
+        );
+        for (section, expected) in [
+            ("2.HEADER", header),
+            (
+                "2.HEADER.FIELDS (Subject)",
+                "Subject: A\u{f1}o nuevo\r\n\r\n",
+            ),
+            ("2.TEXT", text),
+            ("2.1", text),
+            ("2.MIME", &mime),
+            ("2", body),
+        ] {
+            let reply = client.run(&format!("FETCH {n} BODY.PEEK[{section}]")).await;
+            let literal = format!("BODY[{section}] {{{}}}\r\n{expected})", expected.len());
+            assert!(reply.contains(&literal), "{field} {section}: {reply}");
+        }
+    }
+}
+
+/// A literal cannot carry a NUL (RFC 9051 4.3), and a base64 message part
+/// can hide one, which shows only once the sections inside are cut from the
+/// decoded body. It is sent as 0x80, as Dovecot sends a NUL.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_nul_decoded_from_a_message_part_is_sent_as_0x80() {
+    let server = start(true).await;
+    let inner = b"From: a@example.org\r\nSubject: n\r\n\r\nx\0y\r\n";
+    let raw = attached_message("global", "base64", &base64_wrapped(inner));
+    server
+        .mail
+        .deliver(&server.account, Arc::new(raw))
+        .await
+        .unwrap();
+    let mut client = Client::login(server.addr).await;
+    client.run("SELECT INBOX").await;
+    // `run` reads the reply as UTF-8, in which a lone 0x80 is U+FFFD.
+    let sent = String::from_utf8_lossy(b"x\x80y\r\n");
+    for section in ["2.TEXT", "2.1"] {
+        let reply = client.run(&format!("FETCH 1 BODY.PEEK[{section}]")).await;
+        assert!(!reply.contains('\0'), "{section}: {reply:?}");
+        let literal = format!("BODY[{section}] {{5}}\r\n{sent})");
+        assert!(reply.contains(&literal), "{section}: {reply:?}");
+    }
+}
+
+/// SEARCH BODY reads the text of an attached message from the decoded
+/// body when the part was base64 (RFC 6532 3.5), as FETCH does.
+#[tokio::test(flavor = "multi_thread")]
+async fn search_body_reads_an_encoded_attached_message() {
+    let server = start(true).await;
+    let inner = "From: a@example.org\r\nSubject: s\r\n\r\nFeliz cumple\r\n";
+    for (encoding, body) in [
+        ("8bit", inner.to_owned()),
+        ("base64", base64_wrapped(inner.as_bytes())),
+    ] {
+        let raw = attached_message("global", encoding, &body);
+        server
+            .mail
+            .deliver(&server.account, Arc::new(raw))
+            .await
+            .unwrap();
+    }
+    let mut client = Client::login(server.addr).await;
+    client.run("SELECT INBOX").await;
+    let reply = client.run("SEARCH BODY \"Feliz cumple\"").await;
+    assert!(reply.contains("* SEARCH 1 2\r\n"), "{reply}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn store_search_and_expunge() {
     let server = start(true).await;
@@ -354,6 +1017,96 @@ async fn store_search_and_expunge() {
     assert!(reply.contains("* 2 EXPUNGE"), "{reply}");
     let reply = client.run("UID SEARCH ALL").await;
     assert!(reply.contains("* SEARCH 1 3\r\n"), "{reply}");
+}
+
+/// Until ESEARCH and SEARCHRES are in, what only they would read (result
+/// options and `$`) gets BAD, logged in or not, as when the decoder could
+/// not read it, and nothing runs, also when pipelined. A plain SEARCH
+/// answers as before, and LARGER and SMALLER take RFC 9051's 63-bit sizes.
+#[tokio::test(flavor = "multi_thread")]
+async fn search_return_and_the_saved_result_are_refused_until_supported() {
+    let server = start(true).await;
+    let refused = [
+        "SEARCH RETURN (MIN) ALL",
+        "UID SEARCH RETURN () ALL",
+        "SEARCH RETURN (SAVE) DELETED",
+        "SEARCH $",
+        "UID SEARCH UID $ SMALLER 4096",
+        "SEARCH CHARSET UTF-8 (OR $ 1) TEXT x",
+        "FETCH $ FLAGS",
+        "UID FETCH $ (FLAGS) (CHANGEDSINCE 1)",
+        "STORE $ +FLAGS (\\Deleted)",
+        "UID STORE $ +FLAGS.SILENT (\\Deleted)",
+        "COPY $ INBOX",
+        "UID MOVE $ Trash",
+        "UID EXPUNGE $",
+    ];
+    let (mut anonymous, _) = Client::connect(server.addr).await;
+    for command in refused {
+        let reply = anonymous.run(command).await;
+        assert!(
+            reply.ends_with("BAD SEARCH RETURN and $ are not supported yet\r\n")
+                && reply.lines().count() == 1,
+            "{command}: {reply}"
+        );
+    }
+    let mut client = select_with_message(&server).await;
+    let reply = client.run("STORE 1 +FLAGS.SILENT (\\Deleted)").await;
+    assert!(reply.contains(" OK "), "{reply}");
+    for command in refused {
+        let reply = client.run(command).await;
+        assert!(
+            reply.ends_with("BAD SEARCH RETURN and $ are not supported yet\r\n")
+                && reply.lines().count() == 1,
+            "{command}: {reply}"
+        );
+    }
+    // Pipelined, `$` does not stand for the SEARCH before it.
+    client
+        .io
+        .get_mut()
+        .write_all(b"p1 SEARCH RETURN (SAVE) DELETED\r\np2 UID EXPUNGE $\r\np3 NOOP\r\n")
+        .await
+        .unwrap();
+    let mut replies = String::new();
+    while !replies.contains("p3 OK") {
+        let mut line = String::new();
+        assert!(
+            client.io.read_line(&mut line).await.unwrap() > 0,
+            "{replies}"
+        );
+        replies.push_str(&line);
+    }
+    assert!(
+        replies.contains("p1 BAD") && replies.contains("p2 BAD"),
+        "{replies}"
+    );
+    assert!(!replies.contains("EXPUNGE"), "{replies}");
+    // Nothing ran: the message is still there, still only in INBOX.
+    let reply = client.run("FETCH 1 FLAGS").await;
+    assert!(
+        reply.contains("* 1 FETCH (FLAGS (\\Deleted \\Recent))"),
+        "{reply}"
+    );
+    let reply = client.run("STATUS Trash (MESSAGES)").await;
+    assert!(reply.contains("(MESSAGES 0)"), "{reply}");
+    let reply = client.run("SEARCH ALL").await;
+    assert!(reply.starts_with("* SEARCH 1\r\n"), "{reply}");
+
+    // RFC 9051's number64.
+    let reply = client.run("SEARCH LARGER 5000000000").await;
+    assert!(
+        reply.starts_with("* SEARCH\r\n") && reply.contains(" OK "),
+        "{reply}"
+    );
+    let reply = client.run("UID SEARCH SMALLER 5000000000").await;
+    assert!(reply.starts_with("* SEARCH 1\r\n"), "{reply}");
+    let reply = client
+        .run("SEARCH OR LARGER 9223372036854775807 SMALLER 2")
+        .await;
+    assert!(reply.starts_with("* SEARCH\r\n"), "{reply}");
+    let reply = client.run("SEARCH LARGER 9223372036854775808").await;
+    assert!(reply.contains(" BAD "), "{reply}");
 }
 
 /// Three messages for the search tests, with distinct envelopes and
@@ -528,6 +1281,15 @@ async fn new_mail_and_other_sessions_show_up_on_noop() {
     assert!(reply.contains("* 1 EXPUNGE"), "{reply}");
     let reply = first.run("UID SEARCH ALL").await;
     assert!(reply.contains("* SEARCH 2\r\n"), "{reply}");
+
+    // A flag change carries the message's UID, here not its number
+    // (RFC 9051 7.5.2).
+    second.run("STORE 1 +FLAGS (\\Flagged)").await;
+    let reply = first.run("NOOP").await;
+    assert!(
+        reply.contains("* 1 FETCH (UID 2 FLAGS (\\Flagged \\Recent))\r\n"),
+        "{reply}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -654,6 +1416,150 @@ async fn capabilities_list_the_organizing_extensions() {
     }
 }
 
+/// The extensions IMAP4rev2 includes are announced by name, for IMAP4rev1
+/// clients (RFC 9051 Appendix A); IMAP4rev2 itself is not, until every
+/// behaviour it asks for is in place.
+#[tokio::test(flavor = "multi_thread")]
+async fn capabilities_list_the_extensions_imap4rev2_includes() {
+    let server = start(true).await;
+    let (mut client, greeting) = Client::connect(server.addr).await;
+    let limit = Config::new().max_message_size;
+    let list = |text: &str| -> Vec<String> {
+        let start = text.find("CAPABILITY ").unwrap() + "CAPABILITY ".len();
+        let end = text[start..].find([']', '\r']).unwrap() + start;
+        text[start..end].split(' ').map(str::to_owned).collect()
+    };
+    let announced = list(&greeting);
+    for capability in [
+        "IMAP4rev1",
+        "LITERAL-",
+        &format!("APPENDLIMIT={limit}"),
+        "STATUS=SIZE",
+        "UNSELECT",
+        "ENABLE",
+    ] {
+        assert!(
+            announced.iter().any(|c| c == capability),
+            "{capability}: {greeting}"
+        );
+    }
+    // RFC 7888 5: never both LITERAL+ and LITERAL-.
+    for capability in ["LITERAL+", "IMAP4rev2"] {
+        assert!(
+            !announced.iter().any(|c| c == capability),
+            "{capability}: {greeting}"
+        );
+    }
+    assert_eq!(list(&client.run("CAPABILITY").await), announced);
+}
+
+/// `ENABLE IMAP4rev2` (RFC 9051 Appendix A) turns IMAP4rev2 on only when
+/// it is announced; CAPABILITY stays as it was (RFC 9051 6.3.1).
+#[tokio::test(flavor = "multi_thread")]
+async fn enable_imap4rev2_only_when_it_is_announced() {
+    let server = start(true).await;
+    let mut client = Client::login(server.addr).await;
+    let reply = client.run("ENABLE IMAP4rev2").await;
+    assert!(reply.starts_with("* ENABLED\r\n"), "{reply}");
+
+    let server = start_with(true, |config| config.imap4rev2 = true).await;
+    let (_, greeting) = Client::connect(server.addr).await;
+    assert!(greeting.contains("IMAP4rev1 IMAP4rev2 "), "{greeting}");
+    let mut client = Client::login(server.addr).await;
+    let before = client.run("CAPABILITY").await;
+    assert!(before.contains(" IMAP4rev2 "), "{before}");
+    let reply = client.run("ENABLE imap4rev2 CONDSTORE X-UNKNOWN").await;
+    assert!(
+        reply.starts_with("* ENABLED IMAP4rev2 CONDSTORE\r\n"),
+        "{reply}"
+    );
+    // Already on: ENABLED lists what this command turned on, nothing.
+    let reply = client.run("ENABLE IMAP4REV2").await;
+    assert!(reply.starts_with("* ENABLED\r\n"), "{reply}");
+    let after = client.run("CAPABILITY").await;
+    let untagged = |reply: &str| reply.lines().next().unwrap().to_owned();
+    assert_eq!(untagged(&after), untagged(&before));
+    // Answered as IMAP4rev2 asks from here on (more in the tests below).
+    let reply = client.run("SELECT INBOX").await;
+    assert!(!reply.contains("RECENT"), "{reply}");
+    assert!(reply.contains("* LIST ("), "{reply}");
+}
+
+/// RFC 9051 6.4.2 (and RFC 3691): UNSELECT with no mailbox selected is BAD.
+#[tokio::test(flavor = "multi_thread")]
+async fn unselect_needs_a_selected_mailbox() {
+    let server = start(true).await;
+    let mut client = Client::login(server.addr).await;
+    let reply = client.run("UNSELECT").await;
+    assert_eq!(reply, "t2 BAD no mailbox selected\r\n");
+    client.run("SELECT INBOX").await;
+    let reply = client.run("UNSELECT").await;
+    assert_eq!(reply, "t4 OK UNSELECT completed\r\n");
+    let reply = client.run("UNSELECT").await;
+    assert_eq!(reply, "t5 BAD no mailbox selected\r\n");
+}
+
+/// STATUS DELETED (RFC 9051 6.3.11) and SIZE (RFC 8438), alone and in
+/// LIST-STATUS; SIZE is at least the sum of the messages' RFC822.SIZE
+/// (MUST). An item not known here is BAD, not left out.
+#[tokio::test(flavor = "multi_thread")]
+async fn status_counts_deleted_messages_and_the_size() {
+    let server = start(true).await;
+    deliver(&server, 3).await;
+    let mut client = Client::login(server.addr).await;
+    client.run("SELECT INBOX").await;
+    let reply = client.run("FETCH 1:* RFC822.SIZE").await;
+    let sizes: Vec<u64> = reply
+        .lines()
+        .filter_map(|line| line.split("RFC822.SIZE ").nth(1))
+        .map(|size| size.trim_end_matches(')').parse().unwrap())
+        .collect();
+    assert_eq!(sizes.len(), 3, "{reply}");
+    let total: u64 = sizes.iter().sum();
+    let reply = client.run("STATUS INBOX (MESSAGES DELETED SIZE)").await;
+    assert!(
+        reply.contains(&format!(
+            "* STATUS \"INBOX\" (MESSAGES 3 DELETED 0 SIZE {total})\r\n"
+        )),
+        "{reply}"
+    );
+
+    client.run("STORE 1,3 +FLAGS (\\Deleted)").await;
+    let reply = client.run("STATUS INBOX (DELETED size deleted)").await;
+    assert!(
+        reply.contains(&format!("* STATUS \"INBOX\" (DELETED 2 SIZE {total})\r\n")),
+        "{reply}"
+    );
+    let reply = client
+        .run("LIST \"\" * RETURN (STATUS (DELETED SIZE RECENT))")
+        .await;
+    assert!(
+        reply.contains(&format!(
+            "* STATUS \"INBOX\" (DELETED 2 SIZE {total} RECENT 0)\r\n"
+        )),
+        "{reply}"
+    );
+    assert!(
+        reply.contains("* STATUS \"Archive\" (DELETED 0 SIZE 0 RECENT 0)\r\n"),
+        "{reply}"
+    );
+    client.run("EXPUNGE").await;
+    let reply = client.run("STATUS INBOX (DELETED SIZE)").await;
+    assert!(
+        reply.contains(&format!(
+            "* STATUS \"INBOX\" (DELETED 0 SIZE {})\r\n",
+            sizes[1]
+        )),
+        "{reply}"
+    );
+
+    for items in ["DELETED-STORAGE", "MESSAGES X-FOO"] {
+        let reply = client.run(&format!("STATUS INBOX ({items})")).await;
+        assert!(reply.contains(" BAD "), "{items}: {reply}");
+        assert!(!reply.contains("* STATUS"), "{items}: {reply}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn copy_and_move_answer_with_copyuid() {
     let server = start(true).await;
@@ -729,6 +1635,179 @@ async fn append_answers_with_appenduid_and_keeps_keywords() {
     );
 }
 
+impl Client {
+    /// Everything the server sends until it closes the connection, which
+    /// it must do within `wait`.
+    async fn until_closed(&mut self, wait: Duration) -> String {
+        let mut all = Vec::new();
+        let read = timeout(wait, self.io.read_to_end(&mut all)).await;
+        let all = String::from_utf8_lossy(&all).into_owned();
+        assert!(read.is_ok(), "still open after {wait:?}; got: {all}");
+        all
+    }
+}
+
+/// A message's content is often someone else's choice. Appended as a
+/// non-synchronizing literal over the limit, the commands in it must not
+/// run as the user's: the server says BYE and reads nothing further.
+#[tokio::test(flavor = "multi_thread")]
+async fn commands_hidden_in_an_oversized_literal_never_run() {
+    let server = start_with(true, |config| config.max_message_size = 256).await;
+    let mut client = Client::login(server.addr).await;
+    let mut message = b"Subject: x\r\n\r\nb CREATE Injected\r\n".to_vec();
+    message.resize(300, b'.');
+
+    // Synchronizing, it is refused before the client sends it, and the
+    // session goes on.
+    client
+        .send_line(&format!("s APPEND INBOX {{{}}}", message.len()))
+        .await;
+    let reply = client.expect("s NO", Duration::from_secs(5)).await;
+    assert_eq!(
+        reply, "s NO [TOOBIG] message too large\r\n",
+        "no continuation"
+    );
+    let reply = client.run("CREATE Before").await;
+    assert!(reply.contains("OK CREATE"), "{reply}");
+
+    // Non-synchronizing, its octets come right behind the announcement.
+    let mut input = format!("a APPEND INBOX {{{}+}}\r\n", message.len()).into_bytes();
+    input.extend_from_slice(&message);
+    input.extend_from_slice(b"\r\nc CREATE After\r\n");
+    client.io.get_mut().write_all(&input).await.unwrap();
+    let rest = client.until_closed(Duration::from_secs(5)).await;
+    assert_eq!(rest, "* BYE [TOOBIG] message too large\r\n");
+
+    let names = mailbox_names(&server).await;
+    assert!(names.contains(&"Before".to_owned()), "{names:?}");
+    assert!(!names.contains(&"Injected".to_owned()), "{names:?}");
+    assert!(!names.contains(&"After".to_owned()), "{names:?}");
+    let inbox = server.mail.mailbox(server.account.id, "INBOX").await;
+    assert_eq!(inbox.unwrap().unwrap().total, 0);
+}
+
+/// Before login too: the literal hides a LOGIN that would let the commands
+/// after it run as the user.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_oversized_literal_before_login_runs_nothing() {
+    let server = start_with(true, |config| config.max_message_size = 256).await;
+    let (mut client, _) = Client::connect(server.addr).await;
+    let hidden = format!(
+        "b LOGIN ana@example.org {}\r\nc CREATE Injected\r\n",
+        test_password()
+    );
+    let mut literal = hidden.into_bytes();
+    literal.resize(300, b'.');
+    let mut input = format!("a LOGIN ana@example.org {{{}+}}\r\n", literal.len()).into_bytes();
+    input.extend_from_slice(&literal);
+    input.extend_from_slice(b"\r\n");
+    client.io.get_mut().write_all(&input).await.unwrap();
+    let rest = client.until_closed(Duration::from_secs(5)).await;
+    assert_eq!(rest, "* BYE [TOOBIG] message too large\r\n");
+    let names = mailbox_names(&server).await;
+    assert!(!names.contains(&"Injected".to_owned()), "{names:?}");
+}
+
+/// APPENDLIMIT (RFC 7889) is the largest message APPEND takes: one of
+/// exactly the limit is taken, with flags and a date around it, and one
+/// octet more gets TOOBIG as it is announced (RFC 7889 4), before the
+/// client sends it.
+#[tokio::test(flavor = "multi_thread")]
+async fn appendlimit_is_the_largest_message_taken() {
+    let server = start_with(true, |config| config.max_message_size = 256).await;
+    let (_, greeting) = Client::connect(server.addr).await;
+    assert!(greeting.contains(" APPENDLIMIT=256 "), "{greeting}");
+    let mut client = Client::login(server.addr).await;
+    client.send_line("s APPEND INBOX {257}").await;
+    let reply = client.expect("s ", Duration::from_secs(5)).await;
+    assert_eq!(
+        reply, "s NO [TOOBIG] message too large\r\n",
+        "no continuation"
+    );
+
+    // The session goes on.
+    let mut message = b"Subject: x\r\n\r\n".to_vec();
+    message.resize(256, b'.');
+    client
+        .send_line("t APPEND INBOX (\\Seen $Forwarded) \"01-Jan-2026 10:00:00 +0000\" {256}")
+        .await;
+    client.expect("+", Duration::from_secs(5)).await;
+    client.io.get_mut().write_all(&message).await.unwrap();
+    client.send_line("").await;
+    let reply = client.expect("t ", Duration::from_secs(5)).await;
+    assert!(reply.starts_with("t OK [APPENDUID "), "{reply}");
+    let inbox = server.mail.mailbox(server.account.id, "INBOX").await;
+    assert_eq!(inbox.unwrap().unwrap().total, 1);
+}
+
+/// LITERAL- (RFC 7888 5): a non-synchronizing literal over 4096 octets is
+/// refused. Its octets are read to the end of the command and thrown
+/// away, so the commands a message hides never run, and the session goes
+/// on with the client's next command (RFC 7888 4, first choice).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_nonsync_literal_over_4096_octets_is_refused_and_runs_nothing() {
+    let server = start(true).await;
+    let mut client = Client::login(server.addr).await;
+    let mut message = b"Subject: x\r\n\r\nb CREATE Injected\r\n".repeat(200);
+    message.truncate(4097);
+    let mut input = b"a APPEND INBOX {4097+}\r\n".to_vec();
+    input.extend_from_slice(&message);
+    input.extend_from_slice(b"\r\nc CREATE After\r\n");
+    client.io.get_mut().write_all(&input).await.unwrap();
+    let reply = client.expect("c ", Duration::from_secs(5)).await;
+    assert_eq!(
+        reply,
+        "a BAD [TOOBIG] non-synchronizing literal over 4096 octets\r\nc OK CREATE completed\r\n"
+    );
+    let names = mailbox_names(&server).await;
+    assert!(names.contains(&"After".to_owned()), "{names:?}");
+    assert!(!names.contains(&"Injected".to_owned()), "{names:?}");
+    let inbox = server.mail.mailbox(server.account.id, "INBOX").await;
+    assert_eq!(inbox.unwrap().unwrap().total, 0);
+
+    // 4096 octets are taken.
+    message.truncate(4096);
+    let mut input = b"d APPEND INBOX {4096+}\r\n".to_vec();
+    input.extend_from_slice(&message);
+    input.extend_from_slice(b"\r\n");
+    client.io.get_mut().write_all(&input).await.unwrap();
+    let reply = client.expect("d ", Duration::from_secs(5)).await;
+    assert!(reply.starts_with("d OK [APPENDUID "), "{reply}");
+    let names = mailbox_names(&server).await;
+    assert!(!names.contains(&"Injected".to_owned()), "{names:?}");
+
+    // Before login too: the literal hides a LOGIN.
+    let (mut client, _) = Client::connect(server.addr).await;
+    let hidden = format!("b LOGIN ana@example.org {}\r\n", test_password());
+    let mut literal = hidden.repeat(4097 / hidden.len() + 1).into_bytes();
+    literal.truncate(4097);
+    let mut input = b"a LOGIN ana@example.org {4097+}\r\n".to_vec();
+    input.extend_from_slice(&literal);
+    input.extend_from_slice(b"\r\nc SELECT INBOX\r\n");
+    client.io.get_mut().write_all(&input).await.unwrap();
+    let reply = client.expect("c ", Duration::from_secs(5)).await;
+    assert_eq!(
+        reply,
+        "a BAD [TOOBIG] non-synchronizing literal over 4096 octets\r\nc NO authenticate first\r\n"
+    );
+}
+
+/// A synchronizing literal refused on a line without a tag gets an
+/// untagged BAD and no continuation. The client sends none of the literal
+/// after that, so its next line is its next command, not octets to pass
+/// over.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_literal_refused_on_a_line_without_a_tag_leaves_the_session_usable() {
+    let server = start_with(true, |config| config.max_message_size = 256).await;
+    let mut client = Client::login(server.addr).await;
+    client.send_line("{300}").await;
+    let reply = client.expect("BAD", Duration::from_secs(5)).await;
+    assert_eq!(reply, "* BAD invalid command\r\n", "no continuation");
+    client.send_line("b NOOP").await;
+    let reply = client.expect("b ", Duration::from_secs(5)).await;
+    assert!(reply.starts_with("b OK"), "{reply}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn folders_nest_rename_and_delete() {
     let server = start(true).await;
@@ -772,6 +1851,10 @@ async fn folders_nest_rename_and_delete() {
     assert!(reply.contains("\"Archive2/2026/Q1\""), "{reply}");
     assert!(reply.contains("(\\HasNoChildren) \"/\" \"Job\""), "{reply}");
 
+    // A role mailbox cannot go even without its children, so it is not
+    // HASCHILDREN, which tells the client to delete those first.
+    let reply = client.run("CREATE Trash/Old").await;
+    assert!(reply.contains("OK CREATE"), "{reply}");
     for (command, code) in [
         ("RENAME INBOX Sent", "NO [ALREADYEXISTS]"),
         ("RENAME Trash Bin", "NO [CANNOT]"),
@@ -779,7 +1862,8 @@ async fn folders_nest_rename_and_delete() {
         ("RENAME Nope Other", "NO [NONEXISTENT]"),
         ("RENAME Job Sent", "NO [ALREADYEXISTS]"),
         ("DELETE Trash", "NO [CANNOT]"),
-        ("DELETE Archive2", "NO [CANNOT]"),
+        ("DELETE Archive2", "NO [HASCHILDREN]"),
+        ("DELETE Archive2/2026", "NO [HASCHILDREN]"),
         ("DELETE Nope", "NO [NONEXISTENT]"),
     ] {
         let reply = client.run(command).await;
@@ -791,6 +1875,11 @@ async fn folders_nest_rename_and_delete() {
     assert!(reply.contains("OK DELETE"), "{reply}");
     let reply = client.run("STATUS INBOX (MESSAGES)").await;
     assert!(reply.contains("MESSAGES 1"), "{reply}");
+    // With the children gone, the parents can go too.
+    for name in ["Archive2/2026", "Archive2"] {
+        let reply = client.run(&format!("DELETE {name}")).await;
+        assert!(reply.contains("OK DELETE"), "{name}: {reply}");
+    }
 
     // Non-ASCII names travel as modified UTF-7 and are stored as Unicode.
     let reply = client.run("CREATE \"A&APE-o\"").await;
@@ -806,6 +1895,86 @@ async fn folders_nest_rename_and_delete() {
         .map(|m| m.name)
         .collect();
     assert!(names.contains(&"Año".to_owned()), "{names:?}");
+}
+
+/// Sends `command`, with `literal` for an APPEND, and has another session
+/// delete the mailbox `name` once the command has looked it up and waits
+/// to change the account. Returns the command's tagged reply.
+async fn run_racing_a_delete(
+    server: &Server,
+    client: &mut Client,
+    command: &str,
+    literal: Option<&str>,
+    name: &str,
+) -> String {
+    let account = server.account.id;
+    let mailbox = server.mail.mailbox_by_path(account, name).await.unwrap();
+    let mailbox = mailbox.unwrap_or_else(|| panic!("no mailbox {name}"));
+    let mut held = server.pg.hold_account(account).await;
+    let tag = format!("t{}", client.next);
+    client.next += 1;
+    match literal {
+        Some(literal) => {
+            client
+                .send_line(&format!("{tag} {command} {{{}}}", literal.len()))
+                .await;
+            client.expect("+", Duration::from_secs(5)).await;
+            client.send_line(literal).await;
+        }
+        None => client.send_line(&format!("{tag} {command}")).await,
+    }
+    held.wait_for_waiter().await;
+    held.destroy_mailbox(mailbox.id).await;
+    client
+        .expect(&format!("{tag} "), Duration::from_secs(5))
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_target_deleted_meanwhile_is_trycreate() {
+    // APPEND, COPY and MOVE look their target up, then change the account.
+    // A target that another session deletes in between is a target that
+    // does not exist all the same: TRYCREATE (RFC 9051 6.3.12, 6.4.7,
+    // 6.4.8), and the session goes on.
+    let server = start(true).await;
+    deliver(&server, 1).await;
+    let mut client = Client::login(server.addr).await;
+    client.run("SELECT INBOX").await;
+    for (command, literal) in [
+        ("APPEND Gone", Some("Subject: x\r\n\r\ny")),
+        ("COPY 1 Gone", None),
+        ("MOVE 1 Gone", None),
+    ] {
+        let reply = client.run("CREATE Gone").await;
+        assert!(reply.contains("OK CREATE"), "{reply}");
+        let reply = run_racing_a_delete(&server, &mut client, command, literal, "Gone").await;
+        assert!(reply.contains(" NO [TRYCREATE]"), "{command}: {reply}");
+    }
+    // The message did not move, and nothing made the target again: the
+    // server "MUST NOT automatically create the mailbox" (6.3.12). INBOX is
+    // selected afresh, so the search reads what is stored and not the
+    // session's view.
+    let reply = client.run("SELECT INBOX").await;
+    assert!(reply.contains("* 1 EXISTS"), "{reply}");
+    let reply = client.run("UID SEARCH ALL").await;
+    assert!(reply.contains("* SEARCH 1\r\n"), "{reply}");
+    let reply = client.run("LIST \"\" Gone").await;
+    assert!(!reply.contains("* LIST"), "{reply}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mailbox_deleted_meanwhile_is_nonexistent() {
+    // DELETE looks its name up under the account's lock. Another session
+    // deletes the mailbox while holding that lock, so the lookup finds
+    // nothing: NONEXISTENT (RFC 9051 7.1), and the session goes on.
+    let server = start(true).await;
+    let mut client = Client::login(server.addr).await;
+    let reply = client.run("CREATE Gone").await;
+    assert!(reply.contains("OK CREATE"), "{reply}");
+    let reply = run_racing_a_delete(&server, &mut client, "DELETE Gone", None, "Gone").await;
+    assert!(reply.contains(" NO [NONEXISTENT]"), "{reply}");
+    let reply = client.run("NOOP").await;
+    assert!(reply.contains(" OK "), "{reply}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -865,7 +2034,7 @@ async fn keywords_show_in_flags_store_and_search() {
     let reply = watcher.run("NOOP").await;
     assert!(reply.contains("* FLAGS ("), "{reply}");
     assert!(
-        reply.contains("* 1 FETCH (FLAGS ($forwarded work))"),
+        reply.contains("* 1 FETCH (UID 1 FLAGS ($forwarded work))"),
         "{reply}"
     );
 
@@ -881,6 +2050,21 @@ async fn keywords_show_in_flags_store_and_search() {
         .run(&format!("STORE 1 +FLAGS ({})", many.join(" ")))
         .await;
     assert!(reply.contains("NO [LIMIT]"), "{reply}");
+
+    // So is a keyword longer than the 255 characters kept: the command is
+    // valid IMAP, so this is no BAD (RFC 9051 7.1.3), in STORE or APPEND.
+    let longest = "k".repeat(255);
+    let reply = client.run(&format!("STORE 2 +FLAGS ({longest})")).await;
+    assert!(reply.contains(" OK "), "{reply}");
+    let long = "k".repeat(256);
+    let reply = client.run(&format!("STORE 2 +FLAGS ({long})")).await;
+    assert!(reply.contains("NO [LIMIT]"), "{reply}");
+    let reply = client
+        .run_literal(&format!("APPEND INBOX ({long})"), "Subject: x\r\n\r\ny")
+        .await;
+    assert!(reply.contains("NO [LIMIT]"), "{reply}");
+    let reply = client.run("STATUS INBOX (MESSAGES)").await;
+    assert!(reply.contains("MESSAGES 2"), "nothing appended: {reply}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -898,23 +2082,39 @@ async fn idle_pushes_changes_from_other_sessions() {
 
     deliver(&server, 1).await;
     idler.expect("* 2 EXISTS", soon).await;
+    // A pushed FETCH carries the UID (RFC 9051 6.3.13).
     other.run("STORE 1 +FLAGS (\\Flagged)").await;
     idler
-        .expect("* 1 FETCH (FLAGS (\\Flagged \\Recent))", soon)
+        .expect("* 1 FETCH (UID 1 FLAGS (\\Flagged \\Recent))", soon)
         .await;
     other.run("MOVE 1 Trash").await;
     idler.expect("* 1 EXPUNGE", soon).await;
+    // UID 2 is now message 1.
+    other.run("STORE 1 +FLAGS (\\Seen)").await;
+    idler
+        .expect("* 1 FETCH (UID 2 FLAGS (\\Seen \\Recent))", soon)
+        .await;
 
     idler.send_line("DONE").await;
     idler.expect("i1 OK IDLE completed", soon).await;
     let reply = idler.run("UID SEARCH ALL").await;
     assert!(reply.contains("* SEARCH 2\r\n"), "{reply}");
 
-    // Anything but DONE ends the IDLE as a client error.
+    // A change made before the IDLE is found by its first look.
+    other.run("STORE 1 -FLAGS (\\Seen)").await;
     idler.send_line("i2 IDLE").await;
+    let pushed = idler
+        .expect("* 1 FETCH (UID 2 FLAGS (\\Recent))", soon)
+        .await;
+    assert!(pushed.starts_with("+ idling\r\n"), "{pushed}");
+    idler.send_line("DONE").await;
+    idler.expect("i2 OK IDLE completed", soon).await;
+
+    // Anything but DONE ends the IDLE as a client error.
+    idler.send_line("i3 IDLE").await;
     idler.expect("+ idling", soon).await;
-    idler.send_line("i3 NOOP").await;
-    idler.expect("i2 BAD", soon).await;
+    idler.send_line("i4 NOOP").await;
+    idler.expect("i3 BAD", soon).await;
     let reply = idler.run("NOOP").await;
     assert!(reply.contains("OK"), "{reply}");
 }
@@ -922,19 +2122,152 @@ async fn idle_pushes_changes_from_other_sessions() {
 #[tokio::test(flavor = "multi_thread")]
 async fn idle_polls_when_no_notice_comes() {
     // A store without a bus shared with the sessions: only polling sees it.
-    let server = start_with(true, |config| config.idle_poll = Duration::from_millis(200)).await;
+    let server = start_with(true, |config| {
+        config.idle_poll = Duration::from_millis(200);
+        config.idle_keepalive = Duration::from_millis(50);
+    })
+    .await;
     let mut idler = Client::login(server.addr).await;
     idler.run("SELECT INBOX").await;
     idler.send_line("i IDLE").await;
     idler.expect("+ idling", Duration::from_secs(5)).await;
+    // A keepalive comes only once IDLE's own first look is over, so what
+    // follows can only be found by the poll.
+    idler
+        .expect("* OK Still here", Duration::from_secs(2))
+        .await;
     let detached = Mail::new(server.store.clone(), server.blobs.clone());
     detached
         .deliver(&server.account, Arc::new(MESSAGE.to_vec()))
         .await
         .unwrap();
     idler.expect("* 1 EXISTS", Duration::from_secs(2)).await;
+    // A flag change too, with the UID as every pushed FETCH has.
+    let flagged = FlagUpdate {
+        op: FlagOp::Add,
+        sys_flags: flags::FLAGGED,
+        deleted: false,
+        keywords: Vec::new(),
+    };
+    detached
+        .update_flags(server.account.id, inbox(&server).await, vec![1], flagged)
+        .await
+        .unwrap();
+    idler
+        .expect(
+            "* 1 FETCH (UID 1 FLAGS (\\Flagged \\Recent))",
+            Duration::from_secs(2),
+        )
+        .await;
     idler.send_line("DONE").await;
     idler.expect("i OK", Duration::from_secs(1)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_keeps_a_quiet_connection_alive() {
+    // A mobile network forgets a connection that stays silent; the
+    // session speaks up on its own, then still pushes changes and ends
+    // on DONE.
+    let server = start_with(true, |config| {
+        config.idle_keepalive = Duration::from_millis(300);
+    })
+    .await;
+    let mut idler = Client::login(server.addr).await;
+    idler.run("SELECT INBOX").await;
+    idler.send_line("i IDLE").await;
+    idler.expect("+ idling", Duration::from_secs(5)).await;
+    idler
+        .expect("* OK Still here", Duration::from_secs(2))
+        .await;
+    idler
+        .expect("* OK Still here", Duration::from_secs(2))
+        .await;
+    deliver(&server, 1).await;
+    idler.expect("* 1 EXISTS", Duration::from_secs(2)).await;
+    idler.send_line("DONE").await;
+    idler
+        .expect("i OK IDLE completed", Duration::from_secs(1))
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_keepalive_does_not_read_the_mailbox() {
+    // Only the poll looks at the mailbox: a keepalive due far more often
+    // must not make the session read it more often.
+    let server = start_with(true, |config| {
+        config.idle_poll = Duration::from_secs(3600);
+        config.idle_keepalive = Duration::from_millis(200);
+    })
+    .await;
+    let mut idler = Client::login(server.addr).await;
+    idler.run("SELECT INBOX").await;
+    idler.send_line("i IDLE").await;
+    idler.expect("+ idling", Duration::from_secs(5)).await;
+    // Past IDLE's own first look, so only a later read could find it.
+    idler
+        .expect("* OK Still here", Duration::from_secs(2))
+        .await;
+    // Delivered without a notice on the session's bus.
+    let detached = Mail::new(server.store.clone(), server.blobs.clone());
+    detached
+        .deliver(&server.account, Arc::new(MESSAGE.to_vec()))
+        .await
+        .unwrap();
+    let mut seen = String::new();
+    for _ in 0..3 {
+        seen += &idler
+            .expect("* OK Still here", Duration::from_secs(2))
+            .await;
+    }
+    assert!(!seen.contains("EXISTS"), "{seen}");
+    idler.send_line("DONE").await;
+    idler.expect("i OK", Duration::from_secs(1)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_keepalive_does_not_hold_back_the_poll() {
+    // A keepalive due more often than the poll must not keep putting the
+    // poll off: a change without a notice still shows up.
+    let server = start_with(true, |config| {
+        config.idle_poll = Duration::from_millis(600);
+        config.idle_keepalive = Duration::from_millis(100);
+    })
+    .await;
+    let mut idler = Client::login(server.addr).await;
+    idler.run("SELECT INBOX").await;
+    idler.send_line("i IDLE").await;
+    idler.expect("+ idling", Duration::from_secs(5)).await;
+    // Past IDLE's own first look, so only the poll can find it.
+    idler
+        .expect("* OK Still here", Duration::from_secs(2))
+        .await;
+    let detached = Mail::new(server.store.clone(), server.blobs.clone());
+    detached
+        .deliver(&server.account, Arc::new(MESSAGE.to_vec()))
+        .await
+        .unwrap();
+    idler.expect("* 1 EXISTS", Duration::from_secs(3)).await;
+    idler.send_line("DONE").await;
+    idler.expect("i OK", Duration::from_secs(1)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_ends_after_the_idle_timeout_without_a_poll() {
+    // The client never ends its IDLE: the session still logs it out once
+    // the idle timeout has passed, even with no poll due.
+    let server = start_with(true, |config| {
+        config.idle_timeout = Duration::from_millis(800);
+        config.idle_poll = Duration::from_secs(3600);
+        config.idle_keepalive = Duration::from_millis(200);
+    })
+    .await;
+    let mut idler = Client::login(server.addr).await;
+    idler.run("SELECT INBOX").await;
+    idler.send_line("i IDLE").await;
+    idler.expect("+ idling", Duration::from_secs(5)).await;
+    idler
+        .expect("* BYE idle timeout", Duration::from_secs(3))
+        .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1028,6 +2361,95 @@ fn wildcards() {
     assert!(!wildcard_match(b"Sent", b"Sent2"));
 }
 
+/// The matcher this server used before: tries every split of the name at
+/// each wildcard. Right, but exponential; kept here as the reference.
+fn reference_match(pattern: &[u8], name: &[u8]) -> bool {
+    match pattern.split_first() {
+        None => name.is_empty(),
+        Some((b'*', rest)) => (0..=name.len()).any(|i| reference_match(rest, &name[i..])),
+        Some((b'%', rest)) => {
+            let stop = name
+                .iter()
+                .position(|&b| b == DELIMITER as u8)
+                .unwrap_or(name.len());
+            (0..=stop).any(|i| reference_match(rest, &name[i..]))
+        }
+        Some((c, rest)) => name.first() == Some(c) && reference_match(rest, &name[1..]),
+    }
+}
+
+#[test]
+fn wildcards_agree_with_the_reference_on_random_input() {
+    let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut next = move |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    let pick = |alphabet: &[u8], len: u64, next: &mut dyn FnMut(u64) -> u64| -> Vec<u8> {
+        (0..len)
+            .map(|_| alphabet[next(alphabet.len() as u64) as usize])
+            .collect()
+    };
+    for _ in 0..20_000 {
+        let plen = next(9);
+        let nlen = next(12);
+        let pattern = pick(b"ab/*%", plen, &mut next);
+        let name = pick(b"ab/", nlen, &mut next);
+        assert_eq!(
+            wildcard_match(&pattern, &name),
+            reference_match(&pattern, &name),
+            "{:?} against {:?}",
+            String::from_utf8_lossy(&pattern),
+            String::from_utf8_lossy(&name)
+        );
+    }
+    // Patterns longer than one 64-bit word of positions.
+    let long: Vec<u8> = b"a*".repeat(40);
+    assert!(wildcard_match(&long, &b"a".repeat(40)));
+    assert!(!wildcard_match(&long, &b"a".repeat(39)));
+    assert!(wildcard_match(&b"%a".repeat(70), &b"xa".repeat(70)));
+    assert!(!wildcard_match(&b"%a".repeat(70), &b"x/a".repeat(70)));
+}
+
+#[test]
+fn wildcards_take_linear_time() {
+    // Exponential for the old matcher: minutes or hours.
+    let name = b"a".repeat(255);
+    let pattern = [
+        b"*".repeat(30),
+        b"%".repeat(30),
+        b"*%".repeat(30),
+        b"x".to_vec(),
+    ]
+    .concat();
+    let started = std::time::Instant::now();
+    for _ in 0..100 {
+        assert!(!wildcard_match(&pattern, &name));
+        assert!(!wildcard_match(&b"*a".repeat(200), &name[..199]));
+        // Separate wildcard runs, matched for real: enough name for the
+        // literals, so only the automaton can say no.
+        assert!(!wildcard_match(
+            &[b"*a".repeat(100), b"x".to_vec()].concat(),
+            &name
+        ));
+    }
+    // Too long to keep: matches nothing, and costs nothing to hold.
+    let huge = [b"a".repeat(Wildcard::MAX_LEN), b"*".to_vec()].concat();
+    assert!(wildcard_match(
+        &b"a".repeat(Wildcard::MAX_LEN),
+        &b"a".repeat(Wildcard::MAX_LEN)
+    ));
+    assert!(!wildcard_match(&huge, &b"a".repeat(Wildcard::MAX_LEN + 1)));
+    assert!(!wildcard_match(&b"ab".repeat(10_000_000), b"ab"));
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
 /// A day number (days since 1970-01-01) as an IMAP search date.
 fn imap_date(day: i64) -> String {
     const MONTHS: [&str; 12] = [
@@ -1083,17 +2505,19 @@ async fn condstore_reports_mod_sequences() {
     let reply = client.run("FETCH 1:* (FLAGS)").await;
     assert_eq!(reply.matches("MODSEQ (").count(), 3, "{reply}");
 
+    // STORE's answers carry the UID too once CONDSTORE is on (RFC 7162
+    // 3.2.4).
     let reply = client.run("STORE 2 +FLAGS (\\Flagged)").await;
     let after = number_after(&reply, "MODSEQ (");
     assert!(after > highest, "{reply}");
     assert!(
-        reply.contains("* 2 FETCH (FLAGS (\\Flagged \\Recent) MODSEQ ("),
+        reply.contains("* 2 FETCH (UID 2 FLAGS (\\Flagged \\Recent) MODSEQ ("),
         "{reply}"
     );
 
     // .SILENT still reports the new mod-sequence under CONDSTORE.
     let reply = client.run("STORE 3 +FLAGS.SILENT (\\Seen)").await;
-    assert!(reply.contains("* 3 FETCH (MODSEQ ("), "{reply}");
+    assert!(reply.contains("* 3 FETCH (UID 3 MODSEQ ("), "{reply}");
     assert!(!reply.contains("FLAGS ("), "{reply}");
 
     let reply = client
@@ -1116,6 +2540,17 @@ async fn condstore_reports_mod_sequences() {
 
     let reply = client.run("STATUS INBOX (HIGHESTMODSEQ MESSAGES)").await;
     assert!(number_after(&reply, "HIGHESTMODSEQ ") >= after, "{reply}");
+
+    // Another session's change carries both UID and MODSEQ under
+    // CONDSTORE alone (RFC 7162 3.2.4).
+    let mut other = Client::login(server.addr).await;
+    other.run("SELECT INBOX").await;
+    other.run("STORE 1 +FLAGS (\\Answered)").await;
+    let reply = client.run("NOOP").await;
+    assert!(
+        reply.contains("* 1 FETCH (UID 1 FLAGS (\\Answered \\Recent) MODSEQ ("),
+        "{reply}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1139,8 +2574,16 @@ async fn conditional_store_refuses_messages_changed_since() {
         ))
         .await;
     assert!(reply.contains("OK [MODIFIED 1]"), "{reply}");
+    // FETCH MODSEQ turned CONDSTORE on, so STORE answers with the UID
+    // (RFC 7162 3.2.4).
     assert!(
-        reply.contains("* 2 FETCH (FLAGS (\\Flagged \\Recent) MODSEQ ("),
+        reply.contains("* 2 FETCH (UID 2 FLAGS (\\Flagged \\Recent) MODSEQ ("),
+        "{reply}"
+    );
+    // The message that failed the test is sent as the other session left
+    // it (RFC 7162 3.1.3 recommends it). Unsolicited, so with its UID.
+    assert!(
+        reply.contains("* 1 FETCH (UID 1 FLAGS (\\Answered \\Recent) MODSEQ ("),
         "{reply}"
     );
     let rows = server
@@ -1247,6 +2690,107 @@ async fn qresync_reports_what_vanished_and_changed() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn uid_fetch_vanished_in_a_mailbox_deleted_meanwhile_is_answered() {
+    // The selected mailbox's history goes with it when another session
+    // deletes it. UID FETCH ... VANISHED then knows no more than when old
+    // tombstones were purged, and answers as it does then (RFC 7162 3.2.6:
+    // "MUST behave as if it was requested to report all expunged messages
+    // from the provided UID set parameter"), with a tagged reply.
+    let server = start(true).await;
+    let mut client = Client::login(server.addr).await;
+    let reply = client.run("CREATE Folder").await;
+    assert!(reply.contains("OK CREATE"), "{reply}");
+    for subject in ["a", "b"] {
+        let reply = client
+            .run_literal("APPEND Folder", &format!("Subject: {subject}\r\n\r\nx"))
+            .await;
+        assert!(reply.contains(" OK "), "{reply}");
+    }
+    client.run("ENABLE QRESYNC").await;
+    let reply = client.run("SELECT Folder").await;
+    assert!(reply.contains("OK [READ-WRITE]"), "{reply}");
+    client.run("UID STORE 1 +FLAGS (\\Deleted)").await;
+    let reply = client.run("UID EXPUNGE 1").await;
+    assert!(reply.contains("* VANISHED 1\r\n"), "{reply}");
+
+    let mut other = Client::login(server.addr).await;
+    let reply = other.run("DELETE Folder").await;
+    assert!(reply.contains("OK DELETE"), "{reply}");
+
+    let reply = client
+        .run("UID FETCH 1:* (FLAGS) (CHANGEDSINCE 1 VANISHED)")
+        .await;
+    assert!(reply.contains("* VANISHED (EARLIER) 1\r\n"), "{reply}");
+    // UID 2 is still in the session's view, so the client is told of it
+    // in the same command by the plain VANISHED, which also lowers the
+    // message count; VANISHED (EARLIER) must not, so it does not name it
+    // (RFC 7162 3.2.10).
+    assert!(reply.contains("* VANISHED 2\r\n"), "{reply}");
+    assert!(!reply.contains("* VANISHED (EARLIER) 1:2"), "{reply}");
+    assert!(reply.contains(" OK "), "{reply}");
+    let reply = client.run("NOOP").await;
+    assert!(reply.contains(" OK "), "{reply}");
+    assert!(!reply.contains("VANISHED"), "{reply}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn uid_fetch_vanished_in_a_deleted_mailbox_names_uids_past_the_view() {
+    // A message given UID 3 after this session's SELECT, expunged, and
+    // gone with its mailbox is still one of the expunged messages the
+    // client asked about by UID (RFC 7162 3.2.6), though the session never
+    // saw it and its UIDNEXT said 3.
+    let server = start(true).await;
+    let mut client = Client::login(server.addr).await;
+    let reply = client.run("CREATE Folder").await;
+    assert!(reply.contains("OK CREATE"), "{reply}");
+    for subject in ["a", "b"] {
+        let reply = client
+            .run_literal("APPEND Folder", &format!("Subject: {subject}\r\n\r\nx"))
+            .await;
+        assert!(reply.contains(" OK "), "{reply}");
+    }
+    client.run("ENABLE QRESYNC").await;
+    let reply = client.run("SELECT Folder").await;
+    assert!(reply.contains("OK [UIDNEXT 3]"), "{reply}");
+
+    let mut other = Client::login(server.addr).await;
+    let reply = other
+        .run_literal("APPEND Folder", "Subject: c\r\n\r\nx")
+        .await;
+    assert!(
+        reply.contains("[APPENDUID ") && reply.contains(" 3]"),
+        "{reply}"
+    );
+    let reply = other.run("SELECT Folder").await;
+    assert!(reply.contains("* 3 EXISTS"), "{reply}");
+    other.run("UID STORE 3 +FLAGS (\\Deleted)").await;
+    let reply = other.run("UID EXPUNGE 3").await;
+    assert!(reply.contains("OK"), "{reply}");
+    other.run("UNSELECT").await;
+    let reply = other.run("DELETE Folder").await;
+    assert!(reply.contains("OK DELETE"), "{reply}");
+
+    let reply = client
+        .run("UID FETCH 1:3,7,10:12 (FLAGS) (CHANGEDSINCE 1 VANISHED)")
+        .await;
+    assert!(
+        reply.contains("* VANISHED (EARLIER) 3,7,10:12\r\n"),
+        "{reply}"
+    );
+    assert!(reply.contains("* VANISHED 1:2\r\n"), "{reply}");
+    // `*` is the largest UID in the session's view, as for a mailbox that
+    // still exists, and the largest explicit UID bounds nothing else.
+    let reply = client
+        .run("UID FETCH 1:*,4294967295 (FLAGS) (CHANGEDSINCE 1 VANISHED)")
+        .await;
+    assert!(
+        reply.contains("* VANISHED (EARLIER) 1:2,4294967295\r\n"),
+        "{reply}"
+    );
+    assert!(reply.contains(" OK "), "{reply}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn other_sessions_changes_carry_uid_and_modseq_under_qresync() {
     let server = start(true).await;
     deliver_n(&server, 1).await;
@@ -1261,6 +2805,400 @@ async fn other_sessions_changes_carry_uid_and_modseq_under_qresync() {
         reply.contains("* 1 FETCH (UID 1 FLAGS (\\Seen \\Recent) MODSEQ ("),
         "{reply}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn store_and_fetches_that_set_seen_answer_with_the_uid_under_condstore() {
+    let server = start(true).await;
+    deliver_n(&server, 4).await;
+    let mut client = Client::login(server.addr).await;
+    client.run("SELECT INBOX").await;
+    // With UID 1 gone, message n has UID n + 1, so a sequence number cannot
+    // pass for a UID.
+    client.run("STORE 1 +FLAGS.SILENT (\\Deleted)").await;
+    assert!(client.run("EXPUNGE").await.contains("* 1 EXPUNGE"));
+
+    // Without CONDSTORE the answers are as IMAP4rev1 has them.
+    let reply = client.run("STORE 1 +FLAGS (\\Flagged)").await;
+    assert!(
+        reply.contains("* 1 FETCH (FLAGS (\\Flagged \\Recent))\r\n"),
+        "{reply}"
+    );
+    let reply = client.run("FETCH 1 BODY[HEADER.FIELDS (SUBJECT)]").await;
+    assert!(
+        reply.contains("* 1 FETCH (BODY[HEADER.FIELDS (SUBJECT)] {"),
+        "{reply}"
+    );
+    assert!(!reply.contains("UID"), "{reply}");
+
+    // Any CONDSTORE enabling command turns the UID on (RFC 7162 3.1 and
+    // 3.2.4), here a STATUS of another mailbox.
+    client.run("STATUS Archive (HIGHESTMODSEQ)").await;
+    let reply = client.run("STORE 1 -FLAGS (\\Flagged)").await;
+    assert!(
+        reply.contains("* 1 FETCH (UID 2 FLAGS (\\Seen \\Recent) MODSEQ ("),
+        "{reply}"
+    );
+    let reply = client.run("STORE 2 +FLAGS.SILENT (\\Answered)").await;
+    assert!(reply.contains("* 2 FETCH (UID 3 MODSEQ ("), "{reply}");
+    let reply = client.run("FETCH 3 BODY[HEADER.FIELDS (SUBJECT)]").await;
+    assert!(
+        reply.contains("* 3 FETCH (UID 4 BODY[HEADER.FIELDS (SUBJECT)] {"),
+        "{reply}"
+    );
+    assert!(
+        reply.contains(" FLAGS (\\Seen \\Recent) MODSEQ ("),
+        "{reply}"
+    );
+    // A FETCH that sets no flag is answered as asked: 3.2.4 leaves it out.
+    let reply = client
+        .run("FETCH 2:3 (FLAGS BODY.PEEK[HEADER.FIELDS (SUBJECT)])")
+        .await;
+    assert!(
+        reply.contains("* 2 FETCH (FLAGS (\\Answered \\Recent) BODY["),
+        "{reply}"
+    );
+    assert!(!reply.contains("UID"), "{reply}");
+
+    // QRESYNC, which implies CONDSTORE, the same.
+    let mut resyncing = Client::login(server.addr).await;
+    resyncing.run("ENABLE QRESYNC").await;
+    resyncing.run("SELECT INBOX").await;
+    let reply = resyncing.run("FETCH 2 BODY[HEADER.FIELDS (SUBJECT)]").await;
+    assert!(
+        reply.contains("* 2 FETCH (UID 3 BODY[HEADER.FIELDS (SUBJECT)] {"),
+        "{reply}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_unsolicited_fetch_carries_the_uid() {
+    let server = start(true).await;
+    deliver_n(&server, 5).await;
+    let mut client = Client::login(server.addr).await;
+    client.run("SELECT INBOX").await;
+    let mut other = Client::login(server.addr).await;
+    other.run("SELECT INBOX").await;
+    // With UID 1 gone, the message watched, UID 2, is number 1, so a
+    // sequence number cannot pass for its UID.
+    other.run("UID STORE 1 +FLAGS (\\Deleted)").await;
+    other.run("UID EXPUNGE 1").await;
+    assert!(client.run("NOOP").await.contains("* 1 EXPUNGE"));
+
+    // Before each command another session changes UID 2, and the command
+    // reports that with the UID (RFC 9051 7.5.2). The reply also holds
+    // `also`: the command's own FETCH, which has a UID only in the UID
+    // forms, or the EXPUNGE of a move, which leaves number 1 alone.
+    let cases = [
+        ("NOOP", None),
+        ("CHECK", None),
+        ("FETCH 2 FLAGS", Some("* 2 FETCH (FLAGS (\\Recent))")),
+        (
+            "UID FETCH 3 FLAGS",
+            Some("* 2 FETCH (UID 3 FLAGS (\\Recent))"),
+        ),
+        (
+            "STORE 2 +FLAGS (\\Seen)",
+            Some("* 2 FETCH (FLAGS (\\Seen \\Recent))"),
+        ),
+        (
+            "UID STORE 3 -FLAGS (\\Seen)",
+            Some("* 2 FETCH (UID 3 FLAGS (\\Recent))"),
+        ),
+        ("EXPUNGE", None),
+        ("UID EXPUNGE 1:*", None),
+        ("COPY 2 Archive", None),
+        ("UID COPY 4 Archive", None),
+        ("MOVE 4 Trash", Some("* 4 EXPUNGE")),
+        ("UID MOVE 4 Trash", Some("* 3 EXPUNGE")),
+    ];
+    for (step, (command, also)) in cases.into_iter().enumerate() {
+        other.run(&format!("UID STORE 2 FLAGS (step{step})")).await;
+        let reply = client.run(command).await;
+        let pushed = format!("* 1 FETCH (UID 2 FLAGS (\\Recent step{step}))\r\n");
+        assert!(reply.contains(&pushed), "{command}: {reply}");
+        if let Some(also) = also {
+            assert!(reply.contains(&format!("{also}\r\n")), "{command}: {reply}");
+        }
+    }
+    other.run("UID STORE 2 FLAGS (append)").await;
+    let reply = client
+        .run_literal("APPEND Drafts", "Subject: x\r\n\r\ny")
+        .await;
+    assert!(
+        reply.contains("* 1 FETCH (UID 2 FLAGS (\\Recent append))\r\n"),
+        "{reply}"
+    );
+
+    // RENAME INBOX reports on the selected mailbox, whichever it is.
+    client.run("SELECT Archive").await;
+    other.run("SELECT Archive").await;
+    other.run("UID STORE 1 FLAGS (rename)").await;
+    let reply = client.run("RENAME INBOX Old").await;
+    assert!(
+        reply.contains("* 1 FETCH (UID 1 FLAGS (\\Recent rename))\r\n"),
+        "{reply}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn silent_store_reports_what_another_session_changed() {
+    let server = start(true).await;
+    deliver_n(&server, 2).await;
+    let mut client = Client::login(server.addr).await;
+    client.run("SELECT INBOX").await;
+    let mut other = Client::login(server.addr).await;
+    other.run("SELECT INBOX").await;
+
+    // RFC 9051 6.4.6 asks for a FETCH even with .SILENT when another
+    // session changed the flags. Nothing asked for it, so it carries the
+    // UID. It is the last chance: the NOOP after it has nothing to say.
+    other.run("STORE 1 +FLAGS (\\Flagged)").await;
+    let reply = client.run("STORE 1 +FLAGS.SILENT (\\Seen)").await;
+    assert!(
+        reply.contains("* 1 FETCH (UID 1 FLAGS (\\Flagged \\Seen \\Recent))\r\n"),
+        "{reply}"
+    );
+    let reply = client.run("NOOP").await;
+    assert!(!reply.contains("FETCH"), "{reply}");
+
+    // UID STORE, and keywords.
+    other.run("STORE 2 +FLAGS (work)").await;
+    let reply = client.run("UID STORE 2 +FLAGS.SILENT (urgent)").await;
+    assert!(
+        reply.contains("* 2 FETCH (UID 2 FLAGS (\\Recent urgent work))\r\n"),
+        "{reply}"
+    );
+
+    // What the client can work out for itself is not sent: its own change,
+    // or one that replaces whatever the other session did.
+    let reply = client.run("STORE 2 -FLAGS.SILENT (urgent)").await;
+    assert!(!reply.contains("FETCH"), "{reply}");
+    other.run("STORE 1 +FLAGS (\\Answered)").await;
+    let reply = client.run("STORE 1 FLAGS.SILENT (\\Draft)").await;
+    assert!(!reply.contains("FETCH"), "{reply}");
+
+    // Under CONDSTORE the flags come with the MODSEQ, in place of the
+    // MODSEQ alone that .SILENT gets otherwise.
+    client.run("SELECT INBOX (CONDSTORE)").await;
+    other.run("STORE 2 +FLAGS (\\Flagged)").await;
+    let reply = client.run("STORE 2 +FLAGS.SILENT (\\Seen)").await;
+    assert!(
+        reply.contains("* 2 FETCH (UID 2 FLAGS (\\Flagged \\Seen work) MODSEQ ("),
+        "{reply}"
+    );
+    assert_eq!(reply.matches("FETCH").count(), 1, "{reply}");
+    let reply = client.run("NOOP").await;
+    assert!(!reply.contains("FETCH"), "{reply}");
+
+    // Another session made the very change the client then asks for: the
+    // flags come out as the client works them out, but the message has a
+    // MODSEQ the client has not seen. Under CONDSTORE that MODSEQ comes,
+    // alone (RFC 7162 3.1, 6). A STORE that changes nothing at all stays
+    // silent.
+    other.run("STORE 1 +FLAGS (later)").await;
+    let reply = client.run("STORE 1 +FLAGS.SILENT (later)").await;
+    let modseq = server
+        .mail
+        .messages(server.account.id, inbox(&server).await)
+        .await
+        .unwrap()[0]
+        .modseq;
+    assert!(
+        reply.contains(&format!("* 1 FETCH (UID 1 MODSEQ ({modseq}))\r\n")),
+        "{reply}"
+    );
+    assert_eq!(reply.matches("FETCH").count(), 1, "{reply}");
+    let reply = client.run("STORE 1 +FLAGS.SILENT (later)").await;
+    assert!(!reply.contains("FETCH"), "{reply}");
+}
+
+/// A xorshift generator, so that a failing seed can be run again.
+struct Dice(u64);
+
+impl Dice {
+    fn new(seed: u64) -> Self {
+        Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+    }
+
+    fn roll(&mut self, below: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % below
+    }
+}
+
+/// A message's flags as a client keeps them: system flags, `\Deleted` and
+/// keywords. `\Recent` is the session's, not the message's.
+type Known = (i64, bool, BTreeSet<String>);
+
+fn known_from(list: &str) -> Known {
+    let mut known = Known::default();
+    for name in list.split_whitespace() {
+        match name {
+            "\\Seen" => known.0 |= flags::SEEN,
+            "\\Answered" => known.0 |= flags::ANSWERED,
+            "\\Flagged" => known.0 |= flags::FLAGGED,
+            "\\Draft" => known.0 |= flags::DRAFT,
+            "\\Deleted" => known.1 = true,
+            "\\Recent" => {}
+            keyword => {
+                known.2.insert(keyword.to_lowercase());
+            }
+        }
+    }
+    known
+}
+
+/// The flags each FETCH in `reply` gives, by sequence number.
+fn fetched_flags(reply: &str) -> Vec<(usize, Known)> {
+    reply
+        .lines()
+        .filter_map(|line| {
+            let (number, rest) = line.strip_prefix("* ")?.split_once(" FETCH (")?;
+            let list = rest.split_once("FLAGS (")?.1.split_once(')')?.0;
+            Some((number.parse().ok()?, known_from(list)))
+        })
+        .collect()
+}
+
+/// The MODSEQ each FETCH in `reply` gives, by sequence number.
+fn fetched_modseqs(reply: &str) -> Vec<(usize, i64)> {
+    reply
+        .lines()
+        .filter_map(|line| {
+            let (number, rest) = line.strip_prefix("* ")?.split_once(" FETCH (")?;
+            let modseq = rest.split_once("MODSEQ (")?.1.split_once(')')?.0;
+            Some((number.parse().ok()?, modseq.parse().ok()?))
+        })
+        .collect()
+}
+
+/// Random STOREs by two sessions, plain, under CONDSTORE and under
+/// QRESYNC. After each command of the first, which works out its own
+/// .SILENT changes as RFC 9051 6.4.6 lets it, what it was told must be
+/// what the store holds: a change of the other's that it never hears of
+/// stays wrong in its cache.
+#[tokio::test(flavor = "multi_thread")]
+async fn random_stores_by_two_sessions_never_leave_a_client_behind() {
+    const NAMES: [&str; 7] = [
+        "\\Seen",
+        "\\Answered",
+        "\\Flagged",
+        "\\Draft",
+        "\\Deleted",
+        "work",
+        "urgent",
+    ];
+    // Few messages and mostly .SILENT, so that the other session's change
+    // and the client's STORE often meet on one message.
+    const MESSAGES: u64 = 3;
+    let server = start(true).await;
+    deliver_n(&server, MESSAGES as usize).await;
+    let mailbox = inbox(&server).await;
+    // One seed per mode: a login costs a password hash, so each pair of
+    // sessions takes many steps instead.
+    for (seed, enable) in [(1u64, None), (2, Some("CONDSTORE")), (3, Some("QRESYNC"))] {
+        let mut dice = Dice::new(seed);
+        let mut client = Client::login(server.addr).await;
+        if let Some(extension) = enable {
+            client.run(&format!("ENABLE {extension}")).await;
+        }
+        client.run("SELECT INBOX").await;
+        let mut other = Client::login(server.addr).await;
+        other.run("SELECT INBOX").await;
+        let mut known = vec![Known::default(); MESSAGES as usize];
+        // Under CONDSTORE the client also keeps each message's MODSEQ, for
+        // UNCHANGEDSINCE and for its checkpoint: it must hear of every one.
+        let mut modseqs = vec![0; MESSAGES as usize];
+        let reply = client.run("FETCH 1:* FLAGS").await;
+        for (number, flags) in fetched_flags(&reply) {
+            known[number - 1] = flags;
+        }
+        for (number, modseq) in fetched_modseqs(&reply) {
+            modseqs[number - 1] = modseq;
+        }
+        for step in 0..80 {
+            let actor = dice.roll(5);
+            let first = dice.roll(MESSAGES) + 1;
+            let last = (first + dice.roll(3)).min(MESSAGES);
+            let op = ["+FLAGS", "-FLAGS", "FLAGS"][dice.roll(3) as usize];
+            let names: Vec<&str> = NAMES.into_iter().filter(|_| dice.roll(3) == 0).collect();
+            let silent = if dice.roll(3) == 0 { "" } else { ".SILENT" };
+            // No message is ever expunged, so UIDs and numbers agree.
+            let by_uid = if dice.roll(2) == 0 { "UID " } else { "" };
+            let command = format!(
+                "{by_uid}STORE {first}:{last} {op}{silent} ({})",
+                names.join(" ")
+            );
+            // Failures name the seed and the step, not the command: the
+            // seed replays every command, and the replies say the rest.
+            let (ran, reply) = match actor {
+                0 | 1 => {
+                    let reply = other.run(&command).await;
+                    assert!(reply.contains(" OK "), "seed {seed}, step {step}: {reply}");
+                    continue;
+                }
+                2 => ("its NOOP", client.run("NOOP").await),
+                _ => {
+                    let reply = client.run(&command).await;
+                    assert!(reply.contains(" OK "), "seed {seed}, step {step}: {reply}");
+                    if !silent.is_empty() {
+                        let given = known_from(&names.join(" "));
+                        for flags in &mut known[first as usize - 1..last as usize] {
+                            match op {
+                                "+FLAGS" => {
+                                    flags.0 |= given.0;
+                                    flags.1 |= given.1;
+                                    flags.2.extend(given.2.iter().cloned());
+                                }
+                                "-FLAGS" => {
+                                    flags.0 &= !given.0;
+                                    flags.1 &= !given.1;
+                                    flags.2.retain(|keyword| !given.2.contains(keyword));
+                                }
+                                _ => *flags = given.clone(),
+                            }
+                        }
+                    }
+                    ("its STORE", reply)
+                }
+            };
+            for (number, flags) in fetched_flags(&reply) {
+                known[number - 1] = flags;
+            }
+            for (number, modseq) in fetched_modseqs(&reply) {
+                modseqs[number - 1] = modseq;
+            }
+            let rows = server
+                .mail
+                .messages(server.account.id, mailbox)
+                .await
+                .unwrap();
+            for (index, row) in rows.iter().enumerate() {
+                let stored = (
+                    row.sys_flags,
+                    row.deleted,
+                    row.keywords.iter().cloned().collect(),
+                );
+                assert_eq!(
+                    known[index],
+                    stored,
+                    "seed {seed}, step {step}, message {}, after {ran}: {reply}",
+                    index + 1
+                );
+                if enable.is_some() {
+                    assert_eq!(
+                        modseqs[index],
+                        row.modseq,
+                        "seed {seed}, step {step}, MODSEQ of message {}, after {ran}: {reply}",
+                        index + 1
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1291,6 +3229,177 @@ async fn fetch_and_store_hold_expunges_back_but_uid_forms_do_not() {
     other.run("EXPUNGE").await;
     let reply = client.run("UID FETCH 1:* (FLAGS)").await;
     assert!(reply.contains("* 1 EXPUNGE"), "UID FETCH may: {reply}");
+}
+
+/// The HIGHESTMODSEQ a client keeps after a tagged reply, worked out as
+/// RFC 7162 6 tells it to: a HIGHESTMODSEQ response code if one came, even
+/// below MODSEQs it has seen, or else the highest MODSEQ of the FETCH
+/// responses since the last tagged reply, if above what it had.
+fn checkpoint_after(known: i64, reply: &str) -> i64 {
+    let mut code = None;
+    let mut highest = known;
+    for line in reply.lines() {
+        if line.contains("[HIGHESTMODSEQ ") {
+            code = Some(number_after(line, "[HIGHESTMODSEQ "));
+        } else if line.starts_with("* ") && line.contains(" FETCH (") && line.contains("MODSEQ (") {
+            highest = highest.max(number_after(line, "MODSEQ ("));
+        }
+    }
+    code.unwrap_or(highest)
+}
+
+/// RFC 7162 3.2 and 6: while a FETCH or STORE by sequence number holds
+/// back a removal (RFC 9051 7.4.1), the MODSEQ of a FETCH in its answer may
+/// pass the removal, so the answer must carry a HIGHESTMODSEQ below it. A
+/// client that keeps the checkpoint RFC 7162 6 gives it, is cut off, and
+/// resynchronizes from it must still hear of the removal.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_checkpoint_taken_while_a_removal_is_held_back_still_reports_it() {
+    let server = start(true).await;
+    let mut client = Client::login(server.addr).await;
+    client.run("ENABLE QRESYNC").await;
+    let mut other = Client::login(server.addr).await;
+    let mailbox = inbox(&server).await;
+    let commands = [
+        "STORE {} +FLAGS.SILENT (\\Seen)",
+        "STORE {} +FLAGS (\\Seen)",
+        "FETCH {} (FLAGS)",
+    ];
+    for (round, command) in commands.into_iter().enumerate() {
+        // Each round adds two messages; only the second of each stays.
+        deliver_n(&server, 2).await;
+        let (number, gone, kept) = (round + 2, 2 * round + 1, 2 * round + 2);
+        let reply = client.run("SELECT INBOX").await;
+        let uidvalidity = number_after(&reply, "[UIDVALIDITY ");
+        let known = number_after(&reply, "[HIGHESTMODSEQ ");
+        other.run("SELECT INBOX").await;
+        other
+            .run(&format!("UID STORE {gone} +FLAGS.SILENT (\\Deleted)"))
+            .await;
+        other.run(&format!("UID EXPUNGE {gone}")).await;
+        other
+            .run(&format!("UID STORE {kept} +FLAGS.SILENT (\\Flagged)"))
+            .await;
+
+        let reply = client
+            .run(&command.replace("{}", &number.to_string()))
+            .await;
+        // The other session's change comes with a MODSEQ above the removal.
+        assert!(
+            reply.contains("FLAGS (\\Flagged") && reply.contains("MODSEQ ("),
+            "round {round}: {reply}"
+        );
+        assert!(!reply.contains("VANISHED"), "round {round}: {reply}");
+        let checkpoint = checkpoint_after(known, &reply);
+        // Just below the removal: lower would only cost a longer resync.
+        let left = server
+            .mail
+            .first_removal(server.account.id, mailbox, vec![gone as u32])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(checkpoint, left - 1, "round {round}: {reply}");
+
+        // Cut off here, the client resynchronizes from its checkpoint.
+        let mut again = Client::login(server.addr).await;
+        again.run("ENABLE QRESYNC").await;
+        let reply = again
+            .run(&format!(
+                "SELECT INBOX (QRESYNC ({uidvalidity} {checkpoint} {gone}:{kept}))"
+            ))
+            .await;
+        assert!(
+            reply.contains(&format!("* VANISHED (EARLIER) {gone}\r\n")),
+            "round {round}, from {checkpoint}: {reply}"
+        );
+        again.run("LOGOUT").await;
+
+        // Still connected, it hears of the removal at the next command.
+        let reply = client.run("NOOP").await;
+        assert!(
+            reply.contains(&format!("* VANISHED {gone}\r\n")),
+            "round {round}: {reply}"
+        );
+    }
+}
+
+/// The HIGHESTMODSEQ in EXPUNGE's tagged OK must not cover a removal that
+/// another session makes while the EXPUNGE reports what left (RFC 7162
+/// 3.2): a client resynchronizing from it would never hear of that removal.
+/// Removals by another session race many EXPUNGEs; after each, every
+/// message that left at or below the value given must have been reported.
+#[tokio::test(flavor = "multi_thread")]
+async fn expunge_never_gives_a_highestmodseq_past_an_unreported_removal() {
+    const ROUNDS: usize = 40;
+    let server = start(true).await;
+    // The client's messages are the first ROUNDS; the rest are destroyed
+    // meanwhile, as JMAP does, while the client expunges its own.
+    deliver_n(&server, 4 * ROUNDS).await;
+    let mailbox = inbox(&server).await;
+    let mut client = Client::login(server.addr).await;
+    client.run("ENABLE QRESYNC").await;
+    client.run("SELECT INBOX").await;
+    let rows = server
+        .mail
+        .messages(server.account.id, mailbox)
+        .await
+        .unwrap();
+    let account = server.account.id;
+    // Several racers, so that removals follow each other closely.
+    let racers: Vec<_> = rows[ROUNDS..]
+        .chunks(ROUNDS)
+        .map(|chunk| {
+            let theirs: Vec<rp_core::EmailId> = chunk.iter().map(|row| row.email_id).collect();
+            let store = server.store.clone();
+            tokio::spawn(async move {
+                for email in theirs {
+                    store.destroy_emails(account, vec![email]).await.unwrap();
+                }
+            })
+        })
+        .collect();
+
+    let mut told = BTreeSet::new();
+    for uid in 1..=ROUNDS {
+        // UID STORE reports removals too.
+        let stored = client
+            .run(&format!("UID STORE {uid} +FLAGS.SILENT (\\Deleted)"))
+            .await;
+        let reply = client.run(&format!("UID EXPUNGE {uid}")).await;
+        for line in stored.lines().chain(reply.lines()) {
+            if let Some(set) = line.strip_prefix("* VANISHED ") {
+                for range in set.split(',') {
+                    let (low, high) = range.split_once(':').unwrap_or((range, range));
+                    let (low, high): (u32, u32) = (low.parse().unwrap(), high.parse().unwrap());
+                    told.extend(low..=high);
+                }
+            }
+        }
+        let highest = number_after(&reply, "OK [HIGHESTMODSEQ ");
+        let all = server
+            .mail
+            .vanished(account, mailbox, 0)
+            .await
+            .unwrap()
+            .unwrap();
+        let after: BTreeSet<u32> = server
+            .mail
+            .vanished(account, mailbox, highest)
+            .await
+            .unwrap()
+            .unwrap()
+            .into_iter()
+            .collect();
+        for gone in all.into_iter().filter(|uid| !after.contains(uid)) {
+            assert!(
+                told.contains(&gone),
+                "UID {gone} left at or below {highest} but was never reported: {reply}"
+            );
+        }
+    }
+    for racer in racers {
+        racer.await.unwrap();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1487,6 +3596,155 @@ async fn renaming_inbox_moves_its_messages_and_keeps_it() {
     assert!(reply.contains("(MESSAGES 1)"), "{reply}");
 }
 
+/// A mailbox name as an IMAP4rev1 client sends it: modified UTF-7, quoted.
+fn quoted(name: &str) -> String {
+    format!("\"{}\"", rp_imap_wire::mutf7::encode(name))
+}
+
+async fn mailbox_names(server: &Server) -> Vec<String> {
+    let mut names: Vec<String> = server
+        .mail
+        .mailboxes(server.account.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|m| m.name)
+        .collect();
+    names.sort();
+    names
+}
+
+/// RFC 9051 5.1: the server prohibits creating names that are not
+/// Net-Unicode (RFC 5198). They get the code of any invalid name, and
+/// nothing is made, parents included.
+#[tokio::test(flavor = "multi_thread")]
+async fn names_that_are_not_net_unicode_are_refused() {
+    let server = start(true).await;
+    let mut client = Client::login(server.addr).await;
+    assert!(client.run("CREATE Old").await.contains("OK CREATE"));
+    let before = mailbox_names(&server).await;
+    for name in [
+        // "é" as "e" and a combining acute accent (NFD), alone, under a new
+        // parent and as one.
+        "Cafe\u{301}",
+        "New/Cafe\u{301}",
+        "Cafe\u{301}/New",
+        // C0, DEL, C1 and a byte order mark in front.
+        "x\u{1}",
+        "x\u{7f}",
+        "x\u{85}",
+        "\u{feff}x",
+        // The line and paragraph separators, a code point not assigned
+        // yet and a noncharacter.
+        "x\u{2028}",
+        "x\u{2029}",
+        "u\u{378}",
+        "x\u{ffff}",
+    ] {
+        for command in ["CREATE", "RENAME Old", "RENAME INBOX"] {
+            let reply = client.run(&format!("{command} {}", quoted(name))).await;
+            assert!(
+                reply.contains(" NO [CANNOT] "),
+                "{command} {name:?}: {reply}"
+            );
+        }
+        // Raw UTF-8 in a literal, which some clients send, meets the same
+        // rule.
+        let reply = client.run_literal("CREATE", name).await;
+        assert!(reply.contains(" NO [CANNOT] "), "literal {name:?}: {reply}");
+    }
+    let reply = client.run("CREATE a//b").await;
+    assert!(reply.contains(" NO [CANNOT] "), "{reply}");
+    assert_eq!(mailbox_names(&server).await, before);
+}
+
+/// Random names, some Net-Unicode and some not: CREATE takes exactly those
+/// in NFC without a line separator or an unassigned code point, LIST shows
+/// each as it was sent and SELECT opens it; the others are refused and
+/// never listed.
+#[tokio::test(flavor = "multi_thread")]
+async fn nfc_names_round_trip_and_others_are_refused() {
+    let server = start(true).await;
+    let mut client = Client::login(server.addr).await;
+    // Letters that compose with the marks after them, marks that reorder,
+    // Hangul letters and a syllable, the ohm sign (whose NFC is omega),
+    // CJK, an emoji outside the BMP, ASCII that modified UTF-7 escapes, a
+    // private-use character, and the refused line separator and unassigned
+    // U+0378.
+    let refused_chars = ['\u{2028}', '\u{378}'];
+    let pool: Vec<char> = "aeZ &-\u{e9}\u{f1}\u{c5}\u{301}\u{303}\u{327}\u{30a}\
+        \u{1112}\u{1161}\u{11ab}\u{d55c}\u{2126}\u{3a9}\u{65e5}\u{1f600}\u{e000}"
+        .chars()
+        .chain(refused_chars)
+        .collect();
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    let (mut taken, mut refused) = (0, 0);
+    for round in 0..60 {
+        // The round number keeps names apart; the pool has no digits.
+        let tail: String = (0..1 + next(6)).map(|_| pool[next(pool.len())]).collect();
+        let name = format!("r{round}{tail}");
+        let wire = quoted(&name);
+        let reply = client.run(&format!("CREATE {wire}")).await;
+        let listed = client.run(&format!("LIST \"\" {wire}")).await;
+        if unicode_normalization::is_nfc(&name) && !name.contains(refused_chars) {
+            taken += 1;
+            assert!(reply.contains("OK CREATE"), "{name:?}: {reply}");
+            let line = format!("* LIST (\\HasNoChildren) \"/\" {wire}\r\n");
+            assert!(listed.contains(&line), "{name:?}: {listed}");
+            let reply = client.run(&format!("SELECT {wire}")).await;
+            assert!(reply.contains(" OK [READ-WRITE] "), "{name:?}: {reply}");
+        } else {
+            refused += 1;
+            assert!(reply.contains(" NO [CANNOT] "), "{name:?}: {reply}");
+            assert!(!listed.contains("* LIST"), "{name:?}: {listed}");
+        }
+    }
+    assert!(
+        taken >= 10 && refused >= 10,
+        "{taken} taken, {refused} refused"
+    );
+}
+
+/// A name stored before the rule stays as it is and is found by that exact
+/// name, not by its NFC form. It gets no new mailboxes under it until it is
+/// renamed to its NFC form.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_stored_before_the_rule_can_be_renamed_to_nfc() {
+    let server = start(true).await;
+    // Straight into the store, as CREATE could make it before.
+    server
+        .store
+        .create_mailbox_path(server.account.id, vec!["Cafe\u{301}".into()], false)
+        .await
+        .unwrap();
+    let mut client = Client::login(server.addr).await;
+    let (nfd, nfc) = (quoted("Cafe\u{301}"), quoted("Caf\u{e9}"));
+    let reply = client.run("LIST \"\" \"Caf*\"").await;
+    assert!(reply.contains(&format!("\"/\" {nfd}\r\n")), "{reply}");
+    let reply = client.run(&format!("SELECT {nfd}")).await;
+    assert!(reply.contains(" OK [READ-WRITE] "), "{reply}");
+    let reply = client.run(&format!("SELECT {nfc}")).await;
+    assert!(reply.contains(" NO [NONEXISTENT] "), "{reply}");
+    let below = quoted("Cafe\u{301}/Sub");
+    let reply = client.run(&format!("CREATE {below}")).await;
+    assert!(reply.contains(" NO [CANNOT] "), "{reply}");
+
+    let reply = client.run(&format!("RENAME {nfd} {nfc}")).await;
+    assert!(reply.contains("OK RENAME"), "{reply}");
+    let reply = client.run("LIST \"\" \"Caf*\"").await;
+    assert!(reply.contains(&format!("\"/\" {nfc}\r\n")), "{reply}");
+    assert!(!reply.contains(&nfd), "{reply}");
+    let below = quoted("Caf\u{e9}/Sub");
+    let reply = client.run(&format!("CREATE {below}")).await;
+    assert!(reply.contains("OK CREATE"), "{reply}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn address_groups_show_in_envelope_and_search() {
     let server = start(true).await;
@@ -1528,6 +3786,544 @@ async fn address_groups_show_in_envelope_and_search() {
     }
 }
 
+/// The `* LIST` lines of a reply, in order.
+fn list_lines(reply: &str) -> Vec<&str> {
+    reply
+        .split("\r\n")
+        .filter(|line| line.starts_with("* LIST "))
+        .collect()
+}
+
+/// The 24 commands of an interoperability script run against the test
+/// server: every one completes, and no mailbox shows twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn list_answers_basic_and_extended_forms() {
+    let server = start(true).await;
+    let mut client = Client::login(server.addr).await;
+    let reply = client.run("CAPABILITY").await;
+    assert!(
+        reply.contains(" LIST-EXTENDED ") && reply.contains(" LIST-STATUS "),
+        "{reply}"
+    );
+    // A folder nobody subscribed to, next to the six standard ones.
+    client.run("CREATE imaptest").await;
+
+    let all = [
+        "* LIST (\\HasNoChildren) \"/\" \"INBOX\"",
+        "* LIST (\\HasNoChildren \\Archive) \"/\" \"Archive\"",
+        "* LIST (\\HasNoChildren \\Drafts) \"/\" \"Drafts\"",
+        "* LIST (\\HasNoChildren \\Junk) \"/\" \"Junk\"",
+        "* LIST (\\HasNoChildren \\Sent) \"/\" \"Sent\"",
+        "* LIST (\\HasNoChildren \\Trash) \"/\" \"Trash\"",
+        "* LIST (\\HasNoChildren) \"/\" \"imaptest\"",
+    ];
+    let subscribed: Vec<String> = all[..6]
+        .iter()
+        .map(|line| line.replacen(") \"/\"", " \\Subscribed) \"/\"", 1))
+        .collect();
+    let all_marked: Vec<String> = subscribed
+        .iter()
+        .cloned()
+        .chain([all[6].to_owned()])
+        .collect();
+    let special: Vec<&str> = all[1..6].to_vec();
+    let special_subscribed: Vec<&str> = subscribed[1..6].iter().map(String::as_str).collect();
+    let cases: Vec<(&str, Vec<&str>)> = vec![
+        ("LIST \"\" \"*\"", all.to_vec()),
+        ("LIST \"\" \"%\"", all.to_vec()),
+        ("LIST \"\" \"INBOX\"", vec![all[0]]),
+        ("LIST \"\" \"inbox\"", vec![all[0]]),
+        ("LIST \"\" \"imaptest\"", vec![all[6]]),
+        ("LIST \"\" \"nonexistent\"", vec![]),
+        ("LIST \"INBOX/\" \"*\"", vec![]),
+        ("LIST \"\" \"INBOX/*\"", vec![]),
+        ("LIST \"\" \"INBOX/%\"", vec![]),
+        ("LIST (SPECIAL-USE) \"\" \"*\"", special.clone()),
+        ("LIST \"\" \"*\" RETURN (SPECIAL-USE)", all.to_vec()),
+        ("LIST () \"\" \"*\"", all.to_vec()),
+        (
+            "LIST (SUBSCRIBED) \"\" \"*\"",
+            subscribed.iter().map(String::as_str).collect(),
+        ),
+        (
+            "LIST \"\" \"*\" RETURN (SUBSCRIBED)",
+            all_marked.iter().map(String::as_str).collect(),
+        ),
+        ("LIST \"\" \"*\" RETURN (CHILDREN)", all.to_vec()),
+        (
+            "LIST (SUBSCRIBED RECURSIVEMATCH) \"\" \"*\"",
+            subscribed.iter().map(String::as_str).collect(),
+        ),
+        ("LIST \"\" (\"INBOX\" \"*\")", all.to_vec()),
+        (
+            "LIST \"\" \"*\" RETURN (SUBSCRIBED CHILDREN SPECIAL-USE)",
+            all_marked.iter().map(String::as_str).collect(),
+        ),
+        (
+            "LIST (SUBSCRIBED SPECIAL-USE) \"\" \"*\"",
+            special_subscribed.clone(),
+        ),
+        (
+            "LIST (SPECIAL-USE) \"\" \"*\" RETURN (CHILDREN SUBSCRIBED)",
+            special_subscribed.clone(),
+        ),
+        // Extended: an empty pattern matches nothing, instead of asking
+        // for the delimiter.
+        ("LIST () \"\" \"\"", vec![]),
+    ];
+    for (command, expected) in cases {
+        let reply = client.run(command).await;
+        assert!(reply.contains(" OK LIST completed"), "{command}: {reply}");
+        assert_eq!(list_lines(&reply), expected, "{command}: {reply}");
+    }
+
+    let reply = client.run("LIST \"\" \"\"").await;
+    assert_eq!(list_lines(&reply), ["* LIST (\\Noselect) \"/\" \"\""]);
+    let reply = client.run("LSUB \"\" \"*\"").await;
+    assert_eq!(reply.matches("* LSUB ").count(), 6, "{reply}");
+    assert!(!reply.contains("imaptest"), "{reply}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn list_refuses_options_it_does_not_know() {
+    let server = start(true).await;
+    let mut client = Client::login(server.addr).await;
+    for command in [
+        "LIST (RECURSIVEMATCH) \"\" \"*\"",
+        "LIST (REMOTE RECURSIVEMATCH) \"\" \"*\"",
+        "LIST (X-UNKNOWN) \"\" \"*\"",
+        "LIST \"\" \"*\" RETURN (X-UNKNOWN)",
+        "LIST \"\" \"*\" RETURN (STATUS (X-UNKNOWN))",
+    ] {
+        let reply = client.run(command).await;
+        assert!(reply.contains(" BAD "), "{command}: {reply}");
+        assert!(list_lines(&reply).is_empty(), "{command}: {reply}");
+    }
+    // The session goes on.
+    let reply = client.run("NOOP").await;
+    assert!(reply.contains(" OK "), "{reply}");
+}
+
+/// RFC 5258 section 5, example 9, on this server's hierarchy, where a
+/// parent always exists.
+#[tokio::test(flavor = "multi_thread")]
+async fn list_recursivematch_reports_childinfo() {
+    let server = start(true).await;
+    let mut client = Client::login(server.addr).await;
+    for name in [
+        "foo2/bar1",
+        "foo2/bar2",
+        "baz2/bar2",
+        "baz2/bar22",
+        "baz2/bar222",
+        "eps2/mamba",
+        "qux2/bar2",
+    ] {
+        client.run(&format!("CREATE {name}")).await;
+    }
+    for name in [
+        "foo2/bar1",
+        "foo2/bar2",
+        "baz2/bar2",
+        "baz2/bar22",
+        "baz2/bar222",
+        "eps2",
+        "eps2/mamba",
+        "qux2/bar2",
+    ] {
+        let reply = client.run(&format!("SUBSCRIBE {name}")).await;
+        assert!(reply.contains(" OK "), "{reply}");
+    }
+    let reply = client
+        .run("LIST (RECURSIVEMATCH SUBSCRIBED) \"\" \"*2\"")
+        .await;
+    let mut lines = list_lines(&reply);
+    lines.sort_unstable();
+    let mut expected = vec![
+        // foo2/bar1 is subscribed and "*2" does not reach it.
+        "* LIST (\\HasChildren) \"/\" \"foo2\" (\"CHILDINFO\" (\"SUBSCRIBED\"))",
+        "* LIST (\\HasNoChildren \\Subscribed) \"/\" \"foo2/bar2\"",
+        "* LIST (\\HasNoChildren \\Subscribed) \"/\" \"baz2/bar2\"",
+        "* LIST (\\HasNoChildren \\Subscribed) \"/\" \"baz2/bar22\"",
+        "* LIST (\\HasNoChildren \\Subscribed) \"/\" \"baz2/bar222\"",
+        "* LIST (\\HasChildren \\Subscribed) \"/\" \"eps2\" (\"CHILDINFO\" (\"SUBSCRIBED\"))",
+        "* LIST (\\HasNoChildren \\Subscribed) \"/\" \"qux2/bar2\"",
+    ];
+    expected.sort_unstable();
+    // baz2 and qux2 are left out: every subscribed child is listed.
+    assert_eq!(lines, expected, "{reply}");
+
+    // A name that meets the selection carries CHILDINFO for any
+    // subscribed descendant, listed or not (RFC 5258 3.5, example 9 with
+    // "*"); one that does not is left out when they are all listed.
+    let reply = client
+        .run("LIST (RECURSIVEMATCH SUBSCRIBED) \"\" \"*\"")
+        .await;
+    let lines = list_lines(&reply);
+    assert!(
+        lines.contains(
+            &"* LIST (\\HasChildren \\Subscribed) \"/\" \"eps2\" (\"CHILDINFO\" (\"SUBSCRIBED\"))"
+        ),
+        "{reply}"
+    );
+    assert!(lines.contains(&"* LIST (\\HasNoChildren \\Subscribed) \"/\" \"eps2/mamba\""));
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.ends_with("\"foo2\" (\"CHILDINFO\" (\"SUBSCRIBED\"))"))
+    );
+    assert!(
+        !lines.iter().any(|line| line.contains("\"baz2\"")),
+        "{reply}"
+    );
+
+    // Without RECURSIVEMATCH, only what is subscribed, and no CHILDINFO.
+    let reply = client.run("LIST (SUBSCRIBED) \"\" \"%2\"").await;
+    assert_eq!(
+        list_lines(&reply),
+        ["* LIST (\\HasChildren \\Subscribed) \"/\" \"eps2\""],
+        "{reply}"
+    );
+}
+
+/// IMAP subscribes to names: deleting a mailbox keeps its name
+/// subscribed (RFC 9051 6.3.7), which LIST (SUBSCRIBED) shows as
+/// `\NonExistent` (RFC 5258 3).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deleted_mailbox_stays_subscribed_by_name() {
+    let server = start(true).await;
+    let mut client = Client::login(server.addr).await;
+    client.run("CREATE a/b").await;
+    client.run("SUBSCRIBE a/b").await;
+    let reply = client.run("DELETE a/b").await;
+    assert!(reply.contains(" OK "), "{reply}");
+    let reply = client.run("DELETE a").await;
+    assert!(reply.contains(" OK "), "{reply}");
+
+    let reply = client.run("LIST (SUBSCRIBED) \"\" \"a*\"").await;
+    assert_eq!(
+        list_lines(&reply),
+        ["* LIST (\\NonExistent \\HasNoChildren \\Subscribed) \"/\" \"a/b\""],
+        "{reply}"
+    );
+    // Neither "a" nor "a/b" exists: RECURSIVEMATCH names "a" for its
+    // subscribed child.
+    let reply = client
+        .run("LIST (SUBSCRIBED RECURSIVEMATCH) \"\" \"a\"")
+        .await;
+    assert_eq!(
+        list_lines(&reply),
+        ["* LIST (\\NonExistent \\HasNoChildren) \"/\" \"a\" (\"CHILDINFO\" (\"SUBSCRIBED\"))"],
+        "{reply}"
+    );
+    // A name that does not exist is not a mailbox to LIST without
+    // SUBSCRIBED, nor to RETURN (SUBSCRIBED).
+    for command in [
+        "LIST \"\" \"a*\"",
+        "LIST () \"\" \"a*\" RETURN (SUBSCRIBED)",
+    ] {
+        let reply = client.run(command).await;
+        assert!(list_lines(&reply).is_empty(), "{command}: {reply}");
+    }
+    let reply = client.run("LSUB \"\" \"a*\"").await;
+    assert!(reply.contains("* LSUB () \"/\" \"a/b\"\r\n"), "{reply}");
+    let reply = client.run("LSUB \"\" \"%\"").await;
+    assert!(
+        reply.contains("* LSUB (\\Noselect) \"/\" \"a\"\r\n"),
+        "{reply}"
+    );
+
+    // Made again, it is subscribed again.
+    client.run("CREATE a/b").await;
+    let reply = client.run("LIST \"\" \"a/b\" RETURN (SUBSCRIBED)").await;
+    assert_eq!(
+        list_lines(&reply),
+        ["* LIST (\\HasNoChildren \\Subscribed) \"/\" \"a/b\""],
+        "{reply}"
+    );
+
+    // A lost name can be unsubscribed; UNSUBSCRIBE of a name that is not
+    // subscribed is OK too (RFC 9051 6.3.8). SUBSCRIBE still wants a
+    // mailbox or a name that is subscribed already.
+    client.run("DELETE a/b").await;
+    let reply = client.run("SUBSCRIBE a/b").await;
+    assert!(reply.contains(" OK "), "{reply}");
+    let reply = client.run("UNSUBSCRIBE a/b").await;
+    assert!(reply.contains(" OK "), "{reply}");
+    let reply = client.run("UNSUBSCRIBE a/b").await;
+    assert!(reply.contains(" OK "), "{reply}");
+    let reply = client.run("UNSUBSCRIBE never/there").await;
+    assert!(reply.contains(" OK "), "{reply}");
+    let reply = client.run("SUBSCRIBE a/b").await;
+    assert!(reply.contains(" NO [NONEXISTENT]"), "{reply}");
+    let reply = client.run("LSUB \"\" \"a*\"").await;
+    assert!(!reply.contains("* LSUB"), "{reply}");
+}
+
+/// RFC 9051 6.3.6: RENAME does not change the subscription of the old
+/// name; this server also subscribes the new one, which 6.3.6 allows, so
+/// a client that does nothing about subscriptions keeps the folder.
+#[tokio::test(flavor = "multi_thread")]
+async fn rename_keeps_the_old_name_subscribed() {
+    let server = start(true).await;
+    let mut client = Client::login(server.addr).await;
+    client.run("CREATE X/kid").await;
+    client.run("SUBSCRIBE X").await;
+    client.run("SUBSCRIBE X/kid").await;
+    let reply = client.run("RENAME X Y").await;
+    assert!(reply.contains(" OK "), "{reply}");
+    let reply = client.run("LIST (SUBSCRIBED) \"\" \"*\"").await;
+    let mut lines: Vec<&str> = list_lines(&reply)
+        .into_iter()
+        .filter(|line| line.contains("\"X") || line.contains("\"Y"))
+        .collect();
+    lines.sort_unstable();
+    assert_eq!(
+        lines,
+        [
+            "* LIST (\\HasChildren \\Subscribed) \"/\" \"Y\"",
+            "* LIST (\\HasNoChildren \\Subscribed) \"/\" \"Y/kid\"",
+            "* LIST (\\NonExistent \\HasNoChildren \\Subscribed) \"/\" \"X\"",
+            "* LIST (\\NonExistent \\HasNoChildren \\Subscribed) \"/\" \"X/kid\"",
+        ],
+        "{reply}"
+    );
+    // The sequence RFC 9051 6.3.6 gives clients to keep things in step.
+    for command in ["SUBSCRIBE Y", "UNSUBSCRIBE X", "UNSUBSCRIBE X/kid"] {
+        let reply = client.run(command).await;
+        assert!(reply.contains(" OK "), "{command}: {reply}");
+    }
+    let reply = client.run("LSUB \"\" \"*\"").await;
+    assert!(!reply.contains("\"X"), "{reply}");
+    assert!(reply.contains("\"Y\""), "{reply}");
+}
+
+/// Two sessions: one deletes and makes a subscribed mailbox again and
+/// again, the other lists subscriptions. No answer may name it twice
+/// (RFC 5258 3.3) or call it both a mailbox and `\NonExistent`.
+#[tokio::test(flavor = "multi_thread")]
+async fn subscription_lists_never_show_a_name_twice() {
+    let server = start(true).await;
+    let mut lister = Client::login(server.addr).await;
+    // Subscribed from here on: as a mailbox, or as a name kept by DELETE
+    // until CREATE takes it back. Every answer must show it exactly once.
+    lister.run("CREATE zz").await;
+    lister.run("SUBSCRIBE zz").await;
+    let addr = server.addr;
+    let churn = tokio::spawn(async move {
+        let mut client = Client::login(addr).await;
+        for _ in 0..150 {
+            client.run("CREATE zz").await;
+            client.run("SUBSCRIBE zz").await;
+            client.run("DELETE zz").await;
+        }
+    });
+    let mut seen = 0;
+    while !churn.is_finished() {
+        for command in [
+            "LSUB \"\" \"z*\"",
+            "LIST (SUBSCRIBED) \"\" \"z*\"",
+            "LIST (SUBSCRIBED RECURSIVEMATCH) \"\" \"z*\" RETURN (CHILDREN)",
+        ] {
+            let reply = lister.run(command).await;
+            assert_eq!(reply.matches("\"zz\"").count(), 1, "{command}: {reply}");
+            seen += 1;
+        }
+    }
+    churn.await.unwrap();
+    assert!(seen > 0);
+}
+
+/// Runs `first` and `second` in two sessions at the same moment, `rounds`
+/// times, each round on fresh names given by `setup`, and hands each
+/// outcome to `check` with a third session to look at the result.
+async fn race(
+    server: &Server,
+    rounds: usize,
+    setup: impl Fn(usize) -> Vec<String>,
+    first: impl Fn(usize) -> String,
+    second: impl Fn(usize) -> String,
+    check: impl AsyncFn(usize, &str, &str, &mut Client),
+) {
+    let mut a = Client::login(server.addr).await;
+    let mut b = Client::login(server.addr).await;
+    let mut look = Client::login(server.addr).await;
+    for round in 0..rounds {
+        for command in setup(round) {
+            let reply = look.run(&command).await;
+            assert!(reply.contains(" OK "), "{command}: {reply}");
+        }
+        let (first, second) = (first(round), second(round));
+        let (one, two) = tokio::join!(a.run(&first), b.run(&second));
+        check(round, &one, &two, &mut look).await;
+    }
+}
+
+fn subscribed_names(lsub: &str) -> Vec<String> {
+    lsub.split("\r\n")
+        .filter(|line| line.starts_with("* LSUB"))
+        .filter_map(|line| line.rsplit_once(" \"/\" "))
+        .map(|(_, name)| name.trim_matches('"').to_owned())
+        .collect()
+}
+
+/// SUBSCRIBE and UNSUBSCRIBE go by name under the account's lock: racing
+/// a RENAME, the end state is one that running them in some order gives.
+#[tokio::test(flavor = "multi_thread")]
+async fn subscription_changes_and_renames_serialize() {
+    let server = start(true).await;
+    race(
+        &server,
+        40,
+        |r| vec![format!("CREATE uf{r}"), format!("SUBSCRIBE uf{r}")],
+        |r| format!("UNSUBSCRIBE uf{r}"),
+        |r| format!("RENAME uf{r} ug{r}"),
+        async |r, unsub, rename, look| {
+            assert!(unsub.contains(" OK "), "{unsub}");
+            assert!(rename.contains(" OK "), "{rename}");
+            let (f, g) = (format!("uf{r}"), format!("ug{r}"));
+            let names: Vec<String> = subscribed_names(&look.run("LSUB \"\" \"u*\"").await)
+                .into_iter()
+                .filter(|name| *name == f || *name == g)
+                .collect();
+            // UNSUBSCRIBE first: neither; RENAME first: g only.
+            assert!(
+                names.is_empty() || names == [g.clone()],
+                "round {r}: {names:?} (f={f})"
+            );
+        },
+    )
+    .await;
+    race(
+        &server,
+        40,
+        |r| vec![format!("CREATE sf{r}")],
+        |r| format!("SUBSCRIBE sf{r}"),
+        |r| format!("RENAME sf{r} sg{r}"),
+        async |r, sub, rename, look| {
+            assert!(rename.contains(" OK "), "{rename}");
+            let (f, g) = (format!("sf{r}"), format!("sg{r}"));
+            let mut names: Vec<String> = subscribed_names(&look.run("LSUB \"\" \"s*\"").await)
+                .into_iter()
+                .filter(|name| *name == f || *name == g)
+                .collect();
+            names.sort();
+            if sub.contains(" OK ") {
+                // SUBSCRIBE first: f stays subscribed and g gets it too.
+                assert_eq!(names, [format!("sf{r}"), format!("sg{r}")], "round {r}");
+            } else {
+                // RENAME first: no f to subscribe.
+                assert!(sub.contains(" NO [NONEXISTENT]"), "{sub}");
+                assert!(names.is_empty(), "round {r}: {names:?}");
+            }
+        },
+    )
+    .await;
+}
+
+/// DELETE goes by name under the account's lock: racing a RENAME, it
+/// deletes the mailbox under its old name or answers NO, and never
+/// deletes the mailbox under its new name.
+#[tokio::test(flavor = "multi_thread")]
+async fn delete_never_deletes_a_renamed_mailbox() {
+    let server = start(true).await;
+    race(
+        &server,
+        40,
+        |r| vec![format!("CREATE df{r}")],
+        |r| format!("DELETE df{r}"),
+        |r| format!("RENAME df{r} dg{r}"),
+        async |r, delete, rename, look| {
+            let listed = look.run("LIST \"\" \"d*\"").await;
+            let (f, g) = (format!("\"df{r}\""), format!("\"dg{r}\""));
+            assert!(!listed.contains(&f), "{listed}");
+            if delete.contains(" OK ") {
+                // DELETE first: nothing left, and RENAME found nothing.
+                assert!(rename.contains(" NO [NONEXISTENT]"), "{rename}");
+                assert!(!listed.contains(&g), "{listed}");
+            } else {
+                assert!(delete.contains(" NO [NONEXISTENT]"), "{delete}");
+                assert!(rename.contains(" OK "), "{rename}");
+                assert!(listed.contains(&g), "{listed}");
+            }
+        },
+    )
+    .await;
+    // UNSUBSCRIBE racing DELETE answers, whichever runs first.
+    race(
+        &server,
+        40,
+        |r| vec![format!("CREATE xf{r}"), format!("SUBSCRIBE xf{r}")],
+        |r| format!("UNSUBSCRIBE xf{r}"),
+        |r| format!("DELETE xf{r}"),
+        async |_, unsub, delete, _| {
+            assert!(unsub.contains(" OK "), "{unsub}");
+            assert!(delete.contains(" OK "), "{delete}");
+        },
+    )
+    .await;
+}
+
+/// RENAME to the name a mailbox has is a rename to a name that exists
+/// (RFC 9051 6.3.6).
+#[tokio::test(flavor = "multi_thread")]
+async fn rename_to_its_own_name_is_refused() {
+    let server = start(true).await;
+    let mut client = Client::login(server.addr).await;
+    client.run("CREATE same").await;
+    let reply = client.run("RENAME same same").await;
+    assert!(reply.contains(" NO [ALREADYEXISTS]"), "{reply}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn list_status_follows_each_selected_mailbox() {
+    let server = start(true).await;
+    deliver(&server, 2).await;
+    let mut client = Client::login(server.addr).await;
+    client.run("CREATE Work/Reports").await;
+    client.run("SUBSCRIBE Work/Reports").await;
+
+    let reply = client
+        .run("LIST \"\" \"%\" RETURN (STATUS (MESSAGES UNSEEN))")
+        .await;
+    assert!(
+        reply.contains(
+            "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n* STATUS \"INBOX\" (MESSAGES 2 UNSEEN 2)\r\n"
+        ),
+        "{reply}"
+    );
+    assert!(
+        reply.contains(
+            "* LIST (\\HasChildren) \"/\" \"Work\"\r\n* STATUS \"Work\" (MESSAGES 0 UNSEEN 0)\r\n"
+        ),
+        "{reply}"
+    );
+    assert_eq!(reply.matches("* STATUS ").count(), 7, "{reply}");
+
+    // RECENT comes with the rest, read at the same moment.
+    let reply = client
+        .run("LIST \"\" \"INBOX\" RETURN (STATUS (MESSAGES RECENT))")
+        .await;
+    assert!(
+        reply.contains("* STATUS \"INBOX\" (MESSAGES 2 RECENT 2)\r\n"),
+        "{reply}"
+    );
+
+    // Work is listed only for its subscribed child: no STATUS for it
+    // (RFC 5819 section 3).
+    let reply = client
+        .run("LIST (SUBSCRIBED RECURSIVEMATCH) \"\" \"W%\" RETURN (STATUS (MESSAGES))")
+        .await;
+    assert_eq!(
+        reply
+            .split("\r\n")
+            .filter(|line| line.starts_with('*'))
+            .collect::<Vec<_>>(),
+        ["* LIST (\\HasChildren) \"/\" \"Work\" (\"CHILDINFO\" (\"SUBSCRIBED\"))"],
+        "{reply}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn lsub_lists_unsubscribed_parents_that_a_percent_stops_at() {
     let server = start(true).await;
@@ -1563,4 +4359,630 @@ async fn lsub_lists_unsubscribed_parents_that_a_percent_stops_at() {
     client.run("UNSUBSCRIBE news/comp/mail").await;
     let reply = client.run("LSUB \"\" \"news/%\"").await;
     assert!(!reply.contains("news/comp"), "{reply}");
+}
+
+async fn start_rev2() -> Server {
+    start_with(true, |config| config.imap4rev2 = true).await
+}
+
+impl Client {
+    /// Logs in and enables IMAP4rev2.
+    async fn login_rev2(addr: SocketAddr) -> Self {
+        let mut client = Self::login(addr).await;
+        let reply = client.run("ENABLE IMAP4rev2").await;
+        assert!(reply.starts_with("* ENABLED IMAP4rev2\r\n"), "{reply}");
+        client
+    }
+}
+
+/// RFC 9051 4.3.1: a quoted string may carry UTF-8 whatever the mode, and
+/// with the switch off too. An IMAP4rev1 client still gets names in
+/// modified UTF-7.
+#[tokio::test(flavor = "multi_thread")]
+async fn imap4rev1_clients_may_send_utf8_names_and_get_modified_utf7() {
+    for rev2_announced in [false, true] {
+        let server = start_with(true, |config| config.imap4rev2 = rev2_announced).await;
+        let mut client = Client::login(server.addr).await;
+        let reply = client.run("CREATE \"Año/Mañana\"").await;
+        assert!(reply.contains("OK CREATE"), "{reply}");
+        let reply = client.run("SELECT \"Año\"").await;
+        assert!(reply.contains(" OK [READ-WRITE] "), "{reply}");
+        let reply = client.run("LIST \"\" \"Año*\"").await;
+        assert_eq!(
+            reply,
+            "* LIST (\\HasChildren) \"/\" \"A&APE-o\"\r\n\
+             * LIST (\\HasNoChildren) \"/\" \"A&APE-o/Ma&APE-ana\"\r\n\
+             t4 OK LIST completed\r\n"
+        );
+        let reply = client.run("STATUS \"Año/Mañana\" (MESSAGES)").await;
+        assert!(
+            reply.starts_with("* STATUS \"A&APE-o/Ma&APE-ana\" (MESSAGES 0)\r\n"),
+            "{reply}"
+        );
+    }
+}
+
+/// One mailbox, as each kind of client names it: modified UTF-7 for
+/// IMAP4rev1 (`&` is `&-`), UTF-8 as it is for IMAP4rev2 (`&` is itself),
+/// in every response that carries a name (LIST, LSUB, STATUS, LIST-STATUS
+/// and SELECT's LIST).
+#[tokio::test(flavor = "multi_thread")]
+async fn one_mailbox_is_modified_utf7_to_imap4rev1_and_utf8_to_imap4rev2() {
+    let server = start_rev2().await;
+    let mut rev1 = Client::login(server.addr).await;
+    let mut rev2 = Client::login_rev2(server.addr).await;
+
+    // The same bytes name two mailboxes, one per mode.
+    let reply = rev1.run("CREATE \"A&APE-o\"").await;
+    assert!(reply.contains("OK CREATE"), "{reply}");
+    let reply = rev2.run("CREATE \"A&APE-o\"").await;
+    assert!(reply.contains("OK CREATE"), "{reply}");
+    let mut names = mailbox_names(&server).await;
+    names.retain(|name| name.ends_with('o'));
+    assert_eq!(names, ["A&APE-o", "Año"]);
+    let reply = rev2.run("SUBSCRIBE \"Año\"").await;
+    assert!(reply.contains("OK SUBSCRIBE"), "{reply}");
+
+    // In the order they were made: "Año", then "A&APE-o".
+    let reply = rev1.run("LIST \"\" *o").await;
+    assert_eq!(
+        reply,
+        "* LIST (\\HasNoChildren) \"/\" \"A&APE-o\"\r\n\
+         * LIST (\\HasNoChildren) \"/\" \"A&-APE-o\"\r\n\
+         t3 OK LIST completed\r\n"
+    );
+    let reply = rev2.run("LIST \"\" *o").await;
+    assert_eq!(
+        reply,
+        "* LIST (\\HasNoChildren) \"/\" \"Año\"\r\n\
+         * LIST (\\HasNoChildren) \"/\" \"A&APE-o\"\r\n\
+         t5 OK LIST completed\r\n"
+    );
+    let reply = rev1.run("LSUB \"\" *o").await;
+    assert!(
+        reply.starts_with("* LSUB (\\HasNoChildren) \"/\" \"A&APE-o\"\r\n"),
+        "{reply}"
+    );
+    let reply = rev2.run("LSUB \"\" *o").await;
+    assert!(
+        reply.starts_with("* LSUB (\\HasNoChildren) \"/\" \"Año\"\r\n"),
+        "{reply}"
+    );
+
+    let reply = rev1.run("STATUS \"A&APE-o\" (MESSAGES)").await;
+    assert!(
+        reply.starts_with("* STATUS \"A&APE-o\" (MESSAGES 0)\r\n"),
+        "{reply}"
+    );
+    let reply = rev2.run("STATUS \"Año\" (MESSAGES)").await;
+    assert!(
+        reply.starts_with("* STATUS \"Año\" (MESSAGES 0)\r\n"),
+        "{reply}"
+    );
+    let reply = rev2.run("STATUS \"A&APE-o\" (MESSAGES)").await;
+    assert!(
+        reply.starts_with("* STATUS \"A&APE-o\" (MESSAGES 0)\r\n"),
+        "{reply}"
+    );
+
+    let reply = rev1
+        .run("LIST (SUBSCRIBED) \"\" *o RETURN (STATUS (MESSAGES))")
+        .await;
+    assert_eq!(
+        reply,
+        "* LIST (\\HasNoChildren \\Subscribed) \"/\" \"A&APE-o\"\r\n\
+         * STATUS \"A&APE-o\" (MESSAGES 0)\r\n\
+         t6 OK LIST completed\r\n"
+    );
+    let reply = rev2
+        .run("LIST (SUBSCRIBED) \"\" (*o) RETURN (STATUS (MESSAGES))")
+        .await;
+    assert_eq!(
+        reply,
+        "* LIST (\\HasNoChildren \\Subscribed) \"/\" \"Año\"\r\n\
+         * STATUS \"Año\" (MESSAGES 0)\r\n\
+         t9 OK LIST completed\r\n"
+    );
+
+    let reply = rev2.run("SELECT \"Año\"").await;
+    assert!(
+        reply.contains("* LIST (\\HasNoChildren \\Subscribed) \"/\" \"Año\"\r\n"),
+        "{reply}"
+    );
+    let reply = rev2.run("EXAMINE \"A&APE-o\"").await;
+    assert!(
+        reply.contains("* LIST (\\HasNoChildren) \"/\" \"A&APE-o\"\r\n"),
+        "{reply}"
+    );
+}
+
+/// LSUB in both modes: a subscribed mailbox, a subscription whose mailbox
+/// is gone, and, for `%`, the unsubscribed parent that stands in for them,
+/// each named as the client's mode names it.
+#[tokio::test(flavor = "multi_thread")]
+async fn lsub_names_follow_the_session_mode() {
+    let server = start_rev2().await;
+    let mut rev1 = Client::login(server.addr).await;
+    let mut rev2 = Client::login_rev2(server.addr).await;
+    for command in [
+        "CREATE \"Año/Mañana\"",
+        "CREATE \"Año/x\"",
+        "SUBSCRIBE \"Año/Mañana\"",
+        "SUBSCRIBE \"Año/x\"",
+        "DELETE \"Año/x\"",
+    ] {
+        let reply = rev2.run(command).await;
+        assert!(reply.contains(" OK "), "{command}: {reply}");
+    }
+    let lsub_lines = |reply: &str| -> Vec<String> {
+        reply
+            .split("\r\n")
+            .filter(|line| {
+                line.starts_with("* LSUB ") && (line.contains("A&") || line.contains("Añ"))
+            })
+            .map(str::to_owned)
+            .collect()
+    };
+    for (client, utf8) in [(&mut rev1, false), (&mut rev2, true)] {
+        let name = |name: &str| {
+            let mut out = Vec::new();
+            encode::mailbox(&mut out, name, utf8);
+            String::from_utf8(out).unwrap()
+        };
+        let pattern = name("Año*");
+        let reply = client.run(&format!("LSUB \"\" {pattern}")).await;
+        assert_eq!(
+            lsub_lines(&reply),
+            [
+                format!("* LSUB (\\HasNoChildren) \"/\" {}", name("Año/Mañana")),
+                format!("* LSUB () \"/\" {}", name("Año/x")),
+            ],
+            "utf8 {utf8}: {reply}"
+        );
+        let reply = client.run("LSUB \"\" %").await;
+        assert_eq!(
+            lsub_lines(&reply),
+            [format!("* LSUB (\\Noselect) \"/\" {}", name("Año"))],
+            "utf8 {utf8}: {reply}"
+        );
+    }
+}
+
+/// The session reads names in the new mode from the command after `ENABLE
+/// IMAP4rev2`, also when the client sent it before the ENABLE's answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_pipelined_after_enable_reads_utf8_names() {
+    let server = start_rev2().await;
+    let mut client = Client::login(server.addr).await;
+    client
+        .io
+        .get_mut()
+        .write_all(
+            b"a CREATE A&APE-o\r\nb ENABLE IMAP4rev2\r\nc CREATE A&APE-o\r\nd LIST \"\" *o\r\n",
+        )
+        .await
+        .unwrap();
+    let reply = client.expect("d OK", Duration::from_secs(5)).await;
+    assert!(
+        reply.ends_with(
+            "* LIST (\\HasNoChildren) \"/\" \"Año\"\r\n\
+             * LIST (\\HasNoChildren) \"/\" \"A&APE-o\"\r\n\
+             d OK LIST completed\r\n"
+        ),
+        "{reply}"
+    );
+}
+
+/// Random Net-Unicode names created by an IMAP4rev2 client: it lists and
+/// selects each by its UTF-8, and an IMAP4rev1 client by its modified
+/// UTF-7.
+#[tokio::test(flavor = "multi_thread")]
+async fn random_names_round_trip_between_both_modes() {
+    let server = start_rev2().await;
+    let mut rev1 = Client::login(server.addr).await;
+    let mut rev2 = Client::login_rev2(server.addr).await;
+    // ASCII that modified UTF-7 escapes or that needs quoting, Latin with
+    // its precomposed letters, CJK, Hangul, an emoji outside the BMP and a
+    // private-use character.
+    let pool: Vec<char> = "aZ &-+,~%\\\"\u{e9}\u{f1}\u{c5}\u{3a9}\u{65e5}\u{d55c}\u{1f600}\u{e000}"
+        .chars()
+        .collect();
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut below = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    // Quoted as each mode writes it.
+    let wire = |name: &str, utf8: bool| {
+        let mut out = Vec::new();
+        encode::mailbox(&mut out, name, utf8);
+        String::from_utf8(out).unwrap()
+    };
+    for round in 0..40 {
+        let tail: String = (0..1 + below(6)).map(|_| pool[below(pool.len())]).collect();
+        // `%` is a wildcard; the round number keeps names apart.
+        let name = format!("r{round}{tail}");
+        let (wire2, wire1) = (wire(&name, true), wire(&name, false));
+        let reply = rev2.run(&format!("CREATE {wire2}")).await;
+        assert!(reply.contains("OK CREATE"), "{name:?}: {reply}");
+        assert!(
+            mailbox_names(&server).await.contains(&name),
+            "{name:?} stored as sent"
+        );
+        for (client, wire) in [(&mut rev2, &wire2), (&mut rev1, &wire1)] {
+            let listed = client.run(&format!("LIST \"\" {wire}")).await;
+            let line = format!("* LIST (\\HasNoChildren) \"/\" {wire}\r\n");
+            assert!(listed.starts_with(&line), "{name:?}: {listed}");
+            let reply = client.run(&format!("STATUS {wire} (MESSAGES)")).await;
+            assert!(
+                reply.starts_with(&format!("* STATUS {wire} (MESSAGES 0)\r\n")),
+                "{name:?}: {reply}"
+            );
+        }
+        let reply = rev2.run(&format!("SELECT {wire2}")).await;
+        assert!(
+            reply.contains(&format!("* LIST (\\HasNoChildren) \"/\" {wire2}\r\n")),
+            "{name:?}: {reply}"
+        );
+        assert!(reply.contains(" OK [READ-WRITE] "), "{name:?}: {reply}");
+        let reply = rev1.run(&format!("SELECT {wire1}")).await;
+        assert!(reply.contains(" OK [READ-WRITE] "), "{name:?}: {reply}");
+    }
+}
+
+/// The SELECT of an IMAP4rev1 client, whole: unchanged by IMAP4rev2,
+/// whether the server announces it or not.
+#[tokio::test(flavor = "multi_thread")]
+async fn imap4rev1_select_keeps_recent_and_unseen() {
+    for rev2_announced in [false, true] {
+        let server = start_with(true, |config| config.imap4rev2 = rev2_announced).await;
+        let mut client = Client::login(server.addr).await;
+        // The first message seen and the second not: `[UNSEEN 2]`.
+        let reply = client
+            .run_literal("APPEND INBOX (\\Seen)", "Subject: x\r\n\r\ny")
+            .await;
+        assert!(reply.contains("OK [APPENDUID"), "{reply}");
+        deliver(&server, 1).await;
+        let validity = uidvalidity(&server, "INBOX").await;
+        let reply = client.run("SELECT INBOX").await;
+        let highest = number_after(&reply, "[HIGHESTMODSEQ ");
+        assert_eq!(
+            reply,
+            format!(
+                "* FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft)\r\n\
+                 * OK [PERMANENTFLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft \\*)] stored\r\n\
+                 * 2 EXISTS\r\n\
+                 * 2 RECENT\r\n\
+                 * OK [UNSEEN 2] first unseen\r\n\
+                 * OK [UIDVALIDITY {validity}] stable\r\n\
+                 * OK [UIDNEXT 3] next\r\n\
+                 * OK [HIGHESTMODSEQ {highest}] highest\r\n\
+                 t3 OK [READ-WRITE] SELECT completed\r\n"
+            )
+        );
+        let reply = client.run("FETCH 1:2 FLAGS").await;
+        assert_eq!(
+            reply,
+            "* 1 FETCH (FLAGS (\\Seen \\Recent))\r\n\
+             * 2 FETCH (FLAGS (\\Recent))\r\n\
+             t4 OK FETCH completed\r\n"
+        );
+        deliver(&server, 1).await;
+        let reply = client.run("NOOP").await;
+        assert_eq!(
+            reply,
+            "* 3 EXISTS\r\n* 3 RECENT\r\nt5 OK done completed\r\n"
+        );
+    }
+}
+
+/// RFC 9051 6.3.2 and Appendix E (10 to 12): an IMAP4rev2 SELECT or
+/// EXAMINE sends the mailbox's LIST, and no RECENT or `[UNSEEN]`; nor does
+/// anything later carry RECENT or `\Recent`.
+#[tokio::test(flavor = "multi_thread")]
+async fn imap4rev2_select_lists_the_mailbox_without_recent_or_unseen() {
+    let server = start_rev2().await;
+    deliver(&server, 2).await;
+    let mut client = Client::login_rev2(server.addr).await;
+    client.run("CREATE INBOX/sub").await;
+    let validity = uidvalidity(&server, "INBOX").await;
+    let reply = client.run("SELECT INBOX").await;
+    let highest = number_after(&reply, "[HIGHESTMODSEQ ");
+    assert_eq!(
+        reply,
+        format!(
+            "* FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft)\r\n\
+             * OK [PERMANENTFLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft \\*)] stored\r\n\
+             * 2 EXISTS\r\n\
+             * LIST (\\HasChildren \\Subscribed) \"/\" \"INBOX\"\r\n\
+             * OK [UIDVALIDITY {validity}] stable\r\n\
+             * OK [UIDNEXT 3] next\r\n\
+             * OK [HIGHESTMODSEQ {highest}] highest\r\n\
+             t4 OK [READ-WRITE] SELECT completed\r\n"
+        )
+    );
+    let reply = client.run("FETCH 1:2 FLAGS").await;
+    assert_eq!(
+        reply,
+        "* 1 FETCH (FLAGS ())\r\n* 2 FETCH (FLAGS ())\r\nt5 OK FETCH completed\r\n"
+    );
+    deliver(&server, 1).await;
+    let reply = client.run("NOOP").await;
+    assert_eq!(reply, "* 3 EXISTS\r\nt6 OK done completed\r\n");
+    let reply = client.run("SEARCH RECENT").await;
+    assert_eq!(reply, "* SEARCH\r\nt7 OK SEARCH completed\r\n");
+    // A mailbox with a parent: its full name.
+    let reply = client.run("EXAMINE INBOX/sub").await;
+    assert!(
+        reply.contains("* LIST (\\HasNoChildren) \"/\" \"INBOX/sub\"\r\n"),
+        "{reply}"
+    );
+
+    // EXAMINE of a special-use mailbox; the old one is closed first.
+    let validity = uidvalidity(&server, "Sent").await;
+    let reply = client.run("EXAMINE Sent").await;
+    let highest = number_after(&reply, "[HIGHESTMODSEQ ");
+    let subscribed = if server
+        .mail
+        .mailbox(server.account.id, "Sent")
+        .await
+        .unwrap()
+        .unwrap()
+        .subscribed
+    {
+        " \\Subscribed"
+    } else {
+        ""
+    };
+    assert_eq!(
+        reply,
+        format!(
+            "* OK [CLOSED] previous mailbox closed\r\n\
+             * FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft)\r\n\
+             * OK [PERMANENTFLAGS ()] read-only\r\n\
+             * 0 EXISTS\r\n\
+             * LIST (\\HasNoChildren \\Sent{subscribed}) \"/\" \"Sent\"\r\n\
+             * OK [UIDVALIDITY {validity}] stable\r\n\
+             * OK [UIDNEXT 1] next\r\n\
+             * OK [HIGHESTMODSEQ {highest}] highest\r\n\
+             t9 OK [READ-ONLY] SELECT completed\r\n"
+        )
+    );
+}
+
+/// IMAP4rev2 sessions claim no `\Recent` (RFC 9051 Appendix E 12): mail
+/// they see first stays recent for the next IMAP4rev1 session, and a
+/// session that enables IMAP4rev2 while it has a mailbox selected stops
+/// showing what it had as recent.
+#[tokio::test(flavor = "multi_thread")]
+async fn imap4rev2_sessions_leave_recent_to_imap4rev1_sessions() {
+    let server = start_rev2().await;
+    deliver(&server, 2).await;
+    let mut rev2 = Client::login_rev2(server.addr).await;
+    let reply = rev2.run("SELECT INBOX").await;
+    assert!(!reply.contains("RECENT"), "{reply}");
+
+    let mut first = Client::login(server.addr).await;
+    let reply = first.run("SELECT INBOX").await;
+    assert!(reply.contains("* 2 EXISTS\r\n* 2 RECENT\r\n"), "{reply}");
+
+    deliver(&server, 1).await;
+    assert_eq!(
+        rev2.run("NOOP").await,
+        "* 3 EXISTS\r\nt4 OK done completed\r\n"
+    );
+    assert_eq!(
+        first.run("NOOP").await,
+        "* 3 EXISTS\r\n* 3 RECENT\r\nt3 OK done completed\r\n"
+    );
+
+    deliver(&server, 1).await;
+    let mut second = Client::login(server.addr).await;
+    let reply = second.run("SELECT INBOX").await;
+    assert!(reply.contains("* 4 EXISTS\r\n* 1 RECENT\r\n"), "{reply}");
+    assert_eq!(
+        first.run("NOOP").await,
+        "* 4 EXISTS\r\n* 3 RECENT\r\nt4 OK done completed\r\n"
+    );
+
+    // `first` turns IMAP4rev2 on: its three recent messages are no longer
+    // shown as such, and it claims nothing more.
+    let reply = first.run("ENABLE IMAP4rev2").await;
+    assert!(reply.starts_with("* ENABLED IMAP4rev2\r\n"), "{reply}");
+    let reply = first.run("FETCH 1:4 FLAGS").await;
+    assert!(!reply.contains("Recent"), "{reply}");
+    assert_eq!(
+        first.run("SEARCH RECENT").await,
+        "* SEARCH\r\nt7 OK SEARCH completed\r\n"
+    );
+    deliver(&server, 1).await;
+    assert_eq!(
+        first.run("NOOP").await,
+        "* 5 EXISTS\r\nt8 OK done completed\r\n"
+    );
+    assert_eq!(
+        second.run("NOOP").await,
+        "* 5 EXISTS\r\n* 2 RECENT\r\nt3 OK done completed\r\n"
+    );
+    let reply = rev2.run("STATUS INBOX (RECENT)").await;
+    assert!(reply.contains("(RECENT 0)"), "{reply}");
+}
+
+/// A seeded random mix of IMAP4rev1 and IMAP4rev2 sessions selecting,
+/// examining, polling and enabling IMAP4rev2, while mail arrives. A model
+/// of the mailbox's recent mark says what each session must be shown: an
+/// IMAP4rev1 session that reads the mailbox read-write claims what is past
+/// the mark, one that examines it only looks, and an IMAP4rev2 session
+/// neither claims nor shows anything. Each session's RECENT counts,
+/// `\Recent` flags and `[UNSEEN]` codes, and STATUS RECENT from a session
+/// with nothing selected, must match the model at every step.
+#[tokio::test(flavor = "multi_thread")]
+async fn random_imap4rev1_and_imap4rev2_sessions_agree_on_recent() {
+    struct Session {
+        client: Client,
+        rev2: bool,
+        /// `Some(read_only)` once a mailbox is selected.
+        selected: Option<bool>,
+        /// Messages in the session's view: UIDs 1 to `view`.
+        view: u32,
+        recent: BTreeSet<u32>,
+    }
+    /// What a session that reads the mailbox again, with `count`
+    /// messages, must say: the model updated, and the untagged lines.
+    fn catch_up(s: &mut Session, count: u32, mark: &mut u32) -> String {
+        let mut expected = String::new();
+        if count > s.view {
+            if !s.rev2 {
+                s.recent.extend((*mark).max(s.view + 1)..=count);
+                if s.selected == Some(false) {
+                    *mark = count + 1;
+                }
+            }
+            s.view = count;
+            expected.push_str(&format!("* {count} EXISTS\r\n"));
+            if !s.rev2 {
+                expected.push_str(&format!("* {} RECENT\r\n", s.recent.len()));
+            }
+        }
+        expected
+    }
+    let untagged = |reply: &str| reply[..reply.rfind("\r\nt").map_or(0, |at| at + 2)].to_owned();
+    // Steps where an IMAP4rev2 session read mail that no session had
+    // claimed, and where an IMAP4rev1 session claimed some.
+    let (mut rev2_read_unclaimed, mut rev1_claimed, mut enabled) = (0, 0, 0);
+    for seed in [1u64, 2, 3] {
+        let server = start_rev2().await;
+        let mut sessions = Vec::new();
+        for rev2 in [false, false, true, true] {
+            let client = if rev2 {
+                Client::login_rev2(server.addr).await
+            } else {
+                Client::login(server.addr).await
+            };
+            sessions.push(Session {
+                client,
+                rev2,
+                selected: None,
+                view: 0,
+                recent: BTreeSet::new(),
+            });
+        }
+        let mut observer = Client::login(server.addr).await;
+        // Messages delivered (UIDs 1 to `count`; none is expunged) and the
+        // lowest UID no IMAP4rev1 session has claimed.
+        let (mut count, mut mark) = (0u32, 1u32);
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut below = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        for step in 0..60 {
+            let at = format!("seed {seed} step {step}");
+            let i = below(sessions.len() as u64) as usize;
+            let s = &mut sessions[i];
+            let claimable = mark <= count;
+            match below(7) {
+                0 | 1 => {
+                    deliver(&server, 1).await;
+                    count += 1;
+                }
+                2 | 3 => {
+                    let read_only = below(3) == 0;
+                    let command = if read_only { "EXAMINE" } else { "SELECT" };
+                    let reply = s.client.run(&format!("{command} INBOX")).await;
+                    s.selected = Some(read_only);
+                    s.view = count;
+                    s.recent = if s.rev2 {
+                        BTreeSet::new()
+                    } else {
+                        (mark..=count).collect()
+                    };
+                    if s.rev2 && claimable {
+                        rev2_read_unclaimed += 1;
+                    }
+                    if !s.rev2 && !read_only && claimable {
+                        mark = count + 1;
+                        rev1_claimed += 1;
+                    }
+                    assert!(
+                        reply.contains(&format!("* {count} EXISTS\r\n")),
+                        "{at}: {reply}"
+                    );
+                    if s.rev2 {
+                        assert!(!reply.contains("RECENT"), "{at}: {reply}");
+                        assert!(!reply.contains("UNSEEN"), "{at}: {reply}");
+                        assert!(
+                            reply.contains(
+                                "* LIST (\\HasNoChildren \\Subscribed) \"/\" \"INBOX\"\r\n"
+                            ),
+                            "{at}: {reply}"
+                        );
+                    } else {
+                        let recent = format!("* {} RECENT\r\n", s.recent.len());
+                        assert!(reply.contains(&recent), "{at}: {reply}");
+                        // Nothing is ever marked seen.
+                        assert_eq!(reply.contains("[UNSEEN 1]"), count > 0, "{at}: {reply}");
+                        assert!(!reply.contains("* LIST"), "{at}: {reply}");
+                    }
+                }
+                4 if s.selected.is_some() => {
+                    if s.rev2 && claimable && count > s.view {
+                        rev2_read_unclaimed += 1;
+                    }
+                    if !s.rev2 && s.selected == Some(false) && claimable && count > s.view {
+                        rev1_claimed += 1;
+                    }
+                    let reply = s.client.run("NOOP").await;
+                    let expected = catch_up(s, count, &mut mark);
+                    assert_eq!(untagged(&reply), expected, "{at}: {reply}");
+                }
+                5 if !s.rev2 => {
+                    let reply = s.client.run("ENABLE IMAP4rev2").await;
+                    assert!(
+                        reply.starts_with("* ENABLED IMAP4rev2\r\n"),
+                        "{at}: {reply}"
+                    );
+                    s.rev2 = true;
+                    s.recent.clear();
+                    enabled += 1;
+                }
+                _ => {
+                    let reply = observer.run("STATUS INBOX (RECENT)").await;
+                    let recent = (count + 1).saturating_sub(mark);
+                    assert!(
+                        reply.contains(&format!("(RECENT {recent})")),
+                        "{at}: {reply}"
+                    );
+                }
+            }
+            // What every session with messages in view shows as `\Recent`.
+            // FETCH ends by reading the mailbox again, as NOOP does.
+            for (j, s) in sessions.iter_mut().enumerate() {
+                if s.view == 0 {
+                    continue;
+                }
+                let view = s.view;
+                let reply = s.client.run(&format!("FETCH 1:{view} FLAGS")).await;
+                let mut expected = String::new();
+                for seq in 1..=view {
+                    let flags = if s.recent.contains(&seq) {
+                        "\\Recent"
+                    } else {
+                        ""
+                    };
+                    expected.push_str(&format!("* {seq} FETCH (FLAGS ({flags}))\r\n"));
+                }
+                expected.push_str(&catch_up(s, count, &mut mark));
+                assert_eq!(untagged(&reply), expected, "{at}, session {j}: {reply}");
+            }
+        }
+    }
+    assert!(
+        rev2_read_unclaimed >= 3 && rev1_claimed >= 3 && enabled >= 1,
+        "{rev2_read_unclaimed} {rev1_claimed} {enabled}"
+    );
 }
