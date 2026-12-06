@@ -14,12 +14,13 @@ pub use mail::MailBackend;
 
 use anyhow::Context;
 use rp_net::Stream;
+use rp_net::limit::{LoginLimiter, LoginLimits, MemoryLimiter};
+use rp_net::slots::ClientSlots;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::Semaphore;
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 use wire::{Decoder, Event, Token, response, string};
@@ -32,6 +33,10 @@ const FILTERS_OFF: &str = "Mail filters are turned off for your account";
 #[derive(Clone)]
 pub struct Config {
     pub max_connections: usize,
+    /// Of `max_connections`, how many one client network may hold.
+    pub max_connections_per_client: usize,
+    /// Counts login attempts across connections and protocols.
+    pub limiter: Arc<dyn LoginLimiter>,
     /// Before login (RFC 5804 §1.2 asks for a short one).
     pub login_timeout: Duration,
     /// After login.
@@ -46,6 +51,8 @@ impl Config {
     pub fn new() -> Self {
         Self {
             max_connections: 1024,
+            max_connections_per_client: 16,
+            limiter: Arc::new(MemoryLimiter::new(LoginLimits::default())),
             login_timeout: Duration::from_secs(60),
             idle_timeout: Duration::from_secs(30 * 60),
             tls: None,
@@ -75,20 +82,23 @@ pub async fn serve_with<B: Backend>(
     backend: Arc<B>,
     config: Config,
 ) -> anyhow::Result<()> {
-    let slots = Arc::new(Semaphore::new(config.max_connections));
+    let slots = ClientSlots::new(config.max_connections, config.max_connections_per_client);
     loop {
-        let (mut tcp, peer) = listener.accept().await.context("accepting ManageSieve")?;
-        let Ok(permit) = slots.clone().try_acquire_owned() else {
-            let _ = tcp
-                .write_all(
+        let (tcp, peer) = listener.accept().await.context("accepting ManageSieve")?;
+        let slot = match slots.admit(peer.ip()) {
+            Ok(slot) => slot,
+            Err(full) => {
+                tracing::debug!(%peer, ?full, "managesieve connection refused: no slot");
+                // Without waiting: the write must not hold up the accept loop.
+                let _ = tcp.try_write(
                     response("BYE", Some("TRYLATER"), Some("Too many connections")).as_bytes(),
-                )
-                .await;
-            continue;
+                );
+                continue;
+            }
         };
         let (backend, config) = (backend.clone(), config.clone());
         tokio::spawn(async move {
-            let _permit = permit;
+            let _slot = slot;
             let mut session = Session::new(Stream::Plain(tcp), peer, backend, config);
             if let Err(error) = session.run().await {
                 tracing::debug!(%peer, %error, "managesieve session ended with error");
@@ -618,10 +628,14 @@ impl<B: Backend> Session<B> {
         // dropping it stops command injection.
         self.decoder.reset();
         let stream = self.stream.take().context("connection is gone")?;
-        match stream.upgrade(&acceptor).await {
-            Ok(stream) => self.stream = Some(stream),
-            Err(error) => {
+        match timeout(self.config.login_timeout, stream.upgrade(&acceptor)).await {
+            Ok(Ok(stream)) => self.stream = Some(stream),
+            Ok(Err(error)) => {
                 tracing::debug!(peer = %self.peer, %error, "managesieve tls handshake failed");
+                return Ok(false);
+            }
+            Err(_) => {
+                tracing::debug!(peer = %self.peer, "managesieve tls handshake timed out");
                 return Ok(false);
             }
         }
@@ -694,9 +708,23 @@ impl<B: Backend> Session<B> {
         let Some((login, password)) = login else {
             return self.auth_failed();
         };
+        // Failures are counted across connections and protocols.
+        if self.config.limiter.blocked(self.peer.ip(), &login).await {
+            tracing::info!(peer = %self.peer, "managesieve login refused: too many attempts");
+            self.push(&response(
+                "BYE",
+                Some("TRYLATER"),
+                Some("Too many login attempts"),
+            ));
+            return Flow::Close;
+        }
         let account = match self.backend.authenticate(&login, password).await {
-            Ok(Some(account)) => account,
+            Ok(Some(account)) => {
+                self.config.limiter.recovered(&login).await;
+                account
+            }
             Ok(None) => {
+                self.config.limiter.failed(self.peer.ip(), &login).await;
                 tracing::info!(peer = %self.peer, "managesieve login failed");
                 return self.auth_failed();
             }

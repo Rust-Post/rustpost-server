@@ -1,6 +1,9 @@
 //! Transport shared by the protocol servers: plain TCP that can upgrade to
 //! TLS, using one crypto stack (`aws-lc-rs`).
 
+pub mod limit;
+pub mod slots;
+
 use anyhow::Context;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};

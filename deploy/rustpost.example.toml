@@ -41,12 +41,18 @@ key = "/etc/rustpost/privkey.pem"
 
 [smtp]
 listen = "0.0.0.0:25"
+# Connections one client may hold at once. A client is an IPv4
+# address or an IPv6 /64, so everyone behind one address shares this.
+# max_connections_per_client = 50
 
 # Mail clients send here, with a login, over TLS only: STARTTLS on 587 and
 # implicit TLS on 465. Needs the [tls] section.
 [submission]
 listen = "0.0.0.0:587"
 tls_listen = "0.0.0.0:465"
+# Connections one client may hold at once, on each port. A client is an IPv4
+# address or an IPv6 /64, so everyone behind one address shares this.
+# max_connections_per_client = 50
 
 # Outgoing mail. The queue lives in the database; any node with
 # queue_worker = true delivers from it.
@@ -94,6 +100,9 @@ mta_sts = true
 [imap]
 listen = "0.0.0.0:143"
 tls_listen = "0.0.0.0:993"
+# Connections one client may hold at once, on each port. A client is an IPv4
+# address or an IPv6 /64, so everyone behind one address shares this.
+# max_connections_per_client = 128
 
 # ManageSieve, for Sieve add-ons and command line tools. STARTTLS on the
 # same port; needs the [tls] section. Leave out listen to turn it off.
@@ -101,6 +110,9 @@ tls_listen = "0.0.0.0:993"
 listen = "0.0.0.0:4190"
 # Allow PLAIN before STARTTLS. For tests on a closed network only.
 allow_plaintext_auth = false
+# Connections one client may hold at once. A client is an IPv4
+# address or an IPv6 /64, so everyone behind one address shares this.
+# max_connections_per_client = 16
 
 # The webmail, the admin console and their JSON APIs, over HTTPS with the
 # [tls] certificate. Leave out web_root and / only says that the webmail is

@@ -1680,3 +1680,87 @@ async fn lsub_lists_unsubscribed_parents_that_a_percent_stops_at() {
     let reply = client.run("LSUB \"\" \"news/%\"").await;
     assert!(!reply.contains("news/comp"), "{reply}");
 }
+
+fn strict_limiter(per_user: u32) -> Arc<dyn LoginLimiter> {
+    Arc::new(MemoryLimiter::new(LoginLimits {
+        per_ip: 100,
+        per_user,
+        window: Duration::from_secs(60),
+    }))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_logins_count_across_connections() {
+    let server = start_with(true, |config| config.limiter = strict_limiter(2)).await;
+    // One wrong password on each of two connections: neither reaches the
+    // three a single connection is allowed.
+    for _ in 0..2 {
+        let (mut client, _) = Client::connect(server.addr).await;
+        let reply = client.run("LOGIN ana@example.org mala").await;
+        assert!(reply.contains("NO [AUTHENTICATIONFAILED]"), "{reply}");
+    }
+    // Now even the right password is not checked, and the connection ends.
+    let (mut client, _) = Client::connect(server.addr).await;
+    let reply = client
+        .run(&format!("LOGIN ana@example.org {}", test_password()))
+        .await;
+    assert!(reply.contains("NO [LIMIT]"), "{reply}");
+    let mut rest = String::new();
+    client.io.read_to_string(&mut rest).await.unwrap();
+    assert!(rest.contains("* BYE"), "{rest}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_right_password_forgives_earlier_failures() {
+    let server = start_with(true, |config| config.limiter = strict_limiter(2)).await;
+    for _ in 0..3 {
+        let (mut client, _) = Client::connect(server.addr).await;
+        let reply = client.run("LOGIN ana@example.org mala").await;
+        assert!(reply.contains("NO [AUTHENTICATIONFAILED]"), "{reply}");
+        Client::login(server.addr).await;
+    }
+    // Many logins at the same moment are all let in.
+    let logins: Vec<_> = (0..8)
+        .map(|_| tokio::spawn(Client::login(server.addr)))
+        .collect();
+    for login in logins {
+        login.await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_client_holds_only_its_share_of_connections() {
+    let server = start_with(true, |config| config.max_connections_per_client = 2).await;
+    let (first, greeting) = Client::connect(server.addr).await;
+    assert!(greeting.starts_with("* OK"), "{greeting}");
+    let (_second, _) = Client::connect(server.addr).await;
+    let (_, refused) = Client::connect(server.addr).await;
+    assert_eq!(refused, "* BYE too many connections\r\n");
+    // A connection that ends gives its place back.
+    drop(first);
+    let mut greeting = String::new();
+    for _ in 0..50 {
+        (_, greeting) = Client::connect(server.addr).await;
+        if greeting.starts_with("* OK") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(greeting.starts_with("* OK"), "{greeting}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_that_does_not_log_in_is_closed_soon() {
+    let server = start_with(true, |config| {
+        config.login_timeout = Duration::from_millis(200);
+    })
+    .await;
+    let (mut idle, _) = Client::connect(server.addr).await;
+    let mut logged_in = Client::login(server.addr).await;
+    let mut rest = String::new();
+    idle.io.read_to_string(&mut rest).await.unwrap();
+    assert_eq!(rest, "* BYE idle timeout\r\n");
+    // Logged in, the usual idle timeout applies instead.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(logged_in.run("NOOP").await.contains(" OK "));
+}

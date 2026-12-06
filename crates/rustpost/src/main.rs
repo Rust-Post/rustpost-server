@@ -782,8 +782,17 @@ async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<
     } else {
         tracing::warn!("[tracking] is disabled: the tracking center will stay empty");
     }
+    // One set of failed-login counters for every protocol: guesses over
+    // IMAP or submission count against the web login too, and the reverse.
+    let logins: Arc<dyn rp_net::limit::LoginLimiter> = Arc::new(rp_net::limit::MemoryLimiter::new(
+        rp_net::limit::LoginLimits::default(),
+    ));
     let mut smtp = rp_smtp::Config::new(config.hostname.clone());
     smtp.tls = tls.clone();
+    smtp.limiter = logins.clone();
+    if let Some(most) = config.smtp.max_connections_per_client {
+        smtp.max_connections_per_client = most.get();
+    }
     let filter = inbound_filter(&config, &mail).await?;
     if let Some((filter, revision)) = &filter {
         smtp.filter = Some(filter.clone());
@@ -809,6 +818,10 @@ async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<
         };
         let mut smtp = rp_smtp::Config::submission(config.hostname.clone(), acceptor);
         smtp.implicit_tls = implicit_tls;
+        smtp.limiter = logins.clone();
+        if let Some(most) = submission.max_connections_per_client {
+            smtp.max_connections_per_client = most.get();
+        }
         let listener = TcpListener::bind(addr)
             .await
             .with_context(|| format!("binding submission on {addr}"))?;
@@ -842,6 +855,10 @@ async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<
 
     let mut imap = rp_imap::Config::new();
     imap.tls = tls.clone();
+    imap.limiter = logins.clone();
+    if let Some(most) = config.imap.max_connections_per_client {
+        imap.max_connections_per_client = most.get();
+    }
     imap.allow_plaintext_auth = config.imap.allow_plaintext_auth;
     if let Some(addr) = &config.imap.listen {
         let listener = TcpListener::bind(addr)
@@ -864,6 +881,10 @@ async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<
     if let Some(addr) = &config.managesieve.listen {
         let mut managesieve = rp_managesieve::Config::new();
         managesieve.tls = tls.clone();
+        managesieve.limiter = logins.clone();
+        if let Some(most) = config.managesieve.max_connections_per_client {
+            managesieve.max_connections_per_client = most.get();
+        }
         managesieve.allow_plaintext_auth = config.managesieve.allow_plaintext_auth;
         if tls.is_none() && !managesieve.allow_plaintext_auth {
             tracing::warn!("managesieve without [tls]: nobody can log in");
@@ -877,6 +898,7 @@ async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<
 
     if let Some(http) = &config.http {
         let mut web = rp_http::Config::new();
+        web.limiter = logins.clone();
         // A separate acceptor, because only HTTP offers h2 through ALPN.
         web.tls = config
             .tls

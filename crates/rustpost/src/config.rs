@@ -5,6 +5,7 @@ use anyhow::{Context, bail};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Deserialize)]
@@ -187,6 +188,9 @@ pub struct ManageSieveConfig {
     /// PLAIN before STARTTLS. For tests on a closed network only.
     #[serde(default)]
     pub allow_plaintext_auth: bool,
+    /// How many connections one client (an IPv4 address or an IPv6 /64)
+    /// may hold at once. Defaults to 16.
+    pub max_connections_per_client: Option<NonZeroUsize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -304,6 +308,9 @@ pub struct TlsConfig {
 #[serde(deny_unknown_fields)]
 pub struct SmtpConfig {
     pub listen: String,
+    /// How many connections one client (an IPv4 address or an IPv6 /64)
+    /// may hold at once. Defaults to 50.
+    pub max_connections_per_client: Option<NonZeroUsize>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -313,6 +320,10 @@ pub struct SubmissionConfig {
     pub listen: Option<String>,
     /// Implicit TLS submission, usually port 465.
     pub tls_listen: Option<String>,
+    /// How many connections one client (an IPv4 address or an IPv6 /64)
+    /// may hold at once, on each
+    /// of the two ports. Defaults to 50.
+    pub max_connections_per_client: Option<NonZeroUsize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -474,6 +485,10 @@ pub struct ImapConfig {
     /// For tests on loopback only.
     #[serde(default)]
     pub allow_plaintext_auth: bool,
+    /// How many connections one client (an IPv4 address or an IPv6 /64)
+    /// may hold at once, on each
+    /// of the two ports. Defaults to 128.
+    pub max_connections_per_client: Option<NonZeroUsize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -810,6 +825,36 @@ mod tests {
         );
         let typo = format!("{without}\n[outbound]\ndnssec = \"yes\"\n");
         assert!(toml::from_str::<Config>(&typo).is_err());
+    }
+
+    #[test]
+    fn connections_per_client() {
+        // Left out, each protocol keeps its own default.
+        let config: Config = toml::from_str(SAMPLE).unwrap();
+        assert!(config.smtp.max_connections_per_client.is_none());
+        assert!(config.submission.max_connections_per_client.is_none());
+        assert!(config.imap.max_connections_per_client.is_none());
+        assert!(config.managesieve.max_connections_per_client.is_none());
+        // The example shows the setting, commented out, in each section.
+        let shown = SAMPLE.matches("# max_connections_per_client = ").count();
+        assert_eq!(shown, 4);
+        let text = SAMPLE.replace(
+            "# max_connections_per_client = ",
+            "max_connections_per_client = ",
+        );
+        let config: Config = toml::from_str(&text).unwrap();
+        let set = |value: Option<NonZeroUsize>| value.map(NonZeroUsize::get);
+        assert_eq!(set(config.smtp.max_connections_per_client), Some(50));
+        assert_eq!(set(config.submission.max_connections_per_client), Some(50));
+        assert_eq!(set(config.imap.max_connections_per_client), Some(128));
+        assert_eq!(set(config.managesieve.max_connections_per_client), Some(16));
+        // Zero would refuse everyone.
+        let zero = text.replace(
+            "max_connections_per_client = 128",
+            "max_connections_per_client = 0",
+        );
+        assert_ne!(zero, text);
+        assert!(toml::from_str::<Config>(&zero).is_err());
     }
 
     #[test]
