@@ -1326,6 +1326,151 @@ async fn capabilities_list_the_organizing_extensions() {
     }
 }
 
+/// The extensions IMAP4rev2 includes are announced by name, for IMAP4rev1
+/// clients (RFC 9051 Appendix A); IMAP4rev2 itself is not, until every
+/// behaviour it asks for is in place.
+#[tokio::test(flavor = "multi_thread")]
+async fn capabilities_list_the_extensions_imap4rev2_includes() {
+    let server = start(true).await;
+    let (mut client, greeting) = Client::connect(server.addr).await;
+    let limit = Config::new().max_message_size;
+    let list = |text: &str| -> Vec<String> {
+        let start = text.find("CAPABILITY ").unwrap() + "CAPABILITY ".len();
+        let end = text[start..].find([']', '\r']).unwrap() + start;
+        text[start..end].split(' ').map(str::to_owned).collect()
+    };
+    let announced = list(&greeting);
+    for capability in [
+        "IMAP4rev1",
+        "LITERAL-",
+        &format!("APPENDLIMIT={limit}"),
+        "STATUS=SIZE",
+        "UNSELECT",
+        "ENABLE",
+    ] {
+        assert!(
+            announced.iter().any(|c| c == capability),
+            "{capability}: {greeting}"
+        );
+    }
+    // RFC 7888 5: never both LITERAL+ and LITERAL-.
+    for capability in ["LITERAL+", "IMAP4rev2"] {
+        assert!(
+            !announced.iter().any(|c| c == capability),
+            "{capability}: {greeting}"
+        );
+    }
+    assert_eq!(list(&client.run("CAPABILITY").await), announced);
+}
+
+/// `ENABLE IMAP4rev2` (RFC 9051 Appendix A) turns IMAP4rev2 on only when
+/// it is announced; CAPABILITY stays as it was (RFC 9051 6.3.1), and so
+/// does every answer for now.
+#[tokio::test(flavor = "multi_thread")]
+async fn enable_imap4rev2_only_when_it_is_announced() {
+    let server = start(true).await;
+    let mut client = Client::login(server.addr).await;
+    let reply = client.run("ENABLE IMAP4rev2").await;
+    assert!(reply.starts_with("* ENABLED\r\n"), "{reply}");
+
+    let server = start_with(true, |config| config.imap4rev2 = true).await;
+    let (_, greeting) = Client::connect(server.addr).await;
+    assert!(greeting.contains("IMAP4rev1 IMAP4rev2 "), "{greeting}");
+    let mut client = Client::login(server.addr).await;
+    let before = client.run("CAPABILITY").await;
+    assert!(before.contains(" IMAP4rev2 "), "{before}");
+    let reply = client.run("ENABLE imap4rev2 CONDSTORE X-UNKNOWN").await;
+    assert!(
+        reply.starts_with("* ENABLED IMAP4rev2 CONDSTORE\r\n"),
+        "{reply}"
+    );
+    // Already on: ENABLED lists what this command turned on, nothing.
+    let reply = client.run("ENABLE IMAP4REV2").await;
+    assert!(reply.starts_with("* ENABLED\r\n"), "{reply}");
+    let after = client.run("CAPABILITY").await;
+    let untagged = |reply: &str| reply.lines().next().unwrap().to_owned();
+    assert_eq!(untagged(&after), untagged(&before));
+    // Still answered as IMAP4rev1 does, until the changes that read the
+    // switch.
+    let reply = client.run("SELECT INBOX").await;
+    assert!(reply.contains("* 0 RECENT\r\n"), "{reply}");
+}
+
+/// RFC 9051 6.4.2 (and RFC 3691): UNSELECT with no mailbox selected is BAD.
+#[tokio::test(flavor = "multi_thread")]
+async fn unselect_needs_a_selected_mailbox() {
+    let server = start(true).await;
+    let mut client = Client::login(server.addr).await;
+    let reply = client.run("UNSELECT").await;
+    assert_eq!(reply, "t2 BAD no mailbox selected\r\n");
+    client.run("SELECT INBOX").await;
+    let reply = client.run("UNSELECT").await;
+    assert_eq!(reply, "t4 OK UNSELECT completed\r\n");
+    let reply = client.run("UNSELECT").await;
+    assert_eq!(reply, "t5 BAD no mailbox selected\r\n");
+}
+
+/// STATUS DELETED (RFC 9051 6.3.11) and SIZE (RFC 8438), alone and in
+/// LIST-STATUS; SIZE is at least the sum of the messages' RFC822.SIZE
+/// (MUST). An item not known here is BAD, not left out.
+#[tokio::test(flavor = "multi_thread")]
+async fn status_counts_deleted_messages_and_the_size() {
+    let server = start(true).await;
+    deliver(&server, 3).await;
+    let mut client = Client::login(server.addr).await;
+    client.run("SELECT INBOX").await;
+    let reply = client.run("FETCH 1:* RFC822.SIZE").await;
+    let sizes: Vec<u64> = reply
+        .lines()
+        .filter_map(|line| line.split("RFC822.SIZE ").nth(1))
+        .map(|size| size.trim_end_matches(')').parse().unwrap())
+        .collect();
+    assert_eq!(sizes.len(), 3, "{reply}");
+    let total: u64 = sizes.iter().sum();
+    let reply = client.run("STATUS INBOX (MESSAGES DELETED SIZE)").await;
+    assert!(
+        reply.contains(&format!(
+            "* STATUS \"INBOX\" (MESSAGES 3 DELETED 0 SIZE {total})\r\n"
+        )),
+        "{reply}"
+    );
+
+    client.run("STORE 1,3 +FLAGS (\\Deleted)").await;
+    let reply = client.run("STATUS INBOX (DELETED size deleted)").await;
+    assert!(
+        reply.contains(&format!("* STATUS \"INBOX\" (DELETED 2 SIZE {total})\r\n")),
+        "{reply}"
+    );
+    let reply = client
+        .run("LIST \"\" * RETURN (STATUS (DELETED SIZE RECENT))")
+        .await;
+    assert!(
+        reply.contains(&format!(
+            "* STATUS \"INBOX\" (DELETED 2 SIZE {total} RECENT 0)\r\n"
+        )),
+        "{reply}"
+    );
+    assert!(
+        reply.contains("* STATUS \"Archive\" (DELETED 0 SIZE 0 RECENT 0)\r\n"),
+        "{reply}"
+    );
+    client.run("EXPUNGE").await;
+    let reply = client.run("STATUS INBOX (DELETED SIZE)").await;
+    assert!(
+        reply.contains(&format!(
+            "* STATUS \"INBOX\" (DELETED 0 SIZE {})\r\n",
+            sizes[1]
+        )),
+        "{reply}"
+    );
+
+    for items in ["DELETED-STORAGE", "MESSAGES X-FOO"] {
+        let reply = client.run(&format!("STATUS INBOX ({items})")).await;
+        assert!(reply.contains(" BAD "), "{items}: {reply}");
+        assert!(!reply.contains("* STATUS"), "{items}: {reply}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn copy_and_move_answer_with_copyuid() {
     let server = start(true).await;
@@ -1428,8 +1573,11 @@ async fn commands_hidden_in_an_oversized_literal_never_run() {
     client
         .send_line(&format!("s APPEND INBOX {{{}}}", message.len()))
         .await;
-    let reply = client.expect("s BAD", Duration::from_secs(5)).await;
-    assert!(reply.starts_with("s BAD"), "no continuation: {reply}");
+    let reply = client.expect("s NO", Duration::from_secs(5)).await;
+    assert_eq!(
+        reply, "s NO [TOOBIG] message too large\r\n",
+        "no continuation"
+    );
     let reply = client.run("CREATE Before").await;
     assert!(reply.contains("OK CREATE"), "{reply}");
 
@@ -1471,30 +1619,88 @@ async fn an_oversized_literal_before_login_runs_nothing() {
     assert!(!names.contains(&"Injected".to_owned()), "{names:?}");
 }
 
-/// A synchronizing literal the command has no room for is refused as it
-/// is announced, though it is within the limit on its own: the client is
-/// not asked for octets the server would read only to close the
-/// connection. With a limit of 256, `s APPEND INBOX {233}` and its CRLF
-/// take 22 octets, which leaves room for 232 and the CRLF after them.
+/// APPENDLIMIT (RFC 7889) is the largest message APPEND takes: one of
+/// exactly the limit is taken, with flags and a date around it, and one
+/// octet more gets TOOBIG as it is announced (RFC 7889 4), before the
+/// client sends it.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_literal_the_command_has_no_room_for_is_refused_before_it_is_sent() {
+async fn appendlimit_is_the_largest_message_taken() {
     let server = start_with(true, |config| config.max_message_size = 256).await;
+    let (_, greeting) = Client::connect(server.addr).await;
+    assert!(greeting.contains(" APPENDLIMIT=256 "), "{greeting}");
     let mut client = Client::login(server.addr).await;
-    client.send_line("s APPEND INBOX {233}").await;
+    client.send_line("s APPEND INBOX {257}").await;
     let reply = client.expect("s ", Duration::from_secs(5)).await;
-    assert_eq!(reply, "s BAD invalid command\r\n", "no continuation");
+    assert_eq!(
+        reply, "s NO [TOOBIG] message too large\r\n",
+        "no continuation"
+    );
 
-    // The session goes on, and a command of exactly the limit is taken.
+    // The session goes on.
     let mut message = b"Subject: x\r\n\r\n".to_vec();
-    message.resize(232, b'.');
-    client.send_line("t APPEND INBOX {232}").await;
+    message.resize(256, b'.');
+    client
+        .send_line("t APPEND INBOX (\\Seen $Forwarded) \"01-Jan-2026 10:00:00 +0000\" {256}")
+        .await;
     client.expect("+", Duration::from_secs(5)).await;
     client.io.get_mut().write_all(&message).await.unwrap();
     client.send_line("").await;
     let reply = client.expect("t ", Duration::from_secs(5)).await;
-    assert!(reply.starts_with("t OK"), "{reply}");
+    assert!(reply.starts_with("t OK [APPENDUID "), "{reply}");
     let inbox = server.mail.mailbox(server.account.id, "INBOX").await;
     assert_eq!(inbox.unwrap().unwrap().total, 1);
+}
+
+/// LITERAL- (RFC 7888 5): a non-synchronizing literal over 4096 octets is
+/// refused. Its octets are read to the end of the command and thrown
+/// away, so the commands a message hides never run, and the session goes
+/// on with the client's next command (RFC 7888 4, first choice).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_nonsync_literal_over_4096_octets_is_refused_and_runs_nothing() {
+    let server = start(true).await;
+    let mut client = Client::login(server.addr).await;
+    let mut message = b"Subject: x\r\n\r\nb CREATE Injected\r\n".repeat(200);
+    message.truncate(4097);
+    let mut input = b"a APPEND INBOX {4097+}\r\n".to_vec();
+    input.extend_from_slice(&message);
+    input.extend_from_slice(b"\r\nc CREATE After\r\n");
+    client.io.get_mut().write_all(&input).await.unwrap();
+    let reply = client.expect("c ", Duration::from_secs(5)).await;
+    assert_eq!(
+        reply,
+        "a BAD [TOOBIG] non-synchronizing literal over 4096 octets\r\nc OK CREATE completed\r\n"
+    );
+    let names = mailbox_names(&server).await;
+    assert!(names.contains(&"After".to_owned()), "{names:?}");
+    assert!(!names.contains(&"Injected".to_owned()), "{names:?}");
+    let inbox = server.mail.mailbox(server.account.id, "INBOX").await;
+    assert_eq!(inbox.unwrap().unwrap().total, 0);
+
+    // 4096 octets are taken.
+    message.truncate(4096);
+    let mut input = b"d APPEND INBOX {4096+}\r\n".to_vec();
+    input.extend_from_slice(&message);
+    input.extend_from_slice(b"\r\n");
+    client.io.get_mut().write_all(&input).await.unwrap();
+    let reply = client.expect("d ", Duration::from_secs(5)).await;
+    assert!(reply.starts_with("d OK [APPENDUID "), "{reply}");
+    let names = mailbox_names(&server).await;
+    assert!(!names.contains(&"Injected".to_owned()), "{names:?}");
+
+    // Before login too: the literal hides a LOGIN.
+    let (mut client, _) = Client::connect(server.addr).await;
+    let hidden = format!("b LOGIN ana@example.org {}\r\n", test_password());
+    let mut literal = hidden.repeat(4097 / hidden.len() + 1).into_bytes();
+    literal.truncate(4097);
+    let mut input = b"a LOGIN ana@example.org {4097+}\r\n".to_vec();
+    input.extend_from_slice(&literal);
+    input.extend_from_slice(b"\r\nc SELECT INBOX\r\n");
+    client.io.get_mut().write_all(&input).await.unwrap();
+    let reply = client.expect("c ", Duration::from_secs(5)).await;
+    assert_eq!(
+        reply,
+        "a BAD [TOOBIG] non-synchronizing literal over 4096 octets\r\nc NO authenticate first\r\n"
+    );
 }
 
 /// A synchronizing literal refused on a line without a tag gets an

@@ -4,7 +4,8 @@ How the server keeps a client's copy of a mailbox in step: the IMAP
 session view, the rules for reporting removals, CONDSTORE and QRESYNC
 (RFC 7162), `\Recent`, JMAP's `/changes`, and folder lists (LIST). Code: `crates/rp-imap` (`lib.rs`, `condstore.rs`), with the
 parser in `crates/rp-imap-wire` and storage in `crates/rp-store-postgres`.
-It also says how the parser refuses literals that do not fit the size limit.
+It also says how the parser refuses literals that do not fit the size limit,
+and how far IMAP4rev2 (RFC 9051) is along.
 
 ## 1. The model underneath
 
@@ -432,10 +433,13 @@ to `crates/rp-imap-wire/src/list.rs`.
   every selection option.
 - Return: `SUBSCRIBED`, `CHILDREN`, `SPECIAL-USE`, and `STATUS (...)`
   (RFC 5819, `LIST-STATUS`), which follows each listed mailbox that meets
-  the selection with its `* STATUS` line. The mailboxes, the lost
-  subscriptions below and the recent counts are read in one snapshot
+  the selection with its `* STATUS` line, with the same items as STATUS
+  (section 9). The mailboxes, the lost subscriptions below and the counts
+  asked for (`RECENT`, `DELETED`, `SIZE`) are read in one snapshot
   (REPEATABLE READ), in a fixed number of queries whatever the number of
-  mailboxes, so a STATUS line always describes the mailbox as listed.
+  mailboxes, so a STATUS line always describes the mailbox as listed. Only
+  the mailboxes that get a STATUS line are counted, so a narrow pattern
+  costs little in a large account.
 - Every LIST answer carries `\HasChildren` or `\HasNoChildren` and the
   special-use attributes, asked for or not (both RFCs allow it).
   `\Subscribed` comes with `SUBSCRIBED` as a selection or return option.
@@ -487,22 +491,27 @@ to `crates/rp-imap-wire/src/list.rs`.
 
 ## 8. Literals and the size limit
 
-A command, its literals included, may be as large as the maximum message
-size (`max_message_size`, 25 MiB by default). A literal is refused as it is
-announced, before any of its octets are read, unless the command has room
-left for it: for its octets and for the CRLF that must still end the
-command (RFC 9051 7.6). That refuses a literal larger than the limit, and
-also one within it that the command cannot take: a literal of exactly the
-limit, one that fits alone but not after the lines before it, or the last
-of several that fit one by one but not together.
+`max_message_size` (25 MiB by default) is the largest message APPEND takes,
+and the server announces it as `APPENDLIMIT=<n>` (RFC 7889). No literal may
+be longer, and a command, its literals included, may be 64 KiB longer
+(`COMMAND_ROOM` in `crates/rp-imap-wire/src/decode.rs`), so that an APPEND
+of a message of exactly the limit fits with its mailbox name, flags and
+date. A literal is refused as it is announced, before any of its octets are
+read, if it is over the limit or the command has no room left for it: for
+its octets and for the CRLF that must still end the command (RFC 9051
+7.6). That refuses a literal larger than the limit, and also one within it
+that the command cannot take: one that fits alone but not after the lines
+before it, or the last of several that fit one by one but not together.
 
-- A synchronizing literal (`{n}`) gets `BAD` and no continuation, which
-  stops the command there (RFC 9051 2.2.1). The client sends a literal's
-  octets only after a continuation, so none arrive, and its next command
-  works. A line without a tag gets `* BAD`, and the line after it is read
-  as the client's next command all the same. In a SASL response or while
-  idling, where no literal belongs, the exchange ends instead, under the
-  command's own tag: `BAD authentication cancelled` or `BAD expected DONE`.
+- A synchronizing literal (`{n}`) gets no continuation, which stops the
+  command there (RFC 9051 2.2.1): in an APPEND `NO [TOOBIG] message too
+  large`, as RFC 7889 4 asks of a message over APPENDLIMIT, and in any
+  other command `BAD`. The client sends a literal's octets only after a
+  continuation, so none arrive, and its next command works. A line without
+  a tag gets `* BAD`, and the line after it is read as the client's next
+  command all the same. In a SASL response or while idling, where no
+  literal belongs, the exchange ends instead, under the command's own tag:
+  `BAD authentication cancelled` or `BAD expected DONE`.
 - A non-synchronizing literal (`{n+}`) ends the connection with `* BYE
   [TOOBIG] message too large`: the second choice of RFC 7888 4, with the
   code RFC 7888 5 asks for. Its octets come right behind the announcement,
@@ -510,9 +519,24 @@ of several that fit one by one but not together.
   content is often someone else's choice: a client appending it would run
   whatever commands it hides as the user. The other choice, reading the
   octets only to throw them away, can mean 4 GiB. A count too long for 32
-  bits is over the limit too; the codec's fragmentizer cannot count it and
-  takes the line for a whole command, so the decoder looks for `{n+}` at
-  the end of every line itself.
+  bits is over the limit too, in either form; the codec's fragmentizer
+  cannot count it and takes the line for a whole command, so the decoder
+  looks for `{n}` and `{n+}` at the end of every line itself.
+
+The server announces `LITERAL-` (RFC 7888 5), which IMAP4rev2 includes, and
+not `LITERAL+` (5 forbids announcing both). A non-synchronizing literal may
+then be at most 4096 octets. A longer one that is within the limits above is
+refused with the first choice of RFC 7888 4 instead: the decoder reads its
+octets, framed as the literal they are, to the end of the command, decodes
+none of it, and answers `BAD [TOOBIG] non-synchronizing literal over 4096
+octets` (5 asks for TOOBIG on an APPEND; every command gets it), or `* BAD
+[TOOBIG] ...` for a line without a tag. The session then goes on with the
+client's next command. Reading costs no more than an APPEND that is taken,
+and a client that breaks the 4096-octet rule is told why without being
+disconnected, which RFC 7888 4 warns can make naive clients reconnect and
+repeat the upload forever. A synchronizing literal later in such a command
+gets no continuation, and the command is refused there with the same
+`BAD [TOOBIG]`.
 
 A command can still grow past the limit in a line that announces no
 literal: the line that ends it, or the only line of a command without
@@ -524,21 +548,58 @@ refused announcement, or after the line that took the command past the
 limit, is read as input. A client still sending when the connection closes
 may see it reset rather than read the BYE.
 
-The server announces neither `LITERAL+` nor `LITERAL-` yet, so clients that
-follow the RFCs send only synchronizing literals; the non-synchronizing form
-is accepted anyway, up to the limit.
+## 9. IMAP4rev2
 
-## 9. Tests
+IMAP4rev2 (RFC 9051) is being added in steps, behind `Config::imap4rev2`
+in `crates/rp-imap` (off, and not in the configuration file): only with it
+on does the server announce `IMAP4rev2` and take `ENABLE IMAP4rev2`. Until
+every behaviour IMAP4rev2 asks for is in place, it stays off, and clients
+get IMAP4rev1 with the extensions IMAP4rev2 folds in, each announced by its
+own name (RFC 9051 Appendix A).
+
+- The switch: `ENABLE IMAP4rev2` (the decoder upper-cases the name) sets
+  the session's `rev2` and answers `* ENABLED IMAP4rev2`. Until a client
+  sends it, answers follow IMAP4rev1, as 7.2.2 asks of a server that
+  announces both. CAPABILITY is the same before and after any ENABLE
+  (6.3.1): it depends on the configuration and the connection's TLS only.
+  Nothing reads `rev2` yet; the changes that make IMAP4rev2 answer
+  differently (UTF-8 mailbox names, SELECT without `RECENT` and `[UNSEEN]`,
+  ESEARCH) do.
+- `LITERAL-` and `APPENDLIMIT=<n>`: section 8. The limit is the same for
+  every mailbox, so it is announced in the global form of RFC 7889 2 (a).
+  The STATUS item `APPENDLIMIT` belongs to the mailbox-specific form (RFC
+  7889 3, announced as a bare `APPENDLIMIT`), which the server does not
+  use; STATUS and LIST-STATUS answer it `BAD`, as any unknown item.
+- `UNSELECT` with no mailbox selected is `BAD` (6.4.2, and RFC 3691).
+- STATUS (6.3.11) answers `DELETED`, the messages with `\Deleted`, and
+  `SIZE` (RFC 8438, announced as `STATUS=SIZE`), the sum of the messages'
+  `RFC822.SIZE`, which 8438 asks it to be at least; past 32 bits too. An
+  item the server does not know, such as `DELETED-STORAGE` (RFC 9208,
+  which comes with QUOTA), makes the command `BAD`; it used to be left out
+  of the answer. These counts, and `RECENT`, are counted from the
+  mailbox's messages when asked for (`Store::mailbox_counts`), in the
+  statement that reads the mailbox's other counters, so one answer
+  describes one state; no counter is stored, so none can drift and no
+  migration was needed. LIST-STATUS counts them for every mailbox in its
+  snapshot (section 7).
+
+## 10. Tests
 
 - `crates/rp-imap-wire`: the RFC 7162 syntax examples; the extended LIST
-  forms with the ones RFC 5258 refuses; literals over the limit or without
-  room in every state of the decoder, a command of exactly the limit, and
-  a client that keeps the protocol sending random literals around the
-  limit and the room left, pipelined and in random pieces, whose octets
-  must never be decoded as input.
+  forms with the ones RFC 5258 refuses; STATUS items, `DELETED` and `SIZE`
+  among them, and the unknown ones refused; literals over the limit or
+  without room in every state of the decoder, a command of exactly the
+  limit, a message of exactly APPENDLIMIT with the room around it,
+  non-synchronizing literals over 4096 octets read to the end of their
+  command and refused, and a client that keeps the protocol sending random
+  literals around the literal limit, the command limit, the room left and
+  the LITERAL- limit, pipelined and in random pieces, whose octets must
+  never be decoded as input.
 - `crates/rp-store` conformance: conditional flag changes, tombstones (and
-  the first removal among some UIDs), and recent messages claimed once,
-  also by sessions asking at once.
+  the first removal among some UIDs), recent messages claimed once, also
+  by sessions asking at once, and the `DELETED` and `SIZE` counts through
+  STORE, COPY, MOVE, EXPUNGE and a JMAP destroy, the same alone and in a
+  listing.
 - `crates/rp-imap` tests: CONDSTORE, conditional STORE, the UID in every
   unsolicited `FETCH` (from `IDLE` and from commands) and, under CONDSTORE,
   in the answers of `STORE` and of a `FETCH` that sets `\Seen`, what
@@ -556,8 +617,11 @@ is accepted anyway, up to the limit.
   (names that are not Net-Unicode refused, random names through `CREATE`,
   `LIST` and `SELECT`: Net-Unicode ones round-trip, the others are
   refused; and a name stored before the rule), commands hidden in a
-  literal over the limit, before and after login, synchronizing literals
-  refused before they are sent, on lines with a tag and without, and every
+  literal over the limit or over 4096 octets when not synchronizing,
+  before and after login, synchronizing literals refused before they are
+  sent, on lines with a tag and without, APPENDLIMIT, the capabilities,
+  `ENABLE IMAP4rev2` with the switch off and on, UNSELECT with nothing
+  selected, STATUS and LIST-STATUS `DELETED` and `SIZE`, and every
   basic and extended LIST form of an outside interoperability script (24
   commands), `RECURSIVEMATCH` with RFC 5258's example 9, LIST-STATUS,
   the wildcard matcher against the old one on random input and in time

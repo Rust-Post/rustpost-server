@@ -402,12 +402,13 @@ impl Store for PostgresStore {
         read!(self, |c| ops::recent_from(c, account, mailbox))
     }
 
-    async fn mailbox_recent(
+    async fn mailbox_counts(
         &self,
         account: AccountId,
         mailbox: MailboxId,
-    ) -> Result<(Mailbox, u32)> {
-        read!(self, |c| ops::mailbox_recent(c, account, mailbox))
+        wanted: rp_store::CountsWanted,
+    ) -> Result<(Mailbox, rp_store::MailboxCounts)> {
+        read!(self, |c| ops::mailbox_counts(c, account, mailbox, wanted))
     }
 
     async fn copy_messages(
@@ -515,7 +516,8 @@ impl Store for PostgresStore {
     async fn mailbox_listing(
         &self,
         account: AccountId,
-        with_recent: bool,
+        wanted: rp_store::CountsWanted,
+        counted: &(dyn for<'m> Fn(&'m Mailbox) -> bool + Sync),
     ) -> Result<rp_store::MailboxListing> {
         // One snapshot for every read: a mailbox deleted or made in
         // between would otherwise show up twice, or not at all.
@@ -524,7 +526,7 @@ impl Store for PostgresStore {
             .execute(&mut *tx)
             .await
             .map_err(map_err)?;
-        let listing = ops::mailbox_listing(&mut tx, account, with_recent).await?;
+        let listing = ops::mailbox_listing(&mut tx, account, wanted, counted).await?;
         tx.commit().await.map_err(map_err)?;
         Ok(listing)
     }
