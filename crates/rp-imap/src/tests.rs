@@ -1577,6 +1577,213 @@ async fn every_unsolicited_fetch_carries_the_uid() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn silent_store_reports_what_another_session_changed() {
+    let server = start(true).await;
+    deliver_n(&server, 2).await;
+    let mut client = Client::login(server.addr).await;
+    client.run("SELECT INBOX").await;
+    let mut other = Client::login(server.addr).await;
+    other.run("SELECT INBOX").await;
+
+    // RFC 9051 6.4.6 asks for a FETCH even with .SILENT when another
+    // session changed the flags. Nothing asked for it, so it carries the
+    // UID. It is the last chance: the NOOP after it has nothing to say.
+    other.run("STORE 1 +FLAGS (\\Flagged)").await;
+    let reply = client.run("STORE 1 +FLAGS.SILENT (\\Seen)").await;
+    assert!(
+        reply.contains("* 1 FETCH (UID 1 FLAGS (\\Flagged \\Seen \\Recent))\r\n"),
+        "{reply}"
+    );
+    let reply = client.run("NOOP").await;
+    assert!(!reply.contains("FETCH"), "{reply}");
+
+    // UID STORE, and keywords.
+    other.run("STORE 2 +FLAGS (work)").await;
+    let reply = client.run("UID STORE 2 +FLAGS.SILENT (urgent)").await;
+    assert!(
+        reply.contains("* 2 FETCH (UID 2 FLAGS (\\Recent urgent work))\r\n"),
+        "{reply}"
+    );
+
+    // What the client can work out for itself is not sent: its own change,
+    // or one that replaces whatever the other session did.
+    let reply = client.run("STORE 2 -FLAGS.SILENT (urgent)").await;
+    assert!(!reply.contains("FETCH"), "{reply}");
+    other.run("STORE 1 +FLAGS (\\Answered)").await;
+    let reply = client.run("STORE 1 FLAGS.SILENT (\\Draft)").await;
+    assert!(!reply.contains("FETCH"), "{reply}");
+
+    // Under CONDSTORE the flags come with the MODSEQ, in place of the
+    // MODSEQ alone that .SILENT gets otherwise.
+    client.run("SELECT INBOX (CONDSTORE)").await;
+    other.run("STORE 2 +FLAGS (\\Flagged)").await;
+    let reply = client.run("STORE 2 +FLAGS.SILENT (\\Seen)").await;
+    assert!(
+        reply.contains("* 2 FETCH (UID 2 FLAGS (\\Flagged \\Seen work) MODSEQ ("),
+        "{reply}"
+    );
+    assert_eq!(reply.matches("FETCH").count(), 1, "{reply}");
+    let reply = client.run("NOOP").await;
+    assert!(!reply.contains("FETCH"), "{reply}");
+}
+
+/// A xorshift generator, so that a failing seed can be run again.
+struct Dice(u64);
+
+impl Dice {
+    fn new(seed: u64) -> Self {
+        Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+    }
+
+    fn roll(&mut self, below: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % below
+    }
+}
+
+/// A message's flags as a client keeps them: system flags, `\Deleted` and
+/// keywords. `\Recent` is the session's, not the message's.
+type Known = (i64, bool, BTreeSet<String>);
+
+fn known_from(list: &str) -> Known {
+    let mut known = Known::default();
+    for name in list.split_whitespace() {
+        match name {
+            "\\Seen" => known.0 |= flags::SEEN,
+            "\\Answered" => known.0 |= flags::ANSWERED,
+            "\\Flagged" => known.0 |= flags::FLAGGED,
+            "\\Draft" => known.0 |= flags::DRAFT,
+            "\\Deleted" => known.1 = true,
+            "\\Recent" => {}
+            keyword => {
+                known.2.insert(keyword.to_lowercase());
+            }
+        }
+    }
+    known
+}
+
+/// The flags each FETCH in `reply` gives, by sequence number.
+fn fetched_flags(reply: &str) -> Vec<(usize, Known)> {
+    reply
+        .lines()
+        .filter_map(|line| {
+            let (number, rest) = line.strip_prefix("* ")?.split_once(" FETCH (")?;
+            let list = rest.split_once("FLAGS (")?.1.split_once(')')?.0;
+            Some((number.parse().ok()?, known_from(list)))
+        })
+        .collect()
+}
+
+/// Random STOREs by two sessions, plain, under CONDSTORE and under
+/// QRESYNC. After each command of the first, which works out its own
+/// .SILENT changes as RFC 9051 6.4.6 lets it, what it was told must be
+/// what the store holds: a change of the other's that it never hears of
+/// stays wrong in its cache.
+#[tokio::test(flavor = "multi_thread")]
+async fn random_stores_by_two_sessions_never_leave_a_client_behind() {
+    const NAMES: [&str; 7] = [
+        "\\Seen",
+        "\\Answered",
+        "\\Flagged",
+        "\\Draft",
+        "\\Deleted",
+        "work",
+        "urgent",
+    ];
+    // Few messages and mostly .SILENT, so that the other session's change
+    // and the client's STORE often meet on one message.
+    const MESSAGES: u64 = 3;
+    let server = start(true).await;
+    deliver_n(&server, MESSAGES as usize).await;
+    let mailbox = inbox(&server).await;
+    // One seed per mode: a login costs a password hash, so each pair of
+    // sessions takes many steps instead.
+    for (seed, enable) in [(1u64, None), (2, Some("CONDSTORE")), (3, Some("QRESYNC"))] {
+        let mut dice = Dice::new(seed);
+        let mut client = Client::login(server.addr).await;
+        if let Some(extension) = enable {
+            client.run(&format!("ENABLE {extension}")).await;
+        }
+        client.run("SELECT INBOX").await;
+        let mut other = Client::login(server.addr).await;
+        other.run("SELECT INBOX").await;
+        let mut known = vec![Known::default(); MESSAGES as usize];
+        for (number, flags) in fetched_flags(&client.run("FETCH 1:* FLAGS").await) {
+            known[number - 1] = flags;
+        }
+        for step in 0..80 {
+            let actor = dice.roll(5);
+            let first = dice.roll(MESSAGES) + 1;
+            let last = (first + dice.roll(3)).min(MESSAGES);
+            let op = ["+FLAGS", "-FLAGS", "FLAGS"][dice.roll(3) as usize];
+            let names: Vec<&str> = NAMES.into_iter().filter(|_| dice.roll(3) == 0).collect();
+            let silent = if dice.roll(3) == 0 { "" } else { ".SILENT" };
+            // No message is ever expunged, so UIDs and numbers agree.
+            let by_uid = if dice.roll(2) == 0 { "UID " } else { "" };
+            let command = format!(
+                "{by_uid}STORE {first}:{last} {op}{silent} ({})",
+                names.join(" ")
+            );
+            let (ran, reply) = match actor {
+                0 | 1 => {
+                    let reply = other.run(&command).await;
+                    assert!(reply.contains(" OK "), "{command}: {reply}");
+                    continue;
+                }
+                2 => ("NOOP", client.run("NOOP").await),
+                _ => {
+                    let reply = client.run(&command).await;
+                    assert!(reply.contains(" OK "), "{command}: {reply}");
+                    if !silent.is_empty() {
+                        let given = known_from(&names.join(" "));
+                        for flags in &mut known[first as usize - 1..last as usize] {
+                            match op {
+                                "+FLAGS" => {
+                                    flags.0 |= given.0;
+                                    flags.1 |= given.1;
+                                    flags.2.extend(given.2.iter().cloned());
+                                }
+                                "-FLAGS" => {
+                                    flags.0 &= !given.0;
+                                    flags.1 &= !given.1;
+                                    flags.2.retain(|keyword| !given.2.contains(keyword));
+                                }
+                                _ => *flags = given.clone(),
+                            }
+                        }
+                    }
+                    (command.as_str(), reply)
+                }
+            };
+            for (number, flags) in fetched_flags(&reply) {
+                known[number - 1] = flags;
+            }
+            let rows = server
+                .mail
+                .messages(server.account.id, mailbox)
+                .await
+                .unwrap();
+            for (index, row) in rows.iter().enumerate() {
+                let stored = (
+                    row.sys_flags,
+                    row.deleted,
+                    row.keywords.iter().cloned().collect(),
+                );
+                assert_eq!(
+                    known[index],
+                    stored,
+                    "seed {seed}, step {step}, message {}, after {ran}: {reply}",
+                    index + 1
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn fetch_and_store_hold_expunges_back_but_uid_forms_do_not() {
     let server = start(true).await;
     deliver_n(&server, 3).await;

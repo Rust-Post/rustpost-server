@@ -40,6 +40,13 @@ UID forms (RFC 9051 6.4.9) and, once CONDSTORE is on, for `STORE` and for a
 `FETCH` that sets `\Seen` (section 3); otherwise they are as IMAP4rev1 has
 them.
 
+`STORE .SILENT` leaves out the change the client asked for, which it works
+out for itself, but not a change another session made to a message in its
+set: RFC 9051 6.4.6 asks for a `FETCH` "if a change to a message's flags
+from an external source is observed", and the view takes in the message as
+the `STORE` leaves it, so no later command would report that change. It is
+sent as `FETCH (UID n FLAGS (...))`, like any other session's change.
+
 A `FETCH` of a message that was removed and whose data is gone sends what it
 can for the others and ends `NO [EXPUNGEISSUED]` (RFC 5530); a `SEARCH`
 treats such a message as not matching. Neither ends the session.
@@ -67,7 +74,8 @@ mailbox's `HIGHESTMODSEQ` is sent at once.
   the value never covers a change the client was not shown.
 - Once on, every `FETCH` response with flags carries `MODSEQ`, including
   those for other sessions' changes; `STORE .SILENT` still answers with the
-  new `MODSEQ` of each message it changed (RFC 7162 3.1.3).
+  new `MODSEQ` of each message it changed (RFC 7162 3.1.3), and with the
+  flags as well where another session changed them too (section 2).
 - Once on, the `FETCH` responses of `STORE` and of a `FETCH` that sets
   `\Seen` carry the UID too, as the unsolicited ones always do. RFC 7162
   3.2.4 asks this of a server that offers QRESYNC, as this one does, after
@@ -197,7 +205,10 @@ query again.
   unsolicited `FETCH` (from `IDLE` and from commands) and, under CONDSTORE,
   in the answers of `STORE` and of a `FETCH` that sets `\Seen`, QRESYNC
   SELECT and FETCH, VANISHED, the expunge rules, a destroyed message,
-  concurrent EXPUNGEs, `\Recent` across sessions, `RENAME INBOX`.
+  concurrent EXPUNGEs, `\Recent` across sessions, `RENAME INBOX`. A seeded
+  random mix of `STORE`s by two sessions, mostly `.SILENT`, checks after
+  every command of one of them that what it was told, plus the changes it
+  made silently, is what the store holds.
 - `interop/e2e.py`: the same flows through Python's `imaplib` against the
   binary.
 - `crates/rp-jmap` tests: `Email/changes` and `Mailbox/changes`, paging

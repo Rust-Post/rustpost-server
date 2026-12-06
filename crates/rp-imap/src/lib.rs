@@ -1213,6 +1213,8 @@ impl Session {
         let Some(change) = flag_update(op, flags) else {
             return self.line(&format!("{tag} BAD invalid keyword")).await;
         };
+        // Kept to tell another session's changes from this one's (below).
+        let asked = change.clone();
         if unchanged_since.is_some() {
             self.enable_condstore().await?;
         }
@@ -1253,16 +1255,27 @@ impl Session {
             let Some(current) = fresh.iter().find(|r| r.uid == row.uid) else {
                 continue;
             };
+            // The view takes in the message as it is now, so whatever the
+            // client is not told here it never hears of.
+            let elsewhere = silent && changed_elsewhere(row, &asked, current);
             *row = current.clone();
-            updated.push((index, row.clone()));
+            updated.push((index, row.clone(), elsewhere));
         }
         // RFC 7162 3.1.3: under CONDSTORE a message this STORE changed is
         // reported even with .SILENT, so the client learns its new
         // mod-sequence.
         let changed: Vec<u32> = changed.iter().map(|row| row.uid).collect();
-        for (index, row) in &updated {
+        for (index, row, elsewhere) in &updated {
             if !silent {
                 lines.push(self.flag_fetch(*index, row, true, uid));
+            } else if *elsewhere {
+                // RFC 9051 6.4.6: "Regardless of whether or not the
+                // ".SILENT" suffix was used, the server SHOULD send an
+                // untagged FETCH response if a change to a message's flags
+                // from an external source is observed." The client asked
+                // for no answer, so this one is unsolicited and carries the
+                // UID (7.5.2).
+                lines.push(self.flag_fetch(*index, row, true, true));
             } else if self.condstore && changed.contains(&row.uid) {
                 lines.push(self.flag_fetch(*index, row, false, uid));
             }
@@ -1331,6 +1344,39 @@ fn flag_update(op: FlagOp, flags: Flags) -> Option<FlagUpdate> {
         deleted: flags.deleted,
         keywords: set.keywords,
     })
+}
+
+/// Whether `current` has other flags than a client that knew `view` and
+/// sent `change` with .SILENT works out for itself, applying the change as
+/// the store does: if so, another session changed them too. Keywords are
+/// compared as sets, as the store sorts them by the database's collation.
+fn changed_elsewhere(view: &MessageRow, change: &FlagUpdate, current: &MessageRow) -> bool {
+    let mut keywords: BTreeSet<&str> = view.keywords.iter().map(String::as_str).collect();
+    let given = change.keywords.iter().map(String::as_str);
+    let (sys, deleted) = match change.op {
+        FlagOp::Add => {
+            keywords.extend(given);
+            (
+                view.sys_flags | change.sys_flags,
+                view.deleted || change.deleted,
+            )
+        }
+        FlagOp::Remove => {
+            for keyword in given {
+                keywords.remove(keyword);
+            }
+            (
+                view.sys_flags & !change.sys_flags,
+                view.deleted && !change.deleted,
+            )
+        }
+        FlagOp::Replace => {
+            keywords = given.collect();
+            (change.sys_flags, change.deleted)
+        }
+    };
+    let now: BTreeSet<&str> = current.keywords.iter().map(String::as_str).collect();
+    (sys, deleted, keywords) != (current.sys_flags, current.deleted, now)
 }
 
 /// IMAP mailbox patterns: `*` matches anything, `%` stops at the delimiter.
