@@ -326,7 +326,11 @@ fn base64_wrapped(data: &[u8]) -> String {
 /// whose BODYSTRUCTURE has such a part as a basic one (RFC 3501's
 /// `media-message` is `message/rfc822` alone), but the parts of the
 /// message inside are numbered under it, as RFC 9051 6.4.5.1 has them, and
-/// cut from the decoded body when the part was encoded.
+/// cut from the decoded body when the part was encoded. A comment in the
+/// field means nothing (RFC 2045 3). An encoded word there, which RFC 2047
+/// 5 does not allow, left the message as written; that one is attached as
+/// `message/rfc822`, whose BODYSTRUCTURE carries the message as it always
+/// did.
 #[tokio::test(flavor = "multi_thread")]
 async fn message_global_parts_show_the_message_inside() {
     let server = start(true).await;
@@ -339,9 +343,20 @@ async fn message_global_parts_show_the_message_inside() {
     let text = "Feliz a\u{f1}o\r\n";
     let inner = format!("{header}{text}");
     let encoded = base64_wrapped(inner.as_bytes());
-    let parts = [("8bit", inner.as_str()), ("base64", encoded.as_str())];
-    for (field, body) in parts {
-        let raw = attached_message("global", field, body);
+    // The subtype, the field, the field as BODYSTRUCTURE shows it, the body.
+    let parts = [
+        ("global", "8bit", "8bit", inner.as_str()),
+        ("global", "base64", "base64", encoded.as_str()),
+        (
+            "global",
+            "base64 (7-bit hop)",
+            "base64 (7-bit hop)",
+            encoded.as_str(),
+        ),
+        ("rfc822", "=?us-ascii?q?base64?=", "base64", inner.as_str()),
+    ];
+    for (subtype, field, _, body) in parts {
+        let raw = attached_message(subtype, field, body);
         server
             .mail
             .deliver(&server.account, Arc::new(raw))
@@ -351,23 +366,38 @@ async fn message_global_parts_show_the_message_inside() {
     let mut client = Client::login(server.addr).await;
     client.run("SELECT INBOX").await;
 
-    for (n, (field, body)) in (1..).zip(parts) {
-        // The size is that of the part as written. A basic part has no
-        // envelope, body or line count.
-        let size = body.len();
-        let head = format!("(\"message\" \"global\" NIL NIL NIL \"{field}\" {size}");
+    let from = "((\"=?UTF-8?B?Sm9zw6k=?=\" NIL \"jose\" \"example.org\"))";
+    let envelope = format!(
+        "(NIL \"=?UTF-8?B?QcOxbyBudWV2bw==?=\" {from} {from} {from} \
+         ((NIL NIL \"ana\" \"example.org\")) NIL NIL NIL \"<g1@example.org>\")"
+    );
+    let inside = format!(
+        "(\"text\" \"plain\" (\"charset\" \"utf-8\") NIL NIL \"7bit\" {} 1",
+        text.len()
+    );
+    for (n, (subtype, field, shown, body)) in (1..).zip(parts) {
+        // Size and lines are those of the part as written.
+        let (size, lines) = (body.len(), body.matches('\n').count());
+        let head = format!("(\"message\" \"{subtype}\" NIL NIL NIL \"{shown}\" {size}");
+        let (basic, extended) = match subtype {
+            "global" => (format!("{head})"), format!("{head} NIL NIL NIL NIL)")),
+            _ => (
+                format!("{head} {envelope} {inside}) {lines})"),
+                format!("{head} {envelope} {inside} NIL NIL NIL NIL) {lines} NIL NIL NIL NIL)"),
+            ),
+        };
         let reply = client.run(&format!("FETCH {n} (BODY BODYSTRUCTURE)")).await;
-        assert!(reply.contains(&format!("{head})")), "{field}: {reply}");
-        assert!(
-            reply.contains(&format!("{head} NIL NIL NIL NIL)")),
-            "{field}: {reply}"
-        );
-        assert!(!reply.contains("<g1@example.org>"), "{field}: {reply}");
+        assert!(reply.contains(&basic), "{field}: {reply}");
+        assert!(reply.contains(&extended), "{field}: {reply}");
+        if subtype == "global" {
+            assert!(!reply.contains("<g1@example.org>"), "{field}: {reply}");
+        }
 
         // The sections inside come from the decoded body when the part was
         // encoded; the part itself is sent as written.
-        let mime =
-            format!("Content-Type: message/global\r\nContent-Transfer-Encoding: {field}\r\n\r\n");
+        let mime = format!(
+            "Content-Type: message/{subtype}\r\nContent-Transfer-Encoding: {field}\r\n\r\n"
+        );
         for (section, expected) in [
             ("2.HEADER", header),
             (

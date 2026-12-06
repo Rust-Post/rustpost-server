@@ -642,8 +642,9 @@ mod tests {
         lines.join("\r\n")
     }
 
-    /// `message` attached as the second part, `message/global` in `encoding`.
-    fn attach_global(encoding: &str, message: &str) -> Vec<u8> {
+    /// `message` attached as the second part, `message/{subtype}` in
+    /// `encoding`.
+    fn attach(subtype: &str, encoding: &str, message: &str) -> Vec<u8> {
         format!(
             "Content-Type: multipart/mixed; boundary=o\r\n\
              \r\n\
@@ -652,7 +653,7 @@ mod tests {
              \r\n\
              see attached\r\n\
              --o\r\n\
-             Content-Type: message/global\r\n\
+             Content-Type: message/{subtype}\r\n\
              Content-Transfer-Encoding: {encoding}\r\n\
              \r\n\
              {message}\r\n\
@@ -674,10 +675,23 @@ mod tests {
             base64_lines(GLOBAL)
         );
         let cases = [
-            (attach_global("8bit", GLOBAL), vec![2]),
-            (attach_global("base64", &base64_lines(GLOBAL)), vec![2]),
-            (attach_global("quoted-printable", GLOBAL_QP), vec![2]),
-            (attach_global("base64", &base64_lines(&twice)), vec![2, 1]),
+            (attach("global", "8bit", GLOBAL), vec![2]),
+            (attach("global", "base64", &base64_lines(GLOBAL)), vec![2]),
+            (attach("global", "quoted-printable", GLOBAL_QP), vec![2]),
+            (
+                attach("global", "base64", &base64_lines(&twice)),
+                vec![2, 1],
+            ),
+            // RFC 2045 3: a comment in the field has no meaning; the parser
+            // decodes these.
+            (
+                attach("global", "base64 (7-bit hop)", &base64_lines(GLOBAL)),
+                vec![2],
+            ),
+            (
+                attach("rfc822", "Quoted-Printable(gateway)", GLOBAL_QP),
+                vec![2],
+            ),
         ];
         let header_end = GLOBAL.find("\r\n\r\n").unwrap() + 4;
         for (raw, at) in cases {
@@ -699,9 +713,35 @@ mod tests {
         }
 
         // Read in place, the bytes are the message's own.
-        let raw = attach_global("8bit", GLOBAL);
+        let raw = attach("global", "8bit", GLOBAL);
         let (source, _) = parse(&raw).part_in(&raw, &[2, 1]).unwrap();
         assert!(matches!(source, Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn a_message_read_in_place_is_cut_from_the_message_itself() {
+        // The field is stored with its encoded word decoded, `base64`, but
+        // the parser took `=?us-ascii?q?base64?=` as written (RFC 2047 5
+        // allows no encoded word there), did not know it and read the
+        // message in place: there is nothing to decode.
+        for subtype in ["rfc822", "global"] {
+            let raw = attach(subtype, "=?us-ascii?q?base64?=", GLOBAL);
+            let meta = parse(&raw);
+            let part = meta.part(&[2]).unwrap();
+            assert_eq!(part.encoding.as_deref(), Some("base64"));
+
+            let inside = nested_source(&raw, part);
+            assert!(matches!(inside, Cow::Borrowed(_)), "{subtype}");
+            let nested = &part.nested.as_ref().unwrap().body;
+            let header = &inside[nested.offset_header as usize..nested.offset_body as usize];
+            let header_end = GLOBAL.find("\r\n\r\n").unwrap() + 4;
+            assert_eq!(header, &GLOBAL.as_bytes()[..header_end], "{subtype}");
+
+            let (source, text) = meta.part_in(&raw, &[2, 1]).unwrap();
+            assert!(matches!(source, Cow::Borrowed(_)), "{subtype}");
+            let body = &source[text.offset_body as usize..text.offset_end as usize];
+            assert_eq!(body, "Feliz a\u{f1}o".as_bytes(), "{subtype}");
+        }
     }
 
     #[test]

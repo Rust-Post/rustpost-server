@@ -66,7 +66,7 @@ pub fn decoded_size(raw: &[u8], node: &BodyNode) -> usize {
 /// RFC 6532 3.5 allows that for `message/global` on a 7-bit path (and some
 /// senders do it to `message/rfc822`, which RFC 2046 5.2.1 forbids). Such
 /// a message is read from the decoded body, and its offsets count from the
-/// start of that.
+/// start of that. Only what was decoded is owned.
 pub fn nested_source<'a>(raw: &'a [u8], node: &BodyNode) -> Cow<'a, [u8]> {
     decoded_message(raw, node).map_or(Cow::Borrowed(raw), Cow::Owned)
 }
@@ -75,15 +75,39 @@ pub fn nested_source<'a>(raw: &'a [u8], node: &BodyNode) -> Cow<'a, [u8]> {
 /// read from one. It is decoded with the call the parser made
 /// (`decode_append`), so that the offsets match even where the encoded
 /// data is malformed.
+///
+/// Whether the parser decoded is read from the offsets, not from the
+/// field as stored: a message read in place starts at the part's body, one
+/// read from the decoded body at 0. The stored field is the parser's text
+/// form, which can name a mechanism the parser did not use: it decodes
+/// encoded words, so `=?us-ascii?q?base64?=` (which RFC 2047 5 does not
+/// allow there) is stored as `base64`, while the parser took the value as
+/// written, did not know it and read the message in place.
 pub(crate) fn decoded_message(raw: &[u8], node: &BodyNode) -> Option<Vec<u8>> {
-    node.nested.as_ref()?;
-    let encoding = encoding(node);
-    if matches!(encoding, Encoding::None) {
+    let nested = node.nested.as_ref()?;
+    if nested.body.offset_header >= node.offset_body {
         return None;
     }
+    let encoding = mechanism(node.encoding.as_deref()?)?;
     let mut decoded = Vec::new();
     encoding.decode_append(body(raw, node), &mut decoded);
     Some(decoded)
+}
+
+/// The mechanism a Content-Transfer-Encoding value names, read as the
+/// parser reads it to decide whether to decode a message part: up to any
+/// RFC 822 comment, which RFC 2045 3 says has "no semantic content",
+/// trimmed and in any case. So `base64 (7-bit hop)` is base64. `None` for
+/// a value the parser does not decode.
+fn mechanism(value: &str) -> Option<Encoding> {
+    let token = value.split('(').next().unwrap_or_default().trim();
+    if token.eq_ignore_ascii_case("base64") {
+        Some(Encoding::Base64)
+    } else if token.eq_ignore_ascii_case("quoted-printable") {
+        Some(Encoding::QuotedPrintable)
+    } else {
+        None
+    }
 }
 
 /// The part's body as UTF-8 text. An unknown charset is read as UTF-8,
