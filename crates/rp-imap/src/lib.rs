@@ -37,6 +37,11 @@ pub struct Config {
     /// How often an idling session looks for changes even without a
     /// notice from the bus, in case one was lost.
     pub idle_poll: Duration,
+    /// How often an idling session sends an untagged OK, counted from the
+    /// start of the IDLE or the last one, so NAT and mobile networks that
+    /// forget quiet connections keep this one open and a change still
+    /// reaches the client.
+    pub idle_keepalive: Duration,
     pub tls: Option<TlsAcceptor>,
     /// Allows passwords on unencrypted connections. Only for tests on
     /// loopback: this exposes credentials on any real network.
@@ -50,6 +55,7 @@ impl Config {
             max_connections: 2048,
             idle_timeout: Duration::from_secs(30 * 60),
             idle_poll: Duration::from_secs(30),
+            idle_keepalive: Duration::from_secs(2 * 60),
             tls: None,
             allow_plaintext_auth: false,
         }
@@ -189,12 +195,19 @@ pub(crate) fn refusal_text(why: Refusal) -> &'static str {
 struct Idling {
     tag: String,
     events: Subscription,
+    /// When the session started idling or last sent a keepalive.
+    spoke: Instant,
+    /// When the session started idling or last looked for changes.
+    looked: Instant,
 }
 
 enum Wake {
     Input(std::io::Result<usize>),
     Notice(bool),
+    /// The poll interval passed: look for changes.
     Tick,
+    /// The keepalive interval passed: speak up, without reading the mailbox.
+    Ping,
 }
 
 struct Session {
@@ -332,16 +345,23 @@ impl Session {
                             }
                         }
                         self.sync().await?;
+                        self.mark_looked();
                         self.flush().await?;
                         continue;
                     }
-                    Wake::Tick if last_input.elapsed() >= idle => {
+                    Wake::Tick | Wake::Ping if last_input.elapsed() >= idle => {
                         self.line("* BYE idle timeout").await?;
                         self.flush().await?;
                         return Ok(());
                     }
                     Wake::Tick => {
                         self.sync().await?;
+                        self.mark_looked();
+                        self.flush().await?;
+                        continue;
+                    }
+                    Wake::Ping => {
+                        self.keep_alive().await?;
                         self.flush().await?;
                         continue;
                     }
@@ -365,17 +385,52 @@ impl Session {
         }
     }
 
-    /// Waits for client input, a notice that the account changed, or the
-    /// poll interval, whichever comes first.
+    /// Waits for client input, a notice that the account changed, the
+    /// poll interval or the keepalive, whichever comes first. Each timer
+    /// counts from its own last run, so neither delays the other, and a
+    /// keepalive never reads the mailbox.
     async fn wait_while_idle(&mut self, chunk: &mut [u8]) -> anyhow::Result<Wake> {
-        let poll = self.config.idle_poll;
         let stream = self.stream.as_mut().context("connection is gone")?;
         let idling = self.idle.as_mut().context("not idling")?;
+        let poll = self
+            .config
+            .idle_poll
+            .saturating_sub(idling.looked.elapsed());
+        let ping = self
+            .config
+            .idle_keepalive
+            .saturating_sub(idling.spoke.elapsed());
         Ok(tokio::select! {
             read = stream.read(chunk) => Wake::Input(read),
             alive = idling.events.changed() => Wake::Notice(alive),
             _ = tokio::time::sleep(poll) => Wake::Tick,
+            _ = tokio::time::sleep(ping) => Wake::Ping,
         })
+    }
+
+    fn mark_looked(&mut self) {
+        if let Some(idling) = self.idle.as_mut() {
+            idling.looked = Instant::now();
+        }
+    }
+
+    /// Sends an untagged OK when the keepalive interval has passed since
+    /// the IDLE started or the last one (RFC 2177 lets the server send
+    /// untagged responses at any time), so the network along the way
+    /// keeps treating the connection as in use.
+    async fn keep_alive(&mut self) -> anyhow::Result<()> {
+        let keepalive = self.config.idle_keepalive;
+        let due = self
+            .idle
+            .as_ref()
+            .is_some_and(|idling| idling.spoke.elapsed() >= keepalive);
+        if due {
+            self.line("* OK Still here").await?;
+            if let Some(idling) = self.idle.as_mut() {
+                idling.spoke = Instant::now();
+            }
+        }
+        Ok(())
     }
 
     /// IDLE (RFC 2177): from here until DONE, changes to the account are
@@ -386,7 +441,12 @@ impl Session {
         let events = self.mail.subscribe(account.id);
         self.line("+ idling").await?;
         self.sync().await?;
-        self.idle = Some(Idling { tag, events });
+        self.idle = Some(Idling {
+            tag,
+            events,
+            spoke: Instant::now(),
+            looked: Instant::now(),
+        });
         self.decoder.expect_idle_done();
         Ok(())
     }

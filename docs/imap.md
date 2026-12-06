@@ -36,6 +36,16 @@ A `FETCH` of a message that was removed and whose data is gone sends what it
 can for the others and ends `NO [EXPUNGEISSUED]` (RFC 5530); a `SEARCH`
 treats such a message as not matching. Neither ends the session.
 
+An idling session (`IDLE`, RFC 2177) learns of changes from the account's
+notices, and looks again every 30 seconds in case one was lost. After two
+minutes without sending a keepalive it sends `* OK Still here`, as Dovecot
+does: mobile carriers and NAT routers forget a TCP connection that stays
+silent for a few minutes, without telling either end, and the next change
+pushed to the client then never arrives. Traffic every two minutes keeps
+the connection known along the way. The IDLE timeout still counts from the
+client's last input, so a client that never ends its IDLE is still logged
+out after 30 minutes.
+
 ## 3. CONDSTORE
 
 Announced always; on for a session from its first use (RFC 7162 3.1):

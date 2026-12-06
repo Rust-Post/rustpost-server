@@ -922,11 +922,20 @@ async fn idle_pushes_changes_from_other_sessions() {
 #[tokio::test(flavor = "multi_thread")]
 async fn idle_polls_when_no_notice_comes() {
     // A store without a bus shared with the sessions: only polling sees it.
-    let server = start_with(true, |config| config.idle_poll = Duration::from_millis(200)).await;
+    let server = start_with(true, |config| {
+        config.idle_poll = Duration::from_millis(200);
+        config.idle_keepalive = Duration::from_millis(50);
+    })
+    .await;
     let mut idler = Client::login(server.addr).await;
     idler.run("SELECT INBOX").await;
     idler.send_line("i IDLE").await;
     idler.expect("+ idling", Duration::from_secs(5)).await;
+    // A keepalive comes only once IDLE's own first look is over, so what
+    // follows can only be found by the poll.
+    idler
+        .expect("* OK Still here", Duration::from_secs(2))
+        .await;
     let detached = Mail::new(server.store.clone(), server.blobs.clone());
     detached
         .deliver(&server.account, Arc::new(MESSAGE.to_vec()))
@@ -935,6 +944,113 @@ async fn idle_polls_when_no_notice_comes() {
     idler.expect("* 1 EXISTS", Duration::from_secs(2)).await;
     idler.send_line("DONE").await;
     idler.expect("i OK", Duration::from_secs(1)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_keeps_a_quiet_connection_alive() {
+    // A mobile network forgets a connection that stays silent; the
+    // session speaks up on its own, then still pushes changes and ends
+    // on DONE.
+    let server = start_with(true, |config| {
+        config.idle_keepalive = Duration::from_millis(300);
+    })
+    .await;
+    let mut idler = Client::login(server.addr).await;
+    idler.run("SELECT INBOX").await;
+    idler.send_line("i IDLE").await;
+    idler.expect("+ idling", Duration::from_secs(5)).await;
+    idler
+        .expect("* OK Still here", Duration::from_secs(2))
+        .await;
+    idler
+        .expect("* OK Still here", Duration::from_secs(2))
+        .await;
+    deliver(&server, 1).await;
+    idler.expect("* 1 EXISTS", Duration::from_secs(2)).await;
+    idler.send_line("DONE").await;
+    idler
+        .expect("i OK IDLE completed", Duration::from_secs(1))
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_keepalive_does_not_read_the_mailbox() {
+    // Only the poll looks at the mailbox: a keepalive due far more often
+    // must not make the session read it more often.
+    let server = start_with(true, |config| {
+        config.idle_poll = Duration::from_secs(3600);
+        config.idle_keepalive = Duration::from_millis(200);
+    })
+    .await;
+    let mut idler = Client::login(server.addr).await;
+    idler.run("SELECT INBOX").await;
+    idler.send_line("i IDLE").await;
+    idler.expect("+ idling", Duration::from_secs(5)).await;
+    // Past IDLE's own first look, so only a later read could find it.
+    idler
+        .expect("* OK Still here", Duration::from_secs(2))
+        .await;
+    // Delivered without a notice on the session's bus.
+    let detached = Mail::new(server.store.clone(), server.blobs.clone());
+    detached
+        .deliver(&server.account, Arc::new(MESSAGE.to_vec()))
+        .await
+        .unwrap();
+    let mut seen = String::new();
+    for _ in 0..3 {
+        seen += &idler
+            .expect("* OK Still here", Duration::from_secs(2))
+            .await;
+    }
+    assert!(!seen.contains("EXISTS"), "{seen}");
+    idler.send_line("DONE").await;
+    idler.expect("i OK", Duration::from_secs(1)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_keepalive_does_not_hold_back_the_poll() {
+    // A keepalive due more often than the poll must not keep putting the
+    // poll off: a change without a notice still shows up.
+    let server = start_with(true, |config| {
+        config.idle_poll = Duration::from_millis(600);
+        config.idle_keepalive = Duration::from_millis(100);
+    })
+    .await;
+    let mut idler = Client::login(server.addr).await;
+    idler.run("SELECT INBOX").await;
+    idler.send_line("i IDLE").await;
+    idler.expect("+ idling", Duration::from_secs(5)).await;
+    // Past IDLE's own first look, so only the poll can find it.
+    idler
+        .expect("* OK Still here", Duration::from_secs(2))
+        .await;
+    let detached = Mail::new(server.store.clone(), server.blobs.clone());
+    detached
+        .deliver(&server.account, Arc::new(MESSAGE.to_vec()))
+        .await
+        .unwrap();
+    idler.expect("* 1 EXISTS", Duration::from_secs(3)).await;
+    idler.send_line("DONE").await;
+    idler.expect("i OK", Duration::from_secs(1)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_ends_after_the_idle_timeout_without_a_poll() {
+    // The client never ends its IDLE: the session still logs it out once
+    // the idle timeout has passed, even with no poll due.
+    let server = start_with(true, |config| {
+        config.idle_timeout = Duration::from_millis(800);
+        config.idle_poll = Duration::from_secs(3600);
+        config.idle_keepalive = Duration::from_millis(200);
+    })
+    .await;
+    let mut idler = Client::login(server.addr).await;
+    idler.run("SELECT INBOX").await;
+    idler.send_line("i IDLE").await;
+    idler.expect("+ idling", Duration::from_secs(5)).await;
+    idler
+        .expect("* BYE idle timeout", Duration::from_secs(3))
+        .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
