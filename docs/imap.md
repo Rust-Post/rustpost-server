@@ -218,7 +218,11 @@ line can be as long as a message and name a million items. A message's
 FETCH response is written in pieces of about 64 KiB, cut between items,
 so a FETCH that names one large part many times, with different
 `<partial>` origins say, does not make the server hold every copy at
-once.
+once. Nor does it copy the part once per item: a `BINARY` part is decoded
+once per message, and a `BODY` section is cut from the stored message
+where it lies, so an item costs the octets it sends. Only a
+`HEADER.FIELDS` or `HEADER.FIELDS.NOT` section is filtered anew for each
+item that names it.
 
 Dovecot reads RFC 3516 without RFC 9051's leaf rule and leaves decoded
 text as it is, and imaptest's `fetch-binary-*` scripts expect that:

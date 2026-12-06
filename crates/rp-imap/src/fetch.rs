@@ -1,60 +1,61 @@
 use crate::{Session, condstore, row_flags};
 use rp_core::flags;
 use rp_imap_wire::{FetchItem, NumSet, Section, SectionKind, encode};
-use rp_mail::{
-    BodyNode, FlagChange, FlagOp, MessageMeta, MessageRow, filter_headers, header_block,
-};
+use rp_mail::{BodyNode, FlagChange, FlagOp, MessageMeta, MessageRow, filter_headers};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::hash::Hash;
 use std::ops::Range;
 
-fn slice(raw: &[u8], start: u32, end: u32) -> Vec<u8> {
-    raw.get(start as usize..end as usize)
-        .unwrap_or_default()
-        .to_vec()
+fn slice(raw: &[u8], start: u32, end: u32) -> &[u8] {
+    raw.get(start as usize..end as usize).unwrap_or_default()
 }
 
-fn node_header(raw: &[u8], node: &BodyNode) -> Vec<u8> {
+fn node_header<'a>(raw: &'a [u8], node: &BodyNode) -> &'a [u8] {
     slice(raw, node.offset_header, node.offset_body)
 }
 
-fn node_body(raw: &[u8], node: &BodyNode) -> Vec<u8> {
+fn node_body<'a>(raw: &'a [u8], node: &BodyNode) -> &'a [u8] {
     slice(raw, node.offset_body, node.offset_end)
 }
 
 /// Resolves a BODY section to bytes. A section that does not exist is empty,
-/// which is how IMAP reports it.
-fn section_bytes(raw: &[u8], meta: &MessageMeta, section: &Section) -> Vec<u8> {
-    let headers = |block: Vec<u8>| match &section.kind {
-        SectionKind::HeaderFields(names) => filter_headers(&block, names, true),
-        SectionKind::HeaderFieldsNot(names) => filter_headers(&block, names, false),
-        _ => block,
+/// which is how IMAP reports it. Only a header field filter makes new
+/// bytes; every other section is borrowed from the message, as a FETCH can
+/// name a large section a million times with different `<partial>`
+/// windows, and copying it whole for each would cost a copy of the message
+/// per item for a few octets of output.
+fn section_bytes<'a>(raw: &'a [u8], meta: &MessageMeta, section: &Section) -> Cow<'a, [u8]> {
+    let headers = |block: &'a [u8]| match &section.kind {
+        SectionKind::HeaderFields(names) => Cow::Owned(filter_headers(block, names, true)),
+        SectionKind::HeaderFieldsNot(names) => Cow::Owned(filter_headers(block, names, false)),
+        _ => Cow::Borrowed(block),
     };
 
     if section.path.is_empty() {
         return match section.kind {
-            SectionKind::Full => raw.to_vec(),
-            SectionKind::Text => node_body(raw, &meta.body),
-            SectionKind::Mime => Vec::new(),
-            _ => headers(header_block(raw, meta)),
+            SectionKind::Full => Cow::Borrowed(raw),
+            SectionKind::Text => Cow::Borrowed(node_body(raw, &meta.body)),
+            SectionKind::Mime => Cow::Borrowed(&[]),
+            // `rp_mail::header_block`, borrowed rather than copied.
+            _ => headers(raw.get(..meta.body.offset_body as usize).unwrap_or(raw)),
         };
     }
     let Some(node) = meta.part(&section.path) else {
-        return Vec::new();
+        return Cow::Borrowed(&[]);
     };
     match section.kind {
-        SectionKind::Full => node_body(raw, node),
-        SectionKind::Mime => node_header(raw, node),
-        SectionKind::Text => node
-            .nested
-            .as_ref()
-            .map(|m| node_body(raw, &m.body))
-            .unwrap_or_default(),
-        _ => node
-            .nested
-            .as_ref()
-            .map(|m| headers(node_header(raw, &m.body)))
-            .unwrap_or_default(),
+        SectionKind::Full => Cow::Borrowed(node_body(raw, node)),
+        SectionKind::Mime => Cow::Borrowed(node_header(raw, node)),
+        SectionKind::Text => Cow::Borrowed(
+            node.nested
+                .as_ref()
+                .map(|m| node_body(raw, &m.body))
+                .unwrap_or_default(),
+        ),
+        _ => node.nested.as_ref().map_or(Cow::Borrowed(&[][..]), |m| {
+            headers(node_header(raw, &m.body))
+        }),
     }
 }
 
@@ -67,16 +68,6 @@ fn partial_range(len: usize, partial: Option<(u32, u32)>) -> Range<usize> {
             let start = (start as usize).min(len);
             start..start.saturating_add(length as usize).min(len)
         }
-    }
-}
-
-fn apply_partial(bytes: Vec<u8>, partial: Option<(u32, u32)>) -> Vec<u8> {
-    match partial {
-        None => bytes,
-        Some(_) => bytes
-            .get(partial_range(bytes.len(), partial))
-            .unwrap_or_default()
-            .to_vec(),
     }
 }
 
@@ -546,8 +537,9 @@ fn render_item(
             let origin = partial.map_or(String::new(), |(start, _)| format!("<{start}>"));
             put(format!("BODY[{name}]{origin} "));
             if let Some((raw, meta)) = data {
-                let bytes = apply_partial(section_bytes(raw, meta, section), *partial);
-                encode::literal(out, &bytes);
+                let bytes = section_bytes(raw, meta, section);
+                let window = bytes.get(partial_range(bytes.len(), *partial));
+                encode::literal(out, window.unwrap_or_default());
             }
         }
         FetchItem::Rfc822 | FetchItem::Rfc822Header | FetchItem::Rfc822Text => {
@@ -929,6 +921,66 @@ mod tests {
         let short: Vec<Vec<u8>> =
             response_pieces(4, &row, false, &[FetchItem::Uid], &loaded).collect();
         assert_eq!(short, [b"* 5 FETCH (UID 1)\r\n".to_vec()]);
+    }
+
+    #[test]
+    fn body_sections_are_borrowed_from_the_message() {
+        // One copy of the message, as a const names a new one at each use.
+        let raw = PARTS.to_vec();
+        let meta = rp_mime::parse(&raw);
+        let within = |bytes: &[u8]| {
+            let (raw, got) = (raw.as_ptr_range(), bytes.as_ptr_range());
+            raw.start <= got.start && got.end <= raw.end
+        };
+        let section = |path: &[u32], kind: SectionKind| Section {
+            path: path.to_vec(),
+            kind,
+        };
+        let header = b"Content-Type: multipart/mixed; boundary=b\r\n\r\n";
+        for (section, expected) in [
+            (section(&[], SectionKind::Full), PARTS),
+            (section(&[], SectionKind::Header), &header[..]),
+            (section(&[], SectionKind::Text), &PARTS[header.len()..]),
+            (
+                section(&[2], SectionKind::Full),
+                b"Caf=C3=A9 con le=\r\nche=0Auno",
+            ),
+            (
+                section(&[3], SectionKind::Mime),
+                b"Content-Type: text/plain\r\n\r\n",
+            ),
+            (
+                section(&[7], SectionKind::Header),
+                b"Subject: dentro\r\n\r\n",
+            ),
+            (section(&[7], SectionKind::Text), b"hola"),
+        ] {
+            let bytes = section_bytes(&raw, &meta, &section);
+            assert_eq!(&*bytes, expected, "{section:?}");
+            // A copy per item would make a FETCH that names this section
+            // with a million `<partial>` windows copy it a million times.
+            assert!(
+                matches!(bytes, Cow::Borrowed(b) if within(b)),
+                "{section:?} was copied"
+            );
+        }
+        // A header field filter is the one section that makes new bytes.
+        let fields = section(&[7], SectionKind::HeaderFields(vec!["subject".into()]));
+        assert_eq!(
+            &*section_bytes(&raw, &meta, &fields),
+            b"Subject: dentro\r\n\r\n"
+        );
+        // Sections that do not exist are empty.
+        for section in [
+            section(&[], SectionKind::Mime),
+            section(&[9], SectionKind::Full),
+            section(&[2], SectionKind::Text),
+        ] {
+            assert!(
+                section_bytes(&raw, &meta, &section).is_empty(),
+                "{section:?}"
+            );
+        }
     }
 
     /// The octets of the literal or literal8 that follows `name ` in `out`,
