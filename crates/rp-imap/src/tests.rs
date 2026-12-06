@@ -2021,6 +2021,56 @@ async fn fetch_and_store_hold_expunges_back_but_uid_forms_do_not() {
     assert!(reply.contains("* 1 EXPUNGE"), "UID FETCH may: {reply}");
 }
 
+/// RFC 7162 3.2: a server that sends MODSEQ in FETCH responses while it
+/// holds back a removal with a lower mod-sequence "MUST send the
+/// HIGHESTMODSEQ response code with a lower value". A sequence-number
+/// STORE.SILENT that tells of another session's change is such a FETCH:
+/// it may carry a MODSEQ above the held-back removal, but nothing in its
+/// answer may name a HIGHESTMODSEQ, and a client that resynchronizes from
+/// the last one it was given still learns of the removal.
+#[tokio::test(flavor = "multi_thread")]
+async fn held_back_removals_are_never_passed_by_a_highestmodseq() {
+    let server = start(true).await;
+    deliver_n(&server, 2).await;
+    let mut client = Client::login(server.addr).await;
+    client.run("ENABLE QRESYNC").await;
+    let reply = client.run("SELECT INBOX").await;
+    let uidvalidity = number_after(&reply, "[UIDVALIDITY ");
+    let highest = number_after(&reply, "[HIGHESTMODSEQ ");
+    let mut other = Client::login(server.addr).await;
+    other.run("SELECT INBOX").await;
+    other.run("UID STORE 1 +FLAGS.SILENT (\\Deleted)").await;
+    other.run("UID EXPUNGE 1").await;
+    other.run("UID STORE 2 +FLAGS.SILENT (\\Flagged)").await;
+
+    // Message 1 must keep its number, so its removal waits; the other
+    // session's change comes with its MODSEQ, above the removal's.
+    let reply = client.run("STORE 2 +FLAGS.SILENT (\\Seen)").await;
+    assert!(
+        reply.contains("* 2 FETCH (UID 2 FLAGS (\\Flagged \\Seen \\Recent) MODSEQ ("),
+        "{reply}"
+    );
+    assert!(!reply.contains("VANISHED"), "{reply}");
+    assert!(!reply.contains("HIGHESTMODSEQ"), "{reply}");
+
+    // Cut off here, the client resynchronizes from the last HIGHESTMODSEQ
+    // it was given and hears of the removal.
+    let mut again = Client::login(server.addr).await;
+    again.run("ENABLE QRESYNC").await;
+    let reply = again
+        .run(&format!(
+            "SELECT INBOX (QRESYNC ({uidvalidity} {highest} 1:2))"
+        ))
+        .await;
+    assert!(reply.contains("* VANISHED (EARLIER) 1\r\n"), "{reply}");
+
+    // Still connected, it hears of it before any HIGHESTMODSEQ.
+    let reply = client.run("NOOP").await;
+    assert!(reply.contains("* VANISHED 1\r\n"), "{reply}");
+    let reply = client.run("EXPUNGE").await;
+    assert!(reply.contains(" OK [HIGHESTMODSEQ "), "{reply}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn fetching_a_message_another_session_destroyed_says_so() {
     let server = start(true).await;

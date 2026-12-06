@@ -108,6 +108,13 @@ On only with `ENABLE QRESYNC`, and it implies CONDSTORE.
 - `UID FETCH ... (CHANGEDSINCE n VANISHED)` sends `VANISHED (EARLIER)` first.
   `VANISHED` without `UID`, `CHANGEDSINCE` or QRESYNC is `BAD`.
 - Removals are reported as one `VANISHED` instead of `EXPUNGE`s.
+- A removal held back while `FETCH` or `STORE` answers (section 2) may be
+  passed by the `MODSEQ` of a `FETCH` response in that answer, which RFC
+  7162 3.2 allows as long as no `HIGHESTMODSEQ` response code passes it.
+  Under QRESYNC only `SELECT` and `EXAMINE`, which start a new view, and
+  the tagged OK of `EXPUNGE`, which follows its report of every removal,
+  carry that code, so a client that resynchronizes from the last one it
+  was given hears of the removal.
 - `SELECT` with a mailbox already selected sends `OK [CLOSED]` first.
 
 If tombstones older than the client's mod-sequence were ever purged (the
@@ -325,7 +332,8 @@ is accepted anyway, up to the limit.
   `STORE .SILENT` tells of another session's change (also in a seeded
   random mix of `STORE`s by two sessions: a client that works out its own
   `.SILENT` changes must end up with the store's flags), QRESYNC SELECT and
-  FETCH, VANISHED, the expunge rules, a destroyed message, concurrent
+  FETCH, VANISHED, the expunge rules, a held-back removal that no
+  `HIGHESTMODSEQ` passes, a destroyed message, concurrent
   EXPUNGEs, `\Recent` across sessions, `RENAME INBOX`, commands hidden in a
   literal over the limit, before and after login, synchronizing literals
   refused before they are sent, on lines with a tag and without, and every
