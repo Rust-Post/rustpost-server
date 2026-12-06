@@ -236,6 +236,13 @@ async fn sasl_plain_refuses_to_act_as_another_user() {
     let reply = client.run(&format!("AUTHENTICATE PLAIN {unknown}")).await;
     assert!(reply.contains("NO [AUTHENTICATIONFAILED]"), "{reply}");
     client.expect("* BYE", Duration::from_secs(5)).await;
+    // And the server closes the connection after it.
+    let mut rest = String::new();
+    let closed = timeout(Duration::from_secs(5), client.io.read_to_string(&mut rest)).await;
+    assert!(
+        matches!(closed, Ok(Ok(_))),
+        "no clean close after BYE: {closed:?}; got: {rest}"
+    );
 
     // An authzid that is the authcid itself is no other user, and neither
     // is one that names the same account in another case: logins ignore
@@ -1059,7 +1066,11 @@ async fn a_target_deleted_meanwhile_is_trycreate() {
         assert!(reply.contains(" NO [TRYCREATE]"), "{command}: {reply}");
     }
     // The message did not move, and nothing made the target again: the
-    // server "MUST NOT automatically create the mailbox" (6.3.12).
+    // server "MUST NOT automatically create the mailbox" (6.3.12). INBOX is
+    // selected afresh, so the search reads what is stored and not the
+    // session's view.
+    let reply = client.run("SELECT INBOX").await;
+    assert!(reply.contains("* 1 EXISTS"), "{reply}");
     let reply = client.run("UID SEARCH ALL").await;
     assert!(reply.contains("* SEARCH 1\r\n"), "{reply}");
     let reply = client.run("LIST \"\" Gone").await;
