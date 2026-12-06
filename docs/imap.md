@@ -89,10 +89,17 @@ On only with `ENABLE QRESYNC`, and it implies CONDSTORE.
 
 If tombstones older than the client's mod-sequence were ever purged (the
 mailbox's `tombstone_floor`; nothing purges them yet), the answer falls back
-to every UID below UIDNEXT that is not in the mailbox, which RFC 7162
-3.2.5.2 allows. The same fallback answers a selected mailbox that another
-session deleted, since its tombstones went with it: the UIDs the session
-no longer shows are reported, and the command completes.
+to every UID of the client's set below UIDNEXT that the session does not
+show, which RFC 7162 3.2.5.2 allows. A selected mailbox that another session deleted is
+answered the same way, since its tombstones went with it, but without the
+UIDNEXT bound: UIDs given out and expunged after the session last looked
+went with the mailbox too, so every UID of the client's set that the
+session no longer shows is reported, however large (`*` is still the
+largest UID the session knows of). The UIDs still in the session's view
+are left to the plain `VANISHED` that removes them from it, sent by the
+same `UID FETCH`, or after a `SELECT` by the next command, because
+`VANISHED (EARLIER)` does not lower the message count (RFC 7162 3.2.10).
+The command completes.
 
 ## 5. `\Recent`
 
@@ -324,8 +331,9 @@ is accepted anyway, up to the limit.
 - `crates/rp-store` conformance: conditional flag changes, tombstones, and
   recent messages claimed once, also by sessions asking at once.
 - `crates/rp-imap` tests: CONDSTORE, conditional STORE, QRESYNC SELECT and
-  FETCH, VANISHED, the expunge rules, a destroyed message, concurrent
-  EXPUNGEs, `\Recent` across sessions, `RENAME INBOX`, commands hidden in a
+  FETCH, VANISHED, also in a mailbox another session deleted, the
+  expunge rules, a destroyed message, concurrent EXPUNGEs, `\Recent`
+  across sessions, `RENAME INBOX`, commands hidden in a
   literal over the limit, before and after login, synchronizing literals
   refused before they are sent, on lines with a tag and without, and every
   basic and extended LIST form of an outside interoperability script (24

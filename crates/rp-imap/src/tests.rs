@@ -1771,8 +1771,72 @@ async fn uid_fetch_vanished_in_a_mailbox_deleted_meanwhile_is_answered() {
         .run("UID FETCH 1:* (FLAGS) (CHANGEDSINCE 1 VANISHED)")
         .await;
     assert!(reply.contains("* VANISHED (EARLIER) 1\r\n"), "{reply}");
+    // UID 2 is still in the session's view, so the client is told of it
+    // in the same command by the plain VANISHED, which also lowers the
+    // message count; VANISHED (EARLIER) must not, so it does not name it
+    // (RFC 7162 3.2.10).
+    assert!(reply.contains("* VANISHED 2\r\n"), "{reply}");
+    assert!(!reply.contains("* VANISHED (EARLIER) 1:2"), "{reply}");
     assert!(reply.contains(" OK "), "{reply}");
     let reply = client.run("NOOP").await;
+    assert!(reply.contains(" OK "), "{reply}");
+    assert!(!reply.contains("VANISHED"), "{reply}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn uid_fetch_vanished_in_a_deleted_mailbox_names_uids_past_the_view() {
+    // A message given UID 3 after this session's SELECT, expunged, and
+    // gone with its mailbox is still one of the expunged messages the
+    // client asked about by UID (RFC 7162 3.2.6), though the session never
+    // saw it and its UIDNEXT said 3.
+    let server = start(true).await;
+    let mut client = Client::login(server.addr).await;
+    let reply = client.run("CREATE Folder").await;
+    assert!(reply.contains("OK CREATE"), "{reply}");
+    for subject in ["a", "b"] {
+        let reply = client
+            .run_literal("APPEND Folder", &format!("Subject: {subject}\r\n\r\nx"))
+            .await;
+        assert!(reply.contains(" OK "), "{reply}");
+    }
+    client.run("ENABLE QRESYNC").await;
+    let reply = client.run("SELECT Folder").await;
+    assert!(reply.contains("OK [UIDNEXT 3]"), "{reply}");
+
+    let mut other = Client::login(server.addr).await;
+    let reply = other
+        .run_literal("APPEND Folder", "Subject: c\r\n\r\nx")
+        .await;
+    assert!(
+        reply.contains("[APPENDUID ") && reply.contains(" 3]"),
+        "{reply}"
+    );
+    let reply = other.run("SELECT Folder").await;
+    assert!(reply.contains("* 3 EXISTS"), "{reply}");
+    other.run("UID STORE 3 +FLAGS (\\Deleted)").await;
+    let reply = other.run("UID EXPUNGE 3").await;
+    assert!(reply.contains("OK"), "{reply}");
+    other.run("UNSELECT").await;
+    let reply = other.run("DELETE Folder").await;
+    assert!(reply.contains("OK DELETE"), "{reply}");
+
+    let reply = client
+        .run("UID FETCH 1:3,7,10:12 (FLAGS) (CHANGEDSINCE 1 VANISHED)")
+        .await;
+    assert!(
+        reply.contains("* VANISHED (EARLIER) 3,7,10:12\r\n"),
+        "{reply}"
+    );
+    assert!(reply.contains("* VANISHED 1:2\r\n"), "{reply}");
+    // `*` is the largest UID in the session's view, as for a mailbox that
+    // still exists, and the largest explicit UID bounds nothing else.
+    let reply = client
+        .run("UID FETCH 1:*,4294967295 (FLAGS) (CHANGEDSINCE 1 VANISHED)")
+        .await;
+    assert!(
+        reply.contains("* VANISHED (EARLIER) 1:2,4294967295\r\n"),
+        "{reply}"
+    );
     assert!(reply.contains(" OK "), "{reply}");
 }
 
