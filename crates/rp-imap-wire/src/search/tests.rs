@@ -599,6 +599,20 @@ fn limits_what_a_search_may_hold() {
             .is_none()
     );
 
+    // Result options, repeats counted.
+    let options = |n: usize| {
+        let list = ["MIN", "max", "SAVE", "ALL"]
+            .iter()
+            .cycle()
+            .take(n)
+            .copied()
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!("a SEARCH RETURN ({list}) ALL\r\n")
+    };
+    assert!(!is_bad(options(MAX_RETURN_OPTIONS).as_bytes()));
+    assert!(is_bad(options(MAX_RETURN_OPTIONS + 1).as_bytes()));
+
     // Keys, counted at every depth.
     let keys = |n: usize| format!("a SEARCH RETURN (MIN) {}\r\n", vec!["SEEN"; n].join(" "));
     assert!(!is_bad(keys(MAX_SEARCH_KEYS).as_bytes()));

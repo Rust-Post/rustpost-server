@@ -621,10 +621,10 @@ runs. LARGER and SMALLER past 32 bits do run.
 SEARCH is read before the session knows who the client is, so the parser's
 work and memory are bounded: linear in the command, which the size limit
 of section 8 bounds; nesting (parentheses, `NOT`, `OR`) at most 9
-levels deep, as in imap-codec; at most 1024 keys, 65536 ranges in its
-sequence sets together, and 64 KiB in its strings together (search
-strings, header names, keywords and the charset). Past any of them the
-command gets BAD.
+levels deep, as in imap-codec; at most 16 result options (repeats
+counted), 1024 keys, 65536 ranges in its sequence sets together, and 64
+KiB in its strings together (search strings, header names, keywords and
+the charset). Past any of them the command gets BAD.
 
 ## 11. Tests
 

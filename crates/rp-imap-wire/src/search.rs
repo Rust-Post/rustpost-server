@@ -25,8 +25,8 @@
 //! work and memory it may take are bounded: the parse is linear in the
 //! message (it reads it once, and the first atom after SEARCH at most three
 //! times), recursion is as deep as [`MAX_SEARCH_DEPTH`], and what it keeps
-//! is bounded by [`MAX_SEARCH_KEYS`], [`MAX_SEARCH_RANGES`] and
-//! [`MAX_SEARCH_STRING_BYTES`]. A SEARCH past any of them is BAD.
+//! is bounded by [`MAX_RETURN_OPTIONS`], [`MAX_SEARCH_KEYS`],
+//! [`MAX_SEARCH_RANGES`] and [`MAX_SEARCH_STRING_BYTES`]. A SEARCH past any of them is BAD.
 
 use crate::cursor::Cursor;
 use crate::{Bound, Command, NumSet, SearchKey, SearchReturn};
@@ -36,6 +36,11 @@ use crate::{Bound, Command, NumSet, SearchKey, SearchReturn};
 /// program is not refused or taken for its depth only when it has `$` or
 /// `RETURN`.
 pub const MAX_SEARCH_DEPTH: usize = 9;
+
+/// Most result options one `RETURN (...)` may list. There are five, and a
+/// repeat means nothing more, so a longer list is refused rather than read
+/// to the end of the command.
+pub const MAX_RETURN_OPTIONS: usize = 16;
 
 /// Most keys one SEARCH may hold, at every depth. Every key is evaluated
 /// for every message of the mailbox.
@@ -144,7 +149,12 @@ impl Parser<'_> {
     /// list means ALL (RFC 9051 6.4.4).
     fn returns(&mut self) -> Option<SearchReturn> {
         let mut ret = SearchReturn::default();
+        let mut options = 0;
         self.input.options(|_, name| {
+            options += 1;
+            if options > MAX_RETURN_OPTIONS {
+                return None;
+            }
             match name {
                 "MIN" => ret.min = true,
                 "MAX" => ret.max = true,
