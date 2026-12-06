@@ -27,6 +27,10 @@ pub(crate) fn astring_char(byte: u8) -> bool {
     atom_char(byte) || byte == b']'
 }
 
+/// The longest name [`Cursor::name`] takes. The longest this crate knows
+/// is `RECURSIVEMATCH` (14).
+pub(crate) const MAX_NAME: usize = 32;
+
 pub(crate) struct Cursor<'a> {
     pub(crate) bytes: &'a [u8],
     pub(crate) at: usize,
@@ -74,6 +78,15 @@ impl<'a> Cursor<'a> {
     pub(crate) fn atom(&mut self) -> Option<&'a str> {
         // ATOM-CHARs are ASCII, so this cannot fail.
         std::str::from_utf8(self.run(atom_char)?).ok()
+    }
+
+    /// An atom that names something (an option, a key, a status item),
+    /// uppercased, if it is at most `MAX_NAME` bytes long: no name this
+    /// crate knows is longer, and a longer atom is refused before it is
+    /// copied.
+    pub(crate) fn name(&mut self) -> Option<String> {
+        let atom = self.atom()?;
+        (atom.len() <= MAX_NAME).then(|| atom.to_ascii_uppercase())
     }
 
     /// `1*DIGIT`, as text.
@@ -175,7 +188,7 @@ impl<'a> Cursor<'a> {
         self.expect(b'(')?;
         if self.peek()? != b')' {
             loop {
-                let name = self.atom()?.to_ascii_uppercase();
+                let name = self.name()?;
                 option(self, &name)?;
                 if self.peek()? == b')' {
                     break;
@@ -191,7 +204,8 @@ impl<'a> Cursor<'a> {
 mod tests {
     use super::Cursor;
 
-    /// A string longer than `max` is refused before it is copied: a
+    /// A string longer than `max` is refused before it is copied, and so
+    /// is a name longer than any this crate knows: a
     /// literal as announced, before its octets are looked at, and a quoted
     /// string one byte past `max`.
     #[test]
@@ -217,6 +231,12 @@ mod tests {
         assert_eq!(Cursor::new(escaped).astring_within(4), None);
 
         let atom = "a".repeat(100);
+        assert_eq!(Cursor::new(atom.as_bytes()).name(), None);
+        let longest = "a".repeat(super::MAX_NAME);
+        assert_eq!(
+            Cursor::new(longest.as_bytes()).name(),
+            Some(longest.to_ascii_uppercase())
+        );
         assert_eq!(Cursor::new(atom.as_bytes()).astring_within(99), None);
         assert_eq!(
             Cursor::new(atom.as_bytes()).astring_within(100),

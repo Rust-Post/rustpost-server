@@ -75,9 +75,6 @@ const MONTHS: [&str; 12] = [
     "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
 ];
 
-/// The longest key name, `SENTBEFORE`; any longer atom is no key.
-const LONGEST_KEY: usize = 10;
-
 struct Parser<'a> {
     input: Cursor<'a>,
     /// Keys, ranges and string bytes read so far.
@@ -230,11 +227,7 @@ impl Parser<'_> {
             b'0'..=b'9' | b'*' => return self.set().map(SearchKey::Seq),
             _ => {}
         }
-        let name = self.input.atom()?;
-        if name.len() > LONGEST_KEY {
-            return None;
-        }
-        let key = match name.to_ascii_uppercase().as_str() {
+        let key = match self.input.name()?.as_str() {
             "ALL" => SearchKey::All,
             "ANSWERED" => SearchKey::Answered,
             "DELETED" => SearchKey::Deleted,

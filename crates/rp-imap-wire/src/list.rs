@@ -158,7 +158,7 @@ impl Cursor<'_> {
     fn status_items(&mut self, items: &mut Vec<StatusItem>) -> Option<()> {
         self.expect(b'(')?;
         loop {
-            let item = match self.atom()?.to_ascii_uppercase().as_str() {
+            let item = match self.name()?.as_str() {
                 "MESSAGES" => StatusItem::Messages,
                 "RECENT" => StatusItem::Recent,
                 "UIDNEXT" => StatusItem::UidNext,

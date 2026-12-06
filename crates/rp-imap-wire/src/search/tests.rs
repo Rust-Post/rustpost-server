@@ -502,6 +502,8 @@ fn refuses_what_the_rfcs_refuse() {
         "a SEARCH RETURN (X-FOO) ALL\r\n",
         "a SEARCH RETURN (MIN X-FOO) ALL\r\n",
         "a SEARCH RETURN (MODSEQ) ALL\r\n",
+        "a SEARCH RETURN (MINIMUMMINIMUMMINIMUMMINIMUMMINIMUM) ALL\r\n",
+        "a SEARCH $ SENTBEFORESENTBEFORESENTBEFORESENTBEFORE\r\n",
         // Broken syntax around them.
         "a SEARCH RETURN MIN ALL\r\n",
         "a SEARCH RETURN (MIN ALL\r\n",
