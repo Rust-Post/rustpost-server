@@ -780,6 +780,26 @@ fn creating_a_name_the_server_refuses_is_an_atomic_error() {
         assert_eq!(targets(&plan), [(TargetMailbox::Id(1), 0, vec![])]);
         assert!(plan.redirects.is_empty() && plan.notes.is_empty());
     }
+    // Past the limits too: the name is refused, not merely left uncreated.
+    let mut actions: Vec<_> = (0..4).map(|i| create(&format!("N{i}"))).collect();
+    actions.push(create("Cafe\u{301}"));
+    let plan = case.plan(|_| {}, Some(&outcome(actions, false)));
+    let error = plan.error.as_ref().expect("past the per-message limit");
+    assert_eq!(error.code, rp_sieve::RuntimeCode::BadMailboxName);
+    assert_eq!(targets(&plan), [(TargetMailbox::Id(1), 0, vec![])]);
+    let mut full = Case::new(TO_ANA);
+    full.mailboxes
+        .extend((100..1100).map(|id| mailbox(id, &format!("F{id}"), None)));
+    for name in ["Cafe\u{301}", "\u{2028}"] {
+        let actions = vec![redirect("bo@else.test", true), create(name)];
+        let plan = full.plan(|_| {}, Some(&outcome(actions, false)));
+        let error = plan.error.as_ref().unwrap_or_else(|| panic!("{name:?}"));
+        assert_eq!(error.code, rp_sieve::RuntimeCode::BadMailboxName);
+        assert!(plan.redirects.is_empty() && plan.notes.is_empty());
+    }
+    let plan = full.plan(|_| {}, Some(&outcome(vec![create("Fine")], false)));
+    assert!(plan.error.is_none(), "{:?}", plan.error);
+    assert_eq!(plan.notes, [Note::CreateLimit]);
     // A blank name the rule takes is still not created, and not an error.
     for name in [" ", "\u{3000}", " \u{a0} "] {
         let plan = case.plan(|_| {}, Some(&outcome(vec![create(name)], false)));

@@ -1203,7 +1203,8 @@ Sieve runs before we answer DATA, so a refusal costs no backscatter.
 - **`:create`** creates the full path with parents, within the per-message
   and per-account limits; past them, the default destination with a note.
   A path the server will not create, because a level is too long or not
-  Net-Unicode (docs/imap.md), is a runtime error found while planning, so
+  Net-Unicode (docs/imap.md), is a runtime error found while planning,
+  within the limits or past them, so
   the user is told: RFC 5490 3.2 says "Failure to create the specified
   mailbox is considered to be an error". It is not one for junk that stays
   in Junk, which creates nothing, nor when a folder made before the rule
