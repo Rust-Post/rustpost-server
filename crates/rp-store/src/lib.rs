@@ -708,6 +708,16 @@ pub trait Store: Send + Sync + 'static {
         mailbox: MailboxId,
         since: Seq,
     ) -> Result<Option<Vec<Uid>>>;
+    /// The lowest modseq at which any of `uids` left `mailbox`, from its
+    /// tombstones. `None` if `uids` is empty or one of them has no
+    /// tombstone (it is still there, or its tombstone was purged), so the
+    /// answer is not known.
+    async fn first_removal(
+        &self,
+        account: AccountId,
+        mailbox: MailboxId,
+        uids: Vec<Uid>,
+    ) -> Result<Option<Seq>>;
     /// IMAP's `\\Recent` (RFC 3501 2.3.2). A mailbox keeps the lowest UID no
     /// IMAP session has been shown yet; the messages from it up are recent.
     /// This claims them for one session, up to `through`, the largest UID

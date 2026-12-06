@@ -362,6 +362,185 @@ async fn fetch_parts_and_partial() {
     assert!(reply.contains("{0}\r\n"), "{reply}");
 }
 
+/// `body` attached as the second part of a forwarded message, as
+/// `message/{subtype}` with `encoding` in its Content-Transfer-Encoding.
+fn attached_message(subtype: &str, encoding: &str, body: &str) -> Vec<u8> {
+    format!(
+        "From: Eva <eva@example.net>\r\n\
+         To: ana@example.org\r\n\
+         Subject: Fwd\r\n\
+         Content-Type: multipart/mixed; boundary=b\r\n\
+         \r\n\
+         --b\r\n\
+         Content-Type: text/plain\r\n\
+         \r\n\
+         see attached\r\n\
+         --b\r\n\
+         Content-Type: message/{subtype}\r\n\
+         Content-Transfer-Encoding: {encoding}\r\n\
+         \r\n\
+         {body}\r\n\
+         --b--\r\n"
+    )
+    .into_bytes()
+}
+
+/// `data` in base64, in lines of 76 characters.
+fn base64_wrapped(data: &[u8]) -> String {
+    use base64::Engine;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(data);
+    let lines: Vec<&str> = encoded
+        .as_bytes()
+        .chunks(76)
+        .map(|line| std::str::from_utf8(line).unwrap())
+        .collect();
+    lines.join("\r\n")
+}
+
+/// A forwarded message whose header is UTF-8 is attached as
+/// `message/global` (RFC 6532 3.7): 8-bit as it crosses 8BITMIME hops, or
+/// base64 after a 7-bit hop (RFC 6532 3.5). This session speaks IMAP4rev1,
+/// whose BODYSTRUCTURE has such a part as a basic one (RFC 3501's
+/// `media-message` is `message/rfc822` alone), but the parts of the
+/// message inside are numbered under it, as RFC 9051 6.4.5.1 has them, and
+/// cut from the decoded body when the part was encoded. A comment in the
+/// field means nothing (RFC 2045 3). An encoded word there, which RFC 2047
+/// 5 does not allow, left the message as written; that one is attached as
+/// `message/rfc822`, whose BODYSTRUCTURE carries the message as it always
+/// did.
+#[tokio::test(flavor = "multi_thread")]
+async fn message_global_parts_show_the_message_inside() {
+    let server = start(true).await;
+    let header = "From: Jos\u{e9} <jose@example.org>\r\n\
+        To: ana@example.org\r\n\
+        Subject: A\u{f1}o nuevo\r\n\
+        Message-ID: <g1@example.org>\r\n\
+        Content-Type: text/plain; charset=utf-8\r\n\
+        \r\n";
+    let text = "Feliz a\u{f1}o\r\n";
+    let inner = format!("{header}{text}");
+    let encoded = base64_wrapped(inner.as_bytes());
+    // The subtype, the field, the field as BODYSTRUCTURE shows it, the body.
+    let parts = [
+        ("global", "8bit", "8bit", inner.as_str()),
+        ("global", "base64", "base64", encoded.as_str()),
+        (
+            "global",
+            "base64 (7-bit hop)",
+            "base64 (7-bit hop)",
+            encoded.as_str(),
+        ),
+        ("rfc822", "=?us-ascii?q?base64?=", "base64", inner.as_str()),
+    ];
+    for (subtype, field, _, body) in parts {
+        let raw = attached_message(subtype, field, body);
+        server
+            .mail
+            .deliver(&server.account, Arc::new(raw))
+            .await
+            .unwrap();
+    }
+    let mut client = Client::login(server.addr).await;
+    client.run("SELECT INBOX").await;
+
+    let from = "((\"=?UTF-8?B?Sm9zw6k=?=\" NIL \"jose\" \"example.org\"))";
+    let envelope = format!(
+        "(NIL \"=?UTF-8?B?QcOxbyBudWV2bw==?=\" {from} {from} {from} \
+         ((NIL NIL \"ana\" \"example.org\")) NIL NIL NIL \"<g1@example.org>\")"
+    );
+    let inside = format!(
+        "(\"text\" \"plain\" (\"charset\" \"utf-8\") NIL NIL \"7bit\" {} 1",
+        text.len()
+    );
+    for (n, (subtype, field, shown, body)) in (1..).zip(parts) {
+        // Size and lines are those of the part as written.
+        let (size, lines) = (body.len(), body.matches('\n').count());
+        let head = format!("(\"message\" \"{subtype}\" NIL NIL NIL \"{shown}\" {size}");
+        let (basic, extended) = match subtype {
+            "global" => (format!("{head})"), format!("{head} NIL NIL NIL NIL)")),
+            _ => (
+                format!("{head} {envelope} {inside}) {lines})"),
+                format!("{head} {envelope} {inside} NIL NIL NIL NIL) {lines} NIL NIL NIL NIL)"),
+            ),
+        };
+        let reply = client.run(&format!("FETCH {n} (BODY BODYSTRUCTURE)")).await;
+        assert!(reply.contains(&basic), "{field}: {reply}");
+        assert!(reply.contains(&extended), "{field}: {reply}");
+        if subtype == "global" {
+            assert!(!reply.contains("<g1@example.org>"), "{field}: {reply}");
+        }
+
+        // The sections inside come from the decoded body when the part was
+        // encoded; the part itself is sent as written.
+        let mime = format!(
+            "Content-Type: message/{subtype}\r\nContent-Transfer-Encoding: {field}\r\n\r\n"
+        );
+        for (section, expected) in [
+            ("2.HEADER", header),
+            (
+                "2.HEADER.FIELDS (Subject)",
+                "Subject: A\u{f1}o nuevo\r\n\r\n",
+            ),
+            ("2.TEXT", text),
+            ("2.1", text),
+            ("2.MIME", &mime),
+            ("2", body),
+        ] {
+            let reply = client.run(&format!("FETCH {n} BODY.PEEK[{section}]")).await;
+            let literal = format!("BODY[{section}] {{{}}}\r\n{expected})", expected.len());
+            assert!(reply.contains(&literal), "{field} {section}: {reply}");
+        }
+    }
+}
+
+/// A literal cannot carry a NUL (RFC 9051 4.3), and a base64 message part
+/// can hide one, which shows only once the sections inside are cut from the
+/// decoded body. It is sent as 0x80, as Dovecot sends a NUL.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_nul_decoded_from_a_message_part_is_sent_as_0x80() {
+    let server = start(true).await;
+    let inner = b"From: a@example.org\r\nSubject: n\r\n\r\nx\0y\r\n";
+    let raw = attached_message("global", "base64", &base64_wrapped(inner));
+    server
+        .mail
+        .deliver(&server.account, Arc::new(raw))
+        .await
+        .unwrap();
+    let mut client = Client::login(server.addr).await;
+    client.run("SELECT INBOX").await;
+    // `run` reads the reply as UTF-8, in which a lone 0x80 is U+FFFD.
+    let sent = String::from_utf8_lossy(b"x\x80y\r\n");
+    for section in ["2.TEXT", "2.1"] {
+        let reply = client.run(&format!("FETCH 1 BODY.PEEK[{section}]")).await;
+        assert!(!reply.contains('\0'), "{section}: {reply:?}");
+        let literal = format!("BODY[{section}] {{5}}\r\n{sent})");
+        assert!(reply.contains(&literal), "{section}: {reply:?}");
+    }
+}
+
+/// SEARCH BODY reads the text of an attached message from the decoded
+/// body when the part was base64 (RFC 6532 3.5), as FETCH does.
+#[tokio::test(flavor = "multi_thread")]
+async fn search_body_reads_an_encoded_attached_message() {
+    let server = start(true).await;
+    let inner = "From: a@example.org\r\nSubject: s\r\n\r\nFeliz cumple\r\n";
+    for (encoding, body) in [
+        ("8bit", inner.to_owned()),
+        ("base64", base64_wrapped(inner.as_bytes())),
+    ] {
+        let raw = attached_message("global", encoding, &body);
+        server
+            .mail
+            .deliver(&server.account, Arc::new(raw))
+            .await
+            .unwrap();
+    }
+    let mut client = Client::login(server.addr).await;
+    client.run("SELECT INBOX").await;
+    let reply = client.run("SEARCH BODY \"Feliz cumple\"").await;
+    assert!(reply.contains("* SEARCH 1 2\r\n"), "{reply}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn store_search_and_expunge() {
     let server = start(true).await;
@@ -605,6 +784,15 @@ async fn new_mail_and_other_sessions_show_up_on_noop() {
     assert!(reply.contains("* 1 EXPUNGE"), "{reply}");
     let reply = first.run("UID SEARCH ALL").await;
     assert!(reply.contains("* SEARCH 2\r\n"), "{reply}");
+
+    // A flag change carries the message's UID, here not its number
+    // (RFC 9051 7.5.2).
+    second.run("STORE 1 +FLAGS (\\Flagged)").await;
+    let reply = first.run("NOOP").await;
+    assert!(
+        reply.contains("* 1 FETCH (UID 2 FLAGS (\\Flagged \\Recent))\r\n"),
+        "{reply}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1149,7 +1337,7 @@ async fn keywords_show_in_flags_store_and_search() {
     let reply = watcher.run("NOOP").await;
     assert!(reply.contains("* FLAGS ("), "{reply}");
     assert!(
-        reply.contains("* 1 FETCH (FLAGS ($forwarded work))"),
+        reply.contains("* 1 FETCH (UID 1 FLAGS ($forwarded work))"),
         "{reply}"
     );
 
@@ -1197,23 +1385,39 @@ async fn idle_pushes_changes_from_other_sessions() {
 
     deliver(&server, 1).await;
     idler.expect("* 2 EXISTS", soon).await;
+    // A pushed FETCH carries the UID (RFC 9051 6.3.13).
     other.run("STORE 1 +FLAGS (\\Flagged)").await;
     idler
-        .expect("* 1 FETCH (FLAGS (\\Flagged \\Recent))", soon)
+        .expect("* 1 FETCH (UID 1 FLAGS (\\Flagged \\Recent))", soon)
         .await;
     other.run("MOVE 1 Trash").await;
     idler.expect("* 1 EXPUNGE", soon).await;
+    // UID 2 is now message 1.
+    other.run("STORE 1 +FLAGS (\\Seen)").await;
+    idler
+        .expect("* 1 FETCH (UID 2 FLAGS (\\Seen \\Recent))", soon)
+        .await;
 
     idler.send_line("DONE").await;
     idler.expect("i1 OK IDLE completed", soon).await;
     let reply = idler.run("UID SEARCH ALL").await;
     assert!(reply.contains("* SEARCH 2\r\n"), "{reply}");
 
-    // Anything but DONE ends the IDLE as a client error.
+    // A change made before the IDLE is found by its first look.
+    other.run("STORE 1 -FLAGS (\\Seen)").await;
     idler.send_line("i2 IDLE").await;
+    let pushed = idler
+        .expect("* 1 FETCH (UID 2 FLAGS (\\Recent))", soon)
+        .await;
+    assert!(pushed.starts_with("+ idling\r\n"), "{pushed}");
+    idler.send_line("DONE").await;
+    idler.expect("i2 OK IDLE completed", soon).await;
+
+    // Anything but DONE ends the IDLE as a client error.
+    idler.send_line("i3 IDLE").await;
     idler.expect("+ idling", soon).await;
-    idler.send_line("i3 NOOP").await;
-    idler.expect("i2 BAD", soon).await;
+    idler.send_line("i4 NOOP").await;
+    idler.expect("i3 BAD", soon).await;
     let reply = idler.run("NOOP").await;
     assert!(reply.contains("OK"), "{reply}");
 }
@@ -1241,6 +1445,23 @@ async fn idle_polls_when_no_notice_comes() {
         .await
         .unwrap();
     idler.expect("* 1 EXISTS", Duration::from_secs(2)).await;
+    // A flag change too, with the UID as every pushed FETCH has.
+    let flagged = FlagUpdate {
+        op: FlagOp::Add,
+        sys_flags: flags::FLAGGED,
+        deleted: false,
+        keywords: Vec::new(),
+    };
+    detached
+        .update_flags(server.account.id, inbox(&server).await, vec![1], flagged)
+        .await
+        .unwrap();
+    idler
+        .expect(
+            "* 1 FETCH (UID 1 FLAGS (\\Flagged \\Recent))",
+            Duration::from_secs(2),
+        )
+        .await;
     idler.send_line("DONE").await;
     idler.expect("i OK", Duration::from_secs(1)).await;
 }
@@ -1587,17 +1808,19 @@ async fn condstore_reports_mod_sequences() {
     let reply = client.run("FETCH 1:* (FLAGS)").await;
     assert_eq!(reply.matches("MODSEQ (").count(), 3, "{reply}");
 
+    // STORE's answers carry the UID too once CONDSTORE is on (RFC 7162
+    // 3.2.4).
     let reply = client.run("STORE 2 +FLAGS (\\Flagged)").await;
     let after = number_after(&reply, "MODSEQ (");
     assert!(after > highest, "{reply}");
     assert!(
-        reply.contains("* 2 FETCH (FLAGS (\\Flagged \\Recent) MODSEQ ("),
+        reply.contains("* 2 FETCH (UID 2 FLAGS (\\Flagged \\Recent) MODSEQ ("),
         "{reply}"
     );
 
     // .SILENT still reports the new mod-sequence under CONDSTORE.
     let reply = client.run("STORE 3 +FLAGS.SILENT (\\Seen)").await;
-    assert!(reply.contains("* 3 FETCH (MODSEQ ("), "{reply}");
+    assert!(reply.contains("* 3 FETCH (UID 3 MODSEQ ("), "{reply}");
     assert!(!reply.contains("FLAGS ("), "{reply}");
 
     let reply = client
@@ -1620,6 +1843,17 @@ async fn condstore_reports_mod_sequences() {
 
     let reply = client.run("STATUS INBOX (HIGHESTMODSEQ MESSAGES)").await;
     assert!(number_after(&reply, "HIGHESTMODSEQ ") >= after, "{reply}");
+
+    // Another session's change carries both UID and MODSEQ under
+    // CONDSTORE alone (RFC 7162 3.2.4).
+    let mut other = Client::login(server.addr).await;
+    other.run("SELECT INBOX").await;
+    other.run("STORE 1 +FLAGS (\\Answered)").await;
+    let reply = client.run("NOOP").await;
+    assert!(
+        reply.contains("* 1 FETCH (UID 1 FLAGS (\\Answered \\Recent) MODSEQ ("),
+        "{reply}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1643,8 +1877,16 @@ async fn conditional_store_refuses_messages_changed_since() {
         ))
         .await;
     assert!(reply.contains("OK [MODIFIED 1]"), "{reply}");
+    // FETCH MODSEQ turned CONDSTORE on, so STORE answers with the UID
+    // (RFC 7162 3.2.4).
     assert!(
-        reply.contains("* 2 FETCH (FLAGS (\\Flagged \\Recent) MODSEQ ("),
+        reply.contains("* 2 FETCH (UID 2 FLAGS (\\Flagged \\Recent) MODSEQ ("),
+        "{reply}"
+    );
+    // The message that failed the test is sent as the other session left
+    // it (RFC 7162 3.1.3 recommends it). Unsolicited, so with its UID.
+    assert!(
+        reply.contains("* 1 FETCH (UID 1 FLAGS (\\Answered \\Recent) MODSEQ ("),
         "{reply}"
     );
     let rows = server
@@ -1869,6 +2111,400 @@ async fn other_sessions_changes_carry_uid_and_modseq_under_qresync() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn store_and_fetches_that_set_seen_answer_with_the_uid_under_condstore() {
+    let server = start(true).await;
+    deliver_n(&server, 4).await;
+    let mut client = Client::login(server.addr).await;
+    client.run("SELECT INBOX").await;
+    // With UID 1 gone, message n has UID n + 1, so a sequence number cannot
+    // pass for a UID.
+    client.run("STORE 1 +FLAGS.SILENT (\\Deleted)").await;
+    assert!(client.run("EXPUNGE").await.contains("* 1 EXPUNGE"));
+
+    // Without CONDSTORE the answers are as IMAP4rev1 has them.
+    let reply = client.run("STORE 1 +FLAGS (\\Flagged)").await;
+    assert!(
+        reply.contains("* 1 FETCH (FLAGS (\\Flagged \\Recent))\r\n"),
+        "{reply}"
+    );
+    let reply = client.run("FETCH 1 BODY[HEADER.FIELDS (SUBJECT)]").await;
+    assert!(
+        reply.contains("* 1 FETCH (BODY[HEADER.FIELDS (SUBJECT)] {"),
+        "{reply}"
+    );
+    assert!(!reply.contains("UID"), "{reply}");
+
+    // Any CONDSTORE enabling command turns the UID on (RFC 7162 3.1 and
+    // 3.2.4), here a STATUS of another mailbox.
+    client.run("STATUS Archive (HIGHESTMODSEQ)").await;
+    let reply = client.run("STORE 1 -FLAGS (\\Flagged)").await;
+    assert!(
+        reply.contains("* 1 FETCH (UID 2 FLAGS (\\Seen \\Recent) MODSEQ ("),
+        "{reply}"
+    );
+    let reply = client.run("STORE 2 +FLAGS.SILENT (\\Answered)").await;
+    assert!(reply.contains("* 2 FETCH (UID 3 MODSEQ ("), "{reply}");
+    let reply = client.run("FETCH 3 BODY[HEADER.FIELDS (SUBJECT)]").await;
+    assert!(
+        reply.contains("* 3 FETCH (UID 4 BODY[HEADER.FIELDS (SUBJECT)] {"),
+        "{reply}"
+    );
+    assert!(
+        reply.contains(" FLAGS (\\Seen \\Recent) MODSEQ ("),
+        "{reply}"
+    );
+    // A FETCH that sets no flag is answered as asked: 3.2.4 leaves it out.
+    let reply = client
+        .run("FETCH 2:3 (FLAGS BODY.PEEK[HEADER.FIELDS (SUBJECT)])")
+        .await;
+    assert!(
+        reply.contains("* 2 FETCH (FLAGS (\\Answered \\Recent) BODY["),
+        "{reply}"
+    );
+    assert!(!reply.contains("UID"), "{reply}");
+
+    // QRESYNC, which implies CONDSTORE, the same.
+    let mut resyncing = Client::login(server.addr).await;
+    resyncing.run("ENABLE QRESYNC").await;
+    resyncing.run("SELECT INBOX").await;
+    let reply = resyncing.run("FETCH 2 BODY[HEADER.FIELDS (SUBJECT)]").await;
+    assert!(
+        reply.contains("* 2 FETCH (UID 3 BODY[HEADER.FIELDS (SUBJECT)] {"),
+        "{reply}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_unsolicited_fetch_carries_the_uid() {
+    let server = start(true).await;
+    deliver_n(&server, 5).await;
+    let mut client = Client::login(server.addr).await;
+    client.run("SELECT INBOX").await;
+    let mut other = Client::login(server.addr).await;
+    other.run("SELECT INBOX").await;
+    // With UID 1 gone, the message watched, UID 2, is number 1, so a
+    // sequence number cannot pass for its UID.
+    other.run("UID STORE 1 +FLAGS (\\Deleted)").await;
+    other.run("UID EXPUNGE 1").await;
+    assert!(client.run("NOOP").await.contains("* 1 EXPUNGE"));
+
+    // Before each command another session changes UID 2, and the command
+    // reports that with the UID (RFC 9051 7.5.2). The reply also holds
+    // `also`: the command's own FETCH, which has a UID only in the UID
+    // forms, or the EXPUNGE of a move, which leaves number 1 alone.
+    let cases = [
+        ("NOOP", None),
+        ("CHECK", None),
+        ("FETCH 2 FLAGS", Some("* 2 FETCH (FLAGS (\\Recent))")),
+        (
+            "UID FETCH 3 FLAGS",
+            Some("* 2 FETCH (UID 3 FLAGS (\\Recent))"),
+        ),
+        (
+            "STORE 2 +FLAGS (\\Seen)",
+            Some("* 2 FETCH (FLAGS (\\Seen \\Recent))"),
+        ),
+        (
+            "UID STORE 3 -FLAGS (\\Seen)",
+            Some("* 2 FETCH (UID 3 FLAGS (\\Recent))"),
+        ),
+        ("EXPUNGE", None),
+        ("UID EXPUNGE 1:*", None),
+        ("COPY 2 Archive", None),
+        ("UID COPY 4 Archive", None),
+        ("MOVE 4 Trash", Some("* 4 EXPUNGE")),
+        ("UID MOVE 4 Trash", Some("* 3 EXPUNGE")),
+    ];
+    for (step, (command, also)) in cases.into_iter().enumerate() {
+        other.run(&format!("UID STORE 2 FLAGS (step{step})")).await;
+        let reply = client.run(command).await;
+        let pushed = format!("* 1 FETCH (UID 2 FLAGS (\\Recent step{step}))\r\n");
+        assert!(reply.contains(&pushed), "{command}: {reply}");
+        if let Some(also) = also {
+            assert!(reply.contains(&format!("{also}\r\n")), "{command}: {reply}");
+        }
+    }
+    other.run("UID STORE 2 FLAGS (append)").await;
+    let reply = client
+        .run_literal("APPEND Drafts", "Subject: x\r\n\r\ny")
+        .await;
+    assert!(
+        reply.contains("* 1 FETCH (UID 2 FLAGS (\\Recent append))\r\n"),
+        "{reply}"
+    );
+
+    // RENAME INBOX reports on the selected mailbox, whichever it is.
+    client.run("SELECT Archive").await;
+    other.run("SELECT Archive").await;
+    other.run("UID STORE 1 FLAGS (rename)").await;
+    let reply = client.run("RENAME INBOX Old").await;
+    assert!(
+        reply.contains("* 1 FETCH (UID 1 FLAGS (\\Recent rename))\r\n"),
+        "{reply}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn silent_store_reports_what_another_session_changed() {
+    let server = start(true).await;
+    deliver_n(&server, 2).await;
+    let mut client = Client::login(server.addr).await;
+    client.run("SELECT INBOX").await;
+    let mut other = Client::login(server.addr).await;
+    other.run("SELECT INBOX").await;
+
+    // RFC 9051 6.4.6 asks for a FETCH even with .SILENT when another
+    // session changed the flags. Nothing asked for it, so it carries the
+    // UID. It is the last chance: the NOOP after it has nothing to say.
+    other.run("STORE 1 +FLAGS (\\Flagged)").await;
+    let reply = client.run("STORE 1 +FLAGS.SILENT (\\Seen)").await;
+    assert!(
+        reply.contains("* 1 FETCH (UID 1 FLAGS (\\Flagged \\Seen \\Recent))\r\n"),
+        "{reply}"
+    );
+    let reply = client.run("NOOP").await;
+    assert!(!reply.contains("FETCH"), "{reply}");
+
+    // UID STORE, and keywords.
+    other.run("STORE 2 +FLAGS (work)").await;
+    let reply = client.run("UID STORE 2 +FLAGS.SILENT (urgent)").await;
+    assert!(
+        reply.contains("* 2 FETCH (UID 2 FLAGS (\\Recent urgent work))\r\n"),
+        "{reply}"
+    );
+
+    // What the client can work out for itself is not sent: its own change,
+    // or one that replaces whatever the other session did.
+    let reply = client.run("STORE 2 -FLAGS.SILENT (urgent)").await;
+    assert!(!reply.contains("FETCH"), "{reply}");
+    other.run("STORE 1 +FLAGS (\\Answered)").await;
+    let reply = client.run("STORE 1 FLAGS.SILENT (\\Draft)").await;
+    assert!(!reply.contains("FETCH"), "{reply}");
+
+    // Under CONDSTORE the flags come with the MODSEQ, in place of the
+    // MODSEQ alone that .SILENT gets otherwise.
+    client.run("SELECT INBOX (CONDSTORE)").await;
+    other.run("STORE 2 +FLAGS (\\Flagged)").await;
+    let reply = client.run("STORE 2 +FLAGS.SILENT (\\Seen)").await;
+    assert!(
+        reply.contains("* 2 FETCH (UID 2 FLAGS (\\Flagged \\Seen work) MODSEQ ("),
+        "{reply}"
+    );
+    assert_eq!(reply.matches("FETCH").count(), 1, "{reply}");
+    let reply = client.run("NOOP").await;
+    assert!(!reply.contains("FETCH"), "{reply}");
+
+    // Another session made the very change the client then asks for: the
+    // flags come out as the client works them out, but the message has a
+    // MODSEQ the client has not seen. Under CONDSTORE that MODSEQ comes,
+    // alone (RFC 7162 3.1, 6). A STORE that changes nothing at all stays
+    // silent.
+    other.run("STORE 1 +FLAGS (later)").await;
+    let reply = client.run("STORE 1 +FLAGS.SILENT (later)").await;
+    let modseq = server
+        .mail
+        .messages(server.account.id, inbox(&server).await)
+        .await
+        .unwrap()[0]
+        .modseq;
+    assert!(
+        reply.contains(&format!("* 1 FETCH (UID 1 MODSEQ ({modseq}))\r\n")),
+        "{reply}"
+    );
+    assert_eq!(reply.matches("FETCH").count(), 1, "{reply}");
+    let reply = client.run("STORE 1 +FLAGS.SILENT (later)").await;
+    assert!(!reply.contains("FETCH"), "{reply}");
+}
+
+/// A xorshift generator, so that a failing seed can be run again.
+struct Dice(u64);
+
+impl Dice {
+    fn new(seed: u64) -> Self {
+        Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+    }
+
+    fn roll(&mut self, below: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % below
+    }
+}
+
+/// A message's flags as a client keeps them: system flags, `\Deleted` and
+/// keywords. `\Recent` is the session's, not the message's.
+type Known = (i64, bool, BTreeSet<String>);
+
+fn known_from(list: &str) -> Known {
+    let mut known = Known::default();
+    for name in list.split_whitespace() {
+        match name {
+            "\\Seen" => known.0 |= flags::SEEN,
+            "\\Answered" => known.0 |= flags::ANSWERED,
+            "\\Flagged" => known.0 |= flags::FLAGGED,
+            "\\Draft" => known.0 |= flags::DRAFT,
+            "\\Deleted" => known.1 = true,
+            "\\Recent" => {}
+            keyword => {
+                known.2.insert(keyword.to_lowercase());
+            }
+        }
+    }
+    known
+}
+
+/// The flags each FETCH in `reply` gives, by sequence number.
+fn fetched_flags(reply: &str) -> Vec<(usize, Known)> {
+    reply
+        .lines()
+        .filter_map(|line| {
+            let (number, rest) = line.strip_prefix("* ")?.split_once(" FETCH (")?;
+            let list = rest.split_once("FLAGS (")?.1.split_once(')')?.0;
+            Some((number.parse().ok()?, known_from(list)))
+        })
+        .collect()
+}
+
+/// The MODSEQ each FETCH in `reply` gives, by sequence number.
+fn fetched_modseqs(reply: &str) -> Vec<(usize, i64)> {
+    reply
+        .lines()
+        .filter_map(|line| {
+            let (number, rest) = line.strip_prefix("* ")?.split_once(" FETCH (")?;
+            let modseq = rest.split_once("MODSEQ (")?.1.split_once(')')?.0;
+            Some((number.parse().ok()?, modseq.parse().ok()?))
+        })
+        .collect()
+}
+
+/// Random STOREs by two sessions, plain, under CONDSTORE and under
+/// QRESYNC. After each command of the first, which works out its own
+/// .SILENT changes as RFC 9051 6.4.6 lets it, what it was told must be
+/// what the store holds: a change of the other's that it never hears of
+/// stays wrong in its cache.
+#[tokio::test(flavor = "multi_thread")]
+async fn random_stores_by_two_sessions_never_leave_a_client_behind() {
+    const NAMES: [&str; 7] = [
+        "\\Seen",
+        "\\Answered",
+        "\\Flagged",
+        "\\Draft",
+        "\\Deleted",
+        "work",
+        "urgent",
+    ];
+    // Few messages and mostly .SILENT, so that the other session's change
+    // and the client's STORE often meet on one message.
+    const MESSAGES: u64 = 3;
+    let server = start(true).await;
+    deliver_n(&server, MESSAGES as usize).await;
+    let mailbox = inbox(&server).await;
+    // One seed per mode: a login costs a password hash, so each pair of
+    // sessions takes many steps instead.
+    for (seed, enable) in [(1u64, None), (2, Some("CONDSTORE")), (3, Some("QRESYNC"))] {
+        let mut dice = Dice::new(seed);
+        let mut client = Client::login(server.addr).await;
+        if let Some(extension) = enable {
+            client.run(&format!("ENABLE {extension}")).await;
+        }
+        client.run("SELECT INBOX").await;
+        let mut other = Client::login(server.addr).await;
+        other.run("SELECT INBOX").await;
+        let mut known = vec![Known::default(); MESSAGES as usize];
+        // Under CONDSTORE the client also keeps each message's MODSEQ, for
+        // UNCHANGEDSINCE and for its checkpoint: it must hear of every one.
+        let mut modseqs = vec![0; MESSAGES as usize];
+        let reply = client.run("FETCH 1:* FLAGS").await;
+        for (number, flags) in fetched_flags(&reply) {
+            known[number - 1] = flags;
+        }
+        for (number, modseq) in fetched_modseqs(&reply) {
+            modseqs[number - 1] = modseq;
+        }
+        for step in 0..80 {
+            let actor = dice.roll(5);
+            let first = dice.roll(MESSAGES) + 1;
+            let last = (first + dice.roll(3)).min(MESSAGES);
+            let op = ["+FLAGS", "-FLAGS", "FLAGS"][dice.roll(3) as usize];
+            let names: Vec<&str> = NAMES.into_iter().filter(|_| dice.roll(3) == 0).collect();
+            let silent = if dice.roll(3) == 0 { "" } else { ".SILENT" };
+            // No message is ever expunged, so UIDs and numbers agree.
+            let by_uid = if dice.roll(2) == 0 { "UID " } else { "" };
+            let command = format!(
+                "{by_uid}STORE {first}:{last} {op}{silent} ({})",
+                names.join(" ")
+            );
+            // Failures name the seed and the step, not the command: the
+            // seed replays every command, and the replies say the rest.
+            let (ran, reply) = match actor {
+                0 | 1 => {
+                    let reply = other.run(&command).await;
+                    assert!(reply.contains(" OK "), "seed {seed}, step {step}: {reply}");
+                    continue;
+                }
+                2 => ("its NOOP", client.run("NOOP").await),
+                _ => {
+                    let reply = client.run(&command).await;
+                    assert!(reply.contains(" OK "), "seed {seed}, step {step}: {reply}");
+                    if !silent.is_empty() {
+                        let given = known_from(&names.join(" "));
+                        for flags in &mut known[first as usize - 1..last as usize] {
+                            match op {
+                                "+FLAGS" => {
+                                    flags.0 |= given.0;
+                                    flags.1 |= given.1;
+                                    flags.2.extend(given.2.iter().cloned());
+                                }
+                                "-FLAGS" => {
+                                    flags.0 &= !given.0;
+                                    flags.1 &= !given.1;
+                                    flags.2.retain(|keyword| !given.2.contains(keyword));
+                                }
+                                _ => *flags = given.clone(),
+                            }
+                        }
+                    }
+                    ("its STORE", reply)
+                }
+            };
+            for (number, flags) in fetched_flags(&reply) {
+                known[number - 1] = flags;
+            }
+            for (number, modseq) in fetched_modseqs(&reply) {
+                modseqs[number - 1] = modseq;
+            }
+            let rows = server
+                .mail
+                .messages(server.account.id, mailbox)
+                .await
+                .unwrap();
+            for (index, row) in rows.iter().enumerate() {
+                let stored = (
+                    row.sys_flags,
+                    row.deleted,
+                    row.keywords.iter().cloned().collect(),
+                );
+                assert_eq!(
+                    known[index],
+                    stored,
+                    "seed {seed}, step {step}, message {}, after {ran}: {reply}",
+                    index + 1
+                );
+                if enable.is_some() {
+                    assert_eq!(
+                        modseqs[index],
+                        row.modseq,
+                        "seed {seed}, step {step}, MODSEQ of message {}, after {ran}: {reply}",
+                        index + 1
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn fetch_and_store_hold_expunges_back_but_uid_forms_do_not() {
     let server = start(true).await;
     deliver_n(&server, 3).await;
@@ -1896,6 +2532,177 @@ async fn fetch_and_store_hold_expunges_back_but_uid_forms_do_not() {
     other.run("EXPUNGE").await;
     let reply = client.run("UID FETCH 1:* (FLAGS)").await;
     assert!(reply.contains("* 1 EXPUNGE"), "UID FETCH may: {reply}");
+}
+
+/// The HIGHESTMODSEQ a client keeps after a tagged reply, worked out as
+/// RFC 7162 6 tells it to: a HIGHESTMODSEQ response code if one came, even
+/// below MODSEQs it has seen, or else the highest MODSEQ of the FETCH
+/// responses since the last tagged reply, if above what it had.
+fn checkpoint_after(known: i64, reply: &str) -> i64 {
+    let mut code = None;
+    let mut highest = known;
+    for line in reply.lines() {
+        if line.contains("[HIGHESTMODSEQ ") {
+            code = Some(number_after(line, "[HIGHESTMODSEQ "));
+        } else if line.starts_with("* ") && line.contains(" FETCH (") && line.contains("MODSEQ (") {
+            highest = highest.max(number_after(line, "MODSEQ ("));
+        }
+    }
+    code.unwrap_or(highest)
+}
+
+/// RFC 7162 3.2 and 6: while a FETCH or STORE by sequence number holds
+/// back a removal (RFC 9051 7.4.1), the MODSEQ of a FETCH in its answer may
+/// pass the removal, so the answer must carry a HIGHESTMODSEQ below it. A
+/// client that keeps the checkpoint RFC 7162 6 gives it, is cut off, and
+/// resynchronizes from it must still hear of the removal.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_checkpoint_taken_while_a_removal_is_held_back_still_reports_it() {
+    let server = start(true).await;
+    let mut client = Client::login(server.addr).await;
+    client.run("ENABLE QRESYNC").await;
+    let mut other = Client::login(server.addr).await;
+    let mailbox = inbox(&server).await;
+    let commands = [
+        "STORE {} +FLAGS.SILENT (\\Seen)",
+        "STORE {} +FLAGS (\\Seen)",
+        "FETCH {} (FLAGS)",
+    ];
+    for (round, command) in commands.into_iter().enumerate() {
+        // Each round adds two messages; only the second of each stays.
+        deliver_n(&server, 2).await;
+        let (number, gone, kept) = (round + 2, 2 * round + 1, 2 * round + 2);
+        let reply = client.run("SELECT INBOX").await;
+        let uidvalidity = number_after(&reply, "[UIDVALIDITY ");
+        let known = number_after(&reply, "[HIGHESTMODSEQ ");
+        other.run("SELECT INBOX").await;
+        other
+            .run(&format!("UID STORE {gone} +FLAGS.SILENT (\\Deleted)"))
+            .await;
+        other.run(&format!("UID EXPUNGE {gone}")).await;
+        other
+            .run(&format!("UID STORE {kept} +FLAGS.SILENT (\\Flagged)"))
+            .await;
+
+        let reply = client
+            .run(&command.replace("{}", &number.to_string()))
+            .await;
+        // The other session's change comes with a MODSEQ above the removal.
+        assert!(
+            reply.contains("FLAGS (\\Flagged") && reply.contains("MODSEQ ("),
+            "round {round}: {reply}"
+        );
+        assert!(!reply.contains("VANISHED"), "round {round}: {reply}");
+        let checkpoint = checkpoint_after(known, &reply);
+        // Just below the removal: lower would only cost a longer resync.
+        let left = server
+            .mail
+            .first_removal(server.account.id, mailbox, vec![gone as u32])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(checkpoint, left - 1, "round {round}: {reply}");
+
+        // Cut off here, the client resynchronizes from its checkpoint.
+        let mut again = Client::login(server.addr).await;
+        again.run("ENABLE QRESYNC").await;
+        let reply = again
+            .run(&format!(
+                "SELECT INBOX (QRESYNC ({uidvalidity} {checkpoint} {gone}:{kept}))"
+            ))
+            .await;
+        assert!(
+            reply.contains(&format!("* VANISHED (EARLIER) {gone}\r\n")),
+            "round {round}, from {checkpoint}: {reply}"
+        );
+        again.run("LOGOUT").await;
+
+        // Still connected, it hears of the removal at the next command.
+        let reply = client.run("NOOP").await;
+        assert!(
+            reply.contains(&format!("* VANISHED {gone}\r\n")),
+            "round {round}: {reply}"
+        );
+    }
+}
+
+/// The HIGHESTMODSEQ in EXPUNGE's tagged OK must not cover a removal that
+/// another session makes while the EXPUNGE reports what left (RFC 7162
+/// 3.2): a client resynchronizing from it would never hear of that removal.
+/// Removals by another session race many EXPUNGEs; after each, every
+/// message that left at or below the value given must have been reported.
+#[tokio::test(flavor = "multi_thread")]
+async fn expunge_never_gives_a_highestmodseq_past_an_unreported_removal() {
+    const ROUNDS: usize = 40;
+    let server = start(true).await;
+    // The client's messages are the first ROUNDS; the rest are destroyed
+    // meanwhile, as JMAP does, while the client expunges its own.
+    deliver_n(&server, 4 * ROUNDS).await;
+    let mailbox = inbox(&server).await;
+    let mut client = Client::login(server.addr).await;
+    client.run("ENABLE QRESYNC").await;
+    client.run("SELECT INBOX").await;
+    let rows = server
+        .mail
+        .messages(server.account.id, mailbox)
+        .await
+        .unwrap();
+    let account = server.account.id;
+    // Several racers, so that removals follow each other closely.
+    let racers: Vec<_> = rows[ROUNDS..]
+        .chunks(ROUNDS)
+        .map(|chunk| {
+            let theirs: Vec<rp_core::EmailId> = chunk.iter().map(|row| row.email_id).collect();
+            let store = server.store.clone();
+            tokio::spawn(async move {
+                for email in theirs {
+                    store.destroy_emails(account, vec![email]).await.unwrap();
+                }
+            })
+        })
+        .collect();
+
+    let mut told = BTreeSet::new();
+    for uid in 1..=ROUNDS {
+        // UID STORE reports removals too.
+        let stored = client
+            .run(&format!("UID STORE {uid} +FLAGS.SILENT (\\Deleted)"))
+            .await;
+        let reply = client.run(&format!("UID EXPUNGE {uid}")).await;
+        for line in stored.lines().chain(reply.lines()) {
+            if let Some(set) = line.strip_prefix("* VANISHED ") {
+                for range in set.split(',') {
+                    let (low, high) = range.split_once(':').unwrap_or((range, range));
+                    let (low, high): (u32, u32) = (low.parse().unwrap(), high.parse().unwrap());
+                    told.extend(low..=high);
+                }
+            }
+        }
+        let highest = number_after(&reply, "OK [HIGHESTMODSEQ ");
+        let all = server
+            .mail
+            .vanished(account, mailbox, 0)
+            .await
+            .unwrap()
+            .unwrap();
+        let after: BTreeSet<u32> = server
+            .mail
+            .vanished(account, mailbox, highest)
+            .await
+            .unwrap()
+            .unwrap()
+            .into_iter()
+            .collect();
+        for gone in all.into_iter().filter(|uid| !after.contains(uid)) {
+            assert!(
+                told.contains(&gone),
+                "UID {gone} left at or below {highest} but was never reported: {reply}"
+            );
+        }
+    }
+    for racer in racers {
+        racer.await.unwrap();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -3,6 +3,7 @@
 
 use crate::BodyNode;
 use mail_parser::{Charset, DateTime, Encoding, MessageParser};
+use std::borrow::Cow;
 
 /// A body converted to UTF-8 text.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -57,6 +58,65 @@ pub fn part_bytes(raw: &[u8], node: &BodyNode) -> Vec<u8> {
 /// The size of the part's body after transfer decoding.
 pub fn decoded_size(raw: &[u8], node: &BodyNode) -> usize {
     encoding(node).decoded_len(body(raw, node))
+}
+
+/// The bytes the offsets of `node.nested` count in, given `raw`, the bytes
+/// `node`'s own offsets count in. The message inside a part is read in
+/// place and shares them, unless the part is base64 or quoted-printable:
+/// RFC 6532 3.5 allows that for `message/global` on a 7-bit path (and some
+/// senders do it to `message/rfc822`, which RFC 2046 5.2.1 forbids). Such
+/// a message is read from the decoded body, and its offsets count from the
+/// start of that. Only what was decoded is owned.
+pub fn nested_source<'a>(raw: &'a [u8], node: &BodyNode) -> Cow<'a, [u8]> {
+    decoded_message(raw, node).map_or(Cow::Borrowed(raw), Cow::Owned)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread decoded a message part's body, so tests
+    /// can tell that a reader did not.
+    pub(crate) static MESSAGES_DECODED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The decoded body that `node`'s nested message was read from, if it was
+/// read from one. It is decoded with the call the parser made
+/// (`decode_append`), so that the offsets match even where the encoded
+/// data is malformed.
+///
+/// Whether the parser decoded is read from the offsets, not from the
+/// field as stored: a message read in place starts at the part's body, one
+/// read from the decoded body at 0. The stored field is the parser's text
+/// form, which can name a mechanism the parser did not use: it decodes
+/// encoded words, so `=?us-ascii?q?base64?=` (which RFC 2047 5 does not
+/// allow there) is stored as `base64`, while the parser took the value as
+/// written, did not know it and read the message in place.
+pub(crate) fn decoded_message(raw: &[u8], node: &BodyNode) -> Option<Vec<u8>> {
+    let nested = node.nested.as_ref()?;
+    if nested.body.offset_header >= node.offset_body {
+        return None;
+    }
+    let encoding = mechanism(node.encoding.as_deref()?)?;
+    #[cfg(test)]
+    MESSAGES_DECODED.set(MESSAGES_DECODED.get() + 1);
+    let mut decoded = Vec::new();
+    encoding.decode_append(body(raw, node), &mut decoded);
+    Some(decoded)
+}
+
+/// The mechanism a Content-Transfer-Encoding value names, read as the
+/// parser reads it to decide whether to decode a message part: up to any
+/// RFC 822 comment, which RFC 2045 3 says has "no semantic content",
+/// trimmed and in any case. So `base64 (7-bit hop)` is base64. `None` for
+/// a value the parser does not decode.
+fn mechanism(value: &str) -> Option<Encoding> {
+    let token = value.split('(').next().unwrap_or_default().trim();
+    if token.eq_ignore_ascii_case("base64") {
+        Some(Encoding::Base64)
+    } else if token.eq_ignore_ascii_case("quoted-printable") {
+        Some(Encoding::QuotedPrintable)
+    } else {
+        None
+    }
 }
 
 /// The part's body as UTF-8 text. An unknown charset is read as UTF-8,

@@ -370,6 +370,15 @@ impl Store for PostgresStore {
         read!(self, |c| ops::vanished(c, account, mailbox, since))
     }
 
+    async fn first_removal(
+        &self,
+        account: AccountId,
+        mailbox: MailboxId,
+        uids: Vec<Uid>,
+    ) -> Result<Option<Seq>> {
+        read!(self, |c| ops::first_removal(c, account, mailbox, &uids))
+    }
+
     async fn claim_recent(
         &self,
         account: AccountId,

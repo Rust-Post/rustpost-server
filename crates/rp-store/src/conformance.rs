@@ -6,7 +6,7 @@ use crate::{
     ListQuery, Mailbox, MailboxChange, NewAccount, NewEmail, NewMailbox, Refusal, Store,
     StoreError,
 };
-use rp_core::{BlobHash, MailboxId, flags};
+use rp_core::{BlobHash, MailboxId, Uid, flags};
 use std::sync::Arc;
 
 async fn fixture(store: &dyn Store) -> (Account, Mailbox) {
@@ -1182,7 +1182,23 @@ async fn vanished_lists_tombstones_after_a_modseq(store: Arc<dyn Store>) {
     let none = store.vanished(account.id, inbox.id, highest).await.unwrap();
     assert_eq!(none, Some(Vec::new()));
     assert!(store.vanished(account.id, trash.id, 0).await.unwrap() == Some(Vec::new()));
-    let _ = b;
+
+    // The lowest removal among some UIDs, known only if all have left.
+    let first = |uids: Vec<Uid>| store.first_removal(account.id, inbox.id, uids);
+    let a_left = first(vec![a.uid]).await.unwrap().unwrap();
+    assert_eq!(a_left, after_a, "a left with the expunge");
+    let c_left = first(vec![c.uid]).await.unwrap().unwrap();
+    assert!(c_left > after_a, "{c_left} <= {after_a}");
+    assert_eq!(first(vec![c.uid, a.uid]).await.unwrap(), Some(a_left));
+    assert_eq!(first(vec![a.uid, a.uid]).await.unwrap(), Some(a_left));
+    assert_eq!(
+        first(vec![a.uid, b.uid]).await.unwrap(),
+        None,
+        "b is still there"
+    );
+    assert_eq!(first(Vec::new()).await.unwrap(), None);
+    let in_trash = store.first_removal(account.id, trash.id, vec![a.uid]).await;
+    assert_eq!(in_trash.unwrap(), None);
 }
 
 async fn move_keeps_the_email_and_leaves_a_tombstone(store: Arc<dyn Store>) {
