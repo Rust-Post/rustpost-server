@@ -400,9 +400,11 @@ fn pattern(value: &ListMailbox<'_>) -> Option<String> {
 /// modified UTF-7 (RFC 3501 5.1.3), as IMAP4rev1 clients write them. Done
 /// once for the commands imap-codec reads and the extended LIST read in
 /// `list`, so the two always agree. Any string may carry UTF-8 in either
-/// mode (RFC 9051 4.3.1): an IMAP4rev1 client that sends a raw UTF-8 name
-/// gets it as sent, as modified UTF-7 decoding leaves text that is not
-/// valid modified UTF-7.
+/// mode (RFC 9051 4.3.1). For an IMAP4rev1 client, which RFC 3501 has
+/// send only 7-bit names, a raw UTF-8 name goes through modified UTF-7
+/// decoding as before: its non-ASCII characters are kept, a valid `&...-`
+/// run in it is decoded, and a name that is not valid modified UTF-7 at all
+/// is kept whole (`mutf7::decode`).
 fn names_in_mode(mut command: Command, utf8: bool) -> Command {
     if utf8 {
         return command;

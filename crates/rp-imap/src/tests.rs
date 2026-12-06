@@ -4406,6 +4406,58 @@ async fn one_mailbox_is_modified_utf7_to_imap4rev1_and_utf8_to_imap4rev2() {
     );
 }
 
+/// LSUB in both modes: a subscribed mailbox, a subscription whose mailbox
+/// is gone, and, for `%`, the unsubscribed parent that stands in for them,
+/// each named as the client's mode names it.
+#[tokio::test(flavor = "multi_thread")]
+async fn lsub_names_follow_the_session_mode() {
+    let server = start_rev2().await;
+    let mut rev1 = Client::login(server.addr).await;
+    let mut rev2 = Client::login_rev2(server.addr).await;
+    for command in [
+        "CREATE \"Año/Mañana\"",
+        "CREATE \"Año/x\"",
+        "SUBSCRIBE \"Año/Mañana\"",
+        "SUBSCRIBE \"Año/x\"",
+        "DELETE \"Año/x\"",
+    ] {
+        let reply = rev2.run(command).await;
+        assert!(reply.contains(" OK "), "{command}: {reply}");
+    }
+    let lsub_lines = |reply: &str| -> Vec<String> {
+        reply
+            .split("\r\n")
+            .filter(|line| {
+                line.starts_with("* LSUB ") && (line.contains("A&") || line.contains("Añ"))
+            })
+            .map(str::to_owned)
+            .collect()
+    };
+    for (client, utf8) in [(&mut rev1, false), (&mut rev2, true)] {
+        let name = |name: &str| {
+            let mut out = Vec::new();
+            encode::mailbox(&mut out, name, utf8);
+            String::from_utf8(out).unwrap()
+        };
+        let pattern = name("Año*");
+        let reply = client.run(&format!("LSUB \"\" {pattern}")).await;
+        assert_eq!(
+            lsub_lines(&reply),
+            [
+                format!("* LSUB (\\HasNoChildren) \"/\" {}", name("Año/Mañana")),
+                format!("* LSUB () \"/\" {}", name("Año/x")),
+            ],
+            "utf8 {utf8}: {reply}"
+        );
+        let reply = client.run("LSUB \"\" %").await;
+        assert_eq!(
+            lsub_lines(&reply),
+            [format!("* LSUB (\\Noselect) \"/\" {}", name("Año"))],
+            "utf8 {utf8}: {reply}"
+        );
+    }
+}
+
 /// The session reads names in the new mode from the command after `ENABLE
 /// IMAP4rev2`, also when the client sent it before the ENABLE's answer.
 #[tokio::test(flavor = "multi_thread")]
@@ -4496,9 +4548,13 @@ async fn random_names_round_trip_between_both_modes() {
 async fn imap4rev1_select_keeps_recent_and_unseen() {
     for rev2_announced in [false, true] {
         let server = start_with(true, |config| config.imap4rev2 = rev2_announced).await;
-        deliver(&server, 2).await;
         let mut client = Client::login(server.addr).await;
-        client.run("STORE 1 +FLAGS (\\Seen)").await;
+        // The first message seen and the second not: `[UNSEEN 2]`.
+        let reply = client
+            .run_literal("APPEND INBOX (\\Seen)", "Subject: x\r\n\r\ny")
+            .await;
+        assert!(reply.contains("OK [APPENDUID"), "{reply}");
+        deliver(&server, 1).await;
         let validity = uidvalidity(&server, "INBOX").await;
         let reply = client.run("SELECT INBOX").await;
         let highest = number_after(&reply, "[HIGHESTMODSEQ ");
@@ -4509,7 +4565,7 @@ async fn imap4rev1_select_keeps_recent_and_unseen() {
                  * OK [PERMANENTFLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft \\*)] stored\r\n\
                  * 2 EXISTS\r\n\
                  * 2 RECENT\r\n\
-                 * OK [UNSEEN 1] first unseen\r\n\
+                 * OK [UNSEEN 2] first unseen\r\n\
                  * OK [UIDVALIDITY {validity}] stable\r\n\
                  * OK [UIDNEXT 3] next\r\n\
                  * OK [HIGHESTMODSEQ {highest}] highest\r\n\
@@ -4519,7 +4575,7 @@ async fn imap4rev1_select_keeps_recent_and_unseen() {
         let reply = client.run("FETCH 1:2 FLAGS").await;
         assert_eq!(
             reply,
-            "* 1 FETCH (FLAGS (\\Recent))\r\n\
+            "* 1 FETCH (FLAGS (\\Seen \\Recent))\r\n\
              * 2 FETCH (FLAGS (\\Recent))\r\n\
              t4 OK FETCH completed\r\n"
         );

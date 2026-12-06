@@ -570,8 +570,10 @@ own name (RFC 9051 Appendix A).
   string only to a client that enabled IMAP4rev2 (Appendix A): ENVELOPE
   and BODYSTRUCTURE strings stay 7-bit, and so do names for IMAP4rev1.
 - Mailbox names (5.1): an IMAP4rev1 client sends and gets names in
-  modified UTF-7 (RFC 3501 5.1.3; a name it sends that is not valid
-  modified UTF-7, raw UTF-8 for one, is taken as sent). Once a client has
+  modified UTF-7 (RFC 3501 5.1.3). A raw UTF-8 name from it, which RFC
+  3501 does not allow but some clients send, keeps its non-ASCII
+  characters, and any valid `&...-` run in it is still decoded; a name
+  that is not valid modified UTF-7 at all is taken as sent. Once a client has
   enabled IMAP4rev2, names are UTF-8 both ways and taken as sent: `&` is
   just a character, so `CREATE "A&APE-o"` makes `Año` for IMAP4rev1 and
   `A&APE-o` for IMAP4rev2, which an IMAP4rev1 client then sees as
@@ -598,9 +600,13 @@ own name (RFC 9051 Appendix A).
   SELECT or with a later EXISTS, and no `\Recent` in FETCH; `SEARCH
   RECENT` and `NEW` match nothing and `OLD` everything. A session that
   enables IMAP4rev2 with a mailbox selected stops showing the messages it
-  had as recent; they were claimed, so no other session gets them. `STATUS
-  (RECENT)`, which IMAP4rev2 also dropped, still counts the unclaimed
-  messages if asked.
+  had as recent; they were claimed, so no other session gets them (6.3.1
+  has clients send ENABLE before selecting). `STATUS (RECENT)` and
+  `SEARCH RECENT`, `NEW` and `OLD`, which IMAP4rev2's grammar dropped, are
+  still answered rather than refused if an IMAP4rev2 client sends them, a
+  deliberate leniency: Appendix A only has the server not send removed
+  data unasked, and STATUS RECENT counts the unclaimed messages as for
+  anyone.
 - `LITERAL-` and `APPENDLIMIT=<n>`: section 8. The limit is the same for
   every mailbox, so it is announced in the global form of RFC 7889 2 (a).
   The STATUS item `APPENDLIMIT` belongs to the mailbox-specific form (RFC
