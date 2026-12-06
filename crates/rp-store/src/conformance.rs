@@ -92,6 +92,9 @@ where
     recent_messages_are_claimed_once(make().await).await;
     a_mailbox_made_from_another_takes_its_messages_or_is_not_made(make().await).await;
     mailbox_paths_are_made_whole_or_not_at_all(make().await).await;
+    deleted_mailboxes_stay_subscribed_by_name(make().await).await;
+    lost_subscriptions_are_bounded(make().await).await;
+    mailbox_listing_counts_recent_messages(make().await).await;
     keywords_change_like_flags(make().await).await;
     email_mailboxes_follow_the_given_set(make().await).await;
     destroyed_emails_release_their_blobs(make().await).await;
@@ -787,6 +790,242 @@ async fn a_mailbox_made_from_another_takes_its_messages_or_is_not_made(store: Ar
         .await
         .unwrap();
     assert_eq!(empty.total, 0);
+}
+
+/// IMAP subscribes to names (RFC 9051 6.3.6, 6.3.7): DELETE and RENAME
+/// leave the old names subscribed, and a mailbox made or renamed to such a
+/// name takes the subscription. JMAP's `isSubscribed` belongs to the
+/// mailbox: its writes do what they are asked and leave nothing behind.
+async fn deleted_mailboxes_stay_subscribed_by_name(store: Arc<dyn Store>) {
+    let (account, _) = fixture(&*store).await;
+    let path = |parts: &[&str]| parts.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>();
+    let lost =
+        |store: Arc<dyn Store>| async move { store.lost_subscriptions(account.id).await.unwrap() };
+    let named = |store: Arc<dyn Store>, name: &'static str| async move {
+        store
+            .mailbox_by_name(account.id, name)
+            .await
+            .unwrap()
+            .unwrap_or_else(|| panic!("no mailbox {name}"))
+    };
+    assert!(lost(store.clone()).await.is_empty());
+
+    // IMAP DELETE keeps the name of a subscribed mailbox only.
+    let kept = store
+        .create_mailbox_path(account.id, path(&["w", "kept"]), true)
+        .await
+        .unwrap();
+    let dropped = store
+        .create_mailbox_path(account.id, path(&["w", "dropped"]), false)
+        .await
+        .unwrap();
+    store
+        .destroy_mailbox_path(account.id, kept.name.clone())
+        .await
+        .unwrap();
+    store
+        .destroy_mailbox_path(account.id, dropped.name.clone())
+        .await
+        .unwrap();
+    assert_eq!(lost(store.clone()).await, ["w/kept"]);
+    let listing = store.mailbox_listing(account.id, false).await.unwrap();
+    assert_eq!(listing.lost_subscriptions, ["w/kept"]);
+    assert!(!listing.mailboxes.iter().any(|m| m.name == "w/kept"));
+    assert!(listing.recent.is_empty());
+    // IMAP DELETE names the mailbox; a name that is not there is refused.
+    assert_eq!(
+        refusal(
+            store
+                .destroy_mailbox_path(account.id, "w/kept".into())
+                .await
+        ),
+        Refusal::NoMailbox
+    );
+
+    // IMAP CREATE at that name takes the subscription back, whatever it
+    // was asked.
+    let again = store
+        .create_mailbox_path(account.id, path(&["w", "kept"]), false)
+        .await
+        .unwrap();
+    assert!(again.subscribed);
+    assert!(lost(store.clone()).await.is_empty());
+
+    // JMAP destroy takes the subscription with the mailbox.
+    store
+        .destroy_mailbox(account.id, again.id, true)
+        .await
+        .unwrap();
+    assert!(lost(store.clone()).await.is_empty());
+
+    // JMAP create at a lost name does what it is asked and drops it.
+    let lone = store
+        .create_mailbox_path(account.id, path(&["lone"]), true)
+        .await
+        .unwrap();
+    store
+        .destroy_mailbox_path(account.id, lone.name.clone())
+        .await
+        .unwrap();
+    assert_eq!(lost(store.clone()).await, ["lone"]);
+    let made = store
+        .create_mailbox(
+            account.id,
+            NewMailbox {
+                parent_id: None,
+                name: "lone".into(),
+                subscribed: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!made.subscribed);
+    assert!(lost(store.clone()).await.is_empty());
+
+    // IMAP RENAME: the old names stay subscribed, the subscription goes
+    // to the new names too, and a child renamed onto a lost name takes it.
+    let x = store
+        .create_mailbox_path(account.id, path(&["x", "c"]), true)
+        .await
+        .unwrap();
+    store
+        .create_mailbox_path(account.id, path(&["x", "plain"]), false)
+        .await
+        .unwrap();
+    let ghost = store
+        .create_mailbox_path(account.id, path(&["y", "plain"]), true)
+        .await
+        .unwrap();
+    store
+        .destroy_mailbox_path(account.id, ghost.name.clone())
+        .await
+        .unwrap();
+    let y = named(store.clone(), "y").await;
+    store
+        .destroy_mailbox_path(account.id, y.name.clone())
+        .await
+        .unwrap();
+    assert_eq!(lost(store.clone()).await, ["y", "y/plain"]);
+    let before = store.state(account.id, "mailbox").await.unwrap();
+    store
+        .rename_mailbox_path(account.id, "x".into(), path(&["y"]))
+        .await
+        .unwrap();
+    assert!(named(store.clone(), "y").await.subscribed);
+    assert!(named(store.clone(), "y/c").await.subscribed);
+    let plain = named(store.clone(), "y/plain").await;
+    assert!(plain.subscribed);
+    assert_eq!(lost(store.clone()).await, ["x", "x/c"]);
+    // y/plain changed (now subscribed): logged after the rename itself, so
+    // the state is the last change and nothing is left out.
+    let changes = store.changes_since(account.id, before, 100).await.unwrap();
+    let after = store.state(account.id, "mailbox").await.unwrap();
+    assert_eq!(changes.last().map(|c| c.seq), Some(after));
+    assert!(changes.windows(2).all(|w| w[0].seq < w[1].seq));
+    assert!(changes.iter().any(|c| c.object_id == plain.id));
+    assert!(changes.iter().any(|c| c.object_id == x.parent_id.unwrap()));
+
+    // JMAP rename onto lost names: nothing changes but the names, and the
+    // lost subscriptions there are dropped.
+    let y = named(store.clone(), "y").await;
+    store
+        .update_mailbox(
+            account.id,
+            y.id,
+            MailboxChange {
+                subscribed: Some(false),
+                ..MailboxChange::default()
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .update_mailbox(
+            account.id,
+            y.id,
+            MailboxChange {
+                name: Some("x".into()),
+                ..MailboxChange::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!named(store.clone(), "x").await.subscribed);
+    assert!(named(store.clone(), "x/c").await.subscribed);
+    assert!(lost(store.clone()).await.is_empty());
+
+    // IMAP SUBSCRIBE and UNSUBSCRIBE go by name: a mailbox, a lost name,
+    // or (UNSUBSCRIBE only) any name at all.
+    let c = named(store.clone(), "x/c").await;
+    store
+        .destroy_mailbox_path(account.id, c.name.clone())
+        .await
+        .unwrap();
+    assert_eq!(lost(store.clone()).await, ["x/c"]);
+    let set = |name: &'static str, on: bool| {
+        let store = store.clone();
+        async move {
+            store
+                .set_subscription(account.id, name.into(), on)
+                .await
+                .unwrap()
+        }
+    };
+    assert!(set("x/c", true).await);
+    assert!(set("x/c", false).await);
+    assert!(lost(store.clone()).await.is_empty());
+    assert!(!set("x/c", true).await);
+    assert!(set("never", false).await);
+    assert!(set("x", true).await);
+    assert!(named(store.clone(), "x").await.subscribed);
+    assert!(set("x", false).await);
+    assert!(!named(store.clone(), "x").await.subscribed);
+
+    // RENAME to the name it has is a rename to a name that exists.
+    assert_eq!(
+        refusal(
+            store
+                .rename_mailbox_path(account.id, "x".into(), path(&["x"]))
+                .await
+        ),
+        Refusal::NameTaken
+    );
+}
+
+/// The lost subscriptions an account keeps are bounded: past the limit, a
+/// deleted mailbox's name is not kept.
+async fn lost_subscriptions_are_bounded(store: Arc<dyn Store>) {
+    let (account, _) = fixture(&*store).await;
+    for i in 0..=crate::MAX_LOST_SUBSCRIPTIONS {
+        let name = format!("gone{i}");
+        store
+            .create_mailbox_path(account.id, vec![name.clone()], true)
+            .await
+            .unwrap();
+        store.destroy_mailbox_path(account.id, name).await.unwrap();
+    }
+    let lost = store.lost_subscriptions(account.id).await.unwrap();
+    assert_eq!(lost.len(), crate::MAX_LOST_SUBSCRIPTIONS);
+    let last = format!("gone{}", crate::MAX_LOST_SUBSCRIPTIONS);
+    assert!(!lost.contains(&last));
+}
+
+/// LIST-STATUS counts recent messages for every mailbox at once.
+async fn mailbox_listing_counts_recent_messages(store: Arc<dyn Store>) {
+    let (account, inbox) = fixture(&*store).await;
+    for tag in ["one", "two"] {
+        store.deliver(email(&account, inbox.id, tag)).await.unwrap();
+    }
+    let listing = store.mailbox_listing(account.id, true).await.unwrap();
+    assert_eq!(listing.recent.get(&inbox.id), Some(&2));
+    let (_, recent) = store.mailbox_recent(account.id, inbox.id).await.unwrap();
+    assert_eq!(recent, 2);
+    let trash = listing
+        .mailboxes
+        .iter()
+        .find(|m| m.name == "Trash")
+        .unwrap();
+    assert_eq!(listing.recent.get(&trash.id), Some(&0));
 }
 
 async fn mailbox_paths_are_made_whole_or_not_at_all(store: Arc<dyn Store>) {
@@ -2027,12 +2266,32 @@ async fn admin_delete_account_removes_everything(store: Arc<dyn Store>) {
         )
         .await
         .unwrap();
+    // A subscribed name without its mailbox.
+    let gone = store
+        .create_mailbox_path(account.id, vec!["gone".into()], true)
+        .await
+        .unwrap();
+    store
+        .destroy_mailbox_path(account.id, gone.name.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        store.lost_subscriptions(account.id).await.unwrap(),
+        ["gone"]
+    );
     let shared = email(&account, inbox.id, "shared").blob_hash;
     let own = email(&account, inbox.id, "own").blob_hash;
     assert_eq!(store.blob_refs(account.org_id, &shared).await.unwrap(), 3);
 
     store.delete_account(account.id).await.unwrap();
     assert!(store.account_info(account.id).await.unwrap().is_none());
+    assert!(
+        store
+            .lost_subscriptions(account.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert!(
         store
             .account_by_login(&account.login)

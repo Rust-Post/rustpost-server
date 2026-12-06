@@ -9,7 +9,7 @@
 
 use crate::{DELIMITER, EmailChange, FlagUpdate, Mail, MailError, MailboxChange, Refusal, Result};
 use rp_core::{AccountId, EmailId, MailboxId, Seq, Uid};
-use rp_store::{ConditionalFlags, Mailbox, MessageRow, NewMailbox, StoreError};
+use rp_store::{ConditionalFlags, Mailbox, MailboxListing, MessageRow, NewMailbox, StoreError};
 use unicode_normalization::char::is_public_assigned;
 use unicode_normalization::is_nfc;
 
@@ -103,6 +103,34 @@ fn canonical(path: &str) -> String {
 }
 
 impl Mail {
+    /// IMAP's LIST and LSUB: the mailboxes, the subscribed names without
+    /// one (see `Store::lost_subscriptions`) and, with `with_recent`, the
+    /// recent counts, read at one moment.
+    pub async fn mailbox_listing(
+        &self,
+        account: AccountId,
+        with_recent: bool,
+    ) -> Result<MailboxListing> {
+        Ok(self.store.mailbox_listing(account, with_recent).await?)
+    }
+
+    /// IMAP's SUBSCRIBE and UNSUBSCRIBE (see `Store::set_subscription`):
+    /// false only for SUBSCRIBE of a name that is neither a mailbox nor
+    /// subscribed already.
+    pub async fn set_subscription(
+        &self,
+        account: AccountId,
+        path: &str,
+        subscribed: bool,
+    ) -> Result<bool> {
+        let done = self
+            .store
+            .set_subscription(account, canonical(path), subscribed)
+            .await?;
+        self.changed(account);
+        Ok(done)
+    }
+
     /// Looks a mailbox up by its IMAP path.
     pub async fn mailbox_by_path(&self, account: AccountId, path: &str) -> Result<Option<Mailbox>> {
         Ok(self
@@ -354,8 +382,22 @@ impl Mail {
         Ok(created)
     }
 
+    /// IMAP DELETE of the folder at `path`, looked up under the account's
+    /// lock: emails only in it are destroyed and the others just leave it;
+    /// a subscribed folder leaves its name subscribed (RFC 9051 6.3.7).
+    /// Returns the id of the folder deleted.
+    pub async fn delete_mailbox_path(&self, account: AccountId, path: &str) -> Result<MailboxId> {
+        let deleted = self
+            .store
+            .destroy_mailbox_path(account, canonical(path))
+            .await?;
+        self.changed(account);
+        Ok(deleted)
+    }
+
     /// With `remove_emails`, emails only in this mailbox are destroyed and
     /// the others just leave it; without, a mailbox with email is refused.
+    /// The subscription goes with the mailbox (JMAP).
     pub async fn destroy_mailbox(
         &self,
         account: AccountId,
