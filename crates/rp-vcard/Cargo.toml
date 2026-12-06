@@ -8,7 +8,7 @@ publish.workspace = true
 
 [dependencies]
 base64.workspace = true
-unicode-normalization = "0.1"
+unicode-normalization.workspace = true
 
 [lints]
 workspace = true

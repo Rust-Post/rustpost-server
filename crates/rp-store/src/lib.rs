@@ -58,7 +58,9 @@ pub type Result<T> = std::result::Result<T, StoreError>;
 pub enum Refusal {
     /// A sibling already has this name, or it would clash with INBOX.
     NameTaken,
-    /// Empty, or contains the hierarchy delimiter or a control character.
+    /// Empty, too long, holds the hierarchy delimiter, or is not Net-Unicode
+    /// (RFC 5198): a control character, a byte order mark in front, or text
+    /// not in Normalization Form C.
     InvalidName,
     /// Mailboxes with a role cannot be renamed, moved or destroyed.
     RoleMailbox,

@@ -1110,6 +1110,48 @@ async fn mailboxes_are_created_renamed_moved_and_destroyed() {
     assert_eq!(r[1]["type"], "stateMismatch");
 }
 
+/// RFC 8621 2: a Mailbox name is Net-Unicode (RFC 5198), the rule IMAP
+/// CREATE and RENAME follow too. Creates and renames are held to it.
+#[tokio::test(flavor = "multi_thread")]
+async fn mailbox_names_must_be_net_unicode() {
+    let env = Env::new().await;
+    let r = env
+        .mailbox_set(json!({ "create": {
+            // "é" as "e" and a combining acute accent, and a Hangul
+            // syllable as its letters: neither is in NFC.
+            "nfd": { "name": "Cafe\u{301}" },
+            "jamo": { "name": "\u{1112}\u{1161}\u{11ab}" },
+            "c0": { "name": "x\u{1}" },
+            "del": { "name": "x\u{7f}" },
+            "c1": { "name": "x\u{85}" },
+            "bom": { "name": "\u{feff}x" },
+            "nfc": { "name": "Caf\u{e9}" },
+        } }))
+        .await;
+    for key in ["nfd", "jamo", "c0", "del", "c1", "bom"] {
+        assert_eq!(
+            r["notCreated"][key]["type"], "invalidProperties",
+            "{key}: {r}"
+        );
+        assert_eq!(r["notCreated"][key]["properties"], json!(["name"]), "{key}");
+    }
+    let id = r["created"]["nfc"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(env.mailbox(&id).await["name"], "Caf\u{e9}");
+    let imap = env.mail.mailbox(env.ana.id, "Caf\u{e9}").await.unwrap();
+    assert_eq!(imap.map(|m| ids::mailbox(m.id)), Some(id.clone()));
+
+    let r = env
+        .mailbox_set(json!({ "update": { id.clone(): { "name": "Cafe\u{301}" } } }))
+        .await;
+    assert_eq!(r["notUpdated"][&id]["type"], "invalidProperties", "{r}");
+    assert_eq!(r["notUpdated"][&id]["properties"], json!(["name"]));
+    let r = env
+        .mailbox_set(json!({ "update": { id.clone(): { "name": "Gr\u{f6}\u{df}e" } } }))
+        .await;
+    assert_eq!(r["updated"], json!({ id.clone(): null }), "{r}");
+    assert_eq!(env.mailbox(&id).await["name"], "Gr\u{f6}\u{df}e");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn session_allows_folder_trees() {
     let env = Env::new().await;

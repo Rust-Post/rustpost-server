@@ -83,6 +83,7 @@ toml = "1"
 tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+unicode-normalization = "0.1"
 utoipa = { version = "5", features = ["preserve_order", "preserve_path_order"] }
 uuid = { version = "1", features = ["v7", "serde"] }
 webpki-roots = "1"

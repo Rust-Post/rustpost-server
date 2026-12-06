@@ -130,6 +130,22 @@ parent halfway, so nothing is made outside the path asked for, and a
 command that is refused leaves nothing behind, parents included: it can be
 retried as it was.
 
+Mailbox names must be Net-Unicode (RFC 5198): RFC 9051 5.1 has the server
+prohibit creating any other name, and RFC 8621 2 asks the same of JMAP
+names. A name with a control character (C0, DEL or C1), a byte order mark
+at its start, or text not in Normalization Form C is refused: `CREATE`,
+`RENAME` and `RENAME INBOX` answer `NO [CANNOT]`, as for any invalid name,
+JMAP `Mailbox/set` answers `invalidProperties`, and a filter's
+`fileinto :create` files the message in the default mailbox instead. Every
+level of an IMAP path is checked, those of existing parents too. Such a
+name is refused rather than normalized: a server that normalizes must also
+accept the original name in every command, and answer `SELECT` of it with
+`OLDNAME` (RFC 9051 5.1 and 6.3.2). Names stored before this rule are left
+as they are and looked up by their exact name, so such a mailbox can still
+be selected, and renamed to its NFC form; until then `CREATE` refuses a
+path through it. A JMAP name is one level, and `Mailbox/set` checks just
+that level.
+
 Known departures from RFC 3501, both of which RFC 9051 allows:
 
 - `DELETE` of a mailbox that has mailboxes under it is refused
@@ -182,11 +198,16 @@ query again.
   recent messages claimed once, also by sessions asking at once.
 - `crates/rp-imap` tests: CONDSTORE, conditional STORE, QRESYNC SELECT and
   FETCH, VANISHED, the expunge rules, a destroyed message, concurrent
-  EXPUNGEs, `\Recent` across sessions, `RENAME INBOX`.
+  EXPUNGEs, `\Recent` across sessions, `RENAME INBOX`, and mailbox names:
+  names that are not Net-Unicode refused, random names through `CREATE`,
+  `LIST` and `SELECT` (those in NFC round-trip, the others are refused),
+  and a name stored before the rule. `crates/rp-mail` unit-tests the rule
+  itself.
 - `interop/e2e.py`: the same flows through Python's `imaplib` against the
   binary.
 - `crates/rp-jmap` tests: `Email/changes` and `Mailbox/changes`, paging
-  with `maxChanges`, and states that cannot be answered.
+  with `maxChanges`, and states that cannot be answered; `Mailbox/set`
+  holds names to the same rule as IMAP.
 - `interop/sync.py`, the M2 exit test: a seeded random mix of SMTP
   deliveries, IMAP APPEND, STORE, COPY, MOVE and EXPUNGE, and JMAP keyword,
   mailbox and destroy changes. Every ten steps five views must agree: IMAP

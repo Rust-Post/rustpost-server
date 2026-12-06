@@ -1603,6 +1603,144 @@ async fn renaming_inbox_moves_its_messages_and_keeps_it() {
     assert!(reply.contains("(MESSAGES 1)"), "{reply}");
 }
 
+/// A mailbox name as an IMAP4rev1 client sends it: modified UTF-7, quoted.
+fn quoted(name: &str) -> String {
+    format!("\"{}\"", rp_imap_wire::mutf7::encode(name))
+}
+
+async fn mailbox_names(server: &Server) -> Vec<String> {
+    let mut names: Vec<String> = server
+        .mail
+        .mailboxes(server.account.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|m| m.name)
+        .collect();
+    names.sort();
+    names
+}
+
+/// RFC 9051 5.1: the server prohibits creating names that are not
+/// Net-Unicode (RFC 5198). They get the code of any invalid name, and
+/// nothing is made, parents included.
+#[tokio::test(flavor = "multi_thread")]
+async fn names_that_are_not_net_unicode_are_refused() {
+    let server = start(true).await;
+    let mut client = Client::login(server.addr).await;
+    assert!(client.run("CREATE Old").await.contains("OK CREATE"));
+    let before = mailbox_names(&server).await;
+    for name in [
+        // "é" as "e" and a combining acute accent (NFD), alone, under a new
+        // parent and as one.
+        "Cafe\u{301}",
+        "New/Cafe\u{301}",
+        "Cafe\u{301}/New",
+        // C0, DEL, C1 and a byte order mark in front.
+        "x\u{1}",
+        "x\u{7f}",
+        "x\u{85}",
+        "\u{feff}x",
+    ] {
+        for command in ["CREATE", "RENAME Old", "RENAME INBOX"] {
+            let reply = client.run(&format!("{command} {}", quoted(name))).await;
+            assert!(
+                reply.contains(" NO [CANNOT] "),
+                "{command} {name:?}: {reply}"
+            );
+        }
+        // Raw UTF-8 in a literal, which some clients send, meets the same
+        // rule.
+        let reply = client.run_literal("CREATE", name).await;
+        assert!(reply.contains(" NO [CANNOT] "), "literal {name:?}: {reply}");
+    }
+    let reply = client.run("CREATE a//b").await;
+    assert!(reply.contains(" NO [CANNOT] "), "{reply}");
+    assert_eq!(mailbox_names(&server).await, before);
+}
+
+/// Random names, some in NFC and some not: CREATE takes exactly those in
+/// NFC, LIST shows each as it was sent and SELECT opens it; the others are
+/// refused and never listed.
+#[tokio::test(flavor = "multi_thread")]
+async fn nfc_names_round_trip_and_others_are_refused() {
+    let server = start(true).await;
+    let mut client = Client::login(server.addr).await;
+    // Letters that compose with the marks after them, marks that reorder,
+    // Hangul letters and a syllable, the ohm sign (whose NFC is omega),
+    // CJK, an emoji outside the BMP, and ASCII that modified UTF-7 escapes.
+    let pool: Vec<char> = "aeZ &-\u{e9}\u{f1}\u{c5}\u{301}\u{303}\u{327}\u{30a}\
+        \u{1112}\u{1161}\u{11ab}\u{d55c}\u{2126}\u{3a9}\u{65e5}\u{1f600}"
+        .chars()
+        .collect();
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    let (mut taken, mut refused) = (0, 0);
+    for round in 0..60 {
+        // The round number keeps names apart; the pool has no digits.
+        let tail: String = (0..1 + next(6)).map(|_| pool[next(pool.len())]).collect();
+        let name = format!("r{round}{tail}");
+        let wire = quoted(&name);
+        let reply = client.run(&format!("CREATE {wire}")).await;
+        let listed = client.run(&format!("LIST \"\" {wire}")).await;
+        if unicode_normalization::is_nfc(&name) {
+            taken += 1;
+            assert!(reply.contains("OK CREATE"), "{name:?}: {reply}");
+            let line = format!("* LIST (\\HasNoChildren) \"/\" {wire}\r\n");
+            assert!(listed.contains(&line), "{name:?}: {listed}");
+            let reply = client.run(&format!("SELECT {wire}")).await;
+            assert!(reply.contains(" OK [READ-WRITE] "), "{name:?}: {reply}");
+        } else {
+            refused += 1;
+            assert!(reply.contains(" NO [CANNOT] "), "{name:?}: {reply}");
+            assert!(!listed.contains("* LIST"), "{name:?}: {listed}");
+        }
+    }
+    assert!(
+        taken >= 10 && refused >= 10,
+        "{taken} taken, {refused} refused"
+    );
+}
+
+/// A name stored before the rule stays as it is and is found by that exact
+/// name, not by its NFC form. It gets no new mailboxes under it until it is
+/// renamed to its NFC form.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_stored_before_the_rule_can_be_renamed_to_nfc() {
+    let server = start(true).await;
+    // Straight into the store, as CREATE could make it before.
+    server
+        .store
+        .create_mailbox_path(server.account.id, vec!["Cafe\u{301}".into()], false)
+        .await
+        .unwrap();
+    let mut client = Client::login(server.addr).await;
+    let (nfd, nfc) = (quoted("Cafe\u{301}"), quoted("Caf\u{e9}"));
+    let reply = client.run("LIST \"\" \"Caf*\"").await;
+    assert!(reply.contains(&format!("\"/\" {nfd}\r\n")), "{reply}");
+    let reply = client.run(&format!("SELECT {nfd}")).await;
+    assert!(reply.contains(" OK [READ-WRITE] "), "{reply}");
+    let reply = client.run(&format!("SELECT {nfc}")).await;
+    assert!(reply.contains(" NO [NONEXISTENT] "), "{reply}");
+    let below = quoted("Cafe\u{301}/Sub");
+    let reply = client.run(&format!("CREATE {below}")).await;
+    assert!(reply.contains(" NO [CANNOT] "), "{reply}");
+
+    let reply = client.run(&format!("RENAME {nfd} {nfc}")).await;
+    assert!(reply.contains("OK RENAME"), "{reply}");
+    let reply = client.run("LIST \"\" \"Caf*\"").await;
+    assert!(reply.contains(&format!("\"/\" {nfc}\r\n")), "{reply}");
+    assert!(!reply.contains(&nfd), "{reply}");
+    let below = quoted("Caf\u{e9}/Sub");
+    let reply = client.run(&format!("CREATE {below}")).await;
+    assert!(reply.contains("OK CREATE"), "{reply}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn address_groups_show_in_envelope_and_search() {
     let server = start(true).await;
