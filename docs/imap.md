@@ -89,7 +89,9 @@ On only with `ENABLE QRESYNC`, and it implies CONDSTORE.
 If tombstones older than the client's mod-sequence were ever purged (the
 mailbox's `tombstone_floor`; nothing purges them yet), the answer falls back
 to every UID below UIDNEXT that is not in the mailbox, which RFC 7162
-3.2.5.2 allows.
+3.2.5.2 allows. The same fallback answers a selected mailbox that another
+session deleted, since its tombstones went with it: the UIDs the session
+no longer shows are reported, and the command completes.
 
 ## 5. `\Recent`
 

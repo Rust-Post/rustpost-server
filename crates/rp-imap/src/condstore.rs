@@ -175,7 +175,18 @@ impl Session {
             .max(selected.largest_uid());
         let present: Vec<Uid> = selected.rows.iter().map(|row| row.uid).collect();
         let uid_next = selected.mailbox.uid_next.max(largest.saturating_add(1));
-        let gone = match self.mail.vanished(account.id, mailbox, since).await? {
+        // Another session may have deleted the selected mailbox, and its
+        // tombstones with it. Its history is then as unknown as when old
+        // tombstones were purged, and is answered the same way, rather
+        // than ending the session without a reply (RFC 7162 3.2.6: the
+        // server "MUST behave as if it was requested to report all
+        // expunged messages from the provided UID set parameter").
+        let history = match self.mail.vanished(account.id, mailbox, since).await {
+            Ok(history) => history,
+            Err(error) if error.is_not_found() => None,
+            Err(error) => return Err(error.into()),
+        };
+        let gone = match history {
             Some(uids) => uids
                 .into_iter()
                 .filter(|&uid| set.contains(uid, largest))

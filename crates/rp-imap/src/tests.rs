@@ -1533,6 +1533,43 @@ async fn qresync_reports_what_vanished_and_changed() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn uid_fetch_vanished_in_a_mailbox_deleted_meanwhile_is_answered() {
+    // The selected mailbox's history goes with it when another session
+    // deletes it. UID FETCH ... VANISHED then knows no more than when old
+    // tombstones were purged, and answers as it does then (RFC 7162 3.2.6:
+    // "MUST behave as if it was requested to report all expunged messages
+    // from the provided UID set parameter"), with a tagged reply.
+    let server = start(true).await;
+    let mut client = Client::login(server.addr).await;
+    let reply = client.run("CREATE Folder").await;
+    assert!(reply.contains("OK CREATE"), "{reply}");
+    for subject in ["a", "b"] {
+        let reply = client
+            .run_literal("APPEND Folder", &format!("Subject: {subject}\r\n\r\nx"))
+            .await;
+        assert!(reply.contains(" OK "), "{reply}");
+    }
+    client.run("ENABLE QRESYNC").await;
+    let reply = client.run("SELECT Folder").await;
+    assert!(reply.contains("OK [READ-WRITE]"), "{reply}");
+    client.run("UID STORE 1 +FLAGS (\\Deleted)").await;
+    let reply = client.run("UID EXPUNGE 1").await;
+    assert!(reply.contains("* VANISHED 1\r\n"), "{reply}");
+
+    let mut other = Client::login(server.addr).await;
+    let reply = other.run("DELETE Folder").await;
+    assert!(reply.contains("OK DELETE"), "{reply}");
+
+    let reply = client
+        .run("UID FETCH 1:* (FLAGS) (CHANGEDSINCE 1 VANISHED)")
+        .await;
+    assert!(reply.contains("* VANISHED (EARLIER) 1\r\n"), "{reply}");
+    assert!(reply.contains(" OK "), "{reply}");
+    let reply = client.run("NOOP").await;
+    assert!(reply.contains(" OK "), "{reply}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn other_sessions_changes_carry_uid_and_modseq_under_qresync() {
     let server = start(true).await;
     deliver_n(&server, 1).await;
