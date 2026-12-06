@@ -109,6 +109,18 @@ fn gaps(present: &[Uid], upper: Uid, largest: Uid, known: &NumSet) -> Vec<(Uid, 
     gone
 }
 
+/// The UIDs a QRESYNC client asks about: `set`, or with none given (a
+/// SELECT without known UIDs, RFC 7162 3.2.5) every UID up to `largest`,
+/// which is none when the session knows of no UID at all. `1:*` there
+/// would be `1:0`, and so name UID 1, which the client never saw.
+fn known_set(set: Option<&NumSet>, largest: Uid) -> NumSet {
+    match set {
+        Some(set) => set.clone(),
+        None if largest == 0 => NumSet(Vec::new()),
+        None => NumSet(vec![(Bound::Value(1), Bound::Star)]),
+    }
+}
+
 impl Session {
     /// Turns CONDSTORE on. If a mailbox is selected and it was off, the
     /// client has not been told the mailbox's HIGHESTMODSEQ by a SELECT that
@@ -198,8 +210,6 @@ impl Session {
         let Some(selected) = self.selected.as_ref() else {
             return Ok(());
         };
-        let all = NumSet(vec![(Bound::Value(1), Bound::Star)]);
-        let set = set.unwrap_or(&all).clone();
         let mailbox = selected.mailbox.id;
         // `*` is the largest UID this session knows was given out (the last
         // in its view, or below the UIDNEXT it read), so that `1:*` also
@@ -211,6 +221,7 @@ impl Session {
             .uid_next
             .saturating_sub(1)
             .max(selected.largest_uid());
+        let set = known_set(set, largest);
         let present: Vec<Uid> = selected.rows.iter().map(|row| row.uid).collect();
         // Another session may have deleted the selected mailbox, and its
         // tombstones with it. Its history is then as unknown as when old
@@ -298,6 +309,20 @@ mod tests {
         assert_eq!(
             gaps(&[1, Uid::MAX], Uid::MAX, 2, &wide),
             vec![(2, Uid::MAX - 1)]
+        );
+    }
+
+    #[test]
+    fn no_known_uids_in_a_mailbox_never_used_name_none() {
+        // QRESYNC SELECT without known UIDs, in a mailbox that never gave
+        // out a UID and was deleted meanwhile: nothing to report.
+        assert_eq!(gaps(&[], Uid::MAX, 0, &known_set(None, 0)), vec![]);
+        assert_eq!(gaps(&[], Uid::MAX, 2, &known_set(None, 2)), vec![(1, 2)]);
+        // A set the client sent is its own, `1:*` included.
+        let all = NumSet(vec![(Bound::Value(1), Bound::Star)]);
+        assert_eq!(
+            gaps(&[], Uid::MAX, 0, &known_set(Some(&all), 0)),
+            vec![(1, 1)]
         );
     }
 
