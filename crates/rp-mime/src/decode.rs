@@ -3,6 +3,7 @@
 
 use crate::BodyNode;
 use mail_parser::{Charset, DateTime, Encoding, MessageParser};
+use std::borrow::Cow;
 
 /// A body converted to UTF-8 text.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -57,6 +58,32 @@ pub fn part_bytes(raw: &[u8], node: &BodyNode) -> Vec<u8> {
 /// The size of the part's body after transfer decoding.
 pub fn decoded_size(raw: &[u8], node: &BodyNode) -> usize {
     encoding(node).decoded_len(body(raw, node))
+}
+
+/// The bytes the offsets of `node.nested` count in, given `raw`, the bytes
+/// `node`'s own offsets count in. The message inside a part is read in
+/// place and shares them, unless the part is base64 or quoted-printable:
+/// RFC 6532 3.5 allows that for `message/global` on a 7-bit path (and some
+/// senders do it to `message/rfc822`, which RFC 2046 5.2.1 forbids). Such
+/// a message is read from the decoded body, and its offsets count from the
+/// start of that.
+pub fn nested_source<'a>(raw: &'a [u8], node: &BodyNode) -> Cow<'a, [u8]> {
+    decoded_message(raw, node).map_or(Cow::Borrowed(raw), Cow::Owned)
+}
+
+/// The decoded body that `node`'s nested message was read from, if it was
+/// read from one. It is decoded with the call the parser made
+/// (`decode_append`), so that the offsets match even where the encoded
+/// data is malformed.
+pub(crate) fn decoded_message(raw: &[u8], node: &BodyNode) -> Option<Vec<u8>> {
+    node.nested.as_ref()?;
+    let encoding = encoding(node);
+    if matches!(encoding, Encoding::None) {
+        return None;
+    }
+    let mut decoded = Vec::new();
+    encoding.decode_append(body(raw, node), &mut decoded);
+    Some(decoded)
 }
 
 /// The part's body as UTF-8 text. An unknown charset is read as UTF-8,

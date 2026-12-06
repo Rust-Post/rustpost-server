@@ -155,6 +155,23 @@ FROM`, `TO`, `CC` and `BCC` match group names too. The groups are kept in
 the message's cached metadata beside the flat address lists, so a message
 stored before this shows its members without their groups.
 
+A `message/global` part (RFC 6532 3.7: an attached message whose header
+may be UTF-8) is shown like a `message/rfc822` one, as RFC 9051 asks: its
+`BODYSTRUCTURE` carries the envelope, body structure and line count of the
+message inside (`body-type-msg`), and the parts of that message are
+numbered under it (`2.HEADER`, `2.TEXT`, `2.1`). It used to be written as
+a plain leaf, the only form RFC 3501's grammar has for it and one that
+RFC 9051's forbids. The new form goes to every session, as there is no
+IMAP4rev2 mode yet; once IMAP4rev2 is announced, RFC 9051 7.2.2 asks for
+RFC 3501's forms until the client sends `ENABLE IMAP4rev2`.
+
+RFC 6532 3.5 lets a 7-bit hop encode a `message/global` part in base64 or
+quoted-printable. The message inside is then read from the decoded body,
+and so are the sections under the part, while `BODY[2]` is the part as
+written. A message part whose message could not be read (one that is
+empty, or past the parser's nesting limits) is still written as a plain
+leaf, for `message/rfc822` as before.
+
 ## 6. JMAP changes
 
 `Email/changes` and `Mailbox/changes` (RFC 8620 5.2) read the same change

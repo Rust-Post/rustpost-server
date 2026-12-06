@@ -285,6 +285,105 @@ async fn fetch_parts_and_partial() {
     assert!(reply.contains("{0}\r\n"), "{reply}");
 }
 
+/// A forwarded message whose header is UTF-8 is attached as
+/// `message/global` (RFC 6532 3.7): 8-bit as it crosses 8BITMIME hops, or
+/// base64 after a 7-bit hop (RFC 6532 3.5). Either way FETCH shows the
+/// message inside as it shows a `message/rfc822` one (RFC 9051 6.4.5.1 and
+/// `body-type-msg`).
+#[tokio::test(flavor = "multi_thread")]
+async fn message_global_parts_show_the_message_inside() {
+    use base64::Engine;
+    let server = start(true).await;
+    let header = "From: Jos\u{e9} <jose@example.org>\r\n\
+        To: ana@example.org\r\n\
+        Subject: A\u{f1}o nuevo\r\n\
+        Message-ID: <g1@example.org>\r\n\
+        Content-Type: text/plain; charset=utf-8\r\n\
+        \r\n";
+    let text = "Feliz a\u{f1}o\r\n";
+    let inner = format!("{header}{text}");
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&inner);
+    let encoded: Vec<&str> = encoded
+        .as_bytes()
+        .chunks(76)
+        .map(|line| std::str::from_utf8(line).unwrap())
+        .collect();
+    let parts = [("8bit", inner), ("base64", encoded.join("\r\n"))];
+    for (encoding, body) in &parts {
+        let raw = format!(
+            "From: Eva <eva@example.net>\r\n\
+             To: ana@example.org\r\n\
+             Subject: Fwd\r\n\
+             Content-Type: multipart/mixed; boundary=b\r\n\
+             \r\n\
+             --b\r\n\
+             Content-Type: text/plain\r\n\
+             \r\n\
+             see attached\r\n\
+             --b\r\n\
+             Content-Type: message/global\r\n\
+             Content-Transfer-Encoding: {encoding}\r\n\
+             \r\n\
+             {body}\r\n\
+             --b--\r\n"
+        );
+        server
+            .mail
+            .deliver(&server.account, Arc::new(raw.into_bytes()))
+            .await
+            .unwrap();
+    }
+    let mut client = Client::login(server.addr).await;
+    client.run("SELECT INBOX").await;
+
+    let from = "((\"=?UTF-8?B?Sm9zw6k=?=\" NIL \"jose\" \"example.org\"))";
+    let envelope = format!(
+        "(NIL \"=?UTF-8?B?QcOxbyBudWV2bw==?=\" {from} {from} {from} \
+         ((NIL NIL \"ana\" \"example.org\")) NIL NIL NIL \"<g1@example.org>\")"
+    );
+    let inside = format!(
+        "(\"text\" \"plain\" (\"charset\" \"utf-8\") NIL NIL \"7bit\" {} 1",
+        text.len()
+    );
+    for (n, (encoding, body)) in (1..).zip(&parts) {
+        // Size and lines are those of the part as written.
+        let (size, lines) = (body.len(), body.matches('\n').count());
+        let part = format!("(\"message\" \"global\" NIL NIL NIL \"{encoding}\" {size} {envelope} ");
+        let reply = client.run(&format!("FETCH {n} (BODY BODYSTRUCTURE)")).await;
+        assert!(
+            reply.contains(&format!("{part}{inside}) {lines})")),
+            "{reply}"
+        );
+        assert!(
+            reply.contains(&format!(
+                "{part}{inside} NIL NIL NIL NIL) {lines} NIL NIL NIL NIL)"
+            )),
+            "{reply}"
+        );
+
+        // The sections inside come from the decoded body when the part was
+        // encoded; the part itself is sent as written.
+        let mime = format!(
+            "Content-Type: message/global\r\nContent-Transfer-Encoding: {encoding}\r\n\r\n"
+        );
+        for (section, expected) in [
+            ("2.HEADER", header),
+            (
+                "2.HEADER.FIELDS (Subject)",
+                "Subject: A\u{f1}o nuevo\r\n\r\n",
+            ),
+            ("2.TEXT", text),
+            ("2.1", text),
+            ("2.MIME", &mime),
+            ("2", body),
+        ] {
+            let reply = client.run(&format!("FETCH {n} BODY.PEEK[{section}]")).await;
+            let literal = format!("BODY[{section}] {{{}}}\r\n{expected})", expected.len());
+            assert!(reply.contains(&literal), "{encoding} {section}: {reply}");
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn store_search_and_expunge() {
     let server = start(true).await;

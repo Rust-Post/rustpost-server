@@ -182,7 +182,10 @@ fn extension_fields(out: &mut Vec<u8>, node: &BodyNode) {
     nstring(out, node.location.as_deref());
 }
 
-/// Encodes `BODY` or, with `extended`, `BODYSTRUCTURE`.
+/// Encodes `BODY` or, with `extended`, `BODYSTRUCTURE`. A `message/rfc822`
+/// or `message/global` part carries the envelope, body structure and line
+/// count of the message inside (RFC 9051 `body-type-msg`, whose
+/// `media-message` names both subtypes; RFC 3501 named only `RFC822`).
 pub fn body_structure(out: &mut Vec<u8>, node: &BodyNode, extended: bool) {
     out.push(b'(');
     if node.is_multipart() && !node.children.is_empty() {
@@ -209,7 +212,7 @@ pub fn body_structure(out: &mut Vec<u8>, node: &BodyNode, extended: bool) {
         out.push(b' ');
         string(out, node.encoding.as_deref().unwrap_or("7bit"));
         write_num(out, node.size);
-        if let (true, Some(nested)) = (node.is_rfc822(), &node.nested) {
+        if let (true, Some(nested)) = (node.is_message(), &node.nested) {
             out.push(b' ');
             envelope(out, &nested.envelope);
             out.push(b' ');
@@ -376,6 +379,47 @@ mod tests {
             rendered.contains(" \"mixed\" (\"boundary\" \"b\")"),
             "{rendered}"
         );
+    }
+
+    #[test]
+    fn message_global_parts_carry_envelope_body_and_lines() {
+        // RFC 9051: `media-message` is "MESSAGE" "RFC822" or "MESSAGE"
+        // "GLOBAL", and `body-type-basic` must not be either. The message
+        // inside has a UTF-8 header, as RFC 6532 3.7 lets message/global.
+        let attached = |subtype: &str| {
+            format!(
+                "Content-Type: multipart/mixed; boundary=b\r\n\r\n\
+                 --b\r\nContent-Type: text/plain\r\n\r\nhola\r\n\
+                 --b\r\nContent-Type: message/{subtype}\r\n\
+                 Content-Transfer-Encoding: 8bit\r\n\r\n\
+                 From: Jos\u{e9} <jose@example.org>\r\nSubject: A\u{f1}o\r\n\r\ncuerpo\r\n\
+                 --b--\r\n"
+            )
+        };
+        let from = "((\"=?UTF-8?B?Sm9zw6k=?=\" NIL \"jose\" \"example.org\"))";
+        let envelope =
+            format!("(NIL \"=?UTF-8?B?QcOxbw==?=\" {from} {from} {from} NIL NIL NIL NIL NIL)");
+        // message/rfc822 is written as it always was.
+        for subtype in ["global", "rfc822"] {
+            let meta = rp_mime::parse(attached(subtype).as_bytes());
+            let part = meta.part(&[2]).unwrap();
+            let head = format!("(\"message\" \"{subtype}\" NIL NIL NIL \"8bit\" 55 {envelope}");
+            let mut out = Vec::new();
+            body_structure(&mut out, part, false);
+            assert_eq!(
+                text(out),
+                format!("{head} (\"text\" \"plain\" NIL NIL NIL \"7bit\" 6 0) 3)")
+            );
+            let mut out = Vec::new();
+            body_structure(&mut out, part, true);
+            assert_eq!(
+                text(out),
+                format!(
+                    "{head} (\"text\" \"plain\" NIL NIL NIL \"7bit\" 6 0 NIL NIL NIL NIL) 3 \
+                     NIL NIL NIL NIL)"
+                )
+            );
+        }
     }
 
     #[test]

@@ -20,7 +20,10 @@ fn node_body(raw: &[u8], node: &BodyNode) -> Vec<u8> {
 }
 
 /// Resolves a BODY section to bytes. A section that does not exist is empty,
-/// which is how IMAP reports it.
+/// which is how IMAP reports it. Inside a message part that was base64 or
+/// quoted-printable, which RFC 6532 3.5 allows for `message/global`, the
+/// sections are cut from the decoded body: the message inside was read
+/// from there.
 fn section_bytes(raw: &[u8], meta: &MessageMeta, section: &Section) -> Vec<u8> {
     let headers = |block: Vec<u8>| match &section.kind {
         SectionKind::HeaderFields(names) => filter_headers(&block, names, true),
@@ -36,21 +39,21 @@ fn section_bytes(raw: &[u8], meta: &MessageMeta, section: &Section) -> Vec<u8> {
             _ => headers(header_block(raw, meta)),
         };
     }
-    let Some(node) = meta.part(&section.path) else {
+    let Some((source, node)) = meta.part_in(raw, &section.path) else {
         return Vec::new();
     };
     match section.kind {
-        SectionKind::Full => node_body(raw, node),
-        SectionKind::Mime => node_header(raw, node),
+        SectionKind::Full => node_body(&source, node),
+        SectionKind::Mime => node_header(&source, node),
         SectionKind::Text => node
             .nested
             .as_ref()
-            .map(|m| node_body(raw, &m.body))
+            .map(|m| node_body(&rp_mime::nested_source(&source, node), &m.body))
             .unwrap_or_default(),
         _ => node
             .nested
             .as_ref()
-            .map(|m| headers(node_header(raw, &m.body)))
+            .map(|m| headers(node_header(&rp_mime::nested_source(&source, node), &m.body)))
             .unwrap_or_default(),
     }
 }
