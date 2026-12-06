@@ -1241,17 +1241,19 @@ async fn condstore_reports_mod_sequences() {
     let reply = client.run("FETCH 1:* (FLAGS)").await;
     assert_eq!(reply.matches("MODSEQ (").count(), 3, "{reply}");
 
+    // STORE's answers carry the UID too once CONDSTORE is on (RFC 7162
+    // 3.2.4).
     let reply = client.run("STORE 2 +FLAGS (\\Flagged)").await;
     let after = number_after(&reply, "MODSEQ (");
     assert!(after > highest, "{reply}");
     assert!(
-        reply.contains("* 2 FETCH (FLAGS (\\Flagged \\Recent) MODSEQ ("),
+        reply.contains("* 2 FETCH (UID 2 FLAGS (\\Flagged \\Recent) MODSEQ ("),
         "{reply}"
     );
 
     // .SILENT still reports the new mod-sequence under CONDSTORE.
     let reply = client.run("STORE 3 +FLAGS.SILENT (\\Seen)").await;
-    assert!(reply.contains("* 3 FETCH (MODSEQ ("), "{reply}");
+    assert!(reply.contains("* 3 FETCH (UID 3 MODSEQ ("), "{reply}");
     assert!(!reply.contains("FLAGS ("), "{reply}");
 
     let reply = client
@@ -1308,8 +1310,10 @@ async fn conditional_store_refuses_messages_changed_since() {
         ))
         .await;
     assert!(reply.contains("OK [MODIFIED 1]"), "{reply}");
+    // FETCH MODSEQ turned CONDSTORE on, so STORE answers with the UID
+    // (RFC 7162 3.2.4).
     assert!(
-        reply.contains("* 2 FETCH (FLAGS (\\Flagged \\Recent) MODSEQ ("),
+        reply.contains("* 2 FETCH (UID 2 FLAGS (\\Flagged \\Recent) MODSEQ ("),
         "{reply}"
     );
     // The message that failed the test is sent as the other session left
@@ -1434,6 +1438,70 @@ async fn other_sessions_changes_carry_uid_and_modseq_under_qresync() {
     let reply = client.run("NOOP").await;
     assert!(
         reply.contains("* 1 FETCH (UID 1 FLAGS (\\Seen \\Recent) MODSEQ ("),
+        "{reply}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn store_and_fetches_that_set_seen_answer_with_the_uid_under_condstore() {
+    let server = start(true).await;
+    deliver_n(&server, 4).await;
+    let mut client = Client::login(server.addr).await;
+    client.run("SELECT INBOX").await;
+    // With UID 1 gone, message n has UID n + 1, so a sequence number cannot
+    // pass for a UID.
+    client.run("STORE 1 +FLAGS.SILENT (\\Deleted)").await;
+    assert!(client.run("EXPUNGE").await.contains("* 1 EXPUNGE"));
+
+    // Without CONDSTORE the answers are as IMAP4rev1 has them.
+    let reply = client.run("STORE 1 +FLAGS (\\Flagged)").await;
+    assert!(
+        reply.contains("* 1 FETCH (FLAGS (\\Flagged \\Recent))\r\n"),
+        "{reply}"
+    );
+    let reply = client.run("FETCH 1 BODY[HEADER.FIELDS (SUBJECT)]").await;
+    assert!(
+        reply.contains("* 1 FETCH (BODY[HEADER.FIELDS (SUBJECT)] {"),
+        "{reply}"
+    );
+    assert!(!reply.contains("UID"), "{reply}");
+
+    // Any CONDSTORE enabling command turns the UID on (RFC 7162 3.1 and
+    // 3.2.4), here a STATUS of another mailbox.
+    client.run("STATUS Archive (HIGHESTMODSEQ)").await;
+    let reply = client.run("STORE 1 -FLAGS (\\Flagged)").await;
+    assert!(
+        reply.contains("* 1 FETCH (UID 2 FLAGS (\\Seen \\Recent) MODSEQ ("),
+        "{reply}"
+    );
+    let reply = client.run("STORE 2 +FLAGS.SILENT (\\Answered)").await;
+    assert!(reply.contains("* 2 FETCH (UID 3 MODSEQ ("), "{reply}");
+    let reply = client.run("FETCH 3 BODY[HEADER.FIELDS (SUBJECT)]").await;
+    assert!(
+        reply.contains("* 3 FETCH (UID 4 BODY[HEADER.FIELDS (SUBJECT)] {"),
+        "{reply}"
+    );
+    assert!(
+        reply.contains(" FLAGS (\\Seen \\Recent) MODSEQ ("),
+        "{reply}"
+    );
+    // A FETCH that sets no flag is answered as asked: 3.2.4 leaves it out.
+    let reply = client
+        .run("FETCH 2:3 (FLAGS BODY.PEEK[HEADER.FIELDS (SUBJECT)])")
+        .await;
+    assert!(
+        reply.contains("* 2 FETCH (FLAGS (\\Answered \\Recent) BODY["),
+        "{reply}"
+    );
+    assert!(!reply.contains("UID"), "{reply}");
+
+    // QRESYNC, which implies CONDSTORE, the same.
+    let mut resyncing = Client::login(server.addr).await;
+    resyncing.run("ENABLE QRESYNC").await;
+    resyncing.run("SELECT INBOX").await;
+    let reply = resyncing.run("FETCH 2 BODY[HEADER.FIELDS (SUBJECT)]").await;
+    assert!(
+        reply.contains("* 2 FETCH (UID 3 BODY[HEADER.FIELDS (SUBJECT)] {"),
         "{reply}"
     );
 }

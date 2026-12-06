@@ -35,9 +35,10 @@ order, and changes it only where the protocol lets it tell the client:
 A flag change is reported as `FETCH (UID n FLAGS (...))`, with `MODSEQ`
 under CONDSTORE. RFC 9051 7.5.2 requires the UID in every unsolicited
 `FETCH`, and RFC 3501's grammar allows it in any, so IMAP4rev1 clients get
-it too. The answers of `FETCH` and `STORE` themselves add the UID only for
-their UID forms (RFC 9051 6.4.9) and, for `STORE`, under QRESYNC
-(section 4).
+it too. The answers of `FETCH` and `STORE` themselves add the UID for their
+UID forms (RFC 9051 6.4.9) and, once CONDSTORE is on, for `STORE` and for a
+`FETCH` that sets `\Seen` (section 3); otherwise they are as IMAP4rev1 has
+them.
 
 A `FETCH` of a message that was removed and whose data is gone sends what it
 can for the others and ends `NO [EXPUNGEISSUED]` (RFC 5530); a `SEARCH`
@@ -67,6 +68,12 @@ mailbox's `HIGHESTMODSEQ` is sent at once.
 - Once on, every `FETCH` response with flags carries `MODSEQ`, including
   those for other sessions' changes; `STORE .SILENT` still answers with the
   new `MODSEQ` of each message it changed (RFC 7162 3.1.3).
+- Once on, the `FETCH` responses of `STORE` and of a `FETCH` that sets
+  `\Seen` carry the UID too, as the unsolicited ones always do. RFC 7162
+  3.2.4 asks this of a server that offers QRESYNC, as this one does, after
+  any CONDSTORE enabling command, whether or not the client enabled
+  QRESYNC. A `FETCH` that sets nothing is answered as asked, which the same
+  section allows.
 - `FETCH ... (CHANGEDSINCE n)` returns only messages changed after `n`.
 - `STORE ... (UNCHANGEDSINCE n)` changes only messages whose mod-sequence is
   at most `n`, atomically with the check; the others are listed in
@@ -89,9 +96,7 @@ On only with `ENABLE QRESYNC`, and it implies CONDSTORE.
   narrows the answer and is not used; the tombstones are exact.
 - `UID FETCH ... (CHANGEDSINCE n VANISHED)` sends `VANISHED (EARLIER)` first.
   `VANISHED` without `UID`, `CHANGEDSINCE` or QRESYNC is `BAD`.
-- Removals are reported as one `VANISHED` instead of `EXPUNGE`s, and the
-  `FETCH` answers of `STORE` carry the UID as those of `UID STORE` do
-  (RFC 7162 3.2.4).
+- Removals are reported as one `VANISHED` instead of `EXPUNGE`s.
 - `SELECT` with a mailbox already selected sends `OK [CLOSED]` first.
 
 If tombstones older than the client's mod-sequence were ever purged (the
@@ -189,9 +194,10 @@ query again.
 - `crates/rp-store` conformance: conditional flag changes, tombstones, and
   recent messages claimed once, also by sessions asking at once.
 - `crates/rp-imap` tests: CONDSTORE, conditional STORE, the UID in every
-  unsolicited `FETCH` (from `IDLE` and from commands), QRESYNC SELECT and
-  FETCH, VANISHED, the expunge rules, a destroyed message, concurrent
-  EXPUNGEs, `\Recent` across sessions, `RENAME INBOX`.
+  unsolicited `FETCH` (from `IDLE` and from commands) and, under CONDSTORE,
+  in the answers of `STORE` and of a `FETCH` that sets `\Seen`, QRESYNC
+  SELECT and FETCH, VANISHED, the expunge rules, a destroyed message,
+  concurrent EXPUNGEs, `\Recent` across sessions, `RENAME INBOX`.
 - `interop/e2e.py`: the same flows through Python's `imaplib` against the
   binary.
 - `crates/rp-jmap` tests: `Email/changes` and `Mailbox/changes`, paging
