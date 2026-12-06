@@ -4,6 +4,7 @@
 
 pub mod decode;
 pub mod encode;
+mod list;
 pub mod mutf7;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,6 +87,30 @@ pub enum StatusItem {
     UidValidity,
     Unseen,
     HighestModSeq,
+}
+
+/// The options of an extended LIST (RFC 5258), with the SPECIAL-USE
+/// options of RFC 6154 and the STATUS return option of RFC 5819.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ListOptions {
+    /// Selection: only subscribed names (`SUBSCRIBED`).
+    pub subscribed: bool,
+    /// Selection: only mailboxes with a special use (`SPECIAL-USE`).
+    pub special_use: bool,
+    /// Selection: also parents with a descendant that meets the other
+    /// selection options (`RECURSIVEMATCH`); always with `subscribed`.
+    pub recursive_match: bool,
+    /// Selection: remote mailboxes too (`REMOTE`); this server has none.
+    pub remote: bool,
+    /// Return: the `\Subscribed` attribute (`RETURN (SUBSCRIBED)`).
+    pub return_subscribed: bool,
+    /// Return: `\HasChildren` or `\HasNoChildren` (`RETURN (CHILDREN)`).
+    pub return_children: bool,
+    /// Return: the special-use attributes (`RETURN (SPECIAL-USE)`).
+    pub return_special_use: bool,
+    /// Return: a STATUS response for each listed mailbox
+    /// (`RETURN (STATUS (...))`).
+    pub return_status: Option<Vec<StatusItem>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -194,10 +219,14 @@ pub enum Command {
     Expunge {
         uids: Option<NumSet>,
     },
+    /// LIST or LSUB. A basic LIST (RFC 3501) or an LSUB has one pattern and
+    /// no `extended`; an extended LIST (RFC 5258) may have several patterns
+    /// and has `extended`, even when it carries no option (`LIST () "" *`).
     List {
         reference: String,
-        pattern: String,
+        patterns: Vec<String>,
         lsub: bool,
+        extended: Option<ListOptions>,
     },
     Status {
         mailbox: String,
