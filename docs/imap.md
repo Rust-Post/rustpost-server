@@ -205,12 +205,12 @@ query again.
   recent messages claimed once, also by sessions asking at once.
 - `crates/rp-imap` tests: CONDSTORE, conditional STORE, the UID in every
   unsolicited `FETCH` (from `IDLE` and from commands) and, under CONDSTORE,
-  in the answers of `STORE` and of a `FETCH` that sets `\Seen`, QRESYNC
-  SELECT and FETCH, VANISHED, the expunge rules, a destroyed message,
-  concurrent EXPUNGEs, `\Recent` across sessions, `RENAME INBOX`. A seeded
-  random mix of `STORE`s by two sessions, mostly `.SILENT`, checks after
-  every command of one of them that what it was told, plus the changes it
-  made silently, is what the store holds.
+  in the answers of `STORE` and of a `FETCH` that sets `\Seen`, what
+  `STORE .SILENT` tells of another session's change (also in a seeded
+  random mix of `STORE`s by two sessions: a client that works out its own
+  `.SILENT` changes must end up with the store's flags), QRESYNC SELECT and
+  FETCH, VANISHED, the expunge rules, a destroyed message, concurrent
+  EXPUNGEs, `\Recent` across sessions, `RENAME INBOX`.
 - `interop/e2e.py`: the same flows through Python's `imaplib` against the
   binary.
 - `crates/rp-jmap` tests: `Email/changes` and `Mailbox/changes`, paging
