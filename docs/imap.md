@@ -156,21 +156,36 @@ the message's cached metadata beside the flat address lists, so a message
 stored before this shows its members without their groups.
 
 A `message/global` part (RFC 6532 3.7: an attached message whose header
-may be UTF-8) is shown like a `message/rfc822` one, as RFC 9051 asks: its
-`BODYSTRUCTURE` carries the envelope, body structure and line count of the
-message inside (`body-type-msg`), and the parts of that message are
-numbered under it (`2.HEADER`, `2.TEXT`, `2.1`). It used to be written as
-a plain leaf, the only form RFC 3501's grammar has for it and one that
-RFC 9051's forbids. The new form goes to every session, as there is no
-IMAP4rev2 mode yet; once IMAP4rev2 is announced, RFC 9051 7.2.2 asks for
-RFC 3501's forms until the client sends `ENABLE IMAP4rev2`.
+may be UTF-8) is written in one of two forms in `BODY` and
+`BODYSTRUCTURE`. RFC 9051 writes it like `message/rfc822`, with the
+envelope, body structure and line count of the message inside: its
+`media-message` names both subtypes, and its `body-type-basic` allows
+neither. RFC 3501's `media-message` is `message/rfc822` alone, so there it
+is a basic part, and a parser that follows that grammar rejects a response
+that writes it as a message. RFC 9755 6 notes that the answer depends on
+the revision in use, and RFC 9051 7.2.2 has a server that also speaks
+IMAP4rev1 answer with RFC 3501's forms until the client sends `ENABLE
+IMAP4rev2`. Only IMAP4rev1 is advertised, so every session gets the basic
+form. `encode::body_structure` writes RFC 9051's with `rev2`, for an
+IMAP4rev2 mode to come. In that form a message part whose message the
+parser could not read (an empty one, one in a transfer encoding it does
+not know, one past its limits) gets an empty envelope and body, as
+RFC 9051 has no basic form for it.
 
-RFC 6532 3.5 lets a 7-bit hop encode a `message/global` part in base64 or
-quoted-printable. The message inside is then read from the decoded body,
-and so are the sections under the part, while `BODY[2]` is the part as
-written. A message part whose message could not be read (one that is
-empty, or past the parser's nesting limits) is still written as a plain
-leaf, for `message/rfc822` as before.
+Two departures from RFC 3501 are older than this and stay: a
+`message/rfc822` part whose message could not be read is written as a
+basic part, which its grammar does not allow either; and a part of a
+`multipart/digest` without a `Content-Type`, which RFC 2046 5.1.5 makes
+`message/rfc822`, is recorded and written as `text/plain`, although its
+sections are numbered as a message's.
+
+Either way the parts of the message inside are numbered under the part
+(`2.HEADER`, `2.TEXT`, `2.1`), as RFC 9051 6.4.5.1 has them. RFC 6532 3.5
+lets a 7-bit hop encode a `message/global` part in base64 or
+quoted-printable, and some senders do it to `message/rfc822` too. The
+parser then reads the message inside from the decoded body, and the
+sections under the part are cut from there, while `BODY[2]` is the part as
+written.
 
 ## 6. JMAP changes
 

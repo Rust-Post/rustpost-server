@@ -282,7 +282,10 @@ fn render_item(
         FetchItem::Structure(extended) => {
             put(if *extended { "BODYSTRUCTURE " } else { "BODY " }.to_owned());
             if let Some(meta) = meta {
-                encode::body_structure(out, &meta.body, *extended);
+                // Only IMAP4rev1 is advertised, so every session gets
+                // RFC 3501's forms (RFC 9051 7.2.2), in which a
+                // message/global part is a basic one.
+                encode::body_structure(out, &meta.body, *extended, false);
             }
         }
         FetchItem::Body {

@@ -125,7 +125,9 @@ impl BodyNode {
     /// that may be UTF-8. RFC 9051 treats the two alike (its
     /// `media-message`): in BODYSTRUCTURE both carry the envelope and body
     /// structure of the message inside, and its parts are numbered under
-    /// them.
+    /// them. RFC 3501's `media-message` is `message/rfc822` alone
+    /// ([`BodyNode::is_rfc822`]), so an IMAP4rev1 BODYSTRUCTURE writes a
+    /// `message/global` part as a basic one.
     pub fn is_message(&self) -> bool {
         self.media_type.eq_ignore_ascii_case("message")
             && (self.media_subtype.eq_ignore_ascii_case("rfc822")

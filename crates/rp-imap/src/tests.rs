@@ -285,14 +285,50 @@ async fn fetch_parts_and_partial() {
     assert!(reply.contains("{0}\r\n"), "{reply}");
 }
 
+/// `body` attached as the second part of a forwarded message, as
+/// `message/{subtype}` with `encoding` in its Content-Transfer-Encoding.
+fn attached_message(subtype: &str, encoding: &str, body: &str) -> Vec<u8> {
+    format!(
+        "From: Eva <eva@example.net>\r\n\
+         To: ana@example.org\r\n\
+         Subject: Fwd\r\n\
+         Content-Type: multipart/mixed; boundary=b\r\n\
+         \r\n\
+         --b\r\n\
+         Content-Type: text/plain\r\n\
+         \r\n\
+         see attached\r\n\
+         --b\r\n\
+         Content-Type: message/{subtype}\r\n\
+         Content-Transfer-Encoding: {encoding}\r\n\
+         \r\n\
+         {body}\r\n\
+         --b--\r\n"
+    )
+    .into_bytes()
+}
+
+/// `data` in base64, in lines of 76 characters.
+fn base64_wrapped(data: &[u8]) -> String {
+    use base64::Engine;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(data);
+    let lines: Vec<&str> = encoded
+        .as_bytes()
+        .chunks(76)
+        .map(|line| std::str::from_utf8(line).unwrap())
+        .collect();
+    lines.join("\r\n")
+}
+
 /// A forwarded message whose header is UTF-8 is attached as
 /// `message/global` (RFC 6532 3.7): 8-bit as it crosses 8BITMIME hops, or
-/// base64 after a 7-bit hop (RFC 6532 3.5). Either way FETCH shows the
-/// message inside as it shows a `message/rfc822` one (RFC 9051 6.4.5.1 and
-/// `body-type-msg`).
+/// base64 after a 7-bit hop (RFC 6532 3.5). This session speaks IMAP4rev1,
+/// whose BODYSTRUCTURE has such a part as a basic one (RFC 3501's
+/// `media-message` is `message/rfc822` alone), but the parts of the
+/// message inside are numbered under it, as RFC 9051 6.4.5.1 has them, and
+/// cut from the decoded body when the part was encoded.
 #[tokio::test(flavor = "multi_thread")]
 async fn message_global_parts_show_the_message_inside() {
-    use base64::Engine;
     let server = start(true).await;
     let header = "From: Jos\u{e9} <jose@example.org>\r\n\
         To: ana@example.org\r\n\
@@ -302,70 +338,36 @@ async fn message_global_parts_show_the_message_inside() {
         \r\n";
     let text = "Feliz a\u{f1}o\r\n";
     let inner = format!("{header}{text}");
-    let encoded = base64::engine::general_purpose::STANDARD.encode(&inner);
-    let encoded: Vec<&str> = encoded
-        .as_bytes()
-        .chunks(76)
-        .map(|line| std::str::from_utf8(line).unwrap())
-        .collect();
-    let parts = [("8bit", inner), ("base64", encoded.join("\r\n"))];
-    for (encoding, body) in &parts {
-        let raw = format!(
-            "From: Eva <eva@example.net>\r\n\
-             To: ana@example.org\r\n\
-             Subject: Fwd\r\n\
-             Content-Type: multipart/mixed; boundary=b\r\n\
-             \r\n\
-             --b\r\n\
-             Content-Type: text/plain\r\n\
-             \r\n\
-             see attached\r\n\
-             --b\r\n\
-             Content-Type: message/global\r\n\
-             Content-Transfer-Encoding: {encoding}\r\n\
-             \r\n\
-             {body}\r\n\
-             --b--\r\n"
-        );
+    let encoded = base64_wrapped(inner.as_bytes());
+    let parts = [("8bit", inner.as_str()), ("base64", encoded.as_str())];
+    for (field, body) in parts {
+        let raw = attached_message("global", field, body);
         server
             .mail
-            .deliver(&server.account, Arc::new(raw.into_bytes()))
+            .deliver(&server.account, Arc::new(raw))
             .await
             .unwrap();
     }
     let mut client = Client::login(server.addr).await;
     client.run("SELECT INBOX").await;
 
-    let from = "((\"=?UTF-8?B?Sm9zw6k=?=\" NIL \"jose\" \"example.org\"))";
-    let envelope = format!(
-        "(NIL \"=?UTF-8?B?QcOxbyBudWV2bw==?=\" {from} {from} {from} \
-         ((NIL NIL \"ana\" \"example.org\")) NIL NIL NIL \"<g1@example.org>\")"
-    );
-    let inside = format!(
-        "(\"text\" \"plain\" (\"charset\" \"utf-8\") NIL NIL \"7bit\" {} 1",
-        text.len()
-    );
-    for (n, (encoding, body)) in (1..).zip(&parts) {
-        // Size and lines are those of the part as written.
-        let (size, lines) = (body.len(), body.matches('\n').count());
-        let part = format!("(\"message\" \"global\" NIL NIL NIL \"{encoding}\" {size} {envelope} ");
+    for (n, (field, body)) in (1..).zip(parts) {
+        // The size is that of the part as written. A basic part has no
+        // envelope, body or line count.
+        let size = body.len();
+        let head = format!("(\"message\" \"global\" NIL NIL NIL \"{field}\" {size}");
         let reply = client.run(&format!("FETCH {n} (BODY BODYSTRUCTURE)")).await;
+        assert!(reply.contains(&format!("{head})")), "{field}: {reply}");
         assert!(
-            reply.contains(&format!("{part}{inside}) {lines})")),
-            "{reply}"
+            reply.contains(&format!("{head} NIL NIL NIL NIL)")),
+            "{field}: {reply}"
         );
-        assert!(
-            reply.contains(&format!(
-                "{part}{inside} NIL NIL NIL NIL) {lines} NIL NIL NIL NIL)"
-            )),
-            "{reply}"
-        );
+        assert!(!reply.contains("<g1@example.org>"), "{field}: {reply}");
 
         // The sections inside come from the decoded body when the part was
         // encoded; the part itself is sent as written.
-        let mime = format!(
-            "Content-Type: message/global\r\nContent-Transfer-Encoding: {encoding}\r\n\r\n"
-        );
+        let mime =
+            format!("Content-Type: message/global\r\nContent-Transfer-Encoding: {field}\r\n\r\n");
         for (section, expected) in [
             ("2.HEADER", header),
             (
@@ -379,7 +381,7 @@ async fn message_global_parts_show_the_message_inside() {
         ] {
             let reply = client.run(&format!("FETCH {n} BODY.PEEK[{section}]")).await;
             let literal = format!("BODY[{section}] {{{}}}\r\n{expected})", expected.len());
-            assert!(reply.contains(&literal), "{encoding} {section}: {reply}");
+            assert!(reply.contains(&literal), "{field} {section}: {reply}");
         }
     }
 }
