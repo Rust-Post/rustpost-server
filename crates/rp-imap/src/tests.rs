@@ -1019,6 +1019,96 @@ async fn store_search_and_expunge() {
     assert!(reply.contains("* SEARCH 1 3\r\n"), "{reply}");
 }
 
+/// Until ESEARCH and SEARCHRES are in, what only they would read (result
+/// options and `$`) gets BAD, logged in or not, as when the decoder could
+/// not read it, and nothing runs, also when pipelined. A plain SEARCH
+/// answers as before, and LARGER and SMALLER take RFC 9051's 63-bit sizes.
+#[tokio::test(flavor = "multi_thread")]
+async fn search_return_and_the_saved_result_are_refused_until_supported() {
+    let server = start(true).await;
+    let refused = [
+        "SEARCH RETURN (MIN) ALL",
+        "UID SEARCH RETURN () ALL",
+        "SEARCH RETURN (SAVE) DELETED",
+        "SEARCH $",
+        "UID SEARCH UID $ SMALLER 4096",
+        "SEARCH CHARSET UTF-8 (OR $ 1) TEXT x",
+        "FETCH $ FLAGS",
+        "UID FETCH $ (FLAGS) (CHANGEDSINCE 1)",
+        "STORE $ +FLAGS (\\Deleted)",
+        "UID STORE $ +FLAGS.SILENT (\\Deleted)",
+        "COPY $ INBOX",
+        "UID MOVE $ Trash",
+        "UID EXPUNGE $",
+    ];
+    let (mut anonymous, _) = Client::connect(server.addr).await;
+    for command in refused {
+        let reply = anonymous.run(command).await;
+        assert!(
+            reply.ends_with("BAD SEARCH RETURN and $ are not supported yet\r\n")
+                && reply.lines().count() == 1,
+            "{command}: {reply}"
+        );
+    }
+    let mut client = select_with_message(&server).await;
+    let reply = client.run("STORE 1 +FLAGS.SILENT (\\Deleted)").await;
+    assert!(reply.contains(" OK "), "{reply}");
+    for command in refused {
+        let reply = client.run(command).await;
+        assert!(
+            reply.ends_with("BAD SEARCH RETURN and $ are not supported yet\r\n")
+                && reply.lines().count() == 1,
+            "{command}: {reply}"
+        );
+    }
+    // Pipelined, `$` does not stand for the SEARCH before it.
+    client
+        .io
+        .get_mut()
+        .write_all(b"p1 SEARCH RETURN (SAVE) DELETED\r\np2 UID EXPUNGE $\r\np3 NOOP\r\n")
+        .await
+        .unwrap();
+    let mut replies = String::new();
+    while !replies.contains("p3 OK") {
+        let mut line = String::new();
+        assert!(
+            client.io.read_line(&mut line).await.unwrap() > 0,
+            "{replies}"
+        );
+        replies.push_str(&line);
+    }
+    assert!(
+        replies.contains("p1 BAD") && replies.contains("p2 BAD"),
+        "{replies}"
+    );
+    assert!(!replies.contains("EXPUNGE"), "{replies}");
+    // Nothing ran: the message is still there, still only in INBOX.
+    let reply = client.run("FETCH 1 FLAGS").await;
+    assert!(
+        reply.contains("* 1 FETCH (FLAGS (\\Deleted \\Recent))"),
+        "{reply}"
+    );
+    let reply = client.run("STATUS Trash (MESSAGES)").await;
+    assert!(reply.contains("(MESSAGES 0)"), "{reply}");
+    let reply = client.run("SEARCH ALL").await;
+    assert!(reply.starts_with("* SEARCH 1\r\n"), "{reply}");
+
+    // RFC 9051's number64.
+    let reply = client.run("SEARCH LARGER 5000000000").await;
+    assert!(
+        reply.starts_with("* SEARCH\r\n") && reply.contains(" OK "),
+        "{reply}"
+    );
+    let reply = client.run("UID SEARCH SMALLER 5000000000").await;
+    assert!(reply.starts_with("* SEARCH 1\r\n"), "{reply}");
+    let reply = client
+        .run("SEARCH OR LARGER 9223372036854775807 SMALLER 2")
+        .await;
+    assert!(reply.starts_with("* SEARCH\r\n"), "{reply}");
+    let reply = client.run("SEARCH LARGER 9223372036854775808").await;
+    assert!(reply.contains(" BAD "), "{reply}");
+}
+
 /// Three messages for the search tests, with distinct envelopes and
 /// bodies: an RFC 2047 subject and a quoted-printable body; a base64 UTF-8
 /// body next to an image; and one without a Date header.

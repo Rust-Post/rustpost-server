@@ -15,7 +15,7 @@
 
 use crate::Session;
 use rp_core::flags;
-use rp_imap_wire::SearchKey;
+use rp_imap_wire::{Command, SearchKey, SeqSet};
 use rp_mail::{MessageMeta, MessageRow};
 use std::cell::OnceCell;
 use std::cmp::Ordering;
@@ -125,7 +125,8 @@ fn matches(key: &SearchKey, row: &MessageRow, ctx: &Context, data: &Data) -> Opt
         meta().map(|m| sent_day(m).is_some_and(|sent| test(sent.cmp(&day))))
     };
     Some(match key {
-        SearchKey::All | SearchKey::Unsupported => true,
+        // `Saved` never gets here: `not_yet` refuses it first.
+        SearchKey::All | SearchKey::Unsupported | SearchKey::Saved => true,
         SearchKey::Answered => has(row, flags::ANSWERED),
         SearchKey::Deleted => row.deleted,
         SearchKey::Draft => has(row, flags::DRAFT),
@@ -138,8 +139,8 @@ fn matches(key: &SearchKey, row: &MessageRow, ctx: &Context, data: &Data) -> Opt
         SearchKey::Unseen => !has(row, flags::SEEN),
         SearchKey::Keyword(keyword) => has_keyword(row, keyword),
         SearchKey::Unkeyword(keyword) => !has_keyword(row, keyword),
-        SearchKey::Larger(size) => row.size > u64::from(*size),
-        SearchKey::Smaller(size) => row.size < u64::from(*size),
+        SearchKey::Larger(size) => row.size > *size,
+        SearchKey::Smaller(size) => row.size < *size,
         SearchKey::Before(day) => row.internal_date.div_euclid(86_400) < *day,
         SearchKey::On(day) => row.internal_date.div_euclid(86_400) == *day,
         SearchKey::Since(day) => row.internal_date.div_euclid(86_400) >= *day,
@@ -242,12 +243,44 @@ fn uses_modseq(key: &SearchKey) -> bool {
 
 fn unsupported(key: &SearchKey) -> bool {
     match key {
-        SearchKey::Unsupported => true,
+        SearchKey::Unsupported | SearchKey::Saved => true,
         SearchKey::And(keys) => keys.iter().any(unsupported),
         SearchKey::Or(a, b) => unsupported(a) || unsupported(b),
         SearchKey::Not(inner) => unsupported(inner),
         _ => false,
     }
+}
+
+/// Whether `$` appears anywhere in the query.
+fn uses_saved(key: &SearchKey) -> bool {
+    match key {
+        SearchKey::Saved => true,
+        SearchKey::And(keys) => keys.iter().any(uses_saved),
+        SearchKey::Or(a, b) => uses_saved(a) || uses_saved(b),
+        SearchKey::Not(inner) => uses_saved(inner),
+        _ => false,
+    }
+}
+
+/// The reply text for what [`not_yet`] refuses.
+pub(crate) const NOT_YET: &str = "SEARCH RETURN and $ are not supported yet";
+
+/// What the decoder reads but this server does not do yet: SEARCH's result
+/// options (`RETURN`, ESEARCH, RFC 4731) and the saved result `$`
+/// (SEARCHRES, RFC 5182), neither of them announced. Such a command gets
+/// BAD in every state, before anything else is looked at, as when the
+/// decoder could not read it: nothing runs.
+pub(crate) fn not_yet(command: &Command) -> Option<&'static str> {
+    let refused = match command {
+        Command::Search { ret, keys, .. } => ret.is_some() || keys.iter().any(uses_saved),
+        Command::Fetch { set, .. }
+        | Command::Store { set, .. }
+        | Command::Copy { set, .. }
+        | Command::Move { set, .. } => *set == SeqSet::Saved,
+        Command::Expunge { uids } => *uids == Some(SeqSet::Saved),
+        _ => false,
+    };
+    refused.then_some(NOT_YET)
 }
 
 /// US-ASCII is a subset of UTF-8, and search strings arrive as UTF-8.

@@ -1,8 +1,8 @@
 //! Client-to-server decoding, on top of `imap-codec`'s fragmentizer.
 
 use crate::{
-    Bound, Command, FetchItem, Flags, NumSet, QResync, SearchKey, Section, SectionKind, StatusItem,
-    StoreKind, Tagged,
+    Bound, Command, FetchItem, Flags, NumSet, QResync, SearchKey, Section, SectionKind, SeqSet,
+    StatusItem, StoreKind, Tagged,
 };
 use imap_codec::fragmentizer::{
     DecodeMessageError, FragmentInfo, Fragmentizer, LiteralAnnouncement,
@@ -318,10 +318,19 @@ impl Decoder {
             Err(DecodeMessageError::DecodingFailure(_))
             | Err(DecodeMessageError::DecodingRemainder { .. }) => {
                 let tag = self.fragmentizer.decode_tag();
-                // imap-codec reads only the basic LIST; the extended one
-                // (RFC 5258) is read here.
-                let list = crate::list::parse(self.fragmentizer.message_bytes(), utf8_names);
-                match (tag, list) {
+                let message = self.fragmentizer.message_bytes();
+                // What imap-codec cannot read: the extended LIST (RFC
+                // 5258), SEARCH with result options, `$` or `number64`
+                // (RFC 9051), and `$` as the set of other commands (RFC
+                // 5182). Each gives a command only when it uses one of
+                // those, so imap-codec decides everything else. The
+                // extended LIST reads its names in the client's mode
+                // itself, to bound them as the session compiles them;
+                // SEARCH has none.
+                let command = crate::list::parse(message, utf8_names)
+                    .or_else(|| crate::search::parse(message))
+                    .or_else(|| saved_set(message).map(|c| names_in_mode(c, utf8_names)));
+                match (tag, command) {
                     (Some(tag), Some(command)) => Event::Command(Tagged {
                         tag: tag.as_ref().to_owned(),
                         command,
@@ -343,6 +352,95 @@ impl Decoder {
             }
         }
     }
+}
+
+/// The commands whose set may be `$` (RFC 5182): FETCH, STORE, COPY and
+/// MOVE, with UID or without, and UID EXPUNGE. The `$` stands where the set
+/// does, right after the name, so it is swapped for `1`, which takes as
+/// many octets and leaves any literal where it was announced; imap-codec
+/// reads the rest, and the set it reads, `1`, becomes [`SeqSet::Saved`].
+/// `None` if the message is none of those with `$` as its set, or if
+/// imap-codec refuses the rest.
+fn saved_set(message: &[u8]) -> Option<Command> {
+    let mut input = crate::cursor::Cursor::new(message);
+    input.tag()?;
+    input.sp()?;
+    let mut name = input.atom()?;
+    let uid = name.eq_ignore_ascii_case("UID");
+    if uid {
+        input.sp()?;
+        name = input.atom()?;
+    }
+    let expunge = uid && name.eq_ignore_ascii_case("EXPUNGE");
+    if !expunge
+        && !["FETCH", "STORE", "COPY", "MOVE"]
+            .iter()
+            .any(|n| name.eq_ignore_ascii_case(n))
+    {
+        return None;
+    }
+    input.sp()?;
+    let at = input.at;
+    input.expect(b'$')?;
+    // `$` is the whole set: `$,1` is no set.
+    match input.peek()? {
+        b' ' => {}
+        b'\r' if expunge => {}
+        _ => return None,
+    }
+    let mut swapped = message.to_vec();
+    swapped[at] = b'1';
+    let (rest, command) =
+        imap_codec::decode::Decoder::decode(&CommandCodec::default(), &swapped).ok()?;
+    if !rest.is_empty() {
+        return None;
+    }
+    let one = SeqSet::Set(NumSet(vec![(Bound::Value(1), Bound::Value(1))]));
+    let saved = |set: SeqSet| (set == one).then_some(SeqSet::Saved);
+    Some(match convert(command.body)? {
+        Command::Fetch {
+            set,
+            items,
+            uid,
+            changed_since,
+            vanished,
+        } => Command::Fetch {
+            set: saved(set)?,
+            items,
+            uid,
+            changed_since,
+            vanished,
+        },
+        Command::Store {
+            set,
+            kind,
+            flags,
+            silent,
+            uid,
+            unchanged_since,
+        } => Command::Store {
+            set: saved(set)?,
+            kind,
+            flags,
+            silent,
+            uid,
+            unchanged_since,
+        },
+        Command::Copy { set, mailbox, uid } => Command::Copy {
+            set: saved(set)?,
+            mailbox,
+            uid,
+        },
+        Command::Move { set, mailbox, uid } => Command::Move {
+            set: saved(set)?,
+            mailbox,
+            uid,
+        },
+        Command::Expunge { uids: Some(set) } => Command::Expunge {
+            uids: Some(saved(set)?),
+        },
+        _ => return None,
+    })
 }
 
 /// The literal `line` announces before its line ending, `{n}` or `{n+}`,
@@ -475,8 +573,12 @@ fn num_set(set: &SequenceSet) -> NumSet {
     )
 }
 
+/// Keywords are kept once each, in the order first given. A STORE is read
+/// before login and may hold as many keywords as the size limit allows, so
+/// repeats are found in a set, not by searching the list each time.
 fn store_flags(values: &[Flag<'_>]) -> Flags {
     let mut result = Flags::default();
+    let mut seen = std::collections::HashSet::new();
     for value in values {
         match value {
             Flag::Answered => result.sys |= flags::ANSWERED,
@@ -486,7 +588,7 @@ fn store_flags(values: &[Flag<'_>]) -> Flags {
             Flag::Deleted => result.deleted = true,
             Flag::Keyword(atom) => {
                 let keyword = atom.as_ref().to_ascii_lowercase();
-                if !result.keywords.contains(&keyword) {
+                if seen.insert(keyword.clone()) {
                     result.keywords.push(keyword);
                 }
             }
@@ -610,8 +712,8 @@ fn search_key(key: &WireKey<'_>) -> Option<SearchKey> {
         WireKey::Unseen => SearchKey::Unseen,
         WireKey::Keyword(atom) => SearchKey::Keyword(atom.as_ref().to_ascii_lowercase()),
         WireKey::Unkeyword(atom) => SearchKey::Unkeyword(atom.as_ref().to_ascii_lowercase()),
-        WireKey::Larger(size) => SearchKey::Larger(*size),
-        WireKey::Smaller(size) => SearchKey::Smaller(*size),
+        WireKey::Larger(size) => SearchKey::Larger(u64::from(*size)),
+        WireKey::Smaller(size) => SearchKey::Smaller(u64::from(*size)),
         WireKey::Before(d) => date(d, SearchKey::Before),
         WireKey::On(d) => date(d, SearchKey::On),
         WireKey::Since(d) => date(d, SearchKey::Since),
@@ -706,7 +808,7 @@ fn select(name: &Mailbox<'_>, read_only: bool, parameters: &[SelectParameter]) -
     })
 }
 
-fn convert(body: CommandBody<'_>) -> Option<Command> {
+pub(crate) fn convert(body: CommandBody<'_>) -> Option<Command> {
     Some(match body {
         CommandBody::Capability => Command::Capability,
         CommandBody::Noop => Command::Noop,
@@ -736,7 +838,7 @@ fn convert(body: CommandBody<'_>) -> Option<Command> {
         CommandBody::Check => Command::Check,
         CommandBody::Expunge => Command::Expunge { uids: None },
         CommandBody::ExpungeUid { sequence_set } => Command::Expunge {
-            uids: Some(num_set(&sequence_set)),
+            uids: Some(SeqSet::Set(num_set(&sequence_set))),
         },
         CommandBody::List {
             reference,
@@ -804,7 +906,7 @@ fn convert(body: CommandBody<'_>) -> Option<Command> {
                 }
             };
             Command::Fetch {
-                set: num_set(&sequence_set),
+                set: SeqSet::Set(num_set(&sequence_set)),
                 items,
                 uid,
                 changed_since,
@@ -819,7 +921,7 @@ fn convert(body: CommandBody<'_>) -> Option<Command> {
             uid,
             modifiers,
         } => Command::Store {
-            set: num_set(&sequence_set),
+            set: SeqSet::Set(num_set(&sequence_set)),
             kind: match kind {
                 StoreType::Add => StoreKind::Add,
                 StoreType::Remove => StoreKind::Remove,
@@ -841,6 +943,7 @@ fn convert(body: CommandBody<'_>) -> Option<Command> {
             charset: charset.map(|charset| charset.as_ref().to_owned()),
             keys: search_keys(criteria.as_ref())?,
             uid,
+            ret: None,
         },
         CommandBody::Id { .. } => Command::Id,
         CommandBody::Namespace => Command::Namespace,
@@ -857,7 +960,7 @@ fn convert(body: CommandBody<'_>) -> Option<Command> {
             mailbox: name,
             uid,
         } => Command::Copy {
-            set: num_set(&sequence_set),
+            set: SeqSet::Set(num_set(&sequence_set)),
             mailbox: mailbox(&name)?,
             uid,
         },
@@ -866,7 +969,7 @@ fn convert(body: CommandBody<'_>) -> Option<Command> {
             mailbox: name,
             uid,
         } => Command::Move {
-            set: num_set(&sequence_set),
+            set: SeqSet::Set(num_set(&sequence_set)),
             mailbox: mailbox(&name)?,
             uid,
         },
@@ -893,7 +996,7 @@ fn convert(body: CommandBody<'_>) -> Option<Command> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn events(input: &[u8]) -> Vec<Event> {
@@ -944,7 +1047,10 @@ mod tests {
             panic!()
         };
         assert!(uid);
-        assert_eq!(set, NumSet(vec![(Bound::Value(1), Bound::Star)]));
+        assert_eq!(
+            set,
+            SeqSet::Set(NumSet(vec![(Bound::Value(1), Bound::Star)]))
+        );
         assert!(items.contains(&FetchItem::Size));
         assert!(items.contains(&FetchItem::Body {
             section: Section {
@@ -1057,6 +1163,37 @@ mod tests {
                 })
             ]
         ));
+    }
+
+    /// Many distinct keywords take linear time: they used to be compared
+    /// with every one kept before them, before login too.
+    #[test]
+    fn store_keywords_are_kept_once_in_linear_time() {
+        let n = 40_000;
+        let keywords: Vec<String> = (0..n).map(|i| format!("k{i}")).collect();
+        let line = format!(
+            "a STORE $ +FLAGS (K1 {} k0 \\Seen K{})\r\n",
+            keywords.join(" "),
+            n - 1
+        );
+        for line in [line.clone(), line.replacen('$', "1", 1)] {
+            let mut decoder = Decoder::new(4 * 1024 * 1024);
+            decoder.push(line.as_bytes());
+            let started = std::time::Instant::now();
+            let Some(Event::Command(Tagged {
+                command: Command::Store { flags: got, .. },
+                ..
+            })) = decoder.next_event()
+            else {
+                panic!("not a STORE")
+            };
+            let elapsed = started.elapsed();
+            let mut expected = vec!["k1".to_owned(), "k0".to_owned()];
+            expected.extend(keywords[2..].iter().cloned());
+            assert_eq!(got.keywords, expected);
+            assert_eq!(got.sys, flags::SEEN);
+            assert!(elapsed < std::time::Duration::from_secs(2), "{elapsed:?}");
+        }
     }
 
     #[test]
@@ -2035,9 +2172,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn decodes_every_rfc3501_search_key() {
-        let cases: Vec<(&str, SearchKey)> = vec![
+    /// Every search key of RFC 3501, with what it decodes to; also read by
+    /// the differential tests of `crate::search`.
+    pub(crate) fn rfc3501_search_keys() -> Vec<(&'static str, SearchKey)> {
+        vec![
             ("ALL", SearchKey::All),
             ("ANSWERED", SearchKey::Answered),
             ("BCC ana", SearchKey::Bcc("ana".into())),
@@ -2100,8 +2238,25 @@ mod tests {
                 "(SEEN FLAGGED)",
                 SearchKey::And(vec![SearchKey::Seen, SearchKey::Flagged]),
             ),
-        ];
-        for (key, expected) in cases {
+        ]
+    }
+
+    /// The other SEARCH commands these tests decode, whole; also read by
+    /// the differential tests of `crate::search`.
+    pub(crate) const SEARCH_COMMANDS: &[&[u8]] = &[
+        b"a UID SEARCH UNSEEN NOT DELETED\r\n",
+        b"a SEARCH SINCE 1-Jan-1970 BEFORE 2-Jan-1970 ON 29-Nov-2026 OLD\r\n",
+        b"a SEARCH CHARSET UTF-8 SUBJECT {8}\r\nCanci\xc3\xb3n\r\n",
+        b"a UID SEARCH CHARSET \"iso-8859-1\" ALL\r\n",
+        b"a SEARCH CHARSET UTF-8 BODY {2}\r\n\xff\xfe\r\n",
+        b"a SEARCH KEYWORD $Junk UNKEYWORD Work\r\n",
+        b"a SEARCH MODSEQ \"/flags/\\\\draft\" all 620162338\r\n",
+        b"a SEARCH OR NOT MODSEQ 720162338 LARGER 50000\r\n",
+    ];
+
+    #[test]
+    fn decodes_every_rfc3501_search_key() {
+        for (key, expected) in rfc3501_search_keys() {
             let (charset, keys) = search(&format!("a SEARCH {key}\r\n"));
             assert_eq!(charset, None, "{key}");
             assert_eq!(keys, vec![expected], "{key}");
@@ -2127,7 +2282,7 @@ mod tests {
         assert_eq!(
             command("a UID MOVE 1:3 Trash\r\n"),
             Command::Move {
-                set: NumSet(vec![(Bound::Value(1), Bound::Value(3))]),
+                set: SeqSet::Set(NumSet(vec![(Bound::Value(1), Bound::Value(3))])),
                 mailbox: "Trash".into(),
                 uid: true,
             }
@@ -2599,10 +2754,13 @@ mod tests {
                 assert_eq!((got.as_str(), patterns[0].as_str()), (reference, pattern));
             }
         }
-        // APPEND, COPY, MOVE, SUBSCRIBE, DELETE and SELECT too.
+        // APPEND, COPY, MOVE, SUBSCRIBE, DELETE and SELECT too, and COPY
+        // and MOVE of the saved result `$` (RFC 5182), which is read apart.
         for input in [
             "a APPEND A&APE-o {1}\r\nx\r\n",
             "a COPY 1 A&APE-o\r\n",
+            "a COPY $ \"A&APE-o\"\r\n",
+            "a UID MOVE $ A&APE-o\r\n",
             "a UID MOVE 1 A&APE-o\r\n",
             "a SUBSCRIBE A&APE-o\r\n",
             "a DELETE A&APE-o\r\n",
@@ -2622,6 +2780,36 @@ mod tests {
                     other => panic!("{input}: {other:?}"),
                 };
                 assert_eq!(mailbox, name, "{input}");
+            }
+        }
+    }
+
+    /// SEARCH strings in our own parser (result options, `$`, `number64`)
+    /// take UTF-8 quoted strings as imap-codec does, in either mode: they
+    /// are text, not names, so the mode does not change them.
+    #[test]
+    fn search_takes_utf8_quoted_strings_in_both_parsers() {
+        for utf8 in [false, true] {
+            for input in [
+                "a SEARCH SUBJECT \"A&APE-o Año\"\r\n",
+                "a SEARCH RETURN (MIN) SUBJECT \"A&APE-o Año\"\r\n",
+                "a SEARCH $ SUBJECT \"A&APE-o Año\"\r\n",
+                "a SEARCH CHARSET \"UTF-8\" LARGER 5000000000 SUBJECT \"A&APE-o Año\"\r\n",
+            ] {
+                let Some(Command::Search { keys, .. }) = command_in(input.as_bytes(), utf8) else {
+                    panic!("{input}")
+                };
+                assert!(
+                    keys.contains(&SearchKey::Subject("A&APE-o Año".into())),
+                    "{input}: {keys:?}"
+                );
+            }
+            for bad in [
+                &b"a SEARCH SUBJECT \"A\xf1o\"\r\n"[..],
+                b"a SEARCH RETURN (MIN) SUBJECT \"A\xf1o\"\r\n",
+                b"a SEARCH $ SUBJECT \"\xc3\"\r\n",
+            ] {
+                assert_eq!(command_in(bad, utf8), None, "{}", bad.escape_ascii());
             }
         }
     }

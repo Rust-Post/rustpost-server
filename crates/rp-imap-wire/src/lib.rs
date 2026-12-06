@@ -2,10 +2,12 @@
 //! to [`decode`]: everything else sees our own [`Command`]. Responses are
 //! encoded here by hand in [`encode`].
 
+mod cursor;
 pub mod decode;
 pub mod encode;
 mod list;
 pub mod mutf7;
+mod search;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Bound {
@@ -29,6 +31,15 @@ impl NumSet {
             (a.min(b)..=a.max(b)).contains(&value)
         })
     }
+}
+
+/// The set a FETCH, STORE, COPY, MOVE or UID EXPUNGE acts on: numbers, or
+/// `$`, the result a `SEARCH RETURN (SAVE)` kept (SEARCHRES, RFC 5182, part
+/// of RFC 9051 6.4.4.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SeqSet {
+    Set(NumSet),
+    Saved,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -148,8 +159,9 @@ pub enum SearchKey {
     /// Lowercase, like stored keywords.
     Keyword(String),
     Unkeyword(String),
-    Larger(u32),
-    Smaller(u32),
+    /// RFC 9051's `number64`: up to 2^63 - 1.
+    Larger(u64),
+    Smaller(u64),
     /// Internal date before, on or since a day, as days since 1970-01-01
     /// (UTC, the zone internal dates are served in).
     Before(i64),
@@ -183,6 +195,9 @@ pub enum SearchKey {
     Recent,
     Seq(NumSet),
     Uid(NumSet),
+    /// `$` or `UID $`: the messages a `SEARCH RETURN (SAVE)` kept
+    /// (RFC 5182). Both name the same messages.
+    Saved,
     /// CONDSTORE's `MODSEQ`: a mod-sequence of at least this value. A
     /// per-flag entry, if given, is ignored: every flag of a message shares
     /// the message's mod-sequence, which RFC 7162 3.1.5 allows.
@@ -221,7 +236,7 @@ pub enum Command {
     Close,
     Check,
     Expunge {
-        uids: Option<NumSet>,
+        uids: Option<SeqSet>,
     },
     /// LIST or LSUB. A basic LIST (RFC 3501) or an LSUB has one pattern and
     /// no `extended`; an extended LIST (RFC 5258) may have several patterns
@@ -243,7 +258,7 @@ pub enum Command {
         message: Vec<u8>,
     },
     Fetch {
-        set: NumSet,
+        set: SeqSet,
         items: Vec<FetchItem>,
         uid: bool,
         /// `CHANGEDSINCE` (RFC 7162 3.1.4.1).
@@ -252,7 +267,7 @@ pub enum Command {
         vanished: bool,
     },
     Store {
-        set: NumSet,
+        set: SeqSet,
         kind: StoreKind,
         flags: Flags,
         silent: bool,
@@ -265,6 +280,9 @@ pub enum Command {
         charset: Option<String>,
         keys: Vec<SearchKey>,
         uid: bool,
+        /// The result options (`RETURN (...)`, RFC 9051 6.4.4, from
+        /// ESEARCH, RFC 4731), if any were given.
+        ret: Option<SearchReturn>,
     },
     Id,
     Namespace,
@@ -273,12 +291,12 @@ pub enum Command {
         subscribe: bool,
     },
     Copy {
-        set: NumSet,
+        set: SeqSet,
         mailbox: String,
         uid: bool,
     },
     Move {
-        set: NumSet,
+        set: SeqSet,
         mailbox: String,
         uid: bool,
     },
@@ -298,6 +316,19 @@ pub enum Command {
         capabilities: Vec<String>,
     },
     Unsupported,
+}
+
+/// The result options of a SEARCH (RFC 9051 6.4.4): what its ESEARCH
+/// response carries, and whether its result is kept for `$`. `RETURN ()`
+/// means `RETURN (ALL)`, and is read as that.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SearchReturn {
+    pub min: bool,
+    pub max: bool,
+    pub all: bool,
+    pub count: bool,
+    /// `SAVE` (RFC 5182): keep the result for `$`.
+    pub save: bool,
 }
 
 /// The QRESYNC SELECT parameter. The optional sequence match data only
