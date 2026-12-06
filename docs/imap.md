@@ -151,7 +151,10 @@ accept the original name in every command, and answer `SELECT` of it with
 as they are and looked up by their exact name, so such a mailbox can still
 be selected, and renamed to its NFC form; until then `CREATE` and `RENAME`
 refuse a path through it. A JMAP name is one level, and `Mailbox/set`
-checks just that level.
+checks just that level. An update that sends a mailbox's current name back
+as it is, along with a move or a subscription change, renames nothing, so
+that name is not checked: RFC 8620 5.3 has the server treat the whole
+object and just what changed the same.
 
 Known departures from RFC 3501, both of which RFC 9051 allows:
 
@@ -214,7 +217,8 @@ query again.
   binary.
 - `crates/rp-jmap` tests: `Email/changes` and `Mailbox/changes`, paging
   with `maxChanges`, and states that cannot be answered; `Mailbox/set`
-  holds names to the same rule as IMAP.
+  holds names to the same rule as IMAP, and lets an update send back a
+  name stored before it.
 - `interop/sync.py`, the M2 exit test: a seeded random mix of SMTP
   deliveries, IMAP APPEND, STORE, COPY, MOVE and EXPUNGE, and JMAP keyword,
   mailbox and destroy changes. Every ten steps five views must agree: IMAP

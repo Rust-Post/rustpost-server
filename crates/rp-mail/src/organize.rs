@@ -282,14 +282,29 @@ impl Mail {
         Ok(created)
     }
 
+    /// JMAP `Mailbox/set` update, and IMAP SUBSCRIBE.
     pub async fn update_mailbox(
         &self,
         account: AccountId,
         mailbox: MailboxId,
-        change: MailboxChange,
+        mut change: MailboxChange,
     ) -> Result<Mailbox> {
-        if let Some(name) = &change.name {
-            check_name(name)?;
+        if let Some(name) = &change.name
+            && let Err(error) = check_name(name)
+        {
+            // The folder's own name, kept from before the rule, is no new
+            // name: a client may send it back with a move or a subscription
+            // change, as the whole object rather than what changed, and
+            // RFC 8620 5.3 has the server process both the same. Left out,
+            // it is never written, even if a rename got in first.
+            let mailboxes = self.store.mailboxes(account).await?;
+            if !mailboxes
+                .iter()
+                .any(|m| m.id == mailbox && m.leaf() == name)
+            {
+                return Err(error);
+            }
+            change.name = None;
         }
         let updated = self.store.update_mailbox(account, mailbox, change).await?;
         self.changed(account);
