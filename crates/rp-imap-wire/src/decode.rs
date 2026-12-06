@@ -1137,6 +1137,12 @@ mod tests {
             "a1 LIST \"\" \"*\" EXTRA (CHILDREN)\r\n",
             "a1 LIST  () \"\" \"*\"\r\n",
             "a1 LIST () \"\" \"*\" \r\n",
+            // What imap-codec refuses in a basic LIST stays refused: an
+            // 8-bit quoted string, and NUL in a literal.
+            "a1 LIST \"\" \"Entw\u{fc}rfe\"\r\n",
+            "a1 LIST () \"\" \"Entw\u{fc}rfe\"\r\n",
+            "a1 LIST \"\" {1+}\r\n\0\r\n",
+            "a1 LIST () \"\" {1+}\r\n\0\r\n",
         ] {
             assert_eq!(
                 events(input.as_bytes()),

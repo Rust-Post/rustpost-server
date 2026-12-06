@@ -1127,6 +1127,9 @@ impl Session {
         items: &[StatusItem],
     ) -> anyhow::Result<StatusAnswer> {
         let account = self.account()?;
+        // The name as the client was given it: a RENAME by another session
+        // between the two reads below must not change the answer's name.
+        let name = mailbox.name.clone();
         if items.contains(&StatusItem::HighestModSeq) {
             self.enable_condstore().await?;
         }
@@ -1160,7 +1163,7 @@ impl Session {
             })
             .collect();
         let mut out = b"* STATUS ".to_vec();
-        encode::mailbox(&mut out, &mailbox.name);
+        encode::mailbox(&mut out, &name);
         out.extend_from_slice(format!(" ({})\r\n", values.join(" ")).as_bytes());
         Ok(StatusAnswer::Response(out))
     }

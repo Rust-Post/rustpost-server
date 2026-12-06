@@ -484,8 +484,36 @@ impl Store for PostgresStore {
             c,
             account,
             mailbox,
-            remove_emails
+            remove_emails,
+            false
         ))
+    }
+
+    async fn destroy_mailbox_keeping_subscription(
+        &self,
+        account: AccountId,
+        mailbox: MailboxId,
+    ) -> Result<()> {
+        write!(self, |c| ops::destroy_mailbox(
+            c, account, mailbox, true, true
+        ))
+    }
+
+    async fn mailboxes_and_lost_subscriptions(
+        &self,
+        account: AccountId,
+    ) -> Result<(Vec<Mailbox>, Vec<String>)> {
+        // One snapshot for both reads: a mailbox deleted or made in
+        // between would otherwise show up twice, or not at all.
+        let mut tx = self.pool.begin().await.map_err(map_err)?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *tx)
+            .await
+            .map_err(map_err)?;
+        let mailboxes = ops::mailboxes(&mut tx, account).await?;
+        let lost = ops::lost_subscriptions(&mut tx, account).await?;
+        tx.commit().await.map_err(map_err)?;
+        Ok((mailboxes, lost))
     }
 
     async fn lost_subscriptions(&self, account: AccountId) -> Result<Vec<String>> {

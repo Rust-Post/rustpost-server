@@ -14,10 +14,16 @@
 
 use crate::{Command, ListOptions, StatusItem};
 
-/// Reads a whole LIST command: tag, name, arguments and the final CRLF,
-/// with any literal inline. `None` if it is not a valid LIST, including an
-/// option this server does not know, which RFC 5258 section 3 answers
-/// with BAD.
+/// Reads a whole extended LIST command: tag, name, arguments and the
+/// final CRLF, with any literal inline. `None` if it is not a valid
+/// extended LIST, including an option this server does not know, which
+/// RFC 5258 section 3 answers with BAD. A basic LIST is `None` too: this
+/// only runs once imap-codec has refused the message, and imap-codec
+/// decides what a basic LIST may contain.
+///
+/// Strings follow RFC 3501, as imap-codec reads them for a basic LIST:
+/// 7-bit quoted strings and literals without NUL. UTF-8 quoted strings
+/// (RFC 9051 4.3) come for every command at once, not here first.
 pub(crate) fn parse(message: &[u8]) -> Option<Command> {
     let mut input = Cursor {
         bytes: message,
@@ -59,7 +65,7 @@ pub(crate) fn parse(message: &[u8]) -> Option<Command> {
     }
     input.expect(b'\r')?;
     input.expect(b'\n')?;
-    if input.at != message.len() {
+    if input.at != message.len() || extended.is_none() {
         return None;
     }
     Some(Command::List {
@@ -173,7 +179,8 @@ impl Cursor<'_> {
                     }
                     out.push(escaped);
                 }
-                b'\r' | b'\n' | 0 => return None,
+                // TEXT-CHAR: 7-bit, without NUL, CR and LF.
+                b'\r' | b'\n' | 0 | 0x80.. => return None,
                 byte => out.push(byte),
             }
             self.at += 1;
@@ -192,9 +199,13 @@ impl Cursor<'_> {
         self.expect(b'\r')?;
         self.expect(b'\n')?;
         let end = self.at.checked_add(length)?;
-        let bytes = self.bytes.get(self.at..end)?.to_vec();
+        let bytes = self.bytes.get(self.at..end)?;
+        // CHAR8 excludes NUL.
+        if bytes.contains(&0) {
+            return None;
+        }
         self.at = end;
-        Some(bytes)
+        Some(bytes.to_vec())
     }
 
     /// The parenthesized list of options, each an atom, calling `option`
@@ -273,5 +284,21 @@ impl Cursor<'_> {
             self.sp()?;
         }
         self.expect(b')')
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse;
+
+    #[test]
+    fn a_basic_list_is_left_to_imap_codec() {
+        // Valid, but basic: imap-codec decides about it, so a basic LIST
+        // it refused stays refused whatever this grammar would accept.
+        assert_eq!(parse(b"a LIST \"\" \"*\"\r\n"), None);
+        assert_eq!(parse(b"a LIST \"\" {1}\r\n*\r\n"), None);
+        assert!(parse(b"a LIST () \"\" \"*\"\r\n").is_some());
+        assert!(parse(b"a LIST \"\" (\"*\")\r\n").is_some());
+        assert!(parse(b"a LIST \"\" \"*\" RETURN ()\r\n").is_some());
     }
 }

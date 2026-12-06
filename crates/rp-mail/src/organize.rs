@@ -55,10 +55,13 @@ fn canonical(path: &str) -> String {
 }
 
 impl Mail {
-    /// Looks a mailbox up by its IMAP path.
-    /// Subscribed names without a mailbox (see `Store::lost_subscriptions`).
-    pub async fn lost_subscriptions(&self, account: AccountId) -> Result<Vec<String>> {
-        Ok(self.store.lost_subscriptions(account).await?)
+    /// The mailboxes and the subscribed names without one, read at one
+    /// moment (see `Store::lost_subscriptions`).
+    pub async fn mailboxes_and_lost_subscriptions(
+        &self,
+        account: AccountId,
+    ) -> Result<(Vec<Mailbox>, Vec<String>)> {
+        Ok(self.store.mailboxes_and_lost_subscriptions(account).await?)
     }
 
     /// Whether a name without a mailbox is still subscribed.
@@ -77,6 +80,7 @@ impl Mail {
             .await?)
     }
 
+    /// Looks a mailbox up by its IMAP path.
     pub async fn mailbox_by_path(&self, account: AccountId, path: &str) -> Result<Option<Mailbox>> {
         Ok(self
             .store
@@ -312,8 +316,24 @@ impl Mail {
         Ok(created)
     }
 
+    /// IMAP DELETE: emails only in this mailbox are destroyed and the
+    /// others just leave it; a subscribed mailbox leaves its name
+    /// subscribed (RFC 9051 6.3.7).
+    pub async fn delete_mailbox_keeping_subscription(
+        &self,
+        account: AccountId,
+        mailbox: MailboxId,
+    ) -> Result<()> {
+        self.store
+            .destroy_mailbox_keeping_subscription(account, mailbox)
+            .await?;
+        self.changed(account);
+        Ok(())
+    }
+
     /// With `remove_emails`, emails only in this mailbox are destroyed and
     /// the others just leave it; without, a mailbox with email is refused.
+    /// The subscription goes with the mailbox (JMAP).
     pub async fn destroy_mailbox(
         &self,
         account: AccountId,

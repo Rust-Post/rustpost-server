@@ -189,26 +189,38 @@ to `crates/rp-imap-wire/src/list.rs`.
   every selection option.
 - Return: `SUBSCRIBED`, `CHILDREN`, `SPECIAL-USE`, and `STATUS (...)`
   (RFC 5819, `LIST-STATUS`), which follows each listed mailbox that meets
-  the selection with its `* STATUS` line. A mailbox deleted between the two
-  is listed as `\Noselect`, without a STATUS.
+  the selection with its `* STATUS` line, read from the same snapshot as
+  the list. Only `RECENT` makes STATUS read the mailbox again; a mailbox
+  deleted in between is then listed as `\Noselect`, without a STATUS.
 - Every LIST answer carries `\HasChildren` or `\HasNoChildren` and the
   special-use attributes, asked for or not (both RFCs allow it).
   `\Subscribed` comes with `SUBSCRIBED` as a selection or return option.
-- With `RECURSIVEMATCH`, a mailbox that matches a pattern is also listed,
-  with `("CHILDINFO" ("SUBSCRIBED"))`, when it has a subscribed descendant
-  that no pattern matches; when every such descendant is listed anyway,
-  the CHILDINFO is left out (RFC 5258 3.5).
+- With `RECURSIVEMATCH`, a listed name that has a subscribed descendant
+  carries `("CHILDINFO" ("SUBSCRIBED"))` (RFC 5258 3.5). A name that is
+  not subscribed itself is listed only for that: when a descendant no
+  pattern matches is subscribed, and not when every subscribed
+  descendant is listed anyway (3.5 asks to leave such CHILDINFO out).
 - An unknown option, or `RECURSIVEMATCH` without `SUBSCRIBED`, gets BAD
   (RFC 5258 3). In the extended form an empty pattern matches nothing
   instead of asking for the hierarchy delimiter.
-- Subscriptions are to names (RFC 9051 6.3.9): DELETE of a subscribed
+- IMAP subscribes to names (RFC 9051 6.3.7): DELETE of a subscribed
   mailbox keeps its name subscribed, in the `lost_subscription` table
-  (migration 0016), and a mailbox made or renamed to that name takes the
-  subscription back. LSUB lists such a name, `LIST (SUBSCRIBED)` lists it
-  as `\NonExistent`, and UNSUBSCRIBE removes it. SUBSCRIBE still needs an
-  existing mailbox (RFC 3501 lets the server check). With RECURSIVEMATCH,
-  a missing parent of such a name can be listed as `\NonExistent` with
-  its CHILDINFO; no other name that does not exist is ever listed.
+  (migration 0016), and so does RENAME for the old names (RFC 9051 6.3.6);
+  RENAME also subscribes the new names of what was subscribed, which
+  6.3.6 allows, so a client that leaves subscriptions alone keeps the
+  folder. A mailbox made or renamed by IMAP to a name that stayed
+  subscribed takes the subscription back. LSUB lists such a name, `LIST
+  (SUBSCRIBED)` lists it as `\NonExistent`, both from one snapshot with
+  the mailboxes, so a name never shows twice. UNSUBSCRIBE answers OK for
+  any name, subscribed or not (6.3.8). SUBSCRIBE wants an existing
+  mailbox or a name that is still subscribed (6.3.7 lets the server
+  check). With RECURSIVEMATCH, a missing parent of such a name can be
+  listed as `\NonExistent` with its CHILDINFO; no other name that does
+  not exist is ever listed.
+- JMAP's `isSubscribed` belongs to the mailbox instead: Mailbox/set does
+  what it is asked, drops a subscription left at a name it takes, and
+  leaves none at the names it renames or destroys, so the webmail never
+  leaves folders behind for IMAP clients.
 
 ## 8. Tests
 

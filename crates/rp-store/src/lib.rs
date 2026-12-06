@@ -749,12 +749,16 @@ pub trait Store: Send + Sync + 'static {
         account: AccountId,
         emails: Vec<EmailId>,
     ) -> Result<Vec<EmailId>>;
+    /// JMAP's create. Subscriptions follow JMAP here: `subscribed` is the
+    /// mailbox's, as asked, and a subscription left at its name (see
+    /// [`Store::lost_subscriptions`]) is dropped.
     async fn create_mailbox(&self, account: AccountId, mailbox: NewMailbox) -> Result<Mailbox>;
     /// Creates the mailbox whose path has the segments `path`, with every
     /// ancestor that is missing, as one change: under the account's lock,
     /// so no ancestor is renamed halfway, and a refusal leaves nothing
     /// behind. [`Refusal::NameTaken`] if the mailbox itself exists.
-    /// `subscribed` is for every mailbox this creates.
+    /// `subscribed` is for every mailbox this creates; one made at a name
+    /// that stayed subscribed is subscribed too (IMAP subscribes names).
     async fn create_mailbox_path(
         &self,
         account: AccountId,
@@ -764,7 +768,10 @@ pub trait Store: Send + Sync + 'static {
     /// Gives the mailbox named `from`, and everything under it, the path
     /// with the segments `to`. Missing ancestors of `to` are created, not
     /// subscribed, in the same change, as in
-    /// [`create_mailbox_path`](Self::create_mailbox_path).
+    /// [`create_mailbox_path`](Self::create_mailbox_path). IMAP's RENAME:
+    /// the old names stay subscribed (RFC 9051 6.3.6), the subscriptions
+    /// also go to the new names, and a new name that stayed subscribed
+    /// is subscribed.
     async fn rename_mailbox_path(
         &self,
         account: AccountId,
@@ -781,27 +788,43 @@ pub trait Store: Send + Sync + 'static {
         path: Vec<String>,
         from: MailboxId,
     ) -> Result<Mailbox>;
-    /// Renames and moves carry the mailbox's descendants along.
+    /// Renames and moves carry the mailbox's descendants along. JMAP's
+    /// update (and IMAP's SUBSCRIBE): subscriptions follow the mailbox, as
+    /// in [`Store::create_mailbox`], and none stays at the old names.
     async fn update_mailbox(
         &self,
         account: AccountId,
         mailbox: MailboxId,
         change: MailboxChange,
     ) -> Result<Mailbox>;
-    /// With `remove_emails`, emails left in no mailbox are destroyed. A
-    /// subscribed mailbox leaves its name subscribed: see
-    /// [`Store::lost_subscriptions`].
+    /// With `remove_emails`, emails left in no mailbox are destroyed.
+    /// JMAP's destroy: the subscription goes with the mailbox.
     async fn destroy_mailbox(
         &self,
         account: AccountId,
         mailbox: MailboxId,
         remove_emails: bool,
     ) -> Result<()>;
-    /// The subscribed names that have no mailbox, sorted: IMAP subscribes
-    /// to names (RFC 9051 6.3.9), so deleting a subscribed mailbox keeps
-    /// its name subscribed. A mailbox made or renamed to such a name takes
-    /// the subscription back and the name leaves this list.
+    /// IMAP's DELETE: as [`Store::destroy_mailbox`] with `remove_emails`,
+    /// but a subscribed mailbox leaves its name subscribed (RFC 9051
+    /// 6.3.7): see [`Store::lost_subscriptions`].
+    async fn destroy_mailbox_keeping_subscription(
+        &self,
+        account: AccountId,
+        mailbox: MailboxId,
+    ) -> Result<()>;
+    /// The subscribed names that have no mailbox, sorted. IMAP subscribes
+    /// to names (RFC 9051 6.3.7): DELETE and RENAME leave the old names
+    /// subscribed. A mailbox made at such a name takes the subscription
+    /// (IMAP) or drops it (JMAP), and the name leaves this list: a name is
+    /// never both a mailbox and in this list.
     async fn lost_subscriptions(&self, account: AccountId) -> Result<Vec<String>>;
+    /// [`Store::mailboxes`] and [`Store::lost_subscriptions`] read at one
+    /// moment, so no name is in both or in neither.
+    async fn mailboxes_and_lost_subscriptions(
+        &self,
+        account: AccountId,
+    ) -> Result<(Vec<Mailbox>, Vec<String>)>;
     /// Unsubscribes a name from [`Store::lost_subscriptions`]; false if it
     /// was not there.
     async fn forget_lost_subscription(&self, account: AccountId, name: &str) -> Result<bool>;

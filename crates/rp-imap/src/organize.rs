@@ -140,7 +140,15 @@ impl Session {
         }
         let account = self.account()?;
         let full = canonical_pattern(&format!("{reference}{pattern}"));
-        let mailboxes = self.mail.mailboxes(account.id).await?;
+        // LSUB also lists names still subscribed after their mailbox went:
+        // both read at one moment, so no name shows twice or not at all.
+        let (mailboxes, lost) = if lsub {
+            self.mail
+                .mailboxes_and_lost_subscriptions(account.id)
+                .await?
+        } else {
+            (self.mail.mailboxes(account.id).await?, Vec::new())
+        };
         for mailbox in &mailboxes {
             if (lsub && !mailbox.subscribed)
                 || !wildcard_match(full.as_bytes(), mailbox.name.as_bytes())
@@ -162,8 +170,6 @@ impl Session {
         if !lsub {
             return self.ok(&tag, command).await;
         }
-        // Names still subscribed after their mailbox was deleted.
-        let lost = self.mail.lost_subscriptions(account.id).await?;
         for name in &lost {
             if wildcard_match(full.as_bytes(), name.as_bytes()) {
                 let mut out = format!("* LSUB () \"{DELIMITER}\" ").into_bytes();
@@ -229,8 +235,10 @@ impl Session {
                 .iter()
                 .any(|pattern| wildcard_match(pattern.as_bytes(), name.as_bytes()))
         };
-        let mailboxes = self.mail.mailboxes(account.id).await?;
-        let lost = self.mail.lost_subscriptions(account.id).await?;
+        let (mailboxes, lost) = self
+            .mail
+            .mailboxes_and_lost_subscriptions(account.id)
+            .await?;
         let names = Names::new(&mailboxes, &lost);
         // A name that does not exist is listed only for a subscription
         // (RFC 5258 section 3): SPECIAL-USE and no option never select it.
@@ -242,13 +250,17 @@ impl Session {
         let show_subscribed = options.subscribed || options.return_subscribed;
         for name in names.all.iter().filter(|name| matches(name.name)) {
             let meets = selected(name);
-            // RECURSIVEMATCH: a descendant that meets the selection but
-            // that the patterns do not reach (section 3.5 asks to leave
-            // out CHILDINFO when every such descendant is listed anyway).
+            // RECURSIVEMATCH: CHILDINFO when a descendant meets the
+            // selection (RFC 5258 3.5). A name that does not meet it
+            // itself is listed only for a descendant the patterns do not
+            // reach: 3.5 asks to leave it out when every such descendant
+            // is listed anyway.
             let prefix = format!("{}{DELIMITER}", name.name);
             let child_info = options.recursive_match
                 && names.all.iter().any(|other| {
-                    other.name.starts_with(&prefix) && selected(other) && !matches(other.name)
+                    other.name.starts_with(&prefix)
+                        && selected(other)
+                        && (meets || !matches(other.name))
                 });
             if !meets && !child_info {
                 continue;
@@ -325,7 +337,7 @@ impl Session {
         };
         match self
             .mail
-            .destroy_mailbox(account.id, mailbox.id, true)
+            .delete_mailbox_keeping_subscription(account.id, mailbox.id)
             .await
         {
             Ok(()) => {
@@ -383,16 +395,20 @@ impl Session {
         } else {
             "UNSUBSCRIBE"
         };
-        // RFC 3501 lets the server insist that the mailbox exists, but a
-        // name that stayed subscribed after its mailbox was deleted can
-        // still be unsubscribed (and subscribing it again changes nothing).
+        // RFC 9051 6.3.7 lets the server insist that the mailbox exists,
+        // but a name that stayed subscribed after its mailbox was deleted
+        // or renamed is still subscribed (and subscribing it again changes
+        // nothing).
         let Some(mailbox) = self.mail.mailbox_by_path(account.id, &name).await? else {
+            // UNSUBSCRIBE answers OK even for a name that was not
+            // subscribed (RFC 9051 6.3.8).
             let known = if subscribe {
                 self.mail.is_lost_subscription(account.id, &name).await?
             } else {
                 self.mail
                     .forget_lost_subscription(account.id, &name)
-                    .await?
+                    .await?;
+                true
             };
             if known {
                 return self.ok(&tag, what).await;

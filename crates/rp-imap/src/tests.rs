@@ -1811,6 +1811,30 @@ async fn list_recursivematch_reports_childinfo() {
     // baz2 and qux2 are left out: every subscribed child is listed.
     assert_eq!(lines, expected, "{reply}");
 
+    // A name that meets the selection carries CHILDINFO for any
+    // subscribed descendant, listed or not (RFC 5258 3.5, example 9 with
+    // "*"); one that does not is left out when they are all listed.
+    let reply = client
+        .run("LIST (RECURSIVEMATCH SUBSCRIBED) \"\" \"*\"")
+        .await;
+    let lines = list_lines(&reply);
+    assert!(
+        lines.contains(
+            &"* LIST (\\HasChildren \\Subscribed) \"/\" \"eps2\" (\"CHILDINFO\" (\"SUBSCRIBED\"))"
+        ),
+        "{reply}"
+    );
+    assert!(lines.contains(&"* LIST (\\HasNoChildren \\Subscribed) \"/\" \"eps2/mamba\""));
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.ends_with("\"foo2\" (\"CHILDINFO\" (\"SUBSCRIBED\"))"))
+    );
+    assert!(
+        !lines.iter().any(|line| line.contains("\"baz2\"")),
+        "{reply}"
+    );
+
     // Without RECURSIVEMATCH, only what is subscribed, and no CHILDINFO.
     let reply = client.run("LIST (SUBSCRIBED) \"\" \"%2\"").await;
     assert_eq!(
@@ -1821,7 +1845,7 @@ async fn list_recursivematch_reports_childinfo() {
 }
 
 /// IMAP subscribes to names: deleting a mailbox keeps its name
-/// subscribed (RFC 9051 6.3.9), which LIST (SUBSCRIBED) shows as
+/// subscribed (RFC 9051 6.3.7), which LIST (SUBSCRIBED) shows as
 /// `\NonExistent` (RFC 5258 3).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_deleted_mailbox_stays_subscribed_by_name() {
@@ -1876,16 +1900,94 @@ async fn a_deleted_mailbox_stays_subscribed_by_name() {
         "{reply}"
     );
 
-    // A lost name can be unsubscribed, once.
+    // A lost name can be unsubscribed; UNSUBSCRIBE of a name that is not
+    // subscribed is OK too (RFC 9051 6.3.8). SUBSCRIBE still wants a
+    // mailbox or a name that is subscribed already.
     client.run("DELETE a/b").await;
     let reply = client.run("SUBSCRIBE a/b").await;
     assert!(reply.contains(" OK "), "{reply}");
     let reply = client.run("UNSUBSCRIBE a/b").await;
     assert!(reply.contains(" OK "), "{reply}");
     let reply = client.run("UNSUBSCRIBE a/b").await;
+    assert!(reply.contains(" OK "), "{reply}");
+    let reply = client.run("UNSUBSCRIBE never/there").await;
+    assert!(reply.contains(" OK "), "{reply}");
+    let reply = client.run("SUBSCRIBE a/b").await;
     assert!(reply.contains(" NO [NONEXISTENT]"), "{reply}");
     let reply = client.run("LSUB \"\" \"a*\"").await;
     assert!(!reply.contains("* LSUB"), "{reply}");
+}
+
+/// RFC 9051 6.3.6: RENAME does not change the subscription of the old
+/// name; this server also subscribes the new one, which 6.3.6 allows, so
+/// a client that does nothing about subscriptions keeps the folder.
+#[tokio::test(flavor = "multi_thread")]
+async fn rename_keeps_the_old_name_subscribed() {
+    let server = start(true).await;
+    let mut client = Client::login(server.addr).await;
+    client.run("CREATE X/kid").await;
+    client.run("SUBSCRIBE X").await;
+    client.run("SUBSCRIBE X/kid").await;
+    let reply = client.run("RENAME X Y").await;
+    assert!(reply.contains(" OK "), "{reply}");
+    let reply = client.run("LIST (SUBSCRIBED) \"\" \"*\"").await;
+    let mut lines: Vec<&str> = list_lines(&reply)
+        .into_iter()
+        .filter(|line| line.contains("\"X") || line.contains("\"Y"))
+        .collect();
+    lines.sort_unstable();
+    assert_eq!(
+        lines,
+        [
+            "* LIST (\\HasChildren \\Subscribed) \"/\" \"Y\"",
+            "* LIST (\\HasNoChildren \\Subscribed) \"/\" \"Y/kid\"",
+            "* LIST (\\NonExistent \\HasNoChildren \\Subscribed) \"/\" \"X\"",
+            "* LIST (\\NonExistent \\HasNoChildren \\Subscribed) \"/\" \"X/kid\"",
+        ],
+        "{reply}"
+    );
+    // The sequence RFC 9051 6.3.6 gives clients to keep things in step.
+    for command in ["SUBSCRIBE Y", "UNSUBSCRIBE X", "UNSUBSCRIBE X/kid"] {
+        let reply = client.run(command).await;
+        assert!(reply.contains(" OK "), "{command}: {reply}");
+    }
+    let reply = client.run("LSUB \"\" \"*\"").await;
+    assert!(!reply.contains("\"X"), "{reply}");
+    assert!(reply.contains("\"Y\""), "{reply}");
+}
+
+/// Two sessions: one deletes and makes a subscribed mailbox again and
+/// again, the other lists subscriptions. No answer may name it twice
+/// (RFC 5258 3.3) or call it both a mailbox and `\NonExistent`.
+#[tokio::test(flavor = "multi_thread")]
+async fn subscription_lists_never_show_a_name_twice() {
+    let server = start(true).await;
+    let mut lister = Client::login(server.addr).await;
+    let addr = server.addr;
+    let churn = tokio::spawn(async move {
+        let mut client = Client::login(addr).await;
+        for _ in 0..150 {
+            client.run("CREATE zz").await;
+            client.run("SUBSCRIBE zz").await;
+            client.run("DELETE zz").await;
+        }
+    });
+    let mut seen = 0;
+    while !churn.is_finished() {
+        for command in [
+            "LSUB \"\" \"z*\"",
+            "LIST (SUBSCRIBED) \"\" \"z*\"",
+            "LIST (SUBSCRIBED RECURSIVEMATCH) \"\" \"z*\" RETURN (CHILDREN)",
+        ] {
+            let reply = lister.run(command).await;
+            let named = reply.matches("\"zz\"").count();
+            assert!(named <= 1, "{command}: {reply}");
+            seen += named;
+        }
+    }
+    churn.await.unwrap();
+    // The race was there to be lost: the lister did see the name.
+    assert!(seen > 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
