@@ -228,10 +228,11 @@ async fn sasl_plain_refuses_to_act_as_another_user() {
     // A wrong password or an unknown user gets what LOGIN gets, so the
     // authzid does not tell a right password from a wrong one for free:
     // these failures count, and the third ends the session.
-    let wrong = sasl_plain_as("eva@example.org", ana, "mala");
+    let wrong_password = rp_core::AccountId::generate().to_string();
+    let wrong = sasl_plain_as("eva@example.org", ana, &wrong_password);
     let reply = client.run(&format!("AUTHENTICATE PLAIN {wrong}")).await;
     assert!(reply.contains("NO [AUTHENTICATIONFAILED]"), "{reply}");
-    let unknown = sasl_plain_as("eva@example.org", "nadie@example.org", "mala");
+    let unknown = sasl_plain_as("eva@example.org", "nadie@example.org", &wrong_password);
     let reply = client.run(&format!("AUTHENTICATE PLAIN {unknown}")).await;
     assert!(reply.contains("NO [AUTHENTICATIONFAILED]"), "{reply}");
     client.expect("* BYE", Duration::from_secs(5)).await;
