@@ -142,10 +142,13 @@ impl Session {
             }
             fresh
         });
-        if uid && !items.contains(&FetchItem::Uid) {
+        let set_seen = !read_only && marks_seen(&items);
+        // UID FETCH answers with the UID (RFC 9051 6.4.9), and so does a
+        // FETCH that sets \Seen once CONDSTORE is on (RFC 7162 3.2.4, see
+        // `flag_fetch`). That section leaves other FETCH answers as asked.
+        if (uid || (set_seen && self.condstore)) && !items.contains(&FetchItem::Uid) {
             items.insert(0, FetchItem::Uid);
         }
-        let set_seen = !read_only && marks_seen(&items);
         if set_seen && !items.contains(&FetchItem::Flags) {
             items.push(FetchItem::Flags);
         }
