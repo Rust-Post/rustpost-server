@@ -1,9 +1,10 @@
 //! Folder and placement commands: LIST/LSUB, CREATE, DELETE, RENAME,
 //! SUBSCRIBE, and COPY/MOVE with UIDPLUS answers.
 
-use crate::{DELIMITER, Session, StatusAnswer, wildcard_match};
-use rp_imap_wire::{ListOptions, NumSet, encode};
-use rp_mail::{Mailbox, MailboxChange};
+use crate::{DELIMITER, Session, Wildcard, status_line};
+use rp_imap_wire::{ListOptions, NumSet, StatusItem, encode};
+use rp_mail::{Mailbox, MailboxListing};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// UIDPLUS sets for `(source, destination)` pairs, in the same order.
 /// Runs that are consecutive on both sides collapse into ranges.
@@ -80,31 +81,39 @@ impl Name<'_> {
     }
 }
 
+/// Every name an extended LIST can report. Built in time linear in the
+/// names times their depth, as is everything LIST computes from it, so no
+/// command costs the square of the number of folders.
 struct Names<'a> {
     all: Vec<Name<'a>>,
+    /// Names with a mailbox under them.
+    with_children: HashSet<&'a str>,
 }
 
 impl<'a> Names<'a> {
     fn new(mailboxes: &'a [Mailbox], lost: &'a [String]) -> Self {
-        let mut all: Vec<Name<'a>> = mailboxes
-            .iter()
-            .map(|mailbox| Name {
+        let mut all = Vec::with_capacity(mailboxes.len() + lost.len());
+        let mut known: HashSet<&'a str> = HashSet::new();
+        for mailbox in mailboxes {
+            known.insert(&mailbox.name);
+            all.push(Name {
                 name: &mailbox.name,
                 mailbox: Some(mailbox),
                 subscribed: mailbox.subscribed,
-            })
-            .collect();
-        for name in lost {
-            all.push(Name {
-                name,
-                mailbox: None,
-                subscribed: true,
             });
         }
         for name in lost {
-            for (at, _) in name.match_indices(DELIMITER) {
-                let parent = &name[..at];
-                if !all.iter().any(|known| known.name == parent) {
+            if known.insert(name) {
+                all.push(Name {
+                    name,
+                    mailbox: None,
+                    subscribed: true,
+                });
+            }
+        }
+        for name in lost {
+            for parent in ancestors(name) {
+                if known.insert(parent) {
                     all.push(Name {
                         name: parent,
                         mailbox: None,
@@ -113,8 +122,18 @@ impl<'a> Names<'a> {
                 }
             }
         }
-        Self { all }
+        let with_children = mailboxes
+            .iter()
+            .flat_map(|mailbox| ancestors(&mailbox.name))
+            .collect();
+        Self { all, with_children }
     }
+}
+
+/// The names above `name`: "a" and "a/b" for "a/b/c".
+fn ancestors(name: &str) -> impl Iterator<Item = &str> {
+    name.match_indices(DELIMITER)
+        .map(move |(at, _)| &name[..at])
 }
 
 impl Session {
@@ -140,22 +159,27 @@ impl Session {
         }
         let account = self.account()?;
         let full = canonical_pattern(&format!("{reference}{pattern}"));
+        let pattern = Wildcard::new(full.as_bytes());
         // LSUB also lists names still subscribed after their mailbox went:
         // both read at one moment, so no name shows twice or not at all.
-        let (mailboxes, lost) = if lsub {
-            self.mail
-                .mailboxes_and_lost_subscriptions(account.id)
-                .await?
+        let MailboxListing {
+            mailboxes,
+            lost_subscriptions: lost,
+            ..
+        } = if lsub {
+            self.mail.mailbox_listing(account.id, false).await?
         } else {
-            (self.mail.mailboxes(account.id).await?, Vec::new())
+            MailboxListing {
+                mailboxes: self.mail.mailboxes(account.id).await?,
+                ..MailboxListing::default()
+            }
         };
+        let parents: HashSet<_> = mailboxes.iter().filter_map(|m| m.parent_id).collect();
         for mailbox in &mailboxes {
-            if (lsub && !mailbox.subscribed)
-                || !wildcard_match(full.as_bytes(), mailbox.name.as_bytes())
-            {
+            if (lsub && !mailbox.subscribed) || !pattern.matches(mailbox.name.as_bytes()) {
                 continue;
             }
-            let children = if mailboxes.iter().any(|m| m.parent_id == Some(mailbox.id)) {
+            let children = if parents.contains(&mailbox.id) {
                 "\\HasChildren"
             } else {
                 "\\HasNoChildren"
@@ -171,7 +195,7 @@ impl Session {
             return self.ok(&tag, command).await;
         }
         for name in &lost {
-            if wildcard_match(full.as_bytes(), name.as_bytes()) {
+            if pattern.matches(name.as_bytes()) {
                 let mut out = format!("* LSUB () \"{DELIMITER}\" ").into_bytes();
                 encode::mailbox(&mut out, name);
                 out.extend_from_slice(b"\r\n");
@@ -183,22 +207,19 @@ impl Session {
             // matches the pattern, is not subscribed itself and has a
             // subscribed name under it that the pattern does not reach
             // (`%` stops at the delimiter) is listed too, as `\Noselect`.
-            let subscribed: Vec<&str> = mailboxes
+            let subscribed: HashSet<&str> = mailboxes
                 .iter()
                 .filter(|m| m.subscribed)
                 .map(|m| m.name.as_str())
                 .chain(lost.iter().map(String::as_str))
                 .collect();
-            let mut parents = std::collections::BTreeSet::new();
+            let mut parents = BTreeSet::new();
             for name in &subscribed {
-                if wildcard_match(full.as_bytes(), name.as_bytes()) {
+                if pattern.matches(name.as_bytes()) {
                     continue;
                 }
-                for (at, _) in name.match_indices(DELIMITER) {
-                    let parent = &name[..at];
-                    if !subscribed.contains(&parent)
-                        && wildcard_match(full.as_bytes(), parent.as_bytes())
-                    {
+                for parent in ancestors(name) {
+                    if !subscribed.contains(parent) && pattern.matches(parent.as_bytes()) {
                         parents.insert(parent);
                     }
                 }
@@ -225,43 +246,64 @@ impl Session {
         let account = self.account()?;
         // An empty pattern is not the delimiter request here; it matches
         // nothing (RFC 5258 section 3).
-        let patterns: Vec<String> = patterns
+        let patterns: Vec<Wildcard> = patterns
             .iter()
             .filter(|pattern| !pattern.is_empty())
-            .map(|pattern| canonical_pattern(&format!("{reference}{pattern}")))
+            .map(|pattern| {
+                Wildcard::new(canonical_pattern(&format!("{reference}{pattern}")).as_bytes())
+            })
             .collect();
-        let matches = |name: &str| {
-            patterns
-                .iter()
-                .any(|pattern| wildcard_match(pattern.as_bytes(), name.as_bytes()))
-        };
-        let (mailboxes, lost) = self
-            .mail
-            .mailboxes_and_lost_subscriptions(account.id)
-            .await?;
-        let names = Names::new(&mailboxes, &lost);
+        let status = options.return_status.as_deref();
+        let with_recent = status.is_some_and(|items| items.contains(&StatusItem::Recent));
+        if status.is_some_and(|items| items.contains(&StatusItem::HighestModSeq)) {
+            self.enable_condstore().await?;
+        }
+        // Mailboxes, lost subscriptions and recent counts from one snapshot,
+        // so the STATUS lines need no further reads.
+        let listing = self.mail.mailbox_listing(account.id, with_recent).await?;
+        let names = Names::new(&listing.mailboxes, &listing.lost_subscriptions);
+        let matched: Vec<bool> = names
+            .all
+            .iter()
+            .map(|name| patterns.iter().any(|p| p.matches(name.name.as_bytes())))
+            .collect();
         // A name that does not exist is listed only for a subscription
         // (RFC 5258 section 3): SPECIAL-USE and no option never select it.
-        let selected = |name: &Name| {
-            (name.mailbox.is_some() || options.subscribed)
-                && (!options.subscribed || name.subscribed)
-                && (!options.special_use || !name.special_use().is_empty())
-        };
+        let selected: Vec<bool> = names
+            .all
+            .iter()
+            .map(|name| {
+                (name.mailbox.is_some() || options.subscribed)
+                    && (!options.subscribed || name.subscribed)
+                    && (!options.special_use || !name.special_use().is_empty())
+            })
+            .collect();
+        // For RECURSIVEMATCH: names with a selected descendant, and with
+        // one the patterns do not reach.
+        let mut below: HashMap<&str, (bool, bool)> = HashMap::new();
+        if options.recursive_match {
+            for (i, name) in names.all.iter().enumerate() {
+                if selected[i] {
+                    for parent in ancestors(name.name) {
+                        let entry = below.entry(parent).or_default();
+                        entry.0 = true;
+                        entry.1 |= !matched[i];
+                    }
+                }
+            }
+        }
         let show_subscribed = options.subscribed || options.return_subscribed;
-        for name in names.all.iter().filter(|name| matches(name.name)) {
-            let meets = selected(name);
-            // RECURSIVEMATCH: CHILDINFO when a descendant meets the
-            // selection (RFC 5258 3.5). A name that does not meet it
-            // itself is listed only for a descendant the patterns do not
-            // reach: 3.5 asks to leave it out when every such descendant
-            // is listed anyway.
-            let prefix = format!("{}{DELIMITER}", name.name);
-            let child_info = options.recursive_match
-                && names.all.iter().any(|other| {
-                    other.name.starts_with(&prefix)
-                        && selected(other)
-                        && (meets || !matches(other.name))
-                });
+        for (i, name) in names.all.iter().enumerate() {
+            if !matched[i] {
+                continue;
+            }
+            let meets = selected[i];
+            // CHILDINFO when a descendant meets the selection (RFC 5258
+            // 3.5). A name that does not meet it itself is listed only for
+            // a descendant the patterns do not reach: 3.5 asks to leave it
+            // out when every such descendant is listed anyway.
+            let (any_below, unreached_below) = below.get(name.name).copied().unwrap_or_default();
+            let child_info = if meets { any_below } else { unreached_below };
             if !meets && !child_info {
                 continue;
             }
@@ -269,7 +311,7 @@ impl Session {
             if name.mailbox.is_none() {
                 attributes.push("\\NonExistent");
             }
-            attributes.push(if mailboxes.iter().any(|m| m.name.starts_with(&prefix)) {
+            attributes.push(if names.with_children.contains(name.name) {
                 "\\HasChildren"
             } else {
                 "\\HasNoChildren"
@@ -281,22 +323,6 @@ impl Session {
             if show_subscribed && name.subscribed {
                 attributes.push("\\Subscribed");
             }
-            // The STATUS comes after the LIST, but is read first: a
-            // mailbox deleted meanwhile is listed as `\Noselect`, without
-            // a STATUS (RFC 5819 section 2).
-            let status = match (&options.return_status, name.mailbox) {
-                (Some(items), Some(mailbox)) if meets => {
-                    match self.status_response(mailbox.clone(), items).await? {
-                        StatusAnswer::Response(out) => Some(out),
-                        StatusAnswer::Gone => {
-                            attributes.push("\\Noselect");
-                            None
-                        }
-                        StatusAnswer::Unavailable => None,
-                    }
-                }
-                _ => None,
-            };
             let mut out =
                 format!("* LIST ({}) \"{DELIMITER}\" ", attributes.join(" ")).into_bytes();
             encode::mailbox(&mut out, name.name);
@@ -305,8 +331,12 @@ impl Session {
             }
             out.extend_from_slice(b"\r\n");
             self.send(&out).await?;
-            if let Some(status) = status {
-                self.send(&status).await?;
+            // RFC 5819: a STATUS after each listed mailbox that meets the
+            // selection.
+            if let (Some(items), Some(mailbox), true) = (status, name.mailbox, meets) {
+                let recent = listing.recent.get(&mailbox.id).copied().unwrap_or(0);
+                self.send(&status_line(&mailbox.name, mailbox, recent, items))
+                    .await?;
             }
         }
         self.ok(&tag, "LIST").await
@@ -330,21 +360,14 @@ impl Session {
     /// in other mailboxes stay there.
     pub(crate) async fn delete(&mut self, tag: String, name: String) -> anyhow::Result<()> {
         let account = self.account()?;
-        let Some(mailbox) = self.mail.mailbox_by_path(account.id, &name).await? else {
-            return self
-                .line(&format!("{tag} NO [NONEXISTENT] no such mailbox"))
-                .await;
-        };
-        match self
-            .mail
-            .delete_mailbox_keeping_subscription(account.id, mailbox.id)
-            .await
-        {
-            Ok(()) => {
+        // Looked up by name under the account's lock, so a RENAME in
+        // another session never makes this delete the renamed mailbox.
+        match self.mail.delete_mailbox_path(account.id, &name).await {
+            Ok(deleted) => {
                 if self
                     .selected
                     .as_ref()
-                    .is_some_and(|s| s.mailbox.id == mailbox.id)
+                    .is_some_and(|s| s.mailbox.id == deleted)
                 {
                     self.selected = None;
                 }
@@ -395,38 +418,21 @@ impl Session {
         } else {
             "UNSUBSCRIBE"
         };
-        // RFC 9051 6.3.7 lets the server insist that the mailbox exists,
-        // but a name that stayed subscribed after its mailbox was deleted
-        // or renamed is still subscribed (and subscribing it again changes
-        // nothing).
-        let Some(mailbox) = self.mail.mailbox_by_path(account.id, &name).await? else {
-            // UNSUBSCRIBE answers OK even for a name that was not
-            // subscribed (RFC 9051 6.3.8).
-            let known = if subscribe {
-                self.mail.is_lost_subscription(account.id, &name).await?
-            } else {
-                self.mail
-                    .forget_lost_subscription(account.id, &name)
-                    .await?;
-                true
-            };
-            if known {
-                return self.ok(&tag, what).await;
-            }
-            return self
-                .line(&format!("{tag} NO [NONEXISTENT] no such mailbox"))
-                .await;
-        };
-        let change = MailboxChange {
-            subscribed: Some(subscribe),
-            ..MailboxChange::default()
-        };
+        // By name, under the account's lock: a mailbox's subscription, or
+        // a name that stayed subscribed after its mailbox was deleted or
+        // renamed. UNSUBSCRIBE answers OK for any name (RFC 9051 6.3.8);
+        // SUBSCRIBE wants a mailbox or a name subscribed already (6.3.7
+        // lets the server insist).
         match self
             .mail
-            .update_mailbox(account.id, mailbox.id, change)
+            .set_subscription(account.id, &name, subscribe)
             .await
         {
-            Ok(_) => self.ok(&tag, what).await,
+            Ok(true) => self.ok(&tag, what).await,
+            Ok(false) => {
+                self.line(&format!("{tag} NO [NONEXISTENT] no such mailbox"))
+                    .await
+            }
             Err(error) => self.refused(&tag, error).await,
         }
     }

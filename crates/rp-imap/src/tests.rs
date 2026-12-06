@@ -1144,6 +1144,81 @@ fn wildcards() {
     assert!(!wildcard_match(b"Sent", b"Sent2"));
 }
 
+/// The matcher this server used before: tries every split of the name at
+/// each wildcard. Right, but exponential; kept here as the reference.
+fn reference_match(pattern: &[u8], name: &[u8]) -> bool {
+    match pattern.split_first() {
+        None => name.is_empty(),
+        Some((b'*', rest)) => (0..=name.len()).any(|i| reference_match(rest, &name[i..])),
+        Some((b'%', rest)) => {
+            let stop = name
+                .iter()
+                .position(|&b| b == DELIMITER as u8)
+                .unwrap_or(name.len());
+            (0..=stop).any(|i| reference_match(rest, &name[i..]))
+        }
+        Some((c, rest)) => name.first() == Some(c) && reference_match(rest, &name[1..]),
+    }
+}
+
+#[test]
+fn wildcards_agree_with_the_reference_on_random_input() {
+    let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut next = move |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    let pick = |alphabet: &[u8], len: u64, next: &mut dyn FnMut(u64) -> u64| -> Vec<u8> {
+        (0..len)
+            .map(|_| alphabet[next(alphabet.len() as u64) as usize])
+            .collect()
+    };
+    for _ in 0..20_000 {
+        let plen = next(9);
+        let nlen = next(12);
+        let pattern = pick(b"ab/*%", plen, &mut next);
+        let name = pick(b"ab/", nlen, &mut next);
+        assert_eq!(
+            wildcard_match(&pattern, &name),
+            reference_match(&pattern, &name),
+            "{:?} against {:?}",
+            String::from_utf8_lossy(&pattern),
+            String::from_utf8_lossy(&name)
+        );
+    }
+    // Patterns longer than one 64-bit word of positions.
+    let long: Vec<u8> = b"a*".repeat(40);
+    assert!(wildcard_match(&long, &b"a".repeat(40)));
+    assert!(!wildcard_match(&long, &b"a".repeat(39)));
+    assert!(wildcard_match(&b"%a".repeat(70), &b"xa".repeat(70)));
+    assert!(!wildcard_match(&b"%a".repeat(70), &b"x/a".repeat(70)));
+}
+
+#[test]
+fn wildcards_take_linear_time() {
+    // Exponential for the old matcher: minutes or hours.
+    let name = b"a".repeat(255);
+    let pattern = [
+        b"*".repeat(30),
+        b"%".repeat(30),
+        b"*%".repeat(30),
+        b"x".to_vec(),
+    ]
+    .concat();
+    let started = std::time::Instant::now();
+    for _ in 0..100 {
+        assert!(!wildcard_match(&pattern, &name));
+        assert!(!wildcard_match(&b"*a".repeat(200), &name[..199]));
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
 /// A day number (days since 1970-01-01) as an IMAP search date.
 fn imap_date(day: i64) -> String {
     const MONTHS: [&str; 12] = [
@@ -1990,6 +2065,147 @@ async fn subscription_lists_never_show_a_name_twice() {
     assert!(seen > 0);
 }
 
+/// Runs `first` and `second` in two sessions at the same moment, `rounds`
+/// times, each round on fresh names given by `setup`, and hands each
+/// outcome to `check` with a third session to look at the result.
+async fn race(
+    server: &Server,
+    rounds: usize,
+    setup: impl Fn(usize) -> Vec<String>,
+    first: impl Fn(usize) -> String,
+    second: impl Fn(usize) -> String,
+    check: impl AsyncFn(usize, &str, &str, &mut Client),
+) {
+    let mut a = Client::login(server.addr).await;
+    let mut b = Client::login(server.addr).await;
+    let mut look = Client::login(server.addr).await;
+    for round in 0..rounds {
+        for command in setup(round) {
+            let reply = look.run(&command).await;
+            assert!(reply.contains(" OK "), "{command}: {reply}");
+        }
+        let (first, second) = (first(round), second(round));
+        let (one, two) = tokio::join!(a.run(&first), b.run(&second));
+        check(round, &one, &two, &mut look).await;
+    }
+}
+
+fn subscribed_names(lsub: &str) -> Vec<String> {
+    lsub.split("\r\n")
+        .filter(|line| line.starts_with("* LSUB"))
+        .filter_map(|line| line.rsplit_once(" \"/\" "))
+        .map(|(_, name)| name.trim_matches('"').to_owned())
+        .collect()
+}
+
+/// SUBSCRIBE and UNSUBSCRIBE go by name under the account's lock: racing
+/// a RENAME, the end state is one that running them in some order gives.
+#[tokio::test(flavor = "multi_thread")]
+async fn subscription_changes_and_renames_serialize() {
+    let server = start(true).await;
+    race(
+        &server,
+        40,
+        |r| vec![format!("CREATE uf{r}"), format!("SUBSCRIBE uf{r}")],
+        |r| format!("UNSUBSCRIBE uf{r}"),
+        |r| format!("RENAME uf{r} ug{r}"),
+        async |r, unsub, rename, look| {
+            assert!(unsub.contains(" OK "), "{unsub}");
+            assert!(rename.contains(" OK "), "{rename}");
+            let (f, g) = (format!("uf{r}"), format!("ug{r}"));
+            let names: Vec<String> = subscribed_names(&look.run("LSUB \"\" \"u*\"").await)
+                .into_iter()
+                .filter(|name| *name == f || *name == g)
+                .collect();
+            // UNSUBSCRIBE first: neither; RENAME first: g only.
+            assert!(
+                names.is_empty() || names == [g.clone()],
+                "round {r}: {names:?} (f={f})"
+            );
+        },
+    )
+    .await;
+    race(
+        &server,
+        40,
+        |r| vec![format!("CREATE sf{r}")],
+        |r| format!("SUBSCRIBE sf{r}"),
+        |r| format!("RENAME sf{r} sg{r}"),
+        async |r, sub, rename, look| {
+            assert!(rename.contains(" OK "), "{rename}");
+            let (f, g) = (format!("sf{r}"), format!("sg{r}"));
+            let mut names: Vec<String> = subscribed_names(&look.run("LSUB \"\" \"s*\"").await)
+                .into_iter()
+                .filter(|name| *name == f || *name == g)
+                .collect();
+            names.sort();
+            if sub.contains(" OK ") {
+                // SUBSCRIBE first: f stays subscribed and g gets it too.
+                assert_eq!(names, [format!("sf{r}"), format!("sg{r}")], "round {r}");
+            } else {
+                // RENAME first: no f to subscribe.
+                assert!(sub.contains(" NO [NONEXISTENT]"), "{sub}");
+                assert!(names.is_empty(), "round {r}: {names:?}");
+            }
+        },
+    )
+    .await;
+}
+
+/// DELETE goes by name under the account's lock: racing a RENAME, it
+/// deletes the mailbox under its old name or answers NO, and never
+/// deletes the mailbox under its new name.
+#[tokio::test(flavor = "multi_thread")]
+async fn delete_never_deletes_a_renamed_mailbox() {
+    let server = start(true).await;
+    race(
+        &server,
+        40,
+        |r| vec![format!("CREATE df{r}")],
+        |r| format!("DELETE df{r}"),
+        |r| format!("RENAME df{r} dg{r}"),
+        async |r, delete, rename, look| {
+            let listed = look.run("LIST \"\" \"d*\"").await;
+            let (f, g) = (format!("\"df{r}\""), format!("\"dg{r}\""));
+            assert!(!listed.contains(&f), "{listed}");
+            if delete.contains(" OK ") {
+                // DELETE first: nothing left, and RENAME found nothing.
+                assert!(rename.contains(" NO [NONEXISTENT]"), "{rename}");
+                assert!(!listed.contains(&g), "{listed}");
+            } else {
+                assert!(delete.contains(" NO [NONEXISTENT]"), "{delete}");
+                assert!(rename.contains(" OK "), "{rename}");
+                assert!(listed.contains(&g), "{listed}");
+            }
+        },
+    )
+    .await;
+    // UNSUBSCRIBE racing DELETE answers, whichever runs first.
+    race(
+        &server,
+        40,
+        |r| vec![format!("CREATE xf{r}"), format!("SUBSCRIBE xf{r}")],
+        |r| format!("UNSUBSCRIBE xf{r}"),
+        |r| format!("DELETE xf{r}"),
+        async |_, unsub, delete, _| {
+            assert!(unsub.contains(" OK "), "{unsub}");
+            assert!(delete.contains(" OK "), "{delete}");
+        },
+    )
+    .await;
+}
+
+/// RENAME to the name a mailbox has is a rename to a name that exists
+/// (RFC 9051 6.3.6).
+#[tokio::test(flavor = "multi_thread")]
+async fn rename_to_its_own_name_is_refused() {
+    let server = start(true).await;
+    let mut client = Client::login(server.addr).await;
+    client.run("CREATE same").await;
+    let reply = client.run("RENAME same same").await;
+    assert!(reply.contains(" NO [ALREADYEXISTS]"), "{reply}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn list_status_follows_each_selected_mailbox() {
     let server = start(true).await;
@@ -2014,6 +2230,15 @@ async fn list_status_follows_each_selected_mailbox() {
         "{reply}"
     );
     assert_eq!(reply.matches("* STATUS ").count(), 7, "{reply}");
+
+    // RECENT comes with the rest, read at the same moment.
+    let reply = client
+        .run("LIST \"\" \"INBOX\" RETURN (STATUS (MESSAGES RECENT))")
+        .await;
+    assert!(
+        reply.contains("* STATUS \"INBOX\" (MESSAGES 2 RECENT 2)\r\n"),
+        "{reply}"
+    );
 
     // Work is listed only for its subscribed child: no STATUS for it
     // (RFC 5819 section 3).

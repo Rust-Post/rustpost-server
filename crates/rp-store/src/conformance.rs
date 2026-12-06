@@ -93,6 +93,8 @@ where
     a_mailbox_made_from_another_takes_its_messages_or_is_not_made(make().await).await;
     mailbox_paths_are_made_whole_or_not_at_all(make().await).await;
     deleted_mailboxes_stay_subscribed_by_name(make().await).await;
+    lost_subscriptions_are_bounded(make().await).await;
+    mailbox_listing_counts_recent_messages(make().await).await;
     keywords_change_like_flags(make().await).await;
     email_mailboxes_follow_the_given_set(make().await).await;
     destroyed_emails_release_their_blobs(make().await).await;
@@ -818,20 +820,27 @@ async fn deleted_mailboxes_stay_subscribed_by_name(store: Arc<dyn Store>) {
         .await
         .unwrap();
     store
-        .destroy_mailbox_keeping_subscription(account.id, kept.id)
+        .destroy_mailbox_path(account.id, kept.name.clone())
         .await
         .unwrap();
     store
-        .destroy_mailbox_keeping_subscription(account.id, dropped.id)
+        .destroy_mailbox_path(account.id, dropped.name.clone())
         .await
         .unwrap();
     assert_eq!(lost(store.clone()).await, ["w/kept"]);
-    let (mailboxes, both) = store
-        .mailboxes_and_lost_subscriptions(account.id)
-        .await
-        .unwrap();
-    assert_eq!(both, ["w/kept"]);
-    assert!(!mailboxes.iter().any(|m| m.name == "w/kept"));
+    let listing = store.mailbox_listing(account.id, false).await.unwrap();
+    assert_eq!(listing.lost_subscriptions, ["w/kept"]);
+    assert!(!listing.mailboxes.iter().any(|m| m.name == "w/kept"));
+    assert!(listing.recent.is_empty());
+    // IMAP DELETE names the mailbox; a name that is not there is refused.
+    assert_eq!(
+        refusal(
+            store
+                .destroy_mailbox_path(account.id, "w/kept".into())
+                .await
+        ),
+        Refusal::NoMailbox
+    );
 
     // IMAP CREATE at that name takes the subscription back, whatever it
     // was asked.
@@ -855,7 +864,7 @@ async fn deleted_mailboxes_stay_subscribed_by_name(store: Arc<dyn Store>) {
         .await
         .unwrap();
     store
-        .destroy_mailbox_keeping_subscription(account.id, lone.id)
+        .destroy_mailbox_path(account.id, lone.name.clone())
         .await
         .unwrap();
     assert_eq!(lost(store.clone()).await, ["lone"]);
@@ -888,12 +897,12 @@ async fn deleted_mailboxes_stay_subscribed_by_name(store: Arc<dyn Store>) {
         .await
         .unwrap();
     store
-        .destroy_mailbox_keeping_subscription(account.id, ghost.id)
+        .destroy_mailbox_path(account.id, ghost.name.clone())
         .await
         .unwrap();
     let y = named(store.clone(), "y").await;
     store
-        .destroy_mailbox_keeping_subscription(account.id, y.id)
+        .destroy_mailbox_path(account.id, y.name.clone())
         .await
         .unwrap();
     assert_eq!(lost(store.clone()).await, ["y", "y/plain"]);
@@ -945,25 +954,78 @@ async fn deleted_mailboxes_stay_subscribed_by_name(store: Arc<dyn Store>) {
     assert!(named(store.clone(), "x/c").await.subscribed);
     assert!(lost(store.clone()).await.is_empty());
 
-    // Unsubscribing a lost name.
+    // IMAP SUBSCRIBE and UNSUBSCRIBE go by name: a mailbox, a lost name,
+    // or (UNSUBSCRIBE only) any name at all.
     let c = named(store.clone(), "x/c").await;
     store
-        .destroy_mailbox_keeping_subscription(account.id, c.id)
+        .destroy_mailbox_path(account.id, c.name.clone())
         .await
         .unwrap();
-    assert!(
-        store
-            .forget_lost_subscription(account.id, "x/c")
-            .await
-            .unwrap()
-    );
-    assert!(
-        !store
-            .forget_lost_subscription(account.id, "x/c")
-            .await
-            .unwrap()
-    );
+    assert_eq!(lost(store.clone()).await, ["x/c"]);
+    let set = |name: &'static str, on: bool| {
+        let store = store.clone();
+        async move {
+            store
+                .set_subscription(account.id, name.into(), on)
+                .await
+                .unwrap()
+        }
+    };
+    assert!(set("x/c", true).await);
+    assert!(set("x/c", false).await);
     assert!(lost(store.clone()).await.is_empty());
+    assert!(!set("x/c", true).await);
+    assert!(set("never", false).await);
+    assert!(set("x", true).await);
+    assert!(named(store.clone(), "x").await.subscribed);
+    assert!(set("x", false).await);
+    assert!(!named(store.clone(), "x").await.subscribed);
+
+    // RENAME to the name it has is a rename to a name that exists.
+    assert_eq!(
+        refusal(
+            store
+                .rename_mailbox_path(account.id, "x".into(), path(&["x"]))
+                .await
+        ),
+        Refusal::NameTaken
+    );
+}
+
+/// The lost subscriptions an account keeps are bounded: past the limit, a
+/// deleted mailbox's name is not kept.
+async fn lost_subscriptions_are_bounded(store: Arc<dyn Store>) {
+    let (account, _) = fixture(&*store).await;
+    for i in 0..=crate::MAX_LOST_SUBSCRIPTIONS {
+        let name = format!("gone{i}");
+        store
+            .create_mailbox_path(account.id, vec![name.clone()], true)
+            .await
+            .unwrap();
+        store.destroy_mailbox_path(account.id, name).await.unwrap();
+    }
+    let lost = store.lost_subscriptions(account.id).await.unwrap();
+    assert_eq!(lost.len(), crate::MAX_LOST_SUBSCRIPTIONS);
+    let last = format!("gone{}", crate::MAX_LOST_SUBSCRIPTIONS);
+    assert!(!lost.contains(&last));
+}
+
+/// LIST-STATUS counts recent messages for every mailbox at once.
+async fn mailbox_listing_counts_recent_messages(store: Arc<dyn Store>) {
+    let (account, inbox) = fixture(&*store).await;
+    for tag in ["one", "two"] {
+        store.deliver(email(&account, inbox.id, tag)).await.unwrap();
+    }
+    let listing = store.mailbox_listing(account.id, true).await.unwrap();
+    assert_eq!(listing.recent.get(&inbox.id), Some(&2));
+    let (_, recent) = store.mailbox_recent(account.id, inbox.id).await.unwrap();
+    assert_eq!(recent, 2);
+    let trash = listing
+        .mailboxes
+        .iter()
+        .find(|m| m.name == "Trash")
+        .unwrap();
+    assert_eq!(listing.recent.get(&trash.id), Some(&0));
 }
 
 async fn mailbox_paths_are_made_whole_or_not_at_all(store: Arc<dyn Store>) {
@@ -2210,7 +2272,7 @@ async fn admin_delete_account_removes_everything(store: Arc<dyn Store>) {
         .await
         .unwrap();
     store
-        .destroy_mailbox_keeping_subscription(account.id, gone.id)
+        .destroy_mailbox_path(account.id, gone.name.clone())
         .await
         .unwrap();
     assert_eq!(

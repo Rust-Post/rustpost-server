@@ -1929,6 +1929,11 @@ pub async fn rename_mailbox_path(
     let source = mailbox_by_name(conn, account, &from)
         .await?
         .ok_or(refused(Refusal::NoMailbox))?;
+    // Renaming to the name it has is renaming to a name that exists
+    // (RFC 9051 6.3.6).
+    if to.join(&DELIMITER.to_string()) == source.name {
+        return Err(refused(Refusal::NameTaken));
+    }
     let (leaf, parents) = to.split_last().ok_or(refused(Refusal::InvalidName))?;
     // A parent made under the source is refused by the update as a cycle.
     let parent = ensure_path(conn, account, parents, false).await?;
@@ -2655,7 +2660,7 @@ fn full_name(parent: Option<&Mailbox>, name: &str) -> Result<String> {
 }
 
 /// Who owns a subscription when a mailbox is made, renamed or deleted
-/// (see migration 0016).
+/// (see migration 0017).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Subscriptions {
     /// IMAP: subscriptions belong to names (RFC 9051 6.3.7). A mailbox
@@ -2722,7 +2727,7 @@ async fn insert_mailbox(
 }
 
 /// Removes `name` from the subscribed names that have no mailbox, because
-/// a mailbox is taking it; true if it was there (see migration 0016).
+/// a mailbox is taking it; true if it was there (see migration 0017).
 async fn take_lost_subscription(conn: &mut Conn, account: AccountId, name: &str) -> Result<bool> {
     let found = sqlx::query("DELETE FROM lost_subscription WHERE account_id = $1 AND name = $2")
         .bind(account.to_string())
@@ -2741,27 +2746,98 @@ pub async fn lost_subscriptions(conn: &mut Conn, account: AccountId) -> Result<V
         .map_err(map_err)
 }
 
-pub async fn forget_lost_subscription(
+/// IMAP's SUBSCRIBE and UNSUBSCRIBE: the name is looked up under the
+/// account's lock, so a RENAME or DELETE in another session happens wholly
+/// before or after. A mailbox gets its subscription changed; a name without
+/// one stays or stops being a lost subscription. False only for SUBSCRIBE
+/// of a name that is neither a mailbox nor subscribed already (RFC 9051
+/// 6.3.7 lets the server refuse it); UNSUBSCRIBE of any name succeeds
+/// (6.3.8).
+pub async fn set_subscription(
     conn: &mut Conn,
     account: AccountId,
     name: &str,
+    subscribed: bool,
 ) -> Result<bool> {
     lock_account(conn, account).await?;
-    take_lost_subscription(conn, account, name).await
+    if let Some(mailbox) = mailbox_by_name(conn, account, name).await? {
+        if mailbox.subscribed != subscribed {
+            let change = MailboxChange {
+                subscribed: Some(subscribed),
+                ..MailboxChange::default()
+            };
+            relocate_mailbox(conn, account, mailbox.id, change, Subscriptions::ByName).await?;
+        }
+        return Ok(true);
+    }
+    if subscribed {
+        let lost: Option<i32> = sqlx::query_scalar(
+            "SELECT 1 FROM lost_subscription WHERE account_id = $1 AND name = $2",
+        )
+        .bind(account.to_string())
+        .bind(name)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(map_err)?;
+        return Ok(lost.is_some());
+    }
+    take_lost_subscription(conn, account, name).await?;
+    Ok(true)
 }
 
-/// Keeps `name` subscribed now that it has no mailbox.
+/// Keeps `name` subscribed now that it has no mailbox, up to
+/// [`rp_store::MAX_LOST_SUBSCRIPTIONS`] names per account: past that, a
+/// name is not kept, so a client cannot grow the table without end.
 async fn keep_lost_subscription(conn: &mut Conn, account: AccountId, name: &str) -> Result<()> {
     sqlx::query(
-        "INSERT INTO lost_subscription (account_id, name) VALUES ($1, $2) \
+        "INSERT INTO lost_subscription (account_id, name) \
+         SELECT $1, $2 \
+         WHERE (SELECT count(*) FROM lost_subscription WHERE account_id = $1) < $3 \
          ON CONFLICT DO NOTHING",
     )
     .bind(account.to_string())
     .bind(name)
+    .bind(rp_store::MAX_LOST_SUBSCRIPTIONS as i64)
     .execute(&mut *conn)
     .await
     .map_err(map_err)?;
     Ok(())
+}
+
+/// What IMAP's LIST and LSUB read. Run inside one snapshot (see
+/// `PostgresStore::mailbox_listing`).
+pub async fn mailbox_listing(
+    conn: &mut Conn,
+    account: AccountId,
+    with_recent: bool,
+) -> Result<rp_store::MailboxListing> {
+    let mailboxes = mailboxes(conn, account).await?;
+    let lost_subscriptions = lost_subscriptions(conn, account).await?;
+    let mut recent = std::collections::HashMap::new();
+    if with_recent {
+        // One statement for every mailbox, instead of one per mailbox.
+        let rows = sqlx::query(
+            "SELECT b.id, \
+               (SELECT count(*) FROM mailbox_message m \
+                 WHERE m.account_id = b.account_id AND m.mailbox_id = b.id \
+                   AND m.uid >= b.recent_uid) AS recent \
+             FROM mailbox b WHERE b.account_id = $1",
+        )
+        .bind(account.to_string())
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(map_err)?;
+        for row in rows {
+            let id: i64 = row.try_get("id").map_err(map_err)?;
+            let count: i64 = row.try_get("recent").map_err(map_err)?;
+            recent.insert(id, count as u32);
+        }
+    }
+    Ok(rp_store::MailboxListing {
+        mailboxes,
+        lost_subscriptions,
+        recent,
+    })
 }
 
 /// JMAP's update, and IMAP's SUBSCRIBE: see [`Subscriptions::ByMailbox`].
@@ -2882,6 +2958,23 @@ async fn relocate_mailbox(
         .ok_or(StoreError::NotFound("mailbox"))
 }
 
+/// IMAP's DELETE: the name is looked up under the account's lock, so a
+/// RENAME in another session cannot make it delete the renamed mailbox,
+/// and the name of a subscribed mailbox stays subscribed. Returns the id
+/// of the mailbox deleted.
+pub async fn destroy_mailbox_path(
+    conn: &mut Conn,
+    account: AccountId,
+    name: &str,
+) -> Result<MailboxId> {
+    lock_account(conn, account).await?;
+    let mailbox = mailbox_by_name(conn, account, name)
+        .await?
+        .ok_or(refused(Refusal::NoMailbox))?;
+    destroy_mailbox(conn, account, mailbox.id, true, true).await?;
+    Ok(mailbox.id)
+}
+
 /// With `keep_subscription` (IMAP's DELETE), a subscribed mailbox leaves
 /// its name subscribed; JMAP's destroy does not (see [`Subscriptions`]).
 pub async fn destroy_mailbox(
@@ -2932,7 +3025,7 @@ pub async fn destroy_mailbox(
         let seq = next_seq(conn, account).await?;
         release_email(conn, account, email, seq).await?;
     }
-    // The name stays subscribed without its mailbox (see migration 0016).
+    // The name stays subscribed without its mailbox (see migration 0017).
     if keep_subscription && current.subscribed {
         keep_lost_subscription(conn, account, &current.name).await?;
     }

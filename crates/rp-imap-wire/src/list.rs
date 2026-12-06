@@ -14,6 +14,11 @@
 
 use crate::{Command, ListOptions, StatusItem};
 
+/// Most patterns one LIST may carry. RFC 5258 sets no limit, but each one
+/// is kept and matched against every name, and the command is read before
+/// the session knows who the client is.
+pub const MAX_PATTERNS: usize = 64;
+
 /// Reads a whole extended LIST command: tag, name, arguments and the
 /// final CRLF, with any literal inline. `None` if it is not a valid
 /// extended LIST, including an option this server does not know, which
@@ -46,6 +51,9 @@ pub(crate) fn parse(message: &[u8]) -> Option<Command> {
         input.expect(b'(')?;
         let mut patterns = vec![pattern(input.list_mailbox()?)?];
         while input.peek()? == b' ' {
+            if patterns.len() == MAX_PATTERNS {
+                return None;
+            }
             input.sp()?;
             patterns.push(pattern(input.list_mailbox()?)?);
         }
@@ -300,5 +308,15 @@ mod tests {
         assert!(parse(b"a LIST () \"\" \"*\"\r\n").is_some());
         assert!(parse(b"a LIST \"\" (\"*\")\r\n").is_some());
         assert!(parse(b"a LIST \"\" \"*\" RETURN ()\r\n").is_some());
+    }
+
+    #[test]
+    fn patterns_are_limited() {
+        let list = |n: usize| {
+            let patterns = vec!["x"; n].join(" ");
+            parse(format!("a LIST \"\" ({patterns})\r\n").as_bytes())
+        };
+        assert!(list(super::MAX_PATTERNS).is_some());
+        assert_eq!(list(super::MAX_PATTERNS + 1), None);
     }
 }

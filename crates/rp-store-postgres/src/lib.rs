@@ -489,40 +489,40 @@ impl Store for PostgresStore {
         ))
     }
 
-    async fn destroy_mailbox_keeping_subscription(
-        &self,
-        account: AccountId,
-        mailbox: MailboxId,
-    ) -> Result<()> {
-        write!(self, |c| ops::destroy_mailbox(
-            c, account, mailbox, true, true
-        ))
+    async fn destroy_mailbox_path(&self, account: AccountId, name: String) -> Result<MailboxId> {
+        write!(self, |c| ops::destroy_mailbox_path(c, account, &name))
     }
 
-    async fn mailboxes_and_lost_subscriptions(
+    async fn mailbox_listing(
         &self,
         account: AccountId,
-    ) -> Result<(Vec<Mailbox>, Vec<String>)> {
-        // One snapshot for both reads: a mailbox deleted or made in
+        with_recent: bool,
+    ) -> Result<rp_store::MailboxListing> {
+        // One snapshot for every read: a mailbox deleted or made in
         // between would otherwise show up twice, or not at all.
         let mut tx = self.pool.begin().await.map_err(map_err)?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             .execute(&mut *tx)
             .await
             .map_err(map_err)?;
-        let mailboxes = ops::mailboxes(&mut tx, account).await?;
-        let lost = ops::lost_subscriptions(&mut tx, account).await?;
+        let listing = ops::mailbox_listing(&mut tx, account, with_recent).await?;
         tx.commit().await.map_err(map_err)?;
-        Ok((mailboxes, lost))
+        Ok(listing)
     }
 
     async fn lost_subscriptions(&self, account: AccountId) -> Result<Vec<String>> {
         read!(self, |c| ops::lost_subscriptions(c, account))
     }
 
-    async fn forget_lost_subscription(&self, account: AccountId, name: &str) -> Result<bool> {
-        let name = name.to_owned();
-        write!(self, |c| ops::forget_lost_subscription(c, account, &name))
+    async fn set_subscription(
+        &self,
+        account: AccountId,
+        name: String,
+        subscribed: bool,
+    ) -> Result<bool> {
+        write!(self, |c| ops::set_subscription(
+            c, account, &name, subscribed
+        ))
     }
 
     async fn changes_since(

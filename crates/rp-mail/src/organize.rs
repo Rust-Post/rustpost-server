@@ -9,7 +9,7 @@
 
 use crate::{DELIMITER, EmailChange, FlagUpdate, Mail, MailError, MailboxChange, Refusal, Result};
 use rp_core::{AccountId, EmailId, MailboxId, Seq, Uid};
-use rp_store::{ConditionalFlags, Mailbox, MessageRow, NewMailbox, StoreError};
+use rp_store::{ConditionalFlags, Mailbox, MailboxListing, MessageRow, NewMailbox, StoreError};
 
 /// Longest name of one folder, in characters; announced to JMAP clients.
 pub const MAX_MAILBOX_NAME: usize = 255;
@@ -55,29 +55,32 @@ fn canonical(path: &str) -> String {
 }
 
 impl Mail {
-    /// The mailboxes and the subscribed names without one, read at one
-    /// moment (see `Store::lost_subscriptions`).
-    pub async fn mailboxes_and_lost_subscriptions(
+    /// IMAP's LIST and LSUB: the mailboxes, the subscribed names without
+    /// one (see `Store::lost_subscriptions`) and, with `with_recent`, the
+    /// recent counts, read at one moment.
+    pub async fn mailbox_listing(
         &self,
         account: AccountId,
-    ) -> Result<(Vec<Mailbox>, Vec<String>)> {
-        Ok(self.store.mailboxes_and_lost_subscriptions(account).await?)
+        with_recent: bool,
+    ) -> Result<MailboxListing> {
+        Ok(self.store.mailbox_listing(account, with_recent).await?)
     }
 
-    /// Whether a name without a mailbox is still subscribed.
-    pub async fn is_lost_subscription(&self, account: AccountId, path: &str) -> Result<bool> {
-        let name = canonical(path);
-        let lost = self.store.lost_subscriptions(account).await?;
-        Ok(lost.contains(&name))
-    }
-
-    /// Unsubscribes a name that has no mailbox; false if it was not
-    /// subscribed.
-    pub async fn forget_lost_subscription(&self, account: AccountId, path: &str) -> Result<bool> {
-        Ok(self
+    /// IMAP's SUBSCRIBE and UNSUBSCRIBE (see `Store::set_subscription`):
+    /// false only for SUBSCRIBE of a name that is neither a mailbox nor
+    /// subscribed already.
+    pub async fn set_subscription(
+        &self,
+        account: AccountId,
+        path: &str,
+        subscribed: bool,
+    ) -> Result<bool> {
+        let done = self
             .store
-            .forget_lost_subscription(account, &canonical(path))
-            .await?)
+            .set_subscription(account, canonical(path), subscribed)
+            .await?;
+        self.changed(account);
+        Ok(done)
     }
 
     /// Looks a mailbox up by its IMAP path.
@@ -316,19 +319,17 @@ impl Mail {
         Ok(created)
     }
 
-    /// IMAP DELETE: emails only in this mailbox are destroyed and the
-    /// others just leave it; a subscribed mailbox leaves its name
-    /// subscribed (RFC 9051 6.3.7).
-    pub async fn delete_mailbox_keeping_subscription(
-        &self,
-        account: AccountId,
-        mailbox: MailboxId,
-    ) -> Result<()> {
-        self.store
-            .destroy_mailbox_keeping_subscription(account, mailbox)
+    /// IMAP DELETE of the folder at `path`, looked up under the account's
+    /// lock: emails only in it are destroyed and the others just leave it;
+    /// a subscribed folder leaves its name subscribed (RFC 9051 6.3.7).
+    /// Returns the id of the folder deleted.
+    pub async fn delete_mailbox_path(&self, account: AccountId, path: &str) -> Result<MailboxId> {
+        let deleted = self
+            .store
+            .destroy_mailbox_path(account, canonical(path))
             .await?;
         self.changed(account);
-        Ok(())
+        Ok(deleted)
     }
 
     /// With `remove_emails`, emails only in this mailbox are destroyed and

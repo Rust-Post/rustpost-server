@@ -82,6 +82,22 @@ pub const DELIMITER: char = '/';
 /// lets the server choose a limit).
 pub const MAX_KEYWORDS: usize = 30;
 
+/// Subscribed names without a mailbox kept per account (see
+/// [`Store::lost_subscriptions`]); past this, DELETE and RENAME no longer
+/// keep the old names subscribed.
+pub const MAX_LOST_SUBSCRIPTIONS: usize = 1000;
+
+/// What IMAP's LIST and LSUB read, at one moment.
+#[derive(Clone, Debug, Default)]
+pub struct MailboxListing {
+    pub mailboxes: Vec<Mailbox>,
+    /// Subscribed names without a mailbox (see [`Store::lost_subscriptions`]).
+    pub lost_subscriptions: Vec<String>,
+    /// Each mailbox's number of recent messages (IMAP's `\Recent`), when
+    /// asked for.
+    pub recent: std::collections::HashMap<MailboxId, u32>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Account {
     pub id: AccountId,
@@ -805,29 +821,36 @@ pub trait Store: Send + Sync + 'static {
         mailbox: MailboxId,
         remove_emails: bool,
     ) -> Result<()>;
-    /// IMAP's DELETE: as [`Store::destroy_mailbox`] with `remove_emails`,
+    /// IMAP's DELETE of the mailbox named `name`, looked up under the
+    /// account's lock: as [`Store::destroy_mailbox`] with `remove_emails`,
     /// but a subscribed mailbox leaves its name subscribed (RFC 9051
-    /// 6.3.7): see [`Store::lost_subscriptions`].
-    async fn destroy_mailbox_keeping_subscription(
-        &self,
-        account: AccountId,
-        mailbox: MailboxId,
-    ) -> Result<()>;
+    /// 6.3.7; see [`Store::lost_subscriptions`]). Returns the id deleted;
+    /// [`Refusal::NoMailbox`] if there is no such mailbox.
+    async fn destroy_mailbox_path(&self, account: AccountId, name: String) -> Result<MailboxId>;
     /// The subscribed names that have no mailbox, sorted. IMAP subscribes
     /// to names (RFC 9051 6.3.7): DELETE and RENAME leave the old names
     /// subscribed. A mailbox made at such a name takes the subscription
     /// (IMAP) or drops it (JMAP), and the name leaves this list: a name is
     /// never both a mailbox and in this list.
     async fn lost_subscriptions(&self, account: AccountId) -> Result<Vec<String>>;
-    /// [`Store::mailboxes`] and [`Store::lost_subscriptions`] read at one
-    /// moment, so no name is in both or in neither.
-    async fn mailboxes_and_lost_subscriptions(
+    /// The mailboxes, the subscribed names without one and, with
+    /// `with_recent`, the recent counts, all read at one moment: no name
+    /// is both a mailbox and lost, and no count is from another moment.
+    async fn mailbox_listing(
         &self,
         account: AccountId,
-    ) -> Result<(Vec<Mailbox>, Vec<String>)>;
-    /// Unsubscribes a name from [`Store::lost_subscriptions`]; false if it
-    /// was not there.
-    async fn forget_lost_subscription(&self, account: AccountId, name: &str) -> Result<bool>;
+        with_recent: bool,
+    ) -> Result<MailboxListing>;
+    /// IMAP's SUBSCRIBE and UNSUBSCRIBE of `name`, looked up under the
+    /// account's lock. False only for SUBSCRIBE of a name that is neither a
+    /// mailbox nor subscribed already; UNSUBSCRIBE of any name succeeds
+    /// (RFC 9051 6.3.7, 6.3.8).
+    async fn set_subscription(
+        &self,
+        account: AccountId,
+        name: String,
+        subscribed: bool,
+    ) -> Result<bool>;
 
     async fn changes_since(
         &self,
