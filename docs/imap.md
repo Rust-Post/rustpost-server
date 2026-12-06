@@ -564,11 +564,11 @@ the BAD such a command got when the decoder could not read it, and nothing
 runs. LARGER and SMALLER past 32 bits do run.
 
 SEARCH is read before the session knows who the client is, so the parser's
-work and memory are bounded: one pass over the command, which the size
-limit of section 8 bounds; nesting (parentheses, `NOT`, `OR`) at most 9
+work and memory are bounded: linear in the command, which the size limit
+of section 8 bounds; nesting (parentheses, `NOT`, `OR`) at most 9
 levels deep, as in imap-codec; at most 1024 keys, 65536 ranges in its
 sequence sets together, and 64 KiB in its strings together (search
-strings, header names and keywords). Past any of them the command gets
+strings, header names, keywords and the charset). Past any of them the command gets
 BAD.
 
 ## 10. Tests

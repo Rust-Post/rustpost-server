@@ -654,6 +654,21 @@ fn limits_what_a_search_may_hold() {
         decoder(&strings(MAX_SEARCH_STRING_BYTES + 1)),
         Some(Event::Bad { .. })
     ));
+    let charset = |n: usize| {
+        format!(
+            "a SEARCH RETURN () CHARSET \"{}\" SUBJECT {}\r\n",
+            "c".repeat(n / 2),
+            "s".repeat(n - n / 2)
+        )
+    };
+    assert!(matches!(
+        decoder(&charset(MAX_SEARCH_STRING_BYTES)),
+        Some(Event::Command(_))
+    ));
+    assert!(matches!(
+        decoder(&charset(MAX_SEARCH_STRING_BYTES + 1)),
+        Some(Event::Bad { .. })
+    ));
     let keyword = format!(
         "a SEARCH $ KEYWORD {}\r\n",
         "k".repeat(MAX_SEARCH_STRING_BYTES + 1)

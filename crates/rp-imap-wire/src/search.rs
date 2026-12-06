@@ -22,8 +22,9 @@
 //! limit.
 //!
 //! The command is read before the session knows who the client is, so the
-//! work and memory it may take are bounded: the parse is one pass over the
-//! message, recursion is as deep as [`MAX_SEARCH_DEPTH`], and what it keeps
+//! work and memory it may take are bounded: the parse is linear in the
+//! message (it reads it once, and the first atom after SEARCH at most three
+//! times), recursion is as deep as [`MAX_SEARCH_DEPTH`], and what it keeps
 //! is bounded by [`MAX_SEARCH_KEYS`], [`MAX_SEARCH_RANGES`] and
 //! [`MAX_SEARCH_STRING_BYTES`]. A SEARCH past any of them is BAD.
 
@@ -45,7 +46,7 @@ pub const MAX_SEARCH_KEYS: usize = 1024;
 pub const MAX_SEARCH_RANGES: usize = 64 * 1024;
 
 /// Most bytes the strings of one SEARCH may hold together (search strings,
-/// header names and keywords). Each one is matched against every message.
+/// header names, keywords and the charset). Each one is matched against every message.
 pub const MAX_SEARCH_STRING_BYTES: usize = 64 * 1024;
 
 /// Reads a whole SEARCH or UID SEARCH: tag, name, arguments and the final
@@ -164,13 +165,16 @@ impl Parser<'_> {
         Some(ret)
     }
 
-    /// `charset = atom / quoted`.
+    /// `charset = atom / quoted`, counted with the strings.
     fn charset(&mut self) -> Option<String> {
-        if self.input.peek()? == b'"' {
+        let charset = if self.input.peek()? == b'"' {
             // Quoted strings are 7-bit, so this cannot fail.
-            return String::from_utf8(self.input.quoted()?).ok();
-        }
-        self.input.atom().map(str::to_owned)
+            String::from_utf8(self.input.quoted()?).ok()?
+        } else {
+            self.input.atom()?.to_owned()
+        };
+        self.string_bytes(charset.len())?;
+        Some(charset)
     }
 
     /// Counts `n` bytes of strings against the limit.
