@@ -165,6 +165,8 @@ impl Cursor<'_> {
                 "UIDVALIDITY" => StatusItem::UidValidity,
                 "UNSEEN" => StatusItem::Unseen,
                 "HIGHESTMODSEQ" => StatusItem::HighestModSeq,
+                "DELETED" => StatusItem::Deleted,
+                "SIZE" => StatusItem::Size,
                 _ => return None,
             };
             if !items.contains(&item) {

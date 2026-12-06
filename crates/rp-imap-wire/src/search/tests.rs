@@ -627,7 +627,8 @@ fn limits_what_a_search_may_hold() {
     let decoder = |input: &str| {
         let mut decoder = Decoder::new(4 * 1024 * 1024);
         decoder.push(input.as_bytes());
-        decoder.next_event()
+        // Past any continuation a synchronizing literal asks for.
+        std::iter::from_fn(|| decoder.next_event()).find(|e| *e != Event::SendContinuation)
     };
     assert!(matches!(
         decoder(&ranges(MAX_SEARCH_RANGES)),
@@ -642,7 +643,7 @@ fn limits_what_a_search_may_hold() {
     let strings = |n: usize| {
         let third = n / 3;
         format!(
-            "a SEARCH $ SUBJECT {} HEADER {{{third}+}}\r\n{} \"{}\"\r\n",
+            "a SEARCH $ SUBJECT {} HEADER {{{third}}}\r\n{} \"{}\"\r\n",
             "s".repeat(third),
             "h".repeat(third),
             "v".repeat(n - 2 * third),

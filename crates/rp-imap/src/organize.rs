@@ -1,9 +1,9 @@
 //! Folder and placement commands: LIST/LSUB, CREATE, DELETE, RENAME,
 //! SUBSCRIBE, and COPY/MOVE with UIDPLUS answers.
 
-use crate::{DELIMITER, Session, Wildcard, status_line};
+use crate::{DELIMITER, Session, Wildcard, counts_wanted, status_line};
 use rp_imap_wire::{ListOptions, NumSet, StatusItem, encode};
-use rp_mail::{Mailbox, MailboxListing};
+use rp_mail::{CountsWanted, Mailbox, MailboxListing};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// UIDPLUS sets for `(source, destination)` pairs, in the same order.
@@ -130,6 +130,15 @@ impl<'a> Names<'a> {
     }
 }
 
+/// Whether a name meets an extended LIST's selection options. A name that
+/// does not exist is listed only for a subscription (RFC 5258 section 3):
+/// SPECIAL-USE and no option never select it.
+fn meets_selection(options: &ListOptions, exists: bool, subscribed: bool, special: &str) -> bool {
+    (exists || options.subscribed)
+        && (!options.subscribed || subscribed)
+        && (!options.special_use || !special.trim().is_empty())
+}
+
 /// The names above `name`: "a" and "a/b" for "a/b/c".
 fn ancestors(name: &str) -> impl Iterator<Item = &str> {
     name.match_indices(DELIMITER)
@@ -167,7 +176,9 @@ impl Session {
             lost_subscriptions: lost,
             ..
         } = if lsub {
-            self.mail.mailbox_listing(account.id, false).await?
+            self.mail
+                .mailbox_listing(account.id, CountsWanted::default(), &|_| false)
+                .await?
         } else {
             MailboxListing {
                 mailboxes: self.mail.mailboxes(account.id).await?,
@@ -257,28 +268,43 @@ impl Session {
             })
             .collect();
         let status = options.return_status.as_deref();
-        let with_recent = status.is_some_and(|items| items.contains(&StatusItem::Recent));
+        let wanted = status.map(counts_wanted).unwrap_or_default();
         if status.is_some_and(|items| items.contains(&StatusItem::HighestModSeq)) {
             self.enable_condstore().await?;
         }
-        // Mailboxes, lost subscriptions and recent counts from one snapshot,
-        // so the STATUS lines need no further reads.
-        let listing = self.mail.mailbox_listing(account.id, with_recent).await?;
+        // Mailboxes, lost subscriptions and counts from one snapshot, so
+        // the STATUS lines need no further reads. Only the mailboxes that
+        // get a STATUS line are counted: a pattern that matches little
+        // costs little, however large the account.
+        let with_status = |mailbox: &Mailbox| {
+            patterns.iter().any(|p| p.matches(mailbox.name.as_bytes()))
+                && meets_selection(
+                    &options,
+                    true,
+                    mailbox.subscribed,
+                    special_use(mailbox.role.as_deref()),
+                )
+        };
+        let listing = self
+            .mail
+            .mailbox_listing(account.id, wanted, &with_status)
+            .await?;
         let names = Names::new(&listing.mailboxes, &listing.lost_subscriptions);
         let matched: Vec<bool> = names
             .all
             .iter()
             .map(|name| patterns.iter().any(|p| p.matches(name.name.as_bytes())))
             .collect();
-        // A name that does not exist is listed only for a subscription
-        // (RFC 5258 section 3): SPECIAL-USE and no option never select it.
         let selected: Vec<bool> = names
             .all
             .iter()
             .map(|name| {
-                (name.mailbox.is_some() || options.subscribed)
-                    && (!options.subscribed || name.subscribed)
-                    && (!options.special_use || !name.special_use().is_empty())
+                meets_selection(
+                    &options,
+                    name.mailbox.is_some(),
+                    name.subscribed,
+                    name.special_use(),
+                )
             })
             .collect();
         // For RECURSIVEMATCH: names with a selected descendant, and with
@@ -337,8 +363,8 @@ impl Session {
             // RFC 5819: a STATUS after each listed mailbox that meets the
             // selection.
             if let (Some(items), Some(mailbox), true) = (status, name.mailbox, meets) {
-                let recent = listing.recent.get(&mailbox.id).copied().unwrap_or(0);
-                self.send(&status_line(&mailbox.name, mailbox, recent, items))
+                let counts = listing.counts.get(&mailbox.id).copied().unwrap_or_default();
+                self.send(&status_line(&mailbox.name, mailbox, &counts, items))
                     .await?;
             }
         }

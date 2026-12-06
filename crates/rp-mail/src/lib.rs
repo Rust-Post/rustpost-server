@@ -41,8 +41,8 @@ use thiserror::Error;
 
 pub use rp_mime::{BodyNode, Envelope, MessageMeta, filter_headers, header_block};
 pub use rp_store::{
-    Account, ConditionalFlags, EmailRecord, FlagChange, FlagOp, InMailbox, Mailbox, MailboxListing,
-    MessageRow,
+    Account, ConditionalFlags, CountsWanted, EmailRecord, FlagChange, FlagOp, InMailbox, Mailbox,
+    MailboxCounts, MailboxListing, MessageRow,
 };
 pub use rp_store::{
     DELIMITER, EmailChange, FlagUpdate, KeywordSet, MAX_KEYWORDS, MailboxChange, Refusal,

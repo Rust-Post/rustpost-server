@@ -98,6 +98,10 @@ pub enum StatusItem {
     UidValidity,
     Unseen,
     HighestModSeq,
+    /// Messages with `\Deleted` (RFC 9051 6.3.11).
+    Deleted,
+    /// The mailbox's size in octets (RFC 8438, RFC 9051 6.3.11).
+    Size,
 }
 
 /// The options of an extended LIST (RFC 5258), with the SPECIAL-USE
@@ -338,7 +342,7 @@ pub struct QResync {
     pub known_uids: Option<NumSet>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tagged {
     pub tag: String,
     pub command: Command,

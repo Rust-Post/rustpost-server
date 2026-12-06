@@ -9,7 +9,10 @@
 
 use crate::{DELIMITER, EmailChange, FlagUpdate, Mail, MailError, MailboxChange, Refusal, Result};
 use rp_core::{AccountId, EmailId, MailboxId, Seq, Uid};
-use rp_store::{ConditionalFlags, Mailbox, MailboxListing, MessageRow, NewMailbox, StoreError};
+use rp_store::{
+    ConditionalFlags, CountsWanted, Mailbox, MailboxCounts, MailboxListing, MessageRow, NewMailbox,
+    StoreError,
+};
 use unicode_normalization::char::is_public_assigned;
 use unicode_normalization::is_nfc;
 
@@ -104,14 +107,15 @@ fn canonical(path: &str) -> String {
 
 impl Mail {
     /// IMAP's LIST and LSUB: the mailboxes, the subscribed names without
-    /// one (see `Store::lost_subscriptions`) and, with `with_recent`, the
-    /// recent counts, read at one moment.
+    /// one (see `Store::lost_subscriptions`) and the counts in `wanted` of
+    /// the mailboxes `counted` picks, read at one moment.
     pub async fn mailbox_listing(
         &self,
         account: AccountId,
-        with_recent: bool,
+        wanted: CountsWanted,
+        counted: &(dyn Fn(&Mailbox) -> bool + Sync),
     ) -> Result<MailboxListing> {
-        Ok(self.store.mailbox_listing(account, with_recent).await?)
+        Ok(self.store.mailbox_listing(account, wanted, counted).await?)
     }
 
     /// IMAP's SUBSCRIBE and UNSUBSCRIBE (see `Store::set_subscription`):
@@ -214,14 +218,14 @@ impl Mail {
         Ok(self.store.recent_from(account, mailbox).await?)
     }
 
-    /// The mailbox and how many of its messages are still recent, as one
-    /// state.
-    pub async fn mailbox_recent(
+    /// The mailbox and the counts in `wanted`, as one state.
+    pub async fn mailbox_counts(
         &self,
         account: AccountId,
         mailbox: MailboxId,
-    ) -> Result<(Mailbox, u32)> {
-        Ok(self.store.mailbox_recent(account, mailbox).await?)
+        wanted: CountsWanted,
+    ) -> Result<(Mailbox, MailboxCounts)> {
+        Ok(self.store.mailbox_counts(account, mailbox, wanted).await?)
     }
 
     /// Returns `(source uid, new uid)` pairs, for COPYUID.

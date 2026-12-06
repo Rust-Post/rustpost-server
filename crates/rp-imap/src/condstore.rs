@@ -169,8 +169,9 @@ impl Session {
         Ok(format!("[HIGHESTMODSEQ {highest}] "))
     }
 
-    /// ENABLE (RFC 5161). Only CONDSTORE and QRESYNC are known; others are
-    /// ignored, as the RFC asks. ENABLED lists what this command turned on.
+    /// ENABLE (RFC 5161). CONDSTORE, QRESYNC and, when announced,
+    /// IMAP4rev2 are known; others are ignored, as the RFC asks. ENABLED
+    /// lists what this command turned on.
     pub(crate) async fn enable(
         &mut self,
         tag: String,
@@ -187,6 +188,13 @@ impl Session {
                     self.qresync = true;
                     self.enable_condstore().await?;
                     enabled.push(capability);
+                }
+                // The decoder upper-cases the name; ENABLED names it as
+                // RFC 9051 does. Nothing answers differently yet: later
+                // changes read `rev2`.
+                "IMAP4REV2" if self.config.imap4rev2 && !self.rev2 => {
+                    self.rev2 = true;
+                    enabled.push("IMAP4rev2".to_owned());
                 }
                 _ => {}
             }
