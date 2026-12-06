@@ -1026,10 +1026,13 @@ impl Session {
         selected.recent.extend(newly_recent);
         let (total, recent) = (selected.rows.len(), selected.recent.len());
         let session = &*self;
+        // These FETCHes are unsolicited, so they carry the UID (RFC 9051
+        // 7.5.2). RFC 3501's grammar allows it in any FETCH, so rev1
+        // clients get it too.
         lines.extend(
             changed
                 .iter()
-                .map(|(i, row)| session.flag_fetch(*i, row, true, false)),
+                .map(|(i, row)| session.flag_fetch(*i, row, true, true)),
         );
         if total != known {
             lines.push(format!("* {total} EXISTS"));

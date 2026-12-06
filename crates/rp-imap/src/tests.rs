@@ -528,6 +528,15 @@ async fn new_mail_and_other_sessions_show_up_on_noop() {
     assert!(reply.contains("* 1 EXPUNGE"), "{reply}");
     let reply = first.run("UID SEARCH ALL").await;
     assert!(reply.contains("* SEARCH 2\r\n"), "{reply}");
+
+    // A flag change carries the message's UID, here not its number
+    // (RFC 9051 7.5.2).
+    second.run("STORE 1 +FLAGS (\\Flagged)").await;
+    let reply = first.run("NOOP").await;
+    assert!(
+        reply.contains("* 1 FETCH (UID 2 FLAGS (\\Flagged \\Recent))\r\n"),
+        "{reply}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -865,7 +874,7 @@ async fn keywords_show_in_flags_store_and_search() {
     let reply = watcher.run("NOOP").await;
     assert!(reply.contains("* FLAGS ("), "{reply}");
     assert!(
-        reply.contains("* 1 FETCH (FLAGS ($forwarded work))"),
+        reply.contains("* 1 FETCH (UID 1 FLAGS ($forwarded work))"),
         "{reply}"
     );
 
@@ -898,23 +907,39 @@ async fn idle_pushes_changes_from_other_sessions() {
 
     deliver(&server, 1).await;
     idler.expect("* 2 EXISTS", soon).await;
+    // A pushed FETCH carries the UID (RFC 9051 6.3.13).
     other.run("STORE 1 +FLAGS (\\Flagged)").await;
     idler
-        .expect("* 1 FETCH (FLAGS (\\Flagged \\Recent))", soon)
+        .expect("* 1 FETCH (UID 1 FLAGS (\\Flagged \\Recent))", soon)
         .await;
     other.run("MOVE 1 Trash").await;
     idler.expect("* 1 EXPUNGE", soon).await;
+    // UID 2 is now message 1.
+    other.run("STORE 1 +FLAGS (\\Seen)").await;
+    idler
+        .expect("* 1 FETCH (UID 2 FLAGS (\\Seen \\Recent))", soon)
+        .await;
 
     idler.send_line("DONE").await;
     idler.expect("i1 OK IDLE completed", soon).await;
     let reply = idler.run("UID SEARCH ALL").await;
     assert!(reply.contains("* SEARCH 2\r\n"), "{reply}");
 
-    // Anything but DONE ends the IDLE as a client error.
+    // A change made before the IDLE is found by its first look.
+    other.run("STORE 1 -FLAGS (\\Seen)").await;
     idler.send_line("i2 IDLE").await;
+    let pushed = idler
+        .expect("* 1 FETCH (UID 2 FLAGS (\\Recent))", soon)
+        .await;
+    assert!(pushed.starts_with("+ idling\r\n"), "{pushed}");
+    idler.send_line("DONE").await;
+    idler.expect("i2 OK IDLE completed", soon).await;
+
+    // Anything but DONE ends the IDLE as a client error.
+    idler.send_line("i3 IDLE").await;
     idler.expect("+ idling", soon).await;
-    idler.send_line("i3 NOOP").await;
-    idler.expect("i2 BAD", soon).await;
+    idler.send_line("i4 NOOP").await;
+    idler.expect("i3 BAD", soon).await;
     let reply = idler.run("NOOP").await;
     assert!(reply.contains("OK"), "{reply}");
 }
@@ -942,6 +967,23 @@ async fn idle_polls_when_no_notice_comes() {
         .await
         .unwrap();
     idler.expect("* 1 EXISTS", Duration::from_secs(2)).await;
+    // A flag change too, with the UID as every pushed FETCH has.
+    let flagged = FlagUpdate {
+        op: FlagOp::Add,
+        sys_flags: flags::FLAGGED,
+        deleted: false,
+        keywords: Vec::new(),
+    };
+    detached
+        .update_flags(server.account.id, inbox(&server).await, vec![1], flagged)
+        .await
+        .unwrap();
+    idler
+        .expect(
+            "* 1 FETCH (UID 1 FLAGS (\\Flagged \\Recent))",
+            Duration::from_secs(2),
+        )
+        .await;
     idler.send_line("DONE").await;
     idler.expect("i OK", Duration::from_secs(1)).await;
 }
@@ -1232,6 +1274,17 @@ async fn condstore_reports_mod_sequences() {
 
     let reply = client.run("STATUS INBOX (HIGHESTMODSEQ MESSAGES)").await;
     assert!(number_after(&reply, "HIGHESTMODSEQ ") >= after, "{reply}");
+
+    // Another session's change carries both UID and MODSEQ under
+    // CONDSTORE alone (RFC 7162 3.2.4).
+    let mut other = Client::login(server.addr).await;
+    other.run("SELECT INBOX").await;
+    other.run("STORE 1 +FLAGS (\\Answered)").await;
+    let reply = client.run("NOOP").await;
+    assert!(
+        reply.contains("* 1 FETCH (UID 1 FLAGS (\\Answered \\Recent) MODSEQ ("),
+        "{reply}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1257,6 +1310,12 @@ async fn conditional_store_refuses_messages_changed_since() {
     assert!(reply.contains("OK [MODIFIED 1]"), "{reply}");
     assert!(
         reply.contains("* 2 FETCH (FLAGS (\\Flagged \\Recent) MODSEQ ("),
+        "{reply}"
+    );
+    // The message that failed the test is sent as the other session left
+    // it (RFC 7162 3.1.3 recommends it). Unsolicited, so with its UID.
+    assert!(
+        reply.contains("* 1 FETCH (UID 1 FLAGS (\\Answered \\Recent) MODSEQ ("),
         "{reply}"
     );
     let rows = server
@@ -1375,6 +1434,76 @@ async fn other_sessions_changes_carry_uid_and_modseq_under_qresync() {
     let reply = client.run("NOOP").await;
     assert!(
         reply.contains("* 1 FETCH (UID 1 FLAGS (\\Seen \\Recent) MODSEQ ("),
+        "{reply}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_unsolicited_fetch_carries_the_uid() {
+    let server = start(true).await;
+    deliver_n(&server, 5).await;
+    let mut client = Client::login(server.addr).await;
+    client.run("SELECT INBOX").await;
+    let mut other = Client::login(server.addr).await;
+    other.run("SELECT INBOX").await;
+    // With UID 1 gone, the message watched, UID 2, is number 1, so a
+    // sequence number cannot pass for its UID.
+    other.run("UID STORE 1 +FLAGS (\\Deleted)").await;
+    other.run("UID EXPUNGE 1").await;
+    assert!(client.run("NOOP").await.contains("* 1 EXPUNGE"));
+
+    // Before each command another session changes UID 2, and the command
+    // reports that with the UID (RFC 9051 7.5.2). The reply also holds
+    // `also`: the command's own FETCH, which has a UID only in the UID
+    // forms, or the EXPUNGE of a move, which leaves number 1 alone.
+    let cases = [
+        ("NOOP", None),
+        ("CHECK", None),
+        ("FETCH 2 FLAGS", Some("* 2 FETCH (FLAGS (\\Recent))")),
+        (
+            "UID FETCH 3 FLAGS",
+            Some("* 2 FETCH (UID 3 FLAGS (\\Recent))"),
+        ),
+        (
+            "STORE 2 +FLAGS (\\Seen)",
+            Some("* 2 FETCH (FLAGS (\\Seen \\Recent))"),
+        ),
+        (
+            "UID STORE 3 -FLAGS (\\Seen)",
+            Some("* 2 FETCH (UID 3 FLAGS (\\Recent))"),
+        ),
+        ("EXPUNGE", None),
+        ("UID EXPUNGE 1:*", None),
+        ("COPY 2 Archive", None),
+        ("UID COPY 4 Archive", None),
+        ("MOVE 4 Trash", Some("* 4 EXPUNGE")),
+        ("UID MOVE 4 Trash", Some("* 3 EXPUNGE")),
+    ];
+    for (step, (command, also)) in cases.into_iter().enumerate() {
+        other.run(&format!("UID STORE 2 FLAGS (step{step})")).await;
+        let reply = client.run(command).await;
+        let pushed = format!("* 1 FETCH (UID 2 FLAGS (\\Recent step{step}))\r\n");
+        assert!(reply.contains(&pushed), "{command}: {reply}");
+        if let Some(also) = also {
+            assert!(reply.contains(&format!("{also}\r\n")), "{command}: {reply}");
+        }
+    }
+    other.run("UID STORE 2 FLAGS (append)").await;
+    let reply = client
+        .run_literal("APPEND Drafts", "Subject: x\r\n\r\ny")
+        .await;
+    assert!(
+        reply.contains("* 1 FETCH (UID 2 FLAGS (\\Recent append))\r\n"),
+        "{reply}"
+    );
+
+    // RENAME INBOX reports on the selected mailbox, whichever it is.
+    client.run("SELECT Archive").await;
+    other.run("SELECT Archive").await;
+    other.run("UID STORE 1 FLAGS (rename)").await;
+    let reply = client.run("RENAME INBOX Old").await;
+    assert!(
+        reply.contains("* 1 FETCH (UID 1 FLAGS (\\Recent rename))\r\n"),
         "{reply}"
     );
 }

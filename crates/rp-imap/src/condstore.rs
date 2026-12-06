@@ -10,8 +10,8 @@
 //! implies CONDSTORE. Once on, they change what this session sends:
 //! CONDSTORE adds MODSEQ to FETCH responses that carry flags and
 //! HIGHESTMODSEQ to the tagged OK of commands that expunge; QRESYNC adds UID
-//! to unsolicited FETCH responses and reports removals as VANISHED instead
-//! of EXPUNGE.
+//! to the FETCH responses of STORE (unsolicited ones carry it in every
+//! session) and reports removals as VANISHED instead of EXPUNGE.
 
 use crate::{Session, row_flags};
 use rp_core::{Seq, Uid};
@@ -195,7 +195,9 @@ impl Session {
 
     /// A FETCH response telling the client of a message's new flags, or
     /// with `flags` false of its new mod-sequence only (STORE .SILENT under
-    /// CONDSTORE, RFC 7162 3.1.3).
+    /// CONDSTORE, RFC 7162 3.1.3). It carries the UID with `uid`, which
+    /// unsolicited responses and answers to UID commands need (RFC 9051
+    /// 7.5.2, 6.4.9), and always under QRESYNC (RFC 7162 3.2.4).
     pub(crate) fn flag_fetch(
         &self,
         index: usize,
