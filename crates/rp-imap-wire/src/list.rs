@@ -19,6 +19,12 @@ use crate::{Command, ListOptions, StatusItem};
 /// the session knows who the client is.
 pub const MAX_PATTERNS: usize = 64;
 
+/// Most bytes the patterns of one LIST may hold together, each counted with
+/// the reference it is joined to: the session compiles every pattern into
+/// masks whose size grows with it, so the total is bounded before any is
+/// compiled.
+pub const MAX_PATTERN_BYTES: usize = 16 * 1024;
+
 /// Reads a whole extended LIST command: tag, name, arguments and the
 /// final CRLF, with any literal inline. `None` if it is not a valid
 /// extended LIST, including an option this server does not know, which
@@ -74,6 +80,10 @@ pub(crate) fn parse(message: &[u8]) -> Option<Command> {
     input.expect(b'\r')?;
     input.expect(b'\n')?;
     if input.at != message.len() || extended.is_none() {
+        return None;
+    }
+    let compiled: usize = patterns.iter().map(|p| reference.len() + p.len()).sum();
+    if compiled > MAX_PATTERN_BYTES {
         return None;
     }
     Some(Command::List {
@@ -318,5 +328,10 @@ mod tests {
         };
         assert!(list(super::MAX_PATTERNS).is_some());
         assert_eq!(list(super::MAX_PATTERNS + 1), None);
+        // Bytes, counted with the reference each pattern is joined to.
+        let long = "x".repeat(super::MAX_PATTERN_BYTES / 2 - 1);
+        let line = |reference: &str| format!("a LIST {reference} ({long} {long})\r\n");
+        assert!(parse(line("\"\"").as_bytes()).is_some());
+        assert_eq!(parse(line("ab").as_bytes()), None);
     }
 }
