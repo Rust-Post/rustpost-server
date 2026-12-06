@@ -830,6 +830,22 @@ async fn a_literal_the_command_has_no_room_for_is_refused_before_it_is_sent() {
     assert_eq!(inbox.unwrap().unwrap().total, 1);
 }
 
+/// A synchronizing literal refused on a line without a tag gets an
+/// untagged BAD and no continuation. The client sends none of the literal
+/// after that, so its next line is its next command, not octets to pass
+/// over.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_literal_refused_on_a_line_without_a_tag_leaves_the_session_usable() {
+    let server = start_with(true, |config| config.max_message_size = 256).await;
+    let mut client = Client::login(server.addr).await;
+    client.send_line("{300}").await;
+    let reply = client.expect("BAD", Duration::from_secs(5)).await;
+    assert_eq!(reply, "* BAD invalid command\r\n", "no continuation");
+    client.send_line("b NOOP").await;
+    let reply = client.expect("b ", Duration::from_secs(5)).await;
+    assert!(reply.starts_with("b OK"), "{reply}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn folders_nest_rename_and_delete() {
     let server = start(true).await;

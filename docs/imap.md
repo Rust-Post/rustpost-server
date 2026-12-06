@@ -190,9 +190,10 @@ of several that fit one by one but not together.
 - A synchronizing literal (`{n}`) gets `BAD` and no continuation, which
   stops the command there (RFC 9051 2.2.1). The client sends a literal's
   octets only after a continuation, so none arrive, and its next command
-  works. In a SASL response or while idling, where no literal belongs, the
-  exchange ends instead, under the command's own tag: `BAD authentication
-  cancelled` or `BAD expected DONE`.
+  works. A line without a tag gets `* BAD`, and the line after it is read
+  as the client's next command all the same. In a SASL response or while
+  idling, where no literal belongs, the exchange ends instead, under the
+  command's own tag: `BAD authentication cancelled` or `BAD expected DONE`.
 - A non-synchronizing literal (`{n+}`) ends the connection with `* BYE
   [TOOBIG] message too large`: the second choice of RFC 7888 4, with the
   code RFC 7888 5 asks for. Its octets come right behind the announcement,
@@ -230,8 +231,8 @@ is accepted anyway, up to the limit.
 - `crates/rp-imap` tests: CONDSTORE, conditional STORE, QRESYNC SELECT and
   FETCH, VANISHED, the expunge rules, a destroyed message, concurrent
   EXPUNGEs, `\Recent` across sessions, `RENAME INBOX`, commands hidden in a
-  literal over the limit, before and after login, and a synchronizing
-  literal refused before it is sent.
+  literal over the limit, before and after login, and synchronizing literals
+  refused before they are sent, on lines with a tag and without.
 - `interop/e2e.py`: the same flows through Python's `imaplib` against the
   binary.
 - `crates/rp-jmap` tests: `Email/changes` and `Mailbox/changes`, paging

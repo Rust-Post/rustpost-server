@@ -153,31 +153,26 @@ impl Decoder {
             return self.close();
         }
         // The client sends a synchronizing literal only after a
-        // continuation, which it is not given: the next line is its next
-        // command. Neither a SASL response nor DONE has a literal, so in
-        // those the exchange ends, as it does on any other wrong line.
-        if self.authenticating || self.idling {
-            self.fragmentizer.skip_message();
-            let event = if self.authenticating {
-                Event::AuthCancelled
-            } else {
-                Event::IdleInvalid
-            };
-            self.authenticating = false;
-            self.idling = false;
-            return event;
-        }
-        match self.fragmentizer.decode_tag() {
-            Some(tag) => {
-                let tag = tag.as_ref().to_owned();
-                self.fragmentizer.skip_message();
-                Event::Bad { tag }
+        // continuation. A BAD in its place stops the command there (RFC
+        // 9051 2.2.1), so the next line is the client's next command, with
+        // a tag or without. Neither a SASL response nor DONE has a literal,
+        // so in those the exchange ends, as it does on any other wrong line.
+        let event = if self.authenticating {
+            Event::AuthCancelled
+        } else if self.idling {
+            Event::IdleInvalid
+        } else {
+            match self.fragmentizer.decode_tag() {
+                Some(tag) => Event::Bad {
+                    tag: tag.as_ref().to_owned(),
+                },
+                None => Event::Malformed,
             }
-            None => {
-                self.fragmentizer.poison_message();
-                Event::Malformed
-            }
-        }
+        };
+        self.authenticating = false;
+        self.idling = false;
+        self.fragmentizer.skip_message();
+        event
     }
 
     /// Gives up on the input: nothing after this point is decoded, so no
@@ -966,13 +961,13 @@ mod tests {
     /// A synchronizing literal the command has no room for is refused
     /// with no continuation, and RFC 9051 2.2.1 has the client send none of
     /// the command after that: the next line is the client's next command,
-    /// whatever was going on.
+    /// whatever was going on, with a tag or without.
     #[test]
     fn sync_literal_without_room_is_refused_and_the_next_command_decodes() {
         let none: Setup = |_| {};
         let bad = || Event::Bad { tag: "a".into() };
         // With the limit of 40, `a APPEND INBOX {17}\r\n` would just fit.
-        let cases: [(&str, Setup, &[u8], Event); 9] = [
+        let cases: [(&str, Setup, &[u8], Event); 11] = [
             ("over the limit", none, b"a APPEND INBOX {50}\r\n", bad()),
             (
                 "of exactly the limit",
@@ -1010,6 +1005,8 @@ mod tests {
                 b"a APPEND INBOX {4294967296}\r\n",
                 bad(),
             ),
+            ("no tag", none, b"{50}\r\n", Event::Malformed),
+            ("no tag, no room", none, b"{33}\r\n", Event::Malformed),
             (
                 "a SASL response",
                 Decoder::expect_auth_data,
