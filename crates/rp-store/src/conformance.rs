@@ -2,11 +2,11 @@
 //! suite, each check on a fresh, empty store.
 
 use crate::{
-    Account, AccountUpdate, EmailChange, FlagChange, FlagOp, FlagUpdate, Grant, KeywordSet,
-    ListQuery, Mailbox, MailboxChange, NewAccount, NewEmail, NewMailbox, Refusal, Store,
-    StoreError,
+    Account, AccountUpdate, CountsWanted, EmailChange, FlagChange, FlagOp, FlagUpdate, Grant,
+    KeywordSet, ListQuery, Mailbox, MailboxChange, MailboxCounts, NewAccount, NewEmail, NewMailbox,
+    Refusal, Store, StoreError,
 };
-use rp_core::{BlobHash, MailboxId, Uid, flags};
+use rp_core::{AccountId, BlobHash, MailboxId, Uid, flags};
 use std::sync::Arc;
 
 async fn fixture(store: &dyn Store) -> (Account, Mailbox) {
@@ -41,6 +41,20 @@ fn email(account: &Account, mailbox: MailboxId, tag: &str) -> NewEmail {
         crypto_inbox: false,
         autocrypt_from: None,
     }
+}
+
+const RECENT: CountsWanted = CountsWanted {
+    recent: true,
+    deleted: false,
+    size: false,
+};
+
+async fn recent_count(store: &dyn Store, account: AccountId, mailbox: MailboxId) -> (Mailbox, u32) {
+    let (mailbox, counts) = store
+        .mailbox_counts(account, mailbox, RECENT)
+        .await
+        .unwrap();
+    (mailbox, counts.recent)
 }
 
 fn seen(op: FlagOp) -> FlagChange {
@@ -95,6 +109,7 @@ where
     deleted_mailboxes_stay_subscribed_by_name(make().await).await;
     lost_subscriptions_are_bounded(make().await).await;
     mailbox_listing_counts_recent_messages(make().await).await;
+    mailbox_counts_follow_deleted_flags_and_sizes(make().await).await;
     keywords_change_like_flags(make().await).await;
     email_mailboxes_follow_the_given_set(make().await).await;
     destroyed_emails_release_their_blobs(make().await).await;
@@ -774,7 +789,7 @@ async fn a_mailbox_made_from_another_takes_its_messages_or_is_not_made(store: Ar
     assert_eq!(inbox_after.total, 0);
     assert_eq!(inbox_after.uidvalidity, inbox.uidvalidity);
     // The messages are recent where they landed, and counted with it.
-    let (seen, recent) = store.mailbox_recent(account.id, old.id).await.unwrap();
+    let (seen, recent) = recent_count(&*store, account.id, old.id).await;
     assert_eq!((seen.total, recent), (2, 2));
 
     let taken = store
@@ -828,10 +843,13 @@ async fn deleted_mailboxes_stay_subscribed_by_name(store: Arc<dyn Store>) {
         .await
         .unwrap();
     assert_eq!(lost(store.clone()).await, ["w/kept"]);
-    let listing = store.mailbox_listing(account.id, false).await.unwrap();
+    let listing = store
+        .mailbox_listing(account.id, CountsWanted::default())
+        .await
+        .unwrap();
     assert_eq!(listing.lost_subscriptions, ["w/kept"]);
     assert!(!listing.mailboxes.iter().any(|m| m.name == "w/kept"));
-    assert!(listing.recent.is_empty());
+    assert!(listing.counts.is_empty());
     // IMAP DELETE names the mailbox; a name that is not there is refused.
     assert_eq!(
         refusal(
@@ -1016,16 +1034,17 @@ async fn mailbox_listing_counts_recent_messages(store: Arc<dyn Store>) {
     for tag in ["one", "two"] {
         store.deliver(email(&account, inbox.id, tag)).await.unwrap();
     }
-    let listing = store.mailbox_listing(account.id, true).await.unwrap();
-    assert_eq!(listing.recent.get(&inbox.id), Some(&2));
-    let (_, recent) = store.mailbox_recent(account.id, inbox.id).await.unwrap();
-    assert_eq!(recent, 2);
+    let listing = store.mailbox_listing(account.id, RECENT).await.unwrap();
+    let recent = |id| listing.counts.get(&id).map(|counts| counts.recent);
+    assert_eq!(recent(inbox.id), Some(2));
+    let (_, alone) = recent_count(&*store, account.id, inbox.id).await;
+    assert_eq!(alone, 2);
     let trash = listing
         .mailboxes
         .iter()
         .find(|m| m.name == "Trash")
         .unwrap();
-    assert_eq!(listing.recent.get(&trash.id), Some(&0));
+    assert_eq!(recent(trash.id), Some(0));
 }
 
 async fn mailbox_paths_are_made_whole_or_not_at_all(store: Arc<dyn Store>) {
@@ -1114,12 +1133,121 @@ async fn mailbox_paths_are_made_whole_or_not_at_all(store: Arc<dyn Store>) {
     assert_eq!(names(store.clone()).await, before);
 }
 
+/// IMAP's STATUS DELETED and SIZE (RFC 9051 6.3.11, RFC 8438) are
+/// counted from the messages, through every change that adds a message,
+/// flags it or takes it away, and are the same for one mailbox as in a
+/// listing of all of them.
+async fn mailbox_counts_follow_deleted_flags_and_sizes(store: Arc<dyn Store>) {
+    let (account, inbox) = fixture(&*store).await;
+    let archive = mailbox(&*store, &account, "Archive").await;
+    let all = CountsWanted {
+        recent: true,
+        deleted: true,
+        size: true,
+    };
+    let owner = account.id;
+    let counts = |store: Arc<dyn Store>, id: MailboxId| async move {
+        let (_, alone) = store.mailbox_counts(owner, id, all).await.unwrap();
+        let listing = store.mailbox_listing(owner, all).await.unwrap();
+        assert_eq!(listing.counts.get(&id), Some(&alone), "as in a listing");
+        (alone.deleted, alone.size)
+    };
+    assert_eq!(counts(store.clone(), inbox.id).await, (0, 0));
+    let sized = |tag: &str, size: u64| NewEmail {
+        size,
+        ..email(&account, inbox.id, tag)
+    };
+    let a = store.deliver(sized("a", 100)).await.unwrap();
+    let b = store.deliver(sized("b", 2_500)).await.unwrap();
+    let c = store.deliver(sized("c", 7)).await.unwrap();
+    // Sizes add up past 32 bits (RFC 8438: 63-bit values).
+    let big = 5_000_000_000;
+    store.deliver(sized("d", big)).await.unwrap();
+    assert_eq!(counts(store.clone(), inbox.id).await, (0, 2_607 + big));
+
+    let deleted = |op| FlagChange {
+        op,
+        sys_flags: 0,
+        deleted: true,
+    };
+    store
+        .store_flags(
+            account.id,
+            inbox.id,
+            vec![a.uid, b.uid],
+            deleted(FlagOp::Add),
+        )
+        .await
+        .unwrap();
+    assert_eq!(counts(store.clone(), inbox.id).await, (2, 2_607 + big));
+    store
+        .store_flags(account.id, inbox.id, vec![b.uid], deleted(FlagOp::Remove))
+        .await
+        .unwrap();
+    assert_eq!(counts(store.clone(), inbox.id).await, (1, 2_607 + big));
+
+    // A copy takes the flags along, `\Deleted` included.
+    store
+        .copy_messages(account.id, inbox.id, vec![a.uid, c.uid], archive.id)
+        .await
+        .unwrap();
+    assert_eq!(counts(store.clone(), archive.id).await, (1, 107));
+    assert_eq!(counts(store.clone(), inbox.id).await, (1, 2_607 + big));
+    // A move takes the message out of the source.
+    store
+        .move_messages(account.id, inbox.id, vec![b.uid], archive.id)
+        .await
+        .unwrap();
+    assert_eq!(counts(store.clone(), archive.id).await, (1, 2_607));
+    assert_eq!(counts(store.clone(), inbox.id).await, (1, 107 + big));
+    // EXPUNGE removes what has `\Deleted` here, and only here.
+    store.expunge(account.id, inbox.id, None).await.unwrap();
+    assert_eq!(counts(store.clone(), inbox.id).await, (0, 7 + big));
+    assert_eq!(counts(store.clone(), archive.id).await, (1, 2_607));
+    // JMAP's destroy takes an email out of every mailbox.
+    store
+        .destroy_emails(account.id, vec![c.email_id])
+        .await
+        .unwrap();
+    assert_eq!(counts(store.clone(), inbox.id).await, (0, big));
+    assert_eq!(counts(store.clone(), archive.id).await, (1, 2_600));
+
+    // What was not asked for is not counted.
+    let (_, none) = store
+        .mailbox_counts(account.id, archive.id, CountsWanted::default())
+        .await
+        .unwrap();
+    assert_eq!(none, MailboxCounts::default());
+    let only_size = CountsWanted {
+        size: true,
+        ..CountsWanted::default()
+    };
+    let (_, size) = store
+        .mailbox_counts(account.id, archive.id, only_size)
+        .await
+        .unwrap();
+    assert_eq!(
+        size,
+        MailboxCounts {
+            size: 2_600,
+            ..MailboxCounts::default()
+        }
+    );
+    let listing = store.mailbox_listing(account.id, only_size).await.unwrap();
+    assert_eq!(listing.counts.get(&archive.id), Some(&size));
+    let missing = store.mailbox_counts(account.id, 999_999, all).await;
+    assert!(
+        matches!(missing, Err(StoreError::NotFound(_))),
+        "{missing:?}"
+    );
+}
+
 async fn recent_messages_are_claimed_once(store: Arc<dyn Store>) {
     let (account, inbox) = fixture(&*store).await;
     let recent = |store: Arc<dyn Store>| async move {
         (
             store.recent_from(account.id, inbox.id).await.unwrap(),
-            store.mailbox_recent(account.id, inbox.id).await.unwrap().1,
+            recent_count(&*store, account.id, inbox.id).await.1,
         )
     };
     assert_eq!(recent(store.clone()).await, (1, 0));

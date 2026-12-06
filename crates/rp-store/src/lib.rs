@@ -96,9 +96,37 @@ pub struct MailboxListing {
     pub mailboxes: Vec<Mailbox>,
     /// Subscribed names without a mailbox (see [`Store::lost_subscriptions`]).
     pub lost_subscriptions: Vec<String>,
-    /// Each mailbox's number of recent messages (IMAP's `\Recent`), when
-    /// asked for.
-    pub recent: std::collections::HashMap<MailboxId, u32>,
+    /// Each mailbox's counts, with what was asked for filled in; empty
+    /// when nothing was.
+    pub counts: std::collections::HashMap<MailboxId, MailboxCounts>,
+}
+
+/// Counts of a mailbox that are not kept on [`Mailbox`], so each takes a
+/// pass over its messages when asked for. Nothing is stored for them: no
+/// counter can drift from the messages.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CountsWanted {
+    pub recent: bool,
+    pub deleted: bool,
+    pub size: bool,
+}
+
+impl CountsWanted {
+    pub fn any(&self) -> bool {
+        self.recent || self.deleted || self.size
+    }
+}
+
+/// See [`CountsWanted`]; a count that was not asked for is zero.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MailboxCounts {
+    /// Messages still recent (IMAP's `\Recent`).
+    pub recent: u32,
+    /// Messages with `\Deleted` in this mailbox.
+    pub deleted: u32,
+    /// The sum of the messages' sizes in octets, each as `MessageRow::size`
+    /// gives it (IMAP's STATUS SIZE, RFC 8438).
+    pub size: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -737,14 +765,14 @@ pub trait Store: Send + Sync + 'static {
     /// The lowest UID of `mailbox` that is still recent, without claiming
     /// anything: what a read-only session shows.
     async fn recent_from(&self, account: AccountId, mailbox: MailboxId) -> Result<Uid>;
-    /// The mailbox and how many of its messages are still recent, read
-    /// together so that the count belongs to the mailbox's other counters
-    /// (STATUS RECENT).
-    async fn mailbox_recent(
+    /// The mailbox and the counts in `wanted`, read together so that they
+    /// belong to the mailbox's other counters (IMAP's STATUS).
+    async fn mailbox_counts(
         &self,
         account: AccountId,
         mailbox: MailboxId,
-    ) -> Result<(Mailbox, u32)>;
+        wanted: CountsWanted,
+    ) -> Result<(Mailbox, MailboxCounts)>;
     /// Puts the messages at `uids` in `to` as well, under new UIDs, and
     /// returns `(source uid, new uid)` pairs in the order given. The email
     /// is shared, so flags stay in step; only when `to` already holds it
@@ -849,13 +877,13 @@ pub trait Store: Send + Sync + 'static {
     /// (IMAP) or drops it (JMAP), and the name leaves this list: a name is
     /// never both a mailbox and in this list.
     async fn lost_subscriptions(&self, account: AccountId) -> Result<Vec<String>>;
-    /// The mailboxes, the subscribed names without one and, with
-    /// `with_recent`, the recent counts, all read at one moment: no name
-    /// is both a mailbox and lost, and no count is from another moment.
+    /// The mailboxes, the subscribed names without one and the counts in
+    /// `wanted` for every mailbox, all read at one moment: no name is both
+    /// a mailbox and lost, and no count is from another moment.
     async fn mailbox_listing(
         &self,
         account: AccountId,
-        with_recent: bool,
+        wanted: CountsWanted,
     ) -> Result<MailboxListing>;
     /// IMAP's SUBSCRIBE and UNSUBSCRIBE of `name`, looked up under the
     /// account's lock. False only for SUBSCRIBE of a name that is neither a

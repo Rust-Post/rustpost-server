@@ -1,9 +1,9 @@
 //! Folder and placement commands: LIST/LSUB, CREATE, DELETE, RENAME,
 //! SUBSCRIBE, and COPY/MOVE with UIDPLUS answers.
 
-use crate::{DELIMITER, Session, Wildcard, status_line};
+use crate::{DELIMITER, Session, Wildcard, counts_wanted, status_line};
 use rp_imap_wire::{ListOptions, NumSet, StatusItem, encode};
-use rp_mail::{Mailbox, MailboxListing};
+use rp_mail::{CountsWanted, Mailbox, MailboxListing};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// UIDPLUS sets for `(source, destination)` pairs, in the same order.
@@ -167,7 +167,9 @@ impl Session {
             lost_subscriptions: lost,
             ..
         } = if lsub {
-            self.mail.mailbox_listing(account.id, false).await?
+            self.mail
+                .mailbox_listing(account.id, CountsWanted::default())
+                .await?
         } else {
             MailboxListing {
                 mailboxes: self.mail.mailboxes(account.id).await?,
@@ -257,13 +259,13 @@ impl Session {
             })
             .collect();
         let status = options.return_status.as_deref();
-        let with_recent = status.is_some_and(|items| items.contains(&StatusItem::Recent));
+        let wanted = status.map(counts_wanted).unwrap_or_default();
         if status.is_some_and(|items| items.contains(&StatusItem::HighestModSeq)) {
             self.enable_condstore().await?;
         }
-        // Mailboxes, lost subscriptions and recent counts from one snapshot,
-        // so the STATUS lines need no further reads.
-        let listing = self.mail.mailbox_listing(account.id, with_recent).await?;
+        // Mailboxes, lost subscriptions and counts from one snapshot, so
+        // the STATUS lines need no further reads.
+        let listing = self.mail.mailbox_listing(account.id, wanted).await?;
         let names = Names::new(&listing.mailboxes, &listing.lost_subscriptions);
         let matched: Vec<bool> = names
             .all
@@ -337,8 +339,8 @@ impl Session {
             // RFC 5819: a STATUS after each listed mailbox that meets the
             // selection.
             if let (Some(items), Some(mailbox), true) = (status, name.mailbox, meets) {
-                let recent = listing.recent.get(&mailbox.id).copied().unwrap_or(0);
-                self.send(&status_line(&mailbox.name, mailbox, recent, items))
+                let counts = listing.counts.get(&mailbox.id).copied().unwrap_or_default();
+                self.send(&status_line(&mailbox.name, mailbox, &counts, items))
                     .await?;
             }
         }

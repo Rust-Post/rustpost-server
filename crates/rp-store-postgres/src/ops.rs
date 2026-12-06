@@ -8,9 +8,9 @@
 use crate::map_err;
 use rp_core::{AccountId, BlobHash, EmailId, MailboxId, OrgId, Seq, Uid, flags, normalize_address};
 use rp_store::{
-    Account, Change, ConditionalFlags, DELIMITER, Delivered, EmailChange, FlagChange, FlagOp,
-    FlagUpdate, MAX_KEYWORDS, Mailbox, MailboxChange, MessageRow, NewEmail, NewMailbox, Refusal,
-    Result, StoreError,
+    Account, Change, ConditionalFlags, CountsWanted, DELIMITER, Delivered, EmailChange, FlagChange,
+    FlagOp, FlagUpdate, MAX_KEYWORDS, Mailbox, MailboxChange, MailboxCounts, MessageRow, NewEmail,
+    NewMailbox, Refusal, Result, StoreError,
 };
 use sqlx::Row;
 
@@ -1846,28 +1846,60 @@ pub async fn recent_from(conn: &mut Conn, account: AccountId, mailbox: MailboxId
         .ok_or(StoreError::NotFound("mailbox"))
 }
 
-/// One statement, so the count and the mailbox's counters are one state.
-pub async fn mailbox_recent(
+/// The columns `recent`, `deleted` and `size` for the mailbox `b` of a
+/// query, each counted only if wanted and zero otherwise. Only these
+/// fixed fragments go into the SQL.
+fn count_columns(wanted: CountsWanted) -> String {
+    let recent = "(SELECT count(*) FROM mailbox_message m \
+         WHERE m.account_id = b.account_id AND m.mailbox_id = b.id \
+           AND m.uid >= b.recent_uid)";
+    let deleted = "(SELECT count(*) FROM mailbox_message m \
+         WHERE m.account_id = b.account_id AND m.mailbox_id = b.id AND m.deleted <> 0)";
+    // `sum` of a bigint is a numeric; it fits a bigint for any mailbox
+    // the size limit lets through.
+    let size = "(SELECT coalesce(sum(e.size), 0)::bigint FROM mailbox_message m \
+         JOIN email e ON e.account_id = m.account_id AND e.id = m.email_id \
+         WHERE m.account_id = b.account_id AND m.mailbox_id = b.id)";
+    let pick = |on: bool, column: &'static str| if on { column } else { "0::bigint" };
+    format!(
+        "{} AS recent, {} AS deleted, {} AS size",
+        pick(wanted.recent, recent),
+        pick(wanted.deleted, deleted),
+        pick(wanted.size, size),
+    )
+}
+
+fn counts_from(row: &sqlx::postgres::PgRow) -> Result<MailboxCounts> {
+    let count = |column: &str| -> Result<i64> { row.try_get(column).map_err(map_err) };
+    Ok(MailboxCounts {
+        recent: count("recent")? as u32,
+        deleted: count("deleted")? as u32,
+        size: count("size")? as u64,
+    })
+}
+
+/// One statement, so the counts and the mailbox's counters are one state.
+pub async fn mailbox_counts(
     conn: &mut Conn,
     account: AccountId,
     mailbox: MailboxId,
-) -> Result<(Mailbox, u32)> {
-    let row = sqlx::query(
+    wanted: CountsWanted,
+) -> Result<(Mailbox, MailboxCounts)> {
+    let sql = format!(
         "SELECT b.id, b.parent_id, b.name, b.role, b.uidvalidity, b.uid_next, \
-           b.highest_modseq, b.total, b.unseen, b.subscribed, \
-           (SELECT count(*) FROM mailbox_message m \
-             WHERE m.account_id = b.account_id AND m.mailbox_id = b.id \
-               AND m.uid >= b.recent_uid) AS recent \
+           b.highest_modseq, b.total, b.unseen, b.subscribed, {} \
          FROM mailbox b WHERE b.account_id = $1 AND b.id = $2",
-    )
-    .bind(account.to_string())
-    .bind(mailbox)
-    .fetch_optional(&mut *conn)
-    .await
-    .map_err(map_err)?
-    .ok_or(StoreError::NotFound("mailbox"))?;
-    let recent: i64 = row.try_get("recent").map_err(map_err)?;
-    Ok((mailbox_from(&row)?, recent as u32))
+        count_columns(wanted)
+    );
+    // Fixed fragments only: see `count_columns`.
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(account.to_string())
+        .bind(mailbox)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(map_err)?
+        .ok_or(StoreError::NotFound("mailbox"))?;
+    Ok((mailbox_from(&row)?, counts_from(&row)?))
 }
 
 /// The mailbox at `parts`, made with every ancestor that is missing; `None`
@@ -2842,34 +2874,32 @@ async fn keep_lost_subscription(conn: &mut Conn, account: AccountId, name: &str)
 pub async fn mailbox_listing(
     conn: &mut Conn,
     account: AccountId,
-    with_recent: bool,
+    wanted: CountsWanted,
 ) -> Result<rp_store::MailboxListing> {
     let mailboxes = mailboxes(conn, account).await?;
     let lost_subscriptions = lost_subscriptions(conn, account).await?;
-    let mut recent = std::collections::HashMap::new();
-    if with_recent {
+    let mut counts = std::collections::HashMap::new();
+    if wanted.any() {
         // One statement for every mailbox, instead of one per mailbox.
-        let rows = sqlx::query(
-            "SELECT b.id, \
-               (SELECT count(*) FROM mailbox_message m \
-                 WHERE m.account_id = b.account_id AND m.mailbox_id = b.id \
-                   AND m.uid >= b.recent_uid) AS recent \
-             FROM mailbox b WHERE b.account_id = $1",
-        )
-        .bind(account.to_string())
-        .fetch_all(&mut *conn)
-        .await
-        .map_err(map_err)?;
+        let sql = format!(
+            "SELECT b.id, {} FROM mailbox b WHERE b.account_id = $1",
+            count_columns(wanted)
+        );
+        // Fixed fragments only: see `count_columns`.
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(account.to_string())
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(map_err)?;
         for row in rows {
             let id: i64 = row.try_get("id").map_err(map_err)?;
-            let count: i64 = row.try_get("recent").map_err(map_err)?;
-            recent.insert(id, count as u32);
+            counts.insert(id, counts_from(&row)?);
         }
     }
     Ok(rp_store::MailboxListing {
         mailboxes,
         lost_subscriptions,
-        recent,
+        counts,
     })
 }
 

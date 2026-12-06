@@ -13,7 +13,10 @@ use rp_bus::Subscription;
 use rp_core::flags;
 use rp_imap_wire::decode::{Decoder, Event};
 use rp_imap_wire::{Command, Flags, NumSet, QResync, StatusItem, StoreKind, Tagged, encode};
-use rp_mail::{Account, FlagOp, FlagUpdate, Mail, MailError, Mailbox, MessageRow, Refusal};
+use rp_mail::{
+    Account, CountsWanted, FlagOp, FlagUpdate, Mail, MailError, Mailbox, MailboxCounts, MessageRow,
+    Refusal,
+};
 use rp_net::Stream;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::SocketAddr;
@@ -31,6 +34,9 @@ const SYSTEM_FLAGS: &str = "\\Answered \\Flagged \\Deleted \\Seen \\Draft";
 
 #[derive(Clone)]
 pub struct Config {
+    /// The largest message APPEND takes, announced as APPENDLIMIT (RFC
+    /// 7889). A command may be `rp_imap_wire::decode::COMMAND_ROOM`
+    /// octets longer, for its other arguments.
     pub max_message_size: u32,
     pub max_connections: usize,
     pub idle_timeout: Duration,
@@ -46,6 +52,9 @@ pub struct Config {
     /// Allows passwords on unencrypted connections. Only for tests on
     /// loopback: this exposes credentials on any real network.
     pub allow_plaintext_auth: bool,
+    /// Announces IMAP4rev2 (RFC 9051) and lets `ENABLE IMAP4rev2` turn it
+    /// on. Off until every behaviour IMAP4rev2 asks for is in place.
+    pub imap4rev2: bool,
 }
 
 impl Config {
@@ -58,6 +67,7 @@ impl Config {
             idle_keepalive: Duration::from_secs(2 * 60),
             tls: None,
             allow_plaintext_auth: false,
+            imap4rev2: false,
         }
     }
 }
@@ -256,6 +266,10 @@ struct Session {
     condstore: bool,
     /// QRESYNC is on; it implies `condstore`.
     qresync: bool,
+    /// The client sent `ENABLE IMAP4rev2` (RFC 9051 Appendix A): until it
+    /// does, answers follow IMAP4rev1, as RFC 9051 7.2.2 asks of a server
+    /// that announces both.
+    rev2: bool,
 }
 
 enum Flow {
@@ -279,6 +293,7 @@ impl Session {
             idle: None,
             condstore: false,
             qresync: false,
+            rev2: false,
         }
     }
 
@@ -331,20 +346,43 @@ impl Session {
         Ok(is_tls || self.config.allow_plaintext_auth)
     }
 
+    /// The same before and after ENABLE (RFC 9051 6.3.1): only the
+    /// connection's TLS and the configuration change it.
     fn capabilities(&mut self) -> anyhow::Result<String> {
-        let mut list = String::from(
-            "IMAP4rev1 CHILDREN CONDSTORE ENABLE ID IDLE LIST-EXTENDED LIST-STATUS MOVE NAMESPACE \
-             QRESYNC SPECIAL-USE UIDPLUS UNSELECT",
-        );
-        if self.config.tls.is_some() && !self.stream()?.is_tls() {
-            list.push_str(" STARTTLS");
+        let append_limit = format!("APPENDLIMIT={}", self.config.max_message_size);
+        let mut list = vec!["IMAP4rev1"];
+        if self.config.imap4rev2 {
+            list.push("IMAP4rev2");
         }
-        list.push_str(if self.can_authenticate()? {
-            " AUTH=PLAIN SASL-IR"
+        list.extend([
+            append_limit.as_str(),
+            "CHILDREN",
+            "CONDSTORE",
+            "ENABLE",
+            "ID",
+            "IDLE",
+            "LIST-EXTENDED",
+            "LIST-STATUS",
+            // Not LITERAL+: RFC 7888 5 forbids announcing both, and
+            // IMAP4rev2 has LITERAL- (RFC 9051 Appendix E).
+            "LITERAL-",
+            "MOVE",
+            "NAMESPACE",
+            "QRESYNC",
+            "SPECIAL-USE",
+            "STATUS=SIZE",
+            "UIDPLUS",
+            "UNSELECT",
+        ]);
+        if self.config.tls.is_some() && !self.stream()?.is_tls() {
+            list.push("STARTTLS");
+        }
+        if self.can_authenticate()? {
+            list.extend(["AUTH=PLAIN", "SASL-IR"]);
         } else {
-            " LOGINDISABLED"
-        });
-        Ok(list)
+            list.push("LOGINDISABLED");
+        }
+        Ok(list.join(" "))
     }
 
     async fn run(&mut self) -> anyhow::Result<()> {
@@ -519,6 +557,23 @@ impl Session {
                 tracing::debug!(peer = %self.peer, %tag, command = "<invalid>", "imap command");
                 self.line(&format!("{tag} BAD invalid command")).await?;
             }
+            Event::AppendTooBig { tag } => {
+                tracing::debug!(peer = %self.peer, %tag, command = "<append too big>", "imap command");
+                // RFC 7889 4: a message over APPENDLIMIT gets TOOBIG.
+                self.line(&format!("{tag} NO [TOOBIG] message too large"))
+                    .await?;
+            }
+            Event::NonSyncTooBig { tag } => {
+                let tag = tag.as_deref().unwrap_or("*");
+                tracing::debug!(peer = %self.peer, %tag, command = "<literal too big>", "imap command");
+                // RFC 7888 5 asks for BAD with TOOBIG for an APPEND; any
+                // other command gets the same.
+                let max = rp_imap_wire::decode::MAX_NONSYNC_LITERAL;
+                self.line(&format!(
+                    "{tag} BAD [TOOBIG] non-synchronizing literal over {max} octets"
+                ))
+                .await?;
+            }
             Event::Malformed => {
                 tracing::debug!(peer = %self.peer, command = "<malformed>", "imap command");
                 self.line("* BAD invalid command").await?;
@@ -600,10 +655,11 @@ impl Session {
                 self.select(tag, mailbox, read_only, condstore, qresync)
                     .await?
             }
-            Command::Unselect => {
-                self.selected = None;
-                self.ok(&tag, "UNSELECT").await?;
-            }
+            // RFC 9051 6.4.2 (and RFC 3691): BAD with no mailbox selected.
+            Command::Unselect => match self.selected.take() {
+                Some(_) => self.ok(&tag, "UNSELECT").await?,
+                None => self.no_selected(&tag).await?,
+            },
             Command::Close => self.close(tag).await?,
             Command::Expunge { uids } => self.expunge(tag, uids).await?,
             Command::List {
@@ -1236,10 +1292,15 @@ impl Session {
         if items.contains(&StatusItem::HighestModSeq) {
             self.enable_condstore().await?;
         }
-        // RECENT is read together with the other counters, so the answer
-        // describes one state of the mailbox.
-        let (current, recent) = if items.contains(&StatusItem::Recent) {
-            match self.mail.mailbox_recent(account.id, mailbox.id).await {
+        // RECENT, DELETED and SIZE are counted together with the other
+        // counters, so the answer describes one state of the mailbox.
+        let wanted = counts_wanted(&items);
+        let (current, counts) = if wanted.any() {
+            match self
+                .mail
+                .mailbox_counts(account.id, mailbox.id, wanted)
+                .await
+            {
                 Ok(found) => found,
                 // Deleted since it was looked up.
                 Err(error) if error.is_gone() => {
@@ -1249,18 +1310,18 @@ impl Session {
                 }
                 // Only this command fails; the session goes on.
                 Err(error) => {
-                    tracing::error!(peer = %self.peer, %error, "STATUS could not count recent messages");
+                    tracing::error!(peer = %self.peer, %error, "STATUS could not count messages");
                     return self
                         .line(&format!("{tag} NO [UNAVAILABLE] try again later"))
                         .await;
                 }
             }
         } else {
-            (mailbox.clone(), 0)
+            (mailbox.clone(), MailboxCounts::default())
         };
         // Under the name it was looked up by: a RENAME in another session
         // between the two reads must not change the answer's name.
-        self.send(&status_line(&mailbox.name, &current, recent, &items))
+        self.send(&status_line(&mailbox.name, &current, &counts, &items))
             .await?;
         self.ok(&tag, "STATUS").await
     }
@@ -1519,19 +1580,31 @@ fn changed_elsewhere(view: &MessageRow, change: &FlagUpdate, current: &MessageRo
     (sys, deleted, keywords) != (current.sys_flags, current.deleted, now)
 }
 
+/// The counts STATUS `items` need beyond those kept on the mailbox.
+pub(crate) fn counts_wanted(items: &[StatusItem]) -> CountsWanted {
+    CountsWanted {
+        recent: items.contains(&StatusItem::Recent),
+        deleted: items.contains(&StatusItem::Deleted),
+        size: items.contains(&StatusItem::Size),
+    }
+}
+
 /// The `* STATUS` line, with its CRLF, for `mailbox` under the name
 /// `name`, as STATUS and LIST's STATUS return option (RFC 5819) send it.
+/// `counts` has what [`counts_wanted`] asks for `items`.
 pub(crate) fn status_line(
     name: &str,
     mailbox: &Mailbox,
-    recent: u32,
+    counts: &MailboxCounts,
     items: &[StatusItem],
 ) -> Vec<u8> {
     let values: Vec<String> = items
         .iter()
         .map(|item| match item {
             StatusItem::Messages => format!("MESSAGES {}", mailbox.total),
-            StatusItem::Recent => format!("RECENT {recent}"),
+            StatusItem::Recent => format!("RECENT {}", counts.recent),
+            StatusItem::Deleted => format!("DELETED {}", counts.deleted),
+            StatusItem::Size => format!("SIZE {}", counts.size),
             StatusItem::UidNext => format!("UIDNEXT {}", mailbox.uid_next),
             StatusItem::UidValidity => format!("UIDVALIDITY {}", mailbox.uidvalidity),
             StatusItem::Unseen => format!("UNSEEN {}", mailbox.unseen),
