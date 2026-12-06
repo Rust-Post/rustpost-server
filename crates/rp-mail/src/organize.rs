@@ -56,6 +56,27 @@ fn canonical(path: &str) -> String {
 
 impl Mail {
     /// Looks a mailbox up by its IMAP path.
+    /// Subscribed names without a mailbox (see `Store::lost_subscriptions`).
+    pub async fn lost_subscriptions(&self, account: AccountId) -> Result<Vec<String>> {
+        Ok(self.store.lost_subscriptions(account).await?)
+    }
+
+    /// Whether a name without a mailbox is still subscribed.
+    pub async fn is_lost_subscription(&self, account: AccountId, path: &str) -> Result<bool> {
+        let name = canonical(path);
+        let lost = self.store.lost_subscriptions(account).await?;
+        Ok(lost.contains(&name))
+    }
+
+    /// Unsubscribes a name that has no mailbox; false if it was not
+    /// subscribed.
+    pub async fn forget_lost_subscription(&self, account: AccountId, path: &str) -> Result<bool> {
+        Ok(self
+            .store
+            .forget_lost_subscription(account, &canonical(path))
+            .await?)
+    }
+
     pub async fn mailbox_by_path(&self, account: AccountId, path: &str) -> Result<Option<Mailbox>> {
         Ok(self
             .store

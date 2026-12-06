@@ -788,13 +788,23 @@ pub trait Store: Send + Sync + 'static {
         mailbox: MailboxId,
         change: MailboxChange,
     ) -> Result<Mailbox>;
-    /// With `remove_emails`, emails left in no mailbox are destroyed.
+    /// With `remove_emails`, emails left in no mailbox are destroyed. A
+    /// subscribed mailbox leaves its name subscribed: see
+    /// [`Store::lost_subscriptions`].
     async fn destroy_mailbox(
         &self,
         account: AccountId,
         mailbox: MailboxId,
         remove_emails: bool,
     ) -> Result<()>;
+    /// The subscribed names that have no mailbox, sorted: IMAP subscribes
+    /// to names (RFC 9051 6.3.9), so deleting a subscribed mailbox keeps
+    /// its name subscribed. A mailbox made or renamed to such a name takes
+    /// the subscription back and the name leaves this list.
+    async fn lost_subscriptions(&self, account: AccountId) -> Result<Vec<String>>;
+    /// Unsubscribes a name from [`Store::lost_subscriptions`]; false if it
+    /// was not there.
+    async fn forget_lost_subscription(&self, account: AccountId, name: &str) -> Result<bool>;
 
     async fn changes_since(
         &self,

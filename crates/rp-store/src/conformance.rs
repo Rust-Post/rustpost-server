@@ -92,6 +92,7 @@ where
     recent_messages_are_claimed_once(make().await).await;
     a_mailbox_made_from_another_takes_its_messages_or_is_not_made(make().await).await;
     mailbox_paths_are_made_whole_or_not_at_all(make().await).await;
+    deleted_mailboxes_stay_subscribed_by_name(make().await).await;
     keywords_change_like_flags(make().await).await;
     email_mailboxes_follow_the_given_set(make().await).await;
     destroyed_emails_release_their_blobs(make().await).await;
@@ -787,6 +788,101 @@ async fn a_mailbox_made_from_another_takes_its_messages_or_is_not_made(store: Ar
         .await
         .unwrap();
     assert_eq!(empty.total, 0);
+}
+
+/// IMAP subscribes to names: a deleted mailbox's name stays subscribed,
+/// and a mailbox made or renamed to it takes the subscription back.
+async fn deleted_mailboxes_stay_subscribed_by_name(store: Arc<dyn Store>) {
+    let (account, _) = fixture(&*store).await;
+    let path = |parts: &[&str]| parts.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>();
+    let lost =
+        |store: Arc<dyn Store>| async move { store.lost_subscriptions(account.id).await.unwrap() };
+    assert!(lost(store.clone()).await.is_empty());
+
+    let kept = store
+        .create_mailbox_path(account.id, path(&["w", "kept"]), true)
+        .await
+        .unwrap();
+    let dropped = store
+        .create_mailbox_path(account.id, path(&["w", "dropped"]), false)
+        .await
+        .unwrap();
+    store
+        .destroy_mailbox(account.id, kept.id, true)
+        .await
+        .unwrap();
+    store
+        .destroy_mailbox(account.id, dropped.id, true)
+        .await
+        .unwrap();
+    // Only the subscribed one is remembered.
+    assert_eq!(lost(store.clone()).await, ["w/kept"]);
+
+    // Made again, under its parent, it is subscribed again; asked not to
+    // be does not matter, the name was.
+    let again = store
+        .create_mailbox_path(account.id, path(&["w", "kept"]), false)
+        .await
+        .unwrap();
+    assert!(again.subscribed);
+    assert!(lost(store.clone()).await.is_empty());
+
+    // A rename onto a lost name, and a child carried onto one.
+    store
+        .destroy_mailbox(account.id, again.id, true)
+        .await
+        .unwrap();
+    let child = store
+        .create_mailbox_path(account.id, path(&["x", "kept"]), false)
+        .await
+        .unwrap();
+    let gone = store
+        .create_mailbox_path(account.id, path(&["y", "c"]), true)
+        .await
+        .unwrap();
+    store
+        .destroy_mailbox(account.id, gone.id, true)
+        .await
+        .unwrap();
+    assert_eq!(lost(store.clone()).await, ["w/kept", "y/c"]);
+    let moved = store
+        .rename_mailbox_path(account.id, "x/kept".into(), path(&["w", "kept"]))
+        .await
+        .unwrap();
+    assert_eq!((moved.id, moved.subscribed), (child.id, true));
+    // y was made subscribed, as the parent of y/c: both names are lost
+    // once y goes, and both come back with a tree renamed onto them.
+    let y = mailbox(&*store, &account, "y").await;
+    store.destroy_mailbox(account.id, y.id, true).await.unwrap();
+    assert_eq!(lost(store.clone()).await, ["y", "y/c"]);
+    store
+        .create_mailbox_path(account.id, path(&["z", "c"]), false)
+        .await
+        .unwrap();
+    store
+        .rename_mailbox_path(account.id, "z".into(), path(&["y"]))
+        .await
+        .unwrap();
+    assert!(mailbox(&*store, &account, "y").await.subscribed);
+    assert!(mailbox(&*store, &account, "y/c").await.subscribed);
+    assert!(lost(store.clone()).await.is_empty());
+
+    // Unsubscribing a lost name.
+    let c = mailbox(&*store, &account, "y/c").await;
+    store.destroy_mailbox(account.id, c.id, true).await.unwrap();
+    assert!(
+        store
+            .forget_lost_subscription(account.id, "y/c")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .forget_lost_subscription(account.id, "y/c")
+            .await
+            .unwrap()
+    );
+    assert!(lost(store.clone()).await.is_empty());
 }
 
 async fn mailbox_paths_are_made_whole_or_not_at_all(store: Arc<dyn Store>) {
@@ -2025,6 +2121,15 @@ async fn admin_delete_account_removes_everything(store: Arc<dyn Store>) {
                 ..AccountUpdate::default()
             },
         )
+        .await
+        .unwrap();
+    // A subscribed name without its mailbox.
+    let gone = store
+        .create_mailbox_path(account.id, vec!["gone".into()], true)
+        .await
+        .unwrap();
+    store
+        .destroy_mailbox(account.id, gone.id, true)
         .await
         .unwrap();
     let shared = email(&account, inbox.id, "shared").blob_hash;

@@ -201,6 +201,15 @@ struct Idling {
     looked: Instant,
 }
 
+pub(crate) enum StatusAnswer {
+    /// The `* STATUS` line, with its CRLF.
+    Response(Vec<u8>),
+    /// The mailbox was deleted meanwhile.
+    Gone,
+    /// The store could not answer.
+    Unavailable,
+}
+
 enum Wake {
     Input(std::io::Result<usize>),
     Notice(bool),
@@ -302,8 +311,8 @@ impl Session {
 
     fn capabilities(&mut self) -> anyhow::Result<String> {
         let mut list = String::from(
-            "IMAP4rev1 CHILDREN CONDSTORE ENABLE ID IDLE MOVE NAMESPACE QRESYNC SPECIAL-USE \
-             UIDPLUS UNSELECT",
+            "IMAP4rev1 CHILDREN CONDSTORE ENABLE ID IDLE LIST-EXTENDED LIST-STATUS MOVE NAMESPACE \
+             QRESYNC SPECIAL-USE UIDPLUS UNSELECT",
         );
         if self.config.tls.is_some() && !self.stream()?.is_tls() {
             list.push_str(" STARTTLS");
@@ -573,10 +582,11 @@ impl Session {
             Command::Expunge { uids } => self.expunge(tag, uids).await?,
             Command::List {
                 reference,
-                pattern,
+                patterns,
                 lsub,
+                extended,
             } => {
-                self.list(tag, reference, pattern, lsub).await?;
+                self.list(tag, reference, patterns, lsub, extended).await?;
             }
             Command::Status { mailbox, items } => self.status(tag, mailbox, items).await?,
             Command::Append {
@@ -1092,6 +1102,31 @@ impl Session {
                 .line(&format!("{tag} NO [NONEXISTENT] no such mailbox"))
                 .await;
         };
+        match self.status_response(mailbox, &items).await? {
+            StatusAnswer::Response(out) => {
+                self.send(&out).await?;
+                self.ok(&tag, "STATUS").await
+            }
+            StatusAnswer::Gone => {
+                self.line(&format!("{tag} NO [NONEXISTENT] no such mailbox"))
+                    .await
+            }
+            // Only this command fails; the session goes on.
+            StatusAnswer::Unavailable => {
+                self.line(&format!("{tag} NO [UNAVAILABLE] try again later"))
+                    .await
+            }
+        }
+    }
+
+    /// The untagged STATUS response for `mailbox`, as STATUS and LIST's
+    /// STATUS return option (RFC 5819) send it.
+    pub(crate) async fn status_response(
+        &mut self,
+        mailbox: Mailbox,
+        items: &[StatusItem],
+    ) -> anyhow::Result<StatusAnswer> {
+        let account = self.account()?;
         if items.contains(&StatusItem::HighestModSeq) {
             self.enable_condstore().await?;
         }
@@ -1101,17 +1136,10 @@ impl Session {
             match self.mail.mailbox_recent(account.id, mailbox.id).await {
                 Ok(found) => found,
                 // Deleted since it was looked up.
-                Err(error) if error.is_gone() => {
-                    return self
-                        .line(&format!("{tag} NO [NONEXISTENT] no such mailbox"))
-                        .await;
-                }
-                // Only this command fails; the session goes on.
+                Err(error) if error.is_gone() => return Ok(StatusAnswer::Gone),
                 Err(error) => {
                     tracing::error!(peer = %self.peer, %error, "STATUS could not count recent messages");
-                    return self
-                        .line(&format!("{tag} NO [UNAVAILABLE] try again later"))
-                        .await;
+                    return Ok(StatusAnswer::Unavailable);
                 }
             }
         } else {
@@ -1134,8 +1162,7 @@ impl Session {
         let mut out = b"* STATUS ".to_vec();
         encode::mailbox(&mut out, &mailbox.name);
         out.extend_from_slice(format!(" ({})\r\n", values.join(" ")).as_bytes());
-        self.send(&out).await?;
-        self.ok(&tag, "STATUS").await
+        Ok(StatusAnswer::Response(out))
     }
 
     async fn append(

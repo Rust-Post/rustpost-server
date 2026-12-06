@@ -2,7 +2,7 @@
 
 How the server keeps a client's copy of a mailbox in step: the IMAP
 session view, the rules for reporting removals, CONDSTORE and QRESYNC
-(RFC 7162), `\Recent`, and JMAP's `/changes`. Code: `crates/rp-imap` (`lib.rs`, `condstore.rs`), with the
+(RFC 7162), `\Recent`, JMAP's `/changes`, and folder lists (LIST). Code: `crates/rp-imap` (`lib.rs`, `condstore.rs`), with the
 parser in `crates/rp-imap-wire` and storage in `crates/rp-store-postgres`.
 
 ## 1. The model underneath
@@ -175,14 +175,52 @@ null: the log does not tell a count change from a rename.
 `Email/queryChanges` answers `cannotCalculateChanges`: clients run the
 query again.
 
-## 7. Tests
+## 7. Folder lists
 
-- `crates/rp-imap-wire`: the RFC 7162 syntax examples.
+`LIST` and `LSUB` take the basic form of RFC 3501, and `LIST` also the
+extended form of RFC 5258 (`LIST-EXTENDED`): selection options before the
+reference, several patterns in parentheses, and return options after
+them. `imap-codec` reads only the basic form, so a LIST it cannot read goes
+to `crates/rp-imap-wire/src/list.rs`.
+
+- Selection: `SUBSCRIBED`, `SPECIAL-USE` (RFC 6154), `REMOTE` (accepted;
+  there are no remote mailboxes) and `RECURSIVEMATCH`, which needs
+  `SUBSCRIBED`. A mailbox is listed when it matches a pattern and meets
+  every selection option.
+- Return: `SUBSCRIBED`, `CHILDREN`, `SPECIAL-USE`, and `STATUS (...)`
+  (RFC 5819, `LIST-STATUS`), which follows each listed mailbox that meets
+  the selection with its `* STATUS` line. A mailbox deleted between the two
+  is listed as `\Noselect`, without a STATUS.
+- Every LIST answer carries `\HasChildren` or `\HasNoChildren` and the
+  special-use attributes, asked for or not (both RFCs allow it).
+  `\Subscribed` comes with `SUBSCRIBED` as a selection or return option.
+- With `RECURSIVEMATCH`, a mailbox that matches a pattern is also listed,
+  with `("CHILDINFO" ("SUBSCRIBED"))`, when it has a subscribed descendant
+  that no pattern matches; when every such descendant is listed anyway,
+  the CHILDINFO is left out (RFC 5258 3.5).
+- An unknown option, or `RECURSIVEMATCH` without `SUBSCRIBED`, gets BAD
+  (RFC 5258 3). In the extended form an empty pattern matches nothing
+  instead of asking for the hierarchy delimiter.
+- Subscriptions are to names (RFC 9051 6.3.9): DELETE of a subscribed
+  mailbox keeps its name subscribed, in the `lost_subscription` table
+  (migration 0016), and a mailbox made or renamed to that name takes the
+  subscription back. LSUB lists such a name, `LIST (SUBSCRIBED)` lists it
+  as `\NonExistent`, and UNSUBSCRIBE removes it. SUBSCRIBE still needs an
+  existing mailbox (RFC 3501 lets the server check). With RECURSIVEMATCH,
+  a missing parent of such a name can be listed as `\NonExistent` with
+  its CHILDINFO; no other name that does not exist is ever listed.
+
+## 8. Tests
+
+- `crates/rp-imap-wire`: the RFC 7162 syntax examples, and the extended
+  LIST forms with the ones RFC 5258 refuses.
 - `crates/rp-store` conformance: conditional flag changes, tombstones, and
   recent messages claimed once, also by sessions asking at once.
 - `crates/rp-imap` tests: CONDSTORE, conditional STORE, QRESYNC SELECT and
   FETCH, VANISHED, the expunge rules, a destroyed message, concurrent
-  EXPUNGEs, `\Recent` across sessions, `RENAME INBOX`.
+  EXPUNGEs, `\Recent` across sessions, `RENAME INBOX`, and every basic
+  and extended LIST form of an outside interoperability script (24
+  commands), `RECURSIVEMATCH` with RFC 5258's example 9, and LIST-STATUS.
 - `interop/e2e.py`: the same flows through Python's `imaplib` against the
   binary.
 - `crates/rp-jmap` tests: `Email/changes` and `Mailbox/changes`, paging

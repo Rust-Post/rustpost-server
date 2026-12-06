@@ -488,6 +488,15 @@ impl Store for PostgresStore {
         ))
     }
 
+    async fn lost_subscriptions(&self, account: AccountId) -> Result<Vec<String>> {
+        read!(self, |c| ops::lost_subscriptions(c, account))
+    }
+
+    async fn forget_lost_subscription(&self, account: AccountId, name: &str) -> Result<bool> {
+        let name = name.to_owned();
+        write!(self, |c| ops::forget_lost_subscription(c, account, &name))
+    }
+
     async fn changes_since(
         &self,
         account: AccountId,

@@ -85,11 +85,15 @@ pub(crate) fn summary(command: &Command) -> (&'static str, String) {
         Command::Expunge { uids: Some(uids) } => ("UID EXPUNGE", set(uids)),
         Command::List {
             reference,
-            pattern,
+            patterns,
             lsub,
+            extended,
         } => (
             if *lsub { "LSUB" } else { "LIST" },
-            format!("{reference:?} {pattern:?}"),
+            match extended {
+                None => format!("{reference:?} {:?}", patterns.join(" ")),
+                Some(options) => format!("{reference:?} {patterns:?} {options:?}"),
+            },
         ),
         Command::Status { mailbox, items } => ("STATUS", format!("{mailbox:?} {items:?}")),
         Command::Append {

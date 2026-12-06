@@ -908,6 +908,7 @@ pub async fn delete_account(conn: &mut Conn, account: AccountId) -> Result<()> {
         "sieve_account",
         "sieve_script",
         "mailbox",
+        "lost_subscription",
         "change_log",
         "account_state",
         "credential",
@@ -2672,6 +2673,7 @@ pub async fn create_mailbox(
     if mailbox_by_name(conn, account, &name).await?.is_some() {
         return Err(refused(Refusal::NameTaken));
     }
+    let subscribed = reclaim_subscription(conn, account, &name).await? || new.subscribed;
     sqlx::query(
         "INSERT INTO mailbox (account_id, id, parent_id, name, role, uidvalidity, \
          uid_next, highest_modseq, tombstone_floor, total, unseen, subscribed) \
@@ -2682,7 +2684,7 @@ pub async fn create_mailbox(
     .bind(new.parent_id)
     .bind(&name)
     .bind(uidvalidity_for(id))
-    .bind(i64::from(new.subscribed))
+    .bind(i64::from(subscribed))
     .execute(&mut *conn)
     .await
     .map_err(map_err)?;
@@ -2690,6 +2692,35 @@ pub async fn create_mailbox(
     mailbox_row(conn, account, id)
         .await?
         .ok_or(StoreError::NotFound("mailbox"))
+}
+
+/// Takes back the subscription of a name whose mailbox was deleted, for a
+/// mailbox now at that name (see migration 0016).
+async fn reclaim_subscription(conn: &mut Conn, account: AccountId, name: &str) -> Result<bool> {
+    let found = sqlx::query("DELETE FROM lost_subscription WHERE account_id = $1 AND name = $2")
+        .bind(account.to_string())
+        .bind(name)
+        .execute(&mut *conn)
+        .await
+        .map_err(map_err)?;
+    Ok(found.rows_affected() > 0)
+}
+
+pub async fn lost_subscriptions(conn: &mut Conn, account: AccountId) -> Result<Vec<String>> {
+    sqlx::query_scalar("SELECT name FROM lost_subscription WHERE account_id = $1 ORDER BY name")
+        .bind(account.to_string())
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(map_err)
+}
+
+pub async fn forget_lost_subscription(
+    conn: &mut Conn,
+    account: AccountId,
+    name: &str,
+) -> Result<bool> {
+    lock_account(conn, account).await?;
+    reclaim_subscription(conn, account, name).await
 }
 
 pub async fn update_mailbox(
@@ -2743,15 +2774,29 @@ pub async fn update_mailbox(
         // taken: these renames cannot collide.
         for child in all.iter().filter(|m| m.name.starts_with(&prefix)) {
             let renamed = format!("{name}{}", &child.name[current.name.len()..]);
-            sqlx::query("UPDATE mailbox SET name = $1 WHERE account_id = $2 AND id = $3")
-                .bind(renamed)
-                .bind(account.to_string())
-                .bind(child.id)
-                .execute(&mut *conn)
-                .await
-                .map_err(map_err)?;
+            let reclaimed = reclaim_subscription(conn, account, &renamed).await?;
+            sqlx::query(
+                "UPDATE mailbox SET name = $1, subscribed = subscribed | $2 \
+                 WHERE account_id = $3 AND id = $4",
+            )
+            .bind(renamed)
+            .bind(i64::from(reclaimed))
+            .bind(account.to_string())
+            .bind(child.id)
+            .execute(&mut *conn)
+            .await
+            .map_err(map_err)?;
+            if reclaimed && !child.subscribed {
+                let seq = next_seq(conn, account).await?;
+                log_change(conn, account, seq, "mailbox", child.id, "u").await?;
+            }
         }
     }
+    let subscribed = if relocated && name != current.name {
+        reclaim_subscription(conn, account, &name).await? || subscribed
+    } else {
+        subscribed
+    };
     sqlx::query(
         "UPDATE mailbox SET name = $1, parent_id = $2, subscribed = $3 \
          WHERE account_id = $4 AND id = $5",
@@ -2816,6 +2861,18 @@ pub async fn destroy_mailbox(
     for email in held {
         let seq = next_seq(conn, account).await?;
         release_email(conn, account, email, seq).await?;
+    }
+    // The name stays subscribed without its mailbox (see migration 0016).
+    if current.subscribed {
+        sqlx::query(
+            "INSERT INTO lost_subscription (account_id, name) VALUES ($1, $2) \
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(account.to_string())
+        .bind(&current.name)
+        .execute(&mut *conn)
+        .await
+        .map_err(map_err)?;
     }
     // The mailbox id is never reused, so its tombstones are dead.
     for table in [
