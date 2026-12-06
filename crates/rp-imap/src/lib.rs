@@ -766,9 +766,9 @@ impl Session {
     }
 
     /// SASL PLAIN is `authzid NUL authcid NUL password` (RFC 4616). Acting
-    /// as another user is not supported, so an authzid that is neither
-    /// empty nor the authcid is refused, once the credentials are checked
-    /// (see `check_credentials`).
+    /// as another user is not supported, so an authzid that names anyone
+    /// but the user the credentials log in is refused, once they are
+    /// checked (see `check_credentials`).
     async fn finish_plain(&mut self, tag: String, data: &[u8]) -> anyhow::Result<Flow> {
         let parts: Vec<&[u8]> = data.split(|&b| b == 0).collect();
         let parsed = match parts.as_slice() {
@@ -789,23 +789,26 @@ impl Session {
             .await?;
             return Ok(Flow::Continue);
         };
-        // An empty authzid asks to act as the authcid itself.
-        let act_as = (!authz.is_empty() && authz != user).then_some(authz);
+        // An empty authzid asks to act as the authcid itself (RFC 4422
+        // 3.4.1).
+        let act_as = (!authz.is_empty()).then_some(authz);
         self.check_credentials(tag, user.to_owned(), password.to_owned(), act_as)
             .await
     }
 
     /// Logs in as `user`, unless `act_as` (a SASL authzid) names someone
-    /// else. That is refused with AUTHORIZATIONFAILED only after the
-    /// password is checked: RFC 9051 7.1 gives that code for when
-    /// "authentication succeeded", and RFC 4616 checks the credentials
-    /// before the authzid. So only a client that sent the account's right
-    /// password learns that it was right, which the same password without
-    /// an authzid would have told it by logging in. A wrong password gets
-    /// AUTHENTICATIONFAILED as from LOGIN and counts toward the failures
-    /// that end the session, and a right one is recorded as a login is
-    /// (`Mail::authenticate`), so an authzid is no quieter a way to test
-    /// passwords than LOGIN.
+    /// else: a user name other than the account's login, compared as
+    /// `user` is, without case or surrounding spaces. That is refused with
+    /// AUTHORIZATIONFAILED only after the password is checked: RFC 9051
+    /// 7.1 gives that code for when "authentication succeeded", "only
+    /// applicable when the authentication and authorization identities are
+    /// different", and RFC 4616 checks the credentials before the authzid.
+    /// So only a client that sent the account's right password learns that
+    /// it was right, which the same password without an authzid would have
+    /// told it by logging in. A wrong password gets AUTHENTICATIONFAILED as
+    /// from LOGIN and counts toward the failures that end the session, and
+    /// a right one is recorded as a login is (`Mail::authenticate`), so an
+    /// authzid is no quieter a way to test passwords than LOGIN.
     async fn check_credentials(
         &mut self,
         tag: String,
@@ -828,7 +831,9 @@ impl Session {
                 return Ok(Flow::Continue);
             }
         };
-        if let Some(authz) = act_as {
+        if let Some(authz) = act_as
+            && rp_core::normalize_address(authz) != account.login
+        {
             tracing::info!(
                 peer = %self.peer,
                 account = %account.id,

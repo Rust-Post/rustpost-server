@@ -164,13 +164,14 @@ what the client can do next:
   A mailbox that does not exist gets `NONEXISTENT`, also when another
   session deletes it while the command runs.
 - `AUTHENTICATE PLAIN` asking to act as another user (an authorization
-  identity that is neither empty nor the user's own) gets
-  `AUTHORIZATIONFAILED`, but only once the password is checked: the code
-  says that authentication succeeded. A wrong password gets
-  `AUTHENTICATIONFAILED` as from `LOGIN`, and counts toward the three
-  failures that end the session. So only a client that sent the right
-  password learns that it was right, which the same password without the
-  authorization identity would have told it by logging in.
+  identity that is neither empty nor the user's own login, which ignores
+  case as `LOGIN` does) gets `AUTHORIZATIONFAILED`, but only once the
+  password is checked: the code says that authentication succeeded. A
+  wrong password gets `AUTHENTICATIONFAILED` as from `LOGIN`, and counts
+  toward the three failures that end the session. So only a client that
+  sent the right password learns that it was right, which the same
+  password without the authorization identity would have told it by
+  logging in.
 - `APPEND`, `COPY` and `MOVE` get `TRYCREATE` whenever the target does not
   exist, also when another session deletes it while the command runs: the
   store refuses a delivery into a mailbox that is gone as it refuses a

@@ -236,11 +236,24 @@ async fn sasl_plain_refuses_to_act_as_another_user() {
     assert!(reply.contains("NO [AUTHENTICATIONFAILED]"), "{reply}");
     client.expect("* BYE", Duration::from_secs(5)).await;
 
-    // An authzid that is the authcid itself is no other user.
-    let (mut client, _) = Client::connect(server.addr).await;
-    let as_self = sasl_plain_as(ana, ana, test_password());
-    let reply = client.run(&format!("AUTHENTICATE PLAIN {as_self}")).await;
-    assert!(reply.contains("OK [CAPABILITY"), "{reply}");
+    // An authzid that is the authcid itself is no other user, and neither
+    // is one that names the same account in another case: logins ignore
+    // case, so both identities are ana's (RFC 9051 7.1: AUTHORIZATIONFAILED
+    // "is only applicable when the authentication and authorization
+    // identities are different").
+    for (authzid, authcid) in [
+        (ana, ana),
+        (ana, "Ana@Example.ORG"),
+        ("ANA@example.org", ana),
+    ] {
+        let (mut client, _) = Client::connect(server.addr).await;
+        let as_self = sasl_plain_as(authzid, authcid, test_password());
+        let reply = client.run(&format!("AUTHENTICATE PLAIN {as_self}")).await;
+        assert!(
+            reply.contains("OK [CAPABILITY"),
+            "{authzid}/{authcid}: {reply}"
+        );
+    }
 
     // A disabled account's right password is not confirmed either.
     let disable = rp_mail::admin::UserUpdate {
