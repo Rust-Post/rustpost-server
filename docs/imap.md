@@ -94,6 +94,9 @@ mailbox's `HIGHESTMODSEQ` is sent at once.
   accepted and ignored: all of a message's flags share its mod-sequence,
   which RFC 7162 3.1.5 allows.
 - The tagged OK of `EXPUNGE` and `UID EXPUNGE` carries `[HIGHESTMODSEQ n]`.
+  `n` is read before the session reports what left, so it never covers a
+  removal another session makes while that report is being made and that
+  the client has not been told of (RFC 7162 3.2).
 
 ## 4. QRESYNC
 
@@ -109,12 +112,16 @@ On only with `ENABLE QRESYNC`, and it implies CONDSTORE.
   `VANISHED` without `UID`, `CHANGEDSINCE` or QRESYNC is `BAD`.
 - Removals are reported as one `VANISHED` instead of `EXPUNGE`s.
 - A removal held back while `FETCH` or `STORE` answers (section 2) may be
-  passed by the `MODSEQ` of a `FETCH` response in that answer, which RFC
-  7162 3.2 allows as long as no `HIGHESTMODSEQ` response code passes it.
-  Under QRESYNC only `SELECT` and `EXAMINE`, which start a new view, and
-  the tagged OK of `EXPUNGE`, which follows its report of every removal,
-  carry that code, so a client that resynchronizes from the last one it
-  was given hears of the removal.
+  passed by the `MODSEQ` of a `FETCH` response in that answer. At the
+  tagged reply a client takes the highest such `MODSEQ` as its
+  HIGHESTMODSEQ unless a `HIGHESTMODSEQ` response code came (RFC 7162 6),
+  so, once CONDSTORE is on, every such answer ends with `* OK
+  [HIGHESTMODSEQ n] removals held back`, where `n` is one below the first
+  held-back removal's mod-sequence, from its tombstone (RFC 7162 3.2 and
+  the example in 6). Every change below that removal was made before it,
+  so the answer has reported it; a client that resynchronizes from `n`
+  still hears of the removal. If a held-back removal's tombstone is gone,
+  `n` is 1.
 - `SELECT` with a mailbox already selected sends `OK [CLOSED]` first.
 
 If tombstones older than the client's mod-sequence were ever purged (the
@@ -324,16 +331,20 @@ is accepted anyway, up to the limit.
   a client that keeps the protocol sending random literals around the
   limit and the room left, pipelined and in random pieces, whose octets
   must never be decoded as input.
-- `crates/rp-store` conformance: conditional flag changes, tombstones, and
-  recent messages claimed once, also by sessions asking at once.
+- `crates/rp-store` conformance: conditional flag changes, tombstones (and
+  the first removal among some UIDs), and recent messages claimed once,
+  also by sessions asking at once.
 - `crates/rp-imap` tests: CONDSTORE, conditional STORE, the UID in every
   unsolicited `FETCH` (from `IDLE` and from commands) and, under CONDSTORE,
   in the answers of `STORE` and of a `FETCH` that sets `\Seen`, what
   `STORE .SILENT` tells of another session's change (also in a seeded
   random mix of `STORE`s by two sessions: a client that works out its own
   `.SILENT` changes must end up with the store's flags), QRESYNC SELECT and
-  FETCH, VANISHED, the expunge rules, a held-back removal that no
-  `HIGHESTMODSEQ` passes, a destroyed message, concurrent
+  FETCH, VANISHED, the expunge rules, the checkpoint RFC 7162 6 gives a
+  client while a removal is held back (after `STORE`, `STORE .SILENT` and
+  `FETCH`), EXPUNGE's `HIGHESTMODSEQ` while other sessions remove messages
+  (it must never cover a removal the client was not told of), a destroyed
+  message, concurrent
   EXPUNGEs, `\Recent` across sessions, `RENAME INBOX`, commands hidden in a
   literal over the limit, before and after login, synchronizing literals
   refused before they are sent, on lines with a tag and without, and every

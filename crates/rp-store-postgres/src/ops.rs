@@ -2007,6 +2007,36 @@ pub async fn vanished(
     Ok(Some(uids.into_iter().map(|uid| uid as Uid).collect()))
 }
 
+pub async fn first_removal(
+    conn: &mut Conn,
+    account: AccountId,
+    mailbox: MailboxId,
+    uids: &[Uid],
+) -> Result<Option<Seq>> {
+    if uids.is_empty() {
+        return Ok(None);
+    }
+    let wanted: Vec<i64> = uids.iter().map(|&uid| i64::from(uid)).collect();
+    // A UID has at most one tombstone in a mailbox (the primary key).
+    let (found, lowest): (i64, Option<i64>) = sqlx::query_as(
+        "SELECT count(*), min(modseq) FROM mailbox_tombstone \
+         WHERE account_id = $1 AND mailbox_id = $2 AND uid = ANY($3)",
+    )
+    .bind(account.to_string())
+    .bind(mailbox)
+    .bind(&wanted)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(map_err)?;
+    let mut distinct = wanted;
+    distinct.sort_unstable();
+    distinct.dedup();
+    if found < distinct.len() as i64 {
+        return Ok(None);
+    }
+    Ok(lowest)
+}
+
 fn merge_keywords(current: &[String], given: &[String], op: FlagOp) -> Vec<String> {
     let mut set: std::collections::BTreeSet<String> = match op {
         FlagOp::Replace => std::collections::BTreeSet::new(),

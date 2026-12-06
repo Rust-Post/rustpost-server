@@ -15,7 +15,7 @@ use rp_imap_wire::decode::{Decoder, Event};
 use rp_imap_wire::{Command, Flags, NumSet, QResync, StatusItem, StoreKind, Tagged, encode};
 use rp_mail::{Account, FlagOp, FlagUpdate, Mail, MailError, Mailbox, MessageRow, Refusal};
 use rp_net::Stream;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -985,6 +985,11 @@ impl Session {
         let fresh = self.mail.messages(account, mailbox).await?;
         // New messages have UIDs above every one in the view.
         let largest = selected.largest_uid();
+        let held_back = if expunge || !self.condstore {
+            None
+        } else {
+            self.held_back_checkpoint(account, mailbox, &fresh).await?
+        };
         let newly_recent = self
             .recent_among(account, mailbox, read_only, &fresh, largest)
             .await;
@@ -1053,10 +1058,52 @@ impl Session {
         if total != known || recent != was_recent {
             lines.push(format!("* {recent} RECENT"));
         }
+        if let Some(checkpoint) = held_back {
+            lines.push(format!(
+                "* OK [HIGHESTMODSEQ {checkpoint}] removals held back"
+            ));
+        }
         for line in lines {
             self.line(&line).await?;
         }
         Ok(())
+    }
+
+    /// While the view holds back removals (FETCH and STORE by sequence
+    /// number, above), a HIGHESTMODSEQ below the first of them, or `None`
+    /// if there are none. The MODSEQ of a FETCH sent meanwhile may pass a
+    /// held-back removal, and a client takes the highest such MODSEQ as its
+    /// HIGHESTMODSEQ at the tagged reply unless the server sends that code
+    /// (RFC 7162 6), so the server must send one "with a lower value than
+    /// the EXPUNGE's mod-sequence" (3.2): resynchronizing from it, the
+    /// client still hears of the removal. Every change below the first
+    /// removal was made before it, so `fresh`, which lacks the removal, has
+    /// it, and this command reports it. With a removal whose tombstone is
+    /// gone the value is 1, below any purged tombstone, which makes QRESYNC
+    /// answer with every UID that is missing.
+    async fn held_back_checkpoint(
+        &self,
+        account: rp_core::AccountId,
+        mailbox: rp_core::MailboxId,
+        fresh: &[MessageRow],
+    ) -> anyhow::Result<Option<rp_core::Seq>> {
+        let Some(selected) = self.selected.as_ref() else {
+            return Ok(None);
+        };
+        let present: HashSet<u32> = fresh.iter().map(|row| row.uid).collect();
+        let gone: Vec<u32> = selected
+            .rows
+            .iter()
+            .map(|row| row.uid)
+            .filter(|uid| !present.contains(uid))
+            .collect();
+        if gone.is_empty() {
+            return Ok(None);
+        }
+        let first = self.mail.first_removal(account, mailbox, gone).await?;
+        Ok(Some(condstore::modseq(
+            first.map_or(0, |modseq| modseq.saturating_sub(1)),
+        )))
     }
 
     async fn close(&mut self, tag: String) -> anyhow::Result<()> {
@@ -1089,8 +1136,13 @@ impl Session {
         });
         let mailbox = selected.mailbox.id;
         self.mail.expunge(account.id, mailbox, only).await?;
-        self.sync().await?;
+        // Read before the view catches up: a removal made after the sync
+        // below has read the mailbox must not be covered by a value the
+        // client is told while it has not heard of that removal (RFC 7162
+        // 3.2). Whatever comes in between is reported with a higher MODSEQ,
+        // which the client then fetches again at worst.
         let code = self.highest_code().await?;
+        self.sync().await?;
         self.line(&format!("{tag} OK {code}EXPUNGE completed"))
             .await
     }

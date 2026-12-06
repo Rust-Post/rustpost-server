@@ -2021,54 +2021,175 @@ async fn fetch_and_store_hold_expunges_back_but_uid_forms_do_not() {
     assert!(reply.contains("* 1 EXPUNGE"), "UID FETCH may: {reply}");
 }
 
-/// RFC 7162 3.2: a server that sends MODSEQ in FETCH responses while it
-/// holds back a removal with a lower mod-sequence "MUST send the
-/// HIGHESTMODSEQ response code with a lower value". A sequence-number
-/// STORE.SILENT that tells of another session's change is such a FETCH:
-/// it may carry a MODSEQ above the held-back removal, but nothing in its
-/// answer may name a HIGHESTMODSEQ, and a client that resynchronizes from
-/// the last one it was given still learns of the removal.
+/// The HIGHESTMODSEQ a client keeps after a tagged reply, worked out as
+/// RFC 7162 6 tells it to: a HIGHESTMODSEQ response code if one came, even
+/// below MODSEQs it has seen, or else the highest MODSEQ of the FETCH
+/// responses since the last tagged reply, if above what it had.
+fn checkpoint_after(known: i64, reply: &str) -> i64 {
+    let mut code = None;
+    let mut highest = known;
+    for line in reply.lines() {
+        if line.contains("[HIGHESTMODSEQ ") {
+            code = Some(number_after(line, "[HIGHESTMODSEQ "));
+        } else if line.starts_with("* ") && line.contains(" FETCH (") && line.contains("MODSEQ (") {
+            highest = highest.max(number_after(line, "MODSEQ ("));
+        }
+    }
+    code.unwrap_or(highest)
+}
+
+/// RFC 7162 3.2 and 6: while a FETCH or STORE by sequence number holds
+/// back a removal (RFC 9051 7.4.1), the MODSEQ of a FETCH in its answer may
+/// pass the removal, so the answer must carry a HIGHESTMODSEQ below it. A
+/// client that keeps the checkpoint RFC 7162 6 gives it, is cut off, and
+/// resynchronizes from it must still hear of the removal.
 #[tokio::test(flavor = "multi_thread")]
-async fn held_back_removals_are_never_passed_by_a_highestmodseq() {
+async fn a_checkpoint_taken_while_a_removal_is_held_back_still_reports_it() {
     let server = start(true).await;
-    deliver_n(&server, 2).await;
     let mut client = Client::login(server.addr).await;
     client.run("ENABLE QRESYNC").await;
-    let reply = client.run("SELECT INBOX").await;
-    let uidvalidity = number_after(&reply, "[UIDVALIDITY ");
-    let highest = number_after(&reply, "[HIGHESTMODSEQ ");
     let mut other = Client::login(server.addr).await;
-    other.run("SELECT INBOX").await;
-    other.run("UID STORE 1 +FLAGS.SILENT (\\Deleted)").await;
-    other.run("UID EXPUNGE 1").await;
-    other.run("UID STORE 2 +FLAGS.SILENT (\\Flagged)").await;
+    let mailbox = inbox(&server).await;
+    let commands = [
+        "STORE {} +FLAGS.SILENT (\\Seen)",
+        "STORE {} +FLAGS (\\Seen)",
+        "FETCH {} (FLAGS)",
+    ];
+    for (round, command) in commands.into_iter().enumerate() {
+        // Each round adds two messages; only the second of each stays.
+        deliver_n(&server, 2).await;
+        let (number, gone, kept) = (round + 2, 2 * round + 1, 2 * round + 2);
+        let reply = client.run("SELECT INBOX").await;
+        let uidvalidity = number_after(&reply, "[UIDVALIDITY ");
+        let known = number_after(&reply, "[HIGHESTMODSEQ ");
+        other.run("SELECT INBOX").await;
+        other
+            .run(&format!("UID STORE {gone} +FLAGS.SILENT (\\Deleted)"))
+            .await;
+        other.run(&format!("UID EXPUNGE {gone}")).await;
+        other
+            .run(&format!("UID STORE {kept} +FLAGS.SILENT (\\Flagged)"))
+            .await;
 
-    // Message 1 must keep its number, so its removal waits; the other
-    // session's change comes with its MODSEQ, above the removal's.
-    let reply = client.run("STORE 2 +FLAGS.SILENT (\\Seen)").await;
-    assert!(
-        reply.contains("* 2 FETCH (UID 2 FLAGS (\\Flagged \\Seen \\Recent) MODSEQ ("),
-        "{reply}"
-    );
-    assert!(!reply.contains("VANISHED"), "{reply}");
-    assert!(!reply.contains("HIGHESTMODSEQ"), "{reply}");
+        let reply = client
+            .run(&command.replace("{}", &number.to_string()))
+            .await;
+        // The other session's change comes with a MODSEQ above the removal.
+        assert!(
+            reply.contains("FLAGS (\\Flagged") && reply.contains("MODSEQ ("),
+            "round {round}: {reply}"
+        );
+        assert!(!reply.contains("VANISHED"), "round {round}: {reply}");
+        let checkpoint = checkpoint_after(known, &reply);
+        // Just below the removal: lower would only cost a longer resync.
+        let left = server
+            .mail
+            .first_removal(server.account.id, mailbox, vec![gone as u32])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(checkpoint, left - 1, "round {round}: {reply}");
 
-    // Cut off here, the client resynchronizes from the last HIGHESTMODSEQ
-    // it was given and hears of the removal.
-    let mut again = Client::login(server.addr).await;
-    again.run("ENABLE QRESYNC").await;
-    let reply = again
-        .run(&format!(
-            "SELECT INBOX (QRESYNC ({uidvalidity} {highest} 1:2))"
-        ))
-        .await;
-    assert!(reply.contains("* VANISHED (EARLIER) 1\r\n"), "{reply}");
+        // Cut off here, the client resynchronizes from its checkpoint.
+        let mut again = Client::login(server.addr).await;
+        again.run("ENABLE QRESYNC").await;
+        let reply = again
+            .run(&format!(
+                "SELECT INBOX (QRESYNC ({uidvalidity} {checkpoint} {gone}:{kept}))"
+            ))
+            .await;
+        assert!(
+            reply.contains(&format!("* VANISHED (EARLIER) {gone}\r\n")),
+            "round {round}, from {checkpoint}: {reply}"
+        );
+        again.run("LOGOUT").await;
 
-    // Still connected, it hears of it before any HIGHESTMODSEQ.
-    let reply = client.run("NOOP").await;
-    assert!(reply.contains("* VANISHED 1\r\n"), "{reply}");
-    let reply = client.run("EXPUNGE").await;
-    assert!(reply.contains(" OK [HIGHESTMODSEQ "), "{reply}");
+        // Still connected, it hears of the removal at the next command.
+        let reply = client.run("NOOP").await;
+        assert!(
+            reply.contains(&format!("* VANISHED {gone}\r\n")),
+            "round {round}: {reply}"
+        );
+    }
+}
+
+/// The HIGHESTMODSEQ in EXPUNGE's tagged OK must not cover a removal that
+/// another session makes while the EXPUNGE reports what left (RFC 7162
+/// 3.2): a client resynchronizing from it would never hear of that removal.
+/// Removals by another session race many EXPUNGEs; after each, every
+/// message that left at or below the value given must have been reported.
+#[tokio::test(flavor = "multi_thread")]
+async fn expunge_never_gives_a_highestmodseq_past_an_unreported_removal() {
+    const ROUNDS: usize = 40;
+    let server = start(true).await;
+    // The client's messages are the first ROUNDS; the rest are destroyed
+    // meanwhile, as JMAP does, while the client expunges its own.
+    deliver_n(&server, 4 * ROUNDS).await;
+    let mailbox = inbox(&server).await;
+    let mut client = Client::login(server.addr).await;
+    client.run("ENABLE QRESYNC").await;
+    client.run("SELECT INBOX").await;
+    let rows = server
+        .mail
+        .messages(server.account.id, mailbox)
+        .await
+        .unwrap();
+    let account = server.account.id;
+    // Several racers, so that removals follow each other closely.
+    let racers: Vec<_> = rows[ROUNDS..]
+        .chunks(ROUNDS)
+        .map(|chunk| {
+            let theirs: Vec<rp_core::EmailId> = chunk.iter().map(|row| row.email_id).collect();
+            let store = server.store.clone();
+            tokio::spawn(async move {
+                for email in theirs {
+                    store.destroy_emails(account, vec![email]).await.unwrap();
+                }
+            })
+        })
+        .collect();
+
+    let mut told = BTreeSet::new();
+    for uid in 1..=ROUNDS {
+        // UID STORE reports removals too.
+        let stored = client
+            .run(&format!("UID STORE {uid} +FLAGS.SILENT (\\Deleted)"))
+            .await;
+        let reply = client.run(&format!("UID EXPUNGE {uid}")).await;
+        for line in stored.lines().chain(reply.lines()) {
+            if let Some(set) = line.strip_prefix("* VANISHED ") {
+                for range in set.split(',') {
+                    let (low, high) = range.split_once(':').unwrap_or((range, range));
+                    let (low, high): (u32, u32) = (low.parse().unwrap(), high.parse().unwrap());
+                    told.extend(low..=high);
+                }
+            }
+        }
+        let highest = number_after(&reply, "OK [HIGHESTMODSEQ ");
+        let all = server
+            .mail
+            .vanished(account, mailbox, 0)
+            .await
+            .unwrap()
+            .unwrap();
+        let after: BTreeSet<u32> = server
+            .mail
+            .vanished(account, mailbox, highest)
+            .await
+            .unwrap()
+            .unwrap()
+            .into_iter()
+            .collect();
+        for gone in all.into_iter().filter(|uid| !after.contains(uid)) {
+            assert!(
+                told.contains(&gone),
+                "UID {gone} left at or below {highest} but was never reported: {reply}"
+            );
+        }
+    }
+    for racer in racers {
+        racer.await.unwrap();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
