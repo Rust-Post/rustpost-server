@@ -884,9 +884,10 @@ are additions and decisions made in `rp-store`, `rp-store-postgres`,
 - *Errors.* A loop is `RuntimeError { code: Loop, line: 0, column: 0 }`
   and shows as its message alone; a `:mime` reason that is not a MIME
   entity with an ASCII header is code `IncompatibleActions` (there is no
-  closer `RuntimeCode`) with a message saying so. Both are atomic like any
-  runtime error. `Delivered-To` naming the `rcpt` address counts as this
-  account too.
+  closer `RuntimeCode`) with a message saying so; a `:create` of a name
+  the server will not create is `BadMailboxName`, at line 0 as well, with
+  the name escaped. All are atomic like any runtime error. `Delivered-To`
+  naming the `rcpt` address counts as this account too.
 - *Refusals.* The mixed-recipient DSN and MDN are built in
   `rp_mail::sieve` (`rp-queue` depends on `rp-mail`, so its `dsn` builder
   cannot be used) and queued with a null sender. A `reject` of a DSN
@@ -898,8 +899,9 @@ are additions and decisions made in `rp-store`, `rp-store-postgres`,
   by the same code as submission (an extra DKIM signature of ours on top;
   the sender's stays as it was). With several targets the `Received`
   field says `for <multiple recipients>`.
-- *`:create`* that fails (invalid path, a race) delivers to the default
-  destination with `create_limit`.
+- *`:create`* of an invalid path is a runtime error (section 3.8); one
+  that fails otherwise (a race) delivers to the default destination with
+  `create_limit`.
 - *Traces.* A recipient with no active script gets a `sieve` event with
   `result: "skipped"` and `script: null`. In outbound traces the filter's
   `delivered` events carry `local: true`. Automatic replies are traced with
@@ -1178,9 +1180,10 @@ Sieve runs before we answer DATA, so a refusal costs no backscatter.
 ### 3.8 Errors, missing folders and notices
 
 - **Runtime error** (budget, too many actions, incompatible actions, a
-  loop, a bad address, an invalid `:mime` reason): the message goes to the
-  default destination (implicit keep), nothing else of the script happens,
-  and out of office still runs. The script row's `error_count`,
+  loop, a bad address, an invalid `:mime` reason, a `:create` of a name
+  the server will not create): the message goes to the default
+  destination (implicit keep), nothing else of the script happens, and
+  out of office still runs. The script row's `error_count`,
   `last_error` (`line 12, column 5: …`) and `last_error_at` are updated in
   the delivery transaction. RFC 5228 §2.10.6 says the user MUST be told:
   at most **once per 24 hours per script** (`last_notice_at`), a notice
@@ -1199,6 +1202,13 @@ Sieve runs before we answer DATA, so a refusal costs no backscatter.
   never created implicitly: a typo would create folders.
 - **`:create`** creates the full path with parents, within the per-message
   and per-account limits; past them, the default destination with a note.
+  A path the server will not create, because a level is too long or not
+  Net-Unicode (docs/imap.md), is a runtime error found while planning,
+  within the limits or past them, so
+  the user is told: RFC 5490 3.2 says "Failure to create the specified
+  mailbox is considered to be an error". It is not one for junk that stays
+  in Junk, which creates nothing, nor when a folder made before the rule
+  already has the name: that folder takes the message.
 - **Suspended or disabled**: the default destination; the trace says
   `skipped` with the reason.
 

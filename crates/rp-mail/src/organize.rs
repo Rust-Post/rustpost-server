@@ -10,6 +10,8 @@
 use crate::{DELIMITER, EmailChange, FlagUpdate, Mail, MailError, MailboxChange, Refusal, Result};
 use rp_core::{AccountId, EmailId, MailboxId, Seq, Uid};
 use rp_store::{ConditionalFlags, Mailbox, MailboxListing, MessageRow, NewMailbox, StoreError};
+use unicode_normalization::char::is_public_assigned;
+use unicode_normalization::is_nfc;
 
 /// Longest name of one folder, in characters; announced to JMAP clients.
 pub const MAX_MAILBOX_NAME: usize = 255;
@@ -18,15 +20,55 @@ fn refused(why: Refusal) -> MailError {
     MailError::Store(StoreError::Refused(why))
 }
 
+/// A new name for one folder, from IMAP, JMAP or a mail filter: at most
+/// [`MAX_MAILBOX_NAME`] characters, and Net-Unicode (RFC 5198), since
+/// RFC 9051 5.1 has the server prohibit creating any other name and
+/// RFC 8621 2 asks the same of JMAP names. That is: only characters
+/// [`name_char`] allows, no byte order mark in front, and Normalization
+/// Form C.
+///
+/// A name not in NFC is refused rather than normalized: a server that
+/// normalizes must also accept the original name in every command, and
+/// answer SELECT of it with OLDNAME (RFC 9051 5.1 and 6.3.2). Names stored
+/// before this rule stay as they are and are looked up exactly, so such a
+/// folder can still be opened, and renamed to an NFC name.
 fn check_name(name: &str) -> Result<()> {
-    if name.chars().count() > MAX_MAILBOX_NAME {
+    if name.chars().count() > MAX_MAILBOX_NAME
+        || !name.chars().all(name_char)
+        || name.starts_with('\u{feff}')
+        || !is_nfc(name)
+    {
         return Err(refused(Refusal::InvalidName));
     }
     Ok(())
 }
 
+/// A character a new name may hold. Not a control character
+/// (`char::is_control` is exactly C0, DEL and C1) nor a line or paragraph
+/// separator: RFC 5198 2 bans them from Net-Unicode, and RFC 6855 3 names
+/// them all for mailbox names. And assigned in the Unicode version of the
+/// NFC tables, as RFC 5198 2 asks (`is_public_assigned` and `is_nfc` share
+/// those tables): only text of assigned characters is sure to stay in NFC
+/// under later versions (RFC 5198 4), so a name taken now is still taken,
+/// also as a parent in `segments`, after an update. Noncharacters are never
+/// assigned. Private-use characters are, and RFC 5198 4 only says to avoid
+/// them. A character newer than the tables is refused until
+/// `unicode-normalization` is updated.
+fn name_char(c: char) -> bool {
+    let private_use = matches!(
+        c,
+        '\u{e000}'..='\u{f8ff}' | '\u{f0000}'..='\u{ffffd}' | '\u{100000}'..='\u{10fffd}'
+    );
+    !c.is_control()
+        && !matches!(c, '\u{2028}' | '\u{2029}')
+        && (is_public_assigned(c) || private_use)
+}
+
 /// The segments of an IMAP path. A trailing delimiter only says the client
 /// means to create children later (RFC 3501 §6.3.3), so it is dropped.
+/// Every segment is checked, those of existing parents too: the IMAP name
+/// is the whole path, and the delimiter never composes with a neighbour,
+/// so the path is in NFC exactly when each segment is.
 fn segments(path: &str) -> Result<Vec<&str>> {
     let path = path.strip_suffix(DELIMITER).unwrap_or(path);
     let parts: Vec<&str> = path.split(DELIMITER).collect();
@@ -37,6 +79,12 @@ fn segments(path: &str) -> Result<Vec<&str>> {
         check_name(part)?;
     }
     Ok(parts)
+}
+
+/// Whether the rule takes every level of `path`, as `create_mailbox_path`
+/// checks it: a mail filter asks before it plans a `:create`.
+pub(crate) fn valid_path(path: &str) -> bool {
+    segments(&canonical(path)).is_ok()
 }
 
 fn owned(parts: Vec<&str>) -> Vec<String> {
@@ -279,14 +327,29 @@ impl Mail {
         Ok(created)
     }
 
+    /// JMAP `Mailbox/set` update, and IMAP SUBSCRIBE.
     pub async fn update_mailbox(
         &self,
         account: AccountId,
         mailbox: MailboxId,
-        change: MailboxChange,
+        mut change: MailboxChange,
     ) -> Result<Mailbox> {
-        if let Some(name) = &change.name {
-            check_name(name)?;
+        if let Some(name) = &change.name
+            && let Err(error) = check_name(name)
+        {
+            // The folder's own name, kept from before the rule, is no new
+            // name: a client may send it back with a move or a subscription
+            // change, as the whole object rather than what changed, and
+            // RFC 8620 5.3 has the server process both the same. Left out,
+            // it is never written, even if a rename got in first.
+            let mailboxes = self.store.mailboxes(account).await?;
+            if !mailboxes
+                .iter()
+                .any(|m| m.id == mailbox && m.leaf() == name)
+            {
+                return Err(error);
+            }
+            change.name = None;
         }
         let updated = self.store.update_mailbox(account, mailbox, change).await?;
         self.changed(account);
@@ -373,5 +436,67 @@ mod tests {
         assert_eq!(canonical("inbox"), "INBOX");
         assert_eq!(canonical("Inbox/Lists"), "INBOX/Lists");
         assert_eq!(canonical("Inboxes/x"), "Inboxes/x");
+    }
+
+    #[test]
+    fn names_must_be_net_unicode() {
+        let refusal = |path: &str| segments(path).err().and_then(|e| e.refusal());
+        for bad in [
+            // Not in NFC: "é" as "e" and a combining acute accent, alone,
+            // under a parent and as a parent; a Hangul syllable as its
+            // three letters; the ohm sign, whose NFC is the Greek omega.
+            "Cafe\u{301}",
+            "Work/Cafe\u{301}",
+            "Cafe\u{301}/Work",
+            "\u{1112}\u{1161}\u{11ab}",
+            "\u{2126}",
+            // Control characters: C0, DEL and C1 (NEL among them).
+            "a\u{0}",
+            "\u{1}x",
+            "x\u{1f}",
+            "x\u{7f}",
+            "\u{80}",
+            "x\u{85}y",
+            "x\u{9f}",
+            // A byte order mark in front of a name.
+            "\u{feff}x",
+            "Work/\u{feff}x",
+            // The line and paragraph separators.
+            "x\u{2028}",
+            "\u{2029}y",
+            "Work/a\u{2028}b",
+            // Code points the tables do not assign: reserved ones, in the
+            // BMP and in plane 14, and noncharacters, which never will be.
+            "u\u{378}",
+            "y\u{e0080}",
+            "x\u{ffff}",
+            "\u{fdd0}",
+            "x\u{10ffff}",
+            "\u{378}/Work",
+        ] {
+            assert_eq!(refusal(bad), Some(Refusal::InvalidName), "{bad:?}");
+        }
+        for good in [
+            "Caf\u{e9}",
+            "A\u{f1}o/Gr\u{f6}\u{df}e",
+            "\u{65e5}\u{672c}\u{8a9e}",
+            "\u{d55c}",
+            "\u{3a9}",
+            // A combining mark with nothing to compose with is NFC.
+            "x\u{301}",
+            "\u{1f600} & co",
+            // Just past C1, and a byte order mark that is not in front.
+            "a\u{a0}b",
+            "x\u{feff}",
+            // Emoji joined by ZWJ, and one with a variation selector.
+            "\u{1f469}\u{200d}\u{1f4bb}",
+            "\u{2764}\u{fe0f}",
+            // Private use is assigned, and RFC 5198 only says to avoid it.
+            "\u{e000}",
+            "x\u{f8ff}",
+            "\u{f0000}\u{10fffd}",
+        ] {
+            assert!(segments(good).is_ok(), "{good:?}");
+        }
     }
 }

@@ -83,6 +83,8 @@ fn base64_encode(data: &[u8]) -> String {
 
 struct Env {
     _dir: tempfile::TempDir,
+    /// The store under `mail`, to set up what only an older server made.
+    store: Arc<dyn rp_store::Store>,
     mail: Mail,
     ana: Account,
     eva: Account,
@@ -91,9 +93,9 @@ struct Env {
 impl Env {
     async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let store = rp_store_postgres::testing::store().await;
+        let store: Arc<dyn rp_store::Store> = Arc::new(rp_store_postgres::testing::store().await);
         let blobs = FsBlobStore::new(dir.path().join("blobs"));
-        let mail = Mail::new(Arc::new(store), Arc::new(blobs));
+        let mail = Mail::new(store.clone(), Arc::new(blobs));
         let org = mail.create_org("o").await.unwrap();
         mail.add_domain(org, "example.org").await.unwrap();
         let ana = mail
@@ -116,6 +118,7 @@ impl Env {
             .unwrap();
         Self {
             _dir: dir,
+            store,
             mail,
             ana,
             eva,
@@ -1108,6 +1111,117 @@ async fn mailboxes_are_created_renamed_moved_and_destroyed() {
         )
         .await;
     assert_eq!(r[1]["type"], "stateMismatch");
+}
+
+/// RFC 8621 2: a Mailbox name is Net-Unicode (RFC 5198), the rule IMAP
+/// CREATE and RENAME follow too. Creates and renames are held to it.
+#[tokio::test(flavor = "multi_thread")]
+async fn mailbox_names_must_be_net_unicode() {
+    let env = Env::new().await;
+    let r = env
+        .mailbox_set(json!({ "create": {
+            // "é" as "e" and a combining acute accent, and a Hangul
+            // syllable as its letters: neither is in NFC.
+            "nfd": { "name": "Cafe\u{301}" },
+            "jamo": { "name": "\u{1112}\u{1161}\u{11ab}" },
+            "c0": { "name": "x\u{1}" },
+            "del": { "name": "x\u{7f}" },
+            "c1": { "name": "x\u{85}" },
+            "bom": { "name": "\u{feff}x" },
+            // The line and paragraph separators, a code point not assigned
+            // yet and a noncharacter.
+            "ls": { "name": "x\u{2028}" },
+            "ps": { "name": "x\u{2029}" },
+            "unassigned": { "name": "u\u{378}" },
+            "nonchar": { "name": "y\u{ffff}" },
+            "nfc": { "name": "Caf\u{e9}" },
+            "private": { "name": "\u{e000}x" },
+        } }))
+        .await;
+    for key in [
+        "nfd",
+        "jamo",
+        "c0",
+        "del",
+        "c1",
+        "bom",
+        "ls",
+        "ps",
+        "unassigned",
+        "nonchar",
+    ] {
+        assert_eq!(
+            r["notCreated"][key]["type"], "invalidProperties",
+            "{key}: {r}"
+        );
+        assert_eq!(r["notCreated"][key]["properties"], json!(["name"]), "{key}");
+    }
+    assert!(r["created"]["private"]["id"].is_string(), "{r}");
+    let id = r["created"]["nfc"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(env.mailbox(&id).await["name"], "Caf\u{e9}");
+    let imap = env.mail.mailbox(env.ana.id, "Caf\u{e9}").await.unwrap();
+    assert_eq!(imap.map(|m| ids::mailbox(m.id)), Some(id.clone()));
+
+    let r = env
+        .mailbox_set(json!({ "update": { id.clone(): { "name": "Cafe\u{301}" } } }))
+        .await;
+    assert_eq!(r["notUpdated"][&id]["type"], "invalidProperties", "{r}");
+    assert_eq!(r["notUpdated"][&id]["properties"], json!(["name"]));
+    let r = env
+        .mailbox_set(json!({ "update": { id.clone(): { "name": "Gr\u{f6}\u{df}e" } } }))
+        .await;
+    assert_eq!(r["updated"], json!({ id.clone(): null }), "{r}");
+    assert_eq!(env.mailbox(&id).await["name"], "Gr\u{f6}\u{df}e");
+}
+
+/// A name stored before the rule is no new name: an update that sends it
+/// back as it is, with a move or a subscription change, is applied as if
+/// it had left `name` out. RFC 8620 5.3 lets a client send the whole object
+/// or just what changed, and "the server processes it the same either
+/// way". Any other name is still held to the rule.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_update_may_repeat_a_name_from_before_the_rule() {
+    let env = Env::new().await;
+    let nfd = "Cafe\u{301}";
+    // Straight into the store, as Mailbox/set could make it before.
+    let old = env
+        .store
+        .create_mailbox_path(env.ana.id, vec![nfd.into()], true)
+        .await
+        .unwrap();
+    let old = ids::mailbox(old.id);
+    let r = env
+        .mailbox_set(json!({ "create": { "work": { "name": "Work" } } }))
+        .await;
+    let work = r["created"]["work"]["id"].as_str().unwrap().to_owned();
+
+    let r = env
+        .mailbox_set(json!({ "update": { old.clone(): { "name": nfd, "parentId": work } } }))
+        .await;
+    assert_eq!(r["updated"], json!({ old.clone(): null }), "{r}");
+    let r = env
+        .mailbox_set(json!({ "update": { old.clone(): { "name": nfd, "isSubscribed": false } } }))
+        .await;
+    assert_eq!(r["updated"], json!({ old.clone(): null }), "{r}");
+    let moved = env.mailbox(&old).await;
+    assert_eq!(moved["name"], nfd, "{moved}");
+    assert_eq!(moved["parentId"], work.as_str(), "{moved}");
+    assert_eq!(moved["isSubscribed"], false, "{moved}");
+    // IMAP finds it under its new parent, by the name it always had.
+    let path = format!("Work/{nfd}");
+    assert!(env.mail.mailbox(env.ana.id, &path).await.unwrap().is_some());
+
+    // Another name that is not in NFC is a new name, and so is the old
+    // name given to another mailbox.
+    let r = env
+        .mailbox_set(json!({ "update": { old.clone(): { "name": "Cafe\u{300}" } } }))
+        .await;
+    assert_eq!(r["notUpdated"][&old]["type"], "invalidProperties", "{r}");
+    let r = env
+        .mailbox_set(json!({ "update": { work.clone(): { "name": nfd } } }))
+        .await;
+    assert_eq!(r["notUpdated"][&work]["type"], "invalidProperties", "{r}");
+    assert_eq!(env.mailbox(&work).await["name"], "Work");
 }
 
 #[tokio::test(flavor = "multi_thread")]

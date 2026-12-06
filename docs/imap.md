@@ -182,6 +182,43 @@ parent halfway, so nothing is made outside the path asked for, and a
 command that is refused leaves nothing behind, parents included: it can be
 retried as it was.
 
+Mailbox names must be Net-Unicode (RFC 5198): RFC 9051 5.1 has the server
+prohibit creating any other name, and RFC 8621 2 asks the same of JMAP
+names. A name is refused if it has a control character (C0, DEL or C1), a
+line or paragraph separator (U+2028, U+2029; RFC 6855 3 lists them with
+the controls), a code point unassigned in the Unicode version of the
+server's NFC tables (noncharacters included), a byte order mark at its
+start, or text not in Normalization Form C. Private-use characters are
+allowed. Unassigned code points are refused because RFC 5198 2 forbids
+them and NFC is stable only for assigned characters (RFC 5198 4): a name
+taken now is still valid after the tables are updated, and a character
+newer than the tables waits for that update. `CREATE`, `RENAME` and
+`RENAME INBOX` answer `NO [CANNOT]`, as for any invalid name, JMAP
+`Mailbox/set` answers `invalidProperties`, and a filter's
+`fileinto :create` of such a name is a script error when the mailbox has
+to be created, past the creation limits too: the message is kept and the
+user told (docs/sieve.md 3.8). Nothing has to be created, and the
+message is filed, when the filter's `:mailboxid` or `:specialuse` names
+an existing mailbox (both are resolved before the name), or a mailbox
+was stored under that exact name before this rule; spam kept in Junk
+creates nothing either. These exceptions apply only to names the Sieve
+interpreter takes: one that is empty, longer than 1,024 bytes, has an
+empty level or a control character (U+0085 included) is refused before
+any of that is looked at, with or without `:create` and whatever
+`:mailboxid` or `:specialuse` names, as a compile error when the name is
+a constant and `BadMailboxName` at runtime (docs/sieve.md). Every
+level of an IMAP path is checked, those of existing parents too. Such a
+name is refused rather than normalized: a server that normalizes must also
+accept the original name in every command, and answer `SELECT` of it with
+`OLDNAME` (RFC 9051 5.1 and 6.3.2). Names stored before this rule are left
+as they are and looked up by their exact name, so such a mailbox can still
+be selected, and renamed to its NFC form; until then `CREATE` and `RENAME`
+refuse a path through it. A JMAP name is one level, and `Mailbox/set`
+checks just that level. An update that sends a mailbox's current name back
+as it is, along with a move or a subscription change, renames nothing, so
+that name is not checked: RFC 8620 5.3 has the server treat the whole
+object and just what changed the same.
+
 Known departures from RFC 3501, both of which RFC 9051 allows:
 
 - `DELETE` of a mailbox that has mailboxes under it is refused
@@ -427,7 +464,10 @@ is accepted anyway, up to the limit.
   `FETCH`), EXPUNGE's `HIGHESTMODSEQ` while other sessions remove messages
   (it must never cover a removal the client was not told of), a destroyed
   message, concurrent
-  EXPUNGEs, `\Recent` across sessions, `RENAME INBOX`, commands hidden in a
+  EXPUNGEs, `\Recent` across sessions, `RENAME INBOX`, mailbox names
+  (names that are not Net-Unicode refused, random names through `CREATE`,
+  `LIST` and `SELECT`: Net-Unicode ones round-trip, the others are
+  refused; and a name stored before the rule), commands hidden in a
   literal over the limit, before and after login, synchronizing literals
   refused before they are sent, on lines with a tag and without, and every
   basic and extended LIST form of an outside interoperability script (24
@@ -435,11 +475,15 @@ is accepted anyway, up to the limit.
   the wildcard matcher against the old one on random input and in time
   on patterns that were exponential, and two sessions racing
   SUBSCRIBE/UNSUBSCRIBE/DELETE against RENAME/DELETE, whose end states
-  must be ones some order of the two commands gives.
+  must be ones some order of the two commands gives. `crates/rp-mail`
+  unit-tests the name rule itself, and what a filter's `fileinto :create`
+  of a refused name does.
 - `interop/e2e.py`: the same flows through Python's `imaplib` against the
   binary.
 - `crates/rp-jmap` tests: `Email/changes` and `Mailbox/changes`, paging
-  with `maxChanges`, and states that cannot be answered.
+  with `maxChanges`, and states that cannot be answered; `Mailbox/set`
+  holds names to the same rule as IMAP, and lets an update send back a
+  name stored before it.
 - `interop/sync.py`, the M2 exit test: a seeded random mix of SMTP
   deliveries, IMAP APPEND, STORE, COPY, MOVE and EXPUNGE, and JMAP keyword,
   mailbox and destroy changes. Every ten steps five views must agree: IMAP

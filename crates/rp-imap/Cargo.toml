@@ -29,3 +29,4 @@ rp-store.workspace = true
 rp-store-postgres = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 tracing-subscriber.workspace = true
+unicode-normalization.workspace = true

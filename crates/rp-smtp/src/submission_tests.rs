@@ -177,6 +177,28 @@ fn queued_id(reply: &str) -> String {
     reply.trim_end()["250 2.0.0 queued as ".len()..].to_owned()
 }
 
+/// Whether the header of `raw` has a Bcc field. A field name starts its
+/// line and ends at a colon, which base64 never holds, so a signature's
+/// value cannot pass for one.
+fn has_bcc_field(raw: &str) -> bool {
+    raw.split("\r\n\r\n")
+        .next()
+        .unwrap_or_default()
+        .lines()
+        .any(|line| {
+            line.get(..4)
+                .is_some_and(|name| name.eq_ignore_ascii_case("bcc:"))
+        })
+}
+
+#[test]
+fn a_bcc_field_is_told_from_base64_that_spells_bcc() {
+    let signed =
+        "DKIM-Signature: v=1; b=KNiAj\r\n\txj63+ZsHBccI==;\r\nSubject: Hi\r\n\r\nBcc: body\r\n";
+    assert!(!has_bcc_field(signed));
+    assert!(has_bcc_field("Subject: Hi\r\nBCC: x@example.org\r\n\r\n"));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn starttls_then_auth_then_submit() {
     let server = server(false).await;
@@ -243,7 +265,9 @@ async fn starttls_then_auth_then_submit() {
     assert!(raw.contains("Received: from laptop\r\n\tby mail.example.org with ESMTPSA; "));
     assert!(raw.contains("\r\nDate: "));
     assert!(raw.contains("\r\nMessage-ID: <"));
-    assert!(!raw.contains("Bcc") && !raw.contains("secret@"), "{raw}");
+    // Look for a Bcc field, not the letters: the DKIM signature above is
+    // base64 and spells "Bcc" now and then.
+    assert!(!has_bcc_field(&raw) && !raw.contains("secret@"), "{raw}");
     assert!(raw.ends_with("Subject: Hola\r\n\r\n.punto\r\n"), "{raw}");
 
     let ana = server.mail.lookup_recipient("ana@example.org").await;
