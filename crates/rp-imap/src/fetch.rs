@@ -382,6 +382,13 @@ impl Session {
                 )
                 .await;
         }
+        // A CONDSTORE-enabling command enables it even when it is then
+        // refused (RFC 7162 3.1), so this comes before the refusal below.
+        // The command enables CONDSTORE (RFC 7162 3.1) even if it is then
+        // refused below.
+        if changed_since.is_some() || items.contains(&FetchItem::ModSeq) {
+            self.enable_condstore().await?;
+        }
         // BINARY of the empty section, the whole message, cannot be answered
         // for any message (see `binary_content`). Unless another BINARY
         // item names a part, that is refused before anything is read or
@@ -399,9 +406,6 @@ impl Session {
         {
             let line = format!("{tag} {}\r\n", refusal(Unfetchable::NotLeaf));
             return self.send(line.as_bytes()).await;
-        }
-        if changed_since.is_some() || items.contains(&FetchItem::ModSeq) {
-            self.enable_condstore().await?;
         }
         let since = changed_since.map(condstore::to_seq);
         if vanished && let Some(since) = since {
