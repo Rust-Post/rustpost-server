@@ -71,6 +71,13 @@ pub fn nested_source<'a>(raw: &'a [u8], node: &BodyNode) -> Cow<'a, [u8]> {
     decoded_message(raw, node).map_or(Cow::Borrowed(raw), Cow::Owned)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread decoded a message part's body, so tests
+    /// can tell that a reader did not.
+    pub(crate) static MESSAGES_DECODED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The decoded body that `node`'s nested message was read from, if it was
 /// read from one. It is decoded with the call the parser made
 /// (`decode_append`), so that the offsets match even where the encoded
@@ -89,6 +96,8 @@ pub(crate) fn decoded_message(raw: &[u8], node: &BodyNode) -> Option<Vec<u8>> {
         return None;
     }
     let encoding = mechanism(node.encoding.as_deref()?)?;
+    #[cfg(test)]
+    MESSAGES_DECODED.set(MESSAGES_DECODED.get() + 1);
     let mut decoded = Vec::new();
     encoding.decode_append(body(raw, node), &mut decoded);
     Some(decoded)
