@@ -161,7 +161,8 @@ impl HeldAccount {
     /// Destroys a mailbox with its mail, as a DELETE from another session
     /// does, and lets the waiting change go on.
     pub async fn destroy_mailbox(mut self, mailbox: MailboxId) {
-        crate::ops::destroy_mailbox(&mut self.conn, self.account, mailbox, true)
+        // IMAP's DELETE keeps a subscribed name subscribed.
+        crate::ops::destroy_mailbox(&mut self.conn, self.account, mailbox, true, true)
             .await
             .unwrap();
         sqlx::raw_sql("COMMIT")

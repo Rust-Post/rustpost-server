@@ -2,7 +2,7 @@
 
 How the server keeps a client's copy of a mailbox in step: the IMAP
 session view, the rules for reporting removals, CONDSTORE and QRESYNC
-(RFC 7162), `\Recent`, and JMAP's `/changes`. Code: `crates/rp-imap` (`lib.rs`, `condstore.rs`), with the
+(RFC 7162), `\Recent`, JMAP's `/changes`, and folder lists (LIST). Code: `crates/rp-imap` (`lib.rs`, `condstore.rs`), with the
 parser in `crates/rp-imap-wire` and storage in `crates/rp-store-postgres`.
 
 ## 1. The model underneath
@@ -202,14 +202,88 @@ null: the log does not tell a count change from a rename.
 `Email/queryChanges` answers `cannotCalculateChanges`: clients run the
 query again.
 
-## 7. Tests
+## 7. Folder lists
 
-- `crates/rp-imap-wire`: the RFC 7162 syntax examples.
+`LIST` and `LSUB` take the basic form of RFC 3501, and `LIST` also the
+extended form of RFC 5258 (`LIST-EXTENDED`): selection options before the
+reference, several patterns in parentheses, and return options after
+them. `imap-codec` reads only the basic form, so a LIST it cannot read goes
+to `crates/rp-imap-wire/src/list.rs`.
+
+- Selection: `SUBSCRIBED`, `SPECIAL-USE` (RFC 6154), `REMOTE` (accepted;
+  there are no remote mailboxes) and `RECURSIVEMATCH`, which needs
+  `SUBSCRIBED`. A mailbox is listed when it matches a pattern and meets
+  every selection option.
+- Return: `SUBSCRIBED`, `CHILDREN`, `SPECIAL-USE`, and `STATUS (...)`
+  (RFC 5819, `LIST-STATUS`), which follows each listed mailbox that meets
+  the selection with its `* STATUS` line. The mailboxes, the lost
+  subscriptions below and the recent counts are read in one snapshot
+  (REPEATABLE READ), in a fixed number of queries whatever the number of
+  mailboxes, so a STATUS line always describes the mailbox as listed.
+- Every LIST answer carries `\HasChildren` or `\HasNoChildren` and the
+  special-use attributes, asked for or not (both RFCs allow it).
+  `\Subscribed` comes with `SUBSCRIBED` as a selection or return option.
+- With `RECURSIVEMATCH`, a listed name that has a subscribed descendant
+  carries `("CHILDINFO" ("SUBSCRIBED"))` (RFC 5258 3.5). A name that is
+  not subscribed itself is listed only for that: when a descendant no
+  pattern matches is subscribed, and not when every subscribed
+  descendant is listed anyway (3.5 asks to leave such CHILDINFO out).
+- An unknown option, or `RECURSIVEMATCH` without `SUBSCRIBED`, gets BAD
+  (RFC 5258 3). In the extended form an empty pattern matches nothing
+  instead of asking for the hierarchy delimiter. More than 64 patterns in
+  one LIST get BAD: commands are read before login, and each pattern is
+  kept and matched against every name.
+- Patterns are matched by `Wildcard` (`crates/rp-imap/src/lib.rs`), which
+  advances the set of pattern positions a 64-bit word at a time for each
+  byte of the name: the cost is the name's length times the pattern's in
+  words, whatever the wildcards. The previous matcher tried every split
+  of the name at each wildcard, so `LIST "" "***...x"` could hold a
+  worker thread for minutes. What LIST computes over the names
+  (`\HasChildren`, CHILDINFO, LSUB's `%` parents) is linear in the names
+  times their depth.
+- IMAP subscribes to names (RFC 9051 6.3.7): DELETE of a subscribed
+  mailbox keeps its name subscribed, in the `lost_subscription` table
+  (migration 0017), and so does RENAME for the old names (RFC 9051 6.3.6);
+  RENAME also subscribes the new names of what was subscribed, which
+  6.3.6 allows, so a client that leaves subscriptions alone keeps the
+  folder. A mailbox made or renamed by IMAP to a name that stayed
+  subscribed takes the subscription back. LSUB lists such a name, `LIST
+  (SUBSCRIBED)` lists it as `\NonExistent`, both from one snapshot with
+  the mailboxes, so a name never shows twice. UNSUBSCRIBE answers OK for
+  any name, subscribed or not (6.3.8). SUBSCRIBE wants an existing
+  mailbox or a name that is still subscribed (6.3.7 lets the server
+  check). With RECURSIVEMATCH, a missing parent of such a name can be
+  listed as `\NonExistent` with its CHILDINFO; no other name that does
+  not exist is ever listed. An account keeps at most 1000 such names
+  (`MAX_LOST_SUBSCRIPTIONS`); past that, DELETE and RENAME no longer keep
+  the old ones.
+- SUBSCRIBE, UNSUBSCRIBE, DELETE and RENAME look their name up in the
+  store under the account's lock, in the transaction that makes the
+  change, so a command racing another session's RENAME or DELETE acts on
+  the name as it is at that moment: it never changes the subscription of
+  a mailbox under its new name, nor deletes a mailbox another session
+  just renamed. RENAME to the name a mailbox already has answers `NO
+  [ALREADYEXISTS]` (6.3.6: renaming to a name that exists is an error).
+- JMAP's `isSubscribed` belongs to the mailbox instead: Mailbox/set does
+  what it is asked, drops a subscription left at a name it takes, and
+  leaves none at the names it renames or destroys, so the webmail never
+  leaves folders behind for IMAP clients.
+
+## 8. Tests
+
+- `crates/rp-imap-wire`: the RFC 7162 syntax examples, and the extended
+  LIST forms with the ones RFC 5258 refuses.
 - `crates/rp-store` conformance: conditional flag changes, tombstones, and
   recent messages claimed once, also by sessions asking at once.
 - `crates/rp-imap` tests: CONDSTORE, conditional STORE, QRESYNC SELECT and
   FETCH, VANISHED, the expunge rules, a destroyed message, concurrent
-  EXPUNGEs, `\Recent` across sessions, `RENAME INBOX`.
+  EXPUNGEs, `\Recent` across sessions, `RENAME INBOX`, and every basic
+  and extended LIST form of an outside interoperability script (24
+  commands), `RECURSIVEMATCH` with RFC 5258's example 9, LIST-STATUS,
+  the wildcard matcher against the old one on random input and in time
+  on patterns that were exponential, and two sessions racing
+  SUBSCRIBE/UNSUBSCRIBE/DELETE against RENAME/DELETE, whose end states
+  must be ones some order of the two commands gives.
 - `interop/e2e.py`: the same flows through Python's `imaplib` against the
   binary.
 - `crates/rp-jmap` tests: `Email/changes` and `Mailbox/changes`, paging
