@@ -292,6 +292,20 @@ fn redirects_keep_the_uri_and_encode_what_they_add() {
         with_query("https://a.example/cb?", &[("code", "c")]),
         "https://a.example/cb?code=c"
     );
+    // A `&` that ends a query separates; one in a path does not.
+    assert_eq!(
+        with_query("https://a.example/cb?k=v&", &[("code", "c")]),
+        "https://a.example/cb?k=v&code=c"
+    );
+    assert!(valid_redirect_uri("https://a.example/cb&"));
+    assert_eq!(
+        with_query("https://a.example/cb&", &[("code", "c"), ("iss", "i")]),
+        "https://a.example/cb&?code=c&iss=i"
+    );
+    assert_eq!(
+        error_redirect(&server, "https://a.example/cb&", None, "access_denied", "x"),
+        "https://a.example/cb&?error=access_denied&error_description=x&iss=https%3A%2F%2Fmail.example.org"
+    );
     assert_eq!(
         with_query("com.example.app:/cb", &[("code", "c")]),
         "com.example.app:/cb?code=c"

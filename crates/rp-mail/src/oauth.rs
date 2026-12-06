@@ -514,14 +514,18 @@ fn encode_component(value: &str, out: &mut String) {
     }
 }
 
-/// `uri` with the pairs added to its query.
+/// `uri` with the pairs added to its query. A `&` ends a query only if
+/// there is one: in `https://app.example/cb&` it is part of the path, so
+/// the query still needs its `?`.
 fn with_query(uri: &str, pairs: &[(&str, &str)]) -> String {
     let mut out = uri.to_owned();
     for (name, value) in pairs {
-        let separator = match out.chars().last() {
-            Some('?' | '&') => "",
-            _ if out.contains('?') => "&",
-            _ => "?",
+        let separator = if !out.contains('?') {
+            "?"
+        } else if out.ends_with(['?', '&']) {
+            ""
+        } else {
+            "&"
         };
         out.push_str(separator);
         out.push_str(name);
