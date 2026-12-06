@@ -320,10 +320,11 @@ impl Decoder {
                 let tag = self.fragmentizer.decode_tag();
                 // imap-codec reads only the basic LIST; the extended one
                 // (RFC 5258) is read here.
-                match (tag, crate::list::parse(self.fragmentizer.message_bytes())) {
+                let list = crate::list::parse(self.fragmentizer.message_bytes(), utf8_names);
+                match (tag, list) {
                     (Some(tag), Some(command)) => Event::Command(Tagged {
                         tag: tag.as_ref().to_owned(),
-                        command: names_in_mode(command, utf8_names),
+                        command,
                     }),
                     (Some(tag), None) => Event::Bad {
                         tag: tag.as_ref().to_owned(),
@@ -398,14 +399,14 @@ fn pattern(value: &ListMailbox<'_>) -> Option<String> {
 /// The mailbox names and LIST patterns of `command`, read as sent (UTF-8)
 /// and here, unless `utf8` says the client enabled IMAP4rev2, decoded from
 /// modified UTF-7 (RFC 3501 5.1.3), as IMAP4rev1 clients write them. Done
-/// once for the commands imap-codec reads and the extended LIST read in
-/// `list`, so the two always agree. Any string may carry UTF-8 in either
+/// the same way for the commands imap-codec reads and, inside `list`, for
+/// the extended LIST, so the two always agree. Any string may carry UTF-8 in either
 /// mode (RFC 9051 4.3.1). For an IMAP4rev1 client, which RFC 3501 has
 /// send only 7-bit names, a raw UTF-8 name goes through modified UTF-7
 /// decoding as before: its non-ASCII characters are kept, a valid `&...-`
 /// run in it is decoded, and a name that is not valid modified UTF-7 at all
 /// is kept whole (`mutf7::decode`).
-fn names_in_mode(mut command: Command, utf8: bool) -> Command {
+pub(crate) fn names_in_mode(mut command: Command, utf8: bool) -> Command {
     if utf8 {
         return command;
     }

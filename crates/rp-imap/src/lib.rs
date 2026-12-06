@@ -967,6 +967,13 @@ impl Session {
         };
         let rows = self.mail.messages(account.id, mailbox.id).await?;
         let keywords = keywords_of(&rows);
+        // Read before anything is sent, so a failure cannot cut the
+        // answer off halfway.
+        let list = if self.rev2 {
+            Some(self.select_list_line(account.id, &mailbox).await?)
+        } else {
+            None
+        };
 
         self.line(&format!("* FLAGS {}", flags_list(&keywords)))
             .await?;
@@ -984,11 +991,10 @@ impl Session {
             .recent_among(account.id, mailbox.id, read_only, &rows, 0)
             .await;
         self.line(&format!("* {} EXISTS", rows.len())).await?;
-        if self.rev2 {
+        if let Some(line) = list {
             // RFC 9051 6.3.2: a LIST response with the mailbox's name and
             // accurate attributes, which IMAP4rev2 asks for in place of
             // RECENT and the UNSEEN code it dropped.
-            let line = self.select_list_line(account.id, &mailbox).await?;
             self.send(&line).await?;
         } else {
             self.line(&format!("* {} RECENT", recent.len())).await?;
