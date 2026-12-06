@@ -24,13 +24,15 @@ message (two concurrent EXPUNGEs of one message used to fail one session).
 A selected session keeps its own list of the mailbox's messages in sequence
 order, and changes it only where the protocol lets it tell the client:
 
-- `NOOP`, `CHECK`, `IDLE`, `EXPUNGE`, `SELECT`, `APPEND`, `COPY`, `MOVE` and
-  the UID forms of `FETCH`, `STORE` and `SEARCH` report everything: flag
-  changes, new messages (`EXISTS`), and removals.
-- `FETCH`, `STORE` and `SEARCH` by sequence number report flag changes and
-  new messages but never removals (RFC 3501 7.4.1): the client may still be
+- `NOOP`, `CHECK`, `IDLE`, `EXPUNGE`, `SELECT`, `APPEND`, `COPY`, `MOVE`,
+  `RENAME INBOX` and the UID forms of `FETCH` and `STORE` report everything:
+  flag changes, new messages (`EXISTS`), and removals.
+- `FETCH` and `STORE` by sequence number report flag changes and new
+  messages but never removals (RFC 3501 7.4.1): the client may still be
   using the numbers it sent. A removed message stays in the view, keeping
   every number valid, until a later command reports it.
+- `SEARCH` and `UID SEARCH` report nothing: they answer from the view as it
+  stands, and changes wait for the next command that reports them.
 
 A flag change is reported as `FETCH (UID n FLAGS (...))`, with `MODSEQ`
 under CONDSTORE. RFC 9051 7.5.2 requires the UID in every unsolicited

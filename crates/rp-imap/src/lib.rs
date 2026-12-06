@@ -955,11 +955,12 @@ impl Session {
         self.sync_with(true).await
     }
 
-    /// `sync` for the end of FETCH, STORE and SEARCH, during which RFC 3501
-    /// 7.4.1 forbids EXPUNGE (and RFC 7162 3.2.10 VANISHED): the client may
-    /// still be using the sequence numbers it sent. Messages that left stay
-    /// in the view, so their sequence numbers hold, until a later command
-    /// may report them. The UID forms of those commands may.
+    /// `sync` for the end of FETCH and STORE, during which RFC 3501 7.4.1
+    /// forbids EXPUNGE (and RFC 7162 3.2.10 VANISHED): the client may still
+    /// be using the sequence numbers it sent. Messages that left stay in the
+    /// view, so their sequence numbers hold, until a later command may
+    /// report them. The UID forms of those commands may. SEARCH, which the
+    /// same rule covers, does not sync at all: it answers from the view.
     pub(crate) async fn sync_keeping_expunged(&mut self) -> anyhow::Result<()> {
         self.sync_with(false).await
     }
