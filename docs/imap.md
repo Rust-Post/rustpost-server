@@ -131,7 +131,9 @@ If tombstones older than the client's mod-sequence were ever purged (the
 mailbox's `tombstone_floor`; nothing purges them yet), the answer falls back
 to every UID of the client's set below UIDNEXT that the session does not
 show, which RFC 7162 3.2.5.2 allows. A selected mailbox that another session deleted is
-answered the same way, since its tombstones went with it, but without the
+answered the same way, since its tombstones went with it (the floor and the
+tombstones are read in one snapshot, so a delete between the two reads
+cannot leave an empty history instead), but without the
 UIDNEXT bound: UIDs given out and expunged after the session last looked
 went with the mailbox too, so every UID of the client's set that the
 session no longer shows is reported, however large (`*` is still the
@@ -225,7 +227,8 @@ what the client can do next:
 - `APPEND`, `COPY` and `MOVE` get `TRYCREATE` whenever the target does not
   exist, also when another session deletes it while the command runs: the
   store refuses a delivery into a mailbox that is gone as it refuses a
-  copy into one.
+  copy into one. Once an `APPEND`'s delivery has committed the message is
+  stored, so a delete after that leaves the command's `OK [APPENDUID ...]`.
 - A keyword longer than 255 characters gets `NO [LIMIT]`, as too many
   keywords on one message do: the command is valid IMAP, so it is not
   `BAD`.

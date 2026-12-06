@@ -367,7 +367,17 @@ impl Store for PostgresStore {
         mailbox: MailboxId,
         since: Seq,
     ) -> Result<Option<Vec<Uid>>> {
-        read!(self, |c| ops::vanished(c, account, mailbox, since))
+        // The floor and the tombstones from one snapshot: a DELETE between
+        // two reads would leave an empty history instead of `None`, and
+        // the caller's fallback for a deleted mailbox would not run.
+        let mut tx = self.pool.begin().await.map_err(map_err)?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *tx)
+            .await
+            .map_err(map_err)?;
+        let vanished = ops::vanished(&mut tx, account, mailbox, since).await?;
+        tx.commit().await.map_err(map_err)?;
+        Ok(vanished)
     }
 
     async fn first_removal(

@@ -1267,9 +1267,9 @@ async fn a_target_deleted_meanwhile_is_trycreate() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_mailbox_deleted_meanwhile_is_nonexistent() {
-    // DELETE looks the mailbox up first too. When another session deletes
-    // it in between, there is nothing left to delete: NONEXISTENT (RFC 9051
-    // 7.1), and the session goes on.
+    // DELETE looks its name up under the account's lock. Another session
+    // deletes the mailbox while holding that lock, so the lookup finds
+    // nothing: NONEXISTENT (RFC 9051 7.1), and the session goes on.
     let server = start(true).await;
     let mut client = Client::login(server.addr).await;
     let reply = client.run("CREATE Gone").await;
