@@ -57,7 +57,15 @@ fn collect(raw: &[u8], node: &BodyNode, budget: &mut usize, out: &mut String) {
         return;
     }
     if let Some(nested) = &node.nested {
-        collect(raw, &nested.body, budget, out);
+        // Only text is read, and the cached structure says whether the
+        // message has any: one holding a PDF alone is not decoded below.
+        if !has_text(&nested.body) {
+            return;
+        }
+        // A base64 or quoted-printable message part was read from its
+        // decoded body, which the inner offsets count in.
+        let inside = crate::nested_source(raw, node);
+        collect(&inside, &nested.body, budget, out);
         return;
     }
     if node.is_multipart() {
@@ -85,6 +93,16 @@ fn collect(raw: &[u8], node: &BodyNode, budget: &mut usize, out: &mut String) {
         out.push_str(&text);
     }
     out.push_str("\n\n");
+}
+
+/// Whether `collect` would read any part under `node`: a `text/*` part,
+/// inside attached messages too.
+fn has_text(node: &BodyNode) -> bool {
+    match &node.nested {
+        Some(nested) => has_text(&nested.body),
+        None if node.is_multipart() => node.children.iter().any(has_text),
+        None => node.is_text(),
+    }
 }
 
 #[cfg(test)]
@@ -168,5 +186,99 @@ mod tests {
         let text = body_text(raw, &meta, 1 << 20);
         assert!(text.contains("outer"), "{text}");
         assert!(text.contains("forwarded words"), "{text}");
+    }
+
+    #[test]
+    fn body_text_reads_encoded_attached_messages() {
+        // RFC 6532 3.5 lets a 7-bit hop encode a message/global part, and
+        // the parser reads the message inside from the decoded body.
+        use base64::Engine;
+        let inner = "Subject: inner\r\n\r\nFeliz cumple\r\n";
+        let qp = "Subject: inner\r\n\r\nFeliz cumple=\r\n a=C3=B1os\r\n";
+        for (encoding, body, words) in [
+            (
+                "base64",
+                base64::engine::general_purpose::STANDARD.encode(inner),
+                "Feliz cumple",
+            ),
+            ("quoted-printable", qp.to_owned(), "Feliz cumple a\u{f1}os"),
+        ] {
+            let raw = format!(
+                "Content-Type: multipart/mixed; boundary=b\r\n\
+                 \r\n\
+                 --b\r\n\
+                 Content-Type: text/plain\r\n\
+                 \r\n\
+                 outer\r\n\
+                 --b\r\n\
+                 Content-Type: message/global\r\n\
+                 Content-Transfer-Encoding: {encoding}\r\n\
+                 \r\n\
+                 {body}\r\n\
+                 --b--\r\n"
+            );
+            let meta = parse(raw.as_bytes());
+            let text = body_text(raw.as_bytes(), &meta, 1 << 20);
+            assert!(text.contains("outer"), "{encoding}: {text}");
+            assert!(text.contains(words), "{encoding}: {text}");
+            assert!(!text.contains("Content-Type"), "{encoding}: {text}");
+        }
+    }
+
+    #[test]
+    fn body_text_does_not_decode_attached_messages_without_text() {
+        // The body of a base64 message part is only decoded when the
+        // message inside has a text part to read: one holding a PDF alone
+        // is skipped from its cached structure.
+        use crate::decode::MESSAGES_DECODED;
+        use base64::Engine;
+        let engine = base64::engine::general_purpose::STANDARD;
+        let pdf = engine.encode("%PDF-1.7 hidden words");
+        let pdf_only = format!(
+            "Content-Type: application/pdf\r\n\
+             Content-Transfer-Encoding: base64\r\n\
+             \r\n\
+             {pdf}\r\n"
+        );
+        let with_text = "Content-Type: multipart/mixed; boundary=i\r\n\
+             \r\n\
+             --i\r\n\
+             Content-Type: application/pdf\r\n\
+             \r\n\
+             %PDF-1.7\r\n\
+             --i\r\n\
+             Content-Type: text/plain\r\n\
+             \r\n\
+             inner words\r\n\
+             --i--\r\n"
+            .to_owned();
+        for (inside, decodes, words) in [(pdf_only, 0, None), (with_text, 1, Some("inner words"))] {
+            let raw = format!(
+                "Content-Type: multipart/mixed; boundary=b\r\n\
+                 \r\n\
+                 --b\r\n\
+                 Content-Type: text/plain\r\n\
+                 \r\n\
+                 outer\r\n\
+                 --b\r\n\
+                 Content-Type: message/global\r\n\
+                 Content-Transfer-Encoding: base64\r\n\
+                 \r\n\
+                 {}\r\n\
+                 --b--\r\n",
+                engine.encode(&inside)
+            );
+            let meta = parse(raw.as_bytes());
+            let nested = meta.part(&[2]).and_then(|part| part.nested.as_ref());
+            assert!(nested.is_some(), "{inside}");
+            MESSAGES_DECODED.set(0);
+            let text = body_text(raw.as_bytes(), &meta, 1 << 20);
+            assert_eq!(MESSAGES_DECODED.get(), decodes, "{inside}");
+            assert!(text.contains("outer"), "{text}");
+            assert!(!text.contains("hidden"), "{text}");
+            if let Some(words) = words {
+                assert!(text.contains(words), "{text}");
+            }
+        }
     }
 }

@@ -2,6 +2,7 @@ use crate::{Session, condstore, row_flags};
 use rp_core::flags;
 use rp_imap_wire::{FetchItem, NumSet, Section, SectionKind, encode};
 use rp_mail::{BodyNode, FlagChange, FlagOp, MessageMeta, MessageRow, filter_headers};
+use rp_mime::DecodedParts;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::hash::Hash;
@@ -11,52 +12,90 @@ fn slice(raw: &[u8], start: u32, end: u32) -> &[u8] {
     raw.get(start as usize..end as usize).unwrap_or_default()
 }
 
-fn node_header<'a>(raw: &'a [u8], node: &BodyNode) -> &'a [u8] {
-    slice(raw, node.offset_header, node.offset_body)
-}
-
 fn node_body<'a>(raw: &'a [u8], node: &BodyNode) -> &'a [u8] {
     slice(raw, node.offset_body, node.offset_end)
 }
 
-/// Resolves a BODY section to bytes. A section that does not exist is empty,
-/// which is how IMAP reports it. Only a header field filter makes new
-/// bytes; every other section is borrowed from the message, as a FETCH can
-/// name a large section a million times with different `<partial>`
-/// windows, and copying it whole for each would cost a copy of the message
-/// per item for a few octets of output.
-fn section_bytes<'a>(raw: &'a [u8], meta: &MessageMeta, section: &Section) -> Cow<'a, [u8]> {
-    let headers = |block: &'a [u8]| match &section.kind {
+/// The bytes with each NUL sent as 0x80, as Dovecot does: a literal cannot
+/// carry a NUL (RFC 9051 4.3 and `CHAR8`).
+fn without_nul(mut bytes: Vec<u8>) -> Vec<u8> {
+    for byte in &mut bytes {
+        if *byte == 0 {
+            *byte = 0x80;
+        }
+    }
+    bytes
+}
+
+/// Resolves a BODY section to bytes, and whether they were cut from a
+/// decoded body. A section that does not exist is empty, which is how IMAP
+/// reports it. Inside a message part that was base64 or quoted-printable,
+/// which RFC 6532 3.5 allows for `message/global`, the sections are cut
+/// from the decoded body in `decoded`: the message inside was read from
+/// there. The transfer encoding may have hidden a NUL, which no check on
+/// the stored message sees, so the caller sends one in such bytes as 0x80.
+///
+/// Only a header field filter makes new bytes; every other section is
+/// borrowed from the message or from the body decoded once for it, as a
+/// FETCH can name a large section a million times with different
+/// `<partial>` windows, and copying or decoding it whole for each would
+/// cost a copy of the message per item for a few octets of output.
+fn section_bytes<'a>(
+    raw: &'a [u8],
+    meta: &MessageMeta,
+    decoded: &'a DecodedParts,
+    section: &Section,
+) -> (Cow<'a, [u8]>, bool) {
+    let filter = |block: &'a [u8]| match &section.kind {
         SectionKind::HeaderFields(names) => Cow::Owned(filter_headers(block, names, true)),
         SectionKind::HeaderFieldsNot(names) => Cow::Owned(filter_headers(block, names, false)),
         _ => Cow::Borrowed(block),
     };
 
     if section.path.is_empty() {
-        return match section.kind {
-            SectionKind::Full => Cow::Borrowed(raw),
-            SectionKind::Text => Cow::Borrowed(node_body(raw, &meta.body)),
-            SectionKind::Mime => Cow::Borrowed(&[]),
+        let bytes = match section.kind {
+            SectionKind::Full => raw,
+            SectionKind::Text => node_body(raw, &meta.body),
+            SectionKind::Mime => &[],
             // `rp_mail::header_block`, borrowed rather than copied.
-            _ => headers(raw.get(..meta.body.offset_body as usize).unwrap_or(raw)),
+            _ => raw.get(..meta.body.offset_body as usize).unwrap_or(raw),
         };
+        return (filter(bytes), false);
     }
     let Some(node) = meta.part(&section.path) else {
-        return Cow::Borrowed(&[]);
+        return (Cow::Borrowed(&[]), false);
     };
-    match section.kind {
-        SectionKind::Full => Cow::Borrowed(node_body(raw, node)),
-        SectionKind::Mime => Cow::Borrowed(node_header(raw, node)),
-        SectionKind::Text => Cow::Borrowed(
-            node.nested
-                .as_ref()
-                .map(|m| node_body(raw, &m.body))
-                .unwrap_or_default(),
-        ),
-        _ => node.nested.as_ref().map_or(Cow::Borrowed(&[][..]), |m| {
-            headers(node_header(raw, &m.body))
-        }),
+    let inside = !matches!(section.kind, SectionKind::Full | SectionKind::Mime);
+    let source = decoded.get(&section.path, inside);
+    let bytes = source.unwrap_or(raw);
+    let block = match (&section.kind, &node.nested) {
+        (SectionKind::Full, _) => node_body(bytes, node),
+        (SectionKind::Mime, _) => slice(bytes, node.offset_header, node.offset_body),
+        (SectionKind::Text, Some(nested)) => node_body(bytes, &nested.body),
+        (_, Some(nested)) => slice(bytes, nested.body.offset_header, nested.body.offset_body),
+        (_, None) => &[],
+    };
+    (filter(block), source.is_some())
+}
+
+/// Decodes, once each, the message parts whose decoded body the BODY,
+/// BINARY and BINARY.SIZE items in `items` read under (see
+/// [`section_bytes`]).
+fn decode_message_parts(items: &[FetchItem], raw: &[u8], meta: &MessageMeta) -> DecodedParts {
+    let mut decoded = DecodedParts::default();
+    for item in items {
+        match item {
+            FetchItem::Body { section, .. } => {
+                let inside = !matches!(section.kind, SectionKind::Full | SectionKind::Mime);
+                meta.decode_into(raw, &section.path, inside, &mut decoded);
+            }
+            FetchItem::Binary { section, .. } | FetchItem::BinarySize(section) => {
+                meta.decode_into(raw, section, false, &mut decoded);
+            }
+            _ => {}
+        }
     }
+    decoded
 }
 
 /// The octets of `0..len` that a `<start.length>` partial asks for, cut to
@@ -77,10 +116,6 @@ fn partial_range(len: usize, partial: Option<(u32, u32)>) -> Range<usize> {
 enum Unfetchable {
     /// The section is not a leaf part: see [`is_leaf`].
     NotLeaf,
-    /// The part is inside an attached message whose body is
-    /// transfer-encoded, where its offsets do not find its bytes: see
-    /// [`MessageMeta::in_encoded_message`].
-    EncodedMessage,
     /// The part's Content-Transfer-Encoding is not one the server can
     /// remove. RFC 9051 7.5.2 says the server "MUST fail the request and
     /// issue a "NO" response that contains the "UNKNOWN-CTE" response
@@ -158,12 +193,15 @@ fn line_oriented(node: &BodyNode, data: &[u8]) -> bool {
 /// `literal8`, and NIL is "the non-existence of a particular data item that
 /// is represented as a string, as distinct from the empty string" (4.5),
 /// which an empty part is. The empty section is the whole message (RFC 9051
-/// 6.4.5.1), header and all, which is no leaf part. An encoding the server
-/// cannot remove is found before anything else about a leaf, as it is the
-/// reason RFC 9051 7.5.2 makes the server give.
+/// 6.4.5.1), header and all, which is no leaf part. A part inside an
+/// attached message that was base64 or quoted-printable is read from the
+/// decoded body in `decoded`, as the message inside was: RFC
+/// 9051 6.4.5.1 numbers the parts of the encapsulated message, which only
+/// the decoded body holds.
 fn binary_content(
     raw: &[u8],
     meta: &MessageMeta,
+    decoded: &DecodedParts,
     path: &[u32],
 ) -> Result<Option<Vec<u8>>, Unfetchable> {
     if path.is_empty() {
@@ -175,13 +213,8 @@ fn binary_content(
     if !is_leaf(node) {
         return Err(Unfetchable::NotLeaf);
     }
-    if !rp_mime::transfer_encoding_known(node) {
-        return Err(Unfetchable::UnknownCte);
-    }
-    if meta.in_encoded_message(path) {
-        return Err(Unfetchable::EncodedMessage);
-    }
-    let decoded = rp_mime::transfer_decoded(raw, node).ok_or(Unfetchable::UnknownCte)?;
+    let source = decoded.get(path, false).unwrap_or(raw);
+    let decoded = rp_mime::transfer_decoded(source, node).ok_or(Unfetchable::UnknownCte)?;
     Ok(Some(if line_oriented(node, &decoded) {
         crlf_lines(decoded)
     } else {
@@ -204,6 +237,7 @@ fn binary_parts(
     items: &[FetchItem],
     raw: &[u8],
     meta: &MessageMeta,
+    decoded: &DecodedParts,
 ) -> Result<BTreeMap<Vec<u32>, Option<Vec<u8>>>, Unfetchable> {
     let mut parts = BTreeMap::new();
     let mut refused = None;
@@ -211,7 +245,7 @@ fn binary_parts(
         if parts.contains_key(path) {
             continue;
         }
-        match binary_content(raw, meta, path) {
+        match binary_content(raw, meta, decoded, path) {
             Ok(content) => {
                 parts.insert(path.to_vec(), content);
             }
@@ -264,15 +298,14 @@ struct Loaded {
     /// The content of each part a BINARY or BINARY.SIZE item names, `None`
     /// for one that does not exist.
     binary: BTreeMap<Vec<u32>, Option<Vec<u8>>>,
+    /// The message parts the items read under, decoded once.
+    decoded: DecodedParts,
 }
 
 /// The tagged NO for a FETCH that some message could not answer.
 fn refusal(why: Unfetchable) -> &'static str {
     match why {
         Unfetchable::NotLeaf => "NO BINARY needs a body part that is not a multipart or a message",
-        Unfetchable::EncodedMessage => {
-            "NO BINARY cannot read inside an attached message that is transfer-encoded"
-        }
         Unfetchable::UnknownCte => {
             "NO [UNKNOWN-CTE] cannot remove the Content-Transfer-Encoding of a part"
         }
@@ -385,10 +418,13 @@ impl Session {
 
         // Each item is answered once, however often it was asked for.
         first_of_each(&mut items);
-        if uid && !items.contains(&FetchItem::Uid) {
+        let set_seen = !read_only && marks_seen(&items);
+        // UID FETCH answers with the UID (RFC 9051 6.4.9), and so does a
+        // FETCH that sets \Seen once CONDSTORE is on (RFC 7162 3.2.4, see
+        // `flag_fetch`). That section leaves other FETCH answers as asked.
+        if (uid || (set_seen && self.condstore)) && !items.contains(&FetchItem::Uid) {
             items.insert(0, FetchItem::Uid);
         }
-        let set_seen = !read_only && marks_seen(&items);
         if set_seen && !items.contains(&FetchItem::Flags) {
             items.push(FetchItem::Flags);
         }
@@ -416,8 +452,9 @@ impl Session {
                 continue;
             };
             if let (Some(raw), Some(meta)) = (&loaded.raw, &loaded.meta) {
-                match binary_parts(&items, raw, meta) {
-                    Ok(parts) => loaded.binary = parts,
+                let decoded = decode_message_parts(&items, raw, meta);
+                match binary_parts(&items, raw, meta, &decoded) {
+                    Ok(parts) => (loaded.binary, loaded.decoded) = (parts, decoded),
                     Err(why) => {
                         // RFC 9051 7.5.2 fails the request: nothing of this
                         // message is sent, the others still are.
@@ -500,6 +537,7 @@ impl Session {
             meta,
             raw,
             binary: BTreeMap::new(),
+            decoded: DecodedParts::default(),
         }))
     }
 }
@@ -535,7 +573,10 @@ fn render_item(
         FetchItem::Structure(extended) => {
             put(if *extended { "BODYSTRUCTURE " } else { "BODY " }.to_owned());
             if let Some(meta) = meta {
-                encode::body_structure(out, &meta.body, *extended);
+                // Only IMAP4rev1 is advertised, so every session gets
+                // RFC 3501's forms (RFC 9051 7.2.2), in which a
+                // message/global part is a basic one.
+                encode::body_structure(out, &meta.body, *extended, false);
             }
         }
         FetchItem::Body {
@@ -545,9 +586,14 @@ fn render_item(
             let origin = partial.map_or(String::new(), |(start, _)| format!("<{start}>"));
             put(format!("BODY[{name}]{origin} "));
             if let Some((raw, meta)) = data {
-                let bytes = section_bytes(raw, meta, section);
+                let (bytes, decoded) = section_bytes(raw, meta, &loaded.decoded, section);
                 let window = bytes.get(partial_range(bytes.len(), *partial));
-                encode::literal(out, window.unwrap_or_default());
+                let window = window.unwrap_or_default();
+                if decoded && window.contains(&0) {
+                    encode::literal(out, &without_nul(window.to_vec()));
+                } else {
+                    encode::literal(out, window);
+                }
             }
         }
         FetchItem::Rfc822 | FetchItem::Rfc822Header | FetchItem::Rfc822Text => {
@@ -562,7 +608,7 @@ fn render_item(
                     path: Vec::new(),
                     kind,
                 };
-                encode::literal(out, &section_bytes(raw, meta, &section));
+                encode::literal(out, &section_bytes(raw, meta, &loaded.decoded, &section).0);
             }
         }
         // The origin is echoed as for BODY: RFC 9051 7.5.2 names the item
@@ -659,8 +705,32 @@ mod tests {
 
     /// The content of a part that exists, or why it cannot be sent.
     fn content(raw: &[u8], path: &[u32]) -> Result<Vec<u8>, Unfetchable> {
-        binary_content(raw, &rp_mime::parse(raw), path)
+        let meta = rp_mime::parse(raw);
+        let items = [FetchItem::BinarySize(path.to_vec())];
+        let decoded = decode_message_parts(&items, raw, &meta);
+        binary_content(raw, &meta, &decoded, path)
             .map(|content| content.unwrap_or_else(|| panic!("no part {path:?}")))
+    }
+
+    /// [`binary_parts`] with the message parts the items read under decoded.
+    fn parts_of(
+        items: &[FetchItem],
+        raw: &[u8],
+        meta: &MessageMeta,
+    ) -> Result<BTreeMap<Vec<u32>, Option<Vec<u8>>>, Unfetchable> {
+        binary_parts(items, raw, meta, &decode_message_parts(items, raw, meta))
+    }
+
+    /// What `items` read from `raw`, as the session loads it.
+    fn loaded(items: &[FetchItem], raw: Vec<u8>) -> Loaded {
+        let meta = rp_mime::parse(&raw);
+        let decoded = decode_message_parts(items, &raw, &meta);
+        Loaded {
+            binary: binary_parts(items, &raw, &meta, &decoded).unwrap(),
+            decoded,
+            meta: Some(meta),
+            raw: Some(raw),
+        }
     }
 
     fn b64(data: &[u8]) -> String {
@@ -704,7 +774,12 @@ mod tests {
         // A part that does not exist has no content, not an empty one.
         let meta = rp_mime::parse(PARTS);
         for path in [&[9][..], &[1, 1], &[8, 2], &[7, 1, 1]] {
-            assert_eq!(binary_content(PARTS, &meta, path), Ok(None), "{path:?}");
+            let decoded = DecodedParts::default();
+            assert_eq!(
+                binary_content(PARTS, &meta, &decoded, path),
+                Ok(None),
+                "{path:?}"
+            );
         }
     }
 
@@ -729,7 +804,6 @@ mod tests {
             AAE=\r\n\
             --b--\r\n"
             .to_vec();
-        let meta = rp_mime::parse(&raw);
         let binary = |section: &[u32], partial| FetchItem::Binary {
             section: section.to_vec(),
             partial,
@@ -745,11 +819,7 @@ mod tests {
             binary(&[2], Some((5, 10))),
             FetchItem::BinarySize(vec![2]),
         ];
-        let loaded = Loaded {
-            binary: binary_parts(&items, &raw, &meta).unwrap(),
-            meta: Some(meta),
-            raw: Some(raw),
-        };
+        let loaded = loaded(&items, raw);
         let got: Vec<u8> = response_pieces(0, &row(), false, &items, &loaded)
             .flatten()
             .collect();
@@ -848,9 +918,9 @@ mod tests {
     }
 
     #[test]
-    fn parts_of_a_transfer_encoded_message_are_refused() {
-        // Their offsets count in the decoded message, so the stored octets
-        // there belong to other sections (see `in_encoded_message`).
+    fn parts_of_a_transfer_encoded_message_are_read_from_its_decoded_body() {
+        // The message inside was parsed from the decoded body, and its
+        // parts' offsets count there (see `MessageMeta::part_in`).
         let inner = b"Subject: dentro\r\nContent-Type: text/plain\r\n\r\nhola\r\n";
         let single = format!(
             "From: a@example.net\r\nTo: ana@example.org\r\n\
@@ -859,7 +929,7 @@ mod tests {
             b64(inner)
         );
         let single = single.as_bytes();
-        assert_eq!(content(single, &[1, 1]), Err(Unfetchable::EncodedMessage));
+        assert_eq!(content(single, &[1, 1]).unwrap(), b"hola\r\n");
         // In quoted-printable this text is itself; its own encoding is one
         // the server cannot remove.
         let uuencoded = "Subject: dentro\r\nContent-Transfer-Encoding: x-uuencode\r\n\r\nbegin";
@@ -867,7 +937,7 @@ mod tests {
             "From: a@example.net\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n\
              --b\r\nContent-Type: text/plain\r\n\r\nfuera\r\n\
              --b\r\nContent-Type: message/rfc822\r\n\
-             Content-Transfer-Encoding: base64\r\n\r\n{}\r\n\
+             Content-Transfer-Encoding: base64 (hop)\r\n\r\n{}\r\n\
              --b\r\nContent-Type: message/global\r\n\
              Content-Transfer-Encoding: quoted-printable\r\n\r\n{uuencoded}\r\n\
              --b--\r\n",
@@ -875,15 +945,17 @@ mod tests {
         );
         let mixed = mixed.as_bytes();
         assert_eq!(content(mixed, &[1]).unwrap(), b"fuera");
-        assert_eq!(content(mixed, &[2, 1]), Err(Unfetchable::EncodedMessage));
+        assert_eq!(content(mixed, &[2, 1]).unwrap(), b"hola\r\n");
         // An encoding the server cannot remove is still the reason given
         // (RFC 9051 7.5.2), and wins over the others.
         assert_eq!(content(mixed, &[3, 1]), Err(Unfetchable::UnknownCte));
         let meta = rp_mime::parse(mixed);
-        let refused = binary_parts(&sizes(&[&[2, 1], &[3, 1]]), mixed, &meta);
+        let refused = parts_of(&sizes(&[&[2, 1], &[3, 1]]), mixed, &meta);
         assert_eq!(refused, Err(Unfetchable::UnknownCte));
-        let refused = binary_parts(&sizes(&[&[2], &[2, 1]]), mixed, &meta);
-        assert_eq!(refused, Err(Unfetchable::EncodedMessage));
+        let refused = parts_of(&sizes(&[&[2], &[2, 1]]), mixed, &meta);
+        assert_eq!(refused, Err(Unfetchable::NotLeaf));
+        let parts = parts_of(&sizes(&[&[2, 1], &[1]]), mixed, &meta).unwrap();
+        assert_eq!(parts[&vec![2, 1]].as_deref(), Some(&b"hola\r\n"[..]));
     }
 
     fn sizes(paths: &[&[u32]]) -> Vec<FetchItem> {
@@ -897,13 +969,13 @@ mod tests {
     fn an_unknown_encoding_is_reported_over_a_part_that_is_not_a_leaf() {
         let meta = rp_mime::parse(PARTS);
         for paths in [[&[7][..], &[6]], [&[6], &[7]]] {
-            let refused = binary_parts(&sizes(&paths), PARTS, &meta);
+            let refused = parts_of(&sizes(&paths), PARTS, &meta);
             assert_eq!(refused, Err(Unfetchable::UnknownCte), "{paths:?}");
         }
-        let refused = binary_parts(&sizes(&[&[1], &[8]]), PARTS, &meta);
+        let refused = parts_of(&sizes(&[&[1], &[8]]), PARTS, &meta);
         assert_eq!(refused, Err(Unfetchable::NotLeaf));
         // Each part is decoded once, however many items name it.
-        let parts = binary_parts(&sizes(&[&[1], &[1], &[9]]), PARTS, &meta).unwrap();
+        let parts = parts_of(&sizes(&[&[1], &[1], &[9]]), PARTS, &meta).unwrap();
         assert_eq!(parts.keys().collect::<Vec<_>>(), [&vec![1], &vec![9]]);
     }
 
@@ -954,7 +1026,6 @@ mod tests {
         let row = row();
         let part = "0123456789abcdef".repeat(2500);
         let raw = format!("Content-Type: text/plain\r\n\r\n{part}").into_bytes();
-        let meta = rp_mime::parse(&raw);
         // One 40,000-octet part, 80 times over.
         let mut items = Vec::new();
         for start in 0..40 {
@@ -972,11 +1043,7 @@ mod tests {
                 peek: true,
             });
         }
-        let loaded = Loaded {
-            binary: binary_parts(&items, &raw, &meta).unwrap(),
-            meta: Some(meta),
-            raw: Some(raw),
-        };
+        let loaded = loaded(&items, raw);
         let mut whole = b"* 1 FETCH (".to_vec();
         for (i, item) in items.iter().enumerate() {
             if i > 0 {
@@ -1005,6 +1072,7 @@ mod tests {
         // One copy of the message, as a const names a new one at each use.
         let raw = PARTS.to_vec();
         let meta = rp_mime::parse(&raw);
+        let none = DecodedParts::default();
         let within = |bytes: &[u8]| {
             let (raw, got) = (raw.as_ptr_range(), bytes.as_ptr_range());
             raw.start <= got.start && got.end <= raw.end
@@ -1032,7 +1100,8 @@ mod tests {
             ),
             (section(&[7], SectionKind::Text), b"hola"),
         ] {
-            let bytes = section_bytes(&raw, &meta, &section);
+            let (bytes, decoded) = section_bytes(&raw, &meta, &none, &section);
+            assert!(!decoded, "{section:?}");
             assert_eq!(&*bytes, expected, "{section:?}");
             // A copy per item would make a FETCH that names this section
             // with a million `<partial>` windows copy it a million times.
@@ -1044,7 +1113,7 @@ mod tests {
         // A header field filter is the one section that makes new bytes.
         let fields = section(&[7], SectionKind::HeaderFields(vec!["subject".into()]));
         assert_eq!(
-            &*section_bytes(&raw, &meta, &fields),
+            &*section_bytes(&raw, &meta, &none, &fields).0,
             b"Subject: dentro\r\n\r\n"
         );
         // Sections that do not exist are empty.
@@ -1054,10 +1123,80 @@ mod tests {
             section(&[2], SectionKind::Text),
         ] {
             assert!(
-                section_bytes(&raw, &meta, &section).is_empty(),
+                section_bytes(&raw, &meta, &none, &section).0.is_empty(),
                 "{section:?}"
             );
         }
+    }
+
+    #[test]
+    fn sections_inside_an_encoded_message_are_decoded_once() {
+        let inner = b"Subject: dentro\r\n\r\nun\0dos\r\n";
+        let raw = format!(
+            "Content-Type: multipart/mixed; boundary=b\r\n\r\n\
+             --b\r\nContent-Type: text/plain\r\n\r\nfuera\r\n\
+             --b\r\nContent-Type: message/global\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\n{}\r\n--b--\r\n",
+            b64(inner)
+        )
+        .into_bytes();
+        let meta = rp_mime::parse(&raw);
+        let section = |path: &[u32], kind: SectionKind| Section {
+            path: path.to_vec(),
+            kind,
+        };
+        let body = |section: Section, partial| FetchItem::Body {
+            section,
+            partial,
+            peek: true,
+        };
+        // Many windows on two sections cut from one decoded body, which
+        // is kept once for the message.
+        let mut items: Vec<FetchItem> = (0..6)
+            .map(|start| body(section(&[2], SectionKind::Text), Some((start, 3))))
+            .collect();
+        items.push(body(section(&[2, 1], SectionKind::Full), None));
+        items.push(body(section(&[2], SectionKind::Header), None));
+        items.push(body(section(&[2], SectionKind::Full), None));
+        let decoded = decode_message_parts(&items, &raw, &meta);
+        let kept = decoded.get(&[2], true).unwrap();
+        assert_eq!(kept, inner);
+        let within = |bytes: &[u8]| {
+            let (kept, got) = (kept.as_ptr_range(), bytes.as_ptr_range());
+            kept.start <= got.start && got.end <= kept.end
+        };
+        for (section, expected) in [
+            (section(&[2], SectionKind::Text), &b"un\0dos\r\n"[..]),
+            (section(&[2, 1], SectionKind::Full), b"un\0dos\r\n"),
+            (
+                section(&[2], SectionKind::Header),
+                b"Subject: dentro\r\n\r\n",
+            ),
+        ] {
+            let (bytes, from_decoded) = section_bytes(&raw, &meta, &decoded, &section);
+            assert!(from_decoded, "{section:?}");
+            assert_eq!(&*bytes, expected, "{section:?}");
+            assert!(
+                matches!(bytes, Cow::Borrowed(b) if within(b)),
+                "{section:?} was copied"
+            );
+        }
+        // The part itself is cut from the message as written.
+        let (bytes, from_decoded) =
+            section_bytes(&raw, &meta, &decoded, &section(&[2], SectionKind::Full));
+        assert!(!from_decoded);
+        assert_eq!(&*bytes, b64(inner).as_bytes());
+
+        // The NUL is sent as 0x80 in the windows that hold it alone.
+        let loaded = loaded(&items, raw.clone());
+        let out: Vec<u8> = response_pieces(0, &row(), false, &items, &loaded)
+            .flatten()
+            .collect();
+        for (start, window) in [(0, &b"un\x80"[..]), (2, b"\x80do"), (3, b"dos")] {
+            let (got, literal8) = literal_after(&out, &format!("BODY[2.TEXT]<{start}>"));
+            assert_eq!((got, literal8), (window, false), "<{start}>");
+        }
+        assert!(!out.contains(&0));
     }
 
     /// The octets of the literal or literal8 that follows `name ` in `out`,
@@ -1174,12 +1313,7 @@ mod tests {
                     peek: false,
                 },
             ];
-            let meta = rp_mime::parse(&raw);
-            let loaded = Loaded {
-                binary: binary_parts(&items, &raw, &meta).unwrap(),
-                meta: Some(meta),
-                raw: Some(raw),
-            };
+            let loaded = loaded(&items, raw);
             let mut out = Vec::new();
             for item in &items {
                 render_item(&mut out, &row, false, item, &loaded);

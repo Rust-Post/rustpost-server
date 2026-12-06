@@ -3,6 +3,7 @@
 
 use crate::BodyNode;
 use mail_parser::{Charset, DateTime, Encoding, MessageParser};
+use std::borrow::Cow;
 
 /// A body converted to UTF-8 text.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -57,12 +58,10 @@ pub fn part_name(node: &BodyNode) -> Option<&str> {
         .filter(|value| !value.is_empty())
 }
 
+/// The part's Content-Transfer-Encoding for readers that want to see
+/// something: one [`transfer_encoding`] does not know is read as none.
 fn encoding(node: &BodyNode) -> Encoding {
-    match node.encoding.as_deref() {
-        Some("base64") => Encoding::Base64,
-        Some("quoted-printable") => Encoding::QuotedPrintable,
-        _ => Encoding::None,
-    }
+    transfer_encoding(node).unwrap_or(Encoding::None)
 }
 
 fn body<'a>(raw: &'a [u8], node: &BodyNode) -> &'a [u8] {
@@ -92,36 +91,41 @@ pub fn decoded_size(raw: &[u8], node: &BodyNode) -> usize {
 /// Malformed data under a known mechanism is decoded the way RFC 2045 asks
 /// of a robust decoder: characters outside the base64 alphabet are ignored
 /// (section 6.8), and a quoted-printable `=` that starts no valid escape is
-/// kept with the character after it (section 6.7). The mechanism is
-/// matched without case and without comments, which the field may carry
-/// (RFC 2045 sections 5.1 and 6.1); an empty field names no mechanism and
-/// is refused too.
+/// kept with the character after it (section 6.7). The mechanism is read
+/// without case and without comments (RFC 2045 sections 3 and 6.1), as it
+/// is everywhere in this crate, [`nested_source`] included.
 pub fn transfer_decoded(raw: &[u8], node: &BodyNode) -> Option<Vec<u8>> {
     let encoding = transfer_encoding(node)?;
     Some(encoding.decode(body(raw, node)).into_owned())
 }
 
-/// Whether [`transfer_decoded`] can remove the part's
-/// Content-Transfer-Encoding, found without decoding anything.
-pub fn transfer_encoding_known(node: &BodyNode) -> bool {
-    transfer_encoding(node).is_some()
-}
-
-/// Whether the part's body is transfer-encoded: its
-/// Content-Transfer-Encoding names a mechanism, known or not, other than
-/// 7bit, 8bit and binary, which leave the body as it is (RFC 2045 section
-/// 6.2).
-pub(crate) fn transfer_encoded(node: &BodyNode) -> bool {
-    node.encoding.is_some() && transfer_encoding(node) != Some(Encoding::None)
-}
-
-/// The decoder for the mechanism the part's Content-Transfer-Encoding
-/// names, as [`transfer_decoded`] reads it, or `None` for one it refuses.
+/// The decoder for the part's Content-Transfer-Encoding: no field is 7bit,
+/// which leaves the body as it is; otherwise see [`mechanism`].
 fn transfer_encoding(node: &BodyNode) -> Option<Encoding> {
-    let Some(mechanism) = node.encoding.as_deref().map(uncommented) else {
-        return Some(Encoding::None);
-    };
-    match mechanism.to_ascii_lowercase().as_str() {
+    node.encoding
+        .as_deref()
+        .map_or(Some(Encoding::None), mechanism)
+}
+
+/// The mechanism a Content-Transfer-Encoding value names, or `None` for
+/// one that is not among the five of RFC 2045 section 6.1. The value is
+/// read without case (6.1: "these values are not case sensitive") and
+/// without comments, which header fields may carry and which "have no
+/// semantic content and should be ignored during MIME processing" (RFC
+/// 2045 section 3): so `BASE64 (7-bit hop)` is base64. The mechanism is
+/// the first token left; an empty field names none, and a quoted string is
+/// no token.
+///
+/// This is the one reading of the field, for BINARY, for the other readers
+/// of a part's body, and for finding the bytes an attached message was
+/// parsed from ([`decoded_message`]). It agrees with the parser on every
+/// field the parser decodes: the parser takes the value up to its first
+/// comment, trimmed, which then is that same first token. So
+/// `base64 (x) junk`, which is no valid field, is base64 to both.
+fn mechanism(value: &str) -> Option<Encoding> {
+    let token = uncommented(value);
+    let token = token.split_ascii_whitespace().next()?;
+    match token.to_ascii_lowercase().as_str() {
         "7bit" | "8bit" | "binary" => Some(Encoding::None),
         "base64" => Some(Encoding::Base64),
         "quoted-printable" => Some(Encoding::QuotedPrintable),
@@ -129,14 +133,18 @@ fn transfer_encoding(node: &BodyNode) -> Option<Encoding> {
     }
 }
 
-/// A structured field's value without its comments (RFC 5322 section
-/// 3.2.2: nested parentheses, with `\` quoting the next character), trimmed.
+/// A structured field's value with each comment (RFC 5322 section 3.2.2:
+/// nested parentheses, with `\` quoting the next character) replaced by a
+/// space, as comments separate what is around them.
 fn uncommented(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     let (mut depth, mut quoted) = (0_usize, false);
     for c in value.chars() {
         match (depth, c) {
-            (0, '(') => depth = 1,
+            (0, '(') => {
+                depth = 1;
+                out.push(' ');
+            }
             (0, c) => out.push(c),
             _ if quoted => quoted = false,
             (_, '\\') => quoted = true,
@@ -145,7 +153,57 @@ fn uncommented(value: &str) -> String {
             _ => {}
         }
     }
-    out.trim().to_owned()
+    out
+}
+
+/// The bytes the offsets of `node.nested` count in, given `raw`, the bytes
+/// `node`'s own offsets count in. The message inside a part is read in
+/// place and shares them, unless the part is base64 or quoted-printable:
+/// RFC 6532 3.5 allows that for `message/global` on a 7-bit path (and some
+/// senders do it to `message/rfc822`, which RFC 2046 5.2.1 forbids). Such
+/// a message is read from the decoded body, and its offsets count from the
+/// start of that. Only what was decoded is owned.
+pub fn nested_source<'a>(raw: &'a [u8], node: &BodyNode) -> Cow<'a, [u8]> {
+    decoded_message(raw, node).map_or(Cow::Borrowed(raw), Cow::Owned)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread decoded a message part's body, so tests
+    /// can tell that a reader did not.
+    pub(crate) static MESSAGES_DECODED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The decoded body that `node`'s nested message was read from, if it was
+/// read from one. It is decoded with the call the parser made
+/// (`decode_append`), so that the offsets match even where the encoded
+/// data is malformed.
+///
+/// Whether the parser decoded is read from the offsets, not from the
+/// field as stored: a message read in place starts at the part's body, one
+/// read from the decoded body at 0. The stored field is the parser's text
+/// form, which can name a mechanism the parser did not use: it decodes
+/// encoded words, so `=?us-ascii?q?base64?=` (which RFC 2047 5 does not
+/// allow there) is stored as `base64`, while the parser took the value as
+/// written, did not know it and read the message in place.
+///
+/// Which mechanism it used is read by [`mechanism`], which agrees with the
+/// parser on every field it decodes. Were they ever to disagree, an empty
+/// body is given rather than the part's encoded bytes, where the offsets
+/// would point at other text.
+pub(crate) fn decoded_message(raw: &[u8], node: &BodyNode) -> Option<Vec<u8>> {
+    let nested = node.nested.as_ref()?;
+    if nested.body.offset_header >= node.offset_body {
+        return None;
+    }
+    let mut decoded = Vec::new();
+    let encoding = transfer_encoding(node).filter(|encoding| *encoding != Encoding::None);
+    if let Some(encoding) = encoding {
+        #[cfg(test)]
+        MESSAGES_DECODED.set(MESSAGES_DECODED.get() + 1);
+        encoding.decode_append(body(raw, node), &mut decoded);
+    }
+    Some(decoded)
 }
 
 /// The part's body as UTF-8 text. An unknown charset is read as UTF-8,
@@ -338,29 +396,42 @@ mod tests {
         for mechanism in ["x-uuencode", "uuencode", "gzip", "", "  ", "\"base64\""] {
             assert_eq!(cte(mechanism, b"begin 644 a\r\n"), None, "{mechanism:?}");
         }
-        // The lenient reader keeps such a body as it is.
+        // The lenient reader keeps such a body as it is, and reads the
+        // mechanisms it knows as BINARY does.
         let raw = b"Content-Transfer-Encoding: x-uuencode\r\n\r\nbegin";
         assert_eq!(part_bytes(raw, &parse(raw).body), b"begin");
+        let raw = b"Content-Transfer-Encoding: BASE64 (7-bit hop)\r\n\r\naG9sYQ==";
+        assert_eq!(part_bytes(raw, &parse(raw).body), b"hola");
+        assert_eq!(decoded_size(raw, &parse(raw).body), 4);
+        assert_eq!(part_text(raw, &parse(raw).body).text, "hola");
     }
 
     #[test]
-    fn transfer_mechanisms_known_and_encoding() {
-        // (mechanism, known to transfer_decoded, body transfer-encoded)
-        for (mechanism, known, encoded) in [
-            (None, true, false),
-            (Some("7BIT"), true, false),
-            (Some("binary (sic)"), true, false),
-            (Some("base64"), true, true),
-            (Some("Quoted-Printable"), true, true),
-            (Some("x-uuencode"), false, true),
-            (Some(""), false, true),
+    fn transfer_mechanisms_are_read_as_one_token() {
+        // (mechanism, decoder; `None` for one transfer_decoded refuses)
+        for (mechanism, decoder) in [
+            (None, Some(Encoding::None)),
+            (Some("7BIT"), Some(Encoding::None)),
+            (Some("binary (sic)"), Some(Encoding::None)),
+            (Some("base64"), Some(Encoding::Base64)),
+            (Some("base64(no space)"), Some(Encoding::Base64)),
+            (Some("Quoted-Printable"), Some(Encoding::QuotedPrintable)),
+            (Some("x-uuencode"), None),
+            (Some(""), None),
+            (Some("(only a comment)"), None),
+            // A comment separates words, and the mechanism is the first, as
+            // the parser reads it (up to the first comment).
+            (Some("base64 (x) quoted-printable"), Some(Encoding::Base64)),
+            (Some("base64(x)y"), Some(Encoding::Base64)),
+            (Some("base64 (a))"), Some(Encoding::Base64)),
+            (Some("7bit base64"), Some(Encoding::None)),
+            (Some("x-gzip base64"), None),
         ] {
             let fields = mechanism
                 .map(|m| format!("Content-Transfer-Encoding: {m}\r\n"))
                 .unwrap_or_default();
             let node = parse(format!("{fields}\r\nx").as_bytes()).body;
-            assert_eq!(transfer_encoding_known(&node), known, "{mechanism:?}");
-            assert_eq!(transfer_encoded(&node), encoded, "{mechanism:?}");
+            assert_eq!(transfer_encoding(&node), decoder, "{mechanism:?}");
         }
     }
 

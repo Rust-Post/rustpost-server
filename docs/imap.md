@@ -25,13 +25,30 @@ message (two concurrent EXPUNGEs of one message used to fail one session).
 A selected session keeps its own list of the mailbox's messages in sequence
 order, and changes it only where the protocol lets it tell the client:
 
-- `NOOP`, `CHECK`, `IDLE`, `EXPUNGE`, `SELECT`, `APPEND`, `COPY`, `MOVE` and
-  the UID forms of `FETCH`, `STORE` and `SEARCH` report everything: flag
-  changes, new messages (`EXISTS`), and removals.
-- `FETCH`, `STORE` and `SEARCH` by sequence number report flag changes and
-  new messages but never removals (RFC 3501 7.4.1): the client may still be
+- `NOOP`, `CHECK`, `IDLE`, `EXPUNGE`, `SELECT`, `APPEND`, `COPY`, `MOVE`,
+  `RENAME INBOX` and the UID forms of `FETCH` and `STORE` report everything:
+  flag changes, new messages (`EXISTS`), and removals.
+- `FETCH` and `STORE` by sequence number report flag changes and new
+  messages but never removals (RFC 3501 7.4.1): the client may still be
   using the numbers it sent. A removed message stays in the view, keeping
   every number valid, until a later command reports it.
+- `SEARCH` and `UID SEARCH` report nothing: they answer from the view as it
+  stands, and changes wait for the next command that reports them.
+
+A flag change is reported as `FETCH (UID n FLAGS (...))`, with `MODSEQ`
+under CONDSTORE. RFC 9051 7.5.2 requires the UID in every unsolicited
+`FETCH`, and RFC 3501's grammar allows it in any, so IMAP4rev1 clients get
+it too. The answers of `FETCH` and `STORE` themselves add the UID for their
+UID forms (RFC 9051 6.4.9) and, once CONDSTORE is on, for `STORE` and for a
+`FETCH` that sets `\Seen` (section 3); otherwise they are as IMAP4rev1 has
+them.
+
+`STORE .SILENT` leaves out the change the client asked for, which it works
+out for itself, but not a change another session made to a message in its
+set: RFC 9051 6.4.6 asks for a `FETCH` "if a change to a message's flags
+from an external source is observed", and the view takes in the message as
+the `STORE` leaves it, so no later command would report that change. It is
+sent as `FETCH (UID n FLAGS (...))`, like any other session's change.
 
 A `FETCH` of a message that was removed and whose data is gone sends what it
 can for the others and ends `NO [EXPUNGEISSUED]` (RFC 5530); a `SEARCH`
@@ -60,7 +77,17 @@ mailbox's `HIGHESTMODSEQ` is sent at once.
   the value never covers a change the client was not shown.
 - Once on, every `FETCH` response with flags carries `MODSEQ`, including
   those for other sessions' changes; `STORE .SILENT` still answers with the
-  new `MODSEQ` of each message it changed (RFC 7162 3.1.3).
+  new `MODSEQ` of each message it changed (RFC 7162 3.1.3), and with the
+  flags as well where another session changed them too (section 2). Where
+  another session made the very change asked for, so that the flags come
+  out as the client works them out, the `MODSEQ` still comes, alone: the
+  client keeps it per message and counts it toward its HIGHESTMODSEQ.
+- Once on, the `FETCH` responses of `STORE` and of a `FETCH` that sets
+  `\Seen` carry the UID too, as the unsolicited ones always do. RFC 7162
+  3.2.4 asks this of a server that offers QRESYNC, as this one does, after
+  any CONDSTORE enabling command, whether or not the client enabled
+  QRESYNC. A `FETCH` that sets nothing is answered as asked, which the same
+  section allows.
 - `FETCH ... (CHANGEDSINCE n)` returns only messages changed after `n`.
 - `STORE ... (UNCHANGEDSINCE n)` changes only messages whose mod-sequence is
   at most `n`, atomically with the check; the others are listed in
@@ -70,6 +97,9 @@ mailbox's `HIGHESTMODSEQ` is sent at once.
   accepted and ignored: all of a message's flags share its mod-sequence,
   which RFC 7162 3.1.5 allows.
 - The tagged OK of `EXPUNGE` and `UID EXPUNGE` carries `[HIGHESTMODSEQ n]`.
+  `n` is read before the session reports what left, so it never covers a
+  removal another session makes while that report is being made and that
+  the client has not been told of (RFC 7162 3.2).
 
 ## 4. QRESYNC
 
@@ -83,8 +113,18 @@ On only with `ENABLE QRESYNC`, and it implies CONDSTORE.
   narrows the answer and is not used; the tombstones are exact.
 - `UID FETCH ... (CHANGEDSINCE n VANISHED)` sends `VANISHED (EARLIER)` first.
   `VANISHED` without `UID`, `CHANGEDSINCE` or QRESYNC is `BAD`.
-- Removals are reported as one `VANISHED` instead of `EXPUNGE`s, and every
-  unsolicited `FETCH` carries the UID.
+- Removals are reported as one `VANISHED` instead of `EXPUNGE`s.
+- A removal held back while `FETCH` or `STORE` answers (section 2) may be
+  passed by the `MODSEQ` of a `FETCH` response in that answer. At the
+  tagged reply a client takes the highest such `MODSEQ` as its
+  HIGHESTMODSEQ unless a `HIGHESTMODSEQ` response code came (RFC 7162 6),
+  so, once CONDSTORE is on, every such answer ends with `* OK
+  [HIGHESTMODSEQ n] removals held back`, where `n` is one below the first
+  held-back removal's mod-sequence, from its tombstone (RFC 7162 3.2 and
+  the example in 6). Every change below that removal was made before it,
+  so the answer has reported it; a client that resynchronizes from `n`
+  still hears of the removal. If a held-back removal's tombstone is gone,
+  `n` is 1.
 - `SELECT` with a mailbox already selected sends `OK [CLOSED]` first.
 
 If tombstones older than the client's mod-sequence were ever purged (the
@@ -156,6 +196,54 @@ FROM`, `TO`, `CC` and `BCC` match group names too. The groups are kept in
 the message's cached metadata beside the flat address lists, so a message
 stored before this shows its members without their groups.
 
+A `message/global` part (RFC 6532 3.7: an attached message whose header
+may be UTF-8) is written in one of two forms in `BODY` and
+`BODYSTRUCTURE`. RFC 9051 writes it like `message/rfc822`, with the
+envelope, body structure and line count of the message inside: its
+`media-message` names both subtypes, and its `body-type-basic` allows
+neither. RFC 3501's `media-message` is `message/rfc822` alone, so there it
+is a basic part, and a parser that follows that grammar rejects a response
+that writes it as a message. RFC 9755 6 notes that the answer depends on
+the revision in use, and RFC 9051 7.2.2 has a server that also speaks
+IMAP4rev1 answer with RFC 3501's forms until the client sends `ENABLE
+IMAP4rev2`. Only IMAP4rev1 is advertised, so every session gets the basic
+form. `encode::body_structure` writes RFC 9051's with `rev2`, for an
+IMAP4rev2 mode to come. In that form a message part whose message the
+parser could not read (an empty one, one in a transfer encoding it does
+not know, one past its limits) gets an empty envelope and body, as
+RFC 9051 has no basic form for it.
+
+Two departures from RFC 3501 are older than this and stay: a
+`message/rfc822` part whose message could not be read is written as a
+basic part, which its grammar does not allow either; and a part of a
+`multipart/digest` without a `Content-Type`, which RFC 2046 5.1.5 makes
+`message/rfc822`, is recorded and written as `text/plain`, although its
+sections are numbered as a message's.
+
+Either way the parts of the message inside are numbered under the part
+(`2.HEADER`, `2.TEXT`, `2.1`), as RFC 9051 6.4.5.1 has them. RFC 6532 3.5
+lets a 7-bit hop encode a `message/global` part in base64 or
+quoted-printable, and some senders do it to `message/rfc822` too. The
+parser then reads the message inside from the decoded body, and the
+sections under the part are cut from there, while `BODY[2]` is the part as
+written. `SEARCH BODY` and `TEXT`, Sieve's `body :content` and `BINARY`
+read the parts inside from there too. Whether the parser decoded is read
+from the cached offsets rather than from the field: it decodes `base64
+(7-bit hop)`, since a comment means nothing (RFC 2045 3), but not
+`=?us-ascii?q?base64?=`, an encoded word RFC 2047 5 does not allow there,
+which the field is stored with decoded. Which mechanism the field names is
+read one way, here, for `BINARY` and for the other readers of a part's
+body (`SEARCH`, Sieve, JMAP): without case (RFC 2045 6.1) and without
+comments, the first token left, so `BASE64 (7-bit hop)` is base64. That is
+the parser's reading of every field it decodes, as it takes the value up
+to its first comment: `base64 (x) y`, no valid field, is base64 to both.
+Before, `SEARCH`, Sieve and JMAP took a leaf's field only when it was
+exactly `base64` or `quoted-printable`. A transfer encoding can hide a
+NUL, which a literal cannot carry (RFC 9051 4.3), so a NUL in decoded
+bytes is sent as 0x80, which is what Dovecot sends for any NUL in a
+`BODY[]` literal; one stored in the message itself is still sent as it
+is.
+
 `FETCH` answers `BINARY[part]`, `BINARY.PEEK[part]` and `BINARY.SIZE[part]`
 (RFC 9051 6.4.5 and 7.5.2, which take them from RFC 3516) in every
 session. Neither `BINARY` nor `IMAP4rev2` is announced yet, so clients have
@@ -164,9 +252,11 @@ no reason to ask for them.
 - The part's body is sent with its Content-Transfer-Encoding removed:
   `7bit`, `8bit` and `binary` (or no field) leave it as it is; `base64`
   and `quoted-printable` are decoded, malformed data the way RFC 2045 6.7
-  and 6.8 ask of a robust decoder. Any other mechanism, an empty field
-  included, fails the command with `NO [UNKNOWN-CTE]`, for `BINARY.SIZE`
-  too (7.5.2, MUST). `BODY` still sends such a part as it is stored.
+  and 6.8 ask of a robust decoder. The mechanism is read as for the
+  sections under a message part (see above). Any other mechanism, an empty
+  field included, fails the command with `NO [UNKNOWN-CTE]`, for
+  `BINARY.SIZE` too (7.5.2, MUST). `BODY` still sends such a part as it is
+  stored.
 - A `text/*` part is sent with CRLF line breaks: a bare LF or CR becomes
   CRLF (7.5.2: "servers MUST ensure that textual line-oriented sections
   are always transmitted using the IMAP CRLF line termination syntax").
@@ -193,16 +283,13 @@ no reason to ask for them.
   does not exist is `NIL` (4.5: "the non-existence of a particular data
   item that is represented as a string, as distinct from the empty
   string"), and its `BINARY.SIZE` 0; `BODY` sends it empty.
-- A part inside an attached message whose body is transfer-encoded gets
-  `NO` too: a `message/rfc822` in base64, say, which RFC 2046 5.2.1
-  forbids, or a `message/global` in base64, which RFC 6532 3.7 allows. The
-  parser decodes a base64 or quoted-printable body and parses the result,
-  so the offsets of the parts inside count in decoded bytes the server
-  does not keep: read in the stored message they would give some other
-  section's octets. A body in another mechanism is parsed still encoded.
-  `BODY` of such a part still sends the stored octets at those offsets, as
-  it did before `BINARY`; reading the decoded bytes for both is left for
-  later.
+- A part inside an attached message that was base64 or quoted-printable
+  (a `message/global` in base64, which RFC 6532 3.5 allows, or a
+  `message/rfc822`, which RFC 2046 5.2.1 forbids but senders do) is read
+  from the decoded body, as the sections under it are for `BODY` (see
+  above): RFC 9051 6.4.5.1 numbers the parts of the message inside, which
+  only the decoded body holds. A body in another mechanism is parsed still
+  encoded, and its parts are read where they are stored.
 - A message that cannot be answered gets no FETCH response and is not
   marked `\Seen`; the others are answered, and the command ends with `NO`,
   `[UNKNOWN-CTE]` if any message had that reason, which wins over the
@@ -222,10 +309,12 @@ FETCH response is written in pieces of about 64 KiB, cut between items,
 so a FETCH that names one large part many times, with different
 `<partial>` origins say, does not make the server hold every copy at
 once. Nor does it copy the part once per item: a `BINARY` part is decoded
-once per message, and a `BODY` section is cut from the stored message
-where it lies, so an item costs the octets it sends. Only a
-`HEADER.FIELDS` or `HEADER.FIELDS.NOT` section is filtered anew for each
-item that names it.
+once per message, and so is a message part whose decoded body the items
+read under; a `BODY` section is cut from the stored message, or from that
+decoded body, where it lies, so an item costs the octets it sends (a NUL
+in decoded bytes is made 0x80 in the window sent). Only a `HEADER.FIELDS`
+or `HEADER.FIELDS.NOT` section is filtered anew for each item that names
+it.
 
 Dovecot reads RFC 3516 without RFC 9051's leaf rule and leaves decoded
 text as it is, and imaptest's `fetch-binary-*` scripts expect that:
@@ -373,10 +462,21 @@ is accepted anyway, up to the limit.
   a client that keeps the protocol sending random literals around the
   limit and the room left, pipelined and in random pieces, whose octets
   must never be decoded as input.
-- `crates/rp-store` conformance: conditional flag changes, tombstones, and
-  recent messages claimed once, also by sessions asking at once.
-- `crates/rp-imap` tests: CONDSTORE, conditional STORE, QRESYNC SELECT and
-  FETCH, VANISHED, the expunge rules, a destroyed message, concurrent
+- `crates/rp-store` conformance: conditional flag changes, tombstones (and
+  the first removal among some UIDs), and recent messages claimed once,
+  also by sessions asking at once.
+- `crates/rp-imap` tests: CONDSTORE, conditional STORE, the UID in every
+  unsolicited `FETCH` (from `IDLE` and from commands) and, under CONDSTORE,
+  in the answers of `STORE` and of a `FETCH` that sets `\Seen`, what
+  `STORE .SILENT` tells of another session's change (also in a seeded
+  random mix of `STORE`s by two sessions: a client that works out its own
+  `.SILENT` changes must end up with the store's flags and, under
+  CONDSTORE, its MODSEQs), QRESYNC SELECT and
+  FETCH, VANISHED, the expunge rules, the checkpoint RFC 7162 6 gives a
+  client while a removal is held back (after `STORE`, `STORE .SILENT` and
+  `FETCH`), EXPUNGE's `HIGHESTMODSEQ` while other sessions remove messages
+  (it must never cover a removal the client was not told of), a destroyed
+  message, concurrent
   EXPUNGEs, `\Recent` across sessions, `RENAME INBOX`, commands hidden in a
   literal over the limit, before and after login, synchronizing literals
   refused before they are sent, on lines with a tag and without, and every
@@ -396,7 +496,8 @@ is accepted anyway, up to the limit.
   `crates/rp-imap` `fetch.rs`); partial windows, literal8, `\Seen`,
   `EXAMINE`, the refusals, `[UNKNOWN-CTE]` beside the empty section and
   APPEND with a literal8 through a session (`crates/rp-imap` tests). A
-  large response in pieces and repeated items dropped in linear time
+  large response in pieces, repeated items dropped in linear time, and the
+  sections inside an encoded attached message cut from a body decoded once
   (`fetch.rs`).
 - `crates/rp-jmap` tests: `Email/changes` and `Mailbox/changes`, paging
   with `maxChanges`, and states that cannot be answered.
