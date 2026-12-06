@@ -188,7 +188,11 @@ sections under the part are cut from there, while `BODY[2]` is the part as
 written. Whether it did is read from the cached offsets rather than from
 the field: it decodes `base64 (7-bit hop)`, since a comment means nothing
 (RFC 2045 3), but not `=?us-ascii?q?base64?=`, an encoded word RFC 2047 5
-does not allow there, which the field is stored with decoded.
+does not allow there, which the field is stored with decoded. A transfer
+encoding can hide a NUL, which a literal cannot carry (RFC 9051 4.3), so a
+NUL in decoded bytes is sent as 0x80, which is what Dovecot sends for any
+NUL in a `BODY[]` literal; one stored in the message itself is still sent
+as it is.
 
 ## 6. JMAP changes
 

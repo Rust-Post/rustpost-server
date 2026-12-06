@@ -4,6 +4,7 @@ use rp_imap_wire::{FetchItem, NumSet, Section, SectionKind, encode};
 use rp_mail::{
     BodyNode, FlagChange, FlagOp, MessageMeta, MessageRow, filter_headers, header_block,
 };
+use std::borrow::Cow;
 
 fn slice(raw: &[u8], start: u32, end: u32) -> Vec<u8> {
     raw.get(start as usize..end as usize)
@@ -19,11 +20,23 @@ fn node_body(raw: &[u8], node: &BodyNode) -> Vec<u8> {
     slice(raw, node.offset_body, node.offset_end)
 }
 
+/// The bytes with each NUL sent as 0x80, as Dovecot does: a literal cannot
+/// carry a NUL (RFC 9051 4.3 and `CHAR8`).
+fn without_nul(mut bytes: Vec<u8>) -> Vec<u8> {
+    for byte in &mut bytes {
+        if *byte == 0 {
+            *byte = 0x80;
+        }
+    }
+    bytes
+}
+
 /// Resolves a BODY section to bytes. A section that does not exist is empty,
 /// which is how IMAP reports it. Inside a message part that was base64 or
 /// quoted-printable, which RFC 6532 3.5 allows for `message/global`, the
 /// sections are cut from the decoded body: the message inside was read
-/// from there.
+/// from there. The transfer encoding may have hidden a NUL, which no check
+/// on the stored message sees; one in decoded bytes is sent as 0x80.
 fn section_bytes(raw: &[u8], meta: &MessageMeta, section: &Section) -> Vec<u8> {
     let headers = |block: Vec<u8>| match &section.kind {
         SectionKind::HeaderFields(names) => filter_headers(&block, names, true),
@@ -42,20 +55,25 @@ fn section_bytes(raw: &[u8], meta: &MessageMeta, section: &Section) -> Vec<u8> {
     let Some((source, node)) = meta.part_in(raw, &section.path) else {
         return Vec::new();
     };
-    match section.kind {
+    // `part_in` and `nested_source` borrow the message's own bytes and own
+    // only what they decoded.
+    let mut decoded = matches!(source, Cow::Owned(_));
+    let bytes = match section.kind {
         SectionKind::Full => node_body(&source, node),
         SectionKind::Mime => node_header(&source, node),
-        SectionKind::Text => node
-            .nested
-            .as_ref()
-            .map(|m| node_body(&rp_mime::nested_source(&source, node), &m.body))
-            .unwrap_or_default(),
-        _ => node
-            .nested
-            .as_ref()
-            .map(|m| headers(node_header(&rp_mime::nested_source(&source, node), &m.body)))
-            .unwrap_or_default(),
-    }
+        _ => {
+            let Some(nested) = &node.nested else {
+                return Vec::new();
+            };
+            let inside = rp_mime::nested_source(&source, node);
+            decoded |= matches!(inside, Cow::Owned(_));
+            match section.kind {
+                SectionKind::Text => node_body(&inside, &nested.body),
+                _ => headers(node_header(&inside, &nested.body)),
+            }
+        }
+    };
+    if decoded { without_nul(bytes) } else { bytes }
 }
 
 fn apply_partial(bytes: Vec<u8>, partial: Option<(u32, u32)>) -> Vec<u8> {

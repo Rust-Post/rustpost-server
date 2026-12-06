@@ -416,6 +416,31 @@ async fn message_global_parts_show_the_message_inside() {
     }
 }
 
+/// A literal cannot carry a NUL (RFC 9051 4.3), and a base64 message part
+/// can hide one, which shows only once the sections inside are cut from the
+/// decoded body. It is sent as 0x80, as Dovecot sends a NUL.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_nul_decoded_from_a_message_part_is_sent_as_0x80() {
+    let server = start(true).await;
+    let inner = b"From: a@example.org\r\nSubject: n\r\n\r\nx\0y\r\n";
+    let raw = attached_message("global", "base64", &base64_wrapped(inner));
+    server
+        .mail
+        .deliver(&server.account, Arc::new(raw))
+        .await
+        .unwrap();
+    let mut client = Client::login(server.addr).await;
+    client.run("SELECT INBOX").await;
+    // `run` reads the reply as UTF-8, in which a lone 0x80 is U+FFFD.
+    let sent = String::from_utf8_lossy(b"x\x80y\r\n");
+    for section in ["2.TEXT", "2.1"] {
+        let reply = client.run(&format!("FETCH 1 BODY.PEEK[{section}]")).await;
+        assert!(!reply.contains('\0'), "{section}: {reply:?}");
+        let literal = format!("BODY[{section}] {{5}}\r\n{sent})");
+        assert!(reply.contains(&literal), "{section}: {reply:?}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn store_search_and_expunge() {
     let server = start(true).await;
