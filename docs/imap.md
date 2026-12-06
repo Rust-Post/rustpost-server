@@ -185,7 +185,8 @@ lets a 7-bit hop encode a `message/global` part in base64 or
 quoted-printable, and some senders do it to `message/rfc822` too. The
 parser then reads the message inside from the decoded body, and the
 sections under the part are cut from there, while `BODY[2]` is the part as
-written. Whether it did is read from the cached offsets rather than from
+written. `SEARCH BODY` and `TEXT`, and Sieve's `body :content`, read the
+text of the parts inside from there too. Whether it did is read from the cached offsets rather than from
 the field: it decodes `base64 (7-bit hop)`, since a comment means nothing
 (RFC 2045 3), but not `=?us-ascii?q?base64?=`, an encoded word RFC 2047 5
 does not allow there, which the field is stored with decoded. A transfer

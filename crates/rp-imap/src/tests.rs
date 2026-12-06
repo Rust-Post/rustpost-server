@@ -441,6 +441,29 @@ async fn a_nul_decoded_from_a_message_part_is_sent_as_0x80() {
     }
 }
 
+/// SEARCH BODY reads the text of an attached message from the decoded
+/// body when the part was base64 (RFC 6532 3.5), as FETCH does.
+#[tokio::test(flavor = "multi_thread")]
+async fn search_body_reads_an_encoded_attached_message() {
+    let server = start(true).await;
+    let inner = "From: a@example.org\r\nSubject: s\r\n\r\nFeliz cumple\r\n";
+    for (encoding, body) in [
+        ("8bit", inner.to_owned()),
+        ("base64", base64_wrapped(inner.as_bytes())),
+    ] {
+        let raw = attached_message("global", encoding, &body);
+        server
+            .mail
+            .deliver(&server.account, Arc::new(raw))
+            .await
+            .unwrap();
+    }
+    let mut client = Client::login(server.addr).await;
+    client.run("SELECT INBOX").await;
+    let reply = client.run("SEARCH BODY \"Feliz cumple\"").await;
+    assert!(reply.contains("* SEARCH 1 2\r\n"), "{reply}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn store_search_and_expunge() {
     let server = start(true).await;

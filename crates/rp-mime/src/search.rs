@@ -57,7 +57,10 @@ fn collect(raw: &[u8], node: &BodyNode, budget: &mut usize, out: &mut String) {
         return;
     }
     if let Some(nested) = &node.nested {
-        collect(raw, &nested.body, budget, out);
+        // A base64 or quoted-printable message part was read from its
+        // decoded body, which the inner offsets count in.
+        let inside = crate::nested_source(raw, node);
+        collect(&inside, &nested.body, budget, out);
         return;
     }
     if node.is_multipart() {
@@ -168,5 +171,42 @@ mod tests {
         let text = body_text(raw, &meta, 1 << 20);
         assert!(text.contains("outer"), "{text}");
         assert!(text.contains("forwarded words"), "{text}");
+    }
+
+    #[test]
+    fn body_text_reads_encoded_attached_messages() {
+        // RFC 6532 3.5 lets a 7-bit hop encode a message/global part, and
+        // the parser reads the message inside from the decoded body.
+        use base64::Engine;
+        let inner = "Subject: inner\r\n\r\nFeliz cumple\r\n";
+        let qp = "Subject: inner\r\n\r\nFeliz cumple=\r\n a=C3=B1os\r\n";
+        for (encoding, body, words) in [
+            (
+                "base64",
+                base64::engine::general_purpose::STANDARD.encode(inner),
+                "Feliz cumple",
+            ),
+            ("quoted-printable", qp.to_owned(), "Feliz cumple a\u{f1}os"),
+        ] {
+            let raw = format!(
+                "Content-Type: multipart/mixed; boundary=b\r\n\
+                 \r\n\
+                 --b\r\n\
+                 Content-Type: text/plain\r\n\
+                 \r\n\
+                 outer\r\n\
+                 --b\r\n\
+                 Content-Type: message/global\r\n\
+                 Content-Transfer-Encoding: {encoding}\r\n\
+                 \r\n\
+                 {body}\r\n\
+                 --b--\r\n"
+            );
+            let meta = parse(raw.as_bytes());
+            let text = body_text(raw.as_bytes(), &meta, 1 << 20);
+            assert!(text.contains("outer"), "{encoding}: {text}");
+            assert!(text.contains(words), "{encoding}: {text}");
+            assert!(!text.contains("Content-Type"), "{encoding}: {text}");
+        }
     }
 }
