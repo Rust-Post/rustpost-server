@@ -32,9 +32,11 @@ pub const MAX_PATTERN_BYTES: usize = 16 * 1024;
 /// only runs once imap-codec has refused the message, and imap-codec
 /// decides what a basic LIST may contain.
 ///
-/// Strings follow RFC 3501, as imap-codec reads them for a basic LIST:
-/// 7-bit quoted strings and literals without NUL. UTF-8 quoted strings
-/// (RFC 9051 4.3) come for every command at once, not here first.
+/// Strings are read as imap-codec reads them for a basic LIST: quoted
+/// strings of 7-bit text or UTF-8 (RFC 9051 4.3.1 has servers accept
+/// UTF-8 in quoted strings in either revision), and literals without NUL.
+/// Names come back as sent; `decode` reads modified UTF-7 out of them for
+/// an IMAP4rev1 client, as it does for the commands imap-codec reads.
 pub(crate) fn parse(message: &[u8]) -> Option<Command> {
     let mut input = Cursor {
         bytes: message,
@@ -94,20 +96,18 @@ pub(crate) fn parse(message: &[u8]) -> Option<Command> {
     })
 }
 
-/// A mailbox name, as `decode` reads it: modified UTF-7 decoded, and any
-/// case of INBOX as INBOX.
+/// A mailbox name, as `decode` reads one before its mode applies: UTF-8,
+/// and any case of INBOX as INBOX.
 fn mailbox(bytes: Vec<u8>) -> Option<String> {
     let name = String::from_utf8(bytes).ok()?;
     if name.eq_ignore_ascii_case("INBOX") {
         return Some("INBOX".to_owned());
     }
-    Some(crate::mutf7::decode(&name))
+    Some(name)
 }
 
 fn pattern(bytes: Vec<u8>) -> Option<String> {
-    String::from_utf8(bytes)
-        .ok()
-        .map(|name| crate::mutf7::decode(&name))
+    String::from_utf8(bytes).ok()
 }
 
 /// `ATOM-CHAR`: any CHAR but the atom-specials of RFC 3501.
@@ -187,6 +187,9 @@ impl Cursor<'_> {
             match self.peek()? {
                 b'"' => {
                     self.at += 1;
+                    // `uQUOTED-CHAR` (RFC 9051 9, RFC 9755 3): the 8-bit
+                    // bytes must make whole UTF-8 characters.
+                    std::str::from_utf8(&out).ok()?;
                     return Some(out);
                 }
                 b'\\' => {
@@ -197,8 +200,8 @@ impl Cursor<'_> {
                     }
                     out.push(escaped);
                 }
-                // TEXT-CHAR: 7-bit, without NUL, CR and LF.
-                b'\r' | b'\n' | 0 | 0x80.. => return None,
+                // TEXT-CHAR, without NUL, CR and LF, or a byte of UTF-8.
+                b'\r' | b'\n' | 0 => return None,
                 byte => out.push(byte),
             }
             self.at += 1;

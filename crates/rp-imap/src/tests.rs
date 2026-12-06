@@ -1364,8 +1364,7 @@ async fn capabilities_list_the_extensions_imap4rev2_includes() {
 }
 
 /// `ENABLE IMAP4rev2` (RFC 9051 Appendix A) turns IMAP4rev2 on only when
-/// it is announced; CAPABILITY stays as it was (RFC 9051 6.3.1), and so
-/// does every answer for now.
+/// it is announced; CAPABILITY stays as it was (RFC 9051 6.3.1).
 #[tokio::test(flavor = "multi_thread")]
 async fn enable_imap4rev2_only_when_it_is_announced() {
     let server = start(true).await;
@@ -1390,10 +1389,10 @@ async fn enable_imap4rev2_only_when_it_is_announced() {
     let after = client.run("CAPABILITY").await;
     let untagged = |reply: &str| reply.lines().next().unwrap().to_owned();
     assert_eq!(untagged(&after), untagged(&before));
-    // Still answered as IMAP4rev1 does, until the changes that read the
-    // switch.
+    // Answered as IMAP4rev2 asks from here on (more in the tests below).
     let reply = client.run("SELECT INBOX").await;
-    assert!(reply.contains("* 0 RECENT\r\n"), "{reply}");
+    assert!(!reply.contains("RECENT"), "{reply}");
+    assert!(reply.contains("* LIST ("), "{reply}");
 }
 
 /// RFC 9051 6.4.2 (and RFC 3691): UNSELECT with no mailbox selected is BAD.
@@ -4270,4 +4269,574 @@ async fn lsub_lists_unsubscribed_parents_that_a_percent_stops_at() {
     client.run("UNSUBSCRIBE news/comp/mail").await;
     let reply = client.run("LSUB \"\" \"news/%\"").await;
     assert!(!reply.contains("news/comp"), "{reply}");
+}
+
+async fn start_rev2() -> Server {
+    start_with(true, |config| config.imap4rev2 = true).await
+}
+
+impl Client {
+    /// Logs in and enables IMAP4rev2.
+    async fn login_rev2(addr: SocketAddr) -> Self {
+        let mut client = Self::login(addr).await;
+        let reply = client.run("ENABLE IMAP4rev2").await;
+        assert!(reply.starts_with("* ENABLED IMAP4rev2\r\n"), "{reply}");
+        client
+    }
+}
+
+/// RFC 9051 4.3.1: a quoted string may carry UTF-8 whatever the mode, and
+/// with the switch off too. An IMAP4rev1 client still gets names in
+/// modified UTF-7.
+#[tokio::test(flavor = "multi_thread")]
+async fn imap4rev1_clients_may_send_utf8_names_and_get_modified_utf7() {
+    for rev2_announced in [false, true] {
+        let server = start_with(true, |config| config.imap4rev2 = rev2_announced).await;
+        let mut client = Client::login(server.addr).await;
+        let reply = client.run("CREATE \"Año/Mañana\"").await;
+        assert!(reply.contains("OK CREATE"), "{reply}");
+        let reply = client.run("SELECT \"Año\"").await;
+        assert!(reply.contains(" OK [READ-WRITE] "), "{reply}");
+        let reply = client.run("LIST \"\" \"Año*\"").await;
+        assert_eq!(
+            reply,
+            "* LIST (\\HasChildren) \"/\" \"A&APE-o\"\r\n\
+             * LIST (\\HasNoChildren) \"/\" \"A&APE-o/Ma&APE-ana\"\r\n\
+             t4 OK LIST completed\r\n"
+        );
+        let reply = client.run("STATUS \"Año/Mañana\" (MESSAGES)").await;
+        assert!(
+            reply.starts_with("* STATUS \"A&APE-o/Ma&APE-ana\" (MESSAGES 0)\r\n"),
+            "{reply}"
+        );
+    }
+}
+
+/// One mailbox, as each kind of client names it: modified UTF-7 for
+/// IMAP4rev1 (`&` is `&-`), UTF-8 as it is for IMAP4rev2 (`&` is itself),
+/// in every response that carries a name (LIST, LSUB, STATUS, LIST-STATUS
+/// and SELECT's LIST).
+#[tokio::test(flavor = "multi_thread")]
+async fn one_mailbox_is_modified_utf7_to_imap4rev1_and_utf8_to_imap4rev2() {
+    let server = start_rev2().await;
+    let mut rev1 = Client::login(server.addr).await;
+    let mut rev2 = Client::login_rev2(server.addr).await;
+
+    // The same bytes name two mailboxes, one per mode.
+    let reply = rev1.run("CREATE \"A&APE-o\"").await;
+    assert!(reply.contains("OK CREATE"), "{reply}");
+    let reply = rev2.run("CREATE \"A&APE-o\"").await;
+    assert!(reply.contains("OK CREATE"), "{reply}");
+    let mut names = mailbox_names(&server).await;
+    names.retain(|name| name.ends_with('o'));
+    assert_eq!(names, ["A&APE-o", "Año"]);
+    let reply = rev2.run("SUBSCRIBE \"Año\"").await;
+    assert!(reply.contains("OK SUBSCRIBE"), "{reply}");
+
+    // In the order they were made: "Año", then "A&APE-o".
+    let reply = rev1.run("LIST \"\" *o").await;
+    assert_eq!(
+        reply,
+        "* LIST (\\HasNoChildren) \"/\" \"A&APE-o\"\r\n\
+         * LIST (\\HasNoChildren) \"/\" \"A&-APE-o\"\r\n\
+         t3 OK LIST completed\r\n"
+    );
+    let reply = rev2.run("LIST \"\" *o").await;
+    assert_eq!(
+        reply,
+        "* LIST (\\HasNoChildren) \"/\" \"Año\"\r\n\
+         * LIST (\\HasNoChildren) \"/\" \"A&APE-o\"\r\n\
+         t5 OK LIST completed\r\n"
+    );
+    let reply = rev1.run("LSUB \"\" *o").await;
+    assert!(
+        reply.starts_with("* LSUB (\\HasNoChildren) \"/\" \"A&APE-o\"\r\n"),
+        "{reply}"
+    );
+    let reply = rev2.run("LSUB \"\" *o").await;
+    assert!(
+        reply.starts_with("* LSUB (\\HasNoChildren) \"/\" \"Año\"\r\n"),
+        "{reply}"
+    );
+
+    let reply = rev1.run("STATUS \"A&APE-o\" (MESSAGES)").await;
+    assert!(
+        reply.starts_with("* STATUS \"A&APE-o\" (MESSAGES 0)\r\n"),
+        "{reply}"
+    );
+    let reply = rev2.run("STATUS \"Año\" (MESSAGES)").await;
+    assert!(
+        reply.starts_with("* STATUS \"Año\" (MESSAGES 0)\r\n"),
+        "{reply}"
+    );
+    let reply = rev2.run("STATUS \"A&APE-o\" (MESSAGES)").await;
+    assert!(
+        reply.starts_with("* STATUS \"A&APE-o\" (MESSAGES 0)\r\n"),
+        "{reply}"
+    );
+
+    let reply = rev1
+        .run("LIST (SUBSCRIBED) \"\" *o RETURN (STATUS (MESSAGES))")
+        .await;
+    assert_eq!(
+        reply,
+        "* LIST (\\HasNoChildren \\Subscribed) \"/\" \"A&APE-o\"\r\n\
+         * STATUS \"A&APE-o\" (MESSAGES 0)\r\n\
+         t6 OK LIST completed\r\n"
+    );
+    let reply = rev2
+        .run("LIST (SUBSCRIBED) \"\" (*o) RETURN (STATUS (MESSAGES))")
+        .await;
+    assert_eq!(
+        reply,
+        "* LIST (\\HasNoChildren \\Subscribed) \"/\" \"Año\"\r\n\
+         * STATUS \"Año\" (MESSAGES 0)\r\n\
+         t9 OK LIST completed\r\n"
+    );
+
+    let reply = rev2.run("SELECT \"Año\"").await;
+    assert!(
+        reply.contains("* LIST (\\HasNoChildren \\Subscribed) \"/\" \"Año\"\r\n"),
+        "{reply}"
+    );
+    let reply = rev2.run("EXAMINE \"A&APE-o\"").await;
+    assert!(
+        reply.contains("* LIST (\\HasNoChildren) \"/\" \"A&APE-o\"\r\n"),
+        "{reply}"
+    );
+}
+
+/// The session reads names in the new mode from the command after `ENABLE
+/// IMAP4rev2`, also when the client sent it before the ENABLE's answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_pipelined_after_enable_reads_utf8_names() {
+    let server = start_rev2().await;
+    let mut client = Client::login(server.addr).await;
+    client
+        .io
+        .get_mut()
+        .write_all(
+            b"a CREATE A&APE-o\r\nb ENABLE IMAP4rev2\r\nc CREATE A&APE-o\r\nd LIST \"\" *o\r\n",
+        )
+        .await
+        .unwrap();
+    let reply = client.expect("d OK", Duration::from_secs(5)).await;
+    assert!(
+        reply.ends_with(
+            "* LIST (\\HasNoChildren) \"/\" \"Año\"\r\n\
+             * LIST (\\HasNoChildren) \"/\" \"A&APE-o\"\r\n\
+             d OK LIST completed\r\n"
+        ),
+        "{reply}"
+    );
+}
+
+/// Random Net-Unicode names created by an IMAP4rev2 client: it lists and
+/// selects each by its UTF-8, and an IMAP4rev1 client by its modified
+/// UTF-7.
+#[tokio::test(flavor = "multi_thread")]
+async fn random_names_round_trip_between_both_modes() {
+    let server = start_rev2().await;
+    let mut rev1 = Client::login(server.addr).await;
+    let mut rev2 = Client::login_rev2(server.addr).await;
+    // ASCII that modified UTF-7 escapes or that needs quoting, Latin with
+    // its precomposed letters, CJK, Hangul, an emoji outside the BMP and a
+    // private-use character.
+    let pool: Vec<char> = "aZ &-+,~%\\\"\u{e9}\u{f1}\u{c5}\u{3a9}\u{65e5}\u{d55c}\u{1f600}\u{e000}"
+        .chars()
+        .collect();
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut below = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    // Quoted as each mode writes it.
+    let wire = |name: &str, utf8: bool| {
+        let mut out = Vec::new();
+        encode::mailbox(&mut out, name, utf8);
+        String::from_utf8(out).unwrap()
+    };
+    for round in 0..40 {
+        let tail: String = (0..1 + below(6)).map(|_| pool[below(pool.len())]).collect();
+        // `%` is a wildcard; the round number keeps names apart.
+        let name = format!("r{round}{tail}");
+        let (wire2, wire1) = (wire(&name, true), wire(&name, false));
+        let reply = rev2.run(&format!("CREATE {wire2}")).await;
+        assert!(reply.contains("OK CREATE"), "{name:?}: {reply}");
+        assert!(
+            mailbox_names(&server).await.contains(&name),
+            "{name:?} stored as sent"
+        );
+        for (client, wire) in [(&mut rev2, &wire2), (&mut rev1, &wire1)] {
+            let listed = client.run(&format!("LIST \"\" {wire}")).await;
+            let line = format!("* LIST (\\HasNoChildren) \"/\" {wire}\r\n");
+            assert!(listed.starts_with(&line), "{name:?}: {listed}");
+            let reply = client.run(&format!("STATUS {wire} (MESSAGES)")).await;
+            assert!(
+                reply.starts_with(&format!("* STATUS {wire} (MESSAGES 0)\r\n")),
+                "{name:?}: {reply}"
+            );
+        }
+        let reply = rev2.run(&format!("SELECT {wire2}")).await;
+        assert!(
+            reply.contains(&format!("* LIST (\\HasNoChildren) \"/\" {wire2}\r\n")),
+            "{name:?}: {reply}"
+        );
+        assert!(reply.contains(" OK [READ-WRITE] "), "{name:?}: {reply}");
+        let reply = rev1.run(&format!("SELECT {wire1}")).await;
+        assert!(reply.contains(" OK [READ-WRITE] "), "{name:?}: {reply}");
+    }
+}
+
+/// The SELECT of an IMAP4rev1 client, whole: unchanged by IMAP4rev2,
+/// whether the server announces it or not.
+#[tokio::test(flavor = "multi_thread")]
+async fn imap4rev1_select_keeps_recent_and_unseen() {
+    for rev2_announced in [false, true] {
+        let server = start_with(true, |config| config.imap4rev2 = rev2_announced).await;
+        deliver(&server, 2).await;
+        let mut client = Client::login(server.addr).await;
+        client.run("STORE 1 +FLAGS (\\Seen)").await;
+        let validity = uidvalidity(&server, "INBOX").await;
+        let reply = client.run("SELECT INBOX").await;
+        let highest = number_after(&reply, "[HIGHESTMODSEQ ");
+        assert_eq!(
+            reply,
+            format!(
+                "* FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft)\r\n\
+                 * OK [PERMANENTFLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft \\*)] stored\r\n\
+                 * 2 EXISTS\r\n\
+                 * 2 RECENT\r\n\
+                 * OK [UNSEEN 1] first unseen\r\n\
+                 * OK [UIDVALIDITY {validity}] stable\r\n\
+                 * OK [UIDNEXT 3] next\r\n\
+                 * OK [HIGHESTMODSEQ {highest}] highest\r\n\
+                 t3 OK [READ-WRITE] SELECT completed\r\n"
+            )
+        );
+        let reply = client.run("FETCH 1:2 FLAGS").await;
+        assert_eq!(
+            reply,
+            "* 1 FETCH (FLAGS (\\Recent))\r\n\
+             * 2 FETCH (FLAGS (\\Recent))\r\n\
+             t4 OK FETCH completed\r\n"
+        );
+        deliver(&server, 1).await;
+        let reply = client.run("NOOP").await;
+        assert_eq!(
+            reply,
+            "* 3 EXISTS\r\n* 3 RECENT\r\nt5 OK done completed\r\n"
+        );
+    }
+}
+
+/// RFC 9051 6.3.2 and Appendix E (10 to 12): an IMAP4rev2 SELECT or
+/// EXAMINE sends the mailbox's LIST, and no RECENT or `[UNSEEN]`; nor does
+/// anything later carry RECENT or `\Recent`.
+#[tokio::test(flavor = "multi_thread")]
+async fn imap4rev2_select_lists_the_mailbox_without_recent_or_unseen() {
+    let server = start_rev2().await;
+    deliver(&server, 2).await;
+    let mut client = Client::login_rev2(server.addr).await;
+    client.run("CREATE INBOX/sub").await;
+    let validity = uidvalidity(&server, "INBOX").await;
+    let reply = client.run("SELECT INBOX").await;
+    let highest = number_after(&reply, "[HIGHESTMODSEQ ");
+    assert_eq!(
+        reply,
+        format!(
+            "* FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft)\r\n\
+             * OK [PERMANENTFLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft \\*)] stored\r\n\
+             * 2 EXISTS\r\n\
+             * LIST (\\HasChildren \\Subscribed) \"/\" \"INBOX\"\r\n\
+             * OK [UIDVALIDITY {validity}] stable\r\n\
+             * OK [UIDNEXT 3] next\r\n\
+             * OK [HIGHESTMODSEQ {highest}] highest\r\n\
+             t4 OK [READ-WRITE] SELECT completed\r\n"
+        )
+    );
+    let reply = client.run("FETCH 1:2 FLAGS").await;
+    assert_eq!(
+        reply,
+        "* 1 FETCH (FLAGS ())\r\n* 2 FETCH (FLAGS ())\r\nt5 OK FETCH completed\r\n"
+    );
+    deliver(&server, 1).await;
+    let reply = client.run("NOOP").await;
+    assert_eq!(reply, "* 3 EXISTS\r\nt6 OK done completed\r\n");
+    let reply = client.run("SEARCH RECENT").await;
+    assert_eq!(reply, "* SEARCH\r\nt7 OK SEARCH completed\r\n");
+    // A mailbox with a parent: its full name.
+    let reply = client.run("EXAMINE INBOX/sub").await;
+    assert!(
+        reply.contains("* LIST (\\HasNoChildren) \"/\" \"INBOX/sub\"\r\n"),
+        "{reply}"
+    );
+
+    // EXAMINE of a special-use mailbox; the old one is closed first.
+    let validity = uidvalidity(&server, "Sent").await;
+    let reply = client.run("EXAMINE Sent").await;
+    let highest = number_after(&reply, "[HIGHESTMODSEQ ");
+    let subscribed = if server
+        .mail
+        .mailbox(server.account.id, "Sent")
+        .await
+        .unwrap()
+        .unwrap()
+        .subscribed
+    {
+        " \\Subscribed"
+    } else {
+        ""
+    };
+    assert_eq!(
+        reply,
+        format!(
+            "* OK [CLOSED] previous mailbox closed\r\n\
+             * FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft)\r\n\
+             * OK [PERMANENTFLAGS ()] read-only\r\n\
+             * 0 EXISTS\r\n\
+             * LIST (\\HasNoChildren \\Sent{subscribed}) \"/\" \"Sent\"\r\n\
+             * OK [UIDVALIDITY {validity}] stable\r\n\
+             * OK [UIDNEXT 1] next\r\n\
+             * OK [HIGHESTMODSEQ {highest}] highest\r\n\
+             t9 OK [READ-ONLY] SELECT completed\r\n"
+        )
+    );
+}
+
+/// IMAP4rev2 sessions claim no `\Recent` (RFC 9051 Appendix E 12): mail
+/// they see first stays recent for the next IMAP4rev1 session, and a
+/// session that enables IMAP4rev2 while it has a mailbox selected stops
+/// showing what it had as recent.
+#[tokio::test(flavor = "multi_thread")]
+async fn imap4rev2_sessions_leave_recent_to_imap4rev1_sessions() {
+    let server = start_rev2().await;
+    deliver(&server, 2).await;
+    let mut rev2 = Client::login_rev2(server.addr).await;
+    let reply = rev2.run("SELECT INBOX").await;
+    assert!(!reply.contains("RECENT"), "{reply}");
+
+    let mut first = Client::login(server.addr).await;
+    let reply = first.run("SELECT INBOX").await;
+    assert!(reply.contains("* 2 EXISTS\r\n* 2 RECENT\r\n"), "{reply}");
+
+    deliver(&server, 1).await;
+    assert_eq!(
+        rev2.run("NOOP").await,
+        "* 3 EXISTS\r\nt4 OK done completed\r\n"
+    );
+    assert_eq!(
+        first.run("NOOP").await,
+        "* 3 EXISTS\r\n* 3 RECENT\r\nt3 OK done completed\r\n"
+    );
+
+    deliver(&server, 1).await;
+    let mut second = Client::login(server.addr).await;
+    let reply = second.run("SELECT INBOX").await;
+    assert!(reply.contains("* 4 EXISTS\r\n* 1 RECENT\r\n"), "{reply}");
+    assert_eq!(
+        first.run("NOOP").await,
+        "* 4 EXISTS\r\n* 3 RECENT\r\nt4 OK done completed\r\n"
+    );
+
+    // `first` turns IMAP4rev2 on: its three recent messages are no longer
+    // shown as such, and it claims nothing more.
+    let reply = first.run("ENABLE IMAP4rev2").await;
+    assert!(reply.starts_with("* ENABLED IMAP4rev2\r\n"), "{reply}");
+    let reply = first.run("FETCH 1:4 FLAGS").await;
+    assert!(!reply.contains("Recent"), "{reply}");
+    assert_eq!(
+        first.run("SEARCH RECENT").await,
+        "* SEARCH\r\nt7 OK SEARCH completed\r\n"
+    );
+    deliver(&server, 1).await;
+    assert_eq!(
+        first.run("NOOP").await,
+        "* 5 EXISTS\r\nt8 OK done completed\r\n"
+    );
+    assert_eq!(
+        second.run("NOOP").await,
+        "* 5 EXISTS\r\n* 2 RECENT\r\nt3 OK done completed\r\n"
+    );
+    let reply = rev2.run("STATUS INBOX (RECENT)").await;
+    assert!(reply.contains("(RECENT 0)"), "{reply}");
+}
+
+/// A seeded random mix of IMAP4rev1 and IMAP4rev2 sessions selecting,
+/// examining, polling and enabling IMAP4rev2, while mail arrives. A model
+/// of the mailbox's recent mark says what each session must be shown: an
+/// IMAP4rev1 session that reads the mailbox read-write claims what is past
+/// the mark, one that examines it only looks, and an IMAP4rev2 session
+/// neither claims nor shows anything. Each session's RECENT counts,
+/// `\Recent` flags and `[UNSEEN]` codes, and STATUS RECENT from a session
+/// with nothing selected, must match the model at every step.
+#[tokio::test(flavor = "multi_thread")]
+async fn random_imap4rev1_and_imap4rev2_sessions_agree_on_recent() {
+    struct Session {
+        client: Client,
+        rev2: bool,
+        /// `Some(read_only)` once a mailbox is selected.
+        selected: Option<bool>,
+        /// Messages in the session's view: UIDs 1 to `view`.
+        view: u32,
+        recent: BTreeSet<u32>,
+    }
+    /// What a session that reads the mailbox again, with `count`
+    /// messages, must say: the model updated, and the untagged lines.
+    fn catch_up(s: &mut Session, count: u32, mark: &mut u32) -> String {
+        let mut expected = String::new();
+        if count > s.view {
+            if !s.rev2 {
+                s.recent.extend((*mark).max(s.view + 1)..=count);
+                if s.selected == Some(false) {
+                    *mark = count + 1;
+                }
+            }
+            s.view = count;
+            expected.push_str(&format!("* {count} EXISTS\r\n"));
+            if !s.rev2 {
+                expected.push_str(&format!("* {} RECENT\r\n", s.recent.len()));
+            }
+        }
+        expected
+    }
+    let untagged = |reply: &str| reply[..reply.rfind("\r\nt").map_or(0, |at| at + 2)].to_owned();
+    // Steps where an IMAP4rev2 session read mail that no session had
+    // claimed, and where an IMAP4rev1 session claimed some.
+    let (mut rev2_read_unclaimed, mut rev1_claimed, mut enabled) = (0, 0, 0);
+    for seed in [1u64, 2, 3] {
+        let server = start_rev2().await;
+        let mut sessions = Vec::new();
+        for rev2 in [false, false, true, true] {
+            let client = if rev2 {
+                Client::login_rev2(server.addr).await
+            } else {
+                Client::login(server.addr).await
+            };
+            sessions.push(Session {
+                client,
+                rev2,
+                selected: None,
+                view: 0,
+                recent: BTreeSet::new(),
+            });
+        }
+        let mut observer = Client::login(server.addr).await;
+        // Messages delivered (UIDs 1 to `count`; none is expunged) and the
+        // lowest UID no IMAP4rev1 session has claimed.
+        let (mut count, mut mark) = (0u32, 1u32);
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut below = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        for step in 0..60 {
+            let at = format!("seed {seed} step {step}");
+            let i = below(sessions.len() as u64) as usize;
+            let s = &mut sessions[i];
+            let claimable = mark <= count;
+            match below(7) {
+                0 | 1 => {
+                    deliver(&server, 1).await;
+                    count += 1;
+                }
+                2 | 3 => {
+                    let read_only = below(3) == 0;
+                    let command = if read_only { "EXAMINE" } else { "SELECT" };
+                    let reply = s.client.run(&format!("{command} INBOX")).await;
+                    s.selected = Some(read_only);
+                    s.view = count;
+                    s.recent = if s.rev2 {
+                        BTreeSet::new()
+                    } else {
+                        (mark..=count).collect()
+                    };
+                    if s.rev2 && claimable {
+                        rev2_read_unclaimed += 1;
+                    }
+                    if !s.rev2 && !read_only && claimable {
+                        mark = count + 1;
+                        rev1_claimed += 1;
+                    }
+                    assert!(
+                        reply.contains(&format!("* {count} EXISTS\r\n")),
+                        "{at}: {reply}"
+                    );
+                    if s.rev2 {
+                        assert!(!reply.contains("RECENT"), "{at}: {reply}");
+                        assert!(!reply.contains("UNSEEN"), "{at}: {reply}");
+                        assert!(
+                            reply.contains(
+                                "* LIST (\\HasNoChildren \\Subscribed) \"/\" \"INBOX\"\r\n"
+                            ),
+                            "{at}: {reply}"
+                        );
+                    } else {
+                        let recent = format!("* {} RECENT\r\n", s.recent.len());
+                        assert!(reply.contains(&recent), "{at}: {reply}");
+                        // Nothing is ever marked seen.
+                        assert_eq!(reply.contains("[UNSEEN 1]"), count > 0, "{at}: {reply}");
+                        assert!(!reply.contains("* LIST"), "{at}: {reply}");
+                    }
+                }
+                4 if s.selected.is_some() => {
+                    if s.rev2 && claimable && count > s.view {
+                        rev2_read_unclaimed += 1;
+                    }
+                    if !s.rev2 && s.selected == Some(false) && claimable && count > s.view {
+                        rev1_claimed += 1;
+                    }
+                    let reply = s.client.run("NOOP").await;
+                    let expected = catch_up(s, count, &mut mark);
+                    assert_eq!(untagged(&reply), expected, "{at}: {reply}");
+                }
+                5 if !s.rev2 => {
+                    let reply = s.client.run("ENABLE IMAP4rev2").await;
+                    assert!(
+                        reply.starts_with("* ENABLED IMAP4rev2\r\n"),
+                        "{at}: {reply}"
+                    );
+                    s.rev2 = true;
+                    s.recent.clear();
+                    enabled += 1;
+                }
+                _ => {
+                    let reply = observer.run("STATUS INBOX (RECENT)").await;
+                    let recent = (count + 1).saturating_sub(mark);
+                    assert!(
+                        reply.contains(&format!("(RECENT {recent})")),
+                        "{at}: {reply}"
+                    );
+                }
+            }
+            // What every session with messages in view shows as `\Recent`.
+            // FETCH ends by reading the mailbox again, as NOOP does.
+            for (j, s) in sessions.iter_mut().enumerate() {
+                if s.view == 0 {
+                    continue;
+                }
+                let view = s.view;
+                let reply = s.client.run(&format!("FETCH 1:{view} FLAGS")).await;
+                let mut expected = String::new();
+                for seq in 1..=view {
+                    let flags = if s.recent.contains(&seq) {
+                        "\\Recent"
+                    } else {
+                        ""
+                    };
+                    expected.push_str(&format!("* {seq} FETCH (FLAGS ({flags}))\r\n"));
+                }
+                expected.push_str(&catch_up(s, count, &mut mark));
+                assert_eq!(untagged(&reply), expected, "{at}, session {j}: {reply}");
+            }
+        }
+    }
+    assert!(
+        rev2_read_unclaimed >= 3 && rev1_claimed >= 3 && enabled >= 1,
+        "{rev2_read_unclaimed} {rev1_claimed} {enabled}"
+    );
 }

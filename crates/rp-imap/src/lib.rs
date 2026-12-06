@@ -789,6 +789,9 @@ impl Session {
         // A new decoder discards anything sent before the handshake, which
         // is what stops STARTTLS command injection.
         self.decoder = Decoder::new(self.config.max_message_size);
+        if self.rev2 {
+            self.decoder.utf8_names();
+        }
         let stream = self.stream.take().context("connection is gone")?;
         self.stream = Some(stream.upgrade(&acceptor).await?);
         Ok(Flow::Continue)
@@ -981,10 +984,18 @@ impl Session {
             .recent_among(account.id, mailbox.id, read_only, &rows, 0)
             .await;
         self.line(&format!("* {} EXISTS", rows.len())).await?;
-        self.line(&format!("* {} RECENT", recent.len())).await?;
-        if let Some(first) = rows.iter().position(|r| r.sys_flags & flags::SEEN == 0) {
-            self.line(&format!("* OK [UNSEEN {}] first unseen", first + 1))
-                .await?;
+        if self.rev2 {
+            // RFC 9051 6.3.2: a LIST response with the mailbox's name and
+            // accurate attributes, which IMAP4rev2 asks for in place of
+            // RECENT and the UNSEEN code it dropped.
+            let line = self.select_list_line(account.id, &mailbox).await?;
+            self.send(&line).await?;
+        } else {
+            self.line(&format!("* {} RECENT", recent.len())).await?;
+            if let Some(first) = rows.iter().position(|r| r.sys_flags & flags::SEEN == 0) {
+                self.line(&format!("* OK [UNSEEN {}] first unseen", first + 1))
+                    .await?;
+            }
         }
         self.line(&format!(
             "* OK [UIDVALIDITY {}] stable",
@@ -1067,7 +1078,14 @@ impl Session {
         rows: &[MessageRow],
         known: u32,
     ) -> BTreeSet<u32> {
-        let Some(largest) = rows.last().map(|row| row.uid).filter(|&uid| uid > known) else {
+        // IMAP4rev2 has no `\Recent` (RFC 9051 Appendix E): a session that
+        // enabled it neither claims nor shows any, so the messages stay
+        // recent for the next IMAP4rev1 session.
+        let Some(largest) = rows
+            .last()
+            .map(|row| row.uid)
+            .filter(|&uid| uid > known && !self.rev2)
+        else {
             return BTreeSet::new();
         };
         let from = if read_only {
@@ -1184,8 +1202,9 @@ impl Session {
         if total != known {
             lines.push(format!("* {total} EXISTS"));
         }
-        // With every EXISTS, and when an expunge took recent messages away.
-        if total != known || recent != was_recent {
+        // With every EXISTS, and when an expunge took recent messages away;
+        // never to an IMAP4rev2 client, which has no RECENT response.
+        if (total != known || recent != was_recent) && !self.rev2 {
             lines.push(format!("* {recent} RECENT"));
         }
         if let Some(checkpoint) = held_back {
@@ -1321,8 +1340,14 @@ impl Session {
         };
         // Under the name it was looked up by: a RENAME in another session
         // between the two reads must not change the answer's name.
-        self.send(&status_line(&mailbox.name, &current, &counts, &items))
-            .await?;
+        self.send(&status_line(
+            &mailbox.name,
+            &current,
+            &counts,
+            &items,
+            self.rev2,
+        ))
+        .await?;
         self.ok(&tag, "STATUS").await
     }
 
@@ -1597,6 +1622,7 @@ pub(crate) fn status_line(
     mailbox: &Mailbox,
     counts: &MailboxCounts,
     items: &[StatusItem],
+    utf8: bool,
 ) -> Vec<u8> {
     let values: Vec<String> = items
         .iter()
@@ -1615,7 +1641,7 @@ pub(crate) fn status_line(
         })
         .collect();
     let mut out = b"* STATUS ".to_vec();
-    encode::mailbox(&mut out, name);
+    encode::mailbox(&mut out, name, utf8);
     out.extend_from_slice(format!(" ({})\r\n", values.join(" ")).as_bytes());
     out
 }
