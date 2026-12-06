@@ -155,6 +155,52 @@ FROM`, `TO`, `CC` and `BCC` match group names too. The groups are kept in
 the message's cached metadata beside the flat address lists, so a message
 stored before this shows its members without their groups.
 
+`FETCH` answers `BINARY[part]`, `BINARY.PEEK[part]` and `BINARY.SIZE[part]`
+(RFC 9051 6.4.5 and 7.5.2, which take them from RFC 3516) in every
+session. Neither `BINARY` nor `IMAP4rev2` is announced yet, so clients have
+no reason to ask for them.
+
+- The part's body is sent with its Content-Transfer-Encoding removed:
+  `7bit`, `8bit` and `binary` (or no field) leave it as it is; `base64`
+  and `quoted-printable` are decoded, malformed data the way RFC 2045 6.7
+  and 6.8 ask of a robust decoder. Any other mechanism, an empty field
+  included, fails the command with `NO [UNKNOWN-CTE]`, for `BINARY.SIZE`
+  too (7.5.2, MUST). `BODY` still sends such a part as it is stored.
+- A `text/*` part is sent with CRLF line breaks: a bare LF or CR becomes
+  CRLF (7.5.2: "servers MUST ensure that textual line-oriented sections
+  are always transmitted using the IMAP CRLF line termination syntax").
+  Nothing else is converted, the charset included.
+- The data is a literal, or a literal8 (`~{n}`) when it holds NUL, the one
+  octet a literal cannot carry (4.3.1); a bare CR or LF is fine in a
+  literal. The choice is made on the octets sent, after `<partial>`.
+- `<start.length>` counts decoded octets, and the reply echoes the start,
+  as for `BODY`: `BINARY[2]<0>`. RFC 9051's text (7.5.2) has that number
+  and its ABNF does not; Dovecot sends it and imaptest expects it.
+- `BINARY.SIZE` is the length of the data `BINARY` would send, computed by
+  the same decoding, so the two always agree (7.5.2, MUST).
+- Only leaf parts can be asked for (6.4.5): a multipart, a
+  `message/rfc822` or `message/global` part, and the empty section, which
+  is the whole message with its header (6.4.5.1), get `NO`. A part that
+  does not exist is empty, as `BODY` sends it.
+- A message that cannot be answered gets no FETCH response and is not
+  marked `\Seen`; the others are answered, and the command ends with `NO`,
+  `[UNKNOWN-CTE]` if any message had that reason. `BINARY` without `.PEEK`
+  sets `\Seen` as `BODY` does, except in a mailbox opened with `EXAMINE`.
+- `APPEND` with a `~{n}` literal is RFC 3516's extension, which IMAP4rev2
+  leaves out (RFC 9051 Appendix B); without the `BINARY` capability it
+  gets `BAD`.
+
+Every FETCH item the parser reads is answered. One it could not map would
+make the command `BAD` rather than be left out of the reply.
+
+Dovecot reads RFC 3516 without RFC 9051's leaf rule and leaves decoded
+text as it is, and imaptest's `fetch-binary-*` scripts expect that:
+`BINARY[]` and a `message/rfc822` part are sent as stored, and a text part
+keeps its bare CR and LF. Those scripts need the `BINARY` capability, so
+they are skipped here; run anyway, they fail on exactly these points (14
+commands of `fetch-binary-mime` and `fetch-binary-mime-base64`), and
+`fetch-binary-mime-qp` passes.
+
 ## 6. JMAP changes
 
 `Email/changes` and `Mailbox/changes` (RFC 8620 5.2) read the same change
@@ -185,6 +231,12 @@ query again.
   EXPUNGEs, `\Recent` across sessions, `RENAME INBOX`.
 - `interop/e2e.py`: the same flows through Python's `imaplib` against the
   binary.
+- `BINARY`: each transfer encoding with NUL, bare line breaks and
+  malformed data, unknown mechanisms, leaf parts, and `BINARY.SIZE`
+  against the octets `BINARY` writes on random data (`crates/rp-mime`,
+  `crates/rp-imap` `fetch.rs`); partial windows, literal8, `\Seen`,
+  `EXAMINE`, the refusals and APPEND with a literal8 through a session
+  (`crates/rp-imap` tests).
 - `crates/rp-jmap` tests: `Email/changes` and `Mailbox/changes`, paging
   with `maxChanges`, and states that cannot be answered.
 - `interop/sync.py`, the M2 exit test: a seeded random mix of SMTP

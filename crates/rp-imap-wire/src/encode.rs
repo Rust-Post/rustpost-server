@@ -39,6 +39,26 @@ pub fn literal(out: &mut Vec<u8>, value: &[u8]) {
     out.extend_from_slice(value);
 }
 
+/// A literal8 (RFC 9051 section 4.3.1): the one form that may carry NUL,
+/// allowed only in the data of a BINARY FETCH item.
+pub fn literal8(out: &mut Vec<u8>, value: &[u8]) {
+    out.extend_from_slice(format!("~{{{}}}\r\n", value.len()).as_bytes());
+    out.extend_from_slice(value);
+}
+
+/// The data of a BINARY FETCH item: a literal8 only when it holds NUL,
+/// which a literal cannot carry (its octets are `CHAR8`, %x01-ff), and a
+/// literal otherwise, bare CR and LF included. RFC 9051 section 7.5.2 asks
+/// for the literal when it will do, so the form alone tells a client
+/// whether to expect NUL.
+pub fn binary(out: &mut Vec<u8>, value: &[u8]) {
+    if value.contains(&0) {
+        literal8(out, value);
+    } else {
+        literal(out, value);
+    }
+}
+
 pub fn nstring(out: &mut Vec<u8>, value: Option<&str>) {
     match value {
         Some(value) => string(out, value),
@@ -277,14 +297,17 @@ pub fn internal_date(timestamp: i64) -> String {
     )
 }
 
-/// Renders a section as the client should see it echoed back.
-pub fn section_name(section: &Section) -> String {
-    let mut name = section
-        .path
-        .iter()
+/// A part number such as `1.2`, as FETCH responses echo it.
+pub fn part_number(path: &[u32]) -> String {
+    path.iter()
         .map(u32::to_string)
         .collect::<Vec<_>>()
-        .join(".");
+        .join(".")
+}
+
+/// Renders a section as the client should see it echoed back.
+pub fn section_name(section: &Section) -> String {
+    let mut name = part_number(&section.path);
     let suffix = match &section.kind {
         SectionKind::Full => String::new(),
         SectionKind::Header => "HEADER".to_owned(),
@@ -322,6 +345,21 @@ mod tests {
         let mut out = Vec::new();
         string(&mut out, "línea\r\n");
         assert_eq!(text(out), "{8}\r\nlínea\r\n");
+    }
+
+    #[test]
+    fn binary_data_takes_a_literal8_only_for_nul() {
+        let encoded = |value: &[u8]| {
+            let mut out = Vec::new();
+            binary(&mut out, value);
+            out
+        };
+        assert_eq!(encoded(b"a\x00b"), b"~{3}\r\na\x00b");
+        // A literal carries any octet but NUL: 8-bit, bare CR and LF.
+        assert_eq!(encoded(b"a\rb\n\xff"), b"{5}\r\na\rb\n\xff");
+        assert_eq!(encoded(b""), b"{0}\r\n");
+        assert_eq!(part_number(&[2, 10, 1]), "2.10.1");
+        assert_eq!(part_number(&[]), "");
     }
 
     #[test]

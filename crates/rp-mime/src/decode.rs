@@ -59,6 +59,53 @@ pub fn decoded_size(raw: &[u8], node: &BodyNode) -> usize {
     encoding(node).decoded_len(body(raw, node))
 }
 
+/// The part's body with its Content-Transfer-Encoding removed, or `None`
+/// when the part names a mechanism other than the five of RFC 2045 section
+/// 6.1 (`7bit`, `8bit`, `binary`, `quoted-printable`, `base64`; no field
+/// means `7bit`). Unlike [`part_bytes`], which reads an unknown encoding as
+/// none for people who want to see something, this is for IMAP's BINARY,
+/// which must refuse such a part (RFC 9051 section 7.5.2) rather than send
+/// bytes that may still be encoded.
+///
+/// Malformed data under a known mechanism is decoded the way RFC 2045 asks
+/// of a robust decoder: characters outside the base64 alphabet are ignored
+/// (section 6.8), and a quoted-printable `=` that starts no valid escape is
+/// kept with the character after it (section 6.7). The mechanism is
+/// matched without case and without comments, which the field may carry
+/// (RFC 2045 sections 5.1 and 6.1); an empty field names no mechanism and
+/// is refused too.
+pub fn transfer_decoded(raw: &[u8], node: &BodyNode) -> Option<Vec<u8>> {
+    let encoding = match node.encoding.as_deref().map(uncommented) {
+        None => Encoding::None,
+        Some(mechanism) => match mechanism.to_ascii_lowercase().as_str() {
+            "7bit" | "8bit" | "binary" => Encoding::None,
+            "base64" => Encoding::Base64,
+            "quoted-printable" => Encoding::QuotedPrintable,
+            _ => return None,
+        },
+    };
+    Some(encoding.decode(body(raw, node)).into_owned())
+}
+
+/// A structured field's value without its comments (RFC 5322 section
+/// 3.2.2: nested parentheses, with `\` quoting the next character), trimmed.
+fn uncommented(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let (mut depth, mut quoted) = (0_usize, false);
+    for c in value.chars() {
+        match (depth, c) {
+            (0, '(') => depth = 1,
+            (0, c) => out.push(c),
+            _ if quoted => quoted = false,
+            (_, '\\') => quoted = true,
+            (_, '(') => depth += 1,
+            (_, ')') => depth -= 1,
+            _ => {}
+        }
+    }
+    out.trim().to_owned()
+}
+
 /// The part's body as UTF-8 text. An unknown charset is read as UTF-8,
 /// which is right far more often than any other guess.
 pub fn part_text(raw: &[u8], node: &BodyNode) -> DecodedText {
@@ -186,6 +233,90 @@ mod tests {
         assert_eq!(part_bytes(raw, &meta.body), b"%PDF-1.4\n");
         assert_eq!(decoded_size(raw, &meta.body), 9);
         assert_eq!(part_name(&meta.body), Some("a.pdf"));
+    }
+
+    /// `body` transfer-decoded as a one-part message whose header is
+    /// `fields` (CRLF-terminated lines, or nothing).
+    fn transfer(fields: &str, body: &[u8]) -> Option<Vec<u8>> {
+        let mut raw = format!("{fields}\r\n").into_bytes();
+        raw.extend_from_slice(body);
+        transfer_decoded(&raw, &parse(&raw).body)
+    }
+
+    fn cte(mechanism: &str, body: &[u8]) -> Option<Vec<u8>> {
+        transfer(&format!("Content-Transfer-Encoding: {mechanism}\r\n"), body)
+    }
+
+    #[test]
+    fn transfer_decoding_removes_the_five_mechanisms() {
+        let binary = b"\x00\x01\x02\x03\x7f\x80\xff";
+        // No field is 7bit; 7bit, 8bit and binary are the identity, NUL and
+        // bare line ends included.
+        assert_eq!(transfer("", b"uno\r\ndos").unwrap(), b"uno\r\ndos");
+        assert_eq!(cte("7bit", b"uno\ndos").unwrap(), b"uno\ndos");
+        assert_eq!(cte("8bit", b"caf\xc3\xa9").unwrap(), b"caf\xc3\xa9");
+        assert_eq!(cte("binary", binary).unwrap(), binary);
+        assert_eq!(cte("base64", b"AAECA3+A/w==").unwrap(), binary);
+        // Base64 lines are joined; quoted-printable soft breaks too, and
+        // escapes become bytes, NUL among them.
+        assert_eq!(cte("base64", b"aG9s\r\nYQ==").unwrap(), b"hola");
+        assert_eq!(
+            cte("quoted-printable", b"Caf=C3=A9 con le=\r\nche=00.").unwrap(),
+            "Café con leche\0.".as_bytes()
+        );
+    }
+
+    #[test]
+    fn transfer_mechanisms_ignore_case_and_comments() {
+        for mechanism in [
+            "BASE64",
+            "bAsE64",
+            "base64 (as sent)",
+            "(why) base64",
+            "(a (nested \\) one)) base64 (end",
+        ] {
+            assert_eq!(
+                cte(mechanism, b"aG9sYQ==").as_deref(),
+                Some(&b"hola"[..]),
+                "{mechanism}"
+            );
+        }
+        let folded = transfer(
+            "Content-Transfer-Encoding:\r\n Quoted-Printable\r\n",
+            b"a=3Db",
+        );
+        assert_eq!(folded.as_deref(), Some(&b"a=b"[..]));
+    }
+
+    #[test]
+    fn transfer_decoding_refuses_mechanisms_it_does_not_know() {
+        // RFC 2045 6.4: an unknown mechanism cannot be undone; the bytes
+        // would still be encoded. An empty field names no mechanism, and a
+        // quoted one is not a token.
+        for mechanism in ["x-uuencode", "uuencode", "gzip", "", "  ", "\"base64\""] {
+            assert_eq!(cte(mechanism, b"begin 644 a\r\n"), None, "{mechanism:?}");
+        }
+        // The lenient reader keeps such a body as it is.
+        let raw = b"Content-Transfer-Encoding: x-uuencode\r\n\r\nbegin";
+        assert_eq!(part_bytes(raw, &parse(raw).body), b"begin");
+    }
+
+    #[test]
+    fn malformed_transfer_encodings_decode_as_rfc2045_asks() {
+        // 6.8: characters outside the base64 alphabet are ignored.
+        assert_eq!(cte("base64", b"aG9s!*YQ==").unwrap(), b"hola");
+        assert_eq!(cte("base64", b"aG9sYQ").unwrap(), b"hola");
+        // 6.7, the note on illegal substrings, cases (2) and (3): an `=`
+        // that starts no escape is kept with what follows it.
+        assert_eq!(cte("quoted-printable", b"a=ZZb=4").unwrap(), b"a=ZZb=4");
+        // 6.7, rule (3): white space that ends a line was added in transit
+        // and is deleted.
+        assert_eq!(
+            cte("quoted-printable", b"hola  \r\nmundo").unwrap(),
+            b"hola\r\nmundo"
+        );
+        // Nothing but garbage still decodes, to nothing.
+        assert_eq!(cte("base64", b"!!!!").unwrap(), b"");
     }
 
     #[test]

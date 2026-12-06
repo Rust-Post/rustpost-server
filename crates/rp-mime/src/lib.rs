@@ -18,7 +18,7 @@ pub use build::{
 };
 pub use decode::{
     DecodedText, charset, date_rfc3339, decoded_size, html_to_text, message_ids, part_bytes,
-    part_name, part_text, preview, references, timestamp_rfc3339,
+    part_name, part_text, preview, references, timestamp_rfc3339, transfer_decoded,
 };
 pub use protection::{Protection, protection};
 pub use search::{body_text, date_day, header_text};

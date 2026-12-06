@@ -285,6 +285,285 @@ async fn fetch_parts_and_partial() {
     assert!(reply.contains("{0}\r\n"), "{reply}");
 }
 
+/// A message for BINARY (RFC 9051 6.4.5): text in quoted-printable, octets
+/// with NUL in base64, text with LF line breaks in base64, then an attached
+/// message and a nested multipart, which are not leaf parts.
+const BINARY_MESSAGE: &[u8] = b"From: Eva <eva@example.net>\r\n\
+    To: ana@example.org\r\n\
+    Subject: Adjuntos\r\n\
+    Content-Type: multipart/mixed; boundary=b\r\n\
+    \r\n\
+    --b\r\n\
+    Content-Type: text/plain; charset=utf-8\r\n\
+    Content-Transfer-Encoding: quoted-printable\r\n\
+    \r\n\
+    Caf=C3=A9 con le=\r\n\
+    che\r\n\
+    --b\r\n\
+    Content-Type: application/octet-stream\r\n\
+    Content-Transfer-Encoding: base64\r\n\
+    \r\n\
+    AAECA3+A/w==\r\n\
+    --b\r\n\
+    Content-Type: text/plain\r\n\
+    Content-Transfer-Encoding: base64\r\n\
+    \r\n\
+    dW5vCmRvcw0KdHJlcw==\r\n\
+    --b\r\n\
+    Content-Type: message/rfc822\r\n\
+    \r\n\
+    Subject: dentro\r\n\
+    \r\n\
+    hola\r\n\
+    --b\r\n\
+    Content-Type: multipart/alternative; boundary=c\r\n\
+    \r\n\
+    --c\r\n\
+    Content-Type: text/plain\r\n\
+    \r\n\
+    alt\r\n\
+    --c--\r\n\
+    --b--\r\n";
+
+/// A part in a transfer encoding the server cannot remove.
+const UUENCODED: &[u8] = b"From: Eva <eva@example.net>\r\n\
+    To: ana@example.org\r\n\
+    Subject: Viejo\r\n\
+    Content-Type: application/octet-stream\r\n\
+    Content-Transfer-Encoding: x-uuencode\r\n\
+    \r\n\
+    begin 644 a.bin\r\n\
+    end\r\n";
+
+impl Client {
+    /// Like `run`, but the reply as bytes, with each literal read by its
+    /// length, so binary data (NUL, bare CR or LF) arrives exactly.
+    async fn run_bytes(&mut self, command: &str) -> Vec<u8> {
+        let tag = format!("t{}", self.next);
+        self.next += 1;
+        self.send_line(&format!("{tag} {command}")).await;
+        let mut all = Vec::new();
+        loop {
+            let mut line = Vec::new();
+            let n = self.io.read_until(b'\n', &mut line).await.unwrap();
+            assert!(n > 0, "connection closed; so far: {}", shown(&all));
+            all.extend_from_slice(&line);
+            if line.starts_with(format!("{tag} ").as_bytes()) {
+                return all;
+            }
+            if let Some(length) = literal_length(&line) {
+                let mut data = vec![0; length];
+                self.io.read_exact(&mut data).await.unwrap();
+                all.extend_from_slice(&data);
+            }
+        }
+    }
+}
+
+/// The length of the literal, `{n}` or `~{n}`, that ends `line`, if any.
+fn literal_length(line: &[u8]) -> Option<usize> {
+    let line = line.strip_suffix(b"}\r\n")?;
+    let open = line.iter().rposition(|&b| b == b'{')?;
+    std::str::from_utf8(&line[open + 1..]).ok()?.parse().ok()
+}
+
+fn has(reply: &[u8], needle: &[u8]) -> bool {
+    reply.windows(needle.len()).any(|w| w == needle)
+}
+
+fn shown(reply: &[u8]) -> String {
+    String::from_utf8_lossy(reply).into_owned()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn binary_fetch_sends_parts_decoded() {
+    let server = start(true).await;
+    server
+        .mail
+        .deliver(&server.account, Arc::new(BINARY_MESSAGE.to_vec()))
+        .await
+        .unwrap();
+    let mut client = Client::login(server.addr).await;
+    client.run("SELECT INBOX").await;
+
+    let cases: [(&str, &[u8]); 11] = [
+        // Quoted-printable text, decoded: 8-bit but no NUL, so a literal.
+        (
+            "BINARY.PEEK[1]",
+            b"BINARY[1] {15}\r\nCaf\xc3\xa9 con leche)",
+        ),
+        // NUL needs a literal8 (RFC 9051 4.3.1); a window without one does
+        // not. Offsets count decoded octets.
+        (
+            "BINARY.PEEK[2]",
+            b"BINARY[2] ~{7}\r\n\x00\x01\x02\x03\x7f\x80\xff)",
+        ),
+        ("BINARY.PEEK[2]<1.3>", b"BINARY[2]<1> {3}\r\n\x01\x02\x03)"),
+        (
+            "BINARY.PEEK[2]<4.100>",
+            b"BINARY[2]<4> {3}\r\n\x7f\x80\xff)",
+        ),
+        ("BINARY.PEEK[2]<0.1>", b"BINARY[2]<0> ~{1}\r\n\x00)"),
+        ("BINARY.PEEK[1]<10.100>", b"BINARY[1]<10> {5}\r\nleche)"),
+        ("BINARY.PEEK[1]<15.1>", b"BINARY[1]<15> {0}\r\n)"),
+        // Text whose line breaks were LF before base64: sent with CRLF
+        // (RFC 9051 7.5.2).
+        ("BINARY.PEEK[3]", b"BINARY[3] {14}\r\nuno\r\ndos\r\ntres)"),
+        // The leaves of an attached message and of a nested multipart.
+        ("BINARY.PEEK[4.1]", b"BINARY[4.1] {4}\r\nhola)"),
+        ("BINARY.PEEK[5.1]", b"BINARY[5.1] {3}\r\nalt)"),
+        // A part that does not exist is empty, as BODY sends it.
+        ("BINARY.PEEK[9]", b"BINARY[9] {0}\r\n)"),
+    ];
+    for (item, expected) in cases {
+        let reply = client.run_bytes(&format!("FETCH 1 ({item})")).await;
+        assert!(has(&reply, expected), "{item}: {}", shown(&reply));
+        assert!(has(&reply, b" OK FETCH completed"), "{}", shown(&reply));
+    }
+
+    // BINARY.SIZE is the length of what BINARY sends (RFC 9051 7.5.2).
+    for (part, size) in [
+        ("1", 15),
+        ("2", 7),
+        ("3", 14),
+        ("4.1", 4),
+        ("5.1", 3),
+        ("9", 0),
+    ] {
+        let reply = client
+            .run_bytes(&format!(
+                "FETCH 1 (BINARY.SIZE[{part}] BINARY.PEEK[{part}])"
+            ))
+            .await;
+        let literal = format!("BINARY.SIZE[{part}] {size} BINARY[{part}] {{{size}}}\r\n");
+        let literal8 = format!("BINARY.SIZE[{part}] {size} BINARY[{part}] ~{{{size}}}\r\n");
+        assert!(
+            has(&reply, literal.as_bytes()) || has(&reply, literal8.as_bytes()),
+            "{part}: {}",
+            shown(&reply)
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn binary_fetch_sets_seen_unless_peek_or_read_only() {
+    let server = start(true).await;
+    for _ in 0..2 {
+        server
+            .mail
+            .deliver(&server.account, Arc::new(BINARY_MESSAGE.to_vec()))
+            .await
+            .unwrap();
+    }
+    let mut client = Client::login(server.addr).await;
+    client.run("SELECT INBOX").await;
+
+    // BINARY.PEEK and BINARY.SIZE leave `\Seen` alone.
+    let reply = client.run("FETCH 1 (BINARY.PEEK[1] BINARY.SIZE[2])").await;
+    assert!(reply.contains("BINARY.SIZE[2] 7"), "{reply}");
+    assert!(!reply.contains("FLAGS"), "{reply}");
+    let reply = client.run("FETCH 1 (FLAGS)").await;
+    assert!(!reply.contains("\\Seen"), "{reply}");
+
+    // BINARY sets it, and the response says so.
+    let reply = client.run("FETCH 1 (BINARY[2]<1.2>)").await;
+    assert!(reply.contains("FLAGS (\\Seen"), "{reply}");
+    let reply = client.run("STATUS INBOX (UNSEEN)").await;
+    assert!(reply.contains("UNSEEN 1"), "{reply}");
+
+    // A mailbox opened read-only changes nothing.
+    let mut reader = Client::login(server.addr).await;
+    reader.run("EXAMINE INBOX").await;
+    let reply = reader.run("FETCH 2 (BINARY[1])").await;
+    assert!(reply.contains("BINARY[1] {15}"), "{reply}");
+    assert!(!reply.contains("\\Seen"), "{reply}");
+    let reply = reader.run("FETCH 2 (FLAGS)").await;
+    assert!(!reply.contains("\\Seen"), "{reply}");
+    let reply = client.run("STATUS INBOX (UNSEEN)").await;
+    assert!(reply.contains("UNSEEN 1"), "{reply}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn binary_fetch_refuses_unknown_encodings_and_parts_that_are_not_leaves() {
+    let server = start(true).await;
+    for raw in [BINARY_MESSAGE, UUENCODED] {
+        server
+            .mail
+            .deliver(&server.account, Arc::new(raw.to_vec()))
+            .await
+            .unwrap();
+    }
+    let mut client = Client::login(server.addr).await;
+    client.run("SELECT INBOX").await;
+
+    // RFC 9051 7.5.2: an encoding the server cannot remove fails the
+    // request with UNKNOWN-CTE, for BINARY.SIZE too; nothing of the
+    // message is sent and it is not marked `\Seen`.
+    for item in ["BINARY.PEEK[1]", "BINARY.SIZE[1]", "BINARY[1]<0.4>"] {
+        let reply = client.run(&format!("FETCH 2 (FLAGS {item})")).await;
+        assert!(reply.contains(" NO [UNKNOWN-CTE] "), "{item}: {reply}");
+        assert!(!reply.contains("* 2 FETCH"), "{item}: {reply}");
+    }
+
+    // RFC 9051 6.4.5: leaf parts only. The empty section is the whole
+    // message.
+    for item in [
+        "BINARY.PEEK[4]",
+        "BINARY[5]",
+        "BINARY.SIZE[4]",
+        "BINARY.PEEK[]",
+        "BINARY.SIZE[]",
+    ] {
+        let reply = client.run(&format!("FETCH 1 (UID {item})")).await;
+        assert!(
+            reply.contains(" NO BINARY needs a body part"),
+            "{item}: {reply}"
+        );
+        assert!(!reply.contains("* 1 FETCH"), "{item}: {reply}");
+    }
+    // An unknown encoding is the one reported when both happen.
+    let reply = client
+        .run("FETCH 1:2 (BINARY.PEEK[4] BINARY.PEEK[1])")
+        .await;
+    assert!(reply.contains(" NO [UNKNOWN-CTE] "), "{reply}");
+    assert!(!reply.contains(" FETCH ("), "{reply}");
+
+    // The other messages are answered; the one refused stays unseen.
+    let reply = client.run("FETCH 1:2 (BINARY[1])").await;
+    assert!(reply.contains("* 1 FETCH (BINARY[1] {15}"), "{reply}");
+    assert!(reply.contains("FLAGS (\\Seen"), "{reply}");
+    assert!(!reply.contains("* 2 FETCH"), "{reply}");
+    assert!(reply.contains(" NO [UNKNOWN-CTE] "), "{reply}");
+    let reply = client.run("FETCH 1:2 (FLAGS)").await;
+    assert!(reply.contains("* 1 FETCH (FLAGS (\\Seen"), "{reply}");
+    assert!(reply.contains("* 2 FETCH (FLAGS (\\Recent))"), "{reply}");
+
+    // BODY still sends the part as stored.
+    let reply = client.run("FETCH 2 (BODY.PEEK[1])").await;
+    assert!(reply.contains("begin 644 a.bin"), "{reply}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn append_refuses_a_literal8_without_the_binary_capability() {
+    let server = start(true).await;
+    let mut client = Client::login(server.addr).await;
+    let reply = client.run("CAPABILITY").await;
+    assert!(!reply.contains("BINARY"), "{reply}");
+
+    // RFC 9051 Appendix B: IMAP4rev2 has BINARY's FETCH items but not its
+    // APPEND, which comes with the BINARY capability.
+    client.send_line("a APPEND INBOX ~{5}").await;
+    client.expect("+", Duration::from_secs(5)).await;
+    client.send_line("h\0llo").await;
+    let reply = client.expect("a ", Duration::from_secs(5)).await;
+    assert!(reply.contains("a BAD"), "{reply}");
+    let reply = client.run("STATUS INBOX (MESSAGES)").await;
+    assert!(reply.contains("MESSAGES 0"), "{reply}");
+
+    let reply = client.run_literal("APPEND INBOX", "hello").await;
+    assert!(reply.contains(" OK [APPENDUID"), "{reply}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn store_search_and_expunge() {
     let server = start(true).await;
