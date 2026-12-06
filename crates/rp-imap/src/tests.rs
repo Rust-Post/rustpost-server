@@ -729,6 +729,81 @@ async fn append_answers_with_appenduid_and_keeps_keywords() {
     );
 }
 
+impl Client {
+    /// Everything the server sends until it closes the connection, which
+    /// it must do within `wait`.
+    async fn until_closed(&mut self, wait: Duration) -> String {
+        let mut all = Vec::new();
+        let read = timeout(wait, self.io.read_to_end(&mut all)).await;
+        let all = String::from_utf8_lossy(&all).into_owned();
+        assert!(read.is_ok(), "still open after {wait:?}; got: {all}");
+        all
+    }
+}
+
+async fn mailbox_names(server: &Server) -> Vec<String> {
+    let mailboxes = server.mail.mailboxes(server.account.id).await.unwrap();
+    mailboxes.into_iter().map(|m| m.name).collect()
+}
+
+/// A message's content is often someone else's choice. Appended as a
+/// non-synchronizing literal over the limit, the commands in it must not
+/// run as the user's: the server says BYE and reads nothing further.
+#[tokio::test(flavor = "multi_thread")]
+async fn commands_hidden_in_an_oversized_literal_never_run() {
+    let server = start_with(true, |config| config.max_message_size = 256).await;
+    let mut client = Client::login(server.addr).await;
+    let mut message = b"Subject: x\r\n\r\nb CREATE Injected\r\n".to_vec();
+    message.resize(300, b'.');
+
+    // Synchronizing, it is refused before the client sends it, and the
+    // session goes on.
+    client
+        .send_line(&format!("s APPEND INBOX {{{}}}", message.len()))
+        .await;
+    let reply = client.expect("s BAD", Duration::from_secs(5)).await;
+    assert!(reply.starts_with("s BAD"), "no continuation: {reply}");
+    let reply = client.run("CREATE Before").await;
+    assert!(reply.contains("OK CREATE"), "{reply}");
+
+    // Non-synchronizing, its octets come right behind the announcement.
+    let mut input = format!("a APPEND INBOX {{{}+}}\r\n", message.len()).into_bytes();
+    input.extend_from_slice(&message);
+    input.extend_from_slice(b"\r\nc CREATE After\r\n");
+    client.io.get_mut().write_all(&input).await.unwrap();
+    let rest = client.until_closed(Duration::from_secs(5)).await;
+    assert_eq!(rest, "* BYE [TOOBIG] message too large\r\n");
+
+    let names = mailbox_names(&server).await;
+    assert!(names.contains(&"Before".to_owned()), "{names:?}");
+    assert!(!names.contains(&"Injected".to_owned()), "{names:?}");
+    assert!(!names.contains(&"After".to_owned()), "{names:?}");
+    let inbox = server.mail.mailbox(server.account.id, "INBOX").await;
+    assert_eq!(inbox.unwrap().unwrap().total, 0);
+}
+
+/// Before login too: the literal hides a LOGIN that would let the commands
+/// after it run as the user.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_oversized_literal_before_login_runs_nothing() {
+    let server = start_with(true, |config| config.max_message_size = 256).await;
+    let (mut client, _) = Client::connect(server.addr).await;
+    let hidden = format!(
+        "b LOGIN ana@example.org {}\r\nc CREATE Injected\r\n",
+        test_password()
+    );
+    let mut literal = hidden.into_bytes();
+    literal.resize(300, b'.');
+    let mut input = format!("a LOGIN ana@example.org {{{}+}}\r\n", literal.len()).into_bytes();
+    input.extend_from_slice(&literal);
+    input.extend_from_slice(b"\r\n");
+    client.io.get_mut().write_all(&input).await.unwrap();
+    let rest = client.until_closed(Duration::from_secs(5)).await;
+    assert_eq!(rest, "* BYE [TOOBIG] message too large\r\n");
+    let names = mailbox_names(&server).await;
+    assert!(!names.contains(&"Injected".to_owned()), "{names:?}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn folders_nest_rename_and_delete() {
     let server = start(true).await;
