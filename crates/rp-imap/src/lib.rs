@@ -302,8 +302,8 @@ impl Session {
 
     fn capabilities(&mut self) -> anyhow::Result<String> {
         let mut list = String::from(
-            "IMAP4rev1 CHILDREN CONDSTORE ENABLE ID IDLE MOVE NAMESPACE QRESYNC SPECIAL-USE \
-             UIDPLUS UNSELECT",
+            "IMAP4rev1 CHILDREN CONDSTORE ENABLE ID IDLE LIST-EXTENDED LIST-STATUS MOVE NAMESPACE \
+             QRESYNC SPECIAL-USE UIDPLUS UNSELECT",
         );
         if self.config.tls.is_some() && !self.stream()?.is_tls() {
             list.push_str(" STARTTLS");
@@ -573,10 +573,11 @@ impl Session {
             Command::Expunge { uids } => self.expunge(tag, uids).await?,
             Command::List {
                 reference,
-                pattern,
+                patterns,
                 lsub,
+                extended,
             } => {
-                self.list(tag, reference, pattern, lsub).await?;
+                self.list(tag, reference, patterns, lsub, extended).await?;
             }
             Command::Status { mailbox, items } => self.status(tag, mailbox, items).await?,
             Command::Append {
@@ -653,6 +654,12 @@ impl Session {
     pub(crate) async fn refused(&mut self, tag: &str, error: MailError) -> anyhow::Result<()> {
         match error.refusal() {
             Some(why) => self.line(&format!("{tag} {}", refusal_text(why))).await,
+            // Deleted by another session between the lookup and the
+            // change: a NO, not the end of the session.
+            None if error.is_not_found() => {
+                self.line(&format!("{tag} NO [NONEXISTENT] no such mailbox"))
+                    .await
+            }
             None => Err(error.into()),
         }
     }
@@ -1097,7 +1104,7 @@ impl Session {
         }
         // RECENT is read together with the other counters, so the answer
         // describes one state of the mailbox.
-        let (mailbox, recent) = if items.contains(&StatusItem::Recent) {
+        let (current, recent) = if items.contains(&StatusItem::Recent) {
             match self.mail.mailbox_recent(account.id, mailbox.id).await {
                 Ok(found) => found,
                 // Deleted since it was looked up.
@@ -1115,26 +1122,12 @@ impl Session {
                 }
             }
         } else {
-            (mailbox, 0)
+            (mailbox.clone(), 0)
         };
-        let values: Vec<String> = items
-            .iter()
-            .map(|item| match item {
-                StatusItem::Messages => format!("MESSAGES {}", mailbox.total),
-                StatusItem::Recent => format!("RECENT {recent}"),
-                StatusItem::UidNext => format!("UIDNEXT {}", mailbox.uid_next),
-                StatusItem::UidValidity => format!("UIDVALIDITY {}", mailbox.uidvalidity),
-                StatusItem::Unseen => format!("UNSEEN {}", mailbox.unseen),
-                StatusItem::HighestModSeq => format!(
-                    "HIGHESTMODSEQ {}",
-                    condstore::modseq(mailbox.highest_modseq)
-                ),
-            })
-            .collect();
-        let mut out = b"* STATUS ".to_vec();
-        encode::mailbox(&mut out, &mailbox.name);
-        out.extend_from_slice(format!(" ({})\r\n", values.join(" ")).as_bytes());
-        self.send(&out).await?;
+        // Under the name it was looked up by: a RENAME in another session
+        // between the two reads must not change the answer's name.
+        self.send(&status_line(&mailbox.name, &current, recent, &items))
+            .await?;
         self.ok(&tag, "STATUS").await
     }
 
@@ -1330,20 +1323,160 @@ fn flag_update(op: FlagOp, flags: Flags) -> Option<FlagUpdate> {
     })
 }
 
-/// IMAP mailbox patterns: `*` matches anything, `%` stops at the delimiter.
-fn wildcard_match(pattern: &[u8], name: &[u8]) -> bool {
-    match pattern.split_first() {
-        None => name.is_empty(),
-        Some((b'*', rest)) => (0..=name.len()).any(|i| wildcard_match(rest, &name[i..])),
-        Some((b'%', rest)) => {
-            let stop = name
-                .iter()
-                .position(|&b| b == DELIMITER as u8)
-                .unwrap_or(name.len());
-            (0..=stop).any(|i| wildcard_match(rest, &name[i..]))
+/// The `* STATUS` line, with its CRLF, for `mailbox` under the name
+/// `name`, as STATUS and LIST's STATUS return option (RFC 5819) send it.
+pub(crate) fn status_line(
+    name: &str,
+    mailbox: &Mailbox,
+    recent: u32,
+    items: &[StatusItem],
+) -> Vec<u8> {
+    let values: Vec<String> = items
+        .iter()
+        .map(|item| match item {
+            StatusItem::Messages => format!("MESSAGES {}", mailbox.total),
+            StatusItem::Recent => format!("RECENT {recent}"),
+            StatusItem::UidNext => format!("UIDNEXT {}", mailbox.uid_next),
+            StatusItem::UidValidity => format!("UIDVALIDITY {}", mailbox.uidvalidity),
+            StatusItem::Unseen => format!("UNSEEN {}", mailbox.unseen),
+            StatusItem::HighestModSeq => format!(
+                "HIGHESTMODSEQ {}",
+                condstore::modseq(mailbox.highest_modseq)
+            ),
+        })
+        .collect();
+    let mut out = b"* STATUS ".to_vec();
+    encode::mailbox(&mut out, name);
+    out.extend_from_slice(format!(" ({})\r\n", values.join(" ")).as_bytes());
+    out
+}
+
+/// An IMAP mailbox pattern (RFC 9051 6.3.9): `*` matches anything, `%`
+/// anything but the hierarchy delimiter. It runs as a set of positions in
+/// the pattern, one bit each, advanced a whole word at a time for every
+/// byte of the name: the cost is the name's length times the pattern's in
+/// 64-bit words, whatever the pattern, where trying every split of the
+/// name at each wildcard would be exponential.
+pub(crate) struct Wildcard {
+    /// Pattern bytes; a run of wildcards is one (`*` if it has one).
+    len: usize,
+    /// Bytes that are not wildcards, each needing one byte of the name.
+    literals: usize,
+    words: usize,
+    star: Vec<u64>,
+    percent: Vec<u64>,
+    /// For each byte value: the positions that hold it.
+    by_byte: Vec<Option<Vec<u64>>>,
+}
+
+impl Wildcard {
+    /// Longest pattern, wildcard runs counted as one, that can match: the
+    /// masks take memory in proportion to it, and patterns are read before
+    /// login. A longer one matches nothing, which RFC 5258 section 3 allows
+    /// ("If a server doesn't accept a particular pattern, it MUST silently
+    /// ignore it").
+    pub(crate) const MAX_LEN: usize = 4096;
+
+    pub(crate) fn new(pattern: &[u8]) -> Self {
+        let mut bytes: Vec<u8> = Vec::new();
+        for &b in pattern {
+            let full = bytes.len() == Self::MAX_LEN;
+            match (b, bytes.last_mut()) {
+                (b'*' | b'%', Some(last @ (b'*' | b'%'))) => {
+                    if b == b'*' {
+                        *last = b'*';
+                    }
+                }
+                _ if full => return Self::nothing(),
+                _ => bytes.push(b),
+            }
         }
-        Some((c, rest)) => name.first() == Some(c) && wildcard_match(rest, &name[1..]),
+        // Positions 0..=len, the last one meaning "all of the pattern".
+        let words = bytes.len() / 64 + 1;
+        let mut star = vec![0; words];
+        let mut percent = vec![0; words];
+        let mut by_byte: Vec<Option<Vec<u64>>> = vec![None; 256];
+        let mut literals = 0;
+        for (i, &b) in bytes.iter().enumerate() {
+            let set = |mask: &mut Vec<u64>| mask[i / 64] |= 1 << (i % 64);
+            match b {
+                b'*' => set(&mut star),
+                b'%' => set(&mut percent),
+                _ => {
+                    literals += 1;
+                    set(by_byte[usize::from(b)].get_or_insert_with(|| vec![0; words]));
+                }
+            }
+        }
+        Self {
+            len: bytes.len(),
+            literals,
+            words,
+            star,
+            percent,
+            by_byte,
+        }
     }
+
+    /// A pattern that matches no name.
+    fn nothing() -> Self {
+        Self {
+            len: 0,
+            literals: usize::MAX,
+            words: 1,
+            star: vec![0],
+            percent: vec![0],
+            by_byte: vec![None; 256],
+        }
+    }
+
+    pub(crate) fn matches(&self, name: &[u8]) -> bool {
+        if self.literals > name.len() {
+            return false;
+        }
+        let mut state = vec![0u64; self.words];
+        state[0] = 1;
+        self.skip_wildcards(&mut state);
+        let mut next = vec![0u64; self.words];
+        for &byte in name {
+            let literal = self.by_byte[usize::from(byte)].as_deref();
+            let mut carry = 0;
+            for w in 0..self.words {
+                // A wildcard takes the byte and stays; `%` not the
+                // delimiter. A literal equal to the byte moves on one.
+                let mut stay = state[w] & self.star[w];
+                if byte != DELIMITER as u8 {
+                    stay |= state[w] & self.percent[w];
+                }
+                let moved = literal.map_or(0, |mask| state[w] & mask[w]);
+                next[w] = stay | (moved << 1) | carry;
+                carry = moved >> 63;
+            }
+            std::mem::swap(&mut state, &mut next);
+            self.skip_wildcards(&mut state);
+            if state.iter().all(|&w| w == 0) {
+                return false;
+            }
+        }
+        state[self.len / 64] & (1 << (self.len % 64)) != 0
+    }
+
+    /// A wildcard may take no bytes: from its position, the next one is
+    /// reached too. Wildcards never follow each other, so once is enough.
+    fn skip_wildcards(&self, state: &mut [u64]) {
+        let mut carry = 0;
+        for (w, word) in state.iter_mut().enumerate() {
+            let wild = *word & (self.star[w] | self.percent[w]);
+            *word |= (wild << 1) | carry;
+            carry = wild >> 63;
+        }
+    }
+}
+
+/// One pattern against one name; see [`Wildcard`].
+#[cfg(test)]
+fn wildcard_match(pattern: &[u8], name: &[u8]) -> bool {
+    Wildcard::new(pattern).matches(name)
 }
 
 /// Decodes a base64 SASL response; exposed for tests.
