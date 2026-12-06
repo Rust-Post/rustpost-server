@@ -1283,12 +1283,18 @@ mod tests {
                 let literal = Literal::random(rng, limit);
                 let eight = rng.below(4) == 0;
                 let line = format!("{tag} APPEND INBOX {}\r\n", literal.announcement(eight));
-                message.decoded = decoded(Command::Append {
-                    mailbox: "INBOX".into(),
-                    flags: Flags::default(),
-                    date: None,
-                    message: literal.octets.clone(),
-                });
+                // A literal8 is framed as any literal, and the APPEND it
+                // ends is BAD once read: see `append_with_a_literal8_is_bad`.
+                message.decoded = if eight {
+                    Event::Bad { tag: tag.into() }
+                } else {
+                    decoded(Command::Append {
+                        mailbox: "INBOX".into(),
+                        flags: Flags::default(),
+                        date: None,
+                        message: literal.octets.clone(),
+                    })
+                };
                 message.parts = vec![
                     Part::new(line, Some(literal)),
                     Part::new("\r\n".into(), None),
