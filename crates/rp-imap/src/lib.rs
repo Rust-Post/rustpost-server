@@ -177,18 +177,49 @@ pub(crate) fn row_flags(row: &MessageRow) -> Flags {
     }
 }
 
-/// The text of a NO for a change the mail model refused (RFC 5530 codes).
+/// The text of a NO for a change the mail model refused (RFC 5530 codes,
+/// and HASCHILDREN from RFC 9051 7.1).
 pub(crate) fn refusal_text(why: Refusal) -> &'static str {
     match why {
         Refusal::NameTaken => "NO [ALREADYEXISTS] mailbox already exists",
         Refusal::InvalidName => "NO [CANNOT] invalid mailbox name",
         Refusal::RoleMailbox => "NO [CANNOT] special-use mailboxes cannot be renamed or deleted",
-        Refusal::HasChild => "NO [CANNOT] mailbox has children",
+        // Only DELETE meets this, and deleting the children first lets it
+        // succeed: the store checks for a role first, so a role mailbox
+        // with children still gets CANNOT.
+        Refusal::HasChild => "NO [HASCHILDREN] mailbox has children",
         Refusal::HasEmail => "NO [CANNOT] mailbox is not empty",
         Refusal::ParentCycle => "NO [CANNOT] a mailbox cannot move under itself",
         Refusal::NoMailbox | Refusal::NoMailboxes => "NO [NONEXISTENT] no such mailbox",
         Refusal::TooManyKeywords => "NO [LIMIT] too many keywords on one message",
     }
+}
+
+/// `refusal_text` for APPEND, COPY and MOVE. Their target is looked up by
+/// name before the change, so a target that another session deletes in
+/// between is only found missing by the change itself. It is still a
+/// target that does not exist, which RFC 9051 (6.3.12, 6.4.7, 6.4.8)
+/// answers with TRYCREATE, not NONEXISTENT.
+pub(crate) fn target_refusal_text(why: Refusal) -> &'static str {
+    match why {
+        Refusal::NoMailbox => "NO [TRYCREATE] no such mailbox",
+        other => refusal_text(other),
+    }
+}
+
+/// The NO for a STORE or APPEND keyword that `rp_mail::keyword` refuses.
+/// The parser lets only atoms through as keywords, so the only reason left
+/// is the length: an implementation limit (RFC 5530 LIMIT), not the
+/// protocol error that BAD reports (RFC 9051 7.1.3).
+const KEYWORD_TOO_LONG: &str = "NO [LIMIT] keyword too long";
+
+/// A name the client sent, for a log line: at most 128 characters,
+/// escaped so that it cannot forge another line.
+fn loggable(text: &str) -> String {
+    text.chars()
+        .take(128)
+        .flat_map(char::escape_debug)
+        .collect()
 }
 
 /// An IDLE in progress: the tag to complete and the account's notices.
@@ -668,6 +699,21 @@ impl Session {
         }
     }
 
+    /// `refused` for APPEND, COPY and MOVE (see `target_refusal_text`).
+    pub(crate) async fn refused_target(
+        &mut self,
+        tag: &str,
+        error: MailError,
+    ) -> anyhow::Result<()> {
+        match error.refusal() {
+            Some(why) => {
+                self.line(&format!("{tag} {}", target_refusal_text(why)))
+                    .await
+            }
+            None => Err(error.into()),
+        }
+    }
+
     async fn no_selected(&mut self, tag: &str) -> anyhow::Result<()> {
         self.line(&format!("{tag} BAD no mailbox selected")).await
     }
@@ -700,7 +746,7 @@ impl Session {
             .await?;
             return Ok(Flow::Continue);
         }
-        self.check_credentials(tag, user, password).await
+        self.check_credentials(tag, user, password, None).await
     }
 
     async fn authenticate(
@@ -730,8 +776,10 @@ impl Session {
         }
     }
 
-    /// SASL PLAIN is `authzid NUL authcid NUL password`. Acting as another
-    /// user is not supported, so authzid must be empty or match.
+    /// SASL PLAIN is `authzid NUL authcid NUL password` (RFC 4616). Acting
+    /// as another user is not supported, so an authzid that names anyone
+    /// but the user the credentials log in is refused, once they are
+    /// checked (see `check_credentials`).
     async fn finish_plain(&mut self, tag: String, data: &[u8]) -> anyhow::Result<Flow> {
         let parts: Vec<&[u8]> = data.split(|&b| b == 0).collect();
         let parsed = match parts.as_slice() {
@@ -740,65 +788,91 @@ impl Session {
                 std::str::from_utf8(user),
                 std::str::from_utf8(password),
             ) {
-                (Ok(authz), Ok(user), Ok(password)) if authz.is_empty() || authz == user => {
-                    Some((user.to_owned(), password.to_owned()))
-                }
+                (Ok(authz), Ok(user), Ok(password)) => Some((authz, user, password)),
                 _ => None,
             },
             _ => None,
         };
-        match parsed {
-            Some((user, password)) => self.check_credentials(tag, user, password).await,
-            None => {
-                self.line(&format!(
-                    "{tag} NO [AUTHENTICATIONFAILED] invalid credentials"
-                ))
-                .await?;
-                Ok(Flow::Continue)
-            }
-        }
+        let Some((authz, user, password)) = parsed else {
+            self.line(&format!(
+                "{tag} NO [AUTHENTICATIONFAILED] invalid credentials"
+            ))
+            .await?;
+            return Ok(Flow::Continue);
+        };
+        // An empty authzid asks to act as the authcid itself (RFC 4422
+        // 3.4.1).
+        let act_as = (!authz.is_empty()).then_some(authz);
+        self.check_credentials(tag, user.to_owned(), password.to_owned(), act_as)
+            .await
     }
 
+    /// Logs in as `user`, unless `act_as` (a SASL authzid) names someone
+    /// else: a user name other than the account's login, compared as
+    /// `user` is, without case or surrounding spaces. That is refused with
+    /// AUTHORIZATIONFAILED only after the password is checked: RFC 9051
+    /// 7.1 gives that code for when "authentication succeeded", "only
+    /// applicable when the authentication and authorization identities are
+    /// different", and RFC 4616 checks the credentials before the authzid.
+    /// So only a client that sent the account's right password learns that
+    /// it was right, which the same password without an authzid would have
+    /// told it by logging in. A wrong password gets AUTHENTICATIONFAILED as
+    /// from LOGIN and counts toward the failures that end the session, and
+    /// a right one is recorded as a login is (`Mail::authenticate`), so an
+    /// authzid is no quieter a way to test passwords than LOGIN.
     async fn check_credentials(
         &mut self,
         tag: String,
         user: String,
         password: String,
+        act_as: Option<&str>,
     ) -> anyhow::Result<Flow> {
-        match self.mail.authenticate(&user, password).await {
-            Ok(Some(account)) => {
-                tracing::info!(peer = %self.peer, account = %account.id, "imap login");
-                self.account = Some(account);
-                let list = self.capabilities()?;
-                self.line(&format!("{tag} OK [CAPABILITY {list}] logged in"))
-                    .await?;
-                Ok(Flow::Continue)
-            }
+        let account = match self.mail.authenticate(&user, password).await {
+            Ok(Some(account)) => account,
             Ok(None) => {
-                let login: String = user
-                    .chars()
-                    .take(128)
-                    .flat_map(char::escape_debug)
-                    .collect();
-                tracing::info!(peer = %self.peer, %login, "imap login failed");
-                self.auth_failures += 1;
-                self.line(&format!(
-                    "{tag} NO [AUTHENTICATIONFAILED] invalid credentials"
-                ))
-                .await?;
-                if self.auth_failures >= MAX_AUTH_FAILURES {
-                    self.line("* BYE too many failed logins").await?;
-                    return Ok(Flow::Close);
-                }
-                Ok(Flow::Continue)
+                tracing::info!(peer = %self.peer, login = %loggable(&user), "imap login failed");
+                return self
+                    .auth_failed(&tag, "[AUTHENTICATIONFAILED] invalid credentials")
+                    .await;
             }
             Err(error) => {
                 tracing::error!(%error, "authentication failed");
                 self.line(&format!("{tag} NO [UNAVAILABLE] try again later"))
                     .await?;
-                Ok(Flow::Continue)
+                return Ok(Flow::Continue);
             }
+        };
+        if let Some(authz) = act_as
+            && rp_core::normalize_address(authz) != account.login
+        {
+            tracing::info!(
+                peer = %self.peer,
+                account = %account.id,
+                authzid = %loggable(authz),
+                "imap login refused: acting as another user"
+            );
+            return self
+                .auth_failed(&tag, "[AUTHORIZATIONFAILED] cannot act as another user")
+                .await;
         }
+        tracing::info!(peer = %self.peer, account = %account.id, "imap login");
+        self.account = Some(account);
+        let list = self.capabilities()?;
+        self.line(&format!("{tag} OK [CAPABILITY {list}] logged in"))
+            .await?;
+        Ok(Flow::Continue)
+    }
+
+    /// Answers a LOGIN or AUTHENTICATE that failed; the third failure in a
+    /// session ends it.
+    async fn auth_failed(&mut self, tag: &str, text: &str) -> anyhow::Result<Flow> {
+        self.auth_failures += 1;
+        self.line(&format!("{tag} NO {text}")).await?;
+        if self.auth_failures >= MAX_AUTH_FAILURES {
+            self.line("* BYE too many failed logins").await?;
+            return Ok(Flow::Close);
+        }
+        Ok(Flow::Continue)
     }
 
     pub(crate) fn account(&self) -> anyhow::Result<Account> {
@@ -1206,17 +1280,21 @@ impl Session {
                 .await;
         };
         let Some(change) = flag_update(FlagOp::Add, flags) else {
-            return self.line(&format!("{tag} BAD invalid keyword")).await;
+            return self.line(&format!("{tag} {KEYWORD_TOO_LONG}")).await;
         };
         if change.keywords.len() > rp_mail::MAX_KEYWORDS {
             let text = refusal_text(Refusal::TooManyKeywords);
             return self.line(&format!("{tag} {text}")).await;
         }
         let raw = Arc::new(message);
-        let delivered = self
+        let delivered = match self
             .mail
             .append(&account, mailbox.id, raw, change.sys_flags, date)
-            .await?;
+            .await
+        {
+            Ok(delivered) => delivered,
+            Err(error) => return self.refused_target(&tag, error).await,
+        };
         // `\Deleted` is per mailbox and keywords have their own table, so
         // both are set after the message exists.
         if change.deleted || !change.keywords.is_empty() {
@@ -1261,7 +1339,7 @@ impl Session {
             StoreKind::Replace => FlagOp::Replace,
         };
         let Some(change) = flag_update(op, flags) else {
-            return self.line(&format!("{tag} BAD invalid keyword")).await;
+            return self.line(&format!("{tag} {KEYWORD_TOO_LONG}")).await;
         };
         // Kept to tell another session's changes from this one's (below).
         let asked = change.clone();

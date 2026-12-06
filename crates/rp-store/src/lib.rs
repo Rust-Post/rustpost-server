@@ -655,7 +655,10 @@ pub trait Store: Send + Sync + 'static {
     async fn state(&self, account: AccountId, kind: &str) -> Result<Seq>;
 
     /// Stores one email in its mailbox and its `extra_mailboxes`, with its
-    /// keywords. `Refused(TooManyKeywords)` over [`MAX_KEYWORDS`].
+    /// keywords. `Refused(TooManyKeywords)` over [`MAX_KEYWORDS`], and
+    /// `Refused(NoMailbox)` if one of those mailboxes does not exist (any
+    /// more): the caller may have looked it up just before another session
+    /// deleted it.
     async fn deliver(&self, email: NewEmail) -> Result<Delivered>;
     /// Applies `change` to `uids` and returns the rows that actually changed.
     async fn store_flags(

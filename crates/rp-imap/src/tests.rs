@@ -1,6 +1,7 @@
 use super::*;
 use rp_blob::{BlobStore, FsBlobStore};
 use rp_store::Store;
+use rp_store_postgres::PostgresStore;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::TcpStream;
 
@@ -29,6 +30,8 @@ struct Server {
     _dir: tempfile::TempDir,
     mail: Mail,
     store: Arc<dyn Store>,
+    /// The same store, for what only a test may do to it.
+    pg: Arc<PostgresStore>,
     blobs: Arc<dyn BlobStore>,
     addr: SocketAddr,
     account: Account,
@@ -40,7 +43,8 @@ async fn start(plaintext: bool) -> Server {
 
 async fn start_with(plaintext: bool, configure: impl FnOnce(&mut Config)) -> Server {
     let dir = tempfile::tempdir().unwrap();
-    let store: Arc<dyn Store> = Arc::new(rp_store_postgres::testing::store().await);
+    let pg = Arc::new(rp_store_postgres::testing::store().await);
+    let store: Arc<dyn Store> = pg.clone();
     let blobs: Arc<dyn BlobStore> = Arc::new(FsBlobStore::new(dir.path().join("blobs")));
     let mail = Mail::new(store.clone(), blobs.clone());
     let org = mail.create_org("o").await.unwrap();
@@ -59,6 +63,7 @@ async fn start_with(plaintext: bool, configure: impl FnOnce(&mut Config)) -> Ser
         _dir: dir,
         mail,
         store,
+        pg,
         blobs,
         addr,
         account,
@@ -199,6 +204,78 @@ async fn sasl_plain_login_works_inline_and_after_continuation() {
     line.clear();
     client.io.read_line(&mut line).await.unwrap();
     assert!(line.starts_with("a OK"), "{line}");
+}
+
+/// A SASL PLAIN response that asks to act as `authzid`.
+fn sasl_plain_as(authzid: &str, user: &str, password: &str) -> String {
+    base64::engine::general_purpose::STANDARD.encode(format!("{authzid}\0{user}\0{password}"))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sasl_plain_refuses_to_act_as_another_user() {
+    let server = start(true).await;
+    let ana = "ana@example.org";
+    let (mut client, _) = Client::connect(server.addr).await;
+
+    // The right password for ana, asking to act as eva: authentication
+    // succeeded, authorization did not (RFC 9051 7.1). Nobody logs in.
+    let as_eva = sasl_plain_as("eva@example.org", ana, test_password());
+    let reply = client.run(&format!("AUTHENTICATE PLAIN {as_eva}")).await;
+    assert!(reply.contains("NO [AUTHORIZATIONFAILED]"), "{reply}");
+    let reply = client.run("SELECT INBOX").await;
+    assert!(reply.contains("NO authenticate first"), "{reply}");
+
+    // A wrong password or an unknown user gets what LOGIN gets, so the
+    // authzid does not tell a right password from a wrong one for free:
+    // these failures count, and the third ends the session.
+    let wrong_password = rp_core::AccountId::generate().to_string();
+    let wrong = sasl_plain_as("eva@example.org", ana, &wrong_password);
+    let reply = client.run(&format!("AUTHENTICATE PLAIN {wrong}")).await;
+    assert!(reply.contains("NO [AUTHENTICATIONFAILED]"), "{reply}");
+    let unknown = sasl_plain_as("eva@example.org", "nadie@example.org", &wrong_password);
+    let reply = client.run(&format!("AUTHENTICATE PLAIN {unknown}")).await;
+    assert!(reply.contains("NO [AUTHENTICATIONFAILED]"), "{reply}");
+    client.expect("* BYE", Duration::from_secs(5)).await;
+    // And the server closes the connection after it.
+    let mut rest = String::new();
+    let closed = timeout(Duration::from_secs(5), client.io.read_to_string(&mut rest)).await;
+    assert!(
+        matches!(closed, Ok(Ok(_))),
+        "no clean close after BYE: {closed:?}; got: {rest}"
+    );
+
+    // An authzid that is the authcid itself is no other user, and neither
+    // is one that names the same account in another case: logins ignore
+    // case, so both identities are ana's (RFC 9051 7.1: AUTHORIZATIONFAILED
+    // "is only applicable when the authentication and authorization
+    // identities are different").
+    for (authzid, authcid) in [
+        (ana, ana),
+        (ana, "Ana@Example.ORG"),
+        ("ANA@example.org", ana),
+    ] {
+        let (mut client, _) = Client::connect(server.addr).await;
+        let as_self = sasl_plain_as(authzid, authcid, test_password());
+        let reply = client.run(&format!("AUTHENTICATE PLAIN {as_self}")).await;
+        assert!(
+            reply.contains("OK [CAPABILITY"),
+            "{authzid}/{authcid}: {reply}"
+        );
+    }
+
+    // A disabled account's right password is not confirmed either.
+    let disable = rp_mail::admin::UserUpdate {
+        disabled: Some(true),
+        ..Default::default()
+    };
+    server
+        .mail
+        .update_user(None, server.account.id, disable)
+        .await
+        .unwrap();
+    let (mut client, _) = Client::connect(server.addr).await;
+    let reply = client.run(&format!("AUTHENTICATE PLAIN {as_eva}")).await;
+    assert!(reply.contains("NO [AUTHENTICATIONFAILED]"), "{reply}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1077,6 +1154,10 @@ async fn folders_nest_rename_and_delete() {
     assert!(reply.contains("\"Archive2/2026/Q1\""), "{reply}");
     assert!(reply.contains("(\\HasNoChildren) \"/\" \"Job\""), "{reply}");
 
+    // A role mailbox cannot go even without its children, so it is not
+    // HASCHILDREN, which tells the client to delete those first.
+    let reply = client.run("CREATE Trash/Old").await;
+    assert!(reply.contains("OK CREATE"), "{reply}");
     for (command, code) in [
         ("RENAME INBOX Sent", "NO [ALREADYEXISTS]"),
         ("RENAME Trash Bin", "NO [CANNOT]"),
@@ -1084,7 +1165,8 @@ async fn folders_nest_rename_and_delete() {
         ("RENAME Nope Other", "NO [NONEXISTENT]"),
         ("RENAME Job Sent", "NO [ALREADYEXISTS]"),
         ("DELETE Trash", "NO [CANNOT]"),
-        ("DELETE Archive2", "NO [CANNOT]"),
+        ("DELETE Archive2", "NO [HASCHILDREN]"),
+        ("DELETE Archive2/2026", "NO [HASCHILDREN]"),
         ("DELETE Nope", "NO [NONEXISTENT]"),
     ] {
         let reply = client.run(command).await;
@@ -1096,6 +1178,11 @@ async fn folders_nest_rename_and_delete() {
     assert!(reply.contains("OK DELETE"), "{reply}");
     let reply = client.run("STATUS INBOX (MESSAGES)").await;
     assert!(reply.contains("MESSAGES 1"), "{reply}");
+    // With the children gone, the parents can go too.
+    for name in ["Archive2/2026", "Archive2"] {
+        let reply = client.run(&format!("DELETE {name}")).await;
+        assert!(reply.contains("OK DELETE"), "{name}: {reply}");
+    }
 
     // Non-ASCII names travel as modified UTF-7 and are stored as Unicode.
     let reply = client.run("CREATE \"A&APE-o\"").await;
@@ -1111,6 +1198,86 @@ async fn folders_nest_rename_and_delete() {
         .map(|m| m.name)
         .collect();
     assert!(names.contains(&"Año".to_owned()), "{names:?}");
+}
+
+/// Sends `command`, with `literal` for an APPEND, and has another session
+/// delete the mailbox `name` once the command has looked it up and waits
+/// to change the account. Returns the command's tagged reply.
+async fn run_racing_a_delete(
+    server: &Server,
+    client: &mut Client,
+    command: &str,
+    literal: Option<&str>,
+    name: &str,
+) -> String {
+    let account = server.account.id;
+    let mailbox = server.mail.mailbox_by_path(account, name).await.unwrap();
+    let mailbox = mailbox.unwrap_or_else(|| panic!("no mailbox {name}"));
+    let mut held = server.pg.hold_account(account).await;
+    let tag = format!("t{}", client.next);
+    client.next += 1;
+    match literal {
+        Some(literal) => {
+            client
+                .send_line(&format!("{tag} {command} {{{}}}", literal.len()))
+                .await;
+            client.expect("+", Duration::from_secs(5)).await;
+            client.send_line(literal).await;
+        }
+        None => client.send_line(&format!("{tag} {command}")).await,
+    }
+    held.wait_for_waiter().await;
+    held.destroy_mailbox(mailbox.id).await;
+    client
+        .expect(&format!("{tag} "), Duration::from_secs(5))
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_target_deleted_meanwhile_is_trycreate() {
+    // APPEND, COPY and MOVE look their target up, then change the account.
+    // A target that another session deletes in between is a target that
+    // does not exist all the same: TRYCREATE (RFC 9051 6.3.12, 6.4.7,
+    // 6.4.8), and the session goes on.
+    let server = start(true).await;
+    deliver(&server, 1).await;
+    let mut client = Client::login(server.addr).await;
+    client.run("SELECT INBOX").await;
+    for (command, literal) in [
+        ("APPEND Gone", Some("Subject: x\r\n\r\ny")),
+        ("COPY 1 Gone", None),
+        ("MOVE 1 Gone", None),
+    ] {
+        let reply = client.run("CREATE Gone").await;
+        assert!(reply.contains("OK CREATE"), "{reply}");
+        let reply = run_racing_a_delete(&server, &mut client, command, literal, "Gone").await;
+        assert!(reply.contains(" NO [TRYCREATE]"), "{command}: {reply}");
+    }
+    // The message did not move, and nothing made the target again: the
+    // server "MUST NOT automatically create the mailbox" (6.3.12). INBOX is
+    // selected afresh, so the search reads what is stored and not the
+    // session's view.
+    let reply = client.run("SELECT INBOX").await;
+    assert!(reply.contains("* 1 EXISTS"), "{reply}");
+    let reply = client.run("UID SEARCH ALL").await;
+    assert!(reply.contains("* SEARCH 1\r\n"), "{reply}");
+    let reply = client.run("LIST \"\" Gone").await;
+    assert!(!reply.contains("* LIST"), "{reply}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mailbox_deleted_meanwhile_is_nonexistent() {
+    // DELETE looks its name up under the account's lock. Another session
+    // deletes the mailbox while holding that lock, so the lookup finds
+    // nothing: NONEXISTENT (RFC 9051 7.1), and the session goes on.
+    let server = start(true).await;
+    let mut client = Client::login(server.addr).await;
+    let reply = client.run("CREATE Gone").await;
+    assert!(reply.contains("OK CREATE"), "{reply}");
+    let reply = run_racing_a_delete(&server, &mut client, "DELETE Gone", None, "Gone").await;
+    assert!(reply.contains(" NO [NONEXISTENT]"), "{reply}");
+    let reply = client.run("NOOP").await;
+    assert!(reply.contains(" OK "), "{reply}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1186,6 +1353,21 @@ async fn keywords_show_in_flags_store_and_search() {
         .run(&format!("STORE 1 +FLAGS ({})", many.join(" ")))
         .await;
     assert!(reply.contains("NO [LIMIT]"), "{reply}");
+
+    // So is a keyword longer than the 255 characters kept: the command is
+    // valid IMAP, so this is no BAD (RFC 9051 7.1.3), in STORE or APPEND.
+    let longest = "k".repeat(255);
+    let reply = client.run(&format!("STORE 2 +FLAGS ({longest})")).await;
+    assert!(reply.contains(" OK "), "{reply}");
+    let long = "k".repeat(256);
+    let reply = client.run(&format!("STORE 2 +FLAGS ({long})")).await;
+    assert!(reply.contains("NO [LIMIT]"), "{reply}");
+    let reply = client
+        .run_literal(&format!("APPEND INBOX ({long})"), "Subject: x\r\n\r\ny")
+        .await;
+    assert!(reply.contains("NO [LIMIT]"), "{reply}");
+    let reply = client.run("STATUS INBOX (MESSAGES)").await;
+    assert!(reply.contains("MESSAGES 2"), "nothing appended: {reply}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1808,6 +1990,107 @@ async fn qresync_reports_what_vanished_and_changed() {
     assert!(reply.contains("* VANISHED 1\r\n"), "{reply}");
     assert!(!reply.contains("EXPUNGE\r\n"), "{reply}");
     assert!(reply.contains("OK [HIGHESTMODSEQ "), "{reply}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn uid_fetch_vanished_in_a_mailbox_deleted_meanwhile_is_answered() {
+    // The selected mailbox's history goes with it when another session
+    // deletes it. UID FETCH ... VANISHED then knows no more than when old
+    // tombstones were purged, and answers as it does then (RFC 7162 3.2.6:
+    // "MUST behave as if it was requested to report all expunged messages
+    // from the provided UID set parameter"), with a tagged reply.
+    let server = start(true).await;
+    let mut client = Client::login(server.addr).await;
+    let reply = client.run("CREATE Folder").await;
+    assert!(reply.contains("OK CREATE"), "{reply}");
+    for subject in ["a", "b"] {
+        let reply = client
+            .run_literal("APPEND Folder", &format!("Subject: {subject}\r\n\r\nx"))
+            .await;
+        assert!(reply.contains(" OK "), "{reply}");
+    }
+    client.run("ENABLE QRESYNC").await;
+    let reply = client.run("SELECT Folder").await;
+    assert!(reply.contains("OK [READ-WRITE]"), "{reply}");
+    client.run("UID STORE 1 +FLAGS (\\Deleted)").await;
+    let reply = client.run("UID EXPUNGE 1").await;
+    assert!(reply.contains("* VANISHED 1\r\n"), "{reply}");
+
+    let mut other = Client::login(server.addr).await;
+    let reply = other.run("DELETE Folder").await;
+    assert!(reply.contains("OK DELETE"), "{reply}");
+
+    let reply = client
+        .run("UID FETCH 1:* (FLAGS) (CHANGEDSINCE 1 VANISHED)")
+        .await;
+    assert!(reply.contains("* VANISHED (EARLIER) 1\r\n"), "{reply}");
+    // UID 2 is still in the session's view, so the client is told of it
+    // in the same command by the plain VANISHED, which also lowers the
+    // message count; VANISHED (EARLIER) must not, so it does not name it
+    // (RFC 7162 3.2.10).
+    assert!(reply.contains("* VANISHED 2\r\n"), "{reply}");
+    assert!(!reply.contains("* VANISHED (EARLIER) 1:2"), "{reply}");
+    assert!(reply.contains(" OK "), "{reply}");
+    let reply = client.run("NOOP").await;
+    assert!(reply.contains(" OK "), "{reply}");
+    assert!(!reply.contains("VANISHED"), "{reply}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn uid_fetch_vanished_in_a_deleted_mailbox_names_uids_past_the_view() {
+    // A message given UID 3 after this session's SELECT, expunged, and
+    // gone with its mailbox is still one of the expunged messages the
+    // client asked about by UID (RFC 7162 3.2.6), though the session never
+    // saw it and its UIDNEXT said 3.
+    let server = start(true).await;
+    let mut client = Client::login(server.addr).await;
+    let reply = client.run("CREATE Folder").await;
+    assert!(reply.contains("OK CREATE"), "{reply}");
+    for subject in ["a", "b"] {
+        let reply = client
+            .run_literal("APPEND Folder", &format!("Subject: {subject}\r\n\r\nx"))
+            .await;
+        assert!(reply.contains(" OK "), "{reply}");
+    }
+    client.run("ENABLE QRESYNC").await;
+    let reply = client.run("SELECT Folder").await;
+    assert!(reply.contains("OK [UIDNEXT 3]"), "{reply}");
+
+    let mut other = Client::login(server.addr).await;
+    let reply = other
+        .run_literal("APPEND Folder", "Subject: c\r\n\r\nx")
+        .await;
+    assert!(
+        reply.contains("[APPENDUID ") && reply.contains(" 3]"),
+        "{reply}"
+    );
+    let reply = other.run("SELECT Folder").await;
+    assert!(reply.contains("* 3 EXISTS"), "{reply}");
+    other.run("UID STORE 3 +FLAGS (\\Deleted)").await;
+    let reply = other.run("UID EXPUNGE 3").await;
+    assert!(reply.contains("OK"), "{reply}");
+    other.run("UNSELECT").await;
+    let reply = other.run("DELETE Folder").await;
+    assert!(reply.contains("OK DELETE"), "{reply}");
+
+    let reply = client
+        .run("UID FETCH 1:3,7,10:12 (FLAGS) (CHANGEDSINCE 1 VANISHED)")
+        .await;
+    assert!(
+        reply.contains("* VANISHED (EARLIER) 3,7,10:12\r\n"),
+        "{reply}"
+    );
+    assert!(reply.contains("* VANISHED 1:2\r\n"), "{reply}");
+    // `*` is the largest UID in the session's view, as for a mailbox that
+    // still exists, and the largest explicit UID bounds nothing else.
+    let reply = client
+        .run("UID FETCH 1:*,4294967295 (FLAGS) (CHANGEDSINCE 1 VANISHED)")
+        .await;
+    assert!(
+        reply.contains("* VANISHED (EARLIER) 1:2,4294967295\r\n"),
+        "{reply}"
+    );
+    assert!(reply.contains(" OK "), "{reply}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

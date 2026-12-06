@@ -129,8 +129,19 @@ On only with `ENABLE QRESYNC`, and it implies CONDSTORE.
 
 If tombstones older than the client's mod-sequence were ever purged (the
 mailbox's `tombstone_floor`; nothing purges them yet), the answer falls back
-to every UID below UIDNEXT that is not in the mailbox, which RFC 7162
-3.2.5.2 allows.
+to every UID of the client's set below UIDNEXT that the session does not
+show, which RFC 7162 3.2.5.2 allows. A selected mailbox that another session deleted is
+answered the same way, since its tombstones went with it (the floor and the
+tombstones are read in one snapshot, so a delete between the two reads
+cannot leave an empty history instead), but without the
+UIDNEXT bound: UIDs given out and expunged after the session last looked
+went with the mailbox too, so every UID of the client's set that the
+session no longer shows is reported, however large (`*` is still the
+largest UID the session knows of). The UIDs still in the session's view
+are left to the plain `VANISHED` that removes them from it, sent by the
+same `UID FETCH`, or after a `SELECT` by the next command, because
+`VANISHED (EARLIER)` does not lower the message count (RFC 7162 3.2.10).
+The command completes.
 
 ## 5. `\Recent`
 
@@ -174,8 +185,8 @@ retried as it was.
 Known departures from RFC 3501, both of which RFC 9051 allows:
 
 - `DELETE` of a mailbox that has mailboxes under it is refused
-  (`NO [CANNOT]`) instead of leaving a `\Noselect` name: every mailbox here
-  can hold mail.
+  (`NO [HASCHILDREN]`, RFC 9051 6.3.5) instead of leaving a `\Noselect`
+  name: every mailbox here can hold mail.
 - `SUBSCRIBE` insists that the mailbox exists, and `LSUB` lists only
   mailboxes that do.
 
@@ -195,6 +206,32 @@ is all NIL; an obsolete source route is the address's second field. `SEARCH
 FROM`, `TO`, `CC` and `BCC` match group names too. The groups are kept in
 the message's cached metadata beside the flat address lists, so a message
 stored before this shows its members without their groups.
+
+Refusals carry the response codes of RFC 5530 and RFC 9051 7.1, chosen by
+what the client can do next:
+
+- `DELETE` of a mailbox with mailboxes under it gets `HASCHILDREN`:
+  deleting those first lets it succeed. A mailbox with a role (INBOX,
+  Sent, Trash...) gets `CANNOT`, children or not, since it can never go.
+  A mailbox that does not exist gets `NONEXISTENT`, also when another
+  session deletes it while the command runs.
+- `AUTHENTICATE PLAIN` asking to act as another user (an authorization
+  identity that is neither empty nor the user's own login, which ignores
+  case as `LOGIN` does) gets `AUTHORIZATIONFAILED`, but only once the
+  password is checked: the code says that authentication succeeded. A
+  wrong password gets `AUTHENTICATIONFAILED` as from `LOGIN`, and counts
+  toward the three failures that end the session. So only a client that
+  sent the right password learns that it was right, which the same
+  password without the authorization identity would have told it by
+  logging in.
+- `APPEND`, `COPY` and `MOVE` get `TRYCREATE` whenever the target does not
+  exist, also when another session deletes it while the command runs: the
+  store refuses a delivery into a mailbox that is gone as it refuses a
+  copy into one. Once an `APPEND`'s delivery has committed the message is
+  stored, so a delete after that leaves the command's `OK [APPENDUID ...]`.
+- A keyword longer than 255 characters gets `NO [LIMIT]`, as too many
+  keywords on one message do: the command is valid IMAP, so it is not
+  `BAD`.
 
 A `message/global` part (RFC 6532 3.7: an attached message whose header
 may be UTF-8) is written in one of two forms in `BODY` and
@@ -384,7 +421,8 @@ is accepted anyway, up to the limit.
   random mix of `STORE`s by two sessions: a client that works out its own
   `.SILENT` changes must end up with the store's flags and, under
   CONDSTORE, its MODSEQs), QRESYNC SELECT and
-  FETCH, VANISHED, the expunge rules, the checkpoint RFC 7162 6 gives a
+  FETCH, VANISHED, also in a mailbox another session deleted, the
+  expunge rules, the checkpoint RFC 7162 6 gives a
   client while a removal is held back (after `STORE`, `STORE .SILENT` and
   `FETCH`), EXPUNGE's `HIGHESTMODSEQ` while other sessions remove messages
   (it must never cover a removal the client was not told of), a destroyed

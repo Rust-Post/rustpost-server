@@ -1460,6 +1460,9 @@ pub async fn deliver(conn: &mut Conn, email: NewEmail) -> Result<Delivered> {
     let (email_id, modseq) = (first, first + 1);
     let unseen = i64::from(sys_flags & flags::SEEN == 0);
 
+    // A mailbox that is gone is refused, as for the other mailboxes
+    // (`add_placement`) and for a copy: the caller named it, maybe after
+    // looking it up just before another session deleted it.
     let uid: i64 = sqlx::query_scalar(
         "UPDATE mailbox SET uid_next = uid_next + 1, highest_modseq = $1, \
          total = total + 1, unseen = unseen + $2 \
@@ -1472,7 +1475,7 @@ pub async fn deliver(conn: &mut Conn, email: NewEmail) -> Result<Delivered> {
     .fetch_optional(&mut *conn)
     .await
     .map_err(map_err)?
-    .ok_or(StoreError::NotFound("mailbox"))?;
+    .ok_or(refused(Refusal::NoMailbox))?;
 
     sqlx::query(
         "INSERT INTO email (account_id, id, org_id, blob_hash, thread_id, \

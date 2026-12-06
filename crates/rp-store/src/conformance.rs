@@ -1740,6 +1740,21 @@ async fn destroying_a_mailbox_removes_only_its_own_emails(store: Arc<dyn Store>)
         .unwrap();
     assert_eq!(kept.mailboxes.len(), 1);
     assert_eq!(kept.mailboxes[0].mailbox_id, inbox.id);
+
+    // A delivery that names the mailbox after it went, as an IMAP APPEND
+    // that looked it up just before does, is refused as a copy into it
+    // is, whether it is the email's mailbox or one of the others, and
+    // stores nothing.
+    let state = store.state(account.id, "email").await.unwrap();
+    let late = store.deliver(email(&account, folder.id, "late")).await;
+    assert_eq!(refusal(late), Refusal::NoMailbox);
+    let mut along = email(&account, inbox.id, "late");
+    along.extra_mailboxes = vec![folder.id];
+    assert_eq!(refusal(store.deliver(along).await), Refusal::NoMailbox);
+    assert_eq!(store.state(account.id, "email").await.unwrap(), state);
+    assert_eq!(mailbox(&*store, &account, "INBOX").await.total, 1);
+    let hash = email(&account, inbox.id, "late").blob_hash;
+    assert_eq!(store.blob_refs(account.org_id, &hash).await.unwrap(), 0);
 }
 
 /// A hash no other check uses, even on a shared database.
