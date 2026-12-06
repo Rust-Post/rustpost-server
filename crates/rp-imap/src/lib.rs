@@ -493,7 +493,11 @@ impl Session {
                 self.line("* BAD invalid command").await?;
             }
             Event::TooLarge => {
-                self.line("* BYE message too large").await?;
+                tracing::debug!(peer = %self.peer, command = "<too large>", "imap command");
+                // TOOBIG is for what passes the server's size limit (RFC
+                // 4469 4.2), and RFC 7888 5 asks for it on a BYE that
+                // refuses a literal.
+                self.line("* BYE [TOOBIG] message too large").await?;
                 return Ok(Flow::Close);
             }
         }

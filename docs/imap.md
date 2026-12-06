@@ -4,6 +4,7 @@ How the server keeps a client's copy of a mailbox in step: the IMAP
 session view, the rules for reporting removals, CONDSTORE and QRESYNC
 (RFC 7162), `\Recent`, JMAP's `/changes`, and folder lists (LIST). Code: `crates/rp-imap` (`lib.rs`, `condstore.rs`), with the
 parser in `crates/rp-imap-wire` and storage in `crates/rp-store-postgres`.
+It also says how the parser refuses literals that do not fit the size limit.
 
 ## 1. The model underneath
 
@@ -265,10 +266,57 @@ to `crates/rp-imap-wire/src/list.rs`.
   leaves none at the names it renames or destroys, so the webmail never
   leaves folders behind for IMAP clients.
 
-## 8. Tests
+## 8. Literals and the size limit
 
-- `crates/rp-imap-wire`: the RFC 7162 syntax examples, and the extended
-  LIST forms with the ones RFC 5258 refuses.
+A command, its literals included, may be as large as the maximum message
+size (`max_message_size`, 25 MiB by default). A literal is refused as it is
+announced, before any of its octets are read, unless the command has room
+left for it: for its octets and for the CRLF that must still end the
+command (RFC 9051 7.6). That refuses a literal larger than the limit, and
+also one within it that the command cannot take: a literal of exactly the
+limit, one that fits alone but not after the lines before it, or the last
+of several that fit one by one but not together.
+
+- A synchronizing literal (`{n}`) gets `BAD` and no continuation, which
+  stops the command there (RFC 9051 2.2.1). The client sends a literal's
+  octets only after a continuation, so none arrive, and its next command
+  works. A line without a tag gets `* BAD`, and the line after it is read
+  as the client's next command all the same. In a SASL response or while
+  idling, where no literal belongs, the exchange ends instead, under the
+  command's own tag: `BAD authentication cancelled` or `BAD expected DONE`.
+- A non-synchronizing literal (`{n+}`) ends the connection with `* BYE
+  [TOOBIG] message too large`: the second choice of RFC 7888 4, with the
+  code RFC 7888 5 asks for. Its octets come right behind the announcement,
+  so skipping the command would read them as commands, and a message's
+  content is often someone else's choice: a client appending it would run
+  whatever commands it hides as the user. The other choice, reading the
+  octets only to throw them away, can mean 4 GiB. A count too long for 32
+  bits is over the limit too; the codec's fragmentizer cannot count it and
+  takes the line for a whole command, so the decoder looks for `{n+}` at
+  the end of every line itself.
+
+A command can still grow past the limit in a line that announces no
+literal: the line that ends it, or the only line of a command without
+literals. Its size is known only once that line has arrived, and the
+connection then ends with the same BYE.
+
+After that BYE nothing more is decoded: no octet the client sent after the
+refused announcement, or after the line that took the command past the
+limit, is read as input. A client still sending when the connection closes
+may see it reset rather than read the BYE.
+
+The server announces neither `LITERAL+` nor `LITERAL-` yet, so clients that
+follow the RFCs send only synchronizing literals; the non-synchronizing form
+is accepted anyway, up to the limit.
+
+## 9. Tests
+
+- `crates/rp-imap-wire`: the RFC 7162 syntax examples; the extended LIST
+  forms with the ones RFC 5258 refuses; literals over the limit or without
+  room in every state of the decoder, a command of exactly the limit, and
+  a client that keeps the protocol sending random literals around the
+  limit and the room left, pipelined and in random pieces, whose octets
+  must never be decoded as input.
 - `crates/rp-store` conformance: conditional flag changes, tombstones, and
   recent messages claimed once, also by sessions asking at once.
 - `crates/rp-imap` tests: CONDSTORE, conditional STORE, the UID in every
@@ -278,8 +326,10 @@ to `crates/rp-imap-wire/src/list.rs`.
   random mix of `STORE`s by two sessions: a client that works out its own
   `.SILENT` changes must end up with the store's flags), QRESYNC SELECT and
   FETCH, VANISHED, the expunge rules, a destroyed message, concurrent
-  EXPUNGEs, `\Recent` across sessions, `RENAME INBOX`, and every basic
-  and extended LIST form of an outside interoperability script (24
+  EXPUNGEs, `\Recent` across sessions, `RENAME INBOX`, commands hidden in a
+  literal over the limit, before and after login, synchronizing literals
+  refused before they are sent, on lines with a tag and without, and every
+  basic and extended LIST form of an outside interoperability script (24
   commands), `RECURSIVEMATCH` with RFC 5258's example 9, LIST-STATUS,
   the wildcard matcher against the old one on random input and in time
   on patterns that were exponential, and two sessions racing
