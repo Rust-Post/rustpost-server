@@ -1933,16 +1933,18 @@ async fn random_stores_by_two_sessions_never_leave_a_client_behind() {
                 "{by_uid}STORE {first}:{last} {op}{silent} ({})",
                 names.join(" ")
             );
+            // Failures name the seed and the step, not the command: the
+            // seed replays every command, and the replies say the rest.
             let (ran, reply) = match actor {
                 0 | 1 => {
                     let reply = other.run(&command).await;
-                    assert!(reply.contains(" OK "), "{command}: {reply}");
+                    assert!(reply.contains(" OK "), "seed {seed}, step {step}: {reply}");
                     continue;
                 }
-                2 => ("NOOP", client.run("NOOP").await),
+                2 => ("its NOOP", client.run("NOOP").await),
                 _ => {
                     let reply = client.run(&command).await;
-                    assert!(reply.contains(" OK "), "{command}: {reply}");
+                    assert!(reply.contains(" OK "), "seed {seed}, step {step}: {reply}");
                     if !silent.is_empty() {
                         let given = known_from(&names.join(" "));
                         for flags in &mut known[first as usize - 1..last as usize] {
@@ -1961,7 +1963,7 @@ async fn random_stores_by_two_sessions_never_leave_a_client_behind() {
                             }
                         }
                     }
-                    (command.as_str(), reply)
+                    ("its STORE", reply)
                 }
             };
             for (number, flags) in fetched_flags(&reply) {
