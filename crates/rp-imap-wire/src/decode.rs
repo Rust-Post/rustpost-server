@@ -213,8 +213,22 @@ impl Decoder {
                 }
             }
             Err(DecodeMessageError::DecodingFailure(_))
-            | Err(DecodeMessageError::DecodingRemainder { .. })
-            | Err(DecodeMessageError::MessageTooLong { .. })
+            | Err(DecodeMessageError::DecodingRemainder { .. }) => {
+                let tag = self.fragmentizer.decode_tag();
+                // imap-codec reads only the basic LIST; the extended one
+                // (RFC 5258) is read here.
+                match (tag, crate::list::parse(self.fragmentizer.message_bytes())) {
+                    (Some(tag), Some(command)) => Event::Command(Tagged {
+                        tag: tag.as_ref().to_owned(),
+                        command,
+                    }),
+                    (Some(tag), None) => Event::Bad {
+                        tag: tag.as_ref().to_owned(),
+                    },
+                    (None, _) => Event::Malformed,
+                }
+            }
+            Err(DecodeMessageError::MessageTooLong { .. })
             | Err(DecodeMessageError::MessagePoisoned { .. }) => {
                 match self.fragmentizer.decode_tag() {
                     Some(tag) => Event::Bad {
@@ -509,16 +523,18 @@ fn convert(body: CommandBody<'_>) -> Option<Command> {
             mailbox_wildcard,
         } => Command::List {
             reference: mailbox(&reference)?,
-            pattern: pattern(&mailbox_wildcard)?,
+            patterns: vec![pattern(&mailbox_wildcard)?],
             lsub: false,
+            extended: None,
         },
         CommandBody::Lsub {
             reference,
             mailbox_wildcard,
         } => Command::List {
             reference: mailbox(&reference)?,
-            pattern: pattern(&mailbox_wildcard)?,
+            patterns: vec![pattern(&mailbox_wildcard)?],
             lsub: true,
+            extended: None,
         },
         CommandBody::Status {
             mailbox: name,
@@ -1637,5 +1653,161 @@ mod tests {
         assert!(!set.contains(4, 7));
         // `5:*` on a mailbox whose largest is 3 still means message 3.
         assert!(set.contains(3, 3));
+    }
+
+    fn list(input: &str) -> (String, Vec<String>, Option<crate::ListOptions>) {
+        match command(input) {
+            Command::List {
+                reference,
+                patterns,
+                lsub: false,
+                extended,
+            } => (reference, patterns, extended),
+            other => panic!("{input}: {other:?}"),
+        }
+    }
+
+    fn options(edit: impl FnOnce(&mut crate::ListOptions)) -> Option<crate::ListOptions> {
+        let mut options = crate::ListOptions::default();
+        edit(&mut options);
+        Some(options)
+    }
+
+    #[test]
+    fn basic_list_stays_basic() {
+        assert_eq!(
+            list("a LIST \"\" \"*\"\r\n"),
+            ("".into(), vec!["*".into()], None)
+        );
+        assert_eq!(
+            list("a LIST \"\" %\r\n"),
+            ("".into(), vec!["%".into()], None)
+        );
+    }
+
+    #[test]
+    fn decodes_extended_list_selection_options() {
+        assert_eq!(
+            list("a LIST () \"\" \"*\"\r\n"),
+            ("".into(), vec!["*".into()], options(|_| {}))
+        );
+        assert_eq!(
+            list("a LIST (SPECIAL-USE) \"\" \"*\"\r\n").2,
+            options(|o| o.special_use = true)
+        );
+        assert_eq!(
+            list("a LIST (subscribed) \"\" \"*\"\r\n").2,
+            options(|o| o.subscribed = true)
+        );
+        assert_eq!(
+            list("a LIST (SUBSCRIBED RECURSIVEMATCH) \"\" \"*\"\r\n").2,
+            options(|o| {
+                o.subscribed = true;
+                o.recursive_match = true;
+            })
+        );
+        assert_eq!(
+            list("a LIST (REMOTE SUBSCRIBED REMOTE) \"\" \"*\"\r\n").2,
+            options(|o| {
+                o.subscribed = true;
+                o.remote = true;
+            })
+        );
+        assert_eq!(
+            list("a LIST (SUBSCRIBED SPECIAL-USE) \"\" \"*\"\r\n").2,
+            options(|o| {
+                o.subscribed = true;
+                o.special_use = true;
+            })
+        );
+    }
+
+    #[test]
+    fn decodes_extended_list_return_options() {
+        assert_eq!(
+            list("a LIST \"\" \"*\" RETURN (SPECIAL-USE)\r\n").2,
+            options(|o| o.return_special_use = true)
+        );
+        assert_eq!(
+            list("a LIST \"\" \"*\" RETURN (SUBSCRIBED CHILDREN SPECIAL-USE)\r\n").2,
+            options(|o| {
+                o.return_subscribed = true;
+                o.return_children = true;
+                o.return_special_use = true;
+            })
+        );
+        assert_eq!(
+            list("a LIST (SPECIAL-USE) \"\" \"*\" RETURN (CHILDREN SUBSCRIBED)\r\n").2,
+            options(|o| {
+                o.special_use = true;
+                o.return_children = true;
+                o.return_subscribed = true;
+            })
+        );
+        assert_eq!(list("a LIST \"\" % RETURN ()\r\n").2, options(|_| {}));
+        assert_eq!(
+            list("a LIST \"\" % RETURN (STATUS (MESSAGES unseen MESSAGES) CHILDREN)\r\n").2,
+            options(|o| {
+                o.return_children = true;
+                o.return_status = Some(vec![StatusItem::Messages, StatusItem::Unseen]);
+            })
+        );
+    }
+
+    #[test]
+    fn decodes_several_patterns() {
+        assert_eq!(
+            list("a LIST \"\" (\"INBOX\" \"*\")\r\n"),
+            ("".into(), vec!["INBOX".into(), "*".into()], options(|_| {}))
+        );
+        assert_eq!(
+            list("a LIST \"\" (% Sent/%)\r\n").1,
+            vec!["%".to_owned(), "Sent/%".to_owned()]
+        );
+    }
+
+    #[test]
+    fn extended_list_reads_strings_like_basic_list() {
+        // A literal reference and pattern, a quoted escape, any case of
+        // INBOX, and a modified UTF-7 name.
+        let got = list("a LIST () {5}\r\ninbox {4+}\r\nA\\B* RETURN (CHILDREN)\r\n");
+        assert_eq!((got.0.as_str(), got.1[0].as_str()), ("INBOX", "A\\B*"));
+        let got = list("a LIST () \"\" \"Entw&APw-rfe/\\\"x\\\\\"\r\n");
+        assert_eq!(got.1, vec!["Entwürfe/\"x\\".to_owned()]);
+    }
+
+    #[test]
+    fn refuses_what_rfc_5258_refuses() {
+        for input in [
+            // RECURSIVEMATCH needs SUBSCRIBED.
+            "a1 LIST (RECURSIVEMATCH) \"\" \"*\"\r\n",
+            "a1 LIST (REMOTE RECURSIVEMATCH) \"\" \"*\"\r\n",
+            "a1 LIST (SPECIAL-USE RECURSIVEMATCH) \"\" \"*\"\r\n",
+            // Options this server does not know.
+            "a1 LIST (X-FOO) \"\" \"*\"\r\n",
+            "a1 LIST \"\" \"*\" RETURN (X-FOO)\r\n",
+            "a1 LIST \"\" \"*\" RETURN (STATUS (SIZE))\r\n",
+            "a1 LIST \"\" \"*\" RETURN (STATUS ())\r\n",
+            // Broken syntax.
+            "a1 LIST (SUBSCRIBED \"\" \"*\"\r\n",
+            "a1 LIST \"\" (\"*\"\r\n",
+            "a1 LIST \"\" ()\r\n",
+            "a1 LIST \"\" \"*\" RETURN\r\n",
+            "a1 LIST \"\" \"*\" EXTRA (CHILDREN)\r\n",
+            "a1 LIST  () \"\" \"*\"\r\n",
+            "a1 LIST () \"\" \"*\" \r\n",
+            // What imap-codec refuses in a basic LIST stays refused: an
+            // 8-bit quoted string, and NUL in a literal.
+            "a1 LIST \"\" \"Entw\u{fc}rfe\"\r\n",
+            "a1 LIST () \"\" \"Entw\u{fc}rfe\"\r\n",
+            "a1 LIST \"\" {1+}\r\n\0\r\n",
+            "a1 LIST () \"\" {1+}\r\n\0\r\n",
+        ] {
+            assert_eq!(
+                events(input.as_bytes()),
+                vec![Event::Bad { tag: "a1".into() }],
+                "{input}"
+            );
+        }
     }
 }

@@ -1261,6 +1261,95 @@ fn wildcards() {
     assert!(!wildcard_match(b"Sent", b"Sent2"));
 }
 
+/// The matcher this server used before: tries every split of the name at
+/// each wildcard. Right, but exponential; kept here as the reference.
+fn reference_match(pattern: &[u8], name: &[u8]) -> bool {
+    match pattern.split_first() {
+        None => name.is_empty(),
+        Some((b'*', rest)) => (0..=name.len()).any(|i| reference_match(rest, &name[i..])),
+        Some((b'%', rest)) => {
+            let stop = name
+                .iter()
+                .position(|&b| b == DELIMITER as u8)
+                .unwrap_or(name.len());
+            (0..=stop).any(|i| reference_match(rest, &name[i..]))
+        }
+        Some((c, rest)) => name.first() == Some(c) && reference_match(rest, &name[1..]),
+    }
+}
+
+#[test]
+fn wildcards_agree_with_the_reference_on_random_input() {
+    let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut next = move |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    let pick = |alphabet: &[u8], len: u64, next: &mut dyn FnMut(u64) -> u64| -> Vec<u8> {
+        (0..len)
+            .map(|_| alphabet[next(alphabet.len() as u64) as usize])
+            .collect()
+    };
+    for _ in 0..20_000 {
+        let plen = next(9);
+        let nlen = next(12);
+        let pattern = pick(b"ab/*%", plen, &mut next);
+        let name = pick(b"ab/", nlen, &mut next);
+        assert_eq!(
+            wildcard_match(&pattern, &name),
+            reference_match(&pattern, &name),
+            "{:?} against {:?}",
+            String::from_utf8_lossy(&pattern),
+            String::from_utf8_lossy(&name)
+        );
+    }
+    // Patterns longer than one 64-bit word of positions.
+    let long: Vec<u8> = b"a*".repeat(40);
+    assert!(wildcard_match(&long, &b"a".repeat(40)));
+    assert!(!wildcard_match(&long, &b"a".repeat(39)));
+    assert!(wildcard_match(&b"%a".repeat(70), &b"xa".repeat(70)));
+    assert!(!wildcard_match(&b"%a".repeat(70), &b"x/a".repeat(70)));
+}
+
+#[test]
+fn wildcards_take_linear_time() {
+    // Exponential for the old matcher: minutes or hours.
+    let name = b"a".repeat(255);
+    let pattern = [
+        b"*".repeat(30),
+        b"%".repeat(30),
+        b"*%".repeat(30),
+        b"x".to_vec(),
+    ]
+    .concat();
+    let started = std::time::Instant::now();
+    for _ in 0..100 {
+        assert!(!wildcard_match(&pattern, &name));
+        assert!(!wildcard_match(&b"*a".repeat(200), &name[..199]));
+        // Separate wildcard runs, matched for real: enough name for the
+        // literals, so only the automaton can say no.
+        assert!(!wildcard_match(
+            &[b"*a".repeat(100), b"x".to_vec()].concat(),
+            &name
+        ));
+    }
+    // Too long to keep: matches nothing, and costs nothing to hold.
+    let huge = [b"a".repeat(Wildcard::MAX_LEN), b"*".to_vec()].concat();
+    assert!(wildcard_match(
+        &b"a".repeat(Wildcard::MAX_LEN),
+        &b"a".repeat(Wildcard::MAX_LEN)
+    ));
+    assert!(!wildcard_match(&huge, &b"a".repeat(Wildcard::MAX_LEN + 1)));
+    assert!(!wildcard_match(&b"ab".repeat(10_000_000), b"ab"));
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
 /// A day number (days since 1970-01-01) as an IMAP search date.
 fn imap_date(day: i64) -> String {
     const MONTHS: [&str; 12] = [
@@ -1759,6 +1848,544 @@ async fn address_groups_show_in_envelope_and_search() {
         };
         assert!(reply.contains(expected), "{query}: {reply}");
     }
+}
+
+/// The `* LIST` lines of a reply, in order.
+fn list_lines(reply: &str) -> Vec<&str> {
+    reply
+        .split("\r\n")
+        .filter(|line| line.starts_with("* LIST "))
+        .collect()
+}
+
+/// The 24 commands of an interoperability script run against the test
+/// server: every one completes, and no mailbox shows twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn list_answers_basic_and_extended_forms() {
+    let server = start(true).await;
+    let mut client = Client::login(server.addr).await;
+    let reply = client.run("CAPABILITY").await;
+    assert!(
+        reply.contains(" LIST-EXTENDED ") && reply.contains(" LIST-STATUS "),
+        "{reply}"
+    );
+    // A folder nobody subscribed to, next to the six standard ones.
+    client.run("CREATE imaptest").await;
+
+    let all = [
+        "* LIST (\\HasNoChildren) \"/\" \"INBOX\"",
+        "* LIST (\\HasNoChildren \\Archive) \"/\" \"Archive\"",
+        "* LIST (\\HasNoChildren \\Drafts) \"/\" \"Drafts\"",
+        "* LIST (\\HasNoChildren \\Junk) \"/\" \"Junk\"",
+        "* LIST (\\HasNoChildren \\Sent) \"/\" \"Sent\"",
+        "* LIST (\\HasNoChildren \\Trash) \"/\" \"Trash\"",
+        "* LIST (\\HasNoChildren) \"/\" \"imaptest\"",
+    ];
+    let subscribed: Vec<String> = all[..6]
+        .iter()
+        .map(|line| line.replacen(") \"/\"", " \\Subscribed) \"/\"", 1))
+        .collect();
+    let all_marked: Vec<String> = subscribed
+        .iter()
+        .cloned()
+        .chain([all[6].to_owned()])
+        .collect();
+    let special: Vec<&str> = all[1..6].to_vec();
+    let special_subscribed: Vec<&str> = subscribed[1..6].iter().map(String::as_str).collect();
+    let cases: Vec<(&str, Vec<&str>)> = vec![
+        ("LIST \"\" \"*\"", all.to_vec()),
+        ("LIST \"\" \"%\"", all.to_vec()),
+        ("LIST \"\" \"INBOX\"", vec![all[0]]),
+        ("LIST \"\" \"inbox\"", vec![all[0]]),
+        ("LIST \"\" \"imaptest\"", vec![all[6]]),
+        ("LIST \"\" \"nonexistent\"", vec![]),
+        ("LIST \"INBOX/\" \"*\"", vec![]),
+        ("LIST \"\" \"INBOX/*\"", vec![]),
+        ("LIST \"\" \"INBOX/%\"", vec![]),
+        ("LIST (SPECIAL-USE) \"\" \"*\"", special.clone()),
+        ("LIST \"\" \"*\" RETURN (SPECIAL-USE)", all.to_vec()),
+        ("LIST () \"\" \"*\"", all.to_vec()),
+        (
+            "LIST (SUBSCRIBED) \"\" \"*\"",
+            subscribed.iter().map(String::as_str).collect(),
+        ),
+        (
+            "LIST \"\" \"*\" RETURN (SUBSCRIBED)",
+            all_marked.iter().map(String::as_str).collect(),
+        ),
+        ("LIST \"\" \"*\" RETURN (CHILDREN)", all.to_vec()),
+        (
+            "LIST (SUBSCRIBED RECURSIVEMATCH) \"\" \"*\"",
+            subscribed.iter().map(String::as_str).collect(),
+        ),
+        ("LIST \"\" (\"INBOX\" \"*\")", all.to_vec()),
+        (
+            "LIST \"\" \"*\" RETURN (SUBSCRIBED CHILDREN SPECIAL-USE)",
+            all_marked.iter().map(String::as_str).collect(),
+        ),
+        (
+            "LIST (SUBSCRIBED SPECIAL-USE) \"\" \"*\"",
+            special_subscribed.clone(),
+        ),
+        (
+            "LIST (SPECIAL-USE) \"\" \"*\" RETURN (CHILDREN SUBSCRIBED)",
+            special_subscribed.clone(),
+        ),
+        // Extended: an empty pattern matches nothing, instead of asking
+        // for the delimiter.
+        ("LIST () \"\" \"\"", vec![]),
+    ];
+    for (command, expected) in cases {
+        let reply = client.run(command).await;
+        assert!(reply.contains(" OK LIST completed"), "{command}: {reply}");
+        assert_eq!(list_lines(&reply), expected, "{command}: {reply}");
+    }
+
+    let reply = client.run("LIST \"\" \"\"").await;
+    assert_eq!(list_lines(&reply), ["* LIST (\\Noselect) \"/\" \"\""]);
+    let reply = client.run("LSUB \"\" \"*\"").await;
+    assert_eq!(reply.matches("* LSUB ").count(), 6, "{reply}");
+    assert!(!reply.contains("imaptest"), "{reply}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn list_refuses_options_it_does_not_know() {
+    let server = start(true).await;
+    let mut client = Client::login(server.addr).await;
+    for command in [
+        "LIST (RECURSIVEMATCH) \"\" \"*\"",
+        "LIST (REMOTE RECURSIVEMATCH) \"\" \"*\"",
+        "LIST (X-UNKNOWN) \"\" \"*\"",
+        "LIST \"\" \"*\" RETURN (X-UNKNOWN)",
+        "LIST \"\" \"*\" RETURN (STATUS (X-UNKNOWN))",
+    ] {
+        let reply = client.run(command).await;
+        assert!(reply.contains(" BAD "), "{command}: {reply}");
+        assert!(list_lines(&reply).is_empty(), "{command}: {reply}");
+    }
+    // The session goes on.
+    let reply = client.run("NOOP").await;
+    assert!(reply.contains(" OK "), "{reply}");
+}
+
+/// RFC 5258 section 5, example 9, on this server's hierarchy, where a
+/// parent always exists.
+#[tokio::test(flavor = "multi_thread")]
+async fn list_recursivematch_reports_childinfo() {
+    let server = start(true).await;
+    let mut client = Client::login(server.addr).await;
+    for name in [
+        "foo2/bar1",
+        "foo2/bar2",
+        "baz2/bar2",
+        "baz2/bar22",
+        "baz2/bar222",
+        "eps2/mamba",
+        "qux2/bar2",
+    ] {
+        client.run(&format!("CREATE {name}")).await;
+    }
+    for name in [
+        "foo2/bar1",
+        "foo2/bar2",
+        "baz2/bar2",
+        "baz2/bar22",
+        "baz2/bar222",
+        "eps2",
+        "eps2/mamba",
+        "qux2/bar2",
+    ] {
+        let reply = client.run(&format!("SUBSCRIBE {name}")).await;
+        assert!(reply.contains(" OK "), "{reply}");
+    }
+    let reply = client
+        .run("LIST (RECURSIVEMATCH SUBSCRIBED) \"\" \"*2\"")
+        .await;
+    let mut lines = list_lines(&reply);
+    lines.sort_unstable();
+    let mut expected = vec![
+        // foo2/bar1 is subscribed and "*2" does not reach it.
+        "* LIST (\\HasChildren) \"/\" \"foo2\" (\"CHILDINFO\" (\"SUBSCRIBED\"))",
+        "* LIST (\\HasNoChildren \\Subscribed) \"/\" \"foo2/bar2\"",
+        "* LIST (\\HasNoChildren \\Subscribed) \"/\" \"baz2/bar2\"",
+        "* LIST (\\HasNoChildren \\Subscribed) \"/\" \"baz2/bar22\"",
+        "* LIST (\\HasNoChildren \\Subscribed) \"/\" \"baz2/bar222\"",
+        "* LIST (\\HasChildren \\Subscribed) \"/\" \"eps2\" (\"CHILDINFO\" (\"SUBSCRIBED\"))",
+        "* LIST (\\HasNoChildren \\Subscribed) \"/\" \"qux2/bar2\"",
+    ];
+    expected.sort_unstable();
+    // baz2 and qux2 are left out: every subscribed child is listed.
+    assert_eq!(lines, expected, "{reply}");
+
+    // A name that meets the selection carries CHILDINFO for any
+    // subscribed descendant, listed or not (RFC 5258 3.5, example 9 with
+    // "*"); one that does not is left out when they are all listed.
+    let reply = client
+        .run("LIST (RECURSIVEMATCH SUBSCRIBED) \"\" \"*\"")
+        .await;
+    let lines = list_lines(&reply);
+    assert!(
+        lines.contains(
+            &"* LIST (\\HasChildren \\Subscribed) \"/\" \"eps2\" (\"CHILDINFO\" (\"SUBSCRIBED\"))"
+        ),
+        "{reply}"
+    );
+    assert!(lines.contains(&"* LIST (\\HasNoChildren \\Subscribed) \"/\" \"eps2/mamba\""));
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.ends_with("\"foo2\" (\"CHILDINFO\" (\"SUBSCRIBED\"))"))
+    );
+    assert!(
+        !lines.iter().any(|line| line.contains("\"baz2\"")),
+        "{reply}"
+    );
+
+    // Without RECURSIVEMATCH, only what is subscribed, and no CHILDINFO.
+    let reply = client.run("LIST (SUBSCRIBED) \"\" \"%2\"").await;
+    assert_eq!(
+        list_lines(&reply),
+        ["* LIST (\\HasChildren \\Subscribed) \"/\" \"eps2\""],
+        "{reply}"
+    );
+}
+
+/// IMAP subscribes to names: deleting a mailbox keeps its name
+/// subscribed (RFC 9051 6.3.7), which LIST (SUBSCRIBED) shows as
+/// `\NonExistent` (RFC 5258 3).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deleted_mailbox_stays_subscribed_by_name() {
+    let server = start(true).await;
+    let mut client = Client::login(server.addr).await;
+    client.run("CREATE a/b").await;
+    client.run("SUBSCRIBE a/b").await;
+    let reply = client.run("DELETE a/b").await;
+    assert!(reply.contains(" OK "), "{reply}");
+    let reply = client.run("DELETE a").await;
+    assert!(reply.contains(" OK "), "{reply}");
+
+    let reply = client.run("LIST (SUBSCRIBED) \"\" \"a*\"").await;
+    assert_eq!(
+        list_lines(&reply),
+        ["* LIST (\\NonExistent \\HasNoChildren \\Subscribed) \"/\" \"a/b\""],
+        "{reply}"
+    );
+    // Neither "a" nor "a/b" exists: RECURSIVEMATCH names "a" for its
+    // subscribed child.
+    let reply = client
+        .run("LIST (SUBSCRIBED RECURSIVEMATCH) \"\" \"a\"")
+        .await;
+    assert_eq!(
+        list_lines(&reply),
+        ["* LIST (\\NonExistent \\HasNoChildren) \"/\" \"a\" (\"CHILDINFO\" (\"SUBSCRIBED\"))"],
+        "{reply}"
+    );
+    // A name that does not exist is not a mailbox to LIST without
+    // SUBSCRIBED, nor to RETURN (SUBSCRIBED).
+    for command in [
+        "LIST \"\" \"a*\"",
+        "LIST () \"\" \"a*\" RETURN (SUBSCRIBED)",
+    ] {
+        let reply = client.run(command).await;
+        assert!(list_lines(&reply).is_empty(), "{command}: {reply}");
+    }
+    let reply = client.run("LSUB \"\" \"a*\"").await;
+    assert!(reply.contains("* LSUB () \"/\" \"a/b\"\r\n"), "{reply}");
+    let reply = client.run("LSUB \"\" \"%\"").await;
+    assert!(
+        reply.contains("* LSUB (\\Noselect) \"/\" \"a\"\r\n"),
+        "{reply}"
+    );
+
+    // Made again, it is subscribed again.
+    client.run("CREATE a/b").await;
+    let reply = client.run("LIST \"\" \"a/b\" RETURN (SUBSCRIBED)").await;
+    assert_eq!(
+        list_lines(&reply),
+        ["* LIST (\\HasNoChildren \\Subscribed) \"/\" \"a/b\""],
+        "{reply}"
+    );
+
+    // A lost name can be unsubscribed; UNSUBSCRIBE of a name that is not
+    // subscribed is OK too (RFC 9051 6.3.8). SUBSCRIBE still wants a
+    // mailbox or a name that is subscribed already.
+    client.run("DELETE a/b").await;
+    let reply = client.run("SUBSCRIBE a/b").await;
+    assert!(reply.contains(" OK "), "{reply}");
+    let reply = client.run("UNSUBSCRIBE a/b").await;
+    assert!(reply.contains(" OK "), "{reply}");
+    let reply = client.run("UNSUBSCRIBE a/b").await;
+    assert!(reply.contains(" OK "), "{reply}");
+    let reply = client.run("UNSUBSCRIBE never/there").await;
+    assert!(reply.contains(" OK "), "{reply}");
+    let reply = client.run("SUBSCRIBE a/b").await;
+    assert!(reply.contains(" NO [NONEXISTENT]"), "{reply}");
+    let reply = client.run("LSUB \"\" \"a*\"").await;
+    assert!(!reply.contains("* LSUB"), "{reply}");
+}
+
+/// RFC 9051 6.3.6: RENAME does not change the subscription of the old
+/// name; this server also subscribes the new one, which 6.3.6 allows, so
+/// a client that does nothing about subscriptions keeps the folder.
+#[tokio::test(flavor = "multi_thread")]
+async fn rename_keeps_the_old_name_subscribed() {
+    let server = start(true).await;
+    let mut client = Client::login(server.addr).await;
+    client.run("CREATE X/kid").await;
+    client.run("SUBSCRIBE X").await;
+    client.run("SUBSCRIBE X/kid").await;
+    let reply = client.run("RENAME X Y").await;
+    assert!(reply.contains(" OK "), "{reply}");
+    let reply = client.run("LIST (SUBSCRIBED) \"\" \"*\"").await;
+    let mut lines: Vec<&str> = list_lines(&reply)
+        .into_iter()
+        .filter(|line| line.contains("\"X") || line.contains("\"Y"))
+        .collect();
+    lines.sort_unstable();
+    assert_eq!(
+        lines,
+        [
+            "* LIST (\\HasChildren \\Subscribed) \"/\" \"Y\"",
+            "* LIST (\\HasNoChildren \\Subscribed) \"/\" \"Y/kid\"",
+            "* LIST (\\NonExistent \\HasNoChildren \\Subscribed) \"/\" \"X\"",
+            "* LIST (\\NonExistent \\HasNoChildren \\Subscribed) \"/\" \"X/kid\"",
+        ],
+        "{reply}"
+    );
+    // The sequence RFC 9051 6.3.6 gives clients to keep things in step.
+    for command in ["SUBSCRIBE Y", "UNSUBSCRIBE X", "UNSUBSCRIBE X/kid"] {
+        let reply = client.run(command).await;
+        assert!(reply.contains(" OK "), "{command}: {reply}");
+    }
+    let reply = client.run("LSUB \"\" \"*\"").await;
+    assert!(!reply.contains("\"X"), "{reply}");
+    assert!(reply.contains("\"Y\""), "{reply}");
+}
+
+/// Two sessions: one deletes and makes a subscribed mailbox again and
+/// again, the other lists subscriptions. No answer may name it twice
+/// (RFC 5258 3.3) or call it both a mailbox and `\NonExistent`.
+#[tokio::test(flavor = "multi_thread")]
+async fn subscription_lists_never_show_a_name_twice() {
+    let server = start(true).await;
+    let mut lister = Client::login(server.addr).await;
+    // Subscribed from here on: as a mailbox, or as a name kept by DELETE
+    // until CREATE takes it back. Every answer must show it exactly once.
+    lister.run("CREATE zz").await;
+    lister.run("SUBSCRIBE zz").await;
+    let addr = server.addr;
+    let churn = tokio::spawn(async move {
+        let mut client = Client::login(addr).await;
+        for _ in 0..150 {
+            client.run("CREATE zz").await;
+            client.run("SUBSCRIBE zz").await;
+            client.run("DELETE zz").await;
+        }
+    });
+    let mut seen = 0;
+    while !churn.is_finished() {
+        for command in [
+            "LSUB \"\" \"z*\"",
+            "LIST (SUBSCRIBED) \"\" \"z*\"",
+            "LIST (SUBSCRIBED RECURSIVEMATCH) \"\" \"z*\" RETURN (CHILDREN)",
+        ] {
+            let reply = lister.run(command).await;
+            assert_eq!(reply.matches("\"zz\"").count(), 1, "{command}: {reply}");
+            seen += 1;
+        }
+    }
+    churn.await.unwrap();
+    assert!(seen > 0);
+}
+
+/// Runs `first` and `second` in two sessions at the same moment, `rounds`
+/// times, each round on fresh names given by `setup`, and hands each
+/// outcome to `check` with a third session to look at the result.
+async fn race(
+    server: &Server,
+    rounds: usize,
+    setup: impl Fn(usize) -> Vec<String>,
+    first: impl Fn(usize) -> String,
+    second: impl Fn(usize) -> String,
+    check: impl AsyncFn(usize, &str, &str, &mut Client),
+) {
+    let mut a = Client::login(server.addr).await;
+    let mut b = Client::login(server.addr).await;
+    let mut look = Client::login(server.addr).await;
+    for round in 0..rounds {
+        for command in setup(round) {
+            let reply = look.run(&command).await;
+            assert!(reply.contains(" OK "), "{command}: {reply}");
+        }
+        let (first, second) = (first(round), second(round));
+        let (one, two) = tokio::join!(a.run(&first), b.run(&second));
+        check(round, &one, &two, &mut look).await;
+    }
+}
+
+fn subscribed_names(lsub: &str) -> Vec<String> {
+    lsub.split("\r\n")
+        .filter(|line| line.starts_with("* LSUB"))
+        .filter_map(|line| line.rsplit_once(" \"/\" "))
+        .map(|(_, name)| name.trim_matches('"').to_owned())
+        .collect()
+}
+
+/// SUBSCRIBE and UNSUBSCRIBE go by name under the account's lock: racing
+/// a RENAME, the end state is one that running them in some order gives.
+#[tokio::test(flavor = "multi_thread")]
+async fn subscription_changes_and_renames_serialize() {
+    let server = start(true).await;
+    race(
+        &server,
+        40,
+        |r| vec![format!("CREATE uf{r}"), format!("SUBSCRIBE uf{r}")],
+        |r| format!("UNSUBSCRIBE uf{r}"),
+        |r| format!("RENAME uf{r} ug{r}"),
+        async |r, unsub, rename, look| {
+            assert!(unsub.contains(" OK "), "{unsub}");
+            assert!(rename.contains(" OK "), "{rename}");
+            let (f, g) = (format!("uf{r}"), format!("ug{r}"));
+            let names: Vec<String> = subscribed_names(&look.run("LSUB \"\" \"u*\"").await)
+                .into_iter()
+                .filter(|name| *name == f || *name == g)
+                .collect();
+            // UNSUBSCRIBE first: neither; RENAME first: g only.
+            assert!(
+                names.is_empty() || names == [g.clone()],
+                "round {r}: {names:?} (f={f})"
+            );
+        },
+    )
+    .await;
+    race(
+        &server,
+        40,
+        |r| vec![format!("CREATE sf{r}")],
+        |r| format!("SUBSCRIBE sf{r}"),
+        |r| format!("RENAME sf{r} sg{r}"),
+        async |r, sub, rename, look| {
+            assert!(rename.contains(" OK "), "{rename}");
+            let (f, g) = (format!("sf{r}"), format!("sg{r}"));
+            let mut names: Vec<String> = subscribed_names(&look.run("LSUB \"\" \"s*\"").await)
+                .into_iter()
+                .filter(|name| *name == f || *name == g)
+                .collect();
+            names.sort();
+            if sub.contains(" OK ") {
+                // SUBSCRIBE first: f stays subscribed and g gets it too.
+                assert_eq!(names, [format!("sf{r}"), format!("sg{r}")], "round {r}");
+            } else {
+                // RENAME first: no f to subscribe.
+                assert!(sub.contains(" NO [NONEXISTENT]"), "{sub}");
+                assert!(names.is_empty(), "round {r}: {names:?}");
+            }
+        },
+    )
+    .await;
+}
+
+/// DELETE goes by name under the account's lock: racing a RENAME, it
+/// deletes the mailbox under its old name or answers NO, and never
+/// deletes the mailbox under its new name.
+#[tokio::test(flavor = "multi_thread")]
+async fn delete_never_deletes_a_renamed_mailbox() {
+    let server = start(true).await;
+    race(
+        &server,
+        40,
+        |r| vec![format!("CREATE df{r}")],
+        |r| format!("DELETE df{r}"),
+        |r| format!("RENAME df{r} dg{r}"),
+        async |r, delete, rename, look| {
+            let listed = look.run("LIST \"\" \"d*\"").await;
+            let (f, g) = (format!("\"df{r}\""), format!("\"dg{r}\""));
+            assert!(!listed.contains(&f), "{listed}");
+            if delete.contains(" OK ") {
+                // DELETE first: nothing left, and RENAME found nothing.
+                assert!(rename.contains(" NO [NONEXISTENT]"), "{rename}");
+                assert!(!listed.contains(&g), "{listed}");
+            } else {
+                assert!(delete.contains(" NO [NONEXISTENT]"), "{delete}");
+                assert!(rename.contains(" OK "), "{rename}");
+                assert!(listed.contains(&g), "{listed}");
+            }
+        },
+    )
+    .await;
+    // UNSUBSCRIBE racing DELETE answers, whichever runs first.
+    race(
+        &server,
+        40,
+        |r| vec![format!("CREATE xf{r}"), format!("SUBSCRIBE xf{r}")],
+        |r| format!("UNSUBSCRIBE xf{r}"),
+        |r| format!("DELETE xf{r}"),
+        async |_, unsub, delete, _| {
+            assert!(unsub.contains(" OK "), "{unsub}");
+            assert!(delete.contains(" OK "), "{delete}");
+        },
+    )
+    .await;
+}
+
+/// RENAME to the name a mailbox has is a rename to a name that exists
+/// (RFC 9051 6.3.6).
+#[tokio::test(flavor = "multi_thread")]
+async fn rename_to_its_own_name_is_refused() {
+    let server = start(true).await;
+    let mut client = Client::login(server.addr).await;
+    client.run("CREATE same").await;
+    let reply = client.run("RENAME same same").await;
+    assert!(reply.contains(" NO [ALREADYEXISTS]"), "{reply}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn list_status_follows_each_selected_mailbox() {
+    let server = start(true).await;
+    deliver(&server, 2).await;
+    let mut client = Client::login(server.addr).await;
+    client.run("CREATE Work/Reports").await;
+    client.run("SUBSCRIBE Work/Reports").await;
+
+    let reply = client
+        .run("LIST \"\" \"%\" RETURN (STATUS (MESSAGES UNSEEN))")
+        .await;
+    assert!(
+        reply.contains(
+            "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n* STATUS \"INBOX\" (MESSAGES 2 UNSEEN 2)\r\n"
+        ),
+        "{reply}"
+    );
+    assert!(
+        reply.contains(
+            "* LIST (\\HasChildren) \"/\" \"Work\"\r\n* STATUS \"Work\" (MESSAGES 0 UNSEEN 0)\r\n"
+        ),
+        "{reply}"
+    );
+    assert_eq!(reply.matches("* STATUS ").count(), 7, "{reply}");
+
+    // RECENT comes with the rest, read at the same moment.
+    let reply = client
+        .run("LIST \"\" \"INBOX\" RETURN (STATUS (MESSAGES RECENT))")
+        .await;
+    assert!(
+        reply.contains("* STATUS \"INBOX\" (MESSAGES 2 RECENT 2)\r\n"),
+        "{reply}"
+    );
+
+    // Work is listed only for its subscribed child: no STATUS for it
+    // (RFC 5819 section 3).
+    let reply = client
+        .run("LIST (SUBSCRIBED RECURSIVEMATCH) \"\" \"W%\" RETURN (STATUS (MESSAGES))")
+        .await;
+    assert_eq!(
+        reply
+            .split("\r\n")
+            .filter(|line| line.starts_with('*'))
+            .collect::<Vec<_>>(),
+        ["* LIST (\\HasChildren) \"/\" \"Work\" (\"CHILDINFO\" (\"SUBSCRIBED\"))"],
+        "{reply}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
