@@ -143,7 +143,10 @@ impl Session {
     }
 
     /// Messages only in the deleted mailbox are deleted with it; those also
-    /// in other mailboxes stay there.
+    /// in other mailboxes stay there. A mailbox with mailboxes under it is
+    /// refused with HASCHILDREN, as RFC 9051 6.3.4 asks of a server that
+    /// does not leave it behind as a `\Noselect` name: every mailbox here
+    /// can hold mail.
     pub(crate) async fn delete(&mut self, tag: String, name: String) -> anyhow::Result<()> {
         let account = self.account()?;
         let Some(mailbox) = self.mail.mailbox_by_path(account.id, &name).await? else {
@@ -275,7 +278,7 @@ impl Session {
         };
         let pairs = match result {
             Ok(pairs) => pairs,
-            Err(error) => return self.refused(&tag, error).await,
+            Err(error) => return self.refused_target(&tag, error).await,
         };
         if pairs.is_empty() {
             self.sync().await?;

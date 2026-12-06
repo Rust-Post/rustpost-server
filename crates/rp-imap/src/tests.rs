@@ -201,6 +201,57 @@ async fn sasl_plain_login_works_inline_and_after_continuation() {
     assert!(line.starts_with("a OK"), "{line}");
 }
 
+/// A SASL PLAIN response that asks to act as `authzid`.
+fn sasl_plain_as(authzid: &str, user: &str, password: &str) -> String {
+    base64::engine::general_purpose::STANDARD.encode(format!("{authzid}\0{user}\0{password}"))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sasl_plain_refuses_to_act_as_another_user() {
+    let server = start(true).await;
+    let ana = "ana@example.org";
+    let (mut client, _) = Client::connect(server.addr).await;
+
+    // The right password for ana, asking to act as eva: authentication
+    // succeeded, authorization did not (RFC 9051 7.1). Nobody logs in.
+    let as_eva = sasl_plain_as("eva@example.org", ana, test_password());
+    let reply = client.run(&format!("AUTHENTICATE PLAIN {as_eva}")).await;
+    assert!(reply.contains("NO [AUTHORIZATIONFAILED]"), "{reply}");
+    let reply = client.run("SELECT INBOX").await;
+    assert!(reply.contains("NO authenticate first"), "{reply}");
+
+    // A wrong password or an unknown user gets what LOGIN gets, so the
+    // authzid does not tell a right password from a wrong one for free:
+    // these failures count, and the third ends the session.
+    let wrong = sasl_plain_as("eva@example.org", ana, "mala");
+    let reply = client.run(&format!("AUTHENTICATE PLAIN {wrong}")).await;
+    assert!(reply.contains("NO [AUTHENTICATIONFAILED]"), "{reply}");
+    let unknown = sasl_plain_as("eva@example.org", "nadie@example.org", "mala");
+    let reply = client.run(&format!("AUTHENTICATE PLAIN {unknown}")).await;
+    assert!(reply.contains("NO [AUTHENTICATIONFAILED]"), "{reply}");
+    client.expect("* BYE", Duration::from_secs(5)).await;
+
+    // An authzid that is the authcid itself is no other user.
+    let (mut client, _) = Client::connect(server.addr).await;
+    let as_self = sasl_plain_as(ana, ana, test_password());
+    let reply = client.run(&format!("AUTHENTICATE PLAIN {as_self}")).await;
+    assert!(reply.contains("OK [CAPABILITY"), "{reply}");
+
+    // A disabled account's right password is not confirmed either.
+    let disable = rp_mail::admin::UserUpdate {
+        disabled: Some(true),
+        ..Default::default()
+    };
+    server
+        .mail
+        .update_user(None, server.account.id, disable)
+        .await
+        .unwrap();
+    let (mut client, _) = Client::connect(server.addr).await;
+    let reply = client.run(&format!("AUTHENTICATE PLAIN {as_eva}")).await;
+    assert!(reply.contains("NO [AUTHENTICATIONFAILED]"), "{reply}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn list_reports_special_use() {
     let server = start(true).await;
@@ -772,6 +823,10 @@ async fn folders_nest_rename_and_delete() {
     assert!(reply.contains("\"Archive2/2026/Q1\""), "{reply}");
     assert!(reply.contains("(\\HasNoChildren) \"/\" \"Job\""), "{reply}");
 
+    // A role mailbox cannot go even without its children, so it is not
+    // HASCHILDREN, which tells the client to delete those first.
+    let reply = client.run("CREATE Trash/Old").await;
+    assert!(reply.contains("OK CREATE"), "{reply}");
     for (command, code) in [
         ("RENAME INBOX Sent", "NO [ALREADYEXISTS]"),
         ("RENAME Trash Bin", "NO [CANNOT]"),
@@ -779,7 +834,8 @@ async fn folders_nest_rename_and_delete() {
         ("RENAME Nope Other", "NO [NONEXISTENT]"),
         ("RENAME Job Sent", "NO [ALREADYEXISTS]"),
         ("DELETE Trash", "NO [CANNOT]"),
-        ("DELETE Archive2", "NO [CANNOT]"),
+        ("DELETE Archive2", "NO [HASCHILDREN]"),
+        ("DELETE Archive2/2026", "NO [HASCHILDREN]"),
         ("DELETE Nope", "NO [NONEXISTENT]"),
     ] {
         let reply = client.run(command).await;
@@ -791,6 +847,11 @@ async fn folders_nest_rename_and_delete() {
     assert!(reply.contains("OK DELETE"), "{reply}");
     let reply = client.run("STATUS INBOX (MESSAGES)").await;
     assert!(reply.contains("MESSAGES 1"), "{reply}");
+    // With the children gone, the parents can go too.
+    for name in ["Archive2/2026", "Archive2"] {
+        let reply = client.run(&format!("DELETE {name}")).await;
+        assert!(reply.contains("OK DELETE"), "{name}: {reply}");
+    }
 
     // Non-ASCII names travel as modified UTF-7 and are stored as Unicode.
     let reply = client.run("CREATE \"A&APE-o\"").await;
@@ -881,6 +942,21 @@ async fn keywords_show_in_flags_store_and_search() {
         .run(&format!("STORE 1 +FLAGS ({})", many.join(" ")))
         .await;
     assert!(reply.contains("NO [LIMIT]"), "{reply}");
+
+    // So is a keyword longer than the 255 characters kept: the command is
+    // valid IMAP, so this is no BAD (RFC 9051 7.1.3), in STORE or APPEND.
+    let longest = "k".repeat(255);
+    let reply = client.run(&format!("STORE 2 +FLAGS ({longest})")).await;
+    assert!(reply.contains(" OK "), "{reply}");
+    let long = "k".repeat(256);
+    let reply = client.run(&format!("STORE 2 +FLAGS ({long})")).await;
+    assert!(reply.contains("NO [LIMIT]"), "{reply}");
+    let reply = client
+        .run_literal(&format!("APPEND INBOX ({long})"), "Subject: x\r\n\r\ny")
+        .await;
+    assert!(reply.contains("NO [LIMIT]"), "{reply}");
+    let reply = client.run("STATUS INBOX (MESSAGES)").await;
+    assert!(reply.contains("MESSAGES 2"), "nothing appended: {reply}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1142,6 +1218,26 @@ fn wildcards() {
     assert!(!wildcard_match(b"%", b"a/b"));
     assert!(wildcard_match(b"S%t", b"Sent"));
     assert!(!wildcard_match(b"Sent", b"Sent2"));
+}
+
+#[test]
+fn a_target_deleted_meanwhile_is_trycreate() {
+    // The store refuses an APPEND, COPY or MOVE whose target another
+    // session deleted after this one looked it up: the target is missing
+    // all the same (RFC 9051 6.3.12, 6.4.7, 6.4.8).
+    assert_eq!(
+        target_refusal_text(Refusal::NoMailbox),
+        "NO [TRYCREATE] no such mailbox"
+    );
+    // Anywhere else a missing mailbox is NONEXISTENT, as in RFC 5530's
+    // RENAME example.
+    assert_eq!(
+        refusal_text(Refusal::NoMailbox),
+        "NO [NONEXISTENT] no such mailbox"
+    );
+    for why in [Refusal::TooManyKeywords, Refusal::NameTaken] {
+        assert_eq!(target_refusal_text(why), refusal_text(why));
+    }
 }
 
 /// A day number (days since 1970-01-01) as an IMAP search date.

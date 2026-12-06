@@ -133,8 +133,8 @@ retried as it was.
 Known departures from RFC 3501, both of which RFC 9051 allows:
 
 - `DELETE` of a mailbox that has mailboxes under it is refused
-  (`NO [CANNOT]`) instead of leaving a `\Noselect` name: every mailbox here
-  can hold mail.
+  (`NO [HASCHILDREN]`, RFC 9051 6.3.4) instead of leaving a `\Noselect`
+  name: every mailbox here can hold mail.
 - `SUBSCRIBE` insists that the mailbox exists, and `LSUB` lists only
   mailboxes that do.
 
@@ -154,6 +154,26 @@ is all NIL; an obsolete source route is the address's second field. `SEARCH
 FROM`, `TO`, `CC` and `BCC` match group names too. The groups are kept in
 the message's cached metadata beside the flat address lists, so a message
 stored before this shows its members without their groups.
+
+Refusals carry the response codes of RFC 5530 and RFC 9051 7.1, chosen by
+what the client can do next:
+
+- `DELETE` of a mailbox with mailboxes under it gets `HASCHILDREN`:
+  deleting those first lets it succeed. A mailbox with a role (INBOX,
+  Sent, Trash...) gets `CANNOT`, children or not, since it can never go.
+- `AUTHENTICATE PLAIN` asking to act as another user (an authorization
+  identity that is neither empty nor the user's own) gets
+  `AUTHORIZATIONFAILED`, but only once the password is checked: the code
+  says that authentication succeeded. A wrong password gets
+  `AUTHENTICATIONFAILED` as from `LOGIN`, and counts toward the three
+  failures that end the session. So only a client that sent the right
+  password learns that it was right, which the same password without the
+  authorization identity would have told it by logging in.
+- `APPEND`, `COPY` and `MOVE` get `TRYCREATE` whenever the target does not
+  exist, also when another session deletes it while the command runs.
+- A keyword longer than 255 characters gets `NO [LIMIT]`, as too many
+  keywords on one message do: the command is valid IMAP, so it is not
+  `BAD`.
 
 ## 6. JMAP changes
 
