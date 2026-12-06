@@ -40,15 +40,16 @@ pub enum Event {
     /// A line was unparsable and had no tag.
     Malformed,
     /// The input cannot be framed safely past this point: a command grew
-    /// past the limit, or announced a non-synchronizing literal larger
-    /// than it, whose octets the client sends without waiting. Nothing is
+    /// past the limit, or announced a non-synchronizing literal it has no
+    /// room for, whose octets the client sends without waiting. Nothing is
     /// decoded after this; the connection must end.
     TooLarge,
 }
 
 pub struct Decoder {
     fragmentizer: Fragmentizer,
-    max_literal: u32,
+    /// The most octets a command may take, its literals included.
+    limit: u32,
     authenticating: bool,
     idling: bool,
     /// Set with [`Event::TooLarge`]: the input is given up on for good.
@@ -59,7 +60,7 @@ impl Decoder {
     pub fn new(max_message: u32) -> Self {
         Self {
             fragmentizer: Fragmentizer::new(max_message),
-            max_literal: max_message,
+            limit: max_message,
             authenticating: false,
             idling: false,
             closed: false,
@@ -96,7 +97,7 @@ impl Decoder {
                 ..
             } = fragment
             {
-                if length > self.max_literal {
+                if !self.has_room_for(length) {
                     return Some(self.reject_literal(mode));
                 }
                 if mode == LiteralMode::Sync {
@@ -129,7 +130,19 @@ impl Decoder {
         }
     }
 
-    /// Refuses a literal larger than the limit, before any of it is read.
+    /// Whether the command can still end within the limit with a literal
+    /// of `length` octets: room for the octets and for the CRLF that must
+    /// follow them (RFC 9051 7.6). Without it the command can only grow
+    /// past the limit, so the literal is refused as it is announced rather
+    /// than uploaded in vain.
+    fn has_room_for(&self, length: u32) -> bool {
+        let read = self.fragmentizer.message_bytes().len() as u64;
+        !self.fragmentizer.is_max_message_size_exceeded()
+            && read + u64::from(length) + 2 <= u64::from(self.limit)
+    }
+
+    /// Refuses a literal the command has no room for, before any of it is
+    /// read.
     fn reject_literal(&mut self, mode: LiteralMode) -> Event {
         if mode == LiteralMode::NonSync {
             // The client sends these octets without waiting (RFC 7888 3).
@@ -862,54 +875,133 @@ mod tests {
         );
     }
 
-    /// A literal of exactly the limit is read as a literal, so nothing in it
-    /// is a command; with the rest of the command it no longer fits. Nor do
-    /// literals that fit one by one but not together.
+    /// A command is taken only if it can end within the limit, so a literal
+    /// needs room for its octets and for the CRLF that must follow them.
+    /// With a limit of 64, `a APPEND INBOX {41}\r\n` takes 21 octets and
+    /// leaves room for exactly 41; the line of `{40+}` is one octet longer.
     #[test]
-    fn a_command_that_grows_past_the_limit_ends_decoding() {
-        let hidden = b"b LOGOUT\r\n".repeat(7);
-        let at_the_limit = [
-            b"a APPEND INBOX {64+}\r\n".as_slice(),
-            &hidden[..64],
-            b"\r\nc NOOP\r\n",
-        ]
-        .concat();
-        let together_too_large = [
-            b"a LOGIN {30+}\r\n".as_slice(),
-            &hidden[..30],
-            b" {30+}\r\n",
-            &hidden[..30],
-            b"\r\nc NOOP\r\n",
-        ]
-        .concat();
-        for input in [at_the_limit, together_too_large] {
-            let (mut decoder, got) = events_at(64, |_| {}, &input);
-            assert_eq!(got, vec![Event::TooLarge]);
-            decoder.push(b"d NOOP\r\n");
-            assert_eq!(decoder.next_event(), None);
-        }
+    fn a_literal_is_taken_only_if_the_command_can_end_within_the_limit() {
+        let append = |octets: &[u8]| {
+            Event::Command(Tagged {
+                tag: "a".into(),
+                command: Command::Append {
+                    mailbox: "INBOX".into(),
+                    flags: Flags::default(),
+                    date: None,
+                    message: octets.to_vec(),
+                },
+            })
+        };
+        let octets = [b'x'; 41];
 
-        // Synchronizing: a continuation, then the same end once it arrives.
-        let (mut decoder, got) = events_at(64, |_| {}, b"a APPEND INBOX {64}\r\n");
+        // A command of exactly the limit is decoded.
+        let (mut decoder, got) = events_at(64, |_| {}, b"a APPEND INBOX {41}\r\n");
         assert_eq!(got, vec![Event::SendContinuation]);
-        decoder.push(&hidden[..64]);
-        decoder.push(b"\r\nc NOOP\r\n");
-        assert_eq!(drain(&mut decoder), vec![Event::TooLarge]);
+        decoder.push(&octets);
+        decoder.push(b"\r\nb NOOP\r\n");
+        assert_eq!(drain(&mut decoder), vec![append(&octets), noop("b")]);
+        let input = [
+            b"a APPEND INBOX {40+}\r\n".as_slice(),
+            &octets[..40],
+            b"\r\nb NOOP\r\n",
+        ]
+        .concat();
+        let (_, got) = events_at(64, |_| {}, &input);
+        assert_eq!(got, vec![append(&octets[..40]), noop("b")]);
+
+        // One octet more is refused as it is announced: synchronizing,
+        // without a continuation, so the client sends its next command
+        // instead of the literal; non-synchronizing, by ending decoding
+        // before any of the octets that follow arrive.
+        let (mut decoder, got) = events_at(64, |_| {}, b"a APPEND INBOX {42}\r\n");
+        assert_eq!(got, vec![Event::Bad { tag: "a".into() }]);
+        decoder.push(b"b NOOP\r\n");
+        assert_eq!(drain(&mut decoder), vec![noop("b")]);
+        let (mut decoder, got) = events_at(64, |_| {}, b"a APPEND INBOX {41+}\r\n");
+        assert_eq!(got, vec![Event::TooLarge]);
+        decoder.push(&octets);
+        decoder.push(b"\r\nb NOOP\r\n");
+        assert_eq!(decoder.next_event(), None);
     }
 
-    /// The client sends a synchronizing literal only after a continuation,
-    /// so refusing one leaves nothing of it to skip: the next line is the
-    /// client's next command, whatever was going on.
+    /// A non-synchronizing literal the command has no room for ends
+    /// decoding as it is announced, though it fits the limit on its own: a
+    /// literal of exactly the limit, or literals that fit one by one but
+    /// not together. A command that grows past the limit in the line that
+    /// ends it ends decoding too, once that line is in.
     #[test]
-    fn sync_literal_over_the_limit_is_refused_and_the_next_command_decodes() {
+    fn a_command_that_cannot_fit_ends_decoding() {
+        let hidden = b"b LOGOUT\r\n".repeat(7);
+        let cases: [(&str, Vec<u8>, Vec<u8>); 3] = [
+            (
+                "a literal of exactly the limit",
+                b"a APPEND INBOX {64+}\r\n".to_vec(),
+                [&hidden[..64], b"\r\n"].concat(),
+            ),
+            (
+                "literals too large together",
+                [
+                    b"a LOGIN {30+}\r\n".as_slice(),
+                    &hidden[..30],
+                    b" {30+}\r\n",
+                ]
+                .concat(),
+                [&hidden[..30], b"\r\n"].concat(),
+            ),
+            (
+                "the last line",
+                [b"a LOGIN {3+}\r\nana ".as_slice(), &[b'x'; 60], b"\r\n"].concat(),
+                Vec::new(),
+            ),
+        ];
+        for (name, head, rest) in cases {
+            let (mut decoder, got) = events_at(64, |_| {}, &head);
+            assert_eq!(got, vec![Event::TooLarge], "{name}");
+            decoder.push(&rest);
+            decoder.push(b"c NOOP\r\n");
+            assert_eq!(decoder.next_event(), None, "{name}");
+        }
+    }
+
+    /// A synchronizing literal the command has no room for is refused
+    /// with no continuation, and RFC 9051 2.2.1 has the client send none of
+    /// the command after that: the next line is the client's next command,
+    /// whatever was going on.
+    #[test]
+    fn sync_literal_without_room_is_refused_and_the_next_command_decodes() {
         let none: Setup = |_| {};
         let bad = || Event::Bad { tag: "a".into() };
-        let cases: [(&str, Setup, &[u8], Event); 5] = [
-            ("a command", none, b"a APPEND INBOX {50}\r\n", bad()),
+        // With the limit of 40, `a APPEND INBOX {17}\r\n` would just fit.
+        let cases: [(&str, Setup, &[u8], Event); 9] = [
+            ("over the limit", none, b"a APPEND INBOX {50}\r\n", bad()),
+            (
+                "of exactly the limit",
+                none,
+                b"a APPEND INBOX {40}\r\n",
+                bad(),
+            ),
+            (
+                "one octet past the room",
+                none,
+                b"a APPEND INBOX {18}\r\n",
+                bad(),
+            ),
             (
                 "a second literal",
                 none,
                 b"a LOGIN {3+}\r\nana {50}\r\n",
+                bad(),
+            ),
+            (
+                "a second literal without room",
+                none,
+                b"a LOGIN {3+}\r\nana {20}\r\n",
+                bad(),
+            ),
+            (
+                "a line past the limit",
+                none,
+                b"a LOGIN {20+}\r\nxxxxxxxxxxxxxxxxxxxx {1}\r\n",
                 bad(),
             ),
             (
@@ -921,13 +1013,13 @@ mod tests {
             (
                 "a SASL response",
                 Decoder::expect_auth_data,
-                b"bGVnaXQ= {50}\r\n",
+                b"bGVnaXQ= {30}\r\n",
                 Event::AuthCancelled,
             ),
             (
                 "idling",
                 Decoder::expect_idle_done,
-                b"DONE {50}\r\n",
+                b"DONE {30}\r\n",
                 Event::IdleInvalid,
             ),
         ];
@@ -967,14 +1059,16 @@ mod tests {
     }
 
     impl Literal {
-        /// Most fit, so that runs go on past a refusal; the rest are at the
-        /// limit, just past it or anywhere up to twice it.
+        /// Most fit, so that runs go on past a refusal; the rest are where
+        /// the room left by the lines around them ends, at the limit, just
+        /// past it or anywhere up to twice it.
         fn random(rng: &mut Lcg, limit: usize) -> Self {
-            let length = match rng.below(10) {
+            let length = match rng.below(12) {
                 0..=5 => rng.below(limit / 3),
-                6 => limit - 1,
-                7 => limit,
-                8 => limit + 1,
+                6 | 7 => limit - 8 - rng.below(24),
+                8 => limit - 1,
+                9 => limit,
+                10 => limit + 1,
                 _ => rng.below(2 * limit),
             };
             Self {
@@ -1121,7 +1215,8 @@ mod tests {
 
     /// The events the decoder owes a message, with whether it is still
     /// reading afterwards: everything counts toward the limit, and a
-    /// literal over it is refused when announced.
+    /// literal is refused when announced unless the command has room for
+    /// it and the CRLF that ends the command.
     fn expected(
         parts: &[Part],
         decoded: Event,
@@ -1139,8 +1234,8 @@ mod tests {
                     events.push(decoded);
                     return (events, true);
                 }
-                // A line that announces a literal is judged by the literal;
-                // the size is looked at again once the literal is in.
+                // A count past 32 bits is no announcement to the
+                // fragmentizer, which takes the line for the last one.
                 Some(literal) if literal.uncountable && (size > limit || !literal.sync) => {
                     events.push(Event::TooLarge)
                 }
@@ -1148,19 +1243,18 @@ mod tests {
                     events.push(refused);
                     return (events, true);
                 }
-                Some(literal) if literal.octets.len() > limit && literal.sync => {
+                Some(literal) if size + literal.octets.len() + 2 > limit && literal.sync => {
                     events.push(refused);
                     return (events, true);
                 }
-                Some(literal) if literal.octets.len() > limit => events.push(Event::TooLarge),
+                Some(literal) if size + literal.octets.len() + 2 > limit => {
+                    events.push(Event::TooLarge)
+                }
                 Some(literal) => {
                     if literal.sync {
                         events.push(Event::SendContinuation);
                     }
                     size += literal.octets.len();
-                    if size > limit {
-                        events.push(Event::TooLarge);
-                    }
                 }
             }
             if events.last() == Some(&Event::TooLarge) {

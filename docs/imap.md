@@ -4,7 +4,7 @@ How the server keeps a client's copy of a mailbox in step: the IMAP
 session view, the rules for reporting removals, CONDSTORE and QRESYNC
 (RFC 7162), `\Recent`, and JMAP's `/changes`. Code: `crates/rp-imap` (`lib.rs`, `condstore.rs`), with the
 parser in `crates/rp-imap-wire` and storage in `crates/rp-store-postgres`.
-It also says how the parser refuses literals larger than the size limit.
+It also says how the parser refuses literals that do not fit the size limit.
 
 ## 1. The model underneath
 
@@ -179,14 +179,20 @@ query again.
 ## 7. Literals and the size limit
 
 A command, its literals included, may be as large as the maximum message
-size (`max_message_size`, 25 MiB by default). A literal announced as larger
-is refused before any of its octets are read:
+size (`max_message_size`, 25 MiB by default). A literal is refused as it is
+announced, before any of its octets are read, unless the command has room
+left for it: for its octets and for the CRLF that must still end the
+command (RFC 9051 7.6). That refuses a literal larger than the limit, and
+also one within it that the command cannot take: a literal of exactly the
+limit, one that fits alone but not after the lines before it, or the last
+of several that fit one by one but not together.
 
-- A synchronizing literal (`{n}`) gets `BAD` and no continuation. The client
-  sends its octets only after a continuation, so none arrive, and its next
-  command works. In a SASL response or while idling, where no literal
-  belongs, the exchange ends instead, under the command's own tag: `BAD
-  authentication cancelled` or `BAD expected DONE`.
+- A synchronizing literal (`{n}`) gets `BAD` and no continuation, which
+  stops the command there (RFC 9051 2.2.1). The client sends a literal's
+  octets only after a continuation, so none arrive, and its next command
+  works. In a SASL response or while idling, where no literal belongs, the
+  exchange ends instead, under the command's own tag: `BAD authentication
+  cancelled` or `BAD expected DONE`.
 - A non-synchronizing literal (`{n+}`) ends the connection with `* BYE
   [TOOBIG] message too large`: the second choice of RFC 7888 4, with the
   code RFC 7888 5 asks for. Its octets come right behind the announcement,
@@ -198,16 +204,15 @@ is refused before any of its octets are read:
   takes the line for a whole command, so the decoder looks for `{n+}` at
   the end of every line itself.
 
-A command can also grow past the limit while it is read: a literal of
-exactly the limit, which leaves no room for the rest of the command, or
-literals that fit one by one but not together. Its literals are read as
-literals, and the connection ends with the same BYE once the part that
-takes the command over the limit has arrived.
+A command can still grow past the limit in a line that announces no
+literal: the line that ends it, or the only line of a command without
+literals. Its size is known only once that line has arrived, and the
+connection then ends with the same BYE.
 
 After that BYE nothing more is decoded: no octet the client sent after the
-refused announcement, or after the command that grew too large, is read as
-input. A client still sending when the connection closes may see it reset
-rather than read the BYE.
+refused announcement, or after the line that took the command past the
+limit, is read as input. A client still sending when the connection closes
+may see it reset rather than read the BYE.
 
 The server announces neither `LITERAL+` nor `LITERAL-` yet, so clients that
 follow the RFCs send only synchronizing literals; the non-synchronizing form
@@ -216,15 +221,17 @@ is accepted anyway, up to the limit.
 ## 8. Tests
 
 - `crates/rp-imap-wire`: the RFC 7162 syntax examples; literals over the
-  limit in every state of the decoder, and a client that keeps the protocol
-  sending random literals around the limit, pipelined and in random pieces,
-  whose octets must never be decoded as input.
+  limit or without room in every state of the decoder, a command of exactly
+  the limit, and a client that keeps the protocol sending random literals
+  around the limit and the room left, pipelined and in random pieces, whose
+  octets must never be decoded as input.
 - `crates/rp-store` conformance: conditional flag changes, tombstones, and
   recent messages claimed once, also by sessions asking at once.
 - `crates/rp-imap` tests: CONDSTORE, conditional STORE, QRESYNC SELECT and
   FETCH, VANISHED, the expunge rules, a destroyed message, concurrent
-  EXPUNGEs, `\Recent` across sessions, `RENAME INBOX`, and commands hidden
-  in a literal over the limit, before and after login.
+  EXPUNGEs, `\Recent` across sessions, `RENAME INBOX`, commands hidden in a
+  literal over the limit, before and after login, and a synchronizing
+  literal refused before it is sent.
 - `interop/e2e.py`: the same flows through Python's `imaplib` against the
   binary.
 - `crates/rp-jmap` tests: `Email/changes` and `Mailbox/changes`, paging

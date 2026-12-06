@@ -804,6 +804,32 @@ async fn an_oversized_literal_before_login_runs_nothing() {
     assert!(!names.contains(&"Injected".to_owned()), "{names:?}");
 }
 
+/// A synchronizing literal the command has no room for is refused as it
+/// is announced, though it is within the limit on its own: the client is
+/// not asked for octets the server would read only to close the
+/// connection. With a limit of 256, `s APPEND INBOX {233}` and its CRLF
+/// take 22 octets, which leaves room for 232 and the CRLF after them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_literal_the_command_has_no_room_for_is_refused_before_it_is_sent() {
+    let server = start_with(true, |config| config.max_message_size = 256).await;
+    let mut client = Client::login(server.addr).await;
+    client.send_line("s APPEND INBOX {233}").await;
+    let reply = client.expect("s ", Duration::from_secs(5)).await;
+    assert_eq!(reply, "s BAD invalid command\r\n", "no continuation");
+
+    // The session goes on, and a command of exactly the limit is taken.
+    let mut message = b"Subject: x\r\n\r\n".to_vec();
+    message.resize(232, b'.');
+    client.send_line("t APPEND INBOX {232}").await;
+    client.expect("+", Duration::from_secs(5)).await;
+    client.io.get_mut().write_all(&message).await.unwrap();
+    client.send_line("").await;
+    let reply = client.expect("t ", Duration::from_secs(5)).await;
+    assert!(reply.starts_with("t OK"), "{reply}");
+    let inbox = server.mail.mailbox(server.account.id, "INBOX").await;
+    assert_eq!(inbox.unwrap().unwrap().total, 1);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn folders_nest_rename_and_delete() {
     let server = start(true).await;
