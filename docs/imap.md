@@ -196,6 +196,46 @@ FROM`, `TO`, `CC` and `BCC` match group names too. The groups are kept in
 the message's cached metadata beside the flat address lists, so a message
 stored before this shows its members without their groups.
 
+A `message/global` part (RFC 6532 3.7: an attached message whose header
+may be UTF-8) is written in one of two forms in `BODY` and
+`BODYSTRUCTURE`. RFC 9051 writes it like `message/rfc822`, with the
+envelope, body structure and line count of the message inside: its
+`media-message` names both subtypes, and its `body-type-basic` allows
+neither. RFC 3501's `media-message` is `message/rfc822` alone, so there it
+is a basic part, and a parser that follows that grammar rejects a response
+that writes it as a message. RFC 9755 6 notes that the answer depends on
+the revision in use, and RFC 9051 7.2.2 has a server that also speaks
+IMAP4rev1 answer with RFC 3501's forms until the client sends `ENABLE
+IMAP4rev2`. Only IMAP4rev1 is advertised, so every session gets the basic
+form. `encode::body_structure` writes RFC 9051's with `rev2`, for an
+IMAP4rev2 mode to come. In that form a message part whose message the
+parser could not read (an empty one, one in a transfer encoding it does
+not know, one past its limits) gets an empty envelope and body, as
+RFC 9051 has no basic form for it.
+
+Two departures from RFC 3501 are older than this and stay: a
+`message/rfc822` part whose message could not be read is written as a
+basic part, which its grammar does not allow either; and a part of a
+`multipart/digest` without a `Content-Type`, which RFC 2046 5.1.5 makes
+`message/rfc822`, is recorded and written as `text/plain`, although its
+sections are numbered as a message's.
+
+Either way the parts of the message inside are numbered under the part
+(`2.HEADER`, `2.TEXT`, `2.1`), as RFC 9051 6.4.5.1 has them. RFC 6532 3.5
+lets a 7-bit hop encode a `message/global` part in base64 or
+quoted-printable, and some senders do it to `message/rfc822` too. The
+parser then reads the message inside from the decoded body, and the
+sections under the part are cut from there, while `BODY[2]` is the part as
+written. `SEARCH BODY` and `TEXT`, and Sieve's `body :content`, read the
+text of the parts inside from there too. Whether it did is read from the cached offsets rather than from
+the field: it decodes `base64 (7-bit hop)`, since a comment means nothing
+(RFC 2045 3), but not `=?us-ascii?q?base64?=`, an encoded word RFC 2047 5
+does not allow there, which the field is stored with decoded. A transfer
+encoding can hide a NUL, which a literal cannot carry (RFC 9051 4.3), so a
+NUL in decoded bytes is sent as 0x80, which is what Dovecot sends for any
+NUL in a `BODY[]` literal; one stored in the message itself is still sent
+as it is.
+
 ## 6. JMAP changes
 
 `Email/changes` and `Mailbox/changes` (RFC 8620 5.2) read the same change

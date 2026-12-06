@@ -285,6 +285,185 @@ async fn fetch_parts_and_partial() {
     assert!(reply.contains("{0}\r\n"), "{reply}");
 }
 
+/// `body` attached as the second part of a forwarded message, as
+/// `message/{subtype}` with `encoding` in its Content-Transfer-Encoding.
+fn attached_message(subtype: &str, encoding: &str, body: &str) -> Vec<u8> {
+    format!(
+        "From: Eva <eva@example.net>\r\n\
+         To: ana@example.org\r\n\
+         Subject: Fwd\r\n\
+         Content-Type: multipart/mixed; boundary=b\r\n\
+         \r\n\
+         --b\r\n\
+         Content-Type: text/plain\r\n\
+         \r\n\
+         see attached\r\n\
+         --b\r\n\
+         Content-Type: message/{subtype}\r\n\
+         Content-Transfer-Encoding: {encoding}\r\n\
+         \r\n\
+         {body}\r\n\
+         --b--\r\n"
+    )
+    .into_bytes()
+}
+
+/// `data` in base64, in lines of 76 characters.
+fn base64_wrapped(data: &[u8]) -> String {
+    use base64::Engine;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(data);
+    let lines: Vec<&str> = encoded
+        .as_bytes()
+        .chunks(76)
+        .map(|line| std::str::from_utf8(line).unwrap())
+        .collect();
+    lines.join("\r\n")
+}
+
+/// A forwarded message whose header is UTF-8 is attached as
+/// `message/global` (RFC 6532 3.7): 8-bit as it crosses 8BITMIME hops, or
+/// base64 after a 7-bit hop (RFC 6532 3.5). This session speaks IMAP4rev1,
+/// whose BODYSTRUCTURE has such a part as a basic one (RFC 3501's
+/// `media-message` is `message/rfc822` alone), but the parts of the
+/// message inside are numbered under it, as RFC 9051 6.4.5.1 has them, and
+/// cut from the decoded body when the part was encoded. A comment in the
+/// field means nothing (RFC 2045 3). An encoded word there, which RFC 2047
+/// 5 does not allow, left the message as written; that one is attached as
+/// `message/rfc822`, whose BODYSTRUCTURE carries the message as it always
+/// did.
+#[tokio::test(flavor = "multi_thread")]
+async fn message_global_parts_show_the_message_inside() {
+    let server = start(true).await;
+    let header = "From: Jos\u{e9} <jose@example.org>\r\n\
+        To: ana@example.org\r\n\
+        Subject: A\u{f1}o nuevo\r\n\
+        Message-ID: <g1@example.org>\r\n\
+        Content-Type: text/plain; charset=utf-8\r\n\
+        \r\n";
+    let text = "Feliz a\u{f1}o\r\n";
+    let inner = format!("{header}{text}");
+    let encoded = base64_wrapped(inner.as_bytes());
+    // The subtype, the field, the field as BODYSTRUCTURE shows it, the body.
+    let parts = [
+        ("global", "8bit", "8bit", inner.as_str()),
+        ("global", "base64", "base64", encoded.as_str()),
+        (
+            "global",
+            "base64 (7-bit hop)",
+            "base64 (7-bit hop)",
+            encoded.as_str(),
+        ),
+        ("rfc822", "=?us-ascii?q?base64?=", "base64", inner.as_str()),
+    ];
+    for (subtype, field, _, body) in parts {
+        let raw = attached_message(subtype, field, body);
+        server
+            .mail
+            .deliver(&server.account, Arc::new(raw))
+            .await
+            .unwrap();
+    }
+    let mut client = Client::login(server.addr).await;
+    client.run("SELECT INBOX").await;
+
+    let from = "((\"=?UTF-8?B?Sm9zw6k=?=\" NIL \"jose\" \"example.org\"))";
+    let envelope = format!(
+        "(NIL \"=?UTF-8?B?QcOxbyBudWV2bw==?=\" {from} {from} {from} \
+         ((NIL NIL \"ana\" \"example.org\")) NIL NIL NIL \"<g1@example.org>\")"
+    );
+    let inside = format!(
+        "(\"text\" \"plain\" (\"charset\" \"utf-8\") NIL NIL \"7bit\" {} 1",
+        text.len()
+    );
+    for (n, (subtype, field, shown, body)) in (1..).zip(parts) {
+        // Size and lines are those of the part as written.
+        let (size, lines) = (body.len(), body.matches('\n').count());
+        let head = format!("(\"message\" \"{subtype}\" NIL NIL NIL \"{shown}\" {size}");
+        let (basic, extended) = match subtype {
+            "global" => (format!("{head})"), format!("{head} NIL NIL NIL NIL)")),
+            _ => (
+                format!("{head} {envelope} {inside}) {lines})"),
+                format!("{head} {envelope} {inside} NIL NIL NIL NIL) {lines} NIL NIL NIL NIL)"),
+            ),
+        };
+        let reply = client.run(&format!("FETCH {n} (BODY BODYSTRUCTURE)")).await;
+        assert!(reply.contains(&basic), "{field}: {reply}");
+        assert!(reply.contains(&extended), "{field}: {reply}");
+        if subtype == "global" {
+            assert!(!reply.contains("<g1@example.org>"), "{field}: {reply}");
+        }
+
+        // The sections inside come from the decoded body when the part was
+        // encoded; the part itself is sent as written.
+        let mime = format!(
+            "Content-Type: message/{subtype}\r\nContent-Transfer-Encoding: {field}\r\n\r\n"
+        );
+        for (section, expected) in [
+            ("2.HEADER", header),
+            (
+                "2.HEADER.FIELDS (Subject)",
+                "Subject: A\u{f1}o nuevo\r\n\r\n",
+            ),
+            ("2.TEXT", text),
+            ("2.1", text),
+            ("2.MIME", &mime),
+            ("2", body),
+        ] {
+            let reply = client.run(&format!("FETCH {n} BODY.PEEK[{section}]")).await;
+            let literal = format!("BODY[{section}] {{{}}}\r\n{expected})", expected.len());
+            assert!(reply.contains(&literal), "{field} {section}: {reply}");
+        }
+    }
+}
+
+/// A literal cannot carry a NUL (RFC 9051 4.3), and a base64 message part
+/// can hide one, which shows only once the sections inside are cut from the
+/// decoded body. It is sent as 0x80, as Dovecot sends a NUL.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_nul_decoded_from_a_message_part_is_sent_as_0x80() {
+    let server = start(true).await;
+    let inner = b"From: a@example.org\r\nSubject: n\r\n\r\nx\0y\r\n";
+    let raw = attached_message("global", "base64", &base64_wrapped(inner));
+    server
+        .mail
+        .deliver(&server.account, Arc::new(raw))
+        .await
+        .unwrap();
+    let mut client = Client::login(server.addr).await;
+    client.run("SELECT INBOX").await;
+    // `run` reads the reply as UTF-8, in which a lone 0x80 is U+FFFD.
+    let sent = String::from_utf8_lossy(b"x\x80y\r\n");
+    for section in ["2.TEXT", "2.1"] {
+        let reply = client.run(&format!("FETCH 1 BODY.PEEK[{section}]")).await;
+        assert!(!reply.contains('\0'), "{section}: {reply:?}");
+        let literal = format!("BODY[{section}] {{5}}\r\n{sent})");
+        assert!(reply.contains(&literal), "{section}: {reply:?}");
+    }
+}
+
+/// SEARCH BODY reads the text of an attached message from the decoded
+/// body when the part was base64 (RFC 6532 3.5), as FETCH does.
+#[tokio::test(flavor = "multi_thread")]
+async fn search_body_reads_an_encoded_attached_message() {
+    let server = start(true).await;
+    let inner = "From: a@example.org\r\nSubject: s\r\n\r\nFeliz cumple\r\n";
+    for (encoding, body) in [
+        ("8bit", inner.to_owned()),
+        ("base64", base64_wrapped(inner.as_bytes())),
+    ] {
+        let raw = attached_message("global", encoding, &body);
+        server
+            .mail
+            .deliver(&server.account, Arc::new(raw))
+            .await
+            .unwrap();
+    }
+    let mut client = Client::login(server.addr).await;
+    client.run("SELECT INBOX").await;
+    let reply = client.run("SEARCH BODY \"Feliz cumple\"").await;
+    assert!(reply.contains("* SEARCH 1 2\r\n"), "{reply}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn store_search_and_expunge() {
     let server = start(true).await;

@@ -62,16 +62,19 @@ fn matches_type(node: &BodyNode, types: &[String]) -> bool {
     })
 }
 
-/// Leaf parts in order, inside attached messages too.
-fn leaves<'m>(node: &'m BodyNode, out: &mut Vec<&'m BodyNode>) {
+/// Calls `visit` with each leaf part in order, inside attached messages
+/// too, and the bytes its offsets count in: those of a message inside a
+/// base64 or quoted-printable part are the part's decoded body, which the
+/// parser read it from (`rp_mime::nested_source`).
+fn each_leaf(raw: &[u8], node: &BodyNode, visit: &mut dyn FnMut(&[u8], &BodyNode)) {
     if node.is_multipart() {
         for child in &node.children {
-            leaves(child, out);
+            each_leaf(raw, child, visit);
         }
     } else {
-        out.push(node);
+        visit(raw, node);
         if let Some(nested) = &node.nested {
-            leaves(&nested.body, out);
+            each_leaf(&rp_mime::nested_source(raw, node), &nested.body, visit);
         }
     }
 }
@@ -109,20 +112,19 @@ impl rp_sieve::Message for MessageView<'_> {
             }
             BodyTransform::Content => {
                 let mut parts = Vec::new();
-                leaves(&meta.body, &mut parts);
+                each_leaf(self.raw, &meta.body, &mut |raw, node| {
+                    if !matches_type(node, types) {
+                        return;
+                    }
+                    parts.push(if node.is_text() {
+                        cut(rp_mime::part_text(raw, node).text, cap)
+                    } else {
+                        let bytes = rp_mime::part_bytes(raw, node);
+                        let bytes = &bytes[..bytes.len().min(cap)];
+                        String::from_utf8_lossy(bytes).into_owned()
+                    });
+                });
                 parts
-                    .into_iter()
-                    .filter(|node| matches_type(node, types))
-                    .map(|node| {
-                        if node.is_text() {
-                            cut(rp_mime::part_text(self.raw, node).text, cap)
-                        } else {
-                            let bytes = rp_mime::part_bytes(self.raw, node);
-                            let bytes = &bytes[..bytes.len().min(cap)];
-                            String::from_utf8_lossy(bytes).into_owned()
-                        }
-                    })
-                    .collect()
             }
             BodyTransform::Text => {
                 // RFC 5173 §5.3: the text the user reads; HTML as text.
@@ -249,6 +251,32 @@ mod tests {
         assert_eq!(pdf, ["PDF"]);
         let raw = view.body(BodyTransform::Raw, &[], 4);
         assert_eq!(raw, ["--m\r"]);
+    }
+
+    #[test]
+    fn content_reads_an_encoded_attached_message() {
+        // RFC 6532 3.5 lets a 7-bit hop encode a message/global part; the
+        // parser reads the message inside from the decoded body.
+        use base64::Engine;
+        let inner = "Subject: s\r\nContent-Type: text/plain\r\n\r\nFeliz cumple\r\n";
+        let raw = format!(
+            "Content-Type: multipart/mixed; boundary=m\r\n\
+             \r\n\
+             --m\r\n\
+             Content-Type: text/plain\r\n\
+             \r\n\
+             outer\r\n\
+             --m\r\n\
+             Content-Type: message/global\r\n\
+             Content-Transfer-Encoding: base64\r\n\
+             \r\n\
+             {}\r\n\
+             --m--\r\n",
+            base64::engine::general_purpose::STANDARD.encode(inner)
+        );
+        let view = MessageView::new(raw.as_bytes());
+        let text = view.body(BodyTransform::Content, &["text".into()], 1 << 20);
+        assert_eq!(text, ["outer", "Feliz cumple\r\n"]);
     }
 
     #[test]
