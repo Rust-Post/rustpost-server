@@ -12,16 +12,23 @@ const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
 
-fn is_quotable(value: &str) -> bool {
+/// Whether a quoted string can carry `value`: no NUL, CR or LF, and short
+/// enough. Only 7-bit text, unless `utf8`: IMAP4rev2's quoted strings also
+/// carry UTF-8 (RFC 9051 4.3 and 9, `QUOTED-CHAR`), RFC 3501's do not.
+fn is_quotable(value: &str, utf8: bool) -> bool {
     value.len() < 1024
         && value
             .bytes()
-            .all(|b| b.is_ascii() && !matches!(b, 0 | b'\r' | b'\n'))
+            .all(|b| (utf8 || b.is_ascii()) && !matches!(b, 0 | b'\r' | b'\n'))
 }
 
 /// Encodes a string as quoted, or as a literal when quoting cannot carry it.
 pub fn string(out: &mut Vec<u8>, value: &str) {
-    if is_quotable(value) {
+    quoted_or_literal(out, value, false);
+}
+
+fn quoted_or_literal(out: &mut Vec<u8>, value: &str, utf8: bool) {
+    if is_quotable(value, utf8) {
         out.push(b'"');
         for byte in value.bytes() {
             if matches!(byte, b'"' | b'\\') {
@@ -286,9 +293,15 @@ fn write_num(out: &mut Vec<u8>, value: u32) {
     out.extend_from_slice(format!(" {value}").as_bytes());
 }
 
-/// A mailbox name, in modified UTF-7 as IMAP4rev1 clients expect.
-pub fn mailbox(out: &mut Vec<u8>, name: &str) {
-    string(out, &crate::mutf7::encode(name));
+/// A mailbox name: in modified UTF-7 as IMAP4rev1 clients expect it (RFC
+/// 3501 5.1.3), or, with `utf8`, once the client has enabled IMAP4rev2, as
+/// it is, in UTF-8 (RFC 9051 5.1), quoted when it can be.
+pub fn mailbox(out: &mut Vec<u8>, name: &str, utf8: bool) {
+    if utf8 {
+        quoted_or_literal(out, name, true);
+    } else {
+        string(out, &crate::mutf7::encode(name));
+    }
 }
 
 pub fn flag_list(value: &Flags) -> String {
@@ -584,8 +597,21 @@ mod tests {
             "(\\Flagged \\Seen \\Deleted \\Recent $junk)"
         );
         let mut out = Vec::new();
-        mailbox(&mut out, "Año");
+        mailbox(&mut out, "Año", false);
         assert_eq!(text(out), "\"A&APE-o\"");
+        // IMAP4rev2: UTF-8 as it is, `&` too; a literal only for what a
+        // quoted string cannot carry.
+        let rev2 = |name: &str| {
+            let mut out = Vec::new();
+            mailbox(&mut out, name, true);
+            text(out)
+        };
+        assert_eq!(rev2("Año & \"más\""), "\"Año & \\\"más\\\"\"");
+        assert_eq!(rev2("A&APE-o"), "\"A&APE-o\"");
+        assert_eq!(rev2("a\nb"), "{3}\r\na\nb");
+        let long = "ñ".repeat(512);
+        assert_eq!(rev2(&long), format!("{{1024}}\r\n{long}"));
+        assert_eq!(rev2(&long[2..]), format!("\"{}\"", &long[2..]));
         assert_eq!(internal_date(0), "\"01-Jan-1970 00:00:00 +0000\"");
     }
 

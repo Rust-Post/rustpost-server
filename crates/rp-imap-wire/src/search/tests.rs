@@ -488,10 +488,12 @@ fn reads_literals_inside_search() {
     assert!(is_bad(b"a SEARCH RETURN (MIN) BODY {3}\r\na\0b\r\n"));
     assert!(is_bad(b"a SEARCH RETURN (MIN) BODY {2}\r\n\xff\xfe\r\n"));
     assert!(is_bad(b"a SEARCH $ BODY {2+}\r\n\xc3(\r\n"));
-    // A quoted string is 7-bit.
-    assert!(is_bad(
+    // A quoted string may carry UTF-8 (RFC 9051 4.3.1), as in imap-codec
+    // with `ext_utf8`, but only whole characters of it.
+    assert!(!is_bad(
         "a SEARCH RETURN (MIN) SUBJECT \"Canción\"\r\n".as_bytes()
     ));
+    assert!(is_bad(b"a SEARCH RETURN (MIN) SUBJECT \"Canci\xf3n\"\r\n"));
 }
 
 #[test]
@@ -542,7 +544,7 @@ fn refuses_what_the_rfcs_refuse() {
         // What follows `$` is still imap-codec's to read.
         "a FETCH $ (NOTANITEM)\r\n",
         "a STORE $ FLAGS\r\n",
-        "a UID COPY $ \"Entw\u{fc}rfe\"\r\n",
+        "a UID COPY $ \"Entw\u{fc}rfe\r\n",
         "a UID SEARCH $ (\r\n",
         // A key, a date or a number that is not one, next to `$`.
         "a SEARCH $ NOTAKEY\r\n",
@@ -787,10 +789,11 @@ impl Program {
             && text
                 .bytes()
                 .all(|b| crate::cursor::astring_char(b) && b != b'"');
-        let seven_bit = !text.bytes().any(|b| b >= 0x80 || b == b'\r' || b == b'\n');
+        // Quoted strings carry UTF-8 too (RFC 9051 4.3.1).
+        let quotable = !text.bytes().any(|b| b == b'\r' || b == b'\n');
         match self.rng.below(3) {
             0 if atom_like => self.push(text),
-            1 if seven_bit => {
+            1 if quotable => {
                 let escaped = text.replace('\\', "\\\\").replace('"', "\\\"");
                 self.push(&format!("\"{escaped}\""));
             }

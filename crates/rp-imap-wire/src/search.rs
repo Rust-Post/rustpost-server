@@ -17,9 +17,9 @@
 //!
 //! Everything else follows imap-codec's grammar for SEARCH, so that a
 //! SEARCH both read gives the same [`Command`] (see the differential tests
-//! below): its keys, CONDSTORE's `MODSEQ`, its strings (7-bit quoted
-//! strings and literals without NUL), names in any case, and its nesting
-//! limit.
+//! below): its keys, CONDSTORE's `MODSEQ`, its strings (quoted strings of
+//! 7-bit text or UTF-8, and literals without NUL, as `cursor` reads them),
+//! names in any case, and its nesting limit.
 //!
 //! The command is read before the session knows who the client is, so the
 //! work and memory it may take are bounded: the parse is linear in the
@@ -175,7 +175,7 @@ impl Parser<'_> {
     /// `charset = atom / quoted`, counted with the strings.
     fn charset(&mut self) -> Option<String> {
         let charset = if self.input.peek()? == b'"' {
-            // Quoted strings are 7-bit, so this cannot fail.
+            // Quoted strings are UTF-8, so this cannot fail.
             String::from_utf8(self.input.quoted_within(self.strings_left())?).ok()?
         } else {
             let atom = self.input.atom()?;

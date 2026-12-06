@@ -33,10 +33,12 @@ pub const MAX_PATTERN_BYTES: usize = 16 * 1024;
 /// only runs once imap-codec has refused the message, and imap-codec
 /// decides what a basic LIST may contain.
 ///
-/// Strings follow RFC 3501, as imap-codec reads them for a basic LIST:
-/// 7-bit quoted strings and literals without NUL. UTF-8 quoted strings
-/// (RFC 9051 4.3) come for every command at once, not here first.
-pub(crate) fn parse(message: &[u8]) -> Option<Command> {
+/// Strings are read as imap-codec reads them for a basic LIST: quoted
+/// strings of 7-bit text or UTF-8 (RFC 9051 4.3.1 has servers accept
+/// UTF-8 in quoted strings in either revision), and literals without NUL.
+/// Names are read in the client's mode (`utf8`: IMAP4rev2) by the same
+/// `decode::names_in_mode` as the commands imap-codec reads.
+pub(crate) fn parse(message: &[u8], utf8: bool) -> Option<Command> {
     let mut input = Cursor::new(message);
     input.tag()?;
     input.sp()?;
@@ -77,32 +79,44 @@ pub(crate) fn parse(message: &[u8]) -> Option<Command> {
     }
     input.end()?;
     extended.as_ref()?;
+    let command = crate::decode::names_in_mode(
+        Command::List {
+            reference,
+            patterns,
+            lsub: false,
+            extended,
+        },
+        utf8,
+    );
+    // Counted as the session compiles them: after the names are read in
+    // the client's mode, which for modified UTF-7 can make them longer.
+    let Command::List {
+        reference,
+        patterns,
+        ..
+    } = &command
+    else {
+        return None;
+    };
     let compiled: usize = patterns.iter().map(|p| reference.len() + p.len()).sum();
     if compiled > MAX_PATTERN_BYTES {
         return None;
     }
-    Some(Command::List {
-        reference,
-        patterns,
-        lsub: false,
-        extended,
-    })
+    Some(command)
 }
 
-/// A mailbox name, as `decode` reads it: modified UTF-7 decoded, and any
-/// case of INBOX as INBOX.
+/// A mailbox name, as `decode` reads one before its mode applies: UTF-8,
+/// and any case of INBOX as INBOX.
 fn mailbox(bytes: Vec<u8>) -> Option<String> {
     let name = String::from_utf8(bytes).ok()?;
     if name.eq_ignore_ascii_case("INBOX") {
         return Some("INBOX".to_owned());
     }
-    Some(crate::mutf7::decode(&name))
+    Some(name)
 }
 
 fn pattern(bytes: Vec<u8>) -> Option<String> {
-    String::from_utf8(bytes)
-        .ok()
-        .map(|name| crate::mutf7::decode(&name))
+    String::from_utf8(bytes).ok()
 }
 
 impl Cursor<'_> {
@@ -185,29 +199,42 @@ impl Cursor<'_> {
 mod tests {
     use super::parse;
 
+    fn parse_rev1(message: &[u8]) -> Option<crate::Command> {
+        parse(message, false)
+    }
+
     #[test]
     fn a_basic_list_is_left_to_imap_codec() {
         // Valid, but basic: imap-codec decides about it, so a basic LIST
         // it refused stays refused whatever this grammar would accept.
-        assert_eq!(parse(b"a LIST \"\" \"*\"\r\n"), None);
-        assert_eq!(parse(b"a LIST \"\" {1}\r\n*\r\n"), None);
-        assert!(parse(b"a LIST () \"\" \"*\"\r\n").is_some());
-        assert!(parse(b"a LIST \"\" (\"*\")\r\n").is_some());
-        assert!(parse(b"a LIST \"\" \"*\" RETURN ()\r\n").is_some());
+        assert_eq!(parse_rev1(b"a LIST \"\" \"*\"\r\n"), None);
+        assert_eq!(parse_rev1(b"a LIST \"\" {1}\r\n*\r\n"), None);
+        assert!(parse_rev1(b"a LIST () \"\" \"*\"\r\n").is_some());
+        assert!(parse_rev1(b"a LIST \"\" (\"*\")\r\n").is_some());
+        assert!(parse_rev1(b"a LIST \"\" \"*\" RETURN ()\r\n").is_some());
     }
 
     #[test]
     fn patterns_are_limited() {
         let list = |n: usize| {
             let patterns = vec!["x"; n].join(" ");
-            parse(format!("a LIST \"\" ({patterns})\r\n").as_bytes())
+            parse_rev1(format!("a LIST \"\" ({patterns})\r\n").as_bytes())
         };
         assert!(list(super::MAX_PATTERNS).is_some());
         assert_eq!(list(super::MAX_PATTERNS + 1), None);
         // Bytes, counted with the reference each pattern is joined to.
         let long = "x".repeat(super::MAX_PATTERN_BYTES / 2 - 1);
         let line = |reference: &str| format!("a LIST {reference} ({long} {long})\r\n");
-        assert!(parse(line("\"\"").as_bytes()).is_some());
-        assert_eq!(parse(line("ab").as_bytes()), None);
+        assert!(parse_rev1(line("\"\"").as_bytes()).is_some());
+        assert_eq!(parse_rev1(line("ab").as_bytes()), None);
+        // Counted once the names are read in the client's mode: modified
+        // UTF-7 for CJK takes fewer octets than the UTF-8 it stands for.
+        let cjk = "\u{65e5}".repeat(2900);
+        let encoded = crate::mutf7::encode(&cjk);
+        assert!(2 * encoded.len() <= super::MAX_PATTERN_BYTES);
+        assert!(2 * cjk.len() > super::MAX_PATTERN_BYTES);
+        let line = format!("a LIST \"\" ({encoded} {encoded})\r\n");
+        assert_eq!(parse(line.as_bytes(), false), None);
+        assert!(parse(line.as_bytes(), true).is_some());
     }
 }

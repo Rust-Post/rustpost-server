@@ -53,6 +53,31 @@ fn special_use(role: Option<&str>) -> &'static str {
     }
 }
 
+/// The attributes of a name in a LIST response, as LIST, LSUB's mailboxes
+/// and SELECT in IMAP4rev2 (RFC 9051 6.3.2) report them: `\NonExistent` if
+/// there is no mailbox by that name, then `\HasChildren` or
+/// `\HasNoChildren`, the special use (RFC 6154), and `\Subscribed` when
+/// `subscribed` (callers pass it only where it is asked for or due).
+fn attributes(exists: bool, has_children: bool, special: &str, subscribed: bool) -> String {
+    let mut attributes = Vec::new();
+    if !exists {
+        attributes.push("\\NonExistent");
+    }
+    attributes.push(if has_children {
+        "\\HasChildren"
+    } else {
+        "\\HasNoChildren"
+    });
+    let special = special.trim();
+    if !special.is_empty() {
+        attributes.push(special);
+    }
+    if subscribed {
+        attributes.push("\\Subscribed");
+    }
+    attributes.join(" ")
+}
+
 /// INBOX matches case-insensitively, also as the first level of a pattern.
 fn canonical_pattern(pattern: &str) -> String {
     match pattern.get(..5) {
@@ -190,15 +215,14 @@ impl Session {
             if (lsub && !mailbox.subscribed) || !pattern.matches(mailbox.name.as_bytes()) {
                 continue;
             }
-            let children = if parents.contains(&mailbox.id) {
-                "\\HasChildren"
-            } else {
-                "\\HasNoChildren"
-            };
-            let special = special_use(mailbox.role.as_deref());
-            let mut out =
-                format!("* {command} ({children}{special}) \"{DELIMITER}\" ").into_bytes();
-            encode::mailbox(&mut out, &mailbox.name);
+            let attributes = attributes(
+                true,
+                parents.contains(&mailbox.id),
+                special_use(mailbox.role.as_deref()),
+                false,
+            );
+            let mut out = format!("* {command} ({attributes}) \"{DELIMITER}\" ").into_bytes();
+            encode::mailbox(&mut out, &mailbox.name, self.rev2);
             out.extend_from_slice(b"\r\n");
             self.send(&out).await?;
         }
@@ -211,7 +235,7 @@ impl Session {
         for name in &lost {
             if pattern.matches(name.as_bytes()) && !mailbox_names.contains(name.as_str()) {
                 let mut out = format!("* LSUB () \"{DELIMITER}\" ").into_bytes();
-                encode::mailbox(&mut out, name);
+                encode::mailbox(&mut out, name, self.rev2);
                 out.extend_from_slice(b"\r\n");
                 self.send(&out).await?;
             }
@@ -240,7 +264,7 @@ impl Session {
             }
             for parent in parents {
                 let mut out = format!("* LSUB (\\Noselect) \"{DELIMITER}\" ").into_bytes();
-                encode::mailbox(&mut out, parent);
+                encode::mailbox(&mut out, parent, self.rev2);
                 out.extend_from_slice(b"\r\n");
                 self.send(&out).await?;
             }
@@ -336,25 +360,14 @@ impl Session {
             if !meets && !child_info {
                 continue;
             }
-            let mut attributes = Vec::new();
-            if name.mailbox.is_none() {
-                attributes.push("\\NonExistent");
-            }
-            attributes.push(if names.with_children.contains(name.name) {
-                "\\HasChildren"
-            } else {
-                "\\HasNoChildren"
-            });
-            let special = name.special_use();
-            if !special.is_empty() {
-                attributes.push(special);
-            }
-            if show_subscribed && name.subscribed {
-                attributes.push("\\Subscribed");
-            }
-            let mut out =
-                format!("* LIST ({}) \"{DELIMITER}\" ", attributes.join(" ")).into_bytes();
-            encode::mailbox(&mut out, name.name);
+            let attributes = attributes(
+                name.mailbox.is_some(),
+                names.with_children.contains(name.name),
+                name.special_use(),
+                show_subscribed && name.subscribed,
+            );
+            let mut out = format!("* LIST ({attributes}) \"{DELIMITER}\" ").into_bytes();
+            encode::mailbox(&mut out, name.name, self.rev2);
             if child_info {
                 out.extend_from_slice(b" (\"CHILDINFO\" (\"SUBSCRIBED\"))");
             }
@@ -364,11 +377,42 @@ impl Session {
             // selection.
             if let (Some(items), Some(mailbox), true) = (status, name.mailbox, meets) {
                 let counts = listing.counts.get(&mailbox.id).copied().unwrap_or_default();
-                self.send(&status_line(&mailbox.name, mailbox, &counts, items))
-                    .await?;
+                self.send(&status_line(
+                    &mailbox.name,
+                    mailbox,
+                    &counts,
+                    items,
+                    self.rev2,
+                ))
+                .await?;
             }
         }
         self.ok(&tag, "LIST").await
+    }
+
+    /// The untagged LIST an IMAP4rev2 SELECT or EXAMINE sends (RFC 9051
+    /// 6.3.2), with its CRLF: the mailbox's name as stored and the
+    /// attributes LIST gives it, `\Subscribed` included when it is
+    /// subscribed, since the list "MUST be accurate". The name is the
+    /// stored one, which is the one asked for: names are looked up exactly
+    /// (but for INBOX) and never normalized, so no OLDNAME is due.
+    pub(crate) async fn select_list_line(
+        &self,
+        account: rp_core::AccountId,
+        mailbox: &Mailbox,
+    ) -> anyhow::Result<Vec<u8>> {
+        let mailboxes = self.mail.mailboxes(account).await?;
+        let has_children = mailboxes.iter().any(|m| m.parent_id == Some(mailbox.id));
+        let attributes = attributes(
+            true,
+            has_children,
+            special_use(mailbox.role.as_deref()),
+            mailbox.subscribed,
+        );
+        let mut out = format!("* LIST ({attributes}) \"{DELIMITER}\" ").into_bytes();
+        encode::mailbox(&mut out, &mailbox.name, self.rev2);
+        out.extend_from_slice(b"\r\n");
+        Ok(out)
     }
 
     pub(crate) async fn create(&mut self, tag: String, name: String) -> anyhow::Result<()> {

@@ -84,6 +84,10 @@ pub struct Decoder {
     idling: bool,
     /// Set with [`Event::TooLarge`]: the input is given up on for good.
     closed: bool,
+    /// Mailbox names are taken as sent, UTF-8, rather than decoded from
+    /// modified UTF-7: on once the client enables IMAP4rev2 (RFC 9051 5.1,
+    /// Appendix A).
+    utf8_names: bool,
 }
 
 impl Decoder {
@@ -107,7 +111,17 @@ impl Decoder {
             authenticating: false,
             idling: false,
             closed: false,
+            utf8_names: false,
         }
+    }
+
+    /// From the next command on, mailbox names are UTF-8 as sent, `&`
+    /// included, and no longer modified UTF-7 (RFC 9051 5.1 and Appendix
+    /// A). The session calls this when it handles `ENABLE IMAP4rev2`; it
+    /// decodes one command at a time, after handling the one before, so a
+    /// command pipelined behind the ENABLE is read in the new mode.
+    pub fn utf8_names(&mut self) {
+        self.utf8_names = true;
     }
 
     /// The next line ends IDLE rather than being a command.
@@ -288,12 +302,16 @@ impl Decoder {
     }
 
     fn decode_command(&mut self) -> Event {
+        let utf8_names = self.utf8_names;
         let decoded = self.fragmentizer.decode_message(&CommandCodec::default());
         match decoded {
             Ok(command) => {
                 let tag = command.tag.as_ref().to_owned();
                 match convert(command.body) {
-                    Some(command) => Event::Command(Tagged { tag, command }),
+                    Some(command) => Event::Command(Tagged {
+                        tag,
+                        command: names_in_mode(command, utf8_names),
+                    }),
                     None => Event::Bad { tag },
                 }
             }
@@ -305,10 +323,13 @@ impl Decoder {
                 // 5258), SEARCH with result options, `$` or `number64`
                 // (RFC 9051), and `$` as the set of other commands (RFC
                 // 5182). Each gives a command only when it uses one of
-                // those, so imap-codec decides everything else.
-                let command = crate::list::parse(message)
+                // those, so imap-codec decides everything else. The
+                // extended LIST reads its names in the client's mode
+                // itself, to bound them as the session compiles them;
+                // SEARCH has none.
+                let command = crate::list::parse(message, utf8_names)
                     .or_else(|| crate::search::parse(message))
-                    .or_else(|| saved_set(message));
+                    .or_else(|| saved_set(message).map(|c| names_in_mode(c, utf8_names)));
                 match (tag, command) {
                     (Some(tag), Some(command)) => Event::Command(Tagged {
                         tag: tag.as_ref().to_owned(),
@@ -454,24 +475,82 @@ fn text(value: &AString<'_>) -> Option<String> {
     String::from_utf8(value.as_ref().to_vec()).ok()
 }
 
-/// Mailbox names arrive in modified UTF-7 and leave this crate as Unicode.
+/// A mailbox name as sent, which must be UTF-8, with any case of INBOX as
+/// INBOX. [`names_in_mode`] decodes it from modified UTF-7 if the client
+/// has not enabled IMAP4rev2.
 fn mailbox(value: &Mailbox<'_>) -> Option<String> {
     match value {
         Mailbox::Inbox => Some("INBOX".to_owned()),
-        Mailbox::Other(other) => String::from_utf8(other.as_ref().to_vec())
-            .ok()
-            .map(|name| crate::mutf7::decode(&name)),
+        Mailbox::Other(other) => String::from_utf8(other.as_ref().to_vec()).ok(),
     }
 }
 
+/// A LIST pattern as sent; see [`mailbox`].
 fn pattern(value: &ListMailbox<'_>) -> Option<String> {
     let bytes = match value {
         ListMailbox::Token(token) => token.as_ref().to_vec(),
         ListMailbox::String(string) => string.as_ref().to_vec(),
     };
-    String::from_utf8(bytes)
-        .ok()
-        .map(|name| crate::mutf7::decode(&name))
+    String::from_utf8(bytes).ok()
+}
+
+/// The mailbox names and LIST patterns of `command`, read as sent (UTF-8)
+/// and here, unless `utf8` says the client enabled IMAP4rev2, decoded from
+/// modified UTF-7 (RFC 3501 5.1.3), as IMAP4rev1 clients write them. Done
+/// the same way for the commands imap-codec reads and, inside `list`, for
+/// the extended LIST, so the two always agree. Any string may carry UTF-8 in either
+/// mode (RFC 9051 4.3.1). For an IMAP4rev1 client, which RFC 3501 has
+/// send only 7-bit names, a raw UTF-8 name goes through modified UTF-7
+/// decoding as before: its non-ASCII characters are kept, a valid `&...-`
+/// run in it is decoded, and a name that is not valid modified UTF-7 at all
+/// is kept whole (`mutf7::decode`).
+pub(crate) fn names_in_mode(mut command: Command, utf8: bool) -> Command {
+    if utf8 {
+        return command;
+    }
+    let decode = |name: &mut String| *name = crate::mutf7::decode(name);
+    // No catch-all: a command added later must say whether it has names.
+    match &mut command {
+        Command::Select { mailbox, .. }
+        | Command::Status { mailbox, .. }
+        | Command::Append { mailbox, .. }
+        | Command::Subscribe { mailbox, .. }
+        | Command::Copy { mailbox, .. }
+        | Command::Move { mailbox, .. }
+        | Command::Create { mailbox }
+        | Command::Delete { mailbox } => decode(mailbox),
+        Command::Rename { from, to } => {
+            decode(from);
+            decode(to);
+        }
+        Command::List {
+            reference,
+            patterns,
+            ..
+        } => {
+            decode(reference);
+            patterns.iter_mut().for_each(decode);
+        }
+        Command::Capability
+        | Command::Noop
+        | Command::Logout
+        | Command::StartTls
+        | Command::Login { .. }
+        | Command::Authenticate { .. }
+        | Command::Unselect
+        | Command::Close
+        | Command::Check
+        | Command::Expunge { .. }
+        | Command::Fetch { .. }
+        | Command::Store { .. }
+        | Command::Search { .. }
+        | Command::Id
+        | Command::Namespace
+        | Command::Idle
+        | Command::Enable { .. }
+        | Command::Unsupported => {}
+    }
+    command
 }
 
 fn bound(value: &SeqOrUid) -> Bound {
@@ -2525,10 +2604,8 @@ pub(crate) mod tests {
             "a1 LIST \"\" \"*\" EXTRA (CHILDREN)\r\n",
             "a1 LIST  () \"\" \"*\"\r\n",
             "a1 LIST () \"\" \"*\" \r\n",
-            // What imap-codec refuses in a basic LIST stays refused: an
-            // 8-bit quoted string, and NUL in a literal.
-            "a1 LIST \"\" \"Entw\u{fc}rfe\"\r\n",
-            "a1 LIST () \"\" \"Entw\u{fc}rfe\"\r\n",
+            // What imap-codec refuses in a basic LIST stays refused: NUL in
+            // a literal. (8-bit quoted strings are in `utf8_mailbox_names`.)
             "a1 LIST \"\" {1+}\r\n\0\r\n",
             "a1 LIST () \"\" {1+}\r\n\0\r\n",
         ] {
@@ -2538,5 +2615,293 @@ pub(crate) mod tests {
                 "{input}"
             );
         }
+    }
+
+    /// Decodes `input` with mailbox names read as UTF-8 (IMAP4rev2) when
+    /// `utf8`, or as modified UTF-7.
+    fn command_in(input: &[u8], utf8: bool) -> Option<Command> {
+        let mut decoder = Decoder::new(1 << 16);
+        if utf8 {
+            decoder.utf8_names();
+        }
+        decoder.push(input);
+        loop {
+            match decoder.next_event()? {
+                // A literal in a test is sent whole, without waiting.
+                Event::SendContinuation => continue,
+                Event::Command(tagged) => return Some(tagged.command),
+                _ => return None,
+            }
+        }
+    }
+
+    fn create(mailbox: &str) -> Command {
+        Command::Create {
+            mailbox: mailbox.into(),
+        }
+    }
+
+    /// RFC 9051 4.3.1: a quoted string may carry UTF-8 in either mode, for
+    /// the commands imap-codec reads and the extended LIST alike. Modified
+    /// UTF-7 is decoded only for an IMAP4rev1 client; for one that enabled
+    /// IMAP4rev2, `&` is just a character (5.1).
+    #[test]
+    fn utf8_mailbox_names() {
+        for utf8 in [false, true] {
+            assert_eq!(
+                command_in("a SELECT \"Año\"\r\n".as_bytes(), utf8),
+                Some(Command::Select {
+                    mailbox: "Año".into(),
+                    read_only: false,
+                    condstore: false,
+                    qresync: None,
+                }),
+                "utf8 {utf8}"
+            );
+            assert_eq!(
+                command_in(
+                    "a CREATE \"日本語/Entwürfe \\\"x\\\"\"\r\n".as_bytes(),
+                    utf8
+                ),
+                Some(create("日本語/Entwürfe \"x\"")),
+                "utf8 {utf8}"
+            );
+            // INBOX in any case is INBOX in both.
+            assert_eq!(
+                command_in(b"a CREATE \"iNbOx\"\r\n", utf8),
+                Some(create("INBOX"))
+            );
+            for list in [
+                "a LIST \"Año\" \"*ñ%\"\r\n",
+                "a LIST () \"Año\" \"*ñ%\"\r\n",
+                "a LIST \"Año\" (\"*ñ%\")\r\n",
+            ] {
+                let Some(Command::List {
+                    reference,
+                    patterns,
+                    ..
+                }) = command_in(list.as_bytes(), utf8)
+                else {
+                    panic!("{list}")
+                };
+                assert_eq!((reference.as_str(), patterns), ("Año", vec!["*ñ%".into()]));
+            }
+            // The 8-bit bytes must be UTF-8, as in a literal.
+            for bad in [
+                &b"a SELECT \"A\xf1o\"\r\n"[..],
+                b"a CREATE \"\xc3\"\r\n",
+                b"a LIST \"\" \"\xed\xa0\x80\"\r\n",
+                b"a LIST () \"\" \"A\xf1o\"\r\n",
+                b"a LIST () \"\xc3\" \"*\"\r\n",
+                b"a LIST \"\" (\"\xc0\xaf\")\r\n",
+                b"a SELECT {3}\r\nA\xf1o\r\n",
+            ] {
+                assert_eq!(command_in(bad, utf8), None, "{}", bad.escape_ascii());
+            }
+        }
+        // Modified UTF-7 only for IMAP4rev1, in every command with a name.
+        for (input, rev1, rev2) in [
+            ("a CREATE \"A&APE-o\"\r\n", create("Año"), create("A&APE-o")),
+            ("a CREATE A&APE-o\r\n", create("Año"), create("A&APE-o")),
+            (
+                "a CREATE {7}\r\nA&APE-o\r\n",
+                create("Año"),
+                create("A&APE-o"),
+            ),
+            ("a CREATE \"&-\"\r\n", create("&"), create("&-")),
+            (
+                "a RENAME \"A&APE-o\" A&AOE-\r\n",
+                Command::Rename {
+                    from: "Año".into(),
+                    to: "Aá".into(),
+                },
+                Command::Rename {
+                    from: "A&APE-o".into(),
+                    to: "A&AOE-".into(),
+                },
+            ),
+            (
+                "a STATUS A&APE-o (MESSAGES)\r\n",
+                Command::Status {
+                    mailbox: "Año".into(),
+                    items: vec![StatusItem::Messages],
+                },
+                Command::Status {
+                    mailbox: "A&APE-o".into(),
+                    items: vec![StatusItem::Messages],
+                },
+            ),
+        ] {
+            assert_eq!(command_in(input.as_bytes(), false), Some(rev1), "{input}");
+            assert_eq!(command_in(input.as_bytes(), true), Some(rev2), "{input}");
+        }
+        for list in [
+            "a LIST A&APE-o/ %&AOE-\r\n",
+            "a LSUB A&APE-o/ %&AOE-\r\n",
+            "a LIST (SUBSCRIBED) A&APE-o/ %&AOE-\r\n",
+            "a LIST A&APE-o/ (%&AOE- x) RETURN (CHILDREN)\r\n",
+        ] {
+            for (utf8, reference, pattern) in [(false, "Año/", "%á"), (true, "A&APE-o/", "%&AOE-")]
+            {
+                let Some(Command::List {
+                    reference: got,
+                    patterns,
+                    ..
+                }) = command_in(list.as_bytes(), utf8)
+                else {
+                    panic!("{list}")
+                };
+                assert_eq!((got.as_str(), patterns[0].as_str()), (reference, pattern));
+            }
+        }
+        // APPEND, COPY, MOVE, SUBSCRIBE, DELETE and SELECT too, and COPY
+        // and MOVE of the saved result `$` (RFC 5182), which is read apart.
+        for input in [
+            "a APPEND A&APE-o {1}\r\nx\r\n",
+            "a COPY 1 A&APE-o\r\n",
+            "a COPY $ \"A&APE-o\"\r\n",
+            "a UID MOVE $ A&APE-o\r\n",
+            "a UID MOVE 1 A&APE-o\r\n",
+            "a SUBSCRIBE A&APE-o\r\n",
+            "a DELETE A&APE-o\r\n",
+            "a EXAMINE A&APE-o\r\n",
+        ] {
+            for (utf8, name) in [(false, "Año"), (true, "A&APE-o")] {
+                let got = command_in(input.as_bytes(), utf8);
+                let mailbox = match got {
+                    Some(
+                        Command::Append { mailbox, .. }
+                        | Command::Copy { mailbox, .. }
+                        | Command::Move { mailbox, .. }
+                        | Command::Subscribe { mailbox, .. }
+                        | Command::Delete { mailbox }
+                        | Command::Select { mailbox, .. },
+                    ) => mailbox,
+                    other => panic!("{input}: {other:?}"),
+                };
+                assert_eq!(mailbox, name, "{input}");
+            }
+        }
+    }
+
+    /// SEARCH strings in our own parser (result options, `$`, `number64`)
+    /// take UTF-8 quoted strings as imap-codec does, in either mode: they
+    /// are text, not names, so the mode does not change them.
+    #[test]
+    fn search_takes_utf8_quoted_strings_in_both_parsers() {
+        for utf8 in [false, true] {
+            for input in [
+                "a SEARCH SUBJECT \"A&APE-o Año\"\r\n",
+                "a SEARCH RETURN (MIN) SUBJECT \"A&APE-o Año\"\r\n",
+                "a SEARCH $ SUBJECT \"A&APE-o Año\"\r\n",
+                "a SEARCH CHARSET \"UTF-8\" LARGER 5000000000 SUBJECT \"A&APE-o Año\"\r\n",
+            ] {
+                let Some(Command::Search { keys, .. }) = command_in(input.as_bytes(), utf8) else {
+                    panic!("{input}")
+                };
+                assert!(
+                    keys.contains(&SearchKey::Subject("A&APE-o Año".into())),
+                    "{input}: {keys:?}"
+                );
+            }
+            for bad in [
+                &b"a SEARCH SUBJECT \"A\xf1o\"\r\n"[..],
+                b"a SEARCH RETURN (MIN) SUBJECT \"A\xf1o\"\r\n",
+                b"a SEARCH $ SUBJECT \"\xc3\"\r\n",
+            ] {
+                assert_eq!(command_in(bad, utf8), None, "{}", bad.escape_ascii());
+            }
+        }
+    }
+
+    /// The session turns IMAP4rev2's names on between two commands; one
+    /// pipelined behind the ENABLE, already in the buffer, is read in the
+    /// new mode, as events are decoded one at a time.
+    #[test]
+    fn names_switch_to_utf8_between_pipelined_commands() {
+        let mut decoder = Decoder::new(1024);
+        decoder.push(b"a CREATE A&APE-o\r\nb ENABLE IMAP4rev2\r\nc CREATE A&APE-o\r\n");
+        let next = |decoder: &mut Decoder| match decoder.next_event() {
+            Some(Event::Command(tagged)) => tagged.command,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(next(&mut decoder), create("Año"));
+        assert!(matches!(next(&mut decoder), Command::Enable { .. }));
+        decoder.utf8_names();
+        assert_eq!(next(&mut decoder), create("A&APE-o"));
+    }
+
+    /// Random Unicode names, written as the server writes them in each mode
+    /// (`encode::mailbox`), read back as the same name by every command
+    /// that takes a name or a pattern: modified UTF-7 for IMAP4rev1, UTF-8
+    /// as it is for IMAP4rev2, quoted or, past what a quoted string can
+    /// carry, as a literal.
+    #[test]
+    fn random_names_round_trip_in_both_modes() {
+        // ASCII that quoting or modified UTF-7 escapes, wildcards, Latin,
+        // combining marks, CJK, an emoji outside the BMP, a private-use
+        // character, a byte order mark, CR and LF (which force a literal),
+        // and C0/C1 controls.
+        let pool: Vec<char> = "aZ09 &-,+/\\\"%*(){]~\u{e9}\u{f1}\u{301}\u{3a9}\u{65e5}\
+            \u{1f600}\u{e000}\u{feff}\r\n\u{1}\u{7f}\u{85}"
+            .chars()
+            .collect();
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut below = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let mut literals = 0;
+        for round in 0..3000 {
+            let length = 1 + below(12);
+            let mut name: String = (0..length).map(|_| pool[below(pool.len())]).collect();
+            if round % 100 == 0 {
+                // Past what a quoted string carries: a literal.
+                name = name.repeat(1100 / name.len() + 1);
+            }
+            if name.eq_ignore_ascii_case("INBOX") {
+                continue;
+            }
+            for utf8 in [false, true] {
+                let mut wire = Vec::new();
+                crate::encode::mailbox(&mut wire, &name, utf8);
+                if !utf8 {
+                    assert!(wire.is_ascii(), "{name:?}");
+                }
+                if wire.starts_with(b"{") {
+                    literals += 1;
+                }
+                let line = |command: &str, after: &str| {
+                    let mut line = format!("a {command} ").into_bytes();
+                    line.extend_from_slice(&wire);
+                    line.extend_from_slice(after.as_bytes());
+                    line.extend_from_slice(b"\r\n");
+                    line
+                };
+                let decode = |input: Vec<u8>| command_in(&input, utf8);
+                assert_eq!(
+                    decode(line("CREATE", "")),
+                    Some(create(&name)),
+                    "{name:?} utf8 {utf8}"
+                );
+                // A pattern, read by imap-codec and by `list`.
+                for (command, after) in [("LIST \"\"", ""), ("LIST () \"\"", "")] {
+                    let Some(Command::List { patterns, .. }) = decode(line(command, after)) else {
+                        panic!("{name:?} utf8 {utf8} {command}")
+                    };
+                    assert_eq!(patterns, vec![name.clone()], "{name:?} utf8 {utf8}");
+                }
+                // A reference, read by both.
+                for (command, after) in [("LIST", " x"), ("LIST ()", " x")] {
+                    let Some(Command::List { reference, .. }) = decode(line(command, after)) else {
+                        panic!("{name:?} utf8 {utf8} {command}")
+                    };
+                    assert_eq!(reference, name, "{name:?} utf8 {utf8}");
+                }
+            }
+        }
+        assert!(literals >= 30, "{literals} literals");
     }
 }

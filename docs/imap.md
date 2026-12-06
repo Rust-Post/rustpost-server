@@ -562,9 +562,51 @@ own name (RFC 9051 Appendix A).
   sends it, answers follow IMAP4rev1, as 7.2.2 asks of a server that
   announces both. CAPABILITY is the same before and after any ENABLE
   (6.3.1): it depends on the configuration and the connection's TLS only.
-  Nothing reads `rev2` yet; the changes that make IMAP4rev2 answer
-  differently (UTF-8 mailbox names, SELECT without `RECENT` and `[UNSEEN]`,
-  ESEARCH) do.
+- Strings: a quoted string may carry UTF-8 in either mode (4.3.1 asks
+  servers to accept it), for every command: imap-codec's `ext_utf8`
+  feature, and the same rule in `rp-imap-wire`'s own parsers (the extended
+  LIST and SEARCH, through the shared `cursor.rs`). The 8-bit bytes must make valid UTF-8, as
+  in a literal; anything else is `BAD`. The server writes UTF-8 in a quoted
+  string only to a client that enabled IMAP4rev2 (Appendix A): ENVELOPE
+  and BODYSTRUCTURE strings stay 7-bit, and so do names for IMAP4rev1.
+- Mailbox names (5.1): an IMAP4rev1 client sends and gets names in
+  modified UTF-7 (RFC 3501 5.1.3). A raw UTF-8 name from it, which RFC
+  3501 does not allow but some clients send, keeps its non-ASCII
+  characters, and any valid `&...-` run in it is still decoded; a name
+  that is not valid modified UTF-7 at all is taken as sent. Once a client has
+  enabled IMAP4rev2, names are UTF-8 both ways and taken as sent: `&` is
+  just a character, so `CREATE "A&APE-o"` makes `Año` for IMAP4rev1 and
+  `A&APE-o` for IMAP4rev2, which an IMAP4rev1 client then sees as
+  `A&-APE-o`. The decoder reads names as sent and applies the mode once
+  (`names_in_mode`), for the commands imap-codec reads and the extended
+  LIST alike; `encode::mailbox` takes the mode, for LIST, LSUB,
+  LIST-STATUS, STATUS and SELECT's LIST. A name goes out quoted when it
+  can (no CR, LF or NUL, under 1024 octets) and as a literal otherwise.
+  The session switches the decoder when it handles `ENABLE IMAP4rev2`, and
+  decodes one command at a time after handling the one before, so a
+  command pipelined behind the ENABLE is read in the new mode. Names are
+  held to Net-Unicode (section 5) in both modes, and a name that is not in
+  NFC is refused rather than normalized, so there is no denormalized name
+  to accept and SELECT never owes an OLDNAME (6.3.2).
+- SELECT and EXAMINE (6.3.2, Appendix E 10 to 12): for an IMAP4rev2
+  client they send `* LIST (<attributes>) "/" <name>` after EXISTS, with
+  the attributes LIST gives (`\HasChildren` or `\HasNoChildren`, the
+  special use, and `\Subscribed` when the mailbox is subscribed: the list
+  must be accurate) and the name as stored, and leave out `* n RECENT` and
+  `[UNSEEN n]`. An IMAP4rev1 client gets the same SELECT as before.
+- `\Recent` (section 5) does not exist in IMAP4rev2: a session that
+  enabled it claims none, so mail it is the first to see stays recent for
+  the next IMAP4rev1 session; it is sent no `RECENT` response, after
+  SELECT or with a later EXISTS, and no `\Recent` in FETCH; `SEARCH
+  RECENT` and `NEW` match nothing and `OLD` everything. A session that
+  enables IMAP4rev2 with a mailbox selected stops showing the messages it
+  had as recent; they were claimed, so no other session gets them (6.3.1
+  has clients send ENABLE before selecting). `STATUS (RECENT)` and
+  `SEARCH RECENT`, `NEW` and `OLD`, which IMAP4rev2's grammar dropped, are
+  still answered rather than refused if an IMAP4rev2 client sends them, a
+  deliberate leniency: Appendix A only has the server not send removed
+  data unasked, and STATUS RECENT counts the unclaimed messages as for
+  anyone.
 - `LITERAL-` and `APPENDLIMIT=<n>`: section 8. The limit is the same for
   every mailbox, so it is announced in the global form of RFC 7889 2 (a).
   The STATUS item `APPENDLIMIT` belongs to the mailbox-specific form (RFC
@@ -600,8 +642,8 @@ which runs only on a SEARCH imap-codec refused, as the extended LIST does:
 It gives a command only when one of those is used; a SEARCH without them
 stays imap-codec's to accept or refuse, so plain SEARCH behaves exactly as
 before. Everything else follows imap-codec's grammar: keys and names in any
-case, 7-bit quoted strings, literals without NUL, search strings that must
-be UTF-8, dates that must exist, leading zeros in numbers, and the same
+case, quoted strings of 7-bit text or UTF-8 (`ext_utf8`, section 9),
+literals without NUL, search strings that must be UTF-8, dates that must exist, leading zeros in numbers, and the same
 nesting limit. A differential test holds the two parsers to the same
 `Command` on every SEARCH case of the decoder's tests and on random
 programs, whole and with octets changed.
@@ -640,7 +682,13 @@ the charset). Past any of them the command gets BAD.
   their command and refused, and a client that keeps the protocol sending
   random literals around the literal limit, the command limit, the room
   left and the LITERAL- limit, pipelined and in random pieces, whose octets
-  must never be decoded as input.
+  must never be decoded as input; UTF-8 quoted strings in both modes, in
+  the extended LIST and in SEARCH as in imap-codec (the SEARCH differential
+  tests quote UTF-8 text too), modified UTF-7 read only for IMAP4rev1 in
+  every command with a name, `$` with COPY and MOVE included, the switch
+  between two pipelined commands, and random Unicode names written as the
+  server writes them in each mode and read back by CREATE and by both LIST
+  parsers, as pattern and as reference.
 - `crates/rp-store` conformance: conditional flag changes, tombstones (and
   the first removal among some UIDs), recent messages claimed once, also
   by sessions asking at once, and the `DELETED` and `SIZE` counts through
@@ -669,7 +717,14 @@ the charset). Past any of them the command gets BAD.
   before and after login, synchronizing literals refused before they are
   sent, on lines with a tag and without, APPENDLIMIT, the capabilities,
   `ENABLE IMAP4rev2` with the switch off and on, UNSELECT with nothing
-  selected, STATUS and LIST-STATUS `DELETED` and `SIZE`, and every
+  selected, STATUS and LIST-STATUS `DELETED` and `SIZE`, IMAP4rev2's names
+  (UTF-8 quoted strings from an IMAP4rev1 client, one mailbox as each mode
+  names it in every response that carries a name, a command pipelined
+  behind `ENABLE IMAP4rev2`, and random Net-Unicode names created in
+  IMAP4rev2 mode, listed, STATUSed and selected in both), the SELECT of
+  each mode whole, IMAP4rev2 sessions beside IMAP4rev1 ones for `\Recent`,
+  also as a seeded random mix checked against a model of the recent mark,
+  and every
   basic and extended LIST form of an outside interoperability script (24
   commands), `RECURSIVEMATCH` with RFC 5258's example 9, LIST-STATUS,
   the wildcard matcher against the old one on random input and in time

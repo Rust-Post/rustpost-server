@@ -3,9 +3,10 @@
 //! message is what the fragmentizer framed: the command line, any literal
 //! inline after its announcement, and the final CRLF.
 //!
-//! Strings follow RFC 3501, as imap-codec reads them: 7-bit quoted strings
-//! and literals without NUL. UTF-8 quoted strings (RFC 9051 4.3) come for
-//! every command at once, not here first.
+//! Strings are read as imap-codec reads them with its `ext_utf8` feature:
+//! quoted strings of 7-bit text or UTF-8 (RFC 9051 4.3.1 has servers accept
+//! UTF-8 in quoted strings whatever the revision), and literals without
+//! NUL.
 //!
 //! Each method either takes what it reads and returns it, or returns
 //! `None`; a `None` ends the parse, so where the cursor stands after one
@@ -123,9 +124,9 @@ impl<'a> Cursor<'a> {
         self.quoted_within(max)
     }
 
-    /// `quoted`, TEXT-CHARs between double quotes where `"` and `\` are
-    /// escaped with `\`, of at most `max` bytes once unescaped, refused
-    /// before more is kept.
+    /// `quoted`, TEXT-CHARs or UTF-8 between double quotes where `"` and
+    /// `\` are escaped with `\`, of at most `max` bytes once unescaped,
+    /// refused before more is kept.
     pub(crate) fn quoted_within(&mut self, max: usize) -> Option<Vec<u8>> {
         self.expect(b'"')?;
         let mut out = Vec::new();
@@ -136,6 +137,9 @@ impl<'a> Cursor<'a> {
             match self.peek()? {
                 b'"' => {
                     self.at += 1;
+                    // `uQUOTED-CHAR` (RFC 9051 9, RFC 9755 3): the 8-bit
+                    // bytes must make whole UTF-8 characters.
+                    std::str::from_utf8(&out).ok()?;
                     return Some(out);
                 }
                 b'\\' => {
@@ -146,8 +150,8 @@ impl<'a> Cursor<'a> {
                     }
                     out.push(escaped);
                 }
-                // TEXT-CHAR: 7-bit, without NUL, CR and LF.
-                b'\r' | b'\n' | 0 | 0x80.. => return None,
+                // TEXT-CHAR, without NUL, CR and LF, or a byte of UTF-8.
+                b'\r' | b'\n' | 0 => return None,
                 byte => out.push(byte),
             }
             self.at += 1;

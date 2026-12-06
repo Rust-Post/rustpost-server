@@ -190,10 +190,16 @@ impl Session {
                     enabled.push(capability);
                 }
                 // The decoder upper-cases the name; ENABLED names it as
-                // RFC 9051 does. Nothing answers differently yet: later
-                // changes read `rev2`.
+                // RFC 9051 does. From the next command on, mailbox names
+                // are UTF-8 both ways (5.1), and `\Recent` is gone: none
+                // is claimed or shown, and the messages this session had
+                // as recent are not shown as such any more.
                 "IMAP4REV2" if self.config.imap4rev2 && !self.rev2 => {
                     self.rev2 = true;
+                    self.decoder.utf8_names();
+                    if let Some(selected) = self.selected.as_mut() {
+                        selected.recent.clear();
+                    }
                     enabled.push("IMAP4rev2".to_owned());
                 }
                 _ => {}
