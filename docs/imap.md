@@ -150,7 +150,12 @@ user told (docs/sieve.md 3.8). Nothing has to be created, and the
 message is filed, when the filter's `:mailboxid` or `:specialuse` names
 an existing mailbox (both are resolved before the name), or a mailbox
 was stored under that exact name before this rule; spam kept in Junk
-creates nothing either. Every
+creates nothing either. These exceptions apply only to names the Sieve
+interpreter takes: one that is empty, longer than 1,024 bytes, has an
+empty level or a control character (U+0085 included) is refused before
+any of that is looked at, with or without `:create` and whatever
+`:mailboxid` or `:specialuse` names, as a compile error when the name is
+a constant and `BadMailboxName` at runtime (docs/sieve.md). Every
 level of an IMAP path is checked, those of existing parents too. Such a
 name is refused rather than normalized: a server that normalizes must also
 accept the original name in every command, and answer `SELECT` of it with
