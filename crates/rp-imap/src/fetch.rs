@@ -382,8 +382,6 @@ impl Session {
                 )
                 .await;
         }
-        // A CONDSTORE-enabling command enables it even when it is then
-        // refused (RFC 7162 3.1), so this comes before the refusal below.
         // The command enables CONDSTORE (RFC 7162 3.1) even if it is then
         // refused below.
         if changed_since.is_some() || items.contains(&FetchItem::ModSeq) {

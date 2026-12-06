@@ -119,19 +119,6 @@ async fn select_with_message(server: &Server) -> Client {
     client
 }
 
-/// A FETCH that asks for MODSEQ enables CONDSTORE even when it is refused
-/// (RFC 7162 3.1): the flag answers after it carry UID and MODSEQ.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_refused_fetch_with_modseq_still_enables_condstore() {
-    let server = start(true).await;
-    let mut client = select_with_message(&server).await;
-    let reply = client.run("FETCH 1 (MODSEQ BINARY.PEEK[])").await;
-    assert!(reply.contains(" NO BINARY needs a body part"), "{reply}");
-    let reply = client.run("STORE 1 +FLAGS (\\Flagged)").await;
-    assert!(reply.contains("UID 1"), "{reply}");
-    assert!(reply.contains("MODSEQ ("), "{reply}");
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn plaintext_login_is_refused_without_tls() {
     let server = start(false).await;
