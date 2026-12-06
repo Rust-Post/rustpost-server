@@ -187,6 +187,17 @@ impl Mail {
         Ok(self.store.vanished(account, mailbox, since).await?)
     }
 
+    /// The lowest modseq at which any of `uids` left the mailbox; `None`
+    /// if not known. See [`rp_store::Store::first_removal`].
+    pub async fn first_removal(
+        &self,
+        account: AccountId,
+        mailbox: MailboxId,
+        uids: Vec<Uid>,
+    ) -> Result<Option<Seq>> {
+        Ok(self.store.first_removal(account, mailbox, uids).await?)
+    }
+
     /// Claims the mailbox's recent messages up to `through` for one IMAP
     /// session; see [`rp_store::Store::claim_recent`].
     pub async fn claim_recent(

@@ -9,9 +9,10 @@
 //! command that uses it (RFC 7162 3.1); QRESYNC only with ENABLE, and it
 //! implies CONDSTORE. Once on, they change what this session sends:
 //! CONDSTORE adds MODSEQ to FETCH responses that carry flags and
-//! HIGHESTMODSEQ to the tagged OK of commands that expunge; QRESYNC adds UID
-//! to unsolicited FETCH responses and reports removals as VANISHED instead
-//! of EXPUNGE.
+//! HIGHESTMODSEQ to the tagged OK of commands that expunge, and, because
+//! this server offers QRESYNC, UID to the FETCH responses of STORE and of a
+//! FETCH that sets \Seen (RFC 7162 3.2.4; unsolicited ones carry it in every
+//! session); QRESYNC reports removals as VANISHED instead of EXPUNGE.
 
 use crate::{Session, row_flags};
 use rp_core::{Seq, Uid};
@@ -195,7 +196,13 @@ impl Session {
 
     /// A FETCH response telling the client of a message's new flags, or
     /// with `flags` false of its new mod-sequence only (STORE .SILENT under
-    /// CONDSTORE, RFC 7162 3.1.3).
+    /// CONDSTORE, RFC 7162 3.1.3). It carries the UID with `uid`, which
+    /// unsolicited responses and answers to UID commands need (RFC 9051
+    /// 7.5.2, 6.4.9), and always once CONDSTORE is on: RFC 7162 3.2.4 asks a
+    /// server that offers QRESYNC, as this one does, for "both UID and
+    /// mod-sequence data in all subsequent untagged FETCH responses",
+    /// STORE's included, after any CONDSTORE enabling command, whether or
+    /// not the client enabled QRESYNC.
     pub(crate) fn flag_fetch(
         &self,
         index: usize,
@@ -204,7 +211,7 @@ impl Session {
         uid: bool,
     ) -> String {
         let mut items = Vec::new();
-        if uid || self.qresync {
+        if uid || self.condstore {
             items.push(format!("UID {}", row.uid));
         }
         if flags {

@@ -17,8 +17,8 @@ pub use build::{
     Attachment, Body, Mailbox, Message, build, date_rfc5322, parse_rfc3339, remove_header,
 };
 pub use decode::{
-    DecodedText, charset, date_rfc3339, decoded_size, html_to_text, message_ids, part_bytes,
-    part_name, part_text, preview, references, timestamp_rfc3339,
+    DecodedText, charset, date_rfc3339, decoded_size, html_to_text, message_ids, nested_source,
+    part_bytes, part_name, part_text, preview, references, timestamp_rfc3339,
 };
 pub use protection::{Protection, protection};
 pub use search::{body_text, date_day, header_text};
@@ -27,6 +27,7 @@ pub use structure::{Part, Structure, has_attachment};
 
 use mail_parser::{AddressList, HeaderForm, HeaderName, MessageParser, MessagePart, MessageRef};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,7 +90,8 @@ pub struct BodyNode {
     pub offset_body: u32,
     pub offset_end: u32,
     pub children: Vec<BodyNode>,
-    /// For `message/rfc822` parts.
+    /// The message inside a `message/rfc822` or `message/global` part. Its
+    /// offsets count in the bytes [`nested_source`] gives for this part.
     pub nested: Option<Box<MessageMeta>>,
 }
 
@@ -118,6 +120,20 @@ impl BodyNode {
             && self.media_subtype.eq_ignore_ascii_case("rfc822")
     }
 
+    /// Whether the part holds a message: `message/rfc822`, or
+    /// `message/global` (RFC 6532 3.7), which is the same but for a header
+    /// that may be UTF-8. RFC 9051 treats the two alike (its
+    /// `media-message`): in BODYSTRUCTURE both carry the envelope and body
+    /// structure of the message inside, and its parts are numbered under
+    /// them. RFC 3501's `media-message` is `message/rfc822` alone
+    /// ([`BodyNode::is_rfc822`]), so an IMAP4rev1 BODYSTRUCTURE writes a
+    /// `message/global` part as a basic one.
+    pub fn is_message(&self) -> bool {
+        self.media_type.eq_ignore_ascii_case("message")
+            && (self.media_subtype.eq_ignore_ascii_case("rfc822")
+                || self.media_subtype.eq_ignore_ascii_case("global"))
+    }
+
     pub fn is_text(&self) -> bool {
         self.media_type.eq_ignore_ascii_case("text")
     }
@@ -127,6 +143,31 @@ impl MessageMeta {
     /// Finds a part by IMAP section path, such as `[2, 1]`. A message that is
     /// not multipart has a single part, numbered 1.
     pub fn part(&self, path: &[u32]) -> Option<&BodyNode> {
+        self.walk(path, &mut |_| {})
+    }
+
+    /// Finds a part as [`MessageMeta::part`] does, with the bytes its
+    /// offsets count in, given `raw`, the message's own. Those are `raw`
+    /// unless the path goes into a message part that was base64 or
+    /// quoted-printable: the message inside was read from the decoded body
+    /// (see [`nested_source`]).
+    pub fn part_in<'r>(&self, raw: &'r [u8], path: &[u32]) -> Option<(Cow<'r, [u8]>, &BodyNode)> {
+        let mut source = Cow::Borrowed(raw);
+        let node = self.walk(path, &mut |container| {
+            if let Some(decoded) = decode::decoded_message(&source, container) {
+                source = Cow::Owned(decoded);
+            }
+        })?;
+        Some((source, node))
+    }
+
+    /// The part at `path`, calling `enter` with each part whose nested
+    /// message the path goes into, outermost first.
+    fn walk<'m>(
+        &'m self,
+        path: &[u32],
+        enter: &mut dyn FnMut(&'m BodyNode),
+    ) -> Option<&'m BodyNode> {
         let (&first, rest) = path.split_first()?;
         let node = if self.body.is_multipart() {
             self.body.children.get(first.checked_sub(1)? as usize)?
@@ -135,27 +176,24 @@ impl MessageMeta {
         } else {
             return None;
         };
-        if rest.is_empty() {
-            Some(node)
-        } else if let Some(nested) = &node.nested {
-            nested.part(rest)
-        } else if node.is_multipart() {
-            let child = node.children.get(rest[0].checked_sub(1)? as usize)?;
-            descend(child, &rest[1..])
-        } else {
-            None
-        }
+        descend(node, rest, enter)
     }
 }
 
-fn descend<'a>(node: &'a BodyNode, path: &[u32]) -> Option<&'a BodyNode> {
+fn descend<'m>(
+    node: &'m BodyNode,
+    path: &[u32],
+    enter: &mut dyn FnMut(&'m BodyNode),
+) -> Option<&'m BodyNode> {
     let Some((&first, rest)) = path.split_first() else {
         return Some(node);
     };
     if let Some(nested) = &node.nested {
-        return nested.part(path);
+        enter(node);
+        return nested.walk(path, enter);
     }
-    descend(node.children.get(first.checked_sub(1)? as usize)?, rest)
+    let child = node.children.get(first.checked_sub(1)? as usize)?;
+    descend(child, rest, enter)
 }
 
 fn addresses(list: Option<AddressList<'_>>) -> Vec<Addr> {
@@ -550,6 +588,160 @@ mod tests {
         let meta = parse(SIMPLE);
         assert!(meta.part(&[1]).is_some());
         assert!(meta.part(&[2]).is_none());
+    }
+
+    #[test]
+    fn rfc822_and_global_parts_are_messages() {
+        for (media, message) in [
+            ("message/rfc822", true),
+            ("MESSAGE/Global", true),
+            ("message/global-headers", false),
+            ("message/partial", false),
+            ("text/rfc822-headers", false),
+        ] {
+            let (media_type, media_subtype) = media.split_once('/').unwrap();
+            let node = BodyNode {
+                media_type: media_type.into(),
+                media_subtype: media_subtype.into(),
+                ..BodyNode::default()
+            };
+            assert_eq!(node.is_message(), message, "{media}");
+        }
+    }
+
+    /// A message whose header is UTF-8, which RFC 6532 3.7 attaches as
+    /// `message/global`.
+    const GLOBAL: &str = "From: Jos\u{e9} <jose@example.org>\r\n\
+        Subject: A\u{f1}o nuevo\r\n\
+        Content-Type: multipart/mixed; boundary=i\r\n\
+        \r\n\
+        --i\r\n\
+        Content-Type: text/plain; charset=utf-8\r\n\
+        \r\n\
+        Feliz a\u{f1}o\r\n\
+        --i--\r\n";
+
+    const GLOBAL_QP: &str = "From: Jos=C3=A9 <jose@example.org>\r\n\
+        Subject: A=C3=B1o nuevo\r\n\
+        Content-Type: multipart/mixed; boundary=i\r\n\
+        \r\n\
+        --i\r\n\
+        Content-Type: text/plain; charset=utf-8\r\n\
+        \r\n\
+        Feliz a=C3=B1o\r\n\
+        --i--\r\n";
+
+    fn base64_lines(text: &str) -> String {
+        use base64::Engine;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(text);
+        let lines: Vec<&str> = encoded
+            .as_bytes()
+            .chunks(76)
+            .map(|line| std::str::from_utf8(line).unwrap())
+            .collect();
+        lines.join("\r\n")
+    }
+
+    /// `message` attached as the second part, `message/{subtype}` in
+    /// `encoding`.
+    fn attach(subtype: &str, encoding: &str, message: &str) -> Vec<u8> {
+        format!(
+            "Content-Type: multipart/mixed; boundary=o\r\n\
+             \r\n\
+             --o\r\n\
+             Content-Type: text/plain\r\n\
+             \r\n\
+             see attached\r\n\
+             --o\r\n\
+             Content-Type: message/{subtype}\r\n\
+             Content-Transfer-Encoding: {encoding}\r\n\
+             \r\n\
+             {message}\r\n\
+             --o--\r\n"
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn parts_inside_an_encoded_message_count_in_its_decoded_body() {
+        // RFC 6532 3.5: a 7-bit hop may encode a `message/global` part, and
+        // more than one hop may encode it again.
+        let twice = format!(
+            "Subject: wrapper\r\n\
+             Content-Type: message/global\r\n\
+             Content-Transfer-Encoding: base64\r\n\
+             \r\n\
+             {}\r\n",
+            base64_lines(GLOBAL)
+        );
+        let cases = [
+            (attach("global", "8bit", GLOBAL), vec![2]),
+            (attach("global", "base64", &base64_lines(GLOBAL)), vec![2]),
+            (attach("global", "quoted-printable", GLOBAL_QP), vec![2]),
+            (
+                attach("global", "base64", &base64_lines(&twice)),
+                vec![2, 1],
+            ),
+            // RFC 2045 3: a comment in the field has no meaning; the parser
+            // decodes these.
+            (
+                attach("global", "base64 (7-bit hop)", &base64_lines(GLOBAL)),
+                vec![2],
+            ),
+            (
+                attach("rfc822", "Quoted-Printable(gateway)", GLOBAL_QP),
+                vec![2],
+            ),
+        ];
+        let header_end = GLOBAL.find("\r\n\r\n").unwrap() + 4;
+        for (raw, at) in cases {
+            let meta = parse(&raw);
+            let (source, part) = meta.part_in(&raw, &at).unwrap();
+            assert!(part.is_message(), "{at:?}");
+            let nested = part.nested.as_ref().unwrap();
+            assert_eq!(nested.envelope.subject.as_deref(), Some("A\u{f1}o nuevo"));
+
+            let inside = nested_source(&source, part);
+            let header = nested.body.offset_header as usize..nested.body.offset_body as usize;
+            assert_eq!(&inside[header], &GLOBAL.as_bytes()[..header_end], "{at:?}");
+
+            let path = [at.as_slice(), &[1]].concat();
+            let (source, text) = meta.part_in(&raw, &path).unwrap();
+            assert!(std::ptr::eq(text, meta.part(&path).unwrap()));
+            let body = &source[text.offset_body as usize..text.offset_end as usize];
+            assert_eq!(body, "Feliz a\u{f1}o".as_bytes(), "{path:?}");
+        }
+
+        // Read in place, the bytes are the message's own.
+        let raw = attach("global", "8bit", GLOBAL);
+        let (source, _) = parse(&raw).part_in(&raw, &[2, 1]).unwrap();
+        assert!(matches!(source, Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn a_message_read_in_place_is_cut_from_the_message_itself() {
+        // The field is stored with its encoded word decoded, `base64`, but
+        // the parser took `=?us-ascii?q?base64?=` as written (RFC 2047 5
+        // allows no encoded word there), did not know it and read the
+        // message in place: there is nothing to decode.
+        for subtype in ["rfc822", "global"] {
+            let raw = attach(subtype, "=?us-ascii?q?base64?=", GLOBAL);
+            let meta = parse(&raw);
+            let part = meta.part(&[2]).unwrap();
+            assert_eq!(part.encoding.as_deref(), Some("base64"));
+
+            let inside = nested_source(&raw, part);
+            assert!(matches!(inside, Cow::Borrowed(_)), "{subtype}");
+            let nested = &part.nested.as_ref().unwrap().body;
+            let header = &inside[nested.offset_header as usize..nested.offset_body as usize];
+            let header_end = GLOBAL.find("\r\n\r\n").unwrap() + 4;
+            assert_eq!(header, &GLOBAL.as_bytes()[..header_end], "{subtype}");
+
+            let (source, text) = meta.part_in(&raw, &[2, 1]).unwrap();
+            assert!(matches!(source, Cow::Borrowed(_)), "{subtype}");
+            let body = &source[text.offset_body as usize..text.offset_end as usize];
+            assert_eq!(body, "Feliz a\u{f1}o".as_bytes(), "{subtype}");
+        }
     }
 
     #[test]

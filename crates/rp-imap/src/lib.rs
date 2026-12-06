@@ -15,7 +15,7 @@ use rp_imap_wire::decode::{Decoder, Event};
 use rp_imap_wire::{Command, Flags, NumSet, QResync, StatusItem, StoreKind, Tagged, encode};
 use rp_mail::{Account, FlagOp, FlagUpdate, Mail, MailError, Mailbox, MessageRow, Refusal};
 use rp_net::Stream;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -966,11 +966,12 @@ impl Session {
         self.sync_with(true).await
     }
 
-    /// `sync` for the end of FETCH, STORE and SEARCH, during which RFC 3501
-    /// 7.4.1 forbids EXPUNGE (and RFC 7162 3.2.10 VANISHED): the client may
-    /// still be using the sequence numbers it sent. Messages that left stay
-    /// in the view, so their sequence numbers hold, until a later command
-    /// may report them. The UID forms of those commands may.
+    /// `sync` for the end of FETCH and STORE, during which RFC 3501 7.4.1
+    /// forbids EXPUNGE (and RFC 7162 3.2.10 VANISHED): the client may still
+    /// be using the sequence numbers it sent. Messages that left stay in the
+    /// view, so their sequence numbers hold, until a later command may
+    /// report them. The UID forms of those commands may. SEARCH, which the
+    /// same rule covers, does not sync at all: it answers from the view.
     pub(crate) async fn sync_keeping_expunged(&mut self) -> anyhow::Result<()> {
         self.sync_with(false).await
     }
@@ -984,6 +985,11 @@ impl Session {
         let fresh = self.mail.messages(account, mailbox).await?;
         // New messages have UIDs above every one in the view.
         let largest = selected.largest_uid();
+        let held_back = if expunge || !self.condstore {
+            None
+        } else {
+            self.held_back_checkpoint(account, mailbox, &fresh).await?
+        };
         let newly_recent = self
             .recent_among(account, mailbox, read_only, &fresh, largest)
             .await;
@@ -1037,10 +1043,13 @@ impl Session {
         selected.recent.extend(newly_recent);
         let (total, recent) = (selected.rows.len(), selected.recent.len());
         let session = &*self;
+        // These FETCHes are unsolicited, so they carry the UID (RFC 9051
+        // 7.5.2). RFC 3501's grammar allows it in any FETCH, so rev1
+        // clients get it too.
         lines.extend(
             changed
                 .iter()
-                .map(|(i, row)| session.flag_fetch(*i, row, true, false)),
+                .map(|(i, row)| session.flag_fetch(*i, row, true, true)),
         );
         if total != known {
             lines.push(format!("* {total} EXISTS"));
@@ -1049,10 +1058,52 @@ impl Session {
         if total != known || recent != was_recent {
             lines.push(format!("* {recent} RECENT"));
         }
+        if let Some(checkpoint) = held_back {
+            lines.push(format!(
+                "* OK [HIGHESTMODSEQ {checkpoint}] removals held back"
+            ));
+        }
         for line in lines {
             self.line(&line).await?;
         }
         Ok(())
+    }
+
+    /// While the view holds back removals (FETCH and STORE by sequence
+    /// number, above), a HIGHESTMODSEQ below the first of them, or `None`
+    /// if there are none. The MODSEQ of a FETCH sent meanwhile may pass a
+    /// held-back removal, and a client takes the highest such MODSEQ as its
+    /// HIGHESTMODSEQ at the tagged reply unless the server sends that code
+    /// (RFC 7162 6), so the server must send one "with a lower value than
+    /// the EXPUNGE's mod-sequence" (3.2): resynchronizing from it, the
+    /// client still hears of the removal. Every change below the first
+    /// removal was made before it, so `fresh`, which lacks the removal, has
+    /// it, and this command reports it. With a removal whose tombstone is
+    /// gone the value is 1, below any purged tombstone, which makes QRESYNC
+    /// answer with every UID that is missing.
+    async fn held_back_checkpoint(
+        &self,
+        account: rp_core::AccountId,
+        mailbox: rp_core::MailboxId,
+        fresh: &[MessageRow],
+    ) -> anyhow::Result<Option<rp_core::Seq>> {
+        let Some(selected) = self.selected.as_ref() else {
+            return Ok(None);
+        };
+        let present: HashSet<u32> = fresh.iter().map(|row| row.uid).collect();
+        let gone: Vec<u32> = selected
+            .rows
+            .iter()
+            .map(|row| row.uid)
+            .filter(|uid| !present.contains(uid))
+            .collect();
+        if gone.is_empty() {
+            return Ok(None);
+        }
+        let first = self.mail.first_removal(account, mailbox, gone).await?;
+        Ok(Some(condstore::modseq(
+            first.map_or(0, |modseq| modseq.saturating_sub(1)),
+        )))
     }
 
     async fn close(&mut self, tag: String) -> anyhow::Result<()> {
@@ -1085,8 +1136,13 @@ impl Session {
         });
         let mailbox = selected.mailbox.id;
         self.mail.expunge(account.id, mailbox, only).await?;
-        self.sync().await?;
+        // Read before the view catches up: a removal made after the sync
+        // below has read the mailbox must not be covered by a value the
+        // client is told while it has not heard of that removal (RFC 7162
+        // 3.2). Whatever comes in between is reported with a higher MODSEQ,
+        // which the client then fetches again at worst.
         let code = self.highest_code().await?;
+        self.sync().await?;
         self.line(&format!("{tag} OK {code}EXPUNGE completed"))
             .await
     }
@@ -1207,6 +1263,8 @@ impl Session {
         let Some(change) = flag_update(op, flags) else {
             return self.line(&format!("{tag} BAD invalid keyword")).await;
         };
+        // Kept to tell another session's changes from this one's (below).
+        let asked = change.clone();
         if unchanged_since.is_some() {
             self.enable_condstore().await?;
         }
@@ -1247,18 +1305,41 @@ impl Session {
             let Some(current) = fresh.iter().find(|r| r.uid == row.uid) else {
                 continue;
             };
+            // The view takes in the message as it is now, so whatever the
+            // client is not told here it never hears of.
+            let elsewhere = silent && changed_elsewhere(row, &asked, current);
+            // Also when the flags are what the client works out: another
+            // session may have made this STORE's change first, and only
+            // the MODSEQ tells of it.
+            let moved = current.modseq != row.modseq;
             *row = current.clone();
-            updated.push((index, row.clone()));
+            updated.push((index, row.clone(), elsewhere, moved));
         }
         // RFC 7162 3.1.3: under CONDSTORE a message this STORE changed is
         // reported even with .SILENT, so the client learns its new
         // mod-sequence.
         let changed: Vec<u32> = changed.iter().map(|row| row.uid).collect();
-        for (index, row) in &updated {
+        for (index, row, elsewhere, moved) in &updated {
             if !silent {
                 lines.push(self.flag_fetch(*index, row, true, uid));
+            } else if *elsewhere {
+                // RFC 9051 6.4.6: "Regardless of whether or not the
+                // ".SILENT" suffix was used, the server SHOULD send an
+                // untagged FETCH response if a change to a message's flags
+                // from an external source is observed." The client asked
+                // for no answer, so this one is unsolicited and carries the
+                // UID (7.5.2).
+                lines.push(self.flag_fetch(*index, row, true, true));
             } else if self.condstore && changed.contains(&row.uid) {
                 lines.push(self.flag_fetch(*index, row, false, uid));
+            } else if self.condstore && *moved {
+                // RFC 7162 3.1: the client keeps each message's MODSEQ and
+                // takes the highest it has seen as its HIGHESTMODSEQ (6),
+                // so it must hear of another session's change even when
+                // the flags came out as it works them out. The MODSEQ
+                // alone says it, with no flags that this STORE's own
+                // change would show; unsolicited, it carries the UID.
+                lines.push(self.flag_fetch(*index, row, false, true));
             }
         }
         for line in lines {
@@ -1325,6 +1406,39 @@ fn flag_update(op: FlagOp, flags: Flags) -> Option<FlagUpdate> {
         deleted: flags.deleted,
         keywords: set.keywords,
     })
+}
+
+/// Whether `current` has other flags than a client that knew `view` and
+/// sent `change` with .SILENT works out for itself, applying the change as
+/// the store does: if so, another session changed them too. Keywords are
+/// compared as sets, as the store sorts them by the database's collation.
+fn changed_elsewhere(view: &MessageRow, change: &FlagUpdate, current: &MessageRow) -> bool {
+    let mut keywords: BTreeSet<&str> = view.keywords.iter().map(String::as_str).collect();
+    let given = change.keywords.iter().map(String::as_str);
+    let (sys, deleted) = match change.op {
+        FlagOp::Add => {
+            keywords.extend(given);
+            (
+                view.sys_flags | change.sys_flags,
+                view.deleted || change.deleted,
+            )
+        }
+        FlagOp::Remove => {
+            for keyword in given {
+                keywords.remove(keyword);
+            }
+            (
+                view.sys_flags & !change.sys_flags,
+                view.deleted && !change.deleted,
+            )
+        }
+        FlagOp::Replace => {
+            keywords = given.collect();
+            (change.sys_flags, change.deleted)
+        }
+    };
+    let now: BTreeSet<&str> = current.keywords.iter().map(String::as_str).collect();
+    (sys, deleted, keywords) != (current.sys_flags, current.deleted, now)
 }
 
 /// The `* STATUS` line, with its CRLF, for `mailbox` under the name
