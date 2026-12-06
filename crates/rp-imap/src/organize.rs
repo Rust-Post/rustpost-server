@@ -130,6 +130,15 @@ impl<'a> Names<'a> {
     }
 }
 
+/// Whether a name meets an extended LIST's selection options. A name that
+/// does not exist is listed only for a subscription (RFC 5258 section 3):
+/// SPECIAL-USE and no option never select it.
+fn meets_selection(options: &ListOptions, exists: bool, subscribed: bool, special: &str) -> bool {
+    (exists || options.subscribed)
+        && (!options.subscribed || subscribed)
+        && (!options.special_use || !special.trim().is_empty())
+}
+
 /// The names above `name`: "a" and "a/b" for "a/b/c".
 fn ancestors(name: &str) -> impl Iterator<Item = &str> {
     name.match_indices(DELIMITER)
@@ -168,7 +177,7 @@ impl Session {
             ..
         } = if lsub {
             self.mail
-                .mailbox_listing(account.id, CountsWanted::default())
+                .mailbox_listing(account.id, CountsWanted::default(), &|_| false)
                 .await?
         } else {
             MailboxListing {
@@ -264,23 +273,38 @@ impl Session {
             self.enable_condstore().await?;
         }
         // Mailboxes, lost subscriptions and counts from one snapshot, so
-        // the STATUS lines need no further reads.
-        let listing = self.mail.mailbox_listing(account.id, wanted).await?;
+        // the STATUS lines need no further reads. Only the mailboxes that
+        // get a STATUS line are counted: a pattern that matches little
+        // costs little, however large the account.
+        let with_status = |mailbox: &Mailbox| {
+            patterns.iter().any(|p| p.matches(mailbox.name.as_bytes()))
+                && meets_selection(
+                    &options,
+                    true,
+                    mailbox.subscribed,
+                    special_use(mailbox.role.as_deref()),
+                )
+        };
+        let listing = self
+            .mail
+            .mailbox_listing(account.id, wanted, &with_status)
+            .await?;
         let names = Names::new(&listing.mailboxes, &listing.lost_subscriptions);
         let matched: Vec<bool> = names
             .all
             .iter()
             .map(|name| patterns.iter().any(|p| p.matches(name.name.as_bytes())))
             .collect();
-        // A name that does not exist is listed only for a subscription
-        // (RFC 5258 section 3): SPECIAL-USE and no option never select it.
         let selected: Vec<bool> = names
             .all
             .iter()
             .map(|name| {
-                (name.mailbox.is_some() || options.subscribed)
-                    && (!options.subscribed || name.subscribed)
-                    && (!options.special_use || !name.special_use().is_empty())
+                meets_selection(
+                    &options,
+                    name.mailbox.is_some(),
+                    name.subscribed,
+                    name.special_use(),
+                )
             })
             .collect();
         // For RECURSIVEMATCH: names with a selected descendant, and with

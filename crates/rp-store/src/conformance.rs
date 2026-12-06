@@ -844,7 +844,7 @@ async fn deleted_mailboxes_stay_subscribed_by_name(store: Arc<dyn Store>) {
         .unwrap();
     assert_eq!(lost(store.clone()).await, ["w/kept"]);
     let listing = store
-        .mailbox_listing(account.id, CountsWanted::default())
+        .mailbox_listing(account.id, CountsWanted::default(), &|_| true)
         .await
         .unwrap();
     assert_eq!(listing.lost_subscriptions, ["w/kept"]);
@@ -1034,7 +1034,10 @@ async fn mailbox_listing_counts_recent_messages(store: Arc<dyn Store>) {
     for tag in ["one", "two"] {
         store.deliver(email(&account, inbox.id, tag)).await.unwrap();
     }
-    let listing = store.mailbox_listing(account.id, RECENT).await.unwrap();
+    let listing = store
+        .mailbox_listing(account.id, RECENT, &|_| true)
+        .await
+        .unwrap();
     let recent = |id| listing.counts.get(&id).map(|counts| counts.recent);
     assert_eq!(recent(inbox.id), Some(2));
     let (_, alone) = recent_count(&*store, account.id, inbox.id).await;
@@ -1148,7 +1151,7 @@ async fn mailbox_counts_follow_deleted_flags_and_sizes(store: Arc<dyn Store>) {
     let owner = account.id;
     let counts = |store: Arc<dyn Store>, id: MailboxId| async move {
         let (_, alone) = store.mailbox_counts(owner, id, all).await.unwrap();
-        let listing = store.mailbox_listing(owner, all).await.unwrap();
+        let listing = store.mailbox_listing(owner, all, &|_| true).await.unwrap();
         assert_eq!(listing.counts.get(&id), Some(&alone), "as in a listing");
         (alone.deleted, alone.size)
     };
@@ -1233,8 +1236,25 @@ async fn mailbox_counts_follow_deleted_flags_and_sizes(store: Arc<dyn Store>) {
             ..MailboxCounts::default()
         }
     );
-    let listing = store.mailbox_listing(account.id, only_size).await.unwrap();
+    let listing = store
+        .mailbox_listing(account.id, only_size, &|_| true)
+        .await
+        .unwrap();
     assert_eq!(listing.counts.get(&archive.id), Some(&size));
+    // Only the mailboxes asked for are counted; the listing has them all.
+    let picked = archive.id;
+    let listing = store
+        .mailbox_listing(account.id, all, &|mailbox| mailbox.id == picked)
+        .await
+        .unwrap();
+    assert_eq!(listing.counts.keys().collect::<Vec<_>>(), [&archive.id]);
+    assert!(listing.mailboxes.iter().any(|m| m.id == inbox.id));
+    let listing = store
+        .mailbox_listing(account.id, all, &|_| false)
+        .await
+        .unwrap();
+    assert!(listing.counts.is_empty());
+    assert!(!listing.mailboxes.is_empty());
     let missing = store.mailbox_counts(account.id, 999_999, all).await;
     assert!(
         matches!(missing, Err(StoreError::NotFound(_))),

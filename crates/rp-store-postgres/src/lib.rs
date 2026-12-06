@@ -517,6 +517,7 @@ impl Store for PostgresStore {
         &self,
         account: AccountId,
         wanted: rp_store::CountsWanted,
+        counted: &(dyn for<'m> Fn(&'m Mailbox) -> bool + Sync),
     ) -> Result<rp_store::MailboxListing> {
         // One snapshot for every read: a mailbox deleted or made in
         // between would otherwise show up twice, or not at all.
@@ -525,7 +526,7 @@ impl Store for PostgresStore {
             .execute(&mut *tx)
             .await
             .map_err(map_err)?;
-        let listing = ops::mailbox_listing(&mut tx, account, wanted).await?;
+        let listing = ops::mailbox_listing(&mut tx, account, wanted, counted).await?;
         tx.commit().await.map_err(map_err)?;
         Ok(listing)
     }

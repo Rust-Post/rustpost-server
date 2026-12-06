@@ -878,12 +878,14 @@ pub trait Store: Send + Sync + 'static {
     /// never both a mailbox and in this list.
     async fn lost_subscriptions(&self, account: AccountId) -> Result<Vec<String>>;
     /// The mailboxes, the subscribed names without one and the counts in
-    /// `wanted` for every mailbox, all read at one moment: no name is both
-    /// a mailbox and lost, and no count is from another moment.
+    /// `wanted` for each mailbox `counted` picks, all read at one moment:
+    /// no name is both a mailbox and lost, and no count is from another
+    /// moment. Mailboxes `counted` leaves out cost nothing to count.
     async fn mailbox_listing(
         &self,
         account: AccountId,
         wanted: CountsWanted,
+        counted: &(dyn for<'m> Fn(&'m Mailbox) -> bool + Sync),
     ) -> Result<MailboxListing>;
     /// IMAP's SUBSCRIBE and UNSUBSCRIBE of `name`, looked up under the
     /// account's lock. False only for SUBSCRIBE of a name that is neither a

@@ -2875,19 +2875,28 @@ pub async fn mailbox_listing(
     conn: &mut Conn,
     account: AccountId,
     wanted: CountsWanted,
+    counted: &(dyn Fn(&Mailbox) -> bool + Sync),
 ) -> Result<rp_store::MailboxListing> {
     let mailboxes = mailboxes(conn, account).await?;
     let lost_subscriptions = lost_subscriptions(conn, account).await?;
     let mut counts = std::collections::HashMap::new();
-    if wanted.any() {
+    // Picked from the mailboxes read in this snapshot, so the counts are
+    // of the mailboxes as listed.
+    let ids: Vec<MailboxId> = mailboxes
+        .iter()
+        .filter(|mailbox| counted(mailbox))
+        .map(|mailbox| mailbox.id)
+        .collect();
+    if wanted.any() && !ids.is_empty() {
         // One statement for every mailbox, instead of one per mailbox.
         let sql = format!(
-            "SELECT b.id, {} FROM mailbox b WHERE b.account_id = $1",
+            "SELECT b.id, {} FROM mailbox b WHERE b.account_id = $1 AND b.id = ANY($2)",
             count_columns(wanted)
         );
         // Fixed fragments only: see `count_columns`.
         let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(account.to_string())
+            .bind(ids)
             .fetch_all(&mut *conn)
             .await
             .map_err(map_err)?;

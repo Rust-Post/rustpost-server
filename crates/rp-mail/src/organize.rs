@@ -107,14 +107,15 @@ fn canonical(path: &str) -> String {
 
 impl Mail {
     /// IMAP's LIST and LSUB: the mailboxes, the subscribed names without
-    /// one (see `Store::lost_subscriptions`) and the counts in `wanted`,
-    /// read at one moment.
+    /// one (see `Store::lost_subscriptions`) and the counts in `wanted` of
+    /// the mailboxes `counted` picks, read at one moment.
     pub async fn mailbox_listing(
         &self,
         account: AccountId,
         wanted: CountsWanted,
+        counted: &(dyn Fn(&Mailbox) -> bool + Sync),
     ) -> Result<MailboxListing> {
-        Ok(self.store.mailbox_listing(account, wanted).await?)
+        Ok(self.store.mailbox_listing(account, wanted, counted).await?)
     }
 
     /// IMAP's SUBSCRIBE and UNSUBSCRIBE (see `Store::set_subscription`):

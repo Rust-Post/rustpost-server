@@ -437,7 +437,9 @@ to `crates/rp-imap-wire/src/list.rs`.
   (section 9). The mailboxes, the lost subscriptions below and the counts
   asked for (`RECENT`, `DELETED`, `SIZE`) are read in one snapshot
   (REPEATABLE READ), in a fixed number of queries whatever the number of
-  mailboxes, so a STATUS line always describes the mailbox as listed.
+  mailboxes, so a STATUS line always describes the mailbox as listed. Only
+  the mailboxes that get a STATUS line are counted, so a narrow pattern
+  costs little in a large account.
 - Every LIST answer carries `\HasChildren` or `\HasNoChildren` and the
   special-use attributes, asked for or not (both RFCs allow it).
   `\Subscribed` comes with `SUBSCRIBED` as a selection or return option.
