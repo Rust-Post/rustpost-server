@@ -1831,6 +1831,27 @@ async fn silent_store_reports_what_another_session_changed() {
     assert_eq!(reply.matches("FETCH").count(), 1, "{reply}");
     let reply = client.run("NOOP").await;
     assert!(!reply.contains("FETCH"), "{reply}");
+
+    // Another session made the very change the client then asks for: the
+    // flags come out as the client works them out, but the message has a
+    // MODSEQ the client has not seen. Under CONDSTORE that MODSEQ comes,
+    // alone (RFC 7162 3.1, 6). A STORE that changes nothing at all stays
+    // silent.
+    other.run("STORE 1 +FLAGS (later)").await;
+    let reply = client.run("STORE 1 +FLAGS.SILENT (later)").await;
+    let modseq = server
+        .mail
+        .messages(server.account.id, inbox(&server).await)
+        .await
+        .unwrap()[0]
+        .modseq;
+    assert!(
+        reply.contains(&format!("* 1 FETCH (UID 1 MODSEQ ({modseq}))\r\n")),
+        "{reply}"
+    );
+    assert_eq!(reply.matches("FETCH").count(), 1, "{reply}");
+    let reply = client.run("STORE 1 +FLAGS.SILENT (later)").await;
+    assert!(!reply.contains("FETCH"), "{reply}");
 }
 
 /// A xorshift generator, so that a failing seed can be run again.
@@ -1883,6 +1904,18 @@ fn fetched_flags(reply: &str) -> Vec<(usize, Known)> {
         .collect()
 }
 
+/// The MODSEQ each FETCH in `reply` gives, by sequence number.
+fn fetched_modseqs(reply: &str) -> Vec<(usize, i64)> {
+    reply
+        .lines()
+        .filter_map(|line| {
+            let (number, rest) = line.strip_prefix("* ")?.split_once(" FETCH (")?;
+            let modseq = rest.split_once("MODSEQ (")?.1.split_once(')')?.0;
+            Some((number.parse().ok()?, modseq.parse().ok()?))
+        })
+        .collect()
+}
+
 /// Random STOREs by two sessions, plain, under CONDSTORE and under
 /// QRESYNC. After each command of the first, which works out its own
 /// .SILENT changes as RFC 9051 6.4.6 lets it, what it was told must be
@@ -1917,8 +1950,15 @@ async fn random_stores_by_two_sessions_never_leave_a_client_behind() {
         let mut other = Client::login(server.addr).await;
         other.run("SELECT INBOX").await;
         let mut known = vec![Known::default(); MESSAGES as usize];
-        for (number, flags) in fetched_flags(&client.run("FETCH 1:* FLAGS").await) {
+        // Under CONDSTORE the client also keeps each message's MODSEQ, for
+        // UNCHANGEDSINCE and for its checkpoint: it must hear of every one.
+        let mut modseqs = vec![0; MESSAGES as usize];
+        let reply = client.run("FETCH 1:* FLAGS").await;
+        for (number, flags) in fetched_flags(&reply) {
             known[number - 1] = flags;
+        }
+        for (number, modseq) in fetched_modseqs(&reply) {
+            modseqs[number - 1] = modseq;
         }
         for step in 0..80 {
             let actor = dice.roll(5);
@@ -1969,6 +2009,9 @@ async fn random_stores_by_two_sessions_never_leave_a_client_behind() {
             for (number, flags) in fetched_flags(&reply) {
                 known[number - 1] = flags;
             }
+            for (number, modseq) in fetched_modseqs(&reply) {
+                modseqs[number - 1] = modseq;
+            }
             let rows = server
                 .mail
                 .messages(server.account.id, mailbox)
@@ -1986,6 +2029,14 @@ async fn random_stores_by_two_sessions_never_leave_a_client_behind() {
                     "seed {seed}, step {step}, message {}, after {ran}: {reply}",
                     index + 1
                 );
+                if enable.is_some() {
+                    assert_eq!(
+                        modseqs[index],
+                        row.modseq,
+                        "seed {seed}, step {step}, MODSEQ of message {}, after {ran}: {reply}",
+                        index + 1
+                    );
+                }
             }
         }
     }

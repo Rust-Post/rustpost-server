@@ -1308,14 +1308,18 @@ impl Session {
             // The view takes in the message as it is now, so whatever the
             // client is not told here it never hears of.
             let elsewhere = silent && changed_elsewhere(row, &asked, current);
+            // Also when the flags are what the client works out: another
+            // session may have made this STORE's change first, and only
+            // the MODSEQ tells of it.
+            let moved = current.modseq != row.modseq;
             *row = current.clone();
-            updated.push((index, row.clone(), elsewhere));
+            updated.push((index, row.clone(), elsewhere, moved));
         }
         // RFC 7162 3.1.3: under CONDSTORE a message this STORE changed is
         // reported even with .SILENT, so the client learns its new
         // mod-sequence.
         let changed: Vec<u32> = changed.iter().map(|row| row.uid).collect();
-        for (index, row, elsewhere) in &updated {
+        for (index, row, elsewhere, moved) in &updated {
             if !silent {
                 lines.push(self.flag_fetch(*index, row, true, uid));
             } else if *elsewhere {
@@ -1328,6 +1332,14 @@ impl Session {
                 lines.push(self.flag_fetch(*index, row, true, true));
             } else if self.condstore && changed.contains(&row.uid) {
                 lines.push(self.flag_fetch(*index, row, false, uid));
+            } else if self.condstore && *moved {
+                // RFC 7162 3.1: the client keeps each message's MODSEQ and
+                // takes the highest it has seen as its HIGHESTMODSEQ (6),
+                // so it must hear of another session's change even when
+                // the flags came out as it works them out. The MODSEQ
+                // alone says it, with no flags that this STORE's own
+                // change would show; unsolicited, it carries the UID.
+                lines.push(self.flag_fetch(*index, row, false, true));
             }
         }
         for line in lines {

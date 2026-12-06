@@ -78,7 +78,10 @@ mailbox's `HIGHESTMODSEQ` is sent at once.
 - Once on, every `FETCH` response with flags carries `MODSEQ`, including
   those for other sessions' changes; `STORE .SILENT` still answers with the
   new `MODSEQ` of each message it changed (RFC 7162 3.1.3), and with the
-  flags as well where another session changed them too (section 2).
+  flags as well where another session changed them too (section 2). Where
+  another session made the very change asked for, so that the flags come
+  out as the client works them out, the `MODSEQ` still comes, alone: the
+  client keeps it per message and counts it toward its HIGHESTMODSEQ.
 - Once on, the `FETCH` responses of `STORE` and of a `FETCH` that sets
   `\Seen` carry the UID too, as the unsolicited ones always do. RFC 7162
   3.2.4 asks this of a server that offers QRESYNC, as this one does, after
@@ -339,7 +342,8 @@ is accepted anyway, up to the limit.
   in the answers of `STORE` and of a `FETCH` that sets `\Seen`, what
   `STORE .SILENT` tells of another session's change (also in a seeded
   random mix of `STORE`s by two sessions: a client that works out its own
-  `.SILENT` changes must end up with the store's flags), QRESYNC SELECT and
+  `.SILENT` changes must end up with the store's flags and, under
+  CONDSTORE, its MODSEQs), QRESYNC SELECT and
   FETCH, VANISHED, the expunge rules, the checkpoint RFC 7162 6 gives a
   client while a removal is held back (after `STORE`, `STORE .SILENT` and
   `FETCH`), EXPUNGE's `HIGHESTMODSEQ` while other sessions remove messages
