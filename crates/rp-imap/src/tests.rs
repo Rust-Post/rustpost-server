@@ -544,6 +544,107 @@ async fn binary_fetch_refuses_unknown_encodings_and_parts_that_are_not_leaves() 
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn binary_of_the_whole_message_does_not_hide_an_unknown_encoding() {
+    let server = start(true).await;
+    for raw in [BINARY_MESSAGE, UUENCODED] {
+        server
+            .mail
+            .deliver(&server.account, Arc::new(raw.to_vec()))
+            .await
+            .unwrap();
+    }
+    let mut client = Client::login(server.addr).await;
+    client.run("SELECT INBOX").await;
+
+    // The empty section is refused for every message, but a part named
+    // beside it whose encoding the server cannot remove still makes the
+    // NO an UNKNOWN-CTE (RFC 9051 7.5.2, MUST).
+    for command in [
+        "FETCH 2 (BINARY.PEEK[] BINARY.PEEK[1])",
+        "FETCH 2 (BINARY.SIZE[1] BINARY.SIZE[])",
+        "FETCH 1:2 (BINARY[] BINARY[1])",
+    ] {
+        let reply = client.run(command).await;
+        assert!(reply.contains(" NO [UNKNOWN-CTE] "), "{command}: {reply}");
+        assert!(!reply.contains(" FETCH ("), "{command}: {reply}");
+    }
+    // Without one, the empty section is the reason, also when no message
+    // matches.
+    for command in [
+        "FETCH 1 (BINARY.PEEK[] BINARY.PEEK[1])",
+        "UID FETCH 99 (BINARY[] BINARY[1])",
+    ] {
+        let reply = client.run(command).await;
+        assert!(
+            reply.contains(" NO BINARY needs a body part"),
+            "{command}: {reply}"
+        );
+        assert!(!reply.contains(" FETCH ("), "{command}: {reply}");
+    }
+    let reply = client.run("FETCH 1:2 (FLAGS)").await;
+    assert!(!reply.contains("\\Seen"), "{reply}");
+}
+
+/// Parts BINARY sends as stored or cannot reach: text in UTF-16LE, whose
+/// line breaks are not the octets CR LF, and an attached message in
+/// base64, whose parts are not among the stored octets.
+const ODD_PARTS: &[u8] = b"From: Eva <eva@example.net>\r\n\
+    To: ana@example.org\r\n\
+    Subject: Raros\r\n\
+    Content-Type: multipart/mixed; boundary=b\r\n\
+    \r\n\
+    --b\r\n\
+    Content-Type: text/plain; charset=utf-16le; name=a.txt\r\n\
+    Content-Transfer-Encoding: base64\r\n\
+    \r\n\
+    CgEgAG8AawANAAoAbABpAG4AZQAyAA0ACgA=\r\n\
+    --b\r\n\
+    Content-Type: message/rfc822\r\n\
+    Content-Transfer-Encoding: base64\r\n\
+    \r\n\
+    U3ViamVjdDogZGVudHJvDQoNCmhvbGENCg==\r\n\
+    --b--\r\n";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn binary_sends_wide_text_as_stored_and_refuses_parts_of_an_encoded_message() {
+    let server = start(true).await;
+    server
+        .mail
+        .deliver(&server.account, Arc::new(ODD_PARTS.to_vec()))
+        .await
+        .unwrap();
+    let mut client = Client::login(server.addr).await;
+    client.run("SELECT INBOX").await;
+
+    // "\u{10a} ok\r\nline2\r\n" in UTF-16LE: 26 octets, 0x0A and 0x0D among
+    // them, which are not line breaks of their own.
+    let utf16: Vec<u8> = "\u{10a} ok\r\nline2\r\n"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let reply = client
+        .run_bytes("FETCH 1 (BINARY.SIZE[1] BINARY.PEEK[1])")
+        .await;
+    let mut expected = b"BINARY.SIZE[1] 26 BINARY[1] ~{26}\r\n".to_vec();
+    expected.extend_from_slice(&utf16);
+    expected.push(b')');
+    assert!(has(&reply, &expected), "{}", shown(&reply));
+
+    // Part 2.1 is inside part 2's base64: refused, for BINARY.SIZE too,
+    // and the message is not marked `\Seen`.
+    for item in ["BINARY.PEEK[2.1]", "BINARY.SIZE[2.1]", "BINARY[2.1]"] {
+        let reply = client.run(&format!("FETCH 1 (FLAGS {item})")).await;
+        assert!(
+            reply.contains(" NO BINARY cannot read inside an attached message"),
+            "{item}: {reply}"
+        );
+        assert!(!reply.contains("* 1 FETCH"), "{item}: {reply}");
+    }
+    let reply = client.run("FETCH 1 (FLAGS)").await;
+    assert!(!reply.contains("\\Seen"), "{reply}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn append_refuses_a_literal8_without_the_binary_capability() {
     let server = start(true).await;
     let mut client = Client::login(server.addr).await;

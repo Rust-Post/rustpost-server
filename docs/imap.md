@@ -169,7 +169,15 @@ no reason to ask for them.
 - A `text/*` part is sent with CRLF line breaks: a bare LF or CR becomes
   CRLF (7.5.2: "servers MUST ensure that textual line-oriented sections
   are always transmitted using the IMAP CRLF line termination syntax").
-  Nothing else is converted, the charset included.
+  Nothing else is converted, the charset included. Two kinds of `text/*`
+  part are not line-oriented in octets and are sent as stored, as a client
+  decoding `BODY` itself would get them: one in UTF-16 or UTF-32 (or
+  UCS-2, UCS-4 and their aliases), whose line breaks are not the octets CR
+  LF and where 0x0A and 0x0D occur inside other characters (RFC 2781
+  Appendix A: UTF-16 is "NOT suitable for use in media types under the
+  "text" top-level type"), and one whose decoded data holds NUL, which no
+  MIME text has (RFC 2045 2.7 and 2.8) and which is mostly UTF-16 sent
+  without its charset.
 - The data is a literal, or a literal8 (`~{n}`) when it holds NUL, the one
   octet a literal cannot carry (4.3.1); a bare CR or LF is fine in a
   literal. The choice is made on the octets sent, after `<partial>`.
@@ -182,16 +190,35 @@ no reason to ask for them.
   `message/rfc822` or `message/global` part, and the empty section, which
   is the whole message with its header (6.4.5.1), get `NO`. A part that
   does not exist is empty, as `BODY` sends it.
+- A part inside an attached message whose body is transfer-encoded gets
+  `NO` too: a `message/rfc822` in base64, say, which RFC 2046 5.2.1
+  forbids, or a `message/global` in base64, which RFC 6532 3.7 allows. The
+  parser decodes a base64 or quoted-printable body and parses the result,
+  so the offsets of the parts inside count in decoded bytes the server
+  does not keep: read in the stored message they would give some other
+  section's octets. A body in another mechanism is parsed still encoded.
+  `BODY` of such a part still sends the stored octets at those offsets, as
+  it did before `BINARY`; reading the decoded bytes for both is left for
+  later.
 - A message that cannot be answered gets no FETCH response and is not
   marked `\Seen`; the others are answered, and the command ends with `NO`,
-  `[UNKNOWN-CTE]` if any message had that reason. `BINARY` without `.PEEK`
-  sets `\Seen` as `BODY` does, except in a mailbox opened with `EXAMINE`.
+  `[UNKNOWN-CTE]` if any message had that reason, which wins over the
+  others: the empty section beside a part whose encoding the server cannot
+  remove still gets `[UNKNOWN-CTE]`, so every message is looked at.
+  `BINARY` without `.PEEK` sets `\Seen` as `BODY` does, except in a mailbox
+  opened with `EXAMINE`.
 - `APPEND` with a `~{n}` literal is RFC 3516's extension, which IMAP4rev2
   leaves out (RFC 9051 Appendix B); without the `BINARY` capability it
   gets `BAD`.
 
 Every FETCH item the parser reads is answered. One it could not map would
-make the command `BAD` rather than be left out of the reply.
+make the command `BAD` rather than be left out of the reply. An item named
+more than once is answered once; repeats are found with a set, as a FETCH
+line can be as long as a message and name a million items. A message's
+FETCH response is written in pieces of about 64 KiB, cut between items,
+so a FETCH that names one large part many times, with different
+`<partial>` origins say, does not make the server hold every copy at
+once.
 
 Dovecot reads RFC 3516 without RFC 9051's leaf rule and leaves decoded
 text as it is, and imaptest's `fetch-binary-*` scripts expect that:
@@ -232,11 +259,14 @@ query again.
 - `interop/e2e.py`: the same flows through Python's `imaplib` against the
   binary.
 - `BINARY`: each transfer encoding with NUL, bare line breaks and
-  malformed data, unknown mechanisms, leaf parts, and `BINARY.SIZE`
-  against the octets `BINARY` writes on random data (`crates/rp-mime`,
+  malformed data, unknown mechanisms, leaf parts, UTF-16 and UTF-32 text,
+  parts of a transfer-encoded attached message, and `BINARY.SIZE` against
+  the octets `BINARY` writes on random data (`crates/rp-mime`,
   `crates/rp-imap` `fetch.rs`); partial windows, literal8, `\Seen`,
-  `EXAMINE`, the refusals and APPEND with a literal8 through a session
-  (`crates/rp-imap` tests).
+  `EXAMINE`, the refusals, `[UNKNOWN-CTE]` beside the empty section and
+  APPEND with a literal8 through a session (`crates/rp-imap` tests). A
+  large response in pieces and repeated items dropped in linear time
+  (`fetch.rs`).
 - `crates/rp-jmap` tests: `Email/changes` and `Mailbox/changes`, paging
   with `maxChanges`, and states that cannot be answered.
 - `interop/sync.py`, the M2 exit test: a seeded random mix of SMTP

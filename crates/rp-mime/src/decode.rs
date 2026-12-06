@@ -25,6 +25,28 @@ pub fn charset(node: &BodyNode) -> Option<&str> {
     param(&node.params, "charset").filter(|value| !value.is_empty())
 }
 
+/// Whether `label` names a charset whose code units are wider than an
+/// octet: UTF-16 or UTF-32 in any byte order, by those names, their older
+/// ones (UCS-2, UCS-4, `unicode`) or the aliases of the IANA registry and
+/// WHATWG's Encoding Standard (`csUnicode`, `unicodeFFFE`, ...), compared
+/// without case or punctuation. In such text CR and LF are not the octets
+/// 0x0D and 0x0A, and those octets occur inside other characters, so it
+/// is not text the way MIME needs: RFC 2046 section 4.1.2 says "a
+/// character set whose definition does not conform to these rules cannot
+/// be used in a MIME "text" subtype", and RFC 2781 Appendix A that UTF-16
+/// is "NOT suitable for use in media types under the "text" top-level
+/// type". `UNICODE-1-1-UTF-7` and the like are not wide.
+pub fn wide_charset(label: &str) -> bool {
+    let name: String = label
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    let has = |part: &str| name.contains(part);
+    ["utf16", "utf32", "ucs2", "ucs4"].into_iter().any(has)
+        || (has("unicode") && !has("utf7") && !has("utf8"))
+}
+
 /// The part's file name: the disposition's `filename`, else the content
 /// type's `name`, as many clients still send only the latter.
 pub fn part_name(node: &BodyNode) -> Option<&str> {
@@ -75,16 +97,36 @@ pub fn decoded_size(raw: &[u8], node: &BodyNode) -> usize {
 /// (RFC 2045 sections 5.1 and 6.1); an empty field names no mechanism and
 /// is refused too.
 pub fn transfer_decoded(raw: &[u8], node: &BodyNode) -> Option<Vec<u8>> {
-    let encoding = match node.encoding.as_deref().map(uncommented) {
-        None => Encoding::None,
-        Some(mechanism) => match mechanism.to_ascii_lowercase().as_str() {
-            "7bit" | "8bit" | "binary" => Encoding::None,
-            "base64" => Encoding::Base64,
-            "quoted-printable" => Encoding::QuotedPrintable,
-            _ => return None,
-        },
-    };
+    let encoding = transfer_encoding(node)?;
     Some(encoding.decode(body(raw, node)).into_owned())
+}
+
+/// Whether [`transfer_decoded`] can remove the part's
+/// Content-Transfer-Encoding, found without decoding anything.
+pub fn transfer_encoding_known(node: &BodyNode) -> bool {
+    transfer_encoding(node).is_some()
+}
+
+/// Whether the part's body is transfer-encoded: its
+/// Content-Transfer-Encoding names a mechanism, known or not, other than
+/// 7bit, 8bit and binary, which leave the body as it is (RFC 2045 section
+/// 6.2).
+pub(crate) fn transfer_encoded(node: &BodyNode) -> bool {
+    node.encoding.is_some() && transfer_encoding(node) != Some(Encoding::None)
+}
+
+/// The decoder for the mechanism the part's Content-Transfer-Encoding
+/// names, as [`transfer_decoded`] reads it, or `None` for one it refuses.
+fn transfer_encoding(node: &BodyNode) -> Option<Encoding> {
+    let Some(mechanism) = node.encoding.as_deref().map(uncommented) else {
+        return Some(Encoding::None);
+    };
+    match mechanism.to_ascii_lowercase().as_str() {
+        "7bit" | "8bit" | "binary" => Some(Encoding::None),
+        "base64" => Some(Encoding::Base64),
+        "quoted-printable" => Some(Encoding::QuotedPrintable),
+        _ => None,
+    }
 }
 
 /// A structured field's value without its comments (RFC 5322 section
@@ -299,6 +341,66 @@ mod tests {
         // The lenient reader keeps such a body as it is.
         let raw = b"Content-Transfer-Encoding: x-uuencode\r\n\r\nbegin";
         assert_eq!(part_bytes(raw, &parse(raw).body), b"begin");
+    }
+
+    #[test]
+    fn transfer_mechanisms_known_and_encoding() {
+        // (mechanism, known to transfer_decoded, body transfer-encoded)
+        for (mechanism, known, encoded) in [
+            (None, true, false),
+            (Some("7BIT"), true, false),
+            (Some("binary (sic)"), true, false),
+            (Some("base64"), true, true),
+            (Some("Quoted-Printable"), true, true),
+            (Some("x-uuencode"), false, true),
+            (Some(""), false, true),
+        ] {
+            let fields = mechanism
+                .map(|m| format!("Content-Transfer-Encoding: {m}\r\n"))
+                .unwrap_or_default();
+            let node = parse(format!("{fields}\r\nx").as_bytes()).body;
+            assert_eq!(transfer_encoding_known(&node), known, "{mechanism:?}");
+            assert_eq!(transfer_encoded(&node), encoded, "{mechanism:?}");
+        }
+    }
+
+    #[test]
+    fn wide_charsets_are_told_by_name() {
+        for label in [
+            "utf-16",
+            "UTF-16LE",
+            "utf_16be",
+            "UTF16",
+            "x-UTF-16LE-BOM",
+            "utf-32",
+            "UTF-32BE",
+            "ucs-2",
+            "UCS-4",
+            "ISO-10646-UCS-2",
+            "csUnicode",
+            "unicode",
+            "unicodeFFFE",
+            "UNICODE-1-1",
+        ] {
+            assert!(wide_charset(label), "{label}");
+        }
+        for label in [
+            "utf-8",
+            "UTF8",
+            "us-ascii",
+            "iso-8859-1",
+            "windows-1252",
+            "utf-7",
+            "UNICODE-1-1-UTF-7",
+            "unicode-1-1-utf-8",
+            "x-unicode20utf8",
+            "shift_jis",
+            "iso-2022-jp",
+            "gb18030",
+            "",
+        ] {
+            assert!(!wide_charset(label), "{label}");
+        }
     }
 
     #[test]

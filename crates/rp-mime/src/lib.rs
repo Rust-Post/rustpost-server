@@ -19,6 +19,7 @@ pub use build::{
 pub use decode::{
     DecodedText, charset, date_rfc3339, decoded_size, html_to_text, message_ids, part_bytes,
     part_name, part_text, preview, references, timestamp_rfc3339, transfer_decoded,
+    transfer_encoding_known, wide_charset,
 };
 pub use protection::{Protection, protection};
 pub use search::{body_text, date_day, header_text};
@@ -127,6 +128,28 @@ impl MessageMeta {
     /// Finds a part by IMAP section path, such as `[2, 1]`. A message that is
     /// not multipart has a single part, numbered 1.
     pub fn part(&self, path: &[u32]) -> Option<&BodyNode> {
+        self.find(path, &mut |_| {})
+    }
+
+    /// Whether the path to a part goes into an attached message whose body
+    /// is transfer-encoded. mail-parser decodes a base64 or
+    /// quoted-printable one and parses the decoded bytes, so the offsets of
+    /// the parts inside count in those bytes, not in the raw message, where
+    /// they point at some other section; one in any other mechanism it
+    /// parses still encoded. RFC 2046 section 5.2.1 allows a message/rfc822
+    /// body no such encoding, but RFC 6532 section 3.7 allows any on
+    /// message/global, and stored mail can have anything.
+    pub fn in_encoded_message(&self, path: &[u32]) -> bool {
+        let mut encoded = false;
+        self.find(path, &mut |message| {
+            encoded |= decode::transfer_encoded(message);
+        });
+        encoded
+    }
+
+    /// [`MessageMeta::part`], calling `enter` with each part whose attached
+    /// message the path goes into.
+    fn find(&self, path: &[u32], enter: &mut dyn FnMut(&BodyNode)) -> Option<&BodyNode> {
         let (&first, rest) = path.split_first()?;
         let node = if self.body.is_multipart() {
             self.body.children.get(first.checked_sub(1)? as usize)?
@@ -138,24 +161,34 @@ impl MessageMeta {
         if rest.is_empty() {
             Some(node)
         } else if let Some(nested) = &node.nested {
-            nested.part(rest)
+            enter(node);
+            nested.find(rest, enter)
         } else if node.is_multipart() {
             let child = node.children.get(rest[0].checked_sub(1)? as usize)?;
-            descend(child, &rest[1..])
+            descend(child, &rest[1..], enter)
         } else {
             None
         }
     }
 }
 
-fn descend<'a>(node: &'a BodyNode, path: &[u32]) -> Option<&'a BodyNode> {
+fn descend<'a>(
+    node: &'a BodyNode,
+    path: &[u32],
+    enter: &mut dyn FnMut(&BodyNode),
+) -> Option<&'a BodyNode> {
     let Some((&first, rest)) = path.split_first() else {
         return Some(node);
     };
     if let Some(nested) = &node.nested {
-        return nested.part(path);
+        enter(node);
+        return nested.find(path, enter);
     }
-    descend(node.children.get(first.checked_sub(1)? as usize)?, rest)
+    descend(
+        node.children.get(first.checked_sub(1)? as usize)?,
+        rest,
+        enter,
+    )
 }
 
 fn addresses(list: Option<AddressList<'_>>) -> Vec<Addr> {
@@ -550,6 +583,37 @@ mod tests {
         let meta = parse(SIMPLE);
         assert!(meta.part(&[1]).is_some());
         assert!(meta.part(&[2]).is_none());
+    }
+
+    #[test]
+    fn parts_of_a_transfer_encoded_message_are_told_apart() {
+        use base64::Engine;
+        let inner = b"Subject: dentro\r\nContent-Type: text/plain\r\n\r\nINNER BODY TEXT\r\n";
+        let encoded = base64::engine::general_purpose::STANDARD.encode(inner);
+        let raw = format!(
+            "From: a@example.org\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n\
+             --b\r\nContent-Type: message/rfc822\r\n\r\nSubject: plano\r\n\r\nplain body\r\n\
+             --b\r\nContent-Type: message/global\r\n\
+             Content-Transfer-Encoding: BASE64 (sent so)\r\n\r\n{encoded}\r\n--b--\r\n"
+        )
+        .into_bytes();
+        let meta = parse(&raw);
+        let body = |bytes: &[u8], node: &BodyNode| {
+            bytes[node.offset_body as usize..node.offset_end as usize].to_vec()
+        };
+        // An attached message stored as it is: its parts count in `raw`.
+        assert_eq!(body(&raw, meta.part(&[1, 1]).unwrap()), b"plain body");
+        assert!(!meta.in_encoded_message(&[1, 1]));
+        // One in base64 was decoded and parsed: its parts count in what
+        // was decoded.
+        let leaf = meta.part(&[2, 1]).unwrap();
+        assert_eq!(body(inner, leaf), b"INNER BODY TEXT\r\n");
+        assert!(meta.in_encoded_message(&[2, 1]));
+        // The attached messages themselves are not inside one, and neither
+        // is a path that leads nowhere.
+        for path in [&[1][..], &[2], &[], &[3, 1]] {
+            assert!(!meta.in_encoded_message(path), "{path:?}");
+        }
     }
 
     #[test]

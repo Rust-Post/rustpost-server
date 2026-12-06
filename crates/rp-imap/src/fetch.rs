@@ -4,7 +4,8 @@ use rp_imap_wire::{FetchItem, NumSet, Section, SectionKind, encode};
 use rp_mail::{
     BodyNode, FlagChange, FlagOp, MessageMeta, MessageRow, filter_headers, header_block,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::hash::Hash;
 use std::ops::Range;
 
 fn slice(raw: &[u8], start: u32, end: u32) -> Vec<u8> {
@@ -85,6 +86,10 @@ fn apply_partial(bytes: Vec<u8>, partial: Option<(u32, u32)>) -> Vec<u8> {
 enum Unfetchable {
     /// The section is not a leaf part: see [`is_leaf`].
     NotLeaf,
+    /// The part is inside an attached message whose body is
+    /// transfer-encoded, where its offsets do not find its bytes: see
+    /// [`MessageMeta::in_encoded_message`].
+    EncodedMessage,
     /// The part's Content-Transfer-Encoding is not one the server can
     /// remove. RFC 9051 7.5.2 says the server "MUST fail the request and
     /// issue a "NO" response that contains the "UNKNOWN-CTE" response
@@ -139,12 +144,29 @@ fn crlf_lines(text: Vec<u8>) -> Vec<u8> {
     out
 }
 
+/// Whether a part is one of the "textual line-oriented sections" whose line
+/// breaks BINARY must send as CRLF (RFC 9051 7.5.2): a `text/*` part whose
+/// line breaks are the octets CR and LF. Text in a charset with wider code
+/// units, such as UTF-16, is not ([`rp_mime::wide_charset`]): there those
+/// octets also occur inside other characters, and making them CRLF would
+/// corrupt it. Nor is data that holds NUL, which RFC 9051 4.3.1 calls a
+/// "binary string" and no MIME text has (RFC 2045 2.7 and 2.8: "no NULs
+/// are allowed"); it is mostly UTF-16 sent without its charset. Both are
+/// sent as stored, as a client decoding `BODY` itself would get them.
+fn line_oriented(node: &BodyNode, data: &[u8]) -> bool {
+    node.is_text()
+        && !rp_mime::charset(node).is_some_and(rp_mime::wide_charset)
+        && !data.contains(&0)
+}
+
 /// The content of a part as BINARY sends it and BINARY.SIZE counts it: its
 /// body without the Content-Transfer-Encoding, with CRLF line breaks if it
-/// is text (RFC 9051 7.5.2), and nothing else changed (no charset
-/// conversion). A part that does not exist is empty, as BODY sends it. The
-/// empty section is the whole message (RFC 9051 6.4.5.1), header and all,
-/// which is no leaf part.
+/// is line-oriented text (see [`line_oriented`]), and nothing else changed
+/// (no charset conversion). A part that does not exist is empty, as BODY
+/// sends it. The empty section is the whole message (RFC 9051 6.4.5.1),
+/// header and all, which is no leaf part. An encoding the server cannot
+/// remove is found before anything else about a leaf, as it is the reason
+/// RFC 9051 7.5.2 makes the server give.
 fn binary_content(raw: &[u8], meta: &MessageMeta, path: &[u32]) -> Result<Vec<u8>, Unfetchable> {
     if path.is_empty() {
         return Err(Unfetchable::NotLeaf);
@@ -155,8 +177,14 @@ fn binary_content(raw: &[u8], meta: &MessageMeta, path: &[u32]) -> Result<Vec<u8
     if !is_leaf(node) {
         return Err(Unfetchable::NotLeaf);
     }
+    if !rp_mime::transfer_encoding_known(node) {
+        return Err(Unfetchable::UnknownCte);
+    }
+    if meta.in_encoded_message(path) {
+        return Err(Unfetchable::EncodedMessage);
+    }
     let decoded = rp_mime::transfer_decoded(raw, node).ok_or(Unfetchable::UnknownCte)?;
-    Ok(if node.is_text() {
+    Ok(if line_oriented(node, &decoded) {
         crlf_lines(decoded)
     } else {
         decoded
@@ -243,10 +271,60 @@ struct Loaded {
 fn refusal(why: Unfetchable) -> &'static str {
     match why {
         Unfetchable::NotLeaf => "NO BINARY needs a body part that is not a multipart or a message",
+        Unfetchable::EncodedMessage => {
+            "NO BINARY cannot read inside an attached message that is transfer-encoded"
+        }
         Unfetchable::UnknownCte => {
             "NO [UNKNOWN-CTE] cannot remove the Content-Transfer-Encoding of a part"
         }
     }
+}
+
+/// Drops the repeats in `items`, keeping each where it first came. A set
+/// remembers what was kept: a FETCH line can be as long as a message, a
+/// million items, and comparing each with every one kept would take tens of
+/// minutes.
+fn first_of_each<T: Clone + Eq + Hash>(items: &mut Vec<T>) {
+    let mut seen = HashSet::with_capacity(items.len());
+    items.retain(|item| seen.insert(item.clone()));
+}
+
+/// A FETCH response is written in pieces of about this many octets rather
+/// than whole: a client can name one large part many times, and the whole
+/// response would be that many copies of it.
+const PIECE: usize = 64 * 1024;
+
+/// One message's FETCH response, in pieces: each but the last ends after
+/// the item that brings it to [`PIECE`] octets. The next one starts with
+/// the space before an item, never with a tag `send` would log as a
+/// status.
+fn response_pieces<'a>(
+    index: usize,
+    row: &'a MessageRow,
+    recent: bool,
+    items: &'a [FetchItem],
+    loaded: &'a Loaded,
+) -> impl Iterator<Item = Vec<u8>> + 'a {
+    let mut out = format!("* {} FETCH (", index + 1).into_bytes();
+    let mut items = items.iter().enumerate();
+    let mut done = false;
+    std::iter::from_fn(move || {
+        if done {
+            return None;
+        }
+        for (i, item) in items.by_ref() {
+            if i > 0 {
+                out.push(b' ');
+            }
+            render_item(&mut out, row, recent, item, loaded);
+            if out.len() >= PIECE {
+                return Some(std::mem::take(&mut out));
+            }
+        }
+        done = true;
+        out.extend_from_slice(b")\r\n");
+        Some(std::mem::take(&mut out))
+    })
 }
 
 impl Session {
@@ -273,11 +351,19 @@ impl Session {
                 .await;
         }
         // BINARY of the empty section, the whole message, cannot be answered
-        // for any message (see `binary_content`): refused before anything is
-        // read or changed.
-        if items
+        // for any message (see `binary_content`). Unless another BINARY
+        // item names a part, that is refused before anything is read or
+        // changed. If one does, every message is still looked at, as an
+        // encoding of that part the server cannot remove must be reported
+        // as UNKNOWN-CTE (RFC 9051 7.5.2).
+        let whole = items
             .iter()
-            .any(|item| binary_section(item).is_some_and(<[u32]>::is_empty))
+            .any(|item| binary_section(item).is_some_and(<[u32]>::is_empty));
+        if whole
+            && items
+                .iter()
+                .filter_map(binary_section)
+                .all(<[u32]>::is_empty)
         {
             let line = format!("{tag} {}\r\n", refusal(Unfetchable::NotLeaf));
             return self.send(line.as_bytes()).await;
@@ -299,14 +385,7 @@ impl Session {
         }
 
         // Each item is answered once, however often it was asked for.
-        let mut seen_items = Vec::with_capacity(items.len());
-        items.retain(|item| {
-            let fresh = !seen_items.contains(item);
-            if fresh {
-                seen_items.push(item.clone());
-            }
-            fresh
-        });
+        first_of_each(&mut items);
         if uid && !items.contains(&FetchItem::Uid) {
             items.insert(0, FetchItem::Uid);
         }
@@ -322,7 +401,7 @@ impl Session {
         }
 
         let mut expunged = false;
-        let mut refused = None;
+        let mut refused = whole.then_some(Unfetchable::NotLeaf);
         for index in indexes {
             let Some(mut row) = self
                 .selected
@@ -365,8 +444,10 @@ impl Session {
                     }
                 }
             }
-            let line = self.render(index, &row, &items, &loaded);
-            self.send(&line).await?;
+            let recent = self.is_recent(row.uid);
+            for piece in response_pieces(index, &row, recent, &items, &loaded) {
+                self.send(&piece).await?;
+            }
         }
         if uid {
             self.sync().await?;
@@ -421,26 +502,6 @@ impl Session {
             raw,
             binary: BTreeMap::new(),
         }))
-    }
-
-    /// One FETCH response.
-    fn render(
-        &self,
-        index: usize,
-        row: &MessageRow,
-        items: &[FetchItem],
-        loaded: &Loaded,
-    ) -> Vec<u8> {
-        let recent = self.is_recent(row.uid);
-        let mut out = format!("* {} FETCH (", index + 1).into_bytes();
-        for (i, item) in items.iter().enumerate() {
-            if i > 0 {
-                out.push(b' ');
-            }
-            render_item(&mut out, row, recent, item, loaded);
-        }
-        out.extend_from_slice(b")\r\n");
-        out
     }
 }
 
@@ -531,6 +592,8 @@ fn render_item(
 mod tests {
     use super::*;
     use base64::Engine;
+    use std::cell::Cell;
+    use std::rc::Rc;
 
     /// One leaf part per transfer encoding, then an attached message and a
     /// nested multipart, whose own parts are leaves.
@@ -584,6 +647,24 @@ mod tests {
 
     fn content(raw: &[u8], path: &[u32]) -> Result<Vec<u8>, Unfetchable> {
         binary_content(raw, &rp_mime::parse(raw), path)
+    }
+
+    fn b64(data: &[u8]) -> String {
+        base64::engine::general_purpose::STANDARD.encode(data)
+    }
+
+    fn row() -> MessageRow {
+        MessageRow {
+            uid: 1,
+            email_id: 1,
+            modseq: 1,
+            sys_flags: 0,
+            deleted: false,
+            internal_date: 0,
+            size: 0,
+            blob_hash: rp_core::BlobHash(String::new()),
+            keywords: Vec::new(),
+        }
     }
 
     #[test]
@@ -647,10 +728,93 @@ mod tests {
             (b"\na\rb\r", b"\r\na\r\nb\r\n"),
             (b"a\r\r\nb", b"a\r\n\r\nb"),
             (b"a\n\rb", b"a\r\n\r\nb"),
-            (b"\x00\n\xff", b"\x00\r\n\xff"),
+            (b"\xff\n\x80", b"\xff\r\n\x80"),
         ] {
             assert_eq!(crlf_lines(text.to_vec()), expected, "{text:?}");
         }
+    }
+
+    #[test]
+    fn text_that_is_not_line_oriented_is_sent_as_stored() {
+        // "\u{10a} ok\r\nline2\r\n" in UTF-16LE: U+010A is the octets 0A 01,
+        // and each CR and LF a code unit with a NUL.
+        let utf16: Vec<u8> = "\u{10a} ok\r\nline2\r\n"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        // U+4E0A in UTF-16BE is 4E 0A: an LF octet, and no NUL.
+        let cjk: Vec<u8> = "\u{4e0a}\u{4e0a}"
+            .encode_utf16()
+            .flat_map(u16::to_be_bytes)
+            .collect();
+        let utf32: Vec<u8> = "a\nb"
+            .chars()
+            .flat_map(|c| u32::from(c).to_le_bytes())
+            .collect();
+        for (media, data) in [
+            ("text/plain; charset=utf-16le; name=a.txt", &utf16[..]),
+            ("text/plain; charset=UTF-16BE", &cjk[..]),
+            ("text/plain; charset=utf-32", &utf32[..]),
+            // UTF-16 without its charset, and other text with NUL.
+            ("text/plain; name=a.txt", &utf16[..]),
+            ("text/csv", &b"a\x00\nb"[..]),
+        ] {
+            let raw = format!(
+                "Content-Type: {media}\r\nContent-Transfer-Encoding: base64\r\n\r\n{}",
+                b64(data)
+            );
+            assert_eq!(content(raw.as_bytes(), &[1]).unwrap(), data, "{media}");
+        }
+        // Text in a charset of octets still gets CRLF, multi-octet
+        // characters and all.
+        let raw = format!(
+            "Content-Type: text/plain; charset=utf-8\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\n{}",
+            b64("\u{4e0a}\n".as_bytes())
+        );
+        assert_eq!(
+            content(raw.as_bytes(), &[1]).unwrap(),
+            "\u{4e0a}\r\n".as_bytes()
+        );
+    }
+
+    #[test]
+    fn parts_of_a_transfer_encoded_message_are_refused() {
+        // Their offsets count in the decoded message, so the stored octets
+        // there belong to other sections (see `in_encoded_message`).
+        let inner = b"Subject: dentro\r\nContent-Type: text/plain\r\n\r\nhola\r\n";
+        let single = format!(
+            "From: a@example.net\r\nTo: ana@example.org\r\n\
+             Content-Type: message/rfc822\r\nContent-Transfer-Encoding: base64\r\n\r\n\
+             {}\r\n",
+            b64(inner)
+        );
+        let single = single.as_bytes();
+        assert_eq!(content(single, &[1, 1]), Err(Unfetchable::EncodedMessage));
+        // In quoted-printable this text is itself; its own encoding is one
+        // the server cannot remove.
+        let uuencoded = "Subject: dentro\r\nContent-Transfer-Encoding: x-uuencode\r\n\r\nbegin";
+        let mixed = format!(
+            "From: a@example.net\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n\
+             --b\r\nContent-Type: text/plain\r\n\r\nfuera\r\n\
+             --b\r\nContent-Type: message/rfc822\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\n{}\r\n\
+             --b\r\nContent-Type: message/global\r\n\
+             Content-Transfer-Encoding: quoted-printable\r\n\r\n{uuencoded}\r\n\
+             --b--\r\n",
+            b64(inner)
+        );
+        let mixed = mixed.as_bytes();
+        assert_eq!(content(mixed, &[1]).unwrap(), b"fuera");
+        assert_eq!(content(mixed, &[2, 1]), Err(Unfetchable::EncodedMessage));
+        // An encoding the server cannot remove is still the reason given
+        // (RFC 9051 7.5.2), and wins over the others.
+        assert_eq!(content(mixed, &[3, 1]), Err(Unfetchable::UnknownCte));
+        let meta = rp_mime::parse(mixed);
+        let refused = binary_parts(&sizes(&[&[2, 1], &[3, 1]]), mixed, &meta);
+        assert_eq!(refused, Err(Unfetchable::UnknownCte));
+        let refused = binary_parts(&sizes(&[&[2], &[2, 1]]), mixed, &meta);
+        assert_eq!(refused, Err(Unfetchable::EncodedMessage));
     }
 
     fn sizes(paths: &[&[u32]]) -> Vec<FetchItem> {
@@ -672,6 +836,99 @@ mod tests {
         // Each part is decoded once, however many items name it.
         let parts = binary_parts(&sizes(&[&[1], &[1], &[9]]), PARTS, &meta).unwrap();
         assert_eq!(parts.keys().collect::<Vec<_>>(), [&vec![1], &vec![9]]);
+    }
+
+    /// Equal when the numbers are; counts how often it is compared.
+    #[derive(Clone)]
+    struct Counted(u32, Rc<Cell<usize>>);
+
+    impl PartialEq for Counted {
+        fn eq(&self, other: &Self) -> bool {
+            self.1.set(self.1.get() + 1);
+            self.0 == other.0
+        }
+    }
+
+    impl Eq for Counted {}
+
+    impl Hash for Counted {
+        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+            self.0.hash(state);
+        }
+    }
+
+    #[test]
+    fn repeated_items_are_dropped_in_linear_time() {
+        let mut items = sizes(&[&[1], &[2], &[1], &[3], &[2]]);
+        items.insert(1, FetchItem::Uid);
+        items.push(FetchItem::Uid);
+        first_of_each(&mut items);
+        let mut expected = sizes(&[&[1], &[2], &[3]]);
+        expected.insert(1, FetchItem::Uid);
+        assert_eq!(items, expected);
+
+        // Each item is compared with the few kept that share its hash, not
+        // with all of them: n items cost about n comparisons, not n * n / 2.
+        let compared = Rc::new(Cell::new(0));
+        let n = 10_000;
+        let mut many: Vec<Counted> = (0..n)
+            .chain(0..n)
+            .map(|i| Counted(i, compared.clone()))
+            .collect();
+        first_of_each(&mut many);
+        assert!(many.iter().map(|item| item.0).eq(0..n));
+        assert!(compared.get() < 3 * n as usize, "{}", compared.get());
+    }
+
+    #[test]
+    fn a_large_response_is_written_in_pieces() {
+        let row = row();
+        let part = "0123456789abcdef".repeat(2500);
+        let raw = format!("Content-Type: text/plain\r\n\r\n{part}").into_bytes();
+        let meta = rp_mime::parse(&raw);
+        // One 40,000-octet part, 80 times over.
+        let mut items = Vec::new();
+        for start in 0..40 {
+            items.push(FetchItem::Binary {
+                section: vec![1],
+                partial: Some((start, 100_000)),
+                peek: true,
+            });
+            items.push(FetchItem::Body {
+                section: Section {
+                    path: vec![1],
+                    kind: SectionKind::Full,
+                },
+                partial: Some((start, 100_000)),
+                peek: true,
+            });
+        }
+        let loaded = Loaded {
+            binary: binary_parts(&items, &raw, &meta).unwrap(),
+            meta: Some(meta),
+            raw: Some(raw),
+        };
+        let mut whole = b"* 1 FETCH (".to_vec();
+        for (i, item) in items.iter().enumerate() {
+            if i > 0 {
+                whole.push(b' ');
+            }
+            render_item(&mut whole, &row, false, item, &loaded);
+        }
+        whole.extend_from_slice(b")\r\n");
+
+        let pieces: Vec<Vec<u8>> = response_pieces(0, &row, false, &items, &loaded).collect();
+        assert_eq!(pieces.concat(), whole);
+        let largest = pieces.iter().map(Vec::len).max().unwrap_or(0);
+        assert!(
+            largest < whole.len() / 16,
+            "a piece of {largest} octets of {}",
+            whole.len()
+        );
+        // A short response is one piece.
+        let short: Vec<Vec<u8>> =
+            response_pieces(4, &row, false, &[FetchItem::Uid], &loaded).collect();
+        assert_eq!(short, [b"* 5 FETCH (UID 1)\r\n".to_vec()]);
     }
 
     /// The octets of the literal or literal8 that follows `name ` in `out`,
@@ -732,27 +989,22 @@ mod tests {
     /// RFC 9051 7.5.2: BINARY.SIZE "MUST match the size of the <nstring> or
     /// <literal8> that will be returned by the corresponding FETCH BINARY
     /// request". Checked on what `render_item` writes, for random data in
-    /// every encoding, with a partial window too.
+    /// every encoding, as text or not, with a partial window too.
     #[test]
     fn binary_size_is_the_length_binary_sends() {
-        let row = MessageRow {
-            uid: 1,
-            email_id: 1,
-            modseq: 1,
-            sys_flags: 0,
-            deleted: false,
-            internal_date: 0,
-            size: 0,
-            blob_hash: rp_core::BlobHash(String::new()),
-            keywords: Vec::new(),
-        };
+        let row = row();
         let alphabet = [0, b'\r', b'\n', b'a', b'=', b' ', b'\t', 0x80, 0xff];
         let mut rng = Rng(0x2545_f491_4f6c_dd1d);
         for _ in 0..2000 {
             let data: Vec<u8> = (0..rng.next(48))
                 .map(|_| alphabet[rng.next(alphabet.len())])
                 .collect();
-            let text = rng.next(2) == 0;
+            let media = [
+                "application/octet-stream",
+                "text/plain",
+                "text/plain; charset=utf-8",
+                "text/plain; charset=UTF-16LE",
+            ][rng.next(4)];
             let (cte, body) = match rng.next(3) {
                 0 => (
                     "base64",
@@ -763,11 +1015,6 @@ mod tests {
                 1 => ("quoted-printable", quoted_printable(&data)),
                 _ => ("binary", data.clone()),
             };
-            let media = if text {
-                "text/plain"
-            } else {
-                "application/octet-stream"
-            };
             let mut raw = format!(
                 "Content-Type: multipart/mixed; boundary=zz\r\n\r\n--zz\r\n\
                  Content-Type: {media}\r\nContent-Transfer-Encoding: {cte}\r\n\r\n"
@@ -776,7 +1023,10 @@ mod tests {
             raw.extend_from_slice(&body);
             raw.extend_from_slice(b"\r\n--zz--\r\n");
 
-            let expected = if text {
+            // Line breaks become CRLF in text of octets without NUL only.
+            let lines =
+                media.starts_with("text/") && !media.contains("UTF-16") && !data.contains(&0);
+            let expected = if lines {
                 crlf_lines(data.clone())
             } else {
                 data.clone()
@@ -807,7 +1057,7 @@ mod tests {
                 out.push(b' ');
             }
 
-            let case = format!("{cte} text={text} {data:?}");
+            let case = format!("{cte} {media} {data:?}");
             let (sent, literal8) = literal_after(&out, "BINARY[1]");
             assert_eq!(sent, expected, "{case}");
             assert_eq!(number_after(&out, "BINARY.SIZE[1]"), sent.len(), "{case}");
@@ -817,7 +1067,7 @@ mod tests {
             let to = (from + length as usize).min(sent.len());
             assert_eq!(window, &sent[from..to], "{case} <{start}.{length}>");
             assert_eq!(literal8, window.contains(&0), "{case} <{start}.{length}>");
-            if text {
+            if lines {
                 let crlf = crlf_lines(sent.to_vec());
                 assert_eq!(crlf, sent, "text has bare line ends: {case}");
             }
