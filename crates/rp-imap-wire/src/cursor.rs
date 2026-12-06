@@ -110,14 +110,9 @@ impl<'a> Cursor<'a> {
         self.quoted_within(max)
     }
 
-    /// `quoted`: TEXT-CHARs between double quotes, where `"` and `\` are
-    /// escaped with `\`.
-    pub(crate) fn quoted(&mut self) -> Option<Vec<u8>> {
-        self.quoted_within(usize::MAX)
-    }
-
-    /// A `quoted` of at most `max` bytes once unescaped, refused before
-    /// more is kept.
+    /// `quoted`, TEXT-CHARs between double quotes where `"` and `\` are
+    /// escaped with `\`, of at most `max` bytes once unescaped, refused
+    /// before more is kept.
     pub(crate) fn quoted_within(&mut self, max: usize) -> Option<Vec<u8>> {
         self.expect(b'"')?;
         let mut out = Vec::new();
