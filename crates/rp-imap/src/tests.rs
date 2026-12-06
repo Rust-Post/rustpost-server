@@ -938,6 +938,33 @@ async fn idle_polls_when_no_notice_comes() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn idle_keeps_a_quiet_connection_alive() {
+    // A mobile network forgets a connection that stays silent; the
+    // session speaks up on its own, then still pushes changes and ends
+    // on DONE.
+    let server = start_with(true, |config| {
+        config.idle_keepalive = Duration::from_millis(300);
+    })
+    .await;
+    let mut idler = Client::login(server.addr).await;
+    idler.run("SELECT INBOX").await;
+    idler.send_line("i IDLE").await;
+    idler.expect("+ idling", Duration::from_secs(5)).await;
+    idler
+        .expect("* OK Still here", Duration::from_secs(2))
+        .await;
+    idler
+        .expect("* OK Still here", Duration::from_secs(2))
+        .await;
+    deliver(&server, 1).await;
+    idler.expect("* 1 EXISTS", Duration::from_secs(2)).await;
+    idler.send_line("DONE").await;
+    idler
+        .expect("i OK IDLE completed", Duration::from_secs(1))
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn read_only_mailboxes_allow_copy_but_not_move() {
     let server = start(true).await;
     deliver(&server, 1).await;
