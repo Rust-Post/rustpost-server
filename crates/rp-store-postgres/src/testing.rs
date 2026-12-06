@@ -11,6 +11,7 @@
 //! without one never looks like a run that passed.
 
 use crate::PostgresStore;
+use rp_core::{AccountId, MailboxId};
 use sqlx::postgres::PgConnectOptions;
 use sqlx::{AssertSqlSafe, ConnectOptions, Connection, Row};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -100,6 +101,74 @@ impl PostgresStore {
             .as_ref()
             .expect("reopen is for stores made by testing::store");
         PostgresStore::connect(schema.options(), MAX_CONNECTIONS, false).await
+    }
+
+    /// Takes the lock of an account's row on a connection of its own and
+    /// keeps it (see [`HeldAccount`]).
+    pub async fn hold_account(&self, account: AccountId) -> HeldAccount {
+        let schema = self
+            .schema
+            .as_ref()
+            .expect("hold_account is for stores made by testing::store");
+        let mut conn = schema
+            .options()
+            .connect()
+            .await
+            .unwrap_or_else(|error| panic!("cannot connect to {}: {error}", schema.name));
+        sqlx::raw_sql("BEGIN").execute(&mut conn).await.unwrap();
+        crate::ops::lock_account(&mut conn, account).await.unwrap();
+        HeldAccount { conn, account }
+    }
+}
+
+/// Another session's change to an account, stopped at its start. Every
+/// change to an account's mail takes the account's row lock first, so a
+/// command that has looked a mailbox up waits here when it goes on to
+/// change anything. The test can then change the account under it, as
+/// another session would, at exactly that point: a race that is otherwise
+/// a matter of luck.
+pub struct HeldAccount {
+    conn: sqlx::PgConnection,
+    account: AccountId,
+}
+
+impl HeldAccount {
+    /// Returns once another connection waits for the lock: the command
+    /// under test got that far. Panics after ten seconds.
+    pub async fn wait_for_waiter(&mut self) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            // `pg_locks` is read afresh each time, unlike `pg_stat_activity`,
+            // which a transaction sees as it was at its first look.
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM pg_locks \
+                 WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))",
+            )
+            .fetch_one(&mut self.conn)
+            .await
+            .unwrap();
+            if waiting > 0 {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "nothing waited for the account's lock"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Destroys a mailbox with its mail, as a DELETE from another session
+    /// does, and lets the waiting change go on.
+    pub async fn destroy_mailbox(mut self, mailbox: MailboxId) {
+        crate::ops::destroy_mailbox(&mut self.conn, self.account, mailbox, true)
+            .await
+            .unwrap();
+        sqlx::raw_sql("COMMIT")
+            .execute(&mut self.conn)
+            .await
+            .unwrap();
+        let _ = self.conn.close().await;
     }
 }
 

@@ -1,6 +1,7 @@
 use super::*;
 use rp_blob::{BlobStore, FsBlobStore};
 use rp_store::Store;
+use rp_store_postgres::PostgresStore;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::TcpStream;
 
@@ -29,6 +30,8 @@ struct Server {
     _dir: tempfile::TempDir,
     mail: Mail,
     store: Arc<dyn Store>,
+    /// The same store, for what only a test may do to it.
+    pg: Arc<PostgresStore>,
     blobs: Arc<dyn BlobStore>,
     addr: SocketAddr,
     account: Account,
@@ -40,7 +43,8 @@ async fn start(plaintext: bool) -> Server {
 
 async fn start_with(plaintext: bool, configure: impl FnOnce(&mut Config)) -> Server {
     let dir = tempfile::tempdir().unwrap();
-    let store: Arc<dyn Store> = Arc::new(rp_store_postgres::testing::store().await);
+    let pg = Arc::new(rp_store_postgres::testing::store().await);
+    let store: Arc<dyn Store> = pg.clone();
     let blobs: Arc<dyn BlobStore> = Arc::new(FsBlobStore::new(dir.path().join("blobs")));
     let mail = Mail::new(store.clone(), blobs.clone());
     let org = mail.create_org("o").await.unwrap();
@@ -59,6 +63,7 @@ async fn start_with(plaintext: bool, configure: impl FnOnce(&mut Config)) -> Ser
         _dir: dir,
         mail,
         store,
+        pg,
         blobs,
         addr,
         account,
@@ -869,6 +874,82 @@ async fn folders_nest_rename_and_delete() {
     assert!(names.contains(&"Año".to_owned()), "{names:?}");
 }
 
+/// Sends `command`, with `literal` for an APPEND, and has another session
+/// delete the mailbox `name` once the command has looked it up and waits
+/// to change the account. Returns the command's tagged reply.
+async fn run_racing_a_delete(
+    server: &Server,
+    client: &mut Client,
+    command: &str,
+    literal: Option<&str>,
+    name: &str,
+) -> String {
+    let account = server.account.id;
+    let mailbox = server.mail.mailbox_by_path(account, name).await.unwrap();
+    let mailbox = mailbox.unwrap_or_else(|| panic!("no mailbox {name}"));
+    let mut held = server.pg.hold_account(account).await;
+    let tag = format!("t{}", client.next);
+    client.next += 1;
+    match literal {
+        Some(literal) => {
+            client
+                .send_line(&format!("{tag} {command} {{{}}}", literal.len()))
+                .await;
+            client.expect("+", Duration::from_secs(5)).await;
+            client.send_line(literal).await;
+        }
+        None => client.send_line(&format!("{tag} {command}")).await,
+    }
+    held.wait_for_waiter().await;
+    held.destroy_mailbox(mailbox.id).await;
+    client
+        .expect(&format!("{tag} "), Duration::from_secs(5))
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_target_deleted_meanwhile_is_trycreate() {
+    // APPEND, COPY and MOVE look their target up, then change the account.
+    // A target that another session deletes in between is a target that
+    // does not exist all the same: TRYCREATE (RFC 9051 6.3.12, 6.4.7,
+    // 6.4.8), and the session goes on.
+    let server = start(true).await;
+    deliver(&server, 1).await;
+    let mut client = Client::login(server.addr).await;
+    client.run("SELECT INBOX").await;
+    for (command, literal) in [
+        ("APPEND Gone", Some("Subject: x\r\n\r\ny")),
+        ("COPY 1 Gone", None),
+        ("MOVE 1 Gone", None),
+    ] {
+        let reply = client.run("CREATE Gone").await;
+        assert!(reply.contains("OK CREATE"), "{reply}");
+        let reply = run_racing_a_delete(&server, &mut client, command, literal, "Gone").await;
+        assert!(reply.contains(" NO [TRYCREATE]"), "{command}: {reply}");
+    }
+    // The message did not move, and nothing made the target again: the
+    // server "MUST NOT automatically create the mailbox" (6.3.12).
+    let reply = client.run("UID SEARCH ALL").await;
+    assert!(reply.contains("* SEARCH 1\r\n"), "{reply}");
+    let reply = client.run("LIST \"\" Gone").await;
+    assert!(!reply.contains("* LIST"), "{reply}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mailbox_deleted_meanwhile_is_nonexistent() {
+    // DELETE looks the mailbox up first too. When another session deletes
+    // it in between, there is nothing left to delete: NONEXISTENT (RFC 9051
+    // 7.1), and the session goes on.
+    let server = start(true).await;
+    let mut client = Client::login(server.addr).await;
+    let reply = client.run("CREATE Gone").await;
+    assert!(reply.contains("OK CREATE"), "{reply}");
+    let reply = run_racing_a_delete(&server, &mut client, "DELETE Gone", None, "Gone").await;
+    assert!(reply.contains(" NO [NONEXISTENT]"), "{reply}");
+    let reply = client.run("NOOP").await;
+    assert!(reply.contains(" OK "), "{reply}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn subscriptions_persist_and_lsub_honours_them() {
     let server = start(true).await;
@@ -1218,26 +1299,6 @@ fn wildcards() {
     assert!(!wildcard_match(b"%", b"a/b"));
     assert!(wildcard_match(b"S%t", b"Sent"));
     assert!(!wildcard_match(b"Sent", b"Sent2"));
-}
-
-#[test]
-fn a_target_deleted_meanwhile_is_trycreate() {
-    // The store refuses an APPEND, COPY or MOVE whose target another
-    // session deleted after this one looked it up: the target is missing
-    // all the same (RFC 9051 6.3.12, 6.4.7, 6.4.8).
-    assert_eq!(
-        target_refusal_text(Refusal::NoMailbox),
-        "NO [TRYCREATE] no such mailbox"
-    );
-    // Anywhere else a missing mailbox is NONEXISTENT, as in RFC 5530's
-    // RENAME example.
-    assert_eq!(
-        refusal_text(Refusal::NoMailbox),
-        "NO [NONEXISTENT] no such mailbox"
-    );
-    for why in [Refusal::TooManyKeywords, Refusal::NameTaken] {
-        assert_eq!(target_refusal_text(why), refusal_text(why));
-    }
 }
 
 /// A day number (days since 1970-01-01) as an IMAP search date.

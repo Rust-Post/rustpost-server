@@ -133,7 +133,7 @@ retried as it was.
 Known departures from RFC 3501, both of which RFC 9051 allows:
 
 - `DELETE` of a mailbox that has mailboxes under it is refused
-  (`NO [HASCHILDREN]`, RFC 9051 6.3.4) instead of leaving a `\Noselect`
+  (`NO [HASCHILDREN]`, RFC 9051 6.3.5) instead of leaving a `\Noselect`
   name: every mailbox here can hold mail.
 - `SUBSCRIBE` insists that the mailbox exists, and `LSUB` lists only
   mailboxes that do.
@@ -161,6 +161,8 @@ what the client can do next:
 - `DELETE` of a mailbox with mailboxes under it gets `HASCHILDREN`:
   deleting those first lets it succeed. A mailbox with a role (INBOX,
   Sent, Trash...) gets `CANNOT`, children or not, since it can never go.
+  A mailbox that does not exist gets `NONEXISTENT`, also when another
+  session deletes it while the command runs.
 - `AUTHENTICATE PLAIN` asking to act as another user (an authorization
   identity that is neither empty nor the user's own) gets
   `AUTHORIZATIONFAILED`, but only once the password is checked: the code
@@ -170,7 +172,9 @@ what the client can do next:
   password learns that it was right, which the same password without the
   authorization identity would have told it by logging in.
 - `APPEND`, `COPY` and `MOVE` get `TRYCREATE` whenever the target does not
-  exist, also when another session deletes it while the command runs.
+  exist, also when another session deletes it while the command runs: the
+  store refuses a delivery into a mailbox that is gone as it refuses a
+  copy into one.
 - A keyword longer than 255 characters gets `NO [LIMIT]`, as too many
   keywords on one message do: the command is valid IMAP, so it is not
   `BAD`.

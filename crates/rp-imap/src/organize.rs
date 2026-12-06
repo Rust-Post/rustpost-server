@@ -144,7 +144,7 @@ impl Session {
 
     /// Messages only in the deleted mailbox are deleted with it; those also
     /// in other mailboxes stay there. A mailbox with mailboxes under it is
-    /// refused with HASCHILDREN, as RFC 9051 6.3.4 asks of a server that
+    /// refused with HASCHILDREN, as RFC 9051 6.3.5 asks of a server that
     /// does not leave it behind as a `\Noselect` name: every mailbox here
     /// can hold mail.
     pub(crate) async fn delete(&mut self, tag: String, name: String) -> anyhow::Result<()> {
@@ -168,6 +168,12 @@ impl Session {
                     self.selected = None;
                 }
                 self.ok(&tag, "DELETE").await
+            }
+            // Another session deleted it (or the whole account) since the
+            // lookup above: it is as missing as a name never found.
+            Err(error) if error.is_not_found() => {
+                self.line(&format!("{tag} NO [NONEXISTENT] no such mailbox"))
+                    .await
             }
             Err(error) => self.refused(&tag, error).await,
         }
