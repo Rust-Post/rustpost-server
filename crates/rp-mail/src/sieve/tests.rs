@@ -760,6 +760,12 @@ fn creating_a_name_the_server_refuses_is_an_atomic_error() {
         "x\u{2028}",
         "u\u{378}",
         long.as_str(),
+        // Blank to `str::trim`, and refused all the same: U+2028 and
+        // U+2029 are not Net-Unicode, U+2000 is not NFC.
+        "\u{2028}",
+        "\u{2029}",
+        " \u{2028}\u{2029} ",
+        "\u{2000}",
     ] {
         let actions = vec![
             redirect("bo@else.test", true),
@@ -773,6 +779,13 @@ fn creating_a_name_the_server_refuses_is_an_atomic_error() {
         assert!(plan.error_text().unwrap().contains("not a valid"));
         assert_eq!(targets(&plan), [(TargetMailbox::Id(1), 0, vec![])]);
         assert!(plan.redirects.is_empty() && plan.notes.is_empty());
+    }
+    // A blank name the rule takes is still not created, and not an error.
+    for name in [" ", "\u{3000}", " \u{a0} "] {
+        let plan = case.plan(|_| {}, Some(&outcome(vec![create(name)], false)));
+        assert!(plan.error.is_none(), "{name:?}: {:?}", plan.error);
+        assert_eq!(plan.notes, [Note::CreateLimit], "{name:?}");
+        assert_eq!(targets(&plan), [(TargetMailbox::Id(1), 0, vec![])]);
     }
     // Junk stays in Junk, so nothing is created and nothing fails.
     let junk = |i: &mut plan::PlanInput<'_>| i.junk = true;

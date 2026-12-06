@@ -757,9 +757,12 @@ pub(crate) fn build_plan(input: &PlanInput<'_>, outcome: Option<&Outcome>) -> De
                 let target = match found {
                     Some(id) => Some(TargetMailbox::Id(id)),
                     None if *create => {
+                        // A blank name is not created, but `trim` also
+                        // takes U+2028 and U+2029 for blanks: a name the
+                        // rule refuses goes on to the error below.
                         if creates < MAX_CREATES
                             && input.mailboxes.len() < MAX_MAILBOXES_FOR_CREATE
-                            && !mailbox.trim().is_empty()
+                            && (!mailbox.trim().is_empty() || !crate::organize::valid_path(mailbox))
                         {
                             creates += 1;
                             Some(TargetMailbox::Create(mailbox.clone()))
