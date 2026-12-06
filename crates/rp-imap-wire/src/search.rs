@@ -169,12 +169,19 @@ impl Parser<'_> {
     fn charset(&mut self) -> Option<String> {
         let charset = if self.input.peek()? == b'"' {
             // Quoted strings are 7-bit, so this cannot fail.
-            String::from_utf8(self.input.quoted()?).ok()?
+            String::from_utf8(self.input.quoted_within(self.strings_left())?).ok()?
         } else {
-            self.input.atom()?.to_owned()
+            let atom = self.input.atom()?;
+            self.string_bytes(atom.len())?;
+            return Some(atom.to_owned());
         };
         self.string_bytes(charset.len())?;
         Some(charset)
+    }
+
+    /// How many bytes of strings may still be kept.
+    fn strings_left(&self) -> usize {
+        MAX_SEARCH_STRING_BYTES.saturating_sub(self.strings)
     }
 
     /// Counts `n` bytes of strings against the limit.
@@ -184,9 +191,11 @@ impl Parser<'_> {
     }
 
     /// A search string: an astring, which must be UTF-8 (the charsets this
-    /// server accepts are US-ASCII and UTF-8), as `decode` reads one.
+    /// server accepts are US-ASCII and UTF-8), as `decode` reads one. One
+    /// longer than the strings may still hold is refused before it is
+    /// copied.
     fn text(&mut self) -> Option<String> {
-        let bytes = self.input.astring()?;
+        let bytes = self.input.astring_within(self.strings_left())?;
         self.string_bytes(bytes.len())?;
         String::from_utf8(bytes).ok()
     }

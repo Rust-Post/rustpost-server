@@ -84,26 +84,47 @@ impl<'a> Cursor<'a> {
 
     /// `astring`: ASTRING-CHARs, a quoted string or a literal.
     pub(crate) fn astring(&mut self) -> Option<Vec<u8>> {
+        self.astring_within(usize::MAX)
+    }
+
+    /// An `astring` of at most `max` bytes, refused before more is kept.
+    pub(crate) fn astring_within(&mut self, max: usize) -> Option<Vec<u8>> {
         match self.peek()? {
-            b'"' | b'{' => self.string(),
-            _ => self.run(astring_char).map(<[u8]>::to_vec),
+            b'"' | b'{' => self.string_within(max),
+            _ => {
+                let atom = self.run(astring_char)?;
+                (atom.len() <= max).then(|| atom.to_vec())
+            }
         }
     }
 
     /// `string`: a quoted string or a literal.
     pub(crate) fn string(&mut self) -> Option<Vec<u8>> {
+        self.string_within(usize::MAX)
+    }
+
+    fn string_within(&mut self, max: usize) -> Option<Vec<u8>> {
         if self.peek()? == b'{' {
-            return self.literal();
+            return self.literal_within(max);
         }
-        self.quoted()
+        self.quoted_within(max)
     }
 
     /// `quoted`: TEXT-CHARs between double quotes, where `"` and `\` are
     /// escaped with `\`.
     pub(crate) fn quoted(&mut self) -> Option<Vec<u8>> {
+        self.quoted_within(usize::MAX)
+    }
+
+    /// A `quoted` of at most `max` bytes once unescaped, refused before
+    /// more is kept.
+    pub(crate) fn quoted_within(&mut self, max: usize) -> Option<Vec<u8>> {
         self.expect(b'"')?;
         let mut out = Vec::new();
         loop {
+            if out.len() > max {
+                return None;
+            }
             match self.peek()? {
                 b'"' => {
                     self.at += 1;
@@ -126,10 +147,14 @@ impl<'a> Cursor<'a> {
     }
 
     /// `{n}` or `{n+}`, CRLF, then n bytes. `n` is a `number`, 32 bits at
-    /// most, as for imap-codec and the fragmentizer that framed it.
-    pub(crate) fn literal(&mut self) -> Option<Vec<u8>> {
+    /// most, as for imap-codec and the fragmentizer that framed it; and at
+    /// most `max`, checked before anything is kept.
+    fn literal_within(&mut self, max: usize) -> Option<Vec<u8>> {
         self.expect(b'{')?;
         let length: u32 = self.digits()?.parse().ok()?;
+        if usize::try_from(length).ok()? > max {
+            return None;
+        }
         if self.peek()? == b'+' {
             self.at += 1;
         }
@@ -164,5 +189,43 @@ impl<'a> Cursor<'a> {
             }
         }
         self.expect(b')')
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Cursor;
+
+    /// A string longer than `max` is refused before it is copied: a
+    /// literal as announced, before its octets are looked at, and a quoted
+    /// string one byte past `max`.
+    #[test]
+    fn a_string_past_its_bound_is_refused_before_it_is_kept() {
+        let literal = [b"{100}\r\n".as_slice(), &[b'x'; 100]].concat();
+        let mut input = Cursor::new(&literal);
+        assert_eq!(input.astring_within(10), None);
+        assert!(input.at <= 5, "{}", input.at);
+        assert_eq!(
+            Cursor::new(&literal).astring_within(100),
+            Some(vec![b'x'; 100])
+        );
+
+        let quoted = format!("\"{}\"", "q".repeat(100));
+        let mut input = Cursor::new(quoted.as_bytes());
+        assert_eq!(input.astring_within(10), None);
+        assert!(input.at <= 12, "{}", input.at);
+        let escaped = b"\"a\\\\b\\\"c\"";
+        assert_eq!(
+            Cursor::new(escaped).astring_within(5),
+            Some(b"a\\b\"c".to_vec())
+        );
+        assert_eq!(Cursor::new(escaped).astring_within(4), None);
+
+        let atom = "a".repeat(100);
+        assert_eq!(Cursor::new(atom.as_bytes()).astring_within(99), None);
+        assert_eq!(
+            Cursor::new(atom.as_bytes()).astring_within(100),
+            Some(atom.into_bytes())
+        );
     }
 }

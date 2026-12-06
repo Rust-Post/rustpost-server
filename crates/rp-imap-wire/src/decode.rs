@@ -399,8 +399,12 @@ fn num_set(set: &SequenceSet) -> NumSet {
     )
 }
 
+/// Keywords are kept once each, in the order first given. A STORE is read
+/// before login and may hold as many keywords as the size limit allows, so
+/// repeats are found in a set, not by searching the list each time.
 fn store_flags(values: &[Flag<'_>]) -> Flags {
     let mut result = Flags::default();
+    let mut seen = std::collections::HashSet::new();
     for value in values {
         match value {
             Flag::Answered => result.sys |= flags::ANSWERED,
@@ -410,7 +414,7 @@ fn store_flags(values: &[Flag<'_>]) -> Flags {
             Flag::Deleted => result.deleted = true,
             Flag::Keyword(atom) => {
                 let keyword = atom.as_ref().to_ascii_lowercase();
-                if !result.keywords.contains(&keyword) {
+                if seen.insert(keyword.clone()) {
                     result.keywords.push(keyword);
                 }
             }
@@ -969,6 +973,37 @@ pub(crate) mod tests {
                 })
             ]
         ));
+    }
+
+    /// Many distinct keywords take linear time: they used to be compared
+    /// with every one kept before them, before login too.
+    #[test]
+    fn store_keywords_are_kept_once_in_linear_time() {
+        let n = 40_000;
+        let keywords: Vec<String> = (0..n).map(|i| format!("k{i}")).collect();
+        let line = format!(
+            "a STORE $ +FLAGS (K1 {} k0 \\Seen K{})\r\n",
+            keywords.join(" "),
+            n - 1
+        );
+        for line in [line.clone(), line.replacen('$', "1", 1)] {
+            let mut decoder = Decoder::new(4 * 1024 * 1024);
+            decoder.push(line.as_bytes());
+            let started = std::time::Instant::now();
+            let Some(Event::Command(Tagged {
+                command: Command::Store { flags: got, .. },
+                ..
+            })) = decoder.next_event()
+            else {
+                panic!("not a STORE")
+            };
+            let elapsed = started.elapsed();
+            let mut expected = vec!["k1".to_owned(), "k0".to_owned()];
+            expected.extend(keywords[2..].iter().cloned());
+            assert_eq!(got.keywords, expected);
+            assert_eq!(got.sys, flags::SEEN);
+            assert!(elapsed < std::time::Duration::from_secs(2), "{elapsed:?}");
+        }
     }
 
     #[test]
