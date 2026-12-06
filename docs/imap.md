@@ -144,8 +144,11 @@ taken now is still valid after the tables are updated, and a character
 newer than the tables waits for that update. `CREATE`, `RENAME` and
 `RENAME INBOX` answer `NO [CANNOT]`, as for any invalid name, JMAP
 `Mailbox/set` answers `invalidProperties`, and a filter's
-`fileinto :create` of such a name is a script error: the message is kept
-and the user told (docs/sieve.md 3.8). Every
+`fileinto :create` of such a name, when no mailbox has it, is a script
+error, past the creation limits too: the message is kept and the user
+told (docs/sieve.md 3.8). A mailbox stored under that exact name before
+this rule takes the message instead, since nothing has to be created;
+so does Junk for spam kept there. Every
 level of an IMAP path is checked, those of existing parents too. Such a
 name is refused rather than normalized: a server that normalizes must also
 accept the original name in every command, and answer `SELECT` of it with
