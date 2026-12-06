@@ -81,6 +81,12 @@ fn segments(path: &str) -> Result<Vec<&str>> {
     Ok(parts)
 }
 
+/// Whether the rule takes every level of `path`, as `create_mailbox_path`
+/// checks it: a mail filter asks before it plans a `:create`.
+pub(crate) fn valid_path(path: &str) -> bool {
+    segments(&canonical(path)).is_ok()
+}
+
 fn owned(parts: Vec<&str>) -> Vec<String> {
     parts.into_iter().map(str::to_owned).collect()
 }

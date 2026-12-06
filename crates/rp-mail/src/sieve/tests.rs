@@ -737,6 +737,57 @@ fn a_bad_mime_reason_is_an_atomic_error() {
     assert_eq!(targets(&plan), [(TargetMailbox::Id(1), 0, vec![])]);
 }
 
+/// RFC 5490 3.2: failing to create the mailbox `:create` names is an
+/// error. A name the server will not create (organize.rs) cannot be, so it
+/// is a runtime error at once, atomic like the others. A mailbox that
+/// already has the name, made before the rule, still takes the message.
+#[test]
+fn creating_a_name_the_server_refuses_is_an_atomic_error() {
+    let mut case = Case::new(TO_ANA);
+    let create = |name: &str| Action::FileInto {
+        mailbox: name.into(),
+        mailbox_id: None,
+        special_use: None,
+        create: true,
+        copy: false,
+        flags: vec![],
+    };
+    let long = "x".repeat(256);
+    for name in [
+        "Cafe\u{301}",
+        "Work/Cafe\u{301}",
+        "\u{feff}x",
+        "x\u{2028}",
+        "u\u{378}",
+        long.as_str(),
+    ] {
+        let actions = vec![
+            redirect("bo@else.test", true),
+            create("Fine"),
+            create(name),
+            fileinto("Work", &[]),
+        ];
+        let plan = case.plan(|_| {}, Some(&outcome(actions, false)));
+        let error = plan.error.as_ref().unwrap_or_else(|| panic!("{name:?}"));
+        assert_eq!(error.code, rp_sieve::RuntimeCode::BadMailboxName);
+        assert!(plan.error_text().unwrap().contains("not a valid"));
+        assert_eq!(targets(&plan), [(TargetMailbox::Id(1), 0, vec![])]);
+        assert!(plan.redirects.is_empty() && plan.notes.is_empty());
+    }
+    // Junk stays in Junk, so nothing is created and nothing fails.
+    let junk = |i: &mut plan::PlanInput<'_>| i.junk = true;
+    let plan = case.plan(junk, Some(&outcome(vec![create("Cafe\u{301}")], false)));
+    assert!(plan.error.is_none(), "{:?}", plan.error);
+    assert_eq!(plan.notes, [Note::JunkKept]);
+
+    case.mailboxes.push(mailbox(6, "Cafe\u{301}", None));
+    let actions = vec![create("Cafe\u{301}"), fileinto("Work", &[])];
+    let plan = case.plan(|_| {}, Some(&outcome(actions, false)));
+    assert!(plan.error.is_none(), "{:?}", plan.error);
+    let ids: Vec<_> = targets(&plan).into_iter().map(|t| t.0).collect();
+    assert_eq!(ids, [TargetMailbox::Id(6), TargetMailbox::Id(4)]);
+}
+
 #[test]
 fn calendar_mail_filed_elsewhere_still_reaches_imip() {
     let case = Case::new(TO_ANA);
@@ -871,6 +922,37 @@ async fn a_script_files_flags_and_creates_folders() {
         .unwrap()
         .unwrap_err();
     assert_eq!(errors[0].code, rp_sieve::Code::UnknownCommand);
+}
+
+/// A `fileinto :create` of a name the server will not create fails the
+/// script, as RFC 5490 3.2 asks: the message is kept, nothing else the
+/// script asked for is done, and the error is recorded and the user told
+/// (RFC 5228 2.10.6).
+#[tokio::test(flavor = "multi_thread")]
+async fn creating_a_refused_name_fails_the_script() {
+    let (_dir, mail, ana) = mail().await;
+    activate(
+        &mail,
+        &ana,
+        "require [\"fileinto\", \"mailbox\"];\r\n\
+         fileinto :create \"Lists\";\r\n\
+         fileinto :create \"Cafe\u{301}\";\r\n",
+    )
+    .await;
+    let before = mail.mailboxes(ana.id).await.unwrap().len();
+    let outcome = mail
+        .deliver_inbound(&ana, &inbound(TO_ANA, "eva@remote.test", "ana@example.org"))
+        .await
+        .unwrap();
+    assert_eq!(outcome.trace.result, "error");
+    let error = outcome.trace.error.clone().unwrap();
+    assert!(error.contains("not a valid"), "{error}");
+    let script = &mail.scripts(&ana).await.unwrap()[0];
+    assert_eq!(script.error_count, 1);
+    assert_eq!(script.last_error.as_deref(), Some(error.as_str()));
+    // The message and the notice of the error; no mailbox was made.
+    assert_eq!(folder(&mail, &ana, "INBOX").await.0, 2);
+    assert_eq!(mail.mailboxes(ana.id).await.unwrap().len(), before);
 }
 
 #[tokio::test(flavor = "multi_thread")]

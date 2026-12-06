@@ -143,7 +143,8 @@ taken now is still valid after the tables are updated, and a character
 newer than the tables waits for that update. `CREATE`, `RENAME` and
 `RENAME INBOX` answer `NO [CANNOT]`, as for any invalid name, JMAP
 `Mailbox/set` answers `invalidProperties`, and a filter's
-`fileinto :create` files the message in the default mailbox instead. Every
+`fileinto :create` of such a name is a script error: the message is kept
+and the user told (docs/sieve.md 3.8). Every
 level of an IMAP path is checked, those of existing parents too. Such a
 name is refused rather than normalized: a server that normalizes must also
 accept the original name in every command, and answer `SELECT` of it with
@@ -212,7 +213,8 @@ query again.
   names that are not Net-Unicode refused, random names through `CREATE`,
   `LIST` and `SELECT` (Net-Unicode ones round-trip, the others are
   refused), and a name stored before the rule. `crates/rp-mail`
-  unit-tests the rule itself.
+  unit-tests the rule itself, and what a filter's `fileinto :create` of
+  a refused name does.
 - `interop/e2e.py`: the same flows through Python's `imaplib` against the
   binary.
 - `crates/rp-jmap` tests: `Email/changes` and `Mailbox/changes`, paging

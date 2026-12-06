@@ -535,6 +535,21 @@ fn loop_error(message: &str) -> RuntimeError {
     }
 }
 
+/// `fileinto :create` of a name the server will not create. The name is
+/// shown escaped: what is wrong with it is often invisible.
+fn bad_name_error(path: &str) -> RuntimeError {
+    let shown: String = path.chars().take(200).collect();
+    RuntimeError {
+        line: 0,
+        column: 0,
+        code: RuntimeCode::BadMailboxName,
+        message: format!(
+            "{shown:?} is not a valid name for a new mailbox: each level is 1 to 255 \
+             assigned Unicode characters in NFC, without control characters or line separators"
+        ),
+    }
+}
+
 impl DeliveryPlan {
     /// The error as the trace and the script's record show it.
     pub fn error_text(&self) -> Option<String> {
@@ -764,6 +779,14 @@ pub(crate) fn build_plan(input: &PlanInput<'_>, outcome: Option<&Outcome>) -> De
                     // itself (docs/sieve.md 3.4).
                     Some(_) if input.junk && !requires_spamtest && !to_trash => {
                         plan.notes.push(Note::JunkKept);
+                        TargetMailbox::Id(default_id)
+                    }
+                    // A name the server will not create (organize.rs)
+                    // would fail at execution, and RFC 5490 3.2 makes that
+                    // an error. Erring now keeps the run atomic and tells
+                    // the user, where the default destination would not.
+                    Some(TargetMailbox::Create(path)) if !crate::organize::valid_path(&path) => {
+                        plan.error.get_or_insert_with(|| bad_name_error(&path));
                         TargetMailbox::Id(default_id)
                     }
                     Some(target) => target,
