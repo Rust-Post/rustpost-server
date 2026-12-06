@@ -59,8 +59,9 @@ pub enum Refusal {
     /// A sibling already has this name, or it would clash with INBOX.
     NameTaken,
     /// Empty, too long, holds the hierarchy delimiter, or is not Net-Unicode
-    /// (RFC 5198): a control character, a byte order mark in front, or text
-    /// not in Normalization Form C.
+    /// (RFC 5198): a control character, a line or paragraph separator, an
+    /// unassigned code point, a byte order mark in front, or text not in
+    /// Normalization Form C.
     InvalidName,
     /// Mailboxes with a role cannot be renamed, moved or destroyed.
     RoleMailbox,

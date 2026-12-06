@@ -1125,16 +1125,35 @@ async fn mailbox_names_must_be_net_unicode() {
             "del": { "name": "x\u{7f}" },
             "c1": { "name": "x\u{85}" },
             "bom": { "name": "\u{feff}x" },
+            // The line and paragraph separators, a code point not assigned
+            // yet and a noncharacter.
+            "ls": { "name": "x\u{2028}" },
+            "ps": { "name": "x\u{2029}" },
+            "unassigned": { "name": "u\u{378}" },
+            "nonchar": { "name": "y\u{ffff}" },
             "nfc": { "name": "Caf\u{e9}" },
+            "private": { "name": "\u{e000}x" },
         } }))
         .await;
-    for key in ["nfd", "jamo", "c0", "del", "c1", "bom"] {
+    for key in [
+        "nfd",
+        "jamo",
+        "c0",
+        "del",
+        "c1",
+        "bom",
+        "ls",
+        "ps",
+        "unassigned",
+        "nonchar",
+    ] {
         assert_eq!(
             r["notCreated"][key]["type"], "invalidProperties",
             "{key}: {r}"
         );
         assert_eq!(r["notCreated"][key]["properties"], json!(["name"]), "{key}");
     }
+    assert!(r["created"]["private"]["id"].is_string(), "{r}");
     let id = r["created"]["nfc"]["id"].as_str().unwrap().to_owned();
     assert_eq!(env.mailbox(&id).await["name"], "Caf\u{e9}");
     let imap = env.mail.mailbox(env.ana.id, "Caf\u{e9}").await.unwrap();

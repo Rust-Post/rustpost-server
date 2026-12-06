@@ -1641,6 +1641,12 @@ async fn names_that_are_not_net_unicode_are_refused() {
         "x\u{7f}",
         "x\u{85}",
         "\u{feff}x",
+        // The line and paragraph separators, a code point not assigned
+        // yet and a noncharacter.
+        "x\u{2028}",
+        "x\u{2029}",
+        "u\u{378}",
+        "x\u{ffff}",
     ] {
         for command in ["CREATE", "RENAME Old", "RENAME INBOX"] {
             let reply = client.run(&format!("{command} {}", quoted(name))).await;
@@ -1659,19 +1665,24 @@ async fn names_that_are_not_net_unicode_are_refused() {
     assert_eq!(mailbox_names(&server).await, before);
 }
 
-/// Random names, some in NFC and some not: CREATE takes exactly those in
-/// NFC, LIST shows each as it was sent and SELECT opens it; the others are
-/// refused and never listed.
+/// Random names, some Net-Unicode and some not: CREATE takes exactly those
+/// in NFC without a line separator or an unassigned code point, LIST shows
+/// each as it was sent and SELECT opens it; the others are refused and
+/// never listed.
 #[tokio::test(flavor = "multi_thread")]
 async fn nfc_names_round_trip_and_others_are_refused() {
     let server = start(true).await;
     let mut client = Client::login(server.addr).await;
     // Letters that compose with the marks after them, marks that reorder,
     // Hangul letters and a syllable, the ohm sign (whose NFC is omega),
-    // CJK, an emoji outside the BMP, and ASCII that modified UTF-7 escapes.
+    // CJK, an emoji outside the BMP, ASCII that modified UTF-7 escapes, a
+    // private-use character, and the refused line separator and unassigned
+    // U+0378.
+    let refused_chars = ['\u{2028}', '\u{378}'];
     let pool: Vec<char> = "aeZ &-\u{e9}\u{f1}\u{c5}\u{301}\u{303}\u{327}\u{30a}\
-        \u{1112}\u{1161}\u{11ab}\u{d55c}\u{2126}\u{3a9}\u{65e5}\u{1f600}"
+        \u{1112}\u{1161}\u{11ab}\u{d55c}\u{2126}\u{3a9}\u{65e5}\u{1f600}\u{e000}"
         .chars()
+        .chain(refused_chars)
         .collect();
     let mut seed = 0x9e37_79b9_7f4a_7c15u64;
     let mut next = |n: usize| {
@@ -1688,7 +1699,7 @@ async fn nfc_names_round_trip_and_others_are_refused() {
         let wire = quoted(&name);
         let reply = client.run(&format!("CREATE {wire}")).await;
         let listed = client.run(&format!("LIST \"\" {wire}")).await;
-        if unicode_normalization::is_nfc(&name) {
+        if unicode_normalization::is_nfc(&name) && !name.contains(refused_chars) {
             taken += 1;
             assert!(reply.contains("OK CREATE"), "{name:?}: {reply}");
             let line = format!("* LIST (\\HasNoChildren) \"/\" {wire}\r\n");
