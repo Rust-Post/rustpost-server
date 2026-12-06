@@ -2881,13 +2881,18 @@ pub async fn mailbox_listing(
     let lost_subscriptions = lost_subscriptions(conn, account).await?;
     let mut counts = std::collections::HashMap::new();
     // Picked from the mailboxes read in this snapshot, so the counts are
-    // of the mailboxes as listed.
-    let ids: Vec<MailboxId> = mailboxes
-        .iter()
-        .filter(|mailbox| counted(mailbox))
-        .map(|mailbox| mailbox.id)
-        .collect();
-    if wanted.any() && !ids.is_empty() {
+    // of the mailboxes as listed; not looked at when nothing is counted,
+    // to hold the connection no longer than the reads take.
+    let ids: Vec<MailboxId> = if wanted.any() {
+        mailboxes
+            .iter()
+            .filter(|mailbox| counted(mailbox))
+            .map(|mailbox| mailbox.id)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if !ids.is_empty() {
         // One statement for every mailbox, instead of one per mailbox.
         let sql = format!(
             "SELECT b.id, {} FROM mailbox b WHERE b.account_id = $1 AND b.id = ANY($2)",

@@ -1255,6 +1255,14 @@ async fn mailbox_counts_follow_deleted_flags_and_sizes(store: Arc<dyn Store>) {
         .unwrap();
     assert!(listing.counts.is_empty());
     assert!(!listing.mailboxes.is_empty());
+    // With nothing to count, which mailboxes would be is not asked.
+    let listing = store
+        .mailbox_listing(account.id, CountsWanted::default(), &|_| {
+            panic!("asked which mailboxes to count, with nothing to count")
+        })
+        .await
+        .unwrap();
+    assert!(listing.counts.is_empty());
     let missing = store.mailbox_counts(account.id, 999_999, all).await;
     assert!(
         matches!(missing, Err(StoreError::NotFound(_))),
