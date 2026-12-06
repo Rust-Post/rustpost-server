@@ -194,8 +194,11 @@ impl Session {
         if !lsub {
             return self.ok(&tag, command).await;
         }
+        // Read in one snapshot with the mailboxes, so never one of them;
+        // checked anyway, as a name must show once (RFC 3501 6.3.9).
+        let mailbox_names: HashSet<&str> = mailboxes.iter().map(|m| m.name.as_str()).collect();
         for name in &lost {
-            if pattern.matches(name.as_bytes()) {
+            if pattern.matches(name.as_bytes()) && !mailbox_names.contains(name.as_str()) {
                 let mut out = format!("* LSUB () \"{DELIMITER}\" ").into_bytes();
                 encode::mailbox(&mut out, name);
                 out.extend_from_slice(b"\r\n");

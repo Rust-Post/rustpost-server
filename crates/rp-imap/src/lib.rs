@@ -1370,15 +1370,24 @@ pub(crate) struct Wildcard {
 }
 
 impl Wildcard {
+    /// Longest pattern, wildcard runs counted as one, that can match: the
+    /// masks take memory in proportion to it, and patterns are read before
+    /// login. A longer one matches nothing, which RFC 5258 section 3 allows
+    /// ("If a server doesn't accept a particular pattern, it MUST silently
+    /// ignore it").
+    pub(crate) const MAX_LEN: usize = 4096;
+
     pub(crate) fn new(pattern: &[u8]) -> Self {
-        let mut bytes: Vec<u8> = Vec::with_capacity(pattern.len());
+        let mut bytes: Vec<u8> = Vec::new();
         for &b in pattern {
+            let full = bytes.len() == Self::MAX_LEN;
             match (b, bytes.last_mut()) {
                 (b'*' | b'%', Some(last @ (b'*' | b'%'))) => {
                     if b == b'*' {
                         *last = b'*';
                     }
                 }
+                _ if full => return Self::nothing(),
                 _ => bytes.push(b),
             }
         }
@@ -1406,6 +1415,18 @@ impl Wildcard {
             star,
             percent,
             by_byte,
+        }
+    }
+
+    /// A pattern that matches no name.
+    fn nothing() -> Self {
+        Self {
+            len: 0,
+            literals: usize::MAX,
+            words: 1,
+            star: vec![0],
+            percent: vec![0],
+            by_byte: vec![None; 256],
         }
     }
 

@@ -1211,7 +1211,21 @@ fn wildcards_take_linear_time() {
     for _ in 0..100 {
         assert!(!wildcard_match(&pattern, &name));
         assert!(!wildcard_match(&b"*a".repeat(200), &name[..199]));
+        // Separate wildcard runs, matched for real: enough name for the
+        // literals, so only the automaton can say no.
+        assert!(!wildcard_match(
+            &[b"*a".repeat(100), b"x".to_vec()].concat(),
+            &name
+        ));
     }
+    // Too long to keep: matches nothing, and costs nothing to hold.
+    let huge = [b"a".repeat(Wildcard::MAX_LEN), b"*".to_vec()].concat();
+    assert!(wildcard_match(
+        &b"a".repeat(Wildcard::MAX_LEN),
+        &b"a".repeat(Wildcard::MAX_LEN)
+    ));
+    assert!(!wildcard_match(&huge, &b"a".repeat(Wildcard::MAX_LEN + 1)));
+    assert!(!wildcard_match(&b"ab".repeat(10_000_000), b"ab"));
     assert!(
         started.elapsed() < Duration::from_secs(2),
         "{:?}",
@@ -2038,6 +2052,10 @@ async fn rename_keeps_the_old_name_subscribed() {
 async fn subscription_lists_never_show_a_name_twice() {
     let server = start(true).await;
     let mut lister = Client::login(server.addr).await;
+    // Subscribed from here on: as a mailbox, or as a name kept by DELETE
+    // until CREATE takes it back. Every answer must show it exactly once.
+    lister.run("CREATE zz").await;
+    lister.run("SUBSCRIBE zz").await;
     let addr = server.addr;
     let churn = tokio::spawn(async move {
         let mut client = Client::login(addr).await;
@@ -2055,13 +2073,11 @@ async fn subscription_lists_never_show_a_name_twice() {
             "LIST (SUBSCRIBED RECURSIVEMATCH) \"\" \"z*\" RETURN (CHILDREN)",
         ] {
             let reply = lister.run(command).await;
-            let named = reply.matches("\"zz\"").count();
-            assert!(named <= 1, "{command}: {reply}");
-            seen += named;
+            assert_eq!(reply.matches("\"zz\"").count(), 1, "{command}: {reply}");
+            seen += 1;
         }
     }
     churn.await.unwrap();
-    // The race was there to be lost: the lister did see the name.
     assert!(seen > 0);
 }
 

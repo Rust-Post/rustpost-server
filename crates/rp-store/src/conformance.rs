@@ -2287,6 +2287,13 @@ async fn admin_delete_account_removes_everything(store: Arc<dyn Store>) {
     assert!(store.account_info(account.id).await.unwrap().is_none());
     assert!(
         store
+            .lost_subscriptions(account.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
             .account_by_login(&account.login)
             .await
             .unwrap()
