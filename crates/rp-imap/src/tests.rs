@@ -412,8 +412,9 @@ async fn binary_fetch_sends_parts_decoded() {
         // The leaves of an attached message and of a nested multipart.
         ("BINARY.PEEK[4.1]", b"BINARY[4.1] {4}\r\nhola)"),
         ("BINARY.PEEK[5.1]", b"BINARY[5.1] {3}\r\nalt)"),
-        // A part that does not exist is empty, as BODY sends it.
-        ("BINARY.PEEK[9]", b"BINARY[9] {0}\r\n)"),
+        // A part that does not exist is NIL (RFC 9051 4.5 and 7.5.2), not
+        // an empty part.
+        ("BINARY.PEEK[9]", b"BINARY[9] NIL)"),
     ];
     for (item, expected) in cases {
         let reply = client.run_bytes(&format!("FETCH 1 ({item})")).await;
@@ -422,14 +423,7 @@ async fn binary_fetch_sends_parts_decoded() {
     }
 
     // BINARY.SIZE is the length of what BINARY sends (RFC 9051 7.5.2).
-    for (part, size) in [
-        ("1", 15),
-        ("2", 7),
-        ("3", 14),
-        ("4.1", 4),
-        ("5.1", 3),
-        ("9", 0),
-    ] {
+    for (part, size) in [("1", 15), ("2", 7), ("3", 14), ("4.1", 4), ("5.1", 3)] {
         let reply = client
             .run_bytes(&format!(
                 "FETCH 1 (BINARY.SIZE[{part}] BINARY.PEEK[{part}])"
@@ -443,6 +437,15 @@ async fn binary_fetch_sends_parts_decoded() {
             shown(&reply)
         );
     }
+    // A part that does not exist: BINARY is NIL and its size 0.
+    let reply = client
+        .run_bytes("FETCH 1 (BINARY.SIZE[9] BINARY.PEEK[9]<0.5>)")
+        .await;
+    assert!(
+        has(&reply, b"BINARY.SIZE[9] 0 BINARY[9]<0> NIL)"),
+        "{}",
+        shown(&reply)
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

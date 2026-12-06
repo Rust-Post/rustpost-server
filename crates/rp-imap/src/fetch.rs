@@ -153,17 +153,24 @@ fn line_oriented(node: &BodyNode, data: &[u8]) -> bool {
 /// The content of a part as BINARY sends it and BINARY.SIZE counts it: its
 /// body without the Content-Transfer-Encoding, with CRLF line breaks if it
 /// is line-oriented text (see [`line_oriented`]), and nothing else changed
-/// (no charset conversion). A part that does not exist is empty, as BODY
-/// sends it. The empty section is the whole message (RFC 9051 6.4.5.1),
-/// header and all, which is no leaf part. An encoding the server cannot
-/// remove is found before anything else about a leaf, as it is the reason
-/// RFC 9051 7.5.2 makes the server give.
-fn binary_content(raw: &[u8], meta: &MessageMeta, path: &[u32]) -> Result<Vec<u8>, Unfetchable> {
+/// (no charset conversion). A part that does not exist is `None`, which
+/// BINARY sends as NIL: RFC 9051 7.5.2 makes its value an `nstring` or
+/// `literal8`, and NIL is "the non-existence of a particular data item that
+/// is represented as a string, as distinct from the empty string" (4.5),
+/// which an empty part is. The empty section is the whole message (RFC 9051
+/// 6.4.5.1), header and all, which is no leaf part. An encoding the server
+/// cannot remove is found before anything else about a leaf, as it is the
+/// reason RFC 9051 7.5.2 makes the server give.
+fn binary_content(
+    raw: &[u8],
+    meta: &MessageMeta,
+    path: &[u32],
+) -> Result<Option<Vec<u8>>, Unfetchable> {
     if path.is_empty() {
         return Err(Unfetchable::NotLeaf);
     }
     let Some(node) = meta.part(path) else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
     if !is_leaf(node) {
         return Err(Unfetchable::NotLeaf);
@@ -175,11 +182,11 @@ fn binary_content(raw: &[u8], meta: &MessageMeta, path: &[u32]) -> Result<Vec<u8
         return Err(Unfetchable::EncodedMessage);
     }
     let decoded = rp_mime::transfer_decoded(raw, node).ok_or(Unfetchable::UnknownCte)?;
-    Ok(if line_oriented(node, &decoded) {
+    Ok(Some(if line_oriented(node, &decoded) {
         crlf_lines(decoded)
     } else {
         decoded
-    })
+    }))
 }
 
 /// The part a BINARY or BINARY.SIZE item names.
@@ -191,13 +198,13 @@ fn binary_section(item: &FetchItem) -> Option<&[u32]> {
 }
 
 /// The content of every part the BINARY and BINARY.SIZE items name, each
-/// decoded once however many items name it, or why one of them cannot be
-/// sent.
+/// decoded once however many items name it (`None` for a part that does
+/// not exist), or why one of them cannot be sent.
 fn binary_parts(
     items: &[FetchItem],
     raw: &[u8],
     meta: &MessageMeta,
-) -> Result<BTreeMap<Vec<u32>, Vec<u8>>, Unfetchable> {
+) -> Result<BTreeMap<Vec<u32>, Option<Vec<u8>>>, Unfetchable> {
     let mut parts = BTreeMap::new();
     let mut refused = None;
     for path in items.iter().filter_map(binary_section) {
@@ -254,8 +261,9 @@ fn marks_seen(items: &[FetchItem]) -> bool {
 struct Loaded {
     meta: Option<MessageMeta>,
     raw: Option<Vec<u8>>,
-    /// The content of each part a BINARY or BINARY.SIZE item names.
-    binary: BTreeMap<Vec<u32>, Vec<u8>>,
+    /// The content of each part a BINARY or BINARY.SIZE item names, `None`
+    /// for one that does not exist.
+    binary: BTreeMap<Vec<u32>, Option<Vec<u8>>>,
 }
 
 /// The tagged NO for a FETCH that some message could not answer.
@@ -566,12 +574,24 @@ fn render_item(
         } => {
             let origin = partial.map_or(String::new(), |(start, _)| format!("<{start}>"));
             put(format!("BINARY[{}]{origin} ", encode::part_number(section)));
-            let content = loaded.binary.get(section).map_or(&[][..], Vec::as_slice);
-            let window = content.get(partial_range(content.len(), *partial));
-            encode::binary(out, window.unwrap_or_default());
+            // A part that does not exist is NIL, with `<partial>` too; an
+            // empty part, or a window past the end of one, is empty.
+            match loaded.binary.get(section).and_then(Option::as_deref) {
+                Some(content) => {
+                    let window = content.get(partial_range(content.len(), *partial));
+                    encode::binary(out, window.unwrap_or_default());
+                }
+                None => out.extend_from_slice(b"NIL"),
+            }
         }
+        // Its value is a number, so a part that does not exist, which
+        // BINARY sends as NIL, has the size 0, as in Cyrus and Dovecot.
         FetchItem::BinarySize(section) => {
-            let size = loaded.binary.get(section).map_or(0, Vec::len);
+            let size = loaded
+                .binary
+                .get(section)
+                .and_then(Option::as_ref)
+                .map_or(0, Vec::len);
             put(format!(
                 "BINARY.SIZE[{}] {size}",
                 encode::part_number(section)
@@ -637,8 +657,10 @@ mod tests {
         --c--\r\n\
         --b--\r\n";
 
+    /// The content of a part that exists, or why it cannot be sent.
     fn content(raw: &[u8], path: &[u32]) -> Result<Vec<u8>, Unfetchable> {
         binary_content(raw, &rp_mime::parse(raw), path)
+            .map(|content| content.unwrap_or_else(|| panic!("no part {path:?}")))
     }
 
     fn b64(data: &[u8]) -> String {
@@ -679,9 +701,64 @@ mod tests {
         // The leaves of an attached message and of a nested multipart.
         assert_eq!(content(PARTS, &[7, 1]).unwrap(), b"hola");
         assert_eq!(content(PARTS, &[8, 1]).unwrap(), b"alt");
-        // A part that does not exist is empty, as BODY sends it.
-        assert_eq!(content(PARTS, &[9]).unwrap(), b"");
-        assert_eq!(content(PARTS, &[1, 1]).unwrap(), b"");
+        // A part that does not exist has no content, not an empty one.
+        let meta = rp_mime::parse(PARTS);
+        for path in [&[9][..], &[1, 1], &[8, 2], &[7, 1, 1]] {
+            assert_eq!(binary_content(PARTS, &meta, path), Ok(None), "{path:?}");
+        }
+    }
+
+    /// RFC 9051 7.5.2 makes BINARY's value an `nstring` or `literal8`, and
+    /// 4.5 NIL "the non-existence of a particular data item that is
+    /// represented as a string, as distinct from the empty string": a part
+    /// that does not exist is NIL, with a `<partial>` too, and BINARY.SIZE,
+    /// a number, is 0 for it. An empty part, and a window past the end of
+    /// one that exists, are empty literals.
+    #[test]
+    fn binary_of_a_part_that_does_not_exist_is_nil() {
+        let raw = b"Content-Type: multipart/mixed; boundary=b\r\n\
+            \r\n\
+            --b\r\n\
+            Content-Type: text/plain\r\n\
+            \r\n\
+            \r\n\
+            --b\r\n\
+            Content-Type: application/octet-stream\r\n\
+            Content-Transfer-Encoding: base64\r\n\
+            \r\n\
+            AAE=\r\n\
+            --b--\r\n"
+            .to_vec();
+        let meta = rp_mime::parse(&raw);
+        let binary = |section: &[u32], partial| FetchItem::Binary {
+            section: section.to_vec(),
+            partial,
+            peek: true,
+        };
+        let items = [
+            binary(&[9], None),
+            binary(&[9], Some((0, 10))),
+            FetchItem::BinarySize(vec![9]),
+            binary(&[2, 1], None),
+            binary(&[1], None),
+            FetchItem::BinarySize(vec![1]),
+            binary(&[2], Some((5, 10))),
+            FetchItem::BinarySize(vec![2]),
+        ];
+        let loaded = Loaded {
+            binary: binary_parts(&items, &raw, &meta).unwrap(),
+            meta: Some(meta),
+            raw: Some(raw),
+        };
+        let got: Vec<u8> = response_pieces(0, &row(), false, &items, &loaded)
+            .flatten()
+            .collect();
+        assert_eq!(
+            String::from_utf8(got).unwrap(),
+            "* 1 FETCH (BINARY[9] NIL BINARY[9]<0> NIL BINARY.SIZE[9] 0 \
+             BINARY[2.1] NIL BINARY[1] {0}\r\n BINARY.SIZE[1] 0 \
+             BINARY[2]<5> {0}\r\n BINARY.SIZE[2] 2)\r\n"
+        );
     }
 
     #[test]

@@ -190,7 +190,9 @@ no reason to ask for them.
 - Only leaf parts can be asked for (6.4.5): a multipart, a
   `message/rfc822` or `message/global` part, and the empty section, which
   is the whole message with its header (6.4.5.1), get `NO`. A part that
-  does not exist is empty, as `BODY` sends it.
+  does not exist is `NIL` (4.5: "the non-existence of a particular data
+  item that is represented as a string, as distinct from the empty
+  string"), and its `BINARY.SIZE` 0; `BODY` sends it empty.
 - A part inside an attached message whose body is transfer-encoded gets
   `NO` too: a `message/rfc822` in base64, say, which RFC 2046 5.2.1
   forbids, or a `message/global` in base64, which RFC 6532 3.7 allows. The
@@ -387,9 +389,10 @@ is accepted anyway, up to the limit.
 - `interop/e2e.py`: the same flows through Python's `imaplib` against the
   binary.
 - `BINARY`: each transfer encoding with NUL, bare line breaks and
-  malformed data, unknown mechanisms, leaf parts, UTF-16 and UTF-32 text,
-  parts of a transfer-encoded attached message, and `BINARY.SIZE` against
-  the octets `BINARY` writes on random data (`crates/rp-mime`,
+  malformed data, unknown mechanisms, leaf parts, parts that do not exist
+  (`NIL`), UTF-16 and UTF-32 text, parts of a transfer-encoded attached
+  message, and `BINARY.SIZE` against the octets `BINARY` writes on random
+  data (`crates/rp-mime`,
   `crates/rp-imap` `fetch.rs`); partial windows, literal8, `\Seen`,
   `EXAMINE`, the refusals, `[UNKNOWN-CTE]` beside the empty section and
   APPEND with a literal8 through a session (`crates/rp-imap` tests). A
