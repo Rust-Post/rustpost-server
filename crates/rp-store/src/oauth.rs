@@ -866,12 +866,28 @@ pub(crate) mod conformance {
         assert!(!alive(&*store, &tokens.access.token_hash).await);
         assert!(!alive(&*store, &tokens.refresh.token_hash).await);
 
-        // Deleting the account; the client stays for its other users.
-        let (eva, _, tokens) = issued(&*store).await;
-        let (other, grant, others) = issued(&*store).await;
+        // Deleting the account; the client, which two accounts approved,
+        // stays for the other, with its grant and tokens.
+        let shared = self::client(&*store).await;
+        let mut both = Vec::new();
+        for _ in 0..2 {
+            let account = self::account(&*store).await;
+            let session = self::session(&*store, &account).await;
+            let grant = new_grant(&account, &shared, &session, 4_000);
+            assert!(oauth.create_oauth_grant(grant.clone()).await.unwrap());
+            let tokens = redeem(&grant, 4_001);
+            let done = oauth.redeem_oauth_code(tokens.clone()).await.unwrap();
+            assert!(matches!(done, OauthRedeemed::Issued(_)));
+            both.push((account, grant, tokens));
+        }
+        let (other, grant, others) = both.remove(1);
+        let (eva, _, tokens) = both.remove(0);
         store.delete_account(eva.id).await.unwrap();
         assert!(!alive(&*store, &tokens.access.token_hash).await);
+        assert!(!alive(&*store, &tokens.refresh.token_hash).await);
+        assert!(oauth.oauth_client(&shared.id).await.unwrap().is_some());
         assert!(alive(&*store, &others.access.token_hash).await);
+        assert!(alive(&*store, &others.refresh.token_hash).await);
         assert_eq!(oauth.oauth_grants(other.id).await.unwrap()[0].id, grant.id);
     }
 
