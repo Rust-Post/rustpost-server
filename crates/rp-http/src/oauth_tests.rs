@@ -584,8 +584,11 @@ const COOKIE_ROUTES_WRONG_METHODS: [(&str, &str); 6] = [
 
 /// Paths below `/oauth/` and `/mcp/` that no route takes. The webmail
 /// renders the first three as the consent page (it ignores trailing
-/// slashes), so they must not reach it; the others are mistyped endpoints.
-const SERVER_ONLY_STRAYS: [&str; 7] = [
+/// slashes), so they must not reach it; the next three are mistyped
+/// endpoints. The last ones hold a segment the file server refuses
+/// (`files::segments`) or an encoded first segment: below `/oauth/` and
+/// `/mcp/` all the same, so not 400 `Invalid path` nor a CSRF error.
+const SERVER_ONLY_STRAYS: [&str; 12] = [
     "/oauth/authorize/",
     "/oauth/authorize/?client_id=x&state=y",
     "/oauth/authorize//",
@@ -593,6 +596,11 @@ const SERVER_ONLY_STRAYS: [&str; 7] = [
     "/oauth/token/",
     "/oauth/",
     "/mcp/",
+    "/mcp/%2e%2e",
+    "/mcp/./x",
+    "/oauth/token%2F",
+    "/oauth/%ff",
+    "/%6Dcp/x",
 ];
 
 /// Every stray path is 404, whatever the session and the method; a webmail

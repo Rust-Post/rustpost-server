@@ -12,7 +12,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use http_body_util::BodyExt;
-use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use rp_mail::Account;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -456,11 +456,14 @@ const SERVER_ONLY: [&str; 2] = ["oauth", "mcp"];
 /// behind this layer at all.
 pub(crate) async fn server_only_strays(request: Request, next: Next) -> Response {
     let path = request.uri().path();
-    let server_only = files::segments(path).is_some_and(|segments| {
-        segments
-            .first()
-            .is_some_and(|first| SERVER_ONLY.contains(&first.as_str()))
-    });
+    // Only the first segment is decoded, not the whole path as
+    // `files::segments` does: a path that function refuses further down
+    // (`/mcp/%2e%2e`, `/oauth/%ff`) is below these segments all the same.
+    let server_only = path
+        .split('/')
+        .find(|segment| !segment.is_empty())
+        .and_then(|first| percent_decode_str(first).decode_utf8().ok())
+        .is_some_and(|first| SERVER_ONLY.contains(&first.as_ref()));
     if server_only && path != crate::oauth::AUTHORIZE_PAGE {
         return Problem::not_found().into_response();
     }
