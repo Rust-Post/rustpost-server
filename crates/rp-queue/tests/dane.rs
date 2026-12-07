@@ -190,6 +190,11 @@ async fn deliver(env: &Env, rcpt: &str, starttls: bool, dane: bool) -> Outcome {
         starttls: starttls.then(|| env.acceptor.clone()),
         ..Script::default()
     };
+    deliver_to(env, rcpt, script, dane).await
+}
+
+/// [`deliver`] to a fake MX that follows `script`.
+async fn deliver_to(env: &Env, rcpt: &str, script: Script, dane: bool) -> Outcome {
     let fake = fake::start(script).await;
     let queue = queue(env, &fake, dane);
     let envelope = SubmitEnvelope {
@@ -274,6 +279,74 @@ async fn dane_never_falls_back_to_plaintext_or_a_wrong_certificate() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_host_that_fails_for_another_reason_is_not_a_dane_failure() {
+    let env = env().await;
+    // A busy server, even one that answers with a 4.7 code, has not failed
+    // DANE: the policy stays what DANE asked for.
+    let greetings = [
+        ("421 4.7.0 mx.match.secure.test busy", "deferred"),
+        ("554 5.3.2 no service", "bounced"),
+    ];
+    for (greeting, state) in greetings {
+        let script = Script {
+            greeting: greeting.into(),
+            starttls: Some(env.acceptor.clone()),
+            ..Script::default()
+        };
+        let done = deliver_to(&env, "eva@match.secure.test", script, true).await;
+        assert_eq!((done.state.as_str(), done.received), (state, None));
+        assert_eq!(policy(&done), "dane", "{greeting}");
+    }
+    let script = Script {
+        greeting: "421 4.7.0 busy".into(),
+        starttls: Some(env.acceptor.clone()),
+        ..Script::default()
+    };
+    let done = deliver_to(&env, "eva@unusable.secure.test", script, true).await;
+    assert_eq!(done.state, "deferred");
+    assert_eq!(policy(&done), "dane-encrypt-only");
+
+    // A 421 to STARTTLS is the server closing or busy, not refusing TLS,
+    // and a handshake that never starts is a timeout.
+    let busy = Script {
+        starttls_reply: Some("421 4.7.0 too many TLS sessions".into()),
+        ..Script::default()
+    };
+    let stalled = Script {
+        starttls_stall: true,
+        ..Script::default()
+    };
+    for script in [busy, stalled] {
+        let done = deliver_to(&env, "eva@match.secure.test", script, true).await;
+        assert_eq!((done.state.as_str(), done.received), ("deferred", None));
+        assert_eq!(policy(&done), "dane");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_starttls_is_a_dane_failure() {
+    let env = env().await;
+    for rcpt in ["eva@match.secure.test", "eva@unusable.secure.test"] {
+        let script = Script {
+            starttls_reply: Some("454 4.7.0 TLS not available".into()),
+            ..Script::default()
+        };
+        let done = deliver_to(&env, rcpt, script, true).await;
+        assert_eq!((done.state.as_str(), done.received), ("deferred", None));
+        assert!(
+            policy(&done).starts_with("dane-fail: "),
+            "{}",
+            policy(&done)
+        );
+        assert!(
+            policy(&done).contains("refused STARTTLS"),
+            "{}",
+            policy(&done)
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_next_mx_is_tried_when_one_fails_dane() {
     let env = env().await;
     let done = deliver(&env, "eva@twomx.secure.test", true, true).await;
@@ -296,6 +369,16 @@ async fn unusable_records_still_require_encryption() {
     assert_eq!(policy(&done), "dane-encrypt-only");
     let done = deliver(&env, "eva@unusable.secure.test", false, true).await;
     assert_eq!((done.state.as_str(), done.received), ("deferred", None));
+    assert!(
+        policy(&done).starts_with("dane-fail: "),
+        "{}",
+        policy(&done)
+    );
+    assert!(
+        policy(&done).contains("does not offer STARTTLS"),
+        "{}",
+        policy(&done)
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

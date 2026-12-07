@@ -199,7 +199,11 @@ relay delivers, and the policy is its business.
 The `attempt` event's `tlsPolicy` ([dane.md](dane.md) 4) is `required`
 for a host an enforced policy let through, `mta-sts-testing` under a
 testing policy, and `mta-sts-fail: <why>` when the policy ruled the last
-host out (not named, no STARTTLS, a certificate that does not verify).
+host out (not named, no STARTTLS or STARTTLS refused other than with
+`421`, data after the STARTTLS reply, a TLS handshake that fails in TLS
+itself, such as a certificate that does not verify). A host that fails
+for another reason (a timeout, the TLS handshake's included, a dropped
+connection, a `421` greeting or a `421` to STARTTLS) keeps `required`.
 The note on the reply of a delivery says `(MTA-STS)` or `(MTA-STS,
 testing)`.
 
