@@ -291,6 +291,11 @@ impl Mail {
     /// submission is recorded for it and it has no mark of a send
     /// ([`Mail::begin_sending`]), so that a copy another session moved,
     /// changed, sent, is sending or may have sent in the meantime is kept.
+    ///
+    /// This relies on every sender writing a mark. A node from before
+    /// marks sends without one, and nothing here can see that: its only
+    /// caller is MCP's `send_email`, and MCP must stay off until no such
+    /// node runs (docs/mcp.md section 3).
     pub async fn destroy_unsent_email(
         &self,
         account: AccountId,

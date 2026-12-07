@@ -147,6 +147,30 @@ Not a goal: checking the webmail at startup. The build carries no version
 the server could read, and requiring one would tie each server release to
 a webmail release; the browser check above is the test.
 
+MCP also needs every node to run a version that has send marks (section
+5.3, migration `0019_email_sending.sql`): the first release with MCP. With
+several nodes, upgrade all of them with `[mcp] enabled = false`, and turn
+MCP on, on any node, only after the last process of an earlier version has
+stopped. A stopped process has no request in flight, so nothing is left to
+drain after that.
+
+The reason is `send_email`'s cleanup. A refused send removes the draft the
+call stored, unless a submission or a send mark says that someone else is
+sending it. A node of an earlier version sends over JMAP without a mark: it
+hands the message to the outbound queue first and records the submission
+after. If such a node sends the draft of a `send_email` call that is then
+refused, the cleanup sees neither mark nor submission in between and
+removes a draft whose message is on its way, so the message goes out and
+the user keeps no copy of it. Once no such node runs, every send marks the
+email first and the cleanup keeps it.
+
+The server cannot check this either: nodes do not know of each other, and
+there is no registry to ask. Two things narrow it. A node of an earlier
+version cannot start once a newer one has migrated the database (it refuses
+a schema newer than its own), so the old nodes are only those already
+running, and none comes back. And MCP is off by default, so an upgrade that
+does not touch `[mcp]` keeps the order by itself.
+
 A grant belongs to the resource it was made for. If `public_url` changes,
 the tokens of the old address stop working and users connect again.
 
@@ -801,6 +825,9 @@ that stays keeps that one email from it, the safe side, and never keeps the
 user from changing or destroying the email in any other way. The upload
 cleanup job deletes marks older than a day, long after any call that the
 mark could stop has ended.
+
+The removal relies on every sender writing marks. A node from before them
+does not, which is why MCP stays off until no such node runs (section 3).
 
 Marks are written whether MCP is on or off, so a node from before them may
 meet one during an upgrade. Its account deletion does not know the table:

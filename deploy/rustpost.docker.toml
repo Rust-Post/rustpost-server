@@ -108,6 +108,8 @@ enabled = true
 # AI access over the Model Context Protocol (docs/mcp.md). Off unless
 # enabled = true. With compose.yaml, which publishes HTTPS on 8443, also set
 # public_url = "https://<hostname>:8443": the container's own port is not
-# the public one. deploy/rustpost.example.toml explains every setting.
+# the public one. With several nodes, enable it only once no node of a
+# version before MCP still runs (docs/mcp.md section 3).
+# deploy/rustpost.example.toml explains every setting.
 [mcp]
 enabled = false

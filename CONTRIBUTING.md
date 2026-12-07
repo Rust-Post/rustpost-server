@@ -22,5 +22,9 @@ Add a `Signed-off-by` line to every commit with `git commit -s`.
   and a check in the conformance suite. Never edit a migration that has
   been merged: sqlx checksums them. Migrations are expand-then-contract, so
   old and new nodes can run side by side.
+- Nodes do not know of each other. A feature that is only safe once every
+  node runs the new version must be off by default, and its document must
+  tell operators when it may be turned on and why (docs/mcp.md section 3
+  does this for MCP and send marks).
 - Tests that need a database take one from `rp_store_postgres::testing`;
   set `RUSTPOST_TEST_POSTGRES_URL` to run them (see the README).
