@@ -607,6 +607,12 @@ own name (RFC 9051 Appendix A).
   deliberate leniency: Appendix A only has the server not send removed
   data unasked, and STATUS RECENT counts the unclaimed messages as for
   anyone.
+- SEARCH (6.4.4, 7.3.4, Appendix E 4): IMAP4rev2 answers SEARCH with
+  ESEARCH only, so for a client that enabled it a SEARCH without result
+  options answers as `RETURN (ALL)` would: `* ESEARCH (TAG "t") [UID] ALL
+  <set>`, or just `* ESEARCH (TAG "t") [UID]` when nothing matches. An
+  IMAP4rev1 client gets RFC 3501's `* SEARCH 1 2 3` as before, unless it
+  gives result options (section 10).
 - `LITERAL-` and `APPENDLIMIT=<n>`: section 8. The limit is the same for
   every mailbox, so it is announced in the global form of RFC 7889 2 (a).
   The STATUS item `APPENDLIMIT` belongs to the mailbox-specific form (RFC
@@ -654,11 +660,24 @@ EXPUNGE stands right after the command name, so the decoder swaps it for
 set as `SeqSet::Saved`. The copy is as large as the command, which the size
 limit of section 8 bounds.
 
-The session does not do ESEARCH or SEARCHRES yet and announces neither: any
-command with result options or `$` gets `BAD SEARCH RETURN and $ are not
-supported yet`, before anything else is looked at, logged in or not. It is
-the BAD such a command got when the decoder could not read it, and nothing
-runs. LARGER and SMALLER past 32 bits do run.
+Result options (ESEARCH, RFC 4731, announced as `ESEARCH`) are answered in
+either mode, since a client that sends them has used the extension: one
+`* ESEARCH (TAG "t") [UID] [MIN n] [MAX n] [ALL set] [COUNT n] [MODSEQ m]`
+in place of `* SEARCH`, the UID indicator for `UID SEARCH`. When nothing
+matches, MIN, MAX and ALL are left out and COUNT is still sent if asked
+(6.4.4). ALL is a sequence set with runs as ranges, and a range joins only
+numbers that all matched, so a UID range never spans a UID that is not in
+the mailbox (7.3.4). With a `MODSEQ` key and something found, MODSEQ comes
+last (RFC 7162 3.1.10): the mod-sequence of the MIN or the MAX message when
+only that was asked for, the higher of the two when both were, and the
+highest of every message found with ALL or COUNT (RFC 4731 3.2). IMAP4rev1's
+`* SEARCH` keeps RFC 7162's `(MODSEQ n)`.
+
+The session does not do SEARCHRES yet and does not announce it: any command
+with the result option `SAVE` or with `$` gets `BAD SEARCH RETURN (SAVE)
+and $ are not supported yet`, before anything else is looked at, logged in
+or not. It is the BAD such a command got when the decoder could not read
+it, and nothing runs. LARGER and SMALLER past 32 bits do run.
 
 SEARCH is read before the session knows who the client is, so the parser's
 work and memory are bounded: linear in the command, which the size limit
@@ -694,8 +713,13 @@ the charset). Past any of them the command gets BAD.
   by sessions asking at once, and the `DELETED` and `SIZE` counts through
   STORE, COPY, MOVE, EXPUNGE and a JMAP destroy, the same alone and in a
   listing.
-- `crates/rp-imap` tests: result options and `$` refused before and
-  after login, pipelined too, with nothing run; `LARGER` and `SMALLER`
+- `crates/rp-imap` tests: `SAVE` and `$` refused before and after login,
+  pipelined too, with nothing run; ESEARCH with the examples of RFC 9051
+  6.4.4 and RFC 4731 (verbatim, on a mailbox laid out to give their
+  answers), the UID indicator, MODSEQ for each mix of result options,
+  nothing found, IMAP4rev1's SEARCH unchanged before ENABLE and with the
+  switch off, and, on seeded random mailboxes and queries, ALL expanding to
+  exactly what IMAP4rev1's SEARCH lists, with MIN, MAX and COUNT agreeing; `LARGER` and `SMALLER`
   past 32 bits; CONDSTORE, conditional STORE, the UID in every
   unsolicited `FETCH` (from `IDLE` and from commands) and, under CONDSTORE,
   in the answers of `STORE` and of a `FETCH` that sets `\Seen`, what

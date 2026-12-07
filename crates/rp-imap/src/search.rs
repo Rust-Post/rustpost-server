@@ -12,10 +12,16 @@
 //! on decoded text: RFC 2047 words in headers, transfer encodings and
 //! charsets in bodies. BODY and TEXT look at `text/*` parts only, and at no
 //! more than [`MAX_BODY_SCAN`] bytes of them per message.
+//!
+//! The answer is `* SEARCH` (RFC 3501 7.2.5) for an IMAP4rev1 client that
+//! gave no result options, and otherwise one ESEARCH response (RFC 9051
+//! 7.3.4, from RFC 4731): a client that sends `RETURN` has used ESEARCH,
+//! and IMAP4rev2 has only ESEARCH, so after `ENABLE IMAP4rev2` a SEARCH
+//! without `RETURN` answers as `RETURN (ALL)` would.
 
 use crate::Session;
-use rp_core::flags;
-use rp_imap_wire::{Command, SearchKey, SeqSet};
+use rp_core::{Seq, flags};
+use rp_imap_wire::{Command, SearchKey, SearchReturn, SeqSet, encode};
 use rp_mail::{MessageMeta, MessageRow};
 use std::cell::OnceCell;
 use std::cmp::Ordering;
@@ -263,16 +269,17 @@ fn uses_saved(key: &SearchKey) -> bool {
 }
 
 /// The reply text for what [`not_yet`] refuses.
-pub(crate) const NOT_YET: &str = "SEARCH RETURN and $ are not supported yet";
+pub(crate) const NOT_YET: &str = "SEARCH RETURN (SAVE) and $ are not supported yet";
 
-/// What the decoder reads but this server does not do yet: SEARCH's result
-/// options (`RETURN`, ESEARCH, RFC 4731) and the saved result `$`
-/// (SEARCHRES, RFC 5182), neither of them announced. Such a command gets
-/// BAD in every state, before anything else is looked at, as when the
-/// decoder could not read it: nothing runs.
+/// What the decoder reads but this server does not do yet: the result
+/// option `SAVE` and the saved result `$` (SEARCHRES, RFC 5182), not
+/// announced. Such a command gets BAD in every state, before anything else
+/// is looked at, as when the decoder could not read it: nothing runs.
 pub(crate) fn not_yet(command: &Command) -> Option<&'static str> {
     let refused = match command {
-        Command::Search { ret, keys, .. } => ret.is_some() || keys.iter().any(uses_saved),
+        Command::Search { ret, keys, .. } => {
+            ret.is_some_and(|ret| ret.save) || keys.iter().any(uses_saved)
+        }
         Command::Fetch { set, .. }
         | Command::Store { set, .. }
         | Command::Copy { set, .. }
@@ -283,9 +290,89 @@ pub(crate) fn not_yet(command: &Command) -> Option<&'static str> {
     refused.then_some(NOT_YET)
 }
 
+/// The ESEARCH response (RFC 9051 7.3.4, RFC 4731 3.1) to the SEARCH
+/// tagged `tag`: `found` holds the number of each message found (its UID
+/// with `uid`, its sequence number otherwise) and its mod-sequence, in
+/// ascending order. `modseq` says the query had a MODSEQ key.
+///
+/// MIN, MAX and ALL are left out when nothing was found, COUNT never is
+/// (6.4.4). ALL is a sequence set whose ranges join only consecutive
+/// numbers that were all found, so each one is complete (7.3.4). With a
+/// MODSEQ key and something found, MODSEQ follows (RFC 7162 3.1.10): the
+/// highest mod-sequence of the messages returned, which RFC 4731 3.2
+/// reads as the MIN or MAX message's alone when that is all that was
+/// asked for, the higher of the two when both are, and of every message
+/// found otherwise.
+pub(crate) fn esearch(
+    tag: &str,
+    uid: bool,
+    ret: SearchReturn,
+    found: &[(u32, Seq)],
+    modseq: bool,
+) -> Vec<u8> {
+    let mut out = b"* ESEARCH (TAG ".to_vec();
+    encode::string(&mut out, tag);
+    out.push(b')');
+    if uid {
+        out.extend_from_slice(b" UID");
+    }
+    let (Some(first), Some(last)) = (found.first(), found.last()) else {
+        if ret.count {
+            out.extend_from_slice(b" COUNT 0");
+        }
+        out.extend_from_slice(b"\r\n");
+        return out;
+    };
+    let mut text = String::new();
+    if ret.min {
+        text.push_str(&format!(" MIN {}", first.0));
+    }
+    if ret.max {
+        text.push_str(&format!(" MAX {}", last.0));
+    }
+    if ret.all {
+        let numbers: Vec<u32> = found.iter().map(|&(number, _)| number).collect();
+        text.push_str(&format!(" ALL {}", crate::condstore::uid_ranges(&numbers)));
+    }
+    if ret.count {
+        text.push_str(&format!(" COUNT {}", found.len()));
+    }
+    if modseq {
+        let highest = if ret.all || ret.count {
+            found.iter().map(|&(_, modseq)| modseq).max()
+        } else {
+            let ends = [ret.min.then_some(first.1), ret.max.then_some(last.1)];
+            ends.into_iter().flatten().max()
+        };
+        if let Some(highest) = highest {
+            let highest = crate::condstore::modseq(highest);
+            text.push_str(&format!(" MODSEQ {highest}"));
+        }
+    }
+    out.extend_from_slice(text.as_bytes());
+    out.extend_from_slice(b"\r\n");
+    out
+}
+
 /// US-ASCII is a subset of UTF-8, and search strings arrive as UTF-8.
 fn charset_supported(charset: &str) -> bool {
     CHARSETS.iter().any(|c| c.eq_ignore_ascii_case(charset))
+}
+
+/// IMAP4rev1's SEARCH response (RFC 3501 7.2.5) for what [`esearch`]
+/// takes: the numbers, and after them, with a MODSEQ key, the highest
+/// mod-sequence of the messages found, if any were (RFC 7162 3.1.5).
+fn search_response(found: &[(u32, Seq)], modseq: bool) -> String {
+    let mut line = String::from("* SEARCH");
+    for (number, _) in found {
+        line.push_str(&format!(" {number}"));
+    }
+    let highest = found.iter().map(|&(_, modseq)| modseq).max();
+    if modseq && let Some(highest) = highest {
+        line.push_str(&format!(" (MODSEQ {})", crate::condstore::modseq(highest)));
+    }
+    line.push_str("\r\n");
+    line
 }
 
 impl Session {
@@ -295,6 +382,7 @@ impl Session {
         charset: Option<String>,
         keys: Vec<SearchKey>,
         uid: bool,
+        ret: Option<SearchReturn>,
     ) -> anyhow::Result<()> {
         if charset.as_deref().is_some_and(|c| !charset_supported(c)) {
             let list = CHARSETS.join(" ");
@@ -328,8 +416,7 @@ impl Session {
         needs.add(&all_keys);
         let largest_seq = selected.rows.len() as u32;
         let largest_uid = selected.largest_uid();
-        let mut line = String::from("* SEARCH");
-        let mut highest: Option<rp_core::Seq> = None;
+        let mut found: Vec<(u32, Seq)> = Vec::new();
         for (i, row) in selected.rows.iter().enumerate() {
             let seq = i as u32 + 1;
             let ctx = Context {
@@ -339,37 +426,43 @@ impl Session {
                 largest_uid,
             };
             let mut data = Data::default();
-            let mut found = matches(&all_keys, row, &ctx, &data);
+            let mut matched = matches(&all_keys, row, &ctx, &data);
             // A message removed meanwhile matches nothing.
-            if found.is_none() && needs.meta {
+            if matched.is_none() && needs.meta {
                 match self.mail.meta(account.id, row).await {
                     Ok(meta) => data.meta = Some(meta),
                     Err(error) if error.is_gone() => continue,
                     Err(error) => return Err(error.into()),
                 }
-                found = matches(&all_keys, row, &ctx, &data);
+                matched = matches(&all_keys, row, &ctx, &data);
             }
-            if found.is_none() && needs.raw {
+            if matched.is_none() && needs.raw {
                 match self.mail.raw(account.org_id, row).await {
                     Ok(raw) => data.raw = Some(raw),
                     Err(error) if error.is_gone() => continue,
                     Err(error) => return Err(error.into()),
                 }
-                found = matches(&all_keys, row, &ctx, &data);
+                matched = matches(&all_keys, row, &ctx, &data);
             }
-            if found == Some(true) {
-                let value = if uid { row.uid } else { seq };
-                line.push_str(&format!(" {value}"));
-                highest = highest.max(Some(row.modseq));
+            if matched == Some(true) {
+                found.push((if uid { row.uid } else { seq }, row.modseq));
             }
         }
-        // RFC 7162 3.1.5: with MODSEQ in the query, the highest
-        // mod-sequence of the messages found, if any were.
-        if modseq && let Some(highest) = highest {
-            line.push_str(&format!(" (MODSEQ {})", crate::condstore::modseq(highest)));
-        }
-        line.push_str("\r\n");
-        self.send(line.as_bytes()).await?;
+        // IMAP4rev2 has no SEARCH response (RFC 9051 Appendix E 4): its
+        // SEARCH without result options is `RETURN (ALL)`.
+        let ret = match ret {
+            Some(ret) => ret,
+            None if self.rev2 => SearchReturn {
+                all: true,
+                ..SearchReturn::default()
+            },
+            None => {
+                self.send(search_response(&found, modseq).as_bytes())
+                    .await?;
+                return self.ok(&tag, "SEARCH").await;
+            }
+        };
+        self.send(&esearch(&tag, uid, ret, &found, modseq)).await?;
         self.ok(&tag, "SEARCH").await
     }
 }
@@ -456,6 +549,106 @@ mod tests {
         // HEADER needs the message, not the metadata.
         let header = SearchKey::Header("X".into(), String::new());
         assert_eq!(matches(&header, &unseen, &CTX, &meta), None);
+    }
+
+    fn esearch_text(ret: SearchReturn, found: &[(u32, Seq)], modseq: bool) -> String {
+        String::from_utf8(esearch("a1", false, ret, found, modseq)).unwrap()
+    }
+
+    #[test]
+    fn esearch_leaves_out_what_nothing_found_cannot_give() {
+        let every = SearchReturn {
+            min: true,
+            max: true,
+            all: true,
+            count: true,
+            save: false,
+        };
+        assert_eq!(
+            esearch_text(every, &[], true),
+            "* ESEARCH (TAG \"a1\") COUNT 0\r\n"
+        );
+        assert_eq!(
+            esearch_text(SearchReturn::default(), &[], false),
+            "* ESEARCH (TAG \"a1\")\r\n"
+        );
+        assert_eq!(
+            String::from_utf8(esearch("x", true, every, &[], false)).unwrap(),
+            "* ESEARCH (TAG \"x\") UID COUNT 0\r\n"
+        );
+        let found = [(2, 5), (3, 9), (4, 7), (10, 1)];
+        assert_eq!(
+            esearch_text(every, &found, true),
+            "* ESEARCH (TAG \"a1\") MIN 2 MAX 10 ALL 2:4,10 COUNT 4 MODSEQ 9\r\n"
+        );
+        let min = SearchReturn {
+            min: true,
+            ..SearchReturn::default()
+        };
+        let max = SearchReturn {
+            max: true,
+            ..SearchReturn::default()
+        };
+        let both = SearchReturn { max: true, ..min };
+        assert!(esearch_text(min, &found, true).ends_with(" MIN 2 MODSEQ 5\r\n"));
+        assert!(esearch_text(max, &found, true).ends_with(" MAX 10 MODSEQ 1\r\n"));
+        assert!(esearch_text(both, &found, true).ends_with(" MIN 2 MAX 10 MODSEQ 5\r\n"));
+        assert!(esearch_text(both, &found, false).ends_with(" MIN 2 MAX 10\r\n"));
+        // A mod-sequence is never 0 (RFC 7162 3.1.1).
+        assert!(esearch_text(min, &[(1, 0)], true).ends_with(" MODSEQ 1\r\n"));
+    }
+
+    /// For random ascending numbers, up to the largest UID, ALL expands
+    /// back to them, and its ranges join only consecutive numbers.
+    #[test]
+    fn esearch_all_expands_to_what_was_found() {
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut roll = |below: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % below
+        };
+        let all = SearchReturn {
+            all: true,
+            ..SearchReturn::default()
+        };
+        for _ in 0..2000 {
+            // Now and then near the largest UID, where a range ends.
+            let mut number = match roll(4) {
+                0 => u32::MAX - roll(100) as u32,
+                _ => 1 + roll(50) as u32,
+            };
+            let mut found = Vec::new();
+            for _ in 0..roll(40) {
+                found.push((number, 1));
+                let step = 1 + roll(3) as u32;
+                let Some(next) = number.checked_add(step) else {
+                    break;
+                };
+                number = next;
+            }
+            let text = esearch_text(all, &found, false);
+            let numbers: Vec<u32> = found.iter().map(|&(n, _)| n).collect();
+            let Some(set) = text.strip_prefix("* ESEARCH (TAG \"a1\") ALL ") else {
+                assert!(numbers.is_empty(), "{text}");
+                continue;
+            };
+            let mut expanded = Vec::new();
+            for range in set.trim_end().split(',') {
+                let (a, b) = range.split_once(':').unwrap_or((range, range));
+                let (a, b): (u32, u32) = (a.parse().unwrap(), b.parse().unwrap());
+                assert!(a <= b, "{text}");
+                expanded.extend(a..=b);
+            }
+            assert_eq!(expanded, numbers, "{text}");
+            // No two ranges could have been one.
+            assert_eq!(
+                set.split(',').count(),
+                1 + numbers.windows(2).filter(|w| w[1] != w[0] + 1).count(),
+                "{text}"
+            );
+        }
     }
 
     #[test]
