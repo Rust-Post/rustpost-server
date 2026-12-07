@@ -1724,10 +1724,13 @@ async fn every_way_to_misuse_a_code_fails_and_spends_it() {
     ];
     for misuse in misuses {
         let code = env.approve(&cookie, &asked, &["mail:read"]).await;
+        assert_eq!(env.grants(&cookie).await.len(), 1, "{misuse:?}");
         let reply = send(fields(&code, misuse)).await;
         assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{misuse:?}");
         assert_eq!(reply.error(), "invalid_grant", "{misuse:?}");
         assert!(reply.json().get("access_token").is_none());
+        // The misuse itself ended the grant, not the retry below.
+        assert!(env.grants(&cookie).await.is_empty(), "{misuse:?}");
         let late = send(fields(&code, &[])).await;
         assert_eq!(late.error(), "invalid_grant", "{misuse:?}");
         assert!(env.grants(&cookie).await.is_empty(), "{misuse:?}");
@@ -1735,8 +1738,10 @@ async fn every_way_to_misuse_a_code_fails_and_spends_it() {
 
     // Expired: 60 seconds.
     let code = env.approve(&cookie, &asked, &["mail:read"]).await;
+    assert_eq!(env.grants(&cookie).await.len(), 1);
     env.advance(60);
     assert_eq!(send(fields(&code, &[])).await.error(), "invalid_grant");
+    assert!(env.grants(&cookie).await.is_empty());
     let code = env.approve(&cookie, &asked, &["mail:read"]).await;
     env.advance(59);
     let tokens = pair(&send(fields(&code, &[("resource", RESOURCE)])).await);
@@ -2116,24 +2121,56 @@ async fn a_token_is_for_one_resource_and_one_kind_of_use() {
     let query = query_of(reply.json()["redirect"].as_str().unwrap(), REDIRECT);
     assert_eq!(query["error"], "invalid_target");
     assert_eq!(query["iss"], "https://other.example.org");
-    // Its own grant works there and not here; a code of there is not
-    // redeemed here.
+    // Its own grant works there and not here. A code of there is not
+    // redeemed here, whether the request leaves resource out or names the
+    // code's own resource: the audience is this server's, never the one a
+    // request names. A fresh code for each, so that neither is refused
+    // only because the other spent it.
+    let theirs_resource = "https://other.example.org/mcp";
     let mut asked = asked;
-    asked["resource"] = json!("https://other.example.org/mcp");
-    let reply = other.decide(&cookie, &asked, &["mail:read"]).await;
-    let code = query_of(reply.json()["redirect"].as_str().unwrap(), REDIRECT)["code"].clone();
-    assert_eq!(
-        env.redeem(&client, &code, &verifier).await.error(),
-        "invalid_grant"
-    );
+    asked["resource"] = json!(theirs_resource);
+    for resource in [None, Some(theirs_resource)] {
+        let reply = other.decide(&cookie, &asked, &["mail:read"]).await;
+        let code = query_of(reply.json()["redirect"].as_str().unwrap(), REDIRECT)["code"].clone();
+        let mut fields = vec![
+            ("grant_type", "authorization_code"),
+            ("client_id", client.as_str()),
+            ("code", code.as_str()),
+            ("code_verifier", verifier.as_str()),
+            ("redirect_uri", REDIRECT),
+        ];
+        fields.extend(resource.map(|resource| ("resource", resource)));
+        let reply = env.form("/oauth/token", &fields, None).await;
+        assert_eq!(
+            (reply.status, reply.error()),
+            (StatusCode::BAD_REQUEST, "invalid_grant".into()),
+            "{resource:?}"
+        );
+    }
     let reply = other.decide(&cookie, &asked, &["mail:read"]).await;
     let code = query_of(reply.json()["redirect"].as_str().unwrap(), REDIRECT)["code"].clone();
     let theirs = pair(&other.redeem(&client, &code, &verifier).await);
     assert!(other.works(&theirs.access).await);
     assert!(!env.works(&theirs.access).await);
+    // Their refresh token is refused here too, named resource or not.
     assert_eq!(
         env.refresh(&client, &theirs.refresh).await.error(),
         "invalid_grant"
+    );
+    let named = [
+        ("grant_type", "refresh_token"),
+        ("client_id", client.as_str()),
+        ("refresh_token", theirs.refresh.as_str()),
+        ("resource", theirs_resource),
+    ];
+    let reply = env.form("/oauth/token", &named, None).await;
+    assert_eq!(
+        (reply.status, reply.error()),
+        (StatusCode::BAD_REQUEST, "invalid_grant".into())
+    );
+    assert!(
+        other.works(&theirs.access).await,
+        "refusals here end nothing there"
     );
     // Still alive where it belongs.
     assert!(env.works(&tokens.access).await);
@@ -2173,10 +2210,11 @@ async fn cookies_mean_nothing_to_public_endpoints_and_tokens_nothing_to_the_webm
             )
             .body(Body::from(ping))
             .unwrap();
-        assert_eq!(
-            env.call(request).await.status,
-            StatusCode::UNAUTHORIZED,
-            "{path}"
+        let reply = env.call(request).await;
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{path}");
+        assert!(
+            !reply.header("www-authenticate").contains("invalid_token"),
+            "{path}: no token was sent"
         );
     }
     // A stale or foreign cookie does not get in the way of a good token,
@@ -2191,15 +2229,16 @@ async fn cookies_mean_nothing_to_public_endpoints_and_tokens_nothing_to_the_webm
         .body(Body::from(ping))
         .unwrap();
     let reply = env.call(request).await;
-    assert!(
-        ![401, 403, 404, 405].contains(&reply.status.as_u16()),
-        "{}",
-        reply.status
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+    assert_eq!(
+        reply.json(),
+        json!({"jsonrpc": "2.0", "id": 1, "result": {}}),
+        "the ping was answered"
     );
     assert!(reply.headers.get("mcp-session-id").is_none());
     assert!(reply.headers.get("set-cookie").is_none());
     assert_eq!(reply.header("access-control-allow-origin"), "*");
-    assert_ne!(reply.header("content-type"), "text/event-stream");
+    assert_eq!(reply.header("content-type"), "application/json");
 
     // The token endpoint needs no CSRF header and reads no cookie: a
     // session is not client authentication.
@@ -2296,6 +2335,7 @@ async fn cookies_mean_nothing_to_public_endpoints_and_tokens_nothing_to_the_webm
     for (method, path) in cookie_paths {
         let reply = env.api(method, path, json!({"request": asked}), None).await;
         assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{method} {path}");
+        assert_eq!(reply.code(), "auth.required", "{method} {path}");
     }
 }
 
@@ -2952,29 +2992,34 @@ async fn concurrent_requests_with_one_code_or_one_refresh_token_have_one_winner(
     }
 }
 
-/// Client documents from memory that take `delay` to arrive.
-struct SlowDocs {
+/// Client documents from memory that arrive when the test lets them: a
+/// fetch says it started, then waits to be released.
+#[derive(Default)]
+struct GatedDocs {
     docs: Docs,
-    delay: Duration,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
 }
 
 #[async_trait::async_trait]
-impl ClientDocuments for SlowDocs {
+impl ClientDocuments for GatedDocs {
     async fn fetch(&self, url: &str) -> Result<Vec<u8>, DocumentError> {
-        tokio::time::sleep(self.delay).await;
+        self.entered.notify_one();
+        self.release.notified().await;
         self.docs.fetch(url).await
     }
 }
 
 /// A grant is made only for a session still within the configured idle
-/// timeout when the grant is written, not the default one: here the
-/// session is live when the approval comes in, and has sat idle past two
-/// seconds once the client document arrives.
+/// timeout when the grant is written, not the default one. The approval
+/// reaches the client fetch, which only an authenticated request does, so
+/// the session was live then; the fetch is released only once the session
+/// has sat idle past the timeout.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_approval_needs_the_session_live_by_the_configured_idle_timeout() {
     let url = "https://client.example/oauth/client.json";
-    let docs = Docs::default();
-    docs.pages.lock().unwrap().insert(
+    let gated = Arc::new(GatedDocs::default());
+    gated.docs.pages.lock().unwrap().insert(
         url.to_owned(),
         json!({
             "client_id": url,
@@ -2985,20 +3030,34 @@ async fn an_approval_needs_the_session_live_by_the_configured_idle_timeout() {
             "token_endpoint_auth_method": "none",
         }),
     );
-    let slow = Arc::new(SlowDocs {
-        docs,
-        delay: Duration::from_secs(4),
-    });
+    // Long enough that the few requests from login to the approval fit in
+    // it on a loaded machine; the test waits it out once.
+    let idle = Duration::from_secs(3);
+    let documents = gated.clone();
     let env = env_with(|config| {
-        config.session_idle = Duration::from_secs(2);
+        config.session_idle = idle;
         if let Some(mcp) = config.mcp.as_mut() {
-            mcp.documents = Some(slow);
+            mcp.documents = Some(documents);
         }
     })
     .await;
     let cookie = env.login("ana").await;
+    let account = env.account(&cookie).await;
     let asked = authorization(url, &verifier("slow"), "mail:read");
-    let reply = env.decide(&cookie, &asked, &["mail:read"]).await;
+    let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let gate = async {
+        let reached = tokio::time::timeout(Duration::from_secs(30), gated.entered.notified()).await;
+        entered.store(reached.is_ok(), Ordering::SeqCst);
+        tokio::time::sleep(idle + Duration::from_secs(1)).await;
+        gated.release.notify_one();
+    };
+    let decide = env.decide_as(&cookie, &account, &asked, &["mail:read"]);
+    let (reply, ()) = tokio::join!(decide, gate);
+    assert!(
+        entered.load(Ordering::SeqCst),
+        "the approval never reached the client fetch: {:?}",
+        reply.json()
+    );
     assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{:?}", reply.json());
     assert_eq!(reply.code(), "auth.required");
     assert!(env.grants(&env.login("ana").await).await.is_empty());
