@@ -94,32 +94,63 @@ async fn create_client(conn: &mut Conn, client: OauthClient) -> Result<()> {
     Ok(())
 }
 
-/// The `WHERE` keeps a document from replacing a registered client; ids
-/// of the two kinds cannot collide (one is a URL), and this holds even if
-/// that ever changes.
-async fn save_metadata_client(conn: &mut Conn, client: OauthClient) -> Result<()> {
-    let saved = sqlx::query(
+/// The `kind` checks keep a document from replacing a registered client;
+/// ids of the two kinds cannot collide (one is a URL), and this holds even
+/// if that ever changes. `fetched_at` is the stored copy's version: the
+/// update waits for a concurrent save of the same row and then finds it
+/// changed, so of fetches that began from one copy the first to finish is
+/// saved, and the others get what it saved.
+async fn save_metadata_client(
+    conn: &mut Conn,
+    client: OauthClient,
+    seen: Option<i64>,
+) -> Result<OauthClient> {
+    if let Some(seen) = seen {
+        let sql = format!(
+            "UPDATE oauth_client SET name = $2, uri = $3, redirect_uris = $4, fetched_at = $5 \
+             WHERE id = $1 AND kind = $6 AND fetched_at = $7 RETURNING {CLIENT_COLUMNS}"
+        );
+        let updated = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(&client.id)
+            .bind(&client.name)
+            .bind(&client.uri)
+            .bind(redirect_json(&client)?)
+            .bind(client.fetched_at)
+            .bind(OAUTH_CLIENT_METADATA)
+            .bind(seen)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(map_err)?;
+        if let Some(row) = updated {
+            return client_from(&row);
+        }
+    }
+    // No copy was seen, or it changed or went since: a new row, unless
+    // there is one already.
+    let sql = format!(
         "INSERT INTO oauth_client (id, kind, name, uri, redirect_uris, auth_method, \
          created_at, fetched_at) VALUES ($1, $2, $3, $4, $5, 'none', $6, $7) \
-         ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, uri = EXCLUDED.uri, \
-         redirect_uris = EXCLUDED.redirect_uris, fetched_at = EXCLUDED.fetched_at \
-         WHERE oauth_client.kind = $2",
-    )
-    .bind(&client.id)
-    .bind(OAUTH_CLIENT_METADATA)
-    .bind(&client.name)
-    .bind(&client.uri)
-    .bind(redirect_json(&client)?)
-    .bind(client.created_at)
-    .bind(client.fetched_at)
-    .execute(&mut *conn)
-    .await
-    .map_err(map_err)?
-    .rows_affected();
-    if saved == 0 {
-        return Err(StoreError::Conflict("oauth client id"));
+         ON CONFLICT (id) DO NOTHING RETURNING {CLIENT_COLUMNS}"
+    );
+    let inserted = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(&client.id)
+        .bind(OAUTH_CLIENT_METADATA)
+        .bind(&client.name)
+        .bind(&client.uri)
+        .bind(redirect_json(&client)?)
+        .bind(client.created_at)
+        .bind(client.fetched_at)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(map_err)?;
+    if let Some(row) = inserted {
+        return client_from(&row);
     }
-    Ok(())
+    // Another fetch saved first: what it saved is the client.
+    match self::client(conn, &client.id).await? {
+        Some(stored) if stored.kind == OAUTH_CLIENT_METADATA => Ok(stored),
+        _ => Err(StoreError::Conflict("oauth client id")),
+    }
 }
 
 async fn client(conn: &mut Conn, id: &str) -> Result<Option<OauthClient>> {
@@ -497,8 +528,12 @@ impl OauthStore for PostgresStore {
         write!(self, |c| create_client(c, client))
     }
 
-    async fn save_oauth_metadata_client(&self, client: OauthClient) -> Result<()> {
-        write!(self, |c| save_metadata_client(c, client))
+    async fn save_oauth_metadata_client(
+        &self,
+        client: OauthClient,
+        seen: Option<i64>,
+    ) -> Result<OauthClient> {
+        write!(self, |c| save_metadata_client(c, client, seen))
     }
 
     async fn oauth_client(&self, id: &str) -> Result<Option<OauthClient>> {

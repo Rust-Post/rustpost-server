@@ -181,6 +181,11 @@ fetches it when an authorization request names it:
 - The result is stored as a client row and reused for one hour. A refresh
   that changes `redirect_uris` takes effect at once. Grants keep pointing at
   the same client id.
+- A fetch is saved only over the stored copy it began with (compared by
+  `fetched_at`, in the saving transaction). If another fetch saved since,
+  the request uses that copy and this document is dropped, so a slow fetch
+  that ends last cannot put back a redirect URI a later fetch saw
+  withdrawn.
 - A fetch that fails is never stored as a client, and a copy older than an
   hour is not used when the host fails to answer: it may have withdrawn the
   client. The failure itself is remembered per URL for 60 seconds, in the

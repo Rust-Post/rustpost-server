@@ -152,9 +152,18 @@ pub trait OauthStore: Send + Sync + 'static {
     /// Stores a registered client. `Conflict` if the id is taken.
     async fn create_oauth_client(&self, client: OauthClient) -> Result<()>;
     /// Stores a metadata-document client, or replaces the name, URI,
-    /// redirect URIs and fetch time of the one with this id. A registered
-    /// client is never replaced: `Conflict`.
-    async fn save_oauth_metadata_client(&self, client: OauthClient) -> Result<()>;
+    /// redirect URIs and fetch time of the one with this id, and returns
+    /// the client as stored. Only if the stored copy is still the one the
+    /// fetch began with: `seen` is that copy's `fetched_at`, `None` if
+    /// there was none. Otherwise another fetch saved first, and its client
+    /// is returned unchanged: a fetch that was overtaken never puts back
+    /// redirect URIs a later one removed. A registered client is never
+    /// replaced: `Conflict`.
+    async fn save_oauth_metadata_client(
+        &self,
+        client: OauthClient,
+        seen: Option<i64>,
+    ) -> Result<OauthClient>;
     async fn oauth_client(&self, id: &str) -> Result<Option<OauthClient>>;
 
     /// Creates the grant and its code, and records the client's use.
@@ -363,31 +372,59 @@ pub(crate) mod conformance {
             fetched_at: Some(5_000),
             last_used_at: None,
         };
-        oauth
-            .save_oauth_metadata_client(document.clone())
+        let saved = oauth
+            .save_oauth_metadata_client(document.clone(), None)
             .await
             .unwrap();
+        assert_eq!(saved, document);
         assert_eq!(
             oauth.oauth_client(&url).await.unwrap(),
             Some(document.clone())
         );
 
         // A refresh replaces what the document says and keeps the rest.
+        let first = document.clone();
         document.name = "Second".into();
         document.uri = Some("https://second.example".into());
         document.redirect_uris = vec!["https://second.example/cb".into()];
         document.fetched_at = Some(9_000);
         let mut refreshed = document.clone();
         refreshed.created_at = 9_000;
-        oauth.save_oauth_metadata_client(refreshed).await.unwrap();
-        assert_eq!(oauth.oauth_client(&url).await.unwrap(), Some(document));
+        let saved = oauth
+            .save_oauth_metadata_client(refreshed, Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(saved, document);
+        assert_eq!(
+            oauth.oauth_client(&url).await.unwrap(),
+            Some(document.clone())
+        );
+
+        // A fetch that began before that refresh, or before the first
+        // save, ends last: it changes nothing and gets the stored client.
+        for seen in [Some(5_000), None] {
+            let mut overtaken = first.clone();
+            overtaken.name = "Overtaken".into();
+            overtaken.fetched_at = Some(8_000);
+            let saved = oauth
+                .save_oauth_metadata_client(overtaken, seen)
+                .await
+                .unwrap();
+            assert_eq!(saved, document, "{seen:?}");
+            assert_eq!(
+                oauth.oauth_client(&url).await.unwrap(),
+                Some(document.clone())
+            );
+        }
 
         // A document can never take over a registered client.
         let mut hijack = registered(&client.id);
         hijack.kind = OAUTH_CLIENT_METADATA.into();
         hijack.redirect_uris = vec!["https://evil.example/cb".into()];
-        let refused = oauth.save_oauth_metadata_client(hijack).await;
-        assert!(matches!(refused, Err(StoreError::Conflict(_))));
+        for seen in [None, Some(1_000)] {
+            let refused = oauth.save_oauth_metadata_client(hijack.clone(), seen).await;
+            assert!(matches!(refused, Err(StoreError::Conflict(_))));
+        }
         assert_eq!(oauth.oauth_client(&client.id).await.unwrap(), Some(client));
     }
 

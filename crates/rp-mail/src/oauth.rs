@@ -933,19 +933,19 @@ impl Mail {
                 return Err(AuthorizeError::ClientUnreachable);
             }
         };
-        let mut client = document_client(server, id, &body, now).map_err(|error| {
+        let client = document_client(server, id, &body, now).map_err(|error| {
             tracing::info!(client_id = %id, error, "oauth: client document refused");
             AuthorizeError::InvalidClient
         })?;
-        self.store
+        // Saved only over the copy this fetch began with; if another fetch
+        // saved since, its copy is used instead. So a slow fetch never puts
+        // back a redirect URI that a later one saw withdrawn.
+        let seen = stored.and_then(|stored| stored.fetched_at);
+        Ok(self
+            .store
             .oauth()
-            .save_oauth_metadata_client(client.clone())
-            .await?;
-        if let Some(stored) = stored {
-            client.created_at = stored.created_at;
-            client.last_used_at = stored.last_used_at;
-        }
-        Ok(client)
+            .save_oauth_metadata_client(client, seen)
+            .await?)
     }
 
     /// Validates an authorization request (docs/mcp.md 4.3). An error means
