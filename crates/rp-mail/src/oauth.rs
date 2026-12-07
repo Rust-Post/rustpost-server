@@ -540,18 +540,18 @@ fn encode_component(value: &str, out: &mut String) {
     }
 }
 
-/// `uri` with the pairs added to its query. A `&` ends a query only if
-/// there is one: in `https://app.example/cb&` it is part of the path, so
-/// the query still needs its `?`.
+/// `uri` with the pairs added to its query, as parameters of their own.
+/// The query is what follows the first `?`: a later one is part of a value
+/// (`?next=?`), and ends nothing. A pair needs no separator only after a
+/// query that is empty or ends in `&`; a `&` before any `?` is part of the
+/// path (`https://app.example/cb&`), so the query still needs its `?`.
 fn with_query(uri: &str, pairs: &[(&str, &str)]) -> String {
     let mut out = uri.to_owned();
     for (name, value) in pairs {
-        let separator = if !out.contains('?') {
-            "?"
-        } else if out.ends_with(['?', '&']) {
-            ""
-        } else {
-            "&"
+        let separator = match out.split_once('?') {
+            None => "?",
+            Some((_, query)) if query.is_empty() || query.ends_with('&') => "",
+            Some(_) => "&",
         };
         out.push_str(separator);
         out.push_str(name);

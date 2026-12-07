@@ -311,6 +311,35 @@ fn redirects_keep_the_uri_and_encode_what_they_add() {
         with_query("com.example.app:/cb", &[("code", "c")]),
         "com.example.app:/cb?code=c"
     );
+    // The query begins at the first `?`: one inside a value ends nothing,
+    // so what is added is a parameter of its own, not part of that value.
+    assert!(valid_redirect_uri("https://a.example/cb?next=?"));
+    assert_eq!(
+        with_query(
+            "https://a.example/cb?next=?",
+            &[("code", "c"), ("iss", "i")]
+        ),
+        "https://a.example/cb?next=?&code=c&iss=i"
+    );
+    assert_eq!(
+        with_query("https://a.example/cb?a=b&next=/x?", &[("code", "c")]),
+        "https://a.example/cb?a=b&next=/x?&code=c"
+    );
+    assert_eq!(
+        with_query("https://a.example/cb??", &[("code", "c")]),
+        "https://a.example/cb??&code=c"
+    );
+    assert_eq!(
+        error_redirect(
+            &server,
+            "https://a.example/cb?next=?",
+            None,
+            "access_denied",
+            "x"
+        ),
+        "https://a.example/cb?next=?&error=access_denied&error_description=x\
+         &iss=https%3A%2F%2Fmail.example.org"
+    );
     assert_eq!(
         error_redirect(
             &server,
