@@ -302,15 +302,17 @@ The grant is made only while the web session that approved is live (not
 past its absolute expiry or its idle timeout, either of which may pass
 while a client document is fetched or while the transaction waits for a
 lock) and its account is enabled, checked in that same transaction at a
-time read once it holds its locks (4.7): a session ended by a password change or by
-disabling the account cannot leave a grant behind. The transaction holds
-the session row shared, so a logout that overlaps it waits for the grant
-to commit, or commits first and leaves no session to grant with. A
-password login opens its session only while the password it verified is
-still the account's, checked under the account lock a password change
-holds in the transaction that inserts the session: a login that checked
-the old password just before a reset gets 401 `auth.invalid_credentials`
-instead of a session the reset never ended.
+time read once it holds its locks (4.7): a session ended by a password
+change or by disabling the account cannot leave a grant behind. The
+transaction holds the session row shared, so a logout that overlaps it
+waits for the grant to commit, or commits first and leaves no session to
+grant with. A password login opens its session only while the password it
+verified is still the account's, checked under the account lock a
+password change holds in the transaction that inserts the session: a
+login that checked the old password just before a reset gets 401
+`auth.invalid_credentials` instead of a session the reset never ended.
+Only that change replaces a password; the store's other way of setting
+one sets an account's first password and refuses to replace it.
 
 The grant is also made only for the copy of the client the request was
 validated against, compared by the row's `version` (4.2) in that same

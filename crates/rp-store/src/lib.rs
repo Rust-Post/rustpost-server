@@ -671,6 +671,11 @@ pub trait Store: Send + Sync + 'static {
     async fn account_by_login(&self, login: &str) -> Result<Option<Account>>;
     async fn account_by_address(&self, address: &str) -> Result<Option<Account>>;
 
+    /// Sets an account's first credential of `kind`, as a new account
+    /// gets its password. `Conflict` if it already has one: a replacement
+    /// must end the sessions the old one opened, in the transaction that
+    /// holds the account lock a login waits for before it opens a session,
+    /// and only [`Store::update_account`] (`password_hash`) does that.
     async fn set_credential(&self, account: AccountId, kind: &str, secret: &str) -> Result<()>;
     async fn credential(&self, account: AccountId, kind: &str) -> Result<Option<String>>;
     /// Stores a web login session under the hash of its token, never the

@@ -90,7 +90,7 @@ where
     expunge_respects_uid_filter(make().await).await;
     shared_blob_keeps_refs_until_last_email(make().await).await;
     change_log_is_gapless_for_consumers(make().await).await;
-    credentials_upsert(make().await).await;
+    credentials_are_set_once(make().await).await;
     web_session_expires_absolutely(make().await).await;
     web_session_idle_timeout(make().await).await;
     web_session_touch_extends_idle(make().await).await;
@@ -414,7 +414,9 @@ async fn change_log_is_gapless_for_consumers(store: Arc<dyn Store>) {
     assert_eq!(limited.len(), 1);
 }
 
-async fn credentials_upsert(store: Arc<dyn Store>) {
+/// `set_credential` sets a first credential only: replacing one is
+/// `update_account`'s, which ends the sessions the old one opened.
+async fn credentials_are_set_once(store: Arc<dyn Store>) {
     let (account, _) = fixture(&*store).await;
     assert!(
         store
@@ -427,17 +429,29 @@ async fn credentials_upsert(store: Arc<dyn Store>) {
         .set_credential(account.id, "password", "one")
         .await
         .unwrap();
+    let again = store.set_credential(account.id, "password", "two").await;
+    assert!(matches!(again, Err(StoreError::Conflict(_))), "{again:?}");
+    let stored = |store: Arc<dyn Store>| async move {
+        store.credential(account.id, "password").await.unwrap()
+    };
+    assert_eq!(stored(store.clone()).await.as_deref(), Some("one"));
+    let session = token_hash();
     store
-        .set_credential(account.id, "password", "two")
+        .create_web_session(&session, account.id, 1_000, 1_000 + DAY)
         .await
         .unwrap();
-    assert_eq!(
+    let change = AccountUpdate {
+        password_hash: Some("two".into()),
+        ..AccountUpdate::default()
+    };
+    store.update_account(account.id, change).await.unwrap();
+    assert_eq!(stored(store.clone()).await.as_deref(), Some("two"));
+    assert!(
         store
-            .credential(account.id, "password")
+            .web_session(&session, 1_001, 0)
             .await
             .unwrap()
-            .as_deref(),
-        Some("two")
+            .is_none()
     );
 }
 

@@ -482,7 +482,7 @@ fn quota_value(quota: Option<u64>) -> Option<i64> {
 
 pub async fn create_account_with(conn: &mut Conn, new: rp_store::NewAccount) -> Result<Account> {
     let account = create_account(conn, new.org, new.address, new.display_name).await?;
-    set_credential(conn, account.id, "password".into(), new.password_hash).await?;
+    insert_credential(conn, account.id, "password".into(), new.password_hash).await?;
     if new.quota_bytes.is_some() {
         sqlx::query("UPDATE account SET quota_bytes = $1 WHERE id = $2")
             .bind(quota_value(new.quota_bytes))
@@ -744,7 +744,7 @@ pub async fn update_account(
             .map_err(map_err)?;
     }
     if let Some(hash) = &update.password_hash {
-        set_credential(conn, account, "password".into(), hash.clone()).await?;
+        replace_credential(conn, account, "password".into(), hash.clone()).await?;
     }
     if let Some(grants) = &update.grants {
         sqlx::query("DELETE FROM role_grant WHERE account_id = $1")
@@ -1215,7 +1215,30 @@ pub async fn account_by_address(conn: &mut Conn, address: &str) -> Result<Option
     .transpose()
 }
 
-pub async fn set_credential(
+/// An account's first credential of a kind: `Conflict` if it has one.
+/// Replacing one must end the sessions opened with the old one, under the
+/// account lock that a login opening a session waits for, which only
+/// `update_account` does ([`replace_credential`]).
+pub async fn insert_credential(
+    conn: &mut Conn,
+    account: AccountId,
+    kind: String,
+    secret: String,
+) -> Result<()> {
+    sqlx::query("INSERT INTO credential (account_id, kind, secret) VALUES ($1, $2, $3)")
+        .bind(account.to_string())
+        .bind(kind)
+        .bind(secret)
+        .execute(&mut *conn)
+        .await
+        .map_err(map_err)?;
+    Ok(())
+}
+
+/// Sets a credential whether or not the account had one. Only for a
+/// caller that holds the account's row lock and ends its sessions in the
+/// same transaction.
+async fn replace_credential(
     conn: &mut Conn,
     account: AccountId,
     kind: String,

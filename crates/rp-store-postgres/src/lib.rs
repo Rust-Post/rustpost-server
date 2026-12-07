@@ -233,7 +233,7 @@ impl Store for PostgresStore {
 
     async fn set_credential(&self, account: AccountId, kind: &str, secret: &str) -> Result<()> {
         let (kind, secret) = (kind.to_owned(), secret.to_owned());
-        write!(self, |c| ops::set_credential(c, account, kind, secret))
+        write!(self, |c| ops::insert_credential(c, account, kind, secret))
     }
 
     async fn credential(&self, account: AccountId, kind: &str) -> Result<Option<String>> {
