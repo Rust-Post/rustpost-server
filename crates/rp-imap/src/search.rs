@@ -249,6 +249,17 @@ fn uses_modseq(key: &SearchKey) -> bool {
     }
 }
 
+/// Whether `$` appears anywhere in the query.
+fn uses_saved(key: &SearchKey) -> bool {
+    match key {
+        SearchKey::Saved => true,
+        SearchKey::And(keys) => keys.iter().any(uses_saved),
+        SearchKey::Or(a, b) => uses_saved(a) || uses_saved(b),
+        SearchKey::Not(inner) => uses_saved(inner),
+        _ => false,
+    }
+}
+
 fn unsupported(key: &SearchKey) -> bool {
     match key {
         SearchKey::Unsupported => true,
@@ -379,6 +390,8 @@ impl Session {
         }
         let all_keys = SearchKey::And(keys);
         let modseq = uses_modseq(&all_keys);
+        // Looked up per message only when a key asks.
+        let reads_saved = uses_saved(&all_keys);
         if modseq {
             self.enable_condstore().await?;
         }
@@ -390,13 +403,13 @@ impl Session {
         let largest_seq = selected.rows.len() as u32;
         let largest_uid = selected.largest_uid();
         let mut found: Vec<(u32, Seq)> = Vec::new();
-        // The UIDs of what `found` holds, for SAVE.
+        // The UIDs of what `found` holds, kept only for SAVE.
         let mut found_uids: Vec<u32> = Vec::new();
         for (i, row) in selected.rows.iter().enumerate() {
             let seq = i as u32 + 1;
             let ctx = Context {
                 recent: selected.recent.contains(&row.uid),
-                saved: selected.saved.binary_search(&row.uid).is_ok(),
+                saved: reads_saved && selected.saved.binary_search(&row.uid).is_ok(),
                 seq,
                 largest_seq,
                 largest_uid,
@@ -422,7 +435,9 @@ impl Session {
             }
             if matched == Some(true) {
                 found.push((if uid { row.uid } else { seq }, row.modseq));
-                found_uids.push(row.uid);
+                if save {
+                    found_uids.push(row.uid);
+                }
             }
         }
         if let Some(ret) = ret.filter(|ret| ret.save)
@@ -456,7 +471,8 @@ impl Session {
     /// to change.
     fn forget_saved(&mut self, save: bool) {
         if save && let Some(selected) = self.selected.as_mut() {
-            selected.saved.clear();
+            // Its memory too, not just its contents.
+            selected.saved = Vec::new();
         }
     }
 }
