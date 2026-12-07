@@ -450,8 +450,12 @@ session cookie is ignored: only a bearer token authenticates.
 
 The method is checked first, then the token, the rate, the body size and
 the headers, so only an authenticated caller is told about its body or
-counted against a grant. The three MCP headers reach `rp-mcp` exactly as
-received; `Reply.status` goes out unchanged, except that a reply with
+counted against a grant. Once the body is in, the token is looked up again
+and the `Caller` is built from that answer: a grant that ended while the
+body was arriving (the user disconnected the app, an account change ended
+it) gets the same 401 with `error="invalid_token"`, and nothing is
+dispatched. The second lookup is not counted against the grant again. The
+three MCP headers reach `rp-mcp` exactly as received; `Reply.status` goes out unchanged, except that a reply with
 `insufficient_scope` is always 403.
 
 A token in the query string is never read. An `Origin` header is not

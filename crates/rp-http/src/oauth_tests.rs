@@ -2555,6 +2555,93 @@ async fn the_transport_authenticates_limits_and_hands_over() {
     );
 }
 
+/// A request body that arrives in two moments: it says when the server
+/// first asks for it, then waits for its bytes.
+struct Gated {
+    asked: Option<tokio::sync::oneshot::Sender<()>>,
+    bytes: Option<tokio::sync::oneshot::Receiver<Vec<u8>>>,
+}
+
+impl axum::body::HttpBody for Gated {
+    type Data = axum::body::Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        use std::future::Future;
+        use std::task::Poll;
+        if let Some(asked) = self.asked.take() {
+            let _ = asked.send(());
+        }
+        let Some(bytes) = self.bytes.as_mut() else {
+            return Poll::Ready(None);
+        };
+        match std::pin::Pin::new(bytes).poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(bytes) => {
+                self.bytes = None;
+                let frame = hyper::body::Frame::data(bytes.unwrap_or_default().into());
+                Poll::Ready(Some(Ok(frame)))
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_grant_ended_while_the_body_arrives_dispatches_nothing() {
+    let env = env().await;
+    let (_, cookie, tokens) = env.connect("ana", "mail:read").await;
+    let grant = env.grants(&cookie).await[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (asked, asked_rx) = tokio::sync::oneshot::channel();
+    let (bytes_tx, bytes) = tokio::sync::oneshot::channel();
+    let body = Body::new(Gated {
+        asked: Some(asked),
+        bytes: Some(bytes),
+    });
+    let request = HttpRequest::post("/mcp")
+        .header("host", HOST)
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {}", tokens.access))
+        .body(body)
+        .unwrap();
+    // The token worked when the server started reading the body; the
+    // user disconnects the app before the body is complete.
+    let disconnect = async {
+        asked_rx.await.unwrap();
+        let path = format!("/api/oauth/grants/{grant}");
+        let reply = env.api("DELETE", &path, Value::Null, Some(&cookie)).await;
+        assert_eq!(reply.status, StatusCode::NO_CONTENT);
+        let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        bytes_tx.send(ping.as_bytes().to_vec()).unwrap();
+    };
+    let (reply, ()) = tokio::join!(env.call(request), disconnect);
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{:?}", reply.body);
+    let challenge = reply.header("www-authenticate");
+    assert!(challenge.contains("error=\"invalid_token\""), "{challenge}");
+    assert!(reply.body.is_empty(), "rp-mcp never answered");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_counts_once_against_its_grant() {
+    let env = env_with(|config| {
+        if let Some(mcp) = config.mcp.as_mut() {
+            mcp.requests_per_minute = 2;
+        }
+    })
+    .await;
+    let (_, _, tokens) = env.connect("ana", "mail:read").await;
+    // The token is looked up twice per request, but counted once.
+    assert!(env.works(&tokens.access).await);
+    assert!(env.works(&tokens.access).await);
+    let third = env.mcp(&tokens.access).await;
+    assert_eq!(third.status, StatusCode::TOO_MANY_REQUESTS);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reply_of_the_protocol_layer_maps_to_http() {
     let mut mcp = Mcp::new(ISSUER);
