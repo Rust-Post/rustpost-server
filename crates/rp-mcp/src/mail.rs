@@ -35,7 +35,7 @@ const MAX_UPDATE: u64 = 50;
 pub(crate) const MAX_SEARCHED_MAILBOXES: usize = 100;
 /// How many dates the merge of a search across mailboxes reads ahead in
 /// each mailbox (see `merge_newest`).
-const MERGE_LOOKAHEAD: usize = 16;
+pub(crate) const MERGE_LOOKAHEAD: usize = 16;
 /// How many of the newest matches a search across mailboxes can page
 /// through. It reads the first `position + limit` ids of every mailbox,
 /// and one more to know whether another page follows, in one `Email/query`
@@ -718,22 +718,48 @@ async fn received_at(
     Ok(())
 }
 
+/// Where [`merge_newest`] reads dates: JMAP in a tool, a map in tests.
+pub(crate) trait DateSource {
+    /// Adds the `receivedAt` of these emails to `dates`, by id, and leaves
+    /// out an email that is gone.
+    fn read<'a>(
+        &'a mut self,
+        ids: &'a [String],
+        dates: &'a mut HashMap<String, String>,
+    ) -> impl Future<Output = Result<(), ToolError>> + Send + 'a;
+}
+
+/// The dates of the caller's emails, through `Email/get`.
+struct JmapDates<'c, 'd>(&'c ToolCtx<'d>);
+
+impl DateSource for JmapDates<'_, '_> {
+    fn read<'a>(
+        &'a mut self,
+        ids: &'a [String],
+        dates: &'a mut HashMap<String, String>,
+    ) -> impl Future<Output = Result<(), ToolError>> + Send + 'a {
+        received_at(self.0, ids, dates)
+    }
+}
+
 /// The newest `wanted` distinct emails of several mailboxes, given each
 /// mailbox's ids newest first.
 ///
 /// The lists hold ids, not dates, and a date costs a lookup. A k-way merge
 /// needs the date of each list's head only, so dates are read a few ids
 /// ahead of each head ([`MERGE_LOOKAHEAD`]) and again when a list's
-/// lookahead is used up. Every refill follows that many emails taken from
-/// one list, so with `m` lists and no email in two of them this reads at
-/// most `m * MERGE_LOOKAHEAD + wanted + MERGE_LOOKAHEAD` dates: with the
-/// caps of this module, under 2,000, where dating every candidate would
-/// read 25,600. An email that several mailboxes hold is taken once from
-/// each and counted once, so each such copy can add one date to that.
-async fn merge_newest(
-    ctx: &ToolCtx<'_>,
+/// lookahead is used up, whether its emails were taken or skipped as gone
+/// since the query. A list is read further only once all of its dates
+/// were used, so with `m` lists this reads at most `m * MERGE_LOOKAHEAD`
+/// dates plus one per email taken or skipped: with the caps of this
+/// module and no email gone or in two mailboxes, under 2,000, where dating
+/// every candidate would read 25,600. An email that several mailboxes hold
+/// is taken once from each and counted once, so each such copy, like each
+/// email gone since the query, can add one date to that.
+pub(crate) async fn merge_newest(
     lists: &[Vec<String>],
     wanted: usize,
+    mut source: impl DateSource,
 ) -> Result<Vec<String>, ToolError> {
     let mut dates: HashMap<String, String> = HashMap::new();
     // Per list: the head, and how far its dates were read.
@@ -747,7 +773,7 @@ async fn merge_newest(
             .collect()
     };
     let first: Vec<String> = lists.iter().flat_map(|list| ahead(list, 0)).collect();
-    received_at(ctx, &first, &mut dates).await?;
+    source.read(&first, &mut dates).await?;
     for (index, list) in lists.iter().enumerate() {
         dated[index] = list.len().min(MERGE_LOOKAHEAD);
     }
@@ -755,12 +781,26 @@ async fn merge_newest(
     let mut seen = HashSet::new();
     let mut merged = Vec::new();
     while merged.len() < wanted {
+        // Every head onto an email with a date, or past the end of its
+        // list. An email that went away since the query has no date; when
+        // skipping such emails uses up the dates read, the next ones are
+        // read, or the list would end early and lose the emails after
+        // them.
+        for (index, list) in lists.iter().enumerate() {
+            loop {
+                while head[index] < dated[index] && !dates.contains_key(&list[head[index]]) {
+                    head[index] += 1;
+                }
+                if head[index] < dated[index] || dated[index] == list.len() {
+                    break;
+                }
+                let more = ahead(list, dated[index]);
+                dated[index] += more.len();
+                source.read(&more, &mut dates).await?;
+            }
+        }
         let mut newest: Option<(usize, (&str, usize, &str))> = None;
         for (index, list) in lists.iter().enumerate() {
-            // An email that went away since the query has no date.
-            while head[index] < dated[index] && !dates.contains_key(&list[head[index]]) {
-                head[index] += 1;
-            }
             let Some(id) = list.get(head[index]).filter(|_| head[index] < dated[index]) else {
                 continue;
             };
@@ -777,11 +817,6 @@ async fn merge_newest(
             merged.push(id.to_owned());
         }
         head[index] += 1;
-        if head[index] == dated[index] && dated[index] < lists[index].len() {
-            let more = ahead(&lists[index], dated[index]);
-            dated[index] += more.len();
-            received_at(ctx, &more, &mut dates).await?;
-        }
     }
     Ok(merged)
 }
@@ -876,7 +911,7 @@ async fn search_emails(ctx: &ToolCtx<'_>, args: Args) -> ToolResult {
                     lists.push(ids_of(answers.get(&format!("q{index}"), "Email/query")?));
                 }
             }
-            let merged = merge_newest(ctx, &lists, wanted as usize).await?;
+            let merged = merge_newest(&lists, wanted as usize, JmapDates(ctx)).await?;
             let more = merged.len() > end;
             let page = merged.into_iter().take(end).skip(start).collect();
             if end == MERGE_REACH {

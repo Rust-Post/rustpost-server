@@ -4,6 +4,7 @@
 use super::*;
 use rp_blob::FsBlobStore;
 use serde_json::json;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 const READ: &[&str] = &["mail:read"];
@@ -353,7 +354,7 @@ fn tool_names(result: &Value) -> Vec<&str> {
 
 #[test]
 fn tool_definitions_follow_the_contract() {
-    let mut names = std::collections::HashSet::new();
+    let mut names = HashSet::new();
     for tool in tool::all() {
         let name = tool.name;
         assert!(names.insert(name), "{name} is registered twice");
@@ -2373,4 +2374,167 @@ async fn composing_reveals_nothing_the_scope_does_not_cover() {
     assert_eq!(env.ids_in("drafts").await, Vec::<String>::new());
     assert_eq!(env.ids_in("sent").await, Vec::<String>::new());
     assert_eq!(env.delivered_to(&env.eva).await.len(), 0);
+}
+
+// ---- The merge of a search across mailboxes ----
+
+/// Names the seed of a randomized test, so that a seed printed by a
+/// failure can be run again (as in `rp_store::conformance`).
+const SEED_VAR: &str = "RUSTPOST_TEST_SEED";
+
+/// The seed: [`SEED_VAR`] when it is set, a new one from the clock
+/// otherwise. Never zero, which xorshift cannot leave.
+fn random_seed() -> u64 {
+    let seed = match std::env::var(SEED_VAR) {
+        Ok(value) => value
+            .parse::<u64>()
+            .unwrap_or_else(|_| panic!("{SEED_VAR} is not a number: {value}")),
+        Err(_) => std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |t| t.as_nanos() as u64),
+    };
+    seed | 1
+}
+
+/// What `received_at` does, from a map of the emails that still exist,
+/// counting the dates it is asked for.
+async fn merge_from(
+    lists: &[Vec<String>],
+    wanted: usize,
+    live: &HashMap<String, String>,
+) -> (Vec<String>, usize) {
+    let mut source = MapDates { live, reads: 0 };
+    let merged = mail::merge_newest(lists, wanted, &mut source)
+        .await
+        .unwrap();
+    (merged, source.reads)
+}
+
+struct MapDates<'a> {
+    live: &'a HashMap<String, String>,
+    reads: usize,
+}
+
+impl mail::DateSource for &mut MapDates<'_> {
+    fn read<'a>(
+        &'a mut self,
+        ids: &'a [String],
+        dates: &'a mut HashMap<String, String>,
+    ) -> impl Future<Output = Result<(), tool::ToolError>> + Send + 'a {
+        self.reads += ids.len();
+        for id in ids {
+            if let Some(date) = self.live.get(id) {
+                dates.insert(id.clone(), date.clone());
+            }
+        }
+        std::future::ready(Ok(()))
+    }
+}
+
+/// The 16th email of a mailbox, the last one whose date the merge read
+/// ahead, is expunged after the query. Skipping it uses up the dates read,
+/// and the 17th must still be found.
+#[tokio::test]
+async fn the_merge_reads_on_past_an_email_gone_since_the_query() {
+    let lookahead = mail::MERGE_LOOKAHEAD;
+    let list: Vec<String> = (0..=lookahead).rev().map(|n| format!("E{n}")).collect();
+    let mut live: HashMap<String, String> = (0..=lookahead)
+        .map(|n| (format!("E{n}"), format!("2026-01-01T00:00:{n:02}Z")))
+        .collect();
+    // Newest first, so the 16th is E1 and the 17th E0.
+    live.remove("E1");
+    let (merged, _) = merge_from(std::slice::from_ref(&list), lookahead + 1, &live).await;
+    let mut expected: Vec<String> = list.clone();
+    expected.retain(|id| id != "E1");
+    assert_eq!(merged, expected);
+    // The same with a second mailbox whose emails are all newer.
+    let other: Vec<String> = (100..103).rev().map(|n| format!("E{n}")).collect();
+    for id in &other {
+        live.insert(id.clone(), "2026-02-01T00:00:00Z".to_owned());
+    }
+    let (merged, _) = merge_from(&[list, other.clone()], 40, &live).await;
+    assert_eq!(merged, [other, expected].concat());
+}
+
+/// Random mailboxes, some emails in several of them, some expunged
+/// between the query and the reading of dates: the merge returns what
+/// sorting every live email does, and reads no more dates than its bound.
+#[tokio::test]
+async fn the_merge_matches_a_sort_of_every_live_email() {
+    let seed = random_seed();
+    let replay = format!("seed {seed}, replay with {SEED_VAR}={seed}");
+    let mut state = seed;
+    let mut random = move |below: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % below
+    };
+    let lookahead = mail::MERGE_LOOKAHEAD;
+    for round in 0..300 {
+        let mailboxes = 1 + random(6) as usize;
+        let emails = random(150) as usize;
+        let wanted = 1 + random(80) as usize;
+        let expunge_percent = random(60);
+        // A few seconds only, so that many emails share one and the
+        // order among them is the id's.
+        let mut all: BTreeMap<String, String> = BTreeMap::new();
+        let mut held: Vec<Vec<String>> = vec![Vec::new(); mailboxes];
+        for n in 0..emails {
+            let id = format!("E{}", 1 + random(1_000) * 1_000 + n as u64);
+            let date = format!("2026-01-01T00:00:{:02}Z", random(20));
+            all.insert(id.clone(), date);
+            let first = random(mailboxes as u64) as usize;
+            held[first].push(id.clone());
+            if random(4) == 0 {
+                let second = random(mailboxes as u64) as usize;
+                if second != first {
+                    held[second].push(id);
+                }
+            }
+        }
+        // Each mailbox newest first, cut where the query stops.
+        let key = |id: &String| (all[id].clone(), id.len(), id.clone());
+        let lists: Vec<Vec<String>> = held
+            .into_iter()
+            .map(|mut list| {
+                list.sort_by_key(|id| std::cmp::Reverse(key(id)));
+                list.truncate(wanted);
+                list
+            })
+            .collect();
+        let live: HashMap<String, String> = all
+            .iter()
+            .filter(|_| random(100) >= expunge_percent)
+            .map(|(id, date)| (id.clone(), date.clone()))
+            .collect();
+
+        let (merged, reads) = merge_from(&lists, wanted, &live).await;
+
+        let mut expected: Vec<String> = lists
+            .iter()
+            .flatten()
+            .filter(|id| live.contains_key(*id))
+            .cloned()
+            .collect::<HashSet<String>>()
+            .into_iter()
+            .collect();
+        expected.sort_by_key(|id| std::cmp::Reverse(key(id)));
+        expected.truncate(wanted);
+        assert_eq!(merged, expected, "round {round}, {replay}");
+
+        let entries: Vec<&String> = lists.iter().flatten().collect();
+        let gone = entries.iter().filter(|id| !live.contains_key(**id)).count();
+        let live_entries = entries.len() - gone;
+        let distinct_live = entries
+            .iter()
+            .filter(|id| live.contains_key(**id))
+            .collect::<HashSet<_>>()
+            .len();
+        let bound = mailboxes * lookahead + wanted + gone + (live_entries - distinct_live);
+        assert!(
+            reads <= bound,
+            "round {round}: {reads} dates read, bound {bound}, {replay}"
+        );
+    }
 }
