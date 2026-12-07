@@ -3124,9 +3124,41 @@ async fn the_longest_call_of_every_tool_passes_the_transport() {
         );
         let body = reply.json();
         assert_eq!(body["id"], 7, "{}", tool.name);
-        // The tool ran: a result, an error result if the arguments name
-        // nothing that exists, never a JSON-RPC error.
-        assert!(body["result"].is_object(), "{}: {body}", tool.name);
+        // The tool's handler ran. A result alone does not say so: the
+        // protocol layer answers arguments its schema check refuses with
+        // an error result too ("Invalid arguments: ..."), without calling
+        // the handler. So each tool is held to what its handler says of
+        // this call: success, or the handler's own error where the longest
+        // arguments name a mailbox, an email or an address that is not
+        // there.
+        let result = &body["result"];
+        let text = result["content"][0]["text"].as_str().unwrap_or_default();
+        assert!(
+            !text.starts_with("Invalid arguments:"),
+            "{}: refused before its handler: {text}",
+            tool.name
+        );
+        let expected = match tool.name {
+            "list_mailboxes" => None,
+            "search_emails" | "update_emails" => {
+                Some("Unknown mailbox_id. Call list_mailboxes for the mailbox ids.")
+            }
+            "get_email" => Some("No email has this id. Use an id from search_emails."),
+            "create_draft" | "send_email" => {
+                Some("from is not one of the user's own addresses. Omit it to use the main one.")
+            }
+            other => panic!("{other}: say what its handler answers to its longest call"),
+        };
+        match expected {
+            None => {
+                assert_ne!(result["isError"], true, "{}: {text}", tool.name);
+                assert!(result["structuredContent"].is_object(), "{}", tool.name);
+            }
+            Some(error) => {
+                assert_eq!(result["isError"], true, "{}: {result}", tool.name);
+                assert_eq!(text, error, "{}", tool.name);
+            }
+        }
     }
 
     // A draft of the longest body and subject, escaped, is saved whole.
@@ -3159,6 +3191,40 @@ async fn the_longest_call_of_every_tool_passes_the_transport() {
     // get_email cuts what it returns; what it returns is the draft's start.
     let text = email["body_text"].as_str().unwrap();
     assert!(!text.is_empty() && body.starts_with(text), "{}", text.len());
+
+    // The whole of it is stored: the message itself, read from the store,
+    // holds every character of the body, not only the start that
+    // get_email returns.
+    let ana = env
+        .mail
+        .authenticate("ana@example.org", password().to_owned())
+        .await
+        .unwrap()
+        .unwrap();
+    let drafts = env.mail.mailbox(ana.id, "Drafts").await.unwrap().unwrap();
+    let rows = env.mail.messages(ana.id, drafts.id).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    let raw = String::from_utf8(env.mail.raw(ana.org_id, &rows[0]).await.unwrap()).unwrap();
+    let (headers, encoded) = raw.split_once("\r\n\r\n").unwrap();
+    assert!(
+        headers.contains("\r\nContent-Type: text/plain; charset=utf-8\r\n"),
+        "{headers}"
+    );
+    assert!(
+        headers.ends_with("\r\nContent-Transfer-Encoding: base64"),
+        "{headers}"
+    );
+    let encoded: String = encoded.split("\r\n").collect();
+    let stored = String::from_utf8(
+        base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .unwrap(),
+    )
+    .unwrap();
+    // The stored text ends its last line; the draft's did not.
+    let stored = stored.strip_suffix("\r\n").unwrap_or(&stored);
+    assert_eq!(stored.len(), body.len());
+    assert!(stored == body, "the stored body differs from the one sent");
 }
 
 /// A request body that arrives in two moments: it says when the server
