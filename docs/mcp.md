@@ -524,7 +524,10 @@ arguments the schemas admit, every character so escaped, are about 3.2 MiB
 recipients of 254), so a call valid by the schema the client was shown
 always fits, with room for the envelope. Whitespace and padded numbers are
 not counted: they can lengthen any text without limit. A test rebuilds that
-worst case from every tool's `inputSchema` and fails if it no longer fits.
+worst case from every tool's `inputSchema` and fails if it no longer fits,
+or if a schema admits arguments of no bounded length: a string or array
+without a maximum, an object that takes unknown members, a value of any
+type or a non-integer number.
 
 A token in the query string is never read. An `Origin` header is not
 compared with anything: the endpoint grants nothing to a browser that does

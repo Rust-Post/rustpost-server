@@ -249,9 +249,12 @@ pub(crate) mod tests {
     /// The longest JSON text that `schema` admits: every property present,
     /// every array and string at its limit, and every string character one
     /// outside the BMP, escaped as a surrogate pair (twelve bytes).
-    /// Whitespace and padded numbers are left out: they can make any text
-    /// as long as anyone likes. `None` when a string or an array has no
-    /// upper limit, which no tool may have.
+    /// Whitespace and padded numbers (`20.000`) are left out: they can make
+    /// any text as long as anyone likes. `None` wherever the schema admits
+    /// values without a bound on their length, which no tool may: a string
+    /// or an array without a maximum, an object that takes unknown members
+    /// (`additionalProperties` not false), a value of any type, or a
+    /// non-integer number, whose digits nothing here bounds.
     pub(crate) fn longest(schema: &Value) -> Option<String> {
         if let Some(values) = schema.get("enum").and_then(Value::as_array) {
             return values
@@ -271,6 +274,10 @@ pub(crate) mod tests {
         for kind in kinds {
             let text = match kind {
                 "object" => {
+                    // The schema checker refuses unknown members only then.
+                    if schema.get("additionalProperties") != Some(&Value::Bool(false)) {
+                        return None;
+                    }
                     let mut members = Vec::new();
                     for (name, property) in schema.get("properties")?.as_object()? {
                         members.push(format!("{}:{}", escaped(name), longest(property)?));
@@ -286,10 +293,17 @@ pub(crate) mod tests {
                     let count = usize::try_from(schema.get("maxLength")?.as_u64()?).ok()?;
                     format!("\"{}\"", "\\ud83d\\ude00".repeat(count))
                 }
-                // The largest integer the schema checker takes exactly.
-                "integer" | "number" => schema
-                    .get("maximum")
-                    .map_or_else(|| "9007199254740992".to_owned(), Value::to_string),
+                // The schema checker takes any i64 within the bounds, and
+                // the longest is one of the two ends.
+                "integer" => {
+                    let bound = |name, default| match schema.get(name) {
+                        Some(bound) => bound.as_i64(),
+                        None => Some(default),
+                    };
+                    let low = bound("minimum", i64::MIN)?.to_string();
+                    let high = bound("maximum", i64::MAX)?.to_string();
+                    if low.len() > high.len() { low } else { high }
+                }
                 "boolean" => "false".to_owned(),
                 "null" => "null".to_owned(),
                 _ => return None,
@@ -333,6 +347,47 @@ pub(crate) mod tests {
         }
         // The compose tools are the largest, at about 3.2 MiB.
         assert!(largest > 3 * 1024 * 1024, "{largest}");
+    }
+
+    /// Whatever would let a call grow without bound has no longest call,
+    /// so a tool that admitted it would fail the test above.
+    #[test]
+    fn an_unbounded_schema_has_no_longest_call() {
+        let bounded = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "text": { "type": "string", "maxLength": 1 },
+                "list": { "type": "array", "maxItems": 2, "items": { "type": "boolean" } },
+                "count": { "type": ["integer", "null"], "minimum": 0 },
+            },
+            "additionalProperties": false,
+        });
+        let text = longest(&bounded).unwrap();
+        let value: Value = serde_json::from_str(&text).unwrap();
+        rp_mcp::schema::validate(&bounded, &value).unwrap();
+        assert_eq!(value["count"], i64::MAX);
+        let negative = serde_json::json!({ "type": "integer", "maximum": 5 });
+        assert_eq!(longest(&negative).unwrap(), i64::MIN.to_string());
+        let unbounded = |path: &str, replacement: Value| {
+            let mut schema = bounded.clone();
+            *schema.pointer_mut(path).unwrap() = replacement;
+            schema
+        };
+        for schema in [
+            unbounded("/additionalProperties", Value::Bool(true)),
+            unbounded("/properties/text", serde_json::json!({ "type": "string" })),
+            unbounded("/properties/list/maxItems", Value::Null),
+            unbounded("/properties/count", serde_json::json!({ "type": "number" })),
+            unbounded(
+                "/properties/count",
+                serde_json::json!({ "description": "any" }),
+            ),
+        ] {
+            assert_eq!(longest(&schema), None, "{schema}");
+        }
+        let mut open = bounded.clone();
+        open.as_object_mut().unwrap().remove("additionalProperties");
+        assert_eq!(longest(&open), None);
     }
 
     fn headers(pairs: &[(&'static str, &[u8])]) -> HeaderMap {
