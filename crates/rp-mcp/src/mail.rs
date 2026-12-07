@@ -45,9 +45,9 @@ pub(crate) const MERGE_REACH: usize = rp_jmap::MAX_QUERY_LIMIT as usize - 1;
 /// character boundary): enough for a long message, small enough that one
 /// call cannot fill a model's context.
 pub(crate) const MAX_BODY_BYTES: usize = 32 * 1024;
-/// How much of an HTML body part is read when [`MAX_BODY_BYTES`] of it did
-/// not fill the text (HTML is several times larger than its text), and how
-/// much input one call converts in all.
+/// How much of each text part `get_email` asks `Email/get` for (HTML is
+/// several times larger than its text, so [`MAX_BODY_BYTES`] of it can
+/// leave the text short), and how much input one call converts in all.
 const FETCH_BODY_BYTES: usize = 256 * 1024;
 /// Addresses listed per header, and attachments listed per message.
 const MAX_ADDRESSES: usize = 50;
@@ -929,9 +929,6 @@ struct BodyText {
     text: String,
     truncated: bool,
     from_html: bool,
-    /// The text stopped short of the limit only because an HTML part was
-    /// fetched cut: reading more of that part would give more text.
-    starved: bool,
 }
 
 /// Joins the fetched `textBody` parts of a JMAP Email into one text of at
@@ -954,7 +951,6 @@ fn body_text(email: &Value) -> BodyText {
         text: String::new(),
         truncated: false,
         from_html: false,
-        starved: false,
     };
     let mut read = 0;
     for part in email["textBody"].as_array().into_iter().flatten() {
@@ -999,7 +995,6 @@ fn body_text(email: &Value) -> BodyText {
             // What follows the cut is missing, so nothing is appended
             // after it.
             body.truncated = true;
-            body.starved = html;
             break;
         }
     }
@@ -1008,7 +1003,16 @@ fn body_text(email: &Value) -> BodyText {
 
 async fn get_email(ctx: &ToolCtx<'_>, args: Args) -> ToolResult {
     let id = str_arg(&args, "id").unwrap_or_default();
-    // No more of each part than the result can hold.
+    // One read, with room for an HTML part whose first 32 KiB hold little
+    // text. Its cost: `Email/get` decodes every `textBody` part in full
+    // before it cuts the value (`maxBodyValueBytes` bounds what comes
+    // back, not the decoding), so one call decodes the text parts of the
+    // message once, including those that `body_text` never reaches. That
+    // is at most the stored message (the intake limit, 25 MiB by
+    // default), as for any JMAP client that fetches the text body, and it
+    // is accepted rather than adding a body path of its own beside
+    // `Email/get`. Asking again with a larger cut, as this once did,
+    // would decode them all a second time.
     let get = call(
         ctx,
         "Email/get",
@@ -1021,7 +1025,7 @@ async fn get_email(ctx: &ToolCtx<'_>, args: Args) -> ToolResult {
             ],
             "bodyProperties": ["partId", "type", "name", "size"],
             "fetchTextBodyValues": true,
-            "maxBodyValueBytes": MAX_BODY_BYTES,
+            "maxBodyValueBytes": FETCH_BODY_BYTES,
         }),
         "g",
     );
@@ -1031,27 +1035,7 @@ async fn get_email(ctx: &ToolCtx<'_>, args: Args) -> ToolResult {
         return Err(unknown_email());
     };
 
-    let mut body = body_text(email);
-    if body.starved {
-        // HTML is several times larger than its text, so the first cut of
-        // an HTML part can leave room. One more read, of a fixed size.
-        let get = call(
-            ctx,
-            "Email/get",
-            json!({
-                "ids": [id],
-                "properties": ["textBody", "bodyValues"],
-                "bodyProperties": ["partId", "type"],
-                "fetchTextBodyValues": true,
-                "maxBodyValueBytes": FETCH_BODY_BYTES,
-            }),
-            "g",
-        );
-        let answers = jmap(ctx, vec![get]).await?;
-        if let Some(larger) = list_of(answers.get("g", "Email/get")?).first() {
-            body = body_text(larger);
-        }
-    }
+    let body = body_text(email);
 
     let parts = email["attachments"].as_array().cloned().unwrap_or_default();
     let attachments: Vec<Value> = parts
