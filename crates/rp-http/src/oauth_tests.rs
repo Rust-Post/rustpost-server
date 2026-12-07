@@ -394,8 +394,10 @@ impl Env {
         self.mcp_with(Some(&format!("Bearer {token}")), ping).await
     }
 
-    /// Whether `/mcp` lets the token in. What `rp-mcp` then answers is not
-    /// the transport's business.
+    /// Whether `/mcp` lets the token in: `false` only for the 401 of a
+    /// refused token, `true` only for a ping that `rp-mcp` answered. Any
+    /// other answer fails the test, so that a transport that broke for
+    /// good tokens cannot pass for one that refuses bad ones.
     async fn works(&self, token: &str) -> bool {
         let reply = self.mcp(token).await;
         if reply.status == StatusCode::UNAUTHORIZED {
@@ -403,10 +405,11 @@ impl Env {
             assert!(challenge.contains("error=\"invalid_token\""), "{challenge}");
             return false;
         }
-        assert!(
-            ![403, 404, 405, 413, 429].contains(&reply.status.as_u16()),
-            "{}",
-            reply.status
+        assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+        assert_eq!(
+            reply.json(),
+            json!({"jsonrpc": "2.0", "id": 1, "result": {}}),
+            "a ping answered"
         );
         true
     }
