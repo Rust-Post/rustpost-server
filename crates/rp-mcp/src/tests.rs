@@ -404,6 +404,26 @@ fn tool_definitions_follow_the_contract() {
     assert!(SCOPES.iter().any(|scope| scope.name == DEFAULT_SCOPE));
 }
 
+/// `send_email` has no way to recognise a repeated call, so its
+/// description tells the model what to do when a call's result was lost.
+#[test]
+fn send_email_says_how_to_recover_from_a_lost_result() {
+    let send = tool::find("send_email").unwrap();
+    let description = send.definition()["description"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for needed in [
+        "Every call sends anew",
+        "ends without a result",
+        "Before sending it again, look for it with search_emails",
+        "in Sent it was sent; in Drafts it may have been",
+        "ask the user",
+    ] {
+        assert!(description.contains(needed), "{needed}: {description}");
+    }
+}
+
 /// The transport runs `handle` on a multi-threaded runtime.
 #[test]
 fn the_handler_future_is_send() {

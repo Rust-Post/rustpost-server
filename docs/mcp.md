@@ -658,6 +658,21 @@ stays without it even when the message is delivered. The error says so, and
 points the user at a recipient or the administrator (whose tracking center,
 docs/admin-api.md, shows what happened to the message).
 
+A call whose result is lost (the client timed out, or the connection
+dropped) may have sent the email, and `send_email` cannot recognise a second
+call as a repetition of the first: every call sends anew. Its description
+tells the model so, and to look for the message with `search_emails` before
+sending it again: in Sent it was sent, in Drafts its outcome is open (as
+above), and when it is in either, or the token cannot read mail, to ask the
+user. There is no idempotency key. One would protect only if checking it and
+storing the message were one step under the account's lock, since a client
+that timed out can retry while its first call still runs; nothing stored
+today can serve as that record (`Message-ID` is not indexed, and a keyword
+would be shown to every IMAP client, count against the 30-keyword limit, and
+could be removed by the user). It would take a table of its own, and the
+outcomes it replays include the uncertain one above, which a replay cannot
+settle either.
+
 A reply sent with `send_email` marks the answered message `$answered` only
 when the token also has `mail:write`; without it the reply is sent and
 nothing else changes.
