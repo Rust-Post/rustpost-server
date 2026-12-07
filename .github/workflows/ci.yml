@@ -8,9 +8,34 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request cancels the run of the push before it. Each
+# commit to main gets a group of its own, so none of them is cancelled or
+# left waiting: the image is published from main's completed runs.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
-  rust:
+  lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show
+      # Dependencies only, and only main writes the cache: pull requests
+      # read main's and do not crowd it out.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
     services:
       postgres:
         image: postgres:17
@@ -22,19 +47,50 @@ jobs:
           --health-cmd pg_isready --health-interval 5s
           --health-timeout 5s --health-retries 10
     env:
-      # Tests and the end-to-end run each work in schemas of their own here.
+      # Every test works in a schema of its own here.
       RUSTPOST_TEST_POSTGRES_URL: postgres://postgres:rustpost@localhost:5432/rustpost_test
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+      # SeaweedFS in Docker, for the S3 blob backend's tests.
+      - name: S3 test server
+        run: scripts/s3-test.sh >> "$GITHUB_ENV"
+      # nextest runs the tests of every crate at once, where cargo test runs
+      # one test binary after the other. The settings are in
+      # .config/nextest.toml. It does not run doctests: the interop job does.
+      - run: cargo nextest run --workspace --profile ci
+
+  interop:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: rustpost
+          POSTGRES_DB: rustpost_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready --health-interval 5s
+          --health-timeout 5s --health-retries 10
+    env:
+      # Each run works in a schema of its own here.
       RUSTPOST_E2E_POSTGRES_URL: postgres://postgres:rustpost@localhost:5432/rustpost_test
     steps:
       - uses: actions/checkout@v4
       - run: rustup show
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      # SeaweedFS in Docker, for the S3 blob backend's tests.
-      - name: S3 test server
-        run: scripts/s3-test.sh >> "$GITHUB_ENV"
-      - run: cargo test --workspace --no-fail-fast
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo build -p rustpost
+      # The libraries are built by now, so the doctests cost little here.
+      - run: cargo test --workspace --doc
       - name: End to end
         run: python3 -I interop/e2e.py target/debug/rustpost
       - name: CalDAV clients
@@ -60,8 +116,26 @@ jobs:
       - name: IMAP and JMAP converge under random operations
         run: python3 -I interop/sync.py target/debug/rustpost --steps 300
 
+  # The check that main's ruleset requires: it passes only when every Rust
+  # job passed. A run cancelled by a newer push reports nothing.
+  rust:
+    if: ${{ !cancelled() }}
+    needs: [lint, test, interop]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Every Rust job passed
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "lint, test, interop: $RESULTS"
+          for result in $RESULTS; do
+            [ "$result" = success ] || exit 1
+          done
+
   policy:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - run: rustup show
@@ -74,6 +148,7 @@ jobs:
   # database and S3 (helm is preinstalled on the runner image).
   helm:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
       - name: Lint and render the chart
