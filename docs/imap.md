@@ -718,9 +718,10 @@ the charset). Past any of them the command gets BAD.
   6.4.4 and RFC 4731 (verbatim, on a mailbox laid out to give their
   answers), the UID indicator, MODSEQ for each mix of result options,
   nothing found, IMAP4rev1's SEARCH unchanged before ENABLE and with the
-  switch off, and, on seeded random mailboxes and queries, ALL expanding to
-  exactly what IMAP4rev1's SEARCH lists, with MIN, MAX and COUNT agreeing; `LARGER` and `SMALLER`
-  past 32 bits; CONDSTORE, conditional STORE, the UID in every
+  switch off, a failed SEARCH sending none, and, on seeded random mailboxes
+  and queries, ALL expanding to exactly what IMAP4rev1's SEARCH lists, with
+  MIN, MAX and COUNT agreeing for every mix of result options; `LARGER` and
+  `SMALLER` past 32 bits; CONDSTORE, conditional STORE, the UID in every
   unsolicited `FETCH` (from `IDLE` and from commands) and, under CONDSTORE,
   in the answers of `STORE` and of a `FETCH` that sets `\Seen`, what
   `STORE .SILENT` tells of another session's change (also in a seeded

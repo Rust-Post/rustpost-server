@@ -1042,6 +1042,9 @@ async fn search_save_and_the_saved_result_are_refused_until_supported() {
         "UID EXPUNGE $",
     ];
     let (mut anonymous, _) = Client::connect(server.addr).await;
+    // Result options without SAVE are a SEARCH like any other.
+    let reply = anonymous.run("SEARCH RETURN (MIN) ALL").await;
+    assert!(reply.ends_with(" NO authenticate first\r\n"), "{reply}");
     for command in refused {
         let reply = anonymous.run(command).await;
         assert!(
@@ -5146,6 +5149,19 @@ async fn esearch_answers_the_rfc_examples() {
         "* ESEARCH (TAG \"A285\") ALL 9\r\nA285 OK SEARCH completed\r\n"
     );
 
+    // A SEARCH that fails sends no ESEARCH, in either mode.
+    for session in [&mut client, &mut rev2] {
+        let reply = session
+            .run_as("f1", "SEARCH RETURN (COUNT) CHARSET KOI8-R ALL")
+            .await;
+        assert_eq!(
+            reply,
+            "f1 NO [BADCHARSET (US-ASCII UTF-8)] charset not supported\r\n"
+        );
+        let reply = session.run_as("f2", "SEARCH CHARSET KOI8-R ALL").await;
+        assert!(reply.starts_with("f2 NO [BADCHARSET "), "{reply}");
+    }
+
     // ALL joins only numbers that were all found: after the EXPUNGE, UIDs
     // 9, 12 and 14 are gone, and the sequence numbers close up.
     let reply = client.run("EXPUNGE").await;
@@ -5428,6 +5444,47 @@ async fn esearch_agrees_with_search_on_random_mailboxes() {
                         false => assert_eq!(expand(&got["ALL"]), expected, "{context}: {reply}"),
                         true => assert!(got.is_empty(), "{context}: {reply}"),
                     }
+                    // A random mix of result options gives what was asked
+                    // for and nothing else; none at all means ALL.
+                    let mask = dice.roll(16);
+                    let names = ["MIN", "MAX", "ALL", "COUNT"];
+                    let asked: Vec<&str> = (0..4)
+                        .filter(|bit| mask & (1 << bit) != 0)
+                        .map(|bit| names[bit])
+                        .collect();
+                    let reply = client
+                        .run_as(
+                            "m",
+                            &format!("{prefix}SEARCH RETURN ({}) {program}", asked.join(" ")),
+                        )
+                        .await;
+                    let got = data(&reply, "m", uid);
+                    let mut want = std::collections::BTreeMap::new();
+                    let all = asked.is_empty() || asked.contains(&"ALL");
+                    if let (Some(min), Some(max)) = (expected.first(), expected.last()) {
+                        if asked.contains(&"MIN") {
+                            want.insert("MIN".to_owned(), min.to_string());
+                        }
+                        if asked.contains(&"MAX") {
+                            want.insert("MAX".to_owned(), max.to_string());
+                        }
+                        if all {
+                            want.insert(
+                                "ALL".to_owned(),
+                                got.get("ALL").cloned().unwrap_or_default(),
+                            );
+                            assert_eq!(expand(&got["ALL"]), expected, "{context}: {reply}");
+                        }
+                    }
+                    if asked.contains(&"COUNT") {
+                        want.insert("COUNT".to_owned(), expected.len().to_string());
+                    }
+                    assert_eq!(
+                        got,
+                        want,
+                        "{context}: RETURN ({}): {reply}",
+                        asked.join(" ")
+                    );
                 }
             }
         }
