@@ -1158,6 +1158,56 @@ async fn a_code_goes_only_where_the_client_stored_at_the_grant_allows() {
     assert_eq!(w.mail.oauth_grants(&ana).await.unwrap().len(), 1);
 }
 
+/// A client the cleanup deletes while a decision is under way (4.2: one
+/// no grant refers to, created or fetched over an hour ago, while the
+/// user sat on the consent page). Nothing is recorded and the request is
+/// validated again against what is stored then, as in 4.4: a registered
+/// client is gone for good, and a metadata-document client is fetched
+/// again and approved if its document still allows the redirect URI.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_deleted_during_a_decision_is_resolved_again() {
+    let w = world().await;
+    let ana = w.user("ana").await;
+    let session = w.session(&ana).await;
+    let decide = |request: Params, docs: Arc<Docs>| {
+        let (mail, server) = (w.mail.clone(), w.server.clone());
+        let (ana, session) = (ana.clone(), session.clone());
+        tokio::spawn(async move {
+            let approve = Decision::Approve(vec!["mail:read".into()]);
+            mail.oauth_decide(&server, &*docs, &ana, &session, &request, approve)
+                .await
+        })
+    };
+
+    let (client, _) = w.register(AUTH_NONE).await;
+    let request = request_for(&client.id, &"v".repeat(43), "mail:read");
+    let mut held = w.store.hold_oauth_client(&client.id).await;
+    let task = decide(request, Arc::new(Docs::default()));
+    held.wait_for_waiter().await;
+    held.delete().await;
+    let refused = finished(task, "the decision").await;
+    assert!(
+        matches!(refused, Err(AuthorizeError::InvalidClient)),
+        "{refused:?}"
+    );
+    assert!(w.mail.oauth_grants(&ana).await.unwrap().is_empty());
+
+    let url = "https://app.example/client.json";
+    w.docs.serve(url, document(url, "App", REDIRECT));
+    let request = request_for(url, &"v".repeat(43), "mail:read");
+    assert!(matches!(w.check(&request).await, Ok(Checked::Consent(_))));
+    let docs = Arc::new(Docs::default());
+    docs.serve(url, document(url, "App", REDIRECT));
+    let mut held = w.store.hold_oauth_client(url).await;
+    let task = decide(request, docs.clone());
+    held.wait_for_waiter().await;
+    held.delete().await;
+    let redirect = finished(task, "the decision").await;
+    assert!(redirect.unwrap().starts_with(&format!("{REDIRECT}?code=")));
+    assert_eq!(docs.fetches(), 1, "the deleted copy was fetched again");
+    assert_eq!(w.mail.oauth_grants(&ana).await.unwrap().len(), 1);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_decision_needs_the_session_that_made_it() {
     let w = world().await;

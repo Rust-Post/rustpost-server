@@ -1034,12 +1034,15 @@ impl Mail {
         decision: Decision,
     ) -> std::result::Result<String, AuthorizeError> {
         // A grant is made only for the copy of the client the request was
-        // validated against. If a newer copy was saved in between, the
-        // request is validated again against that one, which may no longer
-        // allow its redirect URI. Each round that finds a newer copy needs
-        // a save that happened within it, while copies are reused for an
-        // hour, so a second round is already rare; the bound keeps a
-        // document that changes on every fetch from holding the request.
+        // validated against. If a newer copy was saved in between, or the
+        // cleanup deleted the row, the request is validated again against
+        // what is stored then: a newer copy may no longer allow its
+        // redirect URI, a deleted registered client is unknown, and a
+        // deleted document is fetched again. Each round that finds a newer
+        // copy needs a save that happened within it, while copies are
+        // reused for an hour, so a second round is already rare; the bound
+        // keeps a document that changes on every fetch from holding the
+        // request.
         for _ in 0..3 {
             let decided = self
                 .oauth_decide_once(server, documents, account, session_token, params, &decision)
@@ -1054,7 +1057,8 @@ impl Mail {
     }
 
     /// One round of [`Mail::oauth_decide`]. `None` if the stored client
-    /// changed after the request was validated: nothing was recorded.
+    /// changed or was deleted after the request was validated: nothing was
+    /// recorded.
     async fn oauth_decide_once(
         &self,
         server: &AuthServer,

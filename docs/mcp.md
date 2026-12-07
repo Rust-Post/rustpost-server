@@ -320,10 +320,16 @@ transaction, which takes the client row as a save of its document does: a
 save under way makes the grant wait, and a later save waits for the grant.
 If a newer copy was saved in between, or the row was deleted, nothing is
 recorded and the whole request is validated again against what is stored
-then. A redirect URI the newer copy withdrew is refused as in step 1 of
-4.3 (`oauth.invalid_redirect_uri`, section 6.2); otherwise the approval
-goes ahead. Should the client change again in each of three such rounds,
-the answer is `oauth.client_unreachable`. A code is therefore only ever
+then, with any answer a new decision would get there (section 6.2). A
+redirect URI the newer copy withdrew is refused as in step 1 of 4.3
+(`oauth.invalid_redirect_uri`). A registered client the cleanup of 4.2
+deleted is gone (`oauth.invalid_client`). A metadata-document client whose
+row was deleted is fetched again, as when it is first named, with that
+fetch's answers (`oauth.client_unreachable`, `oauth.invalid_client`, 429).
+Otherwise the approval goes ahead, so the user is not asked again about a
+change such as a new name: the grant shows the client as it is stored now.
+Should the client change again in each of three such rounds, the answer
+is `oauth.client_unreachable`. A code is therefore only ever
 sent to a redirect URI the stored document allowed when the code was
 made. Redemption does not look at the document again: a newer copy that
 withdraws the URI comes after the code was already sent there, so it
@@ -731,8 +737,9 @@ parameters of the page, as strings.
 - 200 `{"redirect": "..."}`: the request is invalid in a way the client must
   hear about (4.3, step 2). The page navigates there.
 - 400 with code `oauth.invalid_client`, `oauth.invalid_redirect_uri` or
-  `oauth.client_unreachable` (the metadata document could not be fetched):
-  the page shows the error and offers no way on.
+  `oauth.client_unreachable` (the metadata document could not be fetched,
+  or, from `decide`, the client's stored copy changed in each of three
+  rounds, 4.4): the page shows the error and offers no way on.
 - 429 with code `auth.rate_limited` and `Retry-After`: the account made the
   server fetch metadata documents too often (4.2).
 
@@ -757,8 +764,11 @@ after the page checked the request. The session is checked first (401
 and a denial alike, with nothing recorded and no redirect. The page then
 shows the account that is signed in now and asks again.
 
-`decide` validates against the stored client row, so within the one-hour
-reuse window of 4.2 it sees the same client the user was shown.
+`decide` validates against the stored client row, which within the
+one-hour reuse window of 4.2 is usually the copy the user was shown. A
+refresh or a cleanup of it in between is handled as 4.4 says: the request
+is validated against the copy stored then, and the approval goes ahead
+unless that copy refuses it, even if, say, the client's name changed.
 
 The page lists each scope in words, with `mail:send` set apart and unticked
 by default, the signed-in account, and a way to switch account (sign out,

@@ -159,7 +159,11 @@ impl PostgresStore {
                 .fetch_one(&mut conn)
                 .await
                 .unwrap();
-        HeldOauthClient { conn, version }
+        HeldOauthClient {
+            conn,
+            id: id.to_owned(),
+            version,
+        }
     }
 }
 
@@ -191,6 +195,7 @@ pub(crate) async fn wait_for_waiter(conn: &mut sqlx::PgConnection, what: &str) {
 /// that point.
 pub struct HeldOauthClient {
     conn: sqlx::PgConnection,
+    id: String,
     version: i64,
 }
 
@@ -208,6 +213,21 @@ impl HeldOauthClient {
             .await
             .unwrap()
             .expect("the held client is stored");
+        self.commit().await;
+    }
+
+    /// Deletes the held client, as the cleanup does with one no grant
+    /// refers to, and lets the waiting transaction go on.
+    pub async fn delete(mut self) {
+        sqlx::query("DELETE FROM oauth_client WHERE id = $1")
+            .bind(&self.id)
+            .execute(&mut self.conn)
+            .await
+            .unwrap();
+        self.commit().await;
+    }
+
+    async fn commit(mut self) {
         sqlx::raw_sql("COMMIT")
             .execute(&mut self.conn)
             .await
