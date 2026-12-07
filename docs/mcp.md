@@ -747,9 +747,9 @@ keywords, and may have sent it from there), or the call could not remove it
 (the store failed). For a marked send the error names both things the mark
 can be, which the store does not tell apart: this call's own refused send,
 whose mark the server failed to clear, and then nothing went out; or another
-client's send of the draft, which may have gone out. In that last case the error does not say where the
-draft is, which a failed removal does not tell: in Drafts, or wherever
-another client moved it.
+client's send of the draft, which may have gone out. When the removal
+failed, the error does not say where the draft is, which a failed removal
+does not tell: in Drafts, or wherever another client moved it.
 
 The mark is `EmailSubmission/set`'s: it hands the message to the outbound
 queue before it records the submission, so between the two the message may
@@ -765,13 +765,12 @@ it starts handing the message to the queue. It leaves the mark when it fails
 from that hand-over on without a recorded submission (the hand-over failed
 other than by a refusal, or the record could not be written): the send does
 not tell whether the queue holds the message, and the mark is then all that
-says it may. A
-mark also stays when the process stops during the send, or when removing it
-fails. Only this conditional removal reads marks: a mark that stays keeps
-that one email from it, the safe side, and never keeps the user from
-changing or destroying the email in any other way. The upload cleanup job
-deletes marks older than a day, long after any call that the mark could
-stop has ended.
+says it may. A mark also stays when the process stops during the send, or
+when removing it fails. Only this conditional removal reads marks: a mark
+that stays keeps that one email from it, the safe side, and never keeps the
+user from changing or destroying the email in any other way. The upload
+cleanup job deletes marks older than a day, long after any call that the
+mark could stop has ended.
 
 A send is refused only when `EmailSubmission/set` answers with a SetError
 for it, which it gives before it hands anything to the outbound queue. When
