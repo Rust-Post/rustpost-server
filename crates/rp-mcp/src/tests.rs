@@ -44,6 +44,8 @@ fn with_attachment(file_name: &str) -> Vec<u8> {
 
 struct Env {
     _dir: tempfile::TempDir,
+    /// The store under `mail`, for a test that makes it fail.
+    store: Arc<rp_store_postgres::PostgresStore>,
     mail: Mail,
     ana: Account,
     eva: Account,
@@ -94,9 +96,9 @@ fn modern_headers<'a>(method: &'a str, name: Option<&'a str>) -> Headers<'a> {
 impl Env {
     async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let store = rp_store_postgres::testing::store().await;
+        let store = Arc::new(rp_store_postgres::testing::store().await);
         let blobs = FsBlobStore::new(dir.path().join("blobs"));
-        let mail = Mail::new(Arc::new(store), Arc::new(blobs));
+        let mail = Mail::new(store.clone(), Arc::new(blobs));
         let org = mail.create_org("o").await.unwrap();
         mail.add_domain(org, "example.org").await.unwrap();
         let ana = mail
@@ -119,6 +121,7 @@ impl Env {
             .unwrap();
         Self {
             _dir: dir,
+            store,
             mail,
             ana,
             eva,
@@ -1980,6 +1983,41 @@ async fn send_email_refusals_leave_nothing_behind() {
     assert_eq!(env.delivered_to(&env.eva).await.len(), 0);
     let submissions = env.jmap(&env.ana, "EmailSubmission/get", json!({})).await;
     assert_eq!(submissions["list"], json!([]));
+}
+
+/// The submission fails after the outbound queue took the message: the
+/// record of it cannot be written. The mail goes out all the same, so the
+/// draft must stay, and the model must hear that the email may have been
+/// sent rather than a failure it would retry.
+#[tokio::test(flavor = "multi_thread")]
+async fn send_email_keeps_the_draft_when_the_outcome_is_unknown() {
+    let env = Env::new().await;
+    env.store
+        .execute_sql(
+            "CREATE FUNCTION refuse_submission() RETURNS trigger LANGUAGE plpgsql \
+             AS $$ BEGIN RAISE EXCEPTION 'injected failure'; END $$; \
+             CREATE TRIGGER refuse_submission BEFORE INSERT ON email_submission \
+             FOR EACH ROW EXECUTE FUNCTION refuse_submission();",
+        )
+        .await;
+    let message = env
+        .tool_error(
+            "send_email",
+            json!({ "to": ["eva@example.org"], "subject": "Maybe", "body": "x" }),
+        )
+        .await;
+    assert!(
+        message.starts_with("The email may have been sent"),
+        "{message}"
+    );
+    assert!(message.contains("Do not send it again"), "{message}");
+    // The draft is still there, and the queue delivers the message.
+    let drafts = env.ids_in("drafts").await;
+    assert_eq!(drafts.len(), 1);
+    let draft = env.tool("get_email", json!({ "id": drafts[0] })).await;
+    assert_eq!(draft["subject"], "Maybe");
+    assert_eq!(env.ids_in("sent").await, Vec::<String>::new());
+    assert_eq!(env.delivered_to(&env.eva).await.len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]

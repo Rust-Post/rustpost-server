@@ -590,6 +590,14 @@ can do to a message. (One removal is not the assistant's: when a send is
 refused after its message was stored, `send_email` removes that message
 again, so a refused send leaves nothing in Drafts.)
 
+A send is refused only when `EmailSubmission/set` answers with a SetError
+for it, which it gives before it hands anything to the outbound queue. When
+the method fails as a whole instead, the queue may already hold the message
+(it is queued before the submission is recorded) and deliver it, so
+`send_email` keeps the draft and answers with an error that says the email
+may have been sent and must not be sent again: a retry would send a second
+copy. The user can check Sent and Drafts.
+
 A reply sent with `send_email` marks the answered message `$answered` only
 when the token also has `mail:write`; without it the reply is sent and
 nothing else changes.

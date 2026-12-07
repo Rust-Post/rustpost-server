@@ -1276,6 +1276,12 @@ async fn create_draft(ctx: &ToolCtx<'_>, args: Args) -> ToolResult {
     Ok(json!({ "id": id, "mailbox_id": composed.drafts }))
 }
 
+/// What `send_email` says when it cannot tell whether the email went out.
+/// The model must not retry: a second call would send a second copy.
+const SEND_UNKNOWN: &str = "The email may have been sent: the server failed while sending it \
+    and cannot tell whether it went out. Do not send it again. Its draft stays in the Drafts \
+    mailbox; tell the user, who can check Sent and Drafts before deciding.";
+
 async fn send_email(ctx: &ToolCtx<'_>, args: Args) -> ToolResult {
     const NOT_SENT: &str = "The email was not sent";
     let composed = compose(ctx, &args).await?;
@@ -1315,25 +1321,58 @@ async fn send_email(ctx: &ToolCtx<'_>, args: Args) -> ToolResult {
         ),
     ];
     let answers = jmap(ctx, calls).await?;
-    let id = created_draft(answers.get("c", "Email/set")?, NOT_SENT)?;
-    let submission = answers.get("s", "EmailSubmission/set");
-    let refusal = match submission {
-        Ok(answer) if answer["created"]["send"].is_object() => None,
-        Ok(answer) => Some(ToolError::failed(format!(
-            "{NOT_SENT}: {}.",
-            set_error_text(&answer["notCreated"]["send"])
-        ))),
-        Err(error) => Some(error),
-    };
-    if let Some(refusal) = refusal {
-        // The draft exists only as a step of this call. Left behind, every
-        // refused send would put a message the user never wrote in Drafts.
-        let destroy = call(ctx, "Email/set", json!({ "destroy": [id] }), "d");
-        if jmap(ctx, vec![destroy]).await.is_err() {
-            tracing::warn!(account = %ctx.caller.account.id, "the draft of a refused MCP send stayed in Drafts");
-        }
-        return Err(refusal);
+    let draft = answers.find("c", "Email/set");
+    let id = draft
+        .and_then(|answer| answer["created"]["draft"]["id"].as_str())
+        .map(str::to_owned);
+    // No message stored: there was nothing to send, and why the draft
+    // was refused says more than the submission's "no such email".
+    if let Some(answer) = draft
+        && answer["notCreated"].get("draft").is_some()
+    {
+        return Err(created_draft(answer, NOT_SENT)
+            .err()
+            .unwrap_or(ToolError::Internal));
     }
+    let submission = answers.find("s", "EmailSubmission/set");
+    if !submission.is_some_and(|answer| answer["created"]["send"].is_object()) {
+        // A SetError for the submission is a refusal: `EmailSubmission/set`
+        // gives one only before it hands anything to the outbound queue.
+        // Anything else (the method failed as a whole) may come after the
+        // queue took the message, which then goes out.
+        let refused = submission.and_then(|answer| answer["notCreated"].get("send"));
+        return Err(match (refused, id) {
+            (Some(refusal), Some(id)) => {
+                // The draft exists only as a step of this call. Left
+                // behind, every refused send would put a message the user
+                // never wrote in Drafts.
+                let destroy = call(ctx, "Email/set", json!({ "destroy": [id] }), "d");
+                if jmap(ctx, vec![destroy]).await.is_err() {
+                    tracing::warn!(account = %ctx.caller.account.id, "the draft of a refused MCP send stayed in Drafts");
+                }
+                ToolError::failed(format!("{NOT_SENT}: {}.", set_error_text(refusal)))
+            }
+            (Some(refusal), None) => {
+                ToolError::failed(format!("{NOT_SENT}: {}.", set_error_text(refusal)))
+            }
+            (None, _) => {
+                let error = answers
+                    .find("s", "error")
+                    .map(Value::to_string)
+                    .unwrap_or_default();
+                tracing::error!(account = %ctx.caller.account.id, %error, "an MCP send failed and may have gone out; its draft stays");
+                ToolError::failed(SEND_UNKNOWN)
+            }
+        });
+    }
+    let Some(id) = id else {
+        // Sent, from a draft whose creation then failed as a whole: the
+        // mail went out, but there is no id to return.
+        tracing::error!(account = %ctx.caller.account.id, "an email sent over MCP has no id to report");
+        return Err(ToolError::failed(
+            "The email was sent, but the server could not report its copy. Do not send it again.",
+        ));
+    };
 
     // Sent is sent, wherever the copy ended up.
     let moved = answers

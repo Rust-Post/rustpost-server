@@ -103,6 +103,25 @@ impl PostgresStore {
         PostgresStore::connect(schema.options(), MAX_CONNECTIONS, false).await
     }
 
+    /// Runs `sql` in the store's schema, for a test that makes the
+    /// database fail at one chosen step (a trigger that raises, say).
+    pub async fn execute_sql(&self, sql: &str) {
+        let schema = self
+            .schema
+            .as_ref()
+            .expect("execute_sql is for stores made by testing::store");
+        let mut conn = schema
+            .options()
+            .connect()
+            .await
+            .unwrap_or_else(|error| panic!("cannot connect to {}: {error}", schema.name));
+        sqlx::raw_sql(AssertSqlSafe(sql.to_owned()))
+            .execute(&mut conn)
+            .await
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        let _ = conn.close().await;
+    }
+
     /// Takes the lock of an account's row on a connection of its own and
     /// keeps it (see [`HeldAccount`]).
     pub async fn hold_account(&self, account: AccountId) -> HeldAccount {
