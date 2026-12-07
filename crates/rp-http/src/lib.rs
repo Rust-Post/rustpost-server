@@ -31,7 +31,7 @@ mod wkd_tests;
 
 pub use autoconfig::{Autoconfig, Endpoint, Security};
 pub use limit::{LoginLimiter, LoginLimits, MemoryLimiter};
-pub use oauth::{HttpsClientDocuments, parse_public_url};
+pub use oauth::{HttpsClientDocuments, parse_public_url, public_url_host};
 
 use anyhow::{Context, bail};
 use axum::Router;

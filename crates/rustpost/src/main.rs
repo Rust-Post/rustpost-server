@@ -196,6 +196,27 @@ async fn open_crypto(
 }
 
 /// The DNS names of the configured TLS certificate (the WKD DNS check).
+/// The addresses of this server that client documents are never fetched
+/// from: the hostname's, and those of the `[mcp] public_url` host, which
+/// can be another name that resolves elsewhere (a proxy in front, say). A
+/// name that does not resolve adds nothing and does not stop the start, as
+/// for key lookups.
+async fn mcp_own_addresses(hostname: &str, public_url: &str) -> Vec<std::net::IpAddr> {
+    let public_host = rp_http::public_url_host(public_url);
+    let mut addresses = Vec::new();
+    for host in std::iter::once(hostname).chain(public_host.as_deref()) {
+        let Ok(found) = tokio::net::lookup_host((host, 0)).await else {
+            continue;
+        };
+        for address in found.map(|found| found.ip()) {
+            if !addresses.contains(&address) {
+                addresses.push(address);
+            }
+        }
+    }
+    addresses
+}
+
 fn tls_names(config: &Config) -> Vec<String> {
     config
         .tls
@@ -908,10 +929,8 @@ async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<
         web.mcp = mcp;
         // Client documents must never be fetched from this server itself
         // (docs/mcp.md 4.2), as with key lookups.
-        if let Some(mcp) = web.mcp.as_mut()
-            && let Ok(addresses) = tokio::net::lookup_host((config.hostname.as_str(), 0)).await
-        {
-            mcp.own_addresses = addresses.map(|a| a.ip()).collect();
+        if let Some(mcp) = web.mcp.as_mut() {
+            mcp.own_addresses = mcp_own_addresses(&config.hostname, &mcp.public_url).await;
         }
         if web.tls.is_none() && !web.allow_insecure_http {
             bail!("[http] needs a [tls] section (or allow_insecure_http for development)");
@@ -1183,4 +1202,27 @@ async fn migrate_blobs(
     switched.select(target);
     println!("{}", switched.render());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::IpAddr;
+
+    #[tokio::test]
+    async fn the_public_url_host_is_one_of_the_servers_own_addresses() {
+        let ip = |text: &str| text.parse::<IpAddr>().unwrap();
+        let own = mcp_own_addresses("192.0.2.1", "https://[2001:db8::1]:8443").await;
+        assert_eq!(own, vec![ip("192.0.2.1"), ip("2001:db8::1")]);
+        let own = mcp_own_addresses("192.0.2.1", "https://198.51.100.7").await;
+        assert_eq!(own, vec![ip("192.0.2.1"), ip("198.51.100.7")]);
+        // The same address twice is listed once.
+        let own = mcp_own_addresses("192.0.2.1", "https://192.0.2.1:8443").await;
+        assert_eq!(own, vec![ip("192.0.2.1")]);
+        // A name that does not resolve leaves the other's addresses.
+        let own = mcp_own_addresses("no-such-host.invalid", "https://192.0.2.1").await;
+        assert_eq!(own, vec![ip("192.0.2.1")]);
+        let own = mcp_own_addresses("192.0.2.1", "https://no-such-host.invalid").await;
+        assert_eq!(own, vec![ip("192.0.2.1")]);
+    }
 }
