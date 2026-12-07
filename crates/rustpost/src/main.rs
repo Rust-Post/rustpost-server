@@ -231,8 +231,19 @@ async fn resolve_all(host: &str) -> Vec<std::net::IpAddr> {
 
 /// Whether `address` is assigned to an interface of this machine: only
 /// then can a socket be bound to it. Binding a UDP socket sends nothing.
+/// A Linux host with `ip_nonlocal_bind` set binds any address, so there a
+/// bind proves nothing and no address counts (docs/mcp.md 4.2): counting
+/// every one would refuse the CDN in front again.
 fn is_local_address(address: std::net::IpAddr) -> bool {
-    std::net::UdpSocket::bind((address, 0)).is_ok()
+    !binds_any_address(address) && std::net::UdpSocket::bind((address, 0)).is_ok()
+}
+
+/// Whether this host lets a socket bind any address of `address`'s family
+/// (Linux `ip_nonlocal_bind`, common on keepalived and Kubernetes nodes).
+fn binds_any_address(address: std::net::IpAddr) -> bool {
+    let family = if address.is_ipv4() { "ipv4" } else { "ipv6" };
+    std::fs::read_to_string(format!("/proc/sys/net/{family}/ip_nonlocal_bind"))
+        .is_ok_and(|setting| setting.trim() != "0")
 }
 
 /// The DNS names of the configured TLS certificate (the WKD DNS check).
@@ -1231,9 +1242,14 @@ mod tests {
     #[tokio::test]
     async fn the_public_url_host_is_one_of_the_servers_own_addresses() {
         let ip = |text: &str| text.parse::<IpAddr>().unwrap();
-        // Loopback is on every machine: a public_url there is this server.
+        // Loopback is on every machine: a public_url there is this server,
+        // unless the host binds any address and so cannot tell.
         let own = mcp_own_addresses("192.0.2.1", "https://127.0.0.1:8443").await;
-        assert_eq!(own, vec![ip("192.0.2.1"), ip("127.0.0.1")]);
+        if binds_any_address(ip("127.0.0.1")) {
+            assert_eq!(own, vec![ip("192.0.2.1")]);
+        } else {
+            assert_eq!(own, vec![ip("192.0.2.1"), ip("127.0.0.1")]);
+        }
         // The hostname's addresses count whether or not they are local.
         let own = mcp_own_addresses("127.0.0.1", "https://127.0.0.1").await;
         assert_eq!(own, vec![ip("127.0.0.1")]);
@@ -1254,7 +1270,10 @@ mod tests {
             let own = mcp_own_addresses("192.0.2.1", public_url).await;
             assert_eq!(own, vec![ip("192.0.2.1")], "{public_url}");
         }
-        assert!(is_local_address(ip("127.0.0.1")));
+        assert_eq!(
+            is_local_address(ip("127.0.0.1")),
+            !binds_any_address(ip("127.0.0.1"))
+        );
         assert!(!is_local_address(ip("198.51.100.7")));
     }
 }

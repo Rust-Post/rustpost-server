@@ -170,11 +170,18 @@ fetches it when an authorization request names it:
   that fetcher it goes to port 443 only, and never to this server's own
   addresses: those of `hostname`, and those of the `public_url` host that
   are assigned to this machine. Other addresses of the `public_url` host
-  belong to a CDN or shared proxy in front, which answers for unrelated
-  sites at the same addresses; they are not refused, so that a client
-  document behind the same CDN can be fetched. A fetch through them reaches
-  only the public face anyone reaches, and the issuer's own host is refused
-  by name above.
+  are not refused. Most belong to a CDN or shared proxy in front, which
+  answers for unrelated sites at the same addresses, so refusing them would
+  refuse a client document behind the same CDN. Behind NAT (an Elastic IP,
+  Docker without host networking) the server's own public address is on no
+  interface either, so it is not refused when it differs from the
+  `hostname`'s; the same holds on a Linux host that lets any address be
+  bound (`net.ipv4.ip_nonlocal_bind` or `net.ipv6.ip_nonlocal_bind` set),
+  where the server cannot tell its addresses apart. A fetch through such an
+  address reaches only the public face anyone reaches: port 443, a verified
+  certificate, and the issuer's own host is refused by name above. The
+  private addresses such a setup does have on its interfaces are refused
+  like every private address.
 - Only for a signed-in user (the fetch happens in
   `/api/oauth/authorize/check` and `decide`), and rate-limited per account:
   10 fetches a minute, then 429 (section 6.2). The public endpoints never
