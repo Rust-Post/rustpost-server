@@ -625,11 +625,14 @@ async fn everything_answers_404_while_mcp_is_off() {
                 .header("authorization", "Bearer rpat_x")
                 .body(Body::empty())
                 .unwrap();
-            assert_eq!(
-                env.call(request).await.status,
-                StatusCode::NOT_FOUND,
-                "{method} {path}"
-            );
+            // A bare 404: these are not the webmail's API, and send no
+            // problem document (docs/mcp.md 3).
+            let reply = env.call(request).await;
+            assert_eq!(reply.status, StatusCode::NOT_FOUND, "{method} {path}");
+            assert!(reply.body.is_empty(), "{method} {path}");
+            for header in ["content-type", "access-control-allow-origin"] {
+                assert!(reply.headers.get(header).is_none(), "{method} {path}");
+            }
         }
     }
     let cookie_paths = [

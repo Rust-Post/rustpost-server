@@ -357,7 +357,9 @@ fn method_not_allowed(allowed: &Method) -> Response {
 }
 
 /// What every public endpoint settles first: 404 while MCP is off, the
-/// preflight, and the one method it takes.
+/// preflight, and the one method it takes. That 404 is bare, with no body:
+/// these endpoints are not the webmail's API and never send its problem
+/// documents (docs/mcp.md 3).
 pub(crate) fn admit<'a>(
     app: &'a App,
     method: &Method,

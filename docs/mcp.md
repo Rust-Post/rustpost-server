@@ -95,17 +95,26 @@ With `allow_insecure_http` the scheme may be `http`, for development only.
 A server without `[tls]` (which only starts with `allow_insecure_http`)
 defaults to `http://<hostname>`, with the port when it is not 80.
 
-When MCP is off, `/mcp`, the `/oauth/*` endpoints, the consent page
-`/oauth/authorize`, the two well-known documents and `/api/oauth/*` answer
-404 `not_found` to any method, whether or not the request has a session: no
-route asks for a session or checks the method first. One check does come
-first, because it guards every cookie path and runs before any route is
-looked at: on the consent page and `/api/oauth/*`, a request other than
-`GET`, `HEAD` or `OPTIONS` gets 403 `csrf.missing_header` without the CSRF
-header, and 403 `csrf.bad_origin` with it but with an `Origin` other than
-the server's (docs/web-api.md, common rules). No token works, and `Me`
-(section 6.1) says so. Grants are kept: they work again if MCP is turned
-back on.
+When MCP is off, none of its paths exists: all answer 404 to any method,
+whether or not the request has a session or a token, and no route asks for
+a session or checks the method first. The answer has two forms:
+
+- The public endpoints, which are not the webmail's API and never send its
+  problem documents: `/mcp`, `/oauth/register`, `/oauth/token`,
+  `/oauth/revoke` and the well-known documents
+  (`/.well-known/oauth-protected-resource`, the same with `/mcp` appended,
+  and `/.well-known/oauth-authorization-server`) answer a bare 404, with an
+  empty body and no CORS headers.
+- The cookie paths, the consent page `/oauth/authorize` and `/api/oauth/*`,
+  answer 404 with the problem document `not_found` (docs/web-api.md). One
+  check comes first there, because it guards every cookie path and runs
+  before any route is looked at: a request other than `GET`, `HEAD` or
+  `OPTIONS` gets 403 `csrf.missing_header` without the CSRF header, and 403
+  `csrf.bad_origin` with it but with an `Origin` other than the server's
+  (docs/web-api.md, common rules).
+
+No token works, and `Me` (section 6.1) says so. Grants are kept: they work
+again if MCP is turned back on.
 
 `/oauth/` and `/mcp/` belong to the server whether MCP is on or off: a
 path below them that is not one of the endpoints, such as
