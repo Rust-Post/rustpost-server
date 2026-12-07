@@ -1264,10 +1264,13 @@ pub async fn create_web_session(
     Ok(())
 }
 
-/// The account row shared first: a password change holds it exclusively
+/// The account row locked first: a password change holds it `FOR UPDATE`
 /// from before it replaces the hash until it has deleted the sessions, so
 /// this either sees the new hash and opens nothing, or inserts a session
-/// the change then deletes.
+/// the change then deletes. `FOR KEY SHARE` is the lock the session's
+/// reference to the account takes anyway: it waits for exactly what a
+/// plain insert did, and not for deliveries, which update the row's
+/// counters without `FOR UPDATE`.
 pub async fn create_login_web_session(
     conn: &mut Conn,
     token_hash: String,
@@ -1277,7 +1280,7 @@ pub async fn create_login_web_session(
     expires_at: i64,
 ) -> Result<bool> {
     let disabled: Option<i64> =
-        sqlx::query_scalar("SELECT disabled FROM account WHERE id = $1 FOR SHARE")
+        sqlx::query_scalar("SELECT disabled FROM account WHERE id = $1 FOR KEY SHARE")
             .bind(account.to_string())
             .fetch_optional(&mut *conn)
             .await
