@@ -3433,6 +3433,7 @@ dependencies = [
  "rp-core",
  "rp-crypto",
  "rp-dav",
+ "rp-identity",
  "rp-jmap",
  "rp-mail",
  "rp-mcp",

@@ -42,6 +42,7 @@ rp-bus.workspace = true
 rp-vcard.workspace = true
 rcgen.workspace = true
 rp-blob.workspace = true
+rp-identity.workspace = true
 rp-store.workspace = true
 rp-store-postgres = { workspace = true, features = ["test-support"] }
 rustls.workspace = true

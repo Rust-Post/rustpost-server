@@ -159,15 +159,28 @@ async fn login(
         tracing::info!(%peer, "web login rate limited");
         return Err(Problem::rate_limited());
     }
-    let account = match app.mail.authenticate(&username, password).await {
-        Ok(Some(account)) => account,
+    let login = match app.mail.authenticate_web(&username, password).await {
+        Ok(Some(login)) => login,
         Ok(None) => {
             tracing::info!(%peer, "web login failed");
             return Err(Problem::invalid_credentials());
         }
         Err(error) => return Err(Problem::server_error(error)),
     };
+    // Opened only while the password just verified is still the account's:
+    // a reset that committed since could not end a session it never saw,
+    // and that session could approve OAuth grants.
+    let Some(token) = app
+        .mail
+        .open_login_session(&login, app.inner.session_lifetime)
+        .await
+        .map_err(Problem::server_error)?
+    else {
+        tracing::info!(%peer, "web login failed: the password changed meanwhile");
+        return Err(Problem::invalid_credentials());
+    };
     limiter.succeeded(peer.ip(), &username).await;
+    let account = login.account;
 
     // A new login replaces whatever session this browser had.
     if let Some(old) = app.session_token(&headers) {
@@ -176,11 +189,6 @@ async fn login(
             .await
             .map_err(Problem::server_error)?;
     }
-    let token = app
-        .mail
-        .open_web_session(&account, app.inner.session_lifetime)
-        .await
-        .map_err(Problem::server_error)?;
     let cookie =
         HeaderValue::from_str(&app.session_cookie(&token)).map_err(Problem::server_error)?;
     let mut response = Json(Me::of(&app, &account).await?).into_response();

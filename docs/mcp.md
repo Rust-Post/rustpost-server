@@ -284,7 +284,12 @@ while a client document is fetched) and its account is enabled, checked in
 that same transaction: a session ended by a password change or by
 disabling the account cannot leave a grant behind. The transaction holds
 the session row shared, so a logout that overlaps it waits for the grant
-to commit, or commits first and leaves no session to grant with.
+to commit, or commits first and leaves no session to grant with. A
+password login opens its session only while the password it verified is
+still the account's, checked under the account lock a password change
+holds in the transaction that inserts the session: a login that checked
+the old password just before a reset gets 401 `auth.invalid_credentials`
+instead of a session the reset never ended.
 
 It answers with the redirect `redirect_uri?code=...&state=...&iss=...`. A
 denial redirects with `error=access_denied` and creates nothing.
