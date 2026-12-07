@@ -361,6 +361,7 @@ impl Session {
             "CHILDREN",
             "CONDSTORE",
             "ENABLE",
+            "ESEARCH",
             "ID",
             "IDLE",
             "LIST-EXTENDED",
@@ -732,9 +733,9 @@ impl Session {
                 charset,
                 keys,
                 uid,
-                ret: None,
+                ret,
             } => {
-                self.search(tag, charset, keys, uid).await?;
+                self.search(tag, charset, keys, uid, ret).await?;
             }
             Command::Id => {
                 self.line("* ID (\"name\" \"RustPost\")").await?;
@@ -758,10 +759,8 @@ impl Session {
                 mailbox,
                 uid,
             } => self.copy(tag, set, mailbox, uid, true).await?,
-            // Refused by `search::not_yet` above, until ESEARCH and
-            // SEARCHRES are in.
-            Command::Search { ret: Some(_), .. }
-            | Command::Fetch {
+            // Refused by `search::not_yet` above, until SEARCHRES is in.
+            Command::Fetch {
                 set: SeqSet::Saved, ..
             }
             | Command::Store {

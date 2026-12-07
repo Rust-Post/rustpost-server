@@ -1118,16 +1118,16 @@ async fn store_search_and_expunge() {
     assert!(reply.contains("* SEARCH 1 3\r\n"), "{reply}");
 }
 
-/// Until ESEARCH and SEARCHRES are in, what only they would read (result
-/// options and `$`) gets BAD, logged in or not, as when the decoder could
+/// Until SEARCHRES is in, what only it would read (the result option
+/// `SAVE` and `$`) gets BAD, logged in or not, as when the decoder could
 /// not read it, and nothing runs, also when pipelined. A plain SEARCH
 /// answers as before, and LARGER and SMALLER take RFC 9051's 63-bit sizes.
 #[tokio::test(flavor = "multi_thread")]
-async fn search_return_and_the_saved_result_are_refused_until_supported() {
+async fn search_save_and_the_saved_result_are_refused_until_supported() {
     let server = start(true).await;
     let refused = [
-        "SEARCH RETURN (MIN) ALL",
-        "UID SEARCH RETURN () ALL",
+        "SEARCH RETURN (MIN SAVE) ALL",
+        "UID SEARCH RETURN (save) ALL",
         "SEARCH RETURN (SAVE) DELETED",
         "SEARCH $",
         "UID SEARCH UID $ SMALLER 4096",
@@ -1141,10 +1141,13 @@ async fn search_return_and_the_saved_result_are_refused_until_supported() {
         "UID EXPUNGE $",
     ];
     let (mut anonymous, _) = Client::connect(server.addr).await;
+    // Result options without SAVE are a SEARCH like any other.
+    let reply = anonymous.run("SEARCH RETURN (MIN) ALL").await;
+    assert!(reply.ends_with(" NO authenticate first\r\n"), "{reply}");
     for command in refused {
         let reply = anonymous.run(command).await;
         assert!(
-            reply.ends_with("BAD SEARCH RETURN and $ are not supported yet\r\n")
+            reply.ends_with("BAD SEARCH RETURN (SAVE) and $ are not supported yet\r\n")
                 && reply.lines().count() == 1,
             "{command}: {reply}"
         );
@@ -1155,7 +1158,7 @@ async fn search_return_and_the_saved_result_are_refused_until_supported() {
     for command in refused {
         let reply = client.run(command).await;
         assert!(
-            reply.ends_with("BAD SEARCH RETURN and $ are not supported yet\r\n")
+            reply.ends_with("BAD SEARCH RETURN (SAVE) and $ are not supported yet\r\n")
                 && reply.lines().count() == 1,
             "{command}: {reply}"
         );
@@ -4810,8 +4813,12 @@ async fn imap4rev2_select_lists_the_mailbox_without_recent_or_unseen() {
     deliver(&server, 1).await;
     let reply = client.run("NOOP").await;
     assert_eq!(reply, "* 3 EXISTS\r\nt6 OK done completed\r\n");
+    // IMAP4rev2 answers SEARCH with ESEARCH (RFC 9051 6.4.4).
     let reply = client.run("SEARCH RECENT").await;
-    assert_eq!(reply, "* SEARCH\r\nt7 OK SEARCH completed\r\n");
+    assert_eq!(
+        reply,
+        "* ESEARCH (TAG \"t7\")\r\nt7 OK SEARCH completed\r\n"
+    );
     // A mailbox with a parent: its full name.
     let reply = client.run("EXAMINE INBOX/sub").await;
     assert!(
@@ -4894,7 +4901,7 @@ async fn imap4rev2_sessions_leave_recent_to_imap4rev1_sessions() {
     assert!(!reply.contains("Recent"), "{reply}");
     assert_eq!(
         first.run("SEARCH RECENT").await,
-        "* SEARCH\r\nt7 OK SEARCH completed\r\n"
+        "* ESEARCH (TAG \"t7\")\r\nt7 OK SEARCH completed\r\n"
     );
     deliver(&server, 1).await;
     assert_eq!(
@@ -5084,4 +5091,501 @@ async fn random_imap4rev1_and_imap4rev2_sessions_agree_on_recent() {
         rev2_read_unclaimed >= 3 && rev1_claimed >= 3 && enabled >= 1,
         "{rev2_read_unclaimed} {rev1_claimed} {enabled}"
     );
+}
+
+impl Client {
+    /// Like `run`, with the tag given, for transcripts that quote theirs.
+    async fn run_as(&mut self, tag: &str, command: &str) -> String {
+        self.send_line(&format!("{tag} {command}")).await;
+        let mut all = String::new();
+        loop {
+            let mut line = String::new();
+            let n = self.io.read_line(&mut line).await.unwrap();
+            assert!(n > 0, "connection closed; so far: {all}");
+            all.push_str(&line);
+            if line.starts_with(&format!("{tag} ")) {
+                return all;
+            }
+        }
+    }
+}
+
+/// A message from `from` whose body holds `body`.
+async fn deliver_from(server: &Server, from: &str, body: &str) {
+    let message = format!("From: {from}\r\nTo: ana@example.org\r\nSubject: s\r\n\r\n{body}\r\n");
+    server
+        .mail
+        .deliver(&server.account, Arc::new(message.into_bytes()))
+        .await
+        .unwrap();
+}
+
+/// The numbers of a sequence set such as `2,10:11`, in its order.
+fn expand(set: &str) -> Vec<u32> {
+    let mut numbers = Vec::new();
+    for part in set.split(',') {
+        let (a, b) = part.split_once(':').unwrap_or((part, part));
+        let (a, b): (u32, u32) = (a.parse().unwrap(), b.parse().unwrap());
+        assert!(a < b || part == a.to_string(), "not ascending: {set}");
+        numbers.extend(a..=b);
+    }
+    numbers
+}
+
+/// The untagged lines of a reply.
+fn untagged(reply: &str) -> Vec<&str> {
+    reply
+        .lines()
+        .filter(|line| line.starts_with("* "))
+        .collect()
+}
+
+/// The ESEARCH examples of RFC 9051 6.4.4 and RFC 4731 3.1, on a mailbox
+/// laid out to give their answers: messages 2, 10 and 11 flagged (and 5,
+/// from Smith), 4 the first unseen, three deleted, one with "отпуск". UIDs
+/// start at 7, so the UID example is the RFC's but for its MAX.
+#[tokio::test(flavor = "multi_thread")]
+async fn esearch_answers_the_rfc_examples() {
+    let server = start_rev2().await;
+    for _ in 0..6 {
+        deliver_from(&server, "eva@example.net", "x").await;
+    }
+    let mut client = Client::login(server.addr).await;
+    client.run("SELECT INBOX").await;
+    client.run("STORE 1:* +FLAGS.SILENT (\\Deleted)").await;
+    client.run("EXPUNGE").await;
+    for i in 1..=11 {
+        let from = if i == 5 {
+            "Smith <smith@example.net>"
+        } else {
+            "eva@example.net"
+        };
+        let body = if i == 9 { "pedir отпуск" } else { "nada" };
+        deliver_from(&server, from, body).await;
+    }
+    let reply = client.run("NOOP").await;
+    assert!(reply.contains("* 11 EXISTS"), "{reply}");
+    for command in [
+        "STORE 2,5,10:11 +FLAGS.SILENT (\\Flagged)",
+        "STORE 1:3,5 +FLAGS.SILENT (\\Seen)",
+        "STORE 3,6,8 +FLAGS.SILENT (\\Deleted)",
+    ] {
+        assert!(client.run(command).await.contains(" OK "), "{command}");
+    }
+
+    let transcript = [
+        (
+            "A282",
+            "SEARCH RETURN (MIN COUNT) FLAGGED SINCE 1-Feb-1994 NOT FROM \"Smith\"",
+            "* ESEARCH (TAG \"A282\") MIN 2 COUNT 3",
+        ),
+        (
+            "A283",
+            "SEARCH RETURN () FLAGGED SINCE 1-Feb-1994 NOT FROM \"Smith\"",
+            "* ESEARCH (TAG \"A283\") ALL 2,10:11",
+        ),
+        (
+            "A284",
+            "SEARCH RETURN (MIN) UNSEEN",
+            "* ESEARCH (TAG \"A284\") MIN 4",
+        ),
+        (
+            "A285",
+            "UID SEARCH RETURN (MIN MAX) 1:5000",
+            "* ESEARCH (TAG \"A285\") UID MIN 7 MAX 17",
+        ),
+        (
+            "A286",
+            "SEARCH RETURN (COUNT) DELETED",
+            "* ESEARCH (TAG \"A286\") COUNT 3",
+        ),
+        // Result options in any case and order, ALL among them.
+        (
+            "A287",
+            "search return (count all max min) flagged",
+            "* ESEARCH (TAG \"A287\") MIN 2 MAX 11 ALL 2,5,10:11 COUNT 4",
+        ),
+    ];
+    // An IMAP4rev1 client that asks for result options gets ESEARCH too.
+    for (tag, command, answer) in transcript {
+        let reply = client.run_as(tag, command).await;
+        assert_eq!(
+            reply,
+            format!("{answer}\r\n{tag} OK SEARCH completed\r\n"),
+            "{command}"
+        );
+    }
+    // Without them, IMAP4rev1's SEARCH, as before.
+    let reply = client
+        .run_as("A284", "SEARCH TEXT \"string not in mailbox\"")
+        .await;
+    assert_eq!(reply, "* SEARCH\r\nA284 OK SEARCH completed\r\n");
+
+    // IMAP4rev2's examples: a SEARCH without result options is ALL.
+    let mut rev2 = Client::login_rev2(server.addr).await;
+    rev2.run("SELECT INBOX").await;
+    for (tag, command, answer) in transcript {
+        let reply = rev2.run_as(tag, command).await;
+        assert_eq!(
+            reply,
+            format!("{answer}\r\n{tag} OK SEARCH completed\r\n"),
+            "{command}"
+        );
+    }
+    let reply = rev2
+        .run_as("A284", "SEARCH TEXT \"string not in mailbox\"")
+        .await;
+    assert_eq!(
+        reply,
+        "* ESEARCH (TAG \"A284\")\r\nA284 OK SEARCH completed\r\n"
+    );
+    rev2.send_line("A285 SEARCH CHARSET UTF-8 TEXT {12}").await;
+    rev2.expect("+ ", Duration::from_secs(5)).await;
+    rev2.send_line("отпуск").await;
+    let reply = rev2.expect("A285 ", Duration::from_secs(5)).await;
+    assert_eq!(
+        reply,
+        "* ESEARCH (TAG \"A285\") ALL 9\r\nA285 OK SEARCH completed\r\n"
+    );
+
+    // A SEARCH that fails sends no ESEARCH, in either mode.
+    for session in [&mut client, &mut rev2] {
+        let reply = session
+            .run_as("f1", "SEARCH RETURN (COUNT) CHARSET KOI8-R ALL")
+            .await;
+        assert_eq!(
+            reply,
+            "f1 NO [BADCHARSET (US-ASCII UTF-8)] charset not supported\r\n"
+        );
+        let reply = session.run_as("f2", "SEARCH CHARSET KOI8-R ALL").await;
+        assert!(reply.starts_with("f2 NO [BADCHARSET "), "{reply}");
+    }
+
+    // ALL joins only numbers that were all found: after the EXPUNGE, UIDs
+    // 9, 12 and 14 are gone, and the sequence numbers close up.
+    let reply = client.run("EXPUNGE").await;
+    assert!(reply.contains(" OK "), "{reply}");
+    rev2.run("NOOP").await;
+    let reply = rev2.run_as("u1", "UID SEARCH ALL").await;
+    assert_eq!(
+        untagged(&reply),
+        ["* ESEARCH (TAG \"u1\") UID ALL 7:8,10:11,13,15:17"]
+    );
+    let reply = rev2.run_as("u2", "SEARCH ALL").await;
+    assert_eq!(untagged(&reply), ["* ESEARCH (TAG \"u2\") ALL 1:8"]);
+    // Nothing found: no MIN, MAX or ALL, but COUNT if asked, and the UID
+    // indicator still.
+    for (command, answer) in [
+        ("SEARCH RETURN (MIN MAX ALL) 100", "* ESEARCH (TAG \"n\")"),
+        (
+            "SEARCH RETURN (COUNT MIN) 100",
+            "* ESEARCH (TAG \"n\") COUNT 0",
+        ),
+        (
+            "UID SEARCH RETURN (MAX) UID 100",
+            "* ESEARCH (TAG \"n\") UID",
+        ),
+        (
+            "UID SEARCH RETURN (COUNT) DELETED",
+            "* ESEARCH (TAG \"n\") UID COUNT 0",
+        ),
+    ] {
+        let reply = client.run_as("n", command).await;
+        assert_eq!(untagged(&reply), [answer], "{command}");
+        let reply = rev2.run_as("n", command).await;
+        assert_eq!(untagged(&reply), [answer], "{command}");
+    }
+}
+
+/// MODSEQ in ESEARCH (RFC 4731 3.2, RFC 7162 3.1.10): the MIN or MAX
+/// message's mod-sequence when only that was asked for, the higher of the
+/// two for both, the highest of all found with ALL or COUNT, and none when
+/// nothing was found. IMAP4rev1's SEARCH keeps `(MODSEQ n)`.
+#[tokio::test(flavor = "multi_thread")]
+async fn esearch_reports_the_mod_sequence_the_result_options_ask_for() {
+    let server = start_rev2().await;
+    deliver_n(&server, 4).await;
+    let mut client = Client::login(server.addr).await;
+    client.run("SELECT INBOX (CONDSTORE)").await;
+    // \Draft on 2, then 4, then 3: their mod-sequences rise in that order.
+    let mut modseqs = std::collections::BTreeMap::new();
+    for seq in [2, 4, 3] {
+        let reply = client.run(&format!("STORE {seq} +FLAGS (\\Draft)")).await;
+        modseqs.insert(seq, number_after(&reply, "MODSEQ ("));
+    }
+    let (m2, m3, m4) = (modseqs[&2], modseqs[&3], modseqs[&4]);
+    assert!(m2 < m4 && m4 < m3, "{modseqs:?}");
+    let query = format!("MODSEQ \"/flags/\\\\draft\" all {m2}");
+    for (ret, answer) in [
+        ("(MIN)", format!("MIN 2 MODSEQ {m2}")),
+        ("(MAX)", format!("MAX 4 MODSEQ {m4}")),
+        ("(MIN MAX)", format!("MIN 2 MAX 4 MODSEQ {m4}")),
+        ("(MIN COUNT)", format!("MIN 2 COUNT 3 MODSEQ {m3}")),
+        ("(ALL)", format!("ALL 2:4 MODSEQ {m3}")),
+        ("()", format!("ALL 2:4 MODSEQ {m3}")),
+        ("(MAX COUNT)", format!("MAX 4 COUNT 3 MODSEQ {m3}")),
+    ] {
+        let reply = client
+            .run_as("a1", &format!("SEARCH RETURN {ret} {query}"))
+            .await;
+        assert_eq!(
+            untagged(&reply),
+            [format!("* ESEARCH (TAG \"a1\") {answer}")],
+            "{ret}"
+        );
+    }
+    let reply = client
+        .run_as("a2", &format!("UID SEARCH RETURN (MAX) {query}"))
+        .await;
+    assert_eq!(
+        untagged(&reply),
+        [format!("* ESEARCH (TAG \"a2\") UID MAX 4 MODSEQ {m4}")]
+    );
+    // Nothing found: no MODSEQ.
+    let none = format!("MODSEQ {}", m3 + 1);
+    let reply = client
+        .run_as("a3", &format!("SEARCH RETURN (COUNT) {none}"))
+        .await;
+    assert_eq!(untagged(&reply), ["* ESEARCH (TAG \"a3\") COUNT 0"]);
+    let reply = client
+        .run_as("a4", &format!("SEARCH RETURN () {none}"))
+        .await;
+    assert_eq!(untagged(&reply), ["* ESEARCH (TAG \"a4\")"]);
+
+    // IMAP4rev1 without result options: RFC 7162 3.1.5's SEARCH.
+    let reply = client.run(&format!("SEARCH {query}")).await;
+    assert_eq!(untagged(&reply), [format!("* SEARCH 2 3 4 (MODSEQ {m3})")]);
+    let reply = client.run(&format!("SEARCH {none}")).await;
+    assert_eq!(untagged(&reply), ["* SEARCH"]);
+    // IMAP4rev2 without them: ALL, with MODSEQ.
+    let mut rev2 = Client::login_rev2(server.addr).await;
+    rev2.run("SELECT INBOX (CONDSTORE)").await;
+    let reply = rev2.run_as("a5", &format!("SEARCH {query}")).await;
+    assert_eq!(
+        untagged(&reply),
+        [format!("* ESEARCH (TAG \"a5\") ALL 2:4 MODSEQ {m3}")]
+    );
+    let reply = rev2.run_as("a6", &format!("UID SEARCH {none}")).await;
+    assert_eq!(untagged(&reply), ["* ESEARCH (TAG \"a6\") UID"]);
+}
+
+/// IMAP4rev1 sessions keep RFC 3501's SEARCH response, with the switch on
+/// or off, before ENABLE IMAP4rev2; ESEARCH is announced either way.
+#[tokio::test(flavor = "multi_thread")]
+async fn imap4rev1_search_without_result_options_is_unchanged() {
+    for rev2_allowed in [false, true] {
+        let server = start_with(true, |config| config.imap4rev2 = rev2_allowed).await;
+        deliver_n(&server, 3).await;
+        let mut client = Client::login(server.addr).await;
+        let reply = client.run("CAPABILITY").await;
+        assert!(reply.contains(" ESEARCH "), "{reply}");
+        client.run("SELECT INBOX").await;
+        client.run("STORE 2 +FLAGS.SILENT (\\Seen)").await;
+        for (command, answer) in [
+            ("SEARCH ALL", "* SEARCH 1 2 3"),
+            ("UID SEARCH UNSEEN", "* SEARCH 1 3"),
+            ("SEARCH 5", "* SEARCH"),
+            ("SEARCH CHARSET UTF-8 SUBJECT hola", "* SEARCH 1 2 3"),
+        ] {
+            let reply = client.run(command).await;
+            assert_eq!(untagged(&reply), [answer], "{command}");
+        }
+        let reply = client.run_as("e", "ENABLE IMAP4rev2").await;
+        let enabled = if rev2_allowed {
+            "* ENABLED IMAP4rev2"
+        } else {
+            "* ENABLED"
+        };
+        assert_eq!(untagged(&reply), [enabled]);
+        let reply = client.run_as("s", "SEARCH ALL").await;
+        let answer = if rev2_allowed {
+            "* ESEARCH (TAG \"s\") ALL 1:3"
+        } else {
+            "* SEARCH 1 2 3"
+        };
+        assert_eq!(untagged(&reply), [answer]);
+    }
+}
+
+/// For random mailboxes and queries, ESEARCH's ALL names exactly what
+/// IMAP4rev1's SEARCH lists, and MIN, MAX and COUNT agree with it, by
+/// sequence number and by UID; an IMAP4rev2 SEARCH without result options
+/// answers as `RETURN (ALL)`.
+#[tokio::test(flavor = "multi_thread")]
+async fn esearch_agrees_with_search_on_random_mailboxes() {
+    fn set(dice: &mut Dice, largest: u64) -> String {
+        let bound = |dice: &mut Dice| match dice.roll(6) {
+            0 => "*".to_owned(),
+            _ => (1 + dice.roll(largest + 2)).to_string(),
+        };
+        let mut parts = Vec::new();
+        for _ in 0..1 + dice.roll(3) {
+            if dice.roll(2) == 0 {
+                parts.push(bound(dice));
+            } else {
+                parts.push(format!("{}:{}", bound(dice), bound(dice)));
+            }
+        }
+        parts.join(",")
+    }
+    fn key(dice: &mut Dice, depth: u32, largest: u64) -> String {
+        let flags = [
+            "ALL",
+            "SEEN",
+            "UNSEEN",
+            "FLAGGED",
+            "UNFLAGGED",
+            "DELETED",
+            "ANSWERED",
+            "UNDELETED",
+            "DRAFT",
+            "SMALLER 1",
+            "LARGER 1",
+        ];
+        match dice.roll(if depth > 2 { 3 } else { 6 }) {
+            0 => flags[dice.roll(flags.len() as u64) as usize].to_owned(),
+            1 => set(dice, largest),
+            2 => format!("UID {}", set(dice, largest + 6)),
+            3 => format!("NOT {}", key(dice, depth + 1, largest)),
+            4 => format!(
+                "OR {} {}",
+                key(dice, depth + 1, largest),
+                key(dice, depth + 1, largest)
+            ),
+            _ => format!(
+                "({} {})",
+                key(dice, depth + 1, largest),
+                key(dice, depth + 1, largest)
+            ),
+        }
+    }
+    fn numbers(reply: &str) -> Vec<u32> {
+        let line = untagged(reply)[0];
+        let line = line.strip_prefix("* SEARCH").unwrap();
+        line.split_whitespace()
+            .map(|n| n.parse().unwrap())
+            .collect()
+    }
+    /// The return data of an ESEARCH line, by name.
+    fn data(reply: &str, tag: &str, uid: bool) -> std::collections::BTreeMap<String, String> {
+        let lines = untagged(reply);
+        assert_eq!(lines.len(), 1, "{reply}");
+        let head = format!("* ESEARCH (TAG \"{tag}\"){}", if uid { " UID" } else { "" });
+        let rest = lines[0]
+            .strip_prefix(&head)
+            .unwrap_or_else(|| panic!("{reply}"));
+        let words: Vec<&str> = rest.split_whitespace().collect();
+        assert!(words.len().is_multiple_of(2), "{reply}");
+        let pairs = words.chunks(2).map(|p| (p[0].to_owned(), p[1].to_owned()));
+        let map: std::collections::BTreeMap<_, _> = pairs.collect();
+        assert_eq!(map.len(), words.len() / 2, "a name twice: {reply}");
+        map
+    }
+
+    for seed in 1..=3u64 {
+        let server = start_rev2().await;
+        let mut dice = Dice::new(seed);
+        let mut client = Client::login(server.addr).await;
+        let mut rev2 = Client::login_rev2(server.addr).await;
+        client.run("SELECT INBOX").await;
+        for round in 0..5 {
+            // Grow, change flags, expunge some: UIDs get gaps.
+            deliver_n(&server, 1 + dice.roll(6) as usize).await;
+            client.run("NOOP").await;
+            let total = numbers(&client.run("SEARCH ALL").await).len() as u64;
+            for flag in ["\\Seen", "\\Flagged", "\\Answered", "\\Draft", "\\Deleted"] {
+                let set = set(&mut dice, total);
+                client
+                    .run(&format!("STORE {set} +FLAGS.SILENT ({flag})"))
+                    .await;
+            }
+            if dice.roll(2) == 0 {
+                client.run("EXPUNGE").await;
+            }
+            rev2.run("SELECT INBOX").await;
+            let total = numbers(&client.run("SEARCH ALL").await).len() as u64;
+            for query in 0..25 {
+                let program = key(&mut dice, 0, total);
+                for uid in [false, true] {
+                    let prefix = if uid { "UID " } else { "" };
+                    let context = format!(
+                        "seed {seed} round {round} query {query}: {prefix}SEARCH {program}"
+                    );
+                    let expected = numbers(&client.run(&format!("{prefix}SEARCH {program}")).await);
+                    let reply = client
+                        .run_as(
+                            "e",
+                            &format!("{prefix}SEARCH RETURN (MIN MAX ALL COUNT) {program}"),
+                        )
+                        .await;
+                    assert!(
+                        reply.ends_with("e OK SEARCH completed\r\n"),
+                        "{context}: {reply}"
+                    );
+                    let got = data(&reply, "e", uid);
+                    assert_eq!(
+                        got["COUNT"],
+                        expected.len().to_string(),
+                        "{context}: {reply}"
+                    );
+                    match (expected.first(), expected.last()) {
+                        (Some(min), Some(max)) => {
+                            assert_eq!(expand(&got["ALL"]), expected, "{context}: {reply}");
+                            assert_eq!(got["MIN"], min.to_string(), "{context}: {reply}");
+                            assert_eq!(got["MAX"], max.to_string(), "{context}: {reply}");
+                            assert_eq!(got.len(), 4, "{context}: {reply}");
+                        }
+                        _ => assert_eq!(got.len(), 1, "{context}: {reply}"),
+                    }
+                    let reply = rev2.run_as("r", &format!("{prefix}SEARCH {program}")).await;
+                    let got = data(&reply, "r", uid);
+                    match expected.is_empty() {
+                        false => assert_eq!(expand(&got["ALL"]), expected, "{context}: {reply}"),
+                        true => assert!(got.is_empty(), "{context}: {reply}"),
+                    }
+                    // A random mix of result options gives what was asked
+                    // for and nothing else; none at all means ALL.
+                    let mask = dice.roll(16);
+                    let names = ["MIN", "MAX", "ALL", "COUNT"];
+                    let asked: Vec<&str> = (0..4)
+                        .filter(|bit| mask & (1 << bit) != 0)
+                        .map(|bit| names[bit])
+                        .collect();
+                    let reply = client
+                        .run_as(
+                            "m",
+                            &format!("{prefix}SEARCH RETURN ({}) {program}", asked.join(" ")),
+                        )
+                        .await;
+                    let got = data(&reply, "m", uid);
+                    let mut want = std::collections::BTreeMap::new();
+                    let all = asked.is_empty() || asked.contains(&"ALL");
+                    if let (Some(min), Some(max)) = (expected.first(), expected.last()) {
+                        if asked.contains(&"MIN") {
+                            want.insert("MIN".to_owned(), min.to_string());
+                        }
+                        if asked.contains(&"MAX") {
+                            want.insert("MAX".to_owned(), max.to_string());
+                        }
+                        if all {
+                            want.insert(
+                                "ALL".to_owned(),
+                                got.get("ALL").cloned().unwrap_or_default(),
+                            );
+                            assert_eq!(expand(&got["ALL"]), expected, "{context}: {reply}");
+                        }
+                    }
+                    if asked.contains(&"COUNT") {
+                        want.insert("COUNT".to_owned(), expected.len().to_string());
+                    }
+                    assert_eq!(
+                        got,
+                        want,
+                        "{context}: RETURN ({}): {reply}",
+                        asked.join(" ")
+                    );
+                }
+            }
+        }
+    }
 }

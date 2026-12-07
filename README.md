@@ -27,7 +27,8 @@ What works today:
   SPECIAL-USE and LIST-STATUS), STATUS with `DELETED` and `SIZE`, fetch,
   flags, APPEND (with APPENDLIMIT and LITERAL-),
   expunge and SEARCH with every RFC 3501 key (flags, dates, addresses,
-  subject, any header field, decoded body text); IDLE, MOVE, UIDPLUS,
+  subject, any header field, decoded body text) and ESEARCH's result
+  options (MIN, MAX, ALL, COUNT); IDLE, MOVE, UIDPLUS,
   folder management, and CONDSTORE and QRESYNC (RFC 7162) so clients
   resynchronize only what changed ([docs/imap.md](docs/imap.md)); checked
   under concurrent load with imaptest (`interop/imaptest.py`)
