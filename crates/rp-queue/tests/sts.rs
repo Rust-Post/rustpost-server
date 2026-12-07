@@ -113,6 +113,29 @@ async fn send(env: &Env, queue: &Arc<Queue>) -> QueuedRcpt {
     env.mail.queued_recipients(&id).await.unwrap().remove(0)
 }
 
+/// [`send`], and the TLS policy its attempt recorded in the trace.
+async fn send_traced(env: &Env, queue: &Arc<Queue>) -> (QueuedRcpt, String) {
+    let envelope = SubmitEnvelope {
+        mail_from: "ana@example.org".into(),
+        rcpt_to: vec!["eva@remote.test".into()],
+    };
+    let raw = Arc::new(MESSAGE.as_bytes().to_vec());
+    let id = env.mail.submit(&env.ana, envelope, raw).await.unwrap().id;
+    assert_eq!(queue.run_once(now()).await.unwrap(), 1);
+    env.mail.flush_traces().await;
+    let trace = env.mail.message_trace(&id).await.unwrap().unwrap();
+    let attempt: serde_json::Value = trace
+        .events
+        .iter()
+        .filter(|e| e.kind == "attempt")
+        .map(|e| serde_json::from_str(&e.detail).unwrap())
+        .next_back()
+        .unwrap();
+    let policy = attempt["tlsPolicy"].as_str().unwrap_or_default().to_owned();
+    let rcpt = env.mail.queued_recipients(&id).await.unwrap().remove(0);
+    (rcpt, policy)
+}
+
 fn reply(rcpt: &QueuedRcpt) -> &str {
     rcpt.last_reply.as_deref().unwrap_or_default()
 }
@@ -177,6 +200,62 @@ async fn enforced_policy_never_falls_back_to_plaintext() {
     assert!(fake.received().is_empty(), "nothing was sent");
     assert_eq!(rcpt.status, RcptStatus::Pending);
     assert!(reply(&rcpt).starts_with("451 4.7.10"), "{rcpt:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_tls_failure_is_an_mta_sts_failure() {
+    let env = env().await;
+    let mx = [(10, "mx.remote.test")];
+    // No STARTTLS under an enforced policy: the policy's failure.
+    let fake = fake::start(Script::default()).await;
+    let queue = queue(&env, &fake, &mx, ENFORCE, None);
+    let (rcpt, policy) = send_traced(&env, &queue).await;
+    assert_eq!(rcpt.status, RcptStatus::Pending);
+    assert!(policy.starts_with("mta-sts-fail: "), "{policy}");
+    assert!(policy.contains("does not offer STARTTLS"), "{policy}");
+
+    // A busy server, even with a 4.7 code, has not failed the policy.
+    let (mut script, roots) = tls_fake("mx.remote.test");
+    script.greeting = "421 4.7.0 mx.remote.test busy".into();
+    let fake = fake::start(script).await;
+    let queue = self::queue(&env, &fake, &mx, ENFORCE, Some(roots));
+    let (rcpt, policy) = send_traced(&env, &queue).await;
+    assert_eq!(rcpt.status, RcptStatus::Pending);
+    assert!(fake.received().is_empty());
+    assert_eq!(policy, "required");
+
+    // A certificate nobody vouches for, and STARTTLS refused: the policy's.
+    let (script, _) = tls_fake("mx.remote.test");
+    let fake = fake::start(script).await;
+    let queue = self::queue(&env, &fake, &mx, ENFORCE, None);
+    let (_, policy) = send_traced(&env, &queue).await;
+    assert!(policy.starts_with("mta-sts-fail: "), "{policy}");
+    let refused = Script {
+        starttls_reply: Some("454 4.7.0 TLS not available".into()),
+        ..Script::default()
+    };
+    let fake = fake::start(refused).await;
+    let queue = self::queue(&env, &fake, &mx, ENFORCE, None);
+    let (_, policy) = send_traced(&env, &queue).await;
+    assert!(policy.starts_with("mta-sts-fail: 454"), "{policy}");
+
+    // A 421 to STARTTLS and a handshake that never starts are not.
+    let busy = Script {
+        starttls_reply: Some("421 4.7.0 too many TLS sessions".into()),
+        ..Script::default()
+    };
+    let stalled = Script {
+        starttls_stall: true,
+        ..Script::default()
+    };
+    for script in [busy, stalled] {
+        let fake = fake::start(script).await;
+        let queue = self::queue(&env, &fake, &mx, ENFORCE, None);
+        let (rcpt, policy) = send_traced(&env, &queue).await;
+        assert_eq!(rcpt.status, RcptStatus::Pending);
+        assert!(fake.received().is_empty());
+        assert_eq!(policy, "required");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
