@@ -1677,26 +1677,40 @@ async fn what_a_message_says_stays_inside_message_fields() {
     assert_eq!(email["attachments"][0]["name"], format!("{INJECTION}.pdf"));
     assert!(email["body_text"].as_str().unwrap().starts_with(INJECTION));
 
-    // Errors about this message do not quote it either.
+    // Errors about this message do not quote it either. Each is the error
+    // the call was made for, so that none passes by failing some other way
+    // before it reaches the message.
     let failures = [
-        ("get_email", json!({ "id": "E999999" })),
+        (
+            "get_email",
+            json!({ "id": "E999999" }),
+            "No email has this id. Use an id from search_emails.",
+        ),
         (
             "update_emails",
             json!({ "ids": [id], "mailbox_id": "M999999" }),
+            "Unknown mailbox_id. Call list_mailboxes for the mailbox ids.",
         ),
-        ("update_emails", json!({ "ids": [id] })),
+        (
+            "update_emails",
+            json!({ "ids": [id] }),
+            "Nothing to change: pass seen, flagged or mailbox_id.",
+        ),
         (
             "send_email",
             json!({ "to": [], "subject": "Re", "body": "x", "in_reply_to_id": id }),
+            "The email was not sent: it has no recipients.",
         ),
         (
             "send_email",
             json!({ "to": ["not an address"], "subject": "Re", "body": "x", "in_reply_to_id": id }),
+            "The email was not sent: to has an invalid address.",
         ),
     ];
-    for (name, arguments) in failures {
+    for (name, arguments, error) in failures {
         let result = env.call_result(ALL, name, arguments).await;
         assert_eq!(result["isError"], true, "{name}");
+        assert_eq!(result["content"][0]["text"], error, "{name}");
         assert!(!said(&result), "{name}: {result}");
     }
     // The server's own words are the same whatever the mailbox holds.
