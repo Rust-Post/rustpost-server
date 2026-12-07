@@ -1034,7 +1034,7 @@ async fn a_slow_fetch_does_not_bring_back_a_withdrawn_redirect_uri() {
     assert!(matches!(w.check(&request).await, Ok(Checked::Consent(_))));
     // ...and the slow one, ending last, saves nothing and uses that copy.
     slow.finish.notify_one();
-    let Ok(Checked::Consent(consent)) = task.await.unwrap() else {
+    let Ok(Checked::Consent(consent)) = finished(task, "the slow check").await else {
         panic!("the slow fetch was refused");
     };
     assert_eq!(consent.client.redirect_uris, [REDIRECT]);
@@ -1778,7 +1778,7 @@ impl Model {
         }
         let mut winners = Vec::new();
         for task in tasks {
-            if let Ok(tokens) = task.await.unwrap() {
+            if let Ok(tokens) = finished(task, "a concurrent redemption").await {
                 winners.push(tokens);
             }
         }
@@ -1811,7 +1811,7 @@ impl Model {
         }
         let mut winners = Vec::new();
         for task in tasks {
-            if let Ok(tokens) = task.await.unwrap() {
+            if let Ok(tokens) = finished(task, "a concurrent refresh").await {
                 winners.push(tokens);
             }
         }

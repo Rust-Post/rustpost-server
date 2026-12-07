@@ -294,6 +294,16 @@ pub(crate) mod conformance {
         format!("{prefix}{}", uuid::Uuid::now_v7().simple())
     }
 
+    /// What a concurrent operation returned, failing instead of hanging if
+    /// it takes more than ten seconds: these tests race transactions for
+    /// one row, and a lock they deadlock on should fail the run.
+    async fn joined<T>(task: tokio::task::JoinHandle<T>, what: &str) -> T {
+        tokio::time::timeout(std::time::Duration::from_secs(10), task)
+            .await
+            .unwrap_or_else(|_| panic!("waited ten seconds for {what} to end"))
+            .unwrap()
+    }
+
     async fn account(store: &dyn Store) -> Account {
         let org = store.create_org("Org").await.unwrap();
         let domain = format!("{}.test", uuid::Uuid::now_v7().simple());
@@ -837,7 +847,7 @@ pub(crate) mod conformance {
         }
         let mut issued = 0;
         for task in tasks {
-            match task.await.unwrap() {
+            match joined(task, "a concurrent redemption").await {
                 OauthRedeemed::Issued(_) => issued += 1,
                 OauthRedeemed::Replayed(_) | OauthRedeemed::Invalid => {}
             }
@@ -952,7 +962,7 @@ pub(crate) mod conformance {
         }
         let mut winners = Vec::new();
         for task in tasks {
-            match task.await.unwrap() {
+            match joined(task, "a concurrent rotation").await {
                 (OauthRotated::Rotated(_), hashes) => winners.push(hashes),
                 (OauthRotated::Retried, (access, refresh)) => {
                     assert!(!alive(&*store, &access).await);
