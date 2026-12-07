@@ -563,7 +563,10 @@ literal8, which is refused (section 5).
 `imap4rev2` in the configuration file's `[imap]` section. Setting it to
 `false` is an off switch: the server then announces IMAP4rev1 alone,
 ignores `ENABLE IMAP4rev2`, and every client gets IMAP4rev1 with the
-extensions above, which stay on.
+extensions above, which stay on. The configuration file refuses keys it
+does not know, so a release from before this setting will not start with
+`imap4rev2` in the file, even as `false`: remove the line before going back
+to one.
 
 Nothing changes for a client until it sends `ENABLE IMAP4rev2`, as 7.2.2
 asks of a server that announces both; IMAP4rev1 clients (Thunderbird,
