@@ -570,6 +570,16 @@ async fn drafts_take_any_keyword_and_several_mailboxes() {
         email["keywords"],
         json!({ "$draft": true, "$junk": true, "work": true })
     );
+    // All of it stored with the message, in one transaction, rather than
+    // changed into it afterwards: the email's only change is its creation.
+    let changes = env.mail.changes_since(env.ana.id, 0, 1_000).await.unwrap();
+    let email_id = ids::parse_email(&id).unwrap();
+    let of_email: Vec<&str> = changes
+        .iter()
+        .filter(|c| c.kind == "email" && c.object_id == email_id)
+        .map(|c| c.op.as_str())
+        .collect();
+    assert_eq!(of_email, ["c"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
