@@ -28,13 +28,11 @@ permissions:
 env:
   BUILT_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
 
-# One publish per ref at a time, so an older commit cannot move edge back
-# after a newer one; a queued run is replaced by a newer one. Runs for a
-# failed CI build nothing, so they wait in a group of their own instead of
-# replacing a queued run that would publish.
+# Keep pending publishes instead of replacing them in CI completion order.
+# Failed CI runs build nothing and do not use a slot in the publish queue.
 concurrency:
-  group: publish-${{ github.ref }}-${{ github.event.workflow_run.conclusion || 'run' }}
-  cancel-in-progress: false
+  group: publish-${{ github.ref }}-${{ (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success') && 'run' || 'skipped' }}
+  queue: max
 
 jobs:
   build:
@@ -114,6 +112,12 @@ jobs:
     needs: build
     runs-on: ubuntu-24.04
     steps:
+      - uses: actions/checkout@v4
+        if: github.ref == 'refs/heads/main'
+        with:
+          ref: ${{ env.BUILT_SHA }}
+          fetch-depth: 0
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           path: ${{ runner.temp }}/digests
@@ -134,10 +138,49 @@ jobs:
       - uses: aws-actions/amazon-ecr-login@v2
         with:
           registry-type: public
+      - name: Check the published commit before moving tags
+        id: freshness
+        if: github.ref == 'refs/heads/main'
+        env:
+          ECR: ${{ vars.ECR_PUBLIC_REGISTRY }}/rustpost-server
+          GHCR: ghcr.io/${{ env.GHCR_OWNER }}/rustpost-server
+        run: |
+          # The queue serializes writers but cannot order CI completions by SHA.
+          # Check both registries because a previous push may have updated only one.
+          for image in "$ECR" "$GHCR"; do
+            if ! configs=$(docker buildx imagetools inspect "$image:edge" --format '{{json .Image}}' 2>&1); then
+              if [[ "$configs" == "ERROR: $image:edge: not found" ]]; then
+                continue
+              fi
+              echo "Could not inspect $image:edge" >&2
+              exit 1
+            fi
+            if ! published_sha=$(jq -er '
+              (if has("config") then [.] else
+                [to_entries[] | select(.key | startswith("linux/")) | .value]
+              end) | map(.config.Labels["org.opencontainers.image.revision"]) | unique |
+              if length == 1 then .[0] | strings | select(test("^[0-9a-f]{40}$")) else empty end
+            ' <<< "$configs"); then
+              echo "No consistent commit revision found on $image:edge" >&2
+              exit 1
+            fi
+            if git merge-base --is-ancestor "$published_sha" "$BUILT_SHA"; then
+              continue
+            fi
+            if git merge-base --is-ancestor "$BUILT_SHA" "$published_sha"; then
+              echo "Skipping $BUILT_SHA: $image:edge already points to newer commit $published_sha"
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "Cannot order $BUILT_SHA against $published_sha from $image:edge" >&2
+            exit 1
+          done
       - name: Short commit for the sha tag
         id: built
+        if: steps.freshness.outputs.skip != 'true'
         run: echo "short=${BUILT_SHA::7}" >> "$GITHUB_OUTPUT"
       - id: meta
+        if: steps.freshness.outputs.skip != 'true'
         uses: docker/metadata-action@v5
         with:
           images: |
@@ -149,18 +192,21 @@ jobs:
             type=semver,pattern={{major}}
             type=raw,value=sha-${{ steps.built.outputs.short }}
       - name: Create the multi-platform image in both registries
+        if: steps.freshness.outputs.skip != 'true'
         working-directory: ${{ runner.temp }}/digests
         env:
           ECR: ${{ vars.ECR_PUBLIC_REGISTRY }}/rustpost-server
           GHCR: ghcr.io/${{ env.GHCR_OWNER }}/rustpost-server
         run: |
+          digests=(*)
           for image in "$ECR" "$GHCR"; do
             tags=$(jq -cr --arg image "$image" '.tags | map(select(startswith($image + ":"))) | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON")
             # shellcheck disable=SC2086
-            docker buildx imagetools create $tags $(printf "$image@sha256:%s " *)
+            docker buildx imagetools create $tags "${digests[@]/#/$image@sha256:}"
           done
       - name: Read the index digest
         id: index
+        if: steps.freshness.outputs.skip != 'true'
         env:
           ECR: ${{ vars.ECR_PUBLIC_REGISTRY }}/rustpost-server
           VERSION: ${{ steps.meta.outputs.version }}
@@ -169,7 +215,9 @@ jobs:
           docker buildx imagetools inspect "$ECR:$VERSION"
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
       - uses: sigstore/cosign-installer@v3
+        if: steps.freshness.outputs.skip != 'true'
       - name: Sign the image
+        if: steps.freshness.outputs.skip != 'true'
         env:
           DIGEST: ${{ steps.index.outputs.digest }}
         run: |
