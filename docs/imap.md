@@ -5,7 +5,7 @@ session view, the rules for reporting removals, CONDSTORE and QRESYNC
 (RFC 7162), `\Recent`, JMAP's `/changes`, and folder lists (LIST). Code: `crates/rp-imap` (`lib.rs`, `condstore.rs`), with the
 parser in `crates/rp-imap-wire` and storage in `crates/rp-store-postgres`.
 It also says how the parser refuses literals that do not fit the size limit,
-and how far IMAP4rev2 (RFC 9051) is along.
+and what changes for a client that enables IMAP4rev2 (RFC 9051).
 
 ## 1. The model underneath
 
@@ -290,9 +290,9 @@ is a basic part, and a parser that follows that grammar rejects a response
 that writes it as a message. RFC 9755 6 notes that the answer depends on
 the revision in use, and RFC 9051 7.2.2 has a server that also speaks
 IMAP4rev1 answer with RFC 3501's forms until the client sends `ENABLE
-IMAP4rev2`. Only IMAP4rev1 is advertised, so every session gets the basic
-form. `encode::body_structure` writes RFC 9051's with `rev2`, for an
-IMAP4rev2 mode to come. In that form a message part whose message the
+IMAP4rev2`. So a session gets the basic form until it enables IMAP4rev2,
+and RFC 9051's after: `encode::body_structure` writes that one with
+`rev2`, which the session passes on. In RFC 9051's form a message part whose message the
 parser could not read (an empty one, one in a transfer encoding it does
 not know, one past its limits) gets an empty envelope and body, as
 RFC 9051 has no basic form for it.
@@ -330,8 +330,8 @@ is.
 
 `FETCH` answers `BINARY[part]`, `BINARY.PEEK[part]` and `BINARY.SIZE[part]`
 (RFC 9051 6.4.5 and 7.5.2, which take them from RFC 3516) in every
-session. Neither `BINARY` nor `IMAP4rev2` is announced yet, so clients have
-no reason to ask for them.
+session. IMAP4rev2, which is announced, has them; `BINARY` is not, since
+it would also promise APPEND's literal8 (below).
 
 - The part's body is sent with its Content-Transfer-Encoding removed:
   `7bit`, `8bit` and `binary` (or no field) leave it as it is; `base64`
@@ -559,12 +559,50 @@ may see it reset rather than read the BYE.
 
 ## 9. IMAP4rev2
 
-IMAP4rev2 (RFC 9051) is being added in steps, behind `Config::imap4rev2`
-in `crates/rp-imap` (off, and not in the configuration file): only with it
-on does the server announce `IMAP4rev2` and take `ENABLE IMAP4rev2`. Until
-every behaviour IMAP4rev2 asks for is in place, it stays off, and clients
-get IMAP4rev1 with the extensions IMAP4rev2 folds in, each announced by its
-own name (RFC 9051 Appendix A).
+The server announces `IMAP4rev1 IMAP4rev2`, and every extension IMAP4rev2
+folds in by its own name too, so IMAP4rev1 clients can use them (RFC 9051
+Appendix A): `ENABLE`, `ESEARCH`, `SEARCHRES`, `IDLE`, `NAMESPACE`,
+`UNSELECT`, `UIDPLUS`, `MOVE`, `LIST-EXTENDED`, `LIST-STATUS`,
+`SPECIAL-USE`, `CHILDREN`, `LITERAL-`, `STATUS=SIZE` and, where a password
+may be sent, `SASL-IR`. `BINARY` is not announced: IMAP4rev2 has only its
+FETCH items (Appendix B), and the capability would promise APPEND's
+literal8, which is refused (section 5).
+
+`Config::imap4rev2` in `crates/rp-imap` is on by default, and so is
+`imap4rev2` in the configuration file's `[imap]` section. Setting it to
+`false` is an off switch: the server then announces IMAP4rev1 alone,
+ignores `ENABLE IMAP4rev2`, and every client gets IMAP4rev1 with the
+extensions above, which stay on. The configuration file refuses keys it
+does not know, so a release from before this setting will not start with
+`imap4rev2` in the file, even as `false`: remove the line before going back
+to one.
+
+Nothing changes for a client until it sends `ENABLE IMAP4rev2`, as 7.2.2
+asks of a server that announces both; IMAP4rev1 clients (Thunderbird,
+Apple Mail, Outlook, Python's `imaplib`) see the server as before, with the
+extensions they ask for by name. After `ENABLE IMAP4rev2`, the session
+answers as RFC 9051 has it, item by item below:
+
+| | IMAP4rev1 session | after `ENABLE IMAP4rev2` |
+|---|---|---|
+| SEARCH without `RETURN` | `* SEARCH 1 2 3` | `* ESEARCH (TAG "t") ALL 1:3` |
+| SEARCH with `RETURN` | ESEARCH | ESEARCH |
+| SELECT, EXAMINE | `RECENT`, `[UNSEEN n]` | `* LIST (...)`, no `RECENT` or `[UNSEEN]` |
+| `\Recent` | claimed, shown in FLAGS, `RECENT` with EXISTS | none |
+| Mailbox names | modified UTF-7 | UTF-8, as sent |
+| Quoted strings sent | 7-bit | may carry UTF-8 |
+| `message/global` in BODYSTRUCTURE | a basic part | a message, like `message/rfc822` |
+
+One part of RFC 9051's grammar is not taken yet: a FETCH `<partial>` origin
+or length past 32 bits (its `number64`) is `BAD`, as in IMAP4rev1. No message
+can be that large here (the size limit of section 8), and a response could
+not echo such an origin anyway, since the `<origin>` it carries is a 32-bit
+`number`.
+
+Accepted in both: UTF-8 in quoted strings, `LITERAL-`, `$` and result
+options, every extension above, and what IMAP4rev2 dropped (`LSUB`,
+`CHECK`, `RFC822*`, `STATUS RECENT`, `SEARCH NEW`/`OLD`/`RECENT`). The same
+in both: CAPABILITY, and the UID in every unsolicited FETCH.
 
 - The switch: `ENABLE IMAP4rev2` (the decoder upper-cases the name) sets
   the session's `rev2` and answers `* ENABLED IMAP4rev2`. Until a client
@@ -617,6 +655,10 @@ own name (RFC 9051 Appendix A).
   deliberate leniency: Appendix A only has the server not send removed
   data unasked, and STATUS RECENT counts the unclaimed messages as for
   anyone.
+- BODY and BODYSTRUCTURE (7.5.2, Appendix E 16): a `message/global` part
+  is written as a message, with the envelope, body structure and line
+  count of the message inside, as RFC 9051's `media-message` has it; RFC
+  3501's grammar has it as a basic part (section 5).
 - SEARCH (6.4.4, 7.3.4, Appendix E 4): IMAP4rev2 answers SEARCH with
   ESEARCH only, so for a client that enabled it a SEARCH without result
   options answers as `RETURN (ALL)` would: `* ESEARCH (TAG "t") [UID] ALL
@@ -785,7 +827,11 @@ the charset). Past any of them the command gets BAD.
   literal over the limit or over 4096 octets when not synchronizing,
   before and after login, synchronizing literals refused before they are
   sent, on lines with a tag and without, APPENDLIMIT, the capabilities,
-  `ENABLE IMAP4rev2` with the switch off and on, UNSELECT with nothing
+  RFC 9051 section 8's sample connection (adapted: LOGIN, the server's own
+  SELECT data, a body of the size the sample's BODY gives) on a server with
+  the default configuration, the capability list in full with the switch
+  on and off and unchanged by login and ENABLE, `message/global` in each
+  mode's BODYSTRUCTURE, `ENABLE IMAP4rev2` with the switch off and on, UNSELECT with nothing
   selected, STATUS and LIST-STATUS `DELETED` and `SIZE`, IMAP4rev2's names
   (UTF-8 quoted strings from an IMAP4rev1 client, one mailbox as each mode
   names it in every response that carries a name, a command pipelined

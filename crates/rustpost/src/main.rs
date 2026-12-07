@@ -840,9 +840,7 @@ async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<
         tracing::warn!("queue worker disabled: another node must deliver queued mail");
     }
 
-    let mut imap = rp_imap::Config::new();
-    imap.tls = tls.clone();
-    imap.allow_plaintext_auth = config.imap.allow_plaintext_auth;
+    let imap = config.imap.server_config(tls.clone());
     if let Some(addr) = &config.imap.listen {
         let listener = TcpListener::bind(addr)
             .await

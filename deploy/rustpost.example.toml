@@ -94,6 +94,11 @@ mta_sts = true
 [imap]
 listen = "0.0.0.0:143"
 tls_listen = "0.0.0.0:993"
+# IMAP4rev2 (RFC 9051) is announced beside IMAP4rev1; false turns it off,
+# and every client then gets IMAP4rev1 with the extensions it has. Releases
+# before this setting refuse to start with it in the file: remove the line,
+# not just set it, before going back to one.
+# imap4rev2 = true
 
 # ManageSieve, for Sieve add-ons and command line tools. STARTTLS on the
 # same port; needs the [tls] section. Leave out listen to turn it off.

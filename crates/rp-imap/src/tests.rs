@@ -517,6 +517,11 @@ impl Client {
     async fn run_bytes(&mut self, command: &str) -> Vec<u8> {
         let tag = format!("t{}", self.next);
         self.next += 1;
+        self.run_bytes_as(&tag, command).await
+    }
+
+    /// `run_bytes` with the tag given.
+    async fn run_bytes_as(&mut self, tag: &str, command: &str) -> Vec<u8> {
         self.send_line(&format!("{tag} {command}")).await;
         let mut all = Vec::new();
         loop {
@@ -996,6 +1001,22 @@ async fn message_global_parts_show_the_message_inside() {
             let literal = format!("BODY[{section}] {{{}}}\r\n{expected})", expected.len());
             assert!(reply.contains(&literal), "{field} {section}: {reply}");
         }
+    }
+
+    // A client that enabled IMAP4rev2 gets RFC 9051's form, where a
+    // message/global part is a message like message/rfc822 (its
+    // body-type-basic may not be one).
+    let mut rev2 = Client::login_rev2(server.addr).await;
+    rev2.run("SELECT INBOX").await;
+    for (n, (subtype, field, shown, body)) in (1..).zip(parts) {
+        let (size, lines) = (body.len(), body.matches('\n').count());
+        let head = format!("(\"message\" \"{subtype}\" NIL NIL NIL \"{shown}\" {size}");
+        let basic = format!("{head} {envelope} {inside}) {lines})");
+        let extended =
+            format!("{head} {envelope} {inside} NIL NIL NIL NIL) {lines} NIL NIL NIL NIL)");
+        let reply = rev2.run(&format!("FETCH {n} (BODY BODYSTRUCTURE)")).await;
+        assert!(reply.contains(&basic), "{field}: {reply}");
+        assert!(reply.contains(&extended), "{field}: {reply}");
     }
 }
 
@@ -1491,48 +1512,78 @@ async fn capabilities_list_the_organizing_extensions() {
     }
 }
 
-/// The extensions IMAP4rev2 includes are announced by name, for IMAP4rev1
-/// clients (RFC 9051 Appendix A); IMAP4rev2 itself is not, until every
-/// behaviour it asks for is in place.
+/// IMAP4rev2 is announced beside IMAP4rev1 by default, with every
+/// extension it folds in also announced by name, for IMAP4rev1 clients
+/// (RFC 9051 Appendix A). BINARY is not: IMAP4rev2 has only its FETCH
+/// items, and the capability would promise APPEND's literal8 too. With the
+/// switch off, everything but IMAP4rev2 stays.
 #[tokio::test(flavor = "multi_thread")]
-async fn capabilities_list_the_extensions_imap4rev2_includes() {
-    let server = start(true).await;
-    let (mut client, greeting) = Client::connect(server.addr).await;
+async fn capabilities_list_imap4rev2_and_the_extensions_it_includes() {
     let limit = Config::new().max_message_size;
     let list = |text: &str| -> Vec<String> {
         let start = text.find("CAPABILITY ").unwrap() + "CAPABILITY ".len();
         let end = text[start..].find([']', '\r']).unwrap() + start;
         text[start..end].split(' ').map(str::to_owned).collect()
     };
-    let announced = list(&greeting);
-    for capability in [
-        "IMAP4rev1",
-        "LITERAL-",
-        &format!("APPENDLIMIT={limit}"),
-        "STATUS=SIZE",
-        "UNSELECT",
-        "ENABLE",
-    ] {
-        assert!(
-            announced.iter().any(|c| c == capability),
-            "{capability}: {greeting}"
-        );
+    for imap4rev2 in [true, false] {
+        let server = start_with(true, |config| {
+            if !imap4rev2 {
+                config.imap4rev2 = false;
+            }
+        })
+        .await;
+        let (mut client, greeting) = Client::connect(server.addr).await;
+        let announced = list(&greeting);
+        let mut expected = vec!["IMAP4rev1"];
+        if imap4rev2 {
+            expected.push("IMAP4rev2");
+        }
+        let append_limit = format!("APPENDLIMIT={limit}");
+        expected.extend([
+            append_limit.as_str(),
+            "CHILDREN",
+            "CONDSTORE",
+            "ENABLE",
+            "ESEARCH",
+            "ID",
+            "IDLE",
+            "LIST-EXTENDED",
+            "LIST-STATUS",
+            "LITERAL-",
+            "MOVE",
+            "NAMESPACE",
+            "QRESYNC",
+            "SEARCHRES",
+            "SPECIAL-USE",
+            "STATUS=SIZE",
+            "UIDPLUS",
+            "UNSELECT",
+            "AUTH=PLAIN",
+            "SASL-IR",
+        ]);
+        assert_eq!(announced, expected, "{greeting}");
+        // Where no password may be sent, the same with LOGINDISABLED.
+        let refusing = start_with(false, |config| config.imap4rev2 = imap4rev2).await;
+        let (_, refused) = Client::connect(refusing.addr).await;
+        let mut without = expected[..expected.len() - 2].to_vec();
+        without.push("LOGINDISABLED");
+        assert_eq!(list(&refused), without, "{refused}");
+        // RFC 7888 5: never both LITERAL+ and LITERAL-.
+        assert!(!announced.iter().any(|c| c == "LITERAL+"), "{greeting}");
+        assert_eq!(list(&client.run("CAPABILITY").await), announced);
+        // After login, and after ENABLE IMAP4rev2 (6.3.1), the same.
+        let mut client = Client::login(server.addr).await;
+        assert_eq!(list(&client.run("CAPABILITY").await), announced);
+        client.run("ENABLE IMAP4rev2").await;
+        assert_eq!(list(&client.run("CAPABILITY").await), announced);
     }
-    // RFC 7888 5: never both LITERAL+ and LITERAL-.
-    for capability in ["LITERAL+", "IMAP4rev2"] {
-        assert!(
-            !announced.iter().any(|c| c == capability),
-            "{capability}: {greeting}"
-        );
-    }
-    assert_eq!(list(&client.run("CAPABILITY").await), announced);
 }
 
 /// `ENABLE IMAP4rev2` (RFC 9051 Appendix A) turns IMAP4rev2 on only when
 /// it is announced; CAPABILITY stays as it was (RFC 9051 6.3.1).
 #[tokio::test(flavor = "multi_thread")]
 async fn enable_imap4rev2_only_when_it_is_announced() {
-    let server = start(true).await;
+    let server = start_with(true, |config| config.imap4rev2 = false).await;
     let mut client = Client::login(server.addr).await;
     let reply = client.run("ENABLE IMAP4rev2").await;
     assert!(reply.starts_with("* ENABLED\r\n"), "{reply}");
@@ -6309,4 +6360,130 @@ fn a_scattered_set_matches_in_linear_time() {
         "{:?}",
         started.elapsed()
     );
+}
+
+/// The header of RFC 9051 section 8's message, 342 octets as there.
+const RFC9051_HEADER: &str = "Date: Wed, 17 Jul 1996 02:23:25 -0700 (PDT)\r\n\
+    From: Terry Gray <gray@cac.washington.edu>\r\n\
+    Subject: IMAP4rev2 WG mtg summary and minutes\r\n\
+    To: imap@cac.washington.edu\r\n\
+    cc: minutes@CNRI.Reston.VA.US, John Klensin <KLENSIN@MIT.EDU>\r\n\
+    Message-Id: <B27397-0100000@cac.washington.edu>\r\n\
+    MIME-Version: 1.0\r\n\
+    Content-Type: TEXT/PLAIN; CHARSET=US-ASCII\r\n\
+    \r\n";
+
+/// RFC 9051 section 8's sample IMAP4rev2 connection, with the server on
+/// by default: the greeting announces IMAP4rev2, ENABLE turns it on, and
+/// SELECT, FETCH FULL, FETCH BODY[HEADER], STORE and LOGOUT answer as
+/// there. Adapted where the sample cannot be met as written: LOGIN on a
+/// loopback test server instead of STARTTLS and SCRAM, the server's own
+/// UIDVALIDITY and its extra SELECT data, the internal date in UTC (the
+/// server's zone), no OLDNAME (the server never renames INBOX), and a
+/// body of the 3028 octets and 92 lines the BODY there gives, so
+/// RFC822.SIZE is 342 + 3028 (the sample's 4286 matches neither).
+#[tokio::test(flavor = "multi_thread")]
+async fn imap4rev2_sample_connection_of_rfc9051_section_8() {
+    let server = start(true).await;
+    // 92 lines, 3028 octets with their CRLFs.
+    let mut body = String::new();
+    for line in 0..92 {
+        let width = if line < 84 { 31 } else { 30 };
+        body.push_str(&format!(
+            "{:<width$}\r\n",
+            format!("minutes, line {}", line + 1)
+        ));
+    }
+    assert_eq!((RFC9051_HEADER.len(), body.len()), (342, 3028));
+    let message = format!("{RFC9051_HEADER}{body}");
+    let mut setup = Client::login(server.addr).await;
+    for i in 1..=18 {
+        let (flags, date, text) = if i == 12 {
+            (
+                "(\\Seen)",
+                "\"17-Jul-1996 02:44:25 -0700\"",
+                message.clone(),
+            )
+        } else {
+            (
+                "()",
+                "\"01-Jan-2026 00:00:00 +0000\"",
+                format!("Subject: {i}\r\n\r\nx\r\n"),
+            )
+        };
+        let reply = setup
+            .run_literal(&format!("APPEND INBOX {flags} {date}"), &text)
+            .await;
+        assert!(reply.contains(" OK "), "{reply}");
+    }
+
+    let (mut client, greeting) = Client::connect(server.addr).await;
+    assert!(
+        greeting.starts_with("* OK [CAPABILITY IMAP4rev1 IMAP4rev2 "),
+        "{greeting}"
+    );
+    let reply = client
+        .run_as(
+            "A001",
+            &format!("LOGIN ana@example.org {}", test_password()),
+        )
+        .await;
+    assert!(reply.contains("A001 OK "), "{reply}");
+    let reply = client.run_as("babc", "ENABLE IMAP4rev2").await;
+    assert_eq!(reply, "* ENABLED IMAP4rev2\r\nbabc OK ENABLE completed\r\n");
+    let reply = client.run_as("a002", "select inbox").await;
+    let uidvalidity = uidvalidity(&server, "INBOX").await;
+    let highest = number_after(&reply, "[HIGHESTMODSEQ ");
+    assert_eq!(
+        reply,
+        format!(
+            "* FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft)\r\n\
+             * OK [PERMANENTFLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft \\*)] stored\r\n\
+             * 18 EXISTS\r\n\
+             * LIST (\\HasNoChildren \\Subscribed) \"/\" \"INBOX\"\r\n\
+             * OK [UIDVALIDITY {uidvalidity}] stable\r\n\
+             * OK [UIDNEXT 19] next\r\n\
+             * OK [HIGHESTMODSEQ {highest}] highest\r\n\
+             a002 OK [READ-WRITE] SELECT completed\r\n"
+        )
+    );
+    let reply = client.run_as("a003", "fetch 12 full").await;
+    assert_eq!(
+        reply,
+        "* 12 FETCH (FLAGS (\\Seen) INTERNALDATE \"17-Jul-1996 09:44:25 +0000\" \
+         RFC822.SIZE 3370 ENVELOPE (\"Wed, 17 Jul 1996 02:23:25 -0700 (PDT)\" \
+         \"IMAP4rev2 WG mtg summary and minutes\" \
+         ((\"Terry Gray\" NIL \"gray\" \"cac.washington.edu\")) \
+         ((\"Terry Gray\" NIL \"gray\" \"cac.washington.edu\")) \
+         ((\"Terry Gray\" NIL \"gray\" \"cac.washington.edu\")) \
+         ((NIL NIL \"imap\" \"cac.washington.edu\")) \
+         ((NIL NIL \"minutes\" \"CNRI.Reston.VA.US\")\
+         (\"John Klensin\" NIL \"KLENSIN\" \"MIT.EDU\")) NIL NIL \
+         \"<B27397-0100000@cac.washington.edu>\") \
+         BODY (\"text\" \"plain\" (\"charset\" \"US-ASCII\") NIL NIL \"7bit\" 3028 92))\r\n\
+         a003 OK FETCH completed\r\n"
+    );
+    // The message is already \\Seen; the FLAGS a non-PEEK BODY[] brings
+    // along (6.4.5) says so.
+    let reply = client.run_bytes_as("a004", "fetch 12 body[header]").await;
+    assert_eq!(
+        shown(&reply),
+        format!(
+            "* 12 FETCH (BODY[HEADER] {{342}}\r\n{RFC9051_HEADER} FLAGS (\\Seen))\r\n\
+             a004 OK FETCH completed\r\n"
+        )
+    );
+    let reply = client.run_as("a005", "store 12 +flags \\deleted").await;
+    assert_eq!(
+        reply,
+        "* 12 FETCH (FLAGS (\\Seen \\Deleted))\r\na005 OK STORE completed\r\n"
+    );
+    // Beyond the sample: IMAP4rev2's SEARCH answer is ESEARCH.
+    let reply = client.run_as("a0051", "search deleted").await;
+    assert_eq!(
+        reply,
+        "* ESEARCH (TAG \"a0051\") ALL 12\r\na0051 OK SEARCH completed\r\n"
+    );
+    let reply = client.run_as("a006", "logout").await;
+    assert_eq!(reply, "* BYE logging out\r\na006 OK LOGOUT completed\r\n");
 }

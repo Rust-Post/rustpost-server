@@ -334,6 +334,7 @@ fn response_pieces<'a>(
     index: usize,
     row: &'a MessageRow,
     recent: bool,
+    rev2: bool,
     items: &'a [FetchItem],
     loaded: &'a Loaded,
 ) -> impl Iterator<Item = Vec<u8>> + 'a {
@@ -348,7 +349,7 @@ fn response_pieces<'a>(
             if i > 0 {
                 out.push(b' ');
             }
-            render_item(&mut out, row, recent, item, loaded);
+            render_item(&mut out, row, recent, rev2, item, loaded);
             if out.len() >= PIECE {
                 return Some(std::mem::take(&mut out));
             }
@@ -483,7 +484,7 @@ impl Session {
                 }
             }
             let recent = self.is_recent(row.uid);
-            for piece in response_pieces(index, &row, recent, &items, &loaded) {
+            for piece in response_pieces(index, &row, recent, self.rev2, &items, &loaded) {
                 self.send(&piece).await?;
             }
         }
@@ -544,10 +545,13 @@ impl Session {
     }
 }
 
+/// One FETCH data item. `rev2`: the session enabled IMAP4rev2, whose
+/// forms BODY and BODYSTRUCTURE then take (RFC 9051 7.2.2).
 fn render_item(
     out: &mut Vec<u8>,
     row: &MessageRow,
     recent: bool,
+    rev2: bool,
     item: &FetchItem,
     loaded: &Loaded,
 ) {
@@ -575,10 +579,10 @@ fn render_item(
         FetchItem::Structure(extended) => {
             put(if *extended { "BODYSTRUCTURE " } else { "BODY " }.to_owned());
             if let Some(meta) = meta {
-                // Only IMAP4rev1 is advertised, so every session gets
-                // RFC 3501's forms (RFC 9051 7.2.2), in which a
-                // message/global part is a basic one.
-                encode::body_structure(out, &meta.body, *extended, false);
+                // RFC 3501's forms until the client enables IMAP4rev2
+                // (RFC 9051 7.2.2): there a message/global part is a
+                // basic one, in RFC 9051 a message like message/rfc822.
+                encode::body_structure(out, &meta.body, *extended, rev2);
             }
         }
         FetchItem::Body {
@@ -822,7 +826,7 @@ mod tests {
             FetchItem::BinarySize(vec![2]),
         ];
         let loaded = loaded(&items, raw);
-        let got: Vec<u8> = response_pieces(0, &row(), false, &items, &loaded)
+        let got: Vec<u8> = response_pieces(0, &row(), false, false, &items, &loaded)
             .flatten()
             .collect();
         assert_eq!(
@@ -1051,11 +1055,12 @@ mod tests {
             if i > 0 {
                 whole.push(b' ');
             }
-            render_item(&mut whole, &row, false, item, &loaded);
+            render_item(&mut whole, &row, false, false, item, &loaded);
         }
         whole.extend_from_slice(b")\r\n");
 
-        let pieces: Vec<Vec<u8>> = response_pieces(0, &row, false, &items, &loaded).collect();
+        let pieces: Vec<Vec<u8>> =
+            response_pieces(0, &row, false, false, &items, &loaded).collect();
         assert_eq!(pieces.concat(), whole);
         let largest = pieces.iter().map(Vec::len).max().unwrap_or(0);
         assert!(
@@ -1065,7 +1070,7 @@ mod tests {
         );
         // A short response is one piece.
         let short: Vec<Vec<u8>> =
-            response_pieces(4, &row, false, &[FetchItem::Uid], &loaded).collect();
+            response_pieces(4, &row, false, false, &[FetchItem::Uid], &loaded).collect();
         assert_eq!(short, [b"* 5 FETCH (UID 1)\r\n".to_vec()]);
     }
 
@@ -1191,7 +1196,7 @@ mod tests {
 
         // The NUL is sent as 0x80 in the windows that hold it alone.
         let loaded = loaded(&items, raw.clone());
-        let out: Vec<u8> = response_pieces(0, &row(), false, &items, &loaded)
+        let out: Vec<u8> = response_pieces(0, &row(), false, false, &items, &loaded)
             .flatten()
             .collect();
         for (start, window) in [(0, &b"un\x80"[..]), (2, b"\x80do"), (3, b"dos")] {
@@ -1318,7 +1323,7 @@ mod tests {
             let loaded = loaded(&items, raw);
             let mut out = Vec::new();
             for item in &items {
-                render_item(&mut out, &row, false, item, &loaded);
+                render_item(&mut out, &row, false, false, item, &loaded);
                 out.push(b' ');
             }
 
