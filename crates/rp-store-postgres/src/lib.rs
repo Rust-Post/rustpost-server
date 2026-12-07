@@ -472,6 +472,17 @@ impl Store for PostgresStore {
         write!(self, |c| ops::destroy_emails(c, account, emails))
     }
 
+    async fn destroy_unsent_email(
+        &self,
+        account: AccountId,
+        email: EmailId,
+        expected: rp_store::UnsentEmail,
+    ) -> Result<rp_store::UnsentDestroy> {
+        write!(self, |c| ops::destroy_unsent_email(
+            c, account, email, expected
+        ))
+    }
+
     async fn create_mailbox(
         &self,
         account: AccountId,
@@ -748,6 +759,18 @@ impl Store for PostgresStore {
 
     async fn create_submission(&self, submission: rp_store::NewSubmission) -> Result<Seq> {
         write!(self, |c| ops::create_submission(c, submission))
+    }
+
+    async fn begin_sending(
+        &self,
+        account: AccountId,
+        email: EmailId,
+    ) -> Result<Option<rp_store::SendingMark>> {
+        write!(self, |c| ops::begin_sending(c, account, email))
+    }
+
+    async fn end_sending(&self, account: AccountId, mark: rp_store::SendingMark) -> Result<()> {
+        write!(self, |c| ops::end_sending(c, account, mark))
     }
 
     async fn submission(

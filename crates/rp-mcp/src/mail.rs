@@ -5,7 +5,10 @@
 //! for [`rp_jmap::api_in`] with the caller's account and reshapes the
 //! answer. So an assistant sees exactly the mailbox that the webmail and
 //! IMAP see, a change goes through the checks every other change goes
-//! through, and there is no second access path to keep in step.
+//! through, and there is no second access path to keep in step. One step
+//! has no JMAP form and goes to `rp-mail` itself, with the same account:
+//! removing the draft of a refused send only while it is unchanged
+//! (`discard_draft`).
 //!
 //! Two rules shape the results:
 //!
@@ -35,7 +38,7 @@ const MAX_UPDATE: u64 = 50;
 pub(crate) const MAX_SEARCHED_MAILBOXES: usize = 100;
 /// How many dates the merge of a search across mailboxes reads ahead in
 /// each mailbox (see `merge_newest`).
-const MERGE_LOOKAHEAD: usize = 16;
+pub(crate) const MERGE_LOOKAHEAD: usize = 16;
 /// How many of the newest matches a search across mailboxes can page
 /// through. It reads the first `position + limit` ids of every mailbox,
 /// and one more to know whether another page follows, in one `Email/query`
@@ -62,6 +65,8 @@ const MAX_SUBJECT_INPUT_CHARS: u64 = 500;
 const MAX_BODY_INPUT_CHARS: u64 = 200_000;
 /// A reply carries at most this many `References`, the newest ones.
 const MAX_REFERENCES: usize = 30;
+/// The keywords of a draft that `create_draft` and `send_email` store.
+const DRAFT_KEYWORDS: [&str; 2] = ["$draft", "$seen"];
 
 macro_rules! handler {
     ($function:ident) => {{
@@ -150,7 +155,12 @@ pub static TOOLS: &[Tool] = &[
         title: "Send an email",
         description: "Sends a plain-text email as the user, at once, and keeps a copy in the \
             Sent mailbox. A sent email cannot be recalled: send only what the user asked for, \
-            to the recipients the user chose.",
+            to the recipients the user chose. Every call sends anew: if a call ends without a \
+            result (a timeout, a lost connection), the email may have gone out, or may still go \
+            out, since that call may still be running. Do not send it again unless the user, \
+            told this, asks you to. search_emails can help tell the user: in Sent it was sent; \
+            in Drafts it may have been; in neither, nothing is proven, as the first call may \
+            not have stored it yet.",
         scope: MAIL_SEND,
         input_schema: send_email_input,
         output_schema: compose_output,
@@ -505,7 +515,11 @@ fn compose_output() -> Value {
     object(
         json!({
             "id": { "type": "string", "description": "The id of the stored email." },
-            "mailbox_id": { "type": "string", "description": "The mailbox that holds it." },
+            "mailbox_id": {
+                "type": ["string", "null"],
+                "description": "The mailbox that holds it. Null only for a sent email whose \
+                    copy send_email then found in no mailbox (another client removed it at once).",
+            },
         }),
         &["id", "mailbox_id"],
     )
@@ -530,9 +544,28 @@ impl Answers {
     /// send only requests that are valid for any mailbox, so a method error
     /// is the server's failure, not the model's.
     fn get(&self, call_id: &str, name: &str) -> Result<&Value, ToolError> {
-        if let Some(found) = self.find(call_id, name) {
-            return Ok(found);
+        match self.find(call_id, name) {
+            Some(found) => Ok(found),
+            None => Err(self.failed(call_id, name)),
         }
+    }
+
+    /// Like [`Self::get`], taking the arguments out of the answers instead
+    /// of borrowing them.
+    fn take(&mut self, call_id: &str, name: &str) -> Result<Value, ToolError> {
+        let found = self
+            .0
+            .iter_mut()
+            .find(|response| response[2] == call_id && response[0] == name)
+            .map(|response| response[1].take());
+        match found {
+            Some(found) => Ok(found),
+            None => Err(self.failed(call_id, name)),
+        }
+    }
+
+    /// Logs why the call `call_id` has no response called `name`.
+    fn failed(&self, call_id: &str, name: &str) -> ToolError {
         let error = self
             .find(call_id, "error")
             .map(Value::to_string)
@@ -542,7 +575,7 @@ impl Answers {
             %error,
             "a JMAP call made for an MCP tool failed"
         );
-        Err(ToolError::Internal)
+        ToolError::Internal
     }
 }
 
@@ -596,12 +629,17 @@ fn mailbox_object(mailbox: &Value) -> Value {
 
 /// The account's mailboxes as `Mailbox/get` describes them.
 async fn mailboxes(ctx: &ToolCtx<'_>) -> Result<Vec<Value>, ToolError> {
-    let answers = jmap(ctx, vec![call(ctx, "Mailbox/get", json!({}), "m")]).await?;
-    Ok(list_of(answers.get("m", "Mailbox/get")?))
+    let mut answers = jmap(ctx, vec![call(ctx, "Mailbox/get", json!({}), "m")]).await?;
+    match answers.take("m", "Mailbox/get")?["list"].take() {
+        Value::Array(list) => Ok(list),
+        _ => Ok(Vec::new()),
+    }
 }
 
-fn list_of(answer: &Value) -> Vec<Value> {
-    answer["list"].as_array().cloned().unwrap_or_default()
+/// The objects of a `/get` response, borrowed: a response can hold whole
+/// bodies, and the tools read only parts of it.
+fn list_of(answer: &Value) -> &[Value] {
+    answer["list"].as_array().map_or(&[], Vec::as_slice)
 }
 
 fn with_role<'a>(mailboxes: &'a [Value], role: &str) -> Option<&'a str> {
@@ -718,22 +756,48 @@ async fn received_at(
     Ok(())
 }
 
+/// Where [`merge_newest`] reads dates: JMAP in a tool, a map in tests.
+pub(crate) trait DateSource {
+    /// Adds the `receivedAt` of these emails to `dates`, by id, and leaves
+    /// out an email that is gone.
+    fn read<'a>(
+        &'a mut self,
+        ids: &'a [String],
+        dates: &'a mut HashMap<String, String>,
+    ) -> impl Future<Output = Result<(), ToolError>> + Send + 'a;
+}
+
+/// The dates of the caller's emails, through `Email/get`.
+struct JmapDates<'c, 'd>(&'c ToolCtx<'d>);
+
+impl DateSource for JmapDates<'_, '_> {
+    fn read<'a>(
+        &'a mut self,
+        ids: &'a [String],
+        dates: &'a mut HashMap<String, String>,
+    ) -> impl Future<Output = Result<(), ToolError>> + Send + 'a {
+        received_at(self.0, ids, dates)
+    }
+}
+
 /// The newest `wanted` distinct emails of several mailboxes, given each
 /// mailbox's ids newest first.
 ///
 /// The lists hold ids, not dates, and a date costs a lookup. A k-way merge
 /// needs the date of each list's head only, so dates are read a few ids
 /// ahead of each head ([`MERGE_LOOKAHEAD`]) and again when a list's
-/// lookahead is used up. Every refill follows that many emails taken from
-/// one list, so with `m` lists and no email in two of them this reads at
-/// most `m * MERGE_LOOKAHEAD + wanted + MERGE_LOOKAHEAD` dates: with the
-/// caps of this module, under 2,000, where dating every candidate would
-/// read 25,600. An email that several mailboxes hold is taken once from
-/// each and counted once, so each such copy can add one date to that.
-async fn merge_newest(
-    ctx: &ToolCtx<'_>,
+/// lookahead is used up, whether its emails were taken or skipped as gone
+/// since the query. A list is read further only once all of its dates
+/// were used, so with `m` lists this reads at most `m * MERGE_LOOKAHEAD`
+/// dates plus one per email taken or skipped: with the caps of this
+/// module and no email gone or in two mailboxes, under 2,000, where dating
+/// every candidate would read 25,600. An email that several mailboxes hold
+/// is taken once from each and counted once, so each such copy, like each
+/// email gone since the query, can add one date to that.
+pub(crate) async fn merge_newest(
     lists: &[Vec<String>],
     wanted: usize,
+    mut source: impl DateSource,
 ) -> Result<Vec<String>, ToolError> {
     let mut dates: HashMap<String, String> = HashMap::new();
     // Per list: the head, and how far its dates were read.
@@ -747,7 +811,7 @@ async fn merge_newest(
             .collect()
     };
     let first: Vec<String> = lists.iter().flat_map(|list| ahead(list, 0)).collect();
-    received_at(ctx, &first, &mut dates).await?;
+    source.read(&first, &mut dates).await?;
     for (index, list) in lists.iter().enumerate() {
         dated[index] = list.len().min(MERGE_LOOKAHEAD);
     }
@@ -755,12 +819,26 @@ async fn merge_newest(
     let mut seen = HashSet::new();
     let mut merged = Vec::new();
     while merged.len() < wanted {
+        // Every head onto an email with a date, or past the end of its
+        // list. An email that went away since the query has no date; when
+        // skipping such emails uses up the dates read, the next ones are
+        // read, or the list would end early and lose the emails after
+        // them.
+        for (index, list) in lists.iter().enumerate() {
+            loop {
+                while head[index] < dated[index] && !dates.contains_key(&list[head[index]]) {
+                    head[index] += 1;
+                }
+                if head[index] < dated[index] || dated[index] == list.len() {
+                    break;
+                }
+                let more = ahead(list, dated[index]);
+                dated[index] += more.len();
+                source.read(&more, &mut dates).await?;
+            }
+        }
         let mut newest: Option<(usize, (&str, usize, &str))> = None;
         for (index, list) in lists.iter().enumerate() {
-            // An email that went away since the query has no date.
-            while head[index] < dated[index] && !dates.contains_key(&list[head[index]]) {
-                head[index] += 1;
-            }
             let Some(id) = list.get(head[index]).filter(|_| head[index] < dated[index]) else {
                 continue;
             };
@@ -777,11 +855,6 @@ async fn merge_newest(
             merged.push(id.to_owned());
         }
         head[index] += 1;
-        if head[index] == dated[index] && dated[index] < lists[index].len() {
-            let more = ahead(&lists[index], dated[index]);
-            dated[index] += more.len();
-            received_at(ctx, &more, &mut dates).await?;
-        }
     }
     Ok(merged)
 }
@@ -876,7 +949,7 @@ async fn search_emails(ctx: &ToolCtx<'_>, args: Args) -> ToolResult {
                     lists.push(ids_of(answers.get(&format!("q{index}"), "Email/query")?));
                 }
             }
-            let merged = merge_newest(ctx, &lists, wanted as usize).await?;
+            let merged = merge_newest(&lists, wanted as usize, JmapDates(ctx)).await?;
             let more = merged.len() > end;
             let page = merged.into_iter().take(end).skip(start).collect();
             if end == MERGE_REACH {
@@ -1048,7 +1121,9 @@ async fn get_email(ctx: &ToolCtx<'_>, args: Args) -> ToolResult {
 
     let body = body_text(email);
 
-    let parts = email["attachments"].as_array().cloned().unwrap_or_default();
+    let parts = email["attachments"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
     let attachments: Vec<Value> = parts
         .iter()
         .take(MAX_ATTACHMENTS)
@@ -1213,14 +1288,17 @@ async fn compose(ctx: &ToolCtx<'_>, args: &Args) -> Result<Composed, ToolError> 
     };
 
     let mailboxes = list_of(answers.get("m", "Mailbox/get")?);
-    let Some(drafts) = with_role(&mailboxes, "drafts") else {
+    let Some(drafts) = with_role(mailboxes, "drafts") else {
         tracing::error!(account = %ctx.caller.account.id, "the account has no drafts mailbox");
         return Err(ToolError::Internal);
     };
 
     let mut email = json!({
         "mailboxIds": { drafts: true },
-        "keywords": { "$draft": true, "$seen": true },
+        "keywords": DRAFT_KEYWORDS
+            .map(|keyword| (keyword.to_owned(), Value::Bool(true)))
+            .into_iter()
+            .collect::<Map<_, _>>(),
         "from": [{
             "name": identity["name"].as_str().filter(|name| !name.trim().is_empty()),
             "email": identity["email"],
@@ -1256,7 +1334,7 @@ async fn compose(ctx: &ToolCtx<'_>, args: &Args) -> Result<Composed, ToolError> 
     Ok(Composed {
         identity_id: identity["id"].as_str().unwrap_or_default().to_owned(),
         drafts: drafts.to_owned(),
-        sent: with_role(&mailboxes, "sent").map(str::to_owned),
+        sent: with_role(mailboxes, "sent").map(str::to_owned),
         recipients,
         email,
     })
@@ -1287,17 +1365,94 @@ async fn create_draft(ctx: &ToolCtx<'_>, args: Args) -> ToolResult {
     Ok(json!({ "id": id, "mailbox_id": composed.drafts }))
 }
 
-/// What `send_email` says when it cannot tell whether the email went out.
-/// The model must not retry: a second call would send a second copy. Nor
-/// can the mailboxes tell: the draft becomes the Sent copy only when the
-/// submission succeeds, so it stays in Drafts, and Sent stays without it,
-/// even when the queue delivers the message. What does tell is a recipient,
-/// or the administrator's tracking center (docs/admin-api.md).
-const SEND_UNKNOWN: &str = "The email may have been sent: the server failed while sending it \
-    and cannot tell whether it went out. Do not send it again. Its copy stays in the Drafts \
-    mailbox and is not in Sent whether or not it went out, so the mailboxes cannot tell either. \
-    Tell the user, who can ask a recipient, or the server's administrator, whether it arrived \
-    before sending it again.";
+/// What `send_email` says when it cannot tell whether the email went out,
+/// naming the draft it stored when there is one. The model must not retry:
+/// a second call would send a second copy. Nor can the mailboxes tell: the
+/// draft becomes the Sent copy only when the submission succeeds, so this
+/// call leaves it where it was, and Sent without it, even when the queue
+/// delivers the message. Where the draft is now the call did not look:
+/// another client may have moved it. What does tell is a recipient, or the
+/// administrator's tracking center (docs/admin-api.md).
+fn send_unknown(id: Option<&str>) -> String {
+    let draft = match id {
+        Some(id) => format!("its draft (id {id})"),
+        None => "its draft".to_owned(),
+    };
+    format!(
+        "The email may have been sent: the server failed while sending it and cannot tell \
+         whether it went out. Do not send it again. This call did not move {draft} to Sent, \
+         whether or not it went out, so the mailboxes cannot tell either. Tell the user, who can \
+         ask a recipient, or the server's administrator, whether it arrived before sending it \
+         again."
+    )
+}
+
+/// What became of the draft of a refused send.
+enum Discarded {
+    /// Removed, or already gone: nothing of the call is left.
+    Removed,
+    /// Sent by someone else since this call stored it (a submission is
+    /// recorded for it), so kept.
+    Sent,
+    /// Being sent: a send of it began and has not ended (another client's,
+    /// or one that stopped halfway), and its message may be in the outbound
+    /// queue already, so kept.
+    Sending,
+    /// Changed by someone else since this call stored it, so kept.
+    Changed,
+    /// Not removed, for a reason of the server's. Where it is the call
+    /// cannot tell: the failure may come after another client moved it, or
+    /// even after the removal was made.
+    Failed,
+}
+
+/// Removes the draft a refused send stored. It exists only as a step of
+/// the call; left behind, every refused send would put a message the user
+/// never wrote in Drafts.
+///
+/// The refusal proves only that this call queued nothing. The draft sat in
+/// Drafts for the whole call, where any client of the account can open it,
+/// change it, or send it, so it is removed only while it is exactly as this
+/// call stored it and no submission is recorded for it, checked under the
+/// account's lock (`Mail::destroy_unsent_email`). A send of it that has
+/// begun and not been recorded keeps it too. A plain `Email/set` destroy
+/// would remove it from wherever it is, the Sent mailbox included.
+async fn discard_draft(ctx: &ToolCtx<'_>, id: &str, drafts: &str) -> Discarded {
+    let account = ctx.caller.account.id;
+    let (Some(email), Some(drafts)) = (rp_jmap::email_id(id), rp_jmap::mailbox_id(drafts)) else {
+        tracing::error!(%account, "the draft of a refused MCP send has an id that is not one");
+        return Discarded::Failed;
+    };
+    let expected = rp_mail::UnsentEmail {
+        mailboxes: vec![drafts],
+        keywords: rp_mail::keyword::split(DRAFT_KEYWORDS),
+    };
+    match ctx
+        .mail
+        .destroy_unsent_email(account, email, expected)
+        .await
+    {
+        Ok(rp_mail::UnsentDestroy::Destroyed | rp_mail::UnsentDestroy::Missing) => {
+            Discarded::Removed
+        }
+        Ok(rp_mail::UnsentDestroy::Submitted) => {
+            tracing::info!(%account, "the draft of a refused MCP send was sent meanwhile and was kept");
+            Discarded::Sent
+        }
+        Ok(rp_mail::UnsentDestroy::Sending) => {
+            tracing::info!(%account, "the draft of a refused MCP send is being sent and was kept");
+            Discarded::Sending
+        }
+        Ok(rp_mail::UnsentDestroy::Changed) => {
+            tracing::info!(%account, "the draft of a refused MCP send changed meanwhile and was kept");
+            Discarded::Changed
+        }
+        Err(error) => {
+            tracing::warn!(%account, %error, "the draft of a refused MCP send could not be removed");
+            Discarded::Failed
+        }
+    }
+}
 
 async fn send_email(ctx: &ToolCtx<'_>, args: Args) -> ToolResult {
     const NOT_SENT: &str = "The email was not sent";
@@ -1360,25 +1515,39 @@ async fn send_email(ctx: &ToolCtx<'_>, args: Args) -> ToolResult {
         let refused = submission.and_then(|answer| answer["notCreated"].get("send"));
         return Err(match (refused, id) {
             (Some(refusal), Some(id)) => {
-                // The draft exists only as a step of this call. Left
-                // behind, every refused send would put a message the user
-                // never wrote in Drafts.
-                let destroy = call(ctx, "Email/set", json!({ "destroy": [id] }), "d");
-                if jmap(ctx, vec![destroy]).await.is_err() {
-                    tracing::warn!(account = %ctx.caller.account.id, "the draft of a refused MCP send stayed in Drafts");
-                }
-                ToolError::failed(format!("{NOT_SENT}: {}.", set_error_text(refusal)))
+                let reason = set_error_text(refusal);
+                let left = match discard_draft(ctx, &id, drafts).await {
+                    Discarded::Removed => String::new(),
+                    Discarded::Sent => format!(
+                        " Its draft (id {id}) was kept: another client sent it after this call \
+                         saved it."
+                    ),
+                    Discarded::Sending => format!(
+                        " Its draft (id {id}) was kept: a send of it had begun and not finished \
+                         when this call came to remove it, so it may have gone out."
+                    ),
+                    Discarded::Changed => format!(
+                        " Its draft (id {id}) was kept: another client changed it after this call \
+                         saved it (moved it, or changed its flags or keywords), and may have sent \
+                         it too."
+                    ),
+                    Discarded::Failed => format!(
+                        " This call could not remove its draft (id {id}), which may still be in \
+                         the Drafts mailbox, or wherever another client moved it."
+                    ),
+                };
+                ToolError::failed(format!("{NOT_SENT}: {reason}.{left}"))
             }
             (Some(refusal), None) => {
                 ToolError::failed(format!("{NOT_SENT}: {}.", set_error_text(refusal)))
             }
-            (None, _) => {
+            (None, id) => {
                 let error = answers
                     .find("s", "error")
                     .map(Value::to_string)
                     .unwrap_or_default();
                 tracing::error!(account = %ctx.caller.account.id, %error, "an MCP send failed and may have gone out; its draft stays");
-                ToolError::failed(SEND_UNKNOWN)
+                ToolError::failed(send_unknown(id.as_deref()))
             }
         });
     }
@@ -1395,9 +1564,12 @@ async fn send_email(ctx: &ToolCtx<'_>, args: Args) -> ToolResult {
     let moved = answers
         .find("s", "Email/set")
         .is_some_and(|answer| answer["updated"].get(&id).is_some());
-    if !moved {
-        tracing::warn!(account = %ctx.caller.account.id, "an email sent over MCP stayed in Drafts");
-    }
+    let mailbox = if moved {
+        Some(sent.to_owned())
+    } else {
+        tracing::warn!(account = %ctx.caller.account.id, "an email sent over MCP was not moved to Sent");
+        holder(ctx, &id, drafts).await
+    };
     // A mail client marks the message it answered. That is a change to
     // another email, so it needs the scope for changes; without it the
     // reply is sent all the same.
@@ -1407,6 +1579,24 @@ async fn send_email(ctx: &ToolCtx<'_>, args: Args) -> ToolResult {
         let update = json!({ "update": { original: { "keywords/$answered": true } } });
         let _ = jmap(ctx, vec![call(ctx, "Email/set", update, "a")]).await;
     }
-    let mailbox = if moved { sent } else { drafts.as_str() };
     Ok(json!({ "id": id, "mailbox_id": mailbox }))
+}
+
+/// A mailbox that holds the email `id` now, Drafts first, or `None` when
+/// no mailbox does or it cannot be read. For a sent email whose move to
+/// Sent failed: that failure may be another client's move or removal, so
+/// Drafts is not assumed.
+async fn holder(ctx: &ToolCtx<'_>, id: &str, drafts: &str) -> Option<String> {
+    let get = call(
+        ctx,
+        "Email/get",
+        json!({ "ids": [id], "properties": ["mailboxIds"] }),
+        "h",
+    );
+    let answers = jmap(ctx, vec![get]).await.ok()?;
+    let held = answers.find("h", "Email/get")?["list"][0]["mailboxIds"].as_object()?;
+    if held.contains_key(drafts) {
+        return Some(drafts.to_owned());
+    }
+    held.keys().next().cloned()
 }

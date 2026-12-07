@@ -260,16 +260,42 @@ async fn create_one(
     else {
         return Ok(Err(invalid("identityId", "no such identity")));
     };
-    let record = match object
+    let Some(email) = object
         .get("emailId")
         .and_then(Value::as_str)
         .and_then(|id| ctx.resolve_id(id))
         .and_then(|id| ids::parse_email(&id))
-    {
-        Some(id) => ctx.mail.email(ctx.account.id, id).await?,
-        None => None,
+    else {
+        return Ok(Err(invalid("emailId", "no such email")));
     };
-    let Some(record) = record else {
+    // The message is queued before its submission is recorded, so a
+    // conditional destroy of the email (`Mail::destroy_unsent_email`, the
+    // cleanup of MCP's refused send) could otherwise remove it in between
+    // and leave a message that left with no email and no Sent copy. The
+    // mark is taken under the account's lock before the email is read and
+    // makes that destroy keep the email until the send ends.
+    let Some(mark) = ctx.mail.begin_sending(ctx.account.id, email).await? else {
+        return Ok(Err(invalid("emailId", "no such email")));
+    };
+    let outcome = send_marked(ctx, identities, identity, object, email).await;
+    // A mark left behind keeps only this email from that destroy, the safe
+    // side, so failing to end it does not fail a send that happened.
+    if let Err(error) = ctx.mail.end_sending(ctx.account.id, mark).await {
+        tracing::warn!(account = %ctx.account.id, %error, "a send's mark was left behind");
+    }
+    outcome
+}
+
+/// [`create_one`] for an email that [`rp_mail::Mail::begin_sending`]
+/// marked.
+async fn send_marked(
+    ctx: &Ctx<'_>,
+    identities: &[Identity],
+    identity: &Identity,
+    object: &Map<String, Value>,
+    email: rp_core::EmailId,
+) -> Result<Result<(Value, String), Value>, MethodError> {
+    let Some(record) = ctx.mail.email(ctx.account.id, email).await? else {
         return Ok(Err(invalid("emailId", "no such email")));
     };
 

@@ -5,7 +5,7 @@
 use crate::ids;
 use crate::request::{Ctx, MethodError, set_error, unix_now};
 use rp_core::{BlobHash, EmailId, MailboxId, domain_of, normalize_address};
-use rp_mail::{EmailChange, KeywordSet, keyword};
+use rp_mail::{KeywordSet, Placement, keyword};
 use rp_mime::{Attachment, Body, Mailbox, Message};
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
@@ -177,10 +177,15 @@ async fn create_one(
     })))
 }
 
-/// Stores a finished message: into the first of `mailboxes` with the
-/// system flags, then into the others with the user keywords. Both were
-/// checked by the caller, so only the store can fail here. Shared by
-/// `Email/set` `create` and `Email/import`.
+/// Stores a finished message into all of `mailboxes` with all of its
+/// keywords, in one transaction. Both were checked by the caller, so only
+/// the store can fail here. Shared by `Email/set` `create` and
+/// `Email/import`.
+///
+/// One transaction, not the message and then a change to it: a change
+/// made in between by another session (keywords up to the limit, a
+/// mailbox deleted) could refuse the second step after the message was
+/// stored, and the create would fail with a message left behind.
 pub(crate) async fn store(
     ctx: &Ctx<'_>,
     raw: Vec<u8>,
@@ -191,28 +196,16 @@ pub(crate) async fn store(
     let (first, others) = mailboxes
         .split_first()
         .ok_or_else(|| MethodError::new("serverFail", "an email without a mailbox"))?;
+    let placement = Placement {
+        mailbox: *first,
+        others: others.to_vec(),
+        keywords,
+        internal_date: received_at,
+    };
     let delivered = ctx
         .mail
-        .append(
-            ctx.account,
-            *first,
-            Arc::new(raw),
-            keywords.sys_flags,
-            received_at,
-        )
+        .append_to(ctx.account, placement, Arc::new(raw))
         .await?;
-    // A message is stored into one mailbox with system flags only; the
-    // other mailboxes and the user keywords follow at once.
-    if !others.is_empty() || !keywords.keywords.is_empty() {
-        let change = EmailChange {
-            add_keywords: keywords,
-            add_mailboxes: others.to_vec(),
-            ..EmailChange::default()
-        };
-        ctx.mail
-            .update_email(ctx.account.id, delivered.email_id, change)
-            .await?;
-    }
     Ok(delivered.email_id)
 }
 

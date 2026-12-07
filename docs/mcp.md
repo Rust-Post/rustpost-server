@@ -715,19 +715,71 @@ carries JSON-RPC error `-32003`.
 Tools never delete mail. Moving to Trash is the strongest thing an assistant
 can do to a message. (One removal is not the assistant's: when a send is
 refused after its message was stored, `send_email` removes that message
-again, so a refused send leaves nothing in Drafts.)
+again, so that a refused send does not leave a message the user never wrote
+in Drafts.)
+
+That removal is conditional. The refusal proves only that this call queued
+nothing, and the draft sat in Drafts for the whole call, where any client of
+the account can change or send it. So `send_email` does not destroy it by
+id (`Email/set` would remove it from wherever it is, Sent included): the
+store destroys it only while it is exactly as the call stored it (in Drafts
+alone, not `\Deleted`, with `$draft` and `$seen` and no other keyword), no
+submission is recorded for it and no send of it is under way, all checked
+under the account's lock (`Mail::destroy_unsent_email`). The error then says
+only that the email was not sent, and why. Otherwise the draft is kept and
+the error gives its id and says which case it is: a submission is recorded
+for it (another client sent it), a send of it has begun and not finished (it
+may have gone out), it changed (another client moved it or changed its flags
+or keywords, and may have sent it from there), or the call could not remove
+it (the store failed). In that last case the error does not say where the
+draft is, which a failed removal does not tell: in Drafts, or wherever
+another client moved it.
+
+A send under way is one that `EmailSubmission/set` began: it hands the
+message to the outbound queue before it records the submission, so between
+the two the message may be leaving with nothing recorded. It therefore
+marks the email (table `email_sending`, `Mail::begin_sending`) under the
+account's lock before it reads it, and removes the mark once the submission
+is recorded or refused. Under that lock either the removal comes first, and
+the send finds no email and sends nothing, or the mark does, and the removal
+keeps the draft. A mark that is never removed (the process stopped during
+the send) keeps only that one email from this removal, which is the safe
+side.
 
 A send is refused only when `EmailSubmission/set` answers with a SetError
 for it, which it gives before it hands anything to the outbound queue. When
 the method fails as a whole instead, the queue may already hold the message
 (it is queued before the submission is recorded) and deliver it, so
-`send_email` keeps the draft and answers with an error that says the email
-may have been sent and must not be sent again: a retry would send a second
-copy. Sent and Drafts cannot settle it: the draft becomes the Sent copy only
-when the submission succeeds, so on this path it stays in Drafts and Sent
-stays without it even when the message is delivered. The error says so, and
-points the user at a recipient or the administrator (whose tracking center,
-docs/admin-api.md, shows what happened to the message).
+`send_email` keeps the draft and answers with an error that gives the
+draft's id and says the email may have been sent and must not be sent
+again: a retry would send a second copy. Sent and Drafts cannot settle it:
+the draft becomes the Sent copy only when the submission succeeds, so on
+this path the call does not move it to Sent, and Sent stays without it even
+when the message is delivered. The error says so, and points the user at a
+recipient or the administrator (whose tracking center, docs/admin-api.md,
+shows what happened to the message).
+
+A sent email whose move to Sent fails (another client moved or removed the
+draft the moment it was sent) is still sent: `send_email` answers with its
+id and the mailbox that holds it then, Drafts first, looked up rather than
+assumed, and `mailbox_id` null when no mailbox holds it any more.
+
+A call whose result is lost (the client timed out, or the connection
+dropped) may have sent the email, and `send_email` cannot recognise a second
+call as a repetition of the first: every call sends anew. The first call may
+also still be running, and store and send its message after the client gave
+up on it. Its description tells the model so, and not to send again unless
+the user, told this, asks for it. `search_emails` can inform the user (in
+Sent it was sent, in Drafts its outcome is open, as above), but finding it
+in neither proves nothing while the first call may still be running. There
+is no idempotency key. One would protect only if checking it and storing the
+message were one step under the account's lock, since a client that timed
+out can retry while its first call still runs; nothing stored today can
+serve as that record (`Message-ID` is not indexed, and a keyword would be
+shown to every IMAP client, count against the 30-keyword limit, and could be
+removed by the user). It would take a table of its own, and the outcomes it
+replays include the uncertain one above, which a replay cannot settle
+either.
 
 A reply sent with `send_email` marks the answered message `$answered` only
 when the token also has `mail:write`; without it the reply is sent and

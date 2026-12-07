@@ -107,6 +107,25 @@ impl Mail {
         Ok(self.store.set_identity(account.id, record).await?)
     }
 
+    /// Notes that a send of the stored `email` begins: call it before
+    /// reading the email to send, and [`Mail::end_sending`] once the
+    /// submission is recorded or refused. `None` when there is no such
+    /// email. Until it ends, [`Mail::destroy_unsent_email`] keeps the email,
+    /// whose message may be in the outbound queue before its submission is
+    /// recorded.
+    pub async fn begin_sending(
+        &self,
+        account: AccountId,
+        email: EmailId,
+    ) -> Result<Option<crate::SendingMark>> {
+        Ok(self.store.begin_sending(account, email).await?)
+    }
+
+    /// Ends a send that [`Mail::begin_sending`] began.
+    pub async fn end_sending(&self, account: AccountId, mark: crate::SendingMark) -> Result<()> {
+        Ok(self.store.end_sending(account, mark).await?)
+    }
+
     /// Records a submission that [`Mail::submit`] accepted.
     pub async fn record_submission(&self, submission: NewSubmission) -> Result<Seq> {
         Ok(self.store.create_submission(submission).await?)

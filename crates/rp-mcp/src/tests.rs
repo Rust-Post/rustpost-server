@@ -4,6 +4,7 @@
 use super::*;
 use rp_blob::FsBlobStore;
 use serde_json::json;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 const READ: &[&str] = &["mail:read"];
@@ -353,7 +354,7 @@ fn tool_names(result: &Value) -> Vec<&str> {
 
 #[test]
 fn tool_definitions_follow_the_contract() {
-    let mut names = std::collections::HashSet::new();
+    let mut names = HashSet::new();
     for tool in tool::all() {
         let name = tool.name;
         assert!(names.insert(name), "{name} is registered twice");
@@ -401,6 +402,29 @@ fn tool_definitions_follow_the_contract() {
         ]
     );
     assert!(SCOPES.iter().any(|scope| scope.name == DEFAULT_SCOPE));
+}
+
+/// `send_email` has no way to recognise a repeated call, so its
+/// description tells the model what to do when a call's result was lost.
+#[test]
+fn send_email_says_how_to_recover_from_a_lost_result() {
+    let send = tool::find("send_email").unwrap();
+    let description = send.definition()["description"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for needed in [
+        "Every call sends anew",
+        "ends without a result",
+        // A client that timed out may be retrying while the first call
+        // still runs: not finding the email is no reason to send it again.
+        "may still go out, since that call may still be running",
+        "Do not send it again unless the user, told this, asks you to",
+        "in Sent it was sent; in Drafts it may have been",
+        "in neither, nothing is proven",
+    ] {
+        assert!(description.contains(needed), "{needed}: {description}");
+    }
 }
 
 /// The transport runs `handle` on a multi-threaded runtime.
@@ -845,6 +869,13 @@ async fn modern_era_headers_must_match_the_body() {
         let answer = env.raw(headers, body.as_bytes()).await;
         let shown = (headers.protocol_version, headers.method, headers.name);
         assert_eq!(answer.status, 200, "{shown:?}: {}", answer.body);
+        // Accepted means answered: a list, or a call that did its work.
+        let result = answer.result();
+        if headers.method == Some("tools/call") {
+            assert_eq!(result["isError"], false, "{shown:?}: {result}");
+        } else {
+            assert!(result["tools"].is_array(), "{shown:?}: {result}");
+        }
     }
 
     // A header value that is not printable is not echoed.
@@ -878,6 +909,7 @@ async fn tools_are_listed_and_callable_by_scope() {
     let env = Env::new().await;
     env.deliver(&plain("eva@example.org", "Hello", "Hi."), 1_000)
         .await;
+    let id = found_id(&env, "Hello").await;
     let read = ["list_mailboxes", "search_emails", "get_email"];
     let write = ["update_emails", "create_draft"];
     let send = ["send_email"];
@@ -896,9 +928,11 @@ async fn tools_are_listed_and_callable_by_scope() {
             [read.as_slice(), &write, &send].concat(),
         ),
     ];
+    // Arguments every tool accepts: an allowed call must succeed, not just
+    // get past the scope check with a tool error.
     let arguments = |name: &str| match name {
-        "get_email" => json!({ "id": "E1" }),
-        "update_emails" => json!({ "ids": ["E1"], "seen": true }),
+        "get_email" => json!({ "id": id }),
+        "update_emails" => json!({ "ids": [id], "seen": true }),
         "create_draft" => json!({ "body": "x" }),
         "send_email" => json!({ "to": ["eva@example.org"], "subject": "s", "body": "x" }),
         _ => json!({}),
@@ -923,6 +957,12 @@ async fn tools_are_listed_and_callable_by_scope() {
                 if listed.contains(&tool.name) {
                     assert_eq!(answer.status, 200, "{scopes:?} {}", tool.name);
                     assert!(answer.insufficient_scope.is_none());
+                    let result = answer.result();
+                    assert_eq!(
+                        result["isError"], false,
+                        "{scopes:?} {}: {result}",
+                        tool.name
+                    );
                 } else {
                     assert_eq!(answer.status, 403, "{scopes:?} {}", tool.name);
                     assert_eq!(answer.insufficient_scope, Some(vec![tool.scope]));
@@ -1395,7 +1435,13 @@ async fn get_email_returns_headers_text_and_attachments() {
             body.to_string().as_bytes(),
         )
         .await;
-    assert_eq!(answer.result()["isError"], true);
+    // The answer for an id that does not exist, not some other failure.
+    let result = answer.result();
+    assert_eq!(result["isError"], true);
+    assert_eq!(
+        result["content"][0]["text"],
+        "No email has this id. Use an id from search_emails."
+    );
     assert!(!answer.body.to_string().contains("Line one"));
 }
 
@@ -1774,7 +1820,12 @@ async fn update_emails_marks_and_moves_but_never_deletes() {
             body.to_string().as_bytes(),
         )
         .await;
-    assert_eq!(answer.result()["isError"], true);
+    let result = answer.result();
+    assert_eq!(result["isError"], true);
+    assert_eq!(
+        result["content"][0]["text"],
+        "No email was changed: not found. Use ids from search_emails."
+    );
     assert!(!get(a).await.1);
 
     // No tool takes anything like a delete.
@@ -1985,6 +2036,105 @@ async fn send_email_refusals_leave_nothing_behind() {
     assert_eq!(submissions["list"], json!([]));
 }
 
+/// More recipients than one message may have: the submission refuses the
+/// send after its draft was stored.
+fn refused_send() -> Value {
+    let crowd: Vec<String> = (0..101).map(|i| format!("a{i}@example.org")).collect();
+    json!({ "to": crowd[..60], "cc": crowd[60..], "subject": "Crowd", "body": "x" })
+}
+
+/// The draft of a refused send that another client changed or sent while
+/// the call ran is kept, wherever it is, and the error says so and names
+/// it. The other client's change is simulated by a trigger that makes it
+/// as the draft is stored.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_send_keeps_a_draft_another_client_changed() {
+    let env = Env::new().await;
+    let cases = [
+        // Flagged by someone looking at Drafts.
+        (
+            "UPDATE email SET sys_flags = sys_flags | 4 \
+             WHERE account_id = NEW.account_id AND id = NEW.id",
+            "another client changed it after this call saved it (moved it, or changed its \
+             flags or keywords), and may have sent it too.",
+        ),
+        // Sent by someone, from Drafts, though not yet moved to Sent: the
+        // submission is recorded. Said as a send, not as a change.
+        (
+            "INSERT INTO email_submission (account_id, id, email_id, identity, envelope, \
+             send_at, delivery, outbound_id) \
+             VALUES (NEW.account_id, -NEW.id, NEW.id, 'ana@example.org', '{}', 0, '{}', 'q')",
+            "another client sent it after this call saved it.",
+        ),
+        // Being sent by someone, from Drafts: the send has read the draft
+        // and not yet recorded its submission, so its message may be
+        // queued already.
+        (
+            "INSERT INTO email_sending (account_id, email_id, started_at) \
+             VALUES (NEW.account_id, NEW.id, 0)",
+            "a send of it had begun and not finished when this call came to remove it, so it \
+             may have gone out.",
+        ),
+    ];
+    for (n, (statement, why)) in cases.iter().enumerate() {
+        env.store
+            .execute_sql(&format!(
+                "CREATE FUNCTION other_client{n}() RETURNS trigger LANGUAGE plpgsql \
+                 AS $$ BEGIN {statement}; RETURN NULL; END $$; \
+                 CREATE TRIGGER other_client AFTER INSERT ON email \
+                 FOR EACH ROW EXECUTE FUNCTION other_client{n}();"
+            ))
+            .await;
+        let message = env.tool_error("send_email", refused_send()).await;
+        env.store
+            .execute_sql("DROP TRIGGER other_client ON email;")
+            .await;
+        let drafts = env.ids_in("drafts").await;
+        assert_eq!(drafts.len(), n + 1, "{message}");
+        let id = &drafts[0];
+        assert_eq!(
+            message,
+            format!(
+                "The email was not sent: at most 100 recipients. Its draft (id {id}) was kept: \
+                 {why}"
+            )
+        );
+    }
+    // Nothing of it went out from this call.
+    assert_eq!(env.delivered_to(&env.eva).await.len(), 0);
+}
+
+/// The draft of a refused send cannot be removed: the error names the
+/// draft instead of promising a clean Drafts, and does not claim to know
+/// where it is, which a failed removal does not tell.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_send_names_a_draft_it_could_not_remove() {
+    let env = Env::new().await;
+    env.store
+        .execute_sql(
+            "CREATE FUNCTION keep_email() RETURNS trigger LANGUAGE plpgsql \
+             AS $$ BEGIN RAISE EXCEPTION 'injected failure'; END $$; \
+             CREATE TRIGGER keep_email BEFORE DELETE ON email \
+             FOR EACH ROW EXECUTE FUNCTION keep_email();",
+        )
+        .await;
+    let message = env.tool_error("send_email", refused_send()).await;
+    let drafts = env.ids_in("drafts").await;
+    assert_eq!(drafts.len(), 1, "{message}");
+    assert_eq!(
+        message,
+        format!(
+            "The email was not sent: at most 100 recipients. This call could not remove its \
+             draft (id {}), which may still be in the Drafts mailbox, or wherever another client \
+             moved it.",
+            drafts[0]
+        )
+    );
+    let draft = env.tool("get_email", json!({ "id": drafts[0] })).await;
+    assert_eq!(draft["subject"], "Crowd");
+    assert_eq!(draft["is_draft"], true);
+}
+
 /// The submission fails after the outbound queue took the message: the
 /// record of it cannot be written. The mail goes out all the same, so the
 /// draft must stay, and the model must hear that the email may have been
@@ -2011,19 +2161,52 @@ async fn send_email_keeps_the_draft_when_the_outcome_is_unknown() {
         "{message}"
     );
     assert!(message.contains("Do not send it again"), "{message}");
-    // The mailboxes look as they do for a send that never left, so the
-    // message must not send the user to them to find out.
-    assert!(
-        message.contains("is not in Sent whether or not it went out"),
-        "{message}"
-    );
-    assert!(!message.contains("check Sent"), "{message}");
     // The draft is still there, and the queue delivers the message.
     let drafts = env.ids_in("drafts").await;
     assert_eq!(drafts.len(), 1);
+    // The mailboxes look as they do for a send that never left, so the
+    // message must not send the user to them to find out. It names the
+    // draft, and says only what this call did with it.
+    assert!(
+        message.contains(&format!(
+            "This call did not move its draft (id {}) to Sent, whether or not it went out",
+            drafts[0]
+        )),
+        "{message}"
+    );
+    assert!(!message.contains("check Sent"), "{message}");
     let draft = env.tool("get_email", json!({ "id": drafts[0] })).await;
     assert_eq!(draft["subject"], "Maybe");
     assert_eq!(env.ids_in("sent").await, Vec::<String>::new());
+    assert_eq!(env.delivered_to(&env.eva).await.len(), 1);
+}
+
+/// The email is sent, but its move to Sent fails: another client removed
+/// the draft the moment the submission was recorded (a trigger here). The
+/// result must not name Drafts as its mailbox, which it no longer is in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sent_email_whose_copy_went_names_no_mailbox() {
+    let env = Env::new().await;
+    env.store
+        .execute_sql(
+            "CREATE FUNCTION remove_copy() RETURNS trigger LANGUAGE plpgsql \
+             AS $$ BEGIN \
+             DELETE FROM mailbox_message \
+             WHERE account_id = NEW.account_id AND email_id = NEW.email_id; \
+             DELETE FROM email WHERE account_id = NEW.account_id AND id = NEW.email_id; \
+             RETURN NULL; END $$; \
+             CREATE TRIGGER remove_copy AFTER INSERT ON email_submission \
+             FOR EACH ROW EXECUTE FUNCTION remove_copy();",
+        )
+        .await;
+    let sent = env
+        .tool(
+            "send_email",
+            json!({ "to": ["eva@example.org"], "subject": "Gone", "body": "x" }),
+        )
+        .await;
+    assert_eq!(sent["mailbox_id"], Value::Null, "{sent}");
+    assert!(sent["id"].as_str().is_some_and(|id| id.starts_with('E')));
     assert_eq!(env.delivered_to(&env.eva).await.len(), 1);
 }
 
@@ -2373,4 +2556,167 @@ async fn composing_reveals_nothing_the_scope_does_not_cover() {
     assert_eq!(env.ids_in("drafts").await, Vec::<String>::new());
     assert_eq!(env.ids_in("sent").await, Vec::<String>::new());
     assert_eq!(env.delivered_to(&env.eva).await.len(), 0);
+}
+
+// ---- The merge of a search across mailboxes ----
+
+/// Names the seed of a randomized test, so that a seed printed by a
+/// failure can be run again (as in `rp_store::conformance`).
+const SEED_VAR: &str = "RUSTPOST_TEST_SEED";
+
+/// The seed: [`SEED_VAR`] when it is set, a new one from the clock
+/// otherwise. Never zero, which xorshift cannot leave.
+fn random_seed() -> u64 {
+    let seed = match std::env::var(SEED_VAR) {
+        Ok(value) => value
+            .parse::<u64>()
+            .unwrap_or_else(|_| panic!("{SEED_VAR} is not a number: {value}")),
+        Err(_) => std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |t| t.as_nanos() as u64),
+    };
+    seed | 1
+}
+
+/// What `received_at` does, from a map of the emails that still exist,
+/// counting the dates it is asked for.
+async fn merge_from(
+    lists: &[Vec<String>],
+    wanted: usize,
+    live: &HashMap<String, String>,
+) -> (Vec<String>, usize) {
+    let mut source = MapDates { live, reads: 0 };
+    let merged = mail::merge_newest(lists, wanted, &mut source)
+        .await
+        .unwrap();
+    (merged, source.reads)
+}
+
+struct MapDates<'a> {
+    live: &'a HashMap<String, String>,
+    reads: usize,
+}
+
+impl mail::DateSource for &mut MapDates<'_> {
+    fn read<'a>(
+        &'a mut self,
+        ids: &'a [String],
+        dates: &'a mut HashMap<String, String>,
+    ) -> impl Future<Output = Result<(), tool::ToolError>> + Send + 'a {
+        self.reads += ids.len();
+        for id in ids {
+            if let Some(date) = self.live.get(id) {
+                dates.insert(id.clone(), date.clone());
+            }
+        }
+        std::future::ready(Ok(()))
+    }
+}
+
+/// The 16th email of a mailbox, the last one whose date the merge read
+/// ahead, is expunged after the query. Skipping it uses up the dates read,
+/// and the 17th must still be found.
+#[tokio::test]
+async fn the_merge_reads_on_past_an_email_gone_since_the_query() {
+    let lookahead = mail::MERGE_LOOKAHEAD;
+    let list: Vec<String> = (0..=lookahead).rev().map(|n| format!("E{n}")).collect();
+    let mut live: HashMap<String, String> = (0..=lookahead)
+        .map(|n| (format!("E{n}"), format!("2026-01-01T00:00:{n:02}Z")))
+        .collect();
+    // Newest first, so the 16th is E1 and the 17th E0.
+    live.remove("E1");
+    let (merged, _) = merge_from(std::slice::from_ref(&list), lookahead + 1, &live).await;
+    let mut expected: Vec<String> = list.clone();
+    expected.retain(|id| id != "E1");
+    assert_eq!(merged, expected);
+    // The same with a second mailbox whose emails are all newer.
+    let other: Vec<String> = (100..103).rev().map(|n| format!("E{n}")).collect();
+    for id in &other {
+        live.insert(id.clone(), "2026-02-01T00:00:00Z".to_owned());
+    }
+    let (merged, _) = merge_from(&[list, other.clone()], 40, &live).await;
+    assert_eq!(merged, [other, expected].concat());
+}
+
+/// Random mailboxes, some emails in several of them, some expunged
+/// between the query and the reading of dates: the merge returns what
+/// sorting every live email does, and reads no more dates than its bound.
+#[tokio::test]
+async fn the_merge_matches_a_sort_of_every_live_email() {
+    let seed = random_seed();
+    let replay = format!("seed {seed}, replay with {SEED_VAR}={seed}");
+    let mut state = seed;
+    let mut random = move |below: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % below
+    };
+    let lookahead = mail::MERGE_LOOKAHEAD;
+    for round in 0..300 {
+        let mailboxes = 1 + random(6) as usize;
+        let emails = random(150) as usize;
+        let wanted = 1 + random(80) as usize;
+        let expunge_percent = random(60);
+        // A few seconds only, so that many emails share one and the
+        // order among them is the id's.
+        let mut all: BTreeMap<String, String> = BTreeMap::new();
+        let mut held: Vec<Vec<String>> = vec![Vec::new(); mailboxes];
+        for n in 0..emails {
+            let id = format!("E{}", 1 + random(1_000) * 1_000 + n as u64);
+            let date = format!("2026-01-01T00:00:{:02}Z", random(20));
+            all.insert(id.clone(), date);
+            let first = random(mailboxes as u64) as usize;
+            held[first].push(id.clone());
+            if random(4) == 0 {
+                let second = random(mailboxes as u64) as usize;
+                if second != first {
+                    held[second].push(id);
+                }
+            }
+        }
+        // Each mailbox newest first, cut where the query stops.
+        let key = |id: &String| (all[id].clone(), id.len(), id.clone());
+        let lists: Vec<Vec<String>> = held
+            .into_iter()
+            .map(|mut list| {
+                list.sort_by_key(|id| std::cmp::Reverse(key(id)));
+                list.truncate(wanted);
+                list
+            })
+            .collect();
+        let live: HashMap<String, String> = all
+            .iter()
+            .filter(|_| random(100) >= expunge_percent)
+            .map(|(id, date)| (id.clone(), date.clone()))
+            .collect();
+
+        let (merged, reads) = merge_from(&lists, wanted, &live).await;
+
+        let mut expected: Vec<String> = lists
+            .iter()
+            .flatten()
+            .filter(|id| live.contains_key(*id))
+            .cloned()
+            .collect::<HashSet<String>>()
+            .into_iter()
+            .collect();
+        expected.sort_by_key(|id| std::cmp::Reverse(key(id)));
+        expected.truncate(wanted);
+        assert_eq!(merged, expected, "round {round}, {replay}");
+
+        let entries: Vec<&String> = lists.iter().flatten().collect();
+        let gone = entries.iter().filter(|id| !live.contains_key(**id)).count();
+        let live_entries = entries.len() - gone;
+        let distinct_live = entries
+            .iter()
+            .filter(|id| live.contains_key(**id))
+            .collect::<HashSet<_>>()
+            .len();
+        let bound = mailboxes * lookahead + wanted + gone + (live_entries - distinct_live);
+        assert!(
+            reads <= bound,
+            "round {round}: {reads} dates read, bound {bound}, {replay}"
+        );
+    }
 }

@@ -47,6 +47,7 @@ pub use rp_store::{
 };
 pub use rp_store::{
     DELIMITER, EmailChange, FlagUpdate, KeywordSet, MAX_KEYWORDS, MailboxChange, Refusal,
+    SendingMark, UnsentDestroy, UnsentEmail,
 };
 
 #[derive(Debug, Error)]
@@ -376,7 +377,11 @@ impl Mail {
                 queues.autocrypt_from = Some(rp_core::normalize_address(from));
             }
         }
-        self.store_message(account, inbox.id, raw, meta, 0, None, queues)
+        let placement = Placement {
+            mailbox: inbox.id,
+            ..Placement::default()
+        };
+        self.store_message(account, placement, raw, meta, queues)
             .await
     }
 
@@ -385,22 +390,23 @@ impl Mail {
     /// mailboxes from being deleted; should this one be missing all the
     /// same, the message goes to the INBOX, still marked.
     ///
-    /// The keyword is set in a second step. A crash in between leaves the
-    /// message in Junk without it, which is harmless.
+    /// The keyword is stored with the message, in one transaction: set
+    /// afterwards, it could be refused (another session may have given the
+    /// new message all the keywords it may have) after the message was
+    /// stored and announced, and the delivery would fail with the message
+    /// in Junk.
     pub async fn deliver_junk(&self, account: &Account, raw: Arc<Vec<u8>>) -> Result<Delivered> {
         let mailboxes = self.store.mailboxes(account.id).await?;
         let with_role = |role: &str| mailboxes.iter().find(|m| m.role.as_deref() == Some(role));
         let target = with_role("junk")
             .or_else(|| with_role("inbox"))
             .ok_or(StoreError::NotFound("INBOX"))?;
-        let delivered = self.append(account, target.id, raw, 0, None).await?;
-        let change = EmailChange {
-            add_keywords: keyword::split([keyword::JUNK]),
-            ..EmailChange::default()
+        let placement = Placement {
+            mailbox: target.id,
+            keywords: keyword::split([keyword::JUNK]),
+            ..Placement::default()
         };
-        self.update_email(account.id, delivered.email_id, change)
-            .await?;
-        Ok(delivered)
+        self.append_to(account, placement, raw).await
     }
 
     /// Adds a message to a mailbox. The blob is durable before metadata
@@ -414,30 +420,50 @@ impl Mail {
         sys_flags: i64,
         internal_date: Option<i64>,
     ) -> Result<Delivered> {
-        let meta = rp_mime::parse(&raw);
-        self.store_message(
-            account,
+        let placement = Placement {
             mailbox,
-            raw,
-            meta,
-            sys_flags,
+            keywords: KeywordSet {
+                sys_flags,
+                keywords: Vec::new(),
+            },
             internal_date,
-            Queues::default(),
-        )
-        .await
+            ..Placement::default()
+        };
+        self.append_to(account, placement, raw).await
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Adds a message as [`Self::append`] does, with everything
+    /// `placement` gives it in the same transaction: no other session sees
+    /// the message without its keywords or its other mailboxes, and no
+    /// change made in between can make the rest fail after the message
+    /// was stored. Refused whole when a mailbox is gone
+    /// ([`Refusal::NoMailbox`]) or there are too many keywords
+    /// ([`Refusal::TooManyKeywords`]).
+    pub async fn append_to(
+        &self,
+        account: &Account,
+        placement: Placement,
+        raw: Arc<Vec<u8>>,
+    ) -> Result<Delivered> {
+        let meta = rp_mime::parse(&raw);
+        self.store_message(account, placement, raw, meta, Queues::default())
+            .await
+    }
+
     async fn store_message(
         &self,
         account: &Account,
-        mailbox: MailboxId,
+        placement: Placement,
         raw: Arc<Vec<u8>>,
         meta: MessageMeta,
-        sys_flags: i64,
-        internal_date: Option<i64>,
         queues: Queues,
     ) -> Result<Delivered> {
+        let Placement {
+            mailbox,
+            others,
+            keywords,
+            internal_date,
+        } = placement;
         let meta = rp_mime::encode_meta(&meta);
         let size = raw.len() as u64;
         let blob_hash = self.blobs.put(account.org_id, raw).await?;
@@ -453,12 +479,12 @@ impl Mail {
                 org_id: account.org_id,
                 account_id: account.id,
                 mailbox_id: mailbox,
-                extra_mailboxes: Vec::new(),
-                keywords: KeywordSet::default(),
+                extra_mailboxes: others,
+                keywords,
                 blob_hash,
                 size,
                 internal_date,
-                sys_flags,
+                sys_flags: 0,
                 meta,
                 imip: queues.imip,
                 crypto_inbox: queues.crypto_inbox,
@@ -555,6 +581,20 @@ impl Mail {
         }
         Ok(expunged)
     }
+}
+
+/// Where a new message goes and what it carries, all stored with it in
+/// one transaction (see [`Mail::append_to`]).
+#[derive(Clone, Debug, Default)]
+pub struct Placement {
+    /// The mailbox it is stored into first.
+    pub mailbox: MailboxId,
+    /// More mailboxes for the same email. Usually empty.
+    pub others: Vec<MailboxId>,
+    /// Its system flags and user keywords.
+    pub keywords: KeywordSet,
+    /// Its `internalDate`, Unix seconds; now when `None`.
+    pub internal_date: Option<i64>,
 }
 
 /// The workers a delivered message is queued for.
@@ -848,5 +888,14 @@ mod tests {
             .unwrap();
         assert_eq!(record.keywords, vec!["$junk"]);
         assert_eq!(record.sys_flags, 0);
+        // Stored with the message, not changed into it afterwards: the
+        // email's only change is its creation.
+        let changes = mail.changes_since(account.id, 0, 1_000).await.unwrap();
+        let of_email: Vec<&str> = changes
+            .iter()
+            .filter(|c| c.kind == "email" && c.object_id == delivered.email_id)
+            .map(|c| c.op.as_str())
+            .collect();
+        assert_eq!(of_email, ["c"]);
     }
 }

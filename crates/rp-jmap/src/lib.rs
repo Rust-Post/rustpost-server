@@ -52,6 +52,9 @@ use serde_json::{Map, Value, json};
 
 pub use crypto_api::CryptoApi;
 pub use email::MAX_QUERY_LIMIT;
+/// The store ids behind JMAP email and mailbox ids, for a caller that
+/// goes on to `rp-mail` with ids it got from JMAP (the MCP tools).
+pub use ids::{parse_email as email_id, parse_mailbox as mailbox_id};
 
 /// Package B's name for [`Domains`].
 pub type Services<'a> = Domains<'a>;
