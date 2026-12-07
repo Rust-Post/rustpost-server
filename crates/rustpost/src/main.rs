@@ -195,7 +195,6 @@ async fn open_crypto(
     Ok(rp_crypto::Crypto::new(store, mail.clone(), crypto)?.with_directory(directory))
 }
 
-/// The DNS names of the configured TLS certificate (the WKD DNS check).
 /// The addresses of this server that client documents are never fetched
 /// from: the hostname's, and those of the `[mcp] public_url` host, which
 /// can be another name that resolves elsewhere (a proxy in front, say). A
@@ -217,6 +216,7 @@ async fn mcp_own_addresses(hostname: &str, public_url: &str) -> Vec<std::net::Ip
     addresses
 }
 
+/// The DNS names of the configured TLS certificate (the WKD DNS check).
 fn tls_names(config: &Config) -> Vec<String> {
     config
         .tls
