@@ -177,6 +177,19 @@ impl HeldAccount {
         }
     }
 
+    /// Changes an email, as an `Email/set` or STORE of another session
+    /// does, and lets the waiting change go on.
+    pub async fn update_email(mut self, email: rp_core::EmailId, change: rp_store::EmailChange) {
+        crate::ops::update_email(&mut self.conn, self.account, email, change)
+            .await
+            .unwrap();
+        sqlx::raw_sql("COMMIT")
+            .execute(&mut self.conn)
+            .await
+            .unwrap();
+        let _ = self.conn.close().await;
+    }
+
     /// Destroys a mailbox with its mail, as a DELETE from another session
     /// does, and lets the waiting change go on.
     pub async fn destroy_mailbox(mut self, mailbox: MailboxId) {

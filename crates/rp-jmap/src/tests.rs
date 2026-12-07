@@ -85,6 +85,9 @@ struct Env {
     _dir: tempfile::TempDir,
     /// The store under `mail`, to set up what only an older server made.
     store: Arc<dyn rp_store::Store>,
+    /// The same store, to stop another session's change at the account's
+    /// lock.
+    pg: Arc<rp_store_postgres::PostgresStore>,
     mail: Mail,
     ana: Account,
     eva: Account,
@@ -93,7 +96,8 @@ struct Env {
 impl Env {
     async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let store: Arc<dyn rp_store::Store> = Arc::new(rp_store_postgres::testing::store().await);
+        let pg = Arc::new(rp_store_postgres::testing::store().await);
+        let store: Arc<dyn rp_store::Store> = pg.clone();
         let blobs = FsBlobStore::new(dir.path().join("blobs"));
         let mail = Mail::new(store.clone(), Arc::new(blobs));
         let org = mail.create_org("o").await.unwrap();
@@ -119,6 +123,7 @@ impl Env {
         Self {
             _dir: dir,
             store,
+            pg,
             mail,
             ana,
             eva,
@@ -932,52 +937,57 @@ async fn any_keyword_can_be_set() {
     );
 }
 
-/// Two clients patch different keywords, or different mailboxes, of one
-/// email at the same time. Each patch changes only what it names, so both
-/// changes survive however the two interleave: a patch applies to the
-/// email as it is when the store writes it, not as it was when the patch
-/// was read.
+/// Two sessions change different keywords, and different mailboxes, of
+/// one email at the same time: this patch, and a change that another
+/// session makes after the patch began and before it writes. Each changes
+/// only what it names, so both survive: a patch applies to the email as
+/// it is when the store writes it, not as it was when the request began.
 #[tokio::test(flavor = "multi_thread")]
-async fn concurrent_patches_of_different_keywords_both_survive() {
+async fn a_patch_keeps_what_another_session_changed_meanwhile() {
     let env = Env::new().await;
     env.deliver(SIMPLE, 1_000).await;
     let id = env.inbox_ids().await.remove(0);
+    let email = ids::parse_email(&id).unwrap();
     let boxes = env.mailbox_ids().await;
     let (inbox, archive, trash) = (&boxes["inbox"], &boxes["archive"], &boxes["trash"]);
-    let patch = |patch: Value| {
-        env.api_as(
-            &env.ana,
-            json!([["Email/set", { "accountId": env.id(), "update": { id.clone(): patch } }, "c"]]),
-        )
-    };
-    for round in 0..40 {
-        env.email_set(json!({ "update": { id.clone(): {
-            "keywords": { "work": true },
-            "mailboxIds": { inbox.clone(): true },
-        } } }))
+    env.email_set(json!({ "update": { id.clone(): { "keywords/work": true } } }))
         .await;
-        let (a, b) = tokio::join!(
-            patch(json!({ "keywords/$seen": true, format!("mailboxIds/{archive}"): true })),
-            patch(json!({ "keywords/$flagged": true, "keywords/work": null,
-                format!("mailboxIds/{trash}"): true })),
-        );
-        for r in [a, b] {
-            assert!(r["methodResponses"][0][1]["updated"].is_object(), "{r}");
-        }
-        let email = env
-            .get_one(&id, json!({ "properties": ["keywords", "mailboxIds"] }))
-            .await;
-        assert_eq!(
-            email["keywords"],
-            json!({ "$seen": true, "$flagged": true }),
-            "round {round}"
-        );
-        assert_eq!(
-            email["mailboxIds"],
-            json!({ inbox.clone(): true, archive.clone(): true, trash.clone(): true }),
-            "round {round}"
-        );
-    }
+
+    let held = env.pg.hold_account(env.ana.id).await;
+    let patch = env.email_set(json!({ "update": { id.clone(): {
+        "keywords/$seen": true,
+        format!("mailboxIds/{archive}"): true,
+    } } }));
+    let meanwhile = async move {
+        let mut held = held;
+        held.wait_for_waiter().await;
+        let change = rp_mail::EmailChange {
+            add_keywords: rp_mail::KeywordSet {
+                sys_flags: rp_core::flags::FLAGGED,
+                keywords: Vec::new(),
+            },
+            remove_keywords: rp_mail::KeywordSet {
+                sys_flags: 0,
+                keywords: vec!["work".into()],
+            },
+            add_mailboxes: vec![ids::parse_mailbox(trash).unwrap()],
+            ..rp_mail::EmailChange::default()
+        };
+        held.update_email(email, change).await;
+    };
+    let (r, ()) = tokio::join!(patch, meanwhile);
+    assert!(r["updated"].is_object(), "{r}");
+    let email = env
+        .get_one(&id, json!({ "properties": ["keywords", "mailboxIds"] }))
+        .await;
+    assert_eq!(
+        email["keywords"],
+        json!({ "$seen": true, "$flagged": true })
+    );
+    assert_eq!(
+        email["mailboxIds"],
+        json!({ inbox.clone(): true, archive.clone(): true, trash.clone(): true })
+    );
     // The last mailbox cannot be patched away, even when the patch alone
     // does not show that it is the last one.
     env.email_set(json!({ "update": { id.clone(): { "mailboxIds": { inbox.clone(): true } } } }))
