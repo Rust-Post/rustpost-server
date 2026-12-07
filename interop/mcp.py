@@ -227,9 +227,12 @@ class Mcp:
         return content
 
     def works(self):
-        """Whether the server still takes the token. 200 or 401, nothing else."""
+        """Whether the server still takes the token: True only for the
+        answer to this ping, False only for 401 invalid_token. A JSON-RPC
+        error travels with status 200 in the handshake era, so the status
+        alone does not say the token worked."""
         reply = self.handshake("ping")
-        if reply.status == 200:
+        if reply.status == 200 and reply.json() == {"jsonrpc": "2.0", "id": self.ids, "result": {}}:
             return True
         if reply.status == 401 and reply.challenge().get("error") == "invalid_token":
             return False
@@ -672,10 +675,11 @@ def test_boundaries(server, browser, mcp):
     check(reply.status == 401 and reply.json()["code"] == "auth.required",
           "the bearer token on /api/auth/me is 401")
     reply = request(server, "GET", "/api/oauth/grants", headers={"Authorization": f"Bearer {mcp.token}"})
-    check(reply.status == 401, "and on /api/oauth/grants")
+    check(reply.status == 401 and reply.json()["code"] == "auth.required", "and on /api/oauth/grants")
     reply = request(server, "POST", f"/mcp?access_token={mcp.token}", json.dumps(probe.message("ping")),
                     {"Content-Type": "application/json"})
-    check(reply.status == 401, "a token in the query string is not read")
+    check(reply.status == 401 and "error" not in reply.challenge(),
+          "a token in the query string is not read: 401 as for no token at all")
     reply = Mcp(server, "rpat_" + b64url(os.urandom(32))).handshake("ping")
     check(reply.status == 401 and reply.challenge().get("error") == "invalid_token",
           "an unknown token is 401 invalid_token")
@@ -695,7 +699,8 @@ def test_refused_requests(server, browser, public):
           and "redirect" not in reply.json(),
           "and decide does not approve it either")
     params, _ = browser.authorization(public["client_id"], "http://127.0.0.1:8123/other", "mail:read")
-    check(browser.check(params).status == 400,
+    reply = browser.check(params)
+    check(reply.status == 400 and reply.json()["code"] == "oauth.invalid_redirect_uri",
           "the loopback exception ignores the port only, not the path")
     params, _ = browser.authorization("no-such-client", redirect_uri, "mail:read")
     reply = browser.check(params)
@@ -876,6 +881,35 @@ def test_grants(server, browser, public, tokens):
     check(web(server, browser.cookie, "DELETE", path).status == 204, "deleting it again is still 204")
 
 
+def toml_string(value):
+    """`value` as a TOML basic string: quotes, backslashes and control
+    characters escaped, so that a path with any of them stays one value."""
+    escapes = {'"': '\\"', "\\": "\\\\", "\b": "\\b", "\t": "\\t", "\n": "\\n",
+               "\f": "\\f", "\r": "\\r"}
+    out = []
+    for char in value:
+        if char in escapes:
+            out.append(escapes[char])
+        elif ord(char) < 0x20 or ord(char) == 0x7F:
+            out.append(f"\\u{ord(char):04X}")
+        else:
+            out.append(char)
+    return '"' + "".join(out) + '"'
+
+
+def test_toml_string():
+    """The encoding round-trips through a TOML parser, where there is one
+    (Python 3.11 and later)."""
+    try:
+        import tomllib
+    except ImportError:
+        return
+    for value in ['/tmp/RustPost "QA"/webmail', "C:\\web\\root", "tab\there\nline\x7f\x01", "ñ/ü"]:
+        parsed = tomllib.loads(f"web_root = {toml_string(value)}\n")["web_root"]
+        if parsed != value:
+            raise AssertionError(f"toml_string({value!r}) reads back as {parsed!r}")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("binary")
@@ -885,6 +919,7 @@ def main():
     args = parser.parse_args()
     if not args.postgres:
         parser.error("needs PostgreSQL: pass --postgres URL or set RUSTPOST_E2E_POSTGRES_URL")
+    test_toml_string()
     schema = e2e.Schema(args.postgres)
     print(f"PostgreSQL schema {schema.name}")
     try:
@@ -898,7 +933,7 @@ def main():
                     web_root.mkdir()
                     (web_root / "index.html").write_text(INDEX)
                 config = server.config.read_text()
-                with_web = config.replace("[http]\n", f'[http]\nweb_root = "{web_root}"\n')
+                with_web = config.replace("[http]\n", f"[http]\nweb_root = {toml_string(str(web_root))}\n")
                 if with_web == config:
                     raise RuntimeError("the harness's configuration has no [http] section")
                 server.config.write_text(with_web + "[mcp]\nenabled = true\n")
