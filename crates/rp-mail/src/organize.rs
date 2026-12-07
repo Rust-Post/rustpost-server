@@ -288,9 +288,9 @@ impl Mail {
 
     /// Undoes the storing of an email that a send then failed to submit:
     /// destroys it only while it is still exactly as `expected` says, no
-    /// submission is recorded for it and no send of it is under way
+    /// submission is recorded for it and it has no mark of a send
     /// ([`Mail::begin_sending`]), so that a copy another session moved,
-    /// changed, sent or is sending in the meantime is kept.
+    /// changed, sent, is sending or may have sent in the meantime is kept.
     pub async fn destroy_unsent_email(
         &self,
         account: AccountId,
