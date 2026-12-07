@@ -23,7 +23,8 @@ What works today:
   suspicious mail to Junk, DNS blocklists (Spamhaus ZEN and DBL, SpamCop,
   Barracuda or your own) and allowed and blocked senders, all managed from
   the admin console without a restart
-- IMAP with TLS and STARTTLS: login, mailbox listing (with LIST-EXTENDED,
+- IMAP4rev2 (RFC 9051) beside IMAP4rev1, with TLS and STARTTLS: login,
+  mailbox listing (with LIST-EXTENDED,
   SPECIAL-USE and LIST-STATUS), STATUS with `DELETED` and `SIZE`, fetch,
   flags, APPEND (with APPENDLIMIT and LITERAL-),
   expunge and SEARCH with every RFC 3501 key (flags, dates, addresses,

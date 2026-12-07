@@ -55,7 +55,8 @@ pub struct Config {
     /// loopback: this exposes credentials on any real network.
     pub allow_plaintext_auth: bool,
     /// Announces IMAP4rev2 (RFC 9051) and lets `ENABLE IMAP4rev2` turn it
-    /// on. Off until every behaviour IMAP4rev2 asks for is in place.
+    /// on. On by default; turning it off leaves every client on IMAP4rev1,
+    /// with the extensions IMAP4rev2 folds in still announced by name.
     pub imap4rev2: bool,
 }
 
@@ -69,7 +70,7 @@ impl Config {
             idle_keepalive: Duration::from_secs(2 * 60),
             tls: None,
             allow_plaintext_auth: false,
-            imap4rev2: false,
+            imap4rev2: true,
         }
     }
 }

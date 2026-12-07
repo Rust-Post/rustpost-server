@@ -843,6 +843,7 @@ async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<
     let mut imap = rp_imap::Config::new();
     imap.tls = tls.clone();
     imap.allow_plaintext_auth = config.imap.allow_plaintext_auth;
+    imap.imap4rev2 = config.imap.imap4rev2;
     if let Some(addr) = &config.imap.listen {
         let listener = TcpListener::bind(addr)
             .await

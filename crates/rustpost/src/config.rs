@@ -466,7 +466,7 @@ pub struct SmarthostConfig {
     pub sender_domains: Vec<String>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ImapConfig {
     pub listen: Option<String>,
@@ -474,6 +474,22 @@ pub struct ImapConfig {
     /// For tests on loopback only.
     #[serde(default)]
     pub allow_plaintext_auth: bool,
+    /// Announces IMAP4rev2 (RFC 9051) beside IMAP4rev1 and lets clients
+    /// `ENABLE IMAP4rev2`. On by default; `false` is an off switch that
+    /// leaves every client on IMAP4rev1 with the extensions it has.
+    #[serde(default = "enabled")]
+    pub imap4rev2: bool,
+}
+
+impl Default for ImapConfig {
+    fn default() -> Self {
+        Self {
+            listen: None,
+            tls_listen: None,
+            allow_plaintext_auth: false,
+            imap4rev2: true,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -708,6 +724,7 @@ mod tests {
         let config: Config = toml::from_str(SAMPLE).unwrap();
         assert_eq!(config.hostname, "mail.example.org");
         assert!(!config.imap.allow_plaintext_auth);
+        assert!(config.imap.imap4rev2);
         let http = config.http.unwrap();
         assert_eq!(http.listen, "0.0.0.0:443");
         assert!(!http.allow_insecure_http);
@@ -823,6 +840,20 @@ mod tests {
         assert!(config.managesieve.listen.is_none(), "off when absent");
         let text = format!("{without}\n[managesieve]\nport = 4190\n");
         assert!(toml::from_str::<Config>(&text).is_err());
+    }
+
+    /// IMAP4rev2 is on unless the [imap] section turns it off, also with
+    /// no [imap] section at all.
+    #[test]
+    fn imap4rev2_is_on_unless_turned_off() {
+        let without = SAMPLE.split("[imap]").next().unwrap();
+        assert_ne!(without, SAMPLE, "the example shows the section");
+        assert!(toml::from_str::<Config>(without).unwrap().imap.imap4rev2);
+        let off = SAMPLE.replace("# imap4rev2 = true", "imap4rev2 = false");
+        assert_ne!(off, SAMPLE, "the example shows the switch");
+        assert!(!toml::from_str::<Config>(&off).unwrap().imap.imap4rev2);
+        let on = SAMPLE.replace("# imap4rev2 = true", "imap4rev2 = true");
+        assert!(toml::from_str::<Config>(&on).unwrap().imap.imap4rev2);
     }
 
     #[test]

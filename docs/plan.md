@@ -59,7 +59,7 @@ Subcommands: `quickstart`, `serve`, `doctor`, `dns`, `backup`, `restore`, `store
 
 ## 2. Client compatibility
 v1 priorities:
-- **IMAP:** IMAP4rev1 with IDLE, UIDPLUS, MOVE, SPECIAL-USE, CONDSTORE/QRESYNC, QUOTA, etc. IMAP4rev2 is only advertised once ESEARCH exists. UIDONLY is not advertised in v1, because the Microsoft service misuses it
+- **IMAP:** IMAP4rev1 with IDLE, UIDPLUS, MOVE, SPECIAL-USE, CONDSTORE/QRESYNC, QUOTA, etc. IMAP4rev2 (RFC 9051) is advertised beside it, with every extension it folds in, ESEARCH and SEARCHRES among them; `[imap] imap4rev2 = false` turns it off ([imap.md](imap.md) 9). UIDONLY is not advertised in v1, because the Microsoft service misuses it
 - **SMTP:** ports 465 and 587 with TLS 1.2 or later, AUTH PLAIN and LOGIN
 - **POP3:** on 995, low priority
 - **Autoconfiguration:** Autodiscover POX v1 (v2 does not carry IMAP/SMTP), Mozilla autoconfig, SRV records and Apple `.mobileconfig` profile
