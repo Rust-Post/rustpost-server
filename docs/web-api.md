@@ -367,16 +367,18 @@ no cookie, mistype an endpoint.
 | `GET /oauth/authorize?...` | Not an API, and no session needed: the webmail's own page (`index.html`), which shows the consent screen for the authorization request in its query |
 | `POST /api/oauth/authorize/check` `{"request": {...}}` | Validates the authorization request of the page's URL. 200 with the client, scopes and resource to show, or 200 `{"redirect": "..."}` for an error the client must hear about |
 | `POST /api/oauth/authorize/decide` `{"request": {...}, "accountId": "...", "approve": true, "scopes": [...]}` | Records the decision for the account the page showed (`Me.accountId`). 200 `{"redirect": "..."}`: where the page navigates next |
-| `GET /api/oauth/grants` | The user's connected apps |
-| `DELETE /api/oauth/grants/{id}` | Disconnects one. 204, also when it was already gone |
+| `GET /api/oauth/grants` | The user's connected apps: `{"accountId": "...", "grants": [...]}`, with the account the list belongs to (the session's, as `Me.accountId`) |
+| `DELETE /api/oauth/grants/{id}?accountId=...` | Disconnects one of the account whose list the page showed (`Me.accountId`). 204, also when it was already gone |
 
 Extra codes: `oauth.invalid_client`, `oauth.invalid_redirect_uri` and
 `oauth.client_unreachable` (400: the page shows the error and offers no way
 on), `auth.rate_limited` (429 with `Retry-After`) when the account made
 the server look clients up too often, and `oauth.account_changed` (409) when
-the `accountId` of a decision is not the signed-in account's: another tab
-signed in as someone else, so nothing was recorded. A decision without
-`accountId`, or with one that is not a string, is 400 `request.invalid`.
+the `accountId` of a decision or of a `DELETE` is not the signed-in
+account's: another tab signed in as someone else, so nothing was recorded
+or removed. A decision without `accountId`, or with one that is not a
+string, is 400 `request.invalid`, and so is a `DELETE` without it or with an
+empty one.
 
 The other endpoints of that document (`/mcp`, `/oauth/register`,
 `/oauth/token`, `/oauth/revoke` and the two `/.well-known/oauth-*`

@@ -912,17 +912,31 @@ which returns to the login page on the same URL).
 `GET /api/oauth/grants`:
 
 ```json
-[ { "id": "...", "client": { "id": "https://claude.ai/oauth/client.json", "name": "Claude",
-                             "uri": "https://claude.ai", "kind": "metadata" },
-    "scopes": ["mail:read"], "createdAt": 1796000000, "lastUsedAt": 1796003600 } ]
+{ "accountId": "0193...",
+  "grants": [ { "id": "...", "client": { "id": "https://claude.ai/oauth/client.json", "name": "Claude",
+                                         "uri": "https://claude.ai", "kind": "metadata" },
+                "scopes": ["mail:read"], "createdAt": 1796000000, "lastUsedAt": 1796003600 } ] }
 ```
 
-Newest first. `lastUsedAt` is `null` when the grant was never used, and
-`client.uri` is null when the client gave no link that 4.2 keeps.
+`grants` is newest first. `lastUsedAt` is `null` when the grant was never
+used, and `client.uri` is null when the client gave no link that 4.2 keeps.
+`accountId` is the account the list belongs to: the session's at the time of
+the read, in the form of `Me.accountId`. The cookie is shared by every tab,
+so the page compares it with the account it shows before presenting the
+list as that account's.
 
-`DELETE /api/oauth/grants/{id}`: 204, also if it was already gone or is
-someone else's, which is left alone. Only the caller's own grants are
-visible.
+`DELETE /api/oauth/grants/{id}?accountId=...`: 204, also if the grant was
+already gone or is someone else's, which is left alone. Only the caller's
+own grants are visible.
+
+`accountId`, a required query parameter, is the `Me.accountId` whose list
+the page showed, and binds the removal to it as it binds a decision (6.2).
+The session is checked first (401 `auth.required`), then `accountId`:
+missing or empty is 400 `request.invalid`; another account than the
+session's is 409 `oauth.account_changed` ("The signed-in account changed"),
+whatever the id, with nothing removed. Without it, a page that listed one
+account's grants would, after another tab signed in as someone else, be
+told 204 for a grant that stays.
 
 The webmail shows these under Settings, "Connected apps", with the server's
 MCP address to copy.

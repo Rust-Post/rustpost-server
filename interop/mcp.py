@@ -313,7 +313,22 @@ class Browser:
         reply = web(self.server, self.cookie, "GET", "/api/oauth/grants")
         if reply.status != 200:
             raise AssertionError(f"grants answered {reply!r}")
-        return reply.json()
+        listed = reply.json()
+        # The list names the account it belongs to, which the page checks
+        # against the one it shows.
+        if set(listed) != {"accountId", "grants"} or listed["accountId"] != self.account_id:
+            raise AssertionError(f"grants answered {reply.body}")
+        return listed["grants"]
+
+    def remove_grant(self, grant_id, account_id=True):
+        """`account_id` is the account whose list the page showed: by
+        default the signed-in one, `None` to leave it out."""
+        path = f"/api/oauth/grants/{grant_id}"
+        if account_id is True:
+            account_id = self.account_id
+        if account_id is not None:
+            path += "?" + urllib.parse.urlencode({"accountId": account_id})
+        return web(self.server, self.cookie, "DELETE", path)
 
 
 def redeem(server, client, code, verifier, redirect_uri, **more):
@@ -869,16 +884,26 @@ def test_grants(server, browser, public, tokens):
           and now - 600 < grants[0]["createdAt"] <= now + 5
           and now - 600 < grants[0]["lastUsedAt"] <= now + 5,
           "GET /api/oauth/grants lists the one grant left: client, scopes, created and last used")
-    path = f"/api/oauth/grants/{grants[0]['id']}"
+    grant = grants[0]["id"]
+    path = f"/api/oauth/grants/{grant}?" + urllib.parse.urlencode({"accountId": browser.account_id})
     reply = request(server, "DELETE", path, headers={"Cookie": browser.cookie})
     check(reply.status == 403 and mcp.works(), "DELETE without the CSRF header is 403 and removes nothing")
-    reply = web(server, browser.cookie, "DELETE", path)
-    check(reply.status == 204, "DELETE of the grant is 204")
+    for account_id, what in ((None, "no account"), ("", "an empty account")):
+        reply = browser.remove_grant(grant, account_id=account_id)
+        check(reply.status == 400 and reply.json()["code"] == "request.invalid" and mcp.works(),
+              f"DELETE that names {what} is 400 request.invalid and removes nothing")
+    reply = browser.remove_grant(grant, account_id=browser.account_id + "x")
+    check(reply.status == 409 and reply.json()["code"] == "oauth.account_changed"
+          and reply.json()["title"] == "The signed-in account changed" and mcp.works(),
+          "DELETE for another account than the session's is 409 oauth.account_changed and removes nothing")
+    check(len(browser.grants()) == 1, "the grant is still listed")
+    reply = browser.remove_grant(grant)
+    check(reply.status == 204, "DELETE of the grant, for the signed-in account, is 204")
     check(not mcp.works(), "its access token stops working at once")
     check(token_error(refresh(server, public, tokens["refresh_token"])) == "invalid_grant",
           "and its refresh token")
     check(browser.grants() == [], "nothing is connected any more")
-    check(web(server, browser.cookie, "DELETE", path).status == 204, "deleting it again is still 204")
+    check(browser.remove_grant(grant).status == 204, "deleting it again is still 204")
 
 
 def main():

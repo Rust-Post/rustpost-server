@@ -19,8 +19,8 @@ use crate::{App, Mcp, Peer, limit};
 use async_trait::async_trait;
 use axum::Router;
 use axum::body::{Body, to_bytes};
-use axum::extract::rejection::PathRejection;
-use axum::extract::{Path, Request, State};
+use axum::extract::rejection::{PathRejection, QueryRejection};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{any, delete, get, post};
@@ -890,6 +890,15 @@ fn documents_for(app: &App, authed: &Authed) -> AccountDocuments {
     }
 }
 
+/// The account the page acted for is not the session's any more.
+fn account_changed() -> Problem {
+    Problem::new(
+        StatusCode::CONFLICT,
+        "oauth.account_changed",
+        "The signed-in account changed",
+    )
+}
+
 async fn check(
     State(app): State<App>,
     authed: Authed,
@@ -938,11 +947,7 @@ async fn decide(
         .and_then(Value::as_str)
         .ok_or_else(|| Problem::invalid("Expected accountId, a string"))?;
     if reviewed != authed.account.id.to_string() {
-        return Err(Problem::new(
-            StatusCode::CONFLICT,
-            "oauth.account_changed",
-            "The signed-in account changed",
-        ));
+        return Err(account_changed());
     }
     let decision = match value.get("approve").and_then(Value::as_bool) {
         Some(false) => Decision::Deny,
@@ -993,14 +998,19 @@ fn grant_json(grant: &OauthGrant) -> Value {
     })
 }
 
-/// The caller's connected apps.
+/// The caller's connected apps, with the account they belong to: the
+/// cookie is shared by every tab, so the page checks the list against the
+/// account it shows.
 async fn grants(State(app): State<App>, authed: Authed) -> Result<Json<Value>, Problem> {
     let grants = app
         .mail
         .oauth_grants(&authed.account)
         .await
         .map_err(Problem::server_error)?;
-    Ok(Json(Value::Array(grants.iter().map(grant_json).collect())))
+    Ok(Json(json!({
+        "accountId": authed.account.id.to_string(),
+        "grants": grants.iter().map(grant_json).collect::<Vec<_>>(),
+    })))
 }
 
 /// 204 also when the grant was already gone, or was never the caller's.
@@ -1008,7 +1018,19 @@ async fn delete_grant(
     State(app): State<App>,
     authed: Authed,
     path: Result<Path<String>, PathRejection>,
+    query: Result<Query<HashMap<String, String>>, QueryRejection>,
 ) -> Result<StatusCode, Problem> {
+    // The page listed the grants of the account it signed in as, and
+    // another tab may have replaced the shared cookie since: the grant
+    // removed is one of the account's the user was shown, or none.
+    let shown = query
+        .ok()
+        .and_then(|Query(mut query)| query.remove("accountId"))
+        .filter(|shown| !shown.is_empty())
+        .ok_or_else(|| Problem::invalid("Expected accountId, a query parameter"))?;
+    if shown != authed.account.id.to_string() {
+        return Err(account_changed());
+    }
     let Path(id) = path.map_err(|_| Problem::invalid("Invalid path"))?;
     app.mail
         .oauth_delete_grant(&authed.account, &id)

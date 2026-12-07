@@ -439,10 +439,30 @@ impl Env {
         true
     }
 
+    /// The session's connected apps, listed for the session's account.
     async fn grants(&self, cookie: &str) -> Vec<Value> {
         let reply = self.get("/api/oauth/grants", Some(cookie)).await;
         assert_eq!(reply.status, StatusCode::OK);
-        reply.json().as_array().unwrap().clone()
+        let body = reply.json();
+        assert_eq!(body["accountId"], json!(self.account(cookie).await));
+        assert_eq!(body.as_object().unwrap().len(), 2, "{body}");
+        body["grants"].as_array().unwrap().clone()
+    }
+
+    /// A removal from a page that listed the grants of the session's
+    /// account.
+    async fn remove_grant(&self, cookie: &str, id: &str) -> Reply {
+        let account = self.account(cookie).await;
+        self.remove_grant_as(cookie, Some(&account), id).await
+    }
+
+    /// A removal from a page that listed the grants of `account`.
+    async fn remove_grant_as(&self, cookie: &str, account: Option<&str>, id: &str) -> Reply {
+        let path = match account {
+            Some(account) => format!("/api/oauth/grants/{id}?accountId={account}"),
+            None => format!("/api/oauth/grants/{id}"),
+        };
+        self.api("DELETE", &path, Value::Null, Some(cookie)).await
     }
 }
 
@@ -1767,14 +1787,7 @@ async fn a_decision_grants_what_the_user_left_ticked_or_nothing() {
         .unwrap()
         .unwrap()
         .grant_id;
-    let removed = env
-        .api(
-            "DELETE",
-            &format!("/api/oauth/grants/{id}"),
-            json!({}),
-            Some(&cookie),
-        )
-        .await;
+    let removed = env.remove_grant(&cookie, &id).await;
     assert_eq!(removed.status, StatusCode::NO_CONTENT);
     assert!(!env.works(&narrow.access).await);
     assert!(env.works(&wide.access).await);
@@ -2505,8 +2518,7 @@ async fn a_grant_is_seen_and_removed_by_its_own_user_only() {
 
     // Eva removing Ana's: 204 like any grant that is gone, and nothing
     // happens.
-    let path = format!("/api/oauth/grants/{ana_grant}");
-    let reply = env.api("DELETE", &path, json!({}), Some(&eva)).await;
+    let reply = env.remove_grant(&eva, ana_grant).await;
     assert_eq!(reply.status, StatusCode::NO_CONTENT);
     assert!(env.works(&hers.access).await);
     assert_eq!(env.grants(&ana).await.len(), 1);
@@ -2514,7 +2526,7 @@ async fn a_grant_is_seen_and_removed_by_its_own_user_only() {
 
     // Ana removing her own, twice.
     for _ in 0..2 {
-        let reply = env.api("DELETE", &path, json!({}), Some(&ana)).await;
+        let reply = env.remove_grant(&ana, ana_grant).await;
         assert_eq!(reply.status, StatusCode::NO_CONTENT);
     }
     assert!(!env.works(&hers.access).await);
@@ -2522,17 +2534,80 @@ async fn a_grant_is_seen_and_removed_by_its_own_user_only() {
     assert!(env.works(&theirs.access).await);
     // Ids that are nobody's.
     for id in ["none", "%2e%2e", "a%2Fb"] {
-        let reply = env
-            .api(
-                "DELETE",
-                &format!("/api/oauth/grants/{id}"),
-                json!({}),
-                Some(&ana),
-            )
-            .await;
+        let reply = env.remove_grant(&ana, id).await;
         assert_eq!(reply.status, StatusCode::NO_CONTENT, "{id}");
     }
     assert!(env.works(&theirs.access).await);
+}
+
+/// The cookie is shared by every tab: a removal names the account whose
+/// list the page showed, and one sent with another account's session
+/// removes nothing and says so (docs/mcp.md 6.3).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removal_is_for_the_account_the_page_listed() {
+    let env = env().await;
+    let (_, ana, hers) = env.connect("ana", "mail:read").await;
+    let (_, eva, theirs) = env.connect("eva", "mail:read").await;
+    let ana_account = env.account(&ana).await;
+    let eva_account = env.account(&eva).await;
+    assert_ne!(ana_account, eva_account);
+    let ana_grant = env.grants(&ana).await[0]["id"].as_str().unwrap().to_owned();
+    let eva_grant = env.grants(&eva).await[0]["id"].as_str().unwrap().to_owned();
+
+    // The list says whose it is, so a page that shows Ana can tell a list
+    // read with Eva's cookie.
+    let listed = env.get("/api/oauth/grants", Some(&eva)).await.json();
+    assert_eq!(listed["accountId"], json!(eva_account));
+    assert_eq!(listed["grants"][0]["id"], json!(eva_grant));
+
+    // Ana's page, after another tab signed in as Eva: whichever grant it
+    // names, Ana's or one that happens to be Eva's.
+    for id in [&ana_grant, &eva_grant, "none"] {
+        let reply = env.remove_grant_as(&eva, Some(&ana_account), id).await;
+        assert_eq!(reply.status, StatusCode::CONFLICT, "{id}");
+        assert_eq!(reply.code(), "oauth.account_changed", "{id}");
+        assert_eq!(reply.json()["title"], "The signed-in account changed");
+    }
+    // An account that is nobody's is another account too.
+    let reply = env.remove_grant_as(&eva, Some("nobody"), &eva_grant).await;
+    assert_eq!(reply.status, StatusCode::CONFLICT);
+    assert_eq!(reply.code(), "oauth.account_changed");
+
+    // No account named, or an empty one: 400, also for an id that is
+    // nobody's.
+    for id in [&eva_grant, "none"] {
+        for account in [None, Some("")] {
+            let reply = env.remove_grant_as(&eva, account, id).await;
+            assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{account:?}");
+            assert_eq!(reply.code(), "request.invalid", "{account:?}");
+        }
+        let path = format!("/api/oauth/grants/{id}?account={eva_account}");
+        let reply = env.api("DELETE", &path, Value::Null, Some(&eva)).await;
+        assert_eq!(reply.code(), "request.invalid", "another parameter");
+    }
+
+    // Nothing was removed.
+    assert!(env.works(&hers.access).await && env.works(&theirs.access).await);
+    assert_eq!(env.grants(&ana).await.len(), 1);
+    assert_eq!(env.grants(&eva).await.len(), 1);
+
+    // The session comes first: without one, the account named is not
+    // looked at.
+    for account in [None, Some(ana_account.as_str())] {
+        let path = match account {
+            Some(account) => format!("/api/oauth/grants/{ana_grant}?accountId={account}"),
+            None => format!("/api/oauth/grants/{ana_grant}"),
+        };
+        let reply = env.api("DELETE", &path, Value::Null, None).await;
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(reply.code(), "auth.required");
+    }
+
+    // The account that is signed in, named: removed.
+    let reply = env.remove_grant(&eva, &eva_grant).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT);
+    assert!(!env.works(&theirs.access).await);
+    assert!(env.works(&hers.access).await);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2970,8 +3045,7 @@ async fn a_grant_ended_while_the_body_arrives_dispatches_nothing() {
     // user disconnects the app before the body is complete.
     let disconnect = async {
         asked_rx.await.unwrap();
-        let path = format!("/api/oauth/grants/{grant}");
-        let reply = env.api("DELETE", &path, Value::Null, Some(&cookie)).await;
+        let reply = env.remove_grant(&cookie, &grant).await;
         assert_eq!(reply.status, StatusCode::NO_CONTENT);
         let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
         bytes_tx.send(ping.as_bytes().to_vec()).unwrap();
