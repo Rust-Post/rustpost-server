@@ -193,16 +193,10 @@ struct Remote {
     outcomes: Vec<Outcome>,
     route: Option<Route>,
     /// `opportunistic`, `dane`, `dane-encrypt-only`, `required` (an
-    /// enforced MTA-STS policy), `mta-sts-testing`, `smarthost`, or
-    /// `dane-fail: <why>` for a host under DANE that was ruled out or
-    /// failed for any reason, or `mta-sts-fail: <why>` when an enforced
-    /// MTA-STS policy ruled the host out (not named, or a TLS failure): the
-    /// policy of the host the transaction ran with
-    /// or, when none did, the last one decided. A host passed over before
-    /// that (no usable address, an address lookup that failed for a reason
-    /// other than DNSSEC, asked to slow down) leaves it as it was; a host
-    /// DANE rules out in `resolve_host` records `dane-fail: <why>`. `None`
-    /// when no host got that far.
+    /// enforced MTA-STS policy), `mta-sts-testing`, `smarthost`,
+    /// `dane-fail: <why>` or `mta-sts-fail: <why>` (docs/admin-api.md,
+    /// `attempt`): the policy of the host the transaction ran with or,
+    /// when none did, the last one recorded. `None` when none was.
     policy: Option<String>,
 }
 
