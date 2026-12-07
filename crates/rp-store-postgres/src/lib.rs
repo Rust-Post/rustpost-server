@@ -253,6 +253,25 @@ impl Store for PostgresStore {
         ))
     }
 
+    async fn create_login_web_session(
+        &self,
+        token_hash: &str,
+        account: AccountId,
+        password_hash: &str,
+        now: i64,
+        expires_at: i64,
+    ) -> Result<bool> {
+        let (token_hash, password_hash) = (token_hash.to_owned(), password_hash.to_owned());
+        write!(self, |c| ops::create_login_web_session(
+            c,
+            token_hash,
+            account,
+            password_hash,
+            now,
+            expires_at
+        ))
+    }
+
     async fn web_session(
         &self,
         token_hash: &str,

@@ -115,6 +115,26 @@ fn secs(duration: Duration) -> i64 {
     i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
 }
 
+/// A new web session's token, and its start and absolute expiry.
+fn new_session(lifetime: Duration) -> Result<(String, i64, i64)> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|e| MailError::Random(e.to_string()))?;
+    let now = unix_now();
+    Ok((
+        URL_SAFE_NO_PAD.encode(bytes),
+        now,
+        now.saturating_add(secs(lifetime)),
+    ))
+}
+
+/// A password login that succeeded: the account, and the stored password
+/// hash it was verified against, which [`Mail::open_login_session`]
+/// requires to still be the account's. No `Debug`, for the hash.
+pub struct WebLogin {
+    pub account: Account,
+    verified: String,
+}
+
 #[derive(Clone)]
 pub struct Mail {
     store: Arc<dyn Store>,
@@ -215,6 +235,20 @@ impl Mail {
     /// wrong passwords, and the password of a disabled account is checked
     /// like any other before it is refused.
     pub async fn authenticate(&self, login: &str, password: String) -> Result<Option<Account>> {
+        Ok(self
+            .authenticate_web(login, password)
+            .await?
+            .map(|login| login.account))
+    }
+
+    /// [`Mail::authenticate`] for a login that opens a web session: it
+    /// also remembers which stored password it verified, for
+    /// [`Mail::open_login_session`].
+    pub async fn authenticate_web(
+        &self,
+        login: &str,
+        password: String,
+    ) -> Result<Option<WebLogin>> {
         let Some(account) = self.store.account_by_login(login).await? else {
             rp_identity::verify_dummy(password).await;
             return Ok(None);
@@ -223,25 +257,52 @@ impl Mail {
             rp_identity::verify_dummy(password).await;
             return Ok(None);
         };
-        if !rp_identity::verify_password(password, stored).await {
+        if !rp_identity::verify_password(password, stored.clone()).await {
             return Ok(None);
         }
         let enabled = self.store.record_login(account.id, unix_now()).await?;
-        Ok(enabled.then_some(account))
+        Ok(enabled.then_some(WebLogin {
+            account,
+            verified: stored,
+        }))
     }
 
     /// Starts a web session and returns its token: 32 random bytes,
-    /// base64url. Only the token's hash reaches the store.
+    /// base64url. Only the token's hash reaches the store. Nothing is
+    /// checked about how the caller came by `account`: a password login
+    /// uses [`Mail::open_login_session`] instead.
     pub async fn open_web_session(&self, account: &Account, lifetime: Duration) -> Result<String> {
-        let mut bytes = [0u8; 32];
-        getrandom::fill(&mut bytes).map_err(|e| MailError::Random(e.to_string()))?;
-        let token = URL_SAFE_NO_PAD.encode(bytes);
-        let now = unix_now();
-        let expires_at = now.saturating_add(secs(lifetime));
+        let (token, now, expires_at) = new_session(lifetime)?;
         self.store
             .create_web_session(&token_hash(&token), account.id, now, expires_at)
             .await?;
         Ok(token)
+    }
+
+    /// Starts a web session for a password login, unless the password it
+    /// verified was changed meanwhile or the account was disabled: `None`,
+    /// which the caller answers like a wrong password. Otherwise a login
+    /// that checked the old password just before a reset could open a
+    /// session after it, which the reset never ended and which could then
+    /// approve OAuth grants. The check and the insert are one transaction
+    /// under the lock a password change takes.
+    pub async fn open_login_session(
+        &self,
+        login: &WebLogin,
+        lifetime: Duration,
+    ) -> Result<Option<String>> {
+        let (token, now, expires_at) = new_session(lifetime)?;
+        let opened = self
+            .store
+            .create_login_web_session(
+                &token_hash(&token),
+                login.account.id,
+                &login.verified,
+                now,
+                expires_at,
+            )
+            .await?;
+        Ok(opened.then_some(token))
     }
 
     /// Returns the session's account unless it expired or sat idle longer
@@ -549,6 +610,75 @@ mod tests {
             )
             .await;
         assert!(unknown.unwrap().is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_login_opens_no_session_on_a_password_changed_meanwhile() {
+        use crate::admin::UserUpdate;
+        let (_dir, mail) = mail().await;
+        let org = mail.create_org("o").await.unwrap();
+        mail.add_domain(org, "example.org").await.unwrap();
+        let password = rp_core::AccountId::generate().to_string();
+        let account = mail
+            .create_user(org, "ana@example.org", "Ana", password.clone())
+            .await
+            .unwrap();
+        let (lifetime, idle) = (Duration::from_secs(60), Duration::from_secs(3600));
+        let login = |password: &str| {
+            let (mail, password) = (mail.clone(), password.to_owned());
+            async move {
+                mail.authenticate_web("ana@example.org", password)
+                    .await
+                    .unwrap()
+                    .expect("the password was refused")
+            }
+        };
+        let change = |update: UserUpdate| {
+            let mail = mail.clone();
+            async move { mail.update_user(None, account.id, update).await.unwrap() }
+        };
+
+        // Nothing changed: the login opens its session.
+        let first = login(&password).await;
+        assert_eq!(first.account, account);
+        let kept = mail.open_login_session(&first, lifetime).await.unwrap();
+        let kept = kept.expect("an unchanged password was refused");
+        assert!(mail.web_session(&kept, idle).await.unwrap().is_some());
+
+        // A login that checked the password just before a reset, to the
+        // same password even, opens nothing after it; the session opened
+        // before the reset ended with it.
+        let late = login(&password).await;
+        change(UserUpdate {
+            password: Some(password.clone()),
+            ..UserUpdate::default()
+        })
+        .await;
+        assert!(
+            mail.open_login_session(&late, lifetime)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(mail.web_session(&kept, idle).await.unwrap().is_none());
+
+        // A login after the reset works, unless the account is disabled
+        // before its session is opened.
+        let after = login(&password).await;
+        let opened = mail.open_login_session(&after, lifetime).await.unwrap();
+        assert!(opened.is_some());
+        let late = login(&password).await;
+        change(UserUpdate {
+            disabled: Some(true),
+            ..UserUpdate::default()
+        })
+        .await;
+        assert!(
+            mail.open_login_session(&late, lifetime)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

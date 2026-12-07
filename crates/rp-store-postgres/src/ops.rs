@@ -1264,6 +1264,35 @@ pub async fn create_web_session(
     Ok(())
 }
 
+/// The account row shared first: a password change holds it exclusively
+/// from before it replaces the hash until it has deleted the sessions, so
+/// this either sees the new hash and opens nothing, or inserts a session
+/// the change then deletes.
+pub async fn create_login_web_session(
+    conn: &mut Conn,
+    token_hash: String,
+    account: AccountId,
+    password_hash: String,
+    now: i64,
+    expires_at: i64,
+) -> Result<bool> {
+    let disabled: Option<i64> =
+        sqlx::query_scalar("SELECT disabled FROM account WHERE id = $1 FOR SHARE")
+            .bind(account.to_string())
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(map_err)?;
+    if disabled != Some(0) {
+        return Ok(false);
+    }
+    let current = credential(conn, account, "password").await?;
+    if current.as_deref() != Some(password_hash.as_str()) {
+        return Ok(false);
+    }
+    create_web_session(conn, token_hash, account, now, expires_at).await?;
+    Ok(true)
+}
+
 /// Returns the live session's account and when it was last used.
 pub async fn web_session(
     conn: &mut Conn,
