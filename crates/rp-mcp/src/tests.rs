@@ -1396,6 +1396,83 @@ async fn get_email_returns_headers_text_and_attachments() {
     assert!(!answer.body.to_string().contains("Line one"));
 }
 
+/// The body is `textBody` as RFC 8621 builds it: an alternative gives its
+/// plain version alone, and HTML is converted only where a part has no
+/// plain version, so a plain part never hides HTML content beside it.
+#[tokio::test(flavor = "multi_thread")]
+async fn get_email_reads_html_only_where_there_is_no_plain_version() {
+    let env = Env::new().await;
+    let message = |subject: &str, kind: &str, parts: &[(&str, &str)]| {
+        let parts: String = parts
+            .iter()
+            .map(|(media, body)| {
+                format!("--b\r\nContent-Type: {media}; charset=utf-8\r\n\r\n{body}\r\n")
+            })
+            .collect();
+        format!(
+            "From: a@example.com\r\nTo: ana@example.org\r\nSubject: {subject}\r\n\
+             MIME-Version: 1.0\r\nContent-Type: multipart/{kind}; boundary=\"b\"\r\n\r\n\
+             {parts}--b--\r\n"
+        )
+    };
+    let plain_part = ("text/plain", "plain-version");
+    let html_part = ("text/html", "<p>html-<b>version</b></p>");
+    let cases = [
+        ("Alternative", "alternative", vec![plain_part, html_part]),
+        ("HtmlAlone", "alternative", vec![html_part]),
+        ("PlainThenHtml", "mixed", vec![plain_part, html_part]),
+        (
+            "HtmlThenFooter",
+            "mixed",
+            vec![html_part, ("text/plain", "list-footer")],
+        ),
+    ];
+    for (date, (subject, kind, parts)) in cases.iter().enumerate() {
+        env.deliver(
+            message(subject, kind, parts).as_bytes(),
+            1_000 + date as i64,
+        )
+        .await;
+    }
+    let read = |subject: &'static str| {
+        let env = &env;
+        async move {
+            let email = env
+                .tool("get_email", json!({ "id": found_id(env, subject).await }))
+                .await;
+            let words: Vec<String> = email["body_text"]
+                .as_str()
+                .unwrap()
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect();
+            (words, email["body_converted_from_html"].clone())
+        }
+    };
+    assert_eq!(
+        read("Alternative").await,
+        (vec!["plain-version".into()], json!(false))
+    );
+    assert_eq!(
+        read("HtmlAlone").await,
+        (vec!["html-version".into()], json!(true))
+    );
+    assert_eq!(
+        read("PlainThenHtml").await,
+        (
+            vec!["plain-version".into(), "html-version".into()],
+            json!(true)
+        )
+    );
+    assert_eq!(
+        read("HtmlThenFooter").await,
+        (
+            vec!["html-version".into(), "list-footer".into()],
+            json!(true)
+        )
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn get_email_is_bounded() {
     let env = Env::new().await;
