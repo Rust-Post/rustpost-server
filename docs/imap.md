@@ -683,11 +683,38 @@ only that was asked for, the higher of the two when both were, and the
 highest of every message found with ALL or COUNT (RFC 4731 3.2). IMAP4rev1's
 `* SEARCH` keeps RFC 7162's `(MODSEQ n)`.
 
-The session does not do SEARCHRES yet and does not announce it: any command
-with the result option `SAVE` or with `$` gets `BAD SEARCH RETURN (SAVE)
-and $ are not supported yet`, before anything else is looked at, logged in
-or not. It is the BAD such a command got when the decoder could not read
-it, and nothing runs. LARGER and SMALLER past 32 bits do run.
+The result option `SAVE` and the marker `$` (SEARCHRES, RFC 5182, RFC 9051
+6.4.4.1, announced as `SEARCHRES`) keep a search's result in the session
+and use it as a set:
+
+- What is kept are UIDs, in the selected mailbox's session state, so a
+  successful SELECT or EXAMINE starts with `$` empty, and UNSELECT and
+  CLOSE drop it with the selection. UIDs are never reused, so `$` needs no
+  updating when messages leave: it names the messages of the session's view
+  whose UID it holds. A message another session expunged stays in the view,
+  and so in `$`, until this session is told of the EXPUNGE, exactly as it
+  would for an explicit set.
+- A SEARCH with SAVE that succeeds sets `$` to what it found, or, with MIN or
+  MAX and neither ALL nor COUNT, to just the message or two those return
+  (Table 4). One that ends in NO (`[BADCHARSET]`) empties it. A
+  BAD leaves it as it was, and so does any SEARCH without SAVE. A `$` inside
+  a SEARCH with SAVE means the result kept before. SAVE alone sends no
+  ESEARCH (6.4.4).
+- `$` in FETCH, STORE, COPY, MOVE and UID EXPUNGE becomes sequence numbers
+  in the view, or UIDs for the UID forms, whichever kind of SEARCH saved it;
+  as a SEARCH key (`$` or `UID $`) it matches the messages it holds. An
+  empty `$` is a valid set that names nothing, so no message is acted on
+  (Example 6 of 6.4.4.4); the command still makes its usual checks first,
+  so STORE in a read-only mailbox answers NO, and COPY to a mailbox that
+  does not exist NO [TRYCREATE].
+- The server never refuses to save, so it never sends `NOTSAVED` (6.4.4.3):
+  `$` holds at most the UIDs the view had when it was saved, four octets a
+  message, beside the view the session keeps in memory anyway; a SAVE that
+  ends in NO frees it.
+- Commands run one at a time in the order received, so a command
+  pipelined behind a SEARCH with SAVE sees its result (6.4.4.2).
+
+LARGER and SMALLER past 32 bits run as any other key.
 
 SEARCH is read before the session knows who the client is, so the parser's
 work and memory are bounded: linear in the command, which the size limit
@@ -723,8 +750,15 @@ the charset). Past any of them the command gets BAD.
   by sessions asking at once, and the `DELETED` and `SIZE` counts through
   STORE, COPY, MOVE, EXPUNGE and a JMAP destroy, the same alone and in a
   listing.
-- `crates/rp-imap` tests: `SAVE` and `$` refused before and after login,
-  pipelined too, with nothing run; ESEARCH with the examples of RFC 9051
+- `crates/rp-imap` tests: SEARCHRES with every example of RFC 9051
+  6.4.4.4 (RFC 5182) pipelined as there, the BADCHARSET one included, `$`
+  for each mix of result options (Table 4), reset by SELECT, EXAMINE,
+  UNSELECT and CLOSE and kept by a BAD, mapped between sequence numbers and
+  UIDs both ways, empty for every command that takes a set, after another
+  session's EXPUNGE, and a seeded random mix of SAVEs, FETCH, STORE, SEARCH
+  and UID EXPUNGE on `$`, SELECTs and another session's deliveries and
+  expunges, checked against a model; `SAVE` and `$` before login and with
+  nothing selected, with nothing run; ESEARCH with the examples of RFC 9051
   6.4.4 and RFC 4731 (verbatim, on a mailbox laid out to give their
   answers), the UID indicator, MODSEQ for each mix of result options,
   nothing found, IMAP4rev1's SEARCH unchanged before ENABLE and with the

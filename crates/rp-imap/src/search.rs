@@ -21,7 +21,7 @@
 
 use crate::Session;
 use rp_core::{Seq, flags};
-use rp_imap_wire::{Command, SearchKey, SearchReturn, SeqSet, encode};
+use rp_imap_wire::{SearchKey, SearchReturn, encode};
 use rp_mail::{MessageMeta, MessageRow};
 use std::cell::OnceCell;
 use std::cmp::Ordering;
@@ -37,6 +37,8 @@ const CHARSETS: [&str; 2] = ["US-ASCII", "UTF-8"];
 struct Context {
     /// The message is `\\Recent` in this session.
     recent: bool,
+    /// The message is in the search result variable `$`.
+    saved: bool,
     seq: u32,
     largest_seq: u32,
     largest_uid: u32,
@@ -131,8 +133,8 @@ fn matches(key: &SearchKey, row: &MessageRow, ctx: &Context, data: &Data) -> Opt
         meta().map(|m| sent_day(m).is_some_and(|sent| test(sent.cmp(&day))))
     };
     Some(match key {
-        // `Saved` never gets here: `not_yet` refuses it first.
-        SearchKey::All | SearchKey::Unsupported | SearchKey::Saved => true,
+        SearchKey::All | SearchKey::Unsupported => true,
+        SearchKey::Saved => ctx.saved,
         SearchKey::Answered => has(row, flags::ANSWERED),
         SearchKey::Deleted => row.deleted,
         SearchKey::Draft => has(row, flags::DRAFT),
@@ -247,16 +249,6 @@ fn uses_modseq(key: &SearchKey) -> bool {
     }
 }
 
-fn unsupported(key: &SearchKey) -> bool {
-    match key {
-        SearchKey::Unsupported | SearchKey::Saved => true,
-        SearchKey::And(keys) => keys.iter().any(unsupported),
-        SearchKey::Or(a, b) => unsupported(a) || unsupported(b),
-        SearchKey::Not(inner) => unsupported(inner),
-        _ => false,
-    }
-}
-
 /// Whether `$` appears anywhere in the query.
 fn uses_saved(key: &SearchKey) -> bool {
     match key {
@@ -268,26 +260,14 @@ fn uses_saved(key: &SearchKey) -> bool {
     }
 }
 
-/// The reply text for what [`not_yet`] refuses.
-pub(crate) const NOT_YET: &str = "SEARCH RETURN (SAVE) and $ are not supported yet";
-
-/// What the decoder reads but this server does not do yet: the result
-/// option `SAVE` and the saved result `$` (SEARCHRES, RFC 5182), not
-/// announced. Such a command gets BAD in every state, before anything else
-/// is looked at, as when the decoder could not read it: nothing runs.
-pub(crate) fn not_yet(command: &Command) -> Option<&'static str> {
-    let refused = match command {
-        Command::Search { ret, keys, .. } => {
-            ret.is_some_and(|ret| ret.save) || keys.iter().any(uses_saved)
-        }
-        Command::Fetch { set, .. }
-        | Command::Store { set, .. }
-        | Command::Copy { set, .. }
-        | Command::Move { set, .. } => *set == SeqSet::Saved,
-        Command::Expunge { uids } => *uids == Some(SeqSet::Saved),
+fn unsupported(key: &SearchKey) -> bool {
+    match key {
+        SearchKey::Unsupported => true,
+        SearchKey::And(keys) => keys.iter().any(unsupported),
+        SearchKey::Or(a, b) => unsupported(a) || unsupported(b),
+        SearchKey::Not(inner) => unsupported(inner),
         _ => false,
-    };
-    refused.then_some(NOT_YET)
+    }
 }
 
 /// The ESEARCH response (RFC 9051 7.3.4, RFC 4731 3.1) to the SEARCH
@@ -384,7 +364,10 @@ impl Session {
         uid: bool,
         ret: Option<SearchReturn>,
     ) -> anyhow::Result<()> {
+        let save = ret.is_some_and(|ret| ret.save);
         if charset.as_deref().is_some_and(|c| !charset_supported(c)) {
+            // RFC 9051 6.4.4.1: a SAVE that ends in NO empties `$`.
+            self.forget_saved(save);
             let list = CHARSETS.join(" ");
             return self
                 .send(
@@ -394,6 +377,7 @@ impl Session {
         }
         // Refusing is honest: answering with a guess would hide real mail.
         if keys.iter().any(unsupported) {
+            self.forget_saved(save);
             return self
                 .send(format!("{tag} NO [CANNOT] search key not supported\r\n").as_bytes())
                 .await;
@@ -406,6 +390,8 @@ impl Session {
         }
         let all_keys = SearchKey::And(keys);
         let modseq = uses_modseq(&all_keys);
+        // Looked up per message only when a key asks.
+        let reads_saved = uses_saved(&all_keys);
         if modseq {
             self.enable_condstore().await?;
         }
@@ -417,10 +403,13 @@ impl Session {
         let largest_seq = selected.rows.len() as u32;
         let largest_uid = selected.largest_uid();
         let mut found: Vec<(u32, Seq)> = Vec::new();
+        // The UIDs of what `found` holds, kept only for SAVE.
+        let mut found_uids: Vec<u32> = Vec::new();
         for (i, row) in selected.rows.iter().enumerate() {
             let seq = i as u32 + 1;
             let ctx = Context {
                 recent: selected.recent.contains(&row.uid),
+                saved: reads_saved && selected.saved.binary_search(&row.uid).is_ok(),
                 seq,
                 largest_seq,
                 largest_uid,
@@ -446,7 +435,15 @@ impl Session {
             }
             if matched == Some(true) {
                 found.push((if uid { row.uid } else { seq }, row.modseq));
+                if save {
+                    found_uids.push(row.uid);
+                }
             }
+        }
+        if let Some(ret) = ret.filter(|ret| ret.save)
+            && let Some(selected) = self.selected.as_mut()
+        {
+            selected.saved = saved_result(ret, found_uids);
         }
         // IMAP4rev2 has no SEARCH response (RFC 9051 Appendix E 4): its
         // SEARCH without result options is `RETURN (ALL)`.
@@ -462,9 +459,37 @@ impl Session {
                 return self.ok(&tag, "SEARCH").await;
             }
         };
-        self.send(&esearch(&tag, uid, ret, &found, modseq)).await?;
+        // RFC 9051 6.4.4: SAVE alone sends no ESEARCH.
+        if ret.min || ret.max || ret.all || ret.count {
+            self.send(&esearch(&tag, uid, ret, &found, modseq)).await?;
+        }
         self.ok(&tag, "SEARCH").await
     }
+
+    /// Empties `$` after a SEARCH with SAVE that ends in NO (RFC 9051
+    /// 6.4.4.1); without SAVE, or with nothing selected, there is nothing
+    /// to change.
+    fn forget_saved(&mut self, save: bool) {
+        if save && let Some(selected) = self.selected.as_mut() {
+            // Its memory too, not just its contents.
+            selected.saved = Vec::new();
+        }
+    }
+}
+
+/// What a SEARCH with SAVE keeps in `$`, from the UIDs it found in
+/// ascending order (RFC 9051 6.4.4.1, Table 4): with MIN or MAX and neither
+/// ALL nor COUNT, just the messages those return; otherwise all of them.
+fn saved_result(ret: SearchReturn, mut found: Vec<u32>) -> Vec<u32> {
+    if !ret.all && !ret.count && (ret.min || ret.max) {
+        let (first, last) = (found.first().copied(), found.last().copied());
+        let ends = [ret.min.then_some(first), ret.max.then_some(last)];
+        found = ends.into_iter().flatten().flatten().collect();
+    }
+    // Ascending already; kept so for `binary_search`.
+    found.sort_unstable();
+    found.dedup();
+    found
 }
 
 #[cfg(test)]
@@ -487,6 +512,7 @@ mod tests {
 
     const CTX: Context = Context {
         recent: false,
+        saved: false,
         seq: 1,
         largest_seq: 1,
         largest_uid: 1,

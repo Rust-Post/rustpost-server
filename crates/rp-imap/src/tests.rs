@@ -1118,14 +1118,13 @@ async fn store_search_and_expunge() {
     assert!(reply.contains("* SEARCH 1 3\r\n"), "{reply}");
 }
 
-/// Until SEARCHRES is in, what only it would read (the result option
-/// `SAVE` and `$`) gets BAD, logged in or not, as when the decoder could
-/// not read it, and nothing runs, also when pipelined. A plain SEARCH
-/// answers as before, and LARGER and SMALLER take RFC 9051's 63-bit sizes.
+/// `SAVE` and `$` (SEARCHRES) need a login, as any SEARCH, FETCH, STORE,
+/// COPY, MOVE or EXPUNGE does, and a selected mailbox; before one, `$` is
+/// empty and nothing runs. LARGER and SMALLER take RFC 9051's 63-bit sizes.
 #[tokio::test(flavor = "multi_thread")]
-async fn search_save_and_the_saved_result_are_refused_until_supported() {
+async fn the_saved_result_needs_a_login_and_a_selected_mailbox() {
     let server = start(true).await;
-    let refused = [
+    let commands = [
         "SEARCH RETURN (MIN SAVE) ALL",
         "UID SEARCH RETURN (save) ALL",
         "SEARCH RETURN (SAVE) DELETED",
@@ -1141,59 +1140,33 @@ async fn search_save_and_the_saved_result_are_refused_until_supported() {
         "UID EXPUNGE $",
     ];
     let (mut anonymous, _) = Client::connect(server.addr).await;
-    // Result options without SAVE are a SEARCH like any other.
-    let reply = anonymous.run("SEARCH RETURN (MIN) ALL").await;
-    assert!(reply.ends_with(" NO authenticate first\r\n"), "{reply}");
-    for command in refused {
+    for command in commands {
         let reply = anonymous.run(command).await;
         assert!(
-            reply.ends_with("BAD SEARCH RETURN (SAVE) and $ are not supported yet\r\n")
-                && reply.lines().count() == 1,
+            reply.ends_with(" NO authenticate first\r\n") && reply.lines().count() == 1,
             "{command}: {reply}"
         );
     }
-    let mut client = select_with_message(&server).await;
-    let reply = client.run("STORE 1 +FLAGS.SILENT (\\Deleted)").await;
-    assert!(reply.contains(" OK "), "{reply}");
-    for command in refused {
-        let reply = client.run(command).await;
-        assert!(
-            reply.ends_with("BAD SEARCH RETURN (SAVE) and $ are not supported yet\r\n")
-                && reply.lines().count() == 1,
-            "{command}: {reply}"
-        );
-    }
-    // Pipelined, `$` does not stand for the SEARCH before it.
-    client
-        .io
-        .get_mut()
-        .write_all(b"p1 SEARCH RETURN (SAVE) DELETED\r\np2 UID EXPUNGE $\r\np3 NOOP\r\n")
+    server
+        .mail
+        .deliver(&server.account, Arc::new(MESSAGE.to_vec()))
         .await
         .unwrap();
-    let mut replies = String::new();
-    while !replies.contains("p3 OK") {
-        let mut line = String::new();
+    let mut client = Client::login(server.addr).await;
+    for command in commands {
+        let reply = client.run(command).await;
         assert!(
-            client.io.read_line(&mut line).await.unwrap() > 0,
-            "{replies}"
+            reply.lines().count() == 1 && (reply.contains(" BAD ") || reply.contains(" NO ")),
+            "{command}: {reply}"
         );
-        replies.push_str(&line);
     }
-    assert!(
-        replies.contains("p1 BAD") && replies.contains("p2 BAD"),
-        "{replies}"
-    );
-    assert!(!replies.contains("EXPUNGE"), "{replies}");
+    let reply = client.run("SELECT INBOX").await;
+    assert!(reply.contains("* 1 EXISTS"), "{reply}");
     // Nothing ran: the message is still there, still only in INBOX.
     let reply = client.run("FETCH 1 FLAGS").await;
-    assert!(
-        reply.contains("* 1 FETCH (FLAGS (\\Deleted \\Recent))"),
-        "{reply}"
-    );
+    assert!(reply.contains("* 1 FETCH (FLAGS (\\Recent))"), "{reply}");
     let reply = client.run("STATUS Trash (MESSAGES)").await;
     assert!(reply.contains("(MESSAGES 0)"), "{reply}");
-    let reply = client.run("SEARCH ALL").await;
-    assert!(reply.starts_with("* SEARCH 1\r\n"), "{reply}");
 
     // RFC 9051's number64.
     let reply = client.run("SEARCH LARGER 5000000000").await;
@@ -5588,4 +5561,752 @@ async fn esearch_agrees_with_search_on_random_mailboxes() {
             }
         }
     }
+}
+
+impl Client {
+    /// Sends `lines` at once, without waiting, and reads up to the tagged
+    /// reply of `last`.
+    async fn pipeline(&mut self, lines: &[&str], last: &str) -> String {
+        let mut bytes = String::new();
+        for line in lines {
+            bytes.push_str(line);
+            bytes.push_str("\r\n");
+        }
+        self.io.get_mut().write_all(bytes.as_bytes()).await.unwrap();
+        let mut all = String::new();
+        loop {
+            let mut line = String::new();
+            let n = self.io.read_line(&mut line).await.unwrap();
+            assert!(n > 0, "connection closed; so far: {all}");
+            all.push_str(&line);
+            if line.starts_with(&format!("{last} ")) {
+                return all;
+            }
+        }
+    }
+
+    /// What `$` names now, as UIDs, without changing it.
+    async fn saved_uids(&mut self) -> Vec<u32> {
+        let reply = self.run_as("sv", "UID SEARCH RETURN (ALL) $").await;
+        let line = untagged(&reply)
+            .into_iter()
+            .find(|line| line.starts_with("* ESEARCH"))
+            .unwrap_or_else(|| panic!("{reply}"))
+            .to_owned();
+        match line.split_once(" ALL ") {
+            Some((_, set)) => expand(set),
+            None => Vec::new(),
+        }
+    }
+}
+
+/// Every example of RFC 9051 6.4.4.4 (RFC 5182 2.4), pipelined as there,
+/// on a mailbox laid out for them: ten messages, 2, 5 and 8 flagged, 5 from
+/// Smith, 4 from Eric, 3 and 7 with `$Junk`, "мать" in 1, 5 and 9. Dates
+/// are today's, so Example 6's empty `$` comes from BEFORE instead.
+#[tokio::test(flavor = "multi_thread")]
+async fn searchres_runs_the_rfc_examples() {
+    let server = start_rev2().await;
+    for i in 1..=10 {
+        let from = match i {
+            4 => "Eric <eric@example.net>",
+            5 => "Smith <smith@example.net>",
+            _ => "eva@example.net",
+        };
+        let body = if [1, 5, 9].contains(&i) {
+            "мать"
+        } else {
+            "nada"
+        };
+        deliver_from(&server, from, body).await;
+    }
+    // Another session claims `\Recent`, so FETCH answers stay short.
+    let mut first = Client::login(server.addr).await;
+    first.run("SELECT INBOX").await;
+    first.run("STORE 2,5,8 +FLAGS.SILENT (\\Flagged)").await;
+    first.run("STORE 3,7 +FLAGS.SILENT ($Junk)").await;
+    first.run("CREATE \"Other Messages\"").await;
+    let mut client = Client::login_rev2(server.addr).await;
+    client.run("SELECT INBOX").await;
+    let ok = |tag: &str, what: &str| format!("{tag} OK {what} completed\r\n");
+
+    // Examples 1 and 2: FETCH $, after the SEARCH and pipelined with it.
+    let reply = client
+        .run_as(
+            "A282",
+            "SEARCH RETURN (SAVE) FLAGGED SINCE 1-Feb-1994 NOT FROM \"Smith\"",
+        )
+        .await;
+    assert_eq!(reply, ok("A282", "SEARCH"));
+    let fetched = "* 2 FETCH (UID 2 FLAGS (\\Flagged))\r\n\
+                   * 8 FETCH (UID 8 FLAGS (\\Flagged))\r\n";
+    let reply = client.run_as("A283", "FETCH $ (UID FLAGS)").await;
+    assert_eq!(reply, format!("{fetched}{}", ok("A283", "FETCH")));
+    client.run("SELECT INBOX").await;
+    let reply = client
+        .pipeline(
+            &[
+                "A282 SEARCH RETURN (SAVE) FLAGGED SINCE 1-Feb-1994 NOT FROM \"Smith\"",
+                "A283 FETCH $ (UID FLAGS)",
+            ],
+            "A283",
+        )
+        .await;
+    assert_eq!(
+        reply,
+        format!("{}{fetched}{}", ok("A282", "SEARCH"), ok("A283", "FETCH"))
+    );
+
+    // Example 3: `UID $` and `$` as SEARCH keys.
+    for key in ["UID $", "$"] {
+        let reply = client
+            .pipeline(
+                &[
+                    "A300 SEARCH RETURN (SAVE) SINCE 1-Jan-2004 NOT FROM \"Smith\"",
+                    &format!("A301 UID SEARCH {key} SMALLER 4096"),
+                ],
+                "A301",
+            )
+            .await;
+        assert_eq!(
+            reply,
+            format!(
+                "{}* ESEARCH (TAG \"A301\") UID ALL 1:4,6:10\r\n{}",
+                ok("A300", "SEARCH"),
+                ok("A301", "SEARCH")
+            )
+        );
+    }
+
+    // Example 4: `$` with other numbers under OR, and a LITERAL- string.
+    let reply = client
+        .pipeline(
+            &[
+                "P282 SEARCH RETURN (SAVE) SINCE 1-Feb-1994 NOT FROM \"Smith\"",
+                "P283 SEARCH CHARSET UTF-8 (OR $ 1,3000:3021) TEXT {8+}",
+                "мать",
+            ],
+            "P283",
+        )
+        .await;
+    assert_eq!(
+        reply,
+        format!(
+            "{}* ESEARCH (TAG \"P283\") ALL 1,9\r\n{}",
+            ok("P282", "SEARCH"),
+            ok("P283", "SEARCH")
+        )
+    );
+
+    // Example 5: a SAVE that fails with NO leaves `$` empty.
+    let reply = client
+        .run_as(
+            "B282",
+            "SEARCH RETURN (SAVE) SINCE 1-Feb-1994 NOT FROM \"Smith\"",
+        )
+        .await;
+    assert_eq!(reply, ok("B282", "SEARCH"));
+    assert_eq!(client.saved_uids().await, [1, 2, 3, 4, 6, 7, 8, 9, 10]);
+    client
+        .send_line("B283 SEARCH RETURN (SAVE) CHARSET KOI8-R (OR $ 1,3000:3021) TEXT {4}")
+        .await;
+    client.expect("+ ", Duration::from_secs(5)).await;
+    client.send_line("XXXX").await;
+    let reply = client.expect("B283 ", Duration::from_secs(5)).await;
+    assert_eq!(
+        reply,
+        "B283 NO [BADCHARSET (US-ASCII UTF-8)] charset not supported\r\n"
+    );
+    assert_eq!(client.saved_uids().await, Vec::<u32>::new());
+    let reply = client.run_as("B284", "FETCH $ (UID)").await;
+    assert_eq!(reply, ok("B284", "FETCH"));
+
+    // Example 6: an empty `$` is a valid set that names nothing.
+    let reply = client
+        .pipeline(
+            &[
+                "E282 SEARCH RETURN (SAVE) BEFORE 28-Oct-2006 NOT FROM \"Eric\"",
+                "E283 COPY $ \"Other Messages\"",
+            ],
+            "E283",
+        )
+        .await;
+    assert_eq!(
+        reply,
+        format!("{}{}", ok("E282", "SEARCH"), ok("E283", "COPY"))
+    );
+
+    // Example 7: COPY and STORE on `$`, pipelined.
+    let reply = client
+        .pipeline(
+            &[
+                "F282 SEARCH RETURN (SAVE) KEYWORD $Junk",
+                "F283 COPY $ \"Junk\"",
+                "F284 STORE $ +FLAGS.Silent (\\Deleted)",
+            ],
+            "F284",
+        )
+        .await;
+    let lines: Vec<&str> = reply.lines().collect();
+    assert_eq!(lines.len(), 3, "{reply}");
+    assert_eq!(lines[0], "F282 OK SEARCH completed");
+    assert!(lines[1].starts_with("F283 OK [COPYUID "), "{reply}");
+    assert!(lines[1].ends_with(" 3,7 1,2] COPY completed"), "{reply}");
+    assert_eq!(lines[2], "F284 OK STORE completed");
+    let reply = client.run_as("F285", "SEARCH DELETED").await;
+    assert_eq!(untagged(&reply), ["* ESEARCH (TAG \"F285\") ALL 3,7"]);
+    let reply = client.run("STATUS Junk (MESSAGES)").await;
+    assert!(reply.contains("(MESSAGES 2)"), "{reply}");
+
+    // Example 8: a SEARCH without SAVE in between.
+    let reply = client
+        .pipeline(
+            &[
+                "G282 SEARCH RETURN (SAVE) KEYWORD $Junk",
+                "G283 SEARCH RETURN (ALL) SINCE 28-Oct-2006 FROM \"Eric\"",
+            ],
+            "G283",
+        )
+        .await;
+    assert_eq!(
+        reply,
+        format!(
+            "{}* ESEARCH (TAG \"G283\") ALL 4\r\n{}",
+            ok("G282", "SEARCH"),
+            ok("G283", "SEARCH")
+        )
+    );
+    assert_eq!(client.saved_uids().await, [3, 7]);
+
+    // Example 9: the later SAVE wins.
+    let reply = client
+        .pipeline(
+            &[
+                "H282 SEARCH RETURN (SAVE) KEYWORD $Junk",
+                "H283 SEARCH RETURN (SAVE) SINCE 28-Oct-2006 FROM \"Eric\"",
+            ],
+            "H283",
+        )
+        .await;
+    assert_eq!(
+        reply,
+        format!("{}{}", ok("H282", "SEARCH"), ok("H283", "SEARCH"))
+    );
+    assert_eq!(client.saved_uids().await, [4]);
+    // Example 10: what `$` holds for each mix of result options (Table 4).
+    let query = "SINCE 12-Feb-2006 NOT FROM \"Smith\"";
+    let all = vec![1, 2, 3, 4, 6, 7, 8, 9, 10];
+    for (tag, ret, answer, saved) in [
+        ("C282", "(ALL)", "ALL 1:4,6:10", vec![4]),
+        ("C283", "(ALL SAVE)", "ALL 1:4,6:10", all.clone()),
+        ("C284", "(SAVE MIN)", "MIN 1", vec![1]),
+        ("C285", "(MAX SAVE MIN)", "MIN 1 MAX 10", vec![1, 10]),
+        (
+            "C286",
+            "(MAX SAVE MIN COUNT)",
+            "MIN 1 MAX 10 COUNT 9",
+            all.clone(),
+        ),
+        ("C287", "(SAVE MAX)", "MAX 10", vec![10]),
+        ("C288", "(ALL SAVE MIN)", "MIN 1 ALL 1:4,6:10", all.clone()),
+    ] {
+        let reply = client
+            .run_as(tag, &format!("SEARCH RETURN {ret} {query}"))
+            .await;
+        assert_eq!(
+            reply,
+            format!(
+                "* ESEARCH (TAG \"{tag}\") {answer}\r\n{}",
+                ok(tag, "SEARCH")
+            ),
+            "{ret}"
+        );
+        assert_eq!(client.saved_uids().await, saved, "{ret}");
+    }
+    // SAVE with MIN or MAX and nothing found: `$` is empty.
+    let reply = client
+        .run_as("C289", "SEARCH RETURN (SAVE MIN MAX) FROM nobody")
+        .await;
+    assert_eq!(
+        reply,
+        format!("* ESEARCH (TAG \"C289\")\r\n{}", ok("C289", "SEARCH"))
+    );
+    assert_eq!(client.saved_uids().await, Vec::<u32>::new());
+
+    // A SAVE whose query reads `$` reads the one before it.
+    client.run("SEARCH RETURN (SAVE) KEYWORD $Junk").await;
+    assert_eq!(client.saved_uids().await, [3, 7]);
+    let reply = client
+        .run_as("H284", "UID SEARCH RETURN (SAVE) $ UID 7")
+        .await;
+    assert_eq!(reply, ok("H284", "SEARCH"));
+    assert_eq!(client.saved_uids().await, [7]);
+}
+
+/// `$` is reset by SELECT, EXAMINE, UNSELECT and CLOSE, a BAD SEARCH leaves
+/// it as it was, and it maps to UIDs or sequence numbers as each command
+/// needs, whichever kind of SEARCH saved it. An empty `$` makes every
+/// command that takes a set answer OK with nothing done.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_saved_result_follows_the_selection_and_the_command() {
+    let server = start(true).await;
+    deliver_n(&server, 5).await;
+    let mut client = Client::login(server.addr).await;
+    client.run("SELECT INBOX").await;
+    // UIDs 2 and 4 leave: sequence numbers and UIDs part ways.
+    client.run("STORE 2,4 +FLAGS.SILENT (\\Deleted)").await;
+    client.run("EXPUNGE").await;
+    let reply = client.run("CAPABILITY").await;
+    assert!(reply.contains(" SEARCHRES "), "{reply}");
+
+    // A UID SEARCH saved, used by number: UIDs 3 and 5 are messages 2, 3.
+    let reply = client.run("UID SEARCH RETURN (SAVE) UID 3:5").await;
+    assert_eq!(untagged(&reply), Vec::<&str>::new(), "{reply}");
+    let reply = client.run("FETCH $ (UID)").await;
+    assert_eq!(untagged(&reply), ["* 2 FETCH (UID 3)", "* 3 FETCH (UID 5)"]);
+    let reply = client.run_as("s1", "SEARCH RETURN (ALL) $").await;
+    assert_eq!(untagged(&reply), ["* ESEARCH (TAG \"s1\") ALL 2:3"]);
+    // A SEARCH by number saved, used by UID.
+    let reply = client.run("SEARCH RETURN (SAVE) 1:2").await;
+    assert_eq!(untagged(&reply), Vec::<&str>::new(), "{reply}");
+    let reply = client.run("UID FETCH $ (FLAGS)").await;
+    assert_eq!(
+        untagged(&reply),
+        [
+            "* 1 FETCH (UID 1 FLAGS (\\Recent))",
+            "* 2 FETCH (UID 3 FLAGS (\\Recent))"
+        ]
+    );
+    let reply = client.run("UID SEARCH $").await;
+    assert_eq!(untagged(&reply), ["* SEARCH 1 3"]);
+    let reply = client.run("SEARCH NOT $").await;
+    assert_eq!(untagged(&reply), ["* SEARCH 3"]);
+    let reply = client.run("STORE $ +FLAGS (\\Flagged)").await;
+    assert_eq!(
+        untagged(&reply),
+        [
+            "* 1 FETCH (FLAGS (\\Flagged \\Recent))",
+            "* 2 FETCH (FLAGS (\\Flagged \\Recent))"
+        ]
+    );
+
+    // BAD changes nothing: an unknown option, a broken key.
+    for bad in [
+        "SEARCH RETURN (SAVE PARTIAL) ALL",
+        "SEARCH RETURN (SAVE) FOO",
+    ] {
+        let reply = client.run(bad).await;
+        assert!(reply.contains(" BAD "), "{bad}: {reply}");
+        assert_eq!(client.saved_uids().await, [1, 3], "{bad}");
+    }
+
+    // Each of these leaves `$` empty: SELECT and EXAMINE at once, UNSELECT
+    // and CLOSE with the selection.
+    for reset in ["SELECT INBOX", "EXAMINE INBOX", "UNSELECT", "CLOSE"] {
+        client.run("SELECT INBOX").await;
+        client.run("SEARCH RETURN (SAVE) ALL").await;
+        assert_eq!(client.saved_uids().await, [1, 3, 5], "{reset}");
+        client.run(reset).await;
+        if reset.ends_with("INBOX") {
+            assert_eq!(client.saved_uids().await, Vec::<u32>::new(), "{reset}");
+        } else {
+            let reply = client.run("FETCH $ (UID)").await;
+            assert!(reply.contains(" BAD "), "{reset}: {reply}");
+            client.run("SELECT INBOX").await;
+            assert_eq!(client.saved_uids().await, Vec::<u32>::new(), "{reset}");
+        }
+    }
+    // A read-only mailbox saves too, and refuses STORE on `$` as on any set.
+    client.run("EXAMINE INBOX").await;
+    client.run("SEARCH RETURN (SAVE) 2").await;
+    let reply = client.run("FETCH $ (UID)").await;
+    assert_eq!(untagged(&reply), ["* 2 FETCH (UID 3)"]);
+    let reply = client.run("STORE $ +FLAGS (\\Seen)").await;
+    assert!(reply.contains(" NO "), "{reply}");
+    client.run("SELECT INBOX").await;
+
+    // Empty: OK, nothing sent, nothing done, for every command.
+    for command in [
+        "FETCH $ (FLAGS)",
+        "UID FETCH $ (FLAGS)",
+        "STORE $ +FLAGS (\\Deleted)",
+        "UID STORE $ +FLAGS (\\Deleted)",
+        "COPY $ Trash",
+        "UID COPY $ Trash",
+        "MOVE $ Trash",
+        "UID MOVE $ Trash",
+        "UID EXPUNGE $",
+        "SEARCH $",
+    ] {
+        let reply = client.run(command).await;
+        assert_eq!(
+            reply.lines().count(),
+            if command == "SEARCH $" { 2 } else { 1 },
+            "{command}: {reply}"
+        );
+        assert!(reply.contains(" OK "), "{command}: {reply}");
+    }
+    let reply = client.run("UID SEARCH ALL").await;
+    assert_eq!(untagged(&reply), ["* SEARCH 1 3 5"]);
+    // An empty `$` is not "no set": UID EXPUNGE $ leaves a \Deleted
+    // message that is not in it.
+    client.run("STORE 1 +FLAGS.SILENT (\\Deleted)").await;
+    let reply = client.run("UID EXPUNGE $").await;
+    assert_eq!(untagged(&reply), Vec::<&str>::new(), "{reply}");
+    client.run("STORE 1 -FLAGS.SILENT (\\Deleted)").await;
+    let reply = client.run("UID SEARCH ALL").await;
+    assert_eq!(untagged(&reply), ["* SEARCH 1 3 5"]);
+    let reply = client.run("STATUS Trash (MESSAGES)").await;
+    assert!(reply.contains("(MESSAGES 0)"), "{reply}");
+    let reply = client.run("SEARCH DELETED").await;
+    assert_eq!(untagged(&reply), ["* SEARCH"]);
+
+    // MOVE and UID EXPUNGE on `$`.
+    client.run("SEARCH RETURN (SAVE) 3").await;
+    let reply = client.run("MOVE $ Trash").await;
+    assert!(reply.contains("* 3 EXPUNGE"), "{reply}");
+    client.run("UID SEARCH RETURN (SAVE) UID 1").await;
+    client.run("STORE 1:* +FLAGS.SILENT (\\Deleted)").await;
+    let reply = client.run("UID EXPUNGE $").await;
+    assert_eq!(untagged(&reply), ["* 1 EXPUNGE"]);
+    let reply = client.run("UID SEARCH ALL").await;
+    assert_eq!(untagged(&reply), ["* SEARCH 3"]);
+}
+
+/// A message another session expunges leaves `$` once this session has
+/// been told of it: until then it is in the session's view, and `$` names
+/// it as an explicit set would (the UID forms answer from the view, then
+/// report the removal).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_saved_result_loses_what_another_session_expunged() {
+    let server = start(true).await;
+    deliver_n(&server, 4).await;
+    let mut client = Client::login(server.addr).await;
+    client.run("SELECT INBOX").await;
+    let mut other = Client::login(server.addr).await;
+    other.run("SELECT INBOX").await;
+    client.run("SEARCH RETURN (SAVE) 1:3").await;
+
+    other.run("STORE 2 +FLAGS.SILENT (\\Deleted)").await;
+    other.run("EXPUNGE").await;
+    // Not told yet: a FETCH by number holds the removal back.
+    let reply = client.run("FETCH $ (UID)").await;
+    assert_eq!(
+        untagged(&reply),
+        [
+            "* 1 FETCH (UID 1)",
+            "* 2 FETCH (UID 2)",
+            "* 3 FETCH (UID 3)"
+        ]
+    );
+    let reply = client.run("UID FETCH $ (UID)").await;
+    assert_eq!(
+        untagged(&reply),
+        [
+            "* 1 FETCH (UID 1)",
+            "* 2 FETCH (UID 2)",
+            "* 3 FETCH (UID 3)",
+            "* 2 EXPUNGE",
+            "* 3 RECENT"
+        ]
+    );
+    let reply = client.run("FETCH $ (UID)").await;
+    assert_eq!(untagged(&reply), ["* 1 FETCH (UID 1)", "* 2 FETCH (UID 3)"]);
+    let reply = client.run_as("c", "SEARCH RETURN (COUNT) $").await;
+    assert_eq!(untagged(&reply), ["* ESEARCH (TAG \"c\") COUNT 2"]);
+    // A message delivered later is not in `$`.
+    deliver_n(&server, 1).await;
+    let reply = client.run("STORE $ +FLAGS (\\Seen)").await;
+    assert_eq!(
+        untagged(&reply),
+        [
+            "* 1 FETCH (FLAGS (\\Seen \\Recent))",
+            "* 2 FETCH (FLAGS (\\Seen \\Recent))",
+            "* 4 EXISTS",
+            "* 4 RECENT"
+        ]
+    );
+    // The other session expunges the rest of `$`: UID STORE changes
+    // nothing, and reports the removals.
+    other.run("NOOP").await;
+    other.run("STORE 1,2 +FLAGS.SILENT (\\Deleted)").await;
+    other.run("EXPUNGE").await;
+    let reply = client.run("UID STORE $ +FLAGS (\\Flagged)").await;
+    assert_eq!(
+        untagged(&reply),
+        ["* 2 EXPUNGE", "* 1 EXPUNGE", "* 2 RECENT"],
+        "{reply}"
+    );
+    assert_eq!(client.saved_uids().await, Vec::<u32>::new());
+}
+
+/// The numbers a SEARCH answer lists, from `* SEARCH` or ESEARCH's ALL.
+fn searched(reply: &str) -> Vec<u32> {
+    for line in untagged(reply) {
+        if let Some(rest) = line.strip_prefix("* SEARCH") {
+            return rest
+                .split_whitespace()
+                .map(|n| n.parse().unwrap())
+                .collect();
+        }
+        if line.starts_with("* ESEARCH") {
+            return line
+                .split_once(" ALL ")
+                .map_or(Vec::new(), |(_, set)| expand(set));
+        }
+    }
+    panic!("no SEARCH answer: {reply}");
+}
+
+/// The (number, UID) of each `* n FETCH (UID u ...)` line.
+fn fetched_uids(reply: &str) -> Vec<(u32, u32)> {
+    untagged(reply)
+        .into_iter()
+        .filter_map(|line| {
+            let (n, rest) = line.strip_prefix("* ")?.split_once(" FETCH (UID ")?;
+            let uid = rest.split([' ', ')']).next()?;
+            Some((n.parse().ok()?, uid.parse().ok()?))
+        })
+        .collect()
+}
+
+/// The UIDs of `uids` that `saved` holds, in their order.
+fn in_saved(saved: &BTreeSet<u32>, uids: &[u32]) -> Vec<u32> {
+    uids.iter().copied().filter(|u| saved.contains(u)).collect()
+}
+
+/// A seeded random mix of SEARCH with SAVE (every mix of result options,
+/// failing and refused ones too), FETCH, STORE, SEARCH and UID EXPUNGE on
+/// `$`, SELECT, and another session's deliveries and expunges, checked
+/// against a model: `$` is the UIDs a SAVE kept, by RFC 9051 Table 4,
+/// emptied by SELECT and by a SAVE that ends in NO, kept by a BAD; a command
+/// names the messages of the session's view whose UID `$` holds, by
+/// sequence number or UID as it takes them.
+#[tokio::test(flavor = "multi_thread")]
+async fn random_saved_results_follow_a_model() {
+    for seed in 1..=4u64 {
+        let rev2 = seed % 2 == 0;
+        let server = start_rev2().await;
+        deliver_n(&server, 6).await;
+        let mut dice = Dice::new(seed);
+        let mut client = if rev2 {
+            Client::login_rev2(server.addr).await
+        } else {
+            Client::login(server.addr).await
+        };
+        client.run("SELECT INBOX").await;
+        let mut other = Client::login(server.addr).await;
+        other.run("SELECT INBOX").await;
+        // The model: the client's view, `$`, and what the other session
+        // expunged (still in the client's view until it is told).
+        let mut view = searched(&client.run("UID SEARCH ALL").await);
+        let mut saved: BTreeSet<u32> = BTreeSet::new();
+        let mut gone: BTreeSet<u32> = BTreeSet::new();
+        let combos = [
+            "(SAVE)",
+            "(SAVE MIN)",
+            "(SAVE MAX)",
+            "(MIN SAVE MAX)",
+            "(SAVE ALL)",
+            "(COUNT SAVE)",
+            "(SAVE MIN COUNT)",
+            "(MAX ALL SAVE)",
+        ];
+        for step in 0..60 {
+            let context = format!("seed {seed} step {step}");
+            let largest = view.len() as u64 + 2;
+            let set = |dice: &mut Dice| {
+                let a = 1 + dice.roll(largest);
+                let b = 1 + dice.roll(largest);
+                if a == b {
+                    a.to_string()
+                } else {
+                    format!("{a}:{b}")
+                }
+            };
+            let key = match dice.roll(5) {
+                0 => set(&mut dice),
+                1 => format!("UID {}", set(&mut dice)),
+                2 => format!("NOT {}", set(&mut dice)),
+                3 => "FLAGGED".to_owned(),
+                _ => "ALL".to_owned(),
+            };
+            let kind = dice.roll(12);
+            let before = view.clone();
+            match kind {
+                0 => {
+                    deliver_n(&server, 1 + dice.roll(2) as usize).await;
+                }
+                1 => {
+                    let theirs = searched(&other.run("UID SEARCH ALL").await);
+                    let n = theirs.len() as u64;
+                    if n > 0 {
+                        let seq = 1 + dice.roll(n);
+                        other
+                            .run(&format!("STORE {seq} +FLAGS.SILENT (\\Deleted)"))
+                            .await;
+                        other.run("EXPUNGE").await;
+                        let after = searched(&other.run("UID SEARCH ALL").await);
+                        gone.extend(theirs.iter().filter(|u| !after.contains(u)));
+                    }
+                }
+                2 | 3 => {
+                    // What the key finds, then the same SEARCH saved.
+                    let reply = client.run(&format!("UID SEARCH RETURN (ALL) {key}")).await;
+                    let found = searched(&reply);
+                    let ret = combos[dice.roll(combos.len() as u64) as usize];
+                    let reply = client.run(&format!("SEARCH RETURN {ret} {key}")).await;
+                    assert!(reply.contains(" OK "), "{context}: {reply}");
+                    let (min, max) = (ret.contains("MIN"), ret.contains("MAX"));
+                    let whole = ret.contains("ALL") || ret.contains("COUNT");
+                    saved = if !whole && (min || max) {
+                        let ends = [min.then(|| found.first()), max.then(|| found.last())];
+                        ends.into_iter().flatten().flatten().copied().collect()
+                    } else {
+                        found.into_iter().collect()
+                    };
+                    if ret == "(SAVE)" {
+                        assert_eq!(untagged(&reply), Vec::<&str>::new(), "{context}: {reply}");
+                    }
+                }
+                4 => {
+                    let reply = client.run("FETCH $ (UID)").await;
+                    let expected: Vec<(u32, u32)> = before
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, u)| saved.contains(u))
+                        .map(|(i, &u)| (i as u32 + 1, u))
+                        .collect();
+                    assert_eq!(fetched_uids(&reply), expected, "{context}: {reply}");
+                }
+                5 => {
+                    let reply = client.run("UID FETCH $ (UID)").await;
+                    let uids: Vec<u32> = fetched_uids(&reply).into_iter().map(|(_, u)| u).collect();
+                    assert_eq!(uids, in_saved(&saved, &before), "{context}: {reply}");
+                }
+                6 => {
+                    let keyword = format!("k{step}");
+                    let reply = client.run(&format!("STORE $ +FLAGS ({keyword})")).await;
+                    let stored: Vec<u32> = untagged(&reply)
+                        .into_iter()
+                        .filter(|line| {
+                            line.contains(" FETCH (")
+                                && line.split([' ', '(', ')']).any(|word| word == keyword)
+                        })
+                        .map(|line| line[2..].split(' ').next().unwrap().parse().unwrap())
+                        .collect();
+                    let expected: Vec<u32> = before
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, u)| saved.contains(u) && !gone.contains(u))
+                        .map(|(i, _)| i as u32 + 1)
+                        .collect();
+                    assert_eq!(stored, expected, "{context}: {reply}");
+                }
+                7 => {
+                    let reply = client.run("SEARCH RETURN (ALL) $").await;
+                    let expected: Vec<u32> = before
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, u)| saved.contains(u))
+                        .map(|(i, _)| i as u32 + 1)
+                        .collect();
+                    assert_eq!(searched(&reply), expected, "{context}: {reply}");
+                }
+                8 => {
+                    client.run("UID STORE $ +FLAGS.SILENT (\\Deleted)").await;
+                    let reply = client.run("UID EXPUNGE $").await;
+                    assert!(reply.contains(" OK "), "{context}: {reply}");
+                    let after = searched(&client.run("UID SEARCH ALL").await);
+                    for uid in &before {
+                        let kept = after.contains(uid);
+                        let should = !saved.contains(uid) && !gone.contains(uid);
+                        assert_eq!(kept, should, "{context}: UID {uid}: {reply}");
+                    }
+                }
+                9 => {
+                    let command = ["SELECT INBOX", "EXAMINE INBOX"][dice.roll(2) as usize];
+                    client.run(command).await;
+                    if command == "EXAMINE INBOX" {
+                        client.run("SELECT INBOX").await;
+                    }
+                    saved.clear();
+                }
+                10 => {
+                    let reply = client.run("SEARCH RETURN (SAVE) CHARSET KOI8-R ALL").await;
+                    assert!(reply.contains(" NO [BADCHARSET"), "{context}: {reply}");
+                    saved.clear();
+                }
+                _ => {
+                    let reply = client.run("SEARCH RETURN (SAVE MINIMUM) ALL").await;
+                    assert!(reply.contains(" BAD "), "{context}: {reply}");
+                }
+            }
+            if !matches!(kind, 0 | 1) {
+                view = searched(&client.run("UID SEARCH ALL").await);
+                gone.retain(|uid| view.contains(uid));
+            }
+            // What `$` names, by UID, against the model, without changing it.
+            let reply = client.run("UID SEARCH RETURN (ALL) $").await;
+            assert_eq!(
+                searched(&reply),
+                in_saved(&saved, &view),
+                "{context}: {reply}"
+            );
+        }
+    }
+}
+
+/// The set matcher agrees with `NumSet::contains` on random ascending
+/// values and random sets, `*`, reversed and overlapping ranges included.
+#[test]
+fn set_matching_agrees_with_contains_on_random_input() {
+    let mut dice = Dice::new(7);
+    for _ in 0..3000 {
+        let mut values = Vec::new();
+        let mut value = 0u32;
+        for _ in 0..dice.roll(30) {
+            value += 1 + dice.roll(4) as u32;
+            values.push(value);
+        }
+        let largest = values.last().copied().unwrap_or(0);
+        let bound = |dice: &mut Dice| match dice.roll(8) {
+            0 => Bound::Star,
+            _ => Bound::Value(1 + dice.roll(u64::from(largest) + 5) as u32),
+        };
+        let set = NumSet(
+            (0..dice.roll(6))
+                .map(|_| (bound(&mut dice), bound(&mut dice)))
+                .collect(),
+        );
+        let expected: Vec<usize> = values
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| set.contains(**v, largest))
+            .map(|(i, _)| i)
+            .collect();
+        let got = ascending_matches(values.iter().copied(), &set, largest);
+        assert_eq!(got, expected, "{values:?} {set:?}");
+    }
+}
+
+/// A set of one range per other message (as `$` gets after a scattered
+/// SEARCH) costs a sort and a pass, not messages times ranges.
+#[test]
+fn a_scattered_set_matches_in_linear_time() {
+    let values = (1..=400_000u32).map(|v| v * 2);
+    let set = NumSet(
+        (1..=200_000u32)
+            .rev()
+            .map(|v| (Bound::Value(v * 4), Bound::Value(v * 4)))
+            .collect(),
+    );
+    let started = Instant::now();
+    let found = ascending_matches(values, &set, 800_000);
+    assert_eq!(found.len(), 200_000);
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
 }

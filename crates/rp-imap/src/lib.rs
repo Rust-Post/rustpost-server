@@ -13,7 +13,7 @@ use rp_bus::Subscription;
 use rp_core::flags;
 use rp_imap_wire::decode::{Decoder, Event};
 use rp_imap_wire::{
-    Command, Flags, NumSet, QResync, SeqSet, StatusItem, StoreKind, Tagged, encode,
+    Bound, Command, Flags, NumSet, QResync, SeqSet, StatusItem, StoreKind, Tagged, encode,
 };
 use rp_mail::{
     Account, CountsWanted, FlagOp, FlagUpdate, Mail, MailError, Mailbox, MailboxCounts, MessageRow,
@@ -132,6 +132,14 @@ pub(crate) struct Selected {
     /// it was the first to be shown (RFC 3501 2.3.2). A read-only session
     /// shows them without claiming them, so they stay recent for the next.
     pub recent: BTreeSet<u32>,
+    /// The search result variable `$` (RFC 9051 6.4.4.1, from SEARCHRES,
+    /// RFC 5182): the UIDs the last `SEARCH RETURN (SAVE)` kept, ascending.
+    /// It lives and dies with the selection, so SELECT, EXAMINE, UNSELECT
+    /// and CLOSE leave it empty. UIDs are never reused, so one that left the
+    /// mailbox stands for nothing: `$` names the messages of the view whose
+    /// UID it holds, and a message drops out of it once its EXPUNGE has been
+    /// reported.
+    pub saved: Vec<u32>,
 }
 
 /// The FLAGS list: system flags plus the keywords in use.
@@ -163,22 +171,85 @@ impl Selected {
         self.rows.last().map_or(0, |row| row.uid)
     }
 
+    /// `$` as the numbers a command takes: UIDs for a UID command,
+    /// sequence numbers in the view otherwise (RFC 9051 6.4.4.1). Only
+    /// messages in the view are named, so an empty `$`, or one whose
+    /// messages are all gone, is an empty set: a valid set that matches
+    /// nothing.
+    fn saved_set(&self, by_uid: bool) -> NumSet {
+        let numbers: Vec<u32> = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| self.saved.binary_search(&row.uid).is_ok())
+            .map(|(i, row)| if by_uid { row.uid } else { i as u32 + 1 })
+            .collect();
+        let mut ranges: Vec<(Bound, Bound)> = Vec::new();
+        for number in numbers {
+            match ranges.last_mut() {
+                Some((_, Bound::Value(end))) if end.checked_add(1) == Some(number) => {
+                    *end = number;
+                }
+                _ => ranges.push((Bound::Value(number), Bound::Value(number))),
+            }
+        }
+        NumSet(ranges)
+    }
+
     pub fn matching(&self, set: &NumSet, by_uid: bool) -> Vec<usize> {
         let largest = if by_uid {
             self.largest_uid()
         } else {
             self.rows.len() as u32
         };
-        self.rows
+        let values = self
+            .rows
             .iter()
             .enumerate()
-            .filter(|(i, row)| {
-                let value = if by_uid { row.uid } else { *i as u32 + 1 };
-                set.contains(value, largest)
-            })
-            .map(|(i, _)| i)
-            .collect()
+            .map(|(i, row)| if by_uid { row.uid } else { i as u32 + 1 });
+        ascending_matches(values, set, largest)
     }
+}
+
+/// The positions of the `values` that `set` contains, `*` being `largest`.
+/// `values` ascend, as sequence numbers and the UIDs of a view do, so the
+/// ranges are sorted once and walked beside them: the cost is the sort plus
+/// one pass, not values times ranges, which a scattered set (such as `$`
+/// after `SEARCH RETURN (SAVE) UNSEEN`, one range per message) would make
+/// quadratic.
+fn ascending_matches(values: impl Iterator<Item = u32>, set: &NumSet, largest: u32) -> Vec<usize> {
+    let resolve = |bound| match bound {
+        Bound::Value(v) => v,
+        Bound::Star => largest,
+    };
+    let mut ranges: Vec<(u32, u32)> = set
+        .0
+        .iter()
+        .map(|&(a, b)| {
+            let (a, b) = (resolve(a), resolve(b));
+            (a.min(b), a.max(b))
+        })
+        .collect();
+    ranges.sort_unstable();
+    let mut out = Vec::new();
+    let mut next = 0;
+    let mut previous = None;
+    for (i, value) in values.enumerate() {
+        debug_assert!(previous < Some(value), "values must ascend");
+        previous = Some(value);
+        // Ranges that end before this value end before every later one.
+        while ranges.get(next).is_some_and(|&(_, end)| end < value) {
+            next += 1;
+        }
+        // Every range left starts at or after this one.
+        let Some(&(start, _)) = ranges.get(next) else {
+            break;
+        };
+        if start <= value {
+            out.push(i);
+        }
+    }
+    out
 }
 
 pub(crate) fn row_flags(row: &MessageRow) -> Flags {
@@ -372,6 +443,7 @@ impl Session {
             "MOVE",
             "NAMESPACE",
             "QRESYNC",
+            "SEARCHRES",
             "SPECIAL-USE",
             "STATUS=SIZE",
             "UIDPLUS",
@@ -596,10 +668,6 @@ impl Session {
     }
 
     async fn handle(&mut self, tag: String, command: Command) -> anyhow::Result<Flow> {
-        if let Some(why) = search::not_yet(&command) {
-            self.line(&format!("{tag} BAD {why}")).await?;
-            return Ok(Flow::Continue);
-        }
         match (&self.account, &command) {
             (
                 None,
@@ -680,10 +748,10 @@ impl Session {
                 None => self.no_selected(&tag).await?,
             },
             Command::Close => self.close(tag).await?,
-            Command::Expunge { uids: None } => self.expunge(tag, None).await?,
-            Command::Expunge {
-                uids: Some(SeqSet::Set(uids)),
-            } => self.expunge(tag, Some(uids)).await?,
+            Command::Expunge { uids } => {
+                let uids = uids.map(|set| self.numbers(set, true));
+                self.expunge(tag, uids).await?
+            }
             Command::List {
                 reference,
                 patterns,
@@ -702,17 +770,18 @@ impl Session {
                 self.append(tag, mailbox, flags, date, message).await?;
             }
             Command::Fetch {
-                set: SeqSet::Set(set),
+                set,
                 items,
                 uid,
                 changed_since,
                 vanished,
             } => {
+                let set = self.numbers(set, uid);
                 self.fetch(tag, set, items, uid, changed_since, vanished)
                     .await?;
             }
             Command::Store {
-                set: SeqSet::Set(set),
+                set,
                 kind,
                 flags,
                 silent,
@@ -720,7 +789,7 @@ impl Session {
                 unchanged_since,
             } => {
                 let request = StoreRequest {
-                    set,
+                    set: self.numbers(set, uid),
                     kind,
                     flags,
                     silent,
@@ -749,33 +818,13 @@ impl Session {
             Command::Subscribe { mailbox, subscribe } => {
                 self.subscribe(tag, mailbox, subscribe).await?;
             }
-            Command::Copy {
-                set: SeqSet::Set(set),
-                mailbox,
-                uid,
-            } => self.copy(tag, set, mailbox, uid, false).await?,
-            Command::Move {
-                set: SeqSet::Set(set),
-                mailbox,
-                uid,
-            } => self.copy(tag, set, mailbox, uid, true).await?,
-            // Refused by `search::not_yet` above, until SEARCHRES is in.
-            Command::Fetch {
-                set: SeqSet::Saved, ..
+            Command::Copy { set, mailbox, uid } => {
+                let set = self.numbers(set, uid);
+                self.copy(tag, set, mailbox, uid, false).await?
             }
-            | Command::Store {
-                set: SeqSet::Saved, ..
-            }
-            | Command::Copy {
-                set: SeqSet::Saved, ..
-            }
-            | Command::Move {
-                set: SeqSet::Saved, ..
-            }
-            | Command::Expunge {
-                uids: Some(SeqSet::Saved),
-            } => {
-                self.line(&format!("{tag} BAD {}", search::NOT_YET)).await?;
+            Command::Move { set, mailbox, uid } => {
+                let set = self.numbers(set, uid);
+                self.copy(tag, set, mailbox, uid, true).await?
             }
             Command::Create { mailbox } => self.create(tag, mailbox).await?,
             Command::Delete { mailbox } => self.delete(tag, mailbox).await?,
@@ -788,6 +837,19 @@ impl Session {
             }
         }
         Ok(Flow::Continue)
+    }
+
+    /// The numbers a set names: `$` resolved against the selected
+    /// mailbox's view (see `Selected::saved`), as UIDs with `by_uid`. With
+    /// nothing selected `$` is empty; the command refuses that on its own.
+    fn numbers(&self, set: SeqSet, by_uid: bool) -> NumSet {
+        match set {
+            SeqSet::Set(set) => set,
+            SeqSet::Saved => self
+                .selected
+                .as_ref()
+                .map_or(NumSet(Vec::new()), |selected| selected.saved_set(by_uid)),
+        }
     }
 
     pub(crate) async fn ok(&mut self, tag: &str, what: &str) -> anyhow::Result<()> {
@@ -1078,6 +1140,7 @@ impl Session {
             rows,
             keywords,
             recent,
+            saved: Vec::new(),
         });
         if let Some(q) = qresync
             && q.uidvalidity == uidvalidity
