@@ -645,7 +645,15 @@ async fn update_one(
     };
     let change = match parse_patch(patch, mailboxes) {
         Ok(change) => change,
-        Err(error) => return Ok(Err(error)),
+        // An email that does not exist is notFound whatever its patch
+        // says, as when the email was read before its patch was parsed.
+        // Only a refused patch pays for the read.
+        Err(error) => {
+            return Ok(Err(match ctx.mail.email(ctx.account.id, email).await? {
+                Some(_) => error,
+                None => not_found(),
+            }));
+        }
     };
     // The store applies the patch to the email as it is under the
     // account's lock, and refuses there what only the current email can

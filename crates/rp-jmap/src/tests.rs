@@ -717,6 +717,11 @@ async fn keyword_patch_marks_seen_and_moves_states() {
                 "update": {
                     id.clone(): { "mailboxIds": {} },
                     "E999999": { "keywords/$seen": true },
+                    // Patches refused for what they say, to emails that do
+                    // not exist: notFound comes first.
+                    "E999998": { "keywords/$seen": 5 },
+                    "E999997": { "mailboxIds": {} },
+                    "E999996": { "keywords/a b": true },
                 },
             }),
         )
@@ -731,7 +736,9 @@ async fn keyword_patch_marks_seen_and_moves_states() {
     );
     assert_eq!(r[1]["notUpdated"][&id]["type"], "invalidProperties");
     assert_eq!(r[1]["notUpdated"][&id]["properties"], json!(["mailboxIds"]));
-    assert_eq!(r[1]["notUpdated"]["E999999"]["type"], "notFound");
+    for missing in ["E999999", "E999998", "E999997", "E999996"] {
+        assert_eq!(r[1]["notUpdated"][missing]["type"], "notFound", "{missing}");
+    }
     assert_eq!(r[1]["updated"], Value::Null);
     assert_eq!(r[1]["destroyed"], json!([id]));
 
