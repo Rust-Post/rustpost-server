@@ -178,7 +178,11 @@ pub enum AuthorizeError {
     InvalidClient,
     /// `redirect_uri` is missing or not one of the client's.
     InvalidRedirectUri,
-    /// The client's metadata document could not be fetched.
+    /// No usable copy of the client could be had: its metadata document
+    /// could not be fetched, or the stored copy changed or was deleted in
+    /// every round of a decision (docs/mcp.md 4.4) or of a fetch. Each
+    /// cause is logged with its own message, since only the first means
+    /// a host failed to answer.
     ClientUnreachable,
     /// The account made the server fetch client documents too often.
     RateLimited,
@@ -939,6 +943,7 @@ impl Mail {
                 return Ok(client);
             }
         }
+        tracing::warn!(client_id = %id, "oauth: stored client copy kept disappearing while it was fetched");
         Err(AuthorizeError::ClientUnreachable)
     }
 
