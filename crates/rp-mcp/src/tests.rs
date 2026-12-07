@@ -1282,7 +1282,7 @@ async fn search_merges_all_mailboxes_but_junk_and_trash() {
 
     // The merge reaches only so deep; one mailbox has no such limit.
     let message = env
-        .tool_error("search_emails", json!({ "position": 250, "limit": 10 }))
+        .tool_error("search_emails", json!({ "position": 255, "limit": 10 }))
         .await;
     assert!(message.starts_with("A search of all mailboxes reaches only the newest 255 matches."));
     let deep = env
@@ -2121,6 +2121,94 @@ async fn search_of_all_mailboxes_is_bounded_and_still_in_order() {
         .await;
     assert_eq!(found["emails"][0]["subject"], "Beyond");
     assert_eq!(found["mailboxes_not_searched"], 0);
+}
+
+/// Every `next_position` a search of all mailboxes hands out works with
+/// the same limit, up to the last match it can reach. Past that, it says
+/// there is more instead of handing out a position it would refuse.
+#[tokio::test(flavor = "multi_thread")]
+async fn search_of_all_mailboxes_pages_to_the_end_of_its_reach() {
+    let env = &Env::new().await;
+    let deliver = |i: usize| {
+        let folder = if i.is_multiple_of(3) { "Sent" } else { "INBOX" };
+        let raw = plain("eva@example.org", &format!("Seq-{i:03}"), "text");
+        async move { env.deliver_to(folder, &raw, 10_000 + i as i64).await }
+    };
+    let page_through = |limit: u64| async move {
+        let mut subjects = Vec::new();
+        let mut position = json!(0);
+        let mut last = Value::Null;
+        while !position.is_null() {
+            let page = env
+                .tool(
+                    "search_emails",
+                    json!({ "limit": limit, "position": position }),
+                )
+                .await;
+            subjects.extend(
+                page["emails"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|e| e["subject"].as_str().unwrap().to_owned()),
+            );
+            position = page["next_position"].clone();
+            last = page;
+        }
+        (subjects, last)
+    };
+    let newest = |count: usize, of: usize| -> Vec<String> {
+        (0..of)
+            .rev()
+            .take(count)
+            .map(|i| format!("Seq-{i:03}"))
+            .collect()
+    };
+
+    // 251 matches: the page at 250 holds the last one.
+    for i in 0..251 {
+        deliver(i).await;
+    }
+    let (subjects, last) = page_through(50).await;
+    assert_eq!(subjects, newest(251, 251));
+    assert_eq!(last["position"], 250);
+    assert_eq!(last["more_beyond_reach"], false);
+
+    // More than the merge reaches: the last page stops at the reach and
+    // says that there is more, with no position past it.
+    for i in 251..mail::MERGE_REACH + 2 {
+        deliver(i).await;
+    }
+    let total = mail::MERGE_REACH + 2;
+    for limit in [50, 7] {
+        let (subjects, last) = page_through(limit).await;
+        assert_eq!(subjects, newest(mail::MERGE_REACH, total), "limit {limit}");
+        assert_eq!(last["more_beyond_reach"], true, "limit {limit}");
+    }
+    let at_the_edge = env
+        .tool(
+            "search_emails",
+            json!({ "limit": 1, "position": mail::MERGE_REACH - 1 }),
+        )
+        .await;
+    assert_eq!(at_the_edge["emails"].as_array().unwrap().len(), 1);
+    assert_eq!(at_the_edge["next_position"], Value::Null);
+    assert_eq!(at_the_edge["more_beyond_reach"], true);
+    let before_the_edge = env
+        .tool(
+            "search_emails",
+            json!({ "limit": 1, "position": mail::MERGE_REACH - 2 }),
+        )
+        .await;
+    assert_eq!(before_the_edge["next_position"], mail::MERGE_REACH - 1);
+    assert_eq!(before_the_edge["more_beyond_reach"], false);
+    let one_mailbox = env
+        .tool(
+            "search_emails",
+            json!({ "mailbox_id": env.mailbox("inbox").await, "limit": 1 }),
+        )
+        .await;
+    assert_eq!(one_mailbox["more_beyond_reach"], false);
 }
 
 #[tokio::test(flavor = "multi_thread")]

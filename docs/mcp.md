@@ -564,7 +564,7 @@ for both.
 | Tool | Scope | What it does |
 |---|---|---|
 | `list_mailboxes` | `mail:read` | Mailboxes with role and counts |
-| `search_emails` | `mail:read` | Summaries (id, from, to, subject, date, preview, flags) in one mailbox or in all but junk and trash, filtered by text (subject and people, as `Email/query` does; not bodies), newest first, paged by position, at most 50 a page. Without a mailbox it looks into at most 100 mailboxes and says how many it left out (`mailboxes_not_searched`) |
+| `search_emails` | `mail:read` | Summaries (id, from, to, subject, date, preview, flags) in one mailbox or in all but junk and trash, filtered by text (subject and people, as `Email/query` does; not bodies), newest first, paged by position, at most 50 a page. Without a mailbox it looks into at most 100 mailboxes and says how many it left out (`mailboxes_not_searched`), and pages through the newest 255 matches only: the page that reaches the 255th is cut there and is the last, so every `next_position` it hands out works with the same limit, and `more_beyond_reach` says whether matches lie past it (one mailbox, or `text`, reaches them) |
 | `get_email` | `mail:read` | Headers, the text body (HTML converted to text when there is no text part), and the list of attachments. Bodies are cut at 32 KiB and say so |
 | `update_emails` | `mail:write` | Set or clear seen and flagged, and move to a mailbox, for up to 50 messages |
 | `create_draft` | `mail:write` | Save a draft in Drafts: recipients, subject, text body, optional reply-to message |

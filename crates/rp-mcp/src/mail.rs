@@ -36,6 +36,11 @@ pub(crate) const MAX_SEARCHED_MAILBOXES: usize = 100;
 /// How many dates the merge of a search across mailboxes reads ahead in
 /// each mailbox (see `merge_newest`).
 const MERGE_LOOKAHEAD: usize = 16;
+/// How many of the newest matches a search across mailboxes can page
+/// through. It reads the first `position + limit` ids of every mailbox,
+/// and one more to know whether another page follows, in one `Email/query`
+/// each, so this is one less than the most one query returns.
+pub(crate) const MERGE_REACH: usize = rp_jmap::MAX_QUERY_LIMIT as usize - 1;
 /// The body `get_email` returns is cut here (bytes of UTF-8, at a
 /// character boundary): enough for a long message, small enough that one
 /// call cannot fill a model's context.
@@ -333,12 +338,19 @@ fn search_emails_output() -> Value {
                 "description": "0 unless the account has more mailboxes than one search covers; \
                     then search the others one by one with mailbox_id.",
             },
+            "more_beyond_reach": {
+                "type": "boolean",
+                "description": "True on the last page a search without mailbox_id can reach (the \
+                    newest 255 matches) when there are more: search one mailbox with mailbox_id, \
+                    or narrow the search with text, to see them.",
+            },
         }),
         &[
             "emails",
             "position",
             "next_position",
             "mailboxes_not_searched",
+            "more_beyond_reach",
         ],
     )
 }
@@ -809,30 +821,34 @@ async fn search_emails(ctx: &ToolCtx<'_>, args: Args) -> ToolResult {
 
     let all = mailboxes(ctx).await?;
     let mut not_searched = 0;
+    let mut beyond_reach = false;
     // One more than the page, to know whether another page follows.
-    let (mut page, more): (Vec<String>, bool) = match str_arg(&args, "mailbox_id") {
+    let (page, next): (Vec<String>, Option<u64>) = match str_arg(&args, "mailbox_id") {
         Some(mailbox) => {
             if !all.iter().any(|m| m["id"] == mailbox) {
                 return Err(unknown_mailbox());
             }
             let answers = jmap(ctx, vec![query(mailbox, position, limit as u64 + 1, "q")]).await?;
-            let ids = ids_of(answers.get("q", "Email/query")?);
+            let mut ids = ids_of(answers.get("q", "Email/query")?);
             let more = ids.len() > limit;
-            (ids, more)
+            ids.truncate(limit);
+            (ids, more.then(|| position + limit as u64))
         }
         None => {
             // JMAP queries one mailbox at a time, so "everywhere" is the
             // newest of each mailbox, merged. That needs the first
             // `position + limit` of every mailbox, which bounds how deep
-            // this mode can page.
-            let wanted = position.saturating_add(limit as u64 + 1);
-            if wanted > rp_jmap::MAX_QUERY_LIMIT {
+            // this mode can page: to `MERGE_REACH`. The page that reaches
+            // it is cut there and is the last one, so every position this
+            // tool hands out can be passed back with the same limit.
+            let Some(start) = usize::try_from(position).ok().filter(|p| *p < MERGE_REACH) else {
                 return Err(ToolError::failed(format!(
-                    "A search of all mailboxes reaches only the newest {} matches. \
-                     Pass mailbox_id to page further, or narrow the search with text.",
-                    rp_jmap::MAX_QUERY_LIMIT - 1
+                    "A search of all mailboxes reaches only the newest {MERGE_REACH} matches. \
+                     Pass mailbox_id to page further, or narrow the search with text."
                 )));
-            }
+            };
+            let end = (start + limit).min(MERGE_REACH);
+            let wanted = end as u64 + 1;
             // The mailboxes with a role first, then the user's own in
             // the order they were made: a stable order, so the same ones
             // are searched on every page.
@@ -860,12 +876,16 @@ async fn search_emails(ctx: &ToolCtx<'_>, args: Args) -> ToolResult {
                 }
             }
             let merged = merge_newest(ctx, &lists, wanted as usize).await?;
-            let start = (position as usize).min(merged.len());
-            let more = merged.len() > start + limit;
-            (merged.into_iter().skip(start).collect(), more)
+            let more = merged.len() > end;
+            let page = merged.into_iter().take(end).skip(start).collect();
+            if end == MERGE_REACH {
+                beyond_reach = more;
+                (page, None)
+            } else {
+                (page, more.then_some(end as u64))
+            }
         }
     };
-    page.truncate(limit);
 
     let emails: Vec<Value> = if page.is_empty() {
         Vec::new()
@@ -890,12 +910,12 @@ async fn search_emails(ctx: &ToolCtx<'_>, args: Args) -> ToolResult {
             })
             .collect()
     };
-    let next = more.then(|| position + limit as u64);
     Ok(json!({
         "emails": emails,
         "position": position,
         "next_position": next,
         "mailboxes_not_searched": not_searched,
+        "more_beyond_reach": beyond_reach,
     }))
 }
 
