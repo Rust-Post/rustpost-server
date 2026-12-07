@@ -598,15 +598,33 @@ async fn everything_answers_404_while_mcp_is_off() {
         ("GET", "/api/oauth/grants"),
         ("DELETE", "/api/oauth/grants/abc"),
     ];
+    // Signed in, signed out or with a session that ended: the routes are
+    // not there, rather than asking for a session first.
+    let stale = "__Host-rp_session=nonsense";
     for (method, path) in cookie_paths {
-        let reply = env
-            .api(method, path, json!({"request": {}}), Some(&cookie))
-            .await;
-        assert_eq!(reply.status, StatusCode::NOT_FOUND, "{method} {path}");
-        assert_eq!(reply.code(), "not_found");
+        for session in [Some(cookie.as_str()), None, Some(stale)] {
+            let reply = env.api(method, path, json!({"request": {}}), session).await;
+            assert_eq!(
+                reply.status,
+                StatusCode::NOT_FOUND,
+                "{method} {path} {session:?}"
+            );
+            assert_eq!(reply.code(), "not_found", "{method} {path} {session:?}");
+        }
     }
-    let page = env.get("/oauth/authorize?client_id=x", None).await;
-    assert_eq!(page.status, StatusCode::NOT_FOUND);
+    for session in [Some(cookie.as_str()), None] {
+        let page = env.get("/oauth/authorize?client_id=x", session).await;
+        assert_eq!(page.status, StatusCode::NOT_FOUND);
+        assert_eq!(page.code(), "not_found");
+    }
+    // The CSRF check still comes first, as for any path.
+    let request = HttpRequest::post("/api/oauth/authorize/check")
+        .header("host", HOST)
+        .header("cookie", &cookie)
+        .header("content-type", "application/json")
+        .body(Body::from("{}"))
+        .unwrap();
+    assert_eq!(env.call(request).await.code(), "csrf.missing_header");
     let me = env.get("/api/auth/me", Some(&cookie)).await;
     assert_eq!(me.json()["mcp"], false);
 
@@ -618,6 +636,16 @@ async fn everything_answers_404_while_mcp_is_off() {
     assert_eq!(String::from_utf8_lossy(&page.body), INDEX);
     let me = env.get("/api/auth/me", Some(&cookie)).await;
     assert_eq!(me.json()["mcp"], true);
+    // The operator's check of docs/mcp.md 3: a client nobody registered is
+    // an error the consent page shows, not a redirect.
+    let probe = json!({
+        "response_type": "code",
+        "client_id": "rustpost-check",
+        "redirect_uri": "https://example.invalid/cb",
+    });
+    let reply = env.check(&cookie, &probe).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    assert_eq!(reply.code(), "oauth.invalid_client");
 }
 
 #[tokio::test(flavor = "multi_thread")]

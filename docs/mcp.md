@@ -97,8 +97,9 @@ defaults to `http://<hostname>`, with the port when it is not 80.
 
 When MCP is off, `/mcp`, the `/oauth/*` endpoints, the consent page
 `/oauth/authorize`, the two well-known documents and `/api/oauth/*` answer
-404, no token works, and `Me` (section 6.1) says so. Grants are kept: they
-work again if MCP is turned back on.
+404 whether or not the request has a session (the routes do not exist, so
+nothing asks for one first), no token works, and `Me` (section 6.1) says
+so. Grants are kept: they work again if MCP is turned back on.
 
 A grant belongs to the resource it was made for. If `public_url` changes,
 the tokens of the old address stop working and users connect again.
@@ -670,7 +671,11 @@ Requests are limited to 120 a minute per grant (429 with `Retry-After`).
 ## 6. Webmail contract
 
 These join `docs/web-api.md`. They need the session cookie and, for `POST`
-and `DELETE`, the CSRF header.
+and `DELETE`, the CSRF header. The consent page itself,
+`GET /oauth/authorize` (section 2), is not one of them: it loads without a
+session. While MCP is off, `/api/oauth/*` and the page answer 404
+`not_found` with or without a session (section 3); the CSRF check still
+refuses a `POST` or `DELETE` without its header first, as on any path.
 
 ### 6.1 `Me`
 

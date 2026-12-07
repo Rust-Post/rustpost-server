@@ -337,13 +337,23 @@ Script content is uploaded and downloaded as a blob: ids `F<n>` (script),
 
 Assistants reach a mailbox over the Model Context Protocol, signed in with
 OAuth. The whole feature is specified in [docs/mcp.md](mcp.md); section 6
-is the webmail's part. Everything above still holds for these endpoints:
-cookie session, CSRF header on `POST` and `DELETE`, problem documents. With
-`[mcp] enabled = false` they all answer 404 and `Me.mcp` is false.
+is the webmail's part.
+
+`GET /oauth/authorize` is a page, not part of this API: the assistant opens
+it in a browser that may not be signed in, so it needs no session and no
+CSRF header and answers 200 with `index.html`; the page asks the user to
+sign in when it has to. Everything above holds for the `/api/oauth/*`
+endpoints: cookie session, CSRF header on `POST` and `DELETE`, problem
+documents.
+
+With `[mcp] enabled = false` none of them exists: the page and every
+`/api/oauth/*` endpoint answer 404 `not_found`, signed in or not (a `POST`
+or `DELETE` without the CSRF header is refused by the CSRF check first, as
+on any path), and `Me.mcp` is false.
 
 | Request | Meaning |
 |---|---|
-| `GET /oauth/authorize?...` | Not an API: the webmail's own page (`index.html`), which shows the consent screen for the authorization request in its query |
+| `GET /oauth/authorize?...` | Not an API, and no session needed: the webmail's own page (`index.html`), which shows the consent screen for the authorization request in its query |
 | `POST /api/oauth/authorize/check` `{"request": {...}}` | Validates the authorization request of the page's URL. 200 with the client, scopes and resource to show, or 200 `{"redirect": "..."}` for an error the client must hear about |
 | `POST /api/oauth/authorize/decide` `{"request": {...}, "accountId": "...", "approve": true, "scopes": [...]}` | Records the decision for the account the page showed (`Me.accountId`). 200 `{"redirect": "..."}`: where the page navigates next |
 | `GET /api/oauth/grants` | The user's connected apps |
