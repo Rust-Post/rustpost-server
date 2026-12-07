@@ -993,6 +993,7 @@ impl Queue {
                             outcome,
                             backoff,
                             tls_broken,
+                            tls_unmet,
                         } => {
                             tracing::debug!(%host, %ip, reply = %outcome.detail, "host failed");
                             if tls_broken && security == Security::Opportunistic {
@@ -1000,15 +1001,14 @@ impl Queue {
                                 security = Security::Plain;
                                 continue;
                             }
+                            // A failure is DANE's or MTA-STS's only when the
+                            // host could not give the TLS they ask for; a
+                            // timeout or a refused greeting keeps the policy.
                             policy = Some(match security {
-                                Security::Dane | Security::EncryptOnly => {
+                                Security::Dane | Security::EncryptOnly if tls_unmet => {
                                     format!("dane-fail: {}", outcome.detail)
                                 }
-                                // What the policy asked for and the host
-                                // could not do: TLS, a valid certificate.
-                                Security::RequireStartTls
-                                    if enforced && outcome.status.starts_with("4.7.") =>
-                                {
+                                Security::RequireStartTls if enforced && tls_unmet => {
                                     format!("mta-sts-fail: {}", outcome.detail)
                                 }
                                 _ => host_policy.to_owned(),

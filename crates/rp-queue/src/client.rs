@@ -125,7 +125,37 @@ pub enum Delivery {
         backoff: bool,
         /// The TLS handshake failed; a plaintext retry may work.
         tls_broken: bool,
+        /// The TLS the attempt's security requires could not be had: no
+        /// STARTTLS, STARTTLS refused (other than a 421), data sent after
+        /// the STARTTLS reply, a TLS handshake that failed in TLS itself
+        /// (a certificate, an alert), or nothing to check the certificate
+        /// against. What DANE and MTA-STS record as a failure of their own;
+        /// a timeout, a reset or a refused greeting is not one.
+        tls_unmet: bool,
     },
+}
+
+/// Why a TLS handshake failed: TLS itself (a certificate, an alert, the
+/// protocol), or the connection under it (a timeout, a reset).
+struct HandshakeError {
+    why: String,
+    tls: bool,
+}
+
+impl HandshakeError {
+    fn tls(why: String) -> Self {
+        Self { why, tls: true }
+    }
+
+    fn io(why: String) -> Self {
+        Self { why, tls: false }
+    }
+}
+
+impl std::fmt::Display for HandshakeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
 }
 
 fn host_failed(outcome: Outcome) -> Delivery {
@@ -133,6 +163,17 @@ fn host_failed(outcome: Outcome) -> Delivery {
         outcome,
         backoff: false,
         tls_broken: false,
+        tls_unmet: false,
+    }
+}
+
+/// A host that cannot give the TLS the attempt requires.
+fn tls_unmet(outcome: Outcome) -> Delivery {
+    Delivery::HostFailed {
+        outcome,
+        backoff: false,
+        tls_broken: false,
+        tls_unmet: true,
     }
 }
 
@@ -273,20 +314,32 @@ impl Conn {
         self.reply().await
     }
 
-    async fn handshake(&mut self, host: &str, check: tls::Check<'_>) -> Result<TlsInfo, String> {
-        let (connector, verification) = tls::connector(check).map_err(|e| e.to_string())?;
-        let name = ServerName::try_from(host.to_owned()).map_err(|e| e.to_string())?;
+    async fn handshake(
+        &mut self,
+        host: &str,
+        check: tls::Check<'_>,
+    ) -> Result<TlsInfo, HandshakeError> {
+        let (connector, verification) =
+            tls::connector(check).map_err(|e| HandshakeError::tls(e.to_string()))?;
+        let name = ServerName::try_from(host.to_owned())
+            .map_err(|e| HandshakeError::tls(e.to_string()))?;
         let Some(Io::Plain(tcp)) = self.io.take() else {
-            return Err("connection is not plain".into());
+            return Err(HandshakeError::io("connection is not plain".into()));
         };
         let recorded = || verification.lock().ok().and_then(|v| v.clone());
         let tls = timeout(self.timeouts.command, connector.connect(name, tcp))
             .await
-            .map_err(|_| "TLS handshake timed out".to_owned())?
-            // An enforced check that failed says best why.
+            .map_err(|_| HandshakeError::io("TLS handshake timed out".into()))?
             .map_err(|e| match recorded() {
-                Some(Err(why)) => why,
-                _ => e.to_string(),
+                // An enforced check that failed says best why.
+                Some(Err(why)) => HandshakeError::tls(why),
+                // rustls reports its own errors (alerts, protocol, a
+                // certificate it refused) as invalid data; anything else is
+                // the connection itself: a reset, an early close.
+                _ if e.kind() == std::io::ErrorKind::InvalidData => {
+                    HandshakeError::tls(e.to_string())
+                }
+                _ => HandshakeError::io(e.to_string()),
             })?;
         let version = tls
             .get_ref()
@@ -406,7 +459,7 @@ async fn session(conn: &mut Conn, attempt: &Attempt<'_>) -> Delivery {
     let sni = attempt.sni.unwrap_or(host);
     if attempt.security == Security::Dane && attempt.dane.is_none() {
         let text = format!("no TLSA records to check {host} with");
-        return host_failed(Outcome::temporary("4.7.5", &text));
+        return tls_unmet(Outcome::temporary("4.7.5", &text));
     }
 
     if attempt.security == Security::Implicit {
@@ -414,7 +467,12 @@ async fn session(conn: &mut Conn, attempt: &Attempt<'_>) -> Delivery {
             Ok(info) => tls = info,
             Err(e) => {
                 let text = format!("TLS with {host} failed: {e}");
-                return host_failed(Outcome::temporary("4.7.5", &text));
+                let outcome = Outcome::temporary("4.7.5", &text);
+                return if e.tls {
+                    tls_unmet(outcome)
+                } else {
+                    host_failed(outcome)
+                };
             }
         }
     }
@@ -426,6 +484,7 @@ async fn session(conn: &mut Conn, attempt: &Attempt<'_>) -> Delivery {
                 backoff: reply.code / 100 == 4,
                 outcome: reply_outcome(&reply),
                 tls_broken: false,
+                tls_unmet: false,
             };
         }
         Err(broken) => return host_failed(broken.outcome("waiting for the greeting")),
@@ -452,7 +511,7 @@ async fn session(conn: &mut Conn, attempt: &Attempt<'_>) -> Delivery {
                     // Anything the server sent ahead would run inside TLS.
                     if !conn.buf.is_empty() {
                         let text = "data after the STARTTLS reply";
-                        return host_failed(Outcome::temporary("4.7.0", text));
+                        return tls_unmet(Outcome::temporary("4.7.0", text));
                     }
                     match conn.handshake(sni, check()).await {
                         Ok(info) => tls = info,
@@ -462,6 +521,7 @@ async fn session(conn: &mut Conn, attempt: &Attempt<'_>) -> Delivery {
                                 outcome: Outcome::temporary("4.7.5", &text),
                                 backoff: false,
                                 tls_broken: !enforce,
+                                tls_unmet: enforce && e.tls,
                             };
                         }
                     }
@@ -474,19 +534,23 @@ async fn session(conn: &mut Conn, attempt: &Attempt<'_>) -> Delivery {
                         Err(broken) => return host_failed(broken.outcome("greeting over TLS")),
                     };
                 }
+                // Busy or closing (RFC 5321 3.8), not a refusal of TLS.
+                Ok(reply) if enforce && reply.code == 421 => {
+                    return host_failed(reply_outcome(&reply));
+                }
                 // Under DANE another host may do; never a bounce.
                 Ok(reply) if matches!(attempt.security, Security::Dane | Security::EncryptOnly) => {
                     let text = format!("{why} but {host} refused STARTTLS: {}", reply.summary());
-                    return host_failed(Outcome::temporary("4.7.10", &text));
+                    return tls_unmet(Outcome::temporary("4.7.10", &text));
                 }
-                Ok(reply) if enforce => return host_failed(reply_outcome(&reply)),
+                Ok(reply) if enforce => return tls_unmet(reply_outcome(&reply)),
                 // Offered but refused: carry on in plaintext, as if never offered.
                 Ok(_) => {}
                 Err(broken) => return host_failed(broken.outcome("starting TLS")),
             }
         } else if enforce {
             let text = format!("{why} but {host} does not offer STARTTLS");
-            return host_failed(Outcome::temporary("4.7.10", &text));
+            return tls_unmet(Outcome::temporary("4.7.10", &text));
         }
     }
 

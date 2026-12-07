@@ -41,6 +41,10 @@ pub struct Script {
     pub data: Arc<Mutex<VecDeque<String>>>,
     /// `user:password` accepted by AUTH PLAIN; `None` offers no AUTH.
     pub auth: Option<String>,
+    /// Offer STARTTLS, but answer it with this reply and stay in plaintext.
+    pub starttls_reply: Option<String>,
+    /// Answer STARTTLS with 220 and then never start the TLS handshake.
+    pub starttls_stall: bool,
 }
 
 impl Default for Script {
@@ -57,6 +61,8 @@ impl Default for Script {
             rcpt: Arc::new(|_| None),
             data: Arc::default(),
             auth: None,
+            starttls_reply: None,
+            starttls_stall: false,
         }
     }
 }
@@ -149,7 +155,10 @@ async fn session(
         if upper.starts_with("EHLO") {
             let mut lines = vec!["mx.remote.test".to_owned()];
             lines.extend(script.extensions.iter().cloned());
-            if script.starttls.is_some() && !stream.is_tls() {
+            let offers = script.starttls.is_some()
+                || script.starttls_reply.is_some()
+                || script.starttls_stall;
+            if offers && !stream.is_tls() {
                 lines.push("STARTTLS".into());
             }
             if script.auth.is_some() {
@@ -163,6 +172,15 @@ async fn session(
                 .collect();
             reply(&mut stream, &text.join("\r\n")).await?;
         } else if upper == "STARTTLS" {
+            if let Some(text) = &script.starttls_reply {
+                reply(&mut stream, text).await?;
+                continue;
+            }
+            if script.starttls_stall {
+                reply(&mut stream, "220 go ahead").await?;
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                return Ok(());
+            }
             let Some(acceptor) = script.starttls.clone() else {
                 reply(&mut stream, "502 no").await?;
                 continue;

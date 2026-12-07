@@ -194,12 +194,17 @@ they bounce like any other undeliverable mail.
 ## 4. Tracing
 
 The `attempt` event of the tracking center carries `tlsPolicy`, the
-policy of the host the transaction ran with or, if none did, of the last
-host tried: `opportunistic`, `dane`, `dane-encrypt-only`, `required`
+policy of the host the transaction ran with or, if none did, the last one
+recorded: `opportunistic`, `dane`, `dane-encrypt-only`, `required`
 and the other MTA-STS values ([mta-sts.md](mta-sts.md) 5), `smarthost`,
 or `dane-fail: <why>` (bogus MX or
-addresses, a failed TLSA lookup, no STARTTLS, a certificate that matches
-nothing). It is null for local delivery and when no host was tried. The
+addresses, a failed TLSA lookup, no STARTTLS or STARTTLS refused other
+than with `421`, data after the STARTTLS reply, a TLS handshake that
+fails in TLS itself, such as a certificate that matches nothing). A host
+under DANE that fails for another reason (a timeout, the TLS handshake's
+included, a dropped connection, a `421` greeting or a `421` to STARTTLS)
+keeps `dane` or `dane-encrypt-only`. It is null for local delivery and when
+nothing was recorded. The
 note on the reply of a DANE delivery says `(DANE)` or `(DANE, encryption
 only)`, and `tls.verified` is true when TLSA records authenticated the
 certificate. The log line `delivery attempt` has the same `tls_policy`.
