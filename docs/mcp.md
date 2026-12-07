@@ -640,11 +640,13 @@ no submission is recorded for it, all checked under the account's lock
 (`Mail::destroy_unsent_email`). The error then says only that the email was
 not sent, and why. When the draft changed, it is kept, and the error says so
 and gives its id; when it cannot be removed (the store failed), the error
-says it stays in Drafts and gives its id. One window remains: a submission
-is recorded after the outbound queue takes its message, so another client's
-send of this very draft that falls between the two is not seen, and its
-message leaves without a Sent copy. That needs the other client to send a
-draft within the moments it exists, during one tool call.
+says it stays in Drafts and gives its id. One window remains: another
+client's `EmailSubmission/set` reads the draft, hands it to the outbound
+queue, and only then records its submission. A removal anywhere between that
+read and that record does not see the send: the other client's message
+leaves, and its move to Sent finds no email, so there is no Sent copy. That
+needs the other client to send this draft within the moments it exists,
+during one tool call.
 
 A send is refused only when `EmailSubmission/set` answers with a SetError
 for it, which it gives before it hands anything to the outbound queue. When
