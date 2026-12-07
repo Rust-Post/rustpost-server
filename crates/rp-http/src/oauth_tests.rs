@@ -582,6 +582,34 @@ const COOKIE_ROUTES_WRONG_METHODS: [(&str, &str); 6] = [
     ("OPTIONS", "/api/oauth/grants"),
 ];
 
+/// Paths below `/oauth/` and `/mcp/` that no route takes. The webmail
+/// renders the first three as the consent page (it ignores trailing
+/// slashes), so they must not reach it; the others are mistyped endpoints.
+const SERVER_ONLY_STRAYS: [&str; 7] = [
+    "/oauth/authorize/",
+    "/oauth/authorize/?client_id=x&state=y",
+    "/oauth/authorize//",
+    "/oauth/authorize/x",
+    "/oauth/token/",
+    "/oauth/",
+    "/mcp/",
+];
+
+/// Every stray path is 404, whatever the session; a webmail path is still
+/// the webmail.
+async fn strays_are_404(env: &Env, cookie: &str) {
+    for path in SERVER_ONLY_STRAYS {
+        for session in [Some(cookie), None] {
+            let reply = env.get(path, session).await;
+            assert_eq!(reply.status, StatusCode::NOT_FOUND, "{path} {session:?}");
+            assert_eq!(reply.code(), "not_found", "{path} {session:?}");
+        }
+    }
+    let page = env.get("/settings/connected-apps", Some(cookie)).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert_eq!(String::from_utf8_lossy(&page.body), INDEX);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn everything_answers_404_while_mcp_is_off() {
     let env = env_with(|config| config.mcp = None).await;
@@ -638,14 +666,29 @@ async fn everything_answers_404_while_mcp_is_off() {
             assert_eq!(reply.code(), "not_found", "{method} {path}");
         }
     }
-    // The CSRF check still comes first, as for any path.
-    let request = HttpRequest::post("/api/oauth/authorize/check")
-        .header("host", HOST)
-        .header("cookie", &cookie)
-        .header("content-type", "application/json")
-        .body(Body::from("{}"))
-        .unwrap();
-    assert_eq!(env.call(request).await.code(), "csrf.missing_header");
+    strays_are_404(&env, &cookie).await;
+    // The CSRF check still comes first, as for any path: no header, or the
+    // header with a foreign `Origin`, is 403 before the route is looked at.
+    for (csrf, origin, code) in [
+        (None, None, "csrf.missing_header"),
+        (Some("1"), Some("https://evil.example"), "csrf.bad_origin"),
+    ] {
+        for path in ["/api/oauth/authorize/check", "/oauth/authorize"] {
+            let mut request = HttpRequest::post(path)
+                .header("host", HOST)
+                .header("cookie", &cookie)
+                .header("content-type", "application/json");
+            if let Some(csrf) = csrf {
+                request = request.header("x-rustpost-request", csrf);
+            }
+            if let Some(origin) = origin {
+                request = request.header("origin", origin);
+            }
+            let reply = env.call(request.body(Body::from("{}")).unwrap()).await;
+            assert_eq!(reply.status, StatusCode::FORBIDDEN, "{path} {code}");
+            assert_eq!(reply.code(), code, "{path}");
+        }
+    }
     let me = env.get("/api/auth/me", Some(&cookie)).await;
     assert_eq!(me.json()["mcp"], false);
 
@@ -657,6 +700,8 @@ async fn everything_answers_404_while_mcp_is_off() {
     assert_eq!(String::from_utf8_lossy(&page.body), INDEX);
     let me = env.get("/api/auth/me", Some(&cookie)).await;
     assert_eq!(me.json()["mcp"], true);
+    // Only at exactly that path.
+    strays_are_404(&env, &cookie).await;
     // Those methods are then what they are on any route.
     for (method, path) in COOKIE_ROUTES_WRONG_METHODS {
         let reply = env.api(method, path, json!({}), Some(&cookie)).await;

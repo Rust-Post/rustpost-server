@@ -348,9 +348,15 @@ documents.
 
 With `[mcp] enabled = false` none of them exists: the page and every
 `/api/oauth/*` endpoint answer 404 `not_found` to any method, signed in or
-not, where they would otherwise answer 401 or 405 (a request other than
-`GET`, `HEAD` or `OPTIONS` without the CSRF header is refused by the CSRF
-check first, as on any path), and `Me.mcp` is false.
+not, where they would otherwise answer 401 or 405, and `Me.mcp` is false.
+The CSRF check of the common rules still runs first, as on any path: a
+request other than `GET`, `HEAD` or `OPTIONS` gets 403
+`csrf.missing_header` without the header and 403 `csrf.bad_origin` with a
+foreign `Origin`, before the 404.
+
+The page is exactly `/oauth/authorize`. Any other path below `/oauth/` or
+`/mcp/` (`/oauth/authorize/` with a trailing slash, say) is 404 whether
+MCP is on or off, never the webmail's `index.html`.
 
 | Request | Meaning |
 |---|---|

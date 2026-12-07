@@ -97,10 +97,20 @@ defaults to `http://<hostname>`, with the port when it is not 80.
 
 When MCP is off, `/mcp`, the `/oauth/*` endpoints, the consent page
 `/oauth/authorize`, the two well-known documents and `/api/oauth/*` answer
-404 to any method, whether or not the request has a session (the routes do
-not exist, so nothing asks for a session or checks the method first), no
-token works, and `Me` (section 6.1) says so. Grants are kept: they work
-again if MCP is turned back on.
+404 `not_found` to any method, whether or not the request has a session: no
+route asks for a session or checks the method first. One check does come
+first, because it guards every cookie path and runs before any route is
+looked at: on the consent page and `/api/oauth/*`, a request other than
+`GET`, `HEAD` or `OPTIONS` gets 403 `csrf.missing_header` without the CSRF
+header, and 403 `csrf.bad_origin` with it but with an `Origin` other than
+the server's (docs/web-api.md, common rules). No token works, and `Me`
+(section 6.1) says so. Grants are kept: they work again if MCP is turned
+back on.
+
+`/oauth/` and `/mcp/` belong to the server whether MCP is on or off: a
+path below them that is not one of the endpoints, such as
+`/oauth/authorize/` with a trailing slash or `/oauth/token/`, is 404 and
+never the webmail's page.
 
 MCP needs a webmail build that has the consent page and the Connected apps
 settings (section 6): the first rustpost-web release that includes them.
@@ -699,10 +709,12 @@ Requests are limited to 120 a minute per grant (429 with `Retry-After`).
 These join `docs/web-api.md`. They need the session cookie and, for `POST`
 and `DELETE`, the CSRF header. The consent page itself,
 `GET /oauth/authorize` (section 2), is not one of them: it loads without a
-session. While MCP is off, `/api/oauth/*` and the page answer 404
-`not_found` to any method, with or without a session (section 3); the CSRF
-check still refuses a request other than `GET`, `HEAD` or `OPTIONS`
-without its header first, as on any path.
+session, and only at exactly that path (section 3). While MCP is off,
+`/api/oauth/*` and the page answer 404 `not_found` to any method, with or
+without a session (section 3); the CSRF check still comes first for a
+request other than `GET`, `HEAD` or `OPTIONS`, as on any cookie path: 403
+`csrf.missing_header` without its header, 403 `csrf.bad_origin` with a
+foreign `Origin`.
 
 ### 6.1 `Me`
 

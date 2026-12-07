@@ -813,9 +813,10 @@ async fn mcp_on(
 }
 
 /// `/oauth/authorize` is the webmail's consent page: `index.html`, like any
-/// other webmail path, but only while MCP is on.
+/// other webmail path, but only while MCP is on, and only at exactly this
+/// path (the fallback answers 404 below `/oauth/`).
 async fn authorize_page(State(app): State<App>, method: Method, uri: axum::http::Uri) -> Response {
-    crate::routes::fallback(State(app), method, uri).await
+    crate::routes::webmail(&app, &method, &uri).await
 }
 
 fn enabled(app: &App) -> Result<&McpState, Problem> {
