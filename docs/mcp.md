@@ -596,8 +596,8 @@ for both.
 | Tool | Scope | What it does |
 |---|---|---|
 | `list_mailboxes` | `mail:read` | Mailboxes with role and counts |
-| `search_emails` | `mail:read` | Summaries (id, from, to, subject, date, preview, flags) in one mailbox or in all but junk and trash, filtered by text (subject and people, as `Email/query` does; not bodies), newest first, paged by position, at most 50 a page. Without a mailbox it looks into at most 100 mailboxes and says how many it left out (`mailboxes_not_searched`) |
-| `get_email` | `mail:read` | Headers, the text body (HTML converted to text when there is no text part), and the list of attachments. Bodies are cut at 32 KiB and say so |
+| `search_emails` | `mail:read` | Summaries (id, from, to, subject, date, preview, flags) in one mailbox or in all but junk and trash, filtered by text (subject and people, as `Email/query` does; not bodies), newest first, paged by position, at most 50 a page. Without a mailbox it looks into at most 100 mailboxes and says how many it left out (`mailboxes_not_searched`), and pages through the newest 255 matches only: the page that reaches the 255th is cut there and is the last, so every `next_position` it hands out works with the same limit, and `more_beyond_reach` says whether matches lie past it (one mailbox, or `text`, reaches them) |
+| `get_email` | `mail:read` | Headers, the text body, and the list of attachments. The body is JMAP's `textBody` in order: the plain version of an alternative, and HTML converted to text where a part has no plain version (an HTML-only message, or an HTML part of its own in a `multipart/mixed`); `body_converted_from_html` says whether any of it was HTML. Bodies are cut at 32 KiB and say so. One `Email/get` reads it, with each text part cut at 256 KiB. Its cost: JMAP decodes each `textBody` part whole before it cuts it, so a call decodes the message's text parts once, parts past the cut included. The input is at most the stored message (the intake limit, 25 MiB by default); a part's decoded text, held one part at a time, can be up to three times its bytes (a single-byte charset, or invalid bytes replaced by U+FFFD). The response held during the call is up to 256 KiB of every `textBody` part, and never more than the decoded text |
 | `update_emails` | `mail:write` | Set or clear seen and flagged, and move to a mailbox, for up to 50 messages |
 | `create_draft` | `mail:write` | Save a draft in Drafts: recipients, subject, text body, optional reply-to message |
 | `send_email` | `mail:send` | Submit a message: the same path the webmail uses (`Email/set` create in Drafts, `EmailSubmission/set`, move to Sent), with its limits, DKIM signing and Sent copy |
@@ -621,6 +621,18 @@ Tools never delete mail. Moving to Trash is the strongest thing an assistant
 can do to a message. (One removal is not the assistant's: when a send is
 refused after its message was stored, `send_email` removes that message
 again, so a refused send leaves nothing in Drafts.)
+
+A send is refused only when `EmailSubmission/set` answers with a SetError
+for it, which it gives before it hands anything to the outbound queue. When
+the method fails as a whole instead, the queue may already hold the message
+(it is queued before the submission is recorded) and deliver it, so
+`send_email` keeps the draft and answers with an error that says the email
+may have been sent and must not be sent again: a retry would send a second
+copy. Sent and Drafts cannot settle it: the draft becomes the Sent copy only
+when the submission succeeds, so on this path it stays in Drafts and Sent
+stays without it even when the message is delivered. The error says so, and
+points the user at a recipient or the administrator (whose tracking center,
+docs/admin-api.md, shows what happened to the message).
 
 A reply sent with `send_email` marks the answered message `$answered` only
 when the token also has `mail:write`; without it the reply is sent and

@@ -44,6 +44,8 @@ fn with_attachment(file_name: &str) -> Vec<u8> {
 
 struct Env {
     _dir: tempfile::TempDir,
+    /// The store under `mail`, for a test that makes it fail.
+    store: Arc<rp_store_postgres::PostgresStore>,
     mail: Mail,
     ana: Account,
     eva: Account,
@@ -94,9 +96,9 @@ fn modern_headers<'a>(method: &'a str, name: Option<&'a str>) -> Headers<'a> {
 impl Env {
     async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let store = rp_store_postgres::testing::store().await;
+        let store = Arc::new(rp_store_postgres::testing::store().await);
         let blobs = FsBlobStore::new(dir.path().join("blobs"));
-        let mail = Mail::new(Arc::new(store), Arc::new(blobs));
+        let mail = Mail::new(store.clone(), Arc::new(blobs));
         let org = mail.create_org("o").await.unwrap();
         mail.add_domain(org, "example.org").await.unwrap();
         let ana = mail
@@ -119,6 +121,7 @@ impl Env {
             .unwrap();
         Self {
             _dir: dir,
+            store,
             mail,
             ana,
             eva,
@@ -1282,7 +1285,7 @@ async fn search_merges_all_mailboxes_but_junk_and_trash() {
 
     // The merge reaches only so deep; one mailbox has no such limit.
     let message = env
-        .tool_error("search_emails", json!({ "position": 250, "limit": 10 }))
+        .tool_error("search_emails", json!({ "position": 255, "limit": 10 }))
         .await;
     assert!(message.starts_with("A search of all mailboxes reaches only the newest 255 matches."));
     let deep = env
@@ -1394,6 +1397,83 @@ async fn get_email_returns_headers_text_and_attachments() {
         .await;
     assert_eq!(answer.result()["isError"], true);
     assert!(!answer.body.to_string().contains("Line one"));
+}
+
+/// The body is `textBody` as RFC 8621 builds it: an alternative gives its
+/// plain version alone, and HTML is converted only where a part has no
+/// plain version, so a plain part never hides HTML content beside it.
+#[tokio::test(flavor = "multi_thread")]
+async fn get_email_reads_html_only_where_there_is_no_plain_version() {
+    let env = Env::new().await;
+    let message = |subject: &str, kind: &str, parts: &[(&str, &str)]| {
+        let parts: String = parts
+            .iter()
+            .map(|(media, body)| {
+                format!("--b\r\nContent-Type: {media}; charset=utf-8\r\n\r\n{body}\r\n")
+            })
+            .collect();
+        format!(
+            "From: a@example.com\r\nTo: ana@example.org\r\nSubject: {subject}\r\n\
+             MIME-Version: 1.0\r\nContent-Type: multipart/{kind}; boundary=\"b\"\r\n\r\n\
+             {parts}--b--\r\n"
+        )
+    };
+    let plain_part = ("text/plain", "plain-version");
+    let html_part = ("text/html", "<p>html-<b>version</b></p>");
+    let cases = [
+        ("Alternative", "alternative", vec![plain_part, html_part]),
+        ("HtmlAlone", "alternative", vec![html_part]),
+        ("PlainThenHtml", "mixed", vec![plain_part, html_part]),
+        (
+            "HtmlThenFooter",
+            "mixed",
+            vec![html_part, ("text/plain", "list-footer")],
+        ),
+    ];
+    for (date, (subject, kind, parts)) in cases.iter().enumerate() {
+        env.deliver(
+            message(subject, kind, parts).as_bytes(),
+            1_000 + date as i64,
+        )
+        .await;
+    }
+    let read = |subject: &'static str| {
+        let env = &env;
+        async move {
+            let email = env
+                .tool("get_email", json!({ "id": found_id(env, subject).await }))
+                .await;
+            let words: Vec<String> = email["body_text"]
+                .as_str()
+                .unwrap()
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect();
+            (words, email["body_converted_from_html"].clone())
+        }
+    };
+    assert_eq!(
+        read("Alternative").await,
+        (vec!["plain-version".into()], json!(false))
+    );
+    assert_eq!(
+        read("HtmlAlone").await,
+        (vec!["html-version".into()], json!(true))
+    );
+    assert_eq!(
+        read("PlainThenHtml").await,
+        (
+            vec!["plain-version".into(), "html-version".into()],
+            json!(true)
+        )
+    );
+    assert_eq!(
+        read("HtmlThenFooter").await,
+        (
+            vec!["html-version".into(), "list-footer".into()],
+            json!(true)
+        )
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1905,6 +1985,48 @@ async fn send_email_refusals_leave_nothing_behind() {
     assert_eq!(submissions["list"], json!([]));
 }
 
+/// The submission fails after the outbound queue took the message: the
+/// record of it cannot be written. The mail goes out all the same, so the
+/// draft must stay, and the model must hear that the email may have been
+/// sent rather than a failure it would retry.
+#[tokio::test(flavor = "multi_thread")]
+async fn send_email_keeps_the_draft_when_the_outcome_is_unknown() {
+    let env = Env::new().await;
+    env.store
+        .execute_sql(
+            "CREATE FUNCTION refuse_submission() RETURNS trigger LANGUAGE plpgsql \
+             AS $$ BEGIN RAISE EXCEPTION 'injected failure'; END $$; \
+             CREATE TRIGGER refuse_submission BEFORE INSERT ON email_submission \
+             FOR EACH ROW EXECUTE FUNCTION refuse_submission();",
+        )
+        .await;
+    let message = env
+        .tool_error(
+            "send_email",
+            json!({ "to": ["eva@example.org"], "subject": "Maybe", "body": "x" }),
+        )
+        .await;
+    assert!(
+        message.starts_with("The email may have been sent"),
+        "{message}"
+    );
+    assert!(message.contains("Do not send it again"), "{message}");
+    // The mailboxes look as they do for a send that never left, so the
+    // message must not send the user to them to find out.
+    assert!(
+        message.contains("is not in Sent whether or not it went out"),
+        "{message}"
+    );
+    assert!(!message.contains("check Sent"), "{message}");
+    // The draft is still there, and the queue delivers the message.
+    let drafts = env.ids_in("drafts").await;
+    assert_eq!(drafts.len(), 1);
+    let draft = env.tool("get_email", json!({ "id": drafts[0] })).await;
+    assert_eq!(draft["subject"], "Maybe");
+    assert_eq!(env.ids_in("sent").await, Vec::<String>::new());
+    assert_eq!(env.delivered_to(&env.eva).await.len(), 1);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_sent_reply_marks_the_original_only_with_the_write_scope() {
     let env = Env::new().await;
@@ -2121,6 +2243,94 @@ async fn search_of_all_mailboxes_is_bounded_and_still_in_order() {
         .await;
     assert_eq!(found["emails"][0]["subject"], "Beyond");
     assert_eq!(found["mailboxes_not_searched"], 0);
+}
+
+/// Every `next_position` a search of all mailboxes hands out works with
+/// the same limit, up to the last match it can reach. Past that, it says
+/// there is more instead of handing out a position it would refuse.
+#[tokio::test(flavor = "multi_thread")]
+async fn search_of_all_mailboxes_pages_to_the_end_of_its_reach() {
+    let env = &Env::new().await;
+    let deliver = |i: usize| {
+        let folder = if i.is_multiple_of(3) { "Sent" } else { "INBOX" };
+        let raw = plain("eva@example.org", &format!("Seq-{i:03}"), "text");
+        async move { env.deliver_to(folder, &raw, 10_000 + i as i64).await }
+    };
+    let page_through = |limit: u64| async move {
+        let mut subjects = Vec::new();
+        let mut position = json!(0);
+        let mut last = Value::Null;
+        while !position.is_null() {
+            let page = env
+                .tool(
+                    "search_emails",
+                    json!({ "limit": limit, "position": position }),
+                )
+                .await;
+            subjects.extend(
+                page["emails"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|e| e["subject"].as_str().unwrap().to_owned()),
+            );
+            position = page["next_position"].clone();
+            last = page;
+        }
+        (subjects, last)
+    };
+    let newest = |count: usize, of: usize| -> Vec<String> {
+        (0..of)
+            .rev()
+            .take(count)
+            .map(|i| format!("Seq-{i:03}"))
+            .collect()
+    };
+
+    // 251 matches: the page at 250 holds the last one.
+    for i in 0..251 {
+        deliver(i).await;
+    }
+    let (subjects, last) = page_through(50).await;
+    assert_eq!(subjects, newest(251, 251));
+    assert_eq!(last["position"], 250);
+    assert_eq!(last["more_beyond_reach"], false);
+
+    // More than the merge reaches: the last page stops at the reach and
+    // says that there is more, with no position past it.
+    for i in 251..mail::MERGE_REACH + 2 {
+        deliver(i).await;
+    }
+    let total = mail::MERGE_REACH + 2;
+    for limit in [50, 7] {
+        let (subjects, last) = page_through(limit).await;
+        assert_eq!(subjects, newest(mail::MERGE_REACH, total), "limit {limit}");
+        assert_eq!(last["more_beyond_reach"], true, "limit {limit}");
+    }
+    let at_the_edge = env
+        .tool(
+            "search_emails",
+            json!({ "limit": 1, "position": mail::MERGE_REACH - 1 }),
+        )
+        .await;
+    assert_eq!(at_the_edge["emails"].as_array().unwrap().len(), 1);
+    assert_eq!(at_the_edge["next_position"], Value::Null);
+    assert_eq!(at_the_edge["more_beyond_reach"], true);
+    let before_the_edge = env
+        .tool(
+            "search_emails",
+            json!({ "limit": 1, "position": mail::MERGE_REACH - 2 }),
+        )
+        .await;
+    assert_eq!(before_the_edge["next_position"], mail::MERGE_REACH - 1);
+    assert_eq!(before_the_edge["more_beyond_reach"], false);
+    let one_mailbox = env
+        .tool(
+            "search_emails",
+            json!({ "mailbox_id": env.mailbox("inbox").await, "limit": 1 }),
+        )
+        .await;
+    assert_eq!(one_mailbox["more_beyond_reach"], false);
 }
 
 #[tokio::test(flavor = "multi_thread")]

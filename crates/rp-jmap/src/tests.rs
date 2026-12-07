@@ -85,6 +85,9 @@ struct Env {
     _dir: tempfile::TempDir,
     /// The store under `mail`, to set up what only an older server made.
     store: Arc<dyn rp_store::Store>,
+    /// The same store, to stop another session's change at the account's
+    /// lock.
+    pg: Arc<rp_store_postgres::PostgresStore>,
     mail: Mail,
     ana: Account,
     eva: Account,
@@ -93,7 +96,8 @@ struct Env {
 impl Env {
     async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let store: Arc<dyn rp_store::Store> = Arc::new(rp_store_postgres::testing::store().await);
+        let pg = Arc::new(rp_store_postgres::testing::store().await);
+        let store: Arc<dyn rp_store::Store> = pg.clone();
         let blobs = FsBlobStore::new(dir.path().join("blobs"));
         let mail = Mail::new(store.clone(), Arc::new(blobs));
         let org = mail.create_org("o").await.unwrap();
@@ -119,6 +123,7 @@ impl Env {
         Self {
             _dir: dir,
             store,
+            pg,
             mail,
             ana,
             eva,
@@ -712,6 +717,11 @@ async fn keyword_patch_marks_seen_and_moves_states() {
                 "update": {
                     id.clone(): { "mailboxIds": {} },
                     "E999999": { "keywords/$seen": true },
+                    // Patches refused for what they say, to emails that do
+                    // not exist: notFound comes first.
+                    "E999998": { "keywords/$seen": 5 },
+                    "E999997": { "mailboxIds": {} },
+                    "E999996": { "keywords/a b": true },
                 },
             }),
         )
@@ -726,7 +736,9 @@ async fn keyword_patch_marks_seen_and_moves_states() {
     );
     assert_eq!(r[1]["notUpdated"][&id]["type"], "invalidProperties");
     assert_eq!(r[1]["notUpdated"][&id]["properties"], json!(["mailboxIds"]));
-    assert_eq!(r[1]["notUpdated"]["E999999"]["type"], "notFound");
+    for missing in ["E999999", "E999998", "E999997", "E999996"] {
+        assert_eq!(r[1]["notUpdated"][missing]["type"], "notFound", "{missing}");
+    }
     assert_eq!(r[1]["updated"], Value::Null);
     assert_eq!(r[1]["destroyed"], json!([id]));
 
@@ -930,6 +942,68 @@ async fn any_keyword_can_be_set() {
         keywords(&env, id.clone()).await,
         json!({ "$flagged": true, "$notjunk": true })
     );
+}
+
+/// Two sessions change different keywords, and different mailboxes, of
+/// one email at the same time: this patch, and a change that another
+/// session makes after the patch began and before it writes. Each changes
+/// only what it names, so both survive: a patch applies to the email as
+/// it is when the store writes it, not as it was when the request began.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_patch_keeps_what_another_session_changed_meanwhile() {
+    let env = Env::new().await;
+    env.deliver(SIMPLE, 1_000).await;
+    let id = env.inbox_ids().await.remove(0);
+    let email = ids::parse_email(&id).unwrap();
+    let boxes = env.mailbox_ids().await;
+    let (inbox, archive, trash) = (&boxes["inbox"], &boxes["archive"], &boxes["trash"]);
+    env.email_set(json!({ "update": { id.clone(): { "keywords/work": true } } }))
+        .await;
+
+    let held = env.pg.hold_account(env.ana.id).await;
+    let patch = env.email_set(json!({ "update": { id.clone(): {
+        "keywords/$seen": true,
+        format!("mailboxIds/{archive}"): true,
+    } } }));
+    let meanwhile = async move {
+        let mut held = held;
+        held.wait_for_waiter().await;
+        let change = rp_mail::EmailChange {
+            add_keywords: rp_mail::KeywordSet {
+                sys_flags: rp_core::flags::FLAGGED,
+                keywords: Vec::new(),
+            },
+            remove_keywords: rp_mail::KeywordSet {
+                sys_flags: 0,
+                keywords: vec!["work".into()],
+            },
+            add_mailboxes: vec![ids::parse_mailbox(trash).unwrap()],
+            ..rp_mail::EmailChange::default()
+        };
+        held.update_email(email, change).await;
+    };
+    let (r, ()) = tokio::join!(patch, meanwhile);
+    assert!(r["updated"].is_object(), "{r}");
+    let email = env
+        .get_one(&id, json!({ "properties": ["keywords", "mailboxIds"] }))
+        .await;
+    assert_eq!(
+        email["keywords"],
+        json!({ "$seen": true, "$flagged": true })
+    );
+    assert_eq!(
+        email["mailboxIds"],
+        json!({ inbox.clone(): true, archive.clone(): true, trash.clone(): true })
+    );
+    // The last mailbox cannot be patched away, even when the patch alone
+    // does not show that it is the last one.
+    env.email_set(json!({ "update": { id.clone(): { "mailboxIds": { inbox.clone(): true } } } }))
+        .await;
+    let r = env
+        .email_set(json!({ "update": { id.clone(): { format!("mailboxIds/{inbox}"): null } } }))
+        .await;
+    assert_eq!(r["notUpdated"][&id]["type"], "invalidProperties", "{r}");
+    assert_eq!(r["notUpdated"][&id]["properties"], json!(["mailboxIds"]));
 }
 
 #[tokio::test(flavor = "multi_thread")]

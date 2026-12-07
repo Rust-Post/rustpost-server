@@ -288,11 +288,23 @@ pub struct KeywordSet {
 
 /// A change to one email as a whole, as JMAP `Email/set` makes it. `None`
 /// leaves that part alone.
+///
+/// The `add_*` and `remove_*` parts are applied, after any replacement, to
+/// the email as it is when the store holds the account's lock, not as the
+/// caller last read it. A patch of one keyword or one mailbox must use
+/// them: a whole set built from an earlier read would undo whatever
+/// another session changed in between. Something in both an `add_*` and
+/// its `remove_*` is removed.
 #[derive(Clone, Debug, Default)]
 pub struct EmailChange {
+    /// The complete new set of keywords.
     pub keywords: Option<KeywordSet>,
+    pub add_keywords: KeywordSet,
+    pub remove_keywords: KeywordSet,
     /// The complete new set of mailboxes.
     pub mailboxes: Option<Vec<MailboxId>>,
+    pub add_mailboxes: Vec<MailboxId>,
+    pub remove_mailboxes: Vec<MailboxId>,
 }
 
 #[derive(Clone, Debug)]
