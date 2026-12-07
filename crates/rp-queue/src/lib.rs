@@ -195,7 +195,10 @@ struct Remote {
     /// `opportunistic`, `dane`, `dane-encrypt-only`, `required` (an
     /// enforced MTA-STS policy), `mta-sts-testing`, `smarthost`, or
     /// `dane-fail: <why>` and `mta-sts-fail: <why>` when DANE or MTA-STS
-    /// ruled the last host out. `None` when no host was tried.
+    /// ruled a host out: the policy of the host the transaction ran with
+    /// or, when none did, the last one decided. A host passed over before
+    /// that (no usable address, a failed lookup, asked to slow down) leaves
+    /// it as it was. `None` when no host got that far.
     policy: Option<String>,
 }
 
