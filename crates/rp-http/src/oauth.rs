@@ -75,7 +75,7 @@ pub(crate) struct McpState {
 }
 
 impl McpState {
-    pub(crate) fn new(mcp: &Mcp, allow_http: bool) -> anyhow::Result<Self> {
+    pub(crate) fn new(mcp: &Mcp, allow_http: bool, session_idle: Duration) -> anyhow::Result<Self> {
         let issuer = parse_public_url(&mcp.public_url, allow_http)
             .map_err(|why| anyhow::anyhow!("[mcp] public_url {:?}: {why}", mcp.public_url))?;
         let documents = match &mcp.documents {
@@ -85,7 +85,7 @@ impl McpState {
         let hour = Duration::from_secs(3600);
         let minute = Duration::from_secs(60);
         Ok(Self {
-            server: auth_server(&issuer, mcp),
+            server: auth_server(&issuer, mcp, session_idle),
             documents,
             fetches: MemoryRateLimiter::new(mcp.document_fetches_per_minute, minute),
             failed_fetches: Mutex::new(HashMap::new()),
@@ -132,10 +132,12 @@ impl McpState {
 }
 
 /// The authorization server `[mcp]` describes, with the scope catalogue of
-/// `rp-mcp`.
-pub(crate) fn auth_server(issuer: &str, mcp: &Mcp) -> AuthServer {
+/// `rp-mcp`. `session_idle` is the web sessions' idle timeout, which an
+/// approving session must still be within when its grant is made.
+pub(crate) fn auth_server(issuer: &str, mcp: &Mcp, session_idle: Duration) -> AuthServer {
     let scopes: Vec<&str> = rp_mcp::SCOPES.iter().map(|scope| scope.name).collect();
-    let server = AuthServer::new(issuer, &scopes, rp_mcp::DEFAULT_SCOPE);
+    let server =
+        AuthServer::new(issuer, &scopes, rp_mcp::DEFAULT_SCOPE).with_session_idle(session_idle);
     match &mcp.clock {
         Some(clock) => server.with_clock(clock.clone()),
         None => server,
