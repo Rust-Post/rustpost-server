@@ -1812,7 +1812,11 @@ impl Model {
     }
 }
 
-async fn run_model(seed: u64, steps: usize) {
+/// Runs `steps` random operations from `seed`, checking the invariants
+/// after each. `covers` also requires the run to have exercised rotation:
+/// only for the fixed seeds, which are known to, since a random seed may
+/// draw too few refreshes and say nothing about the implementation.
+async fn run_model(seed: u64, steps: usize, covers: bool) {
     let _seed = SeedOnFailure(seed);
     let mut model = Model::new(seed).await;
     for step in 0..steps {
@@ -1839,28 +1843,31 @@ async fn run_model(seed: u64, steps: usize) {
         "seed {seed}: {} grants, {issued} token pairs, {rotated} grants rotated",
         model.grants.len()
     );
-    assert!(
-        issued >= 10 && rotated >= 1,
-        "seed {seed} issued too few tokens to have tested much"
-    );
+    if covers {
+        assert!(
+            issued >= 10 && rotated >= 1,
+            "seed {seed} issued too few tokens to have tested much"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn invariants_hold_under_random_operations() {
     // Fixed seeds for the cases every run must cover, then a fresh one;
-    // RUSTPOST_OAUTH_SEED reruns a failure.
+    // RUSTPOST_OAUTH_SEED reruns a failure. Only the fixed seeds promise
+    // coverage: a fresh one is checked for the invariants alone.
     if let Some(seed) = std::env::var("RUSTPOST_OAUTH_SEED")
         .ok()
         .and_then(|s| s.parse().ok())
     {
-        run_model(seed, 300).await;
+        run_model(seed, 300, false).await;
         return;
     }
     for seed in [0x9e37_79b9_7f4a_7c15, 20_261_205] {
-        run_model(seed, 300).await;
+        run_model(seed, 300, true).await;
     }
     let fresh = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(1, |d| d.as_nanos() as u64);
-    run_model(fresh, 300).await;
+    run_model(fresh, 300, false).await;
 }
