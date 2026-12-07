@@ -960,6 +960,23 @@ impl ClientDocuments for SlowDocs {
     }
 }
 
+/// Returns once `started` is notified. Fails instead of hanging if `task`
+/// ends first (it returned without getting that far) or if nothing
+/// happens for ten seconds.
+async fn wait_for_start<T: std::fmt::Debug>(
+    started: &tokio::sync::Notify,
+    task: &mut tokio::task::JoinHandle<T>,
+    what: &str,
+) {
+    tokio::select! {
+        () = started.notified() => {}
+        ended = &mut *task => panic!("ended before {what}: {ended:?}"),
+        () = tokio::time::sleep(std::time::Duration::from_secs(10)) => {
+            panic!("waited ten seconds for {what}")
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_slow_fetch_does_not_bring_back_a_withdrawn_redirect_uri() {
     let w = world().await;
@@ -978,12 +995,12 @@ async fn a_slow_fetch_does_not_bring_back_a_withdrawn_redirect_uri() {
         started: tokio::sync::Notify::new(),
         finish: tokio::sync::Notify::new(),
     });
-    let task = {
+    let mut task = {
         let (mail, server, slow) = (w.mail.clone(), w.server.clone(), slow.clone());
         let request = request.clone();
         tokio::spawn(async move { mail.oauth_check(&server, &*slow, &request).await })
     };
-    slow.started.notified().await;
+    wait_for_start(&slow.started, &mut task, "the slow fetch started").await;
     // ...a later one sees the redirect URI withdrawn and saves first...
     w.docs.serve(url, document(url, "App", REDIRECT));
     w.advance(1);
