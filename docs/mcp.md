@@ -859,10 +859,15 @@ dropped) may have sent the email, and `send_email` cannot recognise a second
 call as a repetition of the first: every call sends anew. The first call may
 also still be running, and store and send its message after the client gave
 up on it. Its description tells the model so, and not to send again unless
-the user, told this, asks for it. `search_emails` can inform the user (in
-Sent it was sent, in Drafts its outcome is open, as above), but finding it
-in neither proves nothing while the first call may still be running. There
-is no idempotency key. One would protect only if checking it and storing the
+the user, told this, asks for it. `search_emails` gives the user clues and
+no proof. It reports where a copy lies, not whether the queue took the
+message: in Sent it was probably sent, but any client can move an unsent
+draft there (`update_emails` can, with the draft a refused send left
+behind); in Drafts its outcome is open, as above; and finding it in neither
+says nothing while the first call may still be running. The description
+says so, and that only a recipient, or the administrator (whose tracking
+center shows what happened to the message), can confirm that it went out.
+There is no idempotency key. One would protect only if checking it and storing the
 message were one step under the account's lock, since a client that timed
 out can retry while its first call still runs; nothing stored today can
 serve as that record (`Message-ID` is not indexed, and a keyword would be

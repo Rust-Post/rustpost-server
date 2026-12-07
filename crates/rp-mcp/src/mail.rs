@@ -158,9 +158,11 @@ pub static TOOLS: &[Tool] = &[
             to the recipients the user chose. Every call sends anew: if a call ends without a \
             result (a timeout, a lost connection), the email may have gone out, or may still go \
             out, since that call may still be running. Do not send it again unless the user, \
-            told this, asks you to. search_emails can help tell the user: in Sent it was sent; \
-            in Drafts it may have been; in neither, nothing is proven, as the first call may \
-            not have stored it yet.",
+            told this, asks you to. search_emails gives clues, not proof: in Sent it was probably \
+            sent, though any client can move an unsent draft there; in Drafts it may have been; \
+            in neither, nothing is known, as the first call may not have stored it yet. Only a \
+            recipient, or the server's administrator, who can track the message, can confirm \
+            that it went out.",
         scope: MAIL_SEND,
         input_schema: send_email_input,
         output_schema: compose_output,

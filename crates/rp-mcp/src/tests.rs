@@ -420,10 +420,20 @@ fn send_email_says_how_to_recover_from_a_lost_result() {
         // still runs: not finding the email is no reason to send it again.
         "may still go out, since that call may still be running",
         "Do not send it again unless the user, told this, asks you to",
-        "in Sent it was sent; in Drafts it may have been",
-        "in neither, nothing is proven",
+        // Where a copy lies is a clue and no more: any client can move an
+        // unsent draft to Sent.
+        "search_emails gives clues, not proof",
+        "in Sent it was probably sent",
+        "any client can move an unsent draft there",
+        "in Drafts it may have been",
+        "in neither, nothing is known",
+        "Only a recipient, or the server's administrator, who can track the message, can confirm",
     ] {
         assert!(description.contains(needed), "{needed}: {description}");
+    }
+    // No mailbox is given as proof of a send.
+    for refused in ["it was sent", "is proven", "proves"] {
+        assert!(!description.contains(refused), "{refused}: {description}");
     }
 }
 
