@@ -481,6 +481,18 @@ pub struct ImapConfig {
     pub imap4rev2: bool,
 }
 
+impl ImapConfig {
+    /// The IMAP server's settings from this section; `tls` is the [tls]
+    /// section's acceptor, if there is one.
+    pub fn server_config(&self, tls: Option<tokio_rustls::TlsAcceptor>) -> rp_imap::Config {
+        let mut imap = rp_imap::Config::new();
+        imap.tls = tls;
+        imap.allow_plaintext_auth = self.allow_plaintext_auth;
+        imap.imap4rev2 = self.imap4rev2;
+        imap
+    }
+}
+
 impl Default for ImapConfig {
     fn default() -> Self {
         Self {
@@ -851,7 +863,13 @@ mod tests {
         assert!(toml::from_str::<Config>(without).unwrap().imap.imap4rev2);
         let off = SAMPLE.replace("# imap4rev2 = true", "imap4rev2 = false");
         assert_ne!(off, SAMPLE, "the example shows the switch");
-        assert!(!toml::from_str::<Config>(&off).unwrap().imap.imap4rev2);
+        let off = toml::from_str::<Config>(&off).unwrap();
+        assert!(!off.imap.imap4rev2);
+        // The setting reaches the server.
+        assert!(!off.imap.server_config(None).imap4rev2);
+        let example = toml::from_str::<Config>(SAMPLE).unwrap();
+        let server = example.imap.server_config(None);
+        assert!(server.imap4rev2 && !server.allow_plaintext_auth);
         let on = SAMPLE.replace("# imap4rev2 = true", "imap4rev2 = true");
         assert!(toml::from_str::<Config>(&on).unwrap().imap.imap4rev2);
     }

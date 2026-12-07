@@ -1463,6 +1463,12 @@ async fn capabilities_list_imap4rev2_and_the_extensions_it_includes() {
             "SASL-IR",
         ]);
         assert_eq!(announced, expected, "{greeting}");
+        // Where no password may be sent, the same with LOGINDISABLED.
+        let refusing = start_with(false, |config| config.imap4rev2 = imap4rev2).await;
+        let (_, refused) = Client::connect(refusing.addr).await;
+        let mut without = expected[..expected.len() - 2].to_vec();
+        without.push("LOGINDISABLED");
+        assert_eq!(list(&refused), without, "{refused}");
         // RFC 7888 5: never both LITERAL+ and LITERAL-.
         assert!(!announced.iter().any(|c| c == "LITERAL+"), "{greeting}");
         assert_eq!(list(&client.run("CAPABILITY").await), announced);

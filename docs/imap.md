@@ -581,6 +581,12 @@ answers as RFC 9051 has it, item by item below:
 | Quoted strings sent | 7-bit | may carry UTF-8 |
 | `message/global` in BODYSTRUCTURE | a basic part | a message, like `message/rfc822` |
 
+One part of RFC 9051's grammar is not taken yet: a FETCH `<partial>` origin
+or length past 32 bits (its `number64`) is `BAD`, as in IMAP4rev1. No message
+can be that large here (the size limit of section 8), and a response could
+not echo such an origin anyway, since the `<origin>` it carries is a 32-bit
+`number`.
+
 Accepted in both: UTF-8 in quoted strings, `LITERAL-`, `$` and result
 options, every extension above, and what IMAP4rev2 dropped (`LSUB`,
 `CHECK`, `RFC822*`, `STATUS RECENT`, `SEARCH NEW`/`OLD`/`RECENT`). The same
