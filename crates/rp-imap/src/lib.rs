@@ -202,16 +202,54 @@ impl Selected {
         } else {
             self.rows.len() as u32
         };
-        self.rows
+        let values = self
+            .rows
             .iter()
             .enumerate()
-            .filter(|(i, row)| {
-                let value = if by_uid { row.uid } else { *i as u32 + 1 };
-                set.contains(value, largest)
-            })
-            .map(|(i, _)| i)
-            .collect()
+            .map(|(i, row)| if by_uid { row.uid } else { i as u32 + 1 });
+        ascending_matches(values, set, largest)
     }
+}
+
+/// The positions of the `values` that `set` contains, `*` being `largest`.
+/// `values` ascend, as sequence numbers and the UIDs of a view do, so the
+/// ranges are sorted once and walked beside them: the cost is the sort plus
+/// one pass, not values times ranges, which a scattered set (such as `$`
+/// after `SEARCH RETURN (SAVE) UNSEEN`, one range per message) would make
+/// quadratic.
+fn ascending_matches(values: impl Iterator<Item = u32>, set: &NumSet, largest: u32) -> Vec<usize> {
+    let resolve = |bound| match bound {
+        Bound::Value(v) => v,
+        Bound::Star => largest,
+    };
+    let mut ranges: Vec<(u32, u32)> = set
+        .0
+        .iter()
+        .map(|&(a, b)| {
+            let (a, b) = (resolve(a), resolve(b));
+            (a.min(b), a.max(b))
+        })
+        .collect();
+    ranges.sort_unstable();
+    let mut out = Vec::new();
+    let mut next = 0;
+    let mut previous = None;
+    for (i, value) in values.enumerate() {
+        debug_assert!(previous < Some(value), "values must ascend");
+        previous = Some(value);
+        // Ranges that end before this value end before every later one.
+        while ranges.get(next).is_some_and(|&(_, end)| end < value) {
+            next += 1;
+        }
+        // Every range left starts at or after this one.
+        let Some(&(start, _)) = ranges.get(next) else {
+            break;
+        };
+        if start <= value {
+            out.push(i);
+        }
+    }
+    out
 }
 
 pub(crate) fn row_flags(row: &MessageRow) -> Flags {

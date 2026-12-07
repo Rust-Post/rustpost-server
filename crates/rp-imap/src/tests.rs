@@ -5793,15 +5793,30 @@ async fn the_saved_result_follows_the_selection_and_the_command() {
         assert_eq!(client.saved_uids().await, [1, 3], "{bad}");
     }
 
-    // Each of these leaves `$` empty.
+    // Each of these leaves `$` empty: SELECT and EXAMINE at once, UNSELECT
+    // and CLOSE with the selection.
     for reset in ["SELECT INBOX", "EXAMINE INBOX", "UNSELECT", "CLOSE"] {
         client.run("SELECT INBOX").await;
         client.run("SEARCH RETURN (SAVE) ALL").await;
         assert_eq!(client.saved_uids().await, [1, 3, 5], "{reset}");
         client.run(reset).await;
-        client.run("SELECT INBOX").await;
-        assert_eq!(client.saved_uids().await, Vec::<u32>::new(), "{reset}");
+        if reset.ends_with("INBOX") {
+            assert_eq!(client.saved_uids().await, Vec::<u32>::new(), "{reset}");
+        } else {
+            let reply = client.run("FETCH $ (UID)").await;
+            assert!(reply.contains(" BAD "), "{reset}: {reply}");
+            client.run("SELECT INBOX").await;
+            assert_eq!(client.saved_uids().await, Vec::<u32>::new(), "{reset}");
+        }
     }
+    // A read-only mailbox saves too, and refuses STORE on `$` as on any set.
+    client.run("EXAMINE INBOX").await;
+    client.run("SEARCH RETURN (SAVE) 2").await;
+    let reply = client.run("FETCH $ (UID)").await;
+    assert_eq!(untagged(&reply), ["* 2 FETCH (UID 3)"]);
+    let reply = client.run("STORE $ +FLAGS (\\Seen)").await;
+    assert!(reply.contains(" NO "), "{reply}");
+    client.run("SELECT INBOX").await;
 
     // Empty: OK, nothing sent, nothing done, for every command.
     for command in [
@@ -5824,6 +5839,14 @@ async fn the_saved_result_follows_the_selection_and_the_command() {
         );
         assert!(reply.contains(" OK "), "{command}: {reply}");
     }
+    let reply = client.run("UID SEARCH ALL").await;
+    assert_eq!(untagged(&reply), ["* SEARCH 1 3 5"]);
+    // An empty `$` is not "no set": UID EXPUNGE $ leaves a \Deleted
+    // message that is not in it.
+    client.run("STORE 1 +FLAGS.SILENT (\\Deleted)").await;
+    let reply = client.run("UID EXPUNGE $").await;
+    assert_eq!(untagged(&reply), Vec::<&str>::new(), "{reply}");
+    client.run("STORE 1 -FLAGS.SILENT (\\Deleted)").await;
     let reply = client.run("UID SEARCH ALL").await;
     assert_eq!(untagged(&reply), ["* SEARCH 1 3 5"]);
     let reply = client.run("STATUS Trash (MESSAGES)").await;
@@ -6125,4 +6148,58 @@ async fn random_saved_results_follow_a_model() {
             );
         }
     }
+}
+
+/// The set matcher agrees with `NumSet::contains` on random ascending
+/// values and random sets, `*`, reversed and overlapping ranges included.
+#[test]
+fn set_matching_agrees_with_contains_on_random_input() {
+    let mut dice = Dice::new(7);
+    for _ in 0..3000 {
+        let mut values = Vec::new();
+        let mut value = 0u32;
+        for _ in 0..dice.roll(30) {
+            value += 1 + dice.roll(4) as u32;
+            values.push(value);
+        }
+        let largest = values.last().copied().unwrap_or(0);
+        let bound = |dice: &mut Dice| match dice.roll(8) {
+            0 => Bound::Star,
+            _ => Bound::Value(1 + dice.roll(u64::from(largest) + 5) as u32),
+        };
+        let set = NumSet(
+            (0..dice.roll(6))
+                .map(|_| (bound(&mut dice), bound(&mut dice)))
+                .collect(),
+        );
+        let expected: Vec<usize> = values
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| set.contains(**v, largest))
+            .map(|(i, _)| i)
+            .collect();
+        let got = ascending_matches(values.iter().copied(), &set, largest);
+        assert_eq!(got, expected, "{values:?} {set:?}");
+    }
+}
+
+/// A set of one range per other message (as `$` gets after a scattered
+/// SEARCH) costs a sort and a pass, not messages times ranges.
+#[test]
+fn a_scattered_set_matches_in_linear_time() {
+    let values = (1..=400_000u32).map(|v| v * 2);
+    let set = NumSet(
+        (1..=200_000u32)
+            .rev()
+            .map(|v| (Bound::Value(v * 4), Bound::Value(v * 4)))
+            .collect(),
+    );
+    let started = Instant::now();
+    let found = ascending_matches(values, &set, 800_000);
+    assert_eq!(found.len(), 200_000);
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
 }

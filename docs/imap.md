@@ -686,7 +686,7 @@ and use it as a set:
   would for an explicit set.
 - A SEARCH with SAVE that succeeds sets `$` to what it found, or, with MIN or
   MAX and neither ALL nor COUNT, to just the message or two those return
-  (Table 4). One that ends in NO (`[BADCHARSET]`, `[CANNOT]`) empties it. A
+  (Table 4). One that ends in NO (`[BADCHARSET]`) empties it. A
   BAD leaves it as it was, and so does any SEARCH without SAVE. A `$` inside
   a SEARCH with SAVE means the result kept before. SAVE alone sends no
   ESEARCH (6.4.4).
