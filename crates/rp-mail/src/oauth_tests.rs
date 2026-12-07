@@ -1593,8 +1593,15 @@ struct Model {
     accounts: Vec<ModelAccount>,
     clients: Vec<ModelClient>,
     grants: Vec<ModelGrant>,
-    /// The time of the last cleanup: rows that had expired by then are gone.
+    /// The time of the last cleanup: tokens and unused codes that had
+    /// expired by then are gone.
     purged_at: i64,
+    /// Used codes presented again after a cleanup that ran past their
+    /// expiry, while their grant was alive: each must have ended it.
+    late_replays: usize,
+    /// Grants whose code was used that a cleanup removed once their
+    /// tokens had expired: the used code must not keep them.
+    idled: usize,
     steps: usize,
 }
 
@@ -1632,6 +1639,8 @@ impl Model {
             clients,
             grants: Vec::new(),
             purged_at: 0,
+            late_replays: 0,
+            idled: 0,
             steps: 0,
         }
     }
@@ -1761,7 +1770,10 @@ impl Model {
         let result = self.redeem_with(index, client, &verifier).await;
         let now = self.now();
         let grant = &self.grants[index];
-        let code_gone = grant.code_expires <= self.purged_at;
+        // The cleanup takes a code only if nobody used it. A used one is
+        // there for as long as its grant, so presenting it again ends the
+        // grant whenever that happens.
+        let code_gone = !grant.code_used && grant.code_expires <= self.purged_at;
         if !grant.alive || code_gone {
             assert!(
                 result.is_err(),
@@ -1769,6 +1781,9 @@ impl Model {
             );
         } else if grant.code_used {
             assert!(result.is_err(), "a code was redeemed twice");
+            if grant.code_expires <= self.purged_at {
+                self.late_replays += 1;
+            }
             self.grants[index].alive = false;
         } else {
             let (in_time, scope) = (grant.code_expires > now, grant.scope.clone());
@@ -1938,14 +1953,18 @@ impl Model {
         let now = self.now();
         self.purged_at = now;
         for grant in self.grants.iter_mut().filter(|g| g.alive) {
-            // The newest refresh token is the last of a grant's rows to
-            // expire; a grant without rows goes.
-            let has_code = grant.code_expires > now;
+            // The newest refresh token is the last of a grant's tokens to
+            // expire; a grant with none, and no code still to be used,
+            // goes, and its used code with it.
+            let has_code = !grant.code_used && grant.code_expires > now;
             let has_token = grant
                 .refresh
                 .last()
                 .is_some_and(|token| token.expires > now);
             grant.alive = has_code || has_token;
+            if !grant.alive && grant.code_used {
+                self.idled += 1;
+            }
         }
         // The cleanup also drops clients nobody uses, never one with a
         // grant. A registered one registers again, as its app would; the
@@ -2086,11 +2105,35 @@ impl Model {
                 self.set_disabled(account, disabled).await;
             }
             69 => self.change_password(account).await,
-            70..=73 => self.purge().await,
+            70..=73 => {
+                // Now and then after everything has expired, so that the
+                // cleanup ends idle grants too: a long jump is otherwise
+                // too rare to meet one.
+                if self.rng.chance(5) {
+                    self.w.advance(REFRESH_TOKEN_TTL);
+                }
+                self.purge().await;
+            }
             74..=76 => self.race_redeem(account, client).await,
             77..=82 => {
                 if let Some(grant) = self.pick(live) {
                     self.race_refresh(grant).await;
+                }
+            }
+            83..=86 => {
+                // A code that gave tokens, presented again: at once or,
+                // most often when there is one, long after, with a
+                // cleanup past its expiry in between.
+                let used = |_: &Self, grant: &ModelGrant| grant.alive && grant.code_used;
+                let late = |model: &Self, grant: &ModelGrant| {
+                    used(model, grant) && grant.code_expires <= model.purged_at
+                };
+                let grant = match self.grants.iter().any(|grant| late(self, grant)) {
+                    true => self.pick(late),
+                    false => self.pick(used),
+                };
+                if let Some(grant) = grant {
+                    self.redeem(grant).await;
                 }
             }
             _ => {
@@ -2189,7 +2232,10 @@ impl Model {
 /// after each. `covers` also requires the run to have exercised rotation:
 /// only for the fixed seeds, which are known to, since a random seed may
 /// draw too few refreshes and say nothing about the implementation.
-async fn run_model(seed: u64, steps: usize, covers: bool) {
+/// Returns how often the run met the two rarer cases, which the fixed
+/// seeds must cover between them: a used code replayed after a cleanup
+/// past its expiry, and an idle grant the cleanup ended.
+async fn run_model(seed: u64, steps: usize, covers: bool) -> (usize, usize) {
     let _seed = SeedOnFailure(seed);
     let mut model = Model::new(seed).await;
     for step in 0..steps {
@@ -2213,8 +2259,11 @@ async fn run_model(seed: u64, steps: usize, covers: bool) {
     let issued: usize = model.grants.iter().map(|g| g.access.len()).sum();
     let rotated = model.grants.iter().filter(|g| g.access.len() > 1).count();
     eprintln!(
-        "seed {seed}: {} grants, {issued} token pairs, {rotated} grants rotated",
-        model.grants.len()
+        "seed {seed}: {} grants, {issued} token pairs, {rotated} grants rotated, \
+         {} used codes replayed after a cleanup, {} idle grants cleaned up",
+        model.grants.len(),
+        model.late_replays,
+        model.idled
     );
     if covers {
         assert!(
@@ -2222,6 +2271,7 @@ async fn run_model(seed: u64, steps: usize, covers: bool) {
             "seed {seed} issued too few tokens to have tested much"
         );
     }
+    (model.late_replays, model.idled)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2236,9 +2286,20 @@ async fn invariants_hold_under_random_operations() {
         run_model(seed, 300, false).await;
         return;
     }
-    for seed in [0x9e37_79b9_7f4a_7c15, 20_261_205] {
-        run_model(seed, 300, true).await;
+    let (mut late_replays, mut idled) = (0, 0);
+    for seed in [0x9e37_79b9_7f4a_7c15, 20_261_205, 1] {
+        let met = run_model(seed, 300, true).await;
+        late_replays += met.0;
+        idled += met.1;
     }
+    assert!(
+        late_replays >= 2,
+        "the fixed seeds replayed too few used codes after a cleanup"
+    );
+    assert!(
+        idled >= 2,
+        "the fixed seeds cleaned up too few grants whose tokens had expired"
+    );
     let fresh = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(1, |d| d.as_nanos() as u64);

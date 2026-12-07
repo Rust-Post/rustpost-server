@@ -259,7 +259,9 @@ pub trait OauthStore: Send + Sync + 'static {
     /// Uses the code up and, if everything matches, stores the tokens: one
     /// transaction, so of several requests with one code at most one gets
     /// tokens, and the others find it used. A code that does not match
-    /// takes its grant with it.
+    /// takes its grant with it. A used code presented again ends its grant
+    /// (`Replayed`) for as long as the grant exists, also after the
+    /// cleanup ran past the code's expiry.
     async fn redeem_oauth_code(&self, redeem: RedeemOauthCode) -> Result<OauthRedeemed>;
     /// Rotates a refresh token under a lock on its grant.
     async fn rotate_oauth_token(&self, rotate: RotateOauthToken) -> Result<OauthRotated>;
@@ -279,8 +281,12 @@ pub trait OauthStore: Send + Sync + 'static {
         grant: &str,
         account: Option<AccountId>,
     ) -> Result<Option<OauthGrant>>;
-    /// Deletes codes and tokens that expired by `now`, grants left without
-    /// any, and clients without grants: those never used and created by
+    /// Deletes tokens and unused codes that expired by `now`, grants left
+    /// with neither, and clients without grants. A code that was used is
+    /// never deleted on its own: it stays, whatever its expiry, until its
+    /// grant goes, so that presenting it again still ends the grant
+    /// ([`OauthStore::redeem_oauth_code`]) however the cleanup was timed.
+    /// Of clients without grants: those never used and created by
     /// `unused_cutoff`, and those last used by `idle_cutoff`. A client
     /// whose document was fetched after `unused_cutoff` stays either way:
     /// someone is approving it right now. Returns how many rows went.
@@ -1152,14 +1158,38 @@ pub(crate) mod conformance {
         oauth.purge_oauth(2_050, 0, 0).await.unwrap();
         assert!(alive(&*store, &tokens.access.token_hash).await);
         assert!(oauth.oauth_client(&never_used.id).await.unwrap().is_some());
+        // Its code, used at 2010, expired at 2060. Cleanups after that,
+        // even long after, leave the used code where it is: presented
+        // again, it still ends the grant and the tokens it gave.
+        for at in [2_060, 2_061, 2_010 + ACCESS_TTL, 20 * DAY] {
+            oauth.purge_oauth(at, 0, 0).await.unwrap();
+        }
+        assert!(alive(&*store, &tokens.refresh.token_hash).await);
         let replay = oauth
-            .redeem_oauth_code(redeem(&grant, 2_050))
+            .redeem_oauth_code(redeem(&grant, 20 * DAY))
             .await
             .unwrap();
         assert!(
-            matches!(replay, OauthRedeemed::Replayed(_)),
-            "the used code is remembered"
+            matches!(replay, OauthRedeemed::Replayed(ref g) if g.id == grant.id),
+            "a used code was forgotten by the cleanup: {replay:?}"
         );
+        assert!(!alive(&*store, &tokens.refresh.token_hash).await);
+        assert!(oauth.oauth_grants(account.id).await.unwrap().is_empty());
+
+        // A code nobody used goes once it expired, and its grant with it:
+        // presented then, it is unknown, not replayed.
+        let approving = session(&*store, &account).await;
+        let unused = new_grant(&account, &client, &approving, 3_000);
+        assert_eq!(
+            oauth.create_oauth_grant(unused.clone()).await.unwrap(),
+            CREATED
+        );
+        oauth.purge_oauth(3_059, 0, 0).await.unwrap();
+        assert_eq!(oauth.oauth_grants(account.id).await.unwrap().len(), 1);
+        oauth.purge_oauth(3_060, 0, 0).await.unwrap();
+        assert!(oauth.oauth_grants(account.id).await.unwrap().is_empty());
+        let late = oauth.redeem_oauth_code(redeem(&unused, 3_061)).await;
+        assert_eq!(late.unwrap(), OauthRedeemed::Invalid);
 
         // A grant whose refresh token expires is gone with it; its client
         // stays until it has been idle long enough.
@@ -1176,6 +1206,7 @@ pub(crate) mod conformance {
         assert!(alive(&*store, &tokens.refresh.token_hash).await);
         assert_eq!(oauth.oauth_grants(account.id).await.unwrap().len(), 1);
         let end = 5_010 + REFRESH_TTL;
+        // The used code does not keep the grant: it goes with it.
         let removed = oauth.purge_oauth(end, 0, 0).await.unwrap();
         assert!(removed >= 2, "the refresh token and its grant");
         assert!(!alive(&*store, &tokens.refresh.token_hash).await);

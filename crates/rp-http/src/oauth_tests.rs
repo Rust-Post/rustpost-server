@@ -2149,6 +2149,40 @@ async fn refresh_tokens_rotate_with_a_grace_period_and_replay_revokes() {
     assert!(env.grants(&cookie).await.is_empty());
 }
 
+/// A used code presented again revokes its grant however long ago it was
+/// used and whenever the cleanup ran in between (docs/mcp.md 4.5).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_used_code_replayed_after_the_cleanup_still_revokes() {
+    let env = env().await;
+    let cookie = env.login("ana").await;
+    let (client, _) = env.register("none").await;
+    let verifier = verifier("replayed-late");
+    let asked = authorization(&client, &verifier, "mail:read");
+    let code = env.approve(&cookie, &asked, &["mail:read"]).await;
+    let first = pair(&env.redeem(&client, &code, &verifier).await);
+    let server = test_server(&env);
+    // The code expired after a minute. The cleanup runs then, and again
+    // after a refresh a day later.
+    env.advance(61);
+    env.mail.oauth_purge(&server).await.unwrap();
+    env.advance(86_400);
+    let second = pair(&env.refresh(&client, &first.refresh).await);
+    env.mail.oauth_purge(&server).await.unwrap();
+    assert!(env.works(&second.access).await);
+    let replay = env.redeem(&client, &code, &verifier).await;
+    assert_eq!(replay.status, StatusCode::BAD_REQUEST);
+    assert_eq!(replay.error(), "invalid_grant");
+    assert!(
+        !env.works(&second.access).await,
+        "a replayed code left its grant's tokens working"
+    );
+    assert_eq!(
+        env.refresh(&client, &second.refresh).await.error(),
+        "invalid_grant"
+    );
+    assert!(env.grants(&cookie).await.is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn tokens_expire() {
     let env = env().await;

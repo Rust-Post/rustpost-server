@@ -414,9 +414,23 @@ async fn redeem_code(conn: &mut Conn, redeem: RedeemOauthCode) -> Result<OauthRe
     .await
     .map_err(map_err)?;
     let Some(code) = code else {
-        // Presented before: either the client or a thief is replaying it.
+        // Used, or gone? A used code stays for as long as its grant does
+        // (`PURGE_CODES`), so a row that is there was presented before:
+        // either the client or a thief is replaying it. One that is gone
+        // was never used: the cleanup took it, expired, between the look
+        // for its grant above and this one. That is no replay.
+        let used: Option<i32> = sqlx::query_scalar("SELECT 1 FROM oauth_code WHERE code_hash = $1")
+            .bind(&redeem.code_hash)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(map_err)?;
+        // Either way the grant has nothing left to stand for. Its code,
+        // if it is there, goes with it: looked for above, not after this.
         delete_grant(conn, &grant.id, None).await?;
-        return Ok(OauthRedeemed::Replayed(grant));
+        return Ok(match used {
+            Some(_) => OauthRedeemed::Replayed(grant),
+            None => OauthRedeemed::Invalid,
+        });
     };
     let redirect_uri: String = code.try_get("redirect_uri").map_err(map_err)?;
     let challenge: String = code.try_get("code_challenge").map_err(map_err)?;
@@ -559,11 +573,18 @@ async fn purge(conn: &mut Conn, sql: &'static str, cutoffs: &[i64]) -> Result<u6
         .rows_affected())
 }
 
-const PURGE_CODES: &str = "DELETE FROM oauth_code WHERE expires_at <= $1";
+/// Only codes that were never used. A used code is what tells a replay
+/// from an unknown code, and a replay must end the grant whenever it comes
+/// (docs/mcp.md 4.5), so the row stays for as long as the grant does and
+/// goes with it: no cleanup, however it is timed, comes between a code's
+/// use and its replay. That is one row for each connected app.
+const PURGE_CODES: &str = "DELETE FROM oauth_code WHERE expires_at <= $1 AND used_at IS NULL";
 const PURGE_TOKENS: &str = "DELETE FROM oauth_token WHERE expires_at <= $1";
-/// A grant always has a code or a token while it can still be used.
+/// A grant always has an unused code or a token while it can still be
+/// used. Its used code does not keep it: it goes with the grant.
 const PURGE_GRANTS: &str = "DELETE FROM oauth_grant g \
-    WHERE NOT EXISTS (SELECT 1 FROM oauth_code c WHERE c.grant_id = g.id) \
+    WHERE NOT EXISTS \
+        (SELECT 1 FROM oauth_code c WHERE c.grant_id = g.id AND c.used_at IS NULL) \
     AND NOT EXISTS (SELECT 1 FROM oauth_token t WHERE t.grant_id = g.id)";
 /// A client whose document was fetched after the unused cutoff stays: a
 /// user is on its consent page, and the decision would otherwise find the
@@ -926,6 +947,71 @@ mod tests {
         assert_eq!(access.expires_at, 5_000 + 3_600);
         let refresh = oauth.oauth_token("next-refresh").await.unwrap().unwrap();
         assert_eq!(refresh.expires_at, 5_000 + REFRESH_TTL);
+    }
+
+    /// A used code presented again ends its grant whenever the cleanup ran:
+    /// between the first use and the replay, once or many times, right
+    /// after the code expired or weeks later.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cleanup_between_a_codes_use_and_its_replay_changes_nothing() {
+        let store = testing::store().await;
+        let (ana, client) = approver(&store).await;
+        let oauth = store.oauth();
+        let first = grant(ana.id, &client);
+        assert_eq!(
+            oauth.create_oauth_grant(first.clone()).await.unwrap(),
+            OauthGranted::Created
+        );
+        let used = redemption(&first, OauthClock::at(2_010), "refresh");
+        let issued = oauth.redeem_oauth_code(used).await.unwrap();
+        assert!(matches!(issued, OauthRedeemed::Issued(_)));
+        // The code expired at 2060; the access token at 5610.
+        for at in [2_060, 2_061, 5_610, 9_000] {
+            oauth.purge_oauth(at, 0, 0).await.unwrap();
+        }
+        assert!(oauth.oauth_token("refresh").await.unwrap().is_some());
+        let replay = redemption(&first, OauthClock::at(9_001), "thief");
+        let replayed = oauth.redeem_oauth_code(replay).await.unwrap();
+        assert!(
+            matches!(replayed, OauthRedeemed::Replayed(ref g) if g.id == first.id),
+            "{replayed:?}"
+        );
+        assert!(oauth.oauth_token("refresh").await.unwrap().is_none());
+        assert!(oauth.oauth_token("thief").await.unwrap().is_none());
+        assert!(oauth.oauth_grants(ana.id).await.unwrap().is_empty());
+    }
+
+    /// A code nobody used that the cleanup takes, expired, while its
+    /// redemption waits for the grant is gone, not used: the redemption
+    /// fails without calling it a replay.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unused_code_cleaned_up_under_its_redemption_is_no_replay() {
+        let store = Arc::new(testing::store().await);
+        let (ana, client) = approver(&store).await;
+        let first = grant(ana.id, &client);
+        assert_eq!(
+            store
+                .oauth()
+                .create_oauth_grant(first.clone())
+                .await
+                .unwrap(),
+            OauthGranted::Created
+        );
+        let mut held = hold_grant(&store, &first.id).await;
+        let redeem = redemption(&first, OauthClock::at(2_061), "late");
+        let task = {
+            let store = store.clone();
+            tokio::spawn(async move { store.oauth().redeem_oauth_code(redeem).await.unwrap() })
+        };
+        testing::wait_for_waiter(&mut held, "the redemption did not wait for the grant").await;
+        // The first step of the cleanup, at a time the code has expired.
+        let mut conn = store.pool.acquire().await.unwrap();
+        assert_eq!(purge(&mut conn, PURGE_CODES, &[2_060]).await.unwrap(), 1);
+        drop(conn);
+        held.commit().await.unwrap();
+        assert_eq!(outcome(task).await, OauthRedeemed::Invalid);
+        assert!(store.oauth().oauth_token("late").await.unwrap().is_none());
+        assert!(store.oauth().oauth_grants(ana.id).await.unwrap().is_empty());
     }
 
     /// A code, or a refresh token, that expires while its redemption or

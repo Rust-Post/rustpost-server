@@ -420,8 +420,10 @@ network (429 with `Retry-After`) and bodies up to 16 KiB.
   resource (one made before the public URL changed is not redeemed, even
   by a request that names its old resource), and `resource`, if sent, must
   equal the grant's.
-- A code presented a second time (its hash is remembered until it expires)
-  revokes the grant it created, with every token.
+- A code presented a second time revokes the grant it created, with every
+  token. The hash of a used code is remembered for as long as its grant
+  exists, well past the code's expiry, so this holds whenever the replay
+  comes and whenever the cleanup of 4.7 ran in between.
 - A code that fails any of these checks is used up all the same, and its
   grant, which can no longer get tokens, is deleted.
 - Any failure is `invalid_grant`.
@@ -509,7 +511,7 @@ CREATE TABLE oauth_code (
     redirect_uri TEXT NOT NULL,
     code_challenge TEXT NOT NULL,
     expires_at BIGINT NOT NULL,
-    used_at BIGINT                  -- set when redeemed; the row stays until expiry
+    used_at BIGINT                  -- set when redeemed; the row then stays while the grant does
 );
 
 CREATE TABLE oauth_token (
@@ -562,9 +564,14 @@ the stored value. This keeps the scaling contract (plan, section 3): any
 node can finish a flow another node started.
 
 A periodic task, run by every node like the session cleanup, deletes expired
-codes and tokens, grants left without any (a grant always has a code or a
-token while it can still be used, so this is how an idle connection leaves
-the list of connected apps) and the abandoned clients of 4.2.
+tokens and expired codes that were never used, grants left with neither (a
+grant always has an unused code or a token while it can still be used, so
+this is how an idle connection leaves the list of connected apps) and the
+abandoned clients of 4.2. A used code is never deleted on its own: it is
+what tells a replay from an unknown code, so it stays until its grant goes
+(revoked, removed, replayed or cleaned up) and goes with it. No cleanup,
+however it is timed, comes between the use of a code and the replay that
+must end the grant. The cost is one code row for each connected app.
 
 Every grant, revocation and replay detection, and every refresh token used
 again within its grace period, is logged at `info` with the account, the
