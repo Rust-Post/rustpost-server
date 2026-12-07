@@ -1063,6 +1063,40 @@ async fn a_decision_needs_the_session_that_made_it() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_session_that_is_no_longer_live_cannot_approve() {
+    let w = world().await;
+    let ana = w.user("ana").await;
+    let (client, _) = w.register(AUTH_NONE).await;
+    let request = request_for(&client.id, &"v".repeat(43), "mail:read");
+
+    // Past its absolute expiry (as after a slow client document fetch),
+    // though its row is still there.
+    let zero = std::time::Duration::ZERO;
+    let expired = w.mail.open_web_session(&ana, zero).await.unwrap();
+    let refused = w.approve(&ana, &expired, &request, &["mail:read"]).await;
+    assert!(matches!(refused, Err(AuthorizeError::SignedOut)));
+
+    // Unused for longer than the idle timeout.
+    let session = w.session(&ana).await;
+    let strict = w.server.clone().with_session_idle(zero);
+    let approve = Decision::Approve(vec!["mail:read".into()]);
+    let refused = w
+        .mail
+        .oauth_decide(&strict, &w.docs, &ana, &session, &request, approve)
+        .await;
+    assert!(matches!(refused, Err(AuthorizeError::SignedOut)));
+    assert!(w.mail.oauth_grants(&ana).await.unwrap().is_empty());
+
+    // Within it, the same session approves.
+    assert!(
+        w.approve(&ana, &session, &request, &["mail:read"])
+            .await
+            .is_ok()
+    );
+    assert_eq!(w.mail.oauth_grants(&ana).await.unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_code_is_redeemed_only_for_the_resource_of_the_server_now() {
     let w = world().await;
     let ana = w.user("ana").await;

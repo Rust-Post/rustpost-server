@@ -63,8 +63,12 @@ pub struct NewOauthGrant {
     pub resource: String,
     pub now: i64,
     /// The hash of the web session that approved. The grant is only made
-    /// while that session exists.
+    /// while that session is live: before its absolute expiry at
+    /// `session_now`, and last used after `session_idle_cutoff`, as
+    /// `Store::web_session` decides.
     pub session_hash: String,
+    pub session_now: i64,
+    pub session_idle_cutoff: i64,
     pub code_hash: String,
     pub redirect_uri: String,
     pub code_challenge: String,
@@ -168,9 +172,10 @@ pub trait OauthStore: Send + Sync + 'static {
 
     /// Creates the grant and its code, and records the client's use.
     /// Returns `false`, creating nothing, unless the account is enabled,
-    /// the approving session still exists and belongs to it, and the client
-    /// exists. Serialised with the account changes that end grants, so a
-    /// grant never survives one of them.
+    /// the approving session is live and belongs to it, and the client
+    /// exists. Serialised with the account changes that end grants, and
+    /// with the end of the session, so a grant never survives one of them
+    /// or a logout that finished before it.
     async fn create_oauth_grant(&self, grant: NewOauthGrant) -> Result<bool>;
     /// Uses the code up and, if everything matches, stores the tokens: one
     /// transaction, so of several requests with one code at most one gets
@@ -275,6 +280,9 @@ pub(crate) mod conformance {
             resource: RESOURCE.into(),
             now,
             session_hash: session.into(),
+            session_now: now,
+            // The sessions here were last used at 1000.
+            session_idle_cutoff: 0,
             code_hash: unique("code-"),
             redirect_uri: REDIRECT.into(),
             code_challenge: CHALLENGE.into(),
@@ -444,10 +452,23 @@ pub(crate) mod conformance {
         let mut no_client = new_grant(&ana, &client, &session, 2_000);
         no_client.client_id = unique("none-");
         assert!(!oauth.create_oauth_grant(no_client).await.unwrap());
+        // A session that expired, or sat idle too long, while the request
+        // was under way, though its row is still there.
+        let ends = unique("session-");
+        store
+            .create_web_session(&ends, ana.id, 1_000, 2_000)
+            .await
+            .unwrap();
+        let expired = new_grant(&ana, &client, &ends, 2_000);
+        assert!(!oauth.create_oauth_grant(expired).await.unwrap());
+        let mut idle = new_grant(&ana, &client, &session, 2_000);
+        idle.session_idle_cutoff = 1_000;
+        assert!(!oauth.create_oauth_grant(idle).await.unwrap());
         assert!(oauth.oauth_grants(ana.id).await.unwrap().is_empty());
         assert!(oauth.oauth_grants(eva.id).await.unwrap().is_empty());
 
-        let grant = new_grant(&ana, &client, &session, 2_000);
+        let mut grant = new_grant(&ana, &client, &session, 2_000);
+        grant.session_idle_cutoff = 999;
         assert!(oauth.create_oauth_grant(grant.clone()).await.unwrap());
         let listed = oauth.oauth_grants(ana.id).await.unwrap();
         assert_eq!(

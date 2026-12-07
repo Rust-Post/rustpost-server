@@ -278,9 +278,13 @@ validation, then in one transaction:
   SHA-256, valid 60 seconds, bound to the grant, the `redirect_uri` given and
   the `code_challenge`.
 
-The grant is made only while the web session that approved still exists and
-its account is enabled, checked in that same transaction: a session ended by
-a password change or by disabling the account cannot leave a grant behind.
+The grant is made only while the web session that approved is live (not
+past its absolute expiry or its idle timeout, either of which may pass
+while a client document is fetched) and its account is enabled, checked in
+that same transaction: a session ended by a password change or by
+disabling the account cannot leave a grant behind. The transaction holds
+the session row shared, so a logout that overlaps it waits for the grant
+to commit, or commits first and leaves no session to grant with.
 
 It answers with the redirect `redirect_uri?code=...&state=...&iss=...`. A
 denial redirects with `error=access_denied` and creates nothing.

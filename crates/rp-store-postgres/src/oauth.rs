@@ -1,8 +1,8 @@
 //! [`OauthStore`] on PostgreSQL (docs/mcp.md 4.7).
 //!
 //! Lock order, so that no two of these transactions can wait on each
-//! other: the account row, then the grant row, then its codes and tokens,
-//! then the client row. Redeeming and rotating read the code or token
+//! other: the account row, then the web session row, then the grant row,
+//! then its codes and tokens, then the client row. Redeeming and rotating read the code or token
 //! without a lock to learn its grant, lock the grant, and only then look
 //! again and write: everything that changes a grant's codes and tokens is
 //! serialised on the grant row, and a deleted grant takes them along.
@@ -194,13 +194,21 @@ async fn create_grant(conn: &mut Conn, grant: NewOauthGrant) -> Result<bool> {
     if disabled != Some(0) {
         return Ok(false);
     }
-    let session: Option<i32> =
-        sqlx::query_scalar("SELECT 1 FROM web_session WHERE token_hash = $1 AND account_id = $2")
-            .bind(&grant.session_hash)
-            .bind(grant.account_id.to_string())
-            .fetch_optional(&mut *conn)
-            .await
-            .map_err(map_err)?;
+    // Then the session row, shared and only if live (as `web_session`
+    // decides): a logout that has not committed makes this wait, so the
+    // grant is made before the logout ends or not at all. Logout locks
+    // only the session, so the order account, session is safe.
+    let session: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM web_session WHERE token_hash = $1 AND account_id = $2 \
+         AND expires_at > $3 AND last_seen_at > $4 FOR SHARE",
+    )
+    .bind(&grant.session_hash)
+    .bind(grant.account_id.to_string())
+    .bind(grant.session_now)
+    .bind(grant.session_idle_cutoff)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(map_err)?;
     if session.is_none() {
         return Ok(false);
     }
@@ -589,5 +597,74 @@ impl OauthStore for PostgresStore {
             removed += step?;
         }
         Ok(removed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing;
+    use rp_store::Store;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    /// A consent and a logout of its session that overlap: the grant waits
+    /// for the logout, then finds no session, rather than reading past an
+    /// uncommitted delete and outliving the session.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_grant_waits_for_a_logout_of_its_session() {
+        let store = Arc::new(testing::store().await);
+        let org = store.create_org("o").await.unwrap();
+        store.add_domain(org, "example.org").await.unwrap();
+        let ana = store
+            .create_account(org, "ana@example.org", "Ana")
+            .await
+            .unwrap();
+        store
+            .create_web_session("session", ana.id, 1_000, i64::MAX)
+            .await
+            .unwrap();
+        let client = OauthClient {
+            id: "client".into(),
+            kind: rp_store::OAUTH_CLIENT_REGISTERED.into(),
+            name: "App".into(),
+            uri: None,
+            redirect_uris: vec!["https://app.example/cb".into()],
+            auth_method: "none".into(),
+            secret_hash: None,
+            created_at: 1_000,
+            fetched_at: None,
+            last_used_at: None,
+        };
+        store.oauth().create_oauth_client(client).await.unwrap();
+
+        let mut logout = store.pool.begin().await.unwrap();
+        crate::ops::delete_web_session(&mut logout, "session".into())
+            .await
+            .unwrap();
+        let grant = NewOauthGrant {
+            id: "grant".into(),
+            account_id: ana.id,
+            client_id: "client".into(),
+            scope: "mail:read".into(),
+            resource: "https://mail.example.org/mcp".into(),
+            now: 2_000,
+            session_hash: "session".into(),
+            session_now: 2_000,
+            session_idle_cutoff: 0,
+            code_hash: "code".into(),
+            redirect_uri: "https://app.example/cb".into(),
+            code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM".into(),
+            code_expires_at: 2_060,
+        };
+        let mut consent = tokio::spawn({
+            let store = store.clone();
+            async move { store.oauth().create_oauth_grant(grant).await.unwrap() }
+        });
+        let waited = tokio::time::timeout(Duration::from_millis(500), &mut consent).await;
+        assert!(waited.is_err(), "the grant read past the logout");
+        logout.commit().await.unwrap();
+        assert!(!consent.await.unwrap(), "a grant outlived its session");
+        assert!(store.oauth().oauth_grants(ana.id).await.unwrap().is_empty());
     }
 }

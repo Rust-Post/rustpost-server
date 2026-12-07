@@ -76,8 +76,15 @@ pub struct AuthServer {
     pub scopes: Vec<String>,
     /// What a request without `scope` asks for.
     pub default_scope: String,
+    /// How long a web session may sit unused, in seconds: an approval is
+    /// made only by a session still live by this measure.
+    pub session_idle: i64,
     clock: Option<Arc<dyn Fn() -> i64 + Send + Sync>>,
 }
+
+/// The web session idle timeout an [`AuthServer`] assumes until it is told
+/// the configured one: `rp-http`'s default.
+pub const DEFAULT_SESSION_IDLE: i64 = 12 * 3_600;
 
 impl AuthServer {
     /// For the origin `issuer`, protecting `<issuer>/mcp`.
@@ -87,8 +94,15 @@ impl AuthServer {
             resource: format!("{issuer}/mcp"),
             scopes: scopes.iter().map(|scope| (*scope).to_owned()).collect(),
             default_scope: default_scope.to_owned(),
+            session_idle: DEFAULT_SESSION_IDLE,
             clock: None,
         }
+    }
+
+    /// The web sessions' idle timeout, as configured.
+    pub fn with_session_idle(mut self, idle: std::time::Duration) -> Self {
+        self.session_idle = crate::secs(idle);
+        self
     }
 
     /// Tests only: the time, in Unix seconds, instead of the system's.
@@ -1015,6 +1029,10 @@ impl Mail {
             .collect();
         let now = server.now();
         let code = random(32)?;
+        // The session may have expired while the client document was
+        // fetched: it must still be live when the grant is made. Its
+        // times are the system's, as in `Mail::web_session`.
+        let session_now = crate::unix_now();
         let grant = NewOauthGrant {
             id: random(16)?,
             account_id: account.id,
@@ -1023,6 +1041,8 @@ impl Mail {
             resource: consent.resource.clone(),
             now,
             session_hash: token_hash(session_token),
+            session_now,
+            session_idle_cutoff: session_now.saturating_sub(server.session_idle),
             code_hash: token_hash(&code),
             redirect_uri: consent.redirect_uri.clone(),
             code_challenge: consent.code_challenge.clone(),
