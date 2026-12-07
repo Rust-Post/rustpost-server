@@ -761,6 +761,18 @@ impl Store for PostgresStore {
         write!(self, |c| ops::create_submission(c, submission))
     }
 
+    async fn begin_sending(
+        &self,
+        account: AccountId,
+        email: EmailId,
+    ) -> Result<Option<rp_store::SendingMark>> {
+        write!(self, |c| ops::begin_sending(c, account, email))
+    }
+
+    async fn end_sending(&self, account: AccountId, mark: rp_store::SendingMark) -> Result<()> {
+        write!(self, |c| ops::end_sending(c, account, mark))
+    }
+
     async fn submission(
         &self,
         account: AccountId,

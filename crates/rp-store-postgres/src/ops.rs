@@ -908,6 +908,7 @@ pub async fn delete_account(conn: &mut Conn, account: AccountId) -> Result<()> {
         "queue_message",
         "upload",
         "mail_identity",
+        "email_sending",
         "email_submission",
         "email_keyword",
         "mailbox_message",
@@ -2782,6 +2783,20 @@ pub async fn destroy_unsent_email(
     if submitted.is_some() {
         return Ok(UnsentDestroy::Submitted);
     }
+    // A send that has read the email may have queued its message and not
+    // yet recorded it (`begin_sending`).
+    let sending: Option<i64> = sqlx::query_scalar(
+        "SELECT 1::BIGINT FROM email_sending \
+         WHERE account_id = $1 AND email_id = $2 LIMIT 1",
+    )
+    .bind(account.to_string())
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(map_err)?;
+    if sending.is_some() {
+        return Ok(UnsentDestroy::Sending);
+    }
     let mut held: Vec<MailboxId> = current.mailboxes.iter().map(|m| m.mailbox_id).collect();
     held.sort_unstable();
     let mut wanted = expected.mailboxes;
@@ -3948,6 +3963,44 @@ pub async fn create_submission(
     .map_err(map_err)?;
     log_change(conn, account, id, "submission", id, "c").await?;
     Ok(id)
+}
+
+pub async fn begin_sending(
+    conn: &mut Conn,
+    account: AccountId,
+    email: EmailId,
+) -> Result<Option<rp_store::SendingMark>> {
+    // The same lock as `destroy_unsent_email`: either the destroy came
+    // first and there is no email to send, or it sees this mark.
+    lock_account(conn, account).await?;
+    if self::email(conn, account, email).await?.is_none() {
+        return Ok(None);
+    }
+    let mark = sqlx::query_scalar(
+        "INSERT INTO email_sending (account_id, email_id, started_at) \
+         VALUES ($1, $2, $3) RETURNING id",
+    )
+    .bind(account.to_string())
+    .bind(email)
+    .bind(now())
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(map_err)?;
+    Ok(Some(mark))
+}
+
+pub async fn end_sending(
+    conn: &mut Conn,
+    account: AccountId,
+    mark: rp_store::SendingMark,
+) -> Result<()> {
+    sqlx::query("DELETE FROM email_sending WHERE account_id = $1 AND id = $2")
+        .bind(account.to_string())
+        .bind(mark)
+        .execute(&mut *conn)
+        .await
+        .map_err(map_err)?;
+    Ok(())
 }
 
 fn submission_from(row: &sqlx::postgres::PgRow) -> Result<rp_store::Submission> {

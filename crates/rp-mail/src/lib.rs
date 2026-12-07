@@ -47,7 +47,7 @@ pub use rp_store::{
 };
 pub use rp_store::{
     DELIMITER, EmailChange, FlagUpdate, KeywordSet, MAX_KEYWORDS, MailboxChange, Refusal,
-    UnsentDestroy, UnsentEmail,
+    SendingMark, UnsentDestroy, UnsentEmail,
 };
 
 #[derive(Debug, Error)]

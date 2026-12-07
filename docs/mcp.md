@@ -635,20 +635,26 @@ nothing, and the draft sat in Drafts for the whole call, where any client of
 the account can change or send it. So `send_email` does not destroy it by
 id (`Email/set` would remove it from wherever it is, Sent included): the
 store destroys it only while it is exactly as the call stored it (in Drafts
-alone, not `\Deleted`, with `$draft` and `$seen` and no other keyword) and
-no submission is recorded for it, all checked under the account's lock
-(`Mail::destroy_unsent_email`). The error then says only that the email was
-not sent, and why. Otherwise the draft is kept and the error gives its id
-and says which case it is: a submission is recorded for it (another client
-sent it), it changed (another client moved it or changed its flags or
-keywords, and may have sent it from there), or it could not be removed (the
-store failed) and stays in Drafts. One window remains: another client's
-`EmailSubmission/set` reads the draft, hands it to the outbound queue, and
-only then records its submission. A removal anywhere between that read and
-that record does not see the send: the other client's message leaves, and
-its move to Sent finds no email, so there is no Sent copy. That needs the
-other client to send this draft within the moments it exists, during one
-tool call.
+alone, not `\Deleted`, with `$draft` and `$seen` and no other keyword), no
+submission is recorded for it and no send of it is under way, all checked
+under the account's lock (`Mail::destroy_unsent_email`). The error then says
+only that the email was not sent, and why. Otherwise the draft is kept and
+the error gives its id and says which case it is: a submission is recorded
+for it (another client sent it), a send of it has begun and not finished (it
+may have gone out), it changed (another client moved it or changed its flags
+or keywords, and may have sent it from there), or it could not be removed
+(the store failed) and stays in Drafts.
+
+A send under way is one that `EmailSubmission/set` began: it hands the
+message to the outbound queue before it records the submission, so between
+the two the message may be leaving with nothing recorded. It therefore
+marks the email (table `email_sending`, `Mail::begin_sending`) under the
+account's lock before it reads it, and removes the mark once the submission
+is recorded or refused. Under that lock either the removal comes first, and
+the send finds no email and sends nothing, or the mark does, and the removal
+keeps the draft. A mark that is never removed (the process stopped during
+the send) keeps only that one email from this removal, which is the safe
+side.
 
 A send is refused only when `EmailSubmission/set` answers with a SetError
 for it, which it gives before it hands anything to the outbound queue. When

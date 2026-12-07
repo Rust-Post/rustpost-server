@@ -2063,6 +2063,15 @@ async fn a_refused_send_keeps_a_draft_another_client_changed() {
              VALUES (NEW.account_id, -NEW.id, NEW.id, 'ana@example.org', '{}', 0, '{}', 'q')",
             "another client sent it after this call saved it.",
         ),
+        // Being sent by someone, from Drafts: the send has read the draft
+        // and not yet recorded its submission, so its message may be
+        // queued already.
+        (
+            "INSERT INTO email_sending (account_id, email_id, started_at) \
+             VALUES (NEW.account_id, NEW.id, 0)",
+            "a send of it had begun and not finished when this call came to remove it, so it \
+             may have gone out.",
+        ),
     ];
     for (n, (statement, why)) in cases.iter().enumerate() {
         env.store

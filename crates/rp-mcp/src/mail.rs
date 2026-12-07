@@ -1378,6 +1378,10 @@ enum Discarded {
     /// Sent by someone else since this call stored it (a submission is
     /// recorded for it), so kept.
     Sent,
+    /// Being sent: a send of it began and has not ended (another client's,
+    /// or one that stopped halfway), and its message may be in the outbound
+    /// queue already, so kept.
+    Sending,
     /// Changed by someone else since this call stored it, so kept.
     Changed,
     /// Not removed, for a reason of the server's: still in Drafts.
@@ -1392,8 +1396,9 @@ enum Discarded {
 /// Drafts for the whole call, where any client of the account can open it,
 /// change it, or send it, so it is removed only while it is exactly as this
 /// call stored it and no submission is recorded for it, checked under the
-/// account's lock (`Mail::destroy_unsent_email`). A plain `Email/set`
-/// destroy would remove it from wherever it is, the Sent mailbox included.
+/// account's lock (`Mail::destroy_unsent_email`). A send of it that has
+/// begun and not been recorded keeps it too. A plain `Email/set` destroy
+/// would remove it from wherever it is, the Sent mailbox included.
 async fn discard_draft(ctx: &ToolCtx<'_>, id: &str, drafts: &str) -> Discarded {
     let account = ctx.caller.account.id;
     let (Some(email), Some(drafts)) = (rp_jmap::email_id(id), rp_jmap::mailbox_id(drafts)) else {
@@ -1415,6 +1420,10 @@ async fn discard_draft(ctx: &ToolCtx<'_>, id: &str, drafts: &str) -> Discarded {
         Ok(rp_mail::UnsentDestroy::Submitted) => {
             tracing::info!(%account, "the draft of a refused MCP send was sent meanwhile and was kept");
             Discarded::Sent
+        }
+        Ok(rp_mail::UnsentDestroy::Sending) => {
+            tracing::info!(%account, "the draft of a refused MCP send is being sent and was kept");
+            Discarded::Sending
         }
         Ok(rp_mail::UnsentDestroy::Changed) => {
             tracing::info!(%account, "the draft of a refused MCP send changed meanwhile and was kept");
@@ -1494,6 +1503,10 @@ async fn send_email(ctx: &ToolCtx<'_>, args: Args) -> ToolResult {
                     Discarded::Sent => format!(
                         " Its draft (id {id}) was kept: another client sent it after this call \
                          saved it."
+                    ),
+                    Discarded::Sending => format!(
+                        " Its draft (id {id}) was kept: a send of it had begun and not finished \
+                         when this call came to remove it, so it may have gone out."
                     ),
                     Discarded::Changed => format!(
                         " Its draft (id {id}) was kept: another client changed it after this call \

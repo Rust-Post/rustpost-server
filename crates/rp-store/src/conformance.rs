@@ -118,6 +118,8 @@ where
     destroyed_emails_release_their_blobs(make().await).await;
     unsent_emails_are_destroyed_only_as_they_were_stored(make().await).await;
     unsent_destroy_and_concurrent_changes_never_both_win(make().await).await;
+    unsent_emails_being_sent_are_kept(make().await).await;
+    unsent_destroy_and_concurrent_sends_never_both_win(make().await).await;
     mailbox_tree_renames_and_moves(make().await).await;
     mailbox_rules_are_enforced(make().await).await;
     destroying_a_mailbox_removes_only_its_own_emails(make().await).await;
@@ -2115,7 +2117,139 @@ async fn unsent_destroy_and_concurrent_changes_never_both_win(store: Arc<dyn Sto
                 assert!(matches!(updated, Ok(true)), "round {round}, {replay}");
                 assert!(exists, "round {round}, {replay}");
             }
-            UnsentDestroy::Missing | UnsentDestroy::Submitted => {
+            UnsentDestroy::Missing | UnsentDestroy::Submitted | UnsentDestroy::Sending => {
+                panic!("round {round}: {destroyed:?}, {replay}")
+            }
+        }
+    }
+}
+
+/// A send in progress (`begin_sending`, not yet ended) keeps the email
+/// from `destroy_unsent_email`, though nothing about the email changed:
+/// its message may be in the outbound queue with no submission recorded.
+/// Once the send ends without a submission, the email goes as before.
+async fn unsent_emails_being_sent_are_kept(store: Arc<dyn Store>) {
+    let (account, _) = fixture(&*store).await;
+    let drafts = mailbox(&*store, &account, "Drafts").await.id;
+    let (new, expected) = unsent_draft(&account, drafts, "sending");
+    let d = store.deliver(new).await.unwrap();
+
+    // Two sends of the same email at once each hold a mark of their own.
+    let first = store.begin_sending(account.id, d.email_id).await.unwrap();
+    let second = store.begin_sending(account.id, d.email_id).await.unwrap();
+    let (Some(first), Some(second)) = (first, second) else {
+        panic!("the email exists, so both sends begin");
+    };
+    assert_ne!(first, second);
+    for mark in [first, second] {
+        let outcome = store
+            .destroy_unsent_email(account.id, d.email_id, expected.clone())
+            .await
+            .unwrap();
+        assert_eq!(outcome, UnsentDestroy::Sending);
+        assert!(store.email(account.id, d.email_id).await.unwrap().is_some());
+        store.end_sending(account.id, mark).await.unwrap();
+    }
+    // Ending twice, or another account's mark, is no error and no change.
+    store.end_sending(account.id, first).await.unwrap();
+    let (other, _) = fixture(&*store).await;
+    let third = store
+        .begin_sending(account.id, d.email_id)
+        .await
+        .unwrap()
+        .unwrap();
+    store.end_sending(other.id, third).await.unwrap();
+    let outcome = store
+        .destroy_unsent_email(account.id, d.email_id, expected.clone())
+        .await
+        .unwrap();
+    assert_eq!(outcome, UnsentDestroy::Sending);
+    store.end_sending(account.id, third).await.unwrap();
+
+    // Every send ended without a submission: destroyed.
+    let outcome = store
+        .destroy_unsent_email(account.id, d.email_id, expected)
+        .await
+        .unwrap();
+    assert_eq!(outcome, UnsentDestroy::Destroyed);
+    // No email, no send: nothing to mark.
+    assert_eq!(
+        store.begin_sending(account.id, d.email_id).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        store.begin_sending(other.id, d.email_id).await.unwrap(),
+        None
+    );
+}
+
+/// A send (mark, read the email, record the submission, end) races a
+/// conditional destroy, in a random order, many times. Under the account's
+/// lock one of them comes first: either the destroy removed the email and
+/// the send found nothing to send, or the send began and the email was
+/// kept. Never both: a send that read the email and a destroy that removed
+/// it would be a message leaving with no email and no Sent copy.
+async fn unsent_destroy_and_concurrent_sends_never_both_win(store: Arc<dyn Store>) {
+    let (account, _) = fixture(&*store).await;
+    let drafts = mailbox(&*store, &account, "Drafts").await.id;
+    let seed = random_seed();
+    let replay = format!("seed {seed}, replay with {SEED_VAR}={seed}");
+    let mut state = seed;
+    let mut random = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for round in 0..40 {
+        let (new, expected) = unsent_draft(&account, drafts, &format!("s{round}"));
+        let d = store.deliver(new).await.unwrap();
+        let (a, b) = (store.clone(), store.clone());
+        let login = account.login.clone();
+        let destroy = async move {
+            a.destroy_unsent_email(account.id, d.email_id, expected)
+                .await
+                .unwrap()
+        };
+        let send = async move {
+            let mark = b.begin_sending(account.id, d.email_id).await.unwrap()?;
+            let read = b.email(account.id, d.email_id).await.unwrap();
+            // The message is queued here, before the record.
+            tokio::task::yield_now().await;
+            b.create_submission(crate::NewSubmission {
+                account_id: account.id,
+                email_id: d.email_id,
+                identity: login,
+                envelope: "{}".into(),
+                send_at: 10,
+                delivery: "{}".into(),
+                outbound_id: format!("q-{round}"),
+            })
+            .await
+            .unwrap();
+            b.end_sending(account.id, mark).await.unwrap();
+            Some(read.is_some())
+        };
+        let (destroyed, sent) = if random() % 2 == 0 {
+            let destroy = tokio::spawn(destroy);
+            let send = tokio::spawn(send);
+            (destroy.await.unwrap(), send.await.unwrap())
+        } else {
+            let send = tokio::spawn(send);
+            let destroy = tokio::spawn(destroy);
+            (destroy.await.unwrap(), send.await.unwrap())
+        };
+        let exists = store.email(account.id, d.email_id).await.unwrap().is_some();
+        match destroyed {
+            UnsentDestroy::Destroyed => {
+                assert_eq!(sent, None, "round {round}, {replay}");
+                assert!(!exists, "round {round}, {replay}");
+            }
+            UnsentDestroy::Sending | UnsentDestroy::Submitted => {
+                assert_eq!(sent, Some(true), "round {round}, {replay}");
+                assert!(exists, "round {round}, {replay}");
+            }
+            UnsentDestroy::Missing | UnsentDestroy::Changed => {
                 panic!("round {round}: {destroyed:?}, {replay}")
             }
         }
