@@ -1202,6 +1202,9 @@ struct ModelClient {
 struct ModelToken {
     token: String,
     expires: i64,
+    /// Access tokens: what the bearer may do. Narrower than the grant's
+    /// after a refresh that asked for less.
+    scope: String,
     /// Refresh tokens: when it was rotated.
     used_at: Option<i64>,
 }
@@ -1352,11 +1355,13 @@ impl Model {
         grant.access.push(ModelToken {
             token: tokens.access_token,
             expires: now + ACCESS_TOKEN_TTL,
+            scope: scope.to_owned(),
             used_at: None,
         });
         grant.refresh.push(ModelToken {
             token: tokens.refresh_token,
             expires: now + REFRESH_TOKEN_TTL,
+            scope: grant.scope.clone(),
             used_at: None,
         });
     }
@@ -1773,6 +1778,12 @@ impl Model {
                     );
                     assert_eq!(access.grant_id, grant.id);
                     assert_eq!(access.client_id, self.clients[grant.client].client.id);
+                    assert_eq!(
+                        access.scopes,
+                        scope_list(&grant.access[index].scope),
+                        "step {}: what access token {index} of a grant allows",
+                        self.steps
+                    );
                     assert!(!owner.disabled, "a token of a disabled account worked");
                 }
             }
