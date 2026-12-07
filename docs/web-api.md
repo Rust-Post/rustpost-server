@@ -345,14 +345,17 @@ cookie session, CSRF header on `POST` and `DELETE`, problem documents. With
 |---|---|
 | `GET /oauth/authorize?...` | Not an API: the webmail's own page (`index.html`), which shows the consent screen for the authorization request in its query |
 | `POST /api/oauth/authorize/check` `{"request": {...}}` | Validates the authorization request of the page's URL. 200 with the client, scopes and resource to show, or 200 `{"redirect": "..."}` for an error the client must hear about |
-| `POST /api/oauth/authorize/decide` `{"request": {...}, "approve": true, "scopes": [...]}` | Records the decision. 200 `{"redirect": "..."}`: where the page navigates next |
+| `POST /api/oauth/authorize/decide` `{"request": {...}, "accountId": "...", "approve": true, "scopes": [...]}` | Records the decision for the account the page showed (`Me.accountId`). 200 `{"redirect": "..."}`: where the page navigates next |
 | `GET /api/oauth/grants` | The user's connected apps |
 | `DELETE /api/oauth/grants/{id}` | Disconnects one. 204, also when it was already gone |
 
 Extra codes: `oauth.invalid_client`, `oauth.invalid_redirect_uri` and
 `oauth.client_unreachable` (400: the page shows the error and offers no way
-on), and `auth.rate_limited` (429 with `Retry-After`) when the account made
-the server look clients up too often.
+on), `auth.rate_limited` (429 with `Retry-After`) when the account made
+the server look clients up too often, and `oauth.account_changed` (409) when
+the `accountId` of a decision is not the signed-in account's: another tab
+signed in as someone else, so nothing was recorded. A decision without
+`accountId`, or with one that is not a string, is 400 `request.invalid`.
 
 The other endpoints of that document (`/mcp`, `/oauth/register`,
 `/oauth/token`, `/oauth/revoke` and the two `/.well-known/oauth-*`

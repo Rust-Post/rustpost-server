@@ -13,6 +13,7 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::any;
 use rp_mail::RateLimiter;
+use rp_mail::oauth::Access;
 use serde_json::json;
 
 /// Largest request body accepted.
@@ -118,6 +119,23 @@ fn problem(status: StatusCode, error: &str, description: &str) -> Response {
     cors(response)
 }
 
+/// Whom `token` stands for at this moment, or the answer that it stands
+/// for no one: 401 `invalid_token`, like any token that does not work.
+async fn authenticate(app: &App, state: &McpState, token: &str) -> Result<Access, Box<Response>> {
+    match app.mail.oauth_access(&state.server, token).await {
+        Ok(Some(access)) => Ok(access),
+        Ok(None) => Err(Box::new(unauthorized(state, true))),
+        Err(error) => {
+            tracing::error!(%error, "mcp token lookup failed");
+            Err(Box::new(problem(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "Internal server error",
+            )))
+        }
+    }
+}
+
 async fn mcp(State(app): State<App>, request: Request) -> Response {
     let state = match admit(&app, request.method(), Method::POST) {
         Ok(state) => state,
@@ -132,19 +150,9 @@ async fn mcp(State(app): State<App>, request: Request) -> Response {
     // No limit on tokens that do not work: an expired token is how every
     // client learns to refresh, and assistants reach us from addresses
     // their users share. An unknown token costs one primary-key miss.
-    let access = match app.mail.oauth_access(&state.server, token).await {
-        Ok(Some(access)) => access,
-        Ok(None) => {
-            return unauthorized(state, true);
-        }
-        Err(error) => {
-            tracing::error!(%error, "mcp token lookup failed");
-            return problem(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "server_error",
-                "Internal server error",
-            );
-        }
+    let access = match authenticate(&app, state, token).await {
+        Ok(access) => access,
+        Err(response) => return *response,
     };
     if !state.requests.try_acquire(&access.grant_id, 1) {
         let mut response = problem(
@@ -186,6 +194,14 @@ async fn mcp(State(app): State<App>, request: Request) -> Response {
             "invalid_request",
             "An MCP header is repeated or is not text",
         );
+    };
+    // The body can take a while to arrive, and the user may disconnect the
+    // app meanwhile: the check above only kept unknown callers from
+    // uploading. Who acts is whoever the token stands for now. The request
+    // was already counted against its grant, so it is not counted again.
+    let access = match authenticate(&app, state, token).await {
+        Ok(access) => access,
+        Err(response) => return *response,
     };
     let caller = rp_mcp::Caller {
         account: &access.account,

@@ -255,6 +255,8 @@ class Browser:
         if reply.status != 200:
             raise AssertionError(f"login answered {reply!r}")
         self.cookie = reply.headers.get("set-cookie", "").split(";")[0]
+        # The account the consent page shows; its decisions name it.
+        self.account_id = reply.json()["accountId"]
 
     def authorization(self, client_id, redirect_uri, scope=None, **more):
         """The query parameters an assistant opens /oauth/authorize with,
@@ -279,10 +281,16 @@ class Browser:
         return web(self.server, self.cookie, "POST", "/api/oauth/authorize/check",
                    {"request": params})
 
-    def decide(self, params, approve, scopes=None):
+    def decide(self, params, approve, scopes=None, account_id=True):
+        """`account_id` is the account the page showed: by default the
+        signed-in one, `None` to leave it out."""
         body = {"request": params, "approve": approve}
         if scopes is not None:
             body["scopes"] = scopes
+        if account_id is True:
+            body["accountId"] = self.account_id
+        elif account_id is not None:
+            body["accountId"] = account_id
         return web(self.server, self.cookie, "POST", "/api/oauth/authorize/decide", body)
 
     def approve(self, params, scopes):
@@ -487,6 +495,16 @@ def test_consent(server, browser, public):
     reply = browser.decide(params, True, [])
     check(reply.status == 400 and reply.json()["code"] == "request.invalid",
           "approving no scope is 400 request.invalid")
+    reply = browser.decide(params, True, ["mail:read"], account_id=None)
+    check(reply.status == 400 and reply.json()["code"] == "request.invalid",
+          "a decision that names no account is 400 request.invalid")
+    for approve in (True, False):
+        reply = browser.decide(params, approve, ["mail:read"], account_id=browser.account_id + "x")
+        check(reply.status == 409 and reply.json()["code"] == "oauth.account_changed"
+              and "redirect" not in reply.json(),
+              f"a decision (approve={approve}) for another account than the session's is 409 "
+              "oauth.account_changed, without a redirect")
+    check(browser.grants() == [], "and creates nothing")
     reply = browser.decide(params, False)
     base, query = query_of(reply.json()["redirect"])
     check(reply.status == 200 and base == redirect_uri and "code" not in query

@@ -325,8 +325,33 @@ impl Env {
             .await
     }
 
+    /// `Me.accountId` of the session: what the consent page sends back
+    /// with its decision.
+    async fn account(&self, cookie: &str) -> String {
+        let reply = self.get("/api/auth/me", Some(cookie)).await;
+        assert_eq!(reply.status, StatusCode::OK);
+        reply.json()["accountId"].as_str().unwrap().to_owned()
+    }
+
     async fn decide(&self, cookie: &str, request: &Value, scopes: &[&str]) -> Reply {
-        let body = json!({"request": request, "approve": true, "scopes": scopes});
+        let account = self.account(cookie).await;
+        self.decide_as(cookie, &account, request, scopes).await
+    }
+
+    /// An approval from a page that showed `account`.
+    async fn decide_as(
+        &self,
+        cookie: &str,
+        account: &str,
+        request: &Value,
+        scopes: &[&str],
+    ) -> Reply {
+        let body = json!({
+            "request": request,
+            "approve": true,
+            "scopes": scopes,
+            "accountId": account,
+        });
         self.api("POST", "/api/oauth/authorize/decide", body, Some(cookie))
             .await
     }
@@ -394,8 +419,10 @@ impl Env {
         self.mcp_with(Some(&format!("Bearer {token}")), ping).await
     }
 
-    /// Whether `/mcp` lets the token in. What `rp-mcp` then answers is not
-    /// the transport's business.
+    /// Whether `/mcp` lets the token in: `false` only for the 401 of a
+    /// refused token, `true` only for a ping that `rp-mcp` answered. Any
+    /// other answer fails the test, so that a transport that broke for
+    /// good tokens cannot pass for one that refuses bad ones.
     async fn works(&self, token: &str) -> bool {
         let reply = self.mcp(token).await;
         if reply.status == StatusCode::UNAUTHORIZED {
@@ -403,10 +430,11 @@ impl Env {
             assert!(challenge.contains("error=\"invalid_token\""), "{challenge}");
             return false;
         }
-        assert!(
-            ![403, 404, 405, 413, 429].contains(&reply.status.as_u16()),
-            "{}",
-            reply.status
+        assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+        assert_eq!(
+            reply.json(),
+            json!({"jsonrpc": "2.0", "id": 1, "result": {}}),
+            "a ping answered"
         );
         true
     }
@@ -1441,15 +1469,78 @@ async fn an_invalid_authorization_request_never_redirects_to_an_unverified_uri()
         assert_eq!(reply.status, StatusCode::BAD_REQUEST);
         assert_eq!(reply.code(), "request.invalid");
     }
+    let account = env.account(&cookie).await;
     let no_decision = env
         .api(
             "POST",
             "/api/oauth/authorize/decide",
-            json!({"request": good}),
+            json!({"request": good, "accountId": account}),
             Some(&cookie),
         )
         .await;
     assert_eq!(no_decision.code(), "request.invalid");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_decision_is_for_the_account_the_page_showed() {
+    let env = env().await;
+    let (client, _) = env.register("none").await;
+    let asked = authorization(&client, &verifier("tabs"), "mail:read");
+    let decide = |cookie: Option<&str>, account: Option<Value>, approve: bool| {
+        let mut body = json!({"request": asked, "approve": approve, "scopes": ["mail:read"]});
+        if let Some(account) = account {
+            body["accountId"] = account;
+        }
+        let cookie = cookie.map(str::to_owned);
+        let env = &env;
+        async move {
+            env.api(
+                "POST",
+                "/api/oauth/authorize/decide",
+                body,
+                cookie.as_deref(),
+            )
+            .await
+        }
+    };
+
+    // The page reviewed the request as ana; another tab then signed in as
+    // eva, and the browser now sends her cookie. Neither an approval nor a
+    // denial goes through, and nobody gets a grant.
+    let ana_cookie = env.login("ana").await;
+    let ana = env.account(&ana_cookie).await;
+    let eva_cookie = env.login("eva").await;
+    let eva = env.account(&eva_cookie).await;
+    assert_ne!(ana, eva);
+    for approve in [true, false] {
+        let reply = decide(Some(&eva_cookie), Some(json!(ana)), approve).await;
+        assert_eq!(reply.status, StatusCode::CONFLICT, "approve: {approve}");
+        assert_eq!(reply.code(), "oauth.account_changed");
+        let body = reply.json();
+        assert_eq!(body["title"], "The signed-in account changed");
+        assert!(body.get("redirect").is_none());
+    }
+    assert!(env.grants(&eva_cookie).await.is_empty());
+    assert!(env.grants(&ana_cookie).await.is_empty());
+
+    // The account is required, as a string.
+    for account in [None, Some(Value::Null), Some(json!(7)), Some(json!([eva]))] {
+        let reply = decide(Some(&eva_cookie), account.clone(), true).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{account:?}");
+        assert_eq!(reply.code(), "request.invalid", "{account:?}");
+    }
+    // The session comes first.
+    let reply = decide(None, Some(json!(eva)), true).await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(reply.code(), "auth.required");
+    assert!(env.grants(&eva_cookie).await.is_empty());
+
+    // Named as shown, the decision is the session's, as always.
+    let reply = decide(Some(&eva_cookie), Some(json!(eva)), true).await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.json());
+    assert!(reply.json()["redirect"].is_string());
+    assert_eq!(env.grants(&eva_cookie).await.len(), 1);
+    assert!(env.grants(&ana_cookie).await.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1459,13 +1550,19 @@ async fn a_decision_grants_what_the_user_left_ticked_or_nothing() {
     let (client, _) = env.register("none").await;
     let verifier = verifier("decide");
     let asked = authorization(&client, &verifier, "mail:read mail:write");
+    let account = env.account(&cookie).await;
 
     // A denial redirects with access_denied and creates nothing.
     let denied = env
         .api(
             "POST",
             "/api/oauth/authorize/decide",
-            json!({"request": asked, "approve": false, "scopes": ["mail:read"]}),
+            json!({
+                "request": asked,
+                "approve": false,
+                "scopes": ["mail:read"],
+                "accountId": account,
+            }),
             Some(&cookie),
         )
         .await;
@@ -1487,14 +1584,16 @@ async fn a_decision_grants_what_the_user_left_ticked_or_nothing() {
         json!(["x"]),
         Value::Null,
     ] {
-        let body = json!({"request": asked, "approve": true, "scopes": scopes});
+        let body =
+            json!({"request": asked, "approve": true, "scopes": scopes, "accountId": account});
         let reply = env
             .api("POST", "/api/oauth/authorize/decide", body, Some(&cookie))
             .await;
         assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{scopes}");
         assert_eq!(reply.code(), "request.invalid", "{scopes}");
     }
-    let body = json!({"request": asked, "approve": true, "scopes": "mail:read"});
+    let body =
+        json!({"request": asked, "approve": true, "scopes": "mail:read", "accountId": account});
     let reply = env
         .api("POST", "/api/oauth/authorize/decide", body, Some(&cookie))
         .await;
@@ -1897,6 +1996,7 @@ async fn account_changes_end_every_grant() {
 
     // A session that outlived its account's disabling cannot approve.
     let cookie = env.login("ana").await;
+    let ana = env.account(&cookie).await;
     let verifier = verifier("late");
     let asked = authorization(&client, &verifier, "mail:read");
     update(UserUpdate {
@@ -1904,7 +2004,7 @@ async fn account_changes_end_every_grant() {
         ..UserUpdate::default()
     })
     .await;
-    let late = env.decide(&cookie, &asked, &["mail:read"]).await;
+    let late = env.decide_as(&cookie, &ana, &asked, &["mail:read"]).await;
     assert_eq!(late.status, StatusCode::UNAUTHORIZED);
     assert_eq!(late.code(), "auth.required");
     update(UserUpdate {
@@ -1915,6 +2015,7 @@ async fn account_changes_end_every_grant() {
 
     // A new password ends grants like it ends sessions.
     let (client, cookie, tokens) = env.connect("ana", "mail:read").await;
+    let ana = env.account(&cookie).await;
     let new = rp_core::AccountId::generate().to_string();
     update(UserUpdate {
         password: Some(new),
@@ -1932,8 +2033,9 @@ async fn account_changes_end_every_grant() {
     );
     // And a session ended by it cannot approve either.
     let stale = env
-        .decide(
+        .decide_as(
             &cookie,
+            &ana,
             &authorization(&client, &verifier, "mail:read"),
             &["mail:read"],
         )
@@ -2131,6 +2233,8 @@ async fn cookies_mean_nothing_to_public_endpoints_and_tokens_nothing_to_the_webm
         ("POST", "/jmap/api"),
     ];
     let asked = authorization(&client, &verifier("bearer"), "mail:read");
+    // Even with the right account named, a bearer token is not a session.
+    let account = env.account(&cookie).await;
     for (method, path) in cookie_paths {
         let request = HttpRequest::builder()
             .method(method)
@@ -2140,7 +2244,13 @@ async fn cookies_mean_nothing_to_public_endpoints_and_tokens_nothing_to_the_webm
             .header("x-rustpost-request", "1")
             .header("content-type", "application/json")
             .body(Body::from(
-                json!({"request": asked, "approve": true, "scopes": ["mail:read"]}).to_string(),
+                json!({
+                    "request": asked,
+                    "approve": true,
+                    "scopes": ["mail:read"],
+                    "accountId": account,
+                })
+                .to_string(),
             ))
             .unwrap();
         let reply = env.call(request).await;
@@ -2550,6 +2660,93 @@ async fn the_transport_authenticates_limits_and_hands_over() {
         env.mcp_with(None, "{}").await.status,
         StatusCode::UNAUTHORIZED
     );
+}
+
+/// A request body that arrives in two moments: it says when the server
+/// first asks for it, then waits for its bytes.
+struct Gated {
+    asked: Option<tokio::sync::oneshot::Sender<()>>,
+    bytes: Option<tokio::sync::oneshot::Receiver<Vec<u8>>>,
+}
+
+impl axum::body::HttpBody for Gated {
+    type Data = axum::body::Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        use std::future::Future;
+        use std::task::Poll;
+        if let Some(asked) = self.asked.take() {
+            let _ = asked.send(());
+        }
+        let Some(bytes) = self.bytes.as_mut() else {
+            return Poll::Ready(None);
+        };
+        match std::pin::Pin::new(bytes).poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(bytes) => {
+                self.bytes = None;
+                let frame = hyper::body::Frame::data(bytes.unwrap_or_default().into());
+                Poll::Ready(Some(Ok(frame)))
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_grant_ended_while_the_body_arrives_dispatches_nothing() {
+    let env = env().await;
+    let (_, cookie, tokens) = env.connect("ana", "mail:read").await;
+    let grant = env.grants(&cookie).await[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (asked, asked_rx) = tokio::sync::oneshot::channel();
+    let (bytes_tx, bytes) = tokio::sync::oneshot::channel();
+    let body = Body::new(Gated {
+        asked: Some(asked),
+        bytes: Some(bytes),
+    });
+    let request = HttpRequest::post("/mcp")
+        .header("host", HOST)
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {}", tokens.access))
+        .body(body)
+        .unwrap();
+    // The token worked when the server started reading the body; the
+    // user disconnects the app before the body is complete.
+    let disconnect = async {
+        asked_rx.await.unwrap();
+        let path = format!("/api/oauth/grants/{grant}");
+        let reply = env.api("DELETE", &path, Value::Null, Some(&cookie)).await;
+        assert_eq!(reply.status, StatusCode::NO_CONTENT);
+        let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        bytes_tx.send(ping.as_bytes().to_vec()).unwrap();
+    };
+    let (reply, ()) = tokio::join!(env.call(request), disconnect);
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{:?}", reply.body);
+    let challenge = reply.header("www-authenticate");
+    assert!(challenge.contains("error=\"invalid_token\""), "{challenge}");
+    assert!(reply.body.is_empty(), "rp-mcp never answered");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_counts_once_against_its_grant() {
+    let env = env_with(|config| {
+        if let Some(mcp) = config.mcp.as_mut() {
+            mcp.requests_per_minute = 2;
+        }
+    })
+    .await;
+    let (_, _, tokens) = env.connect("ana", "mail:read").await;
+    // The token is looked up twice per request, but counted once.
+    assert!(env.works(&tokens.access).await);
+    assert!(env.works(&tokens.access).await);
+    let third = env.mcp(&tokens.access).await;
+    assert_eq!(third.status, StatusCode::TOO_MANY_REQUESTS);
 }
 
 #[tokio::test(flavor = "multi_thread")]

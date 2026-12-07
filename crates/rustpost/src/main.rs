@@ -195,6 +195,46 @@ async fn open_crypto(
     Ok(rp_crypto::Crypto::new(store, mail.clone(), crypto)?.with_directory(directory))
 }
 
+/// The addresses of this server that client documents are never fetched
+/// from: the hostname's, and those of the `[mcp] public_url` host that are
+/// assigned to this machine (another name for it on another address).
+/// Other addresses of the public_url host are a CDN or shared proxy in
+/// front, which answers for unrelated sites at the same addresses:
+/// refusing them would refuse those sites' client documents, and a fetch
+/// through them reaches only the public face anyone reaches. A name that
+/// does not resolve adds nothing and does not stop the start, as for key
+/// lookups.
+async fn mcp_own_addresses(hostname: &str, public_url: &str) -> Vec<std::net::IpAddr> {
+    let mut addresses = resolve_all(hostname).await;
+    if let Some(public_host) = rp_http::public_url_host(public_url) {
+        for address in resolve_all(&public_host).await {
+            if is_local_address(address) && !addresses.contains(&address) {
+                addresses.push(address);
+            }
+        }
+    }
+    addresses
+}
+
+/// The addresses `host` resolves to, each once; none if it does not.
+async fn resolve_all(host: &str) -> Vec<std::net::IpAddr> {
+    let mut addresses = Vec::new();
+    if let Ok(found) = tokio::net::lookup_host((host, 0)).await {
+        for address in found.map(|found| found.ip()) {
+            if !addresses.contains(&address) {
+                addresses.push(address);
+            }
+        }
+    }
+    addresses
+}
+
+/// Whether `address` is assigned to an interface of this machine: only
+/// then can a socket be bound to it. Binding a UDP socket sends nothing.
+fn is_local_address(address: std::net::IpAddr) -> bool {
+    std::net::UdpSocket::bind((address, 0)).is_ok()
+}
+
 /// The DNS names of the configured TLS certificate (the WKD DNS check).
 fn tls_names(config: &Config) -> Vec<String> {
     config
@@ -908,10 +948,8 @@ async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<
         web.mcp = mcp;
         // Client documents must never be fetched from this server itself
         // (docs/mcp.md 4.2), as with key lookups.
-        if let Some(mcp) = web.mcp.as_mut()
-            && let Ok(addresses) = tokio::net::lookup_host((config.hostname.as_str(), 0)).await
-        {
-            mcp.own_addresses = addresses.map(|a| a.ip()).collect();
+        if let Some(mcp) = web.mcp.as_mut() {
+            mcp.own_addresses = mcp_own_addresses(&config.hostname, &mcp.public_url).await;
         }
         if web.tls.is_none() && !web.allow_insecure_http {
             bail!("[http] needs a [tls] section (or allow_insecure_http for development)");
@@ -1183,4 +1221,40 @@ async fn migrate_blobs(
     switched.select(target);
     println!("{}", switched.render());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::IpAddr;
+
+    #[tokio::test]
+    async fn the_public_url_host_is_one_of_the_servers_own_addresses() {
+        let ip = |text: &str| text.parse::<IpAddr>().unwrap();
+        // Loopback is on every machine: a public_url there is this server.
+        let own = mcp_own_addresses("192.0.2.1", "https://127.0.0.1:8443").await;
+        assert_eq!(own, vec![ip("192.0.2.1"), ip("127.0.0.1")]);
+        // The hostname's addresses count whether or not they are local.
+        let own = mcp_own_addresses("127.0.0.1", "https://127.0.0.1").await;
+        assert_eq!(own, vec![ip("127.0.0.1")]);
+        // A name that does not resolve leaves the other's addresses.
+        let own = mcp_own_addresses("no-such-host.invalid", "https://127.0.0.1").await;
+        assert_eq!(own, vec![ip("127.0.0.1")]);
+        let own = mcp_own_addresses("192.0.2.1", "https://no-such-host.invalid").await;
+        assert_eq!(own, vec![ip("192.0.2.1")]);
+    }
+
+    /// A public_url host on addresses this machine does not have is a CDN
+    /// or proxy in front, shared with other sites: refusing its addresses
+    /// would refuse those sites' client documents.
+    #[tokio::test]
+    async fn a_cdn_in_front_is_not_one_of_the_servers_own_addresses() {
+        let ip = |text: &str| text.parse::<IpAddr>().unwrap();
+        for public_url in ["https://198.51.100.7", "https://[2001:db8::1]:8443"] {
+            let own = mcp_own_addresses("192.0.2.1", public_url).await;
+            assert_eq!(own, vec![ip("192.0.2.1")], "{public_url}");
+        }
+        assert!(is_local_address(ip("127.0.0.1")));
+        assert!(!is_local_address(ip("198.51.100.7")));
+    }
 }

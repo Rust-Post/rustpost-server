@@ -149,6 +149,18 @@ pub(crate) fn auth_server(issuer: &str, mcp: &Mcp, session_idle: Duration) -> Au
 /// are built from it, so it must be exactly what clients will compare
 /// with.
 pub fn parse_public_url(url: &str, allow_http: bool) -> Result<String, String> {
+    origin_host(url, allow_http).map(|_| url.to_ascii_lowercase())
+}
+
+/// The host of a public URL that [`parse_public_url`] accepts, lowercase,
+/// without its port or an IPv6 address's brackets: the name to resolve
+/// for the addresses the server is reached at.
+pub fn public_url_host(url: &str) -> Option<String> {
+    origin_host(url, true).ok()
+}
+
+/// The host of `url` if it is an origin, as [`parse_public_url`] explains.
+fn origin_host(url: &str, allow_http: bool) -> Result<String, String> {
     let lower = url.to_ascii_lowercase();
     let rest = match (
         lower.strip_prefix("https://"),
@@ -190,7 +202,7 @@ pub fn parse_public_url(url: &str, allow_http: bool) -> Result<String, String> {
     if port.is_some_and(|port| !port.parse::<u16>().is_ok_and(|port| port > 0)) {
         return Err("malformed port".into());
     }
-    Ok(lower)
+    Ok(host.to_owned())
 }
 
 /// Client ID Metadata Documents over the SSRF-safe fetcher of `rp-crypto`
@@ -894,6 +906,20 @@ async fn decide(
 ) -> Result<Response, Problem> {
     let mcp = enabled(&app)?;
     let (value, params) = consent_body(&headers, body).await?;
+    // The page showed the account it signed in as, and another tab may
+    // have replaced the shared cookie since: the decision is the account's
+    // the user reviewed, or nobody's.
+    let reviewed = value
+        .get("accountId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| Problem::invalid("Expected accountId, a string"))?;
+    if reviewed != authed.account.id.to_string() {
+        return Err(Problem::new(
+            StatusCode::CONFLICT,
+            "oauth.account_changed",
+            "The signed-in account changed",
+        ));
+    }
     let decision = match value.get("approve").and_then(Value::as_bool) {
         Some(false) => Decision::Deny,
         Some(true) => {
@@ -972,6 +998,22 @@ async fn delete_grant(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_host_of_a_public_url_is_what_resolves() {
+        for (url, host) in [
+            ("https://Mail.Example.org", "mail.example.org"),
+            ("https://mcp.example.net:8443", "mcp.example.net"),
+            ("https://[2001:DB8::1]:8443", "2001:db8::1"),
+            ("https://[2001:db8::1]", "2001:db8::1"),
+            ("http://203.0.113.9:8080", "203.0.113.9"),
+        ] {
+            assert_eq!(public_url_host(url).as_deref(), Some(host), "{url}");
+        }
+        for bad in ["", "mail.example.org", "https://mail.example.org/mcp"] {
+            assert_eq!(public_url_host(bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn the_public_url_is_an_origin() {
