@@ -513,7 +513,11 @@ fn compose_output() -> Value {
     object(
         json!({
             "id": { "type": "string", "description": "The id of the stored email." },
-            "mailbox_id": { "type": "string", "description": "The mailbox that holds it." },
+            "mailbox_id": {
+                "type": ["string", "null"],
+                "description": "The mailbox that holds it. Null only for a sent email whose \
+                    copy send_email then found in no mailbox (another client removed it at once).",
+            },
         }),
         &["id", "mailbox_id"],
     )
@@ -1359,17 +1363,27 @@ async fn create_draft(ctx: &ToolCtx<'_>, args: Args) -> ToolResult {
     Ok(json!({ "id": id, "mailbox_id": composed.drafts }))
 }
 
-/// What `send_email` says when it cannot tell whether the email went out.
-/// The model must not retry: a second call would send a second copy. Nor
-/// can the mailboxes tell: the draft becomes the Sent copy only when the
-/// submission succeeds, so it stays in Drafts, and Sent stays without it,
-/// even when the queue delivers the message. What does tell is a recipient,
-/// or the administrator's tracking center (docs/admin-api.md).
-const SEND_UNKNOWN: &str = "The email may have been sent: the server failed while sending it \
-    and cannot tell whether it went out. Do not send it again. Its copy stays in the Drafts \
-    mailbox and is not in Sent whether or not it went out, so the mailboxes cannot tell either. \
-    Tell the user, who can ask a recipient, or the server's administrator, whether it arrived \
-    before sending it again.";
+/// What `send_email` says when it cannot tell whether the email went out,
+/// naming the draft it stored when there is one. The model must not retry:
+/// a second call would send a second copy. Nor can the mailboxes tell: the
+/// draft becomes the Sent copy only when the submission succeeds, so this
+/// call leaves it where it was, and Sent without it, even when the queue
+/// delivers the message. Where the draft is now the call did not look:
+/// another client may have moved it. What does tell is a recipient, or the
+/// administrator's tracking center (docs/admin-api.md).
+fn send_unknown(id: Option<&str>) -> String {
+    let draft = match id {
+        Some(id) => format!("its draft (id {id})"),
+        None => "its draft".to_owned(),
+    };
+    format!(
+        "The email may have been sent: the server failed while sending it and cannot tell \
+         whether it went out. Do not send it again. This call did not move {draft} to Sent, \
+         whether or not it went out, so the mailboxes cannot tell either. Tell the user, who can \
+         ask a recipient, or the server's administrator, whether it arrived before sending it \
+         again."
+    )
+}
 
 /// What became of the draft of a refused send.
 enum Discarded {
@@ -1384,7 +1398,9 @@ enum Discarded {
     Sending,
     /// Changed by someone else since this call stored it, so kept.
     Changed,
-    /// Not removed, for a reason of the server's: still in Drafts.
+    /// Not removed, for a reason of the server's. Where it is the call
+    /// cannot tell: the failure may come after another client moved it, or
+    /// even after the removal was made.
     Failed,
 }
 
@@ -1430,7 +1446,7 @@ async fn discard_draft(ctx: &ToolCtx<'_>, id: &str, drafts: &str) -> Discarded {
             Discarded::Changed
         }
         Err(error) => {
-            tracing::warn!(%account, %error, "the draft of a refused MCP send stayed in Drafts");
+            tracing::warn!(%account, %error, "the draft of a refused MCP send could not be removed");
             Discarded::Failed
         }
     }
@@ -1514,7 +1530,8 @@ async fn send_email(ctx: &ToolCtx<'_>, args: Args) -> ToolResult {
                          it too."
                     ),
                     Discarded::Failed => format!(
-                        " Its draft (id {id}) could not be removed and stays in the Drafts mailbox."
+                        " This call could not remove its draft (id {id}), which may still be in \
+                         the Drafts mailbox, or wherever another client moved it."
                     ),
                 };
                 ToolError::failed(format!("{NOT_SENT}: {reason}.{left}"))
@@ -1522,13 +1539,13 @@ async fn send_email(ctx: &ToolCtx<'_>, args: Args) -> ToolResult {
             (Some(refusal), None) => {
                 ToolError::failed(format!("{NOT_SENT}: {}.", set_error_text(refusal)))
             }
-            (None, _) => {
+            (None, id) => {
                 let error = answers
                     .find("s", "error")
                     .map(Value::to_string)
                     .unwrap_or_default();
                 tracing::error!(account = %ctx.caller.account.id, %error, "an MCP send failed and may have gone out; its draft stays");
-                ToolError::failed(SEND_UNKNOWN)
+                ToolError::failed(send_unknown(id.as_deref()))
             }
         });
     }
@@ -1545,9 +1562,12 @@ async fn send_email(ctx: &ToolCtx<'_>, args: Args) -> ToolResult {
     let moved = answers
         .find("s", "Email/set")
         .is_some_and(|answer| answer["updated"].get(&id).is_some());
-    if !moved {
-        tracing::warn!(account = %ctx.caller.account.id, "an email sent over MCP stayed in Drafts");
-    }
+    let mailbox = if moved {
+        Some(sent.to_owned())
+    } else {
+        tracing::warn!(account = %ctx.caller.account.id, "an email sent over MCP was not moved to Sent");
+        holder(ctx, &id, drafts).await
+    };
     // A mail client marks the message it answered. That is a change to
     // another email, so it needs the scope for changes; without it the
     // reply is sent all the same.
@@ -1557,6 +1577,24 @@ async fn send_email(ctx: &ToolCtx<'_>, args: Args) -> ToolResult {
         let update = json!({ "update": { original: { "keywords/$answered": true } } });
         let _ = jmap(ctx, vec![call(ctx, "Email/set", update, "a")]).await;
     }
-    let mailbox = if moved { sent } else { drafts.as_str() };
     Ok(json!({ "id": id, "mailbox_id": mailbox }))
+}
+
+/// A mailbox that holds the email `id` now, Drafts first, or `None` when
+/// no mailbox does or it cannot be read. For a sent email whose move to
+/// Sent failed: that failure may be another client's move or removal, so
+/// Drafts is not assumed.
+async fn holder(ctx: &ToolCtx<'_>, id: &str, drafts: &str) -> Option<String> {
+    let get = call(
+        ctx,
+        "Email/get",
+        json!({ "ids": [id], "properties": ["mailboxIds"] }),
+        "h",
+    );
+    let answers = jmap(ctx, vec![get]).await.ok()?;
+    let held = answers.find("h", "Email/get")?["list"][0]["mailboxIds"].as_object()?;
+    if held.contains_key(drafts) {
+        return Some(drafts.to_owned());
+    }
+    held.keys().next().cloned()
 }

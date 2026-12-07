@@ -642,8 +642,10 @@ only that the email was not sent, and why. Otherwise the draft is kept and
 the error gives its id and says which case it is: a submission is recorded
 for it (another client sent it), a send of it has begun and not finished (it
 may have gone out), it changed (another client moved it or changed its flags
-or keywords, and may have sent it from there), or it could not be removed
-(the store failed) and stays in Drafts.
+or keywords, and may have sent it from there), or the call could not remove
+it (the store failed). In that last case the error does not say where the
+draft is, which a failed removal does not tell: in Drafts, or wherever
+another client moved it.
 
 A send under way is one that `EmailSubmission/set` began: it hands the
 message to the outbound queue before it records the submission, so between
@@ -660,13 +662,19 @@ A send is refused only when `EmailSubmission/set` answers with a SetError
 for it, which it gives before it hands anything to the outbound queue. When
 the method fails as a whole instead, the queue may already hold the message
 (it is queued before the submission is recorded) and deliver it, so
-`send_email` keeps the draft and answers with an error that says the email
-may have been sent and must not be sent again: a retry would send a second
-copy. Sent and Drafts cannot settle it: the draft becomes the Sent copy only
-when the submission succeeds, so on this path it stays in Drafts and Sent
-stays without it even when the message is delivered. The error says so, and
-points the user at a recipient or the administrator (whose tracking center,
-docs/admin-api.md, shows what happened to the message).
+`send_email` keeps the draft and answers with an error that gives the
+draft's id and says the email may have been sent and must not be sent
+again: a retry would send a second copy. Sent and Drafts cannot settle it:
+the draft becomes the Sent copy only when the submission succeeds, so on
+this path the call does not move it to Sent, and Sent stays without it even
+when the message is delivered. The error says so, and points the user at a
+recipient or the administrator (whose tracking center, docs/admin-api.md,
+shows what happened to the message).
+
+A sent email whose move to Sent fails (another client moved or removed the
+draft the moment it was sent) is still sent: `send_email` answers with its
+id and the mailbox that holds it then, Drafts first, looked up rather than
+assumed, and `mailbox_id` null when no mailbox holds it any more.
 
 A call whose result is lost (the client timed out, or the connection
 dropped) may have sent the email, and `send_email` cannot recognise a second

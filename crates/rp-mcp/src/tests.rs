@@ -2101,8 +2101,9 @@ async fn a_refused_send_keeps_a_draft_another_client_changed() {
     assert_eq!(env.delivered_to(&env.eva).await.len(), 0);
 }
 
-/// The draft of a refused send cannot be removed: the error says the
-/// draft stays, and which it is, instead of promising a clean Drafts.
+/// The draft of a refused send cannot be removed: the error names the
+/// draft instead of promising a clean Drafts, and does not claim to know
+/// where it is, which a failed removal does not tell.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_send_names_a_draft_it_could_not_remove() {
     let env = Env::new().await;
@@ -2120,8 +2121,9 @@ async fn a_refused_send_names_a_draft_it_could_not_remove() {
     assert_eq!(
         message,
         format!(
-            "The email was not sent: at most 100 recipients. Its draft (id {}) could not be \
-             removed and stays in the Drafts mailbox.",
+            "The email was not sent: at most 100 recipients. This call could not remove its \
+             draft (id {}), which may still be in the Drafts mailbox, or wherever another client \
+             moved it.",
             drafts[0]
         )
     );
@@ -2156,19 +2158,52 @@ async fn send_email_keeps_the_draft_when_the_outcome_is_unknown() {
         "{message}"
     );
     assert!(message.contains("Do not send it again"), "{message}");
-    // The mailboxes look as they do for a send that never left, so the
-    // message must not send the user to them to find out.
-    assert!(
-        message.contains("is not in Sent whether or not it went out"),
-        "{message}"
-    );
-    assert!(!message.contains("check Sent"), "{message}");
     // The draft is still there, and the queue delivers the message.
     let drafts = env.ids_in("drafts").await;
     assert_eq!(drafts.len(), 1);
+    // The mailboxes look as they do for a send that never left, so the
+    // message must not send the user to them to find out. It names the
+    // draft, and says only what this call did with it.
+    assert!(
+        message.contains(&format!(
+            "This call did not move its draft (id {}) to Sent, whether or not it went out",
+            drafts[0]
+        )),
+        "{message}"
+    );
+    assert!(!message.contains("check Sent"), "{message}");
     let draft = env.tool("get_email", json!({ "id": drafts[0] })).await;
     assert_eq!(draft["subject"], "Maybe");
     assert_eq!(env.ids_in("sent").await, Vec::<String>::new());
+    assert_eq!(env.delivered_to(&env.eva).await.len(), 1);
+}
+
+/// The email is sent, but its move to Sent fails: another client removed
+/// the draft the moment the submission was recorded (a trigger here). The
+/// result must not name Drafts as its mailbox, which it no longer is in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sent_email_whose_copy_went_names_no_mailbox() {
+    let env = Env::new().await;
+    env.store
+        .execute_sql(
+            "CREATE FUNCTION remove_copy() RETURNS trigger LANGUAGE plpgsql \
+             AS $$ BEGIN \
+             DELETE FROM mailbox_message \
+             WHERE account_id = NEW.account_id AND email_id = NEW.email_id; \
+             DELETE FROM email WHERE account_id = NEW.account_id AND id = NEW.email_id; \
+             RETURN NULL; END $$; \
+             CREATE TRIGGER remove_copy AFTER INSERT ON email_submission \
+             FOR EACH ROW EXECUTE FUNCTION remove_copy();",
+        )
+        .await;
+    let sent = env
+        .tool(
+            "send_email",
+            json!({ "to": ["eva@example.org"], "subject": "Gone", "body": "x" }),
+        )
+        .await;
+    assert_eq!(sent["mailbox_id"], Value::Null, "{sent}");
+    assert!(sent["id"].as_str().is_some_and(|id| id.starts_with('E')));
     assert_eq!(env.delivered_to(&env.eva).await.len(), 1);
 }
 
