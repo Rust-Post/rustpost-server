@@ -881,35 +881,6 @@ def test_grants(server, browser, public, tokens):
     check(web(server, browser.cookie, "DELETE", path).status == 204, "deleting it again is still 204")
 
 
-def toml_string(value):
-    """`value` as a TOML basic string: quotes, backslashes and control
-    characters escaped, so that a path with any of them stays one value."""
-    escapes = {'"': '\\"', "\\": "\\\\", "\b": "\\b", "\t": "\\t", "\n": "\\n",
-               "\f": "\\f", "\r": "\\r"}
-    out = []
-    for char in value:
-        if char in escapes:
-            out.append(escapes[char])
-        elif ord(char) < 0x20 or ord(char) == 0x7F:
-            out.append(f"\\u{ord(char):04X}")
-        else:
-            out.append(char)
-    return '"' + "".join(out) + '"'
-
-
-def test_toml_string():
-    """The encoding round-trips through a TOML parser, where there is one
-    (Python 3.11 and later)."""
-    try:
-        import tomllib
-    except ImportError:
-        return
-    for value in ['/tmp/RustPost "QA"/webmail', "C:\\web\\root", "tab\there\nline\x7f\x01", "ñ/ü"]:
-        parsed = tomllib.loads(f"web_root = {toml_string(value)}\n")["web_root"]
-        if parsed != value:
-            raise AssertionError(f"toml_string({value!r}) reads back as {parsed!r}")
-
-
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("binary")
@@ -919,7 +890,7 @@ def main():
     args = parser.parse_args()
     if not args.postgres:
         parser.error("needs PostgreSQL: pass --postgres URL or set RUSTPOST_E2E_POSTGRES_URL")
-    test_toml_string()
+    e2e.test_toml_string()
     schema = e2e.Schema(args.postgres)
     print(f"PostgreSQL schema {schema.name}")
     try:
@@ -933,10 +904,14 @@ def main():
                     web_root.mkdir()
                     (web_root / "index.html").write_text(INDEX)
                 config = server.config.read_text()
-                with_web = config.replace("[http]\n", f"[http]\nweb_root = {toml_string(str(web_root))}\n")
+                with_web = config.replace(
+                    "[http]\n", f"[http]\nweb_root = {e2e.toml_string(web_root)}\n")
                 if with_web == config:
                     raise RuntimeError("the harness's configuration has no [http] section")
-                server.config.write_text(with_web + "[mcp]\nenabled = true\n")
+                with_web += "[mcp]\nenabled = true\n"
+                e2e.toml_values(with_web, {("http", "web_root"): str(web_root),
+                                           ("mcp", "enabled"): True})
+                server.config.write_text(with_web)
                 # The default public URL: the hostname, and the HTTPS
                 # listener's port because it is not 443 (docs/mcp.md 3).
                 server.public_url = f"https://mail.{DOMAIN}:{server.http_port}"
