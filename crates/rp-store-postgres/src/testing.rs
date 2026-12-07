@@ -234,6 +234,15 @@ impl HeldAccount {
         wait_for_waiter(&mut self.conn, "nothing waited for the account's lock").await;
     }
 
+    /// Lets the waiting change go on, having changed nothing.
+    pub async fn release(mut self) {
+        sqlx::raw_sql("COMMIT")
+            .execute(&mut self.conn)
+            .await
+            .unwrap();
+        let _ = self.conn.close().await;
+    }
+
     /// Changes an email, as an `Email/set` or STORE of another session
     /// does, and lets the waiting change go on.
     pub async fn update_email(mut self, email: rp_core::EmailId, change: rp_store::EmailChange) {

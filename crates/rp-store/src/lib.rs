@@ -27,8 +27,8 @@ pub use contacts::{ContactStore, DirectoryFields, DirectoryUpdate};
 pub use crypto::CryptoStore;
 pub use oauth::{
     NewOauthGrant, NewOauthToken, OAUTH_CLIENT_METADATA, OAUTH_CLIENT_REGISTERED,
-    OAUTH_TOKEN_ACCESS, OAUTH_TOKEN_REFRESH, OauthClient, OauthGrant, OauthGranted, OauthRedeemed,
-    OauthRotated, OauthStore, OauthToken, RedeemOauthCode, RotateOauthToken,
+    OAUTH_TOKEN_ACCESS, OAUTH_TOKEN_REFRESH, OauthClient, OauthClock, OauthGrant, OauthGranted,
+    OauthRedeemed, OauthRotated, OauthStore, OauthToken, RedeemOauthCode, RotateOauthToken,
 };
 pub use sieve::SieveStore;
 pub use trace::{

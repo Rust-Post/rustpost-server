@@ -6,11 +6,15 @@
 //! is only made for a signed-in, enabled account.
 //!
 //! Codes, tokens and client secrets arrive here as hashes. Times are Unix
-//! seconds, given by the caller.
+//! seconds, given by the caller: as values where they are only recorded,
+//! and as an [`OauthClock`] where a time limit is checked, so that the
+//! check compares with the time once the locks it depends on are held,
+//! not with a time read before the transaction waited for them.
 
 use crate::{Account, Result};
 use async_trait::async_trait;
 use rp_core::AccountId;
+use std::sync::Arc;
 
 /// `oauth_client.kind`.
 pub const OAUTH_CLIENT_REGISTERED: &str = "registered";
@@ -38,6 +42,38 @@ pub struct OauthClient {
     /// The stored copy's version: the store gives every save a number no
     /// save of any client had before, and ignores what a caller puts here.
     pub version: i64,
+}
+
+/// Reads the time, in Unix seconds. The store reads it once a transaction
+/// holds the locks a time limit is checked under: a transaction can wait
+/// behind another for as long as that one runs, and a session, code or
+/// token that expires meanwhile counts as expired.
+#[derive(Clone)]
+pub struct OauthClock(Arc<dyn Fn() -> i64 + Send + Sync>);
+
+impl OauthClock {
+    pub fn new(read: impl Fn() -> i64 + Send + Sync + 'static) -> Self {
+        Self(Arc::new(read))
+    }
+
+    pub fn from_arc(read: Arc<dyn Fn() -> i64 + Send + Sync>) -> Self {
+        Self(read)
+    }
+
+    /// A clock that always says `at`.
+    pub fn at(at: i64) -> Self {
+        Self::new(move || at)
+    }
+
+    pub fn now(&self) -> i64 {
+        (self.0)()
+    }
+}
+
+impl std::fmt::Debug for OauthClock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OauthClock")
+    }
 }
 
 /// A grant with what the interface and the logs say about its client.
@@ -69,14 +105,16 @@ pub struct NewOauthGrant {
     pub client_version: i64,
     pub scope: String,
     pub resource: String,
+    /// When the grant is recorded as made.
     pub now: i64,
     /// The hash of the web session that approved. The grant is only made
-    /// while that session is live: before its absolute expiry at
-    /// `session_now`, and last used after `session_idle_cutoff`, as
-    /// `Store::web_session` decides.
+    /// while that session is live, as `Store::web_session` decides: before
+    /// its absolute expiry, and last used less than `session_idle` seconds
+    /// before, both at the time `session_clock` gives once the account,
+    /// the session and the client are locked.
     pub session_hash: String,
-    pub session_now: i64,
-    pub session_idle_cutoff: i64,
+    pub session_clock: OauthClock,
+    pub session_idle: i64,
     pub code_hash: String,
     pub redirect_uri: String,
     pub code_challenge: String,
@@ -116,7 +154,9 @@ pub struct RedeemOauthCode {
     /// The `resource` the request named, if any: it must be the grant's
     /// too.
     pub requested_resource: Option<String>,
-    pub now: i64,
+    /// Read once the grant is locked: the code's expiry is checked, and its
+    /// use and the new tokens recorded, at that time.
+    pub clock: OauthClock,
     pub access: NewOauthToken,
     pub refresh: NewOauthToken,
 }
@@ -150,7 +190,9 @@ pub enum OauthRedeemed {
 #[derive(Clone, Debug)]
 pub struct RotateOauthToken {
     pub token_hash: String,
-    pub now: i64,
+    /// Read once the grant is locked: the token's expiry and the grace
+    /// period are checked, and the rotation recorded, at that time.
+    pub clock: OauthClock,
     /// A token rotated less than this many seconds ago is a retry.
     pub grace: i64,
     /// The new access token's scope; the new refresh token keeps the
@@ -318,9 +360,9 @@ pub(crate) mod conformance {
             resource: RESOURCE.into(),
             now,
             session_hash: session.into(),
-            session_now: now,
-            // The sessions here were last used at 1000.
-            session_idle_cutoff: 0,
+            session_clock: OauthClock::at(now),
+            // The sessions here were last used at 1000: far less long ago.
+            session_idle: 1_000_000,
             code_hash: unique("code-"),
             redirect_uri: REDIRECT.into(),
             code_challenge: CHALLENGE.into(),
@@ -343,7 +385,7 @@ pub(crate) mod conformance {
             code_challenge: Some(grant.code_challenge.clone()),
             resource: RESOURCE.into(),
             requested_resource: None,
-            now,
+            clock: OauthClock::at(now),
             access: token(now + 3_600),
             refresh: token(now + 30 * 86_400),
         }
@@ -352,7 +394,7 @@ pub(crate) mod conformance {
     fn rotate(refresh: &str, now: i64) -> RotateOauthToken {
         RotateOauthToken {
             token_hash: refresh.into(),
-            now,
+            clock: OauthClock::at(now),
             grace: 60,
             access_scope: "mail:read".into(),
             access: token(now + 3_600),
@@ -575,13 +617,13 @@ pub(crate) mod conformance {
         let expired = new_grant(&ana, &client, &ends, 2_000);
         assert_eq!(oauth.create_oauth_grant(expired).await.unwrap(), SIGNED_OUT);
         let mut idle = new_grant(&ana, &client, &session, 2_000);
-        idle.session_idle_cutoff = 1_000;
+        idle.session_idle = 1_000;
         assert_eq!(oauth.create_oauth_grant(idle).await.unwrap(), SIGNED_OUT);
         assert!(oauth.oauth_grants(ana.id).await.unwrap().is_empty());
         assert!(oauth.oauth_grants(eva.id).await.unwrap().is_empty());
 
         let mut grant = new_grant(&ana, &client, &session, 2_000);
-        grant.session_idle_cutoff = 999;
+        grant.session_idle = 1_001;
         assert_eq!(
             oauth.create_oauth_grant(grant.clone()).await.unwrap(),
             CREATED
@@ -755,8 +797,8 @@ pub(crate) mod conformance {
                 r.resource = "https://mail.example.net/mcp".into();
                 r.requested_resource = Some(RESOURCE.into());
             },
-            |r| r.now = 2_060,
-            |r| r.now = 9_999,
+            |r| r.clock = OauthClock::at(2_060),
+            |r| r.clock = OauthClock::at(9_999),
         ];
         for spoil in spoils {
             let (account, _, grant) = granted(&*store).await;

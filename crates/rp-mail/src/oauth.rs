@@ -17,7 +17,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rp_store::{
     NewOauthGrant, NewOauthToken, OAUTH_CLIENT_METADATA, OAUTH_CLIENT_REGISTERED,
-    OAUTH_TOKEN_ACCESS, OAUTH_TOKEN_REFRESH, OauthGranted, OauthRedeemed, OauthRotated,
+    OAUTH_TOKEN_ACCESS, OAUTH_TOKEN_REFRESH, OauthClock, OauthGranted, OauthRedeemed, OauthRotated,
     RedeemOauthCode, RotateOauthToken, StoreError,
 };
 use serde_json::Value;
@@ -116,6 +116,14 @@ impl AuthServer {
         self.clock
             .as_ref()
             .map_or_else(crate::unix_now, |clock| clock())
+    }
+
+    /// The same time, for the store to read once it holds its locks.
+    fn store_clock(&self) -> OauthClock {
+        match &self.clock {
+            Some(clock) => OauthClock::from_arc(clock.clone()),
+            None => OauthClock::new(crate::unix_now),
+        }
     }
 }
 
@@ -1085,10 +1093,6 @@ impl Mail {
             .collect();
         let now = server.now();
         let code = random(32)?;
-        // The session may have expired while the client document was
-        // fetched: it must still be live when the grant is made. Its
-        // times are the system's, as in `Mail::web_session`.
-        let session_now = crate::unix_now();
         let grant = NewOauthGrant {
             id: random(16)?,
             account_id: account.id,
@@ -1098,8 +1102,13 @@ impl Mail {
             resource: consent.resource.clone(),
             now,
             session_hash: token_hash(session_token),
-            session_now,
-            session_idle_cutoff: session_now.saturating_sub(server.session_idle),
+            // The session may have expired while the client document was
+            // fetched, or while the grant waited for a lock: it must still
+            // be live when the grant is made, so the store reads the time
+            // then. Session times are the system's, as in
+            // `Mail::web_session`.
+            session_clock: OauthClock::new(crate::unix_now),
+            session_idle: server.session_idle,
             code_hash: token_hash(&code),
             redirect_uri: consent.redirect_uri.clone(),
             code_challenge: consent.code_challenge.clone(),
@@ -1165,7 +1174,8 @@ impl Mail {
             // is not redeemed either, even by a request that names it.
             resource: server.resource.clone(),
             requested_resource: resource.map(str::to_owned),
-            now,
+            // The code's expiry is checked once its grant is locked.
+            clock: server.store_clock(),
             access: minted.access_row.clone(),
             refresh: minted.refresh_row.clone(),
         };
@@ -1219,7 +1229,8 @@ impl Mail {
         let minted = mint(now)?;
         let request = RotateOauthToken {
             token_hash: hash,
-            now,
+            // Expiry and grace period are checked once the grant is locked.
+            clock: server.store_clock(),
             grace: REFRESH_GRACE,
             access_scope: access_scope.clone(),
             access: minted.access_row.clone(),
@@ -1253,6 +1264,11 @@ impl Mail {
         if !well_formed(token, ACCESS_TOKEN_PREFIX) {
             return Ok(None);
         }
+        // The lookup is the instant the request is authorized (docs/mcp.md
+        // 4.7): a token live then serves the request to its end, as a web
+        // session does. Recording the use below may wait for a lock, and
+        // checking the expiry again after it would only move that instant,
+        // not remove it, so it is not checked again.
         let now = server.now();
         let found = self
             .store

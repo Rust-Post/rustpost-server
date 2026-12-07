@@ -213,24 +213,24 @@ async fn create_grant(conn: &mut Conn, grant: NewOauthGrant) -> Result<OauthGran
     if disabled != Some(0) {
         return Ok(OauthGranted::SignedOut);
     }
-    // Then the session row, shared and only if live (as `web_session`
-    // decides): a logout that has not committed makes this wait, so the
-    // grant is made before the logout ends or not at all. Logout locks
-    // only the session, so the order account, session is safe.
-    let session: Option<i32> = sqlx::query_scalar(
-        "SELECT 1 FROM web_session WHERE token_hash = $1 AND account_id = $2 \
-         AND expires_at > $3 AND last_seen_at > $4 FOR SHARE",
+    // Then the session row, shared: a logout that has not committed makes
+    // this wait, so the grant is made before the logout ends or not at
+    // all. Logout locks only the session, so the order account, session
+    // is safe. Whether it is still live is decided below.
+    let session = sqlx::query(
+        "SELECT expires_at, last_seen_at FROM web_session \
+         WHERE token_hash = $1 AND account_id = $2 FOR SHARE",
     )
     .bind(&grant.session_hash)
     .bind(grant.account_id.to_string())
-    .bind(grant.session_now)
-    .bind(grant.session_idle_cutoff)
     .fetch_optional(&mut *conn)
     .await
     .map_err(map_err)?;
-    if session.is_none() {
+    let Some(session) = session else {
         return Ok(OauthGranted::SignedOut);
-    }
+    };
+    let expires_at: i64 = session.try_get("expires_at").map_err(map_err)?;
+    let last_seen_at: i64 = session.try_get("last_seen_at").map_err(map_err)?;
     // Then the client row, as a save of its document takes it: a save
     // under way makes this wait and then find a new version, and a save
     // that comes later waits for this grant. So a code is sent only to a
@@ -243,6 +243,13 @@ async fn create_grant(conn: &mut Conn, grant: NewOauthGrant) -> Result<OauthGran
             .fetch_optional(&mut *conn)
             .await
             .map_err(map_err)?;
+    // Every lock is held now, and any of them may have been waited for:
+    // the session is judged live or not at this moment (as `web_session`
+    // judges it), not at one before the waits.
+    let now = grant.session_clock.now();
+    if expires_at <= now || last_seen_at <= now.saturating_sub(grant.session_idle) {
+        return Ok(OauthGranted::SignedOut);
+    }
     if version != Some(grant.client_version) {
         return Ok(OauthGranted::ClientChanged);
     }
@@ -391,12 +398,14 @@ async fn redeem_code(conn: &mut Conn, redeem: RedeemOauthCode) -> Result<OauthRe
     let Some(mut grant) = lock_grant(conn, &grant).await? else {
         return Ok(OauthRedeemed::Invalid);
     };
+    // After the wait for the grant: a code that expired meanwhile has.
+    let now = redeem.clock.now();
     let code = sqlx::query(
         "UPDATE oauth_code SET used_at = $2 WHERE code_hash = $1 AND used_at IS NULL \
          RETURNING redirect_uri, code_challenge, expires_at",
     )
     .bind(&redeem.code_hash)
-    .bind(redeem.now)
+    .bind(now)
     .fetch_optional(&mut *conn)
     .await
     .map_err(map_err)?;
@@ -408,7 +417,7 @@ async fn redeem_code(conn: &mut Conn, redeem: RedeemOauthCode) -> Result<OauthRe
     let redirect_uri: String = code.try_get("redirect_uri").map_err(map_err)?;
     let challenge: String = code.try_get("code_challenge").map_err(map_err)?;
     let expires_at: i64 = code.try_get("expires_at").map_err(map_err)?;
-    let matches = expires_at > redeem.now
+    let matches = expires_at > now
         && grant.client_id == redeem.client_id
         && redirect_uri == redeem.redirect_uri
         && redeem.code_challenge.as_deref() == Some(challenge.as_str())
@@ -430,7 +439,7 @@ async fn redeem_code(conn: &mut Conn, redeem: RedeemOauthCode) -> Result<OauthRe
         &scope,
         &redeem.access,
         &redeem.refresh,
-        redeem.now,
+        now,
     )
     .await?;
     Ok(OauthRedeemed::Issued(grant))
@@ -450,7 +459,9 @@ async fn rotate_token(conn: &mut Conn, rotate: RotateOauthToken) -> Result<Oauth
     let Some(mut grant) = lock_grant(conn, &grant).await? else {
         return Ok(OauthRotated::Invalid);
     };
-    // Again, now that no other rotation of this grant can run.
+    // Again, now that no other rotation of this grant can run, and at the
+    // time after the wait for it.
+    let now = rotate.clock.now();
     let token = sqlx::query("SELECT used_at, expires_at FROM oauth_token WHERE token_hash = $1")
         .bind(&rotate.token_hash)
         .fetch_optional(&mut *conn)
@@ -461,11 +472,11 @@ async fn rotate_token(conn: &mut Conn, rotate: RotateOauthToken) -> Result<Oauth
     };
     let used_at: Option<i64> = token.try_get("used_at").map_err(map_err)?;
     let expires_at: i64 = token.try_get("expires_at").map_err(map_err)?;
-    if expires_at <= rotate.now {
+    if expires_at <= now {
         return Ok(OauthRotated::Invalid);
     }
     if let Some(used_at) = used_at {
-        if rotate.now.saturating_sub(used_at) < rotate.grace {
+        if now.saturating_sub(used_at) < rotate.grace {
             return Ok(OauthRotated::Retried);
         }
         delete_grant(conn, &grant.id, None).await?;
@@ -473,7 +484,7 @@ async fn rotate_token(conn: &mut Conn, rotate: RotateOauthToken) -> Result<Oauth
     }
     sqlx::query("UPDATE oauth_token SET used_at = $2 WHERE token_hash = $1")
         .bind(&rotate.token_hash)
-        .bind(rotate.now)
+        .bind(now)
         .execute(&mut *conn)
         .await
         .map_err(map_err)?;
@@ -485,15 +496,7 @@ async fn rotate_token(conn: &mut Conn, rotate: RotateOauthToken) -> Result<Oauth
         .await
         .map_err(map_err)?;
     let (access, refresh) = (&rotate.access, &rotate.refresh);
-    issue(
-        conn,
-        &mut grant,
-        &rotate.access_scope,
-        access,
-        refresh,
-        rotate.now,
-    )
-    .await?;
+    issue(conn, &mut grant, &rotate.access_scope, access, refresh, now).await?;
     Ok(OauthRotated::Rotated(grant))
 }
 
@@ -640,8 +643,9 @@ impl OauthStore for PostgresStore {
 mod tests {
     use super::*;
     use crate::testing;
-    use rp_store::Store;
+    use rp_store::{OauthClock, Store};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicI64, Ordering};
     use std::time::Duration;
 
     const REDIRECT: &str = "https://app.example/cb";
@@ -691,8 +695,8 @@ mod tests {
             resource: "https://mail.example.org/mcp".into(),
             now: 2_000,
             session_hash: "session".into(),
-            session_now: 2_000,
-            session_idle_cutoff: 0,
+            session_clock: OauthClock::at(2_000),
+            session_idle: 1_000_000,
             code_hash: "code".into(),
             redirect_uri: REDIRECT.into(),
             code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM".into(),
@@ -708,6 +712,49 @@ mod tests {
     ) -> tokio::task::JoinHandle<OauthGranted> {
         let store = store.clone();
         tokio::spawn(async move { store.oauth().create_oauth_grant(grant).await.unwrap() })
+    }
+
+    /// A clock the test moves, and the store reads.
+    fn clock(at: i64) -> (Arc<AtomicI64>, OauthClock) {
+        let time = Arc::new(AtomicI64::new(at));
+        let read = time.clone();
+        (time, OauthClock::new(move || read.load(Ordering::SeqCst)))
+    }
+
+    /// Holds a grant's row, as a redemption, rotation or revocation of it
+    /// under way does.
+    async fn hold_grant(
+        store: &PostgresStore,
+        id: &str,
+    ) -> sqlx::Transaction<'static, sqlx::Postgres> {
+        let mut held = store.pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM oauth_grant WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .fetch_one(&mut *held)
+            .await
+            .unwrap();
+        held
+    }
+
+    fn new_token(hash: &str, expires_at: i64) -> NewOauthToken {
+        NewOauthToken {
+            token_hash: hash.into(),
+            expires_at,
+        }
+    }
+
+    fn redemption(grant: &NewOauthGrant, clock: OauthClock, refresh: &str) -> RedeemOauthCode {
+        RedeemOauthCode {
+            code_hash: grant.code_hash.clone(),
+            client_id: grant.client_id.clone(),
+            redirect_uri: grant.redirect_uri.clone(),
+            code_challenge: Some(grant.code_challenge.clone()),
+            resource: grant.resource.clone(),
+            requested_resource: None,
+            clock,
+            access: new_token(&format!("access-{refresh}"), 5_000),
+            refresh: new_token(refresh, 10_000),
+        }
     }
 
     async fn outcome<T>(task: tokio::task::JoinHandle<T>) -> T {
@@ -758,5 +805,113 @@ mod tests {
         save.commit().await.unwrap();
         assert_eq!(outcome(consent).await, OauthGranted::ClientChanged);
         assert!(store.oauth().oauth_grants(ana.id).await.unwrap().is_empty());
+    }
+
+    /// A session that expires, or passes its idle timeout, while the grant
+    /// waits for a lock (here the account's) is not live when the grant is
+    /// made: its liveness is judged at the time after the wait.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_session_that_ends_while_its_grant_waits_cannot_approve() {
+        let store = Arc::new(testing::store().await);
+        let (ana, client) = approver(&store).await;
+        store
+            .create_web_session("ending", ana.id, 1_000, 3_000)
+            .await
+            .unwrap();
+        // (session, idle timeout, a time it is no longer live at); both are
+        // live at 2000, the session last used at 1000.
+        for (session, idle, ended) in [("ending", 1_000_000, 3_000), ("session", 1_500, 2_500)] {
+            let (time, clock) = self::clock(2_000);
+            let mut held = store.hold_account(ana.id).await;
+            let approval = NewOauthGrant {
+                session_hash: session.into(),
+                session_idle: idle,
+                session_clock: clock,
+                ..grant(ana.id, &client)
+            };
+            let consent = spawn_grant(&store, approval);
+            held.wait_for_waiter().await;
+            time.store(ended, Ordering::SeqCst);
+            held.release().await;
+            assert_eq!(outcome(consent).await, OauthGranted::SignedOut, "{session}");
+        }
+        assert!(store.oauth().oauth_grants(ana.id).await.unwrap().is_empty());
+
+        // While it stays live, the same wait ends in a grant.
+        let mut held = store.hold_account(ana.id).await;
+        let consent = spawn_grant(&store, grant(ana.id, &client));
+        held.wait_for_waiter().await;
+        held.release().await;
+        assert_eq!(outcome(consent).await, OauthGranted::Created);
+    }
+
+    /// A code, or a refresh token, that expires while its redemption or
+    /// rotation waits for the grant's lock is expired when it is checked,
+    /// and nothing is issued for it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_code_or_token_that_expires_while_waiting_for_its_grant_is_refused() {
+        let store = Arc::new(testing::store().await);
+        let (ana, client) = approver(&store).await;
+        let oauth = store.oauth();
+
+        // The code expires at 2060.
+        let first = grant(ana.id, &client);
+        assert_eq!(
+            oauth.create_oauth_grant(first.clone()).await.unwrap(),
+            OauthGranted::Created
+        );
+        let (time, clock) = self::clock(2_010);
+        let mut held = hold_grant(&store, &first.id).await;
+        let redeem = redemption(&first, clock, "late");
+        let task = {
+            let store = store.clone();
+            tokio::spawn(async move { store.oauth().redeem_oauth_code(redeem).await.unwrap() })
+        };
+        testing::wait_for_waiter(&mut held, "the redemption did not wait for the grant").await;
+        time.store(2_060, Ordering::SeqCst);
+        held.commit().await.unwrap();
+        assert_eq!(outcome(task).await, OauthRedeemed::Invalid);
+        assert!(oauth.oauth_token("late").await.unwrap().is_none());
+
+        // The refresh token of another grant expires at 10000.
+        let second = NewOauthGrant {
+            id: "second".into(),
+            code_hash: "second-code".into(),
+            ..grant(ana.id, &client)
+        };
+        assert_eq!(
+            oauth.create_oauth_grant(second.clone()).await.unwrap(),
+            OauthGranted::Created
+        );
+        let issued = redemption(&second, OauthClock::at(2_010), "refresh");
+        let redeemed = oauth.redeem_oauth_code(issued).await.unwrap();
+        assert!(matches!(redeemed, OauthRedeemed::Issued(_)));
+        let (time, clock) = self::clock(9_999);
+        let mut held = hold_grant(&store, &second.id).await;
+        let rotate = RotateOauthToken {
+            token_hash: "refresh".into(),
+            clock,
+            grace: 60,
+            access_scope: "mail:read".into(),
+            access: new_token("rotated-access", 13_600),
+            refresh: new_token("rotated-refresh", 20_000),
+        };
+        let task = {
+            let store = store.clone();
+            tokio::spawn(async move { store.oauth().rotate_oauth_token(rotate).await.unwrap() })
+        };
+        testing::wait_for_waiter(&mut held, "the rotation did not wait for the grant").await;
+        time.store(10_000, Ordering::SeqCst);
+        held.commit().await.unwrap();
+        assert_eq!(outcome(task).await, OauthRotated::Invalid);
+        assert!(
+            oauth
+                .oauth_token("rotated-refresh")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let unused = oauth.oauth_token("refresh").await.unwrap().unwrap();
+        assert_eq!(unused.used_at, None);
     }
 }

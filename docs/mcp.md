@@ -300,8 +300,9 @@ validation, then in one transaction:
 
 The grant is made only while the web session that approved is live (not
 past its absolute expiry or its idle timeout, either of which may pass
-while a client document is fetched) and its account is enabled, checked in
-that same transaction: a session ended by a password change or by
+while a client document is fetched or while the transaction waits for a
+lock) and its account is enabled, checked in that same transaction at a
+time read once it holds its locks (4.7): a session ended by a password change or by
 disabling the account cannot leave a grant behind. The transaction holds
 the session row shared, so a logout that overlaps it waits for the grant
 to commit, or commits first and leaves no session to grant with. A
@@ -470,6 +471,18 @@ CREATE TABLE oauth_token (
 (The code is "consumed atomically" by `UPDATE ... SET used_at ... WHERE
 used_at IS NULL RETURNING`, which serves both the single use and the replay
 detection of 4.5.)
+
+Time limits are checked at the moment the decision is made, not before a
+wait. A transaction that checks one (the approving session's expiry and
+idle timeout in 4.4, a code's expiry, a refresh token's expiry and grace
+period in 4.5) reads the time after it holds the locks the check depends
+on: it may have waited behind another transaction, and a session, code or
+token that expired meanwhile counts as expired. An access token is checked
+when a request to the MCP endpoint looks it up, and that lookup is the
+instant the request is authorized: a request that began with a live token
+runs to its end, as one that began with a live web session does. Recording
+the grant's use afterwards may wait for a lock, and does not check again;
+checking again there would only move that instant, not remove it.
 
 Nothing about OAuth is kept in memory, except rate limiters. A grant's
 `last_used_at` is written at most once a minute, decided by comparing with
