@@ -1711,6 +1711,32 @@ async fn email_deltas_apply_to_the_email_as_it_is(store: Arc<dyn Store>) {
     assert_eq!(record.mailboxes.len(), 2);
 }
 
+/// Names the seed of a randomized test, so that a seed printed by a
+/// failure can be run again.
+const SEED_VAR: &str = "RUSTPOST_TEST_SEED";
+
+/// The seed of a randomized test: [`SEED_VAR`] when it is set, a new one
+/// from the clock otherwise. The same seed gives the same random steps;
+/// how the store interleaves concurrent sessions is not replayed.
+fn random_seed() -> u64 {
+    seed_from(std::env::var(SEED_VAR).ok())
+}
+
+/// A seed given as text, or a new one when there is none. Never zero,
+/// which xorshift cannot leave, and a seed this returns comes back
+/// unchanged when it is given again.
+fn seed_from(given: Option<String>) -> u64 {
+    let seed = match given {
+        Some(value) => value
+            .parse::<u64>()
+            .unwrap_or_else(|_| panic!("{SEED_VAR} is not a number: {value}")),
+        None => std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |t| t.as_nanos() as u64),
+    };
+    seed | 1
+}
+
 /// Many sessions change one email at once, each its own keyword or
 /// mailbox, in a random order of random sets and clears. Each delta is
 /// applied under the account's lock, so every keyword and mailbox ends as
@@ -1722,10 +1748,7 @@ async fn concurrent_email_deltas_all_survive(store: Arc<dyn Store>) {
     for name in ["Archive", "Trash", "Junk", "Sent", "Drafts"] {
         others.push(mailbox(&*store, &account, name).await.id);
     }
-    let seed = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(1, |t| t.as_nanos() as u64)
-        | 1;
+    let seed = random_seed();
     // xorshift64: enough randomness for an order, no dependency.
     let mut state = seed;
     let mut random = move || {
@@ -1787,9 +1810,10 @@ async fn concurrent_email_deltas_all_survive(store: Arc<dyn Store>) {
     let record = store.email(account.id, d.email_id).await.unwrap().unwrap();
     let mut got: Vec<_> = record.mailboxes.iter().map(|m| m.mailbox_id).collect();
     got.sort_unstable();
-    assert_eq!(record.sys_flags, sys_flags, "seed {seed}");
-    assert_eq!(record.keywords, keywords, "seed {seed}");
-    assert_eq!(got, held, "seed {seed}");
+    let replay = format!("seed {seed}, replay with {SEED_VAR}={seed}");
+    assert_eq!(record.sys_flags, sys_flags, "{replay}");
+    assert_eq!(record.keywords, keywords, "{replay}");
+    assert_eq!(got, held, "{replay}");
     let unseen = u32::from(sys_flags & flags::SEEN == 0);
     for name in ["INBOX", "Archive", "Trash", "Junk", "Sent", "Drafts"] {
         let after = mailbox(&*store, &account, name).await;
@@ -1797,7 +1821,7 @@ async fn concurrent_email_deltas_all_survive(store: Arc<dyn Store>) {
         assert_eq!(
             (after.total, after.unseen),
             (total, total * unseen),
-            "{name}, seed {seed}"
+            "{name}, {replay}"
         );
     }
 }
@@ -3894,4 +3918,21 @@ async fn job_lease_has_one_holder(store: Arc<dyn Store>) {
         winners += usize::from(task.await.unwrap());
     }
     assert_eq!(winners, 1);
+}
+
+#[cfg(test)]
+mod seed_tests {
+    use super::seed_from;
+
+    #[test]
+    fn a_printed_seed_replays() {
+        let fresh = seed_from(None);
+        assert_ne!(fresh, 0);
+        assert_eq!(seed_from(Some(fresh.to_string())), fresh);
+        assert_eq!(seed_from(Some("12345".into())), 12345);
+        // An even seed becomes odd, and that one replays.
+        let odd = seed_from(Some("10".into()));
+        assert_eq!(odd, 11);
+        assert_eq!(seed_from(Some(odd.to_string())), odd);
+    }
 }
