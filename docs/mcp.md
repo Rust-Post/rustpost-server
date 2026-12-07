@@ -311,7 +311,10 @@ network (429 with `Retry-After`) and bodies up to 16 KiB.
   cannot both succeed.
 - It must not be expired, must belong to this client, `redirect_uri` must
   equal the one of the authorization request, `BASE64URL(SHA256(code_verifier))`
-  must equal the challenge, and `resource`, if sent, must equal the grant's.
+  must equal the challenge, the grant must be for this server's MCP
+  resource (one made before the public URL changed is not redeemed, even
+  by a request that names its old resource), and `resource`, if sent, must
+  equal the grant's.
 - A code presented a second time (its hash is remembered until it expires)
   revokes the grant it created, with every token.
 - A code that fails any of these checks is used up all the same, and its

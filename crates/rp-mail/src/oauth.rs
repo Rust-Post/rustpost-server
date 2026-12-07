@@ -1083,8 +1083,9 @@ impl Mail {
             redirect_uri: redirect_uri.to_owned(),
             code_challenge: pkce_challenge(verifier),
             // A grant made for another resource (the public URL changed)
-            // is not redeemed either.
-            resource: Some(resource.unwrap_or(&server.resource).to_owned()),
+            // is not redeemed either, even by a request that names it.
+            resource: server.resource.clone(),
+            requested_resource: resource.map(str::to_owned),
             now,
             access: minted.access_row.clone(),
             refresh: minted.refresh_row.clone(),

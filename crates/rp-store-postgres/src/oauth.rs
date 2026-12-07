@@ -341,8 +341,9 @@ async fn redeem_code(conn: &mut Conn, redeem: RedeemOauthCode) -> Result<OauthRe
         && grant.client_id == redeem.client_id
         && redirect_uri == redeem.redirect_uri
         && redeem.code_challenge.as_deref() == Some(challenge.as_str())
+        && redeem.resource == grant.resource
         && redeem
-            .resource
+            .requested_resource
             .as_ref()
             .is_none_or(|r| *r == grant.resource);
     if !matches {

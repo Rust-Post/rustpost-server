@@ -996,6 +996,69 @@ async fn a_decision_needs_the_session_that_made_it() {
     assert_eq!(code.len(), 43);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_code_is_redeemed_only_for_the_resource_of_the_server_now() {
+    let w = world().await;
+    let ana = w.user("ana").await;
+    let session = w.session(&ana).await;
+    let (client, _) = w.register(AUTH_NONE).await;
+    let verifier = "v".repeat(43);
+    let request = request_for(&client.id, &verifier, "mail:read");
+    let old = w.server.resource.clone();
+    let time = w.clock.clone();
+    let moved = AuthServer::new("https://mail.example.net", &SCOPES, "mail:read")
+        .with_clock(Arc::new(move || time.load(Ordering::SeqCst)));
+    let redeem = |server: &AuthServer, code: &str, resource: Option<&str>| {
+        let (server, code, resource) =
+            (server.clone(), code.to_owned(), resource.map(str::to_owned));
+        let (mail, client, verifier) = (w.mail.clone(), client.clone(), verifier.clone());
+        async move {
+            mail.oauth_redeem(
+                &server,
+                &client,
+                &code,
+                &verifier,
+                REDIRECT,
+                resource.as_deref(),
+            )
+            .await
+        }
+    };
+
+    // The public URL changed after the approval: the code is refused,
+    // whether the request names the old resource or none, and used up.
+    for resource in [Some(old.as_str()), None] {
+        let code = w
+            .approve(&ana, &session, &request, &["mail:read"])
+            .await
+            .unwrap();
+        let refused = redeem(&moved, &code, resource).await;
+        assert!(
+            matches!(refused, Err(TokenError::InvalidGrant)),
+            "{resource:?}"
+        );
+        assert!(redeem(&w.server, &code, None).await.is_err());
+        assert!(w.mail.oauth_grants(&ana).await.unwrap().is_empty());
+    }
+
+    // A request that names another resource is refused, and uses the code up.
+    let code = w
+        .approve(&ana, &session, &request, &["mail:read"])
+        .await
+        .unwrap();
+    let other = redeem(&w.server, &code, Some("https://mail.example.org/other")).await;
+    assert!(matches!(other, Err(TokenError::InvalidGrant)));
+    assert!(redeem(&w.server, &code, None).await.is_err());
+
+    // Naming the server's own resource is fine.
+    let code = w
+        .approve(&ana, &session, &request, &["mail:read"])
+        .await
+        .unwrap();
+    let tokens = redeem(&w.server, &code, Some(old.as_str())).await.unwrap();
+    assert_eq!(tokens.scope, "mail:read");
+}
+
 /// A deterministic random source; the seed reproduces a run.
 struct Rng(u64);
 

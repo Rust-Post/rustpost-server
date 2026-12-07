@@ -97,8 +97,13 @@ pub struct RedeemOauthCode {
     /// The challenge computed from the request's verifier. `None` (a
     /// malformed verifier) matches nothing.
     pub code_challenge: Option<String>,
-    /// Must equal the grant's when given.
-    pub resource: Option<String>,
+    /// The resource the grant must be for: the server's own, so that a
+    /// grant made before the public URL changed is not redeemed, whatever
+    /// the request names.
+    pub resource: String,
+    /// The `resource` the request named, if any: it must be the grant's
+    /// too.
+    pub requested_resource: Option<String>,
     pub now: i64,
     pub access: NewOauthToken,
     pub refresh: NewOauthToken,
@@ -281,7 +286,8 @@ pub(crate) mod conformance {
             client_id: grant.client_id.clone(),
             redirect_uri: grant.redirect_uri.clone(),
             code_challenge: Some(grant.code_challenge.clone()),
-            resource: None,
+            resource: RESOURCE.into(),
+            requested_resource: None,
             now,
             access: token(now + 3_600),
             refresh: token(now + 30 * 86_400),
@@ -505,12 +511,19 @@ pub(crate) mod conformance {
     pub(crate) async fn a_code_that_does_not_match_is_used_up(store: Arc<dyn Store>) {
         let oauth = store.oauth();
         type Spoil = fn(&mut RedeemOauthCode);
-        let spoils: [Spoil; 7] = [
+        let spoils: [Spoil; 9] = [
             |r| r.client_id = "another-client".into(),
             |r| r.redirect_uri = "https://app.example/callback2".into(),
             |r| r.code_challenge = Some("x".repeat(43)),
             |r| r.code_challenge = None,
-            |r| r.resource = Some("https://mail.example.org/other".into()),
+            |r| r.requested_resource = Some("https://mail.example.org/other".into()),
+            // The server moved: its grants from before are not redeemed,
+            // not even by a request that names their old resource.
+            |r| r.resource = "https://mail.example.net/mcp".into(),
+            |r| {
+                r.resource = "https://mail.example.net/mcp".into();
+                r.requested_resource = Some(RESOURCE.into());
+            },
             |r| r.now = 2_060,
             |r| r.now = 9_999,
         ];
@@ -535,7 +548,7 @@ pub(crate) mod conformance {
         // The grant's own resource is accepted.
         let (_, _, grant) = granted(&*store).await;
         let mut request = redeem(&grant, 2_059);
-        request.resource = Some(RESOURCE.into());
+        request.requested_resource = Some(RESOURCE.into());
         let done = oauth.redeem_oauth_code(request).await.unwrap();
         assert!(matches!(done, OauthRedeemed::Issued(_)));
     }
