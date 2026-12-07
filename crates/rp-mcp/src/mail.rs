@@ -156,9 +156,11 @@ pub static TOOLS: &[Tool] = &[
         description: "Sends a plain-text email as the user, at once, and keeps a copy in the \
             Sent mailbox. A sent email cannot be recalled: send only what the user asked for, \
             to the recipients the user chose. Every call sends anew: if a call ends without a \
-            result (a timeout, a lost connection), the email may have gone out. Before sending \
-            it again, look for it with search_emails: in Sent it was sent; in Drafts it may have \
-            been. If it is in either, or you cannot look, ask the user.",
+            result (a timeout, a lost connection), the email may have gone out, or may still go \
+            out, since that call may still be running. Do not send it again unless the user, \
+            told this, asks you to. search_emails can help tell the user: in Sent it was sent; \
+            in Drafts it may have been; in neither, nothing is proven, as the first call may \
+            not have stored it yet.",
         scope: MAIL_SEND,
         input_schema: send_email_input,
         output_schema: compose_output,

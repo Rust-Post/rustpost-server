@@ -416,9 +416,12 @@ fn send_email_says_how_to_recover_from_a_lost_result() {
     for needed in [
         "Every call sends anew",
         "ends without a result",
-        "Before sending it again, look for it with search_emails",
+        // A client that timed out may be retrying while the first call
+        // still runs: not finding the email is no reason to send it again.
+        "may still go out, since that call may still be running",
+        "Do not send it again unless the user, told this, asks you to",
         "in Sent it was sent; in Drafts it may have been",
-        "ask the user",
+        "in neither, nothing is proven",
     ] {
         assert!(description.contains(needed), "{needed}: {description}");
     }
