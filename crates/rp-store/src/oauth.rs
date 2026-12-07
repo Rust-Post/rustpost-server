@@ -35,6 +35,9 @@ pub struct OauthClient {
     /// Metadata clients: the last successful fetch of the document.
     pub fetched_at: Option<i64>,
     pub last_used_at: Option<i64>,
+    /// The stored copy's version: the store gives every save a number no
+    /// save of any client had before, and ignores what a caller puts here.
+    pub version: i64,
 }
 
 /// A grant with what the interface and the logs say about its client.
@@ -158,8 +161,8 @@ pub trait OauthStore: Send + Sync + 'static {
     /// Stores a metadata-document client, or replaces the name, URI,
     /// redirect URIs and fetch time of the one with this id, and returns
     /// the client as stored. Only if the stored copy is still the one the
-    /// fetch began with: `seen` is that copy's `fetched_at`, `None` if
-    /// there was none. Otherwise another fetch saved first, and its client
+    /// fetch began with: `seen` is that copy's `version`, `None` if there
+    /// was none. Otherwise another fetch saved first, and its client
     /// is returned unchanged: a fetch that was overtaken never puts back
     /// redirect URIs a later one removed. A registered client is never
     /// replaced: `Conflict`.
@@ -253,6 +256,7 @@ pub(crate) mod conformance {
             created_at: 1_000,
             fetched_at: None,
             last_used_at: None,
+            version: 0,
         }
     }
 
@@ -358,11 +362,18 @@ pub(crate) mod conformance {
 
     pub(crate) async fn clients_are_stored_and_metadata_clients_refreshed(store: Arc<dyn Store>) {
         let oauth = store.oauth();
+        // What the store sets itself: compared apart.
+        let unversioned = |client: OauthClient| OauthClient {
+            version: 0,
+            ..client
+        };
+        let stored = |id: String| {
+            let oauth = store.oauth();
+            async move { oauth.oauth_client(&id).await.unwrap().unwrap() }
+        };
         let client = client(&*store).await;
-        assert_eq!(
-            oauth.oauth_client(&client.id).await.unwrap(),
-            Some(client.clone())
-        );
+        let registered_copy = stored(client.id.clone()).await;
+        assert_eq!(unversioned(registered_copy.clone()), client);
         assert_eq!(oauth.oauth_client(&unique("none-")).await.unwrap(), None);
         let again = oauth.create_oauth_client(client.clone()).await;
         assert!(matches!(again, Err(StoreError::Conflict(_))));
@@ -379,61 +390,74 @@ pub(crate) mod conformance {
             created_at: 5_000,
             fetched_at: Some(5_000),
             last_used_at: None,
+            version: 0,
         };
-        let saved = oauth
+        let first = oauth
             .save_oauth_metadata_client(document.clone(), None)
             .await
             .unwrap();
-        assert_eq!(saved, document);
-        assert_eq!(
-            oauth.oauth_client(&url).await.unwrap(),
-            Some(document.clone())
-        );
+        assert_eq!(unversioned(first.clone()), document);
+        assert_eq!(stored(url.clone()).await, first);
+        assert_ne!(first.version, registered_copy.version);
 
         // A refresh replaces what the document says and keeps the rest.
-        let first = document.clone();
         document.name = "Second".into();
         document.uri = Some("https://second.example".into());
         document.redirect_uris = vec!["https://second.example/cb".into()];
         document.fetched_at = Some(9_000);
         let mut refreshed = document.clone();
         refreshed.created_at = 9_000;
-        let saved = oauth
-            .save_oauth_metadata_client(refreshed, Some(5_000))
+        let second = oauth
+            .save_oauth_metadata_client(refreshed, Some(first.version))
             .await
             .unwrap();
-        assert_eq!(saved, document);
-        assert_eq!(
-            oauth.oauth_client(&url).await.unwrap(),
-            Some(document.clone())
-        );
+        assert_eq!(unversioned(second.clone()), document);
+        assert_eq!(stored(url.clone()).await, second);
+        assert_ne!(second.version, first.version);
 
         // A fetch that began before that refresh, or before the first
         // save, ends last: it changes nothing and gets the stored client.
-        for seen in [Some(5_000), None] {
-            let mut overtaken = first.clone();
+        for seen in [Some(first.version), None] {
+            let mut overtaken = unversioned(first.clone());
             overtaken.name = "Overtaken".into();
             overtaken.fetched_at = Some(8_000);
             let saved = oauth
                 .save_oauth_metadata_client(overtaken, seen)
                 .await
                 .unwrap();
-            assert_eq!(saved, document, "{seen:?}");
-            assert_eq!(
-                oauth.oauth_client(&url).await.unwrap(),
-                Some(document.clone())
-            );
+            assert_eq!(saved, second, "{seen:?}");
+            assert_eq!(stored(url.clone()).await, second);
         }
+
+        // Also when the save in between wrote the fetch time the overtaken
+        // fetch saw, as a node whose clock is behind can: the copy still
+        // changed.
+        let mut same_second = document.clone();
+        same_second.redirect_uris = vec!["https://third.example/cb".into()];
+        let third = oauth
+            .save_oauth_metadata_client(same_second.clone(), Some(second.version))
+            .await
+            .unwrap();
+        assert_eq!(third.fetched_at, second.fetched_at);
+        assert_eq!(unversioned(third.clone()), same_second);
+        let mut overtaken = document.clone();
+        overtaken.name = "Overtaken".into();
+        let saved = oauth
+            .save_oauth_metadata_client(overtaken, Some(second.version))
+            .await
+            .unwrap();
+        assert_eq!(saved, third);
+        assert_eq!(stored(url.clone()).await, third);
 
         // A document can never take over a registered client.
         let mut hijack = registered(&client.id);
         hijack.kind = OAUTH_CLIENT_METADATA.into();
         hijack.redirect_uris = vec!["https://evil.example/cb".into()];
-        for seen in [None, Some(1_000)] {
+        for seen in [None, Some(registered_copy.version)] {
             let refused = oauth.save_oauth_metadata_client(hijack.clone(), seen).await;
             assert!(matches!(refused, Err(StoreError::Conflict(_))));
         }
-        assert_eq!(oauth.oauth_client(&client.id).await.unwrap(), Some(client));
+        assert_eq!(stored(client.id.clone()).await, registered_copy);
     }
 
     pub(crate) async fn a_grant_needs_a_session_an_enabled_account_and_a_client(

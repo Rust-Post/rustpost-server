@@ -23,7 +23,7 @@ use sqlx::postgres::PgRow;
 type Conn = sqlx::PgConnection;
 
 const CLIENT_COLUMNS: &str = "id, kind, name, uri, redirect_uris, auth_method, secret_hash, \
-    created_at, fetched_at, last_used_at";
+    created_at, fetched_at, last_used_at, version";
 
 /// A grant with its client's name, from `oauth_grant g JOIN oauth_client c`.
 const GRANT_COLUMNS: &str = "g.id AS grant_id, g.account_id, g.client_id, c.name AS client_name, \
@@ -47,6 +47,7 @@ fn client_from(row: &PgRow) -> Result<OauthClient> {
         created_at: row.try_get("created_at").map_err(map_err)?,
         fetched_at: row.try_get("fetched_at").map_err(map_err)?,
         last_used_at: row.try_get("last_used_at").map_err(map_err)?,
+        version: row.try_get("version").map_err(map_err)?,
     })
 }
 
@@ -97,10 +98,12 @@ async fn create_client(conn: &mut Conn, client: OauthClient) -> Result<()> {
 
 /// The `kind` checks keep a document from replacing a registered client;
 /// ids of the two kinds cannot collide (one is a URL), and this holds even
-/// if that ever changes. `fetched_at` is the stored copy's version: the
-/// update waits for a concurrent save of the same row and then finds it
-/// changed, so of fetches that began from one copy the first to finish is
-/// saved, and the others get what it saved.
+/// if that ever changes. `version` is the stored copy's: every save takes
+/// a new one from a sequence, so a copy that changed never matches what
+/// was seen, even if it came back to the same fetch time. The update waits
+/// for a concurrent save of the same row and then finds it changed, so of
+/// fetches that began from one copy the first to finish is saved, and the
+/// others get what it saved.
 async fn save_metadata_client(
     conn: &mut Conn,
     client: OauthClient,
@@ -108,8 +111,9 @@ async fn save_metadata_client(
 ) -> Result<OauthClient> {
     if let Some(seen) = seen {
         let sql = format!(
-            "UPDATE oauth_client SET name = $2, uri = $3, redirect_uris = $4, fetched_at = $5 \
-             WHERE id = $1 AND kind = $6 AND fetched_at = $7 RETURNING {CLIENT_COLUMNS}"
+            "UPDATE oauth_client SET name = $2, uri = $3, redirect_uris = $4, fetched_at = $5, \
+             version = nextval('oauth_client_version') \
+             WHERE id = $1 AND kind = $6 AND version = $7 RETURNING {CLIENT_COLUMNS}"
         );
         let updated = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(&client.id)
@@ -636,6 +640,7 @@ mod tests {
             created_at: 1_000,
             fetched_at: None,
             last_used_at: None,
+            version: 0,
         };
         store.oauth().create_oauth_client(client).await.unwrap();
 

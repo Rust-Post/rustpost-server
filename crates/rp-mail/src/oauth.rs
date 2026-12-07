@@ -755,6 +755,7 @@ fn document_client(
         created_at: now,
         fetched_at: Some(now),
         last_used_at: None,
+        version: 0,
     })
 }
 
@@ -877,6 +878,7 @@ impl Mail {
             created_at: server.now(),
             fetched_at: None,
             last_used_at: None,
+            version: 0,
         };
         self.store
             .oauth()
@@ -954,7 +956,7 @@ impl Mail {
         // Saved only over the copy this fetch began with; if another fetch
         // saved since, its copy is used instead. So a slow fetch never puts
         // back a redirect URI that a later one saw withdrawn.
-        let seen = stored.and_then(|stored| stored.fetched_at);
+        let seen = stored.map(|stored| stored.version);
         Ok(self
             .store
             .oauth()

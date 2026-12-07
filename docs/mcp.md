@@ -182,10 +182,12 @@ fetches it when an authorization request names it:
   that changes `redirect_uris` takes effect at once. Grants keep pointing at
   the same client id.
 - A fetch is saved only over the stored copy it began with (compared by
-  `fetched_at`, in the saving transaction). If another fetch saved since,
-  the request uses that copy and this document is dropped, so a slow fetch
-  that ends last cannot put back a redirect URI a later fetch saw
-  withdrawn.
+  the row's `version`, in the saving transaction; every save takes a new
+  one from a sequence, so a save in between is seen even when it wrote the
+  same `fetched_at`, as a node whose clock is behind can). If another
+  fetch saved since, the request uses that copy and this document is
+  dropped, so a slow fetch that ends last cannot put back a redirect URI a
+  later fetch saw withdrawn.
 - A fetch that fails is never stored as a client, and a copy older than an
   hour is not used when the host fails to answer: it may have withdrawn the
   client. The failure itself is remembered per URL for 60 seconds, in the
@@ -383,8 +385,8 @@ session lookup does.
 
 ### 4.7 Storage
 
-Migration `0016_oauth.sql`. Times are Unix seconds, like the rest of the
-schema.
+Migrations `0016_oauth.sql` and `0018_oauth_client_version.sql`. Times are
+Unix seconds, like the rest of the schema.
 
 ```sql
 CREATE TABLE oauth_client (
@@ -397,7 +399,9 @@ CREATE TABLE oauth_client (
     secret_hash TEXT,
     created_at BIGINT NOT NULL,
     fetched_at BIGINT,              -- metadata documents: last successful fetch
-    last_used_at BIGINT
+    last_used_at BIGINT,
+    -- every save takes a new one (section 4.2)
+    version BIGINT NOT NULL DEFAULT nextval('oauth_client_version')
 );
 
 CREATE TABLE oauth_grant (

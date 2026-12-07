@@ -233,6 +233,7 @@ fn client_with(auth_method: &str, secret: Option<&str>) -> OauthClient {
         created_at: 0,
         fetched_at: None,
         last_used_at: None,
+        version: 0,
     }
 }
 
