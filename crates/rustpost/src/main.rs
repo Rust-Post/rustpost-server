@@ -205,10 +205,21 @@ async fn open_crypto(
 /// does not resolve adds nothing and does not stop the start, as for key
 /// lookups.
 async fn mcp_own_addresses(hostname: &str, public_url: &str) -> Vec<std::net::IpAddr> {
+    own_addresses(hostname, public_url, is_local_address).await
+}
+
+/// [`mcp_own_addresses`] with the test for an address of this machine
+/// given, so that tests cover both settings of `ip_nonlocal_bind` on any
+/// host.
+async fn own_addresses(
+    hostname: &str,
+    public_url: &str,
+    is_local: impl Fn(std::net::IpAddr) -> bool,
+) -> Vec<std::net::IpAddr> {
     let mut addresses = resolve_all(hostname).await;
     if let Some(public_host) = rp_http::public_url_host(public_url) {
         for address in resolve_all(&public_host).await {
-            if is_local_address(address) && !addresses.contains(&address) {
+            if is_local(address) && !addresses.contains(&address) {
                 addresses.push(address);
             }
         }
@@ -235,7 +246,13 @@ async fn resolve_all(host: &str) -> Vec<std::net::IpAddr> {
 /// bind proves nothing and no address counts (docs/mcp.md 4.2): counting
 /// every one would refuse the CDN in front again.
 fn is_local_address(address: std::net::IpAddr) -> bool {
-    !binds_any_address(address) && std::net::UdpSocket::bind((address, 0)).is_ok()
+    bindable(address, binds_any_address(address))
+}
+
+/// Whether binding `address` proves it is this machine's: never on a host
+/// that binds any address (`binds_any`).
+fn bindable(address: std::net::IpAddr, binds_any: bool) -> bool {
+    !binds_any && std::net::UdpSocket::bind((address, 0)).is_ok()
 }
 
 /// Whether this host lets a socket bind any address of `address`'s family
@@ -1239,25 +1256,45 @@ mod tests {
     use super::*;
     use std::net::IpAddr;
 
+    fn ip(text: &str) -> IpAddr {
+        text.parse().unwrap()
+    }
+
+    /// Every expectation for both settings of `ip_nonlocal_bind`, whatever
+    /// this host's is: where any address binds, no public_url address
+    /// counts as this machine's, loopback included.
     #[tokio::test]
     async fn the_public_url_host_is_one_of_the_servers_own_addresses() {
-        let ip = |text: &str| text.parse::<IpAddr>().unwrap();
-        // Loopback is on every machine: a public_url there is this server,
-        // unless the host binds any address and so cannot tell.
-        let own = mcp_own_addresses("192.0.2.1", "https://127.0.0.1:8443").await;
-        if binds_any_address(ip("127.0.0.1")) {
-            assert_eq!(own, vec![ip("192.0.2.1")]);
-        } else {
-            assert_eq!(own, vec![ip("192.0.2.1"), ip("127.0.0.1")]);
+        let loopback = ip("127.0.0.1");
+        for binds_any in [false, true] {
+            let is_local = |address| bindable(address, binds_any);
+            // Loopback is on every machine: a public_url there is this
+            // server, unless the host binds any address and so cannot tell.
+            let local = if binds_any { vec![] } else { vec![loopback] };
+            let own = own_addresses("192.0.2.1", "https://127.0.0.1:8443", is_local).await;
+            assert_eq!(
+                own,
+                [vec![ip("192.0.2.1")], local.clone()].concat(),
+                "{binds_any}"
+            );
+            // The hostname's addresses count whether or not they are local.
+            let own = own_addresses("127.0.0.1", "https://127.0.0.1", is_local).await;
+            assert_eq!(own, vec![loopback], "{binds_any}");
+            // A name that does not resolve leaves the other's addresses.
+            let own = own_addresses("no-such-host.invalid", "https://127.0.0.1", is_local).await;
+            assert_eq!(own, local, "{binds_any}");
+            let own = own_addresses("192.0.2.1", "https://no-such-host.invalid", is_local).await;
+            assert_eq!(own, vec![ip("192.0.2.1")], "{binds_any}");
         }
-        // The hostname's addresses count whether or not they are local.
-        let own = mcp_own_addresses("127.0.0.1", "https://127.0.0.1").await;
-        assert_eq!(own, vec![ip("127.0.0.1")]);
-        // A name that does not resolve leaves the other's addresses.
-        let own = mcp_own_addresses("no-such-host.invalid", "https://127.0.0.1").await;
-        assert_eq!(own, vec![ip("127.0.0.1")]);
-        let own = mcp_own_addresses("192.0.2.1", "https://no-such-host.invalid").await;
-        assert_eq!(own, vec![ip("192.0.2.1")]);
+        // The server asks this host for its setting.
+        let host = |address| bindable(address, binds_any_address(address));
+        for public_url in ["https://127.0.0.1:8443", "https://198.51.100.7"] {
+            assert_eq!(
+                mcp_own_addresses("192.0.2.1", public_url).await,
+                own_addresses("192.0.2.1", public_url, host).await,
+                "{public_url}"
+            );
+        }
     }
 
     /// A public_url host on addresses this machine does not have is a CDN
@@ -1265,10 +1302,14 @@ mod tests {
     /// would refuse those sites' client documents.
     #[tokio::test]
     async fn a_cdn_in_front_is_not_one_of_the_servers_own_addresses() {
-        let ip = |text: &str| text.parse::<IpAddr>().unwrap();
-        for public_url in ["https://198.51.100.7", "https://[2001:db8::1]:8443"] {
-            let own = mcp_own_addresses("192.0.2.1", public_url).await;
-            assert_eq!(own, vec![ip("192.0.2.1")], "{public_url}");
+        for binds_any in [false, true] {
+            let is_local = |address| bindable(address, binds_any);
+            for public_url in ["https://198.51.100.7", "https://[2001:db8::1]:8443"] {
+                let own = own_addresses("192.0.2.1", public_url, is_local).await;
+                assert_eq!(own, vec![ip("192.0.2.1")], "{public_url} {binds_any}");
+            }
+            assert_eq!(bindable(ip("127.0.0.1"), binds_any), !binds_any);
+            assert!(!bindable(ip("198.51.100.7"), binds_any));
         }
         assert_eq!(
             is_local_address(ip("127.0.0.1")),
