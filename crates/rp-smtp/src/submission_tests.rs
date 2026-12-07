@@ -223,6 +223,10 @@ async fn starttls_then_auth_then_submit() {
     let reply = c.send(&format!("AUTH PLAIN {bad}\r\n")).await;
     assert!(reply.starts_with("535 5.7.8"), "{reply}");
     assert!(c.login("ana@example.org").await.starts_with("235"));
+    // AUTH needs TLS, so a logged-in session already has it: a second
+    // STARTTLS is refused and the session goes on (RFC 3207 4.2).
+    let reply = c.send("STARTTLS\r\n").await;
+    assert!(reply.starts_with("503 5.5.1"), "{reply}");
 
     // Only the user's own addresses may send.
     let reply = c.send("MAIL FROM:<bob@example.org>\r\n").await;
