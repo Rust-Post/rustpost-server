@@ -309,6 +309,18 @@ impl Env {
         response["methodResponses"][0][1].clone()
     }
 
+    /// Fails if the outbound queue holds a message, for whomever. A test
+    /// of a send that must not happen asks this before it runs the queue:
+    /// an inbox shows only what was sent to its owner.
+    async fn nothing_queued(&self) {
+        self.store
+            .execute_sql(
+                "DO $$ BEGIN IF EXISTS (SELECT 1 FROM queue_message) THEN \
+                 RAISE EXCEPTION 'the outbound queue holds a message'; END IF; END $$;",
+            )
+            .await;
+    }
+
     /// Runs the outbound queue once and returns the raw messages in
     /// `account`'s INBOX.
     async fn delivered_to(&self, account: &Account) -> Vec<Vec<u8>> {
@@ -1931,6 +1943,7 @@ async fn create_draft_saves_in_drafts() {
     // Saving a draft answers nothing and sends nothing.
     let question = env.tool("get_email", json!({ "id": original })).await;
     assert_eq!(question["is_answered"], false);
+    env.nothing_queued().await;
     assert_eq!(env.delivered_to(&env.eva).await.len(), 0);
 
     // A draft needs only a body.
@@ -2041,10 +2054,13 @@ async fn send_email_refusals_leave_nothing_behind() {
     }
     // More recipients than one message may have: the submission refuses
     // it after the draft was stored, and the draft goes again.
+    // Eva is one of them: were it queued all the same, she would get it.
     let crowd = |prefix: &str| -> Vec<String> {
-        (0..60)
-            .map(|i| format!("{prefix}{i}@example.org"))
-            .collect()
+        let mut crowd: Vec<String> = (0..60)
+            .map(|i| format!("{prefix}{i}@example.net"))
+            .collect();
+        crowd[0] = "eva@example.org".to_owned();
+        crowd
     };
     let message = env
         .tool_error(
@@ -2055,15 +2071,20 @@ async fn send_email_refusals_leave_nothing_behind() {
     assert_eq!(message, "The email was not sent: at most 100 recipients.");
     assert_eq!(env.ids_in("drafts").await, Vec::<String>::new());
     assert_eq!(env.ids_in("sent").await, Vec::<String>::new());
+    env.nothing_queued().await;
     assert_eq!(env.delivered_to(&env.eva).await.len(), 0);
     let submissions = env.jmap(&env.ana, "EmailSubmission/get", json!({})).await;
     assert_eq!(submissions["list"], json!([]));
 }
 
 /// More recipients than one message may have: the submission refuses the
-/// send after its draft was stored.
+/// send after its draft was stored. Eva is one of them, so that a message
+/// queued all the same reaches the inbox the tests look into, and the rest
+/// are of another server, which no check of the queue's would refuse.
 fn refused_send() -> Value {
-    let crowd: Vec<String> = (0..101).map(|i| format!("a{i}@example.org")).collect();
+    let mut crowd: Vec<String> = (0..100).map(|i| format!("a{i}@example.net")).collect();
+    crowd.insert(0, "eva@example.org".to_owned());
+    assert_eq!(crowd.len(), 101);
     json!({ "to": crowd[..60], "cc": crowd[60..], "subject": "Crowd", "body": "x" })
 }
 
@@ -2129,6 +2150,7 @@ async fn a_refused_send_keeps_a_draft_another_client_changed() {
         );
     }
     // Nothing of it went out from this call.
+    env.nothing_queued().await;
     assert_eq!(env.delivered_to(&env.eva).await.len(), 0);
 }
 
@@ -2157,6 +2179,7 @@ async fn a_refused_send_whose_own_mark_stays_does_not_claim_it_went_out() {
             drafts[0]
         )
     );
+    env.nothing_queued().await;
     assert_eq!(env.delivered_to(&env.eva).await.len(), 0);
 }
 
@@ -2186,6 +2209,8 @@ async fn a_refused_send_names_a_draft_it_could_not_remove() {
             drafts[0]
         )
     );
+    env.nothing_queued().await;
+    assert_eq!(env.delivered_to(&env.eva).await.len(), 0);
     let draft = env.tool("get_email", json!({ "id": drafts[0] })).await;
     assert_eq!(draft["subject"], "Crowd");
     assert_eq!(draft["is_draft"], true);
@@ -2697,6 +2722,7 @@ async fn composing_reveals_nothing_the_scope_does_not_cover() {
     // Nothing was stored or sent by any of it.
     assert_eq!(env.ids_in("drafts").await, Vec::<String>::new());
     assert_eq!(env.ids_in("sent").await, Vec::<String>::new());
+    env.nothing_queued().await;
     assert_eq!(env.delivered_to(&env.eva).await.len(), 0);
 }
 
