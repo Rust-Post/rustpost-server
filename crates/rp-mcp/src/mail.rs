@@ -530,9 +530,28 @@ impl Answers {
     /// send only requests that are valid for any mailbox, so a method error
     /// is the server's failure, not the model's.
     fn get(&self, call_id: &str, name: &str) -> Result<&Value, ToolError> {
-        if let Some(found) = self.find(call_id, name) {
-            return Ok(found);
+        match self.find(call_id, name) {
+            Some(found) => Ok(found),
+            None => Err(self.failed(call_id, name)),
         }
+    }
+
+    /// Like [`Self::get`], taking the arguments out of the answers instead
+    /// of borrowing them.
+    fn take(&mut self, call_id: &str, name: &str) -> Result<Value, ToolError> {
+        let found = self
+            .0
+            .iter_mut()
+            .find(|response| response[2] == call_id && response[0] == name)
+            .map(|response| response[1].take());
+        match found {
+            Some(found) => Ok(found),
+            None => Err(self.failed(call_id, name)),
+        }
+    }
+
+    /// Logs why the call `call_id` has no response called `name`.
+    fn failed(&self, call_id: &str, name: &str) -> ToolError {
         let error = self
             .find(call_id, "error")
             .map(Value::to_string)
@@ -542,7 +561,7 @@ impl Answers {
             %error,
             "a JMAP call made for an MCP tool failed"
         );
-        Err(ToolError::Internal)
+        ToolError::Internal
     }
 }
 
@@ -596,12 +615,17 @@ fn mailbox_object(mailbox: &Value) -> Value {
 
 /// The account's mailboxes as `Mailbox/get` describes them.
 async fn mailboxes(ctx: &ToolCtx<'_>) -> Result<Vec<Value>, ToolError> {
-    let answers = jmap(ctx, vec![call(ctx, "Mailbox/get", json!({}), "m")]).await?;
-    Ok(list_of(answers.get("m", "Mailbox/get")?))
+    let mut answers = jmap(ctx, vec![call(ctx, "Mailbox/get", json!({}), "m")]).await?;
+    match answers.take("m", "Mailbox/get")?["list"].take() {
+        Value::Array(list) => Ok(list),
+        _ => Ok(Vec::new()),
+    }
 }
 
-fn list_of(answer: &Value) -> Vec<Value> {
-    answer["list"].as_array().cloned().unwrap_or_default()
+/// The objects of a `/get` response, borrowed: a response can hold whole
+/// bodies, and the tools read only parts of it.
+fn list_of(answer: &Value) -> &[Value] {
+    answer["list"].as_array().map_or(&[], Vec::as_slice)
 }
 
 fn with_role<'a>(mailboxes: &'a [Value], role: &str) -> Option<&'a str> {
@@ -1083,7 +1107,9 @@ async fn get_email(ctx: &ToolCtx<'_>, args: Args) -> ToolResult {
 
     let body = body_text(email);
 
-    let parts = email["attachments"].as_array().cloned().unwrap_or_default();
+    let parts = email["attachments"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
     let attachments: Vec<Value> = parts
         .iter()
         .take(MAX_ATTACHMENTS)
@@ -1248,7 +1274,7 @@ async fn compose(ctx: &ToolCtx<'_>, args: &Args) -> Result<Composed, ToolError> 
     };
 
     let mailboxes = list_of(answers.get("m", "Mailbox/get")?);
-    let Some(drafts) = with_role(&mailboxes, "drafts") else {
+    let Some(drafts) = with_role(mailboxes, "drafts") else {
         tracing::error!(account = %ctx.caller.account.id, "the account has no drafts mailbox");
         return Err(ToolError::Internal);
     };
@@ -1291,7 +1317,7 @@ async fn compose(ctx: &ToolCtx<'_>, args: &Args) -> Result<Composed, ToolError> 
     Ok(Composed {
         identity_id: identity["id"].as_str().unwrap_or_default().to_owned(),
         drafts: drafts.to_owned(),
-        sent: with_role(&mailboxes, "sent").map(str::to_owned),
+        sent: with_role(mailboxes, "sent").map(str::to_owned),
         recipients,
         email,
     })
