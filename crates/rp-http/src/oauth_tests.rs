@@ -2750,10 +2750,10 @@ async fn a_removal_is_for_the_account_the_page_listed() {
     // No account named, or an empty one: 400, also for an id that is
     // nobody's.
     for id in [&eva_grant, "none"] {
-        for account in [None, Some("")] {
+        for (shape, account) in [("absent", None), ("empty", Some(""))] {
             let reply = env.remove_grant_as(&eva, account, id).await;
-            assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{account:?}");
-            assert_eq!(reply.code(), "request.invalid", "{account:?}");
+            assert_eq!(reply.status, StatusCode::BAD_REQUEST, "accountId {shape}");
+            assert_eq!(reply.code(), "request.invalid", "accountId {shape}");
         }
         let path = format!("/api/oauth/grants/{id}?account={eva_account}");
         let reply = env.api("DELETE", &path, Value::Null, Some(&eva)).await;
