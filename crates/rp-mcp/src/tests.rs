@@ -2326,6 +2326,22 @@ async fn a_sent_email_not_moved_to_sent_names_the_mailbox_that_holds_it() {
     }
 }
 
+/// Drafts is named even when another mailbox that holds the email comes
+/// first in the answer; without Drafts, one that does hold it; none if none.
+#[test]
+fn drafts_is_named_first_among_the_mailboxes_that_hold_an_email() {
+    let held = |ids: &[&str]| -> serde_json::Map<String, Value> {
+        ids.iter()
+            .map(|id| ((*id).to_owned(), json!(true)))
+            .collect()
+    };
+    let name = |ids: &[&str]| crate::mail::held_in(&held(ids), "Mz");
+    assert_eq!(name(&["Ma", "Mz"]), Some("Mz".to_owned()));
+    assert_eq!(name(&["Mz", "Mzz"]), Some("Mz".to_owned()));
+    assert_eq!(name(&["Ma"]), Some("Ma".to_owned()));
+    assert_eq!(name(&[]), None);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_sent_reply_marks_the_original_only_with_the_write_scope() {
     let env = Env::new().await;

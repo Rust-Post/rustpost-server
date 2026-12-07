@@ -1610,7 +1610,12 @@ async fn holder(ctx: &ToolCtx<'_>, id: &str, drafts: &str) -> Option<String> {
         return None;
     };
     // No such email any more: `list` is empty.
-    let held = answer["list"][0]["mailboxIds"].as_object()?;
+    held_in(answer["list"][0]["mailboxIds"].as_object()?, drafts)
+}
+
+/// Of the mailboxes that hold an email, the one to name: Drafts when it is
+/// among them, since that is where the caller left it, else any one.
+pub(crate) fn held_in(held: &serde_json::Map<String, Value>, drafts: &str) -> Option<String> {
     if held.contains_key(drafts) {
         return Some(drafts.to_owned());
     }
