@@ -1004,15 +1004,26 @@ fn body_text(email: &Value) -> BodyText {
 async fn get_email(ctx: &ToolCtx<'_>, args: Args) -> ToolResult {
     let id = str_arg(&args, "id").unwrap_or_default();
     // One read, with room for an HTML part whose first 32 KiB hold little
-    // text. Its cost: `Email/get` decodes every `textBody` part in full
-    // before it cuts the value (`maxBodyValueBytes` bounds what comes
-    // back, not the decoding), so one call decodes the text parts of the
-    // message once, including those that `body_text` never reaches. That
-    // is at most the stored message (the intake limit, 25 MiB by
-    // default), as for any JMAP client that fetches the text body, and it
-    // is accepted rather than adding a body path of its own beside
-    // `Email/get`. Asking again with a larger cut, as this once did,
-    // would decode them all a second time.
+    // text. Asking again with a larger cut, as this once did, would decode
+    // every part a second time. Its cost, accepted rather than adding a
+    // body path of its own beside `Email/get`, as for any JMAP client that
+    // fetches the text body:
+    // - Decoding. `Email/get` decodes every `textBody` part in full before
+    //   it cuts the value (`maxBodyValueBytes` bounds what comes back, not
+    //   the decoding), so one call decodes the text parts of the message
+    //   once, including those that `body_text` never reaches. The input
+    //   is at most the stored message (the intake limit, 25 MiB by
+    //   default); each part's text is held one at a time and can be up to
+    //   three times the part's bytes, since a byte of a single-byte
+    //   charset, or an invalid byte replaced by U+FFFD, becomes up to
+    //   three bytes of UTF-8.
+    // - The response held until this call returns: up to
+    //   `FETCH_BODY_BYTES` of every `textBody` part, so for a message of
+    //   many large text parts the number of parts times 256 KiB, and never
+    //   more than the decoded text (so at most three times the stored
+    //   message). A first read cut at 32 KiB held an eighth of that per
+    //   part, but its second read, needed whenever an HTML part came up
+    //   short, held as much as this one.
     let get = call(
         ctx,
         "Email/get",
