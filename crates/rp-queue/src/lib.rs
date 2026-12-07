@@ -197,8 +197,10 @@ struct Remote {
     /// `dane-fail: <why>` and `mta-sts-fail: <why>` when DANE or MTA-STS
     /// ruled a host out: the policy of the host the transaction ran with
     /// or, when none did, the last one decided. A host passed over before
-    /// that (no usable address, a failed lookup, asked to slow down) leaves
-    /// it as it was. `None` when no host got that far.
+    /// that (no usable address, an address lookup that failed for a reason
+    /// other than DNSSEC, asked to slow down) leaves it as it was; a host
+    /// DANE rules out in `resolve_host` records `dane-fail: <why>`. `None`
+    /// when no host got that far.
     policy: Option<String>,
 }
 
