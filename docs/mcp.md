@@ -776,7 +776,8 @@ shows what happened to the message).
 A sent email whose move to Sent fails (another client moved or removed the
 draft the moment it was sent) is still sent: `send_email` answers with its
 id and the mailbox that holds it then, Drafts first, looked up rather than
-assumed, and `mailbox_id` null when no mailbox holds it any more.
+assumed, and `mailbox_id` null when no mailbox holds it any more or the
+lookup failed.
 
 A call whose result is lost (the client timed out, or the connection
 dropped) may have sent the email, and `send_email` cannot recognise a second

@@ -517,8 +517,10 @@ fn compose_output() -> Value {
             "id": { "type": "string", "description": "The id of the stored email." },
             "mailbox_id": {
                 "type": ["string", "null"],
-                "description": "The mailbox that holds it. Null only for a sent email whose \
-                    copy send_email then found in no mailbox (another client removed it at once).",
+                "description": "The mailbox that holds it. Null only for a sent email that was \
+                    not moved to Sent and whose copy send_email then found in no mailbox (another \
+                    client removed it at once) or could not look up: the email was sent all the \
+                    same.",
             },
         }),
         &["id", "mailbox_id"],
@@ -1591,9 +1593,10 @@ async fn send_email(ctx: &ToolCtx<'_>, args: Args) -> ToolResult {
 }
 
 /// A mailbox that holds the email `id` now, Drafts first, or `None` when
-/// no mailbox does or it cannot be read. For a sent email whose move to
-/// Sent failed: that failure may be another client's move or removal, so
-/// Drafts is not assumed.
+/// no mailbox does or where it is could not be read (the result's schema
+/// says null covers both; a failed read is logged). For a sent email whose
+/// move to Sent failed: that failure may be another client's move or
+/// removal, so Drafts is not assumed.
 async fn holder(ctx: &ToolCtx<'_>, id: &str, drafts: &str) -> Option<String> {
     let get = call(
         ctx,
@@ -1601,8 +1604,13 @@ async fn holder(ctx: &ToolCtx<'_>, id: &str, drafts: &str) -> Option<String> {
         json!({ "ids": [id], "properties": ["mailboxIds"] }),
         "h",
     );
-    let answers = jmap(ctx, vec![get]).await.ok()?;
-    let held = answers.find("h", "Email/get")?["list"][0]["mailboxIds"].as_object()?;
+    let answers = jmap(ctx, vec![get]).await.ok();
+    let Some(answer) = answers.as_ref().and_then(|a| a.find("h", "Email/get")) else {
+        tracing::warn!(account = %ctx.caller.account.id, "where an email sent over MCP is could not be read");
+        return None;
+    };
+    // No such email any more: `list` is empty.
+    let held = answer["list"][0]["mailboxIds"].as_object()?;
     if held.contains_key(drafts) {
         return Some(drafts.to_owned());
     }

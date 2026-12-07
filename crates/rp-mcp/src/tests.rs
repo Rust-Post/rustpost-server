@@ -2255,6 +2255,63 @@ async fn a_sent_email_whose_copy_went_names_no_mailbox() {
     assert_eq!(env.delivered_to(&env.eva).await.len(), 1);
 }
 
+/// The email is sent, but its move to Sent fails and the copy still
+/// exists: the result names the mailbox that holds it, looked up. Drafts
+/// when it is still there (the move itself failed, a trigger here), and
+/// the mailbox another client moved it to otherwise (a trigger again, the
+/// moment the submission was recorded).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sent_email_not_moved_to_sent_names_the_mailbox_that_holds_it() {
+    // The move to Sent fails: no mailbox takes the email once its
+    // submission is recorded.
+    let stay = "CREATE FUNCTION stay() RETURNS trigger LANGUAGE plpgsql \
+         AS $$ BEGIN \
+         IF EXISTS (SELECT 1 FROM email_submission s \
+                    WHERE s.account_id = NEW.account_id AND s.email_id = NEW.email_id) \
+         THEN RAISE EXCEPTION 'injected failure'; END IF; \
+         RETURN NEW; END $$; \
+         CREATE TRIGGER stay BEFORE INSERT ON mailbox_message \
+         FOR EACH ROW EXECUTE FUNCTION stay();";
+    // Another client moves the draft to the Inbox as it is sent.
+    let moved = "CREATE FUNCTION move_copy() RETURNS trigger LANGUAGE plpgsql \
+         AS $$ BEGIN \
+         UPDATE mailbox_message SET mailbox_id = \
+             (SELECT id FROM mailbox WHERE account_id = NEW.account_id AND role = 'inbox') \
+         WHERE account_id = NEW.account_id AND email_id = NEW.email_id; \
+         RETURN NULL; END $$; \
+         CREATE TRIGGER move_copy AFTER INSERT ON email_submission \
+         FOR EACH ROW EXECUTE FUNCTION move_copy();";
+    let cases = [("drafts", vec![stay]), ("inbox", vec![stay, moved])];
+    for (role, triggers) in cases {
+        let env = Env::new().await;
+        for trigger in triggers {
+            env.store.execute_sql(trigger).await;
+        }
+        let sent = env
+            .tool(
+                "send_email",
+                json!({ "to": ["eva@example.org"], "subject": "Held", "body": "x" }),
+            )
+            .await;
+        let id = sent["id"].as_str().unwrap().to_owned();
+        assert_eq!(sent["mailbox_id"], json!(env.mailbox(role).await), "{role}");
+        // And it is there, not in Sent.
+        let held = env
+            .jmap(
+                &env.ana,
+                "Email/get",
+                json!({ "ids": [id], "properties": ["mailboxIds"] }),
+            )
+            .await;
+        assert_eq!(
+            held["list"][0]["mailboxIds"],
+            json!({ env.mailbox(role).await: true }),
+            "{role}"
+        );
+        assert_eq!(env.delivered_to(&env.eva).await.len(), 1, "{role}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_sent_reply_marks_the_original_only_with_the_write_scope() {
     let env = Env::new().await;
