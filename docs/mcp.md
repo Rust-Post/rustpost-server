@@ -101,6 +101,28 @@ When MCP is off, `/mcp`, the `/oauth/*` endpoints, the consent page
 nothing asks for one first), no token works, and `Me` (section 6.1) says
 so. Grants are kept: they work again if MCP is turned back on.
 
+MCP needs a webmail build that has the consent page and the Connected apps
+settings (section 6): the first rustpost-web release that includes them.
+The server cannot tell: `web_root` only has to hold an `index.html`, so an
+older build lets the server start, assistants send users to it, and there
+is no page to approve on. Deploy that webmail first, then turn MCP on, then
+open a real consent request in a browser signed in to the webmail:
+
+```
+<public_url>/oauth/authorize?response_type=code&client_id=rustpost-check&redirect_uri=https://example.invalid/cb
+```
+
+The consent page answers with its own error, that the app cannot be
+connected because this server does not know it (`check` answers 400
+`oauth.invalid_client` for that client, section 6.2). Anything else (the
+inbox, a blank page, a not-found view) means the webmail is too old. An
+HTTP 200 for that URL proves nothing: the server answers every webmail path
+with the same `index.html`.
+
+Not a goal: checking the webmail at startup. The build carries no version
+the server could read, and requiring one would tie each server release to
+a webmail release; the browser check above is the test.
+
 A grant belongs to the resource it was made for. If `public_url` changes,
 the tokens of the old address stop working and users connect again.
 
