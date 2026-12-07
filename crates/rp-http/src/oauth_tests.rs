@@ -1239,6 +1239,13 @@ async fn a_metadata_document_client_is_fetched_from_its_own_url() {
             .await;
         assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{id}");
         assert_eq!(reply.code(), "oauth.client_unreachable", "{id}");
+        // The title covers the other cause of this code too, a stored
+        // client that kept changing during a decision.
+        assert_eq!(
+            reply.json()["title"],
+            "The client's metadata could not be fetched or kept changing",
+            "{id}"
+        );
     }
     for id in [
         "https://client.example/",

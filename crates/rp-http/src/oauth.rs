@@ -831,9 +831,12 @@ fn authorize_problem(error: AuthorizeError) -> Response {
             "oauth.invalid_redirect_uri",
             "The redirect URI is not one of the client's",
         ),
+        // One title for both causes (docs/mcp.md 6.2): a document that
+        // could not be fetched, and a stored client that changed in every
+        // round of a decision.
         AuthorizeError::ClientUnreachable => bad(
             "oauth.client_unreachable",
-            "The client's metadata document could not be fetched",
+            "The client's metadata could not be fetched or kept changing",
         ),
         AuthorizeError::InvalidScopes => {
             Problem::invalid("Approve some of the requested scopes").into_response()
