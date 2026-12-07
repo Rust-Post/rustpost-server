@@ -1819,8 +1819,14 @@ if header :contains "subject" "refuse-me" {
     print("two nodes, one out-of-office user")
     enable_vacation(server, AWAY2)
     second = Server(binary, workdir_for_second_node(workdir), server.postgres)
-    second.config.write_text(second.config.read_text().replace(
-        f"path = {toml_string(second.blobs)}", f"path = {toml_string(server.blobs)}"))
+    own = second.config.read_text()
+    shared = own.replace(
+        f"path = {toml_string(second.blobs)}", f"path = {toml_string(server.blobs)}")
+    # Unchanged, the second node would keep blobs of its own and start all
+    # the same, so the two nodes would not share what this test is about.
+    check(shared != own, "the second node's configuration names its own blob store")
+    second.config.write_text(shared)
+    toml_values(second.config.read_text(), {("blobs", "path"): server.blobs})
     second.start()
     try:
         before = (len(server.sink.received()), len(second.sink.received()))

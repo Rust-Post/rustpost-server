@@ -527,6 +527,11 @@ nameservers = ["{e2e.HOST}:{server.dns.port}"]
 fetch_port = {wkd.port}
 fetch_roots = [{e2e.toml_string(wkd.ca)}]
 """)
+            e2e.toml_values(server.config.read_text(), {
+                ("crypto", "nameservers"): [f"{e2e.HOST}:{server.dns.port}"],
+                ("crypto", "fetch_port"): wkd.port,
+                ("crypto", "fetch_roots"): [str(wkd.ca)],
+            })
             try:
                 server.admin("domain", "add", DOMAIN)
                 for user in (ANA, BOB, ROOT):

@@ -571,6 +571,11 @@ def main():
                 f"dnssec_trust_anchor = {e2e.toml_string(anchor)}\n"
             )
             server.config.write_text(text)
+            e2e.toml_values(server.config.read_text(), {
+                ("outbound", "nameservers"): [f"{HOST}:{dns.port}"],
+                ("outbound", "smtp_port"): sink.port,
+                ("outbound", "dnssec_trust_anchor"): str(anchor),
+            })
             try:
                 server.admin("domain", "add", DOMAIN)
                 server.admin("user", "add", USER, env={"RUSTPOST_PASSWORD": PASSWORD})
