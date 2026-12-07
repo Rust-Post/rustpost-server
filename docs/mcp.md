@@ -659,11 +659,21 @@ parameter appears twice. A `request` that is not one is 400
 `request.invalid`.
 
 `POST /api/oauth/authorize/decide` with the same `request` plus
-`"approve": true|false` and, when approving, `"scopes": [...]` (the ones the
-user left ticked). Answers 200 `{"redirect": "..."}`, the 400s and the 429
-above, 400 `request.invalid` when approving with an empty `scopes` or with
-scopes that are not a subset of the requested ones, or 401 `auth.required`
-when the session ended meanwhile (4.4).
+`"approve": true|false`, `"accountId": "..."` (the `Me.accountId` the page
+showed as the signed-in account) and, when approving, `"scopes": [...]` (the
+ones the user left ticked). Answers 200 `{"redirect": "..."}`, the 400s and
+the 429 above, 400 `request.invalid` when approving with an empty `scopes`
+or with scopes that are not a subset of the requested ones, or 401
+`auth.required` when the session ended meanwhile (4.4).
+
+`accountId` binds the decision to the account the user reviewed. The cookie
+is shared by every tab, so another tab may have signed in as someone else
+after the page checked the request. The session is checked first (401
+`auth.required`), then `accountId`: missing or not a string is 400
+`request.invalid`; another account than the session's is 409
+`oauth.account_changed` ("The signed-in account changed"), for an approval
+and a denial alike, with nothing recorded and no redirect. The page then
+shows the account that is signed in now and asks again.
 
 `decide` validates against the stored client row, so within the one-hour
 reuse window of 4.2 it sees the same client the user was shown.

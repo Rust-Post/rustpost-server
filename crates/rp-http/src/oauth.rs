@@ -892,6 +892,20 @@ async fn decide(
 ) -> Result<Response, Problem> {
     let mcp = enabled(&app)?;
     let (value, params) = consent_body(&headers, body).await?;
+    // The page showed the account it signed in as, and another tab may
+    // have replaced the shared cookie since: the decision is the account's
+    // the user reviewed, or nobody's.
+    let reviewed = value
+        .get("accountId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| Problem::invalid("Expected accountId, a string"))?;
+    if reviewed != authed.account.id.to_string() {
+        return Err(Problem::new(
+            StatusCode::CONFLICT,
+            "oauth.account_changed",
+            "The signed-in account changed",
+        ));
+    }
     let decision = match value.get("approve").and_then(Value::as_bool) {
         Some(false) => Decision::Deny,
         Some(true) => {

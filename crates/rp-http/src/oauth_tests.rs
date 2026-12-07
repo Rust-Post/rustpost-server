@@ -325,8 +325,33 @@ impl Env {
             .await
     }
 
+    /// `Me.accountId` of the session: what the consent page sends back
+    /// with its decision.
+    async fn account(&self, cookie: &str) -> String {
+        let reply = self.get("/api/auth/me", Some(cookie)).await;
+        assert_eq!(reply.status, StatusCode::OK);
+        reply.json()["accountId"].as_str().unwrap().to_owned()
+    }
+
     async fn decide(&self, cookie: &str, request: &Value, scopes: &[&str]) -> Reply {
-        let body = json!({"request": request, "approve": true, "scopes": scopes});
+        let account = self.account(cookie).await;
+        self.decide_as(cookie, &account, request, scopes).await
+    }
+
+    /// An approval from a page that showed `account`.
+    async fn decide_as(
+        &self,
+        cookie: &str,
+        account: &str,
+        request: &Value,
+        scopes: &[&str],
+    ) -> Reply {
+        let body = json!({
+            "request": request,
+            "approve": true,
+            "scopes": scopes,
+            "accountId": account,
+        });
         self.api("POST", "/api/oauth/authorize/decide", body, Some(cookie))
             .await
     }
@@ -1444,15 +1469,78 @@ async fn an_invalid_authorization_request_never_redirects_to_an_unverified_uri()
         assert_eq!(reply.status, StatusCode::BAD_REQUEST);
         assert_eq!(reply.code(), "request.invalid");
     }
+    let account = env.account(&cookie).await;
     let no_decision = env
         .api(
             "POST",
             "/api/oauth/authorize/decide",
-            json!({"request": good}),
+            json!({"request": good, "accountId": account}),
             Some(&cookie),
         )
         .await;
     assert_eq!(no_decision.code(), "request.invalid");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_decision_is_for_the_account_the_page_showed() {
+    let env = env().await;
+    let (client, _) = env.register("none").await;
+    let asked = authorization(&client, &verifier("tabs"), "mail:read");
+    let decide = |cookie: Option<&str>, account: Option<Value>, approve: bool| {
+        let mut body = json!({"request": asked, "approve": approve, "scopes": ["mail:read"]});
+        if let Some(account) = account {
+            body["accountId"] = account;
+        }
+        let cookie = cookie.map(str::to_owned);
+        let env = &env;
+        async move {
+            env.api(
+                "POST",
+                "/api/oauth/authorize/decide",
+                body,
+                cookie.as_deref(),
+            )
+            .await
+        }
+    };
+
+    // The page reviewed the request as ana; another tab then signed in as
+    // eva, and the browser now sends her cookie. Neither an approval nor a
+    // denial goes through, and nobody gets a grant.
+    let ana_cookie = env.login("ana").await;
+    let ana = env.account(&ana_cookie).await;
+    let eva_cookie = env.login("eva").await;
+    let eva = env.account(&eva_cookie).await;
+    assert_ne!(ana, eva);
+    for approve in [true, false] {
+        let reply = decide(Some(&eva_cookie), Some(json!(ana)), approve).await;
+        assert_eq!(reply.status, StatusCode::CONFLICT, "approve: {approve}");
+        assert_eq!(reply.code(), "oauth.account_changed");
+        let body = reply.json();
+        assert_eq!(body["title"], "The signed-in account changed");
+        assert!(body.get("redirect").is_none());
+    }
+    assert!(env.grants(&eva_cookie).await.is_empty());
+    assert!(env.grants(&ana_cookie).await.is_empty());
+
+    // The account is required, as a string.
+    for account in [None, Some(Value::Null), Some(json!(7)), Some(json!([eva]))] {
+        let reply = decide(Some(&eva_cookie), account.clone(), true).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{account:?}");
+        assert_eq!(reply.code(), "request.invalid", "{account:?}");
+    }
+    // The session comes first.
+    let reply = decide(None, Some(json!(eva)), true).await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(reply.code(), "auth.required");
+    assert!(env.grants(&eva_cookie).await.is_empty());
+
+    // Named as shown, the decision is the session's, as always.
+    let reply = decide(Some(&eva_cookie), Some(json!(eva)), true).await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.json());
+    assert!(reply.json()["redirect"].is_string());
+    assert_eq!(env.grants(&eva_cookie).await.len(), 1);
+    assert!(env.grants(&ana_cookie).await.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1462,13 +1550,19 @@ async fn a_decision_grants_what_the_user_left_ticked_or_nothing() {
     let (client, _) = env.register("none").await;
     let verifier = verifier("decide");
     let asked = authorization(&client, &verifier, "mail:read mail:write");
+    let account = env.account(&cookie).await;
 
     // A denial redirects with access_denied and creates nothing.
     let denied = env
         .api(
             "POST",
             "/api/oauth/authorize/decide",
-            json!({"request": asked, "approve": false, "scopes": ["mail:read"]}),
+            json!({
+                "request": asked,
+                "approve": false,
+                "scopes": ["mail:read"],
+                "accountId": account,
+            }),
             Some(&cookie),
         )
         .await;
@@ -1490,14 +1584,16 @@ async fn a_decision_grants_what_the_user_left_ticked_or_nothing() {
         json!(["x"]),
         Value::Null,
     ] {
-        let body = json!({"request": asked, "approve": true, "scopes": scopes});
+        let body =
+            json!({"request": asked, "approve": true, "scopes": scopes, "accountId": account});
         let reply = env
             .api("POST", "/api/oauth/authorize/decide", body, Some(&cookie))
             .await;
         assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{scopes}");
         assert_eq!(reply.code(), "request.invalid", "{scopes}");
     }
-    let body = json!({"request": asked, "approve": true, "scopes": "mail:read"});
+    let body =
+        json!({"request": asked, "approve": true, "scopes": "mail:read", "accountId": account});
     let reply = env
         .api("POST", "/api/oauth/authorize/decide", body, Some(&cookie))
         .await;
@@ -1900,6 +1996,7 @@ async fn account_changes_end_every_grant() {
 
     // A session that outlived its account's disabling cannot approve.
     let cookie = env.login("ana").await;
+    let ana = env.account(&cookie).await;
     let verifier = verifier("late");
     let asked = authorization(&client, &verifier, "mail:read");
     update(UserUpdate {
@@ -1907,7 +2004,7 @@ async fn account_changes_end_every_grant() {
         ..UserUpdate::default()
     })
     .await;
-    let late = env.decide(&cookie, &asked, &["mail:read"]).await;
+    let late = env.decide_as(&cookie, &ana, &asked, &["mail:read"]).await;
     assert_eq!(late.status, StatusCode::UNAUTHORIZED);
     assert_eq!(late.code(), "auth.required");
     update(UserUpdate {
@@ -1918,6 +2015,7 @@ async fn account_changes_end_every_grant() {
 
     // A new password ends grants like it ends sessions.
     let (client, cookie, tokens) = env.connect("ana", "mail:read").await;
+    let ana = env.account(&cookie).await;
     let new = rp_core::AccountId::generate().to_string();
     update(UserUpdate {
         password: Some(new),
@@ -1935,8 +2033,9 @@ async fn account_changes_end_every_grant() {
     );
     // And a session ended by it cannot approve either.
     let stale = env
-        .decide(
+        .decide_as(
             &cookie,
+            &ana,
             &authorization(&client, &verifier, "mail:read"),
             &["mail:read"],
         )
@@ -2134,6 +2233,8 @@ async fn cookies_mean_nothing_to_public_endpoints_and_tokens_nothing_to_the_webm
         ("POST", "/jmap/api"),
     ];
     let asked = authorization(&client, &verifier("bearer"), "mail:read");
+    // Even with the right account named, a bearer token is not a session.
+    let account = env.account(&cookie).await;
     for (method, path) in cookie_paths {
         let request = HttpRequest::builder()
             .method(method)
@@ -2143,7 +2244,13 @@ async fn cookies_mean_nothing_to_public_endpoints_and_tokens_nothing_to_the_webm
             .header("x-rustpost-request", "1")
             .header("content-type", "application/json")
             .body(Body::from(
-                json!({"request": asked, "approve": true, "scopes": ["mail:read"]}).to_string(),
+                json!({
+                    "request": asked,
+                    "approve": true,
+                    "scopes": ["mail:read"],
+                    "accountId": account,
+                })
+                .to_string(),
             ))
             .unwrap();
         let reply = env.call(request).await;
