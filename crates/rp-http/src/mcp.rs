@@ -16,8 +16,15 @@ use rp_mail::RateLimiter;
 use rp_mail::oauth::Access;
 use serde_json::json;
 
-/// Largest request body accepted.
-const MAX_BODY: usize = 1024 * 1024;
+/// Largest request body accepted. The tool schemas count characters, and
+/// JSON may spell each one as a `\u` escape: six bytes, twelve for a
+/// character outside the BMP (a surrogate pair). The largest arguments the
+/// schemas admit, all twelve-byte escapes, are about 3.2 MiB (`send_email`:
+/// 200,000 body characters and 300 recipients of 254), so a limit below
+/// that would refuse calls that are valid by the schema the client was
+/// shown. The test `every_tool_call_fits_the_body_limit` rebuilds that
+/// worst case from the schemas, so a larger schema fails it.
+pub(crate) const MAX_BODY: usize = 4 * 1024 * 1024;
 
 pub(crate) fn routes() -> Router<App> {
     Router::new().route("/mcp", any(mcp))
@@ -174,7 +181,7 @@ async fn mcp(State(app): State<App>, request: Request) -> Response {
         problem(
             StatusCode::PAYLOAD_TOO_LARGE,
             "too_large",
-            "The request body is larger than 1 MiB",
+            &format!("The request body is larger than {} MiB", MAX_BODY >> 20),
         )
     };
     if declared.is_some_and(|length| length > MAX_BODY as u64) {
@@ -220,8 +227,168 @@ async fn mcp(State(app): State<App>, request: Request) -> Response {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use serde_json::Value;
+
+    /// What a request needs around a tool's arguments: the JSON-RPC
+    /// envelope, the id and, in 2026-07-28, `_meta` with the client's
+    /// capabilities.
+    const ENVELOPE_ROOM: usize = 64 * 1024;
+
+    /// `text` as a JSON string in which every UTF-16 unit is a `\u` escape:
+    /// the longest spelling JSON allows.
+    fn escaped(text: &str) -> String {
+        let units: String = text
+            .encode_utf16()
+            .map(|unit| format!("\\u{unit:04x}"))
+            .collect();
+        format!("\"{units}\"")
+    }
+
+    /// The longest JSON text that `schema` admits: every property present,
+    /// every array and string at its limit, and every string character one
+    /// outside the BMP, escaped as a surrogate pair (twelve bytes).
+    /// Whitespace and padded numbers (`20.000`) are left out: they can make
+    /// any text as long as anyone likes. `None` wherever the schema admits
+    /// values without a bound on their length, which no tool may: a string
+    /// or an array without a maximum, an object that takes unknown members
+    /// (`additionalProperties` not false), a value of any type, or a
+    /// non-integer number, whose digits nothing here bounds.
+    pub(crate) fn longest(schema: &Value) -> Option<String> {
+        if let Some(values) = schema.get("enum").and_then(Value::as_array) {
+            return values
+                .iter()
+                .map(|value| match value {
+                    Value::String(text) => escaped(text),
+                    other => other.to_string(),
+                })
+                .max_by_key(String::len);
+        }
+        let kinds: Vec<&str> = match schema.get("type")? {
+            Value::String(kind) => vec![kind.as_str()],
+            Value::Array(kinds) => kinds.iter().filter_map(Value::as_str).collect(),
+            _ => return None,
+        };
+        let mut best: Option<String> = None;
+        for kind in kinds {
+            let text = match kind {
+                "object" => {
+                    // The schema checker refuses unknown members only then.
+                    if schema.get("additionalProperties") != Some(&Value::Bool(false)) {
+                        return None;
+                    }
+                    let mut members = Vec::new();
+                    for (name, property) in schema.get("properties")?.as_object()? {
+                        members.push(format!("{}:{}", escaped(name), longest(property)?));
+                    }
+                    format!("{{{}}}", members.join(","))
+                }
+                "array" => {
+                    let count = usize::try_from(schema.get("maxItems")?.as_u64()?).ok()?;
+                    let item = longest(schema.get("items")?)?;
+                    format!("[{}]", vec![item; count].join(","))
+                }
+                "string" => {
+                    let count = usize::try_from(schema.get("maxLength")?.as_u64()?).ok()?;
+                    format!("\"{}\"", "\\ud83d\\ude00".repeat(count))
+                }
+                // The schema checker takes any i64 within the bounds, and
+                // the longest is one of the two ends.
+                "integer" => {
+                    let bound = |name, default| match schema.get(name) {
+                        Some(bound) => bound.as_i64(),
+                        None => Some(default),
+                    };
+                    let low = bound("minimum", i64::MIN)?.to_string();
+                    let high = bound("maximum", i64::MAX)?.to_string();
+                    if low.len() > high.len() { low } else { high }
+                }
+                "boolean" => "false".to_owned(),
+                "null" => "null".to_owned(),
+                _ => return None,
+            };
+            if best.as_ref().is_none_or(|best| text.len() > best.len()) {
+                best = Some(text);
+            }
+        }
+        best
+    }
+
+    /// A handshake-era `tools/call` of `tool` with the longest arguments
+    /// its schema admits.
+    pub(crate) fn longest_call(tool: &rp_mcp::tool::Tool) -> String {
+        let arguments = longest(&(tool.input_schema)())
+            .unwrap_or_else(|| panic!("{}: an argument has no upper limit", tool.name));
+        format!(
+            r#"{{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{{"name":"{}","arguments":{arguments}}}}}"#,
+            tool.name
+        )
+    }
+
+    #[test]
+    fn every_tool_call_fits_the_body_limit() {
+        let mut largest = 0;
+        for tool in rp_mcp::tool::all() {
+            let schema = (tool.input_schema)();
+            let arguments = longest(&schema)
+                .unwrap_or_else(|| panic!("{}: an argument has no upper limit", tool.name));
+            // What was built is a call the tool must take.
+            let value: Value = serde_json::from_str(&arguments).unwrap();
+            rp_mcp::schema::validate(&schema, &value)
+                .unwrap_or_else(|why| panic!("{}: {why}", tool.name));
+            assert!(
+                arguments.len() + ENVELOPE_ROOM <= MAX_BODY,
+                "{}: {} bytes of arguments",
+                tool.name,
+                arguments.len()
+            );
+            largest = largest.max(arguments.len());
+        }
+        // The compose tools are the largest, at about 3.2 MiB.
+        assert!(largest > 3 * 1024 * 1024, "{largest}");
+    }
+
+    /// Whatever would let a call grow without bound has no longest call,
+    /// so a tool that admitted it would fail the test above.
+    #[test]
+    fn an_unbounded_schema_has_no_longest_call() {
+        let bounded = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "text": { "type": "string", "maxLength": 1 },
+                "list": { "type": "array", "maxItems": 2, "items": { "type": "boolean" } },
+                "count": { "type": ["integer", "null"], "minimum": 0 },
+            },
+            "additionalProperties": false,
+        });
+        let text = longest(&bounded).unwrap();
+        let value: Value = serde_json::from_str(&text).unwrap();
+        rp_mcp::schema::validate(&bounded, &value).unwrap();
+        assert_eq!(value["count"], i64::MAX);
+        let negative = serde_json::json!({ "type": "integer", "maximum": 5 });
+        assert_eq!(longest(&negative).unwrap(), i64::MIN.to_string());
+        let unbounded = |path: &str, replacement: Value| {
+            let mut schema = bounded.clone();
+            *schema.pointer_mut(path).unwrap() = replacement;
+            schema
+        };
+        for schema in [
+            unbounded("/additionalProperties", Value::Bool(true)),
+            unbounded("/properties/text", serde_json::json!({ "type": "string" })),
+            unbounded("/properties/list/maxItems", Value::Null),
+            unbounded("/properties/count", serde_json::json!({ "type": "number" })),
+            unbounded(
+                "/properties/count",
+                serde_json::json!({ "description": "any" }),
+            ),
+        ] {
+            assert_eq!(longest(&schema), None, "{schema}");
+        }
+        let mut open = bounded.clone();
+        open.as_object_mut().unwrap().remove("additionalProperties");
+        assert_eq!(longest(&open), None);
+    }
 
     fn headers(pairs: &[(&'static str, &[u8])]) -> HeaderMap {
         let mut headers = HeaderMap::new();

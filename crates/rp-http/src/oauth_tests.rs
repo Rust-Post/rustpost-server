@@ -572,12 +572,52 @@ async fn public_endpoints_answer_preflights_from_any_origin() {
     }
 }
 
+/// A method each cookie route does not take.
+const COOKIE_ROUTES_WRONG_METHODS: [(&str, &str); 6] = [
+    ("POST", "/oauth/authorize"),
+    ("GET", "/api/oauth/authorize/check"),
+    ("PUT", "/api/oauth/authorize/decide"),
+    ("POST", "/api/oauth/grants"),
+    ("GET", "/api/oauth/grants/abc"),
+    ("OPTIONS", "/api/oauth/grants"),
+];
+
+/// Paths below `/oauth/` and `/mcp/` that no route takes. The webmail
+/// renders the first three as the consent page (it ignores trailing
+/// slashes), so they must not reach it; the others are mistyped endpoints.
+const SERVER_ONLY_STRAYS: [&str; 7] = [
+    "/oauth/authorize/",
+    "/oauth/authorize/?client_id=x&state=y",
+    "/oauth/authorize//",
+    "/oauth/authorize/x",
+    "/oauth/token/",
+    "/oauth/",
+    "/mcp/",
+];
+
+/// Every stray path is 404, whatever the session; a webmail path is still
+/// the webmail.
+async fn strays_are_404(env: &Env, cookie: &str) {
+    for path in SERVER_ONLY_STRAYS {
+        for session in [Some(cookie), None] {
+            let reply = env.get(path, session).await;
+            assert_eq!(reply.status, StatusCode::NOT_FOUND, "{path} {session:?}");
+            assert_eq!(reply.code(), "not_found", "{path} {session:?}");
+        }
+    }
+    let page = env.get("/settings/connected-apps", Some(cookie)).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert_eq!(String::from_utf8_lossy(&page.body), INDEX);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn everything_answers_404_while_mcp_is_off() {
     let env = env_with(|config| config.mcp = None).await;
     let cookie = env.login("ana").await;
     for (method, path) in PUBLIC_PATHS {
-        for method in [method, "OPTIONS"] {
+        // The documented method, a preflight and methods the path does not
+        // take, which would otherwise be 405.
+        for method in [method, "OPTIONS", "GET", "PUT", "DELETE"] {
             let request = HttpRequest::builder()
                 .method(method)
                 .uri(path)
@@ -598,15 +638,57 @@ async fn everything_answers_404_while_mcp_is_off() {
         ("GET", "/api/oauth/grants"),
         ("DELETE", "/api/oauth/grants/abc"),
     ];
+    // Signed in, signed out or with a session that ended: the routes are
+    // not there, rather than asking for a session first.
+    let stale = "__Host-rp_session=nonsense";
     for (method, path) in cookie_paths {
-        let reply = env
-            .api(method, path, json!({"request": {}}), Some(&cookie))
-            .await;
-        assert_eq!(reply.status, StatusCode::NOT_FOUND, "{method} {path}");
-        assert_eq!(reply.code(), "not_found");
+        for session in [Some(cookie.as_str()), None, Some(stale)] {
+            let reply = env.api(method, path, json!({"request": {}}), session).await;
+            assert_eq!(
+                reply.status,
+                StatusCode::NOT_FOUND,
+                "{method} {path} {session:?}"
+            );
+            assert_eq!(reply.code(), "not_found", "{method} {path} {session:?}");
+        }
     }
-    let page = env.get("/oauth/authorize?client_id=x", None).await;
-    assert_eq!(page.status, StatusCode::NOT_FOUND);
+    for session in [Some(cookie.as_str()), None] {
+        let page = env.get("/oauth/authorize?client_id=x", session).await;
+        assert_eq!(page.status, StatusCode::NOT_FOUND);
+        assert_eq!(page.code(), "not_found");
+    }
+    // Nor does a method the route does not take tell that it is there:
+    // 404, not 405 with `Allow`.
+    for (method, path) in COOKIE_ROUTES_WRONG_METHODS {
+        for session in [Some(cookie.as_str()), None] {
+            let reply = env.api(method, path, json!({}), session).await;
+            assert_eq!(reply.status, StatusCode::NOT_FOUND, "{method} {path}");
+            assert_eq!(reply.code(), "not_found", "{method} {path}");
+        }
+    }
+    strays_are_404(&env, &cookie).await;
+    // The CSRF check still comes first, as for any path: no header, or the
+    // header with a foreign `Origin`, is 403 before the route is looked at.
+    for (csrf, origin, code) in [
+        (None, None, "csrf.missing_header"),
+        (Some("1"), Some("https://evil.example"), "csrf.bad_origin"),
+    ] {
+        for path in ["/api/oauth/authorize/check", "/oauth/authorize"] {
+            let mut request = HttpRequest::post(path)
+                .header("host", HOST)
+                .header("cookie", &cookie)
+                .header("content-type", "application/json");
+            if let Some(csrf) = csrf {
+                request = request.header("x-rustpost-request", csrf);
+            }
+            if let Some(origin) = origin {
+                request = request.header("origin", origin);
+            }
+            let reply = env.call(request.body(Body::from("{}")).unwrap()).await;
+            assert_eq!(reply.status, StatusCode::FORBIDDEN, "{path} {code}");
+            assert_eq!(reply.code(), code, "{path}");
+        }
+    }
     let me = env.get("/api/auth/me", Some(&cookie)).await;
     assert_eq!(me.json()["mcp"], false);
 
@@ -618,6 +700,28 @@ async fn everything_answers_404_while_mcp_is_off() {
     assert_eq!(String::from_utf8_lossy(&page.body), INDEX);
     let me = env.get("/api/auth/me", Some(&cookie)).await;
     assert_eq!(me.json()["mcp"], true);
+    // Only at exactly that path.
+    strays_are_404(&env, &cookie).await;
+    // Those methods are then what they are on any route.
+    for (method, path) in COOKIE_ROUTES_WRONG_METHODS {
+        let reply = env.api(method, path, json!({}), Some(&cookie)).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::METHOD_NOT_ALLOWED,
+            "{method} {path}"
+        );
+        assert!(!reply.header("allow").is_empty(), "{method} {path}");
+    }
+    // The operator's check of docs/mcp.md 3: a client nobody registered is
+    // an error the consent page shows, not a redirect.
+    let probe = json!({
+        "response_type": "code",
+        "client_id": "rustpost-check",
+        "redirect_uri": "https://example.invalid/cb",
+    });
+    let reply = env.check(&cookie, &probe).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    assert_eq!(reply.code(), "oauth.invalid_client");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1730,10 +1834,13 @@ async fn every_way_to_misuse_a_code_fails_and_spends_it() {
     ];
     for misuse in misuses {
         let code = env.approve(&cookie, &asked, &["mail:read"]).await;
+        assert_eq!(env.grants(&cookie).await.len(), 1, "{misuse:?}");
         let reply = send(fields(&code, misuse)).await;
         assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{misuse:?}");
         assert_eq!(reply.error(), "invalid_grant", "{misuse:?}");
         assert!(reply.json().get("access_token").is_none());
+        // The misuse itself ended the grant, not the retry below.
+        assert!(env.grants(&cookie).await.is_empty(), "{misuse:?}");
         let late = send(fields(&code, &[])).await;
         assert_eq!(late.error(), "invalid_grant", "{misuse:?}");
         assert!(env.grants(&cookie).await.is_empty(), "{misuse:?}");
@@ -1741,8 +1848,10 @@ async fn every_way_to_misuse_a_code_fails_and_spends_it() {
 
     // Expired: 60 seconds.
     let code = env.approve(&cookie, &asked, &["mail:read"]).await;
+    assert_eq!(env.grants(&cookie).await.len(), 1);
     env.advance(60);
     assert_eq!(send(fields(&code, &[])).await.error(), "invalid_grant");
+    assert!(env.grants(&cookie).await.is_empty());
     let code = env.approve(&cookie, &asked, &["mail:read"]).await;
     env.advance(59);
     let tokens = pair(&send(fields(&code, &[("resource", RESOURCE)])).await);
@@ -2122,24 +2231,56 @@ async fn a_token_is_for_one_resource_and_one_kind_of_use() {
     let query = query_of(reply.json()["redirect"].as_str().unwrap(), REDIRECT);
     assert_eq!(query["error"], "invalid_target");
     assert_eq!(query["iss"], "https://other.example.org");
-    // Its own grant works there and not here; a code of there is not
-    // redeemed here.
+    // Its own grant works there and not here. A code of there is not
+    // redeemed here, whether the request leaves resource out or names the
+    // code's own resource: the audience is this server's, never the one a
+    // request names. A fresh code for each, so that neither is refused
+    // only because the other spent it.
+    let theirs_resource = "https://other.example.org/mcp";
     let mut asked = asked;
-    asked["resource"] = json!("https://other.example.org/mcp");
-    let reply = other.decide(&cookie, &asked, &["mail:read"]).await;
-    let code = query_of(reply.json()["redirect"].as_str().unwrap(), REDIRECT)["code"].clone();
-    assert_eq!(
-        env.redeem(&client, &code, &verifier).await.error(),
-        "invalid_grant"
-    );
+    asked["resource"] = json!(theirs_resource);
+    for resource in [None, Some(theirs_resource)] {
+        let reply = other.decide(&cookie, &asked, &["mail:read"]).await;
+        let code = query_of(reply.json()["redirect"].as_str().unwrap(), REDIRECT)["code"].clone();
+        let mut fields = vec![
+            ("grant_type", "authorization_code"),
+            ("client_id", client.as_str()),
+            ("code", code.as_str()),
+            ("code_verifier", verifier.as_str()),
+            ("redirect_uri", REDIRECT),
+        ];
+        fields.extend(resource.map(|resource| ("resource", resource)));
+        let reply = env.form("/oauth/token", &fields, None).await;
+        assert_eq!(
+            (reply.status, reply.error()),
+            (StatusCode::BAD_REQUEST, "invalid_grant".into()),
+            "{resource:?}"
+        );
+    }
     let reply = other.decide(&cookie, &asked, &["mail:read"]).await;
     let code = query_of(reply.json()["redirect"].as_str().unwrap(), REDIRECT)["code"].clone();
     let theirs = pair(&other.redeem(&client, &code, &verifier).await);
     assert!(other.works(&theirs.access).await);
     assert!(!env.works(&theirs.access).await);
+    // Their refresh token is refused here too, named resource or not.
     assert_eq!(
         env.refresh(&client, &theirs.refresh).await.error(),
         "invalid_grant"
+    );
+    let named = [
+        ("grant_type", "refresh_token"),
+        ("client_id", client.as_str()),
+        ("refresh_token", theirs.refresh.as_str()),
+        ("resource", theirs_resource),
+    ];
+    let reply = env.form("/oauth/token", &named, None).await;
+    assert_eq!(
+        (reply.status, reply.error()),
+        (StatusCode::BAD_REQUEST, "invalid_grant".into())
+    );
+    assert!(
+        other.works(&theirs.access).await,
+        "refusals here end nothing there"
     );
     // Still alive where it belongs.
     assert!(env.works(&tokens.access).await);
@@ -2179,10 +2320,11 @@ async fn cookies_mean_nothing_to_public_endpoints_and_tokens_nothing_to_the_webm
             )
             .body(Body::from(ping))
             .unwrap();
-        assert_eq!(
-            env.call(request).await.status,
-            StatusCode::UNAUTHORIZED,
-            "{path}"
+        let reply = env.call(request).await;
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{path}");
+        assert!(
+            !reply.header("www-authenticate").contains("invalid_token"),
+            "{path}: no token was sent"
         );
     }
     // A stale or foreign cookie does not get in the way of a good token,
@@ -2197,15 +2339,16 @@ async fn cookies_mean_nothing_to_public_endpoints_and_tokens_nothing_to_the_webm
         .body(Body::from(ping))
         .unwrap();
     let reply = env.call(request).await;
-    assert!(
-        ![401, 403, 404, 405].contains(&reply.status.as_u16()),
-        "{}",
-        reply.status
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+    assert_eq!(
+        reply.json(),
+        json!({"jsonrpc": "2.0", "id": 1, "result": {}}),
+        "the ping was answered"
     );
     assert!(reply.headers.get("mcp-session-id").is_none());
     assert!(reply.headers.get("set-cookie").is_none());
     assert_eq!(reply.header("access-control-allow-origin"), "*");
-    assert_ne!(reply.header("content-type"), "text/event-stream");
+    assert_eq!(reply.header("content-type"), "application/json");
 
     // The token endpoint needs no CSRF header and reads no cookie: a
     // session is not client authentication.
@@ -2302,6 +2445,7 @@ async fn cookies_mean_nothing_to_public_endpoints_and_tokens_nothing_to_the_webm
     for (method, path) in cookie_paths {
         let reply = env.api(method, path, json!({"request": asked}), None).await;
         assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{method} {path}");
+        assert_eq!(reply.code(), "auth.required", "{method} {path}");
     }
 }
 
@@ -2582,17 +2726,22 @@ async fn the_transport_authenticates_limits_and_hands_over() {
     }
 
     // Too large, declared or not, and only for a caller that is known.
-    let big = "x".repeat(1024 * 1024 + 1);
+    let big = "x".repeat(crate::mcp::MAX_BODY + 1);
     let reply = env.mcp_with(Some(&bearer), &big).await;
     assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(reply.error(), "too_large");
     assert_eq!(
         env.mcp_with(None, &big).await.status,
         StatusCode::UNAUTHORIZED
     );
-    let exact = " ".repeat(1024 * 1024);
-    assert_ne!(
-        env.mcp_with(Some(&bearer), &exact).await.status,
-        StatusCode::PAYLOAD_TOO_LARGE
+    // A body of exactly the limit reaches rp-mcp, which answers it.
+    let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+    let exact = format!("{ping}{}", " ".repeat(crate::mcp::MAX_BODY - ping.len()));
+    let reply = env.mcp_with(Some(&bearer), &exact).await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(
+        reply.json(),
+        json!({"jsonrpc": "2.0", "id": 1, "result": {}})
     );
 
     // MCP headers that are not text, or are repeated.
@@ -2639,12 +2788,14 @@ async fn the_transport_authenticates_limits_and_hands_over() {
 
     // What rp-mcp answers comes back as JSON, uncached, for any origin.
     let reply = env.mcp(&tokens.access).await;
+    assert_eq!(reply.status, StatusCode::OK);
     assert_eq!(reply.header("cache-control"), "no-store");
     assert_eq!(reply.header("access-control-allow-origin"), "*");
-    if !reply.body.is_empty() {
-        assert_eq!(reply.header("content-type"), "application/json");
-        reply.json();
-    }
+    assert_eq!(reply.header("content-type"), "application/json");
+    assert_eq!(
+        reply.json(),
+        json!({"jsonrpc": "2.0", "id": 1, "result": {}})
+    );
 
     // 12 a minute per grant here; the other grant has its own allowance.
     let mut limited = None;
@@ -2657,15 +2808,70 @@ async fn the_transport_authenticates_limits_and_hands_over() {
     }
     let limited = limited.expect("the per-grant limit never applied");
     assert_eq!(limited.header("retry-after"), "1");
-    assert_ne!(
-        env.mcp(&others.access).await.status,
-        StatusCode::TOO_MANY_REQUESTS
-    );
+    assert!(env.works(&others.access).await);
     // Requests that do not authenticate do not use the allowance up.
     assert_eq!(
         env.mcp_with(None, "{}").await.status,
         StatusCode::UNAUTHORIZED
     );
+}
+
+/// The largest call each tool's schema admits, every character spelled as
+/// a `\u` escape, gets through the transport and is answered by the tool:
+/// the body limit is not a tighter limit than the schema the client was
+/// shown.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_longest_call_of_every_tool_passes_the_transport() {
+    let env = env().await;
+    let (_, _, tokens) = env.connect("ana", "mail:read mail:write mail:send").await;
+    let bearer = format!("Bearer {}", tokens.access);
+    for tool in rp_mcp::tool::all() {
+        let call = crate::mcp::tests::longest_call(tool);
+        let reply = env.mcp_with(Some(&bearer), &call).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::OK,
+            "{}: {:?}",
+            tool.name,
+            reply.body
+        );
+        let body = reply.json();
+        assert_eq!(body["id"], 7, "{}", tool.name);
+        // The tool ran: a result, an error result if the arguments name
+        // nothing that exists, never a JSON-RPC error.
+        assert!(body["result"].is_object(), "{}: {body}", tool.name);
+    }
+
+    // A draft of the longest body and subject, escaped, is saved whole.
+    let body = "\u{1F600}".repeat(200_000);
+    let subject = "\u{f1}".repeat(500);
+    let escape = |text: &str| -> String {
+        text.encode_utf16()
+            .map(|unit| format!("\\u{unit:04x}"))
+            .collect()
+    };
+    let call = format!(
+        r#"{{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{{"name":"create_draft","arguments":{{"subject":"{}","body":"{}"}}}}}}"#,
+        escape(&subject),
+        escape(&body)
+    );
+    assert!(call.len() > 2_400_000, "{}", call.len());
+    let reply = env.mcp_with(Some(&bearer), &call).await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+    let result = &reply.json()["result"];
+    assert_ne!(result["isError"], true, "{result}");
+    let id = result["structuredContent"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let get = json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call",
+        "params": {"name": "get_email", "arguments": {"id": id}}});
+    let reply = env.mcp_with(Some(&bearer), &get.to_string()).await;
+    let email = &reply.json()["result"]["structuredContent"];
+    assert_eq!(email["subject"], subject.as_str());
+    // get_email cuts what it returns; what it returns is the draft's start.
+    let text = email["body_text"].as_str().unwrap();
+    assert!(!text.is_empty() && body.starts_with(text), "{}", text.len());
 }
 
 /// A request body that arrives in two moments: it says when the server
@@ -2896,29 +3102,34 @@ async fn concurrent_requests_with_one_code_or_one_refresh_token_have_one_winner(
     }
 }
 
-/// Client documents from memory that take `delay` to arrive.
-struct SlowDocs {
+/// Client documents from memory that arrive when the test lets them: a
+/// fetch says it started, then waits to be released.
+#[derive(Default)]
+struct GatedDocs {
     docs: Docs,
-    delay: Duration,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
 }
 
 #[async_trait::async_trait]
-impl ClientDocuments for SlowDocs {
+impl ClientDocuments for GatedDocs {
     async fn fetch(&self, url: &str) -> Result<Vec<u8>, DocumentError> {
-        tokio::time::sleep(self.delay).await;
+        self.entered.notify_one();
+        self.release.notified().await;
         self.docs.fetch(url).await
     }
 }
 
 /// A grant is made only for a session still within the configured idle
-/// timeout when the grant is written, not the default one: here the
-/// session is live when the approval comes in, and has sat idle past two
-/// seconds once the client document arrives.
+/// timeout when the grant is written, not the default one. The approval
+/// reaches the client fetch, which only an authenticated request does, so
+/// the session was live then; the fetch is released only once the session
+/// has sat idle past the timeout.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_approval_needs_the_session_live_by_the_configured_idle_timeout() {
     let url = "https://client.example/oauth/client.json";
-    let docs = Docs::default();
-    docs.pages.lock().unwrap().insert(
+    let gated = Arc::new(GatedDocs::default());
+    gated.docs.pages.lock().unwrap().insert(
         url.to_owned(),
         json!({
             "client_id": url,
@@ -2929,20 +3140,34 @@ async fn an_approval_needs_the_session_live_by_the_configured_idle_timeout() {
             "token_endpoint_auth_method": "none",
         }),
     );
-    let slow = Arc::new(SlowDocs {
-        docs,
-        delay: Duration::from_secs(4),
-    });
+    // Long enough that the few requests from login to the approval fit in
+    // it on a loaded machine; the test waits it out once.
+    let idle = Duration::from_secs(3);
+    let documents = gated.clone();
     let env = env_with(|config| {
-        config.session_idle = Duration::from_secs(2);
+        config.session_idle = idle;
         if let Some(mcp) = config.mcp.as_mut() {
-            mcp.documents = Some(slow);
+            mcp.documents = Some(documents);
         }
     })
     .await;
     let cookie = env.login("ana").await;
+    let account = env.account(&cookie).await;
     let asked = authorization(url, &verifier("slow"), "mail:read");
-    let reply = env.decide(&cookie, &asked, &["mail:read"]).await;
+    let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let gate = async {
+        let reached = tokio::time::timeout(Duration::from_secs(30), gated.entered.notified()).await;
+        entered.store(reached.is_ok(), Ordering::SeqCst);
+        tokio::time::sleep(idle + Duration::from_secs(1)).await;
+        gated.release.notify_one();
+    };
+    let decide = env.decide_as(&cookie, &account, &asked, &["mail:read"]);
+    let (reply, ()) = tokio::join!(decide, gate);
+    assert!(
+        entered.load(Ordering::SeqCst),
+        "the approval never reached the client fetch: {:?}",
+        reply.json()
+    );
     assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{:?}", reply.json());
     assert_eq!(reply.code(), "auth.required");
     assert!(env.grants(&env.login("ana").await).await.is_empty());

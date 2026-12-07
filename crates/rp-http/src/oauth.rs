@@ -786,22 +786,37 @@ async fn revoke(State(app): State<App>, request: Request) -> Response {
 // ---------------------------------------------------------------------
 // Cookie endpoints (docs/mcp.md 6).
 
-pub(crate) fn cookie_routes() -> Router<App> {
+pub(crate) fn cookie_routes(app: &App) -> Router<App> {
     Router::new()
         .route("/oauth/authorize", get(authorize_page))
         .route("/api/oauth/authorize/check", post(check))
         .route("/api/oauth/authorize/decide", post(decide))
         .route("/api/oauth/grants", get(grants))
         .route("/api/oauth/grants/{id}", delete(delete_grant))
+        .layer(axum::middleware::from_fn_with_state(app.clone(), mcp_on))
+}
+
+/// While MCP is off the cookie endpoints do not exist: 404 to every
+/// request the CSRF layer lets through, whatever its method and signed in
+/// or not. A layer around the routes rather than an extractor, so that it
+/// answers before the method check (405 with `Allow`) and before `Authed`
+/// (401), either of which would tell the caller the route is there.
+async fn mcp_on(
+    State(app): State<App>,
+    request: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    match enabled(&app) {
+        Ok(_) => next.run(request).await,
+        Err(problem) => problem.into_response(),
+    }
 }
 
 /// `/oauth/authorize` is the webmail's consent page: `index.html`, like any
-/// other webmail path, but only while MCP is on.
+/// other webmail path, but only while MCP is on, and only at exactly this
+/// path (the fallback answers 404 below `/oauth/`).
 async fn authorize_page(State(app): State<App>, method: Method, uri: axum::http::Uri) -> Response {
-    if app.inner.mcp.is_none() {
-        return Problem::not_found().into_response();
-    }
-    crate::routes::fallback(State(app), method, uri).await
+    crate::routes::webmail(&app, &method, &uri).await
 }
 
 fn enabled(app: &App) -> Result<&McpState, Problem> {
@@ -971,7 +986,6 @@ fn grant_json(grant: &OauthGrant) -> Value {
 
 /// The caller's connected apps.
 async fn grants(State(app): State<App>, authed: Authed) -> Result<Json<Value>, Problem> {
-    enabled(&app)?;
     let grants = app
         .mail
         .oauth_grants(&authed.account)
@@ -986,7 +1000,6 @@ async fn delete_grant(
     authed: Authed,
     path: Result<Path<String>, PathRejection>,
 ) -> Result<StatusCode, Problem> {
-    enabled(&app)?;
     let Path(id) = path.map_err(|_| Problem::invalid("Invalid path"))?;
     app.mail
         .oauth_delete_grant(&authed.account, &id)

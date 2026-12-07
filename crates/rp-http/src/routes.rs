@@ -437,12 +437,34 @@ pub(crate) fn disposition(name: &str) -> String {
     format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{encoded}")
 }
 
+/// First path segments that belong to the OAuth and MCP endpoints
+/// (docs/mcp.md 3). A path below them that no route took is not a webmail
+/// page: `/oauth/authorize/` with a trailing slash is not the consent page
+/// (the webmail would still render it as one, even while MCP is off and
+/// `/oauth/authorize` itself is 404), and `/oauth/token/` or `/mcp/` would
+/// answer HTML to a client that mistyped an endpoint.
+const SERVER_ONLY: [&str; 2] = ["oauth", "mcp"];
+
 pub(crate) async fn fallback(State(app): State<App>, method: Method, uri: Uri) -> Response {
+    let server_only = files::segments(uri.path()).is_some_and(|segments| {
+        segments
+            .first()
+            .is_some_and(|first| SERVER_ONLY.contains(&first.as_str()))
+    });
+    if server_only {
+        return Problem::not_found().into_response();
+    }
+    webmail(&app, &method, &uri).await
+}
+
+/// The webmail's and the admin console's built files, for a path that is
+/// theirs.
+pub(crate) async fn webmail(app: &App, method: &Method, uri: &Uri) -> Response {
     let roots = files::Roots {
         web: app.inner.web_root.as_deref(),
         admin: app.inner.admin_root.as_deref(),
     };
-    files::serve(roots, &method, &uri).await
+    files::serve(roots, method, uri).await
 }
 
 #[cfg(test)]

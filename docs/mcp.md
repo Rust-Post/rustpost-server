@@ -97,8 +97,42 @@ defaults to `http://<hostname>`, with the port when it is not 80.
 
 When MCP is off, `/mcp`, the `/oauth/*` endpoints, the consent page
 `/oauth/authorize`, the two well-known documents and `/api/oauth/*` answer
-404, no token works, and `Me` (section 6.1) says so. Grants are kept: they
-work again if MCP is turned back on.
+404 `not_found` to any method, whether or not the request has a session: no
+route asks for a session or checks the method first. One check does come
+first, because it guards every cookie path and runs before any route is
+looked at: on the consent page and `/api/oauth/*`, a request other than
+`GET`, `HEAD` or `OPTIONS` gets 403 `csrf.missing_header` without the CSRF
+header, and 403 `csrf.bad_origin` with it but with an `Origin` other than
+the server's (docs/web-api.md, common rules). No token works, and `Me`
+(section 6.1) says so. Grants are kept: they work again if MCP is turned
+back on.
+
+`/oauth/` and `/mcp/` belong to the server whether MCP is on or off: a
+path below them that is not one of the endpoints, such as
+`/oauth/authorize/` with a trailing slash or `/oauth/token/`, is 404 and
+never the webmail's page.
+
+MCP needs a webmail build that has the consent page and the Connected apps
+settings (section 6): the first rustpost-web release that includes them.
+The server cannot tell: `web_root` only has to hold an `index.html`, so an
+older build lets the server start, assistants send users to it, and there
+is no page to approve on. Deploy that webmail first, then turn MCP on, then
+open a real consent request in a browser signed in to the webmail:
+
+```
+<public_url>/oauth/authorize?response_type=code&client_id=rustpost-check&redirect_uri=https://example.invalid/cb
+```
+
+The consent page answers with its own error, that the app cannot be
+connected because this server does not know it (`check` answers 400
+`oauth.invalid_client` for that client, section 6.2). Anything else (the
+inbox, a blank page, a not-found view) means the webmail is too old. An
+HTTP 200 for that URL proves nothing: the server answers every webmail path
+with the same `index.html`.
+
+Not a goal: checking the webmail at startup. The build carries no version
+the server could read, and requiring one would tie each server release to
+a webmail release; the browser check above is the test.
 
 A grant belongs to the resource it was made for. If `public_url` changes,
 the tokens of the old address stop working and users connect again.
@@ -520,7 +554,7 @@ session cookie is ignored: only a bearer token authenticates.
 | The token lacks the scope a tool needs | 403, `WWW-Authenticate: Bearer error="insufficient_scope", scope="<all needed>", resource_metadata="..."` |
 | `GET`, `DELETE`, any other method | 405 with `Allow: POST` |
 | More than 120 requests a minute with one grant | 429 with `Retry-After` |
-| Body over 1 MiB | 413 |
+| Body over 4 MiB | 413 |
 | An `MCP-Protocol-Version`, `Mcp-Method` or `Mcp-Name` header that is repeated or is not UTF-8 | 400 |
 
 The method is checked first, then the token, the rate, the body size and
@@ -533,6 +567,19 @@ dispatched. The second lookup is not counted against the grant again.
 The three MCP headers reach `rp-mcp` exactly as received; `Reply.status`
 goes out unchanged, except that a reply with `insufficient_scope` is
 always 403.
+
+The body limit follows from the tool schemas, not the other way round.
+They count characters (`maxLength`), and JSON may spell any character as a
+`\u` escape: six bytes, twelve for one outside the BMP. The largest
+arguments the schemas admit, every character so escaped, are about 3.2 MiB
+(`send_email` and `create_draft`: 200,000 body characters and up to 300
+recipients of 254), so a call valid by the schema the client was shown
+always fits, with room for the envelope. Whitespace and padded numbers are
+not counted: they can lengthen any text without limit. A test rebuilds that
+worst case from every tool's `inputSchema` and fails if it no longer fits,
+or if a schema admits arguments of no bounded length: a string or array
+without a maximum, an object that takes unknown members, a value of any
+type or a non-integer number.
 
 A token in the query string is never read. An `Origin` header is not
 compared with anything: the endpoint grants nothing to a browser that does
@@ -701,7 +748,14 @@ Requests are limited to 120 a minute per grant (429 with `Retry-After`).
 ## 6. Webmail contract
 
 These join `docs/web-api.md`. They need the session cookie and, for `POST`
-and `DELETE`, the CSRF header.
+and `DELETE`, the CSRF header. The consent page itself,
+`GET /oauth/authorize` (section 2), is not one of them: it loads without a
+session, and only at exactly that path (section 3). While MCP is off,
+`/api/oauth/*` and the page answer 404 `not_found` to any method, with or
+without a session (section 3); the CSRF check still comes first for a
+request other than `GET`, `HEAD` or `OPTIONS`, as on any cookie path: 403
+`csrf.missing_header` without its header, 403 `csrf.bad_origin` with a
+foreign `Origin`.
 
 ### 6.1 `Me`
 

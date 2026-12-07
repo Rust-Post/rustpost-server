@@ -525,7 +525,7 @@ def main():
 allow_private_fetch = true
 nameservers = ["{e2e.HOST}:{server.dns.port}"]
 fetch_port = {wkd.port}
-fetch_roots = ["{wkd.ca}"]
+fetch_roots = [{e2e.toml_string(wkd.ca)}]
 """)
             try:
                 server.admin("domain", "add", DOMAIN)
