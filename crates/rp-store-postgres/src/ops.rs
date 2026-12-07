@@ -2766,20 +2766,10 @@ pub async fn destroy_unsent_email(
     let Some(current) = self::email(conn, account, id).await? else {
         return Ok(UnsentDestroy::Missing);
     };
-    let mut held: Vec<MailboxId> = current.mailboxes.iter().map(|m| m.mailbox_id).collect();
-    held.sort_unstable();
-    let mut wanted = expected.mailboxes;
-    wanted.sort_unstable();
-    wanted.dedup();
-    let unchanged = held == wanted
-        && current.mailboxes.iter().all(|m| !m.deleted)
-        && current.sys_flags == expected.keywords.sys_flags
-        && sorted_keywords(current.keywords) == sorted_keywords(expected.keywords.keywords);
-    if !unchanged {
-        return Ok(UnsentDestroy::Kept);
-    }
     // The rare path of a refused send only, so no index for it: the
-    // account's submissions are read.
+    // account's submissions are read. Before the comparison, so that a
+    // send (which also moves the email to Sent) is told apart from a
+    // change.
     let submitted: Option<i64> = sqlx::query_scalar(
         "SELECT 1::BIGINT FROM email_submission \
          WHERE account_id = $1 AND email_id = $2 LIMIT 1",
@@ -2790,7 +2780,19 @@ pub async fn destroy_unsent_email(
     .await
     .map_err(map_err)?;
     if submitted.is_some() {
-        return Ok(UnsentDestroy::Kept);
+        return Ok(UnsentDestroy::Submitted);
+    }
+    let mut held: Vec<MailboxId> = current.mailboxes.iter().map(|m| m.mailbox_id).collect();
+    held.sort_unstable();
+    let mut wanted = expected.mailboxes;
+    wanted.sort_unstable();
+    wanted.dedup();
+    let unchanged = held == wanted
+        && current.mailboxes.iter().all(|m| !m.deleted)
+        && current.sys_flags == expected.keywords.sys_flags
+        && sorted_keywords(current.keywords) == sorted_keywords(expected.keywords.keywords);
+    if !unchanged {
+        return Ok(UnsentDestroy::Changed);
     }
     destroy_emails(conn, account, vec![id]).await?;
     Ok(UnsentDestroy::Destroyed)

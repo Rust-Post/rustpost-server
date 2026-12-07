@@ -1375,8 +1375,11 @@ const SEND_UNKNOWN: &str = "The email may have been sent: the server failed whil
 enum Discarded {
     /// Removed, or already gone: nothing of the call is left.
     Removed,
+    /// Sent by someone else since this call stored it (a submission is
+    /// recorded for it), so kept.
+    Sent,
     /// Changed by someone else since this call stored it, so kept.
-    Kept,
+    Changed,
     /// Not removed, for a reason of the server's: still in Drafts.
     Failed,
 }
@@ -1409,9 +1412,13 @@ async fn discard_draft(ctx: &ToolCtx<'_>, id: &str, drafts: &str) -> Discarded {
         Ok(rp_mail::UnsentDestroy::Destroyed | rp_mail::UnsentDestroy::Missing) => {
             Discarded::Removed
         }
-        Ok(rp_mail::UnsentDestroy::Kept) => {
+        Ok(rp_mail::UnsentDestroy::Submitted) => {
+            tracing::info!(%account, "the draft of a refused MCP send was sent meanwhile and was kept");
+            Discarded::Sent
+        }
+        Ok(rp_mail::UnsentDestroy::Changed) => {
             tracing::info!(%account, "the draft of a refused MCP send changed meanwhile and was kept");
-            Discarded::Kept
+            Discarded::Changed
         }
         Err(error) => {
             tracing::warn!(%account, %error, "the draft of a refused MCP send stayed in Drafts");
@@ -1484,9 +1491,14 @@ async fn send_email(ctx: &ToolCtx<'_>, args: Args) -> ToolResult {
                 let reason = set_error_text(refusal);
                 let left = match discard_draft(ctx, &id, drafts).await {
                     Discarded::Removed => String::new(),
-                    Discarded::Kept => format!(
-                        " Its draft (id {id}) was kept: it changed after this call saved it, so \
-                         another client may have moved, edited or sent it."
+                    Discarded::Sent => format!(
+                        " Its draft (id {id}) was kept: another client sent it after this call \
+                         saved it."
+                    ),
+                    Discarded::Changed => format!(
+                        " Its draft (id {id}) was kept: another client changed it after this call \
+                         saved it (moved it, or changed its flags or keywords), and may have sent \
+                         it too."
                     ),
                     Discarded::Failed => format!(
                         " Its draft (id {id}) could not be removed and stays in the Drafts mailbox."

@@ -323,9 +323,12 @@ pub enum UnsentDestroy {
     Destroyed,
     /// There was no such email.
     Missing,
-    /// The email differs from what was expected, or was submitted, and
-    /// was kept.
-    Kept,
+    /// A submission is recorded for the email, so it was kept. Checked
+    /// first: a send that also moved the email to Sent is reported as the
+    /// send it was, not as a change.
+    Submitted,
+    /// The email differs from what was expected, and was kept.
+    Changed,
 }
 
 #[derive(Clone, Debug)]

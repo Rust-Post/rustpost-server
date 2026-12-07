@@ -2049,14 +2049,22 @@ async fn a_refused_send_keeps_a_draft_another_client_changed() {
     let env = Env::new().await;
     let cases = [
         // Flagged by someone looking at Drafts.
-        "UPDATE email SET sys_flags = sys_flags | 4 \
-         WHERE account_id = NEW.account_id AND id = NEW.id",
-        // Sent by someone, from Drafts: the submission is recorded.
-        "INSERT INTO email_submission (account_id, id, email_id, identity, envelope, \
-         send_at, delivery, outbound_id) \
-         VALUES (NEW.account_id, -NEW.id, NEW.id, 'ana@example.org', '{}', 0, '{}', 'q')",
+        (
+            "UPDATE email SET sys_flags = sys_flags | 4 \
+             WHERE account_id = NEW.account_id AND id = NEW.id",
+            "another client changed it after this call saved it (moved it, or changed its \
+             flags or keywords), and may have sent it too.",
+        ),
+        // Sent by someone, from Drafts, though not yet moved to Sent: the
+        // submission is recorded. Said as a send, not as a change.
+        (
+            "INSERT INTO email_submission (account_id, id, email_id, identity, envelope, \
+             send_at, delivery, outbound_id) \
+             VALUES (NEW.account_id, -NEW.id, NEW.id, 'ana@example.org', '{}', 0, '{}', 'q')",
+            "another client sent it after this call saved it.",
+        ),
     ];
-    for (n, statement) in cases.iter().enumerate() {
+    for (n, (statement, why)) in cases.iter().enumerate() {
         env.store
             .execute_sql(&format!(
                 "CREATE FUNCTION other_client{n}() RETURNS trigger LANGUAGE plpgsql \
@@ -2076,8 +2084,7 @@ async fn a_refused_send_keeps_a_draft_another_client_changed() {
             message,
             format!(
                 "The email was not sent: at most 100 recipients. Its draft (id {id}) was kept: \
-                 it changed after this call saved it, so another client may have moved, edited \
-                 or sent it."
+                 {why}"
             )
         );
     }

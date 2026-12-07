@@ -1894,7 +1894,7 @@ fn unsent_draft(account: &Account, drafts: MailboxId, tag: &str) -> (NewEmail, U
 /// `destroy_unsent_email` destroys a draft only as its creator stored it.
 /// Whatever another session did to it since (moved it, filed it in a
 /// second mailbox, flagged it, gave it a keyword, marked it `\Deleted`,
-/// sent it) keeps it.
+/// sent it) keeps it, and the outcome tells a recorded send from a change.
 async fn unsent_emails_are_destroyed_only_as_they_were_stored(store: Arc<dyn Store>) {
     let (account, inbox) = fixture(&*store).await;
     let drafts = mailbox(&*store, &account, "Drafts").await.id;
@@ -1965,7 +1965,7 @@ async fn unsent_emails_are_destroyed_only_as_they_were_stored(store: Arc<dyn Sto
             .destroy_unsent_email(account.id, d.email_id, expected)
             .await
             .unwrap();
-        assert_eq!(outcome, UnsentDestroy::Kept, "{tag}");
+        assert_eq!(outcome, UnsentDestroy::Changed, "{tag}");
         let after = store.email(account.id, d.email_id).await.unwrap().unwrap();
         assert_eq!(after.mailboxes, before.mailboxes, "{tag}");
         assert_eq!(after.sys_flags, before.sys_flags, "{tag}");
@@ -1986,7 +1986,7 @@ async fn unsent_emails_are_destroyed_only_as_they_were_stored(store: Arc<dyn Sto
         .destroy_unsent_email(account.id, d.email_id, expected)
         .await
         .unwrap();
-    assert_eq!(outcome, UnsentDestroy::Kept);
+    assert_eq!(outcome, UnsentDestroy::Changed);
 
     // Unchanged, but submitted by someone: a message that left.
     let (new, expected) = unsent_draft(&account, drafts, "submitted");
@@ -2007,7 +2007,30 @@ async fn unsent_emails_are_destroyed_only_as_they_were_stored(store: Arc<dyn Sto
         .destroy_unsent_email(account.id, d.email_id, expected.clone())
         .await
         .unwrap();
-    assert_eq!(outcome, UnsentDestroy::Kept);
+    assert_eq!(outcome, UnsentDestroy::Submitted);
+    assert!(store.email(account.id, d.email_id).await.unwrap().is_some());
+    // Submitted and then moved to Sent, as a JMAP send does: the send is
+    // what is reported, not the change it made.
+    store
+        .update_email(
+            account.id,
+            d.email_id,
+            EmailChange {
+                mailboxes: Some(vec![sent]),
+                remove_keywords: KeywordSet {
+                    sys_flags: flags::DRAFT,
+                    keywords: Vec::new(),
+                },
+                ..EmailChange::default()
+            },
+        )
+        .await
+        .unwrap();
+    let outcome = store
+        .destroy_unsent_email(account.id, d.email_id, expected.clone())
+        .await
+        .unwrap();
+    assert_eq!(outcome, UnsentDestroy::Submitted);
     assert!(store.email(account.id, d.email_id).await.unwrap().is_some());
 
     // Another account's email of the same id is not this one.
@@ -2088,11 +2111,13 @@ async fn unsent_destroy_and_concurrent_changes_never_both_win(store: Arc<dyn Sto
                 );
                 assert!(!exists, "round {round}, {replay}");
             }
-            UnsentDestroy::Kept => {
+            UnsentDestroy::Changed => {
                 assert!(matches!(updated, Ok(true)), "round {round}, {replay}");
                 assert!(exists, "round {round}, {replay}");
             }
-            UnsentDestroy::Missing => panic!("round {round}: missing, {replay}"),
+            UnsentDestroy::Missing | UnsentDestroy::Submitted => {
+                panic!("round {round}: {destroyed:?}, {replay}")
+            }
         }
     }
 }
