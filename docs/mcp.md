@@ -479,7 +479,7 @@ session cookie is ignored: only a bearer token authenticates.
 | The token lacks the scope a tool needs | 403, `WWW-Authenticate: Bearer error="insufficient_scope", scope="<all needed>", resource_metadata="..."` |
 | `GET`, `DELETE`, any other method | 405 with `Allow: POST` |
 | More than 120 requests a minute with one grant | 429 with `Retry-After` |
-| Body over 1 MiB | 413 |
+| Body over 4 MiB | 413 |
 | An `MCP-Protocol-Version`, `Mcp-Method` or `Mcp-Name` header that is repeated or is not UTF-8 | 400 |
 
 The method is checked first, then the token, the rate, the body size and
@@ -492,6 +492,16 @@ dispatched. The second lookup is not counted against the grant again.
 The three MCP headers reach `rp-mcp` exactly as received; `Reply.status`
 goes out unchanged, except that a reply with `insufficient_scope` is
 always 403.
+
+The body limit follows from the tool schemas, not the other way round.
+They count characters (`maxLength`), and JSON may spell any character as a
+`\u` escape: six bytes, twelve for one outside the BMP. The largest
+arguments the schemas admit, every character so escaped, are about 3.2 MiB
+(`send_email` and `create_draft`: 200,000 body characters and up to 300
+recipients of 254), so a call valid by the schema the client was shown
+always fits, with room for the envelope. Whitespace and padded numbers are
+not counted: they can lengthen any text without limit. A test rebuilds that
+worst case from every tool's `inputSchema` and fails if it no longer fits.
 
 A token in the query string is never read. An `Origin` header is not
 compared with anything: the endpoint grants nothing to a browser that does

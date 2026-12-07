@@ -2576,17 +2576,22 @@ async fn the_transport_authenticates_limits_and_hands_over() {
     }
 
     // Too large, declared or not, and only for a caller that is known.
-    let big = "x".repeat(1024 * 1024 + 1);
+    let big = "x".repeat(crate::mcp::MAX_BODY + 1);
     let reply = env.mcp_with(Some(&bearer), &big).await;
     assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(reply.error(), "too_large");
     assert_eq!(
         env.mcp_with(None, &big).await.status,
         StatusCode::UNAUTHORIZED
     );
-    let exact = " ".repeat(1024 * 1024);
-    assert_ne!(
-        env.mcp_with(Some(&bearer), &exact).await.status,
-        StatusCode::PAYLOAD_TOO_LARGE
+    // A body of exactly the limit reaches rp-mcp, which answers it.
+    let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+    let exact = format!("{ping}{}", " ".repeat(crate::mcp::MAX_BODY - ping.len()));
+    let reply = env.mcp_with(Some(&bearer), &exact).await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(
+        reply.json(),
+        json!({"jsonrpc": "2.0", "id": 1, "result": {}})
     );
 
     // MCP headers that are not text, or are repeated.
@@ -2633,12 +2638,14 @@ async fn the_transport_authenticates_limits_and_hands_over() {
 
     // What rp-mcp answers comes back as JSON, uncached, for any origin.
     let reply = env.mcp(&tokens.access).await;
+    assert_eq!(reply.status, StatusCode::OK);
     assert_eq!(reply.header("cache-control"), "no-store");
     assert_eq!(reply.header("access-control-allow-origin"), "*");
-    if !reply.body.is_empty() {
-        assert_eq!(reply.header("content-type"), "application/json");
-        reply.json();
-    }
+    assert_eq!(reply.header("content-type"), "application/json");
+    assert_eq!(
+        reply.json(),
+        json!({"jsonrpc": "2.0", "id": 1, "result": {}})
+    );
 
     // 12 a minute per grant here; the other grant has its own allowance.
     let mut limited = None;
@@ -2651,15 +2658,70 @@ async fn the_transport_authenticates_limits_and_hands_over() {
     }
     let limited = limited.expect("the per-grant limit never applied");
     assert_eq!(limited.header("retry-after"), "1");
-    assert_ne!(
-        env.mcp(&others.access).await.status,
-        StatusCode::TOO_MANY_REQUESTS
-    );
+    assert!(env.works(&others.access).await);
     // Requests that do not authenticate do not use the allowance up.
     assert_eq!(
         env.mcp_with(None, "{}").await.status,
         StatusCode::UNAUTHORIZED
     );
+}
+
+/// The largest call each tool's schema admits, every character spelled as
+/// a `\u` escape, gets through the transport and is answered by the tool:
+/// the body limit is not a tighter limit than the schema the client was
+/// shown.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_longest_call_of_every_tool_passes_the_transport() {
+    let env = env().await;
+    let (_, _, tokens) = env.connect("ana", "mail:read mail:write mail:send").await;
+    let bearer = format!("Bearer {}", tokens.access);
+    for tool in rp_mcp::tool::all() {
+        let call = crate::mcp::tests::longest_call(tool);
+        let reply = env.mcp_with(Some(&bearer), &call).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::OK,
+            "{}: {:?}",
+            tool.name,
+            reply.body
+        );
+        let body = reply.json();
+        assert_eq!(body["id"], 7, "{}", tool.name);
+        // The tool ran: a result, an error result if the arguments name
+        // nothing that exists, never a JSON-RPC error.
+        assert!(body["result"].is_object(), "{}: {body}", tool.name);
+    }
+
+    // A draft of the longest body and subject, escaped, is saved whole.
+    let body = "\u{1F600}".repeat(200_000);
+    let subject = "\u{f1}".repeat(500);
+    let escape = |text: &str| -> String {
+        text.encode_utf16()
+            .map(|unit| format!("\\u{unit:04x}"))
+            .collect()
+    };
+    let call = format!(
+        r#"{{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{{"name":"create_draft","arguments":{{"subject":"{}","body":"{}"}}}}}}"#,
+        escape(&subject),
+        escape(&body)
+    );
+    assert!(call.len() > 2_400_000, "{}", call.len());
+    let reply = env.mcp_with(Some(&bearer), &call).await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+    let result = &reply.json()["result"];
+    assert_ne!(result["isError"], true, "{result}");
+    let id = result["structuredContent"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let get = json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call",
+        "params": {"name": "get_email", "arguments": {"id": id}}});
+    let reply = env.mcp_with(Some(&bearer), &get.to_string()).await;
+    let email = &reply.json()["result"]["structuredContent"];
+    assert_eq!(email["subject"], subject.as_str());
+    // get_email cuts what it returns; what it returns is the draft's start.
+    let text = email["body_text"].as_str().unwrap();
+    assert!(!text.is_empty() && body.starts_with(text), "{}", text.len());
 }
 
 /// A request body that arrives in two moments: it says when the server
