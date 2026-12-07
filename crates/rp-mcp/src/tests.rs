@@ -846,6 +846,13 @@ async fn modern_era_headers_must_match_the_body() {
         let answer = env.raw(headers, body.as_bytes()).await;
         let shown = (headers.protocol_version, headers.method, headers.name);
         assert_eq!(answer.status, 200, "{shown:?}: {}", answer.body);
+        // Accepted means answered: a list, or a call that did its work.
+        let result = answer.result();
+        if headers.method == Some("tools/call") {
+            assert_eq!(result["isError"], false, "{shown:?}: {result}");
+        } else {
+            assert!(result["tools"].is_array(), "{shown:?}: {result}");
+        }
     }
 
     // A header value that is not printable is not echoed.
@@ -879,6 +886,7 @@ async fn tools_are_listed_and_callable_by_scope() {
     let env = Env::new().await;
     env.deliver(&plain("eva@example.org", "Hello", "Hi."), 1_000)
         .await;
+    let id = found_id(&env, "Hello").await;
     let read = ["list_mailboxes", "search_emails", "get_email"];
     let write = ["update_emails", "create_draft"];
     let send = ["send_email"];
@@ -897,9 +905,11 @@ async fn tools_are_listed_and_callable_by_scope() {
             [read.as_slice(), &write, &send].concat(),
         ),
     ];
+    // Arguments every tool accepts: an allowed call must succeed, not just
+    // get past the scope check with a tool error.
     let arguments = |name: &str| match name {
-        "get_email" => json!({ "id": "E1" }),
-        "update_emails" => json!({ "ids": ["E1"], "seen": true }),
+        "get_email" => json!({ "id": id }),
+        "update_emails" => json!({ "ids": [id], "seen": true }),
         "create_draft" => json!({ "body": "x" }),
         "send_email" => json!({ "to": ["eva@example.org"], "subject": "s", "body": "x" }),
         _ => json!({}),
@@ -924,6 +934,12 @@ async fn tools_are_listed_and_callable_by_scope() {
                 if listed.contains(&tool.name) {
                     assert_eq!(answer.status, 200, "{scopes:?} {}", tool.name);
                     assert!(answer.insufficient_scope.is_none());
+                    let result = answer.result();
+                    assert_eq!(
+                        result["isError"], false,
+                        "{scopes:?} {}: {result}",
+                        tool.name
+                    );
                 } else {
                     assert_eq!(answer.status, 403, "{scopes:?} {}", tool.name);
                     assert_eq!(answer.insufficient_scope, Some(vec![tool.scope]));
@@ -1396,7 +1412,13 @@ async fn get_email_returns_headers_text_and_attachments() {
             body.to_string().as_bytes(),
         )
         .await;
-    assert_eq!(answer.result()["isError"], true);
+    // The answer for an id that does not exist, not some other failure.
+    let result = answer.result();
+    assert_eq!(result["isError"], true);
+    assert_eq!(
+        result["content"][0]["text"],
+        "No email has this id. Use an id from search_emails."
+    );
     assert!(!answer.body.to_string().contains("Line one"));
 }
 
@@ -1775,7 +1797,12 @@ async fn update_emails_marks_and_moves_but_never_deletes() {
             body.to_string().as_bytes(),
         )
         .await;
-    assert_eq!(answer.result()["isError"], true);
+    let result = answer.result();
+    assert_eq!(result["isError"], true);
+    assert_eq!(
+        result["content"][0]["text"],
+        "No email was changed: not found. Use ids from search_emails."
+    );
     assert!(!get(a).await.1);
 
     // No tool takes anything like a delete.
