@@ -354,6 +354,10 @@ cookie path: a request other than `GET`, `HEAD` or `OPTIONS` gets 403
 `csrf.missing_header` without the header and 403 `csrf.bad_origin` with a
 foreign `Origin`, before the 404.
 
+Every answer for the page and for any path below `/oauth/` or `/mcp/`
+carries `Cache-Control: no-store`, like the API's: the 404 while MCP is off
+too, so that no cache goes on answering it once MCP is turned on.
+
 The page is exactly `/oauth/authorize`. Any other path below `/oauth/` or
 `/mcp/` that is not one of the server's public endpoints (docs/mcp.md 3),
 such as `/oauth/authorize/` with a trailing slash or `/oauth/token/`, is 404

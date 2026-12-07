@@ -360,7 +360,9 @@ fn method_not_allowed(allowed: &Method) -> Response {
 /// What every public endpoint settles first: 404 while MCP is off, the
 /// preflight, and the one method it takes. That 404 is bare, with no body:
 /// these endpoints are not the webmail's API and never send its problem
-/// documents (docs/mcp.md 3).
+/// documents (docs/mcp.md 3). None of the three names a cache lifetime, so
+/// each leaves with `Cache-Control: no-store` (`common_headers`): a cached
+/// 404 would hide the endpoint after MCP is turned on.
 pub(crate) fn admit<'a>(
     app: &'a App,
     method: &Method,
@@ -804,7 +806,8 @@ pub(crate) fn cookie_routes(app: &App) -> Router<App> {
 
 /// While MCP is off the cookie endpoints do not exist: 404 to every
 /// request the CSRF layer lets through, whatever its method and signed in
-/// or not. A layer around the routes rather than an extractor, so that it
+/// or not, and `no-store` like every answer of these paths, the consent
+/// page's included (`common_headers`). A layer around the routes rather than an extractor, so that it
 /// answers before the method check (405 with `Allow`) and before `Authed`
 /// (401), either of which would tell the caller the route is there.
 async fn mcp_on(

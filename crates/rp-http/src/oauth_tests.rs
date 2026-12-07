@@ -775,6 +775,81 @@ async fn everything_answers_404_while_mcp_is_off() {
     assert_eq!(reply.code(), "oauth.invalid_client");
 }
 
+/// No cache may keep an answer of an OAuth or MCP path, whatever its
+/// status, while MCP is off and while it is on: a cached 404 from when it
+/// was off would hide the endpoint, or the consent page, once it is on
+/// (docs/mcp.md 4). The one exception is a metadata document that was
+/// served, which names its own lifetime.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_served_metadata_document_may_be_cached() {
+    let cookie_paths = [
+        "/oauth/authorize",
+        "/oauth/authorize?client_id=x&state=y",
+        "/api/oauth/authorize/check",
+        "/api/oauth/authorize/decide",
+        "/api/oauth/grants",
+        "/api/oauth/grants/abc",
+    ];
+    let paths: Vec<&str> = PUBLIC_PATHS
+        .iter()
+        .map(|(_, path)| *path)
+        .chain(cookie_paths)
+        .chain(SERVER_ONLY_STRAYS)
+        .collect();
+    for on in [false, true] {
+        let env = match on {
+            true => env().await,
+            false => env_with(|config| config.mcp = None).await,
+        };
+        let cookie = env.login("ana").await;
+        let mut statuses = std::collections::BTreeSet::new();
+        let mut cached = 0;
+        for path in &paths {
+            for method in ["GET", "HEAD", "POST", "PUT", "DELETE", "OPTIONS"] {
+                // As a browser page of the webmail sends it, as another
+                // origin's script does, and as an assistant does.
+                for (session, csrf) in [(true, true), (true, false), (false, false)] {
+                    let mut request = HttpRequest::builder()
+                        .method(method)
+                        .uri(*path)
+                        .header("host", HOST)
+                        .header("content-type", "application/json");
+                    if session {
+                        request = request.header("cookie", &cookie);
+                    }
+                    if csrf {
+                        request = request.header("x-rustpost-request", "1");
+                    }
+                    let reply = env.call(request.body(Body::from("{}")).unwrap()).await;
+                    let what = format!("mcp on: {on}, {method} {path}, {}", reply.status);
+                    statuses.insert(reply.status.as_u16());
+                    let metadata = path.starts_with("/.well-known/") && reply.status == 200;
+                    let expected = if metadata { "max-age=3600" } else { "no-store" };
+                    let sent: Vec<_> = reply.headers.get_all("cache-control").iter().collect();
+                    assert_eq!(sent, [expected], "{what}");
+                    cached += usize::from(metadata);
+                    // Off, nothing says more than that it is not there.
+                    assert!(on || reply.status != 200, "{what}");
+                }
+            }
+        }
+        // The sweep met what it is about: while off only refusals (404,
+        // and 403 from the CSRF check), and while on the documents, the
+        // page, preflights, wrong methods and refused requests.
+        let met: Vec<u16> = statuses.into_iter().collect();
+        match on {
+            false => assert_eq!(met, [403, 404], "mcp off"),
+            true => {
+                for status in [200, 204, 400, 401, 403, 404, 405] {
+                    assert!(met.contains(&status), "mcp on: no {status} in {met:?}");
+                }
+                // Three documents, each to three kinds of caller.
+                assert_eq!(cached, 9);
+            }
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn mcp_needs_the_webmail_and_a_public_origin() {
     let dir = tempfile::tempdir().unwrap();

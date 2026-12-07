@@ -456,18 +456,33 @@ const SERVER_ONLY: [&str; 2] = ["oauth", "mcp"];
 /// behind this layer at all.
 pub(crate) async fn server_only_strays(request: Request, next: Next) -> Response {
     let path = request.uri().path();
-    // Only the first segment is decoded, not the whole path as
-    // `files::segments` does: a path that function refuses further down
-    // (`/mcp/%2e%2e`, `/oauth/%ff`) is below these segments all the same.
-    let server_only = path
-        .split('/')
-        .find(|segment| !segment.is_empty())
-        .and_then(|first| percent_decode_str(first).decode_utf8().ok())
-        .is_some_and(|first| SERVER_ONLY.contains(&first.as_ref()));
-    if server_only && path != crate::oauth::AUTHORIZE_PAGE {
+    if server_only(path) && path != crate::oauth::AUTHORIZE_PAGE {
         return Problem::not_found().into_response();
     }
     next.run(request).await
+}
+
+/// Whether `path` is one of [`SERVER_ONLY`] or below one: an OAuth or MCP
+/// endpoint, the consent page, or a stray.
+fn server_only(path: &str) -> bool {
+    // Only the first segment is decoded, not the whole path as
+    // `files::segments` does: a path that function refuses further down
+    // (`/mcp/%2e%2e`, `/oauth/%ff`) is below these segments all the same.
+    path.split('/')
+        .find(|segment| !segment.is_empty())
+        .and_then(|first| percent_decode_str(first).decode_utf8().ok())
+        .is_some_and(|first| SERVER_ONLY.contains(&first.as_ref()))
+}
+
+/// Whether no cache may keep an answer for `path` unless its handler says
+/// otherwise: every OAuth and MCP path, with the discovery documents
+/// (docs/mcp.md 4). Decided by the path and not by each handler, because
+/// what a cache must not keep is above all the answers no handler wrote:
+/// the 404 of every one of these paths while MCP is off, which a cache
+/// would go on serving after MCP is turned on, a preflight, a 405, a
+/// stray. The two metadata documents name their own lifetime and keep it.
+pub(crate) fn oauth_or_mcp(path: &str) -> bool {
+    server_only(path) || path.starts_with("/.well-known/oauth-")
 }
 
 /// The webmail, for a path no route took. Paths below [`SERVER_ONLY`]

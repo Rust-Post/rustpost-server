@@ -162,7 +162,13 @@ session cookie. `Access-Control-Allow-Credentials` is never sent, and
 `WWW-Authenticate` is exposed to scripts.
 
 Responses carry `Cache-Control: no-store`, except the metadata documents
-(`max-age=3600`).
+(`max-age=3600`). That is every response for a path of this section, for
+`/mcp`, for the consent page and for anything else below `/oauth/` or
+`/mcp/`, whatever its status: a token response, an error, a preflight, a
+405, and the 404 these paths answer while MCP is off, the discovery
+documents' and `GET /oauth/authorize`'s included. A cache that kept such a
+404 would go on hiding the endpoint, or the consent page, after MCP is
+turned on. Only a metadata document that was served (200) may be kept.
 
 ### 4.1 Metadata
 

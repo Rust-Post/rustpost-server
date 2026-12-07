@@ -696,11 +696,15 @@ fn normalize_origin(origin: &str) -> String {
 }
 
 /// Headers every response carries. API answers are personal, so no cache
-/// may keep them. Nothing here belongs in a search index: a crawler that
-/// ignores `/robots.txt` still gets `noindex`.
+/// may keep them; nor an answer of an OAuth or MCP path, whether it holds
+/// a token or says that MCP is off (`routes::oauth_or_mcp`). A handler
+/// that names a lifetime keeps it: only the OAuth metadata documents do.
+/// Nothing here belongs in a search index: a crawler that ignores
+/// `/robots.txt` still gets `noindex`.
 async fn common_headers(request: Request, next: Next) -> Response {
     let path = request.uri().path();
-    let personal = path.starts_with("/api/") || path.starts_with("/jmap/");
+    let personal =
+        path.starts_with("/api/") || path.starts_with("/jmap/") || routes::oauth_or_mcp(path);
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
     let fixed: [(HeaderName, &'static str); 4] = [
