@@ -22,6 +22,20 @@ permissions:
   packages: write
   id-token: write
 
+# The commit the image is built from. For workflow_run, github.sha is the
+# head of main when the run starts, which can already be a later commit than
+# the one whose CI finished: label and tag the image with what was built.
+env:
+  BUILT_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+
+# One publish per ref at a time, so an older commit cannot move edge back
+# after a newer one; a queued run is replaced by a newer one. Runs for a
+# failed CI build nothing, so they wait in a group of their own instead of
+# replacing a queued run that would publish.
+concurrency:
+  group: publish-${{ github.ref }}-${{ github.event.workflow_run.conclusion || 'run' }}
+  cancel-in-progress: false
+
 jobs:
   build:
     if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
@@ -39,7 +53,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          ref: ${{ env.BUILT_SHA }}
       - uses: docker/setup-buildx-action@v3
       # GHCR names must be lowercase; the organization is Rust-Post.
       - name: Lowercase owner for GHCR
@@ -64,6 +78,8 @@ jobs:
           images: |
             ${{ vars.ECR_PUBLIC_REGISTRY }}/rustpost-server
             ghcr.io/${{ env.GHCR_OWNER }}/rustpost-server
+          labels: |
+            org.opencontainers.image.revision=${{ env.BUILT_SHA }}
       # Untagged: the merge job below tags the multi-platform index.
       - id: build
         uses: docker/build-push-action@v6
@@ -118,6 +134,9 @@ jobs:
       - uses: aws-actions/amazon-ecr-login@v2
         with:
           registry-type: public
+      - name: Short commit for the sha tag
+        id: built
+        run: echo "short=${BUILT_SHA::7}" >> "$GITHUB_OUTPUT"
       - id: meta
         uses: docker/metadata-action@v5
         with:
@@ -128,7 +147,7 @@ jobs:
             type=edge,branch=main
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}
-            type=sha
+            type=raw,value=sha-${{ steps.built.outputs.short }}
       - name: Create the multi-platform image in both registries
         working-directory: ${{ runner.temp }}/digests
         env:
