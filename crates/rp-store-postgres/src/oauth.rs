@@ -2,10 +2,11 @@
 //!
 //! Lock order, so that no two of these transactions can wait on each
 //! other: the account row, then the web session row, then the grant row,
-//! then its codes and tokens, then the client row. Redeeming and rotating read the code or token
-//! without a lock to learn its grant, lock the grant, and only then look
-//! again and write: everything that changes a grant's codes and tokens is
-//! serialised on the grant row, and a deleted grant takes them along.
+//! then its codes and tokens, then the client row. Redeeming and rotating
+//! read the code or token without a lock to learn its grant, lock the
+//! grant, and only then look again and write: everything that changes a
+//! grant's codes and tokens is serialised on the grant row, and a deleted
+//! grant takes them along.
 
 use crate::ops::account_from;
 use crate::{PostgresStore, map_err};
