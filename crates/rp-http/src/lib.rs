@@ -401,10 +401,13 @@ pub fn router(mail: Mail, config: &Config) -> anyhow::Result<Router> {
     // layer because its paths are matched without regard to case. The
     // OAuth endpoints and `/mcp` are outside as well: their callers hold
     // no session, and those handlers never read the cookie (docs/mcp.md 4).
+    // So is the 404 for a path below `/oauth/` or `/mcp/` that is no
+    // route, which answers before the CSRF check does.
     Ok(routes::routes()
         .merge(oauth::cookie_routes(&app))
         .nest("/api/admin", admin)
         .layer(middleware::from_fn_with_state(app.clone(), csrf))
+        .layer(middleware::from_fn(routes::server_only_strays))
         .merge(dav::routes())
         .merge(wkd::routes())
         .merge(oauth::public_routes())

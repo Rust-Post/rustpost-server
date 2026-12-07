@@ -5,9 +5,10 @@ use crate::{App, Peer, files};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::extract::rejection::{PathRejection, QueryRejection};
-use axum::extract::{Extension, FromRequestParts, Path, Query, State};
+use axum::extract::{Extension, FromRequestParts, Path, Query, Request, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use http_body_util::BodyExt;
@@ -445,15 +446,30 @@ pub(crate) fn disposition(name: &str) -> String {
 /// answer HTML to a client that mistyped an endpoint.
 const SERVER_ONLY: [&str; 2] = ["oauth", "mcp"];
 
-pub(crate) async fn fallback(State(app): State<App>, method: Method, uri: Uri) -> Response {
-    let server_only = files::segments(uri.path()).is_some_and(|segments| {
+/// Answers 404 for a path below [`SERVER_ONLY`] that is no route, to any
+/// method. A layer outside the CSRF check, around the routes that check
+/// wraps and their fallback: a client that mistyped an endpoint it posts to
+/// (`/mcp/`, `/oauth/token/`) holds no cookie, and would otherwise hear
+/// that it sent no CSRF header instead of that the path is wrong. Of those
+/// routes only the consent page is below these segments, and it goes on to
+/// the CSRF check like any cookie path; the public endpoints are not
+/// behind this layer at all.
+pub(crate) async fn server_only_strays(request: Request, next: Next) -> Response {
+    let path = request.uri().path();
+    let server_only = files::segments(path).is_some_and(|segments| {
         segments
             .first()
             .is_some_and(|first| SERVER_ONLY.contains(&first.as_str()))
     });
-    if server_only {
+    if server_only && path != crate::oauth::AUTHORIZE_PAGE {
         return Problem::not_found().into_response();
     }
+    next.run(request).await
+}
+
+/// The webmail, for a path no route took. Paths below [`SERVER_ONLY`]
+/// never get here ([`server_only_strays`]).
+pub(crate) async fn fallback(State(app): State<App>, method: Method, uri: Uri) -> Response {
     webmail(&app, &method, &uri).await
 }
 

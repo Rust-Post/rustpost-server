@@ -595,14 +595,34 @@ const SERVER_ONLY_STRAYS: [&str; 7] = [
     "/mcp/",
 ];
 
-/// Every stray path is 404, whatever the session; a webmail path is still
-/// the webmail.
+/// Every stray path is 404, whatever the session and the method; a webmail
+/// path is still the webmail.
 async fn strays_are_404(env: &Env, cookie: &str) {
     for path in SERVER_ONLY_STRAYS {
         for session in [Some(cookie), None] {
             let reply = env.get(path, session).await;
             assert_eq!(reply.status, StatusCode::NOT_FOUND, "{path} {session:?}");
             assert_eq!(reply.code(), "not_found", "{path} {session:?}");
+        }
+        // As an assistant sends it to an endpoint it mistyped: no cookie
+        // and no CSRF header. The answer is that the path is wrong, not
+        // 403 `csrf.missing_header`, nor `csrf.bad_origin` from a browser
+        // client on another origin.
+        for method in ["POST", "PUT", "DELETE", "OPTIONS", "HEAD"] {
+            for origin in [None, Some("https://app.example")] {
+                let mut request = HttpRequest::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("host", HOST);
+                if let Some(origin) = origin {
+                    request = request.header("origin", origin);
+                }
+                let reply = env.call(request.body(Body::from("{}")).unwrap()).await;
+                assert_eq!(reply.status, StatusCode::NOT_FOUND, "{method} {path}");
+                if method != "HEAD" {
+                    assert_eq!(reply.code(), "not_found", "{method} {path}");
+                }
+            }
         }
     }
     let page = env.get("/settings/connected-apps", Some(cookie)).await;

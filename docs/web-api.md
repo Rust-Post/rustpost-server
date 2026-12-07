@@ -349,14 +349,18 @@ documents.
 With `[mcp] enabled = false` none of them exists: the page and every
 `/api/oauth/*` endpoint answer 404 `not_found` to any method, signed in or
 not, where they would otherwise answer 401 or 405, and `Me.mcp` is false.
-The CSRF check of the common rules still runs first, as on any path: a
-request other than `GET`, `HEAD` or `OPTIONS` gets 403
+The CSRF check of the common rules still runs first on them, as on any
+cookie path: a request other than `GET`, `HEAD` or `OPTIONS` gets 403
 `csrf.missing_header` without the header and 403 `csrf.bad_origin` with a
 foreign `Origin`, before the 404.
 
 The page is exactly `/oauth/authorize`. Any other path below `/oauth/` or
-`/mcp/` (`/oauth/authorize/` with a trailing slash, say) is 404 whether
-MCP is on or off, never the webmail's `index.html`.
+`/mcp/` that is not one of the server's public endpoints (docs/mcp.md 3),
+such as `/oauth/authorize/` with a trailing slash or `/oauth/token/`, is 404
+`not_found` whether MCP is on or off, never the webmail's `index.html`.
+That 404 answers every method and comes before the CSRF check, the one
+exception to the common rules: those paths are where assistants, which hold
+no cookie, mistype an endpoint.
 
 | Request | Meaning |
 |---|---|

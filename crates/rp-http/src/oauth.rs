@@ -788,9 +788,12 @@ async fn revoke(State(app): State<App>, request: Request) -> Response {
 // ---------------------------------------------------------------------
 // Cookie endpoints (docs/mcp.md 6).
 
+/// The consent page: the one cookie route below `/oauth/`.
+pub(crate) const AUTHORIZE_PAGE: &str = "/oauth/authorize";
+
 pub(crate) fn cookie_routes(app: &App) -> Router<App> {
     Router::new()
-        .route("/oauth/authorize", get(authorize_page))
+        .route(AUTHORIZE_PAGE, get(authorize_page))
         .route("/api/oauth/authorize/check", post(check))
         .route("/api/oauth/authorize/decide", post(decide))
         .route("/api/oauth/grants", get(grants))
@@ -816,7 +819,8 @@ async fn mcp_on(
 
 /// `/oauth/authorize` is the webmail's consent page: `index.html`, like any
 /// other webmail path, but only while MCP is on, and only at exactly this
-/// path (the fallback answers 404 below `/oauth/`).
+/// path (`routes::server_only_strays` answers 404 for any other below
+/// `/oauth/`).
 async fn authorize_page(State(app): State<App>, method: Method, uri: axum::http::Uri) -> Response {
     crate::routes::webmail(&app, &method, &uri).await
 }

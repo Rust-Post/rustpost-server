@@ -117,9 +117,13 @@ No token works, and `Me` (section 6.1) says so. Grants are kept: they work
 again if MCP is turned back on.
 
 `/oauth/` and `/mcp/` belong to the server whether MCP is on or off: a
-path below them that is not one of the endpoints, such as
-`/oauth/authorize/` with a trailing slash or `/oauth/token/`, is 404 and
-never the webmail's page.
+path whose first segment is `oauth` or `mcp` and that is not one of the
+endpoints above, such as `/oauth/authorize/` with a trailing slash,
+`/oauth/token/` or `/mcp/`, is 404 with the problem document `not_found`
+and never the webmail's page. That holds for every method and comes before
+the CSRF check: a client that posts to an endpoint it mistyped holds no
+cookie, and is told that the path is wrong, not that a CSRF header is
+missing.
 
 MCP needs a webmail build that has the consent page and the Connected apps
 settings (section 6): the first rustpost-web release that includes them.
