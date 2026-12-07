@@ -271,8 +271,7 @@ impl ClientDocuments for AccountDocuments {
         let Some(mcp) = self.app.inner.mcp.as_ref() else {
             return Err(DocumentError::Failed("MCP is off".into()));
         };
-        let now = mcp.server.now();
-        if let Some(error) = mcp.failed_fetch(url, now) {
+        if let Some(error) = mcp.failed_fetch(url, mcp.server.now()) {
             return Err(DocumentError::Failed(error));
         }
         if !mcp.fetches.try_acquire(&self.account, 1) {
@@ -280,7 +279,9 @@ impl ClientDocuments for AccountDocuments {
         }
         let fetched = mcp.documents.fetch(url).await;
         if let Err(DocumentError::Failed(error)) = &fetched {
-            mcp.remember_failed_fetch(url, now, error);
+            // The failure stands from when it is known, which is now: a
+            // host that took its time to fail has not used that time up.
+            mcp.remember_failed_fetch(url, mcp.server.now(), error);
         }
         fetched
     }

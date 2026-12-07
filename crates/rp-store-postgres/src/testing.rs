@@ -167,6 +167,61 @@ impl PostgresStore {
     }
 }
 
+impl PostgresStore {
+    /// Takes the OAuth token table for itself on a connection of its own
+    /// and keeps it (see [`HeldTable`]): a lookup of a token waits.
+    pub async fn hold_oauth_tokens(&self) -> HeldTable {
+        self.hold_table("oauth_token").await
+    }
+
+    /// The same for the OAuth client table: a lookup of a client waits.
+    pub async fn hold_oauth_clients(&self) -> HeldTable {
+        self.hold_table("oauth_client").await
+    }
+
+    async fn hold_table(&self, table: &'static str) -> HeldTable {
+        let schema = self
+            .schema
+            .as_ref()
+            .expect("hold_table is for stores made by testing::store");
+        let mut conn = schema
+            .options()
+            .connect()
+            .await
+            .unwrap_or_else(|error| panic!("cannot connect to {}: {error}", schema.name));
+        let sql = format!("BEGIN; LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE");
+        sqlx::raw_sql(AssertSqlSafe(sql))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        HeldTable { conn }
+    }
+}
+
+/// A table locked against every reader. A lookup in it waits here, as it
+/// waits for a database connection on a busy server; the test can then
+/// move the clock while it waits, which is otherwise a matter of luck.
+pub struct HeldTable {
+    conn: sqlx::PgConnection,
+}
+
+impl HeldTable {
+    /// Returns once another connection waits for the table. Panics after
+    /// ten seconds.
+    pub async fn wait_for_waiter(&mut self) {
+        wait_for_waiter(&mut self.conn, "nothing waited for the table").await;
+    }
+
+    /// Lets the waiting lookup go on.
+    pub async fn release(mut self) {
+        sqlx::raw_sql("COMMIT")
+            .execute(&mut self.conn)
+            .await
+            .unwrap();
+        let _ = self.conn.close().await;
+    }
+}
+
 /// Returns once another connection waits for a lock `conn` holds. Panics
 /// after ten seconds, saying `what` never came.
 pub(crate) async fn wait_for_waiter(conn: &mut sqlx::PgConnection, what: &str) {

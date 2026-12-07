@@ -797,17 +797,20 @@ struct Minted {
     refresh_row: NewOauthToken,
 }
 
-fn mint(now: i64) -> crate::Result<Minted> {
+/// The tokens carry how long they live, not when they end: the store
+/// counts from the time it writes them, after any wait for the grant, so
+/// `expires_in` is what the client really gets.
+fn mint() -> crate::Result<Minted> {
     let access = format!("{ACCESS_TOKEN_PREFIX}{}", random(32)?);
     let refresh = format!("{REFRESH_TOKEN_PREFIX}{}", random(32)?);
     Ok(Minted {
         access_row: NewOauthToken {
             token_hash: token_hash(&access),
-            expires_at: now.saturating_add(ACCESS_TOKEN_TTL),
+            ttl: ACCESS_TOKEN_TTL,
         },
         refresh_row: NewOauthToken {
             token_hash: token_hash(&refresh),
-            expires_at: now.saturating_add(REFRESH_TOKEN_TTL),
+            ttl: REFRESH_TOKEN_TTL,
         },
         access,
         refresh,
@@ -957,8 +960,13 @@ impl Mail {
         documents: &dyn ClientDocuments,
         id: &str,
     ) -> std::result::Result<Option<OauthClient>, AuthorizeError> {
-        let now = server.now();
         let stored = self.store.oauth().oauth_client(id).await?;
+        // Read once the copy is here: its age is judged at this moment,
+        // not at one before the wait for it. It is also the fetch time
+        // recorded below, the moment before the fetch is sent: what the
+        // document said is known to hold from then on, however long the
+        // answer takes.
+        let now = server.now();
         if let Some(client) = &stored {
             if client.kind != OAUTH_CLIENT_METADATA {
                 return Err(AuthorizeError::InvalidClient);
@@ -1100,7 +1108,6 @@ impl Mail {
             .filter(|scope| approved.contains(scope))
             .map(String::as_str)
             .collect();
-        let now = server.now();
         let code = random(32)?;
         let grant = NewOauthGrant {
             id: random(16)?,
@@ -1109,7 +1116,10 @@ impl Mail {
             client_version: consent.client.version,
             scope: scopes.join(" "),
             resource: consent.resource.clone(),
-            now,
+            // No time is read here: the store reads it once it holds its
+            // locks, which it may wait for. The grant is recorded, and the
+            // code's minute begins, then.
+            clock: server.store_clock(),
             session_hash: token_hash(session_token),
             // The session may have expired while the client document was
             // fetched, or while the grant waited for a lock: it must still
@@ -1121,7 +1131,7 @@ impl Mail {
             code_hash: token_hash(&code),
             redirect_uri: consent.redirect_uri.clone(),
             code_challenge: consent.code_challenge.clone(),
-            code_expires_at: now.saturating_add(CODE_TTL),
+            code_ttl: CODE_TTL,
         };
         let scope = grant.scope.clone();
         match self.store.oauth().create_oauth_grant(grant).await? {
@@ -1172,8 +1182,7 @@ impl Mail {
         if !well_formed(code, "") {
             return Err(TokenError::InvalidGrant);
         }
-        let now = server.now();
-        let minted = mint(now)?;
+        let minted = mint()?;
         let request = RedeemOauthCode {
             code_hash: token_hash(code),
             client_id: client.id.clone(),
@@ -1183,7 +1192,8 @@ impl Mail {
             // is not redeemed either, even by a request that names it.
             resource: server.resource.clone(),
             requested_resource: resource.map(str::to_owned),
-            // The code's expiry is checked once its grant is locked.
+            // Read once the code's grant is locked: the code's expiry is
+            // checked, and the tokens' lives begin, then.
             clock: server.store_clock(),
             access: minted.access_row.clone(),
             refresh: minted.refresh_row.clone(),
@@ -1234,11 +1244,11 @@ impl Mail {
                 .ok_or(TokenError::InvalidScope)?
                 .join(" "),
         };
-        let now = server.now();
-        let minted = mint(now)?;
+        let minted = mint()?;
         let request = RotateOauthToken {
             token_hash: hash,
-            // Expiry and grace period are checked once the grant is locked.
+            // Read once the grant is locked: expiry and grace period are
+            // checked, and the new tokens' lives begin, then.
             clock: server.store_clock(),
             grace: REFRESH_GRACE,
             access_scope: access_scope.clone(),
@@ -1273,17 +1283,17 @@ impl Mail {
         if !well_formed(token, ACCESS_TOKEN_PREFIX) {
             return Ok(None);
         }
-        // The lookup is the instant the request is authorized (docs/mcp.md
-        // 4.7): a token live then serves the request to its end, as a web
-        // session does. Recording the use below may wait for a lock, and
-        // checking the expiry again after it would only move that instant,
-        // not remove it, so it is not checked again.
+        // The lookup's answer is the instant the request is authorized
+        // (docs/mcp.md 4.7): a token live then serves the request to its
+        // end, as a web session does. The time is read once the answer is
+        // here, not before: the lookup may wait for a database connection,
+        // and a token that expired meanwhile has expired. Recording the
+        // use below may wait for a lock, and checking the expiry again
+        // after it would only move that instant, not remove it, so it is
+        // not checked again.
+        let found = self.store.oauth().oauth_token(&token_hash(token)).await?;
         let now = server.now();
-        let found = self
-            .store
-            .oauth()
-            .oauth_token(&token_hash(token))
-            .await?
+        let found = found
             .filter(|token| token.kind == OAUTH_TOKEN_ACCESS)
             .filter(|token| token.expires_at > now)
             .filter(|token| token.grant.resource == server.resource);

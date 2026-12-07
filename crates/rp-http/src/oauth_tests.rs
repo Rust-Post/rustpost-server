@@ -1378,6 +1378,66 @@ async fn a_client_document_must_be_json_and_fetches_are_limited_per_account() {
     assert_eq!(requests.lock().unwrap().len(), 4);
 }
 
+/// A host that takes `takes` seconds to fail, by the test's clock.
+struct SlowlyFailingDocs {
+    clock: std::sync::OnceLock<Arc<AtomicI64>>,
+    takes: i64,
+    fetches: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl ClientDocuments for SlowlyFailingDocs {
+    async fn fetch(&self, _: &str) -> Result<Vec<u8>, DocumentError> {
+        self.fetches.fetch_add(1, Ordering::SeqCst);
+        if let Some(clock) = self.clock.get() {
+            clock.fetch_add(self.takes, Ordering::SeqCst);
+        }
+        Err(DocumentError::Failed("timed out".into()))
+    }
+}
+
+/// A failed fetch stands in for a new one for a minute from when it
+/// failed, not from when it was sent: a host that takes long to fail is
+/// not asked again sooner for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_fetch_stands_for_a_minute_from_when_it_failed() {
+    let slow = Arc::new(SlowlyFailingDocs {
+        clock: std::sync::OnceLock::new(),
+        takes: 45,
+        fetches: AtomicUsize::new(0),
+    });
+    let documents = slow.clone();
+    let env = env_with(|config| {
+        if let Some(mcp) = config.mcp.as_mut() {
+            mcp.documents = Some(documents);
+        }
+    })
+    .await;
+    slow.clock.set(env.clock.clone()).unwrap();
+    let cookie = env.login("ana").await;
+    let url = "https://client.example/client.json";
+    let asked = authorization(url, &verifier("slowly"), "mail:read");
+    let fetches = || slow.fetches.load(Ordering::SeqCst);
+    // Sent at 0, failed at 45: it stands until 105.
+    assert_eq!(
+        env.check(&cookie, &asked).await.code(),
+        "oauth.client_unreachable"
+    );
+    assert_eq!(fetches(), 1);
+    env.advance(59);
+    assert_eq!(
+        env.check(&cookie, &asked).await.code(),
+        "oauth.client_unreachable"
+    );
+    assert_eq!(fetches(), 1, "fetched again 59 seconds after a failure");
+    env.advance(1);
+    assert_eq!(
+        env.check(&cookie, &asked).await.code(),
+        "oauth.client_unreachable"
+    );
+    assert_eq!(fetches(), 2);
+}
+
 /// Serves one document, until told that the fetcher's allowance for its
 /// host is used up.
 struct BusyDocs {

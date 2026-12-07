@@ -7,9 +7,11 @@
 //!
 //! Codes, tokens and client secrets arrive here as hashes. Times are Unix
 //! seconds, given by the caller: as values where they are only recorded,
-//! and as an [`OauthClock`] where a time limit is checked, so that the
-//! check compares with the time once the locks it depends on are held,
-//! not with a time read before the transaction waited for them.
+//! and as an [`OauthClock`] where a time limit is checked or begins, so
+//! that the time is the one once the locks it depends on are held, not one
+//! read before the transaction waited for them. For the same reason what
+//! a transaction creates (a code, a token) arrives with how long it lives,
+//! not with when it ends: its life begins when it is written.
 
 use crate::{Account, Result};
 use async_trait::async_trait;
@@ -105,8 +107,10 @@ pub struct NewOauthGrant {
     pub client_version: i64,
     pub scope: String,
     pub resource: String,
-    /// When the grant is recorded as made.
-    pub now: i64,
+    /// The authorization server's time, read once the account, the session
+    /// and the client are locked: when the grant is recorded as made and
+    /// its client as used, and when the code's life begins.
+    pub clock: OauthClock,
     /// The hash of the web session that approved. The grant is only made
     /// while that session is live, as `Store::web_session` decides: before
     /// its absolute expiry, and last used less than `session_idle` seconds
@@ -118,13 +122,19 @@ pub struct NewOauthGrant {
     pub code_hash: String,
     pub redirect_uri: String,
     pub code_challenge: String,
-    pub code_expires_at: i64,
+    /// How long the code can be redeemed, in seconds, from the moment the
+    /// grant is made: `clock`'s time after the waits for the locks, so that
+    /// an approval that waited does not hand out a code already expired.
+    pub code_ttl: i64,
 }
 
+/// A token to store. It lives `ttl` seconds from the moment it is written,
+/// which is the time its redemption or rotation reads once it holds the
+/// grant: the lifetime the client is told is the one the token has.
 #[derive(Clone, Debug)]
 pub struct NewOauthToken {
     pub token_hash: String,
-    pub expires_at: i64,
+    pub ttl: i64,
 }
 
 /// A token of either kind, with its grant and the grant's account.
@@ -368,7 +378,7 @@ pub(crate) mod conformance {
             client_version: client.version,
             scope: "mail:read mail:write".into(),
             resource: RESOURCE.into(),
-            now,
+            clock: OauthClock::at(now),
             session_hash: session.into(),
             session_clock: OauthClock::at(now),
             // The sessions here were last used at 1000: far less long ago.
@@ -376,14 +386,17 @@ pub(crate) mod conformance {
             code_hash: unique("code-"),
             redirect_uri: REDIRECT.into(),
             code_challenge: CHALLENGE.into(),
-            code_expires_at: now + 60,
+            code_ttl: 60,
         }
     }
 
-    fn token(expires_at: i64) -> NewOauthToken {
+    const ACCESS_TTL: i64 = 3_600;
+    const REFRESH_TTL: i64 = 30 * 86_400;
+
+    fn token(ttl: i64) -> NewOauthToken {
         NewOauthToken {
             token_hash: unique("token-"),
-            expires_at,
+            ttl,
         }
     }
 
@@ -396,8 +409,8 @@ pub(crate) mod conformance {
             resource: RESOURCE.into(),
             requested_resource: None,
             clock: OauthClock::at(now),
-            access: token(now + 3_600),
-            refresh: token(now + 30 * 86_400),
+            access: token(ACCESS_TTL),
+            refresh: token(REFRESH_TTL),
         }
     }
 
@@ -407,8 +420,8 @@ pub(crate) mod conformance {
             clock: OauthClock::at(now),
             grace: 60,
             access_scope: "mail:read".into(),
-            access: token(now + 3_600),
-            refresh: token(now + 30 * 86_400),
+            access: token(ACCESS_TTL),
+            refresh: token(REFRESH_TTL),
         }
     }
 
@@ -758,7 +771,8 @@ pub(crate) mod conformance {
             .unwrap();
         assert_eq!(access.kind, OAUTH_TOKEN_ACCESS);
         assert_eq!(access.scope, grant.scope);
-        assert_eq!(access.expires_at, request.access.expires_at);
+        // Tokens live from the time of the redemption.
+        assert_eq!(access.expires_at, 2_010 + ACCESS_TTL);
         assert_eq!(access.account, account);
         assert_eq!(access.grant.client_id, client.id);
         let refresh = oauth
@@ -879,7 +893,7 @@ pub(crate) mod conformance {
             oauth.rotate_oauth_token(unknown).await.unwrap(),
             OauthRotated::Invalid
         );
-        let expired = rotate(&first.refresh.token_hash, first.refresh.expires_at);
+        let expired = rotate(&first.refresh.token_hash, 2_010 + REFRESH_TTL);
         assert_eq!(
             oauth.rotate_oauth_token(expired).await.unwrap(),
             OauthRotated::Invalid
@@ -1157,14 +1171,11 @@ pub(crate) mod conformance {
         );
         let tokens = redeem(&grant, 5_010);
         oauth.redeem_oauth_code(tokens.clone()).await.unwrap();
-        oauth
-            .purge_oauth(tokens.access.expires_at, 0, 0)
-            .await
-            .unwrap();
+        oauth.purge_oauth(5_010 + ACCESS_TTL, 0, 0).await.unwrap();
         assert!(!alive(&*store, &tokens.access.token_hash).await);
         assert!(alive(&*store, &tokens.refresh.token_hash).await);
         assert_eq!(oauth.oauth_grants(account.id).await.unwrap().len(), 1);
-        let end = tokens.refresh.expires_at;
+        let end = 5_010 + REFRESH_TTL;
         let removed = oauth.purge_oauth(end, 0, 0).await.unwrap();
         assert!(removed >= 2, "the refresh token and its grant");
         assert!(!alive(&*store, &tokens.refresh.token_hash).await);

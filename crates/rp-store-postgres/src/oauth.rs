@@ -246,15 +246,19 @@ async fn create_grant(conn: &mut Conn, grant: NewOauthGrant) -> Result<OauthGran
     // Every lock is held now, and any of them may have been waited for:
     // the session is judged live or not at this moment (as `web_session`
     // judges it), not at one before the waits.
-    let now = grant.session_clock.now();
-    if expires_at <= now || last_seen_at <= now.saturating_sub(grant.session_idle) {
+    let session_now = grant.session_clock.now();
+    if expires_at <= session_now || last_seen_at <= session_now.saturating_sub(grant.session_idle) {
         return Ok(OauthGranted::SignedOut);
     }
     if version != Some(grant.client_version) {
         return Ok(OauthGranted::ClientChanged);
     }
+    // The grant is made now, and its code lives from now: a time read
+    // before the waits would record it earlier than it was made, and would
+    // have spent the code's minute, or all of it, waiting.
+    let now = grant.clock.now();
     // Also what keeps cleanup from deleting the client under the grant.
-    touch_client(conn, &grant.client_id, grant.now).await?;
+    touch_client(conn, &grant.client_id, now).await?;
     sqlx::query(
         "INSERT INTO oauth_grant (id, account_id, client_id, scope, resource, created_at) \
          VALUES ($1, $2, $3, $4, $5, $6)",
@@ -264,7 +268,7 @@ async fn create_grant(conn: &mut Conn, grant: NewOauthGrant) -> Result<OauthGran
     .bind(&grant.client_id)
     .bind(&grant.scope)
     .bind(&grant.resource)
-    .bind(grant.now)
+    .bind(now)
     .execute(&mut *conn)
     .await
     .map_err(map_err)?;
@@ -276,7 +280,7 @@ async fn create_grant(conn: &mut Conn, grant: NewOauthGrant) -> Result<OauthGran
     .bind(&grant.id)
     .bind(&grant.redirect_uri)
     .bind(&grant.code_challenge)
-    .bind(grant.code_expires_at)
+    .bind(now.saturating_add(grant.code_ttl))
     .execute(&mut *conn)
     .await
     .map_err(map_err)?;
@@ -334,7 +338,7 @@ async fn insert_token(
     .bind(kind)
     .bind(scope)
     .bind(now)
-    .bind(token.expires_at)
+    .bind(now.saturating_add(token.ttl))
     .execute(&mut *conn)
     .await
     .map_err(map_err)?;
@@ -342,7 +346,7 @@ async fn insert_token(
 }
 
 /// Stores a new token pair and records the use. The caller holds the
-/// grant's lock.
+/// grant's lock, and read `now` after it got it: the tokens live from then.
 async fn issue(
     conn: &mut Conn,
     grant: &mut OauthGrant,
@@ -649,6 +653,7 @@ mod tests {
     use std::time::Duration;
 
     const REDIRECT: &str = "https://app.example/cb";
+    const REFRESH_TTL: i64 = 7_990;
 
     /// An account with a live session (`"session"`), and a metadata client
     /// as stored.
@@ -693,14 +698,14 @@ mod tests {
             client_version: client.version,
             scope: "mail:read".into(),
             resource: "https://mail.example.org/mcp".into(),
-            now: 2_000,
+            clock: OauthClock::at(2_000),
             session_hash: "session".into(),
             session_clock: OauthClock::at(2_000),
             session_idle: 1_000_000,
             code_hash: "code".into(),
             redirect_uri: REDIRECT.into(),
             code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM".into(),
-            code_expires_at: 2_060,
+            code_ttl: 60,
         }
     }
 
@@ -736,10 +741,10 @@ mod tests {
         held
     }
 
-    fn new_token(hash: &str, expires_at: i64) -> NewOauthToken {
+    fn new_token(hash: &str, ttl: i64) -> NewOauthToken {
         NewOauthToken {
             token_hash: hash.into(),
-            expires_at,
+            ttl,
         }
     }
 
@@ -752,8 +757,8 @@ mod tests {
             resource: grant.resource.clone(),
             requested_resource: None,
             clock,
-            access: new_token(&format!("access-{refresh}"), 5_000),
-            refresh: new_token(refresh, 10_000),
+            access: new_token(&format!("access-{refresh}"), 3_600),
+            refresh: new_token(refresh, REFRESH_TTL),
         }
     }
 
@@ -845,6 +850,84 @@ mod tests {
         assert_eq!(outcome(consent).await, OauthGranted::Created);
     }
 
+    /// What a transaction creates lives from the time after its waits, not
+    /// from one read before them: a grant that waited for a lock longer
+    /// than its code lives still hands out a code with its whole minute,
+    /// and tokens issued by a redemption that waited for the grant live
+    /// their whole lifetime from then.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_code_and_its_tokens_live_from_the_time_after_the_wait() {
+        let store = Arc::new(testing::store().await);
+        let (ana, client) = approver(&store).await;
+        let oauth = store.oauth();
+
+        // The approval begins at 2000 and gets its locks at 2100: later
+        // than a code made at 2000 would have lived.
+        let (time, clock) = self::clock(2_000);
+        let mut held = store.hold_account(ana.id).await;
+        let approval = NewOauthGrant {
+            clock,
+            ..grant(ana.id, &client)
+        };
+        let consent = spawn_grant(&store, approval.clone());
+        held.wait_for_waiter().await;
+        time.store(2_100, Ordering::SeqCst);
+        held.release().await;
+        assert_eq!(outcome(consent).await, OauthGranted::Created);
+        let made = oauth.oauth_grants(ana.id).await.unwrap();
+        assert_eq!(made[0].created_at, 2_100);
+        let stored = oauth.oauth_client(&client.id).await.unwrap().unwrap();
+        assert_eq!(stored.last_used_at, Some(2_100));
+        let expires: i64 =
+            sqlx::query_scalar("SELECT expires_at FROM oauth_code WHERE code_hash = 'code'")
+                .fetch_one(&store.pool)
+                .await
+                .unwrap();
+        assert_eq!(expires, 2_160);
+
+        // Its redemption begins at 2150, in time, and gets the grant at
+        // 2159, still in time: the tokens count from 2159.
+        let (time, clock) = self::clock(2_150);
+        let mut held = hold_grant(&store, &approval.id).await;
+        let redeem = redemption(&approval, clock, "waited");
+        let task = {
+            let store = store.clone();
+            tokio::spawn(async move { store.oauth().redeem_oauth_code(redeem).await.unwrap() })
+        };
+        testing::wait_for_waiter(&mut held, "the redemption did not wait for the grant").await;
+        time.store(2_159, Ordering::SeqCst);
+        held.commit().await.unwrap();
+        assert!(matches!(outcome(task).await, OauthRedeemed::Issued(_)));
+        let access = oauth.oauth_token("access-waited").await.unwrap().unwrap();
+        assert_eq!(access.expires_at, 2_159 + 3_600);
+        let refresh = oauth.oauth_token("waited").await.unwrap().unwrap();
+        assert_eq!(refresh.expires_at, 2_159 + REFRESH_TTL);
+
+        // A rotation that waits likewise: the new pair counts from 5000.
+        let (time, clock) = self::clock(4_000);
+        let mut held = hold_grant(&store, &approval.id).await;
+        let rotate = RotateOauthToken {
+            token_hash: "waited".into(),
+            clock,
+            grace: 60,
+            access_scope: "mail:read".into(),
+            access: new_token("next-access", 3_600),
+            refresh: new_token("next-refresh", REFRESH_TTL),
+        };
+        let task = {
+            let store = store.clone();
+            tokio::spawn(async move { store.oauth().rotate_oauth_token(rotate).await.unwrap() })
+        };
+        testing::wait_for_waiter(&mut held, "the rotation did not wait for the grant").await;
+        time.store(5_000, Ordering::SeqCst);
+        held.commit().await.unwrap();
+        assert!(matches!(outcome(task).await, OauthRotated::Rotated(_)));
+        let access = oauth.oauth_token("next-access").await.unwrap().unwrap();
+        assert_eq!(access.expires_at, 5_000 + 3_600);
+        let refresh = oauth.oauth_token("next-refresh").await.unwrap().unwrap();
+        assert_eq!(refresh.expires_at, 5_000 + REFRESH_TTL);
+    }
+
     /// A code, or a refresh token, that expires while its redemption or
     /// rotation waits for the grant's lock is expired when it is checked,
     /// and nothing is issued for it.
@@ -873,7 +956,8 @@ mod tests {
         assert_eq!(outcome(task).await, OauthRedeemed::Invalid);
         assert!(oauth.oauth_token("late").await.unwrap().is_none());
 
-        // The refresh token of another grant expires at 10000.
+        // The refresh token of another grant, issued at 2010, expires at
+        // 10000.
         let second = NewOauthGrant {
             id: "second".into(),
             code_hash: "second-code".into(),
@@ -893,8 +977,8 @@ mod tests {
             clock,
             grace: 60,
             access_scope: "mail:read".into(),
-            access: new_token("rotated-access", 13_600),
-            refresh: new_token("rotated-refresh", 20_000),
+            access: new_token("rotated-access", 3_600),
+            refresh: new_token("rotated-refresh", REFRESH_TTL),
         };
         let task = {
             let store = store.clone();

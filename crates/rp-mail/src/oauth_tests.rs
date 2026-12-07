@@ -1324,6 +1324,140 @@ async fn a_session_that_is_no_longer_live_cannot_approve() {
     assert_eq!(w.mail.oauth_grants(&ana).await.unwrap().len(), 1);
 }
 
+/// Time limits count from, and are checked at, the time after a wait, not
+/// one read before it (docs/mcp.md 4.7). An approval that waits for a lock
+/// longer than a code lives still hands out a code with its whole minute.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_code_lives_its_minute_from_the_grant_however_long_the_approval_waited() {
+    let w = world().await;
+    let ana = w.user("ana").await;
+    let session = w.session(&ana).await;
+    let (client, _) = w.register(AUTH_NONE).await;
+    let verifier = "v".repeat(43);
+    let request = request_for(&client.id, &verifier, "mail:read");
+    let mut held = w.store.hold_account(ana.id).await;
+    let task = {
+        let (mail, server) = (w.mail.clone(), w.server.clone());
+        let (ana, session, request) = (ana.clone(), session.clone(), request.clone());
+        tokio::spawn(async move {
+            let approve = Decision::Approve(vec!["mail:read".into()]);
+            let docs = Docs::default();
+            mail.oauth_decide(&server, &docs, &ana, &session, &request, approve)
+                .await
+        })
+    };
+    held.wait_for_waiter().await;
+    w.advance(CODE_TTL + 30);
+    held.release().await;
+    let redirect = finished(task, "the decision").await.unwrap();
+    let code = redirect
+        .strip_prefix(&format!("{REDIRECT}?code="))
+        .and_then(|rest| rest.split('&').next())
+        .expect("a code in the redirect")
+        .to_owned();
+    let made = w.mail.oauth_grants(&ana).await.unwrap();
+    assert_eq!(
+        made[0].created_at,
+        w.now(),
+        "the grant is made after the wait"
+    );
+    // The code is good for the minute after that, to its last second.
+    w.advance(CODE_TTL - 1);
+    let tokens = w
+        .mail
+        .oauth_redeem(&w.server, &client, &code, &verifier, REDIRECT, None)
+        .await;
+    assert!(tokens.is_ok(), "a code was expired when it was handed out");
+}
+
+/// An access token that expires while its lookup waits (here for the
+/// table; on a busy server, for a database connection) has expired when
+/// the lookup answers, and authorizes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_access_token_that_expires_while_it_is_looked_up_is_refused() {
+    let w = world().await;
+    let ana = w.user("ana").await;
+    let session = w.session(&ana).await;
+    let (client, _) = w.register(AUTH_NONE).await;
+    let verifier = "v".repeat(43);
+    let request = request_for(&client.id, &verifier, "mail:read");
+    let code = w
+        .approve(&ana, &session, &request, &["mail:read"])
+        .await
+        .unwrap();
+    let tokens = w
+        .mail
+        .oauth_redeem(&w.server, &client, &code, &verifier, REDIRECT, None)
+        .await
+        .unwrap();
+    let lookup = || {
+        let (mail, server) = (w.mail.clone(), w.server.clone());
+        let token = tokens.access_token.clone();
+        tokio::spawn(async move { mail.oauth_access(&server, &token).await.unwrap() })
+    };
+
+    // Still live when the lookup answers, in its last second: access.
+    w.advance(ACCESS_TOKEN_TTL - 2);
+    let mut held = w.store.hold_oauth_tokens().await;
+    let task = lookup();
+    held.wait_for_waiter().await;
+    w.advance(1);
+    held.release().await;
+    assert!(finished(task, "the lookup").await.is_some());
+
+    // Live when the lookup began, expired when it answers: none.
+    let mut held = w.store.hold_oauth_tokens().await;
+    let task = lookup();
+    held.wait_for_waiter().await;
+    w.advance(1);
+    held.release().await;
+    assert!(
+        finished(task, "the lookup").await.is_none(),
+        "a token that expired during its lookup authorized a request"
+    );
+}
+
+/// The stored copy of a client document is as old as it is when the
+/// lookup answers: one that passed its hour while the lookup waited is
+/// fetched again, not used.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_copy_that_goes_stale_while_it_is_looked_up_is_fetched_again() {
+    let w = world().await;
+    let url = "https://app.example/client.json";
+    w.docs.serve(url, document(url, "App", REDIRECT));
+    let request = request_for(url, &"v".repeat(43), "mail:read");
+    assert!(matches!(w.check(&request).await, Ok(Checked::Consent(_))));
+    assert_eq!(w.docs.fetches(), 1);
+    let docs = Arc::new(Docs::default());
+    docs.serve(url, document(url, "App", REDIRECT));
+    let check = || {
+        let (mail, server) = (w.mail.clone(), w.server.clone());
+        let (docs, request) = (docs.clone(), request.clone());
+        tokio::spawn(async move { mail.oauth_check(&server, &*docs, &request).await })
+    };
+
+    // Fresh when the lookup answers, in the hour's last second: used.
+    w.advance(CLIENT_DOCUMENT_TTL - 2);
+    let mut held = w.store.hold_oauth_clients().await;
+    let task = check();
+    held.wait_for_waiter().await;
+    w.advance(1);
+    held.release().await;
+    let checked = finished(task, "the check").await;
+    assert!(matches!(checked, Ok(Checked::Consent(_))));
+    assert_eq!(docs.fetches(), 0);
+
+    // Fresh when the lookup began, an hour old when it answers: fetched.
+    let mut held = w.store.hold_oauth_clients().await;
+    let task = check();
+    held.wait_for_waiter().await;
+    w.advance(1);
+    held.release().await;
+    let checked = finished(task, "the check").await;
+    assert!(matches!(checked, Ok(Checked::Consent(_))));
+    assert_eq!(docs.fetches(), 1, "a copy an hour old was used");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_code_is_redeemed_only_for_the_resource_of_the_server_now() {
     let w = world().await;

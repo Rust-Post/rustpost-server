@@ -527,17 +527,34 @@ CREATE TABLE oauth_token (
 used_at IS NULL RETURNING`, which serves both the single use and the replay
 detection of 4.5.)
 
-Time limits are checked at the moment the decision is made, not before a
-wait. A transaction that checks one (the approving session's expiry and
-idle timeout in 4.4, a code's expiry, a refresh token's expiry and grace
-period in 4.5) reads the time after it holds the locks the check depends
-on: it may have waited behind another transaction, and a session, code or
-token that expired meanwhile counts as expired. An access token is checked
-when a request to the MCP endpoint looks it up, and that lookup is the
-instant the request is authorized: a request that began with a live token
-runs to its end, as one that began with a live web session does. Recording
-the grant's use afterwards may wait for a lock, and does not check again;
-checking again there would only move that instant, not remove it.
+Time limits are checked, and begin, at the moment the decision is made,
+not before a wait. No time read before a wait (for a lock, a database
+connection or a fetch) is compared with a limit or made into one
+afterwards.
+
+- A transaction that checks a limit (the approving session's expiry and
+  idle timeout in 4.4, a code's expiry, a refresh token's expiry and grace
+  period in 4.5) reads the time after it holds the locks the check depends
+  on: it may have waited behind another transaction, and a session, code or
+  token that expired meanwhile counts as expired.
+- What a transaction creates lives from that same time. The store is given
+  how long a code or a token lives, not when it ends: an approval that
+  waited for its locks still hands out a code with its whole 60 seconds,
+  and `expires_in` is what an access token really has left when it is
+  written. The grant's `created_at` and its client's `last_used_at` are
+  that time too.
+- An access token is checked when a request to the MCP endpoint looks it
+  up, against the time read once the lookup has answered: the lookup may
+  wait for a database connection, and a token that expired meanwhile is
+  refused. That answer is the instant the request is authorized: a request
+  that began with a live token runs to its end, as one that began with a
+  live web session does. Recording the grant's use afterwards may wait for
+  a lock, and does not check again; checking again there would only move
+  that instant, not remove it.
+- The stored copy of a client document (4.2) is as old as it is when its
+  lookup answers. The fetch time recorded for a new copy is the moment
+  before the fetch was sent, and a failed fetch stands in for a new one
+  for 60 seconds from when it failed.
 
 Nothing about OAuth is kept in memory, except rate limiters. A grant's
 `last_used_at` is written at most once a minute, decided by comparing with
