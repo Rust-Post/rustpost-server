@@ -5694,7 +5694,6 @@ async fn searchres_runs_the_rfc_examples() {
         format!("{}{}", ok("H282", "SEARCH"), ok("H283", "SEARCH"))
     );
     assert_eq!(client.saved_uids().await, [4]);
-
     // Example 10: what `$` holds for each mix of result options (Table 4).
     let query = "SINCE 12-Feb-2006 NOT FROM \"Smith\"";
     let all = vec![1, 2, 3, 4, 6, 7, 8, 9, 10];
@@ -5734,6 +5733,15 @@ async fn searchres_runs_the_rfc_examples() {
         format!("* ESEARCH (TAG \"C289\")\r\n{}", ok("C289", "SEARCH"))
     );
     assert_eq!(client.saved_uids().await, Vec::<u32>::new());
+
+    // A SAVE whose query reads `$` reads the one before it.
+    client.run("SEARCH RETURN (SAVE) KEYWORD $Junk").await;
+    assert_eq!(client.saved_uids().await, [3, 7]);
+    let reply = client
+        .run_as("H284", "UID SEARCH RETURN (SAVE) $ UID 7")
+        .await;
+    assert_eq!(reply, ok("H284", "SEARCH"));
+    assert_eq!(client.saved_uids().await, [7]);
 }
 
 /// `$` is reset by SELECT, EXAMINE, UNSELECT and CLOSE, a BAD SEARCH leaves

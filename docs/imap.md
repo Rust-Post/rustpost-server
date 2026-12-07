@@ -693,11 +693,14 @@ and use it as a set:
 - `$` in FETCH, STORE, COPY, MOVE and UID EXPUNGE becomes sequence numbers
   in the view, or UIDs for the UID forms, whichever kind of SEARCH saved it;
   as a SEARCH key (`$` or `UID $`) it matches the messages it holds. An
-  empty `$` is a valid set that names nothing: every command answers OK and
-  does nothing (Example 6 of 6.4.4.4).
+  empty `$` is a valid set that names nothing, so no message is acted on
+  (Example 6 of 6.4.4.4); the command still makes its usual checks first,
+  so STORE in a read-only mailbox answers NO, and COPY to a mailbox that
+  does not exist NO [TRYCREATE].
 - The server never refuses to save, so it never sends `NOTSAVED` (6.4.4.3):
-  `$` holds at most the UIDs of the session's view, which the session keeps
-  in memory anyway.
+  `$` holds at most the UIDs the view had when it was saved, four octets a
+  message, beside the view the session keeps in memory anyway; a SAVE that
+  ends in NO frees it.
 - Commands run one at a time in the order received, so a command
   pipelined behind a SEARCH with SAVE sees its result (6.4.4.2).
 
