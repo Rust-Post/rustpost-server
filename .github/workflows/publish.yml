@@ -138,7 +138,9 @@ jobs:
       - uses: aws-actions/amazon-ecr-login@v2
         with:
           registry-type: public
-      - name: Check the published commit before moving tags
+      # A commit older than the one edge points to still gets its image, its
+      # sha- tag and its signature; only edge stays where it is.
+      - name: Check the published commit before moving edge
         id: freshness
         if: github.ref == 'refs/heads/main'
         env:
@@ -149,7 +151,7 @@ jobs:
           # Check both registries because a previous push may have updated only one.
           for image in "$ECR" "$GHCR"; do
             if ! configs=$(docker buildx imagetools inspect "$image:edge" --format '{{json .Image}}' 2>&1); then
-              if [[ "$configs" == "ERROR: $image:edge: not found" ]]; then
+              if [[ "$configs" == *"not found"* ]]; then
                 continue
               fi
               echo "Could not inspect $image:edge" >&2
@@ -168,8 +170,8 @@ jobs:
               continue
             fi
             if git merge-base --is-ancestor "$BUILT_SHA" "$published_sha"; then
-              echo "Skipping $BUILT_SHA: $image:edge already points to newer commit $published_sha"
-              echo "skip=true" >> "$GITHUB_OUTPUT"
+              echo "Not moving edge to $BUILT_SHA: $image:edge already points to newer commit $published_sha"
+              echo "stale=true" >> "$GITHUB_OUTPUT"
               exit 0
             fi
             echo "Cannot order $BUILT_SHA against $published_sha from $image:edge" >&2
@@ -177,22 +179,19 @@ jobs:
           done
       - name: Short commit for the sha tag
         id: built
-        if: steps.freshness.outputs.skip != 'true'
         run: echo "short=${BUILT_SHA::7}" >> "$GITHUB_OUTPUT"
       - id: meta
-        if: steps.freshness.outputs.skip != 'true'
         uses: docker/metadata-action@v5
         with:
           images: |
             ${{ vars.ECR_PUBLIC_REGISTRY }}/rustpost-server
             ghcr.io/${{ env.GHCR_OWNER }}/rustpost-server
           tags: |
-            type=edge,branch=main
+            type=edge,branch=main,enable=${{ steps.freshness.outputs.stale != 'true' }}
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}
             type=raw,value=sha-${{ steps.built.outputs.short }}
       - name: Create the multi-platform image in both registries
-        if: steps.freshness.outputs.skip != 'true'
         working-directory: ${{ runner.temp }}/digests
         env:
           ECR: ${{ vars.ECR_PUBLIC_REGISTRY }}/rustpost-server
@@ -206,7 +205,6 @@ jobs:
           done
       - name: Read the index digest
         id: index
-        if: steps.freshness.outputs.skip != 'true'
         env:
           ECR: ${{ vars.ECR_PUBLIC_REGISTRY }}/rustpost-server
           VERSION: ${{ steps.meta.outputs.version }}
@@ -215,9 +213,7 @@ jobs:
           docker buildx imagetools inspect "$ECR:$VERSION"
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
       - uses: sigstore/cosign-installer@v3
-        if: steps.freshness.outputs.skip != 'true'
       - name: Sign the image
-        if: steps.freshness.outputs.skip != 'true'
         env:
           DIGEST: ${{ steps.index.outputs.digest }}
         run: |
