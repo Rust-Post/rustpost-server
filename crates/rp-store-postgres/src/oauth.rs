@@ -6,7 +6,9 @@
 //! read the code or token without a lock to learn its grant, lock the
 //! grant, and only then look again and write: everything that changes a
 //! grant's codes and tokens is serialised on the grant row, and a deleted
-//! grant takes them along.
+//! grant takes them along. Making a grant takes the client row before it
+//! inserts the grant and its code: rows nobody else can see, let alone
+//! lock, until it commits.
 
 use crate::ops::account_from;
 use crate::{PostgresStore, map_err};
@@ -14,8 +16,8 @@ use async_trait::async_trait;
 use rp_core::AccountId;
 use rp_store::{
     NewOauthGrant, NewOauthToken, OAUTH_CLIENT_METADATA, OAUTH_TOKEN_ACCESS, OAUTH_TOKEN_REFRESH,
-    OauthClient, OauthGrant, OauthRedeemed, OauthRotated, OauthStore, OauthToken, RedeemOauthCode,
-    Result, RotateOauthToken, StoreError,
+    OauthClient, OauthGrant, OauthGranted, OauthRedeemed, OauthRotated, OauthStore, OauthToken,
+    RedeemOauthCode, Result, RotateOauthToken, StoreError,
 };
 use sqlx::Row;
 use sqlx::postgres::PgRow;
@@ -111,7 +113,7 @@ async fn create_client(conn: &mut Conn, client: OauthClient) -> Result<()> {
 /// (withdrawing a redirect URI) before the cleanup deleted the row, and
 /// inserting this older one would bring the redirect back. It saves
 /// nothing and says so (`None`), and the caller fetches again.
-async fn save_metadata_client(
+pub(crate) async fn save_metadata_client(
     conn: &mut Conn,
     client: OauthClient,
     seen: Option<i64>,
@@ -197,7 +199,7 @@ async fn touch_client(conn: &mut Conn, id: &str, now: i64) -> Result<bool> {
     Ok(touched > 0)
 }
 
-async fn create_grant(conn: &mut Conn, grant: NewOauthGrant) -> Result<bool> {
+async fn create_grant(conn: &mut Conn, grant: NewOauthGrant) -> Result<OauthGranted> {
     // The account row first: disabling, deleting and a password change
     // take it exclusively before they delete grants, so this grant is
     // either seen by them or made after them, and then only if the
@@ -209,7 +211,7 @@ async fn create_grant(conn: &mut Conn, grant: NewOauthGrant) -> Result<bool> {
             .await
             .map_err(map_err)?;
     if disabled != Some(0) {
-        return Ok(false);
+        return Ok(OauthGranted::SignedOut);
     }
     // Then the session row, shared and only if live (as `web_session`
     // decides): a logout that has not committed makes this wait, so the
@@ -227,12 +229,25 @@ async fn create_grant(conn: &mut Conn, grant: NewOauthGrant) -> Result<bool> {
     .await
     .map_err(map_err)?;
     if session.is_none() {
-        return Ok(false);
+        return Ok(OauthGranted::SignedOut);
+    }
+    // Then the client row, as a save of its document takes it: a save
+    // under way makes this wait and then find a new version, and a save
+    // that comes later waits for this grant. So a code is sent only to a
+    // redirect URI the stored document allows when the grant is made. The
+    // row lock is the one the use recorded below takes anyway, so two
+    // approvals of one client cannot deadlock upgrading a shared one.
+    let version: Option<i64> =
+        sqlx::query_scalar("SELECT version FROM oauth_client WHERE id = $1 FOR NO KEY UPDATE")
+            .bind(&grant.client_id)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(map_err)?;
+    if version != Some(grant.client_version) {
+        return Ok(OauthGranted::ClientChanged);
     }
     // Also what keeps cleanup from deleting the client under the grant.
-    if !touch_client(conn, &grant.client_id, grant.now).await? {
-        return Ok(false);
-    }
+    touch_client(conn, &grant.client_id, grant.now).await?;
     sqlx::query(
         "INSERT INTO oauth_grant (id, account_id, client_id, scope, resource, created_at) \
          VALUES ($1, $2, $3, $4, $5, $6)",
@@ -258,7 +273,7 @@ async fn create_grant(conn: &mut Conn, grant: NewOauthGrant) -> Result<bool> {
     .execute(&mut *conn)
     .await
     .map_err(map_err)?;
-    Ok(true)
+    Ok(OauthGranted::Created)
 }
 
 /// Locks the grant row until the transaction ends and returns the grant.
@@ -569,7 +584,7 @@ impl OauthStore for PostgresStore {
         read!(self, |c| client(c, id))
     }
 
-    async fn create_oauth_grant(&self, grant: NewOauthGrant) -> Result<bool> {
+    async fn create_oauth_grant(&self, grant: NewOauthGrant) -> Result<OauthGranted> {
         write!(self, |c| create_grant(c, grant))
     }
 
@@ -629,12 +644,11 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    /// A consent and a logout of its session that overlap: the grant waits
-    /// for the logout, then finds no session, rather than reading past an
-    /// uncommitted delete and outliving the session.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_grant_waits_for_a_logout_of_its_session() {
-        let store = Arc::new(testing::store().await);
+    const REDIRECT: &str = "https://app.example/cb";
+
+    /// An account with a live session (`"session"`), and a metadata client
+    /// as stored.
+    async fn approver(store: &PostgresStore) -> (rp_store::Account, OauthClient) {
         let org = store.create_org("o").await.unwrap();
         store.add_domain(org, "example.org").await.unwrap();
         let ana = store
@@ -646,28 +660,33 @@ mod tests {
             .await
             .unwrap();
         let client = OauthClient {
-            id: "client".into(),
-            kind: rp_store::OAUTH_CLIENT_REGISTERED.into(),
+            id: "https://app.example/client.json".into(),
+            kind: OAUTH_CLIENT_METADATA.into(),
             name: "App".into(),
             uri: None,
-            redirect_uris: vec!["https://app.example/cb".into()],
+            redirect_uris: vec![REDIRECT.into()],
             auth_method: "none".into(),
             secret_hash: None,
             created_at: 1_000,
-            fetched_at: None,
+            fetched_at: Some(1_000),
             last_used_at: None,
             version: 0,
         };
-        store.oauth().create_oauth_client(client).await.unwrap();
-
-        let mut logout = store.pool.begin().await.unwrap();
-        crate::ops::delete_web_session(&mut logout, "session".into())
+        let client = store
+            .oauth()
+            .save_oauth_metadata_client(client, None)
             .await
+            .unwrap()
             .unwrap();
-        let grant = NewOauthGrant {
+        (ana, client)
+    }
+
+    fn grant(account: AccountId, client: &OauthClient) -> NewOauthGrant {
+        NewOauthGrant {
             id: "grant".into(),
-            account_id: ana.id,
-            client_id: "client".into(),
+            account_id: account,
+            client_id: client.id.clone(),
+            client_version: client.version,
             scope: "mail:read".into(),
             resource: "https://mail.example.org/mcp".into(),
             now: 2_000,
@@ -675,18 +694,69 @@ mod tests {
             session_now: 2_000,
             session_idle_cutoff: 0,
             code_hash: "code".into(),
-            redirect_uri: "https://app.example/cb".into(),
+            redirect_uri: REDIRECT.into(),
             code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM".into(),
             code_expires_at: 2_060,
-        };
-        let mut consent = tokio::spawn({
-            let store = store.clone();
-            async move { store.oauth().create_oauth_grant(grant).await.unwrap() }
-        });
-        let waited = tokio::time::timeout(Duration::from_millis(500), &mut consent).await;
-        assert!(waited.is_err(), "the grant read past the logout");
+        }
+    }
+
+    /// Makes the grant on a task of its own, to be awaited once whatever
+    /// it waits for has happened.
+    fn spawn_grant(
+        store: &Arc<PostgresStore>,
+        grant: NewOauthGrant,
+    ) -> tokio::task::JoinHandle<OauthGranted> {
+        let store = store.clone();
+        tokio::spawn(async move { store.oauth().create_oauth_grant(grant).await.unwrap() })
+    }
+
+    async fn outcome<T>(task: tokio::task::JoinHandle<T>) -> T {
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("the task ended")
+            .unwrap()
+    }
+
+    /// A consent and a logout of its session that overlap: the grant waits
+    /// for the logout, then finds no session, rather than reading past an
+    /// uncommitted delete and outliving the session.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_grant_waits_for_a_logout_of_its_session() {
+        let store = Arc::new(testing::store().await);
+        let (ana, client) = approver(&store).await;
+        let mut logout = store.pool.begin().await.unwrap();
+        crate::ops::delete_web_session(&mut logout, "session".into())
+            .await
+            .unwrap();
+        let consent = spawn_grant(&store, grant(ana.id, &client));
+        testing::wait_for_waiter(&mut logout, "the grant did not wait for the logout").await;
         logout.commit().await.unwrap();
-        assert!(!consent.await.unwrap(), "a grant outlived its session");
+        assert_eq!(outcome(consent).await, OauthGranted::SignedOut);
+        assert!(store.oauth().oauth_grants(ana.id).await.unwrap().is_empty());
+    }
+
+    /// A consent and a save of its client that overlap: the grant waits for
+    /// the save, then finds the copy it was checked against replaced and
+    /// makes nothing, rather than sending a code to a redirect URI the new
+    /// copy may have withdrawn.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_grant_waits_for_a_save_of_its_client() {
+        let store = Arc::new(testing::store().await);
+        let (ana, client) = approver(&store).await;
+        let mut save = store.pool.begin().await.unwrap();
+        let withdrawn = OauthClient {
+            redirect_uris: vec!["https://app.example/other".into()],
+            fetched_at: Some(1_500),
+            ..client.clone()
+        };
+        save_metadata_client(&mut save, withdrawn, Some(client.version))
+            .await
+            .unwrap()
+            .unwrap();
+        let consent = spawn_grant(&store, grant(ana.id, &client));
+        testing::wait_for_waiter(&mut save, "the grant did not wait for the save").await;
+        save.commit().await.unwrap();
+        assert_eq!(outcome(consent).await, OauthGranted::ClientChanged);
         assert!(store.oauth().oauth_grants(ana.id).await.unwrap().is_empty());
     }
 }

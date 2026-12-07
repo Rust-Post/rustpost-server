@@ -151,6 +151,7 @@ where
     use crate::oauth::conformance as oauth;
     oauth::clients_are_stored_and_metadata_clients_refreshed(make().await).await;
     oauth::a_grant_needs_a_session_an_enabled_account_and_a_client(make().await).await;
+    oauth::a_grant_is_made_only_for_the_client_copy_it_was_checked_against(make().await).await;
     oauth::a_code_is_redeemed_once(make().await).await;
     oauth::a_code_that_does_not_match_is_used_up(make().await).await;
     oauth::concurrent_redemptions_have_one_winner(make().await).await;

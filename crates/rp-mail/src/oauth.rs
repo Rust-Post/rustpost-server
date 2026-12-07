@@ -17,8 +17,8 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rp_store::{
     NewOauthGrant, NewOauthToken, OAUTH_CLIENT_METADATA, OAUTH_CLIENT_REGISTERED,
-    OAUTH_TOKEN_ACCESS, OAUTH_TOKEN_REFRESH, OauthRedeemed, OauthRotated, RedeemOauthCode,
-    RotateOauthToken, StoreError,
+    OAUTH_TOKEN_ACCESS, OAUTH_TOKEN_REFRESH, OauthGranted, OauthRedeemed, OauthRotated,
+    RedeemOauthCode, RotateOauthToken, StoreError,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -1025,20 +1025,51 @@ impl Mail {
         params: &Params,
         decision: Decision,
     ) -> std::result::Result<String, AuthorizeError> {
+        // A grant is made only for the copy of the client the request was
+        // validated against. If a newer copy was saved in between, the
+        // request is validated again against that one, which may no longer
+        // allow its redirect URI. Each round that finds a newer copy needs
+        // a save that happened within it, while copies are reused for an
+        // hour, so a second round is already rare; the bound keeps a
+        // document that changes on every fetch from holding the request.
+        for _ in 0..3 {
+            let decided = self
+                .oauth_decide_once(server, documents, account, session_token, params, &decision)
+                .await?;
+            if let Some(redirect) = decided {
+                return Ok(redirect);
+            }
+        }
+        let client = params.get("client_id").map_or("", String::as_str);
+        tracing::info!(client_id = %client, "oauth: client document kept changing during a decision");
+        Err(AuthorizeError::ClientUnreachable)
+    }
+
+    /// One round of [`Mail::oauth_decide`]. `None` if the stored client
+    /// changed after the request was validated: nothing was recorded.
+    async fn oauth_decide_once(
+        &self,
+        server: &AuthServer,
+        documents: &dyn ClientDocuments,
+        account: &Account,
+        session_token: &str,
+        params: &Params,
+        decision: &Decision,
+    ) -> std::result::Result<Option<String>, AuthorizeError> {
         let consent = match self.oauth_check(server, documents, params).await? {
-            Checked::Redirect(redirect) => return Ok(redirect),
+            Checked::Redirect(redirect) => return Ok(Some(redirect)),
             Checked::Consent(consent) => consent,
         };
         let state = consent.state.as_deref();
         let approved = match decision {
             Decision::Deny => {
-                return Ok(error_redirect(
+                return Ok(Some(error_redirect(
                     server,
                     &consent.redirect_uri,
                     state,
                     "access_denied",
                     "The user denied the request",
-                ));
+                )));
             }
             Decision::Approve(approved) => approved,
         };
@@ -1062,6 +1093,7 @@ impl Mail {
             id: random(16)?,
             account_id: account.id,
             client_id: consent.client.id.clone(),
+            client_version: consent.client.version,
             scope: scopes.join(" "),
             resource: consent.resource.clone(),
             now,
@@ -1074,8 +1106,10 @@ impl Mail {
             code_expires_at: now.saturating_add(CODE_TTL),
         };
         let scope = grant.scope.clone();
-        if !self.store.oauth().create_oauth_grant(grant).await? {
-            return Err(AuthorizeError::SignedOut);
+        match self.store.oauth().create_oauth_grant(grant).await? {
+            OauthGranted::Created => {}
+            OauthGranted::SignedOut => return Err(AuthorizeError::SignedOut),
+            OauthGranted::ClientChanged => return Ok(None),
         }
         tracing::info!(
             account = %account.id,
@@ -1089,7 +1123,7 @@ impl Mail {
             pairs.push(("state", state));
         }
         pairs.push(("iss", &server.issuer));
-        Ok(with_query(&consent.redirect_uri, &pairs))
+        Ok(Some(with_query(&consent.redirect_uri, &pairs)))
     }
 
     /// The client a token request comes from, if it authenticated as the

@@ -704,6 +704,8 @@ impl ClientDocuments for Docs {
 struct World {
     _dir: tempfile::TempDir,
     mail: Mail,
+    /// The store under `mail`, for tests that hold one of its rows.
+    store: Arc<rp_store_postgres::PostgresStore>,
     server: AuthServer,
     clock: Arc<AtomicI64>,
     docs: Docs,
@@ -714,9 +716,9 @@ const START: i64 = 1_800_000_000;
 
 async fn world() -> World {
     let dir = tempfile::tempdir().unwrap();
-    let store = rp_store_postgres::testing::store().await;
+    let store = Arc::new(rp_store_postgres::testing::store().await);
     let blobs = FsBlobStore::new(dir.path().join("blobs"));
-    let mail = Mail::new(Arc::new(store), Arc::new(blobs));
+    let mail = Mail::new(store.clone(), Arc::new(blobs));
     let org = mail.create_org("o").await.unwrap();
     mail.add_domain(org, "example.org").await.unwrap();
     let clock = Arc::new(AtomicI64::new(START));
@@ -724,6 +726,7 @@ async fn world() -> World {
     World {
         _dir: dir,
         mail,
+        store,
         server: server().with_clock(Arc::new(move || time.load(Ordering::SeqCst))),
         clock,
         docs: Docs::default(),
@@ -979,6 +982,15 @@ impl ClientDocuments for SlowDocs {
     }
 }
 
+/// What `task` returns, failing instead of hanging if it takes more than
+/// ten seconds.
+async fn finished<T>(task: tokio::task::JoinHandle<T>, what: &str) -> T {
+    tokio::time::timeout(std::time::Duration::from_secs(10), task)
+        .await
+        .unwrap_or_else(|_| panic!("waited ten seconds for {what} to end"))
+        .unwrap()
+}
+
 /// Returns once `started` is notified. Fails instead of hanging if `task`
 /// ends first (it returned without getting that far) or if nothing
 /// happens for ten seconds.
@@ -1076,10 +1088,7 @@ async fn a_slow_fetch_whose_copy_was_cleaned_up_fetches_again() {
     // ...so the slow one, ending last, does not put its old document back
     // as a new row: it fetches again, and the redirect URI stays gone.
     slow.finish.notify_one();
-    let ended = tokio::time::timeout(std::time::Duration::from_secs(10), task)
-        .await
-        .expect("the slow check ended")
-        .unwrap();
+    let ended = finished(task, "the slow check").await;
     assert!(
         matches!(ended, Err(AuthorizeError::InvalidRedirectUri)),
         "{ended:?}"
@@ -1087,6 +1096,66 @@ async fn a_slow_fetch_whose_copy_was_cleaned_up_fetches_again() {
     assert_eq!(slow.fetches.load(Ordering::SeqCst), 2);
     let stored = w.mail.oauth_client(url).await.unwrap().unwrap();
     assert_eq!(stored.redirect_uris, [REDIRECT]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_code_goes_only_where_the_client_stored_at_the_grant_allows() {
+    let w = world().await;
+    let ana = w.user("ana").await;
+    let session = w.session(&ana).await;
+    let url = "https://app.example/client.json";
+    let other = "https://app.example/other";
+    w.docs.serve(
+        url,
+        json!({"client_id": url, "client_name": "App", "redirect_uris": [REDIRECT, other]}),
+    );
+    let request = request_for(url, &"v".repeat(43), "mail:read");
+    assert!(matches!(w.check(&request).await, Ok(Checked::Consent(_))));
+    // The decision runs on a task of its own, and is checked against the
+    // stored copy, which is fresh: it fetches nothing.
+    let decide = || {
+        let (mail, server) = (w.mail.clone(), w.server.clone());
+        let (ana, session, request) = (ana.clone(), session.clone(), request.clone());
+        tokio::spawn(async move {
+            let approve = Decision::Approve(vec!["mail:read".into()]);
+            let docs = Docs::default();
+            mail.oauth_decide(&server, &docs, &ana, &session, &request, approve)
+                .await
+        })
+    };
+
+    // A refresh is saved while the approval is under way, and keeps the
+    // redirect URI: the approval checks again against it, and is made.
+    let stored = w.mail.oauth_client(url).await.unwrap().unwrap();
+    let mut held = w.store.hold_oauth_client(url).await;
+    let task = decide();
+    held.wait_for_waiter().await;
+    let renamed = OauthClient {
+        name: "Renamed".into(),
+        ..stored
+    };
+    held.save(renamed).await;
+    let redirect = finished(task, "the decision").await;
+    assert!(redirect.unwrap().starts_with(&format!("{REDIRECT}?code=")));
+    assert_eq!(w.mail.oauth_grants(&ana).await.unwrap().len(), 1);
+
+    // One that withdraws it: the approval checks again, is refused, and
+    // records nothing.
+    let stored = w.mail.oauth_client(url).await.unwrap().unwrap();
+    let mut held = w.store.hold_oauth_client(url).await;
+    let task = decide();
+    held.wait_for_waiter().await;
+    let withdrawn = OauthClient {
+        redirect_uris: vec![other.into()],
+        ..stored
+    };
+    held.save(withdrawn).await;
+    let refused = finished(task, "the decision").await;
+    assert!(
+        matches!(refused, Err(AuthorizeError::InvalidRedirectUri)),
+        "{refused:?}"
+    );
+    assert_eq!(w.mail.oauth_grants(&ana).await.unwrap().len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]

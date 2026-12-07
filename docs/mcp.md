@@ -311,6 +311,21 @@ holds in the transaction that inserts the session: a login that checked
 the old password just before a reset gets 401 `auth.invalid_credentials`
 instead of a session the reset never ended.
 
+The grant is also made only for the copy of the client the request was
+validated against, compared by the row's `version` (4.2) in that same
+transaction, which takes the client row as a save of its document does: a
+save under way makes the grant wait, and a later save waits for the grant.
+If a newer copy was saved in between, or the row was deleted, nothing is
+recorded and the whole request is validated again against what is stored
+then. A redirect URI the newer copy withdrew is refused as in step 1 of
+4.3 (`oauth.invalid_redirect_uri`, section 6.2); otherwise the approval
+goes ahead. Should the client change again in each of three such rounds,
+the answer is `oauth.client_unreachable`. A code is therefore only ever
+sent to a redirect URI the stored document allowed when the code was
+made. Redemption does not look at the document again: a newer copy that
+withdraws the URI comes after the code was already sent there, so it
+governs every approval after it, and the code is gone 60 seconds later.
+
 It answers with the redirect `redirect_uri?code=...&state=...&iss=...`. A
 denial redirects with `error=access_denied` and creates nothing.
 
