@@ -2606,26 +2606,33 @@ pub async fn update_email(
     let current = self::email(conn, account, id)
         .await?
         .ok_or(StoreError::NotFound("email"))?;
-    let (sys_flags, keywords) = match change.keywords {
-        Some(set) => (set.sys_flags, sorted_keywords(set.keywords)),
+    // The deltas apply to `current`, read under the lock, so a change
+    // another session made since the caller's read is kept.
+    let (mut sys_flags, mut keywords) = match change.keywords {
+        Some(set) => (set.sys_flags, set.keywords),
         None => (current.sys_flags, current.keywords.clone()),
     };
+    sys_flags |= change.add_keywords.sys_flags;
+    sys_flags &= !change.remove_keywords.sys_flags;
+    keywords.extend(change.add_keywords.keywords);
+    keywords.retain(|keyword| !change.remove_keywords.keywords.contains(keyword));
+    let keywords = sorted_keywords(keywords);
     if keywords.len() > MAX_KEYWORDS {
         return Err(refused(Refusal::TooManyKeywords));
     }
     let held: Vec<MailboxId> = current.mailboxes.iter().map(|m| m.mailbox_id).collect();
-    let wanted = match change.mailboxes {
-        Some(mut ids) => {
-            ids.sort_unstable();
-            ids.dedup();
-            ids
-        }
-        None => held.clone(),
-    };
+    let mut wanted = change.mailboxes.unwrap_or_else(|| held.clone());
+    wanted.extend(change.add_mailboxes);
+    wanted.retain(|mailbox| !change.remove_mailboxes.contains(mailbox));
+    wanted.sort_unstable();
+    wanted.dedup();
     if wanted.is_empty() {
         return Err(refused(Refusal::NoMailboxes));
     }
-    let flags_changed = sys_flags != current.sys_flags || keywords != current.keywords;
+    // Compared in the same order: the database's collation need not sort
+    // as Rust does.
+    let keywords_changed = keywords != sorted_keywords(current.keywords.clone());
+    let flags_changed = sys_flags != current.sys_flags || keywords_changed;
     let removed: Vec<_> = current
         .mailboxes
         .iter()
@@ -2660,7 +2667,7 @@ pub async fn update_email(
         )
         .await?;
     }
-    if keywords != current.keywords {
+    if keywords_changed {
         write_keywords(conn, account, id, &keywords).await?;
     }
     if flags_changed {

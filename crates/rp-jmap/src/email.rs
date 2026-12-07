@@ -632,6 +632,7 @@ async fn update_one(
     patch: &Value,
     mailboxes: &BTreeSet<MailboxId>,
 ) -> Result<Result<(), Value>, MethodError> {
+    let not_found = || set_error("notFound", "no such email", None);
     let Value::Object(patch) = patch else {
         return Ok(Err(set_error(
             "invalidPatch",
@@ -639,31 +640,28 @@ async fn update_one(
             None,
         )));
     };
-    let record = match ids::parse_email(id) {
-        Some(n) => ctx.mail.email(ctx.account.id, n).await?,
-        None => None,
+    let Some(email) = ids::parse_email(id) else {
+        return Ok(Err(not_found()));
     };
-    let Some(record) = record else {
-        return Ok(Err(set_error("notFound", "no such email", None)));
-    };
-    let change = match parse_patch(&record, patch, mailboxes) {
+    let change = match parse_patch(patch, mailboxes) {
         Ok(change) => change,
         Err(error) => return Ok(Err(error)),
     };
-    match ctx
-        .mail
-        .update_email(ctx.account.id, record.id, change)
-        .await
-    {
+    // The store applies the patch to the email as it is under the
+    // account's lock, and refuses there what only the current email can
+    // tell: a patch that takes away its last mailbox, or one that leaves
+    // it with too many keywords.
+    match ctx.mail.update_email(ctx.account.id, email, change).await {
         Ok(_) => Ok(Ok(())),
         Err(error) => match error.refusal() {
             Some(Refusal::TooManyKeywords) => Ok(Err(too_many_keywords())),
+            Some(Refusal::NoMailboxes) => Ok(Err(no_mailboxes())),
             Some(_) => Ok(Err(set_error(
                 "invalidProperties",
                 "no such mailbox",
                 Some("mailboxIds"),
             ))),
-            None if error.is_not_found() => Ok(Err(set_error("notFound", "no such email", None))),
+            None if error.is_not_found() => Ok(Err(not_found())),
             None => Err(error.into()),
         },
     }
@@ -680,6 +678,14 @@ fn too_many_keywords() -> Value {
     )
 }
 
+fn no_mailboxes() -> Value {
+    set_error(
+        "invalidProperties",
+        "an email must stay in at least one mailbox",
+        Some("mailboxIds"),
+    )
+}
+
 /// Undoes JSON pointer escaping in a patch path segment (RFC 6901).
 fn unescape(token: &str) -> String {
     token.replace("~1", "/").replace("~0", "~")
@@ -688,21 +694,24 @@ fn unescape(token: &str) -> String {
 /// The change a patch asks for: `keywords` and `mailboxIds` as whole
 /// objects, or `keywords/<name>` and `mailboxIds/<id>` set to `true` or
 /// `null`. Nothing else of an email can change.
+///
+/// The change does not depend on the email as read here: a whole object
+/// is a replacement, and a path is a delta (an `add_*` or `remove_*` of
+/// [`EmailChange`]) that the store applies under the account's lock. A
+/// patch of `$seen` alone therefore cannot undo a `$flagged` that another
+/// session set after this request began.
 fn parse_patch(
-    record: &EmailRecord,
     patch: &Map<String, Value>,
     mailboxes: &BTreeSet<MailboxId>,
 ) -> Result<EmailChange, Value> {
     let bad_keyword = |key: &str| set_error("invalidProperties", "not a valid keyword", Some(key));
     let no_mailbox = || set_error("invalidProperties", "no such mailbox", Some("mailboxIds"));
-    let mut keywords = Keywords {
-        sys_flags: record.sys_flags,
-        user: record.keywords.iter().cloned().collect(),
-    };
-    let mut held: BTreeSet<MailboxId> = record.mailboxes.iter().map(|m| m.mailbox_id).collect();
-    let (mut keywords_changed, mut mailboxes_changed) = (false, false);
-    let whole_keywords = patch.contains_key("keywords");
-    let whole_mailboxes = patch.contains_key("mailboxIds");
+    let mut whole_keywords: Option<Keywords> = None;
+    let (mut add_keywords, mut remove_keywords) = (Keywords::default(), Keywords::default());
+    let mut whole_mailboxes: Option<BTreeSet<MailboxId>> = None;
+    let (mut add_mailboxes, mut remove_mailboxes) = (BTreeSet::new(), BTreeSet::new());
+    let replaces_keywords = patch.contains_key("keywords");
+    let replaces_mailboxes = patch.contains_key("mailboxIds");
 
     for (key, value) in patch {
         if key == "keywords" {
@@ -713,8 +722,7 @@ fn parse_patch(
                     Some(key),
                 ));
             };
-            keywords.sys_flags &= !keyword::SYSTEM_FLAGS;
-            keywords.user.clear();
+            let mut keywords = Keywords::default();
             for (name, on) in map {
                 let name = keyword::normalize(name).ok_or_else(|| bad_keyword(key))?;
                 if *on != Value::Bool(true) {
@@ -726,9 +734,12 @@ fn parse_patch(
                 }
                 keywords.set(&name, true);
             }
-            keywords_changed = true;
+            if keywords.user.len() > keyword::MAX_KEYWORDS {
+                return Err(too_many_keywords());
+            }
+            whole_keywords = Some(keywords);
         } else if let Some(name) = key.strip_prefix("keywords/") {
-            if whole_keywords {
+            if replaces_keywords {
                 return Err(set_error(
                     "invalidPatch",
                     "keywords is patched and replaced at once",
@@ -736,9 +747,9 @@ fn parse_patch(
                 ));
             }
             let name = keyword::normalize(&unescape(name)).ok_or_else(|| bad_keyword(key))?;
-            match value {
-                Value::Bool(true) => keywords.set(&name, true),
-                Value::Null => keywords.set(&name, false),
+            let on = match value {
+                Value::Bool(true) => true,
+                Value::Null => false,
                 _ => {
                     return Err(set_error(
                         "invalidPatch",
@@ -746,8 +757,10 @@ fn parse_patch(
                         Some(key),
                     ));
                 }
-            }
-            keywords_changed = true;
+            };
+            // Two spellings of one keyword: the later one wins.
+            add_keywords.set(&name, on);
+            remove_keywords.set(&name, !on);
         } else if key == "mailboxIds" {
             let Value::Object(map) = value else {
                 return Err(set_error(
@@ -756,7 +769,7 @@ fn parse_patch(
                     Some(key),
                 ));
             };
-            held.clear();
+            let mut held = BTreeSet::new();
             for (id, on) in map {
                 let mailbox = ids::parse_mailbox(id)
                     .filter(|m| mailboxes.contains(m))
@@ -770,9 +783,12 @@ fn parse_patch(
                 }
                 held.insert(mailbox);
             }
-            mailboxes_changed = true;
+            if held.is_empty() {
+                return Err(no_mailboxes());
+            }
+            whole_mailboxes = Some(held);
         } else if let Some(id) = key.strip_prefix("mailboxIds/") {
-            if whole_mailboxes {
+            if replaces_mailboxes {
                 return Err(set_error(
                     "invalidPatch",
                     "mailboxIds is patched and replaced at once",
@@ -782,11 +798,13 @@ fn parse_patch(
             let mailbox = ids::parse_mailbox(&unescape(id)).ok_or_else(no_mailbox)?;
             match value {
                 Value::Bool(true) if mailboxes.contains(&mailbox) => {
-                    held.insert(mailbox);
+                    add_mailboxes.insert(mailbox);
+                    remove_mailboxes.remove(&mailbox);
                 }
                 Value::Bool(true) => return Err(no_mailbox()),
                 Value::Null => {
-                    held.remove(&mailbox);
+                    remove_mailboxes.insert(mailbox);
+                    add_mailboxes.remove(&mailbox);
                 }
                 _ => {
                     return Err(set_error(
@@ -796,7 +814,6 @@ fn parse_patch(
                     ));
                 }
             }
-            mailboxes_changed = true;
         } else {
             return Err(set_error(
                 "invalidProperties",
@@ -806,27 +823,19 @@ fn parse_patch(
         }
     }
 
-    if mailboxes_changed && held.is_empty() {
-        return Err(set_error(
-            "invalidProperties",
-            "an email must stay in at least one mailbox",
-            Some("mailboxIds"),
-        ));
-    }
-    if keywords.user.len() > keyword::MAX_KEYWORDS {
-        return Err(too_many_keywords());
-    }
     Ok(EmailChange {
-        keywords: keywords_changed.then(|| KeywordSet {
-            sys_flags: keywords.sys_flags,
-            keywords: keywords.user.into_iter().collect(),
-        }),
-        mailboxes: mailboxes_changed.then(|| held.into_iter().collect()),
+        keywords: whole_keywords.map(Keywords::into_set),
+        add_keywords: add_keywords.into_set(),
+        remove_keywords: remove_keywords.into_set(),
+        mailboxes: whole_mailboxes.map(|held| held.into_iter().collect()),
+        add_mailboxes: add_mailboxes.into_iter().collect(),
+        remove_mailboxes: remove_mailboxes.into_iter().collect(),
     })
 }
 
-/// An email's keywords while a patch is applied: the four system ones as
-/// flag bits, the rest by name.
+/// Keywords as a patch names them: the four system ones as flag bits, the
+/// rest by name.
+#[derive(Default)]
 struct Keywords {
     sys_flags: i64,
     user: BTreeSet<String>,
@@ -845,89 +854,83 @@ impl Keywords {
             }
         }
     }
+
+    fn into_set(self) -> KeywordSet {
+        KeywordSet {
+            sys_flags: self.sys_flags,
+            keywords: self.user.into_iter().collect(),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rp_core::{BlobHash, flags};
-    use rp_mail::InMailbox;
+    use rp_core::flags;
 
-    fn record(sys_flags: i64, keywords: &[&str]) -> EmailRecord {
-        EmailRecord {
-            id: 1,
-            blob_hash: BlobHash(String::new()),
-            size: 0,
-            internal_date: 0,
+    fn parse(value: Value) -> Result<EmailChange, Value> {
+        let mailboxes = BTreeSet::from([1, 2, 3]);
+        parse_patch(&crate::request::into_map(value), &mailboxes)
+    }
+
+    fn set(sys_flags: i64, keywords: &[&str]) -> KeywordSet {
+        KeywordSet {
             sys_flags,
             keywords: keywords.iter().map(|k| (*k).to_owned()).collect(),
-            mailboxes: vec![InMailbox {
-                mailbox_id: 1,
-                uid: 1,
-                deleted: false,
-            }],
         }
     }
 
-    fn parse(record: &EmailRecord, value: Value) -> Result<EmailChange, Value> {
-        let mailboxes = BTreeSet::from([1, 2, 3]);
-        parse_patch(record, &crate::request::into_map(value), &mailboxes)
-    }
-
-    fn keywords_of(change: Result<EmailChange, Value>) -> KeywordSet {
-        change.unwrap().keywords.unwrap()
-    }
-
     #[test]
-    fn keyword_patches() {
-        let current = record(flags::FLAGGED, &["work"]);
-        let set = keywords_of(parse(
-            &current,
+    fn keyword_paths_are_deltas() {
+        let change = parse(
             json!({ "keywords/$seen": true, "keywords/$flagged": null, "keywords/$Junk": true }),
-        ));
-        assert_eq!(set.sys_flags, flags::SEEN);
-        assert_eq!(set.keywords, vec!["$junk", "work"]);
+        )
+        .unwrap();
+        assert!(change.keywords.is_none());
+        assert_eq!(change.add_keywords, set(flags::SEEN, &["$junk"]));
+        assert_eq!(change.remove_keywords, set(flags::FLAGGED, &[]));
 
-        let set = keywords_of(parse(
-            &current,
-            json!({ "keywords": { "$Draft": true, "a~b": true } }),
-        ));
-        assert_eq!(set.sys_flags, flags::DRAFT);
-        assert_eq!(set.keywords, vec!["a~b"]);
+        let change = parse(json!({ "keywords/work": null, "keywords/a~1b": null })).unwrap();
+        assert_eq!(change.add_keywords, set(0, &[]));
+        assert_eq!(change.remove_keywords, set(0, &["a/b", "work"]));
 
-        let set = keywords_of(parse(
-            &current,
-            json!({ "keywords/work": null, "keywords/a~1b": null }),
-        ));
-        assert!(set.keywords.is_empty());
+        // Two spellings of one keyword: the later one (in key order) wins.
+        let change = parse(json!({ "keywords/Work": true, "keywords/work": null })).unwrap();
+        assert_eq!(change.add_keywords, set(0, &[]));
+        assert_eq!(change.remove_keywords, set(0, &["work"]));
     }
 
     #[test]
-    fn mailbox_patches() {
-        let current = record(0, &[]);
-        let change = parse(
-            &current,
-            json!({ "mailboxIds/M3": true, "mailboxIds/M1": null }),
-        )
-        .unwrap();
-        assert_eq!(change.mailboxes, Some(vec![3]));
-        assert!(change.keywords.is_none());
-        let change = parse(
-            &current,
-            json!({ "mailboxIds": { "M2": true, "M3": true } }),
-        )
-        .unwrap();
-        assert_eq!(change.mailboxes, Some(vec![2, 3]));
-        let change = parse(&current, json!({ "keywords/$seen": true })).unwrap();
+    fn a_keywords_object_replaces_them_all() {
+        let change = parse(json!({ "keywords": { "$Draft": true, "a~b": true } })).unwrap();
+        assert_eq!(change.keywords, Some(set(flags::DRAFT, &["a~b"])));
+        assert_eq!(change.add_keywords, KeywordSet::default());
+        assert_eq!(change.remove_keywords, KeywordSet::default());
         assert!(change.mailboxes.is_none());
     }
 
     #[test]
+    fn mailbox_patches() {
+        let change = parse(json!({ "mailboxIds/M3": true, "mailboxIds/M1": null })).unwrap();
+        assert!(change.mailboxes.is_none());
+        assert_eq!(change.add_mailboxes, vec![3]);
+        assert_eq!(change.remove_mailboxes, vec![1]);
+        assert!(change.keywords.is_none());
+        // Removing a mailbox the email may not be in is not an error here:
+        // only the store knows what the email holds.
+        let change = parse(json!({ "mailboxIds/M9": null })).unwrap();
+        assert_eq!(change.remove_mailboxes, vec![9]);
+        let change = parse(json!({ "mailboxIds": { "M2": true, "M3": true } })).unwrap();
+        assert_eq!(change.mailboxes, Some(vec![2, 3]));
+        assert!(change.add_mailboxes.is_empty() && change.remove_mailboxes.is_empty());
+        let change = parse(json!({ "keywords/$seen": true })).unwrap();
+        assert!(change.mailboxes.is_none() && change.add_mailboxes.is_empty());
+    }
+
+    #[test]
     fn bad_patches_are_set_errors() {
-        let current = record(0, &[]);
-        let kind = |value: Value| parse(&current, value).unwrap_err()["type"].clone();
+        let kind = |value: Value| parse(value).unwrap_err()["type"].clone();
         assert_eq!(kind(json!({ "mailboxIds": {} })), "invalidProperties");
-        assert_eq!(kind(json!({ "mailboxIds/M1": null })), "invalidProperties");
         assert_eq!(kind(json!({ "mailboxIds/M9": true })), "invalidProperties");
         assert_eq!(
             kind(json!({ "mailboxIds": { "M1": false } })),

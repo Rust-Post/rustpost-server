@@ -112,6 +112,8 @@ where
     mailbox_counts_follow_deleted_flags_and_sizes(make().await).await;
     keywords_change_like_flags(make().await).await;
     email_mailboxes_follow_the_given_set(make().await).await;
+    email_deltas_apply_to_the_email_as_it_is(make().await).await;
+    concurrent_email_deltas_all_survive(make().await).await;
     destroyed_emails_release_their_blobs(make().await).await;
     mailbox_tree_renames_and_moves(make().await).await;
     mailbox_rules_are_enforced(make().await).await;
@@ -1520,6 +1522,7 @@ async fn email_mailboxes_follow_the_given_set(store: Arc<dyn Store>) {
     let change = |mailboxes: Vec<MailboxId>, keywords: Option<KeywordSet>| EmailChange {
         keywords,
         mailboxes: Some(mailboxes),
+        ..EmailChange::default()
     };
     let changed = store
         .update_email(
@@ -1594,6 +1597,209 @@ async fn email_mailboxes_follow_the_given_set(store: Arc<dyn Store>) {
         matches!(missing, Err(StoreError::NotFound(_))),
         "{missing:?}"
     );
+}
+
+/// What one keyword or mailbox delta does, alone.
+async fn email_deltas_apply_to_the_email_as_it_is(store: Arc<dyn Store>) {
+    let (account, inbox) = fixture(&*store).await;
+    let archive = mailbox(&*store, &account, "Archive").await;
+    let mut new = email(&account, inbox.id, "a");
+    new.keywords = KeywordSet {
+        sys_flags: flags::FLAGGED,
+        keywords: vec!["work".into()],
+    };
+    let d = store.deliver(new).await.unwrap();
+
+    let changed = store
+        .update_email(
+            account.id,
+            d.email_id,
+            EmailChange {
+                add_keywords: KeywordSet {
+                    sys_flags: flags::SEEN,
+                    keywords: vec!["$junk".into(), "home".into()],
+                },
+                // In both: removed.
+                remove_keywords: KeywordSet {
+                    sys_flags: 0,
+                    keywords: vec!["work".into(), "home".into()],
+                },
+                add_mailboxes: vec![archive.id],
+                ..EmailChange::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(changed);
+    let record = store.email(account.id, d.email_id).await.unwrap().unwrap();
+    // What the change did not name is kept.
+    assert_eq!(record.sys_flags, flags::SEEN | flags::FLAGGED);
+    assert_eq!(record.keywords, vec!["$junk"]);
+    let mut held: Vec<_> = record.mailboxes.iter().map(|m| m.mailbox_id).collect();
+    held.sort_unstable();
+    assert_eq!(held, vec![inbox.id, archive.id]);
+    assert_eq!(mailbox(&*store, &account, "Archive").await.unseen, 0);
+
+    // A delta that changes nothing is no change.
+    let same = store
+        .update_email(
+            account.id,
+            d.email_id,
+            EmailChange {
+                add_keywords: KeywordSet {
+                    sys_flags: flags::SEEN,
+                    keywords: Vec::new(),
+                },
+                remove_mailboxes: vec![999_999],
+                ..EmailChange::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!same);
+
+    // Taking away every mailbox the email is in now is refused, and
+    // nothing changes.
+    let none_left = store
+        .update_email(
+            account.id,
+            d.email_id,
+            EmailChange {
+                remove_mailboxes: vec![inbox.id, archive.id],
+                remove_keywords: KeywordSet {
+                    sys_flags: flags::SEEN,
+                    keywords: Vec::new(),
+                },
+                ..EmailChange::default()
+            },
+        )
+        .await;
+    assert_eq!(refusal(none_left), Refusal::NoMailboxes);
+    // Too many keywords only together with those already there.
+    let many: Vec<String> = (1..crate::MAX_KEYWORDS).map(|i| format!("k{i}")).collect();
+    store
+        .update_email(
+            account.id,
+            d.email_id,
+            EmailChange {
+                add_keywords: KeywordSet {
+                    sys_flags: 0,
+                    keywords: many,
+                },
+                ..EmailChange::default()
+            },
+        )
+        .await
+        .unwrap();
+    let over = store
+        .update_email(
+            account.id,
+            d.email_id,
+            EmailChange {
+                add_keywords: KeywordSet {
+                    sys_flags: 0,
+                    keywords: vec!["one-more".into()],
+                },
+                ..EmailChange::default()
+            },
+        )
+        .await;
+    assert_eq!(refusal(over), Refusal::TooManyKeywords);
+    let record = store.email(account.id, d.email_id).await.unwrap().unwrap();
+    assert_eq!(record.sys_flags, flags::SEEN | flags::FLAGGED);
+    assert_eq!(record.keywords.len(), crate::MAX_KEYWORDS);
+    assert_eq!(record.mailboxes.len(), 2);
+}
+
+/// Many sessions change one email at once, each its own keyword or
+/// mailbox, in a random order of random sets and clears. Each delta is
+/// applied under the account's lock, so every keyword and mailbox ends as
+/// the last change of the one session that owns it, and the counters agree.
+async fn concurrent_email_deltas_all_survive(store: Arc<dyn Store>) {
+    let (account, inbox) = fixture(&*store).await;
+    let d = store.deliver(email(&account, inbox.id, "a")).await.unwrap();
+    let mut others = Vec::new();
+    for name in ["Archive", "Trash", "Junk", "Sent", "Drafts"] {
+        others.push(mailbox(&*store, &account, name).await.id);
+    }
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1, |t| t.as_nanos() as u64)
+        | 1;
+    // xorshift64: enough randomness for an order, no dependency.
+    let mut state = seed;
+    let mut random = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+
+    /// What one session owns.
+    #[derive(Clone, Copy, Debug)]
+    enum Owned {
+        Flag(i64),
+        Keyword(usize),
+        Mailbox(MailboxId),
+    }
+    let mut owners: Vec<Owned> = vec![Owned::Flag(flags::SEEN), Owned::Flag(flags::FLAGGED)];
+    owners.extend((0..6).map(Owned::Keyword));
+    owners.extend(others.iter().copied().map(Owned::Mailbox));
+
+    let mut tasks = Vec::new();
+    for owned in owners {
+        let steps: Vec<bool> = (0..1 + random() % 6).map(|_| random() % 2 == 0).collect();
+        let store = store.clone();
+        let account = account.id;
+        tasks.push(tokio::spawn(async move {
+            for &on in &steps {
+                let mut change = EmailChange::default();
+                let (add, remove) = (&mut change.add_keywords, &mut change.remove_keywords);
+                let target = if on { add } else { remove };
+                match owned {
+                    Owned::Flag(flag) => target.sys_flags = flag,
+                    Owned::Keyword(n) => target.keywords = vec![format!("k{n}")],
+                    Owned::Mailbox(id) if on => change.add_mailboxes = vec![id],
+                    Owned::Mailbox(id) => change.remove_mailboxes = vec![id],
+                }
+                store
+                    .update_email(account, d.email_id, change)
+                    .await
+                    .unwrap();
+            }
+            (owned, steps.last().copied().unwrap_or_default())
+        }));
+    }
+    let mut sys_flags = 0;
+    let mut keywords = Vec::new();
+    let mut held = vec![inbox.id];
+    for task in tasks {
+        match task.await.unwrap() {
+            (Owned::Flag(flag), true) => sys_flags |= flag,
+            (Owned::Keyword(n), true) => keywords.push(format!("k{n}")),
+            (Owned::Mailbox(id), true) => held.push(id),
+            (_, false) => {}
+        }
+    }
+    keywords.sort();
+    held.sort_unstable();
+
+    let record = store.email(account.id, d.email_id).await.unwrap().unwrap();
+    let mut got: Vec<_> = record.mailboxes.iter().map(|m| m.mailbox_id).collect();
+    got.sort_unstable();
+    assert_eq!(record.sys_flags, sys_flags, "seed {seed}");
+    assert_eq!(record.keywords, keywords, "seed {seed}");
+    assert_eq!(got, held, "seed {seed}");
+    let unseen = u32::from(sys_flags & flags::SEEN == 0);
+    for name in ["INBOX", "Archive", "Trash", "Junk", "Sent", "Drafts"] {
+        let after = mailbox(&*store, &account, name).await;
+        let total = u32::from(held.contains(&after.id));
+        assert_eq!(
+            (after.total, after.unseen),
+            (total, total * unseen),
+            "{name}, seed {seed}"
+        );
+    }
 }
 
 async fn destroyed_emails_release_their_blobs(store: Arc<dyn Store>) {

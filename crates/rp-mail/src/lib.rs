@@ -334,8 +334,8 @@ impl Mail {
             .ok_or(StoreError::NotFound("INBOX"))?;
         let delivered = self.append(account, target.id, raw, 0, None).await?;
         let change = EmailChange {
-            keywords: Some(keyword::split([keyword::JUNK])),
-            mailboxes: None,
+            add_keywords: keyword::split([keyword::JUNK]),
+            ..EmailChange::default()
         };
         self.update_email(account.id, delivered.email_id, change)
             .await?;

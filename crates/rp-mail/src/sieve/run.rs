@@ -9,7 +9,6 @@ use super::{lift, normalize_script};
 use crate::{Account, EmailChange, Mail, MailError, Result, unix_now};
 use rp_core::{MailboxId, Seq};
 use rp_sieve::{Action, Code, Diagnostic, Extensions};
-use rp_store::KeywordSet;
 use rp_store::sieve::{
     NewRun, RUN_DONE, RUN_FAILED, RUN_RUNNING, RunId, RunProgress, RunRecord, SieveRefusal,
 };
@@ -431,25 +430,13 @@ impl Mail {
         let Some(email) = self.store.email(account.id, row.email_id).await? else {
             return Ok(false);
         };
-        let added = keywords_of(&flags);
-        let mut keywords: Vec<String> = email.keywords.clone();
-        keywords.extend(added.keywords.iter().cloned());
-        keywords.sort();
-        keywords.dedup();
-        let keyword_set = KeywordSet {
-            sys_flags: email.sys_flags | added.sys_flags,
-            keywords,
-        };
-        let mut boxes: Vec<MailboxId> = email.mailboxes.iter().map(|m| m.mailbox_id).collect();
-        if leave {
-            boxes.retain(|m| *m != folder);
-        }
-        boxes.extend(add);
-        boxes.sort_unstable();
-        boxes.dedup();
+        // Deltas, so that a flag or a move another session made since the
+        // read above is kept (see `EmailChange`).
         let change = EmailChange {
-            keywords: Some(keyword_set),
-            mailboxes: (!boxes.is_empty()).then_some(boxes),
+            add_keywords: keywords_of(&flags),
+            add_mailboxes: add,
+            remove_mailboxes: if leave { vec![folder] } else { Vec::new() },
+            ..EmailChange::default()
         };
         match self.update_email(account.id, email.id, change).await {
             Ok(_) => Ok(true),

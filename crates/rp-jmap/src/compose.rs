@@ -205,8 +205,9 @@ pub(crate) async fn store(
     // other mailboxes and the user keywords follow at once.
     if !others.is_empty() || !keywords.keywords.is_empty() {
         let change = EmailChange {
-            keywords: (!keywords.keywords.is_empty()).then_some(keywords),
-            mailboxes: (!others.is_empty()).then(|| mailboxes.to_vec()),
+            add_keywords: keywords,
+            add_mailboxes: others.to_vec(),
+            ..EmailChange::default()
         };
         ctx.mail
             .update_email(ctx.account.id, delivered.email_id, change)

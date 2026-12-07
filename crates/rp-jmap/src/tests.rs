@@ -932,6 +932,63 @@ async fn any_keyword_can_be_set() {
     );
 }
 
+/// Two clients patch different keywords, or different mailboxes, of one
+/// email at the same time. Each patch changes only what it names, so both
+/// changes survive however the two interleave: a patch applies to the
+/// email as it is when the store writes it, not as it was when the patch
+/// was read.
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_patches_of_different_keywords_both_survive() {
+    let env = Env::new().await;
+    env.deliver(SIMPLE, 1_000).await;
+    let id = env.inbox_ids().await.remove(0);
+    let boxes = env.mailbox_ids().await;
+    let (inbox, archive, trash) = (&boxes["inbox"], &boxes["archive"], &boxes["trash"]);
+    let patch = |patch: Value| {
+        env.api_as(
+            &env.ana,
+            json!([["Email/set", { "accountId": env.id(), "update": { id.clone(): patch } }, "c"]]),
+        )
+    };
+    for round in 0..40 {
+        env.email_set(json!({ "update": { id.clone(): {
+            "keywords": { "work": true },
+            "mailboxIds": { inbox.clone(): true },
+        } } }))
+        .await;
+        let (a, b) = tokio::join!(
+            patch(json!({ "keywords/$seen": true, format!("mailboxIds/{archive}"): true })),
+            patch(json!({ "keywords/$flagged": true, "keywords/work": null,
+                format!("mailboxIds/{trash}"): true })),
+        );
+        for r in [a, b] {
+            assert!(r["methodResponses"][0][1]["updated"].is_object(), "{r}");
+        }
+        let email = env
+            .get_one(&id, json!({ "properties": ["keywords", "mailboxIds"] }))
+            .await;
+        assert_eq!(
+            email["keywords"],
+            json!({ "$seen": true, "$flagged": true }),
+            "round {round}"
+        );
+        assert_eq!(
+            email["mailboxIds"],
+            json!({ inbox.clone(): true, archive.clone(): true, trash.clone(): true }),
+            "round {round}"
+        );
+    }
+    // The last mailbox cannot be patched away, even when the patch alone
+    // does not show that it is the last one.
+    env.email_set(json!({ "update": { id.clone(): { "mailboxIds": { inbox.clone(): true } } } }))
+        .await;
+    let r = env
+        .email_set(json!({ "update": { id.clone(): { format!("mailboxIds/{inbox}"): null } } }))
+        .await;
+    assert_eq!(r["notUpdated"][&id]["type"], "invalidProperties", "{r}");
+    assert_eq!(r["notUpdated"][&id]["properties"], json!(["mailboxIds"]));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn destroy_removes_the_email_everywhere() {
     let env = Env::new().await;
