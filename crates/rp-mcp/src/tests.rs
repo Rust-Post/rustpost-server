@@ -2011,6 +2011,13 @@ async fn send_email_keeps_the_draft_when_the_outcome_is_unknown() {
         "{message}"
     );
     assert!(message.contains("Do not send it again"), "{message}");
+    // The mailboxes look as they do for a send that never left, so the
+    // message must not send the user to them to find out.
+    assert!(
+        message.contains("is not in Sent whether or not it went out"),
+        "{message}"
+    );
+    assert!(!message.contains("check Sent"), "{message}");
     // The draft is still there, and the queue delivers the message.
     let drafts = env.ids_in("drafts").await;
     assert_eq!(drafts.len(), 1);

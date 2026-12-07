@@ -596,7 +596,11 @@ the method fails as a whole instead, the queue may already hold the message
 (it is queued before the submission is recorded) and deliver it, so
 `send_email` keeps the draft and answers with an error that says the email
 may have been sent and must not be sent again: a retry would send a second
-copy. The user can check Sent and Drafts.
+copy. Sent and Drafts cannot settle it: the draft becomes the Sent copy only
+when the submission succeeds, so on this path it stays in Drafts and Sent
+stays without it even when the message is delivered. The error says so, and
+points the user at a recipient or the administrator (whose tracking center,
+docs/admin-api.md, shows what happened to the message).
 
 A reply sent with `send_email` marks the answered message `$answered` only
 when the token also has `mail:write`; without it the reply is sent and

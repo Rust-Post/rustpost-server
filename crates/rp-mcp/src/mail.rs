@@ -1277,10 +1277,16 @@ async fn create_draft(ctx: &ToolCtx<'_>, args: Args) -> ToolResult {
 }
 
 /// What `send_email` says when it cannot tell whether the email went out.
-/// The model must not retry: a second call would send a second copy.
+/// The model must not retry: a second call would send a second copy. Nor
+/// can the mailboxes tell: the draft becomes the Sent copy only when the
+/// submission succeeds, so it stays in Drafts, and Sent stays without it,
+/// even when the queue delivers the message. What does tell is a recipient,
+/// or the administrator's tracking center (docs/admin-api.md).
 const SEND_UNKNOWN: &str = "The email may have been sent: the server failed while sending it \
-    and cannot tell whether it went out. Do not send it again. Its draft stays in the Drafts \
-    mailbox; tell the user, who can check Sent and Drafts before deciding.";
+    and cannot tell whether it went out. Do not send it again. Its copy stays in the Drafts \
+    mailbox and is not in Sent whether or not it went out, so the mailboxes cannot tell either. \
+    Tell the user, who can ask a recipient, or the server's administrator, whether it arrived \
+    before sending it again.";
 
 async fn send_email(ctx: &ToolCtx<'_>, args: Args) -> ToolResult {
     const NOT_SENT: &str = "The email was not sent";
