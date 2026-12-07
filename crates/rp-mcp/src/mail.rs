@@ -5,7 +5,10 @@
 //! for [`rp_jmap::api_in`] with the caller's account and reshapes the
 //! answer. So an assistant sees exactly the mailbox that the webmail and
 //! IMAP see, a change goes through the checks every other change goes
-//! through, and there is no second access path to keep in step.
+//! through, and there is no second access path to keep in step. One step
+//! has no JMAP form and goes to `rp-mail` itself, with the same account:
+//! removing the draft of a refused send only while it is unchanged
+//! (`discard_draft`).
 //!
 //! Two rules shape the results:
 //!
