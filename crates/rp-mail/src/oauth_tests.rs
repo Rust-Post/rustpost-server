@@ -233,6 +233,7 @@ fn client_with(auth_method: &str, secret: Option<&str>) -> OauthClient {
         created_at: 0,
         fetched_at: None,
         last_used_at: None,
+        version: 0,
     }
 }
 
@@ -291,6 +292,20 @@ fn redirects_keep_the_uri_and_encode_what_they_add() {
     assert_eq!(
         with_query("https://a.example/cb?", &[("code", "c")]),
         "https://a.example/cb?code=c"
+    );
+    // A `&` that ends a query separates; one in a path does not.
+    assert_eq!(
+        with_query("https://a.example/cb?k=v&", &[("code", "c")]),
+        "https://a.example/cb?k=v&code=c"
+    );
+    assert!(valid_redirect_uri("https://a.example/cb&"));
+    assert_eq!(
+        with_query("https://a.example/cb&", &[("code", "c"), ("iss", "i")]),
+        "https://a.example/cb&?code=c&iss=i"
+    );
+    assert_eq!(
+        error_redirect(&server, "https://a.example/cb&", None, "access_denied", "x"),
+        "https://a.example/cb&?error=access_denied&error_description=x&iss=https%3A%2F%2Fmail.example.org"
     );
     assert_eq!(
         with_query("com.example.app:/cb", &[("code", "c")]),
@@ -929,6 +944,72 @@ async fn a_client_document_is_fetched_once_an_hour_and_failures_are_not_kept() {
     assert_eq!(w.docs.fetches(), before);
 }
 
+/// Serves one document, once told to: a fetch that is slow.
+struct SlowDocs {
+    body: Vec<u8>,
+    started: tokio::sync::Notify,
+    finish: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl ClientDocuments for SlowDocs {
+    async fn fetch(&self, _url: &str) -> std::result::Result<Vec<u8>, DocumentError> {
+        self.started.notify_one();
+        self.finish.notified().await;
+        Ok(self.body.clone())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_fetch_does_not_bring_back_a_withdrawn_redirect_uri() {
+    let w = world().await;
+    let url = "https://app.example/client.json";
+    let withdrawn = "https://app.example/withdrawn";
+    let both =
+        json!({"client_id": url, "client_name": "App", "redirect_uris": [REDIRECT, withdrawn]});
+    w.docs.serve(url, both.clone());
+    let request = request_for(url, &"v".repeat(43), "mail:read");
+    assert!(matches!(w.check(&request).await, Ok(Checked::Consent(_))));
+
+    // When the copy is due, a fetch starts and gets the old document...
+    w.advance(CLIENT_DOCUMENT_TTL);
+    let slow = Arc::new(SlowDocs {
+        body: both.to_string().into_bytes(),
+        started: tokio::sync::Notify::new(),
+        finish: tokio::sync::Notify::new(),
+    });
+    let task = {
+        let (mail, server, slow) = (w.mail.clone(), w.server.clone(), slow.clone());
+        let request = request.clone();
+        tokio::spawn(async move { mail.oauth_check(&server, &*slow, &request).await })
+    };
+    slow.started.notified().await;
+    // ...a later one sees the redirect URI withdrawn and saves first...
+    w.docs.serve(url, document(url, "App", REDIRECT));
+    w.advance(1);
+    assert!(matches!(w.check(&request).await, Ok(Checked::Consent(_))));
+    // ...and the slow one, ending last, saves nothing and uses that copy.
+    slow.finish.notify_one();
+    let Ok(Checked::Consent(consent)) = task.await.unwrap() else {
+        panic!("the slow fetch was refused");
+    };
+    assert_eq!(consent.client.redirect_uris, [REDIRECT]);
+    let stored = w.mail.oauth_client(url).await.unwrap().unwrap();
+    assert_eq!(stored.redirect_uris, [REDIRECT]);
+    assert_eq!(stored.fetched_at, Some(START + CLIENT_DOCUMENT_TTL + 1));
+    assert_eq!(stored.created_at, START);
+
+    // The fresh copy refuses the withdrawn URI without fetching again.
+    let fetches = w.docs.fetches();
+    let mut old = request.clone();
+    old.insert("redirect_uri".into(), withdrawn.into());
+    assert!(matches!(
+        w.check(&old).await,
+        Err(AuthorizeError::InvalidRedirectUri)
+    ));
+    assert_eq!(w.docs.fetches(), fetches);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_decision_needs_the_session_that_made_it() {
     let w = world().await;
@@ -982,6 +1063,103 @@ async fn a_decision_needs_the_session_that_made_it() {
     assert_eq!(code.len(), 43);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_that_is_no_longer_live_cannot_approve() {
+    let w = world().await;
+    let ana = w.user("ana").await;
+    let (client, _) = w.register(AUTH_NONE).await;
+    let request = request_for(&client.id, &"v".repeat(43), "mail:read");
+
+    // Past its absolute expiry (as after a slow client document fetch),
+    // though its row is still there.
+    let zero = std::time::Duration::ZERO;
+    let expired = w.mail.open_web_session(&ana, zero).await.unwrap();
+    let refused = w.approve(&ana, &expired, &request, &["mail:read"]).await;
+    assert!(matches!(refused, Err(AuthorizeError::SignedOut)));
+
+    // Unused for longer than the idle timeout.
+    let session = w.session(&ana).await;
+    let strict = w.server.clone().with_session_idle(zero);
+    let approve = Decision::Approve(vec!["mail:read".into()]);
+    let refused = w
+        .mail
+        .oauth_decide(&strict, &w.docs, &ana, &session, &request, approve)
+        .await;
+    assert!(matches!(refused, Err(AuthorizeError::SignedOut)));
+    assert!(w.mail.oauth_grants(&ana).await.unwrap().is_empty());
+
+    // Within it, the same session approves.
+    assert!(
+        w.approve(&ana, &session, &request, &["mail:read"])
+            .await
+            .is_ok()
+    );
+    assert_eq!(w.mail.oauth_grants(&ana).await.unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_code_is_redeemed_only_for_the_resource_of_the_server_now() {
+    let w = world().await;
+    let ana = w.user("ana").await;
+    let session = w.session(&ana).await;
+    let (client, _) = w.register(AUTH_NONE).await;
+    let verifier = "v".repeat(43);
+    let request = request_for(&client.id, &verifier, "mail:read");
+    let old = w.server.resource.clone();
+    let time = w.clock.clone();
+    let moved = AuthServer::new("https://mail.example.net", &SCOPES, "mail:read")
+        .with_clock(Arc::new(move || time.load(Ordering::SeqCst)));
+    let redeem = |server: &AuthServer, code: &str, resource: Option<&str>| {
+        let (server, code, resource) =
+            (server.clone(), code.to_owned(), resource.map(str::to_owned));
+        let (mail, client, verifier) = (w.mail.clone(), client.clone(), verifier.clone());
+        async move {
+            mail.oauth_redeem(
+                &server,
+                &client,
+                &code,
+                &verifier,
+                REDIRECT,
+                resource.as_deref(),
+            )
+            .await
+        }
+    };
+
+    // The public URL changed after the approval: the code is refused,
+    // whether the request names the old resource or none, and used up.
+    for resource in [Some(old.as_str()), None] {
+        let code = w
+            .approve(&ana, &session, &request, &["mail:read"])
+            .await
+            .unwrap();
+        let refused = redeem(&moved, &code, resource).await;
+        assert!(
+            matches!(refused, Err(TokenError::InvalidGrant)),
+            "{resource:?}"
+        );
+        assert!(redeem(&w.server, &code, None).await.is_err());
+        assert!(w.mail.oauth_grants(&ana).await.unwrap().is_empty());
+    }
+
+    // A request that names another resource is refused, and uses the code up.
+    let code = w
+        .approve(&ana, &session, &request, &["mail:read"])
+        .await
+        .unwrap();
+    let other = redeem(&w.server, &code, Some("https://mail.example.org/other")).await;
+    assert!(matches!(other, Err(TokenError::InvalidGrant)));
+    assert!(redeem(&w.server, &code, None).await.is_err());
+
+    // Naming the server's own resource is fine.
+    let code = w
+        .approve(&ana, &session, &request, &["mail:read"])
+        .await
+        .unwrap();
+    let tokens = redeem(&w.server, &code, Some(old.as_str())).await.unwrap();
+    assert_eq!(tokens.scope, "mail:read");
+}
+
 /// A deterministic random source; the seed reproduces a run.
 struct Rng(u64);
 
@@ -1025,6 +1203,9 @@ struct ModelClient {
 struct ModelToken {
     token: String,
     expires: i64,
+    /// Access tokens: what the bearer may do. Narrower than the grant's
+    /// after a refresh that asked for less.
+    scope: String,
     /// Refresh tokens: when it was rotated.
     used_at: Option<i64>,
 }
@@ -1175,11 +1356,13 @@ impl Model {
         grant.access.push(ModelToken {
             token: tokens.access_token,
             expires: now + ACCESS_TOKEN_TTL,
+            scope: scope.to_owned(),
             used_at: None,
         });
         grant.refresh.push(ModelToken {
             token: tokens.refresh_token,
             expires: now + REFRESH_TOKEN_TTL,
+            scope: grant.scope.clone(),
             used_at: None,
         });
     }
@@ -1596,6 +1779,12 @@ impl Model {
                     );
                     assert_eq!(access.grant_id, grant.id);
                     assert_eq!(access.client_id, self.clients[grant.client].client.id);
+                    assert_eq!(
+                        access.scopes,
+                        scope_list(&grant.access[index].scope),
+                        "step {}: what access token {index} of a grant allows",
+                        self.steps
+                    );
                     assert!(!owner.disabled, "a token of a disabled account worked");
                 }
             }
@@ -1635,7 +1824,11 @@ impl Model {
     }
 }
 
-async fn run_model(seed: u64, steps: usize) {
+/// Runs `steps` random operations from `seed`, checking the invariants
+/// after each. `covers` also requires the run to have exercised rotation:
+/// only for the fixed seeds, which are known to, since a random seed may
+/// draw too few refreshes and say nothing about the implementation.
+async fn run_model(seed: u64, steps: usize, covers: bool) {
     let _seed = SeedOnFailure(seed);
     let mut model = Model::new(seed).await;
     for step in 0..steps {
@@ -1662,28 +1855,31 @@ async fn run_model(seed: u64, steps: usize) {
         "seed {seed}: {} grants, {issued} token pairs, {rotated} grants rotated",
         model.grants.len()
     );
-    assert!(
-        issued >= 10 && rotated >= 1,
-        "seed {seed} issued too few tokens to have tested much"
-    );
+    if covers {
+        assert!(
+            issued >= 10 && rotated >= 1,
+            "seed {seed} issued too few tokens to have tested much"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn invariants_hold_under_random_operations() {
     // Fixed seeds for the cases every run must cover, then a fresh one;
-    // RUSTPOST_OAUTH_SEED reruns a failure.
+    // RUSTPOST_OAUTH_SEED reruns a failure. Only the fixed seeds promise
+    // coverage: a fresh one is checked for the invariants alone.
     if let Some(seed) = std::env::var("RUSTPOST_OAUTH_SEED")
         .ok()
         .and_then(|s| s.parse().ok())
     {
-        run_model(seed, 300).await;
+        run_model(seed, 300, false).await;
         return;
     }
     for seed in [0x9e37_79b9_7f4a_7c15, 20_261_205] {
-        run_model(seed, 300).await;
+        run_model(seed, 300, true).await;
     }
     let fresh = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(1, |d| d.as_nanos() as u64);
-    run_model(fresh, 300).await;
+    run_model(fresh, 300, false).await;
 }

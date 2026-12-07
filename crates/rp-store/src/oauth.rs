@@ -35,6 +35,9 @@ pub struct OauthClient {
     /// Metadata clients: the last successful fetch of the document.
     pub fetched_at: Option<i64>,
     pub last_used_at: Option<i64>,
+    /// The stored copy's version: the store gives every save a number no
+    /// save of any client had before, and ignores what a caller puts here.
+    pub version: i64,
 }
 
 /// A grant with what the interface and the logs say about its client.
@@ -63,8 +66,12 @@ pub struct NewOauthGrant {
     pub resource: String,
     pub now: i64,
     /// The hash of the web session that approved. The grant is only made
-    /// while that session exists.
+    /// while that session is live: before its absolute expiry at
+    /// `session_now`, and last used after `session_idle_cutoff`, as
+    /// `Store::web_session` decides.
     pub session_hash: String,
+    pub session_now: i64,
+    pub session_idle_cutoff: i64,
     pub code_hash: String,
     pub redirect_uri: String,
     pub code_challenge: String,
@@ -97,8 +104,13 @@ pub struct RedeemOauthCode {
     /// The challenge computed from the request's verifier. `None` (a
     /// malformed verifier) matches nothing.
     pub code_challenge: Option<String>,
-    /// Must equal the grant's when given.
-    pub resource: Option<String>,
+    /// The resource the grant must be for: the server's own, so that a
+    /// grant made before the public URL changed is not redeemed, whatever
+    /// the request names.
+    pub resource: String,
+    /// The `resource` the request named, if any: it must be the grant's
+    /// too.
+    pub requested_resource: Option<String>,
     pub now: i64,
     pub access: NewOauthToken,
     pub refresh: NewOauthToken,
@@ -147,16 +159,26 @@ pub trait OauthStore: Send + Sync + 'static {
     /// Stores a registered client. `Conflict` if the id is taken.
     async fn create_oauth_client(&self, client: OauthClient) -> Result<()>;
     /// Stores a metadata-document client, or replaces the name, URI,
-    /// redirect URIs and fetch time of the one with this id. A registered
-    /// client is never replaced: `Conflict`.
-    async fn save_oauth_metadata_client(&self, client: OauthClient) -> Result<()>;
+    /// redirect URIs and fetch time of the one with this id, and returns
+    /// the client as stored. Only if the stored copy is still the one the
+    /// fetch began with: `seen` is that copy's `version`, `None` if there
+    /// was none. Otherwise another fetch saved first, and its client
+    /// is returned unchanged: a fetch that was overtaken never puts back
+    /// redirect URIs a later one removed. A registered client is never
+    /// replaced: `Conflict`.
+    async fn save_oauth_metadata_client(
+        &self,
+        client: OauthClient,
+        seen: Option<i64>,
+    ) -> Result<OauthClient>;
     async fn oauth_client(&self, id: &str) -> Result<Option<OauthClient>>;
 
     /// Creates the grant and its code, and records the client's use.
     /// Returns `false`, creating nothing, unless the account is enabled,
-    /// the approving session still exists and belongs to it, and the client
-    /// exists. Serialised with the account changes that end grants, so a
-    /// grant never survives one of them.
+    /// the approving session is live and belongs to it, and the client
+    /// exists. Serialised with the account changes that end grants, and
+    /// with the end of the session, so a grant never survives one of them
+    /// or a logout that finished before it.
     async fn create_oauth_grant(&self, grant: NewOauthGrant) -> Result<bool>;
     /// Uses the code up and, if everything matches, stores the tokens: one
     /// transaction, so of several requests with one code at most one gets
@@ -234,6 +256,7 @@ pub(crate) mod conformance {
             created_at: 1_000,
             fetched_at: None,
             last_used_at: None,
+            version: 0,
         }
     }
 
@@ -261,6 +284,9 @@ pub(crate) mod conformance {
             resource: RESOURCE.into(),
             now,
             session_hash: session.into(),
+            session_now: now,
+            // The sessions here were last used at 1000.
+            session_idle_cutoff: 0,
             code_hash: unique("code-"),
             redirect_uri: REDIRECT.into(),
             code_challenge: CHALLENGE.into(),
@@ -281,7 +307,8 @@ pub(crate) mod conformance {
             client_id: grant.client_id.clone(),
             redirect_uri: grant.redirect_uri.clone(),
             code_challenge: Some(grant.code_challenge.clone()),
-            resource: None,
+            resource: RESOURCE.into(),
+            requested_resource: None,
             now,
             access: token(now + 3_600),
             refresh: token(now + 30 * 86_400),
@@ -335,11 +362,18 @@ pub(crate) mod conformance {
 
     pub(crate) async fn clients_are_stored_and_metadata_clients_refreshed(store: Arc<dyn Store>) {
         let oauth = store.oauth();
+        // What the store sets itself: compared apart.
+        let unversioned = |client: OauthClient| OauthClient {
+            version: 0,
+            ..client
+        };
+        let stored = |id: String| {
+            let oauth = store.oauth();
+            async move { oauth.oauth_client(&id).await.unwrap().unwrap() }
+        };
         let client = client(&*store).await;
-        assert_eq!(
-            oauth.oauth_client(&client.id).await.unwrap(),
-            Some(client.clone())
-        );
+        let registered_copy = stored(client.id.clone()).await;
+        assert_eq!(unversioned(registered_copy.clone()), client);
         assert_eq!(oauth.oauth_client(&unique("none-")).await.unwrap(), None);
         let again = oauth.create_oauth_client(client.clone()).await;
         assert!(matches!(again, Err(StoreError::Conflict(_))));
@@ -356,15 +390,15 @@ pub(crate) mod conformance {
             created_at: 5_000,
             fetched_at: Some(5_000),
             last_used_at: None,
+            version: 0,
         };
-        oauth
-            .save_oauth_metadata_client(document.clone())
+        let first = oauth
+            .save_oauth_metadata_client(document.clone(), None)
             .await
             .unwrap();
-        assert_eq!(
-            oauth.oauth_client(&url).await.unwrap(),
-            Some(document.clone())
-        );
+        assert_eq!(unversioned(first.clone()), document);
+        assert_eq!(stored(url.clone()).await, first);
+        assert_ne!(first.version, registered_copy.version);
 
         // A refresh replaces what the document says and keeps the rest.
         document.name = "Second".into();
@@ -373,16 +407,57 @@ pub(crate) mod conformance {
         document.fetched_at = Some(9_000);
         let mut refreshed = document.clone();
         refreshed.created_at = 9_000;
-        oauth.save_oauth_metadata_client(refreshed).await.unwrap();
-        assert_eq!(oauth.oauth_client(&url).await.unwrap(), Some(document));
+        let second = oauth
+            .save_oauth_metadata_client(refreshed, Some(first.version))
+            .await
+            .unwrap();
+        assert_eq!(unversioned(second.clone()), document);
+        assert_eq!(stored(url.clone()).await, second);
+        assert_ne!(second.version, first.version);
+
+        // A fetch that began before that refresh, or before the first
+        // save, ends last: it changes nothing and gets the stored client.
+        for seen in [Some(first.version), None] {
+            let mut overtaken = unversioned(first.clone());
+            overtaken.name = "Overtaken".into();
+            overtaken.fetched_at = Some(8_000);
+            let saved = oauth
+                .save_oauth_metadata_client(overtaken, seen)
+                .await
+                .unwrap();
+            assert_eq!(saved, second, "{seen:?}");
+            assert_eq!(stored(url.clone()).await, second);
+        }
+
+        // Also when the save in between wrote the fetch time the overtaken
+        // fetch saw, as a node whose clock is behind can: the copy still
+        // changed.
+        let mut same_second = document.clone();
+        same_second.redirect_uris = vec!["https://third.example/cb".into()];
+        let third = oauth
+            .save_oauth_metadata_client(same_second.clone(), Some(second.version))
+            .await
+            .unwrap();
+        assert_eq!(third.fetched_at, second.fetched_at);
+        assert_eq!(unversioned(third.clone()), same_second);
+        let mut overtaken = document.clone();
+        overtaken.name = "Overtaken".into();
+        let saved = oauth
+            .save_oauth_metadata_client(overtaken, Some(second.version))
+            .await
+            .unwrap();
+        assert_eq!(saved, third);
+        assert_eq!(stored(url.clone()).await, third);
 
         // A document can never take over a registered client.
         let mut hijack = registered(&client.id);
         hijack.kind = OAUTH_CLIENT_METADATA.into();
         hijack.redirect_uris = vec!["https://evil.example/cb".into()];
-        let refused = oauth.save_oauth_metadata_client(hijack).await;
-        assert!(matches!(refused, Err(StoreError::Conflict(_))));
-        assert_eq!(oauth.oauth_client(&client.id).await.unwrap(), Some(client));
+        for seen in [None, Some(registered_copy.version)] {
+            let refused = oauth.save_oauth_metadata_client(hijack.clone(), seen).await;
+            assert!(matches!(refused, Err(StoreError::Conflict(_))));
+        }
+        assert_eq!(stored(client.id.clone()).await, registered_copy);
     }
 
     pub(crate) async fn a_grant_needs_a_session_an_enabled_account_and_a_client(
@@ -401,10 +476,23 @@ pub(crate) mod conformance {
         let mut no_client = new_grant(&ana, &client, &session, 2_000);
         no_client.client_id = unique("none-");
         assert!(!oauth.create_oauth_grant(no_client).await.unwrap());
+        // A session that expired, or sat idle too long, while the request
+        // was under way, though its row is still there.
+        let ends = unique("session-");
+        store
+            .create_web_session(&ends, ana.id, 1_000, 2_000)
+            .await
+            .unwrap();
+        let expired = new_grant(&ana, &client, &ends, 2_000);
+        assert!(!oauth.create_oauth_grant(expired).await.unwrap());
+        let mut idle = new_grant(&ana, &client, &session, 2_000);
+        idle.session_idle_cutoff = 1_000;
+        assert!(!oauth.create_oauth_grant(idle).await.unwrap());
         assert!(oauth.oauth_grants(ana.id).await.unwrap().is_empty());
         assert!(oauth.oauth_grants(eva.id).await.unwrap().is_empty());
 
-        let grant = new_grant(&ana, &client, &session, 2_000);
+        let mut grant = new_grant(&ana, &client, &session, 2_000);
+        grant.session_idle_cutoff = 999;
         assert!(oauth.create_oauth_grant(grant.clone()).await.unwrap());
         let listed = oauth.oauth_grants(ana.id).await.unwrap();
         assert_eq!(
@@ -505,12 +593,19 @@ pub(crate) mod conformance {
     pub(crate) async fn a_code_that_does_not_match_is_used_up(store: Arc<dyn Store>) {
         let oauth = store.oauth();
         type Spoil = fn(&mut RedeemOauthCode);
-        let spoils: [Spoil; 7] = [
+        let spoils: [Spoil; 9] = [
             |r| r.client_id = "another-client".into(),
             |r| r.redirect_uri = "https://app.example/callback2".into(),
             |r| r.code_challenge = Some("x".repeat(43)),
             |r| r.code_challenge = None,
-            |r| r.resource = Some("https://mail.example.org/other".into()),
+            |r| r.requested_resource = Some("https://mail.example.org/other".into()),
+            // The server moved: its grants from before are not redeemed,
+            // not even by a request that names their old resource.
+            |r| r.resource = "https://mail.example.net/mcp".into(),
+            |r| {
+                r.resource = "https://mail.example.net/mcp".into();
+                r.requested_resource = Some(RESOURCE.into());
+            },
             |r| r.now = 2_060,
             |r| r.now = 9_999,
         ];
@@ -535,7 +630,7 @@ pub(crate) mod conformance {
         // The grant's own resource is accepted.
         let (_, _, grant) = granted(&*store).await;
         let mut request = redeem(&grant, 2_059);
-        request.resource = Some(RESOURCE.into());
+        request.requested_resource = Some(RESOURCE.into());
         let done = oauth.redeem_oauth_code(request).await.unwrap();
         assert!(matches!(done, OauthRedeemed::Issued(_)));
     }
@@ -795,12 +890,28 @@ pub(crate) mod conformance {
         assert!(!alive(&*store, &tokens.access.token_hash).await);
         assert!(!alive(&*store, &tokens.refresh.token_hash).await);
 
-        // Deleting the account; the client stays for its other users.
-        let (eva, _, tokens) = issued(&*store).await;
-        let (other, grant, others) = issued(&*store).await;
+        // Deleting the account; the client, which two accounts approved,
+        // stays for the other, with its grant and tokens.
+        let shared = self::client(&*store).await;
+        let mut both = Vec::new();
+        for _ in 0..2 {
+            let account = self::account(&*store).await;
+            let session = self::session(&*store, &account).await;
+            let grant = new_grant(&account, &shared, &session, 4_000);
+            assert!(oauth.create_oauth_grant(grant.clone()).await.unwrap());
+            let tokens = redeem(&grant, 4_001);
+            let done = oauth.redeem_oauth_code(tokens.clone()).await.unwrap();
+            assert!(matches!(done, OauthRedeemed::Issued(_)));
+            both.push((account, grant, tokens));
+        }
+        let (other, grant, others) = both.remove(1);
+        let (eva, _, tokens) = both.remove(0);
         store.delete_account(eva.id).await.unwrap();
         assert!(!alive(&*store, &tokens.access.token_hash).await);
+        assert!(!alive(&*store, &tokens.refresh.token_hash).await);
+        assert!(oauth.oauth_client(&shared.id).await.unwrap().is_some());
         assert!(alive(&*store, &others.access.token_hash).await);
+        assert!(alive(&*store, &others.refresh.token_hash).await);
         assert_eq!(oauth.oauth_grants(other.id).await.unwrap()[0].id, grant.id);
     }
 

@@ -95,6 +95,7 @@ where
     web_session_idle_timeout(make().await).await;
     web_session_touch_extends_idle(make().await).await;
     web_session_delete(make().await).await;
+    web_session_of_a_login_needs_the_password_it_verified(make().await).await;
     web_session_unknown_token(make().await).await;
     web_session_purge_expired(make().await).await;
     email_record_lists_its_mailboxes(make().await).await;
@@ -519,6 +520,50 @@ async fn web_session_delete(store: Arc<dyn Store>) {
     assert!(store.web_session(&gone, 1_001, 0).await.unwrap().is_none());
     assert!(store.web_session(&kept, 1_001, 0).await.unwrap().is_some());
     store.delete_web_session(&gone).await.unwrap();
+}
+
+async fn web_session_of_a_login_needs_the_password_it_verified(store: Arc<dyn Store>) {
+    let (account, _) = fixture(&*store).await;
+    store
+        .set_credential(account.id, "password", "old")
+        .await
+        .unwrap();
+    let open = |hash: &str, account: AccountId, password: &str| {
+        let (store, hash, password) = (store.clone(), hash.to_owned(), password.to_owned());
+        async move {
+            store
+                .create_login_web_session(&hash, account, &password, 1_000, 1_000 + DAY)
+                .await
+                .unwrap()
+        }
+    };
+    let first = token_hash();
+    assert!(open(&first, account.id, "old").await);
+    assert!(store.web_session(&first, 1_001, 0).await.unwrap().is_some());
+
+    // The password changed after the login checked it: no session, and
+    // the one opened before is gone with the change.
+    let change = AccountUpdate {
+        password_hash: Some("new".into()),
+        ..AccountUpdate::default()
+    };
+    store.update_account(account.id, change).await.unwrap();
+    let stale = token_hash();
+    assert!(!open(&stale, account.id, "old").await);
+    assert!(store.web_session(&stale, 1_001, 0).await.unwrap().is_none());
+    assert!(store.web_session(&first, 1_001, 0).await.unwrap().is_none());
+    let fresh = token_hash();
+    assert!(open(&fresh, account.id, "new").await);
+    assert!(store.web_session(&fresh, 1_001, 0).await.unwrap().is_some());
+
+    // A disabled account, or none, opens nothing.
+    let disable = AccountUpdate {
+        disabled: Some(true),
+        ..AccountUpdate::default()
+    };
+    store.update_account(account.id, disable).await.unwrap();
+    assert!(!open(&token_hash(), account.id, "new").await);
+    assert!(!open(&token_hash(), AccountId::generate(), "new").await);
 }
 
 async fn web_session_unknown_token(store: Arc<dyn Store>) {

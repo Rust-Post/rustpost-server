@@ -1570,7 +1570,7 @@ fn test_server(env: &Env) -> rp_mail::oauth::AuthServer {
     let mut mcp = Mcp::new(ISSUER);
     let time = env.clock.clone();
     mcp.clock = Some(Arc::new(move || time.load(Ordering::SeqCst)));
-    oauth::auth_server(ISSUER, &mcp)
+    oauth::auth_server(ISSUER, &mcp, Config::new().session_idle)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2556,7 +2556,7 @@ async fn the_transport_authenticates_limits_and_hands_over() {
 async fn a_reply_of_the_protocol_layer_maps_to_http() {
     let mut mcp = Mcp::new(ISSUER);
     mcp.documents = Some(Arc::new(Docs::default()));
-    let state = oauth::McpState::new(&mcp, false).unwrap();
+    let state = oauth::McpState::new(&mcp, false, Config::new().session_idle).unwrap();
     let read = |response: Response| async move {
         let status = response.status();
         let headers = response.headers().clone();
@@ -2691,4 +2691,56 @@ async fn concurrent_requests_with_one_code_or_one_refresh_token_have_one_winner(
         assert!(!env.works(&first.access).await);
         pair(&env.refresh(&client, &winners[0].refresh).await);
     }
+}
+
+/// Client documents from memory that take `delay` to arrive.
+struct SlowDocs {
+    docs: Docs,
+    delay: Duration,
+}
+
+#[async_trait::async_trait]
+impl ClientDocuments for SlowDocs {
+    async fn fetch(&self, url: &str) -> Result<Vec<u8>, DocumentError> {
+        tokio::time::sleep(self.delay).await;
+        self.docs.fetch(url).await
+    }
+}
+
+/// A grant is made only for a session still within the configured idle
+/// timeout when the grant is written, not the default one: here the
+/// session is live when the approval comes in, and has sat idle past two
+/// seconds once the client document arrives.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approval_needs_the_session_live_by_the_configured_idle_timeout() {
+    let url = "https://client.example/oauth/client.json";
+    let docs = Docs::default();
+    docs.pages.lock().unwrap().insert(
+        url.to_owned(),
+        json!({
+            "client_id": url,
+            "client_name": "Slow App",
+            "redirect_uris": [REDIRECT],
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+            "token_endpoint_auth_method": "none",
+        }),
+    );
+    let slow = Arc::new(SlowDocs {
+        docs,
+        delay: Duration::from_secs(4),
+    });
+    let env = env_with(|config| {
+        config.session_idle = Duration::from_secs(2);
+        if let Some(mcp) = config.mcp.as_mut() {
+            mcp.documents = Some(slow);
+        }
+    })
+    .await;
+    let cookie = env.login("ana").await;
+    let asked = authorization(url, &verifier("slow"), "mail:read");
+    let reply = env.decide(&cookie, &asked, &["mail:read"]).await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{:?}", reply.json());
+    assert_eq!(reply.code(), "auth.required");
+    assert!(env.grants(&env.login("ana").await).await.is_empty());
 }

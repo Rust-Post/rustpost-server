@@ -1,11 +1,12 @@
 //! [`OauthStore`] on PostgreSQL (docs/mcp.md 4.7).
 //!
 //! Lock order, so that no two of these transactions can wait on each
-//! other: the account row, then the grant row, then its codes and tokens,
-//! then the client row. Redeeming and rotating read the code or token
-//! without a lock to learn its grant, lock the grant, and only then look
-//! again and write: everything that changes a grant's codes and tokens is
-//! serialised on the grant row, and a deleted grant takes them along.
+//! other: the account row, then the web session row, then the grant row,
+//! then its codes and tokens, then the client row. Redeeming and rotating
+//! read the code or token without a lock to learn its grant, lock the
+//! grant, and only then look again and write: everything that changes a
+//! grant's codes and tokens is serialised on the grant row, and a deleted
+//! grant takes them along.
 
 use crate::ops::account_from;
 use crate::{PostgresStore, map_err};
@@ -22,7 +23,7 @@ use sqlx::postgres::PgRow;
 type Conn = sqlx::PgConnection;
 
 const CLIENT_COLUMNS: &str = "id, kind, name, uri, redirect_uris, auth_method, secret_hash, \
-    created_at, fetched_at, last_used_at";
+    created_at, fetched_at, last_used_at, version";
 
 /// A grant with its client's name, from `oauth_grant g JOIN oauth_client c`.
 const GRANT_COLUMNS: &str = "g.id AS grant_id, g.account_id, g.client_id, c.name AS client_name, \
@@ -46,6 +47,7 @@ fn client_from(row: &PgRow) -> Result<OauthClient> {
         created_at: row.try_get("created_at").map_err(map_err)?,
         fetched_at: row.try_get("fetched_at").map_err(map_err)?,
         last_used_at: row.try_get("last_used_at").map_err(map_err)?,
+        version: row.try_get("version").map_err(map_err)?,
     })
 }
 
@@ -94,32 +96,66 @@ async fn create_client(conn: &mut Conn, client: OauthClient) -> Result<()> {
     Ok(())
 }
 
-/// The `WHERE` keeps a document from replacing a registered client; ids
-/// of the two kinds cannot collide (one is a URL), and this holds even if
-/// that ever changes.
-async fn save_metadata_client(conn: &mut Conn, client: OauthClient) -> Result<()> {
-    let saved = sqlx::query(
+/// The `kind` checks keep a document from replacing a registered client;
+/// ids of the two kinds cannot collide (one is a URL), and this holds even
+/// if that ever changes. `version` is the stored copy's: every save takes
+/// a new one from a sequence, so a copy that changed never matches what
+/// was seen, even if it came back to the same fetch time. The update waits
+/// for a concurrent save of the same row and then finds it changed, so of
+/// fetches that began from one copy the first to finish is saved, and the
+/// others get what it saved.
+async fn save_metadata_client(
+    conn: &mut Conn,
+    client: OauthClient,
+    seen: Option<i64>,
+) -> Result<OauthClient> {
+    if let Some(seen) = seen {
+        let sql = format!(
+            "UPDATE oauth_client SET name = $2, uri = $3, redirect_uris = $4, fetched_at = $5, \
+             version = nextval('oauth_client_version') \
+             WHERE id = $1 AND kind = $6 AND version = $7 RETURNING {CLIENT_COLUMNS}"
+        );
+        let updated = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(&client.id)
+            .bind(&client.name)
+            .bind(&client.uri)
+            .bind(redirect_json(&client)?)
+            .bind(client.fetched_at)
+            .bind(OAUTH_CLIENT_METADATA)
+            .bind(seen)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(map_err)?;
+        if let Some(row) = updated {
+            return client_from(&row);
+        }
+    }
+    // No copy was seen, or it changed or went since: a new row, unless
+    // there is one already.
+    let sql = format!(
         "INSERT INTO oauth_client (id, kind, name, uri, redirect_uris, auth_method, \
          created_at, fetched_at) VALUES ($1, $2, $3, $4, $5, 'none', $6, $7) \
-         ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, uri = EXCLUDED.uri, \
-         redirect_uris = EXCLUDED.redirect_uris, fetched_at = EXCLUDED.fetched_at \
-         WHERE oauth_client.kind = $2",
-    )
-    .bind(&client.id)
-    .bind(OAUTH_CLIENT_METADATA)
-    .bind(&client.name)
-    .bind(&client.uri)
-    .bind(redirect_json(&client)?)
-    .bind(client.created_at)
-    .bind(client.fetched_at)
-    .execute(&mut *conn)
-    .await
-    .map_err(map_err)?
-    .rows_affected();
-    if saved == 0 {
-        return Err(StoreError::Conflict("oauth client id"));
+         ON CONFLICT (id) DO NOTHING RETURNING {CLIENT_COLUMNS}"
+    );
+    let inserted = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(&client.id)
+        .bind(OAUTH_CLIENT_METADATA)
+        .bind(&client.name)
+        .bind(&client.uri)
+        .bind(redirect_json(&client)?)
+        .bind(client.created_at)
+        .bind(client.fetched_at)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(map_err)?;
+    if let Some(row) = inserted {
+        return client_from(&row);
     }
-    Ok(())
+    // Another fetch saved first: what it saved is the client.
+    match self::client(conn, &client.id).await? {
+        Some(stored) if stored.kind == OAUTH_CLIENT_METADATA => Ok(stored),
+        _ => Err(StoreError::Conflict("oauth client id")),
+    }
 }
 
 async fn client(conn: &mut Conn, id: &str) -> Result<Option<OauthClient>> {
@@ -163,13 +199,21 @@ async fn create_grant(conn: &mut Conn, grant: NewOauthGrant) -> Result<bool> {
     if disabled != Some(0) {
         return Ok(false);
     }
-    let session: Option<i32> =
-        sqlx::query_scalar("SELECT 1 FROM web_session WHERE token_hash = $1 AND account_id = $2")
-            .bind(&grant.session_hash)
-            .bind(grant.account_id.to_string())
-            .fetch_optional(&mut *conn)
-            .await
-            .map_err(map_err)?;
+    // Then the session row, shared and only if live (as `web_session`
+    // decides): a logout that has not committed makes this wait, so the
+    // grant is made before the logout ends or not at all. Logout locks
+    // only the session, so the order account, session is safe.
+    let session: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM web_session WHERE token_hash = $1 AND account_id = $2 \
+         AND expires_at > $3 AND last_seen_at > $4 FOR SHARE",
+    )
+    .bind(&grant.session_hash)
+    .bind(grant.account_id.to_string())
+    .bind(grant.session_now)
+    .bind(grant.session_idle_cutoff)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(map_err)?;
     if session.is_none() {
         return Ok(false);
     }
@@ -341,8 +385,9 @@ async fn redeem_code(conn: &mut Conn, redeem: RedeemOauthCode) -> Result<OauthRe
         && grant.client_id == redeem.client_id
         && redirect_uri == redeem.redirect_uri
         && redeem.code_challenge.as_deref() == Some(challenge.as_str())
+        && redeem.resource == grant.resource
         && redeem
-            .resource
+            .requested_resource
             .as_ref()
             .is_none_or(|r| *r == grant.resource);
     if !matches {
@@ -496,8 +541,12 @@ impl OauthStore for PostgresStore {
         write!(self, |c| create_client(c, client))
     }
 
-    async fn save_oauth_metadata_client(&self, client: OauthClient) -> Result<()> {
-        write!(self, |c| save_metadata_client(c, client))
+    async fn save_oauth_metadata_client(
+        &self,
+        client: OauthClient,
+        seen: Option<i64>,
+    ) -> Result<OauthClient> {
+        write!(self, |c| save_metadata_client(c, client, seen))
     }
 
     async fn oauth_client(&self, id: &str) -> Result<Option<OauthClient>> {
@@ -553,5 +602,75 @@ impl OauthStore for PostgresStore {
             removed += step?;
         }
         Ok(removed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing;
+    use rp_store::Store;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    /// A consent and a logout of its session that overlap: the grant waits
+    /// for the logout, then finds no session, rather than reading past an
+    /// uncommitted delete and outliving the session.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_grant_waits_for_a_logout_of_its_session() {
+        let store = Arc::new(testing::store().await);
+        let org = store.create_org("o").await.unwrap();
+        store.add_domain(org, "example.org").await.unwrap();
+        let ana = store
+            .create_account(org, "ana@example.org", "Ana")
+            .await
+            .unwrap();
+        store
+            .create_web_session("session", ana.id, 1_000, i64::MAX)
+            .await
+            .unwrap();
+        let client = OauthClient {
+            id: "client".into(),
+            kind: rp_store::OAUTH_CLIENT_REGISTERED.into(),
+            name: "App".into(),
+            uri: None,
+            redirect_uris: vec!["https://app.example/cb".into()],
+            auth_method: "none".into(),
+            secret_hash: None,
+            created_at: 1_000,
+            fetched_at: None,
+            last_used_at: None,
+            version: 0,
+        };
+        store.oauth().create_oauth_client(client).await.unwrap();
+
+        let mut logout = store.pool.begin().await.unwrap();
+        crate::ops::delete_web_session(&mut logout, "session".into())
+            .await
+            .unwrap();
+        let grant = NewOauthGrant {
+            id: "grant".into(),
+            account_id: ana.id,
+            client_id: "client".into(),
+            scope: "mail:read".into(),
+            resource: "https://mail.example.org/mcp".into(),
+            now: 2_000,
+            session_hash: "session".into(),
+            session_now: 2_000,
+            session_idle_cutoff: 0,
+            code_hash: "code".into(),
+            redirect_uri: "https://app.example/cb".into(),
+            code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM".into(),
+            code_expires_at: 2_060,
+        };
+        let mut consent = tokio::spawn({
+            let store = store.clone();
+            async move { store.oauth().create_oauth_grant(grant).await.unwrap() }
+        });
+        let waited = tokio::time::timeout(Duration::from_millis(500), &mut consent).await;
+        assert!(waited.is_err(), "the grant read past the logout");
+        logout.commit().await.unwrap();
+        assert!(!consent.await.unwrap(), "a grant outlived its session");
+        assert!(store.oauth().oauth_grants(ana.id).await.unwrap().is_empty());
     }
 }

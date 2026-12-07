@@ -171,6 +171,23 @@ impl HeldAccount {
             .unwrap();
         let _ = self.conn.close().await;
     }
+
+    /// Replaces the account's password hash, as an administrator's reset
+    /// does (ending its sessions), and lets the waiting change go on.
+    pub async fn change_password(mut self, password_hash: String) {
+        let update = rp_store::AccountUpdate {
+            password_hash: Some(password_hash),
+            ..Default::default()
+        };
+        crate::ops::update_account(&mut self.conn, self.account, update)
+            .await
+            .unwrap();
+        sqlx::raw_sql("COMMIT")
+            .execute(&mut self.conn)
+            .await
+            .unwrap();
+        let _ = self.conn.close().await;
+    }
 }
 
 /// Drops the schemas of test processes that died.

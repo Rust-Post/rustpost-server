@@ -181,6 +181,13 @@ fetches it when an authorization request names it:
 - The result is stored as a client row and reused for one hour. A refresh
   that changes `redirect_uris` takes effect at once. Grants keep pointing at
   the same client id.
+- A fetch is saved only over the stored copy it began with (compared by
+  the row's `version`, in the saving transaction; every save takes a new
+  one from a sequence, so a save in between is seen even when it wrote the
+  same `fetched_at`, as a node whose clock is behind can). If another
+  fetch saved since, the request uses that copy and this document is
+  dropped, so a slow fetch that ends last cannot put back a redirect URI a
+  later fetch saw withdrawn.
 - A fetch that fails is never stored as a client, and a copy older than an
   hour is not used when the host fails to answer: it may have withdrawn the
   client. The failure itself is remembered per URL for 60 seconds, in the
@@ -273,9 +280,18 @@ validation, then in one transaction:
   SHA-256, valid 60 seconds, bound to the grant, the `redirect_uri` given and
   the `code_challenge`.
 
-The grant is made only while the web session that approved still exists and
-its account is enabled, checked in that same transaction: a session ended by
-a password change or by disabling the account cannot leave a grant behind.
+The grant is made only while the web session that approved is live (not
+past its absolute expiry or its idle timeout, either of which may pass
+while a client document is fetched) and its account is enabled, checked in
+that same transaction: a session ended by a password change or by
+disabling the account cannot leave a grant behind. The transaction holds
+the session row shared, so a logout that overlaps it waits for the grant
+to commit, or commits first and leaves no session to grant with. A
+password login opens its session only while the password it verified is
+still the account's, checked under the account lock a password change
+holds in the transaction that inserts the session: a login that checked
+the old password just before a reset gets 401 `auth.invalid_credentials`
+instead of a session the reset never ended.
 
 It answers with the redirect `redirect_uri?code=...&state=...&iss=...`. A
 denial redirects with `error=access_denied` and creates nothing.
@@ -311,7 +327,10 @@ network (429 with `Retry-After`) and bodies up to 16 KiB.
   cannot both succeed.
 - It must not be expired, must belong to this client, `redirect_uri` must
   equal the one of the authorization request, `BASE64URL(SHA256(code_verifier))`
-  must equal the challenge, and `resource`, if sent, must equal the grant's.
+  must equal the challenge, the grant must be for this server's MCP
+  resource (one made before the public URL changed is not redeemed, even
+  by a request that names its old resource), and `resource`, if sent, must
+  equal the grant's.
 - A code presented a second time (its hash is remembered until it expires)
   revokes the grant it created, with every token.
 - A code that fails any of these checks is used up all the same, and its
@@ -366,8 +385,8 @@ session lookup does.
 
 ### 4.7 Storage
 
-Migration `0016_oauth.sql`. Times are Unix seconds, like the rest of the
-schema.
+Migrations `0016_oauth.sql` and `0018_oauth_client_version.sql`. Times are
+Unix seconds, like the rest of the schema.
 
 ```sql
 CREATE TABLE oauth_client (
@@ -380,7 +399,9 @@ CREATE TABLE oauth_client (
     secret_hash TEXT,
     created_at BIGINT NOT NULL,
     fetched_at BIGINT,              -- metadata documents: last successful fetch
-    last_used_at BIGINT
+    last_used_at BIGINT,
+    -- every save takes a new one (section 4.2)
+    version BIGINT NOT NULL DEFAULT nextval('oauth_client_version')
 );
 
 CREATE TABLE oauth_grant (

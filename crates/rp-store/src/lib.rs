@@ -670,6 +670,22 @@ pub trait Store: Send + Sync + 'static {
         now: i64,
         expires_at: i64,
     ) -> Result<()>;
+    /// [`Store::create_web_session`] for a login that verified the
+    /// password whose stored hash is `password_hash`. Creates the session
+    /// and returns `true` only if that is still the account's password and
+    /// the account is enabled, checked in the same transaction as the
+    /// insert under the account lock that a password change
+    /// ([`Store::update_account`]) takes: a login that checked a password
+    /// a concurrent change replaced opens nothing, and a session inserted
+    /// first is one the change deletes.
+    async fn create_login_web_session(
+        &self,
+        token_hash: &str,
+        account: AccountId,
+        password_hash: &str,
+        now: i64,
+        expires_at: i64,
+    ) -> Result<bool>;
     /// Returns the session's account if `now` is before its absolute expiry,
     /// it was last used after `idle_cutoff` and the account is not
     /// disabled, and records the use. The

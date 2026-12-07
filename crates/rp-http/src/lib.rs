@@ -257,7 +257,7 @@ impl App {
         let mcp = config
             .mcp
             .as_ref()
-            .map(|mcp| oauth::McpState::new(mcp, config.allow_insecure_http))
+            .map(|mcp| oauth::McpState::new(mcp, config.allow_insecure_http, config.session_idle))
             .transpose()?;
         Ok(Self {
             mail,
@@ -588,7 +588,7 @@ pub async fn expire_oauth(mail: Mail, config: Config, every: Duration) -> anyhow
     };
     let issuer = parse_public_url(&mcp.public_url, config.allow_insecure_http)
         .map_err(|why| anyhow::anyhow!("[mcp] public_url {:?}: {why}", mcp.public_url))?;
-    let server = oauth::auth_server(&issuer, mcp);
+    let server = oauth::auth_server(&issuer, mcp, config.session_idle);
     let mut tick = tokio::time::interval(every);
     loop {
         tick.tick().await;

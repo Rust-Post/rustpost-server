@@ -76,8 +76,15 @@ pub struct AuthServer {
     pub scopes: Vec<String>,
     /// What a request without `scope` asks for.
     pub default_scope: String,
+    /// How long a web session may sit unused, in seconds: an approval is
+    /// made only by a session still live by this measure.
+    pub session_idle: i64,
     clock: Option<Arc<dyn Fn() -> i64 + Send + Sync>>,
 }
+
+/// The web session idle timeout an [`AuthServer`] assumes until it is told
+/// the configured one: `rp-http`'s default.
+pub const DEFAULT_SESSION_IDLE: i64 = 12 * 3_600;
 
 impl AuthServer {
     /// For the origin `issuer`, protecting `<issuer>/mcp`.
@@ -87,8 +94,15 @@ impl AuthServer {
             resource: format!("{issuer}/mcp"),
             scopes: scopes.iter().map(|scope| (*scope).to_owned()).collect(),
             default_scope: default_scope.to_owned(),
+            session_idle: DEFAULT_SESSION_IDLE,
             clock: None,
         }
+    }
+
+    /// The web sessions' idle timeout, as configured.
+    pub fn with_session_idle(mut self, idle: std::time::Duration) -> Self {
+        self.session_idle = crate::secs(idle);
+        self
     }
 
     /// Tests only: the time, in Unix seconds, instead of the system's.
@@ -514,14 +528,18 @@ fn encode_component(value: &str, out: &mut String) {
     }
 }
 
-/// `uri` with the pairs added to its query.
+/// `uri` with the pairs added to its query. A `&` ends a query only if
+/// there is one: in `https://app.example/cb&` it is part of the path, so
+/// the query still needs its `?`.
 fn with_query(uri: &str, pairs: &[(&str, &str)]) -> String {
     let mut out = uri.to_owned();
     for (name, value) in pairs {
-        let separator = match out.chars().last() {
-            Some('?' | '&') => "",
-            _ if out.contains('?') => "&",
-            _ => "?",
+        let separator = if !out.contains('?') {
+            "?"
+        } else if out.ends_with(['?', '&']) {
+            ""
+        } else {
+            "&"
         };
         out.push_str(separator);
         out.push_str(name);
@@ -737,6 +755,7 @@ fn document_client(
         created_at: now,
         fetched_at: Some(now),
         last_used_at: None,
+        version: 0,
     })
 }
 
@@ -859,6 +878,7 @@ impl Mail {
             created_at: server.now(),
             fetched_at: None,
             last_used_at: None,
+            version: 0,
         };
         self.store
             .oauth()
@@ -929,19 +949,19 @@ impl Mail {
                 return Err(AuthorizeError::ClientUnreachable);
             }
         };
-        let mut client = document_client(server, id, &body, now).map_err(|error| {
+        let client = document_client(server, id, &body, now).map_err(|error| {
             tracing::info!(client_id = %id, error, "oauth: client document refused");
             AuthorizeError::InvalidClient
         })?;
-        self.store
+        // Saved only over the copy this fetch began with; if another fetch
+        // saved since, its copy is used instead. So a slow fetch never puts
+        // back a redirect URI that a later one saw withdrawn.
+        let seen = stored.map(|stored| stored.version);
+        Ok(self
+            .store
             .oauth()
-            .save_oauth_metadata_client(client.clone())
-            .await?;
-        if let Some(stored) = stored {
-            client.created_at = stored.created_at;
-            client.last_used_at = stored.last_used_at;
-        }
-        Ok(client)
+            .save_oauth_metadata_client(client, seen)
+            .await?)
     }
 
     /// Validates an authorization request (docs/mcp.md 4.3). An error means
@@ -1011,6 +1031,10 @@ impl Mail {
             .collect();
         let now = server.now();
         let code = random(32)?;
+        // The session may have expired while the client document was
+        // fetched: it must still be live when the grant is made. Its
+        // times are the system's, as in `Mail::web_session`.
+        let session_now = crate::unix_now();
         let grant = NewOauthGrant {
             id: random(16)?,
             account_id: account.id,
@@ -1019,6 +1043,8 @@ impl Mail {
             resource: consent.resource.clone(),
             now,
             session_hash: token_hash(session_token),
+            session_now,
+            session_idle_cutoff: session_now.saturating_sub(server.session_idle),
             code_hash: token_hash(&code),
             redirect_uri: consent.redirect_uri.clone(),
             code_challenge: consent.code_challenge.clone(),
@@ -1079,8 +1105,9 @@ impl Mail {
             redirect_uri: redirect_uri.to_owned(),
             code_challenge: pkce_challenge(verifier),
             // A grant made for another resource (the public URL changed)
-            // is not redeemed either.
-            resource: Some(resource.unwrap_or(&server.resource).to_owned()),
+            // is not redeemed either, even by a request that names it.
+            resource: server.resource.clone(),
+            requested_resource: resource.map(str::to_owned),
             now,
             access: minted.access_row.clone(),
             refresh: minted.refresh_row.clone(),
