@@ -865,6 +865,40 @@ mod tests {
         assert!(error.to_string().contains("999999"), "{error}");
     }
 
+    /// A node from before send marks deletes an account without knowing
+    /// the mark table: it removes the rows it knows of and then the
+    /// account. A mark left by a send must go with the account rather than
+    /// refuse that (migration 0020).
+    #[tokio::test]
+    async fn an_account_is_deleted_without_deleting_its_send_marks_first() {
+        let store = testing::store().await;
+        // An account with nothing but a mark: what the old node's last
+        // statement finds.
+        sqlx::raw_sql(
+            "INSERT INTO org (id, name, created_at) VALUES ('o', 'o', 0); \
+             INSERT INTO account \
+             (id, org_id, login, display_name, search_shard, change_seq, quota_used) \
+             VALUES ('old', 'o', 'ana@example.org', 'Ana', 0, 0, 0), \
+                    ('stays', 'o', 'bea@example.org', 'Bea', 0, 0, 0); \
+             INSERT INTO email_sending (account_id, email_id, started_at) \
+             VALUES ('old', 1, 1), ('old', 2, 1), ('stays', 1, 1)",
+        )
+        .execute(&store.pool)
+        .await
+        .unwrap();
+        let deleted = sqlx::query("DELETE FROM account WHERE id = 'old'")
+            .execute(&store.pool)
+            .await
+            .expect("a send mark kept its account from being deleted");
+        assert_eq!(deleted.rows_affected(), 1);
+        // Its marks went with it, and no other account's did.
+        let left: Vec<String> = sqlx::query_scalar("SELECT account_id FROM email_sending")
+            .fetch_all(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(left, ["stays"]);
+    }
+
     /// An account with a password, for the login checks below.
     async fn login_account(store: &PostgresStore) -> AccountId {
         let org = store.create_org("o").await.unwrap();

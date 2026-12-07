@@ -904,6 +904,9 @@ pub async fn delete_account(conn: &mut Conn, account: AccountId) -> Result<()> {
 
     // Every table with a foreign key to `account` must be here,
     // and tables keyed by account without one (queue_message).
+    // A table added since must also let a node from before it delete the
+    // account (ON DELETE CASCADE, as email_sending and oauth_grant have):
+    // that node's list does not name it.
     for table in [
         "queue_message",
         "upload",

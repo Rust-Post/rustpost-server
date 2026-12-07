@@ -802,6 +802,12 @@ user from changing or destroying the email in any other way. The upload
 cleanup job deletes marks older than a day, long after any call that the
 mark could stop has ended.
 
+Marks are written whether MCP is on or off, so a node from before them may
+meet one during an upgrade. Its account deletion does not know the table:
+the mark's foreign key to the account cascades (migration
+`0020_email_sending_cascade.sql`), so a mark goes with its account and never
+keeps it from being deleted.
+
 A send is refused only when `EmailSubmission/set` answers with a SetError
 for it, which it gives before it hands anything to the outbound queue. When
 the method fails as a whole instead, the queue may already hold the message
