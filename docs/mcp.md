@@ -168,7 +168,13 @@ fetches it when an authorization request names it:
   No redirects. Body limit 64 KiB. Its own User-Agent, `RustPost-OAuth/1`.
   The answer must be a 200 of type `application/json`. Like every fetch of
   that fetcher it goes to port 443 only, and never to this server's own
-  addresses.
+  addresses: those of `hostname`, and those of the `public_url` host that
+  are assigned to this machine. Other addresses of the `public_url` host
+  belong to a CDN or shared proxy in front, which answers for unrelated
+  sites at the same addresses; they are not refused, so that a client
+  document behind the same CDN can be fetched. A fetch through them reaches
+  only the public face anyone reaches, and the issuer's own host is refused
+  by name above.
 - Only for a signed-in user (the fetch happens in
   `/api/oauth/authorize/check` and `decide`), and rate-limited per account:
   10 fetches a minute, then 429 (section 6.2). The public endpoints never

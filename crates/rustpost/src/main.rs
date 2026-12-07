@@ -196,17 +196,30 @@ async fn open_crypto(
 }
 
 /// The addresses of this server that client documents are never fetched
-/// from: the hostname's, and those of the `[mcp] public_url` host, which
-/// can be another name that resolves elsewhere (a proxy in front, say). A
-/// name that does not resolve adds nothing and does not stop the start, as
-/// for key lookups.
+/// from: the hostname's, and those of the `[mcp] public_url` host that are
+/// assigned to this machine (another name for it on another address).
+/// Other addresses of the public_url host are a CDN or shared proxy in
+/// front, which answers for unrelated sites at the same addresses:
+/// refusing them would refuse those sites' client documents, and a fetch
+/// through them reaches only the public face anyone reaches. A name that
+/// does not resolve adds nothing and does not stop the start, as for key
+/// lookups.
 async fn mcp_own_addresses(hostname: &str, public_url: &str) -> Vec<std::net::IpAddr> {
-    let public_host = rp_http::public_url_host(public_url);
+    let mut addresses = resolve_all(hostname).await;
+    if let Some(public_host) = rp_http::public_url_host(public_url) {
+        for address in resolve_all(&public_host).await {
+            if is_local_address(address) && !addresses.contains(&address) {
+                addresses.push(address);
+            }
+        }
+    }
+    addresses
+}
+
+/// The addresses `host` resolves to, each once; none if it does not.
+async fn resolve_all(host: &str) -> Vec<std::net::IpAddr> {
     let mut addresses = Vec::new();
-    for host in std::iter::once(hostname).chain(public_host.as_deref()) {
-        let Ok(found) = tokio::net::lookup_host((host, 0)).await else {
-            continue;
-        };
+    if let Ok(found) = tokio::net::lookup_host((host, 0)).await {
         for address in found.map(|found| found.ip()) {
             if !addresses.contains(&address) {
                 addresses.push(address);
@@ -214,6 +227,12 @@ async fn mcp_own_addresses(hostname: &str, public_url: &str) -> Vec<std::net::Ip
         }
     }
     addresses
+}
+
+/// Whether `address` is assigned to an interface of this machine: only
+/// then can a socket be bound to it. Binding a UDP socket sends nothing.
+fn is_local_address(address: std::net::IpAddr) -> bool {
+    std::net::UdpSocket::bind((address, 0)).is_ok()
 }
 
 /// The DNS names of the configured TLS certificate (the WKD DNS check).
@@ -1212,17 +1231,30 @@ mod tests {
     #[tokio::test]
     async fn the_public_url_host_is_one_of_the_servers_own_addresses() {
         let ip = |text: &str| text.parse::<IpAddr>().unwrap();
-        let own = mcp_own_addresses("192.0.2.1", "https://[2001:db8::1]:8443").await;
-        assert_eq!(own, vec![ip("192.0.2.1"), ip("2001:db8::1")]);
-        let own = mcp_own_addresses("192.0.2.1", "https://198.51.100.7").await;
-        assert_eq!(own, vec![ip("192.0.2.1"), ip("198.51.100.7")]);
-        // The same address twice is listed once.
-        let own = mcp_own_addresses("192.0.2.1", "https://192.0.2.1:8443").await;
-        assert_eq!(own, vec![ip("192.0.2.1")]);
+        // Loopback is on every machine: a public_url there is this server.
+        let own = mcp_own_addresses("192.0.2.1", "https://127.0.0.1:8443").await;
+        assert_eq!(own, vec![ip("192.0.2.1"), ip("127.0.0.1")]);
+        // The hostname's addresses count whether or not they are local.
+        let own = mcp_own_addresses("127.0.0.1", "https://127.0.0.1").await;
+        assert_eq!(own, vec![ip("127.0.0.1")]);
         // A name that does not resolve leaves the other's addresses.
-        let own = mcp_own_addresses("no-such-host.invalid", "https://192.0.2.1").await;
-        assert_eq!(own, vec![ip("192.0.2.1")]);
+        let own = mcp_own_addresses("no-such-host.invalid", "https://127.0.0.1").await;
+        assert_eq!(own, vec![ip("127.0.0.1")]);
         let own = mcp_own_addresses("192.0.2.1", "https://no-such-host.invalid").await;
         assert_eq!(own, vec![ip("192.0.2.1")]);
+    }
+
+    /// A public_url host on addresses this machine does not have is a CDN
+    /// or proxy in front, shared with other sites: refusing its addresses
+    /// would refuse those sites' client documents.
+    #[tokio::test]
+    async fn a_cdn_in_front_is_not_one_of_the_servers_own_addresses() {
+        let ip = |text: &str| text.parse::<IpAddr>().unwrap();
+        for public_url in ["https://198.51.100.7", "https://[2001:db8::1]:8443"] {
+            let own = mcp_own_addresses("192.0.2.1", public_url).await;
+            assert_eq!(own, vec![ip("192.0.2.1")], "{public_url}");
+        }
+        assert!(is_local_address(ip("127.0.0.1")));
+        assert!(!is_local_address(ip("198.51.100.7")));
     }
 }
