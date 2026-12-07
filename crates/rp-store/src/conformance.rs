@@ -4,7 +4,7 @@
 use crate::{
     Account, AccountUpdate, CountsWanted, EmailChange, FlagChange, FlagOp, FlagUpdate, Grant,
     KeywordSet, ListQuery, Mailbox, MailboxChange, MailboxCounts, NewAccount, NewEmail, NewMailbox,
-    Refusal, Store, StoreError,
+    Refusal, Store, StoreError, UnsentDestroy, UnsentEmail,
 };
 use rp_core::{AccountId, BlobHash, MailboxId, Uid, flags};
 use std::sync::Arc;
@@ -116,6 +116,8 @@ where
     email_deltas_apply_to_the_email_as_it_is(make().await).await;
     concurrent_email_deltas_all_survive(make().await).await;
     destroyed_emails_release_their_blobs(make().await).await;
+    unsent_emails_are_destroyed_only_as_they_were_stored(make().await).await;
+    unsent_destroy_and_concurrent_changes_never_both_win(make().await).await;
     mailbox_tree_renames_and_moves(make().await).await;
     mailbox_rules_are_enforced(make().await).await;
     destroying_a_mailbox_removes_only_its_own_emails(make().await).await;
@@ -1868,6 +1870,230 @@ async fn concurrent_email_deltas_all_survive(store: Arc<dyn Store>) {
             (total, total * unseen),
             "{name}, {replay}"
         );
+    }
+}
+
+/// A draft as a send that was then refused stored it: in Drafts, with
+/// `$draft` and `$seen`.
+fn unsent_draft(account: &Account, drafts: MailboxId, tag: &str) -> (NewEmail, UnsentEmail) {
+    let keywords = KeywordSet {
+        sys_flags: flags::DRAFT | flags::SEEN,
+        keywords: Vec::new(),
+    };
+    let new = NewEmail {
+        keywords: keywords.clone(),
+        ..email(account, drafts, tag)
+    };
+    let expected = UnsentEmail {
+        mailboxes: vec![drafts],
+        keywords,
+    };
+    (new, expected)
+}
+
+/// `destroy_unsent_email` destroys a draft only as its creator stored it.
+/// Whatever another session did to it since (moved it, filed it in a
+/// second mailbox, flagged it, gave it a keyword, marked it `\Deleted`,
+/// sent it) keeps it.
+async fn unsent_emails_are_destroyed_only_as_they_were_stored(store: Arc<dyn Store>) {
+    let (account, inbox) = fixture(&*store).await;
+    let drafts = mailbox(&*store, &account, "Drafts").await.id;
+    let sent = mailbox(&*store, &account, "Sent").await.id;
+
+    // As stored: destroyed, with the counters.
+    let (new, expected) = unsent_draft(&account, drafts, "u0");
+    let d = store.deliver(new).await.unwrap();
+    let outcome = store
+        .destroy_unsent_email(account.id, d.email_id, expected.clone())
+        .await
+        .unwrap();
+    assert_eq!(outcome, UnsentDestroy::Destroyed);
+    assert!(store.email(account.id, d.email_id).await.unwrap().is_none());
+    assert_eq!(mailbox(&*store, &account, "Drafts").await.total, 0);
+    // Gone, and never there: missing.
+    for id in [d.email_id, d.email_id + 1_000_000] {
+        let outcome = store
+            .destroy_unsent_email(account.id, id, expected.clone())
+            .await
+            .unwrap();
+        assert_eq!(outcome, UnsentDestroy::Missing);
+    }
+
+    let change = |f: fn(&mut EmailChange)| {
+        let mut change = EmailChange::default();
+        f(&mut change);
+        change
+    };
+    let cases: Vec<(&str, EmailChange)> = vec![
+        (
+            "sent",
+            change(|c| {
+                c.remove_keywords.sys_flags = flags::DRAFT;
+            }),
+        ),
+        (
+            "flagged",
+            change(|c| c.add_keywords.sys_flags = flags::FLAGGED),
+        ),
+        (
+            "unread",
+            change(|c| c.remove_keywords.sys_flags = flags::SEEN),
+        ),
+        (
+            "keyword",
+            change(|c| c.add_keywords.keywords = vec!["work".into()]),
+        ),
+    ];
+    for (tag, mut change) in cases.into_iter().chain([
+        ("moved", EmailChange::default()),
+        ("filed", EmailChange::default()),
+    ]) {
+        let (new, expected) = unsent_draft(&account, drafts, tag);
+        let d = store.deliver(new).await.unwrap();
+        match tag {
+            "sent" => change.mailboxes = Some(vec![sent]),
+            "moved" => change.mailboxes = Some(vec![inbox.id]),
+            "filed" => change.add_mailboxes = vec![sent],
+            _ => {}
+        }
+        store
+            .update_email(account.id, d.email_id, change)
+            .await
+            .unwrap();
+        let before = store.email(account.id, d.email_id).await.unwrap().unwrap();
+        let outcome = store
+            .destroy_unsent_email(account.id, d.email_id, expected)
+            .await
+            .unwrap();
+        assert_eq!(outcome, UnsentDestroy::Kept, "{tag}");
+        let after = store.email(account.id, d.email_id).await.unwrap().unwrap();
+        assert_eq!(after.mailboxes, before.mailboxes, "{tag}");
+        assert_eq!(after.sys_flags, before.sys_flags, "{tag}");
+    }
+
+    // Marked \Deleted in Drafts, though nothing else changed.
+    let (new, expected) = unsent_draft(&account, drafts, "deleted");
+    let d = store.deliver(new).await.unwrap();
+    store
+        .update_flags(account.id, drafts, vec![d.uid], {
+            let mut update = keywords(FlagOp::Add, &[]);
+            update.deleted = true;
+            update
+        })
+        .await
+        .unwrap();
+    let outcome = store
+        .destroy_unsent_email(account.id, d.email_id, expected)
+        .await
+        .unwrap();
+    assert_eq!(outcome, UnsentDestroy::Kept);
+
+    // Unchanged, but submitted by someone: a message that left.
+    let (new, expected) = unsent_draft(&account, drafts, "submitted");
+    let d = store.deliver(new).await.unwrap();
+    store
+        .create_submission(crate::NewSubmission {
+            account_id: account.id,
+            email_id: d.email_id,
+            identity: account.login.clone(),
+            envelope: "{}".into(),
+            send_at: 10,
+            delivery: "{}".into(),
+            outbound_id: "q-1".into(),
+        })
+        .await
+        .unwrap();
+    let outcome = store
+        .destroy_unsent_email(account.id, d.email_id, expected.clone())
+        .await
+        .unwrap();
+    assert_eq!(outcome, UnsentDestroy::Kept);
+    assert!(store.email(account.id, d.email_id).await.unwrap().is_some());
+
+    // Another account's email of the same id is not this one.
+    let (other, _) = fixture(&*store).await;
+    let outcome = store
+        .destroy_unsent_email(other.id, d.email_id, expected)
+        .await
+        .unwrap();
+    assert_eq!(outcome, UnsentDestroy::Missing);
+    assert!(store.email(account.id, d.email_id).await.unwrap().is_some());
+}
+
+/// A conditional destroy races a change from another session, in a random
+/// order, many times. Under the account's lock one of them comes first:
+/// either the draft was destroyed and the change found nothing, or the
+/// change was made and the draft kept. Never both, which would mean the
+/// destroy removed what the change had just made.
+async fn unsent_destroy_and_concurrent_changes_never_both_win(store: Arc<dyn Store>) {
+    let (account, inbox) = fixture(&*store).await;
+    let drafts = mailbox(&*store, &account, "Drafts").await.id;
+    let sent = mailbox(&*store, &account, "Sent").await.id;
+    let seed = random_seed();
+    let replay = format!("seed {seed}, replay with {SEED_VAR}={seed}");
+    let mut state = seed;
+    let mut random = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for round in 0..40 {
+        let (new, expected) = unsent_draft(&account, drafts, &format!("r{round}"));
+        let d = store.deliver(new).await.unwrap();
+        let change = match random() % 3 {
+            0 => EmailChange {
+                mailboxes: Some(vec![sent]),
+                remove_keywords: KeywordSet {
+                    sys_flags: flags::DRAFT,
+                    keywords: Vec::new(),
+                },
+                ..EmailChange::default()
+            },
+            1 => EmailChange {
+                add_mailboxes: vec![inbox.id],
+                ..EmailChange::default()
+            },
+            _ => EmailChange {
+                add_keywords: KeywordSet {
+                    sys_flags: flags::FLAGGED,
+                    keywords: Vec::new(),
+                },
+                ..EmailChange::default()
+            },
+        };
+        let destroy_first = random() % 2 == 0;
+        let (a, b) = (store.clone(), store.clone());
+        let destroy = async move {
+            a.destroy_unsent_email(account.id, d.email_id, expected)
+                .await
+                .unwrap()
+        };
+        let update = async move { b.update_email(account.id, d.email_id, change).await };
+        let (destroyed, updated) = if destroy_first {
+            let destroy = tokio::spawn(destroy);
+            let update = tokio::spawn(update);
+            (destroy.await.unwrap(), update.await.unwrap())
+        } else {
+            let update = tokio::spawn(update);
+            let destroy = tokio::spawn(destroy);
+            (destroy.await.unwrap(), update.await.unwrap())
+        };
+        let exists = store.email(account.id, d.email_id).await.unwrap().is_some();
+        match destroyed {
+            UnsentDestroy::Destroyed => {
+                assert!(
+                    matches!(updated, Err(StoreError::NotFound(_))),
+                    "round {round}: {updated:?}, {replay}"
+                );
+                assert!(!exists, "round {round}, {replay}");
+            }
+            UnsentDestroy::Kept => {
+                assert!(matches!(updated, Ok(true)), "round {round}, {replay}");
+                assert!(exists, "round {round}, {replay}");
+            }
+            UnsentDestroy::Missing => panic!("round {round}: missing, {replay}"),
+        }
     }
 }
 

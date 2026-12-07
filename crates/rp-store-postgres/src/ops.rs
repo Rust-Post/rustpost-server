@@ -2752,6 +2752,50 @@ pub async fn destroy_emails(
     Ok(destroyed)
 }
 
+pub async fn destroy_unsent_email(
+    conn: &mut Conn,
+    account: AccountId,
+    id: EmailId,
+    expected: rp_store::UnsentEmail,
+) -> Result<rp_store::UnsentDestroy> {
+    use rp_store::UnsentDestroy;
+    // Held until the transaction ends, so nothing changes or submits the
+    // email between the checks and the destroy. A submission is recorded
+    // under the same lock (`reserve`).
+    lock_account(conn, account).await?;
+    let Some(current) = self::email(conn, account, id).await? else {
+        return Ok(UnsentDestroy::Missing);
+    };
+    let mut held: Vec<MailboxId> = current.mailboxes.iter().map(|m| m.mailbox_id).collect();
+    held.sort_unstable();
+    let mut wanted = expected.mailboxes;
+    wanted.sort_unstable();
+    wanted.dedup();
+    let unchanged = held == wanted
+        && current.mailboxes.iter().all(|m| !m.deleted)
+        && current.sys_flags == expected.keywords.sys_flags
+        && sorted_keywords(current.keywords) == sorted_keywords(expected.keywords.keywords);
+    if !unchanged {
+        return Ok(UnsentDestroy::Kept);
+    }
+    // The rare path of a refused send only, so no index for it: the
+    // account's submissions are read.
+    let submitted: Option<i64> = sqlx::query_scalar(
+        "SELECT 1::BIGINT FROM email_submission \
+         WHERE account_id = $1 AND email_id = $2 LIMIT 1",
+    )
+    .bind(account.to_string())
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(map_err)?;
+    if submitted.is_some() {
+        return Ok(UnsentDestroy::Kept);
+    }
+    destroy_emails(conn, account, vec![id]).await?;
+    Ok(UnsentDestroy::Destroyed)
+}
+
 fn check_mailbox_name(name: &str) -> Result<()> {
     if name.is_empty() || name.contains(DELIMITER) || name.chars().any(char::is_control) {
         return Err(refused(Refusal::InvalidName));

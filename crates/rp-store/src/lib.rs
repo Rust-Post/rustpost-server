@@ -307,6 +307,27 @@ pub struct EmailChange {
     pub remove_mailboxes: Vec<MailboxId>,
 }
 
+/// What an email must still be for [`Store::destroy_unsent_email`] to
+/// destroy it: exactly what its creator stored, and never submitted.
+#[derive(Clone, Debug, Default)]
+pub struct UnsentEmail {
+    /// Every mailbox that holds it, none of them with `\Deleted` set.
+    pub mailboxes: Vec<MailboxId>,
+    /// Its system flags and user keywords, all of them.
+    pub keywords: KeywordSet,
+}
+
+/// What [`Store::destroy_unsent_email`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnsentDestroy {
+    Destroyed,
+    /// There was no such email.
+    Missing,
+    /// The email differs from what was expected, or was submitted, and
+    /// was kept.
+    Kept,
+}
+
 #[derive(Clone, Debug)]
 pub struct NewMailbox {
     pub parent_id: Option<MailboxId>,
@@ -847,6 +868,17 @@ pub trait Store: Send + Sync + 'static {
         account: AccountId,
         emails: Vec<EmailId>,
     ) -> Result<Vec<EmailId>>;
+    /// Destroys one email as [`Store::destroy_emails`] does, but only
+    /// while it is still as `expected` says and no submission is recorded
+    /// for it, checked under the account's lock: a step undoing what its
+    /// own caller stored, which must not destroy what another session
+    /// made of it in the meantime (moved it, flagged it, or sent it).
+    async fn destroy_unsent_email(
+        &self,
+        account: AccountId,
+        email: EmailId,
+        expected: UnsentEmail,
+    ) -> Result<UnsentDestroy>;
     /// JMAP's create. Subscriptions follow JMAP here: `subscribed` is the
     /// mailbox's, as asked, and a subscription left at its name (see
     /// [`Store::lost_subscriptions`]) is dropped.

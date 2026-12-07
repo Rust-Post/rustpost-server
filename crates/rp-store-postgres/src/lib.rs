@@ -472,6 +472,17 @@ impl Store for PostgresStore {
         write!(self, |c| ops::destroy_emails(c, account, emails))
     }
 
+    async fn destroy_unsent_email(
+        &self,
+        account: AccountId,
+        email: EmailId,
+        expected: rp_store::UnsentEmail,
+    ) -> Result<rp_store::UnsentDestroy> {
+        write!(self, |c| ops::destroy_unsent_email(
+            c, account, email, expected
+        ))
+    }
+
     async fn create_mailbox(
         &self,
         account: AccountId,
