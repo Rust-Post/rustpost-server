@@ -49,6 +49,8 @@ impl ClientDocuments for Docs {
 struct Env {
     dir: tempfile::TempDir,
     mail: Mail,
+    /// The store under `mail`, for a test that changes a row directly.
+    store: Arc<rp_store_postgres::PostgresStore>,
     router: Router,
     clock: Arc<AtomicI64>,
     docs: Arc<Docs>,
@@ -135,7 +137,8 @@ fn acceptor(dir: &std::path::Path, name: &str) -> (TlsAcceptor, Vec<u8>) {
 async fn env_with(configure: impl FnOnce(&mut Config)) -> Env {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(rp_store_postgres::testing::store().await);
-    let mail = Mail::new(store, Arc::new(FsBlobStore::new(dir.path().join("blobs"))));
+    let blobs = Arc::new(FsBlobStore::new(dir.path().join("blobs")));
+    let mail = Mail::new(store.clone(), blobs);
     let org = mail.create_org("o").await.unwrap();
     mail.add_domain(org, "example.org").await.unwrap();
     for name in ["ana", "eva"] {
@@ -164,6 +167,7 @@ async fn env_with(configure: impl FnOnce(&mut Config)) -> Env {
     Env {
         dir,
         mail,
+        store,
         router,
         clock,
         docs,
@@ -2430,6 +2434,7 @@ async fn a_token_is_for_one_resource_and_one_kind_of_use() {
     let other = Env {
         dir: tempfile::tempdir().unwrap(),
         mail: env.mail.clone(),
+        store: env.store.clone(),
         router: router(env.mail.clone(), &config).unwrap(),
         clock: env.clock.clone(),
         docs: env.docs.clone(),
@@ -3405,7 +3410,11 @@ impl ClientDocuments for GatedDocs {
 /// timeout when the grant is written, not the default one. The approval
 /// reaches the client fetch, which only an authenticated request does, so
 /// the session was live then; the fetch is released only once the session
-/// has sat idle past the timeout.
+/// has sat idle past the timeout. Nothing here depends on how fast the
+/// test runs: the timeout is far longer than any run, so the session is
+/// live until the fetch is reached however loaded the machine, and it
+/// then goes idle because its stored last use is moved back, not because
+/// the test waited.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_approval_needs_the_session_live_by_the_configured_idle_timeout() {
     let url = "https://client.example/oauth/client.json";
@@ -3421,9 +3430,9 @@ async fn an_approval_needs_the_session_live_by_the_configured_idle_timeout() {
             "token_endpoint_auth_method": "none",
         }),
     );
-    // Long enough that the few requests from login to the approval fit in
-    // it on a loaded machine; the test waits it out once.
-    let idle = Duration::from_secs(3);
+    // Not the default (twelve hours), and shorter: a session idle for
+    // this long is live by the default and not by what is configured.
+    let idle = Duration::from_secs(3_600);
     let documents = gated.clone();
     let env = env_with(|config| {
         config.session_idle = idle;
@@ -3439,7 +3448,13 @@ async fn an_approval_needs_the_session_live_by_the_configured_idle_timeout() {
     let gate = async {
         let reached = tokio::time::timeout(Duration::from_secs(30), gated.entered.notified()).await;
         entered.store(reached.is_ok(), Ordering::SeqCst);
-        tokio::time::sleep(idle + Duration::from_secs(1)).await;
+        // The request is authenticated and waits for its client document.
+        // Its session now sits unused for a second more than the timeout.
+        let aged = format!(
+            "UPDATE web_session SET last_seen_at = last_seen_at - {}",
+            idle.as_secs() + 1
+        );
+        env.store.execute_sql(&aged).await;
         gated.release.notify_one();
     };
     let decide = env.decide_as(&cookie, &account, &asked, &["mail:read"]);
