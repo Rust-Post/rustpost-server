@@ -728,10 +728,13 @@ submission is recorded for it and no send of it is marked, all checked
 under the account's lock (`Mail::destroy_unsent_email`). The error then says
 only that the email was not sent, and why. Otherwise the draft is kept and
 the error gives its id and says which case it is: a submission is recorded
-for it (another client sent it), a send of it has begun and not finished (it
-may have gone out), it changed (another client moved it or changed its flags
-or keywords, and may have sent it from there), or the call could not remove
-it (the store failed). In that last case the error does not say where the
+for it (another client sent it), a send of it is marked as begun and not
+finished, it changed (another client moved it or changed its flags or
+keywords, and may have sent it from there), or the call could not remove it
+(the store failed). For a marked send the error names both things the mark
+can be, which the store does not tell apart: this call's own refused send,
+whose mark the server failed to clear, and then nothing went out; or another
+client's send of the draft, which may have gone out. In that last case the error does not say where the
 draft is, which a failed removal does not tell: in Drafts, or wherever
 another client moved it.
 

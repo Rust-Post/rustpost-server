@@ -2043,6 +2043,11 @@ fn refused_send() -> Value {
     json!({ "to": crowd[..60], "cc": crowd[60..], "subject": "Crowd", "body": "x" })
 }
 
+/// What a refused send says of a draft kept for the mark of a send.
+const MARKED: &str = "the server has a send of it marked as begun and not finished. That is \
+    either this call's own refused send, whose mark the server failed to clear (then nothing \
+    went out), or another client's send of the draft, which may have gone out.";
+
 /// The draft of a refused send that another client changed or sent while
 /// the call ran is kept, wherever it is, and the error says so and names
 /// it. The other client's change is simulated by a trigger that makes it
@@ -2068,12 +2073,11 @@ async fn a_refused_send_keeps_a_draft_another_client_changed() {
         ),
         // Being sent by someone, from Drafts: the send has read the draft
         // and not yet recorded its submission, so its message may be
-        // queued already.
+        // queued already. The mark does not say whose send it is.
         (
             "INSERT INTO email_sending (account_id, email_id, started_at) \
              VALUES (NEW.account_id, NEW.id, 0)",
-            "a send of it had begun and not finished when this call came to remove it, so it \
-             may have gone out.",
+            MARKED,
         ),
     ];
     for (n, (statement, why)) in cases.iter().enumerate() {
@@ -2101,6 +2105,34 @@ async fn a_refused_send_keeps_a_draft_another_client_changed() {
         );
     }
     // Nothing of it went out from this call.
+    assert_eq!(env.delivered_to(&env.eva).await.len(), 0);
+}
+
+/// The refused send's own mark cannot be cleared, so the cleanup finds its
+/// draft marked. The only send of it was this call's, refused before
+/// anything was queued: the error must not say that it may have gone out
+/// without saying that the mark may be the call's own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_send_whose_own_mark_stays_does_not_claim_it_went_out() {
+    let env = Env::new().await;
+    env.store
+        .execute_sql(
+            "CREATE FUNCTION keep_mark() RETURNS trigger LANGUAGE plpgsql \
+             AS $$ BEGIN RAISE EXCEPTION 'injected failure'; END $$; \
+             CREATE TRIGGER keep_mark BEFORE DELETE ON email_sending \
+             FOR EACH ROW EXECUTE FUNCTION keep_mark();",
+        )
+        .await;
+    let message = env.tool_error("send_email", refused_send()).await;
+    let drafts = env.ids_in("drafts").await;
+    assert_eq!(drafts.len(), 1, "{message}");
+    assert_eq!(
+        message,
+        format!(
+            "The email was not sent: at most 100 recipients. Its draft (id {}) was kept: {MARKED}",
+            drafts[0]
+        )
+    );
     assert_eq!(env.delivered_to(&env.eva).await.len(), 0);
 }
 

@@ -1394,9 +1394,12 @@ enum Discarded {
     /// Sent by someone else since this call stored it (a submission is
     /// recorded for it), so kept.
     Sent,
-    /// Being sent: a send of it began and has not ended (another client's,
-    /// or one that stopped halfway), and its message may be in the outbound
-    /// queue already, so kept.
+    /// Marked as being sent (`Mail::begin_sending`), so kept. The mark is
+    /// another client's send of it, under way or ended without learning
+    /// whether its message was queued, and then the message may be
+    /// leaving; or it is this call's own refused send, which queued
+    /// nothing and failed to remove its mark. The store does not tell
+    /// which.
     Sending,
     /// Changed by someone else since this call stored it, so kept.
     Changed,
@@ -1414,8 +1417,8 @@ enum Discarded {
 /// Drafts for the whole call, where any client of the account can open it,
 /// change it, or send it, so it is removed only while it is exactly as this
 /// call stored it and no submission is recorded for it, checked under the
-/// account's lock (`Mail::destroy_unsent_email`). A send of it that has
-/// begun and not been recorded keeps it too. A plain `Email/set` destroy
+/// account's lock (`Mail::destroy_unsent_email`). The mark of a send of
+/// it keeps it too ([`Discarded::Sending`]). A plain `Email/set` destroy
 /// would remove it from wherever it is, the Sent mailbox included.
 async fn discard_draft(ctx: &ToolCtx<'_>, id: &str, drafts: &str) -> Discarded {
     let account = ctx.caller.account.id;
@@ -1440,7 +1443,7 @@ async fn discard_draft(ctx: &ToolCtx<'_>, id: &str, drafts: &str) -> Discarded {
             Discarded::Sent
         }
         Ok(rp_mail::UnsentDestroy::Sending) => {
-            tracing::info!(%account, "the draft of a refused MCP send is being sent and was kept");
+            tracing::info!(%account, "the draft of a refused MCP send has the mark of a send and was kept");
             Discarded::Sending
         }
         Ok(rp_mail::UnsentDestroy::Changed) => {
@@ -1522,9 +1525,14 @@ async fn send_email(ctx: &ToolCtx<'_>, args: Args) -> ToolResult {
                         " Its draft (id {id}) was kept: another client sent it after this call \
                          saved it."
                     ),
+                    // Not "it may have gone out" alone: the mark may be
+                    // this very send's, refused before anything was queued,
+                    // and the sentence would then contradict the one before.
                     Discarded::Sending => format!(
-                        " Its draft (id {id}) was kept: a send of it had begun and not finished \
-                         when this call came to remove it, so it may have gone out."
+                        " Its draft (id {id}) was kept: the server has a send of it marked as \
+                         begun and not finished. That is either this call's own refused send, \
+                         whose mark the server failed to clear (then nothing went out), or \
+                         another client's send of the draft, which may have gone out."
                     ),
                     Discarded::Changed => format!(
                         " Its draft (id {id}) was kept: another client changed it after this call \
