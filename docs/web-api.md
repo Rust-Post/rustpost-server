@@ -347,9 +347,10 @@ endpoints: cookie session, CSRF header on `POST` and `DELETE`, problem
 documents.
 
 With `[mcp] enabled = false` none of them exists: the page and every
-`/api/oauth/*` endpoint answer 404 `not_found`, signed in or not (a `POST`
-or `DELETE` without the CSRF header is refused by the CSRF check first, as
-on any path), and `Me.mcp` is false.
+`/api/oauth/*` endpoint answer 404 `not_found` to any method, signed in or
+not, where they would otherwise answer 401 or 405 (a request other than
+`GET`, `HEAD` or `OPTIONS` without the CSRF header is refused by the CSRF
+check first, as on any path), and `Me.mcp` is false.
 
 | Request | Meaning |
 |---|---|

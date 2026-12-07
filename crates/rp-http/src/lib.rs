@@ -402,7 +402,7 @@ pub fn router(mail: Mail, config: &Config) -> anyhow::Result<Router> {
     // OAuth endpoints and `/mcp` are outside as well: their callers hold
     // no session, and those handlers never read the cookie (docs/mcp.md 4).
     Ok(routes::routes()
-        .merge(oauth::cookie_routes())
+        .merge(oauth::cookie_routes(&app))
         .nest("/api/admin", admin)
         .layer(middleware::from_fn_with_state(app.clone(), csrf))
         .merge(dav::routes())

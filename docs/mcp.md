@@ -97,9 +97,10 @@ defaults to `http://<hostname>`, with the port when it is not 80.
 
 When MCP is off, `/mcp`, the `/oauth/*` endpoints, the consent page
 `/oauth/authorize`, the two well-known documents and `/api/oauth/*` answer
-404 whether or not the request has a session (the routes do not exist, so
-nothing asks for one first), no token works, and `Me` (section 6.1) says
-so. Grants are kept: they work again if MCP is turned back on.
+404 to any method, whether or not the request has a session (the routes do
+not exist, so nothing asks for a session or checks the method first), no
+token works, and `Me` (section 6.1) says so. Grants are kept: they work
+again if MCP is turned back on.
 
 MCP needs a webmail build that has the consent page and the Connected apps
 settings (section 6): the first rustpost-web release that includes them.
@@ -699,8 +700,9 @@ These join `docs/web-api.md`. They need the session cookie and, for `POST`
 and `DELETE`, the CSRF header. The consent page itself,
 `GET /oauth/authorize` (section 2), is not one of them: it loads without a
 session. While MCP is off, `/api/oauth/*` and the page answer 404
-`not_found` with or without a session (section 3); the CSRF check still
-refuses a `POST` or `DELETE` without its header first, as on any path.
+`not_found` to any method, with or without a session (section 3); the CSRF
+check still refuses a request other than `GET`, `HEAD` or `OPTIONS`
+without its header first, as on any path.
 
 ### 6.1 `Me`
 

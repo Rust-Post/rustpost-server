@@ -786,45 +786,40 @@ async fn revoke(State(app): State<App>, request: Request) -> Response {
 // ---------------------------------------------------------------------
 // Cookie endpoints (docs/mcp.md 6).
 
-pub(crate) fn cookie_routes() -> Router<App> {
+pub(crate) fn cookie_routes(app: &App) -> Router<App> {
     Router::new()
         .route("/oauth/authorize", get(authorize_page))
         .route("/api/oauth/authorize/check", post(check))
         .route("/api/oauth/authorize/decide", post(decide))
         .route("/api/oauth/grants", get(grants))
         .route("/api/oauth/grants/{id}", delete(delete_grant))
+        .layer(axum::middleware::from_fn_with_state(app.clone(), mcp_on))
+}
+
+/// While MCP is off the cookie endpoints do not exist: 404 to every
+/// request the CSRF layer lets through, whatever its method and signed in
+/// or not. A layer around the routes rather than an extractor, so that it
+/// answers before the method check (405 with `Allow`) and before `Authed`
+/// (401), either of which would tell the caller the route is there.
+async fn mcp_on(
+    State(app): State<App>,
+    request: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    match enabled(&app) {
+        Ok(_) => next.run(request).await,
+        Err(problem) => problem.into_response(),
+    }
 }
 
 /// `/oauth/authorize` is the webmail's consent page: `index.html`, like any
 /// other webmail path, but only while MCP is on.
-async fn authorize_page(
-    _: McpOn,
-    State(app): State<App>,
-    method: Method,
-    uri: axum::http::Uri,
-) -> Response {
+async fn authorize_page(State(app): State<App>, method: Method, uri: axum::http::Uri) -> Response {
     crate::routes::fallback(State(app), method, uri).await
 }
 
 fn enabled(app: &App) -> Result<&McpState, Problem> {
     app.inner.mcp.as_ref().ok_or_else(Problem::not_found)
-}
-
-/// While MCP is off the cookie endpoints do not exist: 404 to every
-/// request the CSRF layer lets through, signed in or not. The first
-/// extractor of each of them, so that `Authed` cannot answer 401 first and
-/// tell an anonymous caller the route is there.
-pub(crate) struct McpOn;
-
-impl axum::extract::FromRequestParts<App> for McpOn {
-    type Rejection = Problem;
-
-    async fn from_request_parts(
-        _: &mut axum::http::request::Parts,
-        app: &App,
-    ) -> Result<Self, Problem> {
-        enabled(app).map(|_| Self)
-    }
 }
 
 fn authorize_problem(error: AuthorizeError) -> Response {
@@ -886,7 +881,6 @@ fn documents_for(app: &App, authed: &Authed) -> AccountDocuments {
 }
 
 async fn check(
-    _: McpOn,
     State(app): State<App>,
     authed: Authed,
     headers: HeaderMap,
@@ -919,7 +913,6 @@ async fn check(
 }
 
 async fn decide(
-    _: McpOn,
     State(app): State<App>,
     authed: Authed,
     headers: HeaderMap,
@@ -991,7 +984,7 @@ fn grant_json(grant: &OauthGrant) -> Value {
 }
 
 /// The caller's connected apps.
-async fn grants(_: McpOn, State(app): State<App>, authed: Authed) -> Result<Json<Value>, Problem> {
+async fn grants(State(app): State<App>, authed: Authed) -> Result<Json<Value>, Problem> {
     let grants = app
         .mail
         .oauth_grants(&authed.account)
@@ -1002,7 +995,6 @@ async fn grants(_: McpOn, State(app): State<App>, authed: Authed) -> Result<Json
 
 /// 204 also when the grant was already gone, or was never the caller's.
 async fn delete_grant(
-    _: McpOn,
     State(app): State<App>,
     authed: Authed,
     path: Result<Path<String>, PathRejection>,

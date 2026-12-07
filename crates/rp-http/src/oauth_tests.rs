@@ -572,12 +572,24 @@ async fn public_endpoints_answer_preflights_from_any_origin() {
     }
 }
 
+/// A method each cookie route does not take.
+const COOKIE_ROUTES_WRONG_METHODS: [(&str, &str); 6] = [
+    ("POST", "/oauth/authorize"),
+    ("GET", "/api/oauth/authorize/check"),
+    ("PUT", "/api/oauth/authorize/decide"),
+    ("POST", "/api/oauth/grants"),
+    ("GET", "/api/oauth/grants/abc"),
+    ("OPTIONS", "/api/oauth/grants"),
+];
+
 #[tokio::test(flavor = "multi_thread")]
 async fn everything_answers_404_while_mcp_is_off() {
     let env = env_with(|config| config.mcp = None).await;
     let cookie = env.login("ana").await;
     for (method, path) in PUBLIC_PATHS {
-        for method in [method, "OPTIONS"] {
+        // The documented method, a preflight and methods the path does not
+        // take, which would otherwise be 405.
+        for method in [method, "OPTIONS", "GET", "PUT", "DELETE"] {
             let request = HttpRequest::builder()
                 .method(method)
                 .uri(path)
@@ -617,6 +629,15 @@ async fn everything_answers_404_while_mcp_is_off() {
         assert_eq!(page.status, StatusCode::NOT_FOUND);
         assert_eq!(page.code(), "not_found");
     }
+    // Nor does a method the route does not take tell that it is there:
+    // 404, not 405 with `Allow`.
+    for (method, path) in COOKIE_ROUTES_WRONG_METHODS {
+        for session in [Some(cookie.as_str()), None] {
+            let reply = env.api(method, path, json!({}), session).await;
+            assert_eq!(reply.status, StatusCode::NOT_FOUND, "{method} {path}");
+            assert_eq!(reply.code(), "not_found", "{method} {path}");
+        }
+    }
     // The CSRF check still comes first, as for any path.
     let request = HttpRequest::post("/api/oauth/authorize/check")
         .header("host", HOST)
@@ -636,6 +657,16 @@ async fn everything_answers_404_while_mcp_is_off() {
     assert_eq!(String::from_utf8_lossy(&page.body), INDEX);
     let me = env.get("/api/auth/me", Some(&cookie)).await;
     assert_eq!(me.json()["mcp"], true);
+    // Those methods are then what they are on any route.
+    for (method, path) in COOKIE_ROUTES_WRONG_METHODS {
+        let reply = env.api(method, path, json!({}), Some(&cookie)).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::METHOD_NOT_ALLOWED,
+            "{method} {path}"
+        );
+        assert!(!reply.header("allow").is_empty(), "{method} {path}");
+    }
     // The operator's check of docs/mcp.md 3: a client nobody registered is
     // an error the consent page shows, not a redirect.
     let probe = json!({
