@@ -1524,10 +1524,16 @@ async fn a_decision_is_for_the_account_the_page_showed() {
     assert!(env.grants(&ana_cookie).await.is_empty());
 
     // The account is required, as a string.
-    for account in [None, Some(Value::Null), Some(json!(7)), Some(json!([eva]))] {
-        let reply = decide(Some(&eva_cookie), account.clone(), true).await;
-        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{account:?}");
-        assert_eq!(reply.code(), "request.invalid", "{account:?}");
+    let shapes = [
+        ("absent", None),
+        ("null", Some(Value::Null)),
+        ("a number", Some(json!(7))),
+        ("a list", Some(json!([eva]))),
+    ];
+    for (shape, account) in shapes {
+        let reply = decide(Some(&eva_cookie), account, true).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "accountId {shape}");
+        assert_eq!(reply.code(), "request.invalid", "accountId {shape}");
     }
     // The session comes first.
     let reply = decide(None, Some(json!(eva)), true).await;
