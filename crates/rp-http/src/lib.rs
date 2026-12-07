@@ -600,8 +600,9 @@ pub async fn expire_oauth(mail: Mail, config: Config, every: Duration) -> anyhow
     }
 }
 
-/// Deletes uploads that expired without an email built from them, every
-/// `every`. Like session cleanup, any node may run it.
+/// Deletes uploads that expired without an email built from them, and the
+/// marks of sends that never ended them (docs/mcp.md 5.3), every `every`.
+/// Like session cleanup, any node may run it.
 pub async fn expire_uploads(mail: Mail, every: Duration) -> anyhow::Result<()> {
     let mut tick = tokio::time::interval(every);
     loop {
@@ -610,6 +611,11 @@ pub async fn expire_uploads(mail: Mail, every: Duration) -> anyhow::Result<()> {
             Ok(0) => {}
             Ok(removed) => tracing::info!(removed, "expired uploads deleted"),
             Err(error) => tracing::warn!(%error, "could not delete expired uploads"),
+        }
+        match mail.purge_sending_marks().await {
+            Ok(0) => {}
+            Ok(removed) => tracing::info!(removed, "marks of sends that never ended deleted"),
+            Err(error) => tracing::warn!(%error, "could not delete the marks of old sends"),
         }
     }
 }

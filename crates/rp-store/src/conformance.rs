@@ -119,6 +119,7 @@ where
     unsent_emails_are_destroyed_only_as_they_were_stored(make().await).await;
     unsent_destroy_and_concurrent_changes_never_both_win(make().await).await;
     unsent_emails_being_sent_are_kept(make().await).await;
+    sending_marks_go_by_age(make().await).await;
     unsent_destroy_and_concurrent_sends_never_both_win(make().await).await;
     mailbox_tree_renames_and_moves(make().await).await;
     mailbox_rules_are_enforced(make().await).await;
@@ -2196,6 +2197,44 @@ async fn unsent_emails_being_sent_are_kept(store: Arc<dyn Store>) {
         store.begin_sending(other.id, d.email_id).await.unwrap(),
         None
     );
+}
+
+/// A mark no send ended goes by age (`delete_sending_marks`), and until
+/// then keeps its email from `destroy_unsent_email` and from nothing else.
+async fn sending_marks_go_by_age(store: Arc<dyn Store>) {
+    let (account, _) = fixture(&*store).await;
+    let drafts = mailbox(&*store, &account, "Drafts").await.id;
+    let (new, expected) = unsent_draft(&account, drafts, "stale");
+    let kept = store.deliver(new).await.unwrap();
+    let (new, _) = unsent_draft(&account, drafts, "stale too");
+    let plain = store.deliver(new).await.unwrap();
+    for email in [kept.email_id, plain.email_id] {
+        assert!(
+            store
+                .begin_sending(account.id, email)
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+    let destroy = || async {
+        store
+            .destroy_unsent_email(account.id, kept.email_id, expected.clone())
+            .await
+            .unwrap()
+    };
+    // Marks made after the bound stay.
+    assert_eq!(store.delete_sending_marks(1).await.unwrap(), 0);
+    assert_eq!(destroy().await, UnsentDestroy::Sending);
+    // A marked email is the user's to destroy as any other.
+    let destroyed = store
+        .destroy_emails(account.id, vec![plain.email_id])
+        .await
+        .unwrap();
+    assert_eq!(destroyed, vec![plain.email_id]);
+    // Both marks go, that of the email that no longer exists too.
+    assert_eq!(store.delete_sending_marks(i64::MAX).await.unwrap(), 2);
+    assert_eq!(destroy().await, UnsentDestroy::Destroyed);
 }
 
 /// A send (mark, read the email, record the submission, end) races a

@@ -930,3 +930,60 @@ async fn a_send_marks_its_email_until_the_submission_is_recorded() {
     }
     assert_eq!(env.inbox(&env.eva).await.len(), 1);
 }
+
+/// A send that fails after the queue took its message (its submission
+/// cannot be recorded) keeps its mark: the message leaves with nothing
+/// recorded, so the mark is all that keeps `Mail::destroy_unsent_email`
+/// from destroying the email, unchanged in Drafts, of a message that went
+/// out. The mark stops nothing else: the user destroys the email as any
+/// other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_send_whose_outcome_is_unknown_keeps_its_mark() {
+    let env = Env::new().await;
+    env.store
+        .execute_sql(
+            "CREATE FUNCTION refuse_submission() RETURNS trigger LANGUAGE plpgsql \
+             AS $$ BEGIN RAISE EXCEPTION 'injected failure'; END $$; \
+             CREATE TRIGGER refuse_submission BEFORE INSERT ON email_submission \
+             FOR EACH ROW EXECUTE FUNCTION refuse_submission();",
+        )
+        .await;
+    let identity = env.identity().await;
+    let drafts = env.mailbox(&env.ana, "drafts").await;
+    let expected = rp_mail::UnsentEmail {
+        mailboxes: vec![ids::parse_mailbox(&drafts).unwrap()],
+        keywords: rp_mail::KeywordSet::default(),
+    };
+    let r = env
+        .create(json!({ "from": [address(None, "ana@example.org")],
+                        "to": [address(None, "eva@example.org")] }))
+        .await;
+    let id = r[1]["created"]["d1"]["id"].as_str().unwrap().to_owned();
+    let r = env
+        .call(
+            "EmailSubmission/set",
+            json!({ "accountId": env.id(),
+                    "create": { "s": { "identityId": identity, "emailId": id } } }),
+        )
+        .await;
+    // The method failed as a whole, and the message was queued.
+    assert_eq!(r[0], "error", "{r}");
+    assert_eq!(env.inbox(&env.eva).await.len(), 1);
+    let email = ids::parse_email(&id).unwrap();
+    let outcome = env
+        .mail
+        .destroy_unsent_email(env.ana.id, email, expected.clone())
+        .await
+        .unwrap();
+    assert_eq!(outcome, rp_mail::UnsentDestroy::Sending);
+    assert!(env.mail.email(env.ana.id, email).await.unwrap().is_some());
+    // Not yet old enough to go with the cleanup.
+    assert_eq!(env.mail.purge_sending_marks().await.unwrap(), 0);
+    let r = env
+        .call(
+            "Email/set",
+            json!({ "accountId": env.id(), "destroy": [id] }),
+        )
+        .await;
+    assert_eq!(r[1]["destroyed"], json!([id]), "{r}");
+}

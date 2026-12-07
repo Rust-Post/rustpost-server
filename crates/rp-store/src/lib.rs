@@ -330,9 +330,11 @@ pub enum UnsentDestroy {
     /// first: a send that also moved the email to Sent is reported as the
     /// send it was, not as a change.
     Submitted,
-    /// A send of the email has begun and not ended
-    /// ([`Store::begin_sending`]), so it was kept: its message may be in
-    /// the outbound queue already, with no submission recorded yet.
+    /// The email has a mark of [`Store::begin_sending`], so it was kept:
+    /// a send of it is under way, or ended without learning whether the
+    /// outbound queue took its message, which may be there with no
+    /// submission recorded; or a send that queued nothing failed to
+    /// remove its mark.
     Sending,
     /// The email differs from what was expected, and was kept.
     Changed,
@@ -1109,6 +1111,11 @@ pub trait Store: Send + Sync + 'static {
     /// Removes a mark of [`Store::begin_sending`]. A mark that is gone
     /// already is no error.
     async fn end_sending(&self, account: AccountId, mark: SendingMark) -> Result<()>;
+    /// Deletes the marks of [`Store::begin_sending`] made before `before`,
+    /// of every account, and returns how many. For marks no send will end:
+    /// its process stopped, or it failed without learning whether the
+    /// queue took its message.
+    async fn delete_sending_marks(&self, before: i64) -> Result<u64>;
     async fn submission(&self, account: AccountId, id: Seq) -> Result<Option<Submission>>;
     /// All of the account's submissions, oldest first.
     async fn submissions(&self, account: AccountId) -> Result<Vec<Submission>>;

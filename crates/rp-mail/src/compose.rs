@@ -11,6 +11,11 @@ use std::time::Duration;
 /// How long an upload no email was built from stays usable.
 pub const UPLOAD_TTL: Duration = Duration::from_secs(24 * 3600);
 
+/// How long the mark of a send that never ended it is kept
+/// ([`Mail::purge_sending_marks`]): far longer than any call lasts, a send
+/// or the removal of a refused send's draft that the mark is there to stop.
+pub const SENDING_MARK_KEPT: Duration = Duration::from_secs(24 * 3600);
+
 /// One address of an account, as it presents itself when sending.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Identity {
@@ -109,7 +114,7 @@ impl Mail {
 
     /// Notes that a send of the stored `email` begins: call it before
     /// reading the email to send, and [`Mail::end_sending`] once the
-    /// submission is recorded or refused. `None` when there is no such
+    /// submission is recorded, or refused before anything was queued. `None` when there is no such
     /// email. Until it ends, [`Mail::destroy_unsent_email`] keeps the email,
     /// whose message may be in the outbound queue before its submission is
     /// recorded.
@@ -121,9 +126,22 @@ impl Mail {
         Ok(self.store.begin_sending(account, email).await?)
     }
 
-    /// Ends a send that [`Mail::begin_sending`] began.
+    /// Ends a send that [`Mail::begin_sending`] began. Not for a send that
+    /// failed once the queue may have taken its message: its mark stays,
+    /// and [`Mail::purge_sending_marks`] deletes it.
     pub async fn end_sending(&self, account: AccountId, mark: crate::SendingMark) -> Result<()> {
         Ok(self.store.end_sending(account, mark).await?)
+    }
+
+    /// Deletes the marks of sends that began more than
+    /// [`SENDING_MARK_KEPT`] ago, and returns how many. Such a mark was
+    /// left by a send that did not end it, and only
+    /// [`Mail::destroy_unsent_email`] reads marks: it is called for an
+    /// email its caller stored moments before, so by then no call is left
+    /// that the mark could stop.
+    pub async fn purge_sending_marks(&self) -> Result<u64> {
+        let before = unix_now().saturating_sub(secs(SENDING_MARK_KEPT));
+        Ok(self.store.delete_sending_marks(before).await?)
     }
 
     /// Records a submission that [`Mail::submit`] accepted.

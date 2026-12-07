@@ -773,6 +773,10 @@ impl Store for PostgresStore {
         write!(self, |c| ops::end_sending(c, account, mark))
     }
 
+    async fn delete_sending_marks(&self, before: i64) -> Result<u64> {
+        write!(self, |c| ops::delete_sending_marks(c, before))
+    }
+
     async fn submission(
         &self,
         account: AccountId,

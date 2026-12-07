@@ -277,7 +277,19 @@ async fn create_one(
     let Some(mark) = ctx.mail.begin_sending(ctx.account.id, email).await? else {
         return Ok(Err(invalid("emailId", "no such email")));
     };
-    let outcome = send_marked(ctx, identities, identity, object, email).await;
+    let mut queued = Queued::No;
+    let outcome = send_marked(ctx, identities, identity, object, email, &mut queued).await;
+    // The mark ends only when nothing keeps the email otherwise and
+    // nothing can be leaving: the submission is recorded, which keeps the
+    // email from that destroy by itself, or nothing was handed to the
+    // queue. A send that failed once the queue may have taken the message
+    // leaves its mark: with no submission recorded, the mark is all that
+    // tells that destroy the message may be leaving. Nothing else reads
+    // marks, and they are deleted by age (`Mail::purge_sending_marks`).
+    if queued == Queued::Unknown {
+        tracing::warn!(account = %ctx.account.id, "a send failed after its message may have been queued; its mark stays");
+        return outcome;
+    }
     // A mark left behind keeps only this email from that destroy, the safe
     // side, so failing to end it does not fail a send that happened.
     if let Err(error) = ctx.mail.end_sending(ctx.account.id, mark).await {
@@ -286,14 +298,27 @@ async fn create_one(
     outcome
 }
 
+/// Whether the outbound queue may hold the message of a send whose
+/// submission is not recorded.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Queued {
+    /// Nothing was handed to the queue, or the submission is recorded.
+    No,
+    /// The message was handed to the queue and no submission is recorded
+    /// for it: the queue took it, or failed in a way that does not tell.
+    Unknown,
+}
+
 /// [`create_one`] for an email that [`rp_mail::Mail::begin_sending`]
-/// marked.
+/// marked. `queued` is left saying whether the queue may hold a message
+/// with no submission recorded, however the send ended.
 async fn send_marked(
     ctx: &Ctx<'_>,
     identities: &[Identity],
     identity: &Identity,
     object: &Map<String, Value>,
     email: rp_core::EmailId,
+    queued: &mut Queued,
 ) -> Result<Result<(Value, String), Value>, MethodError> {
     let Some(record) = ctx.mail.email(ctx.account.id, email).await? else {
         return Ok(Err(invalid("emailId", "no such email")));
@@ -385,6 +410,11 @@ async fn send_marked(
         mail_from: mail_from.clone(),
         rcpt_to: rcpt_to.clone(),
     };
+    // From here until the submission is recorded, any way out but a
+    // refusal may leave the message in the queue: `submit` refuses
+    // (`Submission`, `RateLimited`) only before it queues, and any other
+    // error of its may be the queue's, made after the message was stored.
+    *queued = Queued::Unknown;
     let submitted = match ctx
         .mail
         .submit(ctx.account, envelope, Arc::new(outgoing))
@@ -392,9 +422,11 @@ async fn send_marked(
     {
         Ok(submitted) => submitted,
         Err(MailError::Submission(reason)) => {
+            *queued = Queued::No;
             return Ok(Err(set_error("forbiddenToSend", reason, &[])));
         }
         Err(MailError::RateLimited) => {
+            *queued = Queued::No;
             let reason = "sending rate exceeded; try again later".to_owned();
             return Ok(Err(set_error("forbiddenToSend", reason, &[])));
         }
@@ -433,6 +465,7 @@ async fn send_marked(
             outbound_id: submitted.id,
         })
         .await?;
+    *queued = Queued::No;
     let created = json!({
         "id": ids::submission(id),
         "threadId": ids::thread(record.id),

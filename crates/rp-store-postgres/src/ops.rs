@@ -4026,6 +4026,16 @@ pub async fn end_sending(
     Ok(())
 }
 
+pub async fn delete_sending_marks(conn: &mut Conn, before: i64) -> Result<u64> {
+    let removed = sqlx::query("DELETE FROM email_sending WHERE started_at < $1")
+        .bind(before)
+        .execute(&mut *conn)
+        .await
+        .map_err(map_err)?
+        .rows_affected();
+    Ok(removed)
+}
+
 fn submission_from(row: &sqlx::postgres::PgRow) -> Result<rp_store::Submission> {
     Ok(rp_store::Submission {
         id: row.try_get("id").map_err(map_err)?,

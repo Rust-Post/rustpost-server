@@ -2178,6 +2178,19 @@ async fn send_email_keeps_the_draft_when_the_outcome_is_unknown() {
     let draft = env.tool("get_email", json!({ "id": drafts[0] })).await;
     assert_eq!(draft["subject"], "Maybe");
     assert_eq!(env.ids_in("sent").await, Vec::<String>::new());
+    // The send's mark stays, with no submission recorded: the cleanup of a
+    // refused send that finds this draft, unchanged in Drafts, keeps it.
+    let expected = rp_mail::UnsentEmail {
+        mailboxes: vec![rp_jmap::mailbox_id(&env.mailbox("drafts").await).unwrap()],
+        keywords: rp_mail::keyword::split(["$draft", "$seen"]),
+    };
+    let outcome = env
+        .mail
+        .destroy_unsent_email(env.ana.id, rp_jmap::email_id(&drafts[0]).unwrap(), expected)
+        .await
+        .unwrap();
+    assert_eq!(outcome, rp_mail::UnsentDestroy::Sending);
+    assert_eq!(env.ids_in("drafts").await, drafts);
     assert_eq!(env.delivered_to(&env.eva).await.len(), 1);
 }
 

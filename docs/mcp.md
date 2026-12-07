@@ -724,7 +724,7 @@ the account can change or send it. So `send_email` does not destroy it by
 id (`Email/set` would remove it from wherever it is, Sent included): the
 store destroys it only while it is exactly as the call stored it (in Drafts
 alone, not `\Deleted`, with `$draft` and `$seen` and no other keyword), no
-submission is recorded for it and no send of it is under way, all checked
+submission is recorded for it and no send of it is marked, all checked
 under the account's lock (`Mail::destroy_unsent_email`). The error then says
 only that the email was not sent, and why. Otherwise the draft is kept and
 the error gives its id and says which case it is: a submission is recorded
@@ -735,16 +735,27 @@ it (the store failed). In that last case the error does not say where the
 draft is, which a failed removal does not tell: in Drafts, or wherever
 another client moved it.
 
-A send under way is one that `EmailSubmission/set` began: it hands the
-message to the outbound queue before it records the submission, so between
-the two the message may be leaving with nothing recorded. It therefore
-marks the email (table `email_sending`, `Mail::begin_sending`) under the
-account's lock before it reads it, and removes the mark once the submission
-is recorded or refused. Under that lock either the removal comes first, and
-the send finds no email and sends nothing, or the mark does, and the removal
-keeps the draft. A mark that is never removed (the process stopped during
-the send) keeps only that one email from this removal, which is the safe
-side.
+The mark is `EmailSubmission/set`'s: it hands the message to the outbound
+queue before it records the submission, so between the two the message may
+be leaving with nothing recorded. It therefore marks the email (table
+`email_sending`, `Mail::begin_sending`) under the account's lock before it
+reads it. Under that lock either the removal comes first, and the send finds
+no email and sends nothing, or the mark does, and the removal keeps the
+draft.
+
+The send removes its mark once the submission is recorded (which keeps the
+draft by itself), once it is refused (a SetError), or when it fails before
+it starts handing the message to the queue. It leaves the mark when it fails
+from that hand-over on without a recorded submission (the hand-over failed
+other than by a refusal, or the record could not be written): the send does
+not tell whether the queue holds the message, and the mark is then all that
+says it may. A
+mark also stays when the process stops during the send, or when removing it
+fails. Only this conditional removal reads marks: a mark that stays keeps
+that one email from it, the safe side, and never keeps the user from
+changing or destroying the email in any other way. The upload cleanup job
+deletes marks older than a day, long after any call that the mark could
+stop has ended.
 
 A send is refused only when `EmailSubmission/set` answers with a SetError
 for it, which it gives before it hands anything to the outbound queue. When
