@@ -164,13 +164,16 @@ pub trait OauthStore: Send + Sync + 'static {
     /// fetch began with: `seen` is that copy's `version`, `None` if there
     /// was none. Otherwise another fetch saved first, and its client
     /// is returned unchanged: a fetch that was overtaken never puts back
-    /// redirect URIs a later one removed. A registered client is never
-    /// replaced: `Conflict`.
+    /// redirect URIs a later one removed. `None` if the copy `seen` names
+    /// was deleted since and no other took its place: the document is not
+    /// stored, since it may be older than one saved over that copy before
+    /// the deletion, and the caller fetches again. A registered client is
+    /// never replaced: `Conflict`.
     async fn save_oauth_metadata_client(
         &self,
         client: OauthClient,
         seen: Option<i64>,
-    ) -> Result<OauthClient>;
+    ) -> Result<Option<OauthClient>>;
     async fn oauth_client(&self, id: &str) -> Result<Option<OauthClient>>;
 
     /// Creates the grant and its code, and records the client's use.
@@ -205,8 +208,9 @@ pub trait OauthStore: Send + Sync + 'static {
     ) -> Result<Option<OauthGrant>>;
     /// Deletes codes and tokens that expired by `now`, grants left without
     /// any, and clients without grants: those never used and created by
-    /// `unused_cutoff`, and those last used by `idle_cutoff`. Returns how
-    /// many rows went.
+    /// `unused_cutoff`, and those last used by `idle_cutoff`. A client
+    /// whose document was fetched after `unused_cutoff` stays either way:
+    /// someone is approving it right now. Returns how many rows went.
     async fn purge_oauth(&self, now: i64, unused_cutoff: i64, idle_cutoff: i64) -> Result<u64>;
 }
 
@@ -395,6 +399,7 @@ pub(crate) mod conformance {
         let first = oauth
             .save_oauth_metadata_client(document.clone(), None)
             .await
+            .unwrap()
             .unwrap();
         assert_eq!(unversioned(first.clone()), document);
         assert_eq!(stored(url.clone()).await, first);
@@ -410,6 +415,7 @@ pub(crate) mod conformance {
         let second = oauth
             .save_oauth_metadata_client(refreshed, Some(first.version))
             .await
+            .unwrap()
             .unwrap();
         assert_eq!(unversioned(second.clone()), document);
         assert_eq!(stored(url.clone()).await, second);
@@ -425,7 +431,7 @@ pub(crate) mod conformance {
                 .save_oauth_metadata_client(overtaken, seen)
                 .await
                 .unwrap();
-            assert_eq!(saved, second, "{seen:?}");
+            assert_eq!(saved.as_ref(), Some(&second), "{seen:?}");
             assert_eq!(stored(url.clone()).await, second);
         }
 
@@ -437,6 +443,7 @@ pub(crate) mod conformance {
         let third = oauth
             .save_oauth_metadata_client(same_second.clone(), Some(second.version))
             .await
+            .unwrap()
             .unwrap();
         assert_eq!(third.fetched_at, second.fetched_at);
         assert_eq!(unversioned(third.clone()), same_second);
@@ -446,7 +453,7 @@ pub(crate) mod conformance {
             .save_oauth_metadata_client(overtaken, Some(second.version))
             .await
             .unwrap();
-        assert_eq!(saved, third);
+        assert_eq!(saved.as_ref(), Some(&third));
         assert_eq!(stored(url.clone()).await, third);
 
         // A document can never take over a registered client.
@@ -458,6 +465,47 @@ pub(crate) mod conformance {
             assert!(matches!(refused, Err(StoreError::Conflict(_))));
         }
         assert_eq!(stored(client.id.clone()).await, registered_copy);
+
+        // The cleanup deleted the copy a refresh began from. Another
+        // refresh may have withdrawn a redirect URI over that copy before
+        // the deletion, so this one saves nothing and the caller fetches
+        // again; a fetch that began from no copy inserts. (Last: the
+        // cleanup also takes the registered client above.)
+        let url = format!("https://{}.example/client.json", unique("g"));
+        let early = OauthClient {
+            id: url.clone(),
+            created_at: 1_000,
+            fetched_at: Some(1_000),
+            ..document.clone()
+        };
+        let began = oauth
+            .save_oauth_metadata_client(early.clone(), None)
+            .await
+            .unwrap()
+            .unwrap();
+        let withdrawing = OauthClient {
+            redirect_uris: vec!["https://fourth.example/cb".into()],
+            ..early.clone()
+        };
+        oauth
+            .save_oauth_metadata_client(withdrawing, Some(began.version))
+            .await
+            .unwrap()
+            .unwrap();
+        oauth.purge_oauth(1_000, 1_000, 0).await.unwrap();
+        assert_eq!(oauth.oauth_client(&url).await.unwrap(), None);
+        let stale = oauth
+            .save_oauth_metadata_client(early.clone(), Some(began.version))
+            .await
+            .unwrap();
+        assert_eq!(stale, None);
+        assert_eq!(oauth.oauth_client(&url).await.unwrap(), None);
+        let fresh = oauth
+            .save_oauth_metadata_client(early.clone(), None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(unversioned(fresh), early);
     }
 
     pub(crate) async fn a_grant_needs_a_session_an_enabled_account_and_a_client(
@@ -967,6 +1015,42 @@ pub(crate) mod conformance {
         assert!(oauth.oauth_client(&client.id).await.unwrap().is_some());
         oauth.purge_oauth(end, 1_000, 5_010).await.unwrap();
         assert!(oauth.oauth_client(&client.id).await.unwrap().is_none());
+
+        // A client whose document was fetched again lately stays, however
+        // old the row and its last use: someone is approving it, and the
+        // decision would otherwise find it gone.
+        let url = format!("https://{}.example/client.json", unique("m"));
+        let document = OauthClient {
+            id: url.clone(),
+            kind: OAUTH_CLIENT_METADATA.into(),
+            name: "Document".into(),
+            uri: None,
+            redirect_uris: vec![REDIRECT.into()],
+            auth_method: "none".into(),
+            secret_hash: None,
+            created_at: 1_000,
+            fetched_at: Some(1_000),
+            last_used_at: None,
+            version: 0,
+        };
+        let first = oauth
+            .save_oauth_metadata_client(document.clone(), None)
+            .await
+            .unwrap()
+            .unwrap();
+        let refetched = OauthClient {
+            fetched_at: Some(6_000),
+            ..document
+        };
+        oauth
+            .save_oauth_metadata_client(refetched, Some(first.version))
+            .await
+            .unwrap()
+            .unwrap();
+        oauth.purge_oauth(end, 5_999, 5_999).await.unwrap();
+        assert!(oauth.oauth_client(&url).await.unwrap().is_some());
+        oauth.purge_oauth(end, 6_000, 0).await.unwrap();
+        assert!(oauth.oauth_client(&url).await.unwrap().is_none());
 
         // A client with a grant stays however old it is.
         let (_, client, _) = granted(&*store).await;

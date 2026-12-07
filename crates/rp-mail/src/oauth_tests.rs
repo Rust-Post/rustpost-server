@@ -944,16 +944,35 @@ async fn a_client_document_is_fetched_once_an_hour_and_failures_are_not_kept() {
     assert_eq!(w.docs.fetches(), before);
 }
 
-/// Serves one document, once told to: a fetch that is slow.
+/// Serves one document, once told to: a fetch that is slow. Any later
+/// fetch gets `later` at once, if there is one.
 struct SlowDocs {
     body: Vec<u8>,
+    later: Option<Vec<u8>>,
+    fetches: AtomicUsize,
     started: tokio::sync::Notify,
     finish: tokio::sync::Notify,
+}
+
+impl SlowDocs {
+    fn new(body: &Value, later: Option<&Value>) -> Arc<Self> {
+        Arc::new(Self {
+            body: body.to_string().into_bytes(),
+            later: later.map(|later| later.to_string().into_bytes()),
+            fetches: AtomicUsize::new(0),
+            started: tokio::sync::Notify::new(),
+            finish: tokio::sync::Notify::new(),
+        })
+    }
 }
 
 #[async_trait]
 impl ClientDocuments for SlowDocs {
     async fn fetch(&self, _url: &str) -> std::result::Result<Vec<u8>, DocumentError> {
+        if self.fetches.fetch_add(1, Ordering::SeqCst) > 0 {
+            let failed = DocumentError::Failed("fetched again".into());
+            return self.later.clone().ok_or(failed);
+        }
         self.started.notify_one();
         self.finish.notified().await;
         Ok(self.body.clone())
@@ -990,11 +1009,7 @@ async fn a_slow_fetch_does_not_bring_back_a_withdrawn_redirect_uri() {
 
     // When the copy is due, a fetch starts and gets the old document...
     w.advance(CLIENT_DOCUMENT_TTL);
-    let slow = Arc::new(SlowDocs {
-        body: both.to_string().into_bytes(),
-        started: tokio::sync::Notify::new(),
-        finish: tokio::sync::Notify::new(),
-    });
+    let slow = SlowDocs::new(&both, None);
     let mut task = {
         let (mail, server, slow) = (w.mail.clone(), w.server.clone(), slow.clone());
         let request = request.clone();
@@ -1025,6 +1040,53 @@ async fn a_slow_fetch_does_not_bring_back_a_withdrawn_redirect_uri() {
         Err(AuthorizeError::InvalidRedirectUri)
     ));
     assert_eq!(w.docs.fetches(), fetches);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_fetch_whose_copy_was_cleaned_up_fetches_again() {
+    let w = world().await;
+    let url = "https://app.example/client.json";
+    let withdrawn = "https://app.example/withdrawn";
+    let both =
+        json!({"client_id": url, "client_name": "App", "redirect_uris": [REDIRECT, withdrawn]});
+    let only = document(url, "App", REDIRECT);
+    w.docs.serve(url, both.clone());
+    let request = request_for(url, &"v".repeat(43), "mail:read");
+    assert!(matches!(w.check(&request).await, Ok(Checked::Consent(_))));
+
+    // When the copy is due, a fetch for the old redirect URI starts and
+    // gets the old document...
+    w.advance(CLIENT_DOCUMENT_TTL);
+    let slow = SlowDocs::new(&both, Some(&only));
+    let mut old = request.clone();
+    old.insert("redirect_uri".into(), withdrawn.into());
+    let mut task = {
+        let (mail, server, slow) = (w.mail.clone(), w.server.clone(), slow.clone());
+        let old = old.clone();
+        tokio::spawn(async move { mail.oauth_check(&server, &*slow, &old).await })
+    };
+    wait_for_start(&slow.started, &mut task, "the slow fetch started").await;
+    // ...a later one saves the document without it, and nobody uses the
+    // client before the cleanup takes the row...
+    w.docs.serve(url, only);
+    assert!(matches!(w.check(&request).await, Ok(Checked::Consent(_))));
+    w.advance(UNUSED_CLIENT_TTL);
+    w.mail.oauth_purge(&w.server).await.unwrap();
+    assert!(w.mail.oauth_client(url).await.unwrap().is_none());
+    // ...so the slow one, ending last, does not put its old document back
+    // as a new row: it fetches again, and the redirect URI stays gone.
+    slow.finish.notify_one();
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(10), task)
+        .await
+        .expect("the slow check ended")
+        .unwrap();
+    assert!(
+        matches!(ended, Err(AuthorizeError::InvalidRedirectUri)),
+        "{ended:?}"
+    );
+    assert_eq!(slow.fetches.load(Ordering::SeqCst), 2);
+    let stored = w.mail.oauth_client(url).await.unwrap().unwrap();
+    assert_eq!(stored.redirect_uris, [REDIRECT]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

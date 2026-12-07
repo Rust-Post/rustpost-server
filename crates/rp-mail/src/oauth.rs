@@ -922,6 +922,28 @@ impl Mail {
         if !valid_client_id_url(id) || https_host(id) == https_host(&server.issuer) {
             return Err(AuthorizeError::InvalidClient);
         }
+        // A round comes back empty only when the copy its fetch began from
+        // was deleted meanwhile; the next one begins from what is stored
+        // then, and a fetch that began from no copy always saves. The
+        // bound only keeps a store that misbehaves from looping.
+        for _ in 0..3 {
+            if let Some(client) = self.oauth_document_client(server, documents, id).await? {
+                return Ok(client);
+            }
+        }
+        Err(AuthorizeError::ClientUnreachable)
+    }
+
+    /// One round of [`Mail::oauth_resolve_client`] for a metadata-document
+    /// client: the stored copy if it is fresh, else the fetched document as
+    /// saved. `None` if the copy the fetch began from was deleted while it
+    /// ran: nothing was saved and the caller starts over.
+    async fn oauth_document_client(
+        &self,
+        server: &AuthServer,
+        documents: &dyn ClientDocuments,
+        id: &str,
+    ) -> std::result::Result<Option<OauthClient>, AuthorizeError> {
         let now = server.now();
         let stored = self.store.oauth().oauth_client(id).await?;
         if let Some(client) = &stored {
@@ -930,7 +952,7 @@ impl Mail {
             }
             let age = client.fetched_at.map(|at| now.saturating_sub(at));
             if age.is_some_and(|age| (0..CLIENT_DOCUMENT_TTL).contains(&age)) {
-                return Ok(client.clone());
+                return Ok(Some(client.clone()));
             }
         }
         // A stale copy is not used when the host fails to answer: it may
@@ -941,7 +963,7 @@ impl Mail {
         let body = match documents.fetch(id).await {
             Ok(body) => body,
             Err(DocumentError::Busy) => {
-                return stored.ok_or(AuthorizeError::RateLimited);
+                return stored.map(Some).ok_or(AuthorizeError::RateLimited);
             }
             Err(DocumentError::RateLimited) => return Err(AuthorizeError::RateLimited),
             Err(DocumentError::Failed(error)) => {
@@ -954,8 +976,9 @@ impl Mail {
             AuthorizeError::InvalidClient
         })?;
         // Saved only over the copy this fetch began with; if another fetch
-        // saved since, its copy is used instead. So a slow fetch never puts
-        // back a redirect URI that a later one saw withdrawn.
+        // saved since, its copy is used instead, and if that copy is gone
+        // nothing is saved. So a slow fetch never puts back a redirect URI
+        // that a later one saw withdrawn.
         let seen = stored.map(|stored| stored.version);
         Ok(self
             .store

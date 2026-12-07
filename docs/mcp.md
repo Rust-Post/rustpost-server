@@ -200,7 +200,11 @@ fetches it when an authorization request names it:
   same `fetched_at`, as a node whose clock is behind can). If another
   fetch saved since, the request uses that copy and this document is
   dropped, so a slow fetch that ends last cannot put back a redirect URI a
-  later fetch saw withdrawn.
+  later fetch saw withdrawn. If the copy it began with was deleted
+  meanwhile (by the cleanup below), the document is dropped too, since a
+  fetch in between may have withdrawn a redirect URI before the deletion,
+  and the document is fetched again: only a fetch that began with no
+  stored copy creates the row.
 - A fetch that fails is never stored as a client, and a copy older than an
   hour is not used when the host fails to answer: it may have withdrawn the
   client. The failure itself is remembered per URL for 60 seconds, in the
@@ -245,7 +249,8 @@ whatever their network. Over a limit the answer is 429 with `Retry-After`.
 A client that no grant ever referred to is deleted one hour after it was
 created; one whose grants are all gone is deleted 30 days after its last
 use. The same goes for the stored row of a metadata-document client, which
-is fetched again when it is next named.
+is fetched again when it is next named, except that it stays until an hour
+after its document was last fetched: a user may be deciding on it.
 
 **Redirect URIs**, for both kinds. Each must be an absolute URI without a
 fragment, of printable ASCII, with its scheme in lowercase and no user info,

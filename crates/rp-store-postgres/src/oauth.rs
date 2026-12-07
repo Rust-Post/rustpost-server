@@ -104,11 +104,18 @@ async fn create_client(conn: &mut Conn, client: OauthClient) -> Result<()> {
 /// for a concurrent save of the same row and then finds it changed, so of
 /// fetches that began from one copy the first to finish is saved, and the
 /// others get what it saved.
+///
+/// Only a fetch that began with no stored row may insert one. A fetch that
+/// began from a copy which is gone now cannot tell what happened while it
+/// waited: another fetch may have saved a newer document over that copy
+/// (withdrawing a redirect URI) before the cleanup deleted the row, and
+/// inserting this older one would bring the redirect back. It saves
+/// nothing and says so (`None`), and the caller fetches again.
 async fn save_metadata_client(
     conn: &mut Conn,
     client: OauthClient,
     seen: Option<i64>,
-) -> Result<OauthClient> {
+) -> Result<Option<OauthClient>> {
     if let Some(seen) = seen {
         let sql = format!(
             "UPDATE oauth_client SET name = $2, uri = $3, redirect_uris = $4, fetched_at = $5, \
@@ -127,11 +134,16 @@ async fn save_metadata_client(
             .await
             .map_err(map_err)?;
         if let Some(row) = updated {
-            return client_from(&row);
+            return client_from(&row).map(Some);
         }
+        // Changed since, or gone.
+        return match self::client(conn, &client.id).await? {
+            Some(stored) if stored.kind == OAUTH_CLIENT_METADATA => Ok(Some(stored)),
+            Some(_) => Err(StoreError::Conflict("oauth client id")),
+            None => Ok(None),
+        };
     }
-    // No copy was seen, or it changed or went since: a new row, unless
-    // there is one already.
+    // No copy was seen: a new row, unless one appeared meanwhile.
     let sql = format!(
         "INSERT INTO oauth_client (id, kind, name, uri, redirect_uris, auth_method, \
          created_at, fetched_at) VALUES ($1, $2, $3, $4, $5, 'none', $6, $7) \
@@ -149,11 +161,11 @@ async fn save_metadata_client(
         .await
         .map_err(map_err)?;
     if let Some(row) = inserted {
-        return client_from(&row);
+        return client_from(&row).map(Some);
     }
     // Another fetch saved first: what it saved is the client.
     match self::client(conn, &client.id).await? {
-        Some(stored) if stored.kind == OAUTH_CLIENT_METADATA => Ok(stored),
+        Some(stored) if stored.kind == OAUTH_CLIENT_METADATA => Ok(Some(stored)),
         _ => Err(StoreError::Conflict("oauth client id")),
     }
 }
@@ -531,9 +543,13 @@ const PURGE_TOKENS: &str = "DELETE FROM oauth_token WHERE expires_at <= $1";
 const PURGE_GRANTS: &str = "DELETE FROM oauth_grant g \
     WHERE NOT EXISTS (SELECT 1 FROM oauth_code c WHERE c.grant_id = g.id) \
     AND NOT EXISTS (SELECT 1 FROM oauth_token t WHERE t.grant_id = g.id)";
+/// A client whose document was fetched after the unused cutoff stays: a
+/// user is on its consent page, and the decision would otherwise find the
+/// row gone and fetch the document again.
 const PURGE_CLIENTS: &str = "DELETE FROM oauth_client c \
     WHERE NOT EXISTS (SELECT 1 FROM oauth_grant g WHERE g.client_id = c.id) \
-    AND ((c.last_used_at IS NULL AND c.created_at <= $1) OR c.last_used_at <= $2)";
+    AND ((c.last_used_at IS NULL AND c.created_at <= $1) OR c.last_used_at <= $2) \
+    AND (c.fetched_at IS NULL OR c.fetched_at <= $1)";
 
 #[async_trait]
 impl OauthStore for PostgresStore {
@@ -545,7 +561,7 @@ impl OauthStore for PostgresStore {
         &self,
         client: OauthClient,
         seen: Option<i64>,
-    ) -> Result<OauthClient> {
+    ) -> Result<Option<OauthClient>> {
         write!(self, |c| save_metadata_client(c, client, seen))
     }
 
