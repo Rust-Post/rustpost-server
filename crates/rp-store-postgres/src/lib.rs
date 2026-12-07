@@ -233,7 +233,7 @@ impl Store for PostgresStore {
 
     async fn set_credential(&self, account: AccountId, kind: &str, secret: &str) -> Result<()> {
         let (kind, secret) = (kind.to_owned(), secret.to_owned());
-        write!(self, |c| ops::set_credential(c, account, kind, secret))
+        write!(self, |c| ops::insert_credential(c, account, kind, secret))
     }
 
     async fn credential(&self, account: AccountId, kind: &str) -> Result<Option<String>> {
@@ -874,7 +874,9 @@ mod tests {
         let waited = tokio::time::timeout(Duration::from_millis(200), &mut login).await;
         assert!(waited.is_err(), "the login read past the password change");
         reset.change_password("new-hash".into()).await;
-        assert!(!login.await.unwrap(), "a login kept a superseded password");
+        let opened = tokio::time::timeout(Duration::from_secs(10), login).await;
+        let opened = opened.expect("the login ended once the change committed");
+        assert!(!opened.unwrap(), "a login kept a superseded password");
         assert_eq!(store.web_session("login", 1_000, 0).await.unwrap(), None);
     }
 

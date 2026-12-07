@@ -200,7 +200,11 @@ fetches it when an authorization request names it:
   same `fetched_at`, as a node whose clock is behind can). If another
   fetch saved since, the request uses that copy and this document is
   dropped, so a slow fetch that ends last cannot put back a redirect URI a
-  later fetch saw withdrawn.
+  later fetch saw withdrawn. If the copy it began with was deleted
+  meanwhile (by the cleanup below), the document is dropped too, since a
+  fetch in between may have withdrawn a redirect URI before the deletion,
+  and the document is fetched again: only a fetch that began with no
+  stored copy creates the row.
 - A fetch that fails is never stored as a client, and a copy older than an
   hour is not used when the host fails to answer: it may have withdrawn the
   client. The failure itself is remembered per URL for 60 seconds, in the
@@ -245,7 +249,8 @@ whatever their network. Over a limit the answer is 429 with `Retry-After`.
 A client that no grant ever referred to is deleted one hour after it was
 created; one whose grants are all gone is deleted 30 days after its last
 use. The same goes for the stored row of a metadata-document client, which
-is fetched again when it is next named.
+is fetched again when it is next named, except that it stays until an hour
+after its document was last fetched: a user may be deciding on it.
 
 **Redirect URIs**, for both kinds. Each must be an absolute URI without a
 fragment, of printable ASCII, with its scheme in lowercase and no user info,
@@ -295,16 +300,40 @@ validation, then in one transaction:
 
 The grant is made only while the web session that approved is live (not
 past its absolute expiry or its idle timeout, either of which may pass
-while a client document is fetched) and its account is enabled, checked in
-that same transaction: a session ended by a password change or by
-disabling the account cannot leave a grant behind. The transaction holds
-the session row shared, so a logout that overlaps it waits for the grant
-to commit, or commits first and leaves no session to grant with. A
-password login opens its session only while the password it verified is
-still the account's, checked under the account lock a password change
-holds in the transaction that inserts the session: a login that checked
-the old password just before a reset gets 401 `auth.invalid_credentials`
-instead of a session the reset never ended.
+while a client document is fetched or while the transaction waits for a
+lock) and its account is enabled, checked in that same transaction at a
+time read once it holds its locks (4.7): a session ended by a password
+change or by disabling the account cannot leave a grant behind. The
+transaction holds the session row shared, so a logout that overlaps it
+waits for the grant to commit, or commits first and leaves no session to
+grant with. A password login opens its session only while the password it
+verified is still the account's, checked under the account lock a
+password change holds in the transaction that inserts the session: a
+login that checked the old password just before a reset gets 401
+`auth.invalid_credentials` instead of a session the reset never ended.
+Only that change replaces a password; the store's other way of setting
+one sets an account's first password and refuses to replace it.
+
+The grant is also made only for the copy of the client the request was
+validated against, compared by the row's `version` (4.2) in that same
+transaction, which takes the client row as a save of its document does: a
+save under way makes the grant wait, and a later save waits for the grant.
+If a newer copy was saved in between, or the row was deleted, nothing is
+recorded and the whole request is validated again against what is stored
+then, with any answer a new decision would get there (section 6.2). A
+redirect URI the newer copy withdrew is refused as in step 1 of 4.3
+(`oauth.invalid_redirect_uri`). A registered client the cleanup of 4.2
+deleted is gone (`oauth.invalid_client`). A metadata-document client whose
+row was deleted is fetched again, as when it is first named, with that
+fetch's answers (`oauth.client_unreachable`, `oauth.invalid_client`, 429).
+Otherwise the approval goes ahead, so the user is not asked again about a
+change such as a new name: the grant shows the client as it is stored now.
+Should the client change again in each of three such rounds, the answer
+is `oauth.client_unreachable`. A code is therefore only ever
+sent to a redirect URI the stored document allowed when the code was
+made. Redemption does not look at the document again: a newer copy that
+withdraws the URI comes after the code was already sent there, so it
+governs every approval after it, and the code is gone 60 seconds later.
 
 It answers with the redirect `redirect_uri?code=...&state=...&iss=...`. A
 denial redirects with `error=access_denied` and creates nothing.
@@ -450,6 +479,18 @@ CREATE TABLE oauth_token (
 (The code is "consumed atomically" by `UPDATE ... SET used_at ... WHERE
 used_at IS NULL RETURNING`, which serves both the single use and the replay
 detection of 4.5.)
+
+Time limits are checked at the moment the decision is made, not before a
+wait. A transaction that checks one (the approving session's expiry and
+idle timeout in 4.4, a code's expiry, a refresh token's expiry and grace
+period in 4.5) reads the time after it holds the locks the check depends
+on: it may have waited behind another transaction, and a session, code or
+token that expired meanwhile counts as expired. An access token is checked
+when a request to the MCP endpoint looks it up, and that lookup is the
+instant the request is authorized: a request that began with a live token
+runs to its end, as one that began with a live web session does. Recording
+the grant's use afterwards may wait for a lock, and does not check again;
+checking again there would only move that instant, not remove it.
 
 Nothing about OAuth is kept in memory, except rate limiters. A grant's
 `last_used_at` is written at most once a minute, decided by comparing with
@@ -696,8 +737,9 @@ parameters of the page, as strings.
 - 200 `{"redirect": "..."}`: the request is invalid in a way the client must
   hear about (4.3, step 2). The page navigates there.
 - 400 with code `oauth.invalid_client`, `oauth.invalid_redirect_uri` or
-  `oauth.client_unreachable` (the metadata document could not be fetched):
-  the page shows the error and offers no way on.
+  `oauth.client_unreachable` (the metadata document could not be fetched,
+  or, from `decide`, the client's stored copy changed in each of three
+  rounds, 4.4): the page shows the error and offers no way on.
 - 429 with code `auth.rate_limited` and `Retry-After`: the account made the
   server fetch metadata documents too often (4.2).
 
@@ -722,8 +764,11 @@ after the page checked the request. The session is checked first (401
 and a denial alike, with nothing recorded and no redirect. The page then
 shows the account that is signed in now and asks again.
 
-`decide` validates against the stored client row, so within the one-hour
-reuse window of 4.2 it sees the same client the user was shown.
+`decide` validates against the stored client row, which within the
+one-hour reuse window of 4.2 is usually the copy the user was shown. A
+refresh or a cleanup of it in between is handled as 4.4 says: the request
+is validated against the copy stored then, and the approval goes ahead
+unless that copy refuses it, even if, say, the client's name changed.
 
 The page lists each scope in words, with `mail:send` set apart and unticked
 by default, the signed-in account, and a way to switch account (sign out,

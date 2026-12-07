@@ -17,8 +17,8 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rp_store::{
     NewOauthGrant, NewOauthToken, OAUTH_CLIENT_METADATA, OAUTH_CLIENT_REGISTERED,
-    OAUTH_TOKEN_ACCESS, OAUTH_TOKEN_REFRESH, OauthRedeemed, OauthRotated, RedeemOauthCode,
-    RotateOauthToken, StoreError,
+    OAUTH_TOKEN_ACCESS, OAUTH_TOKEN_REFRESH, OauthClock, OauthGranted, OauthRedeemed, OauthRotated,
+    RedeemOauthCode, RotateOauthToken, StoreError,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -117,6 +117,14 @@ impl AuthServer {
             .as_ref()
             .map_or_else(crate::unix_now, |clock| clock())
     }
+
+    /// The same time, for the store to read once it holds its locks.
+    fn store_clock(&self) -> OauthClock {
+        match &self.clock {
+            Some(clock) => OauthClock::from_arc(clock.clone()),
+            None => OauthClock::new(crate::unix_now),
+        }
+    }
 }
 
 /// Fetches Client ID Metadata Documents. `rp-http` implements it with the
@@ -170,7 +178,11 @@ pub enum AuthorizeError {
     InvalidClient,
     /// `redirect_uri` is missing or not one of the client's.
     InvalidRedirectUri,
-    /// The client's metadata document could not be fetched.
+    /// No usable copy of the client could be had: its metadata document
+    /// could not be fetched, or the stored copy changed or was deleted in
+    /// every round of a decision (docs/mcp.md 4.4) or of a fetch. Each
+    /// cause is logged with its own message, since only the first means
+    /// a host failed to answer.
     ClientUnreachable,
     /// The account made the server fetch client documents too often.
     RateLimited,
@@ -922,6 +934,29 @@ impl Mail {
         if !valid_client_id_url(id) || https_host(id) == https_host(&server.issuer) {
             return Err(AuthorizeError::InvalidClient);
         }
+        // A round comes back empty only when the copy its fetch began from
+        // was deleted meanwhile; the next one begins from what is stored
+        // then, and a fetch that began from no copy always saves. The
+        // bound only keeps a store that misbehaves from looping.
+        for _ in 0..3 {
+            if let Some(client) = self.oauth_document_client(server, documents, id).await? {
+                return Ok(client);
+            }
+        }
+        tracing::warn!(client_id = %id, "oauth: stored client copy kept disappearing while it was fetched");
+        Err(AuthorizeError::ClientUnreachable)
+    }
+
+    /// One round of [`Mail::oauth_resolve_client`] for a metadata-document
+    /// client: the stored copy if it is fresh, else the fetched document as
+    /// saved. `None` if the copy the fetch began from was deleted while it
+    /// ran: nothing was saved and the caller starts over.
+    async fn oauth_document_client(
+        &self,
+        server: &AuthServer,
+        documents: &dyn ClientDocuments,
+        id: &str,
+    ) -> std::result::Result<Option<OauthClient>, AuthorizeError> {
         let now = server.now();
         let stored = self.store.oauth().oauth_client(id).await?;
         if let Some(client) = &stored {
@@ -930,7 +965,7 @@ impl Mail {
             }
             let age = client.fetched_at.map(|at| now.saturating_sub(at));
             if age.is_some_and(|age| (0..CLIENT_DOCUMENT_TTL).contains(&age)) {
-                return Ok(client.clone());
+                return Ok(Some(client.clone()));
             }
         }
         // A stale copy is not used when the host fails to answer: it may
@@ -941,7 +976,7 @@ impl Mail {
         let body = match documents.fetch(id).await {
             Ok(body) => body,
             Err(DocumentError::Busy) => {
-                return stored.ok_or(AuthorizeError::RateLimited);
+                return stored.map(Some).ok_or(AuthorizeError::RateLimited);
             }
             Err(DocumentError::RateLimited) => return Err(AuthorizeError::RateLimited),
             Err(DocumentError::Failed(error)) => {
@@ -954,8 +989,9 @@ impl Mail {
             AuthorizeError::InvalidClient
         })?;
         // Saved only over the copy this fetch began with; if another fetch
-        // saved since, its copy is used instead. So a slow fetch never puts
-        // back a redirect URI that a later one saw withdrawn.
+        // saved since, its copy is used instead, and if that copy is gone
+        // nothing is saved. So a slow fetch never puts back a redirect URI
+        // that a later one saw withdrawn.
         let seen = stored.map(|stored| stored.version);
         Ok(self
             .store
@@ -1002,20 +1038,55 @@ impl Mail {
         params: &Params,
         decision: Decision,
     ) -> std::result::Result<String, AuthorizeError> {
+        // A grant is made only for the copy of the client the request was
+        // validated against. If a newer copy was saved in between, or the
+        // cleanup deleted the row, the request is validated again against
+        // what is stored then: a newer copy may no longer allow its
+        // redirect URI, a deleted registered client is unknown, and a
+        // deleted document is fetched again. Each round that finds a newer
+        // copy needs a save that happened within it, while copies are
+        // reused for an hour, so a second round is already rare; the bound
+        // keeps a document that changes on every fetch from holding the
+        // request.
+        for _ in 0..3 {
+            let decided = self
+                .oauth_decide_once(server, documents, account, session_token, params, &decision)
+                .await?;
+            if let Some(redirect) = decided {
+                return Ok(redirect);
+            }
+        }
+        let client = params.get("client_id").map_or("", String::as_str);
+        tracing::info!(client_id = %client, "oauth: client document kept changing during a decision");
+        Err(AuthorizeError::ClientUnreachable)
+    }
+
+    /// One round of [`Mail::oauth_decide`]. `None` if the stored client
+    /// changed or was deleted after the request was validated: nothing was
+    /// recorded.
+    async fn oauth_decide_once(
+        &self,
+        server: &AuthServer,
+        documents: &dyn ClientDocuments,
+        account: &Account,
+        session_token: &str,
+        params: &Params,
+        decision: &Decision,
+    ) -> std::result::Result<Option<String>, AuthorizeError> {
         let consent = match self.oauth_check(server, documents, params).await? {
-            Checked::Redirect(redirect) => return Ok(redirect),
+            Checked::Redirect(redirect) => return Ok(Some(redirect)),
             Checked::Consent(consent) => consent,
         };
         let state = consent.state.as_deref();
         let approved = match decision {
             Decision::Deny => {
-                return Ok(error_redirect(
+                return Ok(Some(error_redirect(
                     server,
                     &consent.redirect_uri,
                     state,
                     "access_denied",
                     "The user denied the request",
-                ));
+                )));
             }
             Decision::Approve(approved) => approved,
         };
@@ -1031,28 +1102,32 @@ impl Mail {
             .collect();
         let now = server.now();
         let code = random(32)?;
-        // The session may have expired while the client document was
-        // fetched: it must still be live when the grant is made. Its
-        // times are the system's, as in `Mail::web_session`.
-        let session_now = crate::unix_now();
         let grant = NewOauthGrant {
             id: random(16)?,
             account_id: account.id,
             client_id: consent.client.id.clone(),
+            client_version: consent.client.version,
             scope: scopes.join(" "),
             resource: consent.resource.clone(),
             now,
             session_hash: token_hash(session_token),
-            session_now,
-            session_idle_cutoff: session_now.saturating_sub(server.session_idle),
+            // The session may have expired while the client document was
+            // fetched, or while the grant waited for a lock: it must still
+            // be live when the grant is made, so the store reads the time
+            // then. Session times are the system's, as in
+            // `Mail::web_session`.
+            session_clock: OauthClock::new(crate::unix_now),
+            session_idle: server.session_idle,
             code_hash: token_hash(&code),
             redirect_uri: consent.redirect_uri.clone(),
             code_challenge: consent.code_challenge.clone(),
             code_expires_at: now.saturating_add(CODE_TTL),
         };
         let scope = grant.scope.clone();
-        if !self.store.oauth().create_oauth_grant(grant).await? {
-            return Err(AuthorizeError::SignedOut);
+        match self.store.oauth().create_oauth_grant(grant).await? {
+            OauthGranted::Created => {}
+            OauthGranted::SignedOut => return Err(AuthorizeError::SignedOut),
+            OauthGranted::ClientChanged => return Ok(None),
         }
         tracing::info!(
             account = %account.id,
@@ -1066,7 +1141,7 @@ impl Mail {
             pairs.push(("state", state));
         }
         pairs.push(("iss", &server.issuer));
-        Ok(with_query(&consent.redirect_uri, &pairs))
+        Ok(Some(with_query(&consent.redirect_uri, &pairs)))
     }
 
     /// The client a token request comes from, if it authenticated as the
@@ -1108,7 +1183,8 @@ impl Mail {
             // is not redeemed either, even by a request that names it.
             resource: server.resource.clone(),
             requested_resource: resource.map(str::to_owned),
-            now,
+            // The code's expiry is checked once its grant is locked.
+            clock: server.store_clock(),
             access: minted.access_row.clone(),
             refresh: minted.refresh_row.clone(),
         };
@@ -1162,7 +1238,8 @@ impl Mail {
         let minted = mint(now)?;
         let request = RotateOauthToken {
             token_hash: hash,
-            now,
+            // Expiry and grace period are checked once the grant is locked.
+            clock: server.store_clock(),
             grace: REFRESH_GRACE,
             access_scope: access_scope.clone(),
             access: minted.access_row.clone(),
@@ -1196,6 +1273,11 @@ impl Mail {
         if !well_formed(token, ACCESS_TOKEN_PREFIX) {
             return Ok(None);
         }
+        // The lookup is the instant the request is authorized (docs/mcp.md
+        // 4.7): a token live then serves the request to its end, as a web
+        // session does. Recording the use below may wait for a lock, and
+        // checking the expiry again after it would only move that instant,
+        // not remove it, so it is not checked again.
         let now = server.now();
         let found = self
             .store

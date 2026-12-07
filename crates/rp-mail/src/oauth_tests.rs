@@ -704,6 +704,8 @@ impl ClientDocuments for Docs {
 struct World {
     _dir: tempfile::TempDir,
     mail: Mail,
+    /// The store under `mail`, for tests that hold one of its rows.
+    store: Arc<rp_store_postgres::PostgresStore>,
     server: AuthServer,
     clock: Arc<AtomicI64>,
     docs: Docs,
@@ -714,9 +716,9 @@ const START: i64 = 1_800_000_000;
 
 async fn world() -> World {
     let dir = tempfile::tempdir().unwrap();
-    let store = rp_store_postgres::testing::store().await;
+    let store = Arc::new(rp_store_postgres::testing::store().await);
     let blobs = FsBlobStore::new(dir.path().join("blobs"));
-    let mail = Mail::new(Arc::new(store), Arc::new(blobs));
+    let mail = Mail::new(store.clone(), Arc::new(blobs));
     let org = mail.create_org("o").await.unwrap();
     mail.add_domain(org, "example.org").await.unwrap();
     let clock = Arc::new(AtomicI64::new(START));
@@ -724,6 +726,7 @@ async fn world() -> World {
     World {
         _dir: dir,
         mail,
+        store,
         server: server().with_clock(Arc::new(move || time.load(Ordering::SeqCst))),
         clock,
         docs: Docs::default(),
@@ -944,19 +947,64 @@ async fn a_client_document_is_fetched_once_an_hour_and_failures_are_not_kept() {
     assert_eq!(w.docs.fetches(), before);
 }
 
-/// Serves one document, once told to: a fetch that is slow.
+/// Serves one document, once told to: a fetch that is slow. Any later
+/// fetch gets `later` at once, if there is one.
 struct SlowDocs {
     body: Vec<u8>,
+    later: Option<Vec<u8>>,
+    fetches: AtomicUsize,
     started: tokio::sync::Notify,
     finish: tokio::sync::Notify,
+}
+
+impl SlowDocs {
+    fn new(body: &Value, later: Option<&Value>) -> Arc<Self> {
+        Arc::new(Self {
+            body: body.to_string().into_bytes(),
+            later: later.map(|later| later.to_string().into_bytes()),
+            fetches: AtomicUsize::new(0),
+            started: tokio::sync::Notify::new(),
+            finish: tokio::sync::Notify::new(),
+        })
+    }
 }
 
 #[async_trait]
 impl ClientDocuments for SlowDocs {
     async fn fetch(&self, _url: &str) -> std::result::Result<Vec<u8>, DocumentError> {
+        if self.fetches.fetch_add(1, Ordering::SeqCst) > 0 {
+            let failed = DocumentError::Failed("fetched again".into());
+            return self.later.clone().ok_or(failed);
+        }
         self.started.notify_one();
         self.finish.notified().await;
         Ok(self.body.clone())
+    }
+}
+
+/// What `task` returns, failing instead of hanging if it takes more than
+/// ten seconds.
+async fn finished<T>(task: tokio::task::JoinHandle<T>, what: &str) -> T {
+    tokio::time::timeout(std::time::Duration::from_secs(10), task)
+        .await
+        .unwrap_or_else(|_| panic!("waited ten seconds for {what} to end"))
+        .unwrap()
+}
+
+/// Returns once `started` is notified. Fails instead of hanging if `task`
+/// ends first (it returned without getting that far) or if nothing
+/// happens for ten seconds.
+async fn wait_for_start<T: std::fmt::Debug>(
+    started: &tokio::sync::Notify,
+    task: &mut tokio::task::JoinHandle<T>,
+    what: &str,
+) {
+    tokio::select! {
+        () = started.notified() => {}
+        ended = &mut *task => panic!("ended before {what}: {ended:?}"),
+        () = tokio::time::sleep(std::time::Duration::from_secs(10)) => {
+            panic!("waited ten seconds for {what}")
+        }
     }
 }
 
@@ -973,24 +1021,20 @@ async fn a_slow_fetch_does_not_bring_back_a_withdrawn_redirect_uri() {
 
     // When the copy is due, a fetch starts and gets the old document...
     w.advance(CLIENT_DOCUMENT_TTL);
-    let slow = Arc::new(SlowDocs {
-        body: both.to_string().into_bytes(),
-        started: tokio::sync::Notify::new(),
-        finish: tokio::sync::Notify::new(),
-    });
-    let task = {
+    let slow = SlowDocs::new(&both, None);
+    let mut task = {
         let (mail, server, slow) = (w.mail.clone(), w.server.clone(), slow.clone());
         let request = request.clone();
         tokio::spawn(async move { mail.oauth_check(&server, &*slow, &request).await })
     };
-    slow.started.notified().await;
+    wait_for_start(&slow.started, &mut task, "the slow fetch started").await;
     // ...a later one sees the redirect URI withdrawn and saves first...
     w.docs.serve(url, document(url, "App", REDIRECT));
     w.advance(1);
     assert!(matches!(w.check(&request).await, Ok(Checked::Consent(_))));
     // ...and the slow one, ending last, saves nothing and uses that copy.
     slow.finish.notify_one();
-    let Ok(Checked::Consent(consent)) = task.await.unwrap() else {
+    let Ok(Checked::Consent(consent)) = finished(task, "the slow check").await else {
         panic!("the slow fetch was refused");
     };
     assert_eq!(consent.client.redirect_uris, [REDIRECT]);
@@ -1008,6 +1052,160 @@ async fn a_slow_fetch_does_not_bring_back_a_withdrawn_redirect_uri() {
         Err(AuthorizeError::InvalidRedirectUri)
     ));
     assert_eq!(w.docs.fetches(), fetches);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_fetch_whose_copy_was_cleaned_up_fetches_again() {
+    let w = world().await;
+    let url = "https://app.example/client.json";
+    let withdrawn = "https://app.example/withdrawn";
+    let both =
+        json!({"client_id": url, "client_name": "App", "redirect_uris": [REDIRECT, withdrawn]});
+    let only = document(url, "App", REDIRECT);
+    w.docs.serve(url, both.clone());
+    let request = request_for(url, &"v".repeat(43), "mail:read");
+    assert!(matches!(w.check(&request).await, Ok(Checked::Consent(_))));
+
+    // When the copy is due, a fetch for the old redirect URI starts and
+    // gets the old document...
+    w.advance(CLIENT_DOCUMENT_TTL);
+    let slow = SlowDocs::new(&both, Some(&only));
+    let mut old = request.clone();
+    old.insert("redirect_uri".into(), withdrawn.into());
+    let mut task = {
+        let (mail, server, slow) = (w.mail.clone(), w.server.clone(), slow.clone());
+        let old = old.clone();
+        tokio::spawn(async move { mail.oauth_check(&server, &*slow, &old).await })
+    };
+    wait_for_start(&slow.started, &mut task, "the slow fetch started").await;
+    // ...a later one saves the document without it, and nobody uses the
+    // client before the cleanup takes the row...
+    w.docs.serve(url, only);
+    assert!(matches!(w.check(&request).await, Ok(Checked::Consent(_))));
+    w.advance(UNUSED_CLIENT_TTL);
+    w.mail.oauth_purge(&w.server).await.unwrap();
+    assert!(w.mail.oauth_client(url).await.unwrap().is_none());
+    // ...so the slow one, ending last, does not put its old document back
+    // as a new row: it fetches again, and the redirect URI stays gone.
+    slow.finish.notify_one();
+    let ended = finished(task, "the slow check").await;
+    assert!(
+        matches!(ended, Err(AuthorizeError::InvalidRedirectUri)),
+        "{ended:?}"
+    );
+    assert_eq!(slow.fetches.load(Ordering::SeqCst), 2);
+    let stored = w.mail.oauth_client(url).await.unwrap().unwrap();
+    assert_eq!(stored.redirect_uris, [REDIRECT]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_code_goes_only_where_the_client_stored_at_the_grant_allows() {
+    let w = world().await;
+    let ana = w.user("ana").await;
+    let session = w.session(&ana).await;
+    let url = "https://app.example/client.json";
+    let other = "https://app.example/other";
+    w.docs.serve(
+        url,
+        json!({"client_id": url, "client_name": "App", "redirect_uris": [REDIRECT, other]}),
+    );
+    let request = request_for(url, &"v".repeat(43), "mail:read");
+    assert!(matches!(w.check(&request).await, Ok(Checked::Consent(_))));
+    // The decision runs on a task of its own, and is checked against the
+    // stored copy, which is fresh: it fetches nothing.
+    let decide = || {
+        let (mail, server) = (w.mail.clone(), w.server.clone());
+        let (ana, session, request) = (ana.clone(), session.clone(), request.clone());
+        tokio::spawn(async move {
+            let approve = Decision::Approve(vec!["mail:read".into()]);
+            let docs = Docs::default();
+            mail.oauth_decide(&server, &docs, &ana, &session, &request, approve)
+                .await
+        })
+    };
+
+    // A refresh is saved while the approval is under way, and keeps the
+    // redirect URI: the approval checks again against it, and is made.
+    let stored = w.mail.oauth_client(url).await.unwrap().unwrap();
+    let mut held = w.store.hold_oauth_client(url).await;
+    let task = decide();
+    held.wait_for_waiter().await;
+    let renamed = OauthClient {
+        name: "Renamed".into(),
+        ..stored
+    };
+    held.save(renamed).await;
+    let redirect = finished(task, "the decision").await;
+    assert!(redirect.unwrap().starts_with(&format!("{REDIRECT}?code=")));
+    assert_eq!(w.mail.oauth_grants(&ana).await.unwrap().len(), 1);
+
+    // One that withdraws it: the approval checks again, is refused, and
+    // records nothing.
+    let stored = w.mail.oauth_client(url).await.unwrap().unwrap();
+    let mut held = w.store.hold_oauth_client(url).await;
+    let task = decide();
+    held.wait_for_waiter().await;
+    let withdrawn = OauthClient {
+        redirect_uris: vec![other.into()],
+        ..stored
+    };
+    held.save(withdrawn).await;
+    let refused = finished(task, "the decision").await;
+    assert!(
+        matches!(refused, Err(AuthorizeError::InvalidRedirectUri)),
+        "{refused:?}"
+    );
+    assert_eq!(w.mail.oauth_grants(&ana).await.unwrap().len(), 1);
+}
+
+/// A client the cleanup deletes while a decision is under way (4.2: one
+/// no grant refers to, created or fetched over an hour ago, while the
+/// user sat on the consent page). Nothing is recorded and the request is
+/// validated again against what is stored then, as in 4.4: a registered
+/// client is gone for good, and a metadata-document client is fetched
+/// again and approved if its document still allows the redirect URI.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_deleted_during_a_decision_is_resolved_again() {
+    let w = world().await;
+    let ana = w.user("ana").await;
+    let session = w.session(&ana).await;
+    let decide = |request: Params, docs: Arc<Docs>| {
+        let (mail, server) = (w.mail.clone(), w.server.clone());
+        let (ana, session) = (ana.clone(), session.clone());
+        tokio::spawn(async move {
+            let approve = Decision::Approve(vec!["mail:read".into()]);
+            mail.oauth_decide(&server, &*docs, &ana, &session, &request, approve)
+                .await
+        })
+    };
+
+    let (client, _) = w.register(AUTH_NONE).await;
+    let request = request_for(&client.id, &"v".repeat(43), "mail:read");
+    let mut held = w.store.hold_oauth_client(&client.id).await;
+    let task = decide(request, Arc::new(Docs::default()));
+    held.wait_for_waiter().await;
+    held.delete().await;
+    let refused = finished(task, "the decision").await;
+    assert!(
+        matches!(refused, Err(AuthorizeError::InvalidClient)),
+        "{refused:?}"
+    );
+    assert!(w.mail.oauth_grants(&ana).await.unwrap().is_empty());
+
+    let url = "https://app.example/client.json";
+    w.docs.serve(url, document(url, "App", REDIRECT));
+    let request = request_for(url, &"v".repeat(43), "mail:read");
+    assert!(matches!(w.check(&request).await, Ok(Checked::Consent(_))));
+    let docs = Arc::new(Docs::default());
+    docs.serve(url, document(url, "App", REDIRECT));
+    let mut held = w.store.hold_oauth_client(url).await;
+    let task = decide(request, docs.clone());
+    held.wait_for_waiter().await;
+    held.delete().await;
+    let redirect = finished(task, "the decision").await;
+    assert!(redirect.unwrap().starts_with(&format!("{REDIRECT}?code=")));
+    assert_eq!(docs.fetches(), 1, "the deleted copy was fetched again");
+    assert_eq!(w.mail.oauth_grants(&ana).await.unwrap().len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1630,7 +1828,7 @@ impl Model {
         }
         let mut winners = Vec::new();
         for task in tasks {
-            if let Ok(tokens) = task.await.unwrap() {
+            if let Ok(tokens) = finished(task, "a concurrent redemption").await {
                 winners.push(tokens);
             }
         }
@@ -1663,7 +1861,7 @@ impl Model {
         }
         let mut winners = Vec::new();
         for task in tasks {
-            if let Ok(tokens) = task.await.unwrap() {
+            if let Ok(tokens) = finished(task, "a concurrent refresh").await {
                 winners.push(tokens);
             }
         }

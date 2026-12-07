@@ -6,11 +6,15 @@
 //! is only made for a signed-in, enabled account.
 //!
 //! Codes, tokens and client secrets arrive here as hashes. Times are Unix
-//! seconds, given by the caller.
+//! seconds, given by the caller: as values where they are only recorded,
+//! and as an [`OauthClock`] where a time limit is checked, so that the
+//! check compares with the time once the locks it depends on are held,
+//! not with a time read before the transaction waited for them.
 
 use crate::{Account, Result};
 use async_trait::async_trait;
 use rp_core::AccountId;
+use std::sync::Arc;
 
 /// `oauth_client.kind`.
 pub const OAUTH_CLIENT_REGISTERED: &str = "registered";
@@ -40,6 +44,38 @@ pub struct OauthClient {
     pub version: i64,
 }
 
+/// Reads the time, in Unix seconds. The store reads it once a transaction
+/// holds the locks a time limit is checked under: a transaction can wait
+/// behind another for as long as that one runs, and a session, code or
+/// token that expires meanwhile counts as expired.
+#[derive(Clone)]
+pub struct OauthClock(Arc<dyn Fn() -> i64 + Send + Sync>);
+
+impl OauthClock {
+    pub fn new(read: impl Fn() -> i64 + Send + Sync + 'static) -> Self {
+        Self(Arc::new(read))
+    }
+
+    pub fn from_arc(read: Arc<dyn Fn() -> i64 + Send + Sync>) -> Self {
+        Self(read)
+    }
+
+    /// A clock that always says `at`.
+    pub fn at(at: i64) -> Self {
+        Self::new(move || at)
+    }
+
+    pub fn now(&self) -> i64 {
+        (self.0)()
+    }
+}
+
+impl std::fmt::Debug for OauthClock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OauthClock")
+    }
+}
+
 /// A grant with what the interface and the logs say about its client.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OauthGrant {
@@ -62,16 +98,23 @@ pub struct NewOauthGrant {
     pub id: String,
     pub account_id: AccountId,
     pub client_id: String,
+    /// The `version` of the stored client the request was validated
+    /// against. The grant is made only while that copy is still the
+    /// stored one, so a code never goes to a redirect URI that a newer
+    /// copy of the client's document withdrew.
+    pub client_version: i64,
     pub scope: String,
     pub resource: String,
+    /// When the grant is recorded as made.
     pub now: i64,
     /// The hash of the web session that approved. The grant is only made
-    /// while that session is live: before its absolute expiry at
-    /// `session_now`, and last used after `session_idle_cutoff`, as
-    /// `Store::web_session` decides.
+    /// while that session is live, as `Store::web_session` decides: before
+    /// its absolute expiry, and last used less than `session_idle` seconds
+    /// before, both at the time `session_clock` gives once the account,
+    /// the session and the client are locked.
     pub session_hash: String,
-    pub session_now: i64,
-    pub session_idle_cutoff: i64,
+    pub session_clock: OauthClock,
+    pub session_idle: i64,
     pub code_hash: String,
     pub redirect_uri: String,
     pub code_challenge: String,
@@ -111,9 +154,25 @@ pub struct RedeemOauthCode {
     /// The `resource` the request named, if any: it must be the grant's
     /// too.
     pub requested_resource: Option<String>,
-    pub now: i64,
+    /// Read once the grant is locked: the code's expiry is checked, and its
+    /// use and the new tokens recorded, at that time.
+    pub clock: OauthClock,
     pub access: NewOauthToken,
     pub refresh: NewOauthToken,
+}
+
+/// What became of an approval.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OauthGranted {
+    /// The grant and its code were stored.
+    Created,
+    /// The account is disabled or gone, or the approving session is not
+    /// live or not the account's. Nothing was stored.
+    SignedOut,
+    /// The client is no longer stored as the version the request was
+    /// validated against: a newer copy of its document was saved, or the
+    /// row was deleted. Nothing was stored; the caller validates again.
+    ClientChanged,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -131,7 +190,9 @@ pub enum OauthRedeemed {
 #[derive(Clone, Debug)]
 pub struct RotateOauthToken {
     pub token_hash: String,
-    pub now: i64,
+    /// Read once the grant is locked: the token's expiry and the grace
+    /// period are checked, and the rotation recorded, at that time.
+    pub clock: OauthClock,
     /// A token rotated less than this many seconds ago is a retry.
     pub grace: i64,
     /// The new access token's scope; the new refresh token keeps the
@@ -164,22 +225,27 @@ pub trait OauthStore: Send + Sync + 'static {
     /// fetch began with: `seen` is that copy's `version`, `None` if there
     /// was none. Otherwise another fetch saved first, and its client
     /// is returned unchanged: a fetch that was overtaken never puts back
-    /// redirect URIs a later one removed. A registered client is never
-    /// replaced: `Conflict`.
+    /// redirect URIs a later one removed. `None` if the copy `seen` names
+    /// was deleted since and no other took its place: the document is not
+    /// stored, since it may be older than one saved over that copy before
+    /// the deletion, and the caller fetches again. A registered client is
+    /// never replaced: `Conflict`.
     async fn save_oauth_metadata_client(
         &self,
         client: OauthClient,
         seen: Option<i64>,
-    ) -> Result<OauthClient>;
+    ) -> Result<Option<OauthClient>>;
     async fn oauth_client(&self, id: &str) -> Result<Option<OauthClient>>;
 
-    /// Creates the grant and its code, and records the client's use.
-    /// Returns `false`, creating nothing, unless the account is enabled,
-    /// the approving session is live and belongs to it, and the client
-    /// exists. Serialised with the account changes that end grants, and
-    /// with the end of the session, so a grant never survives one of them
-    /// or a logout that finished before it.
-    async fn create_oauth_grant(&self, grant: NewOauthGrant) -> Result<bool>;
+    /// Creates the grant and its code, and records the client's use, if
+    /// the account is enabled, the approving session is live and belongs
+    /// to it, and the client is stored as `client_version`; otherwise
+    /// creates nothing and says why. Serialised with the account changes
+    /// that end grants, with the end of the session and with saves of the
+    /// client, so a grant never survives one of them, a logout that
+    /// finished before it, or a client document saved before it that
+    /// withdrew its redirect URI.
+    async fn create_oauth_grant(&self, grant: NewOauthGrant) -> Result<OauthGranted>;
     /// Uses the code up and, if everything matches, stores the tokens: one
     /// transaction, so of several requests with one code at most one gets
     /// tokens, and the others find it used. A code that does not match
@@ -205,8 +271,9 @@ pub trait OauthStore: Send + Sync + 'static {
     ) -> Result<Option<OauthGrant>>;
     /// Deletes codes and tokens that expired by `now`, grants left without
     /// any, and clients without grants: those never used and created by
-    /// `unused_cutoff`, and those last used by `idle_cutoff`. Returns how
-    /// many rows went.
+    /// `unused_cutoff`, and those last used by `idle_cutoff`. A client
+    /// whose document was fetched after `unused_cutoff` stays either way:
+    /// someone is approving it right now. Returns how many rows went.
     async fn purge_oauth(&self, now: i64, unused_cutoff: i64, idle_cutoff: i64) -> Result<u64>;
 }
 
@@ -218,11 +285,23 @@ pub(crate) mod conformance {
     use std::sync::Arc;
 
     const RESOURCE: &str = "https://mail.example.org/mcp";
+    const CREATED: OauthGranted = OauthGranted::Created;
+    const SIGNED_OUT: OauthGranted = OauthGranted::SignedOut;
     const REDIRECT: &str = "https://app.example/callback";
     const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
 
     fn unique(prefix: &str) -> String {
         format!("{prefix}{}", uuid::Uuid::now_v7().simple())
+    }
+
+    /// What a concurrent operation returned, failing instead of hanging if
+    /// it takes more than ten seconds: these tests race transactions for
+    /// one row, and a lock they deadlock on should fail the run.
+    async fn joined<T>(task: tokio::task::JoinHandle<T>, what: &str) -> T {
+        tokio::time::timeout(std::time::Duration::from_secs(10), task)
+            .await
+            .unwrap_or_else(|_| panic!("waited ten seconds for {what} to end"))
+            .unwrap()
     }
 
     async fn account(store: &dyn Store) -> Account {
@@ -260,6 +339,7 @@ pub(crate) mod conformance {
         }
     }
 
+    /// A registered client, as stored (with its version).
     async fn client(store: &dyn Store) -> OauthClient {
         let client = registered(&unique("client-"));
         store
@@ -267,7 +347,12 @@ pub(crate) mod conformance {
             .create_oauth_client(client.clone())
             .await
             .unwrap();
-        client
+        store
+            .oauth()
+            .oauth_client(&client.id)
+            .await
+            .unwrap()
+            .unwrap()
     }
 
     fn new_grant(
@@ -280,13 +365,14 @@ pub(crate) mod conformance {
             id: unique("grant-"),
             account_id: account.id,
             client_id: client.id.clone(),
+            client_version: client.version,
             scope: "mail:read mail:write".into(),
             resource: RESOURCE.into(),
             now,
             session_hash: session.into(),
-            session_now: now,
-            // The sessions here were last used at 1000.
-            session_idle_cutoff: 0,
+            session_clock: OauthClock::at(now),
+            // The sessions here were last used at 1000: far less long ago.
+            session_idle: 1_000_000,
             code_hash: unique("code-"),
             redirect_uri: REDIRECT.into(),
             code_challenge: CHALLENGE.into(),
@@ -309,7 +395,7 @@ pub(crate) mod conformance {
             code_challenge: Some(grant.code_challenge.clone()),
             resource: RESOURCE.into(),
             requested_resource: None,
-            now,
+            clock: OauthClock::at(now),
             access: token(now + 3_600),
             refresh: token(now + 30 * 86_400),
         }
@@ -318,7 +404,7 @@ pub(crate) mod conformance {
     fn rotate(refresh: &str, now: i64) -> RotateOauthToken {
         RotateOauthToken {
             token_hash: refresh.into(),
-            now,
+            clock: OauthClock::at(now),
             grace: 60,
             access_scope: "mail:read".into(),
             access: token(now + 3_600),
@@ -332,12 +418,13 @@ pub(crate) mod conformance {
         let client = client(store).await;
         let session = session(store, &account).await;
         let grant = new_grant(&account, &client, &session, 2_000);
-        assert!(
+        assert_eq!(
             store
                 .oauth()
                 .create_oauth_grant(grant.clone())
                 .await
-                .unwrap()
+                .unwrap(),
+            CREATED
         );
         (account, client, grant)
     }
@@ -373,7 +460,8 @@ pub(crate) mod conformance {
         };
         let client = client(&*store).await;
         let registered_copy = stored(client.id.clone()).await;
-        assert_eq!(unversioned(registered_copy.clone()), client);
+        assert_eq!(registered_copy, client);
+        assert_eq!(unversioned(client.clone()), registered(&client.id));
         assert_eq!(oauth.oauth_client(&unique("none-")).await.unwrap(), None);
         let again = oauth.create_oauth_client(client.clone()).await;
         assert!(matches!(again, Err(StoreError::Conflict(_))));
@@ -395,6 +483,7 @@ pub(crate) mod conformance {
         let first = oauth
             .save_oauth_metadata_client(document.clone(), None)
             .await
+            .unwrap()
             .unwrap();
         assert_eq!(unversioned(first.clone()), document);
         assert_eq!(stored(url.clone()).await, first);
@@ -410,6 +499,7 @@ pub(crate) mod conformance {
         let second = oauth
             .save_oauth_metadata_client(refreshed, Some(first.version))
             .await
+            .unwrap()
             .unwrap();
         assert_eq!(unversioned(second.clone()), document);
         assert_eq!(stored(url.clone()).await, second);
@@ -425,7 +515,7 @@ pub(crate) mod conformance {
                 .save_oauth_metadata_client(overtaken, seen)
                 .await
                 .unwrap();
-            assert_eq!(saved, second, "{seen:?}");
+            assert_eq!(saved.as_ref(), Some(&second), "{seen:?}");
             assert_eq!(stored(url.clone()).await, second);
         }
 
@@ -437,6 +527,7 @@ pub(crate) mod conformance {
         let third = oauth
             .save_oauth_metadata_client(same_second.clone(), Some(second.version))
             .await
+            .unwrap()
             .unwrap();
         assert_eq!(third.fetched_at, second.fetched_at);
         assert_eq!(unversioned(third.clone()), same_second);
@@ -446,7 +537,7 @@ pub(crate) mod conformance {
             .save_oauth_metadata_client(overtaken, Some(second.version))
             .await
             .unwrap();
-        assert_eq!(saved, third);
+        assert_eq!(saved.as_ref(), Some(&third));
         assert_eq!(stored(url.clone()).await, third);
 
         // A document can never take over a registered client.
@@ -458,6 +549,47 @@ pub(crate) mod conformance {
             assert!(matches!(refused, Err(StoreError::Conflict(_))));
         }
         assert_eq!(stored(client.id.clone()).await, registered_copy);
+
+        // The cleanup deleted the copy a refresh began from. Another
+        // refresh may have withdrawn a redirect URI over that copy before
+        // the deletion, so this one saves nothing and the caller fetches
+        // again; a fetch that began from no copy inserts. (Last: the
+        // cleanup also takes the registered client above.)
+        let url = format!("https://{}.example/client.json", unique("g"));
+        let early = OauthClient {
+            id: url.clone(),
+            created_at: 1_000,
+            fetched_at: Some(1_000),
+            ..document.clone()
+        };
+        let began = oauth
+            .save_oauth_metadata_client(early.clone(), None)
+            .await
+            .unwrap()
+            .unwrap();
+        let withdrawing = OauthClient {
+            redirect_uris: vec!["https://fourth.example/cb".into()],
+            ..early.clone()
+        };
+        oauth
+            .save_oauth_metadata_client(withdrawing, Some(began.version))
+            .await
+            .unwrap()
+            .unwrap();
+        oauth.purge_oauth(1_000, 1_000, 0).await.unwrap();
+        assert_eq!(oauth.oauth_client(&url).await.unwrap(), None);
+        let stale = oauth
+            .save_oauth_metadata_client(early.clone(), Some(began.version))
+            .await
+            .unwrap();
+        assert_eq!(stale, None);
+        assert_eq!(oauth.oauth_client(&url).await.unwrap(), None);
+        let fresh = oauth
+            .save_oauth_metadata_client(early.clone(), None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(unversioned(fresh), early);
     }
 
     pub(crate) async fn a_grant_needs_a_session_an_enabled_account_and_a_client(
@@ -470,12 +602,21 @@ pub(crate) mod conformance {
         let session = session(&*store, &ana).await;
 
         let no_session = new_grant(&ana, &client, &unique("session-"), 2_000);
-        assert!(!oauth.create_oauth_grant(no_session).await.unwrap());
+        assert_eq!(
+            oauth.create_oauth_grant(no_session).await.unwrap(),
+            SIGNED_OUT
+        );
         let other_account = new_grant(&eva, &client, &session, 2_000);
-        assert!(!oauth.create_oauth_grant(other_account).await.unwrap());
+        assert_eq!(
+            oauth.create_oauth_grant(other_account).await.unwrap(),
+            SIGNED_OUT
+        );
         let mut no_client = new_grant(&ana, &client, &session, 2_000);
         no_client.client_id = unique("none-");
-        assert!(!oauth.create_oauth_grant(no_client).await.unwrap());
+        assert_eq!(
+            oauth.create_oauth_grant(no_client).await.unwrap(),
+            OauthGranted::ClientChanged
+        );
         // A session that expired, or sat idle too long, while the request
         // was under way, though its row is still there.
         let ends = unique("session-");
@@ -484,16 +625,19 @@ pub(crate) mod conformance {
             .await
             .unwrap();
         let expired = new_grant(&ana, &client, &ends, 2_000);
-        assert!(!oauth.create_oauth_grant(expired).await.unwrap());
+        assert_eq!(oauth.create_oauth_grant(expired).await.unwrap(), SIGNED_OUT);
         let mut idle = new_grant(&ana, &client, &session, 2_000);
-        idle.session_idle_cutoff = 1_000;
-        assert!(!oauth.create_oauth_grant(idle).await.unwrap());
+        idle.session_idle = 1_000;
+        assert_eq!(oauth.create_oauth_grant(idle).await.unwrap(), SIGNED_OUT);
         assert!(oauth.oauth_grants(ana.id).await.unwrap().is_empty());
         assert!(oauth.oauth_grants(eva.id).await.unwrap().is_empty());
 
         let mut grant = new_grant(&ana, &client, &session, 2_000);
-        grant.session_idle_cutoff = 999;
-        assert!(oauth.create_oauth_grant(grant.clone()).await.unwrap());
+        grant.session_idle = 1_001;
+        assert_eq!(
+            oauth.create_oauth_grant(grant.clone()).await.unwrap(),
+            CREATED
+        );
         let listed = oauth.oauth_grants(ana.id).await.unwrap();
         assert_eq!(
             listed,
@@ -521,11 +665,68 @@ pub(crate) mod conformance {
         };
         store.update_account(ana.id, disable).await.unwrap();
         let late = new_grant(&ana, &client, &session, 2_001);
-        assert!(!oauth.create_oauth_grant(late).await.unwrap());
+        assert_eq!(oauth.create_oauth_grant(late).await.unwrap(), SIGNED_OUT);
         // Even with a session that slipped in after the disabling.
         let slipped = self::session(&*store, &ana).await;
         let late = new_grant(&ana, &client, &slipped, 2_001);
-        assert!(!oauth.create_oauth_grant(late).await.unwrap());
+        assert_eq!(oauth.create_oauth_grant(late).await.unwrap(), SIGNED_OUT);
+    }
+
+    pub(crate) async fn a_grant_is_made_only_for_the_client_copy_it_was_checked_against(
+        store: Arc<dyn Store>,
+    ) {
+        let oauth = store.oauth();
+        let ana = account(&*store).await;
+        let session = session(&*store, &ana).await;
+        let withdrawn = "https://app.example/withdrawn";
+        let document = OauthClient {
+            id: format!("https://{}.example/client.json", unique("c")),
+            kind: OAUTH_CLIENT_METADATA.into(),
+            name: "App".into(),
+            uri: None,
+            redirect_uris: vec![REDIRECT.into(), withdrawn.into()],
+            auth_method: "none".into(),
+            secret_hash: None,
+            created_at: 1_000,
+            fetched_at: Some(1_000),
+            last_used_at: None,
+            version: 0,
+        };
+        let checked = oauth
+            .save_oauth_metadata_client(document.clone(), None)
+            .await
+            .unwrap()
+            .unwrap();
+        // A refresh saved after the request was checked against `checked`:
+        // the approval, for a redirect URI it withdrew, records nothing.
+        let refreshed = OauthClient {
+            redirect_uris: vec![REDIRECT.into()],
+            fetched_at: Some(1_500),
+            ..document
+        };
+        let current = oauth
+            .save_oauth_metadata_client(refreshed, Some(checked.version))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut stale = new_grant(&ana, &checked, &session, 2_000);
+        stale.redirect_uri = withdrawn.into();
+        assert_eq!(
+            oauth.create_oauth_grant(stale.clone()).await.unwrap(),
+            OauthGranted::ClientChanged
+        );
+        assert!(oauth.oauth_grants(ana.id).await.unwrap().is_empty());
+        let code = oauth
+            .redeem_oauth_code(redeem(&stale, 2_010))
+            .await
+            .unwrap();
+        assert_eq!(code, OauthRedeemed::Invalid, "no code was stored");
+        let unused = oauth.oauth_client(&current.id).await.unwrap().unwrap();
+        assert_eq!(unused, current, "no use was recorded either");
+
+        // Checked against the copy stored now, it is made.
+        let grant = new_grant(&ana, &current, &session, 2_000);
+        assert_eq!(oauth.create_oauth_grant(grant).await.unwrap(), CREATED);
     }
 
     pub(crate) async fn a_code_is_redeemed_once(store: Arc<dyn Store>) {
@@ -606,8 +807,8 @@ pub(crate) mod conformance {
                 r.resource = "https://mail.example.net/mcp".into();
                 r.requested_resource = Some(RESOURCE.into());
             },
-            |r| r.now = 2_060,
-            |r| r.now = 9_999,
+            |r| r.clock = OauthClock::at(2_060),
+            |r| r.clock = OauthClock::at(9_999),
         ];
         for spoil in spoils {
             let (account, _, grant) = granted(&*store).await;
@@ -646,7 +847,7 @@ pub(crate) mod conformance {
         }
         let mut issued = 0;
         for task in tasks {
-            match task.await.unwrap() {
+            match joined(task, "a concurrent redemption").await {
                 OauthRedeemed::Issued(_) => issued += 1,
                 OauthRedeemed::Replayed(_) | OauthRedeemed::Invalid => {}
             }
@@ -761,7 +962,7 @@ pub(crate) mod conformance {
         }
         let mut winners = Vec::new();
         for task in tasks {
-            match task.await.unwrap() {
+            match joined(task, "a concurrent rotation").await {
                 (OauthRotated::Rotated(_), hashes) => winners.push(hashes),
                 (OauthRotated::Retried, (access, refresh)) => {
                     assert!(!alive(&*store, &access).await);
@@ -784,7 +985,10 @@ pub(crate) mod conformance {
         let (ana, client, first) = granted(&*store).await;
         let session = session(&*store, &ana).await;
         let second = new_grant(&ana, &client, &session, 2_500);
-        assert!(oauth.create_oauth_grant(second.clone()).await.unwrap());
+        assert_eq!(
+            oauth.create_oauth_grant(second.clone()).await.unwrap(),
+            CREATED
+        );
         let (eva, _, hers) = granted(&*store).await;
 
         let ids = |grants: Vec<OauthGrant>| grants.into_iter().map(|g| g.id).collect::<Vec<_>>();
@@ -865,7 +1069,10 @@ pub(crate) mod conformance {
         assert!(oauth.oauth_grants(ana.id).await.unwrap().is_empty());
         // The kept session can approve again.
         let again = new_grant(&ana, &client, &kept, 3_000);
-        assert!(oauth.create_oauth_grant(again.clone()).await.unwrap());
+        assert_eq!(
+            oauth.create_oauth_grant(again.clone()).await.unwrap(),
+            CREATED
+        );
         let tokens = redeem(&again, 3_001);
         oauth.redeem_oauth_code(tokens.clone()).await.unwrap();
 
@@ -898,7 +1105,10 @@ pub(crate) mod conformance {
             let account = self::account(&*store).await;
             let session = self::session(&*store, &account).await;
             let grant = new_grant(&account, &shared, &session, 4_000);
-            assert!(oauth.create_oauth_grant(grant.clone()).await.unwrap());
+            assert_eq!(
+                oauth.create_oauth_grant(grant.clone()).await.unwrap(),
+                CREATED
+            );
             let tokens = redeem(&grant, 4_001);
             let done = oauth.redeem_oauth_code(tokens.clone()).await.unwrap();
             assert!(matches!(done, OauthRedeemed::Issued(_)));
@@ -941,7 +1151,10 @@ pub(crate) mod conformance {
         // stays until it has been idle long enough.
         let session = session(&*store, &account).await;
         let grant = new_grant(&account, &client, &session, 5_000);
-        assert!(oauth.create_oauth_grant(grant.clone()).await.unwrap());
+        assert_eq!(
+            oauth.create_oauth_grant(grant.clone()).await.unwrap(),
+            CREATED
+        );
         let tokens = redeem(&grant, 5_010);
         oauth.redeem_oauth_code(tokens.clone()).await.unwrap();
         oauth
@@ -967,6 +1180,42 @@ pub(crate) mod conformance {
         assert!(oauth.oauth_client(&client.id).await.unwrap().is_some());
         oauth.purge_oauth(end, 1_000, 5_010).await.unwrap();
         assert!(oauth.oauth_client(&client.id).await.unwrap().is_none());
+
+        // A client whose document was fetched again lately stays, however
+        // old the row and its last use: someone is approving it, and the
+        // decision would otherwise find it gone.
+        let url = format!("https://{}.example/client.json", unique("m"));
+        let document = OauthClient {
+            id: url.clone(),
+            kind: OAUTH_CLIENT_METADATA.into(),
+            name: "Document".into(),
+            uri: None,
+            redirect_uris: vec![REDIRECT.into()],
+            auth_method: "none".into(),
+            secret_hash: None,
+            created_at: 1_000,
+            fetched_at: Some(1_000),
+            last_used_at: None,
+            version: 0,
+        };
+        let first = oauth
+            .save_oauth_metadata_client(document.clone(), None)
+            .await
+            .unwrap()
+            .unwrap();
+        let refetched = OauthClient {
+            fetched_at: Some(6_000),
+            ..document
+        };
+        oauth
+            .save_oauth_metadata_client(refetched, Some(first.version))
+            .await
+            .unwrap()
+            .unwrap();
+        oauth.purge_oauth(end, 5_999, 5_999).await.unwrap();
+        assert!(oauth.oauth_client(&url).await.unwrap().is_some());
+        oauth.purge_oauth(end, 6_000, 0).await.unwrap();
+        assert!(oauth.oauth_client(&url).await.unwrap().is_none());
 
         // A client with a grant stays however old it is.
         let (_, client, _) = granted(&*store).await;
