@@ -62,6 +62,8 @@ const MAX_SUBJECT_INPUT_CHARS: u64 = 500;
 const MAX_BODY_INPUT_CHARS: u64 = 200_000;
 /// A reply carries at most this many `References`, the newest ones.
 const MAX_REFERENCES: usize = 30;
+/// The keywords of a draft that `create_draft` and `send_email` store.
+const DRAFT_KEYWORDS: [&str; 2] = ["$draft", "$seen"];
 
 macro_rules! handler {
     ($function:ident) => {{
@@ -1281,7 +1283,10 @@ async fn compose(ctx: &ToolCtx<'_>, args: &Args) -> Result<Composed, ToolError> 
 
     let mut email = json!({
         "mailboxIds": { drafts: true },
-        "keywords": { "$draft": true, "$seen": true },
+        "keywords": DRAFT_KEYWORDS
+            .map(|keyword| (keyword.to_owned(), Value::Bool(true)))
+            .into_iter()
+            .collect::<Map<_, _>>(),
         "from": [{
             "name": identity["name"].as_str().filter(|name| !name.trim().is_empty()),
             "email": identity["email"],
@@ -1360,6 +1365,55 @@ const SEND_UNKNOWN: &str = "The email may have been sent: the server failed whil
     Tell the user, who can ask a recipient, or the server's administrator, whether it arrived \
     before sending it again.";
 
+/// What became of the draft of a refused send.
+enum Discarded {
+    /// Removed, or already gone: nothing of the call is left.
+    Removed,
+    /// Changed by someone else since this call stored it, so kept.
+    Kept,
+    /// Not removed, for a reason of the server's: still in Drafts.
+    Failed,
+}
+
+/// Removes the draft a refused send stored. It exists only as a step of
+/// the call; left behind, every refused send would put a message the user
+/// never wrote in Drafts.
+///
+/// The refusal proves only that this call queued nothing. The draft sat in
+/// Drafts for the whole call, where any client of the account can open it,
+/// change it, or send it, so it is removed only while it is exactly as this
+/// call stored it and no submission is recorded for it, checked under the
+/// account's lock (`Mail::destroy_unsent_email`). A plain `Email/set`
+/// destroy would remove it from wherever it is, the Sent mailbox included.
+async fn discard_draft(ctx: &ToolCtx<'_>, id: &str, drafts: &str) -> Discarded {
+    let account = ctx.caller.account.id;
+    let (Some(email), Some(drafts)) = (rp_jmap::email_id(id), rp_jmap::mailbox_id(drafts)) else {
+        tracing::error!(%account, "the draft of a refused MCP send has an id that is not one");
+        return Discarded::Failed;
+    };
+    let expected = rp_mail::UnsentEmail {
+        mailboxes: vec![drafts],
+        keywords: rp_mail::keyword::split(DRAFT_KEYWORDS),
+    };
+    match ctx
+        .mail
+        .destroy_unsent_email(account, email, expected)
+        .await
+    {
+        Ok(rp_mail::UnsentDestroy::Destroyed | rp_mail::UnsentDestroy::Missing) => {
+            Discarded::Removed
+        }
+        Ok(rp_mail::UnsentDestroy::Kept) => {
+            tracing::info!(%account, "the draft of a refused MCP send changed meanwhile and was kept");
+            Discarded::Kept
+        }
+        Err(error) => {
+            tracing::warn!(%account, %error, "the draft of a refused MCP send stayed in Drafts");
+            Discarded::Failed
+        }
+    }
+}
+
 async fn send_email(ctx: &ToolCtx<'_>, args: Args) -> ToolResult {
     const NOT_SENT: &str = "The email was not sent";
     let composed = compose(ctx, &args).await?;
@@ -1421,14 +1475,18 @@ async fn send_email(ctx: &ToolCtx<'_>, args: Args) -> ToolResult {
         let refused = submission.and_then(|answer| answer["notCreated"].get("send"));
         return Err(match (refused, id) {
             (Some(refusal), Some(id)) => {
-                // The draft exists only as a step of this call. Left
-                // behind, every refused send would put a message the user
-                // never wrote in Drafts.
-                let destroy = call(ctx, "Email/set", json!({ "destroy": [id] }), "d");
-                if jmap(ctx, vec![destroy]).await.is_err() {
-                    tracing::warn!(account = %ctx.caller.account.id, "the draft of a refused MCP send stayed in Drafts");
-                }
-                ToolError::failed(format!("{NOT_SENT}: {}.", set_error_text(refusal)))
+                let reason = set_error_text(refusal);
+                let left = match discard_draft(ctx, &id, drafts).await {
+                    Discarded::Removed => String::new(),
+                    Discarded::Kept => format!(
+                        " Its draft (id {id}) was kept: it changed after this call saved it, so \
+                         another client may have moved, edited or sent it."
+                    ),
+                    Discarded::Failed => format!(
+                        " Its draft (id {id}) could not be removed and stays in the Drafts mailbox."
+                    ),
+                };
+                ToolError::failed(format!("{NOT_SENT}: {reason}.{left}"))
             }
             (Some(refusal), None) => {
                 ToolError::failed(format!("{NOT_SENT}: {}.", set_error_text(refusal)))

@@ -627,7 +627,24 @@ carries JSON-RPC error `-32003`.
 Tools never delete mail. Moving to Trash is the strongest thing an assistant
 can do to a message. (One removal is not the assistant's: when a send is
 refused after its message was stored, `send_email` removes that message
-again, so a refused send leaves nothing in Drafts.)
+again, so that a refused send does not leave a message the user never wrote
+in Drafts.)
+
+That removal is conditional. The refusal proves only that this call queued
+nothing, and the draft sat in Drafts for the whole call, where any client of
+the account can change or send it. So `send_email` does not destroy it by
+id (`Email/set` would remove it from wherever it is, Sent included): the
+store destroys it only while it is exactly as the call stored it (in Drafts
+alone, not `\Deleted`, with `$draft` and `$seen` and no other keyword) and
+no submission is recorded for it, all checked under the account's lock
+(`Mail::destroy_unsent_email`). The error then says only that the email was
+not sent, and why. When the draft changed, it is kept, and the error says so
+and gives its id; when it cannot be removed (the store failed), the error
+says it stays in Drafts and gives its id. One window remains: a submission
+is recorded after the outbound queue takes its message, so another client's
+send of this very draft that falls between the two is not seen, and its
+message leaves without a Sent copy. That needs the other client to send a
+draft within the moments it exists, during one tool call.
 
 A send is refused only when `EmailSubmission/set` answers with a SetError
 for it, which it gives before it hands anything to the outbound queue. When

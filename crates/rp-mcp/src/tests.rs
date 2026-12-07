@@ -2013,6 +2013,87 @@ async fn send_email_refusals_leave_nothing_behind() {
     assert_eq!(submissions["list"], json!([]));
 }
 
+/// More recipients than one message may have: the submission refuses the
+/// send after its draft was stored.
+fn refused_send() -> Value {
+    let crowd: Vec<String> = (0..101).map(|i| format!("a{i}@example.org")).collect();
+    json!({ "to": crowd[..60], "cc": crowd[60..], "subject": "Crowd", "body": "x" })
+}
+
+/// The draft of a refused send that another client changed or sent while
+/// the call ran is kept, wherever it is, and the error says so and names
+/// it. The other client's change is simulated by a trigger that makes it
+/// as the draft is stored.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_send_keeps_a_draft_another_client_changed() {
+    let env = Env::new().await;
+    let cases = [
+        // Flagged by someone looking at Drafts.
+        "UPDATE email SET sys_flags = sys_flags | 4 \
+         WHERE account_id = NEW.account_id AND id = NEW.id",
+        // Sent by someone, from Drafts: the submission is recorded.
+        "INSERT INTO email_submission (account_id, id, email_id, identity, envelope, \
+         send_at, delivery, outbound_id) \
+         VALUES (NEW.account_id, -NEW.id, NEW.id, 'ana@example.org', '{}', 0, '{}', 'q')",
+    ];
+    for (n, statement) in cases.iter().enumerate() {
+        env.store
+            .execute_sql(&format!(
+                "CREATE FUNCTION other_client{n}() RETURNS trigger LANGUAGE plpgsql \
+                 AS $$ BEGIN {statement}; RETURN NULL; END $$; \
+                 CREATE TRIGGER other_client AFTER INSERT ON email \
+                 FOR EACH ROW EXECUTE FUNCTION other_client{n}();"
+            ))
+            .await;
+        let message = env.tool_error("send_email", refused_send()).await;
+        env.store
+            .execute_sql("DROP TRIGGER other_client ON email;")
+            .await;
+        let drafts = env.ids_in("drafts").await;
+        assert_eq!(drafts.len(), n + 1, "{message}");
+        let id = &drafts[0];
+        assert_eq!(
+            message,
+            format!(
+                "The email was not sent: at most 100 recipients. Its draft (id {id}) was kept: \
+                 it changed after this call saved it, so another client may have moved, edited \
+                 or sent it."
+            )
+        );
+    }
+    // Nothing of it went out from this call.
+    assert_eq!(env.delivered_to(&env.eva).await.len(), 0);
+}
+
+/// The draft of a refused send cannot be removed: the error says the
+/// draft stays, and which it is, instead of promising a clean Drafts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_send_names_a_draft_it_could_not_remove() {
+    let env = Env::new().await;
+    env.store
+        .execute_sql(
+            "CREATE FUNCTION keep_email() RETURNS trigger LANGUAGE plpgsql \
+             AS $$ BEGIN RAISE EXCEPTION 'injected failure'; END $$; \
+             CREATE TRIGGER keep_email BEFORE DELETE ON email \
+             FOR EACH ROW EXECUTE FUNCTION keep_email();",
+        )
+        .await;
+    let message = env.tool_error("send_email", refused_send()).await;
+    let drafts = env.ids_in("drafts").await;
+    assert_eq!(drafts.len(), 1, "{message}");
+    assert_eq!(
+        message,
+        format!(
+            "The email was not sent: at most 100 recipients. Its draft (id {}) could not be \
+             removed and stays in the Drafts mailbox.",
+            drafts[0]
+        )
+    );
+    let draft = env.tool("get_email", json!({ "id": drafts[0] })).await;
+    assert_eq!(draft["subject"], "Crowd");
+    assert_eq!(draft["is_draft"], true);
+}
+
 /// The submission fails after the outbound queue took the message: the
 /// record of it cannot be written. The mail goes out all the same, so the
 /// draft must stay, and the model must hear that the email may have been
