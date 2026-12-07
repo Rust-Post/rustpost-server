@@ -245,6 +245,15 @@ FROM`, `TO`, `CC` and `BCC` match group names too. The groups are kept in
 the message's cached metadata beside the flat address lists, so a message
 stored before this shows its members without their groups.
 
+STARTTLS is valid only in the not authenticated state (RFC 9051 3 and
+6.2, RFC 3501 3 and 6.2): with TLS configured, it is announced, and
+taken, only while the client has not logged in and the connection is not
+TLS yet. After `LOGIN` or `AUTHENTICATE` it gets
+`BAD STARTTLS is only valid before authentication`, on any connection,
+and the session goes on as it was, still logged in and with the same
+mailbox selected; neither the login's `OK [CAPABILITY ...]` nor
+`CAPABILITY` lists it from then on.
+
 Refusals carry the response codes of RFC 5530 and RFC 9051 7.1, chosen by
 what the client can do next:
 
@@ -561,7 +570,8 @@ own name (RFC 9051 Appendix A).
   the session's `rev2` and answers `* ENABLED IMAP4rev2`. Until a client
   sends it, answers follow IMAP4rev1, as 7.2.2 asks of a server that
   announces both. CAPABILITY is the same before and after any ENABLE
-  (6.3.1): it depends on the configuration and the connection's TLS only.
+  (6.3.1): it depends on the configuration, the connection's TLS and
+  whether the client has logged in (STARTTLS is offered before login only).
 - Strings: a quoted string may carry UTF-8 in either mode (4.3.1 asks
   servers to accept it), for every command: imap-codec's `ext_utf8`
   feature, and the same rule in `rp-imap-wire`'s own parsers (the extended

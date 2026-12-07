@@ -24,6 +24,7 @@ workspace = true
 
 [dev-dependencies]
 time.workspace = true
+rcgen.workspace = true
 rp-blob.workspace = true
 rp-store.workspace = true
 rp-store-postgres = { workspace = true, features = ["test-support"] }

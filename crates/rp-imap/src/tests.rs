@@ -278,6 +278,105 @@ async fn sasl_plain_refuses_to_act_as_another_user() {
     assert!(reply.contains("NO [AUTHENTICATIONFAILED]"), "{reply}");
 }
 
+/// A server certificate for STARTTLS. The tests that use it never finish
+/// a handshake: they look at what the server answers in the clear.
+fn tls_acceptor() -> TlsAcceptor {
+    use tokio_rustls::rustls::ServerConfig;
+    use tokio_rustls::rustls::crypto::aws_lc_rs;
+    use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+    let cert = CertificateDer::from(certified.cert.der().to_vec());
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+        certified.signing_key.serialize_der(),
+    ));
+    let config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .unwrap();
+    TlsAcceptor::from(Arc::new(config))
+}
+
+/// Whether the capability list in `reply` (untagged or a response code)
+/// names `capability`.
+fn announces(reply: &str, capability: &str) -> bool {
+    let start = reply.find("CAPABILITY ").expect(reply) + "CAPABILITY ".len();
+    let end = reply[start..].find([']', '\r']).unwrap() + start;
+    reply[start..end].split(' ').any(|c| c == capability)
+}
+
+/// STARTTLS is valid only in the not authenticated state (RFC 9051 3 and
+/// 6.2, RFC 3501 3 and 6.2): once logged in it is BAD, in the authenticated
+/// and in the selected state, and the session goes on in the clear just as
+/// it was. Before login it is still taken.
+#[tokio::test(flavor = "multi_thread")]
+async fn starttls_after_login_is_bad_and_changes_nothing() {
+    let server = start_with(true, |config| config.tls = Some(tls_acceptor())).await;
+    let (mut client, _) = Client::connect(server.addr).await;
+    let reply = client.run("STARTTLS").await;
+    assert!(reply.starts_with("t1 OK "), "{reply}");
+    drop(client);
+
+    server
+        .mail
+        .deliver(&server.account, Arc::new(MESSAGE.to_vec()))
+        .await
+        .unwrap();
+    let mut client = Client::login(server.addr).await;
+    let reply = client.run("STARTTLS").await;
+    assert_eq!(
+        reply,
+        "t2 BAD STARTTLS is only valid before authentication\r\n"
+    );
+    let reply = client.run("SELECT INBOX").await;
+    assert!(reply.contains("* 1 EXISTS"), "{reply}");
+    let reply = client.run("STARTTLS").await;
+    assert_eq!(
+        reply,
+        "t4 BAD STARTTLS is only valid before authentication\r\n"
+    );
+    // Still logged in, the mailbox still selected, and the next commands,
+    // pipelined behind a refused STARTTLS too, read in the clear.
+    let reply = client.run("FETCH 1 FLAGS").await;
+    assert!(reply.contains("* 1 FETCH (FLAGS ("), "{reply}");
+    assert!(reply.contains("t5 OK "), "{reply}");
+    client
+        .io
+        .get_mut()
+        .write_all(b"p1 STARTTLS\r\np2 NOOP\r\n")
+        .await
+        .unwrap();
+    let reply = client.run("LOGOUT").await;
+    assert!(
+        reply.starts_with("p1 BAD STARTTLS is only valid before authentication\r\np2 OK "),
+        "{reply}"
+    );
+    assert!(reply.ends_with("t6 OK LOGOUT completed\r\n"), "{reply}");
+}
+
+/// STARTTLS is offered before login only (RFC 9051 6.2): not in the
+/// capabilities of the login's OK, nor in CAPABILITY after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn capability_after_login_does_not_offer_starttls() {
+    let server = start_with(true, |config| config.tls = Some(tls_acceptor())).await;
+    let (mut client, greeting) = Client::connect(server.addr).await;
+    assert!(announces(&greeting, "STARTTLS"), "{greeting}");
+    let reply = client.run("CAPABILITY").await;
+    assert!(announces(&reply, "STARTTLS"), "{reply}");
+    let reply = client
+        .run(&format!("LOGIN ana@example.org {}", test_password()))
+        .await;
+    assert!(reply.contains(" OK [CAPABILITY "), "{reply}");
+    assert!(!announces(&reply, "STARTTLS"), "{reply}");
+    let reply = client.run("CAPABILITY").await;
+    assert!(!announces(&reply, "STARTTLS"), "{reply}");
+    let reply = client.run("SELECT INBOX").await;
+    assert!(reply.contains(" OK "), "{reply}");
+    let reply = client.run("CAPABILITY").await;
+    assert!(!announces(&reply, "STARTTLS"), "{reply}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn list_reports_special_use() {
     let server = start(true).await;

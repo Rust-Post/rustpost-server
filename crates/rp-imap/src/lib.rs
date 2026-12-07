@@ -349,7 +349,7 @@ impl Session {
     }
 
     /// The same before and after ENABLE (RFC 9051 6.3.1): only the
-    /// connection's TLS and the configuration change it.
+    /// configuration, the connection's TLS and logging in change it.
     fn capabilities(&mut self) -> anyhow::Result<String> {
         let append_limit = format!("APPENDLIMIT={}", self.config.max_message_size);
         let mut list = vec!["IMAP4rev1"];
@@ -376,7 +376,9 @@ impl Session {
             "UIDPLUS",
             "UNSELECT",
         ]);
-        if self.config.tls.is_some() && !self.stream()?.is_tls() {
+        // STARTTLS is valid only before authentication (RFC 9051 6.2,
+        // RFC 3501 6.2), so it is not offered once logged in.
+        if self.config.tls.is_some() && !self.stream()?.is_tls() && self.account.is_none() {
             list.push("STARTTLS");
         }
         if self.can_authenticate()? {
@@ -629,6 +631,16 @@ impl Session {
                     .await?;
                 return Ok(Flow::Continue);
             }
+            // STARTTLS is valid only in the not authenticated state (RFC
+            // 9051 6.2, RFC 3501 6.2); a command in the wrong state gets
+            // BAD or NO (section 3 of both). The session goes on unchanged.
+            (Some(_), Command::StartTls) => {
+                self.line(&format!(
+                    "{tag} BAD STARTTLS is only valid before authentication"
+                ))
+                .await?;
+                return Ok(Flow::Continue);
+            }
             _ => {}
         }
 
@@ -829,11 +841,10 @@ impl Session {
         self.line(&format!("{tag} OK begin TLS")).await?;
         self.flush().await?;
         // A new decoder discards anything sent before the handshake, which
-        // is what stops STARTTLS command injection.
+        // is what stops STARTTLS command injection. STARTTLS comes before
+        // login, so before any ENABLE IMAP4rev2: the decoder starts as a
+        // new session's does.
         self.decoder = Decoder::new(self.config.max_message_size);
-        if self.rev2 {
-            self.decoder.utf8_names();
-        }
         let stream = self.stream.take().context("connection is gone")?;
         self.stream = Some(stream.upgrade(&acceptor).await?);
         Ok(Flow::Continue)
