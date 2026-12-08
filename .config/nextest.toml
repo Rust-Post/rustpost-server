@@ -1,0 +1,16 @@
+# cargo nextest: each test runs in a process of its own, and the tests of
+# every crate run side by side. Tests that need PostgreSQL each work in a
+# schema of their own (rp-store-postgres/src/testing.rs), so they may.
+
+[profile.default]
+# A test that runs past a minute is reported as slow; one that runs past
+# five is killed, so a test that hangs fails alone instead of stalling the
+# run until the job's time limit.
+slow-timeout = { period = "60s", terminate-after = 5 }
+
+[profile.ci]
+# Report every failure of the run, not only the first.
+fail-fast = false
+# Show the output of failed tests once more at the end of the log.
+final-status-level = "slow"
+failure-output = "immediate-final"
