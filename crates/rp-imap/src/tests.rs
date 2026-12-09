@@ -6269,11 +6269,17 @@ async fn random_saved_results_follow_a_model() {
                     let reply = client.run("UID EXPUNGE $").await;
                     assert!(reply.contains(" OK "), "{context}: {reply}");
                     let after = searched(&client.run("UID SEARCH ALL").await);
-                    for uid in &before {
-                        let kept = after.contains(uid);
-                        let should = !saved.contains(uid) && !gone.contains(uid);
-                        assert_eq!(kept, should, "{context}: UID {uid}: {reply}");
-                    }
+                    let kept: Vec<u32> = before
+                        .iter()
+                        .copied()
+                        .filter(|u| after.contains(u))
+                        .collect();
+                    let should: Vec<u32> = before
+                        .iter()
+                        .copied()
+                        .filter(|u| !saved.contains(u) && !gone.contains(u))
+                        .collect();
+                    assert_eq!(kept, should, "{context}: {reply}");
                 }
                 9 => {
                     let command = ["SELECT INBOX", "EXAMINE INBOX"][dice.roll(2) as usize];
