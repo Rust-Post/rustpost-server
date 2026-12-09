@@ -161,6 +161,8 @@ where
     oauth::a_code_that_does_not_match_is_used_up(make().await).await;
     oauth::concurrent_redemptions_have_one_winner(make().await).await;
     oauth::a_refresh_token_rotates_once(make().await).await;
+    oauth::a_rotated_refresh_token_ends_its_grant_whenever_it_comes_back(make().await).await;
+    oauth::a_grant_rotates_only_so_often(make().await).await;
     oauth::concurrent_rotations_have_one_winner(make().await).await;
     oauth::grants_are_listed_touched_and_deleted_per_account(make().await).await;
     oauth::account_changes_end_grants(make().await).await;

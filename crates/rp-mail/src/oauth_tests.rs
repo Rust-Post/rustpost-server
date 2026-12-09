@@ -1561,6 +1561,23 @@ struct ModelClient {
     client: OauthClient,
 }
 
+/// How often a grant's refresh tokens rotate in the model: few, so that
+/// runs reach the limit.
+const MODEL_ROTATIONS: i64 = 4;
+
+/// What a refresh request asks for besides new tokens.
+#[derive(Clone, Copy, PartialEq)]
+enum Ask {
+    /// Nothing: the grant's scopes.
+    Whole,
+    /// The first of the grant's scopes only.
+    Narrower,
+    /// A scope the grant does not have.
+    ForeignScope,
+    /// A resource the grant is not for.
+    ForeignResource,
+}
+
 struct ModelToken {
     token: String,
     expires: i64,
@@ -1593,21 +1610,35 @@ struct Model {
     accounts: Vec<ModelAccount>,
     clients: Vec<ModelClient>,
     grants: Vec<ModelGrant>,
-    /// The time of the last cleanup: tokens and unused codes that had
-    /// expired by then are gone.
+    /// The time of the last cleanup: grants that had ended by then are
+    /// gone. Nothing of a grant that stays is.
     purged_at: i64,
     /// Used codes presented again after a cleanup that ran past their
     /// expiry, while their grant was alive: each must have ended it.
     late_replays: usize,
+    /// Rotated refresh tokens presented again after the grace period,
+    /// their own expiry and a cleanup past it, while their grant was
+    /// alive: each must have ended it.
+    stale_replays: usize,
+    /// Rotated refresh tokens presented again after the grace period with
+    /// a scope or resource the grant does not have: each must have ended
+    /// its grant all the same.
+    masked_replays: usize,
+    /// Grants that ended because their refresh tokens had rotated as often
+    /// as allowed.
+    exhausted: usize,
     /// Grants whose code was used that a cleanup removed once their
-    /// tokens had expired: the used code must not keep them.
+    /// tokens had expired: neither the used code nor the rotated refresh
+    /// tokens must keep them. Counted apart when the grant had rotated.
     idled: usize,
+    idled_rotated: usize,
     steps: usize,
 }
 
 impl Model {
     async fn new(seed: u64) -> Self {
-        let w = world().await;
+        let mut w = world().await;
+        w.server = w.server.with_max_rotations(MODEL_ROTATIONS);
         let mut accounts = Vec::new();
         for name in ["ana", "eva", "leo"] {
             let account = w.user(name).await;
@@ -1640,7 +1671,11 @@ impl Model {
             grants: Vec::new(),
             purged_at: 0,
             late_replays: 0,
+            stale_replays: 0,
+            masked_replays: 0,
+            exhausted: 0,
             idled: 0,
+            idled_rotated: 0,
             steps: 0,
         }
     }
@@ -1649,9 +1684,9 @@ impl Model {
         self.w.now()
     }
 
-    /// Whether the token's row still exists, as far as the cleanup goes.
-    fn kept(&self, token: &ModelToken) -> bool {
-        token.expires > self.purged_at
+    /// How often the grant's refresh tokens have rotated.
+    fn rotations(grant: &ModelGrant) -> i64 {
+        grant.refresh.iter().filter(|t| t.used_at.is_some()).count() as i64
     }
 
     fn access_works(&self, grant: &ModelGrant, index: usize) -> bool {
@@ -1770,15 +1805,11 @@ impl Model {
         let result = self.redeem_with(index, client, &verifier).await;
         let now = self.now();
         let grant = &self.grants[index];
-        // The cleanup takes a code only if nobody used it. A used one is
-        // there for as long as its grant, so presenting it again ends the
-        // grant whenever that happens.
-        let code_gone = !grant.code_used && grant.code_expires <= self.purged_at;
-        if !grant.alive || code_gone {
-            assert!(
-                result.is_err(),
-                "a code of a dead grant, or a purged one, was redeemed"
-            );
+        // The cleanup takes a code only with its grant: one nobody used,
+        // once it expired. A used one is there for as long as its grant,
+        // so presenting it again ends the grant whenever that happens.
+        if !grant.alive {
+            assert!(result.is_err(), "a code of a dead grant was redeemed");
         } else if grant.code_used {
             assert!(result.is_err(), "a code was redeemed twice");
             if grant.code_expires <= self.purged_at {
@@ -1804,12 +1835,13 @@ impl Model {
         client: usize,
         token: usize,
         scope: Option<&str>,
+        resource: Option<&str>,
     ) -> std::result::Result<Tokens, TokenError> {
         let client = self.clients[client].client.clone();
         let token = self.grants[grant].refresh[token].token.clone();
         self.w
             .mail
-            .oauth_refresh(&self.w.server, &client, &token, scope, None)
+            .oauth_refresh(&self.w.server, &client, &token, scope, resource)
             .await
     }
 
@@ -1826,43 +1858,215 @@ impl Model {
         };
         let own = self.grants[index].client;
         if self.rng.chance(8) {
+            // To another client the token is unknown, used or not: it gets
+            // nothing and changes nothing.
             let other = (own + 1) % self.clients.len();
-            let stolen = self.refresh_with(index, other, which, None).await;
+            let stolen = self.refresh_with(index, other, which, None, None).await;
             assert!(stolen.is_err(), "another client used a refresh token");
             return;
         }
-        // Sometimes narrower: the first scope only.
+        let ask = match self.rng.below(12) {
+            0..=3 => Ask::Narrower,
+            4 => Ask::ForeignScope,
+            5 => Ask::ForeignResource,
+            _ => Ask::Whole,
+        };
+        self.present(index, which, ask).await;
+    }
+
+    /// Presents refresh token `which` of a grant as its own client, and
+    /// holds the answer to the order of docs/mcp.md 4.5: a token that was
+    /// rotated before is a retry or ends the grant, whatever the request
+    /// asks for and whether or not the token has expired; only then what
+    /// the request asks for, the token's expiry and the rotation limit.
+    async fn present(&mut self, index: usize, which: usize, ask: Ask) {
+        let own = self.grants[index].client;
         let narrowed = self.grants[index]
             .scope
             .split(' ')
             .next()
             .unwrap()
             .to_owned();
-        let scope = self.rng.chance(3).then_some(narrowed.as_str());
-        let result = self.refresh_with(index, own, which, scope).await;
+        let (scope, resource) = match ask {
+            Ask::Whole => (None, None),
+            Ask::Narrower => (Some(narrowed.as_str()), None),
+            // Not a scope of this server, so never one of the grant's.
+            Ask::ForeignScope => (Some("mail:everything"), None),
+            Ask::ForeignResource => (None, Some("https://other.example/mcp")),
+        };
+        let result = self.refresh_with(index, own, which, scope, resource).await;
         let now = self.now();
         let grant = &self.grants[index];
-        let token = &grant.refresh[which];
-        if !grant.alive || token.expires <= now {
-            assert!(result.is_err(), "a dead or expired refresh token worked");
+        let (used_at, expires) = (grant.refresh[which].used_at, grant.refresh[which].expires);
+        let (rotations, whole) = (Self::rotations(grant), grant.scope.clone());
+        if !grant.alive {
+            assert!(result.is_err(), "a refresh token of a dead grant worked");
             return;
         }
-        match token.used_at {
-            Some(used_at) if now - used_at < REFRESH_GRACE => {
-                assert!(result.is_err(), "a rotated refresh token worked again");
+        if let Some(used_at) = used_at {
+            assert!(
+                matches!(result, Err(TokenError::InvalidGrant)),
+                "step {}: a rotated refresh token was not answered invalid_grant",
+                self.steps
+            );
+            if now - used_at < REFRESH_GRACE {
+                // A retry: nothing changes.
+                return;
             }
-            Some(_) => {
-                assert!(result.is_err(), "a replayed refresh token worked");
-                self.grants[index].alive = false;
+            // A replay: the grant ends, whenever it comes.
+            if expires <= now && expires <= self.purged_at {
+                self.stale_replays += 1;
             }
-            None => {
-                let expected = scope.map_or(grant.scope.clone(), str::to_owned);
-                self.grants[index].refresh[which].used_at = Some(now);
-                self.issued(
-                    index,
-                    result.expect("a live refresh token was refused"),
-                    &expected,
+            if matches!(ask, Ask::ForeignScope | Ask::ForeignResource) {
+                self.masked_replays += 1;
+            }
+            self.grants[index].alive = false;
+            return;
+        }
+        // Nobody used it. What the request asks for comes next, and uses
+        // nothing up.
+        match ask {
+            Ask::ForeignScope => {
+                assert!(
+                    matches!(result, Err(TokenError::InvalidScope)),
+                    "step {}: a scope the grant lacks was not invalid_scope",
+                    self.steps
                 );
+                return;
+            }
+            Ask::ForeignResource => {
+                assert!(
+                    matches!(result, Err(TokenError::InvalidTarget)),
+                    "step {}: a resource the grant lacks was not invalid_target",
+                    self.steps
+                );
+                return;
+            }
+            Ask::Whole | Ask::Narrower => {}
+        }
+        if expires <= now {
+            // Too late, and nothing changes: the idle grant is the
+            // cleanup's to end.
+            assert!(result.is_err(), "an expired refresh token worked");
+            return;
+        }
+        if rotations >= MODEL_ROTATIONS {
+            assert!(
+                result.is_err(),
+                "a grant rotated more often than it is allowed"
+            );
+            self.exhausted += 1;
+            self.grants[index].alive = false;
+            return;
+        }
+        let expected = match ask {
+            Ask::Narrower => narrowed,
+            _ => whole,
+        };
+        self.grants[index].refresh[which].used_at = Some(now);
+        self.issued(
+            index,
+            result.expect("a live refresh token was refused"),
+            &expected,
+        );
+    }
+
+    /// A rotated refresh token of a live grant comes back, as a replay
+    /// does: at once, a grace period later, or a month later, when the
+    /// tokens of before have expired and the apps still connected have
+    /// refreshed twice since. Then the longest gone that there is, and
+    /// half the time after a cleanup, which must have left it where it
+    /// was.
+    async fn replay_rotated(&mut self) {
+        match self.rng.below(4) {
+            0 => {}
+            1 => self.w.advance(REFRESH_GRACE),
+            _ => {
+                self.age().await;
+                self.age().await;
+            }
+        }
+        let now = self.now();
+        // (expired, grant, token), the expired ones first.
+        let mut used: Vec<(bool, usize, usize)> = Vec::new();
+        for (index, grant) in self.grants.iter().enumerate() {
+            if !grant.alive {
+                continue;
+            }
+            for (which, token) in grant.refresh.iter().enumerate() {
+                if token.used_at.is_some() {
+                    used.push((token.expires <= now, index, which));
+                }
+            }
+        }
+        let expired: Vec<_> = used.iter().copied().filter(|found| found.0).collect();
+        let from = if expired.is_empty() { used } else { expired };
+        if from.is_empty() {
+            return;
+        }
+        let (_, index, which) = from[self.rng.below(from.len())];
+        if self.rng.chance(2) {
+            self.purge().await;
+        }
+        let ask = match self.rng.below(4) {
+            0 => Ask::ForeignScope,
+            1 => Ask::ForeignResource,
+            _ => Ask::Whole,
+        };
+        self.present(index, which, ask).await;
+    }
+
+    /// A refresh token nobody used, presented around the end of its 30
+    /// days: a second before, at the very second, a second after, or an
+    /// hour after. Before, it rotates; from then on it is refused and
+    /// nothing changes. Half the time the cleanup follows, at that same
+    /// moment.
+    async fn expire_edge(&mut self) {
+        let now = self.now();
+        let unused: Vec<(usize, usize, i64)> = self
+            .grants
+            .iter()
+            .enumerate()
+            .filter(|(_, grant)| grant.alive)
+            .filter_map(|(index, grant)| {
+                let newest = grant.refresh.last()?;
+                let which = grant.refresh.len() - 1;
+                newest
+                    .used_at
+                    .is_none()
+                    .then_some((index, which, newest.expires))
+            })
+            .collect();
+        if unused.is_empty() {
+            return;
+        }
+        let (index, which, expires) = unused[self.rng.below(unused.len())];
+        let around = [-1, 0, 1, 3_600][self.rng.below(4)];
+        let at = expires + around;
+        if at > now {
+            self.w.advance(at - now);
+        }
+        self.present(index, which, Ask::Whole).await;
+        if self.rng.chance(2) {
+            self.purge().await;
+        }
+    }
+
+    /// Sixteen days pass, and every app that is still connected refreshes:
+    /// twice of this, and a grant has outlived its earlier refresh tokens,
+    /// which expired, used, while it stayed.
+    async fn age(&mut self) {
+        self.w.advance(16 * 86_400);
+        let now = self.now();
+        for index in 0..self.grants.len() {
+            let grant = &self.grants[index];
+            let Some(newest) = grant.refresh.last() else {
+                continue;
+            };
+            let live = grant.alive && newest.used_at.is_none() && newest.expires > now;
+            let which = grant.refresh.len() - 1;
+            if live {
+                self.present(index, which, Ask::Whole).await;
             }
         }
     }
@@ -1875,12 +2079,13 @@ impl Model {
             return;
         }
         let pick = self.rng.below(total);
+        // The server knows every token a grant ever had for as long as the
+        // grant is there, expired or rotated, whatever the cleanup did:
+        // all but the access tokens a refresh replaced.
         let (token, exists) = if pick < grant.access.len() {
-            let token = &grant.access[pick];
-            (token, pick + 1 == grant.access.len() && self.kept(token))
+            (&grant.access[pick], pick + 1 == grant.access.len())
         } else {
-            let token = &grant.refresh[pick - grant.access.len()];
-            (token, self.kept(token))
+            (&grant.refresh[pick - grant.access.len()], true)
         };
         let other = self.rng.chance(4);
         let client = if other {
@@ -1964,6 +2169,9 @@ impl Model {
             grant.alive = has_code || has_token;
             if !grant.alive && grant.code_used {
                 self.idled += 1;
+                if grant.refresh.len() > 1 {
+                    self.idled_rotated += 1;
+                }
             }
         }
         // The cleanup also drops clients nobody uses, never one with a
@@ -2031,6 +2239,10 @@ impl Model {
         if !grant.alive || newest.used_at.is_some() || newest.expires <= self.now() {
             return;
         }
+        // A grant that had its rotations ends at the first of them, and
+        // the others find nothing.
+        let exhausted = Self::rotations(grant) >= MODEL_ROTATIONS;
+        let scope = grant.scope.clone();
         let mut tasks = Vec::new();
         for _ in 0..4 {
             let (mail, server) = (self.w.mail.clone(), self.w.server.clone());
@@ -2047,8 +2259,14 @@ impl Model {
                 winners.push(tokens);
             }
         }
+        if exhausted {
+            assert!(winners.is_empty(), "a grant rotated more than allowed");
+            self.exhausted += 1;
+            self.grants[index].alive = false;
+            return;
+        }
         assert_eq!(winners.len(), 1, "concurrent refreshes with one token");
-        let (scope, now) = (grant.scope.clone(), self.now());
+        let now = self.now();
         let last = self.grants[index].refresh.len() - 1;
         self.grants[index].refresh[last].used_at = Some(now);
         self.issued(index, winners.remove(0), &scope);
@@ -2076,36 +2294,37 @@ impl Model {
         };
         let live = |_: &Self, grant: &ModelGrant| grant.alive && !grant.refresh.is_empty();
         match self.rng.below(100) {
-            0..=13 => {
+            0..=11 => {
                 self.approve(account, client).await;
             }
-            14..=31 => match self.pick(fresh) {
+            12..=27 => match self.pick(fresh) {
                 Some(grant) => self.redeem(grant).await,
                 None => {
                     self.approve(account, client).await;
                 }
             },
-            32..=59 => {
+            28..=51 => {
                 if let Some(grant) = self.pick(live) {
                     self.refresh(grant).await;
                 }
             }
-            60..=63 => {
+            52..=53 => self.expire_edge().await,
+            54..=56 => {
                 if let Some(grant) = self.pick(live) {
                     self.revoke(grant).await;
                 }
             }
-            64..=66 => {
+            57..=58 => {
                 if let Some(grant) = self.pick(live) {
                     self.delete(grant).await;
                 }
             }
-            67..=68 => {
+            59..=60 => {
                 let disabled = !self.accounts[account].disabled;
                 self.set_disabled(account, disabled).await;
             }
-            69 => self.change_password(account).await,
-            70..=73 => {
+            61 => self.change_password(account).await,
+            62..=65 => {
                 // Now and then after everything has expired, so that the
                 // cleanup ends idle grants too: a long jump is otherwise
                 // too rare to meet one.
@@ -2114,16 +2333,21 @@ impl Model {
                 }
                 self.purge().await;
             }
-            74..=76 => self.race_redeem(account, client).await,
-            77..=82 => {
+            66..=68 => self.race_redeem(account, client).await,
+            69..=74 => {
                 if let Some(grant) = self.pick(live) {
                     self.race_refresh(grant).await;
                 }
             }
-            83..=86 => {
+            75..=79 => {
                 // A code that gave tokens, presented again: at once or,
                 // most often when there is one, long after, with a
-                // cleanup past its expiry in between.
+                // cleanup past its expiry in between. Half the time the
+                // code's minute passes and the cleanup runs first.
+                if self.rng.chance(2) {
+                    self.w.advance(CODE_TTL + 1);
+                    self.purge().await;
+                }
                 let used = |_: &Self, grant: &ModelGrant| grant.alive && grant.code_used;
                 let late = |model: &Self, grant: &ModelGrant| {
                     used(model, grant) && grant.code_expires <= model.purged_at
@@ -2136,10 +2360,26 @@ impl Model {
                     self.redeem(grant).await;
                 }
             }
+            80..=87 => self.replay_rotated().await,
+            88..=90 => self.age().await,
             _ => {
-                let jumps = [1, 20, 59, 60, 61, 300, 3_599, 3_600, 86_400, 31 * 86_400];
-                // Long jumps are rare, or little would ever be alive.
-                let limit = if self.rng.chance(15) { jumps.len() } else { 5 };
+                let jumps = [
+                    1,
+                    20,
+                    59,
+                    60,
+                    61,
+                    300,
+                    3_599,
+                    3_600,
+                    7_200,
+                    86_400,
+                    31 * 86_400,
+                ];
+                // Up to two hours most of the time, so that access tokens
+                // expire under grants that live on and the cleanup meets
+                // them. Long jumps are rare, or little would ever be alive.
+                let limit = if self.rng.chance(15) { jumps.len() } else { 9 };
                 self.w.advance(jumps[self.rng.below(limit)]);
             }
         }
@@ -2228,14 +2468,32 @@ impl Model {
     }
 }
 
+/// How often a run met the rarer cases, which the fixed seeds must cover
+/// between them.
+#[derive(Default)]
+struct Met {
+    /// A used code replayed after a cleanup past its expiry.
+    late_replays: usize,
+    /// A rotated refresh token replayed after its own expiry and a cleanup
+    /// past it.
+    stale_replays: usize,
+    /// A rotated refresh token replayed with a scope or resource its grant
+    /// does not have.
+    masked_replays: usize,
+    /// A grant ended by the rotation limit.
+    exhausted: usize,
+    /// An idle grant the cleanup ended, and of those the ones that held
+    /// rotated refresh tokens.
+    idled: usize,
+    idled_rotated: usize,
+}
+
 /// Runs `steps` random operations from `seed`, checking the invariants
 /// after each. `covers` also requires the run to have exercised rotation:
 /// only for the fixed seeds, which are known to, since a random seed may
 /// draw too few refreshes and say nothing about the implementation.
-/// Returns how often the run met the two rarer cases, which the fixed
-/// seeds must cover between them: a used code replayed after a cleanup
-/// past its expiry, and an idle grant the cleanup ended.
-async fn run_model(seed: u64, steps: usize, covers: bool) -> (usize, usize) {
+/// Returns how often the run met the rarer cases.
+async fn run_model(seed: u64, steps: usize, covers: bool) -> Met {
     let _seed = SeedOnFailure(seed);
     let mut model = Model::new(seed).await;
     for step in 0..steps {
@@ -2258,12 +2516,26 @@ async fn run_model(seed: u64, steps: usize, covers: bool) -> (usize, usize) {
     model.check(true).await;
     let issued: usize = model.grants.iter().map(|g| g.access.len()).sum();
     let rotated = model.grants.iter().filter(|g| g.access.len() > 1).count();
+    let met = Met {
+        late_replays: model.late_replays,
+        stale_replays: model.stale_replays,
+        masked_replays: model.masked_replays,
+        exhausted: model.exhausted,
+        idled: model.idled,
+        idled_rotated: model.idled_rotated,
+    };
     eprintln!(
         "seed {seed}: {} grants, {issued} token pairs, {rotated} grants rotated, \
-         {} used codes replayed after a cleanup, {} idle grants cleaned up",
+         {} used codes replayed after a cleanup, {} rotated refresh tokens replayed \
+         after their expiry and a cleanup, {} with a foreign scope or resource, \
+         {} grants out of rotations, {} idle grants cleaned up ({} had rotated)",
         model.grants.len(),
-        model.late_replays,
-        model.idled
+        met.late_replays,
+        met.stale_replays,
+        met.masked_replays,
+        met.exhausted,
+        met.idled,
+        met.idled_rotated
     );
     if covers {
         assert!(
@@ -2271,7 +2543,7 @@ async fn run_model(seed: u64, steps: usize, covers: bool) -> (usize, usize) {
             "seed {seed} issued too few tokens to have tested much"
         );
     }
-    (model.late_replays, model.idled)
+    met
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2286,18 +2558,34 @@ async fn invariants_hold_under_random_operations() {
         run_model(seed, 300, false).await;
         return;
     }
-    let (mut late_replays, mut idled) = (0, 0);
-    for seed in [0x9e37_79b9_7f4a_7c15, 20_261_205, 1] {
+    let mut total = Met::default();
+    for seed in [0x9e37_79b9_7f4a_7c15, 1, 27, 51] {
         let met = run_model(seed, 300, true).await;
-        late_replays += met.0;
-        idled += met.1;
+        total.late_replays += met.late_replays;
+        total.stale_replays += met.stale_replays;
+        total.masked_replays += met.masked_replays;
+        total.exhausted += met.exhausted;
+        total.idled += met.idled;
+        total.idled_rotated += met.idled_rotated;
     }
     assert!(
-        late_replays >= 2,
+        total.late_replays >= 2,
         "the fixed seeds replayed too few used codes after a cleanup"
     );
     assert!(
-        idled >= 2,
+        total.stale_replays >= 2,
+        "the fixed seeds replayed too few rotated refresh tokens after their expiry and a cleanup"
+    );
+    assert!(
+        total.masked_replays >= 2,
+        "the fixed seeds replayed too few rotated refresh tokens with a foreign scope or resource"
+    );
+    assert!(
+        total.exhausted >= 2,
+        "the fixed seeds ended too few grants by the rotation limit"
+    );
+    assert!(
+        total.idled >= 2 && total.idled_rotated >= 1,
         "the fixed seeds cleaned up too few grants whose tokens had expired"
     );
     let fresh = std::time::SystemTime::now()

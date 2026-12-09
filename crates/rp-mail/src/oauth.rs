@@ -33,6 +33,13 @@ pub const REFRESH_TOKEN_TTL: i64 = 30 * 86_400;
 pub const CODE_TTL: i64 = 60;
 /// A refresh token used again this soon after its rotation is a retry.
 pub const REFRESH_GRACE: i64 = 60;
+/// How often the refresh tokens of one grant rotate before the app has to
+/// be connected again (docs/mcp.md 4.5). Every rotated token is remembered
+/// for as long as its grant lives, so that presenting it again ends the
+/// grant whenever that happens; this is the most a grant can make the
+/// server remember. An app that refreshes when its access token ends, once
+/// an hour, day and night, gets there after eleven years.
+pub const MAX_ROTATIONS: i64 = 100_000;
 /// How long a fetched client document is reused.
 pub const CLIENT_DOCUMENT_TTL: i64 = 3_600;
 /// A client without grants goes this long after it was created, if it never
@@ -79,6 +86,9 @@ pub struct AuthServer {
     /// How long a web session may sit unused, in seconds: an approval is
     /// made only by a session still live by this measure.
     pub session_idle: i64,
+    /// How often the refresh tokens of one grant rotate: [`MAX_ROTATIONS`]
+    /// unless a test set fewer.
+    pub max_rotations: i64,
     clock: Option<Arc<dyn Fn() -> i64 + Send + Sync>>,
 }
 
@@ -95,8 +105,15 @@ impl AuthServer {
             scopes: scopes.iter().map(|scope| (*scope).to_owned()).collect(),
             default_scope: default_scope.to_owned(),
             session_idle: DEFAULT_SESSION_IDLE,
+            max_rotations: MAX_ROTATIONS,
             clock: None,
         }
+    }
+
+    /// Tests only: how often the refresh tokens of one grant rotate.
+    pub fn with_max_rotations(mut self, rotations: i64) -> Self {
+        self.max_rotations = rotations;
+        self
     }
 
     /// The web sessions' idle timeout, as configured.
@@ -1210,6 +1227,25 @@ impl Mail {
 
     /// `grant_type=refresh_token` for an authenticated client: rotation,
     /// with the grace period and the replay rule of 4.5.
+    ///
+    /// The order of the questions, each answered only if the one before
+    /// did not end the request:
+    ///
+    /// 1. Is it a refresh token of this client, for this server's
+    ///    resource? Otherwise the client presented nothing the server
+    ///    knows as its own, and nothing changes.
+    /// 2. Was it rotated before? Then it is a retry (within the grace
+    ///    period) or a replay that ends the grant, whatever else the
+    ///    request says and whether or not the token has expired.
+    /// 3. Does the request ask for a scope or a resource the grant does
+    ///    not have? Refused, and the token is not used up.
+    /// 4. Has it expired? Refused, and nothing changes.
+    /// 5. Has the grant had all its rotations? Then it ends.
+    ///
+    /// Questions 2, 4 and 5 are the store's, under the lock on the grant.
+    /// Question 3 is answered here, from what the lookup found; a token
+    /// that the lookup found used skips it, so that a wrong `scope` never
+    /// stands between a replayed token and the end of its grant.
     pub async fn oauth_refresh(
         &self,
         server: &AuthServer,
@@ -1223,7 +1259,8 @@ impl Mail {
         }
         let hash = token_hash(refresh_token);
         // What the token's grant allows never changes, so it can be read
-        // before the rotation takes its lock.
+        // before the rotation takes its lock. Whether the token was used
+        // can only change from no to yes.
         let token = self
             .store
             .oauth()
@@ -1233,16 +1270,23 @@ impl Mail {
             .filter(|token| token.grant.client_id == client.id)
             .filter(|token| token.grant.resource == server.resource)
             .ok_or(TokenError::InvalidGrant)?;
-        if resource.is_some_and(|resource| resource != token.grant.resource) {
-            return Err(TokenError::InvalidTarget);
-        }
-        let granted = scope_list(&token.grant.scope);
-        let access_scope = match scope {
-            None => token.grant.scope.clone(),
-            Some(scope) => parse_scopes(server, Some(scope))
-                .filter(|asked| asked.iter().all(|s| granted.contains(s)))
-                .ok_or(TokenError::InvalidScope)?
-                .join(" "),
+        let access_scope = if token.used_at.is_some() {
+            // Rotated before: the store says whether this is a retry or a
+            // replay. No token comes of it, so what the request asked for
+            // is not looked at, and cannot be why it is refused.
+            token.grant.scope.clone()
+        } else {
+            if resource.is_some_and(|resource| resource != token.grant.resource) {
+                return Err(TokenError::InvalidTarget);
+            }
+            let granted = scope_list(&token.grant.scope);
+            match scope {
+                None => token.grant.scope.clone(),
+                Some(scope) => parse_scopes(server, Some(scope))
+                    .filter(|asked| asked.iter().all(|s| granted.contains(s)))
+                    .ok_or(TokenError::InvalidScope)?
+                    .join(" "),
+            }
         };
         let minted = mint()?;
         let request = RotateOauthToken {
@@ -1251,6 +1295,7 @@ impl Mail {
             // checked, and the new tokens' lives begin, then.
             clock: server.store_clock(),
             grace: REFRESH_GRACE,
+            max_rotations: server.max_rotations,
             access_scope: access_scope.clone(),
             access: minted.access_row.clone(),
             refresh: minted.refresh_row.clone(),
@@ -1267,6 +1312,10 @@ impl Mail {
             }
             OauthRotated::Replayed(grant) => {
                 log_grant(&grant, "refresh token replayed, grant revoked");
+                Err(TokenError::InvalidGrant)
+            }
+            OauthRotated::Exhausted(grant) => {
+                log_grant(&grant, "refresh tokens rotated as often as allowed, grant ended");
                 Err(TokenError::InvalidGrant)
             }
         }
@@ -1317,7 +1366,11 @@ impl Mail {
     }
 
     /// RFC 7009: ends the grant of a token of either kind, if the token is
-    /// this client's. Says nothing about whether it was.
+    /// this client's. Says nothing about whether it was. Any token the
+    /// grant ever had does, expired or rotated, for as long as the grant
+    /// exists; only an access token that a refresh replaced is unknown.
+    /// What the cleanup has done by then makes no difference: it deletes
+    /// nothing of a grant that stays.
     pub async fn oauth_revoke(&self, client: &OauthClient, token: &str) -> crate::Result<()> {
         if !well_formed(token, ACCESS_TOKEN_PREFIX) && !well_formed(token, REFRESH_TOKEN_PREFIX) {
             return Ok(());
@@ -1356,9 +1409,10 @@ impl Mail {
         Ok(())
     }
 
-    /// Deletes expired codes and tokens, grants left without any, and
-    /// abandoned clients, and returns how many rows went. Any node may run
-    /// it.
+    /// Deletes the grants that have ended (an unredeemed code that
+    /// expired, or tokens that all have), each with its codes and tokens,
+    /// and abandoned clients, and returns how many grants and clients
+    /// went. Any node may run it.
     pub async fn oauth_purge(&self, server: &AuthServer) -> crate::Result<u64> {
         let now = server.now();
         Ok(self

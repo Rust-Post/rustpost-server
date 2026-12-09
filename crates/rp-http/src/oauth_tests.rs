@@ -2262,6 +2262,127 @@ async fn a_used_code_replayed_after_the_cleanup_still_revokes() {
     assert!(env.grants(&cookie).await.is_empty());
 }
 
+/// A rotated refresh token presented again revokes its grant however long
+/// ago it was rotated, although it has expired since, and whenever the
+/// cleanup ran in between (docs/mcp.md 4.5).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rotated_refresh_token_replayed_after_its_expiry_and_the_cleanup_still_revokes() {
+    let env = env().await;
+    let (client, cookie, first) = env.connect("ana", "mail:read").await;
+    let server = test_server(&env);
+    // The app refreshes every twenty days, and the cleanup runs after each.
+    // After forty the first refresh token, rotated on day twenty, is ten
+    // days past its own expiry.
+    env.advance(20 * 86_400);
+    let second = pair(&env.refresh(&client, &first.refresh).await);
+    env.mail.oauth_purge(&server).await.unwrap();
+    env.advance(20 * 86_400);
+    let third = pair(&env.refresh(&client, &second.refresh).await);
+    env.mail.oauth_purge(&server).await.unwrap();
+    assert!(env.works(&third.access).await);
+    assert_eq!(env.grants(&cookie).await.len(), 1);
+
+    let replay = env.refresh(&client, &first.refresh).await;
+    assert_eq!(replay.status, StatusCode::BAD_REQUEST);
+    assert_eq!(replay.error(), "invalid_grant");
+    assert!(
+        !env.works(&third.access).await,
+        "a replayed refresh token left its grant's tokens working"
+    );
+    assert_eq!(
+        env.refresh(&client, &third.refresh).await.error(),
+        "invalid_grant"
+    );
+    assert!(env.grants(&cookie).await.is_empty());
+}
+
+/// Whether a refresh token was rotated before is decided before anything
+/// the request asks for: a scope or a resource the grant does not have
+/// does not stand between a replayed token and the end of its grant, and
+/// inside the grace period the answer is the retry's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rotated_refresh_token_is_a_replay_whatever_the_request_asks_for() {
+    let foreign: [(&str, &str); 2] = [
+        ("scope", "mail:send"),
+        ("resource", "https://other.example/mcp"),
+    ];
+    for (name, value) in foreign {
+        let env = env().await;
+        let (client, cookie, first) = env.connect("ana", "mail:read").await;
+        let asking = |token: String| {
+            let (env, client) = (&env, client.clone());
+            async move {
+                let fields = [
+                    ("grant_type", "refresh_token"),
+                    ("client_id", client.as_str()),
+                    ("refresh_token", token.as_str()),
+                    (name, value),
+                ];
+                env.form("/oauth/token", &fields, None).await
+            }
+        };
+        // Of a token nobody used, the request is refused for what it asks.
+        let unused = asking(first.refresh.clone()).await.error();
+        assert_ne!(unused, "invalid_grant", "{name}");
+        let second = pair(&env.refresh(&client, &first.refresh).await);
+        // Rotated a moment ago: a retry, and nothing changes.
+        assert_eq!(
+            asking(first.refresh.clone()).await.error(),
+            "invalid_grant",
+            "{name}"
+        );
+        assert!(env.works(&second.access).await, "{name}");
+        // A minute later: a replay, and the grant ends.
+        env.advance(60);
+        assert_eq!(
+            asking(first.refresh.clone()).await.error(),
+            "invalid_grant",
+            "{name}"
+        );
+        assert!(
+            !env.works(&second.access).await,
+            "a replayed refresh token asking for a foreign {name} left its grant"
+        );
+        assert!(env.grants(&cookie).await.is_empty(), "{name}");
+    }
+}
+
+/// Revocation ends the grant with any token the grant ever had, expired
+/// or rotated, whatever the cleanup did meanwhile: the cleanup deletes
+/// nothing of a grant that stays (docs/mcp.md 4.6).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_expired_or_rotated_token_still_revokes_after_the_cleanup() {
+    for rotated in [false, true] {
+        let env = env().await;
+        let (client, cookie, first) = env.connect("ana", "mail:read").await;
+        let server = test_server(&env);
+        // A day later the first refresh token is rotated, and a day after
+        // that the access token of the rotation has expired too.
+        env.advance(86_400);
+        let second = pair(&env.refresh(&client, &first.refresh).await);
+        env.advance(86_400);
+        env.mail.oauth_purge(&server).await.unwrap();
+        assert!(!env.works(&second.access).await);
+        assert_eq!(env.grants(&cookie).await.len(), 1);
+        let token = if rotated {
+            &first.refresh
+        } else {
+            &second.access
+        };
+        let fields = [("client_id", client.as_str()), ("token", token.as_str())];
+        let revoked = env.form("/oauth/revoke", &fields, None).await;
+        assert_eq!(revoked.status, StatusCode::OK);
+        assert!(
+            env.grants(&cookie).await.is_empty(),
+            "revocation left the grant (with a rotated token: {rotated})"
+        );
+        assert_eq!(
+            env.refresh(&client, &second.refresh).await.error(),
+            "invalid_grant"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn tokens_expire() {
     let env = env().await;

@@ -9,6 +9,11 @@
 //! grant takes them along. Making a grant takes the client row before it
 //! inserts the grant and its code: rows nobody else can see, let alone
 //! lock, until it commits.
+//!
+//! Nothing but the end of its grant deletes a code or a refresh token (the
+//! rules of `rp_store::oauth`): the cleanup deletes grants, by a column of
+//! the grant row alone, so whoever holds a grant's row finds every code
+//! and refresh token it ever had.
 
 use crate::ops::account_from;
 use crate::{PostgresStore, map_err};
@@ -257,11 +262,13 @@ async fn create_grant(conn: &mut Conn, grant: NewOauthGrant) -> Result<OauthGran
     // before the waits would record it earlier than it was made, and would
     // have spent the code's minute, or all of it, waiting.
     let now = grant.clock.now();
+    let code_expires = now.saturating_add(grant.code_ttl);
     // Also what keeps cleanup from deleting the client under the grant.
     touch_client(conn, &grant.client_id, now).await?;
     sqlx::query(
-        "INSERT INTO oauth_grant (id, account_id, client_id, scope, resource, created_at) \
-         VALUES ($1, $2, $3, $4, $5, $6)",
+        "INSERT INTO oauth_grant \
+         (id, account_id, client_id, scope, resource, created_at, expires_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7)",
     )
     .bind(&grant.id)
     .bind(grant.account_id.to_string())
@@ -269,6 +276,8 @@ async fn create_grant(conn: &mut Conn, grant: NewOauthGrant) -> Result<OauthGran
     .bind(&grant.scope)
     .bind(&grant.resource)
     .bind(now)
+    // Until its code is redeemed the grant lives as long as the code.
+    .bind(code_expires)
     .execute(&mut *conn)
     .await
     .map_err(map_err)?;
@@ -280,7 +289,7 @@ async fn create_grant(conn: &mut Conn, grant: NewOauthGrant) -> Result<OauthGran
     .bind(&grant.id)
     .bind(&grant.redirect_uri)
     .bind(&grant.code_challenge)
-    .bind(now.saturating_add(grant.code_ttl))
+    .bind(code_expires)
     .execute(&mut *conn)
     .await
     .map_err(map_err)?;
@@ -345,8 +354,13 @@ async fn insert_token(
     Ok(())
 }
 
-/// Stores a new token pair and records the use. The caller holds the
-/// grant's lock, and read `now` after it got it: the tokens live from then.
+/// Stores a new token pair, records the use, and lets the grant live as
+/// long as the pair does. The caller holds the grant's lock, and read `now`
+/// after it got it: the tokens live from then.
+///
+/// Writing the grant's row is also what keeps a cleanup under way from
+/// deleting it: its `DELETE` waits for this transaction and then looks at
+/// the row again, which has not ended any more.
 async fn issue(
     conn: &mut Conn,
     grant: &mut OauthGrant,
@@ -366,6 +380,14 @@ async fn issue(
     .await?;
     let scope = grant.scope.clone();
     insert_token(conn, &grant.id, OAUTH_TOKEN_REFRESH, &scope, refresh, now).await?;
+    // The grant ends with the last of its new tokens, whatever it had
+    // before: those are gone or used.
+    sqlx::query("UPDATE oauth_grant SET expires_at = $2 WHERE id = $1")
+        .bind(&grant.id)
+        .bind(now.saturating_add(access.ttl.max(refresh.ttl)))
+        .execute(&mut *conn)
+        .await
+        .map_err(map_err)?;
     touch_grant(conn, &grant.id, now).await?;
     grant.last_used_at = Some(grant.last_used_at.map_or(now, |last| last.max(now)));
     Ok(())
@@ -414,23 +436,14 @@ async fn redeem_code(conn: &mut Conn, redeem: RedeemOauthCode) -> Result<OauthRe
     .await
     .map_err(map_err)?;
     let Some(code) = code else {
-        // Used, or gone? A used code stays for as long as its grant does
-        // (`PURGE_CODES`), so a row that is there was presented before:
-        // either the client or a thief is replaying it. One that is gone
-        // was never used: the cleanup took it, expired, between the look
-        // for its grant above and this one. That is no replay.
-        let used: Option<i32> = sqlx::query_scalar("SELECT 1 FROM oauth_code WHERE code_hash = $1")
-            .bind(&redeem.code_hash)
-            .fetch_optional(&mut *conn)
-            .await
-            .map_err(map_err)?;
-        // Either way the grant has nothing left to stand for. Its code,
-        // if it is there, goes with it: looked for above, not after this.
+        // Presented before: either the client or a thief is replaying it.
+        // The row is there, used: a code goes only with its grant, which
+        // this transaction holds, so the code found above cannot have been
+        // deleted since. This comes before the code's expiry and before
+        // what the request says: a used code ends its grant whenever and
+        // however it comes back.
         delete_grant(conn, &grant.id, None).await?;
-        return Ok(match used {
-            Some(_) => OauthRedeemed::Replayed(grant),
-            None => OauthRedeemed::Invalid,
-        });
+        return Ok(OauthRedeemed::Replayed(grant));
     };
     let redirect_uri: String = code.try_get("redirect_uri").map_err(map_err)?;
     let challenge: String = code.try_get("code_challenge").map_err(map_err)?;
@@ -485,20 +498,42 @@ async fn rotate_token(conn: &mut Conn, rotate: RotateOauthToken) -> Result<Oauth
         .fetch_optional(&mut *conn)
         .await
         .map_err(map_err)?;
+    // A refresh token goes only with its grant, which is held.
     let Some(token) = token else {
         return Ok(OauthRotated::Invalid);
     };
     let used_at: Option<i64> = token.try_get("used_at").map_err(map_err)?;
     let expires_at: i64 = token.try_get("expires_at").map_err(map_err)?;
-    if expires_at <= now {
-        return Ok(OauthRotated::Invalid);
-    }
+    // First whether it was rotated before, and only then whether it has
+    // expired: a used token ends its grant however late it comes back.
+    // Its row is still there to say so, since rotated tokens stay for as
+    // long as the grant does.
     if let Some(used_at) = used_at {
         if now.saturating_sub(used_at) < rotate.grace {
             return Ok(OauthRotated::Retried);
         }
         delete_grant(conn, &grant.id, None).await?;
         return Ok(OauthRotated::Replayed(grant));
+    }
+    // Nobody used it, so its expiry only means the client waited too long.
+    if expires_at <= now {
+        return Ok(OauthRotated::Invalid);
+    }
+    // Every rotation leaves the used token's row behind for as long as the
+    // grant lives, so a grant gets only so many: counted in the same
+    // statement that takes one.
+    let counted = sqlx::query(
+        "UPDATE oauth_grant SET rotations = rotations + 1 WHERE id = $1 AND rotations < $2",
+    )
+    .bind(&grant.id)
+    .bind(rotate.max_rotations)
+    .execute(&mut *conn)
+    .await
+    .map_err(map_err)?
+    .rows_affected();
+    if counted == 0 {
+        delete_grant(conn, &grant.id, None).await?;
+        return Ok(OauthRotated::Exhausted(grant));
     }
     sqlx::query("UPDATE oauth_token SET used_at = $2 WHERE token_hash = $1")
         .bind(&rotate.token_hash)
@@ -573,19 +608,18 @@ async fn purge(conn: &mut Conn, sql: &'static str, cutoffs: &[i64]) -> Result<u6
         .rows_affected())
 }
 
-/// Only codes that were never used. A used code is what tells a replay
-/// from an unknown code, and a replay must end the grant whenever it comes
-/// (docs/mcp.md 4.5), so the row stays for as long as the grant does and
-/// goes with it: no cleanup, however it is timed, comes between a code's
-/// use and its replay. That is one row for each connected app.
-const PURGE_CODES: &str = "DELETE FROM oauth_code WHERE expires_at <= $1 AND used_at IS NULL";
-const PURGE_TOKENS: &str = "DELETE FROM oauth_token WHERE expires_at <= $1";
-/// A grant always has an unused code or a token while it can still be
-/// used. Its used code does not keep it: it goes with the grant.
-const PURGE_GRANTS: &str = "DELETE FROM oauth_grant g \
-    WHERE NOT EXISTS \
-        (SELECT 1 FROM oauth_code c WHERE c.grant_id = g.id AND c.used_at IS NULL) \
-    AND NOT EXISTS (SELECT 1 FROM oauth_token t WHERE t.grant_id = g.id)";
+/// Whole grants, by the grant's own row: a grant that ended takes its
+/// codes and tokens along, and nothing of a grant that stays is deleted.
+/// So a used code and a rotated refresh token are there for as long as
+/// their grant (docs/mcp.md 4.5): no cleanup, however it is timed, comes
+/// between a use and the replay that must end the grant.
+///
+/// The condition reads only the row that is deleted, and that is what
+/// makes it exact under concurrency: a redemption or rotation under way
+/// holds the row and moves `expires_at`, and this statement, having waited
+/// for it, checks the row as it is then. (A condition on the code or token
+/// rows would be checked against what they were when the statement began.)
+const PURGE_GRANTS: &str = "DELETE FROM oauth_grant WHERE expires_at <= $1";
 /// A client whose document was fetched after the unused cutoff stays: a
 /// user is on its consent page, and the decision would otherwise find the
 /// row gone and fetch the document again.
@@ -647,12 +681,10 @@ impl OauthStore for PostgresStore {
     }
 
     /// Each statement in a transaction of its own, so the cleanup never
-    /// holds a code's or a token's lock while it waits for a grant's.
+    /// holds a grant's lock while it waits for a client's.
     async fn purge_oauth(&self, now: i64, unused_cutoff: i64, idle_cutoff: i64) -> Result<u64> {
-        let steps: [(&str, &[i64]); 4] = [
-            (PURGE_CODES, &[now]),
-            (PURGE_TOKENS, &[now]),
-            (PURGE_GRANTS, &[]),
+        let steps: [(&str, &[i64]); 2] = [
+            (PURGE_GRANTS, &[now]),
             (PURGE_CLIENTS, &[unused_cutoff, idle_cutoff]),
         ];
         let mut removed = 0;
@@ -781,6 +813,27 @@ mod tests {
             access: new_token(&format!("access-{refresh}"), 3_600),
             refresh: new_token(refresh, REFRESH_TTL),
         }
+    }
+
+    /// A rotation of `token` that would store `next` as the new refresh
+    /// token.
+    fn rotation(token: &str, clock: OauthClock, next: &str) -> RotateOauthToken {
+        RotateOauthToken {
+            token_hash: token.into(),
+            clock,
+            grace: 60,
+            max_rotations: 1_000,
+            access_scope: "mail:read".into(),
+            access: new_token(&format!("access-{next}"), 3_600),
+            refresh: new_token(next, REFRESH_TTL),
+        }
+    }
+
+    /// Runs the cleanup at `now` on a task of its own and returns how many
+    /// grants and clients it deleted.
+    fn spawn_cleanup(store: &Arc<PostgresStore>, now: i64) -> tokio::task::JoinHandle<u64> {
+        let store = store.clone();
+        tokio::spawn(async move { store.oauth().purge_oauth(now, 0, 0).await.unwrap() })
     }
 
     async fn outcome<T>(task: tokio::task::JoinHandle<T>) -> T {
@@ -931,6 +984,7 @@ mod tests {
             token_hash: "waited".into(),
             clock,
             grace: 60,
+            max_rotations: 1_000,
             access_scope: "mail:read".into(),
             access: new_token("next-access", 3_600),
             refresh: new_token("next-refresh", REFRESH_TTL),
@@ -974,44 +1028,256 @@ mod tests {
         let replayed = oauth.redeem_oauth_code(replay).await.unwrap();
         assert!(
             matches!(replayed, OauthRedeemed::Replayed(ref g) if g.id == first.id),
-            "{replayed:?}"
+            "a used code replayed after cleanups did not end its grant"
         );
         assert!(oauth.oauth_token("refresh").await.unwrap().is_none());
         assert!(oauth.oauth_token("thief").await.unwrap().is_none());
         assert!(oauth.oauth_grants(ana.id).await.unwrap().is_empty());
     }
 
-    /// A code nobody used that the cleanup takes, expired, while its
-    /// redemption waits for the grant is gone, not used: the redemption
-    /// fails without calling it a replay.
+    /// A rotated refresh token presented again ends its grant whenever the
+    /// cleanup ran in between and although the token itself has expired:
+    /// its row stays for as long as the grant does.
     #[tokio::test(flavor = "multi_thread")]
-    async fn an_unused_code_cleaned_up_under_its_redemption_is_no_replay() {
-        let store = Arc::new(testing::store().await);
+    async fn a_cleanup_between_a_rotation_and_its_replay_changes_nothing() {
+        let store = testing::store().await;
         let (ana, client) = approver(&store).await;
+        let oauth = store.oauth();
         let first = grant(ana.id, &client);
         assert_eq!(
-            store
-                .oauth()
-                .create_oauth_grant(first.clone())
-                .await
-                .unwrap(),
+            oauth.create_oauth_grant(first.clone()).await.unwrap(),
             OauthGranted::Created
         );
-        let mut held = hold_grant(&store, &first.id).await;
-        let redeem = redemption(&first, OauthClock::at(2_061), "late");
+        let used = redemption(&first, OauthClock::at(2_010), "refresh");
+        let issued = oauth.redeem_oauth_code(used).await.unwrap();
+        assert!(matches!(issued, OauthRedeemed::Issued(_)));
+        // The refresh token expires at 10000. It is rotated at 9000, and
+        // the token that follows it lives until 16990.
+        let rotate = rotation("refresh", OauthClock::at(9_000), "second");
+        let rotated = oauth.rotate_oauth_token(rotate).await.unwrap();
+        assert!(matches!(rotated, OauthRotated::Rotated(_)));
+        for at in [9_001, 10_000, 10_001, 12_000] {
+            oauth.purge_oauth(at, 0, 0).await.unwrap();
+        }
+        let kept = oauth.oauth_token("refresh").await.unwrap();
+        let kept = kept.expect("the cleanup forgot a rotated refresh token of a live grant");
+        assert_eq!((kept.used_at, kept.expires_at), (Some(9_000), 10_000));
+        assert!(oauth.oauth_token("second").await.unwrap().is_some());
+        // Presented again at 12001: used, and expired for 2001 seconds.
+        let replay = rotation("refresh", OauthClock::at(12_001), "thief");
+        let replayed = oauth.rotate_oauth_token(replay).await.unwrap();
+        assert!(
+            matches!(replayed, OauthRotated::Replayed(ref g) if g.id == first.id),
+            "a rotated refresh token replayed after its expiry did not end its grant"
+        );
+        for token in ["second", "access-second", "thief", "access-thief"] {
+            assert!(oauth.oauth_token(token).await.unwrap().is_none());
+        }
+        assert!(oauth.oauth_grants(ana.id).await.unwrap().is_empty());
+    }
+
+    /// The cleanup and a redemption or rotation of the same grant at once,
+    /// by nodes whose clocks differ by a second. The cleanup that waits
+    /// for the other finds the grant renewed and leaves it, with the
+    /// tokens just issued. The one that comes first takes the grant, and
+    /// the other then finds nothing: no tokens, and no replay either.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cleanup_and_a_renewal_of_one_grant_do_not_cross() {
+        let store = Arc::new(testing::store().await);
+        let (ana, client) = approver(&store).await;
+        let oauth = store.oauth();
+        let first = grant(ana.id, &client);
+        assert_eq!(
+            oauth.create_oauth_grant(first.clone()).await.unwrap(),
+            OauthGranted::Created
+        );
+
+        // The code, and until it is redeemed the grant, ends at 2060. A
+        // redemption at 2059 has not committed when the cleanup of 2060
+        // runs.
+        let mut redeeming = store.pool.begin().await.unwrap();
+        let redeem = redemption(&first, OauthClock::at(2_059), "refresh");
+        let issued = redeem_code(&mut redeeming, redeem).await.unwrap();
+        assert!(matches!(issued, OauthRedeemed::Issued(_)));
+        let cleanup = spawn_cleanup(&store, 2_060);
+        testing::wait_for_waiter(
+            &mut redeeming,
+            "the cleanup did not wait for the redemption",
+        )
+        .await;
+        redeeming.commit().await.unwrap();
+        assert_eq!(outcome(cleanup).await, 0, "a redeemed grant was cleaned up");
+        assert!(oauth.oauth_token("refresh").await.unwrap().is_some());
+
+        // The refresh token, and the grant, now end at 10049. The same
+        // with a rotation at 10048 and the cleanup of 10049.
+        let mut rotating = store.pool.begin().await.unwrap();
+        let rotate = rotation("refresh", OauthClock::at(10_048), "second");
+        let rotated = rotate_token(&mut rotating, rotate).await.unwrap();
+        assert!(matches!(rotated, OauthRotated::Rotated(_)));
+        let cleanup = spawn_cleanup(&store, 10_049);
+        testing::wait_for_waiter(&mut rotating, "the cleanup did not wait for the rotation").await;
+        rotating.commit().await.unwrap();
+        assert_eq!(outcome(cleanup).await, 0, "a rotated grant was cleaned up");
+        assert!(oauth.oauth_token("second").await.unwrap().is_some());
+        assert_eq!(oauth.oauth_grants(ana.id).await.unwrap().len(), 1);
+
+        // The other order. The grant now ends at 18038; the cleanup of
+        // that second has deleted it and not committed when a rotation at
+        // 18037 comes.
+        let mut cleaning = store.pool.begin().await.unwrap();
+        assert_eq!(
+            purge(&mut cleaning, PURGE_GRANTS, &[18_038]).await.unwrap(),
+            1
+        );
+        let rotate = rotation("second", OauthClock::at(18_037), "third");
+        let task = {
+            let store = store.clone();
+            tokio::spawn(async move { store.oauth().rotate_oauth_token(rotate).await.unwrap() })
+        };
+        testing::wait_for_waiter(&mut cleaning, "the rotation did not wait for the cleanup").await;
+        cleaning.commit().await.unwrap();
+        assert_eq!(outcome(task).await, OauthRotated::Invalid);
+        assert!(oauth.oauth_token("third").await.unwrap().is_none());
+        assert!(oauth.oauth_grants(ana.id).await.unwrap().is_empty());
+
+        // And a code nobody used, whose grant the cleanup of 2060 takes
+        // under a redemption at 2059: gone, not used, so no replay.
+        let second = NewOauthGrant {
+            id: "second".into(),
+            code_hash: "second-code".into(),
+            ..grant(ana.id, &client)
+        };
+        assert_eq!(
+            oauth.create_oauth_grant(second.clone()).await.unwrap(),
+            OauthGranted::Created
+        );
+        let mut cleaning = store.pool.begin().await.unwrap();
+        assert_eq!(
+            purge(&mut cleaning, PURGE_GRANTS, &[2_060]).await.unwrap(),
+            1
+        );
+        let redeem = redemption(&second, OauthClock::at(2_059), "late");
         let task = {
             let store = store.clone();
             tokio::spawn(async move { store.oauth().redeem_oauth_code(redeem).await.unwrap() })
         };
-        testing::wait_for_waiter(&mut held, "the redemption did not wait for the grant").await;
-        // The first step of the cleanup, at a time the code has expired.
-        let mut conn = store.pool.acquire().await.unwrap();
-        assert_eq!(purge(&mut conn, PURGE_CODES, &[2_060]).await.unwrap(), 1);
-        drop(conn);
-        held.commit().await.unwrap();
+        testing::wait_for_waiter(&mut cleaning, "the redemption did not wait for the cleanup")
+            .await;
+        cleaning.commit().await.unwrap();
         assert_eq!(outcome(task).await, OauthRedeemed::Invalid);
-        assert!(store.oauth().oauth_token("late").await.unwrap().is_none());
-        assert!(store.oauth().oauth_grants(ana.id).await.unwrap().is_empty());
+        assert!(oauth.oauth_token("late").await.unwrap().is_none());
+        assert!(oauth.oauth_grants(ana.id).await.unwrap().is_empty());
+    }
+
+    /// What migration 0021 gives the grants from before it is what the
+    /// code keeps for the grants it makes: when each ends, and how often
+    /// it rotated. Grants in every state get their columns from the
+    /// migration's own statement and must come out as they were. Then the
+    /// states only the cleanup of before left behind: a grant keeps the
+    /// end it had, and one with nothing left to use goes with the next
+    /// cleanup, as it would have.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_migration_gives_old_grants_what_new_ones_have() {
+        let store = testing::store().await;
+        let (ana, client) = approver(&store).await;
+        let oauth = store.oauth();
+        // g0 was never redeemed, g1 was redeemed, g2 rotated once and g3
+        // twice, the second time on a node whose clock was behind: its
+        // newest tokens end before the rotated one would have.
+        let states = [None, Some(0), Some(1), Some(2)];
+        for (index, rotations) in states.into_iter().enumerate() {
+            let name = format!("g{index}");
+            let made = NewOauthGrant {
+                id: name.clone(),
+                code_hash: format!("{name}-code"),
+                ..grant(ana.id, &client)
+            };
+            assert_eq!(
+                oauth.create_oauth_grant(made.clone()).await.unwrap(),
+                OauthGranted::Created
+            );
+            let Some(rotations) = rotations else {
+                continue;
+            };
+            let first = format!("{name}-0");
+            let redeem = redemption(&made, OauthClock::at(2_010), &first);
+            let issued = oauth.redeem_oauth_code(redeem).await.unwrap();
+            assert!(matches!(issued, OauthRedeemed::Issued(_)));
+            for round in 0..rotations {
+                let (from, to) = (format!("{name}-{round}"), format!("{name}-{}", round + 1));
+                let rotate = rotation(&from, OauthClock::at(3_100 - 100 * round), &to);
+                let rotated = oauth.rotate_oauth_token(rotate).await.unwrap();
+                assert!(matches!(rotated, OauthRotated::Rotated(_)));
+            }
+        }
+        let columns = "SELECT id, expires_at, rotations FROM oauth_grant ORDER BY id";
+        let read = || async {
+            let rows: Vec<(String, i64, i64)> = sqlx::query_as(columns)
+                .fetch_all(&store.pool)
+                .await
+                .unwrap();
+            rows
+        };
+        let row = |index: usize, expires_at: i64, rotations: i64| {
+            (format!("g{index}"), expires_at, rotations)
+        };
+        let kept = read().await;
+        assert_eq!(
+            kept,
+            [
+                row(0, 2_060, 0),
+                row(1, 2_010 + REFRESH_TTL, 0),
+                row(2, 3_100 + REFRESH_TTL, 1),
+                row(3, 3_000 + REFRESH_TTL, 2),
+            ]
+        );
+        let migration = include_str!("../migrations/0021_oauth_grant_expiry.sql");
+        let from = migration.find("UPDATE oauth_grant").unwrap();
+        let backfill = &migration[from..];
+        let backfill = &backfill[..backfill.find(';').unwrap()];
+        // The columns as the migration finds them, in effect: with nothing
+        // in them that the statement could have left standing.
+        let migrate = || async {
+            sqlx::raw_sql("UPDATE oauth_grant SET expires_at = -1, rotations = -1")
+                .execute(&store.pool)
+                .await
+                .unwrap();
+            sqlx::raw_sql(sqlx::AssertSqlSafe(backfill.to_owned()))
+                .execute(&store.pool)
+                .await
+                .unwrap();
+        };
+        migrate().await;
+        assert_eq!(read().await, kept);
+
+        // What only the cleanup of before did, which deleted every expired
+        // token on its own. It took the first refresh token of g3, rotated
+        // and expired: the grant ends when it did, and holds one rotated
+        // token. And it took every token of g1, all expired, and had yet
+        // to take the grant: nothing is left to use it with.
+        sqlx::raw_sql(
+            "DELETE FROM oauth_token WHERE token_hash = 'g3-0'; \
+             DELETE FROM oauth_token WHERE grant_id = 'g1'",
+        )
+        .execute(&store.pool)
+        .await
+        .unwrap();
+        migrate().await;
+        assert_eq!(
+            read().await,
+            [
+                row(0, 2_060, 0),
+                row(1, 0, 0),
+                row(2, 3_100 + REFRESH_TTL, 1),
+                row(3, 3_000 + REFRESH_TTL, 1),
+            ]
+        );
+        // The next cleanup, whenever it runs, takes that grant and no
+        // other.
+        assert_eq!(oauth.purge_oauth(1, 0, 0).await.unwrap(), 1);
+        let left: Vec<String> = read().await.into_iter().map(|row| row.0).collect();
+        assert_eq!(left, ["g0", "g2", "g3"]);
     }
 
     /// A code, or a refresh token, that expires while its redemption or
@@ -1062,6 +1328,7 @@ mod tests {
             token_hash: "refresh".into(),
             clock,
             grace: 60,
+            max_rotations: 1_000,
             access_scope: "mail:read".into(),
             access: new_token("rotated-access", 3_600),
             refresh: new_token("rotated-refresh", REFRESH_TTL),

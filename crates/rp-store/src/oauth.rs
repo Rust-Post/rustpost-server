@@ -5,6 +5,34 @@
 //! a code is redeemed once, a refresh token is rotated once, and a grant
 //! is only made for a signed-in, enabled account.
 //!
+//! The rules about a code or a token that comes back, which every store
+//! keeps and the conformance checks below hold it to:
+//!
+//! 1. A code is redeemed at most once. Presented again, it ends its grant
+//!    with every token, for as long as the grant exists.
+//! 2. A refresh token rotates at most once. Presented again less than the
+//!    grace period after its rotation, nothing changes; later, it ends its
+//!    grant with every token, for as long as the grant exists and whether
+//!    or not its own expiry has passed.
+//! 3. Whether a code or a refresh token was used before is the first thing
+//!    decided about it, under the lock on its grant. Its expiry, and for a
+//!    code whether the request matches it, are looked at only once it is
+//!    known to be unused: no other reason to refuse comes before the
+//!    replay check and hides it.
+//! 4. The cleanup deletes whole grants, and clients without grants. It
+//!    never deletes a code or a token of a grant that stays, so nothing
+//!    that rules 1 and 2 read is ever removed by a timer. A code or token
+//!    row goes with its grant, and an access token when a rotation
+//!    replaces it.
+//! 5. A grant ends when the last thing it could still be used with has
+//!    expired: its code until that is redeemed, then its newest tokens.
+//!    Rows that were used (the code, rotated refresh tokens) never keep a
+//!    grant.
+//! 6. A grant's refresh tokens are rotated at most as often as the caller
+//!    allows; the rotation after that ends the grant. So a grant holds one
+//!    code, one access token, one unused refresh token and a bounded
+//!    number of used ones.
+//!
 //! Codes, tokens and client secrets arrive here as hashes. Times are Unix
 //! seconds, given by the caller: as values where they are only recorded,
 //! and as an [`OauthClock`] where a time limit is checked or begins, so
@@ -205,6 +233,10 @@ pub struct RotateOauthToken {
     pub clock: OauthClock,
     /// A token rotated less than this many seconds ago is a retry.
     pub grace: i64,
+    /// How many rotations a grant gets. Each leaves the used token's row
+    /// behind until the grant goes, so this bounds what a grant stores. A
+    /// rotation asked of a grant that had them all ends the grant.
+    pub max_rotations: i64,
     /// The new access token's scope; the new refresh token keeps the
     /// grant's.
     pub access_scope: String,
@@ -217,12 +249,17 @@ pub enum OauthRotated {
     /// The presented token is used up, the grant's earlier access tokens
     /// are gone and the new pair is stored.
     Rotated(OauthGrant),
-    /// Not a live refresh token.
+    /// Not a refresh token, unknown, or one nobody used that has expired.
+    /// Nothing changed.
     Invalid,
     /// Rotated within the grace period: nothing changed.
     Retried,
-    /// Rotated longer ago: the grant was deleted.
+    /// Rotated longer ago, however long and whether or not it has expired
+    /// since: the grant was deleted.
     Replayed(OauthGrant),
+    /// A live token of a grant that was rotated as often as the request
+    /// allows: the grant was deleted.
+    Exhausted(OauthGrant),
 }
 
 #[async_trait]
@@ -263,10 +300,16 @@ pub trait OauthStore: Send + Sync + 'static {
     /// (`Replayed`) for as long as the grant exists, also after the
     /// cleanup ran past the code's expiry.
     async fn redeem_oauth_code(&self, redeem: RedeemOauthCode) -> Result<OauthRedeemed>;
-    /// Rotates a refresh token under a lock on its grant.
+    /// Rotates a refresh token under a lock on its grant. Whether the
+    /// token was rotated before is decided first: one that was is a retry
+    /// or ends its grant (`Replayed`), also after its own expiry and after
+    /// any cleanup. Only a token nobody used is then refused for having
+    /// expired, which changes nothing.
     async fn rotate_oauth_token(&self, rotate: RotateOauthToken) -> Result<OauthRotated>;
     /// The token with this hash, of either kind and whatever its expiry,
-    /// unless its account is disabled.
+    /// unless its account is disabled. Every token a grant ever had is
+    /// found for as long as the grant exists, except the access tokens
+    /// that a rotation replaced.
     async fn oauth_token(&self, token_hash: &str) -> Result<Option<OauthToken>>;
     /// Records a use of the grant and its client. Never moves the time
     /// backwards.
@@ -281,15 +324,19 @@ pub trait OauthStore: Send + Sync + 'static {
         grant: &str,
         account: Option<AccountId>,
     ) -> Result<Option<OauthGrant>>;
-    /// Deletes tokens and unused codes that expired by `now`, grants left
-    /// with neither, and clients without grants. A code that was used is
-    /// never deleted on its own: it stays, whatever its expiry, until its
-    /// grant goes, so that presenting it again still ends the grant
-    /// ([`OauthStore::redeem_oauth_code`]) however the cleanup was timed.
+    /// Deletes the grants that ended by `now`, each with its codes and
+    /// tokens, and clients without grants. A grant has ended when its code
+    /// was never redeemed and has expired, or when the tokens issued last
+    /// for it have. Nothing of a grant that stays is deleted: its used
+    /// code and its rotated refresh tokens are there, whatever their
+    /// expiry, until the grant goes, so that presenting one again still
+    /// ends the grant however the cleanup was timed. A grant that a
+    /// redemption or rotation renews while the cleanup runs stays.
     /// Of clients without grants: those never used and created by
     /// `unused_cutoff`, and those last used by `idle_cutoff`. A client
     /// whose document was fetched after `unused_cutoff` stays either way:
-    /// someone is approving it right now. Returns how many rows went.
+    /// someone is approving it right now. Returns how many grants and
+    /// clients went.
     async fn purge_oauth(&self, now: i64, unused_cutoff: i64, idle_cutoff: i64) -> Result<u64>;
 }
 
@@ -420,11 +467,16 @@ pub(crate) mod conformance {
         }
     }
 
+    /// More rotations than any check here makes, but for the one about
+    /// the limit.
+    const ROTATIONS: i64 = 1_000;
+
     fn rotate(refresh: &str, now: i64) -> RotateOauthToken {
         RotateOauthToken {
             token_hash: refresh.into(),
             clock: OauthClock::at(now),
             grace: 60,
+            max_rotations: ROTATIONS,
             access_scope: "mail:read".into(),
             access: token(ACCESS_TTL),
             refresh: token(REFRESH_TTL),
@@ -464,6 +516,23 @@ pub(crate) mod conformance {
             .await
             .unwrap()
             .is_some()
+    }
+
+    /// Rotates `refresh` at `now` and returns the request that did, with
+    /// the hashes of the new pair.
+    async fn rotated(store: &dyn Store, refresh: &NewOauthToken, now: i64) -> RotateOauthToken {
+        let request = rotate(&refresh.token_hash, now);
+        let done = store.oauth().rotate_oauth_token(request.clone()).await;
+        assert!(
+            matches!(done, Ok(OauthRotated::Rotated(_))),
+            "a live refresh token did not rotate"
+        );
+        request
+    }
+
+    /// How many grants the account has.
+    async fn connected(store: &dyn Store, account: &Account) -> usize {
+        store.oauth().oauth_grants(account.id).await.unwrap().len()
     }
 
     pub(crate) async fn clients_are_stored_and_metadata_clients_refreshed(store: Arc<dyn Store>) {
@@ -904,7 +973,15 @@ pub(crate) mod conformance {
             oauth.rotate_oauth_token(expired).await.unwrap(),
             OauthRotated::Invalid
         );
+        // None of them changed anything: the token is as it was.
         assert!(alive(&*store, &first.access.token_hash).await);
+        let untouched = oauth
+            .oauth_token(&first.refresh.token_hash)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(untouched.used_at, None);
+        assert_eq!(connected(&*store, &account).await, 1);
 
         let second = rotate(&first.refresh.token_hash, 3_000);
         let rotated = oauth.rotate_oauth_token(second.clone()).await.unwrap();
@@ -962,6 +1039,186 @@ pub(crate) mod conformance {
             oauth.rotate_oauth_token(gone).await.unwrap(),
             OauthRotated::Invalid
         );
+    }
+
+    /// Rule 2 and rule 3: a rotated refresh token that comes back after
+    /// the grace period ends its grant, also once its own expiry has
+    /// passed and whenever the cleanup ran; inside the grace period it is
+    /// a retry, also once it has expired; and one nobody used that has
+    /// expired changes nothing.
+    pub(crate) async fn a_rotated_refresh_token_ends_its_grant_whenever_it_comes_back(
+        store: Arc<dyn Store>,
+    ) {
+        let oauth = store.oauth();
+        const DAY: i64 = 86_400;
+        // The first refresh token of each grant here expires at this time.
+        let expires = 2_010 + REFRESH_TTL;
+
+        // Rotated a day before it expires, so that the grant outlives it.
+        let (account, grant, first) = issued(&*store).await;
+        let second = rotated(&*store, &first.refresh, expires - DAY).await;
+        // Cleanups before its expiry, at it, and long after.
+        for at in [expires - DAY + 1, expires, expires + 1, expires + DAY] {
+            oauth.purge_oauth(at, 0, 0).await.unwrap();
+        }
+        let used = oauth
+            .oauth_token(&first.refresh.token_hash)
+            .await
+            .unwrap()
+            .expect("the cleanup forgot a rotated refresh token of a live grant");
+        assert_eq!(
+            (used.used_at, used.expires_at),
+            (Some(expires - DAY), expires)
+        );
+        assert!(alive(&*store, &second.refresh.token_hash).await);
+        // It comes back two days after it expired.
+        let replay = rotate(&first.refresh.token_hash, expires + 2 * DAY);
+        let replayed = oauth.rotate_oauth_token(replay.clone()).await.unwrap();
+        assert!(
+            matches!(replayed, OauthRotated::Replayed(ref g) if g.id == grant.id),
+            "a rotated refresh token that came back expired did not end its grant"
+        );
+        for hash in [
+            &second.access,
+            &second.refresh,
+            &replay.access,
+            &replay.refresh,
+        ] {
+            assert!(!alive(&*store, &hash.token_hash).await);
+        }
+        assert_eq!(connected(&*store, &account).await, 0);
+        // Its grant is gone, and the token with it: unknown from now on.
+        let again = rotate(&first.refresh.token_hash, expires + 3 * DAY);
+        assert_eq!(
+            oauth.rotate_oauth_token(again).await.unwrap(),
+            OauthRotated::Invalid
+        );
+
+        // Rotated ten seconds before it expires. Twenty seconds later it
+        // has expired, and is still a retry: nothing changes. A minute
+        // after the rotation it ends the grant.
+        let (account, grant, first) = issued(&*store).await;
+        let second = rotated(&*store, &first.refresh, expires - 10).await;
+        let retry = rotate(&first.refresh.token_hash, expires + 10);
+        assert_eq!(
+            oauth.rotate_oauth_token(retry).await.unwrap(),
+            OauthRotated::Retried
+        );
+        assert!(alive(&*store, &second.access.token_hash).await);
+        assert!(alive(&*store, &second.refresh.token_hash).await);
+        assert_eq!(connected(&*store, &account).await, 1);
+        let replay = rotate(&first.refresh.token_hash, expires + 50);
+        let replayed = oauth.rotate_oauth_token(replay).await.unwrap();
+        assert!(matches!(replayed, OauthRotated::Replayed(ref g) if g.id == grant.id));
+        assert!(!alive(&*store, &second.refresh.token_hash).await);
+        assert_eq!(connected(&*store, &account).await, 0);
+
+        // Nobody used this one. Expired, it is refused and nothing
+        // changes, however often; the cleanup then ends the idle grant,
+        // and the answer stays the same.
+        let (account, _, first) = issued(&*store).await;
+        for at in [expires, expires + DAY] {
+            let late = rotate(&first.refresh.token_hash, at);
+            assert_eq!(
+                oauth.rotate_oauth_token(late.clone()).await.unwrap(),
+                OauthRotated::Invalid
+            );
+            assert!(!alive(&*store, &late.refresh.token_hash).await);
+            let unused = oauth
+                .oauth_token(&first.refresh.token_hash)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(unused.used_at, None);
+            assert_eq!(connected(&*store, &account).await, 1);
+        }
+        oauth.purge_oauth(expires, 0, 0).await.unwrap();
+        assert_eq!(connected(&*store, &account).await, 0);
+        let gone = rotate(&first.refresh.token_hash, expires + DAY);
+        assert_eq!(
+            oauth.rotate_oauth_token(gone).await.unwrap(),
+            OauthRotated::Invalid
+        );
+    }
+
+    /// Rule 6: a grant's refresh tokens rotate as often as the request
+    /// allows, and the rotation after that ends the grant. A token that
+    /// was used is judged as that first, whatever the count.
+    pub(crate) async fn a_grant_rotates_only_so_often(store: Arc<dyn Store>) {
+        let oauth = store.oauth();
+        let (account, grant, first) = issued(&*store).await;
+        let limited = |refresh: &NewOauthToken, now: i64| RotateOauthToken {
+            max_rotations: 3,
+            ..rotate(&refresh.token_hash, now)
+        };
+        // Oldest first; the last is the one nobody used yet.
+        let mut chain = vec![first.refresh.clone()];
+        for round in 0..3 {
+            let request = limited(&chain[round], 3_000 + 100 * round as i64);
+            let done = oauth.rotate_oauth_token(request.clone()).await.unwrap();
+            assert!(
+                matches!(done, OauthRotated::Rotated(_)),
+                "rotation {round} of the three allowed was refused"
+            );
+            chain.push(request.refresh);
+        }
+        assert_eq!(connected(&*store, &account).await, 1);
+        // The token of the third rotation, again within the grace period:
+        // a retry, as ever. It was used, and that is decided first.
+        let retry = limited(&chain[2], 3_210);
+        assert_eq!(
+            oauth.rotate_oauth_token(retry).await.unwrap(),
+            OauthRotated::Retried
+        );
+        assert_eq!(connected(&*store, &account).await, 1);
+        // The fourth, of a live token nobody used: the grant ends.
+        let over = limited(&chain[3], 3_300);
+        let ended = oauth.rotate_oauth_token(over.clone()).await.unwrap();
+        assert!(
+            matches!(ended, OauthRotated::Exhausted(ref g) if g.id == grant.id),
+            "a grant that had its three rotations did not end at the fourth"
+        );
+        for hash in [&chain[3], &over.access, &over.refresh] {
+            assert!(!alive(&*store, &hash.token_hash).await);
+        }
+        assert_eq!(connected(&*store, &account).await, 0);
+
+        // The limit is the request's: reaching one request's limit uses
+        // nothing up for a request that allows more.
+        let (account, grant, first) = issued(&*store).await;
+        let one = |refresh: &NewOauthToken, now: i64| RotateOauthToken {
+            max_rotations: 1,
+            ..rotate(&refresh.token_hash, now)
+        };
+        let second = one(&first.refresh, 3_000);
+        let done = oauth.rotate_oauth_token(second.clone()).await.unwrap();
+        assert!(matches!(done, OauthRotated::Rotated(_)));
+        let third = rotated(&*store, &second.refresh, 3_100).await;
+        assert_eq!(connected(&*store, &account).await, 1);
+        let over = one(&third.refresh, 3_200);
+        let ended = oauth.rotate_oauth_token(over).await.unwrap();
+        assert!(matches!(ended, OauthRotated::Exhausted(ref g) if g.id == grant.id));
+        assert_eq!(connected(&*store, &account).await, 0);
+
+        // An unused token that expired is refused for that, before the
+        // count is looked at: a grant that had all its rotations does not
+        // end because its last token came back too late.
+        let (account, _, first) = issued(&*store).await;
+        let second = one(&first.refresh, 3_000);
+        let done = oauth.rotate_oauth_token(second.clone()).await.unwrap();
+        assert!(matches!(done, OauthRotated::Rotated(_)));
+        let late = one(&second.refresh, 3_000 + REFRESH_TTL);
+        assert_eq!(
+            oauth.rotate_oauth_token(late).await.unwrap(),
+            OauthRotated::Invalid
+        );
+        assert_eq!(connected(&*store, &account).await, 1);
+        let unused = oauth
+            .oauth_token(&second.refresh.token_hash)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(unused.used_at, None);
     }
 
     pub(crate) async fn concurrent_rotations_have_one_winner(store: Arc<dyn Store>) {
@@ -1171,7 +1428,7 @@ pub(crate) mod conformance {
             .unwrap();
         assert!(
             matches!(replay, OauthRedeemed::Replayed(ref g) if g.id == grant.id),
-            "a used code was forgotten by the cleanup: {replay:?}"
+            "a used code was forgotten by the cleanup"
         );
         assert!(!alive(&*store, &tokens.refresh.token_hash).await);
         assert!(oauth.oauth_grants(account.id).await.unwrap().is_empty());
@@ -1201,14 +1458,21 @@ pub(crate) mod conformance {
         );
         let tokens = redeem(&grant, 5_010);
         oauth.redeem_oauth_code(tokens.clone()).await.unwrap();
+        // Its access token expires first. The cleanup takes nothing of a
+        // grant that stays: the token is still found (it no longer gives
+        // access, which is its reader's to say, but it still names its
+        // grant to a revocation).
         oauth.purge_oauth(5_010 + ACCESS_TTL, 0, 0).await.unwrap();
-        assert!(!alive(&*store, &tokens.access.token_hash).await);
+        assert!(alive(&*store, &tokens.access.token_hash).await);
         assert!(alive(&*store, &tokens.refresh.token_hash).await);
         assert_eq!(oauth.oauth_grants(account.id).await.unwrap().len(), 1);
         let end = 5_010 + REFRESH_TTL;
+        oauth.purge_oauth(end - 1, 0, 0).await.unwrap();
+        assert_eq!(oauth.oauth_grants(account.id).await.unwrap().len(), 1);
         // The used code does not keep the grant: it goes with it.
         let removed = oauth.purge_oauth(end, 0, 0).await.unwrap();
-        assert!(removed >= 2, "the refresh token and its grant");
+        assert!(removed >= 1, "the grant");
+        assert!(!alive(&*store, &tokens.access.token_hash).await);
         assert!(!alive(&*store, &tokens.refresh.token_hash).await);
         assert!(oauth.oauth_grants(account.id).await.unwrap().is_empty());
         assert!(oauth.oauth_client(&client.id).await.unwrap().is_some());
@@ -1266,5 +1530,29 @@ pub(crate) mod conformance {
             .await
             .unwrap();
         assert!(oauth.oauth_client(&client.id).await.unwrap().is_some());
+
+        // Rotated refresh tokens do not keep a grant either: it ends when
+        // the tokens issued last do, with every row it has. A rotation
+        // moves that time, also backwards when a node's clock is behind.
+        let (account, _, first) = issued(&*store).await;
+        let second = rotated(&*store, &first.refresh, 7_000).await;
+        let third = rotated(&*store, &second.refresh, 6_500).await;
+        let end = 6_500 + REFRESH_TTL;
+        oauth.purge_oauth(end - 1, 0, 0).await.unwrap();
+        assert_eq!(connected(&*store, &account).await, 1);
+        for hash in [&first.refresh, &second.refresh, &third.refresh] {
+            assert!(alive(&*store, &hash.token_hash).await);
+        }
+        oauth.purge_oauth(end, 0, 0).await.unwrap();
+        assert_eq!(connected(&*store, &account).await, 0);
+        for hash in [&first.refresh, &second.refresh, &third.refresh] {
+            assert!(!alive(&*store, &hash.token_hash).await);
+        }
+        // Presented now, the rotated token has no grant left to end.
+        let late = rotate(&first.refresh.token_hash, end + 1);
+        assert_eq!(
+            oauth.rotate_oauth_token(late).await.unwrap(),
+            OauthRotated::Invalid
+        );
     }
 }

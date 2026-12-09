@@ -582,9 +582,9 @@ pub async fn expire_sessions(mail: Mail, config: Config, every: Duration) -> any
     }
 }
 
-/// Deletes expired authorization codes and tokens, grants left without
-/// any and abandoned clients (docs/mcp.md 4.7), every `every`. Any node may
-/// run it. Does nothing while MCP is off.
+/// Deletes the grants that have ended, with their authorization codes and
+/// tokens, and abandoned clients (docs/mcp.md 4.7), every `every`. Any node
+/// may run it. Does nothing while MCP is off.
 pub async fn expire_oauth(mail: Mail, config: Config, every: Duration) -> anyhow::Result<()> {
     let Some(mcp) = &config.mcp else {
         return std::future::pending().await;
@@ -597,8 +597,8 @@ pub async fn expire_oauth(mail: Mail, config: Config, every: Duration) -> anyhow
         tick.tick().await;
         match mail.oauth_purge(&server).await {
             Ok(0) => {}
-            Ok(removed) => tracing::info!(removed, "expired oauth rows deleted"),
-            Err(error) => tracing::warn!(%error, "could not delete expired oauth rows"),
+            Ok(removed) => tracing::info!(removed, "ended oauth grants and unused clients deleted"),
+            Err(error) => tracing::warn!(%error, "could not delete ended oauth grants"),
         }
     }
 }

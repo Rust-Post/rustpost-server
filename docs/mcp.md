@@ -19,7 +19,7 @@ come later, single sign-on and virtual folders.
 | Sign-in | The OAuth layer never sees a credential. The user is whoever holds the web session; the webmail's login page signs them in. Whatever that page learns to do (TOTP, passkeys, OIDC) works for MCP unchanged |
 | Consent | A webmail page at `/oauth/authorize`. The server validates the request and issues the code; the page only shows it |
 | Clients | Client ID Metadata Documents (the client id is an HTTPS URL) and Dynamic Client Registration (RFC 7591, kept for clients of earlier revisions). Public clients, and confidential clients with a secret |
-| Tokens | Opaque random strings. Only their SHA-256 is stored. Access tokens live one hour; refresh tokens rotate on every use |
+| Tokens | Opaque random strings. Only their SHA-256 is stored. Access tokens live one hour; refresh tokens rotate on every use, up to 100,000 times for one connection |
 | Audience | Every token is bound to one resource, `<public_url>/mcp`. No other endpoint accepts it, and `/mcp` accepts nothing else |
 | Scopes | `mail:read`, `mail:write`, `mail:send` today. The user may grant fewer than the client asked for |
 | Tools | Thin layer over `rp-jmap`, so MCP sees exactly the mailbox that the webmail and IMAP see, and every change goes through `rp-mail` |
@@ -439,6 +439,15 @@ with `WWW-Authenticate: Basic`.
 The token and revocation endpoints accept 120 requests a minute per client
 network (429 with `Retry-After`) and bodies up to 16 KiB.
 
+A request is first checked for what it is: the limit above, the form, the
+client's authentication, the grant type and the parameters it requires. One
+that is refused there (429, `invalid_request`, `invalid_client`,
+`unsupported_grant_type`) presents no code and no token, and none is
+touched. After that, the first thing decided about a code, or about a
+refresh token of the client that presents it, is whether it was presented
+before. No other reason to refuse the request (an expiry, a parameter that
+does not match) is looked at before that, so none hides a replay.
+
 **`grant_type=authorization_code`** with `code`, `code_verifier`, `client_id`,
 `redirect_uri` and optionally `resource`.
 
@@ -453,7 +462,9 @@ network (429 with `Retry-After`) and bodies up to 16 KiB.
 - A code presented a second time revokes the grant it created, with every
   token. The hash of a used code is remembered for as long as its grant
   exists, well past the code's expiry, so this holds whenever the replay
-  comes and whenever the cleanup of 4.7 ran in between.
+  comes and whenever the cleanup of 4.7 ran in between. It is decided
+  before the checks above: a used code ends its grant whichever client
+  presents it and whatever the rest of the request says.
 - A code that fails any of these checks is used up all the same, and its
   grant, which can no longer get tokens, is deleted.
 - Any failure is `invalid_grant`.
@@ -465,15 +476,35 @@ the new access token only) and `resource`.
 - Rotation: the presented refresh token is marked used and a new one is
   issued, in one transaction that locks the grant row. The grant's earlier
   access tokens are deleted in it: only the newest access token works.
-- A `scope` that is not a subset of the grant's is `invalid_scope` and a
-  `resource` that is not the grant's is `invalid_target`; neither uses the
-  token up. Everything else is `invalid_grant`.
+- The token must be this client's, of a grant for this server's MCP
+  resource. To any other request it is an unknown token, rotated or not:
+  `invalid_grant`, and nothing changes.
 - Reuse: a refresh token used again within 60 seconds of its rotation gets
   `invalid_grant` and nothing else happens (a retry after a lost response).
   Used again later, the grant is revoked with every token: either the client
-  or a thief is replaying it. Both cases are logged (4.7).
+  or a thief is replaying it. Both cases are logged (4.7). The hash of a
+  rotated refresh token is remembered for as long as its grant exists, well
+  past the token's own expiry, so this holds whenever the replay comes,
+  whether or not the token has expired by then, and whenever the cleanup of
+  4.7 ran in between.
+- Reuse is decided first. For a token that was rotated, the request's
+  `scope` and `resource` and the token's expiry are not looked at: it is a
+  retry or a replay whatever they are. The three rules below are for a
+  token nobody used.
+- A `scope` that is not a subset of the grant's is `invalid_scope` and a
+  `resource` that is not the grant's is `invalid_target`; neither uses the
+  token up. Everything else is `invalid_grant`.
 - Refresh tokens expire 30 days after they were issued, so a connection idle
-  for 30 days ends.
+  for 30 days ends. An expired refresh token that nobody used gets
+  `invalid_grant` and changes nothing; the cleanup of 4.7 ends the idle
+  grant.
+- The refresh tokens of one grant rotate at most 100,000 times. The
+  request after that gets `invalid_grant` and ends the grant (logged, 4.7),
+  and the app connects again. The limit bounds what one grant makes the
+  server remember, which is one row for each rotation (4.7). An app that
+  refreshes when its access token ends, once an hour, day and night, gets
+  there after eleven years; an app that refreshes in a loop, as fast as the
+  limit above lets it, gets there within a day and stops there.
 
 Success, for both:
 
@@ -494,20 +525,30 @@ confidential client without its secret, or with a wrong one) gets
 for any token: revoking either kind deletes the whole grant, and unknown
 tokens and tokens of another client, which are left alone, are 200 too.
 
+Any token the grant ever had revokes it, for as long as the grant exists:
+an expired one too, and a refresh token that was rotated. The one exception
+is an access token that a refresh replaced: the rotation deleted it, and it
+is unknown from then on. What the cleanup of 4.7 has done by then makes no
+difference, since it deletes nothing of a grant that stays.
+
 A grant also ends, with all its tokens, when:
 
 - the user removes it in the webmail (section 6.3);
 - the account is disabled, deleted, or its password changes: the same events
   that end web sessions, in the same store operation;
-- its client is deleted.
+- its client is deleted;
+- its code or one of its rotated refresh tokens is presented again, or its
+  refresh tokens have rotated as often as they may (4.5);
+- nothing it could still be used with is left (the cleanup of 4.7).
 
 Token lookup joins the account and refuses a disabled one, as the web
 session lookup does.
 
 ### 4.7 Storage
 
-Migrations `0016_oauth.sql` and `0018_oauth_client_version.sql`. Times are
-Unix seconds, like the rest of the schema.
+Migrations `0016_oauth.sql`, `0018_oauth_client_version.sql` and
+`0021_oauth_grant_expiry.sql`. Times are Unix seconds, like the rest of the
+schema.
 
 ```sql
 CREATE TABLE oauth_client (
@@ -532,7 +573,9 @@ CREATE TABLE oauth_grant (
     scope TEXT NOT NULL,            -- space-separated, as granted
     resource TEXT NOT NULL,
     created_at BIGINT NOT NULL,
-    last_used_at BIGINT
+    last_used_at BIGINT,
+    expires_at BIGINT NOT NULL,     -- when the code, or the tokens issued last, end
+    rotations BIGINT NOT NULL DEFAULT 0  -- refresh tokens rotated so far
 );
 
 CREATE TABLE oauth_code (
@@ -551,7 +594,7 @@ CREATE TABLE oauth_token (
     scope TEXT NOT NULL,            -- access: may be narrower than the grant
     created_at BIGINT NOT NULL,
     expires_at BIGINT NOT NULL,
-    used_at BIGINT                  -- refresh: when it was rotated
+    used_at BIGINT                  -- refresh: when it was rotated; the row then stays while the grant does
 );
 ```
 
@@ -593,19 +636,37 @@ Nothing about OAuth is kept in memory, except rate limiters. A grant's
 the stored value. This keeps the scaling contract (plan, section 3): any
 node can finish a flow another node started.
 
-A periodic task, run by every node like the session cleanup, deletes expired
-tokens and expired codes that were never used, grants left with neither (a
-grant always has an unused code or a token while it can still be used, so
-this is how an idle connection leaves the list of connected apps) and the
-abandoned clients of 4.2. A used code is never deleted on its own: it is
-what tells a replay from an unknown code, so it stays until its grant goes
-(revoked, removed, replayed or cleaned up) and goes with it. No cleanup,
-however it is timed, comes between the use of a code and the replay that
-must end the grant. The cost is one code row for each connected app.
+A periodic task, run by every node like the session cleanup, deletes the
+grants that have ended and the abandoned clients of 4.2. A grant has ended
+when nothing it could still be used with is left: its code was never
+redeemed and has expired, or the tokens issued last for it have expired.
+The refresh token is the last of those to go, so this is how a connection
+idle for 30 days leaves the list of connected apps. The grant's own row
+says when that is: `expires_at` is set when the grant is made and moved by
+every redemption and rotation. The cleanup goes by that column alone, and
+it checks it again once it holds the row: a grant that is redeemed or
+refreshed while the cleanup runs stays.
 
-Every grant, revocation and replay detection, and every refresh token used
-again within its grace period, is logged at `info` with the account, the
-client id and name, and the scopes. Tokens, codes and secrets
+The cleanup deletes whole grants, each with its code and its tokens, and
+never a code or a token of a grant that stays. A used code and a rotated
+refresh token are what tell a replay from an unknown code or token, so they
+stay until their grant goes (revoked, removed, replayed or cleaned up) and
+go with it; neither keeps a grant from ending. No cleanup, however it is
+timed, comes between the use of a code, or the rotation of a refresh token,
+and the replay that must end the grant. An expired access token stays the
+same way, until a rotation replaces it or its grant goes, so that it
+revokes the grant (4.6) before a cleanup and after it alike.
+
+The cost for each connected app is one code row, one access token row, one
+unused refresh token row, and one row for each rotation so far: 24 a day
+for an app that refreshes when its access token ends, and never more than
+the 100,000 rotations a grant gets (4.5). A grant that gets there ends, and
+its rows go with it.
+
+Every grant, revocation and replay detection, every refresh token used
+again within its grace period, and every grant that ends because its
+refresh tokens rotated as often as they may, is logged at `info` with the
+account, the client id and name, and the scopes. Tokens, codes and secrets
 are never logged.
 
 ## 5. MCP endpoint
@@ -1084,12 +1145,18 @@ Open questions for its own design document (`docs/virtual-folders.md`):
   disabled account; a token for the wrong resource; cookies ignored on public
   endpoints and bearer tokens ignored on cookie endpoints.
 - **Invariants under random operations**: a seeded sequence of approve,
-  redeem, refresh, replay, revoke and disable across several accounts and
-  clients, checked against a model. After every step: a token works if and
-  only if the model says its grant is alive and it is the newest of its kind;
-  a token never reaches another account; a revoked grant never works again.
-  Concurrent redemptions of one code and concurrent refreshes of one token
-  yield exactly one success.
+  redeem, refresh, replay, revoke, disable and cleanup across several
+  accounts and clients, checked against a model. After every step: a token
+  works if and only if the model says its grant is alive and it is the
+  newest of its kind; a token never reaches another account; a revoked
+  grant never works again. Concurrent redemptions of one code and
+  concurrent refreshes of one token yield exactly one success. Used codes
+  and rotated refresh tokens come back at once, a grace period later and a
+  month later, past their own expiry and after cleanups, also asking for a
+  scope or a resource their grant does not have: each ends its grant, but
+  for a refresh token still inside its grace period, which changes
+  nothing. The model's grants get four rotations, so that runs reach the
+  limit.
 - **Protocol** (`rp-mcp`): both eras, header validation, version errors, each
   tool against a seeded mailbox, scope filtering, limits.
 - **Interop**: `interop/mcp.py`, a black-box client that runs discovery,
