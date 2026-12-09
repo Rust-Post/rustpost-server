@@ -498,9 +498,12 @@ the new access token only) and `resource`.
   for 30 days ends. An expired refresh token that nobody used gets
   `invalid_grant` and changes nothing; the cleanup of 4.7 ends the idle
   grant.
-- The refresh tokens of one grant rotate at most 100,000 times. The
-  request after that gets `invalid_grant` and ends the grant (logged, 4.7),
-  and the app connects again. The limit bounds what one grant makes the
+- The refresh tokens of one grant rotate at most 100,000 times. After
+  that, a request that the rules above let through (a token nobody used and
+  that has not expired, with a `scope` and `resource` the grant has) gets
+  `invalid_grant` and ends the grant (logged, 4.7), and the app connects
+  again. A request those rules refuse is answered as they say and leaves
+  the grant as it is. The limit bounds what one grant makes the
   server remember, which is one row for each rotation (4.7). An app that
   refreshes when its access token ends, once an hour, day and night, gets
   there after eleven years; an app that refreshes in a loop, as fast as the
@@ -1154,10 +1157,16 @@ Open questions for its own design document (`docs/virtual-folders.md`):
   endpoints and bearer tokens ignored on cookie endpoints.
 - **Invariants under random operations**: a seeded sequence of approve,
   redeem, refresh, replay, revoke, disable and cleanup across several
-  accounts and clients, checked against a model. After every step: a token
-  works if and only if the model says its grant is alive and it is the
-  newest of its kind; a token never reaches another account; a revoked
-  grant never works again. Concurrent redemptions of one code and
+  accounts and clients, checked against a model. After every step, for the
+  two newest access tokens of each grant, and every twentieth step for
+  every access token ever issued: a token works if and only if the model
+  says its grant is alive and it is the newest of its kind, and what it
+  works for is its grant's account, client and scope; so a token never
+  reaches another account and a revoked grant never works again. After
+  every step too, each account's connected apps are exactly its live
+  grants, and the newest refresh token does not pass for an access token.
+  Refresh tokens are checked when a step presents one: the answer and what
+  it does to the grant must be the model's. Concurrent redemptions of one code and
   concurrent refreshes of one token yield exactly one success. Used codes
   and rotated refresh tokens come back at once, a grace period later and a
   month later, past their own expiry and after cleanups, also asking for a

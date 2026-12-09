@@ -3382,10 +3382,12 @@ impl axum::body::HttpBody for Gated {
     }
 }
 
-/// A `ping` whose token worked when the server began to read the body,
-/// and what the server answers when `meanwhile` has happened before the
-/// body is complete.
-async fn ping_with_a_late_body(
+/// A `create_draft` whose token worked when the server began to read the
+/// body, and what the server answers when `meanwhile` has happened before
+/// the body is complete. A draft is what shows that `rp-mcp` ran the call:
+/// a reply alone cannot, since the server could have run it and answered
+/// something else.
+async fn draft_with_a_late_body(
     env: &Env,
     access: &str,
     meanwhile: impl Future<Output = ()>,
@@ -3405,26 +3407,56 @@ async fn ping_with_a_late_body(
     let late = async {
         asked_rx.await.unwrap();
         meanwhile.await;
-        let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
-        bytes_tx.send(ping.as_bytes().to_vec()).unwrap();
+        let call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"create_draft","arguments":{"subject":"late","body":"late"}}}"#;
+        bytes_tx.send(call.as_bytes().to_vec()).unwrap();
     };
     let (reply, ()) = tokio::join!(env.call(request), late);
     reply
 }
 
+/// How many drafts ana has, read from the store.
+async fn drafts_of_ana(env: &Env) -> usize {
+    let ana = env
+        .mail
+        .authenticate("ana@example.org", password().to_owned())
+        .await
+        .unwrap()
+        .unwrap();
+    match env.mail.mailbox(ana.id, "Drafts").await.unwrap() {
+        Some(drafts) => env.mail.messages(ana.id, drafts.id).await.unwrap().len(),
+        None => 0,
+    }
+}
+
 /// The answer to a request whose token stopped working while its body
-/// arrived: 401 `invalid_token`, and nothing of the protocol layer.
-fn assert_refused_before_dispatch(reply: &Reply) {
+/// arrived: 401 `invalid_token`, nothing of the protocol layer, and no
+/// draft stored.
+async fn assert_refused_before_dispatch(env: &Env, reply: &Reply) {
     assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{:?}", reply.body);
     let challenge = reply.header("www-authenticate");
     assert!(challenge.contains("error=\"invalid_token\""), "{challenge}");
     assert!(reply.body.is_empty(), "rp-mcp never answered");
+    assert_eq!(drafts_of_ana(env).await, 0, "the refused call was run");
+}
+
+/// The other side of the two tests below: with the token still working
+/// when the body is complete, the same late call is run and its draft
+/// stored.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_whose_body_arrives_late_is_run_while_its_token_works() {
+    let env = env().await;
+    let (_, _, tokens) = env.connect("ana", "mail:read mail:write").await;
+    let reply = draft_with_a_late_body(&env, &tokens.access, async {}).await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+    let result = &reply.json()["result"];
+    assert_ne!(result["isError"], true, "{result}");
+    assert_eq!(drafts_of_ana(&env).await, 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_grant_ended_while_the_body_arrives_dispatches_nothing() {
     let env = env().await;
-    let (_, cookie, tokens) = env.connect("ana", "mail:read").await;
+    let (_, cookie, tokens) = env.connect("ana", "mail:read mail:write").await;
     let grant = env.grants(&cookie).await[0]["id"]
         .as_str()
         .unwrap()
@@ -3434,8 +3466,8 @@ async fn a_grant_ended_while_the_body_arrives_dispatches_nothing() {
         let reply = env.remove_grant(&cookie, &grant).await;
         assert_eq!(reply.status, StatusCode::NO_CONTENT);
     };
-    let reply = ping_with_a_late_body(&env, &tokens.access, disconnect).await;
-    assert_refused_before_dispatch(&reply);
+    let reply = draft_with_a_late_body(&env, &tokens.access, disconnect).await;
+    assert_refused_before_dispatch(&env, &reply).await;
 }
 
 /// The request is authorized by the lookup that follows the body, not by
@@ -3446,12 +3478,12 @@ async fn a_grant_ended_while_the_body_arrives_dispatches_nothing() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_token_that_expires_while_the_body_arrives_dispatches_nothing() {
     let env = env().await;
-    let (_, _, tokens) = env.connect("ana", "mail:read").await;
+    let (_, _, tokens) = env.connect("ana", "mail:read mail:write").await;
     env.advance(rp_mail::oauth::ACCESS_TOKEN_TTL - 1);
     assert!(env.works(&tokens.access).await);
     let expire = async { env.advance(1) };
-    let reply = ping_with_a_late_body(&env, &tokens.access, expire).await;
-    assert_refused_before_dispatch(&reply);
+    let reply = draft_with_a_late_body(&env, &tokens.access, expire).await;
+    assert_refused_before_dispatch(&env, &reply).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
