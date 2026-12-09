@@ -364,6 +364,19 @@ async fn an_oversized_body_is_refused() {
     assert_eq!(answer.status, StatusCode::PAYLOAD_TOO_LARGE);
 }
 
+#[test]
+fn a_body_is_one_json_value_and_errors_do_not_repeat_it() {
+    assert_eq!(web::parse::<Vec<u32>>(b" [1, 2]\n").unwrap(), [1, 2]);
+    for body in [&b"[1, 2] [3]"[..], b"[1, 2] x", b"[1, 2"] {
+        let failure = web::parse::<Vec<u32>>(body).unwrap_err();
+        assert_eq!((failure.status, failure.code), (422, "request.invalid"));
+    }
+    let failure = web::parse::<Vec<u32>>(br#"[1, "hunter2"]"#).unwrap_err();
+    let detail = failure.detail.unwrap();
+    assert!(detail.contains("(line 1, column"), "{detail}");
+    assert!(!detail.contains("hunter2"), "the detail repeats the body");
+}
+
 #[tokio::test]
 async fn the_api_needs_the_token_and_limits_guessing() {
     let dir = tempfile::tempdir().unwrap();

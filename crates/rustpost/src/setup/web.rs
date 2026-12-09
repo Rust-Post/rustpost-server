@@ -176,19 +176,24 @@ impl IntoResponse for Failure {
 }
 
 /// The JSON body, or a 422 that says where it broke (never what it said,
-/// which could be a password).
-fn parse<T: DeserializeOwned>(body: &[u8]) -> Result<T, Failure> {
-    serde_json::from_slice(body).map_err(|error| {
-        Failure::status(
-            422,
-            "request.invalid",
-            Some(format!(
-                "the request body is not what this step expects (line {}, column {})",
-                error.line(),
-                error.column()
-            )),
-        )
-    })
+/// which could be a password). The body has passed the token check and is
+/// at most [`MAX_BODY`] bytes; it is read as the admin API reads its bodies
+/// (`rp-admin-api/src/extract.rs`): the value, then nothing but whitespace.
+pub(crate) fn parse<T: DeserializeOwned>(body: &[u8]) -> Result<T, Failure> {
+    let mut deserializer = serde_json::Deserializer::from_slice(body);
+    T::deserialize(&mut deserializer)
+        .and_then(|value| deserializer.end().map(|()| value))
+        .map_err(|error| {
+            Failure::status(
+                422,
+                "request.invalid",
+                Some(format!(
+                    "the request body is not what this step expects (line {}, column {})",
+                    error.line(),
+                    error.column()
+                )),
+            )
+        })
 }
 
 fn json<T: Serialize>(value: &T) -> Response {
