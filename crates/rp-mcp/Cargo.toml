@@ -1,0 +1,26 @@
+[package]
+name = "rp-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+rp-jmap.workspace = true
+rp-mail.workspace = true
+rp-mime.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+rp-blob.workspace = true
+rp-core.workspace = true
+rp-queue.workspace = true
+rp-store-postgres = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true
+tokio.workspace = true

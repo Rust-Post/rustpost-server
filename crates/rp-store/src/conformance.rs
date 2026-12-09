@@ -4,7 +4,7 @@
 use crate::{
     Account, AccountUpdate, CountsWanted, EmailChange, FlagChange, FlagOp, FlagUpdate, Grant,
     KeywordSet, ListQuery, Mailbox, MailboxChange, MailboxCounts, NewAccount, NewEmail, NewMailbox,
-    Refusal, Store, StoreError,
+    Refusal, Store, StoreError, UnsentDestroy, UnsentEmail,
 };
 use rp_core::{AccountId, BlobHash, MailboxId, Uid, flags};
 use std::sync::Arc;
@@ -90,11 +90,12 @@ where
     expunge_respects_uid_filter(make().await).await;
     shared_blob_keeps_refs_until_last_email(make().await).await;
     change_log_is_gapless_for_consumers(make().await).await;
-    credentials_upsert(make().await).await;
+    credentials_are_set_once(make().await).await;
     web_session_expires_absolutely(make().await).await;
     web_session_idle_timeout(make().await).await;
     web_session_touch_extends_idle(make().await).await;
     web_session_delete(make().await).await;
+    web_session_of_a_login_needs_the_password_it_verified(make().await).await;
     web_session_unknown_token(make().await).await;
     web_session_purge_expired(make().await).await;
     email_record_lists_its_mailboxes(make().await).await;
@@ -112,7 +113,14 @@ where
     mailbox_counts_follow_deleted_flags_and_sizes(make().await).await;
     keywords_change_like_flags(make().await).await;
     email_mailboxes_follow_the_given_set(make().await).await;
+    email_deltas_apply_to_the_email_as_it_is(make().await).await;
+    concurrent_email_deltas_all_survive(make().await).await;
     destroyed_emails_release_their_blobs(make().await).await;
+    unsent_emails_are_destroyed_only_as_they_were_stored(make().await).await;
+    unsent_destroy_and_concurrent_changes_never_both_win(make().await).await;
+    unsent_emails_being_sent_are_kept(make().await).await;
+    sending_marks_go_by_age(make().await).await;
+    unsent_destroy_and_concurrent_sends_never_both_win(make().await).await;
     mailbox_tree_renames_and_moves(make().await).await;
     mailbox_rules_are_enforced(make().await).await;
     destroying_a_mailbox_removes_only_its_own_emails(make().await).await;
@@ -145,6 +153,20 @@ where
     trace_state_follows_its_recipients(make().await).await;
     traces_are_purged_oldest_first(make().await).await;
     job_lease_has_one_holder(make().await).await;
+    use crate::oauth::conformance as oauth;
+    oauth::clients_are_stored_and_metadata_clients_refreshed(make().await).await;
+    oauth::a_grant_needs_a_session_an_enabled_account_and_a_client(make().await).await;
+    oauth::a_grant_is_made_only_for_the_client_copy_it_was_checked_against(make().await).await;
+    oauth::a_code_is_redeemed_once(make().await).await;
+    oauth::a_code_that_does_not_match_is_used_up(make().await).await;
+    oauth::concurrent_redemptions_have_one_winner(make().await).await;
+    oauth::a_refresh_token_rotates_once(make().await).await;
+    oauth::a_rotated_refresh_token_ends_its_grant_whenever_it_comes_back(make().await).await;
+    oauth::a_grant_rotates_only_so_often(make().await).await;
+    oauth::concurrent_rotations_have_one_winner(make().await).await;
+    oauth::grants_are_listed_touched_and_deleted_per_account(make().await).await;
+    oauth::account_changes_end_grants(make().await).await;
+    oauth::purge_removes_what_expired_and_was_abandoned(make().await).await;
 }
 
 async fn lookups_ignore_case(store: Arc<dyn Store>) {
@@ -399,7 +421,9 @@ async fn change_log_is_gapless_for_consumers(store: Arc<dyn Store>) {
     assert_eq!(limited.len(), 1);
 }
 
-async fn credentials_upsert(store: Arc<dyn Store>) {
+/// `set_credential` sets a first credential only: replacing one is
+/// `update_account`'s, which ends the sessions the old one opened.
+async fn credentials_are_set_once(store: Arc<dyn Store>) {
     let (account, _) = fixture(&*store).await;
     assert!(
         store
@@ -412,17 +436,29 @@ async fn credentials_upsert(store: Arc<dyn Store>) {
         .set_credential(account.id, "password", "one")
         .await
         .unwrap();
+    let again = store.set_credential(account.id, "password", "two").await;
+    assert!(matches!(again, Err(StoreError::Conflict(_))), "{again:?}");
+    let stored = |store: Arc<dyn Store>| async move {
+        store.credential(account.id, "password").await.unwrap()
+    };
+    assert_eq!(stored(store.clone()).await.as_deref(), Some("one"));
+    let session = token_hash();
     store
-        .set_credential(account.id, "password", "two")
+        .create_web_session(&session, account.id, 1_000, 1_000 + DAY)
         .await
         .unwrap();
-    assert_eq!(
+    let change = AccountUpdate {
+        password_hash: Some("two".into()),
+        ..AccountUpdate::default()
+    };
+    store.update_account(account.id, change).await.unwrap();
+    assert_eq!(stored(store.clone()).await.as_deref(), Some("two"));
+    assert!(
         store
-            .credential(account.id, "password")
+            .web_session(&session, 1_001, 0)
             .await
             .unwrap()
-            .as_deref(),
-        Some("two")
+            .is_none()
     );
 }
 
@@ -508,6 +544,50 @@ async fn web_session_delete(store: Arc<dyn Store>) {
     assert!(store.web_session(&gone, 1_001, 0).await.unwrap().is_none());
     assert!(store.web_session(&kept, 1_001, 0).await.unwrap().is_some());
     store.delete_web_session(&gone).await.unwrap();
+}
+
+async fn web_session_of_a_login_needs_the_password_it_verified(store: Arc<dyn Store>) {
+    let (account, _) = fixture(&*store).await;
+    store
+        .set_credential(account.id, "password", "old")
+        .await
+        .unwrap();
+    let open = |hash: &str, account: AccountId, password: &str| {
+        let (store, hash, password) = (store.clone(), hash.to_owned(), password.to_owned());
+        async move {
+            store
+                .create_login_web_session(&hash, account, &password, 1_000, 1_000 + DAY)
+                .await
+                .unwrap()
+        }
+    };
+    let first = token_hash();
+    assert!(open(&first, account.id, "old").await);
+    assert!(store.web_session(&first, 1_001, 0).await.unwrap().is_some());
+
+    // The password changed after the login checked it: no session, and
+    // the one opened before is gone with the change.
+    let change = AccountUpdate {
+        password_hash: Some("new".into()),
+        ..AccountUpdate::default()
+    };
+    store.update_account(account.id, change).await.unwrap();
+    let stale = token_hash();
+    assert!(!open(&stale, account.id, "old").await);
+    assert!(store.web_session(&stale, 1_001, 0).await.unwrap().is_none());
+    assert!(store.web_session(&first, 1_001, 0).await.unwrap().is_none());
+    let fresh = token_hash();
+    assert!(open(&fresh, account.id, "new").await);
+    assert!(store.web_session(&fresh, 1_001, 0).await.unwrap().is_some());
+
+    // A disabled account, or none, opens nothing.
+    let disable = AccountUpdate {
+        disabled: Some(true),
+        ..AccountUpdate::default()
+    };
+    store.update_account(account.id, disable).await.unwrap();
+    assert!(!open(&token_hash(), account.id, "new").await);
+    assert!(!open(&token_hash(), AccountId::generate(), "new").await);
 }
 
 async fn web_session_unknown_token(store: Arc<dyn Store>) {
@@ -1509,6 +1589,7 @@ async fn email_mailboxes_follow_the_given_set(store: Arc<dyn Store>) {
     let change = |mailboxes: Vec<MailboxId>, keywords: Option<KeywordSet>| EmailChange {
         keywords,
         mailboxes: Some(mailboxes),
+        ..EmailChange::default()
     };
     let changed = store
         .update_email(
@@ -1583,6 +1664,652 @@ async fn email_mailboxes_follow_the_given_set(store: Arc<dyn Store>) {
         matches!(missing, Err(StoreError::NotFound(_))),
         "{missing:?}"
     );
+}
+
+/// What one keyword or mailbox delta does, alone.
+async fn email_deltas_apply_to_the_email_as_it_is(store: Arc<dyn Store>) {
+    let (account, inbox) = fixture(&*store).await;
+    let archive = mailbox(&*store, &account, "Archive").await;
+    let mut new = email(&account, inbox.id, "a");
+    new.keywords = KeywordSet {
+        sys_flags: flags::FLAGGED,
+        keywords: vec!["work".into()],
+    };
+    let d = store.deliver(new).await.unwrap();
+
+    let changed = store
+        .update_email(
+            account.id,
+            d.email_id,
+            EmailChange {
+                add_keywords: KeywordSet {
+                    sys_flags: flags::SEEN,
+                    keywords: vec!["$junk".into(), "home".into()],
+                },
+                // In both: removed.
+                remove_keywords: KeywordSet {
+                    sys_flags: 0,
+                    keywords: vec!["work".into(), "home".into()],
+                },
+                add_mailboxes: vec![archive.id],
+                ..EmailChange::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(changed);
+    let record = store.email(account.id, d.email_id).await.unwrap().unwrap();
+    // What the change did not name is kept.
+    assert_eq!(record.sys_flags, flags::SEEN | flags::FLAGGED);
+    assert_eq!(record.keywords, vec!["$junk"]);
+    let mut held: Vec<_> = record.mailboxes.iter().map(|m| m.mailbox_id).collect();
+    held.sort_unstable();
+    assert_eq!(held, vec![inbox.id, archive.id]);
+    assert_eq!(mailbox(&*store, &account, "Archive").await.unseen, 0);
+
+    // A delta that changes nothing is no change.
+    let same = store
+        .update_email(
+            account.id,
+            d.email_id,
+            EmailChange {
+                add_keywords: KeywordSet {
+                    sys_flags: flags::SEEN,
+                    keywords: Vec::new(),
+                },
+                remove_mailboxes: vec![999_999],
+                ..EmailChange::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!same);
+
+    // Taking away every mailbox the email is in now is refused, and
+    // nothing changes.
+    let none_left = store
+        .update_email(
+            account.id,
+            d.email_id,
+            EmailChange {
+                remove_mailboxes: vec![inbox.id, archive.id],
+                remove_keywords: KeywordSet {
+                    sys_flags: flags::SEEN,
+                    keywords: Vec::new(),
+                },
+                ..EmailChange::default()
+            },
+        )
+        .await;
+    assert_eq!(refusal(none_left), Refusal::NoMailboxes);
+    // Too many keywords only together with those already there.
+    let many: Vec<String> = (1..crate::MAX_KEYWORDS).map(|i| format!("k{i}")).collect();
+    store
+        .update_email(
+            account.id,
+            d.email_id,
+            EmailChange {
+                add_keywords: KeywordSet {
+                    sys_flags: 0,
+                    keywords: many,
+                },
+                ..EmailChange::default()
+            },
+        )
+        .await
+        .unwrap();
+    let over = store
+        .update_email(
+            account.id,
+            d.email_id,
+            EmailChange {
+                add_keywords: KeywordSet {
+                    sys_flags: 0,
+                    keywords: vec!["one-more".into()],
+                },
+                ..EmailChange::default()
+            },
+        )
+        .await;
+    assert_eq!(refusal(over), Refusal::TooManyKeywords);
+    let record = store.email(account.id, d.email_id).await.unwrap().unwrap();
+    assert_eq!(record.sys_flags, flags::SEEN | flags::FLAGGED);
+    assert_eq!(record.keywords.len(), crate::MAX_KEYWORDS);
+    assert_eq!(record.mailboxes.len(), 2);
+}
+
+/// Names the seed of a randomized test, so that a seed printed by a
+/// failure can be run again.
+const SEED_VAR: &str = "RUSTPOST_TEST_SEED";
+
+/// The seed of a randomized test: [`SEED_VAR`] when it is set, a new one
+/// from the clock otherwise. The same seed gives the same random steps;
+/// how the store interleaves concurrent sessions is not replayed.
+fn random_seed() -> u64 {
+    seed_from(std::env::var(SEED_VAR).ok())
+}
+
+/// A seed given as text, or a new one when there is none. Never zero,
+/// which xorshift cannot leave, and a seed this returns comes back
+/// unchanged when it is given again.
+fn seed_from(given: Option<String>) -> u64 {
+    let seed = match given {
+        Some(value) => value
+            .parse::<u64>()
+            .unwrap_or_else(|_| panic!("{SEED_VAR} is not a number: {value}")),
+        None => std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |t| t.as_nanos() as u64),
+    };
+    seed | 1
+}
+
+/// Many sessions change one email at once, each its own keyword or
+/// mailbox, in a random order of random sets and clears. Each delta is
+/// applied under the account's lock, so every keyword and mailbox ends as
+/// the last change of the one session that owns it, and the counters agree.
+async fn concurrent_email_deltas_all_survive(store: Arc<dyn Store>) {
+    let (account, inbox) = fixture(&*store).await;
+    let d = store.deliver(email(&account, inbox.id, "a")).await.unwrap();
+    let mut others = Vec::new();
+    for name in ["Archive", "Trash", "Junk", "Sent", "Drafts"] {
+        others.push(mailbox(&*store, &account, name).await.id);
+    }
+    let seed = random_seed();
+    // xorshift64: enough randomness for an order, no dependency.
+    let mut state = seed;
+    let mut random = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+
+    /// What one session owns.
+    #[derive(Clone, Copy, Debug)]
+    enum Owned {
+        Flag(i64),
+        Keyword(usize),
+        Mailbox(MailboxId),
+    }
+    let mut owners: Vec<Owned> = vec![Owned::Flag(flags::SEEN), Owned::Flag(flags::FLAGGED)];
+    owners.extend((0..6).map(Owned::Keyword));
+    owners.extend(others.iter().copied().map(Owned::Mailbox));
+
+    let mut tasks = Vec::new();
+    for owned in owners {
+        let steps: Vec<bool> = (0..1 + random() % 6).map(|_| random() % 2 == 0).collect();
+        let store = store.clone();
+        let account = account.id;
+        tasks.push(tokio::spawn(async move {
+            for &on in &steps {
+                let mut change = EmailChange::default();
+                let (add, remove) = (&mut change.add_keywords, &mut change.remove_keywords);
+                let target = if on { add } else { remove };
+                match owned {
+                    Owned::Flag(flag) => target.sys_flags = flag,
+                    Owned::Keyword(n) => target.keywords = vec![format!("k{n}")],
+                    Owned::Mailbox(id) if on => change.add_mailboxes = vec![id],
+                    Owned::Mailbox(id) => change.remove_mailboxes = vec![id],
+                }
+                store
+                    .update_email(account, d.email_id, change)
+                    .await
+                    .unwrap();
+            }
+            (owned, steps.last().copied().unwrap_or_default())
+        }));
+    }
+    let mut sys_flags = 0;
+    let mut keywords = Vec::new();
+    let mut held = vec![inbox.id];
+    for task in tasks {
+        match task.await.unwrap() {
+            (Owned::Flag(flag), true) => sys_flags |= flag,
+            (Owned::Keyword(n), true) => keywords.push(format!("k{n}")),
+            (Owned::Mailbox(id), true) => held.push(id),
+            (_, false) => {}
+        }
+    }
+    keywords.sort();
+    held.sort_unstable();
+
+    let record = store.email(account.id, d.email_id).await.unwrap().unwrap();
+    let mut got: Vec<_> = record.mailboxes.iter().map(|m| m.mailbox_id).collect();
+    got.sort_unstable();
+    let replay = format!("seed {seed}, replay with {SEED_VAR}={seed}");
+    assert_eq!(record.sys_flags, sys_flags, "{replay}");
+    assert_eq!(record.keywords, keywords, "{replay}");
+    assert_eq!(got, held, "{replay}");
+    let unseen = u32::from(sys_flags & flags::SEEN == 0);
+    for name in ["INBOX", "Archive", "Trash", "Junk", "Sent", "Drafts"] {
+        let after = mailbox(&*store, &account, name).await;
+        let total = u32::from(held.contains(&after.id));
+        assert_eq!(
+            (after.total, after.unseen),
+            (total, total * unseen),
+            "{name}, {replay}"
+        );
+    }
+}
+
+/// A draft as a send that was then refused stored it: in Drafts, with
+/// `$draft` and `$seen`.
+fn unsent_draft(account: &Account, drafts: MailboxId, tag: &str) -> (NewEmail, UnsentEmail) {
+    let keywords = KeywordSet {
+        sys_flags: flags::DRAFT | flags::SEEN,
+        keywords: Vec::new(),
+    };
+    let new = NewEmail {
+        keywords: keywords.clone(),
+        ..email(account, drafts, tag)
+    };
+    let expected = UnsentEmail {
+        mailboxes: vec![drafts],
+        keywords,
+    };
+    (new, expected)
+}
+
+/// `destroy_unsent_email` destroys a draft only as its creator stored it.
+/// Whatever another session did to it since (moved it, filed it in a
+/// second mailbox, flagged it, gave it a keyword, marked it `\Deleted`,
+/// sent it) keeps it, and the outcome tells a recorded send from a change.
+async fn unsent_emails_are_destroyed_only_as_they_were_stored(store: Arc<dyn Store>) {
+    let (account, inbox) = fixture(&*store).await;
+    let drafts = mailbox(&*store, &account, "Drafts").await.id;
+    let sent = mailbox(&*store, &account, "Sent").await.id;
+
+    // As stored: destroyed, with the counters.
+    let (new, expected) = unsent_draft(&account, drafts, "u0");
+    let d = store.deliver(new).await.unwrap();
+    let outcome = store
+        .destroy_unsent_email(account.id, d.email_id, expected.clone())
+        .await
+        .unwrap();
+    assert_eq!(outcome, UnsentDestroy::Destroyed);
+    assert!(store.email(account.id, d.email_id).await.unwrap().is_none());
+    assert_eq!(mailbox(&*store, &account, "Drafts").await.total, 0);
+    // Gone, and never there: missing.
+    for id in [d.email_id, d.email_id + 1_000_000] {
+        let outcome = store
+            .destroy_unsent_email(account.id, id, expected.clone())
+            .await
+            .unwrap();
+        assert_eq!(outcome, UnsentDestroy::Missing);
+    }
+
+    let change = |f: fn(&mut EmailChange)| {
+        let mut change = EmailChange::default();
+        f(&mut change);
+        change
+    };
+    let cases: Vec<(&str, EmailChange)> = vec![
+        (
+            "sent",
+            change(|c| {
+                c.remove_keywords.sys_flags = flags::DRAFT;
+            }),
+        ),
+        (
+            "flagged",
+            change(|c| c.add_keywords.sys_flags = flags::FLAGGED),
+        ),
+        (
+            "unread",
+            change(|c| c.remove_keywords.sys_flags = flags::SEEN),
+        ),
+        (
+            "keyword",
+            change(|c| c.add_keywords.keywords = vec!["work".into()]),
+        ),
+    ];
+    for (tag, mut change) in cases.into_iter().chain([
+        ("moved", EmailChange::default()),
+        ("filed", EmailChange::default()),
+    ]) {
+        let (new, expected) = unsent_draft(&account, drafts, tag);
+        let d = store.deliver(new).await.unwrap();
+        match tag {
+            "sent" => change.mailboxes = Some(vec![sent]),
+            "moved" => change.mailboxes = Some(vec![inbox.id]),
+            "filed" => change.add_mailboxes = vec![sent],
+            _ => {}
+        }
+        store
+            .update_email(account.id, d.email_id, change)
+            .await
+            .unwrap();
+        let before = store.email(account.id, d.email_id).await.unwrap().unwrap();
+        let outcome = store
+            .destroy_unsent_email(account.id, d.email_id, expected)
+            .await
+            .unwrap();
+        assert_eq!(outcome, UnsentDestroy::Changed, "{tag}");
+        let after = store.email(account.id, d.email_id).await.unwrap().unwrap();
+        assert_eq!(after.mailboxes, before.mailboxes, "{tag}");
+        assert_eq!(after.sys_flags, before.sys_flags, "{tag}");
+    }
+
+    // Marked \Deleted in Drafts, though nothing else changed.
+    let (new, expected) = unsent_draft(&account, drafts, "deleted");
+    let d = store.deliver(new).await.unwrap();
+    store
+        .update_flags(account.id, drafts, vec![d.uid], {
+            let mut update = keywords(FlagOp::Add, &[]);
+            update.deleted = true;
+            update
+        })
+        .await
+        .unwrap();
+    let outcome = store
+        .destroy_unsent_email(account.id, d.email_id, expected)
+        .await
+        .unwrap();
+    assert_eq!(outcome, UnsentDestroy::Changed);
+
+    // Unchanged, but submitted by someone: a message that left.
+    let (new, expected) = unsent_draft(&account, drafts, "submitted");
+    let d = store.deliver(new).await.unwrap();
+    store
+        .create_submission(crate::NewSubmission {
+            account_id: account.id,
+            email_id: d.email_id,
+            identity: account.login.clone(),
+            envelope: "{}".into(),
+            send_at: 10,
+            delivery: "{}".into(),
+            outbound_id: "q-1".into(),
+        })
+        .await
+        .unwrap();
+    let outcome = store
+        .destroy_unsent_email(account.id, d.email_id, expected.clone())
+        .await
+        .unwrap();
+    assert_eq!(outcome, UnsentDestroy::Submitted);
+    assert!(store.email(account.id, d.email_id).await.unwrap().is_some());
+    // Submitted and then moved to Sent, as a JMAP send does: the send is
+    // what is reported, not the change it made.
+    store
+        .update_email(
+            account.id,
+            d.email_id,
+            EmailChange {
+                mailboxes: Some(vec![sent]),
+                remove_keywords: KeywordSet {
+                    sys_flags: flags::DRAFT,
+                    keywords: Vec::new(),
+                },
+                ..EmailChange::default()
+            },
+        )
+        .await
+        .unwrap();
+    let outcome = store
+        .destroy_unsent_email(account.id, d.email_id, expected.clone())
+        .await
+        .unwrap();
+    assert_eq!(outcome, UnsentDestroy::Submitted);
+    assert!(store.email(account.id, d.email_id).await.unwrap().is_some());
+
+    // Another account's email of the same id is not this one.
+    let (other, _) = fixture(&*store).await;
+    let outcome = store
+        .destroy_unsent_email(other.id, d.email_id, expected)
+        .await
+        .unwrap();
+    assert_eq!(outcome, UnsentDestroy::Missing);
+    assert!(store.email(account.id, d.email_id).await.unwrap().is_some());
+}
+
+/// A conditional destroy races a change from another session, in a random
+/// order, many times. Under the account's lock one of them comes first:
+/// either the draft was destroyed and the change found nothing, or the
+/// change was made and the draft kept. Never both, which would mean the
+/// destroy removed what the change had just made.
+async fn unsent_destroy_and_concurrent_changes_never_both_win(store: Arc<dyn Store>) {
+    let (account, inbox) = fixture(&*store).await;
+    let drafts = mailbox(&*store, &account, "Drafts").await.id;
+    let sent = mailbox(&*store, &account, "Sent").await.id;
+    let seed = random_seed();
+    let replay = format!("seed {seed}, replay with {SEED_VAR}={seed}");
+    let mut state = seed;
+    let mut random = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for round in 0..40 {
+        let (new, expected) = unsent_draft(&account, drafts, &format!("r{round}"));
+        let d = store.deliver(new).await.unwrap();
+        let change = match random() % 3 {
+            0 => EmailChange {
+                mailboxes: Some(vec![sent]),
+                remove_keywords: KeywordSet {
+                    sys_flags: flags::DRAFT,
+                    keywords: Vec::new(),
+                },
+                ..EmailChange::default()
+            },
+            1 => EmailChange {
+                add_mailboxes: vec![inbox.id],
+                ..EmailChange::default()
+            },
+            _ => EmailChange {
+                add_keywords: KeywordSet {
+                    sys_flags: flags::FLAGGED,
+                    keywords: Vec::new(),
+                },
+                ..EmailChange::default()
+            },
+        };
+        let destroy_first = random() % 2 == 0;
+        let (a, b) = (store.clone(), store.clone());
+        let destroy = async move {
+            a.destroy_unsent_email(account.id, d.email_id, expected)
+                .await
+                .unwrap()
+        };
+        let update = async move { b.update_email(account.id, d.email_id, change).await };
+        let (destroyed, updated) = if destroy_first {
+            let destroy = tokio::spawn(destroy);
+            let update = tokio::spawn(update);
+            (destroy.await.unwrap(), update.await.unwrap())
+        } else {
+            let update = tokio::spawn(update);
+            let destroy = tokio::spawn(destroy);
+            (destroy.await.unwrap(), update.await.unwrap())
+        };
+        let exists = store.email(account.id, d.email_id).await.unwrap().is_some();
+        match destroyed {
+            UnsentDestroy::Destroyed => {
+                assert!(
+                    matches!(updated, Err(StoreError::NotFound(_))),
+                    "round {round}: {updated:?}, {replay}"
+                );
+                assert!(!exists, "round {round}, {replay}");
+            }
+            UnsentDestroy::Changed => {
+                assert!(matches!(updated, Ok(true)), "round {round}, {replay}");
+                assert!(exists, "round {round}, {replay}");
+            }
+            UnsentDestroy::Missing | UnsentDestroy::Submitted | UnsentDestroy::Sending => {
+                panic!("round {round}: {destroyed:?}, {replay}")
+            }
+        }
+    }
+}
+
+/// A send in progress (`begin_sending`, not yet ended) keeps the email
+/// from `destroy_unsent_email`, though nothing about the email changed:
+/// its message may be in the outbound queue with no submission recorded.
+/// Once the send ends without a submission, the email goes as before.
+async fn unsent_emails_being_sent_are_kept(store: Arc<dyn Store>) {
+    let (account, _) = fixture(&*store).await;
+    let drafts = mailbox(&*store, &account, "Drafts").await.id;
+    let (new, expected) = unsent_draft(&account, drafts, "sending");
+    let d = store.deliver(new).await.unwrap();
+
+    // Two sends of the same email at once each hold a mark of their own.
+    let first = store.begin_sending(account.id, d.email_id).await.unwrap();
+    let second = store.begin_sending(account.id, d.email_id).await.unwrap();
+    let (Some(first), Some(second)) = (first, second) else {
+        panic!("the email exists, so both sends begin");
+    };
+    assert_ne!(first, second);
+    for mark in [first, second] {
+        let outcome = store
+            .destroy_unsent_email(account.id, d.email_id, expected.clone())
+            .await
+            .unwrap();
+        assert_eq!(outcome, UnsentDestroy::Sending);
+        assert!(store.email(account.id, d.email_id).await.unwrap().is_some());
+        store.end_sending(account.id, mark).await.unwrap();
+    }
+    // Ending twice, or another account's mark, is no error and no change.
+    store.end_sending(account.id, first).await.unwrap();
+    let (other, _) = fixture(&*store).await;
+    let third = store
+        .begin_sending(account.id, d.email_id)
+        .await
+        .unwrap()
+        .unwrap();
+    store.end_sending(other.id, third).await.unwrap();
+    let outcome = store
+        .destroy_unsent_email(account.id, d.email_id, expected.clone())
+        .await
+        .unwrap();
+    assert_eq!(outcome, UnsentDestroy::Sending);
+    store.end_sending(account.id, third).await.unwrap();
+
+    // Every send ended without a submission: destroyed.
+    let outcome = store
+        .destroy_unsent_email(account.id, d.email_id, expected)
+        .await
+        .unwrap();
+    assert_eq!(outcome, UnsentDestroy::Destroyed);
+    // No email, no send: nothing to mark.
+    assert_eq!(
+        store.begin_sending(account.id, d.email_id).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        store.begin_sending(other.id, d.email_id).await.unwrap(),
+        None
+    );
+}
+
+/// A mark no send ended goes by age (`delete_sending_marks`), and until
+/// then keeps its email from `destroy_unsent_email` and from nothing else.
+async fn sending_marks_go_by_age(store: Arc<dyn Store>) {
+    let (account, _) = fixture(&*store).await;
+    let drafts = mailbox(&*store, &account, "Drafts").await.id;
+    let (new, expected) = unsent_draft(&account, drafts, "stale");
+    let kept = store.deliver(new).await.unwrap();
+    let (new, _) = unsent_draft(&account, drafts, "stale too");
+    let plain = store.deliver(new).await.unwrap();
+    for email in [kept.email_id, plain.email_id] {
+        assert!(
+            store
+                .begin_sending(account.id, email)
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+    let destroy = || async {
+        store
+            .destroy_unsent_email(account.id, kept.email_id, expected.clone())
+            .await
+            .unwrap()
+    };
+    // Marks made after the bound stay.
+    assert_eq!(store.delete_sending_marks(1).await.unwrap(), 0);
+    assert_eq!(destroy().await, UnsentDestroy::Sending);
+    // A marked email is the user's to destroy as any other.
+    let destroyed = store
+        .destroy_emails(account.id, vec![plain.email_id])
+        .await
+        .unwrap();
+    assert_eq!(destroyed, vec![plain.email_id]);
+    // Both marks go, that of the email that no longer exists too.
+    assert_eq!(store.delete_sending_marks(i64::MAX).await.unwrap(), 2);
+    assert_eq!(destroy().await, UnsentDestroy::Destroyed);
+}
+
+/// A send (mark, read the email, record the submission, end) races a
+/// conditional destroy, in a random order, many times. Under the account's
+/// lock one of them comes first: either the destroy removed the email and
+/// the send found nothing to send, or the send began and the email was
+/// kept. Never both: a send that read the email and a destroy that removed
+/// it would be a message leaving with no email and no Sent copy.
+async fn unsent_destroy_and_concurrent_sends_never_both_win(store: Arc<dyn Store>) {
+    let (account, _) = fixture(&*store).await;
+    let drafts = mailbox(&*store, &account, "Drafts").await.id;
+    let seed = random_seed();
+    let replay = format!("seed {seed}, replay with {SEED_VAR}={seed}");
+    let mut state = seed;
+    let mut random = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for round in 0..40 {
+        let (new, expected) = unsent_draft(&account, drafts, &format!("s{round}"));
+        let d = store.deliver(new).await.unwrap();
+        let (a, b) = (store.clone(), store.clone());
+        let login = account.login.clone();
+        let destroy = async move {
+            a.destroy_unsent_email(account.id, d.email_id, expected)
+                .await
+                .unwrap()
+        };
+        let send = async move {
+            let mark = b.begin_sending(account.id, d.email_id).await.unwrap()?;
+            let read = b.email(account.id, d.email_id).await.unwrap();
+            // The message is queued here, before the record.
+            tokio::task::yield_now().await;
+            b.create_submission(crate::NewSubmission {
+                account_id: account.id,
+                email_id: d.email_id,
+                identity: login,
+                envelope: "{}".into(),
+                send_at: 10,
+                delivery: "{}".into(),
+                outbound_id: format!("q-{round}"),
+            })
+            .await
+            .unwrap();
+            b.end_sending(account.id, mark).await.unwrap();
+            Some(read.is_some())
+        };
+        let (destroyed, sent) = if random() % 2 == 0 {
+            let destroy = tokio::spawn(destroy);
+            let send = tokio::spawn(send);
+            (destroy.await.unwrap(), send.await.unwrap())
+        } else {
+            let send = tokio::spawn(send);
+            let destroy = tokio::spawn(destroy);
+            (destroy.await.unwrap(), send.await.unwrap())
+        };
+        let exists = store.email(account.id, d.email_id).await.unwrap().is_some();
+        match destroyed {
+            UnsentDestroy::Destroyed => {
+                assert_eq!(sent, None, "round {round}, {replay}");
+                assert!(!exists, "round {round}, {replay}");
+            }
+            UnsentDestroy::Sending | UnsentDestroy::Submitted => {
+                assert_eq!(sent, Some(true), "round {round}, {replay}");
+                assert!(exists, "round {round}, {replay}");
+            }
+            UnsentDestroy::Missing | UnsentDestroy::Changed => {
+                panic!("round {round}: {destroyed:?}, {replay}")
+            }
+        }
+    }
 }
 
 async fn destroyed_emails_release_their_blobs(store: Arc<dyn Store>) {
@@ -3677,4 +4404,21 @@ async fn job_lease_has_one_holder(store: Arc<dyn Store>) {
         winners += usize::from(task.await.unwrap());
     }
     assert_eq!(winners, 1);
+}
+
+#[cfg(test)]
+mod seed_tests {
+    use super::seed_from;
+
+    #[test]
+    fn a_printed_seed_replays() {
+        let fresh = seed_from(None);
+        assert_ne!(fresh, 0);
+        assert_eq!(seed_from(Some(fresh.to_string())), fresh);
+        assert_eq!(seed_from(Some("12345".into())), 12345);
+        // An even seed becomes odd, and that one replays.
+        let odd = seed_from(Some("10".into()));
+        assert_eq!(odd, 11);
+        assert_eq!(seed_from(Some(odd.to_string())), odd);
+    }
 }

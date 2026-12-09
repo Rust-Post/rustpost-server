@@ -22,6 +22,7 @@ struct Env {
     dir: TempDir,
     mail: Mail,
     router: Router,
+    store: Arc<rp_store_postgres::PostgresStore>,
 }
 
 struct Reply {
@@ -110,11 +111,17 @@ async fn env_full(crypto: bool, configure: impl FnOnce(&mut Config, &Path)) -> E
     config.web_root = Some(web_root(dir.path()));
     if crypto {
         let settings = rp_crypto::Config::new("mail.example.org");
-        config.crypto = Some(rp_crypto::Crypto::new(store, mail.clone(), settings).unwrap());
+        config.crypto =
+            Some(rp_crypto::Crypto::new(store.clone(), mail.clone(), settings).unwrap());
     }
     configure(&mut config, dir.path());
     let router = router(mail.clone(), &config).unwrap();
-    Env { dir, mail, router }
+    Env {
+        dir,
+        mail,
+        router,
+        store,
+    }
 }
 
 async fn env() -> Env {
@@ -361,6 +368,38 @@ async fn a_new_login_replaces_the_old_session() {
     );
     assert_eq!(
         env.get("/api/auth/me", Some(&new)).await.status,
+        StatusCode::OK
+    );
+}
+
+/// A login that verified the password just before a reset committed opens
+/// no session: the reset could not have ended it, and it could approve
+/// OAuth grants. The reset here keeps the password but salts it anew, so
+/// what is refused is the stale check, not the password.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_overtaken_by_a_password_reset_opens_no_session() {
+    use rp_store::Store;
+    let env = env().await;
+    let ana = env.store.account_by_login(USER).await.unwrap().unwrap();
+    let rehashed = rp_identity::hash_password(test_password().into())
+        .await
+        .unwrap();
+
+    // The login reads the old hash and verifies it, then waits for the
+    // account the reset holds; the reset commits; the login goes on.
+    let mut reset = env.store.hold_account(ana.id).await;
+    let (stale, ()) = tokio::join!(env.login(test_password()), async move {
+        reset.wait_for_waiter().await;
+        reset.change_password(rehashed).await;
+    });
+    assert_eq!(stale.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(stale.code(), "auth.invalid_credentials");
+    assert!(stale.headers.get(header::SET_COOKIE).is_none());
+
+    // A login that checks the new hash works.
+    let cookie = env.session().await;
+    assert_eq!(
+        env.get("/api/auth/me", Some(&cookie)).await.status,
         StatusCode::OK
     );
 }

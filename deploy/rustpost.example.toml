@@ -218,3 +218,22 @@ enabled = true
 # The host Autodiscover v2 sends clients to. By default
 # autodiscover.<domain> if the certificate names it, else hostname.
 # autodiscover_host = "mail.example.org"
+
+# AI access (docs/mcp.md): assistants such as Claude connect to
+# https://<server>/mcp over the Model Context Protocol, the user signs in
+# and approves the connection in the webmail, and can end it there at any
+# time. Off unless enabled = true. Needs web_root in [http]: the approval
+# page is the webmail's.
+# With several nodes, turn it on only after every node runs a version that
+# has MCP and the last process of an earlier version has stopped: an older
+# node can send a draft that a refused send_email then removes, and the
+# user keeps no copy of a message that went out (docs/mcp.md section 3).
+[mcp]
+enabled = false
+# The origin users and assistants reach the server at: scheme, host and
+# optional port, without a path. It is the OAuth issuer, and every address
+# the server announces is built from it, never from a request. By default
+# https://<hostname>, with the port of the [http] listener when that is not
+# 443. Set it when a proxy or a port mapping makes the public address
+# differ.
+# public_url = "https://mail.example.org"

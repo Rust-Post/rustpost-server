@@ -94,12 +94,17 @@ macro_rules! read {
     }};
 }
 
-// After the macros above, which it uses.
+// After the macros above, which they use.
+mod oauth;
 mod sched_queue;
 
 #[async_trait]
 impl Store for PostgresStore {
     fn sieve(&self) -> &dyn rp_store::SieveStore {
+        self
+    }
+
+    fn oauth(&self) -> &dyn rp_store::OauthStore {
         self
     }
 
@@ -228,7 +233,7 @@ impl Store for PostgresStore {
 
     async fn set_credential(&self, account: AccountId, kind: &str, secret: &str) -> Result<()> {
         let (kind, secret) = (kind.to_owned(), secret.to_owned());
-        write!(self, |c| ops::set_credential(c, account, kind, secret))
+        write!(self, |c| ops::insert_credential(c, account, kind, secret))
     }
 
     async fn credential(&self, account: AccountId, kind: &str) -> Result<Option<String>> {
@@ -245,6 +250,25 @@ impl Store for PostgresStore {
         let token_hash = token_hash.to_owned();
         write!(self, |c| ops::create_web_session(
             c, token_hash, account, now, expires_at
+        ))
+    }
+
+    async fn create_login_web_session(
+        &self,
+        token_hash: &str,
+        account: AccountId,
+        password_hash: &str,
+        now: i64,
+        expires_at: i64,
+    ) -> Result<bool> {
+        let (token_hash, password_hash) = (token_hash.to_owned(), password_hash.to_owned());
+        write!(self, |c| ops::create_login_web_session(
+            c,
+            token_hash,
+            account,
+            password_hash,
+            now,
+            expires_at
         ))
     }
 
@@ -446,6 +470,17 @@ impl Store for PostgresStore {
         emails: Vec<EmailId>,
     ) -> Result<Vec<EmailId>> {
         write!(self, |c| ops::destroy_emails(c, account, emails))
+    }
+
+    async fn destroy_unsent_email(
+        &self,
+        account: AccountId,
+        email: EmailId,
+        expected: rp_store::UnsentEmail,
+    ) -> Result<rp_store::UnsentDestroy> {
+        write!(self, |c| ops::destroy_unsent_email(
+            c, account, email, expected
+        ))
     }
 
     async fn create_mailbox(
@@ -726,6 +761,22 @@ impl Store for PostgresStore {
         write!(self, |c| ops::create_submission(c, submission))
     }
 
+    async fn begin_sending(
+        &self,
+        account: AccountId,
+        email: EmailId,
+    ) -> Result<Option<rp_store::SendingMark>> {
+        write!(self, |c| ops::begin_sending(c, account, email))
+    }
+
+    async fn end_sending(&self, account: AccountId, mark: rp_store::SendingMark) -> Result<()> {
+        write!(self, |c| ops::end_sending(c, account, mark))
+    }
+
+    async fn delete_sending_marks(&self, before: i64) -> Result<u64> {
+        write!(self, |c| ops::delete_sending_marks(c, before))
+    }
+
     async fn submission(
         &self,
         account: AccountId,
@@ -764,6 +815,7 @@ impl Store for PostgresStore {
 mod tests {
     use super::*;
     use std::sync::Arc;
+    use std::time::Duration;
 
     #[tokio::test(flavor = "multi_thread")]
     async fn conformance() {
@@ -811,5 +863,104 @@ mod tests {
             panic!("opened a database migrated by a newer version");
         };
         assert!(error.to_string().contains("999999"), "{error}");
+    }
+
+    /// A node from before send marks deletes an account without knowing
+    /// the mark table: it removes the rows it knows of and then the
+    /// account. A mark left by a send must go with the account rather than
+    /// refuse that (migration 0020).
+    #[tokio::test]
+    async fn an_account_is_deleted_without_deleting_its_send_marks_first() {
+        let store = testing::store().await;
+        // An account with nothing but a mark: what the old node's last
+        // statement finds.
+        sqlx::raw_sql(
+            "INSERT INTO org (id, name, created_at) VALUES ('o', 'o', 0); \
+             INSERT INTO account \
+             (id, org_id, login, display_name, search_shard, change_seq, quota_used) \
+             VALUES ('old', 'o', 'ana@example.org', 'Ana', 0, 0, 0), \
+                    ('stays', 'o', 'bea@example.org', 'Bea', 0, 0, 0); \
+             INSERT INTO email_sending (account_id, email_id, started_at) \
+             VALUES ('old', 1, 1), ('old', 2, 1), ('stays', 1, 1)",
+        )
+        .execute(&store.pool)
+        .await
+        .unwrap();
+        let deleted = sqlx::query("DELETE FROM account WHERE id = 'old'")
+            .execute(&store.pool)
+            .await
+            .expect("a send mark kept its account from being deleted");
+        assert_eq!(deleted.rows_affected(), 1);
+        // Its marks went with it, and no other account's did.
+        let left: Vec<String> = sqlx::query_scalar("SELECT account_id FROM email_sending")
+            .fetch_all(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(left, ["stays"]);
+    }
+
+    /// An account with a password, for the login checks below.
+    async fn login_account(store: &PostgresStore) -> AccountId {
+        let org = store.create_org("o").await.unwrap();
+        store.add_domain(org, "example.org").await.unwrap();
+        let ana = store
+            .create_account(org, "ana@example.org", "Ana")
+            .await
+            .unwrap();
+        store
+            .set_credential(ana.id, "password", "old-hash")
+            .await
+            .unwrap();
+        ana.id
+    }
+
+    /// A login that verified the old hash waits for a password change in
+    /// progress and then opens nothing; the session it would have opened
+    /// is not left behind.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_login_session_waits_for_a_password_change() {
+        let store = Arc::new(testing::store().await);
+        let ana = login_account(&store).await;
+        let mut reset = store.hold_account(ana).await;
+        let mut login = tokio::spawn({
+            let store = store.clone();
+            async move {
+                store
+                    .create_login_web_session("login", ana, "old-hash", 1_000, i64::MAX)
+                    .await
+                    .unwrap()
+            }
+        });
+        reset.wait_for_waiter().await;
+        let waited = tokio::time::timeout(Duration::from_millis(200), &mut login).await;
+        assert!(waited.is_err(), "the login read past the password change");
+        reset.change_password("new-hash".into()).await;
+        let opened = tokio::time::timeout(Duration::from_secs(10), login).await;
+        let opened = opened.expect("the login ended once the change committed");
+        assert!(!opened.unwrap(), "a login kept a superseded password");
+        assert_eq!(store.web_session("login", 1_000, 0).await.unwrap(), None);
+    }
+
+    /// The account row is taken only as strongly as the session's own
+    /// reference to it needs (`FOR KEY SHARE`): enough to wait for a
+    /// password change, which holds it `FOR UPDATE`, but not for a delivery
+    /// or a login being recorded, which only update its counters.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_login_session_does_not_wait_for_a_delivery() {
+        let store = Arc::new(testing::store().await);
+        let ana = login_account(&store).await;
+        let mut delivery = store.pool.begin().await.unwrap();
+        sqlx::query("UPDATE account SET quota_used = quota_used + 1 WHERE id = $1")
+            .bind(ana.to_string())
+            .execute(&mut *delivery)
+            .await
+            .unwrap();
+        let login = store.create_login_web_session("login", ana, "old-hash", 1_000, i64::MAX);
+        let opened = tokio::time::timeout(Duration::from_secs(5), login).await;
+        assert!(
+            matches!(opened, Ok(Ok(true))),
+            "a login waited for a delivery: {opened:?}"
+        );
+        delivery.rollback().await.unwrap();
     }
 }

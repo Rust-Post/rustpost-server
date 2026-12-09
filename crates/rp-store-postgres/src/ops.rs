@@ -482,7 +482,7 @@ fn quota_value(quota: Option<u64>) -> Option<i64> {
 
 pub async fn create_account_with(conn: &mut Conn, new: rp_store::NewAccount) -> Result<Account> {
     let account = create_account(conn, new.org, new.address, new.display_name).await?;
-    set_credential(conn, account.id, "password".into(), new.password_hash).await?;
+    insert_credential(conn, account.id, "password".into(), new.password_hash).await?;
     if new.quota_bytes.is_some() {
         sqlx::query("UPDATE account SET quota_bytes = $1 WHERE id = $2")
             .bind(quota_value(new.quota_bytes))
@@ -706,11 +706,14 @@ pub async fn update_account(
     update: rp_store::AccountUpdate,
 ) -> Result<()> {
     lock_admins(conn).await?;
-    let exists: Option<i64> = sqlx::query_scalar("SELECT disabled FROM account WHERE id = $1")
-        .bind(account.to_string())
-        .fetch_optional(&mut *conn)
-        .await
-        .map_err(map_err)?;
+    // Locked, so that an OAuth grant being made for the account (which
+    // holds the row shared) is either deleted below or made afterwards.
+    let exists: Option<i64> =
+        sqlx::query_scalar("SELECT disabled FROM account WHERE id = $1 FOR UPDATE")
+            .bind(account.to_string())
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(map_err)?;
     if exists.is_none() {
         return Err(StoreError::NotFound("account"));
     }
@@ -741,7 +744,7 @@ pub async fn update_account(
             .map_err(map_err)?;
     }
     if let Some(hash) = &update.password_hash {
-        set_credential(conn, account, "password".into(), hash.clone()).await?;
+        replace_credential(conn, account, "password".into(), hash.clone()).await?;
     }
     if let Some(grants) = &update.grants {
         sqlx::query("DELETE FROM role_grant WHERE account_id = $1")
@@ -762,6 +765,15 @@ pub async fn update_account(
         sqlx::query("DELETE FROM web_session WHERE account_id = $1 AND token_hash <> $2")
             .bind(account.to_string())
             .bind(update.keep_session.unwrap_or_default())
+            .execute(&mut *conn)
+            .await
+            .map_err(map_err)?;
+    }
+    // Every OAuth grant ends with the sessions, the kept session's too: an
+    // assistant holds a token, not the new password (docs/mcp.md 4.6).
+    if update.disabled == Some(true) || update.password_hash.is_some() {
+        sqlx::query("DELETE FROM oauth_grant WHERE account_id = $1")
+            .bind(account.to_string())
             .execute(&mut *conn)
             .await
             .map_err(map_err)?;
@@ -892,10 +904,14 @@ pub async fn delete_account(conn: &mut Conn, account: AccountId) -> Result<()> {
 
     // Every table with a foreign key to `account` must be here,
     // and tables keyed by account without one (queue_message).
+    // A table added since must also let a node from before it delete the
+    // account (ON DELETE CASCADE, as email_sending and oauth_grant have):
+    // that node's list does not name it.
     for table in [
         "queue_message",
         "upload",
         "mail_identity",
+        "email_sending",
         "email_submission",
         "email_keyword",
         "mailbox_message",
@@ -913,6 +929,7 @@ pub async fn delete_account(conn: &mut Conn, account: AccountId) -> Result<()> {
         "account_state",
         "credential",
         "web_session",
+        "oauth_grant",
         "role_grant",
         "address",
     ] {
@@ -1202,7 +1219,30 @@ pub async fn account_by_address(conn: &mut Conn, address: &str) -> Result<Option
     .transpose()
 }
 
-pub async fn set_credential(
+/// An account's first credential of a kind: `Conflict` if it has one.
+/// Replacing one must end the sessions opened with the old one, under the
+/// account lock that a login opening a session waits for, which only
+/// `update_account` does ([`replace_credential`]).
+pub async fn insert_credential(
+    conn: &mut Conn,
+    account: AccountId,
+    kind: String,
+    secret: String,
+) -> Result<()> {
+    sqlx::query("INSERT INTO credential (account_id, kind, secret) VALUES ($1, $2, $3)")
+        .bind(account.to_string())
+        .bind(kind)
+        .bind(secret)
+        .execute(&mut *conn)
+        .await
+        .map_err(map_err)?;
+    Ok(())
+}
+
+/// Sets a credential whether or not the account had one. Only for a
+/// caller that holds the account's row lock and ends its sessions in the
+/// same transaction.
+async fn replace_credential(
     conn: &mut Conn,
     account: AccountId,
     kind: String,
@@ -1249,6 +1289,38 @@ pub async fn create_web_session(
     .await
     .map_err(map_err)?;
     Ok(())
+}
+
+/// The account row locked first: a password change holds it `FOR UPDATE`
+/// from before it replaces the hash until it has deleted the sessions, so
+/// this either sees the new hash and opens nothing, or inserts a session
+/// the change then deletes. `FOR KEY SHARE` is the lock the session's
+/// reference to the account takes anyway: it waits for exactly what a
+/// plain insert did, and not for deliveries, which update the row's
+/// counters without `FOR UPDATE`.
+pub async fn create_login_web_session(
+    conn: &mut Conn,
+    token_hash: String,
+    account: AccountId,
+    password_hash: String,
+    now: i64,
+    expires_at: i64,
+) -> Result<bool> {
+    let disabled: Option<i64> =
+        sqlx::query_scalar("SELECT disabled FROM account WHERE id = $1 FOR KEY SHARE")
+            .bind(account.to_string())
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(map_err)?;
+    if disabled != Some(0) {
+        return Ok(false);
+    }
+    let current = credential(conn, account, "password").await?;
+    if current.as_deref() != Some(password_hash.as_str()) {
+        return Ok(false);
+    }
+    create_web_session(conn, token_hash, account, now, expires_at).await?;
+    Ok(true)
 }
 
 /// Returns the live session's account and when it was last used.
@@ -2593,26 +2665,33 @@ pub async fn update_email(
     let current = self::email(conn, account, id)
         .await?
         .ok_or(StoreError::NotFound("email"))?;
-    let (sys_flags, keywords) = match change.keywords {
-        Some(set) => (set.sys_flags, sorted_keywords(set.keywords)),
+    // The deltas apply to `current`, read under the lock, so a change
+    // another session made since the caller's read is kept.
+    let (mut sys_flags, mut keywords) = match change.keywords {
+        Some(set) => (set.sys_flags, set.keywords),
         None => (current.sys_flags, current.keywords.clone()),
     };
+    sys_flags |= change.add_keywords.sys_flags;
+    sys_flags &= !change.remove_keywords.sys_flags;
+    keywords.extend(change.add_keywords.keywords);
+    keywords.retain(|keyword| !change.remove_keywords.keywords.contains(keyword));
+    let keywords = sorted_keywords(keywords);
     if keywords.len() > MAX_KEYWORDS {
         return Err(refused(Refusal::TooManyKeywords));
     }
     let held: Vec<MailboxId> = current.mailboxes.iter().map(|m| m.mailbox_id).collect();
-    let wanted = match change.mailboxes {
-        Some(mut ids) => {
-            ids.sort_unstable();
-            ids.dedup();
-            ids
-        }
-        None => held.clone(),
-    };
+    let mut wanted = change.mailboxes.unwrap_or_else(|| held.clone());
+    wanted.extend(change.add_mailboxes);
+    wanted.retain(|mailbox| !change.remove_mailboxes.contains(mailbox));
+    wanted.sort_unstable();
+    wanted.dedup();
     if wanted.is_empty() {
         return Err(refused(Refusal::NoMailboxes));
     }
-    let flags_changed = sys_flags != current.sys_flags || keywords != current.keywords;
+    // Compared in the same order: the database's collation need not sort
+    // as Rust does.
+    let keywords_changed = keywords != sorted_keywords(current.keywords.clone());
+    let flags_changed = sys_flags != current.sys_flags || keywords_changed;
     let removed: Vec<_> = current
         .mailboxes
         .iter()
@@ -2647,7 +2726,7 @@ pub async fn update_email(
         )
         .await?;
     }
-    if keywords != current.keywords {
+    if keywords_changed {
         write_keywords(conn, account, id, &keywords).await?;
     }
     if flags_changed {
@@ -2698,6 +2777,66 @@ pub async fn destroy_emails(
     }
     log_mailboxes(conn, account, touched).await?;
     Ok(destroyed)
+}
+
+pub async fn destroy_unsent_email(
+    conn: &mut Conn,
+    account: AccountId,
+    id: EmailId,
+    expected: rp_store::UnsentEmail,
+) -> Result<rp_store::UnsentDestroy> {
+    use rp_store::UnsentDestroy;
+    // Held until the transaction ends, so nothing changes or submits the
+    // email between the checks and the destroy. A submission is recorded
+    // under the same lock (`reserve`).
+    lock_account(conn, account).await?;
+    let Some(current) = self::email(conn, account, id).await? else {
+        return Ok(UnsentDestroy::Missing);
+    };
+    // The rare path of a refused send only, so no index for it: the
+    // account's submissions are read. Before the comparison, so that a
+    // send (which also moves the email to Sent) is told apart from a
+    // change.
+    let submitted: Option<i64> = sqlx::query_scalar(
+        "SELECT 1::BIGINT FROM email_submission \
+         WHERE account_id = $1 AND email_id = $2 LIMIT 1",
+    )
+    .bind(account.to_string())
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(map_err)?;
+    if submitted.is_some() {
+        return Ok(UnsentDestroy::Submitted);
+    }
+    // A send that has read the email may have queued its message and not
+    // yet recorded it (`begin_sending`).
+    let sending: Option<i64> = sqlx::query_scalar(
+        "SELECT 1::BIGINT FROM email_sending \
+         WHERE account_id = $1 AND email_id = $2 LIMIT 1",
+    )
+    .bind(account.to_string())
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(map_err)?;
+    if sending.is_some() {
+        return Ok(UnsentDestroy::Sending);
+    }
+    let mut held: Vec<MailboxId> = current.mailboxes.iter().map(|m| m.mailbox_id).collect();
+    held.sort_unstable();
+    let mut wanted = expected.mailboxes;
+    wanted.sort_unstable();
+    wanted.dedup();
+    let unchanged = held == wanted
+        && current.mailboxes.iter().all(|m| !m.deleted)
+        && current.sys_flags == expected.keywords.sys_flags
+        && sorted_keywords(current.keywords) == sorted_keywords(expected.keywords.keywords);
+    if !unchanged {
+        return Ok(UnsentDestroy::Changed);
+    }
+    destroy_emails(conn, account, vec![id]).await?;
+    Ok(UnsentDestroy::Destroyed)
 }
 
 fn check_mailbox_name(name: &str) -> Result<()> {
@@ -3850,6 +3989,54 @@ pub async fn create_submission(
     .map_err(map_err)?;
     log_change(conn, account, id, "submission", id, "c").await?;
     Ok(id)
+}
+
+pub async fn begin_sending(
+    conn: &mut Conn,
+    account: AccountId,
+    email: EmailId,
+) -> Result<Option<rp_store::SendingMark>> {
+    // The same lock as `destroy_unsent_email`: either the destroy came
+    // first and there is no email to send, or it sees this mark.
+    lock_account(conn, account).await?;
+    if self::email(conn, account, email).await?.is_none() {
+        return Ok(None);
+    }
+    let mark = sqlx::query_scalar(
+        "INSERT INTO email_sending (account_id, email_id, started_at) \
+         VALUES ($1, $2, $3) RETURNING id",
+    )
+    .bind(account.to_string())
+    .bind(email)
+    .bind(now())
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(map_err)?;
+    Ok(Some(mark))
+}
+
+pub async fn end_sending(
+    conn: &mut Conn,
+    account: AccountId,
+    mark: rp_store::SendingMark,
+) -> Result<()> {
+    sqlx::query("DELETE FROM email_sending WHERE account_id = $1 AND id = $2")
+        .bind(account.to_string())
+        .bind(mark)
+        .execute(&mut *conn)
+        .await
+        .map_err(map_err)?;
+    Ok(())
+}
+
+pub async fn delete_sending_marks(conn: &mut Conn, before: i64) -> Result<u64> {
+    let removed = sqlx::query("DELETE FROM email_sending WHERE started_at < $1")
+        .bind(before)
+        .execute(&mut *conn)
+        .await
+        .map_err(map_err)?
+        .rows_affected();
+    Ok(removed)
 }
 
 fn submission_from(row: &sqlx::postgres::PgRow) -> Result<rp_store::Submission> {

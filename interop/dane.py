@@ -568,9 +568,14 @@ def main():
             text = text[: text.index("[outbound]")] + (
                 f"[outbound]\nnameservers = [\"{HOST}:{dns.port}\"]\nsmtp_port = {sink.port}\n"
                 f"allow_loopback = true\ndane = true\ndnssec = \"validate\"\n"
-                f"dnssec_trust_anchor = \"{anchor}\"\n"
+                f"dnssec_trust_anchor = {e2e.toml_string(anchor)}\n"
             )
             server.config.write_text(text)
+            e2e.toml_values(server.config.read_text(), {
+                ("outbound", "nameservers"): [f"{HOST}:{dns.port}"],
+                ("outbound", "smtp_port"): sink.port,
+                ("outbound", "dnssec_trust_anchor"): str(anchor),
+            })
             try:
                 server.admin("domain", "add", DOMAIN)
                 server.admin("user", "add", USER, env={"RUSTPOST_PASSWORD": PASSWORD})

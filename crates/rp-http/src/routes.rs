@@ -5,13 +5,14 @@ use crate::{App, Peer, files};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::extract::rejection::{PathRejection, QueryRejection};
-use axum::extract::{Extension, FromRequestParts, Path, Query, State};
+use axum::extract::{Extension, FromRequestParts, Path, Query, Request, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use http_body_util::BodyExt;
-use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use rp_mail::Account;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -39,6 +40,8 @@ pub(crate) fn routes() -> Router<App> {
 /// A request with a live session.
 pub(crate) struct Authed {
     pub account: Account,
+    /// The session's token, for what must end with the session.
+    pub session_token: String,
 }
 
 impl FromRequestParts<App> for Authed {
@@ -49,7 +52,10 @@ impl FromRequestParts<App> for Authed {
             .session_token(&parts.headers)
             .ok_or_else(Problem::auth_required)?;
         match app.mail.web_session(&token, app.inner.session_idle).await {
-            Ok(Some(account)) => Ok(Self { account }),
+            Ok(Some(account)) => Ok(Self {
+                account,
+                session_token: token,
+            }),
             Ok(None) => Err(Problem::auth_required()),
             Err(error) => Err(Problem::server_error(error)),
         }
@@ -64,6 +70,9 @@ struct Me {
     display_name: String,
     /// The account holds an admin role, so the webmail links to the console.
     admin: bool,
+    /// MCP is enabled, so the webmail shows "Connected apps" (docs/mcp.md
+    /// 6.1).
+    mcp: bool,
 }
 
 impl Me {
@@ -78,11 +87,12 @@ impl Me {
             username: account.login.clone(),
             display_name: account.display_name.clone(),
             admin: !grants.is_empty(),
+            mcp: app.inner.mcp.is_some(),
         })
     }
 }
 
-enum BodyError {
+pub(crate) enum BodyError {
     NotJson,
     TooLarge,
 }
@@ -95,7 +105,11 @@ fn is_json(headers: &HeaderMap) -> bool {
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"))
 }
 
-async fn read_json(headers: &HeaderMap, body: Body, limit: usize) -> Result<Value, BodyError> {
+pub(crate) async fn read_json(
+    headers: &HeaderMap,
+    body: Body,
+    limit: usize,
+) -> Result<Value, BodyError> {
     if !is_json(headers) {
         return Err(BodyError::NotJson);
     }
@@ -146,15 +160,28 @@ async fn login(
         tracing::info!(%peer, "web login rate limited");
         return Err(Problem::rate_limited());
     }
-    let account = match app.mail.authenticate(&username, password).await {
-        Ok(Some(account)) => account,
+    let login = match app.mail.authenticate_web(&username, password).await {
+        Ok(Some(login)) => login,
         Ok(None) => {
             tracing::info!(%peer, "web login failed");
             return Err(Problem::invalid_credentials());
         }
         Err(error) => return Err(Problem::server_error(error)),
     };
+    // Opened only while the password just verified is still the account's:
+    // a reset that committed since could not end a session it never saw,
+    // and that session could approve OAuth grants.
+    let Some(token) = app
+        .mail
+        .open_login_session(&login, app.inner.session_lifetime)
+        .await
+        .map_err(Problem::server_error)?
+    else {
+        tracing::info!(%peer, "web login failed: the password changed meanwhile");
+        return Err(Problem::invalid_credentials());
+    };
     limiter.succeeded(peer.ip(), &username).await;
+    let account = login.account;
 
     // A new login replaces whatever session this browser had.
     if let Some(old) = app.session_token(&headers) {
@@ -163,11 +190,6 @@ async fn login(
             .await
             .map_err(Problem::server_error)?;
     }
-    let token = app
-        .mail
-        .open_web_session(&account, app.inner.session_lifetime)
-        .await
-        .map_err(Problem::server_error)?;
     let cookie =
         HeaderValue::from_str(&app.session_cookie(&token)).map_err(Problem::server_error)?;
     let mut response = Json(Me::of(&app, &account).await?).into_response();
@@ -416,12 +438,67 @@ pub(crate) fn disposition(name: &str) -> String {
     format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{encoded}")
 }
 
-async fn fallback(State(app): State<App>, method: Method, uri: Uri) -> Response {
+/// First path segments that belong to the OAuth and MCP endpoints
+/// (docs/mcp.md 3). A path below them that no route took is not a webmail
+/// page: `/oauth/authorize/` with a trailing slash is not the consent page
+/// (the webmail would still render it as one, even while MCP is off and
+/// `/oauth/authorize` itself is 404), and `/oauth/token/` or `/mcp/` would
+/// answer HTML to a client that mistyped an endpoint.
+const SERVER_ONLY: [&str; 2] = ["oauth", "mcp"];
+
+/// Answers 404 for a path below [`SERVER_ONLY`] that is no route, to any
+/// method. A layer outside the CSRF check, around the routes that check
+/// wraps and their fallback: a client that mistyped an endpoint it posts to
+/// (`/mcp/`, `/oauth/token/`) holds no cookie, and would otherwise hear
+/// that it sent no CSRF header instead of that the path is wrong. Of those
+/// routes only the consent page is below these segments, and it goes on to
+/// the CSRF check like any cookie path; the public endpoints are not
+/// behind this layer at all.
+pub(crate) async fn server_only_strays(request: Request, next: Next) -> Response {
+    let path = request.uri().path();
+    if server_only(path) && path != crate::oauth::AUTHORIZE_PAGE {
+        return Problem::not_found().into_response();
+    }
+    next.run(request).await
+}
+
+/// Whether `path` is one of [`SERVER_ONLY`] or below one: an OAuth or MCP
+/// endpoint, the consent page, or a stray.
+fn server_only(path: &str) -> bool {
+    // Only the first segment is decoded, not the whole path as
+    // `files::segments` does: a path that function refuses further down
+    // (`/mcp/%2e%2e`, `/oauth/%ff`) is below these segments all the same.
+    path.split('/')
+        .find(|segment| !segment.is_empty())
+        .and_then(|first| percent_decode_str(first).decode_utf8().ok())
+        .is_some_and(|first| SERVER_ONLY.contains(&first.as_ref()))
+}
+
+/// Whether no cache may keep an answer for `path` unless its handler says
+/// otherwise: every OAuth and MCP path, with the discovery documents
+/// (docs/mcp.md 4). Decided by the path and not by each handler, because
+/// what a cache must not keep is above all the answers no handler wrote:
+/// the 404 of every one of these paths while MCP is off, which a cache
+/// would go on serving after MCP is turned on, a preflight, a 405, a
+/// stray. The two metadata documents name their own lifetime and keep it.
+pub(crate) fn oauth_or_mcp(path: &str) -> bool {
+    server_only(path) || path.starts_with("/.well-known/oauth-")
+}
+
+/// The webmail, for a path no route took. Paths below [`SERVER_ONLY`]
+/// never get here ([`server_only_strays`]).
+pub(crate) async fn fallback(State(app): State<App>, method: Method, uri: Uri) -> Response {
+    webmail(&app, &method, &uri).await
+}
+
+/// The webmail's and the admin console's built files, for a path that is
+/// theirs.
+pub(crate) async fn webmail(app: &App, method: &Method, uri: &Uri) -> Response {
     let roots = files::Roots {
         web: app.inner.web_root.as_deref(),
         admin: app.inner.admin_root.as_deref(),
     };
-    files::serve(roots, &method, &uri).await
+    files::serve(roots, method, uri).await
 }
 
 #[cfg(test)]

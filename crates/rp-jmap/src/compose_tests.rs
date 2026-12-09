@@ -570,6 +570,16 @@ async fn drafts_take_any_keyword_and_several_mailboxes() {
         email["keywords"],
         json!({ "$draft": true, "$junk": true, "work": true })
     );
+    // All of it stored with the message, in one transaction, rather than
+    // changed into it afterwards: the email's only change is its creation.
+    let changes = env.mail.changes_since(env.ana.id, 0, 1_000).await.unwrap();
+    let email_id = ids::parse_email(&id).unwrap();
+    let of_email: Vec<&str> = changes
+        .iter()
+        .filter(|c| c.kind == "email" && c.object_id == email_id)
+        .map(|c| c.op.as_str())
+        .collect();
+    assert_eq!(of_email, ["c"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -857,4 +867,123 @@ async fn submissions_are_refused_with_the_right_error() {
     // The envelope decides: Luis got it, Eva did not.
     assert_eq!(env.inbox(&env.luis).await.len(), 1);
     assert!(env.inbox(&env.eva).await.is_empty());
+}
+
+/// A send marks the email (`Mail::begin_sending`) before it reads it and
+/// holds the mark until its submission is recorded: the triggers fail the
+/// queueing and the record of any send without one. Without the mark,
+/// `Mail::destroy_unsent_email` could remove the email between the two,
+/// and a message would leave with no email and no Sent copy. The mark ends
+/// with the send, whether it was recorded or refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_send_marks_its_email_until_the_submission_is_recorded() {
+    let env = Env::new().await;
+    env.store
+        .execute_sql(
+            "CREATE FUNCTION unmarked_send() RETURNS trigger LANGUAGE plpgsql \
+             AS $$ BEGIN \
+             IF NOT EXISTS (SELECT 1 FROM email_sending WHERE account_id = NEW.account_id) \
+             THEN RAISE EXCEPTION 'a send without a mark'; END IF; \
+             RETURN NEW; END $$; \
+             CREATE TRIGGER unmarked_queue BEFORE INSERT ON queue_message \
+             FOR EACH ROW EXECUTE FUNCTION unmarked_send(); \
+             CREATE TRIGGER unmarked_record BEFORE INSERT ON email_submission \
+             FOR EACH ROW EXECUTE FUNCTION unmarked_send();",
+        )
+        .await;
+    let identity = env.identity().await;
+    let drafts = env.mailbox(&env.ana, "drafts").await;
+    let expected = rp_mail::UnsentEmail {
+        mailboxes: vec![ids::parse_mailbox(&drafts).unwrap()],
+        keywords: rp_mail::KeywordSet::default(),
+    };
+    let from = json!([address(None, "ana@example.org")]);
+    let many: Vec<Value> = (0..101)
+        .map(|i| address(None, &format!("r{i}@example.org")))
+        .collect();
+    for (to, sent) in [
+        (json!([address(None, "eva@example.org")]), true),
+        (json!(many), false),
+    ] {
+        let r = env.create(json!({ "from": from, "to": to })).await;
+        let id = r[1]["created"]["d1"]["id"].as_str().unwrap().to_owned();
+        let r = env
+            .call(
+                "EmailSubmission/set",
+                json!({ "accountId": env.id(),
+                        "create": { "s": { "identityId": identity, "emailId": id } } }),
+            )
+            .await;
+        assert_eq!(r[1]["created"]["s"]["id"].is_string(), sent, "{r}");
+        // The send ended: only what it did keeps the email now.
+        let outcome = env
+            .mail
+            .destroy_unsent_email(env.ana.id, ids::parse_email(&id).unwrap(), expected.clone())
+            .await
+            .unwrap();
+        let wanted = if sent {
+            rp_mail::UnsentDestroy::Submitted
+        } else {
+            rp_mail::UnsentDestroy::Destroyed
+        };
+        assert_eq!(outcome, wanted, "{r}");
+    }
+    assert_eq!(env.inbox(&env.eva).await.len(), 1);
+}
+
+/// A send that fails after the queue took its message (its submission
+/// cannot be recorded) keeps its mark: the message leaves with nothing
+/// recorded, so the mark is all that keeps `Mail::destroy_unsent_email`
+/// from destroying the email, unchanged in Drafts, of a message that went
+/// out. The mark stops nothing else: the user destroys the email as any
+/// other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_send_whose_outcome_is_unknown_keeps_its_mark() {
+    let env = Env::new().await;
+    env.store
+        .execute_sql(
+            "CREATE FUNCTION refuse_submission() RETURNS trigger LANGUAGE plpgsql \
+             AS $$ BEGIN RAISE EXCEPTION 'injected failure'; END $$; \
+             CREATE TRIGGER refuse_submission BEFORE INSERT ON email_submission \
+             FOR EACH ROW EXECUTE FUNCTION refuse_submission();",
+        )
+        .await;
+    let identity = env.identity().await;
+    let drafts = env.mailbox(&env.ana, "drafts").await;
+    let expected = rp_mail::UnsentEmail {
+        mailboxes: vec![ids::parse_mailbox(&drafts).unwrap()],
+        keywords: rp_mail::KeywordSet::default(),
+    };
+    let r = env
+        .create(json!({ "from": [address(None, "ana@example.org")],
+                        "to": [address(None, "eva@example.org")] }))
+        .await;
+    let id = r[1]["created"]["d1"]["id"].as_str().unwrap().to_owned();
+    let r = env
+        .call(
+            "EmailSubmission/set",
+            json!({ "accountId": env.id(),
+                    "create": { "s": { "identityId": identity, "emailId": id } } }),
+        )
+        .await;
+    // The method failed as a whole, and the message was queued.
+    assert_eq!(r[0], "error", "{r}");
+    assert_eq!(env.inbox(&env.eva).await.len(), 1);
+    let email = ids::parse_email(&id).unwrap();
+    let outcome = env
+        .mail
+        .destroy_unsent_email(env.ana.id, email, expected.clone())
+        .await
+        .unwrap();
+    assert_eq!(outcome, rp_mail::UnsentDestroy::Sending);
+    assert!(env.mail.email(env.ana.id, email).await.unwrap().is_some());
+    // Not yet old enough to go with the cleanup.
+    assert_eq!(env.mail.purge_sending_marks().await.unwrap(), 0);
+    let r = env
+        .call(
+            "Email/set",
+            json!({ "accountId": env.id(), "destroy": [id] }),
+        )
+        .await;
+    assert_eq!(r[1]["destroyed"], json!([id]), "{r}");
 }

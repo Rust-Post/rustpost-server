@@ -84,6 +84,47 @@ ADMIN = f"root@{DOMAIN}"
 HOST = "127.0.0.1"
 
 
+def toml_string(value):
+    """`value` as a TOML basic string: quotes, backslashes and control
+    characters escaped, so that a path or URL with any of them stays one
+    value. Everything the harness writes into a configuration goes through
+    this."""
+    escapes = {'"': '\\"', "\\": "\\\\", "\b": "\\b", "\t": "\\t", "\n": "\\n",
+               "\f": "\\f", "\r": "\\r"}
+    out = []
+    for char in str(value):
+        if char in escapes:
+            out.append(escapes[char])
+        elif ord(char) < 0x20 or ord(char) == 0x7F:
+            out.append(f"\\u{ord(char):04X}")
+        else:
+            out.append(char)
+    return '"' + "".join(out) + '"'
+
+
+def toml_values(text, expected):
+    """Checks that the configuration `text` parses and holds `expected`
+    ({(table, key): value}), where Python has a TOML parser (3.11 and
+    later): a value that broke out of its string fails here, not as a
+    server that will not start."""
+    try:
+        import tomllib
+    except ImportError:
+        return
+    parsed = tomllib.loads(text)
+    for (table, key), value in expected.items():
+        found = parsed.get(table, {}).get(key)
+        if found != value:
+            raise AssertionError(f"[{table}] {key} reads back as {found!r}, not {value!r}")
+
+
+def test_toml_string():
+    """The encoding round-trips through a TOML parser."""
+    for value in ['/tmp/RustPost "QA"/webmail', "C:\\web\\root", "tab\there\nline\x7f\x01",
+                  "ñ/ü", "postgres://u:p\"w\\@h/db?options=-c%20search_path%3Dx"]:
+        toml_values(f"[t]\nv = {toml_string(value)}\n", {("t", "v"): value})
+
+
 def free_port():
     with socket.socket() as s:
         s.bind((HOST, 0))
@@ -425,15 +466,16 @@ class Server:
              "-keyout", key, "-out", cert, "-days", "1", "-subj", "/CN=localhost"],
             check=True, capture_output=True,
         )
+        self.blobs = f"{self.workdir}/blobs"
         self.config.write_text(f"""
 hostname = "mail.{DOMAIN}"
 [store]
-url = "{postgres}"
+url = {toml_string(postgres)}
 [blobs]
-path = "{self.workdir}/blobs"
+path = {toml_string(self.blobs)}
 [tls]
-cert = "{cert}"
-key = "{key}"
+cert = {toml_string(cert)}
+key = {toml_string(key)}
 [smtp]
 listen = "{HOST}:{self.smtp_port}"
 [submission]
@@ -451,6 +493,10 @@ nameservers = ["{HOST}:{self.dns.port}"]
 smtp_port = {self.sink.port}
 allow_loopback = true
 """)
+        toml_values(self.config.read_text(), {
+            ("store", "url"): postgres, ("blobs", "path"): self.blobs,
+            ("tls", "cert"): str(cert), ("tls", "key"): str(key),
+        })
 
     def admin(self, *args, env=None):
         subprocess.run(
@@ -1773,8 +1819,14 @@ if header :contains "subject" "refuse-me" {
     print("two nodes, one out-of-office user")
     enable_vacation(server, AWAY2)
     second = Server(binary, workdir_for_second_node(workdir), server.postgres)
-    second.config.write_text(second.config.read_text().replace(
-        f'path = "{second.workdir}/blobs"', f'path = "{server.workdir}/blobs"'))
+    own = second.config.read_text()
+    shared = own.replace(
+        f"path = {toml_string(second.blobs)}", f"path = {toml_string(server.blobs)}")
+    # Unchanged, the second node would keep blobs of its own and start all
+    # the same, so the two nodes would not share what this test is about.
+    check(shared != own, "the second node's configuration names its own blob store")
+    second.config.write_text(shared)
+    toml_values(second.config.read_text(), {("blobs", "path"): server.blobs})
     second.start()
     try:
         before = (len(server.sink.received()), len(second.sink.received()))
@@ -2107,6 +2159,7 @@ def main():
             "to a database the test may use (it creates and drops a schema there)"
         )
 
+    test_toml_string()
     schema = Schema(args.postgres)
     print(f"PostgreSQL schema {schema.name}")
     try:

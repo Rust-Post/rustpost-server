@@ -103,6 +103,25 @@ impl PostgresStore {
         PostgresStore::connect(schema.options(), MAX_CONNECTIONS, false).await
     }
 
+    /// Runs `sql` in the store's schema, for a test that makes the
+    /// database fail at one chosen step (a trigger that raises, say).
+    pub async fn execute_sql(&self, sql: &str) {
+        let schema = self
+            .schema
+            .as_ref()
+            .expect("execute_sql is for stores made by testing::store");
+        let mut conn = schema
+            .options()
+            .connect()
+            .await
+            .unwrap_or_else(|error| panic!("cannot connect to {}: {error}", schema.name));
+        sqlx::raw_sql(AssertSqlSafe(sql.to_owned()))
+            .execute(&mut conn)
+            .await
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        let _ = conn.close().await;
+    }
+
     /// Takes the lock of an account's row on a connection of its own and
     /// keeps it (see [`HeldAccount`]).
     pub async fn hold_account(&self, account: AccountId) -> HeldAccount {
@@ -118,6 +137,157 @@ impl PostgresStore {
         sqlx::raw_sql("BEGIN").execute(&mut conn).await.unwrap();
         crate::ops::lock_account(&mut conn, account).await.unwrap();
         HeldAccount { conn, account }
+    }
+
+    /// Takes the lock of a stored OAuth client's row on a connection of
+    /// its own and keeps it, as a save of its document does while it runs
+    /// (see [`HeldOauthClient`]).
+    pub async fn hold_oauth_client(&self, id: &str) -> HeldOauthClient {
+        let schema = self
+            .schema
+            .as_ref()
+            .expect("hold_oauth_client is for stores made by testing::store");
+        let mut conn = schema
+            .options()
+            .connect()
+            .await
+            .unwrap_or_else(|error| panic!("cannot connect to {}: {error}", schema.name));
+        sqlx::raw_sql("BEGIN").execute(&mut conn).await.unwrap();
+        let version: i64 =
+            sqlx::query_scalar("SELECT version FROM oauth_client WHERE id = $1 FOR UPDATE")
+                .bind(id)
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+        HeldOauthClient {
+            conn,
+            id: id.to_owned(),
+            version,
+        }
+    }
+}
+
+impl PostgresStore {
+    /// Takes the OAuth token table for itself on a connection of its own
+    /// and keeps it (see [`HeldTable`]): a lookup of a token waits.
+    pub async fn hold_oauth_tokens(&self) -> HeldTable {
+        self.hold_table("oauth_token").await
+    }
+
+    /// The same for the OAuth client table: a lookup of a client waits.
+    pub async fn hold_oauth_clients(&self) -> HeldTable {
+        self.hold_table("oauth_client").await
+    }
+
+    async fn hold_table(&self, table: &'static str) -> HeldTable {
+        let schema = self
+            .schema
+            .as_ref()
+            .expect("hold_table is for stores made by testing::store");
+        let mut conn = schema
+            .options()
+            .connect()
+            .await
+            .unwrap_or_else(|error| panic!("cannot connect to {}: {error}", schema.name));
+        let sql = format!("BEGIN; LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE");
+        sqlx::raw_sql(AssertSqlSafe(sql))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        HeldTable { conn }
+    }
+}
+
+/// A table locked against every reader. A lookup in it waits here, as it
+/// waits for a database connection on a busy server; the test can then
+/// move the clock while it waits, which is otherwise a matter of luck.
+pub struct HeldTable {
+    conn: sqlx::PgConnection,
+}
+
+impl HeldTable {
+    /// Returns once another connection waits for the table. Panics after
+    /// ten seconds.
+    pub async fn wait_for_waiter(&mut self) {
+        wait_for_waiter(&mut self.conn, "nothing waited for the table").await;
+    }
+
+    /// Lets the waiting lookup go on.
+    pub async fn release(mut self) {
+        sqlx::raw_sql("COMMIT")
+            .execute(&mut self.conn)
+            .await
+            .unwrap();
+        let _ = self.conn.close().await;
+    }
+}
+
+/// Returns once another connection waits for a lock `conn` holds. Panics
+/// after ten seconds, saying `what` never came.
+pub(crate) async fn wait_for_waiter(conn: &mut sqlx::PgConnection, what: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        // `pg_locks` is read afresh each time, unlike `pg_stat_activity`,
+        // which a transaction sees as it was at its first look.
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pg_locks \
+             WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))",
+        )
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+        if waiting > 0 {
+            return;
+        }
+        assert!(std::time::Instant::now() < deadline, "{what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// A save of an OAuth client's document, stopped while it holds the row.
+/// A transaction that needs the row waits here; the test then saves a new
+/// copy over the held one, as a refresh on another node would, at exactly
+/// that point.
+pub struct HeldOauthClient {
+    conn: sqlx::PgConnection,
+    id: String,
+    version: i64,
+}
+
+impl HeldOauthClient {
+    /// Returns once another connection waits for the row. Panics after
+    /// ten seconds.
+    pub async fn wait_for_waiter(&mut self) {
+        wait_for_waiter(&mut self.conn, "nothing waited for the client's row").await;
+    }
+
+    /// Saves `client` over the held copy, as a refresh of its document
+    /// does, and lets the waiting transaction go on.
+    pub async fn save(mut self, client: rp_store::OauthClient) {
+        crate::oauth::save_metadata_client(&mut self.conn, client, Some(self.version))
+            .await
+            .unwrap()
+            .expect("the held client is stored");
+        self.commit().await;
+    }
+
+    /// Deletes the held client, as the cleanup does with one no grant
+    /// refers to, and lets the waiting transaction go on.
+    pub async fn delete(mut self) {
+        sqlx::query("DELETE FROM oauth_client WHERE id = $1")
+            .bind(&self.id)
+            .execute(&mut self.conn)
+            .await
+            .unwrap();
+        self.commit().await;
+    }
+
+    async fn commit(mut self) {
+        sqlx::raw_sql("COMMIT")
+            .execute(&mut self.conn)
+            .await
+            .unwrap();
+        let _ = self.conn.close().await;
     }
 }
 
@@ -136,26 +306,29 @@ impl HeldAccount {
     /// Returns once another connection waits for the lock: the command
     /// under test got that far. Panics after ten seconds.
     pub async fn wait_for_waiter(&mut self) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            // `pg_locks` is read afresh each time, unlike `pg_stat_activity`,
-            // which a transaction sees as it was at its first look.
-            let waiting: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM pg_locks \
-                 WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))",
-            )
-            .fetch_one(&mut self.conn)
+        wait_for_waiter(&mut self.conn, "nothing waited for the account's lock").await;
+    }
+
+    /// Lets the waiting change go on, having changed nothing.
+    pub async fn release(mut self) {
+        sqlx::raw_sql("COMMIT")
+            .execute(&mut self.conn)
             .await
             .unwrap();
-            if waiting > 0 {
-                return;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "nothing waited for the account's lock"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        let _ = self.conn.close().await;
+    }
+
+    /// Changes an email, as an `Email/set` or STORE of another session
+    /// does, and lets the waiting change go on.
+    pub async fn update_email(mut self, email: rp_core::EmailId, change: rp_store::EmailChange) {
+        crate::ops::update_email(&mut self.conn, self.account, email, change)
+            .await
+            .unwrap();
+        sqlx::raw_sql("COMMIT")
+            .execute(&mut self.conn)
+            .await
+            .unwrap();
+        let _ = self.conn.close().await;
     }
 
     /// Destroys a mailbox with its mail, as a DELETE from another session
@@ -163,6 +336,23 @@ impl HeldAccount {
     pub async fn destroy_mailbox(mut self, mailbox: MailboxId) {
         // IMAP's DELETE keeps a subscribed name subscribed.
         crate::ops::destroy_mailbox(&mut self.conn, self.account, mailbox, true, true)
+            .await
+            .unwrap();
+        sqlx::raw_sql("COMMIT")
+            .execute(&mut self.conn)
+            .await
+            .unwrap();
+        let _ = self.conn.close().await;
+    }
+
+    /// Replaces the account's password hash, as an administrator's reset
+    /// does (ending its sessions), and lets the waiting change go on.
+    pub async fn change_password(mut self, password_hash: String) {
+        let update = rp_store::AccountUpdate {
+            password_hash: Some(password_hash),
+            ..Default::default()
+        };
+        crate::ops::update_account(&mut self.conn, self.account, update)
             .await
             .unwrap();
         sqlx::raw_sql("COMMIT")

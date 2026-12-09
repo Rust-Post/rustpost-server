@@ -44,11 +44,13 @@ token: the server keeps the session and the browser holds an HttpOnly cookie
 
 ```json
 // Me
-{ "accountId": "0193...", "username": "ana@example.org", "displayName": "Ana", "admin": false }
+{ "accountId": "0193...", "username": "ana@example.org", "displayName": "Ana", "admin": false,
+  "mcp": false }
 ```
 
 `admin` is true when the account holds an admin role (`server_admin` or
-`domain_admin`); the webmail then links to the console at `/admin/`.
+`domain_admin`); the webmail then links to the console at `/admin/`. `mcp`
+is true when AI access is enabled on the server (see "Connected apps").
 
 ## JMAP
 
@@ -330,3 +332,60 @@ in `using`, `VacationResponse/*` needs
 script and vacation properties need `https://rustpost.org/ns/jmap/sieve`.
 Script content is uploaded and downloaded as a blob: ids `F<n>` (script),
 `H<n>-<modseq>` (its content), `R<n>` (run), `singleton` (out of office).
+
+## Connected apps (AI access)
+
+Assistants reach a mailbox over the Model Context Protocol, signed in with
+OAuth. The whole feature is specified in [docs/mcp.md](mcp.md); section 6
+is the webmail's part.
+
+`GET /oauth/authorize` is a page, not part of this API: the assistant opens
+it in a browser that may not be signed in, so it needs no session and no
+CSRF header and answers 200 with `index.html`; the page asks the user to
+sign in when it has to. Everything above holds for the `/api/oauth/*`
+endpoints: cookie session, CSRF header on `POST` and `DELETE`, problem
+documents.
+
+With `[mcp] enabled = false` none of them exists: the page and every
+`/api/oauth/*` endpoint answer 404 `not_found` to any method, signed in or
+not, where they would otherwise answer 401 or 405, and `Me.mcp` is false.
+The CSRF check of the common rules still runs first on them, as on any
+cookie path: a request other than `GET`, `HEAD` or `OPTIONS` gets 403
+`csrf.missing_header` without the header and 403 `csrf.bad_origin` with a
+foreign `Origin`, before the 404.
+
+Every answer for the page and for any path below `/oauth/` or `/mcp/`
+carries `Cache-Control: no-store`, like the API's: the 404 while MCP is off
+too, so that no cache goes on answering it once MCP is turned on.
+
+The page is exactly `/oauth/authorize`. Any other path below `/oauth/` or
+`/mcp/` that is not one of the server's public endpoints (docs/mcp.md 3),
+such as `/oauth/authorize/` with a trailing slash or `/oauth/token/`, is 404
+`not_found` whether MCP is on or off, never the webmail's `index.html`.
+That 404 answers every method and comes before the CSRF check, the one
+exception to the common rules: those paths are where assistants, which hold
+no cookie, mistype an endpoint.
+
+| Request | Meaning |
+|---|---|
+| `GET /oauth/authorize?...` | Not an API, and no session needed: the webmail's own page (`index.html`), which shows the consent screen for the authorization request in its query |
+| `POST /api/oauth/authorize/check` `{"request": {...}}` | Validates the authorization request of the page's URL. 200 with the client, scopes and resource to show, or 200 `{"redirect": "..."}` for an error the client must hear about |
+| `POST /api/oauth/authorize/decide` `{"request": {...}, "accountId": "...", "approve": true, "scopes": [...]}` | Records the decision for the account the page showed (`Me.accountId`). 200 `{"redirect": "..."}`: where the page navigates next |
+| `GET /api/oauth/grants` | The user's connected apps: `{"accountId": "...", "grants": [...]}`, with the account the list belongs to (the session's, as `Me.accountId`) |
+| `DELETE /api/oauth/grants/{id}?accountId=...` | Disconnects one of the account whose list the page showed (`Me.accountId`). 204, also when it was already gone |
+
+Extra codes: `oauth.invalid_client`, `oauth.invalid_redirect_uri` and
+`oauth.client_unreachable` (400: the page shows the error and offers no way
+on), `auth.rate_limited` (429 with `Retry-After`) when the account made
+the server look clients up too often, and `oauth.account_changed` (409) when
+the `accountId` of a decision or of a `DELETE` is not the signed-in
+account's: another tab signed in as someone else, so nothing was recorded
+or removed. A decision without `accountId`, or with one that is not a
+string, is 400 `request.invalid`, and so is a `DELETE` without it or with an
+empty one.
+
+The other endpoints of that document (`/mcp`, `/oauth/register`,
+`/oauth/token`, `/oauth/revoke` and the two `/.well-known/oauth-*`
+documents) are for assistants, not for the webmail: they take no cookie and
+no CSRF header, and a bearer token in turn means nothing to the endpoints
+of this document.

@@ -115,6 +115,8 @@ jobs:
             --tests "$RUNNER_TEMP/imaptest/src/tests"
       - name: IMAP and JMAP converge under random operations
         run: python3 -I interop/sync.py target/debug/rustpost --steps 300
+      - name: MCP client and OAuth sign-in
+        run: python3 -I interop/mcp.py target/debug/rustpost
 
   # The check that main's ruleset requires: it passes only when every Rust
   # job passed. A run cancelled by a newer push reports nothing.

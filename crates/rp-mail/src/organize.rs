@@ -11,7 +11,7 @@ use crate::{DELIMITER, EmailChange, FlagUpdate, Mail, MailError, MailboxChange, 
 use rp_core::{AccountId, EmailId, MailboxId, Seq, Uid};
 use rp_store::{
     ConditionalFlags, CountsWanted, Mailbox, MailboxCounts, MailboxListing, MessageRow, NewMailbox,
-    StoreError,
+    StoreError, UnsentDestroy, UnsentEmail,
 };
 use unicode_normalization::char::is_public_assigned;
 use unicode_normalization::is_nfc;
@@ -284,6 +284,32 @@ impl Mail {
             self.changed(account);
         }
         Ok(destroyed)
+    }
+
+    /// Undoes the storing of an email that a send then failed to submit:
+    /// destroys it only while it is still exactly as `expected` says, no
+    /// submission is recorded for it and it has no mark of a send
+    /// ([`Mail::begin_sending`]), so that a copy another session moved,
+    /// changed, sent, is sending or may have sent in the meantime is kept.
+    ///
+    /// This relies on every sender writing a mark. A node from before
+    /// marks sends without one, and nothing here can see that: its only
+    /// caller is MCP's `send_email`, and MCP must stay off until no such
+    /// node runs (docs/mcp.md section 3).
+    pub async fn destroy_unsent_email(
+        &self,
+        account: AccountId,
+        email: EmailId,
+        expected: UnsentEmail,
+    ) -> Result<UnsentDestroy> {
+        let outcome = self
+            .store
+            .destroy_unsent_email(account, email, expected)
+            .await?;
+        if outcome == UnsentDestroy::Destroyed {
+            self.changed(account);
+        }
+        Ok(outcome)
     }
 
     /// Creates one folder under `parent`, or at the top level.

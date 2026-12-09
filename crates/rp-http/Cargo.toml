@@ -24,6 +24,7 @@ rp-crypto.workspace = true
 rp-dav.workspace = true
 rp-jmap.workspace = true
 rp-mail.workspace = true
+rp-mcp.workspace = true
 rp-net.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -41,6 +42,7 @@ rp-bus.workspace = true
 rp-vcard.workspace = true
 rcgen.workspace = true
 rp-blob.workspace = true
+rp-identity.workspace = true
 rp-store.workspace = true
 rp-store-postgres = { workspace = true, features = ["test-support"] }
 rustls.workspace = true

@@ -45,7 +45,7 @@ pub(crate) fn mailbox(id: MailboxId) -> String {
     format!("M{id}")
 }
 
-pub(crate) fn parse_mailbox(id: &str) -> Option<MailboxId> {
+pub fn parse_mailbox(id: &str) -> Option<MailboxId> {
     number(id.strip_prefix('M')?)
 }
 
@@ -53,7 +53,7 @@ pub(crate) fn email(id: EmailId) -> String {
     format!("E{id}")
 }
 
-pub(crate) fn parse_email(id: &str) -> Option<EmailId> {
+pub fn parse_email(id: &str) -> Option<EmailId> {
     number(id.strip_prefix('E')?)
 }
 

@@ -12,6 +12,7 @@ mod compose;
 pub mod conformance;
 pub mod contacts;
 pub mod crypto;
+mod oauth;
 pub mod sieve;
 mod trace;
 
@@ -24,6 +25,11 @@ pub use calendar::CalendarStore;
 pub use compose::{IdentityRecord, NewSubmission, NewUpload, Submission, Upload};
 pub use contacts::{ContactStore, DirectoryFields, DirectoryUpdate};
 pub use crypto::CryptoStore;
+pub use oauth::{
+    NewOauthGrant, NewOauthToken, OAUTH_CLIENT_METADATA, OAUTH_CLIENT_REGISTERED,
+    OAUTH_TOKEN_ACCESS, OAUTH_TOKEN_REFRESH, OauthClient, OauthClock, OauthGrant, OauthGranted,
+    OauthRedeemed, OauthRotated, OauthStore, OauthToken, RedeemOauthCode, RotateOauthToken,
+};
 pub use sieve::SieveStore;
 pub use trace::{
     NewTrace, TRACE_BOUNCED, TRACE_DEFERRED, TRACE_DELIVERED, TRACE_DISCARDED, TRACE_INBOUND,
@@ -282,11 +288,56 @@ pub struct KeywordSet {
 
 /// A change to one email as a whole, as JMAP `Email/set` makes it. `None`
 /// leaves that part alone.
+///
+/// The `add_*` and `remove_*` parts are applied, after any replacement, to
+/// the email as it is when the store holds the account's lock, not as the
+/// caller last read it. A patch of one keyword or one mailbox must use
+/// them: a whole set built from an earlier read would undo whatever
+/// another session changed in between. Something in both an `add_*` and
+/// its `remove_*` is removed.
 #[derive(Clone, Debug, Default)]
 pub struct EmailChange {
+    /// The complete new set of keywords.
     pub keywords: Option<KeywordSet>,
+    pub add_keywords: KeywordSet,
+    pub remove_keywords: KeywordSet,
     /// The complete new set of mailboxes.
     pub mailboxes: Option<Vec<MailboxId>>,
+    pub add_mailboxes: Vec<MailboxId>,
+    pub remove_mailboxes: Vec<MailboxId>,
+}
+
+/// What an email must still be for [`Store::destroy_unsent_email`] to
+/// destroy it: exactly what its creator stored, and never submitted.
+#[derive(Clone, Debug, Default)]
+pub struct UnsentEmail {
+    /// Every mailbox that holds it, none of them with `\Deleted` set.
+    pub mailboxes: Vec<MailboxId>,
+    /// Its system flags and user keywords, all of them.
+    pub keywords: KeywordSet,
+}
+
+/// A send in progress, from [`Store::begin_sending`].
+pub type SendingMark = i64;
+
+/// What [`Store::destroy_unsent_email`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnsentDestroy {
+    Destroyed,
+    /// There was no such email.
+    Missing,
+    /// A submission is recorded for the email, so it was kept. Checked
+    /// first: a send that also moved the email to Sent is reported as the
+    /// send it was, not as a change.
+    Submitted,
+    /// The email has a mark of [`Store::begin_sending`], so it was kept:
+    /// a send of it is under way, or ended without learning whether the
+    /// outbound queue took its message, which may be there with no
+    /// submission recorded; or a send that queued nothing failed to
+    /// remove its mark.
+    Sending,
+    /// The email differs from what was expected, and was kept.
+    Changed,
 }
 
 #[derive(Clone, Debug)]
@@ -579,7 +630,8 @@ pub struct AccountUpdate {
     /// Replaces every grant.
     pub grants: Option<Vec<Grant>>,
     /// When the password changes or the account is disabled, its web
-    /// sessions end, except the one with this token hash.
+    /// sessions end, except the one with this token hash, and so does every
+    /// OAuth grant (docs/mcp.md 4.6).
     pub keep_session: Option<String>,
     /// Changes to the account's directory entry (docs/contacts.md 6.1).
     pub directory: Option<DirectoryUpdate>,
@@ -598,6 +650,9 @@ pub trait Store: Send + Sync + 'static {
     /// The mail filter half of the same store (docs/sieve.md 3), which
     /// only `rp-mail`'s filter code calls.
     fn sieve(&self) -> &dyn SieveStore;
+    /// The OAuth authorization server's half (docs/mcp.md 4.7), which only
+    /// `rp-mail`'s OAuth code calls.
+    fn oauth(&self) -> &dyn OauthStore;
 
     async fn create_org(&self, name: &str) -> Result<OrgId>;
     async fn add_domain(&self, org: OrgId, domain: &str) -> Result<()>;
@@ -622,8 +677,8 @@ pub trait Store: Send + Sync + 'static {
     /// display name.
     async fn list_accounts(&self, query: ListQuery) -> Result<Page<AccountInfo>>;
     async fn update_account(&self, account: AccountId, update: AccountUpdate) -> Result<()>;
-    /// Deletes the account with its mail, addresses, credentials, grants and
-    /// sessions. Blob references drop as on expunge.
+    /// Deletes the account with its mail, addresses, credentials, grants,
+    /// sessions and OAuth grants. Blob references drop as on expunge.
     async fn delete_account(&self, account: AccountId) -> Result<()>;
     /// `domains` filters by the alias's domain; `q` matches the alias and
     /// its account's login.
@@ -649,6 +704,11 @@ pub trait Store: Send + Sync + 'static {
     async fn account_by_login(&self, login: &str) -> Result<Option<Account>>;
     async fn account_by_address(&self, address: &str) -> Result<Option<Account>>;
 
+    /// Sets an account's first credential of `kind`, as a new account
+    /// gets its password. `Conflict` if it already has one: a replacement
+    /// must end the sessions the old one opened, in the transaction that
+    /// holds the account lock a login waits for before it opens a session,
+    /// and only [`Store::update_account`] (`password_hash`) does that.
     async fn set_credential(&self, account: AccountId, kind: &str, secret: &str) -> Result<()>;
     async fn credential(&self, account: AccountId, kind: &str) -> Result<Option<String>>;
     /// Stores a web login session under the hash of its token, never the
@@ -660,6 +720,22 @@ pub trait Store: Send + Sync + 'static {
         now: i64,
         expires_at: i64,
     ) -> Result<()>;
+    /// [`Store::create_web_session`] for a login that verified the
+    /// password whose stored hash is `password_hash`. Creates the session
+    /// and returns `true` only if that is still the account's password and
+    /// the account is enabled, checked in the same transaction as the
+    /// insert under the account lock that a password change
+    /// ([`Store::update_account`]) takes: a login that checked a password
+    /// a concurrent change replaced opens nothing, and a session inserted
+    /// first is one the change deletes.
+    async fn create_login_web_session(
+        &self,
+        token_hash: &str,
+        account: AccountId,
+        password_hash: &str,
+        now: i64,
+        expires_at: i64,
+    ) -> Result<bool>;
     /// Returns the session's account if `now` is before its absolute expiry,
     /// it was last used after `idle_cutoff` and the account is not
     /// disabled, and records the use. The
@@ -809,6 +885,17 @@ pub trait Store: Send + Sync + 'static {
         account: AccountId,
         emails: Vec<EmailId>,
     ) -> Result<Vec<EmailId>>;
+    /// Destroys one email as [`Store::destroy_emails`] does, but only
+    /// while it is still as `expected` says and no submission is recorded
+    /// for it, checked under the account's lock: a step undoing what its
+    /// own caller stored, which must not destroy what another session
+    /// made of it in the meantime (moved it, flagged it, or sent it).
+    async fn destroy_unsent_email(
+        &self,
+        account: AccountId,
+        email: EmailId,
+        expected: UnsentEmail,
+    ) -> Result<UnsentDestroy>;
     /// JMAP's create. Subscriptions follow JMAP here: `subscribed` is the
     /// mailbox's, as asked, and a subscription left at its name (see
     /// [`Store::lost_subscriptions`]) is dropped.
@@ -1009,6 +1096,26 @@ pub trait Store: Send + Sync + 'static {
     /// Stores a submission and returns its id, from the account's change
     /// sequence. Logs a `"submission"` change.
     async fn create_submission(&self, submission: NewSubmission) -> Result<Seq>;
+    /// Notes, under the account's lock, that a send of `email` begins, and
+    /// returns the mark to end it with, or `None` when the account has no
+    /// such email. A send reads the email after this and records its
+    /// submission only after the outbound queue took the message, so
+    /// [`Store::destroy_unsent_email`] keeps an email with a mark: without
+    /// it, a destroy between that read and that record would remove an
+    /// email whose message is leaving.
+    async fn begin_sending(
+        &self,
+        account: AccountId,
+        email: EmailId,
+    ) -> Result<Option<SendingMark>>;
+    /// Removes a mark of [`Store::begin_sending`]. A mark that is gone
+    /// already is no error.
+    async fn end_sending(&self, account: AccountId, mark: SendingMark) -> Result<()>;
+    /// Deletes the marks of [`Store::begin_sending`] made before `before`,
+    /// of every account, and returns how many. For marks no send will end:
+    /// its process stopped, or it failed without learning whether the
+    /// queue took its message.
+    async fn delete_sending_marks(&self, before: i64) -> Result<u64>;
     async fn submission(&self, account: AccountId, id: Seq) -> Result<Option<Submission>>;
     /// All of the account's submissions, oldest first.
     async fn submissions(&self, account: AccountId) -> Result<Vec<Submission>>;
