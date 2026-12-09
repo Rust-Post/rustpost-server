@@ -618,14 +618,20 @@ afterwards.
   and `expires_in` is what an access token really has left when it is
   written. The grant's `created_at` and its client's `last_used_at` are
   that time too.
-- An access token is checked when a request to the MCP endpoint looks it
-  up, against the time read once the lookup has answered: the lookup may
-  wait for a database connection, and a token that expired meanwhile is
-  refused. That answer is the instant the request is authorized: a request
-  that began with a live token runs to its end, as one that began with a
-  live web session does. Recording the grant's use afterwards may wait for
-  a lock, and does not check again; checking again there would only move
-  that instant, not remove it.
+- An access token is checked each time the MCP endpoint looks it up,
+  against the time read once that lookup has answered: the lookup may wait
+  for a database connection, and a token that expired meanwhile is
+  refused. The endpoint looks a request's token up twice (section 5): when
+  the request arrives, which decides whether its body is read and which
+  grant's rate limit it counts against (section 5.1), and may record the
+  grant's use; and again once the body is in. The answer of the second
+  lookup is the instant the request is authorized. A token that expires before it, or
+  whose grant ends, is refused there with 401 and nothing is dispatched,
+  although the request began with a live token. From that instant the
+  request runs to its end, as one that began with a live web session does.
+  Recording the grant's use after a lookup may wait for a lock, and does
+  not check again; checking again there would only move that instant, not
+  remove it.
 - The stored copy of a client document (4.2) is as old as it is when its
   lookup answers. The fetch time recorded for a new copy is the moment
   before the fetch was sent, and a failed fetch stands in for a new one
@@ -690,8 +696,10 @@ the headers, so only an authenticated caller is told about its body or
 counted against a grant. Once the body is in, the token is looked up again
 and the `Caller` is built from that answer: a grant that ended while the
 body was arriving (the user disconnected the app, an account change ended
-it) gets the same 401 with `error="invalid_token"`, and nothing is
-dispatched. The second lookup is not counted against the grant again.
+it), or a token that expired meanwhile, gets the same 401 with
+`error="invalid_token"`, and nothing is dispatched. That second answer is
+the instant the request is authorized (4.7). The second lookup is not
+counted against the grant again.
 The three MCP headers reach `rp-mcp` exactly as received; `Reply.status`
 goes out unchanged, except that a reply with `insufficient_scope` is
 always 403.

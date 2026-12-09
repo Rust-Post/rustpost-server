@@ -3382,14 +3382,14 @@ impl axum::body::HttpBody for Gated {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_grant_ended_while_the_body_arrives_dispatches_nothing() {
-    let env = env().await;
-    let (_, cookie, tokens) = env.connect("ana", "mail:read").await;
-    let grant = env.grants(&cookie).await[0]["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+/// A `ping` whose token worked when the server began to read the body,
+/// and what the server answers when `meanwhile` has happened before the
+/// body is complete.
+async fn ping_with_a_late_body(
+    env: &Env,
+    access: &str,
+    meanwhile: impl Future<Output = ()>,
+) -> Reply {
     let (asked, asked_rx) = tokio::sync::oneshot::channel();
     let (bytes_tx, bytes) = tokio::sync::oneshot::channel();
     let body = Body::new(Gated {
@@ -3399,23 +3399,59 @@ async fn a_grant_ended_while_the_body_arrives_dispatches_nothing() {
     let request = HttpRequest::post("/mcp")
         .header("host", HOST)
         .header("content-type", "application/json")
-        .header("authorization", format!("Bearer {}", tokens.access))
+        .header("authorization", format!("Bearer {access}"))
         .body(body)
         .unwrap();
-    // The token worked when the server started reading the body; the
-    // user disconnects the app before the body is complete.
-    let disconnect = async {
+    let late = async {
         asked_rx.await.unwrap();
-        let reply = env.remove_grant(&cookie, &grant).await;
-        assert_eq!(reply.status, StatusCode::NO_CONTENT);
+        meanwhile.await;
         let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
         bytes_tx.send(ping.as_bytes().to_vec()).unwrap();
     };
-    let (reply, ()) = tokio::join!(env.call(request), disconnect);
+    let (reply, ()) = tokio::join!(env.call(request), late);
+    reply
+}
+
+/// The answer to a request whose token stopped working while its body
+/// arrived: 401 `invalid_token`, and nothing of the protocol layer.
+fn assert_refused_before_dispatch(reply: &Reply) {
     assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{:?}", reply.body);
     let challenge = reply.header("www-authenticate");
     assert!(challenge.contains("error=\"invalid_token\""), "{challenge}");
     assert!(reply.body.is_empty(), "rp-mcp never answered");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_grant_ended_while_the_body_arrives_dispatches_nothing() {
+    let env = env().await;
+    let (_, cookie, tokens) = env.connect("ana", "mail:read").await;
+    let grant = env.grants(&cookie).await[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // The user disconnects the app before the body is complete.
+    let disconnect = async {
+        let reply = env.remove_grant(&cookie, &grant).await;
+        assert_eq!(reply.status, StatusCode::NO_CONTENT);
+    };
+    let reply = ping_with_a_late_body(&env, &tokens.access, disconnect).await;
+    assert_refused_before_dispatch(&reply);
+}
+
+/// The request is authorized by the lookup that follows the body, not by
+/// the one that let the body in (docs/mcp.md 4.7): a token that was live
+/// when the request arrived and expires before its body is complete is
+/// refused. With the body there at once, the same token a second before
+/// its end is served.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_that_expires_while_the_body_arrives_dispatches_nothing() {
+    let env = env().await;
+    let (_, _, tokens) = env.connect("ana", "mail:read").await;
+    env.advance(rp_mail::oauth::ACCESS_TOKEN_TTL - 1);
+    assert!(env.works(&tokens.access).await);
+    let expire = async { env.advance(1) };
+    let reply = ping_with_a_late_body(&env, &tokens.access, expire).await;
+    assert_refused_before_dispatch(&reply);
 }
 
 #[tokio::test(flavor = "multi_thread")]

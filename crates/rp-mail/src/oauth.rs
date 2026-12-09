@@ -1315,7 +1315,10 @@ impl Mail {
                 Err(TokenError::InvalidGrant)
             }
             OauthRotated::Exhausted(grant) => {
-                log_grant(&grant, "refresh tokens rotated as often as allowed, grant ended");
+                log_grant(
+                    &grant,
+                    "refresh tokens rotated as often as allowed, grant ended",
+                );
                 Err(TokenError::InvalidGrant)
             }
         }
@@ -1332,14 +1335,17 @@ impl Mail {
         if !well_formed(token, ACCESS_TOKEN_PREFIX) {
             return Ok(None);
         }
-        // The lookup's answer is the instant the request is authorized
-        // (docs/mcp.md 4.7): a token live then serves the request to its
-        // end, as a web session does. The time is read once the answer is
-        // here, not before: the lookup may wait for a database connection,
-        // and a token that expired meanwhile has expired. Recording the
-        // use below may wait for a lock, and checking the expiry again
-        // after it would only move that instant, not remove it, so it is
-        // not checked again.
+        // The lookup's answer is the instant the caller is authorized
+        // (docs/mcp.md 4.7): whatever it does with this answer, it does
+        // for a token that was live then. The MCP endpoint asks twice for
+        // one request and acts on the second answer, when the body is in:
+        // that is the instant the request is authorized, and from it the
+        // request runs to its end, as one with a live web session does.
+        // The time is read once the answer is here, not before: the
+        // lookup may wait for a database connection, and a token that
+        // expired meanwhile has expired. Recording the use below may wait
+        // for a lock, and checking the expiry again after it would only
+        // move that instant, not remove it, so it is not checked again.
         let found = self.store.oauth().oauth_token(&token_hash(token)).await?;
         let now = server.now();
         let found = found
