@@ -21,6 +21,8 @@
 //! 10. The key changes only when asked.
 //! 11. Renewal starts in time.
 
+pub mod x509;
+
 use async_trait::async_trait;
 use rp_store::tls::{ChallengeKind, Eab};
 use serde::{Deserialize, Serialize};
@@ -147,12 +149,13 @@ pub trait Authority: Send + Sync {
     fn directory(&self) -> &DirectoryInfo;
     /// `token.thumbprint` for a challenge token.
     fn key_authorization(&self, token: &str) -> String;
-    /// `replaces` is the RFC 9773 certificate identifier of the served
-    /// certificate, sent only when the directory has ARI.
+    /// `replaces` is the DER of the served certificate, which the order
+    /// replaces (RFC 9773, section 5); pass it only when the directory has
+    /// ARI.
     async fn new_order(
         &self,
         names: &[String],
-        replaces: Option<&str>,
+        replaces: Option<&[u8]>,
     ) -> Result<OrderSnapshot, AcmeError>;
     async fn order(&self, url: &str) -> Result<OrderSnapshot, AcmeError>;
     async fn authorization(&self, url: &str) -> Result<AuthzSnapshot, AcmeError>;
@@ -206,8 +209,7 @@ pub trait Clock: Send + Sync {
 pub trait Leases: Send + Sync {
     /// Claims or extends `name` for `owner` until `until`, if it is free,
     /// expired at `now`, or already `owner`'s.
-    async fn claim(&self, name: &str, owner: &str, now: i64, until: i64)
-    -> rp_store::Result<bool>;
+    async fn claim(&self, name: &str, owner: &str, now: i64, until: i64) -> rp_store::Result<bool>;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
