@@ -1003,6 +1003,9 @@ name = "deranged"
 version = "0.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
+dependencies = [
+ "serde_core",
+]
 
 [[package]]
 name = "derive_builder"
@@ -1787,6 +1790,8 @@ dependencies = [
  "hyper",
  "hyper-util",
  "rustls",
+ "rustls-native-certs",
+ "rustls-platform-verifier",
  "tokio",
  "tokio-rustls",
  "tower-service",
@@ -2005,6 +2010,31 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "879f10e63c20629ecabbb64a8010319738c66a5cd0c29b02d63d272b03751d01"
 dependencies = [
  "generic-array",
+]
+
+[[package]]
+name = "instant-acme"
+version = "0.8.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6960de33c1f8e1e4915a6fdf070c5c31d3befda6524a8f518b6e9a478e2f76e"
+dependencies = [
+ "async-trait",
+ "aws-lc-rs",
+ "base64 0.22.1",
+ "bytes",
+ "http",
+ "http-body",
+ "http-body-util",
+ "httpdate",
+ "hyper-rustls",
+ "rcgen",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "time",
+ "tokio",
+ "x509-parser",
 ]
 
 [[package]]
@@ -3241,10 +3271,23 @@ name = "rp-acme"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
+ "bytes",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
+ "instant-acme",
  "rp-store",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "thiserror",
+ "time",
+ "tokio",
+ "tracing",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -3257,6 +3300,7 @@ dependencies = [
  "hickory-resolver",
  "http-body-util",
  "rcgen",
+ "rp-acme",
  "rp-antispam",
  "rp-blob",
  "rp-core",
@@ -3265,6 +3309,7 @@ dependencies = [
  "rp-http",
  "rp-mail",
  "rp-net",
+ "rp-store",
  "rp-store-postgres",
  "serde",
  "serde_json",
@@ -3943,6 +3988,7 @@ dependencies = [
  "getrandom 0.4.3",
  "http-body-util",
  "rcgen",
+ "rp-acme",
  "rp-admin-api",
  "rp-antispam",
  "rp-blob",

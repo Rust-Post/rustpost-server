@@ -21,6 +21,8 @@
 //! 10. The key changes only when asked.
 //! 11. Renewal starts in time.
 
+#[cfg(feature = "client")]
+pub mod client;
 pub mod x509;
 
 use async_trait::async_trait;

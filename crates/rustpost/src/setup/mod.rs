@@ -31,6 +31,9 @@ const SELF_SIGNED_KEY: &str = "selfsigned-key.pem";
 /// The S3 secret the wizard was given, beside the configuration.
 const S3_SECRET_FILE: &str = "s3-secret";
 const SELF_SIGNED_DAYS: i64 = 365;
+/// Let's Encrypt, the default authority (docs/acme.md).
+pub const LETS_ENCRYPT: &str = "https://acme-v02.api.letsencrypt.org/directory";
+pub const LETS_ENCRYPT_STAGING: &str = "https://acme-staging-v02.api.letsencrypt.org/directory";
 
 /// Where this installation keeps things and which ports it binds: the two
 /// shipped sample files, deploy/rustpost.example.toml (`standard`) and
@@ -256,6 +259,16 @@ pub enum TlsAnswer {
     Files { cert: String, key: String },
     /// A certificate generated now, until a real one is installed.
     SelfSigned,
+    /// A certificate the server gets from an ACME authority as it starts
+    /// (docs/acme.md 11), Let's Encrypt unless `directory` names another.
+    Acme {
+        #[serde(default)]
+        contact: Option<String>,
+        #[serde(default)]
+        agree_terms: bool,
+        #[serde(default)]
+        directory: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -301,8 +314,17 @@ impl fmt::Debug for Plan {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum TlsPlan {
-    Files { cert: PathBuf, key: PathBuf },
+    Files {
+        cert: PathBuf,
+        key: PathBuf,
+    },
     SelfSigned,
+    /// `[tls] managed = true` and ACME settings in the database.
+    Acme {
+        directory: String,
+        /// A `mailto:` URL.
+        contact: Option<String>,
+    },
 }
 
 /// Why a step was refused, as the wizard's API answers it (an RFC 9457
@@ -517,6 +539,47 @@ pub fn check_storage(answer: &StorageAnswer) -> Result<(Backend, Option<Secret>)
 pub fn check_tls(answer: &TlsAnswer) -> Result<TlsPlan, Failure> {
     match answer {
         TlsAnswer::SelfSigned => Ok(TlsPlan::SelfSigned),
+        TlsAnswer::Acme {
+            contact,
+            agree_terms,
+            directory,
+        } => {
+            let mut errors = Vec::new();
+            let directory = directory
+                .as_deref()
+                .map(str::trim)
+                .filter(|d| !d.is_empty())
+                .unwrap_or(LETS_ENCRYPT)
+                .to_owned();
+            let https = directory
+                .strip_prefix("https://")
+                .and_then(|rest| rest.split(['/', '?', '#']).next())
+                .is_some_and(|host| !host.is_empty() && !host.contains(char::is_whitespace));
+            if !https {
+                errors.push(field("tls.directory", "url.invalid"));
+            }
+            let contact = match contact.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+                None => None,
+                Some(contact) => {
+                    let address = contact.strip_prefix("mailto:").unwrap_or(contact);
+                    match rp_mail::admin::normalize_mail_address(address) {
+                        Some(address) => Some(format!("mailto:{address}")),
+                        None => {
+                            errors.push(field("tls.contact", "address.invalid"));
+                            None
+                        }
+                    }
+                }
+            };
+            if !agree_terms {
+                errors.push(field("tls.agreeTerms", "acme.terms"));
+            }
+            if errors.is_empty() {
+                Ok(TlsPlan::Acme { directory, contact })
+            } else {
+                Err(Failure::invalid(errors))
+            }
+        }
         TlsAnswer::Files { cert, key } => {
             let mut errors = Vec::new();
             let cert = absolute(cert, "tls.cert", &mut errors);
@@ -705,18 +768,31 @@ pub struct TlsReport {
     pub covers_hostname: bool,
     /// Unix seconds; absent for a certificate not generated yet.
     pub expires_at: Option<i64>,
+    /// ACME: the addresses the hostname resolves to, which the authority
+    /// will connect to.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub addresses: Vec<String>,
+    /// ACME: the authority's terms of service, when its directory names
+    /// them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terms_of_service: Option<String>,
 }
 
 /// Loads the files as the server will, and says what the certificate
 /// covers.
 pub fn test_tls(tls: &TlsPlan, hostname: &str) -> Result<TlsReport, Failure> {
-    let TlsPlan::Files { cert, key } = tls else {
-        return Ok(TlsReport {
-            self_signed: true,
-            names: vec![hostname.to_owned()],
-            covers_hostname: true,
-            expires_at: None,
-        });
+    let (cert, key) = match tls {
+        TlsPlan::Files { cert, key } => (cert, key),
+        TlsPlan::SelfSigned | TlsPlan::Acme { .. } => {
+            return Ok(TlsReport {
+                self_signed: matches!(tls, TlsPlan::SelfSigned),
+                names: vec![hostname.to_owned()],
+                covers_hostname: true,
+                expires_at: None,
+                addresses: Vec::new(),
+                terms_of_service: None,
+            });
+        }
     };
     rp_net::load_tls(cert, key)
         .map_err(|error| Failure::check("tls.failed", format!("{error:#}")))?;
@@ -734,7 +810,60 @@ pub fn test_tls(tls: &TlsPlan, hostname: &str) -> Result<TlsReport, Failure> {
         covers_hostname: rp_crypto::x509::names_cover(&names, hostname),
         names,
         expires_at,
+        addresses: Vec::new(),
+        terms_of_service: None,
     })
+}
+
+/// The live check of an ACME plan: the hostname resolves (the authority
+/// connects to it, docs/acme.md 4) and the directory can be read and needs
+/// no external account binding, which only the console takes. Other plans
+/// are checked by [`test_tls`].
+pub async fn test_acme(
+    tls: &TlsPlan,
+    hostname: &str,
+    resolver: &dyn rp_admin_api::DnsResolver,
+) -> Result<TlsReport, Failure> {
+    let mut report = test_tls(tls, hostname)?;
+    let TlsPlan::Acme { directory, .. } = tls else {
+        return Ok(report);
+    };
+    let name = format!("{hostname}.");
+    for kind in [rp_admin_api::RecordKind::A, rp_admin_api::RecordKind::Aaaa] {
+        let found = resolver.lookup(&name, kind).await.map_err(|error| {
+            Failure::check(
+                "dns.failed",
+                format!("looking {hostname} up failed ({})", error.code()),
+            )
+        })?;
+        report.addresses.extend(found);
+    }
+    if report.addresses.is_empty() {
+        return Err(Failure::check(
+            "dns.hostname",
+            format!("{hostname} has no address in DNS, so the authority cannot reach it"),
+        ));
+    }
+    let client = rp_acme::client::AcmeClient::new()
+        .map_err(|error| Failure::check("tls.failed", error.to_string()))?;
+    let info = client.directory(directory).await.map_err(|error| {
+        Failure::status(
+            502,
+            "acme.unreachable",
+            Some(format!("{directory}: {error}")),
+        )
+    })?;
+    if info.eab_required {
+        return Err(Failure::check(
+            "acme.eab_required",
+            format!(
+                "{directory} needs an external account binding: finish with a self-signed \
+                 certificate and choose this authority in the admin console"
+            ),
+        ));
+    }
+    report.terms_of_service = info.terms_of_service;
+    Ok(report)
 }
 
 // Finishing.
@@ -827,8 +956,12 @@ pub async fn apply(
     };
     std::fs::create_dir_all(&dir).map_err(|e| failed("creating the directory", e))?;
 
-    let (cert, key) = match &plan.tls {
-        TlsPlan::Files { cert, key } => (cert.clone(), key.clone()),
+    let tls_lines = match &plan.tls {
+        TlsPlan::Files { cert, key } => TlsLines::Files {
+            cert: cert.clone(),
+            key: key.clone(),
+        },
+        TlsPlan::Acme { .. } => TlsLines::Managed,
         TlsPlan::SelfSigned => {
             let (cert_pem, key_pem) = self_signed(&plan.hostname, SELF_SIGNED_DAYS)
                 .map_err(|error| Failure::check("tls.failed", error.to_string()))?;
@@ -837,7 +970,7 @@ pub async fn apply(
             write_private(&key, key_pem.as_bytes()).map_err(|e| failed("writing the key", e))?;
             write_private(&cert, cert_pem.as_bytes())
                 .map_err(|e| failed("writing the certificate", e))?;
-            (cert, key)
+            TlsLines::Files { cert, key }
         }
     };
     if let (Backend::S3(s3), Some(secret)) = (&mut storage, &plan.s3_secret) {
@@ -851,6 +984,7 @@ pub async fn apply(
 
     let blobs = rp_blob::open(&storage)
         .map_err(|error| Failure::check("storage.failed", error.to_string()))?;
+    let tls_store = store.clone();
     let mail = Mail::new(store as Arc<dyn rp_store::Store>, blobs);
     let server_error = |error: &dyn fmt::Display| {
         Failure::status(500, "server.error", Some(error.to_string()))
@@ -904,15 +1038,44 @@ pub async fn apply(
         }
     };
 
-    let text = render_config(plan, target, &BlobsConfig::new(storage), &cert, &key);
+    // ACME: the settings go in the database, before the file that points
+    // the server at them. The certificate is ordered when it starts.
+    if let TlsPlan::Acme { directory, contact } = &plan.tls {
+        use rp_store::Store;
+        let update = rp_store::tls::TlsSettingsUpdate {
+            source: rp_store::tls::CertSource::Acme,
+            directory_url: Some(directory.clone()),
+            contact: contact.clone(),
+            eab: None,
+            challenge: rp_store::tls::ChallengeKind::TlsAlpn01,
+            key_type: rp_store::tls::KeyType::EcdsaP256,
+            names: Vec::new(),
+        };
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        tls_store
+            .tls()
+            .put_tls_settings(update, now)
+            .await
+            .map_err(|error| server_error(&error))?;
+    }
+
+    let text = render_config(plan, target, &BlobsConfig::new(storage), &tls_lines);
     write_private(&target.config, text.as_bytes())
         .map_err(|e| failed("writing the configuration", e))?;
 
-    let certificates = rp_net::CertStore::from_files(&cert, &key)
-        .ok()
-        .map(std::sync::Arc::new);
+    // With files the DNS records name the certificate's key and names; a
+    // managed install has no certificate yet.
+    let (certificates, cert) = match &tls_lines {
+        TlsLines::Files { cert, key } => (
+            rp_net::CertStore::from_files(cert, key)
+                .ok()
+                .map(std::sync::Arc::new),
+            Some(cert.clone()),
+        ),
+        TlsLines::Managed => (None, None),
+    };
     let admin = rp_admin_api::Admin::new(mail.clone(), &plan.hostname)
-        .with_certificates(certificates, Some(cert.clone()));
+        .with_certificates(certificates, cert);
     let records = admin
         .domain_dns_records(&plan.domain)
         .await
@@ -947,15 +1110,20 @@ fn quote_path(path: &Path) -> String {
     quote(&path.to_string_lossy())
 }
 
+/// What `[tls]` says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TlsLines {
+    Files {
+        cert: PathBuf,
+        key: PathBuf,
+    },
+    /// `managed = true`: the database holds the certificate.
+    Managed,
+}
+
 /// The configuration file: the values asked for, the layout's listeners,
 /// and nothing that has a good default.
-pub fn render_config(
-    plan: &Plan,
-    target: &Target,
-    blobs: &BlobsConfig,
-    cert: &Path,
-    key: &Path,
-) -> String {
+pub fn render_config(plan: &Plan, target: &Target, blobs: &BlobsConfig, tls: &TlsLines) -> String {
     let l = target.layout.listeners();
     let mut http = format!("[http]\nlisten = {}\n", quote(&target.http_listen));
     if let Some(root) = &target.web_root {
@@ -985,8 +1153,7 @@ pub fn render_config(
          {blobs}\
          \n\
          [tls]\n\
-         cert = {cert}\n\
-         key = {key}\n\
+         {tls}\
          \n\
          [smtp]\n\
          listen = {smtp}\n\
@@ -1010,8 +1177,13 @@ pub fn render_config(
         hostname = quote(&plan.hostname),
         url = quote(&plan.store_url),
         blobs = blobs.render(),
-        cert = quote_path(cert),
-        key = quote_path(key),
+        tls = match tls {
+            TlsLines::Files { cert, key } =>
+                format!("cert = {}\nkey = {}\n", quote_path(cert), quote_path(key)),
+            TlsLines::Managed => "# The certificate is in the database: see the admin console's\n\
+                 # Certificates page (docs/acme.md).\nmanaged = true\n"
+                .to_owned(),
+        },
         smtp = quote(l.smtp),
         submission = quote(l.submission),
         submissions = quote(l.submissions),

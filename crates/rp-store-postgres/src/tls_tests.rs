@@ -1,0 +1,379 @@
+//! The races of rule 2 and rule 3 (`rp_store::tls`), made deterministic:
+//! a transaction of the test holds its locks at the step that matters
+//! while the store's own call runs into it. The conformance suite runs the
+//! same races freely.
+
+use crate::testing::{self, wait_for_waiter};
+use crate::{PostgresStore, ops, tls};
+use rp_store::TlsStore;
+use rp_store::tls::{
+    ACME_LEASE, CertSource, ChallengeKind, KeyState, KeyType, LeaseGuard, NewCertificate,
+    StoredChallenge, TlsSettingsUpdate,
+};
+use rp_store::{Store, StoreError};
+use std::sync::Arc;
+use std::time::Duration;
+
+const NOW: i64 = 1_000_000;
+/// How long a call that must wait is watched for not finishing.
+const WAITS: Duration = Duration::from_millis(300);
+
+fn update() -> TlsSettingsUpdate {
+    TlsSettingsUpdate {
+        source: CertSource::Acme,
+        directory_url: Some("https://acme.test/directory".into()),
+        contact: None,
+        eab: None,
+        challenge: ChallengeKind::TlsAlpn01,
+        key_type: KeyType::EcdsaP256,
+        names: Vec::new(),
+    }
+}
+
+fn certificate(source: CertSource, key_id: i64) -> NewCertificate {
+    NewCertificate {
+        source,
+        key_id,
+        chain_pem: "pem".into(),
+        names: vec!["mail.example.test".into()],
+        not_before: NOW,
+        not_after: NOW + 1000,
+    }
+}
+
+fn challenge(epoch: i64) -> StoredChallenge {
+    StoredChallenge {
+        name: "mail.example.test".into(),
+        kind: ChallengeKind::TlsAlpn01,
+        token: "t".into(),
+        key_authorization: "t.k".into(),
+        epoch,
+        expires_at: i64::MAX,
+    }
+}
+
+/// Settings, a current key and the lease held by node-a until `NOW + 600`.
+async fn leased() -> (Arc<PostgresStore>, LeaseGuard, i64) {
+    let store = Arc::new(testing::store().await);
+    let settings = store.put_tls_settings(update(), NOW).await.unwrap();
+    assert!(
+        store
+            .claim_job(ACME_LEASE, "node-a", NOW, NOW + 600)
+            .await
+            .unwrap()
+    );
+    let key = store
+        .add_tls_key(KeyType::EcdsaP256, b"k", KeyState::Current, NOW)
+        .await
+        .unwrap();
+    let guard = LeaseGuard {
+        epoch: settings.epoch,
+        owner: "node-a".into(),
+        now: NOW + 1,
+    };
+    (store, guard, key.id)
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Write {
+    Save,
+    Challenge,
+    Install,
+}
+
+const WRITES: [Write; 3] = [Write::Save, Write::Challenge, Write::Install];
+
+/// Runs a guarded write through the store; whether it wrote.
+async fn guarded(store: Arc<PostgresStore>, write: Write, guard: LeaseGuard, key: i64) -> bool {
+    match write {
+        Write::Save => store.save_acme_state(&guard, "{\"w\":1}").await.unwrap(),
+        Write::Challenge => store
+            .put_challenge(&guard, challenge(guard.epoch))
+            .await
+            .unwrap(),
+        Write::Install => store
+            .install_acme_certificate(&guard, certificate(CertSource::Acme, key))
+            .await
+            .unwrap()
+            .is_some(),
+    }
+}
+
+/// The same write inside the test's own transaction.
+async fn guarded_on(
+    conn: &mut sqlx::PgConnection,
+    write: Write,
+    guard: LeaseGuard,
+    key: i64,
+) -> bool {
+    match write {
+        Write::Save => tls::save_acme_state(conn, guard, "{\"w\":0}".into())
+            .await
+            .unwrap(),
+        Write::Challenge => {
+            let epoch = guard.epoch;
+            tls::put_challenge(conn, guard, challenge(epoch))
+                .await
+                .unwrap()
+        }
+        Write::Install => {
+            tls::install_acme_certificate(conn, guard, certificate(CertSource::Acme, key))
+                .await
+                .unwrap()
+                .is_some()
+        }
+    }
+}
+
+async fn commit(mut conn: sqlx::PgConnection) {
+    sqlx::raw_sql("COMMIT").execute(&mut conn).await.unwrap();
+}
+
+/// A settings change that has not committed yet: a guarded write waits for
+/// it, then sees the new epoch and writes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_guarded_write_waits_for_a_settings_change_and_then_fails() {
+    for write in WRITES {
+        let (store, guard, key) = leased().await;
+        let mut change = store.begin_alone().await;
+        tls::put_tls_settings(&mut change, update(), NOW)
+            .await
+            .unwrap();
+        let task = tokio::spawn(guarded(store.clone(), write, guard, key));
+        wait_for_waiter(
+            &mut change,
+            "the guarded write did not wait for the settings",
+        )
+        .await;
+        commit(change).await;
+        assert!(!task.await.unwrap(), "{write:?} wrote under a stale epoch");
+    }
+}
+
+/// A guarded write that has checked and not committed yet holds a settings
+/// change off until it has.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_settings_change_waits_for_a_guarded_write() {
+    for write in WRITES {
+        let (store, guard, key) = leased().await;
+        let mut held = store.begin_alone().await;
+        assert!(guarded_on(&mut held, write, guard.clone(), key).await);
+        let mut change = tokio::spawn({
+            let store = store.clone();
+            async move { store.put_tls_settings(update(), NOW).await.unwrap() }
+        });
+        assert!(
+            tokio::time::timeout(WAITS, &mut change).await.is_err(),
+            "the settings changed under a {write:?} of their epoch"
+        );
+        commit(held).await;
+        assert_eq!(change.await.unwrap().epoch, guard.epoch + 1);
+    }
+}
+
+/// A lease takeover that has not committed yet: a guarded write waits for
+/// it, then sees the new owner and writes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_guarded_write_waits_for_a_lease_takeover_and_then_fails() {
+    for write in WRITES {
+        let (store, guard, key) = leased().await;
+        let mut takeover = store.begin_alone().await;
+        assert!(
+            ops::claim_job(
+                &mut takeover,
+                ACME_LEASE.into(),
+                "node-b".into(),
+                NOW + 600,
+                NOW + 1200
+            )
+            .await
+            .unwrap()
+        );
+        let task = tokio::spawn(guarded(store.clone(), write, guard, key));
+        wait_for_waiter(
+            &mut takeover,
+            "the guarded write did not wait for the lease",
+        )
+        .await;
+        commit(takeover).await;
+        assert!(
+            !task.await.unwrap(),
+            "{write:?} wrote after losing the lease"
+        );
+    }
+}
+
+/// A guarded write that has checked and not committed yet holds a lease
+/// takeover off until it has.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lease_takeover_waits_for_a_guarded_write() {
+    for write in WRITES {
+        let (store, guard, key) = leased().await;
+        let mut held = store.begin_alone().await;
+        assert!(guarded_on(&mut held, write, guard, key).await);
+        let mut takeover = tokio::spawn({
+            let store = store.clone();
+            async move {
+                store
+                    .claim_job(ACME_LEASE, "node-b", NOW + 600, NOW + 1200)
+                    .await
+                    .unwrap()
+            }
+        });
+        assert!(
+            tokio::time::timeout(WAITS, &mut takeover).await.is_err(),
+            "the lease was taken under a {write:?} of its holder"
+        );
+        commit(held).await;
+        assert!(takeover.await.unwrap());
+    }
+}
+
+/// Two installs: the second waits for the first and numbers after it, so
+/// generations follow commit order.
+#[tokio::test(flavor = "multi_thread")]
+async fn installs_number_in_commit_order() {
+    let (store, guard, key) = leased().await;
+    for (first, second) in [
+        (CertSource::SelfSigned, CertSource::Acme),
+        (CertSource::Acme, CertSource::Uploaded),
+        (CertSource::Uploaded, CertSource::SelfSigned),
+    ] {
+        let guard = LeaseGuard {
+            epoch: store.tls_settings().await.unwrap().unwrap().epoch,
+            ..guard.clone()
+        };
+        let mut held = store.begin_alone().await;
+        let held_generation = match first {
+            CertSource::Acme => {
+                tls::install_acme_certificate(&mut held, guard.clone(), certificate(first, key))
+                    .await
+                    .unwrap()
+                    .unwrap()
+            }
+            _ => tls::install_certificate(&mut held, certificate(first, key), NOW)
+                .await
+                .unwrap(),
+        };
+        let task = tokio::spawn({
+            let (store, guard) = (store.clone(), guard.clone());
+            async move {
+                match second {
+                    CertSource::Acme => store
+                        .install_acme_certificate(&guard, certificate(second, key))
+                        .await
+                        .map(|g| g.expect("the guard holds")),
+                    _ => {
+                        store
+                            .install_certificate(certificate(second, key), NOW)
+                            .await
+                    }
+                }
+            }
+        });
+        wait_for_waiter(&mut held, "the second install did not wait").await;
+        commit(held).await;
+        let generation = task.await.unwrap().unwrap();
+        assert!(
+            generation > held_generation,
+            "{generation} after {held_generation}"
+        );
+        assert_eq!(
+            store
+                .current_certificate()
+                .await
+                .unwrap()
+                .unwrap()
+                .generation,
+            generation
+        );
+    }
+}
+
+/// An upload that has not committed yet ends the epoch of a guarded
+/// install that comes in meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_under_way_ends_a_guarded_install() {
+    let (store, guard, key) = leased().await;
+    let mut upload = store.begin_alone().await;
+    tls::install_certificate(&mut upload, certificate(CertSource::Uploaded, key), NOW)
+        .await
+        .unwrap();
+    let task = tokio::spawn(guarded(store.clone(), Write::Install, guard, key));
+    wait_for_waiter(&mut upload, "the install did not wait for the upload").await;
+    commit(upload).await;
+    assert!(!task.await.unwrap());
+    let current = store.current_certificate().await.unwrap().unwrap();
+    assert_eq!(current.source, CertSource::Uploaded);
+}
+
+/// A key that a certificate needs cannot be dropped from under it: the
+/// install that names it waits for the drop and then fails, or the drop
+/// waits for the install and only retires the key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_staged_key_and_an_install_naming_it_do_not_both_go_through() {
+    let store = Arc::new(testing::store().await);
+    let next = store
+        .add_tls_key(KeyType::EcdsaP256, b"n", KeyState::Next, NOW)
+        .await
+        .unwrap();
+    let mut install = store.begin_alone().await;
+    tls::install_certificate(
+        &mut install,
+        certificate(CertSource::SelfSigned, next.id),
+        NOW,
+    )
+    .await
+    .unwrap();
+    let drop = tokio::spawn({
+        let store = store.clone();
+        async move { store.drop_next_tls_key().await }
+    });
+    wait_for_waiter(&mut install, "the drop did not wait for the install").await;
+    commit(install).await;
+    drop.await.unwrap().unwrap();
+    let keys = store.tls_keys().await.unwrap();
+    assert_eq!(keys.len(), 1);
+    assert_eq!(keys[0].state, KeyState::Retired);
+
+    // The other way round.
+    let next = store
+        .add_tls_key(KeyType::EcdsaP256, b"m", KeyState::Next, NOW)
+        .await
+        .unwrap();
+    let mut dropping = store.begin_alone().await;
+    sqlx::query("SELECT id FROM tls_key WHERE state = 'next' FOR UPDATE")
+        .execute(&mut dropping)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM tls_key WHERE id = $1")
+        .bind(next.id)
+        .execute(&mut dropping)
+        .await
+        .unwrap();
+    let install = tokio::spawn({
+        let store = store.clone();
+        async move {
+            store
+                .install_certificate(certificate(CertSource::SelfSigned, next.id), NOW)
+                .await
+        }
+    });
+    wait_for_waiter(&mut dropping, "the install did not wait for the drop").await;
+    commit(dropping).await;
+    assert!(matches!(
+        install.await.unwrap(),
+        Err(StoreError::Backend(_))
+    ));
+}
+
+/// The TLS store's part of the conformance suite on its own, for working
+/// on this store (`tests::conformance` runs it with the rest).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "part of tests::conformance; run alone with --ignored"]
+async fn tls_conformance_alone() {
+    rp_store::conformance::run_tls(&|| async {
+        Arc::new(testing::store().await) as Arc<dyn Store>
+    })
+    .await;
+}

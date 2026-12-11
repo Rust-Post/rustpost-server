@@ -201,8 +201,10 @@ fn the_config_file_parses_back_in_both_layouts() {
                 &plan,
                 &target,
                 &BlobsConfig::new(plan.storage.clone()),
-                Path::new("/etc/rustpost/c.pem"),
-                Path::new("/etc/rustpost/k.pem"),
+                &TlsLines::Files {
+                    cert: "/etc/rustpost/c.pem".into(),
+                    key: "/etc/rustpost/k.pem".into(),
+                },
             );
             let config: crate::config::Config = toml::from_str(&text).unwrap();
             assert_eq!(config.hostname, "mail.example.org");
@@ -401,7 +403,7 @@ async fn the_api_needs_the_token_and_limits_guessing() {
     .await;
     assert_eq!(ok.status, StatusCode::OK);
     assert_eq!(ok.headers["cache-control"], "no-store");
-    assert_eq!(ok.body["acme"], false);
+    assert_eq!(ok.body["acme"], true);
     assert_eq!(ok.body["configWritable"], true);
     assert_eq!(ok.body["minPasswordLength"], 10);
 
@@ -666,4 +668,105 @@ async fn a_retry_reuses_only_its_own_administrator() {
     // And a file that exists stops it.
     let failure = apply(&plan, &second, &mut ours).await.unwrap_err();
     assert_eq!(failure.code, "setup.done");
+}
+
+#[test]
+fn the_acme_choice_is_checked_like_the_others() {
+    let mut a = answers(
+        fs_storage(Path::new("/var/lib/rustpost/blobs")),
+        test_password(),
+    );
+    a.tls = TlsAnswer::Acme {
+        contact: Some(" Postmaster@Example.org ".into()),
+        agree_terms: true,
+        directory: None,
+    };
+    assert_eq!(
+        plan(&a).unwrap().tls,
+        TlsPlan::Acme {
+            directory: LETS_ENCRYPT.into(),
+            contact: Some("mailto:postmaster@example.org".into()),
+        }
+    );
+    a.tls = TlsAnswer::Acme {
+        contact: None,
+        agree_terms: true,
+        directory: Some(LETS_ENCRYPT_STAGING.into()),
+    };
+    assert_eq!(
+        plan(&a).unwrap().tls,
+        TlsPlan::Acme {
+            directory: LETS_ENCRYPT_STAGING.into(),
+            contact: None,
+        }
+    );
+    a.tls = TlsAnswer::Acme {
+        contact: Some("nobody".into()),
+        agree_terms: false,
+        directory: Some("http://acme.example/directory".into()),
+    };
+    let failure = plan(&a).unwrap_err();
+    let fields: Vec<(&str, &str)> = failure
+        .errors
+        .iter()
+        .map(|e| (e.field.as_str(), e.code.as_str()))
+        .collect();
+    assert_eq!(
+        fields,
+        [
+            ("tls.directory", "url.invalid"),
+            ("tls.contact", "address.invalid"),
+            ("tls.agreeTerms", "acme.terms"),
+        ]
+    );
+    // As the wizard posts it.
+    let posted: TlsAnswer = serde_json::from_value(serde_json::json!(
+        {"mode": "acme", "contact": "a@example.org", "agreeTerms": true}
+    ))
+    .unwrap();
+    assert!(matches!(
+        posted,
+        TlsAnswer::Acme {
+            agree_terms: true,
+            directory: None,
+            ..
+        }
+    ));
+}
+
+/// Finishing with ACME writes `[tls] managed = true` and the settings in
+/// the database, and no certificate file.
+#[tokio::test(flavor = "multi_thread")]
+async fn finishing_with_acme_leaves_the_certificate_to_the_server() {
+    use rp_store::Store;
+    let dir = tempfile::tempdir().unwrap();
+    let (store, url) = rp_store_postgres::testing::store_and_url().await;
+    let mut a = answers(fs_storage(&dir.path().join("blobs")), test_password());
+    a.database.url = url;
+    a.tls = TlsAnswer::Acme {
+        contact: Some("postmaster@example.org".into()),
+        agree_terms: true,
+        directory: None,
+    };
+    let plan = plan(&a).unwrap();
+    let target = Target::new(dir.path().join("etc/rustpost.toml"), Layout::Standard, None);
+    let done = apply(&plan, &target, &mut None).await.unwrap();
+    assert!(done.server_records.is_empty());
+    let loaded = crate::config::Config::load(&target.config).unwrap();
+    assert!(loaded.tls_managed);
+    assert!(loaded.tls.is_none());
+    let names: Vec<_> = std::fs::read_dir(dir.path().join("etc"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(names, ["rustpost.toml"]);
+    let settings = store.tls().tls_settings().await.unwrap().unwrap();
+    assert_eq!(settings.source, rp_store::tls::CertSource::Acme);
+    assert_eq!(settings.directory_url.as_deref(), Some(LETS_ENCRYPT));
+    assert_eq!(
+        settings.contact.as_deref(),
+        Some("mailto:postmaster@example.org")
+    );
+    assert!(settings.names.is_empty());
+    assert_eq!(settings.epoch, 1);
 }

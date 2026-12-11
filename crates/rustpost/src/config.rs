@@ -14,7 +14,14 @@ pub struct Config {
     pub store: StoreConfig,
     /// Where message bodies go: `fs` or `s3` (docs/storage.md).
     pub blobs: rp_blob::BlobsConfig,
+    /// `[tls]` with a certificate and a key file. `None` without `[tls]`,
+    /// and with `[tls] managed = true` (see [`Config::tls_managed`]).
+    #[serde(default, deserialize_with = "tls_files")]
     pub tls: Option<TlsConfig>,
+    /// `[tls] managed = true`: the database holds the certificate and the
+    /// server gets it itself (docs/acme.md 1). Set by [`Config::parse`].
+    #[serde(skip)]
+    pub tls_managed: bool,
     pub smtp: SmtpConfig,
     /// Authenticated submission for mail clients. Absent: no listeners.
     #[serde(default)]
@@ -308,11 +315,44 @@ impl TryFrom<StoreSection> for StoreConfig {
     }
 }
 
+/// `[tls]` naming files: the certificate is managed outside RustPost.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TlsConfig {
     pub cert: PathBuf,
     pub key: PathBuf,
+}
+
+/// `[tls]` as written: either `cert` and `key`, or `managed = true`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TlsSection {
+    cert: Option<PathBuf>,
+    key: Option<PathBuf>,
+    #[serde(default)]
+    managed: bool,
+}
+
+impl TlsSection {
+    /// The files, or `None` when managed.
+    fn files(self) -> Result<Option<TlsConfig>, &'static str> {
+        match (self.managed, self.cert, self.key) {
+            (true, None, None) => Ok(None),
+            (true, _, _) => Err("[tls] takes either managed = true or cert and key, not both"),
+            (false, Some(cert), Some(key)) => Ok(Some(TlsConfig { cert, key })),
+            (false, _, _) => Err("[tls] needs cert and key, or managed = true"),
+        }
+    }
+}
+
+fn tls_files<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<TlsConfig>, D::Error> {
+    let section = Option::<TlsSection>::deserialize(deserializer)?;
+    match section {
+        None => Ok(None),
+        Some(section) => section.files().map_err(serde::de::Error::custom),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -759,6 +799,19 @@ impl Config {
         Ok(Some(rp_http::Mcp::new(&public_url)))
     }
 
+    /// The configuration in `text`, with what one key decides for two
+    /// fields filled in ([`Config::tls_managed`]).
+    pub fn parse(text: &str) -> anyhow::Result<Self> {
+        let mut config: Self = toml::from_str(text)?;
+        let table: toml::Table = toml::from_str(text)?;
+        config.tls_managed = table
+            .get("tls")
+            .and_then(|tls| tls.get("managed"))
+            .and_then(toml::Value::as_bool)
+            .unwrap_or(false);
+        Ok(config)
+    }
+
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
@@ -771,8 +824,7 @@ impl Config {
                 return Err(error).with_context(|| format!("reading {}", path.display()));
             }
         };
-        let config: Self =
-            toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        let config = Self::parse(&text).with_context(|| format!("parsing {}", path.display()))?;
         if !config.setup.done {
             bail!(
                 "{} says [setup] done = false: finish setup first (`rustpost serve`)",
@@ -786,6 +838,31 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tls_is_files_or_managed() {
+        let base = SAMPLE.split("\n[tls]\n").next().unwrap();
+        let rest = SAMPLE.split_once("\n[smtp]\n").unwrap().1;
+        let with = |tls: &str| format!("{base}\n[tls]\n{tls}\n[smtp]\n{rest}");
+
+        let files = Config::parse(&with("cert = \"/c.pem\"\nkey = \"/k.pem\"\n")).unwrap();
+        assert!(!files.tls_managed);
+        assert_eq!(files.tls.unwrap().cert, Path::new("/c.pem"));
+
+        let managed = Config::parse(&with("managed = true\n")).unwrap();
+        assert!(managed.tls_managed);
+        assert!(managed.tls.is_none());
+
+        let both = Config::parse(&with(
+            "managed = true\ncert = \"/c.pem\"\nkey = \"/k.pem\"\n",
+        ));
+        assert!(format!("{:#}", both.unwrap_err()).contains("not both"));
+        let half = Config::parse(&with("cert = \"/c.pem\"\n"));
+        assert!(format!("{:#}", half.unwrap_err()).contains("needs cert and key"));
+        let neither = Config::parse(&with("managed = false\n"));
+        assert!(neither.is_err());
+        assert!(Config::parse(&with("managed = true\nkind = 1\n")).is_err());
+    }
 
     const SAMPLE: &str = include_str!("../../../deploy/rustpost.example.toml");
     const DOCKER: &str = include_str!("../../../deploy/rustpost.docker.toml");

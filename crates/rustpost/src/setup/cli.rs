@@ -108,6 +108,22 @@ pub struct SetupArgs {
     /// replaced by a real one
     #[arg(long, env = "RUSTPOST_SETUP_TLS_SELF_SIGNED")]
     pub tls_self_signed: bool,
+    /// Get the certificate from an ACME authority (Let's Encrypt) instead:
+    /// the server orders it when it starts (docs/acme.md)
+    #[arg(long, env = "RUSTPOST_SETUP_TLS_ACME")]
+    pub tls_acme: bool,
+    /// With --tls-acme: the address the authority may write to
+    #[arg(long, env = "RUSTPOST_SETUP_ACME_CONTACT")]
+    pub acme_contact: Option<String>,
+    /// With --tls-acme: another authority's directory URL
+    #[arg(long, env = "RUSTPOST_SETUP_ACME_DIRECTORY")]
+    pub acme_directory: Option<String>,
+    /// With --tls-acme: Let's Encrypt's staging authority, for trying out
+    #[arg(long, env = "RUSTPOST_SETUP_ACME_STAGING")]
+    pub acme_staging: bool,
+    /// With --tls-acme: agree to the authority's terms of service
+    #[arg(long, env = "RUSTPOST_SETUP_ACME_AGREE_TERMS")]
+    pub acme_agree_terms: bool,
     /// The first administrator (server_admin), an address in the domain
     #[arg(long, env = "RUSTPOST_SETUP_ADMIN_EMAIL")]
     pub admin_email: Option<String>,
@@ -144,7 +160,23 @@ impl SetupArgs {
             },
             other => bail!("--blobs {other:?}: the backends are fs and s3"),
         };
-        let tls = if self.tls_self_signed {
+        if self.tls_acme && self.tls_self_signed {
+            bail!("--tls-acme and --tls-self-signed exclude each other");
+        }
+        if self.acme_staging && self.acme_directory.is_some() {
+            bail!("--acme-staging and --acme-directory exclude each other");
+        }
+        let tls = if self.tls_acme {
+            TlsAnswer::Acme {
+                contact: self.acme_contact.clone(),
+                agree_terms: self.acme_agree_terms,
+                directory: if self.acme_staging {
+                    Some(super::LETS_ENCRYPT_STAGING.to_owned())
+                } else {
+                    self.acme_directory.clone()
+                },
+            }
+        } else if self.tls_self_signed {
             TlsAnswer::SelfSigned
         } else {
             TlsAnswer::Files {
@@ -224,8 +256,16 @@ pub async fn run(config: &Path, args: SetupArgs) -> anyhow::Result<()> {
         "storage: ok, {} at {} ({} ms)",
         storage.backend, storage.location, storage.elapsed_ms
     );
-    let tls = super::test_tls(&plan.tls, &plan.hostname)?;
-    if tls.self_signed {
+    let resolver = rp_admin_api::SystemResolver::new();
+    let tls = super::test_acme(&plan.tls, &plan.hostname, &resolver).await?;
+    if let super::TlsPlan::Acme { directory, .. } = &plan.tls {
+        println!(
+            "tls: {} resolves to {}; a certificate from {directory} will be ordered when \
+             the server starts",
+            plan.hostname,
+            tls.addresses.join(", ")
+        );
+    } else if tls.self_signed {
         println!(
             "tls: a self-signed certificate for {} will be made",
             plan.hostname

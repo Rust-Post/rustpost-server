@@ -35,6 +35,10 @@ path = "/var/lib/rustpost/blobs"
 # used. `rustpost blobs check --backend s3` tests the settings.
 # secret_access_key_file = "/etc/rustpost/s3-secret"
 
+# A certificate and key managed outside RustPost (certbot), read at
+# startup. Or, instead of both, `managed = true`: the server gets its own
+# certificate from Let's Encrypt and keeps it in the database, managed from
+# the admin console (docs/acme.md).
 [tls]
 cert = "/etc/rustpost/fullchain.pem"
 key = "/etc/rustpost/privkey.pem"
