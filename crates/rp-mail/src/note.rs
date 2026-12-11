@@ -8,6 +8,7 @@ use pulldown_cmark::{CowStr, Event, LinkType, Options, Parser, Tag, TagEnd};
 use rp_core::{AccountId, EmailId};
 use rp_store::note::{NewNote, note_keyword};
 use std::sync::Arc;
+use unicode_normalization::UnicodeNormalization;
 
 pub use rp_store::note::{
     MAX_NOTE_ABOUT, MAX_NOTE_SOURCES, NOTE_KINDS, NOTES_ROLE, NoteClient, NoteQuery, NoteRecord,
@@ -117,17 +118,31 @@ fn clip(text: &str, max: usize) -> String {
     }
 }
 
-/// What a sender's name may hold: letters and digits of any script, spaces
-/// and a few ASCII marks. Listed rather than the misleading ones: anything
-/// else could make the name pass for an address (`@`, its fullwidth and
-/// small forms, angle brackets), reorder what a reader sees or hide in it
-/// (format characters). The fillers are letters to Unicode, yet blank.
+/// What a sender's name may hold, in its compatibility form (NFKC, where
+/// the fullwidth and circled look-alikes are the plain characters): letters
+/// and digits of any script with their marks, spaces and a few ASCII marks.
+/// Listed rather than the misleading ones: anything else could make the
+/// name pass for an address, reorder what a reader sees or hide in it.
 fn plain(c: char) -> bool {
-    let filler = matches!(
+    visible(c)
+        || unicode_normalization::char::is_combining_mark(c)
+        || " -_.,:;'&+!?/#()[]".contains(c)
+}
+
+/// A letter or digit a reader sees: a few count as letters, yet are blank.
+fn visible(c: char) -> bool {
+    let blank = matches!(
         c,
-        '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}' | '\u{3164}' | '\u{FFA0}'
+        '\u{115F}'
+            | '\u{1160}'
+            | '\u{17B4}'
+            | '\u{17B5}'
+            | '\u{3164}'
+            | '\u{FFA0}'
+            | '\u{13441}'
+            | '\u{13442}'
     );
-    (c.is_alphanumeric() && !filler) || " -_.,:;'&+!?/#()[]".contains(c)
+    c.is_alphanumeric() && !blank
 }
 
 /// The name a note is signed with: the client's, cleaned, or "Assistant".
@@ -135,11 +150,11 @@ fn plain(c: char) -> bool {
 /// it reads as an assistant's and never as an address.
 pub fn author_name(client_name: &str) -> String {
     let text: String = client_name
-        .chars()
+        .nfkc()
         .map(|c| if plain(c) { c } else { ' ' })
         .collect();
     let name = clip(&clean_line(&text), MAX_CLIENT_NAME_CHARS);
-    if name.is_empty() {
+    if !name.chars().any(visible) {
         "Assistant".to_owned()
     } else {
         name
@@ -381,7 +396,7 @@ impl Mail {
             .remove_client_notes(account.id, client)
             .await?;
         if !taken.is_empty() {
-            tracing::info!(%client, notes = taken.len(), "notes removed by their user");
+            tracing::info!(?client, notes = taken.len(), "notes removed by their user");
             self.changed(account.id);
         }
         Ok(taken.len())
@@ -404,8 +419,9 @@ impl Mail {
             .await?;
         if removed.grant.is_some() || !removed.notes.is_empty() {
             tracing::info!(
-                %grant,
-                %client,
+                // As the request gave them: quoted, so no line can be forged.
+                ?grant,
+                ?client,
                 live = removed.grant.is_some(),
                 notes = removed.notes.len(),
                 "grant revoked by its user, with its notes"
@@ -531,14 +547,17 @@ mod tests {
             '\u{115F}',
             '\u{FFA0}',
             '\u{0}',
+            '\u{13441}',
+            '\u{301}',
         ] {
             assert_eq!(author_name(&hidden.to_string()), "Assistant", "{hidden:?}");
         }
         assert_eq!(author_name(" \r\n"), "Assistant");
-        assert_eq!(
-            author_name("Asistente Ñandú 助手 2"),
-            "Asistente Ñandú 助手 2"
-        );
+        for name in ["Asistente Ñandú 助手 2", "ผู้ช่วย", "हिन्दी"] {
+            assert_eq!(author_name(name), name);
+        }
+        assert_eq!(author_name("Jose\u{301}"), "José");
+        assert_eq!(author_name("boss\u{24D0}corp"), "bossacorp");
         assert_eq!(
             author_name(&"x".repeat(MAX_CLIENT_NAME_CHARS + 1))
                 .chars()
