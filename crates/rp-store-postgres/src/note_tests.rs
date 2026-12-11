@@ -7,9 +7,10 @@
 //! messages into the notes folder or folders under it, deletion of the
 //! folder, and grants made, deleted, and deleted with their client's
 //! notes. After every batch it checks rules 1 to 6 against the database.
-//! A failure prints the seed and the trace; `RUSTPOST_NOTES_SEED` runs a
-//! seed again (the steps repeat; how PostgreSQL interleaves them does not)
-//! and `RUSTPOST_NOTES_BATCHES` sets the length.
+//! A failure prints the seed and the trace. `RUSTPOST_NOTES_SEED` starts
+//! from a seed again, which need not give the same steps: the next one
+//! depends on how PostgreSQL interleaved those before. The trace is the
+//! record of what failed. `RUSTPOST_NOTES_BATCHES` sets the length.
 
 use crate::PostgresStore;
 use crate::testing;
@@ -1084,12 +1085,16 @@ async fn check(world: &World) -> Vec<String> {
     }
     for row in &rows {
         if let Some(key) = &row.model.key {
-            let newest = newest[&(row.account, row.model.client.clone(), key.clone())];
-            if row.email != newest {
-                broken.push(format!(
+            match newest.get(&(row.account, row.model.client.clone(), key.clone())) {
+                Some(newest) if row.email == *newest => {}
+                Some(newest) => broken.push(format!(
                     "rule 4: note {} holds key {key} of {}, but {newest} is newer",
                     row.email, row.model.client
-                ));
+                )),
+                None => broken.push(format!(
+                    "rule 4: note {} holds key {key}, which {} never wrote with",
+                    row.email, row.model.client
+                )),
             }
         }
     }
@@ -1170,18 +1175,13 @@ async fn check(world: &World) -> Vec<String> {
     }
 
     // Notes go only for a reason: the user destroyed them, the folder
-    // went, a write replaced them or a removal took them.
+    // went with them only in it, a write replaced them or a removal took
+    // them.
     for (account, email) in world.notes.keys() {
         if in_db.contains(&(*account, *email)) {
             continue;
         }
-        let model = &world.notes[&(*account, *email)];
-        let reason = world.may_be_gone.contains_key(&(*account, *email))
-            || world
-                .folder_gone
-                .iter()
-                .any(|(at, a)| a == account && *at >= model.written);
-        if !reason {
+        if !world.may_be_gone.contains_key(&(*account, *email)) {
             broken.push(format!(
                 "note {email} of account {account} is gone for no reason"
             ));
@@ -1288,7 +1288,8 @@ async fn notes_keep_their_rules_under_random_concurrent_changes() {
                     // Made the path anew after the folder went in the same
                     // batch: a folder of the user's (rule 2 is checked on
                     // the database below).
-                    Outcome::Done
+                    // A second one then finds the path taken.
+                    Outcome::Done | Outcome::Refused(Refusal::NameTaken)
                         if matches!(op, Op::CreateUnder { by_path: true, .. })
                             && destroyed_now.contains(&op.account()) => {}
                     Outcome::Done => failures.push(format!("rules 1-2: {op:?} succeeded")),
@@ -1407,6 +1408,22 @@ async fn notes_keep_their_rules_under_random_concurrent_changes() {
                     }
                 }
                 _ => {}
+            }
+        }
+        // A deleted folder takes the notes that were only in it: not one the
+        // user had filed elsewhere, unless the batch touched it.
+        for account in destroyed_now {
+            let notes: Vec<EmailId> = world
+                .notes
+                .keys()
+                .filter(|(a, _)| *a == account)
+                .map(|(_, email)| *email)
+                .collect();
+            for email in notes {
+                let touched = world.touched.get(&(account, email)) == Some(&batch);
+                if touched || !outside.contains(&(account, email)) {
+                    world.may_be_gone.insert((account, email), batch);
+                }
             }
         }
         // Rule 6: what a removal took was its client's notes; those only in
@@ -1585,11 +1602,7 @@ async fn a_note_waits_for_a_grant_deletion_under_way() {
     let store = direct.store().clone();
     let note = direct.note(None, 1);
     let write = tokio::spawn(async move { store.notes().write_note(note).await.unwrap() });
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    assert!(
-        !write.is_finished(),
-        "the write did not wait for the deletion"
-    );
+    testing::wait_for_waiter(&mut deletion, "the write did not wait for the deletion").await;
     deletion.commit().await.unwrap();
     assert_eq!(write.await.unwrap(), NoteWritten::GrantGone);
 }
@@ -1789,8 +1802,7 @@ async fn a_note_filed_during_a_removal_is_kept() {
         let store = store.clone();
         tokio::spawn(async move { store.notes().remove_client_notes(account, &client).await })
     };
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    assert!(!removal.is_finished(), "the removal did not wait");
+    testing::wait_for_waiter(&mut filing, "the removal did not wait").await;
     filing.commit().await.unwrap();
     assert_eq!(removal.await.unwrap().unwrap(), vec![note]);
     assert!(store.messages(account, folder).await.unwrap().is_empty());
@@ -1819,6 +1831,53 @@ async fn links_to_deleted_messages_are_left_out() {
     let (found, _) = store.notes().list_notes(account, all).await.unwrap();
     assert_eq!(found[0].about, vec![mail[1]]);
     assert_eq!(found[0].sources, vec![mail[1]]);
+}
+
+/// The count and the page are of one moment, so a caller that pages until
+/// the count does not stop before the last note.
+#[tokio::test]
+async fn a_list_and_its_count_are_of_one_moment() {
+    let direct = Direct::new().await;
+    let account = direct.world.accounts[0].account.id;
+    let store = direct.store().clone();
+    let writer = {
+        let store = store.clone();
+        let notes: Vec<NewNote> = (1..60).map(|tag| direct.note(None, tag)).collect();
+        tokio::spawn(async move {
+            for note in notes {
+                store.notes().write_note(note).await.unwrap();
+            }
+        })
+    };
+    while !writer.is_finished() {
+        let all = NoteQuery::default();
+        let (found, total) = store.notes().list_notes(account, all).await.unwrap();
+        assert_eq!(found.len() as u64, total);
+    }
+    writer.await.unwrap();
+}
+
+/// The folder takes the first free name, however many are taken.
+#[tokio::test]
+async fn the_folder_finds_a_free_name() {
+    let direct = Direct::new().await;
+    let account = direct.world.accounts[0].account.id;
+    let store = direct.store();
+    for n in 1..=101 {
+        let new = NewMailbox {
+            parent_id: None,
+            name: if n == 1 {
+                "IA".into()
+            } else {
+                format!("IA {n}")
+            },
+            subscribed: true,
+        };
+        store.create_mailbox(account, new).await.unwrap();
+    }
+    direct.write(None, 1).await;
+    let folder = store.notes().notes_folder(account).await.unwrap().unwrap();
+    assert_eq!(folder.name, "IA 102");
 }
 
 /// Connected apps name an app as its newest note does.

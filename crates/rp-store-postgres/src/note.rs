@@ -3,7 +3,7 @@
 //! transaction that takes the account's lock first and only then a grant's
 //! row, the order every other path that holds both uses.
 
-use crate::ops::{self, Subscriptions, mailbox_from, refused};
+use crate::ops::{self, Subscriptions, mailbox_from};
 use crate::{PostgresStore, map_err};
 use async_trait::async_trait;
 use rp_core::{AccountId, EmailId};
@@ -11,15 +11,10 @@ use rp_store::note::{
     GrantRemoved, NOTES_ROLE, NewNote, NoteClient, NoteQuery, NoteRecord, NoteStore, NoteWritten,
     note_keyword,
 };
-use rp_store::{
-    EmailChange, KeywordSet, Mailbox, NewEmail, NewMailbox, Refusal, Result, StoreError,
-};
+use rp_store::{EmailChange, KeywordSet, Mailbox, NewEmail, NewMailbox, Result, StoreError};
 use sqlx::Row;
 
 type Conn = sqlx::PgConnection;
-
-/// How many names the folder tries: `IA`, `IA 2`, ... `IA 100`.
-const FOLDER_NAMES: u32 = 100;
 
 const NOTE_COLUMNS: &str = "n.email_id, n.kind, n.client_id, n.client_name, n.grant_id, \
      n.note_key, n.created_at, \
@@ -75,29 +70,24 @@ async fn folder_or_make(conn: &mut Conn, account: AccountId, base: &str) -> Resu
     if let Some(folder) = notes_folder(conn, account).await? {
         return Ok(folder);
     }
-    for n in 1..=FOLDER_NAMES {
+    // Ends: an account has only so many folders.
+    let mut n = 1u32;
+    let name = loop {
         let name = match n {
             1 => base.to_owned(),
             n => format!("{base} {n}"),
         };
-        if ops::mailbox_by_name(conn, account, &name).await?.is_some() {
-            continue;
+        if ops::mailbox_by_name(conn, account, &name).await?.is_none() {
+            break name;
         }
-        let new = NewMailbox {
-            parent_id: None,
-            name,
-            subscribed: true,
-        };
-        return ops::insert_mailbox_with_role(
-            conn,
-            account,
-            new,
-            Subscriptions::ByName,
-            Some(NOTES_ROLE),
-        )
-        .await;
-    }
-    Err(refused(Refusal::NameTaken))
+        n += 1;
+    };
+    let new = NewMailbox {
+        parent_id: None,
+        name,
+        subscribed: true,
+    };
+    ops::insert_mailbox_with_role(conn, account, new, Subscriptions::ByName, Some(NOTES_ROLE)).await
 }
 
 pub(crate) async fn write_note(conn: &mut Conn, note: NewNote) -> Result<NoteWritten> {
@@ -371,7 +361,16 @@ impl NoteStore for PostgresStore {
         account: AccountId,
         query: NoteQuery,
     ) -> Result<(Vec<NoteRecord>, u64)> {
-        read!(self, |c| list_notes(c, account, query))
+        // The count and the page from one snapshot: with a note written in
+        // between, a caller would stop before the last one.
+        let mut tx = self.pool.begin().await.map_err(map_err)?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *tx)
+            .await
+            .map_err(map_err)?;
+        let listed = list_notes(&mut tx, account, query).await?;
+        tx.commit().await.map_err(map_err)?;
+        Ok(listed)
     }
 
     async fn notes_folder(&self, account: AccountId) -> Result<Option<Mailbox>> {

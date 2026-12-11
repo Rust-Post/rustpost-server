@@ -3117,6 +3117,18 @@ async fn a_key_replaces_the_clients_own_note_only() {
     assert_eq!(listed["notes"][0]["title"], "[Summary] two");
     assert_eq!(listed["notes"][0]["in_notes_folder"], true);
     assert_eq!(listed["next_position"], Value::Null);
+    // Any position a list continues at is one it takes.
+    let beyond = env
+        .as_client(
+            CLAUDE,
+            "grant-c",
+            NOTES,
+            "list_notes",
+            json!({ "position": 100_001 }),
+        )
+        .await;
+    assert_eq!(beyond["structuredContent"]["notes"], json!([]), "{beyond}");
+    assert_eq!(beyond["structuredContent"]["next_position"], Value::Null);
 }
 
 #[tokio::test]

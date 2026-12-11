@@ -145,7 +145,7 @@ fn list_notes_input() -> Value {
         json!({
             "kind": { "type": "string", "enum": kinds() },
             "limit": { "type": "integer", "minimum": 1, "maximum": MAX_PAGE },
-            "position": { "type": "integer", "minimum": 0, "maximum": 100_000 },
+            "position": { "type": "integer", "minimum": 0 },
         }),
         &[],
     )
