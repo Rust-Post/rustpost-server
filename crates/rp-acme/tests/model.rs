@@ -1,0 +1,3707 @@
+//! Model test of the ACME controller (docs/acme.md 10, and the section
+//! "Code that can go wrong by timing" of the repository rules).
+//!
+//! A fake world, driven by a seeded random number generator, runs two
+//! controllers (two nodes) against an in-memory store, a lease table that
+//! shares the fake clock, a fake authority that acts at its own pace, a
+//! fake resolver and one responder per node. Each driver step does one
+//! thing (the authority acts on a request, an answer is delivered, lost
+//! or held back, the clock moves, the administrator changes something, a
+//! node restarts) and then polls both nodes until they block. After every
+//! step the rules of docs/acme.md section 2 are checked; a violation is
+//! recorded where it is seen and the main loop fails with the seed and the
+//! trace. Nothing settles the system before the checks.
+//!
+//! How faithful it is:
+//!
+//! - A request carries the state of the moment it was sent: the epoch
+//!   label of an order is the store's epoch when `newOrder` was sent.
+//! - The authority acts when the driver says so: an order created, a
+//!   challenge accepted, a certificate issued. The answer comes later, out
+//!   of order, or is lost (before or after the authority acted); a request
+//!   whose caller gave up may still act.
+//! - The authority validates a challenge against what one of the nodes
+//!   serves at that moment: its responder first, then the store.
+//! - Store calls are transactions that complete at once; a guarded write
+//!   may fail after it committed. A write of the controller state never
+//!   fails before it commits (otherwise a crash right after could lose a
+//!   backoff the model has no way to know about).
+//! - The window between a store answer and the next request is not
+//!   modelled: in the model they happen at the same instant.
+//!
+//! `ACME_MODEL_SEEDS` (default 300) sets how many seeds run,
+//! `ACME_MODEL_SEED` runs one seed, `ACME_MODEL_STEPS` (default 1500) the
+//! steps per seed, and `ACME_MODEL_TRACE` prints the whole trace of a
+//! failure instead of its end.
+
+use async_trait::async_trait;
+use rcgen::{
+    CertificateParams, DnType, KeyPair, PKCS_ECDSA_P256_SHA256, PKCS_RSA_SHA256, PublicKeyData,
+    SignatureAlgorithm,
+};
+use rp_acme::controller::{ORDER_DEADLINE, POLL_MIN, REQUEST_TIMEOUT};
+use rp_acme::limits::{self, CERTS_PER_NAMES_PER_WEEK, ORDERS_PER_DAY, ORDERS_PER_HOUR};
+use rp_acme::plan::VALIDATION_FAILED;
+use rp_acme::{
+    AccountRequest, AcmeError, AcmeState, Authorities, Authority, AuthzSnapshot, AuthzStatus,
+    ChallengeSnapshot, ChallengeStatus, Clock, Controller, DirectoryInfo, Installed, Leases,
+    OpenedAccount, OrderSnapshot, OrderStatus, Parts, Problem, RenewalWindow, ResolveError,
+    Resolver, Responder, Step, Why, x509,
+};
+use rp_store::StoreError;
+use rp_store::tls::{
+    CertSource, ChallengeKind, KeyState, KeyType, LeaseGuard, NewCertificate, StoredCertificate,
+    StoredChallenge, TlsKey, TlsSettings, TlsSettingsUpdate, TlsStore,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
+use std::net::IpAddr;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::task::{Context, Poll, Waker};
+use x509_cert::der::Decode;
+
+const HOST: &str = "mail.example.org";
+const HOST_IP: &str = "192.0.2.1";
+const OTHER_IP: &str = "198.51.100.9";
+const OPTIONAL: [&str; 4] = [
+    "autoconfig.example.org",
+    "autodiscover.example.org",
+    "mta-sts.example.org",
+    "openpgpkey.example.org",
+];
+const DIRS: [&str; 2] = ["https://a.test/dir", "https://b.test/dir"];
+const T0: i64 = 1_796_083_200; // 2026-12-01
+const DAY: i64 = 86_400;
+const NODES: usize = 2;
+
+fn acme_error(kind: &str) -> String {
+    format!("urn:ietf:params:acme:error:{kind}")
+}
+
+fn problem(kind: &str, detail: &str) -> Problem {
+    Problem {
+        kind: acme_error(kind),
+        detail: Some(detail.to_string()),
+        subproblems: Vec::new(),
+    }
+}
+
+fn is_problem(p: &Problem, kind: &str) -> bool {
+    p.kind == acme_error(kind)
+}
+
+// ---------------------------------------------------------------------------
+// Random numbers.
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        // splitmix64
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+    fn below(&mut self, n: usize) -> usize {
+        if n == 0 {
+            0
+        } else {
+            (self.next() % n as u64) as usize
+        }
+    }
+    fn chance(&mut self, p: f64) -> bool {
+        ((self.next() >> 11) as f64 / (1u64 << 53) as f64) < p
+    }
+    fn range(&mut self, lo: i64, hi: i64) -> i64 {
+        lo + (self.next() % ((hi - lo + 1) as u64)) as i64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Keys and the fake CA, made once per process.
+
+fn pool_keys() -> &'static Vec<Vec<u8>> {
+    static KEYS: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
+    KEYS.get_or_init(|| {
+        (0..8)
+            .map(|_| x509::generate_key(KeyType::EcdsaP256).unwrap())
+            .collect()
+    })
+}
+
+fn rsa_key() -> &'static Vec<u8> {
+    static KEY: OnceLock<Vec<u8>> = OnceLock::new();
+    KEY.get_or_init(|| x509::generate_key(KeyType::Rsa2048).unwrap())
+}
+
+struct Ca {
+    issuer: rcgen::Issuer<'static, KeyPair>,
+    pem: String,
+}
+
+fn ca() -> &'static Ca {
+    static CA: OnceLock<Ca> = OnceLock::new();
+    CA.get_or_init(|| {
+        let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params
+            .distinguished_name
+            .push(DnType::CommonName, "Fake CA");
+        let pem = params.self_signed(&key).unwrap().pem();
+        Ca {
+            issuer: rcgen::Issuer::new(params, key),
+            pem,
+        }
+    })
+}
+
+/// A public key from a CSR or a stored key, for the fake CA to sign.
+#[derive(Clone)]
+struct Spki {
+    bits: Vec<u8>,
+    alg: &'static SignatureAlgorithm,
+}
+
+impl PublicKeyData for Spki {
+    fn der_bytes(&self) -> &[u8] {
+        &self.bits
+    }
+    fn algorithm(&self) -> &'static SignatureAlgorithm {
+        self.alg
+    }
+}
+
+fn spki_of_pkcs8(pkcs8: &[u8]) -> Option<Spki> {
+    let der = rustls_pki_types::PrivatePkcs8KeyDer::from(pkcs8);
+    for alg in [&PKCS_ECDSA_P256_SHA256, &PKCS_RSA_SHA256] {
+        if let Ok(pair) = KeyPair::from_pkcs8_der_and_sign_algo(&der, alg) {
+            return Some(Spki {
+                bits: pair.public_key_raw().to_vec(),
+                alg,
+            });
+        }
+    }
+    None
+}
+
+fn spki_of_csr(csr: &[u8]) -> Option<Spki> {
+    let request = x509_cert::request::CertReq::from_der(csr).ok()?;
+    let spki = &request.info.public_key;
+    let alg: &'static SignatureAlgorithm = if spki.algorithm.oid.to_string() == "1.2.840.10045.2.1"
+    {
+        &PKCS_ECDSA_P256_SHA256
+    } else {
+        &PKCS_RSA_SHA256
+    };
+    Some(Spki {
+        bits: spki.subject_public_key.raw_bytes().to_vec(),
+        alg,
+    })
+}
+
+fn time(unix: i64) -> time::OffsetDateTime {
+    time::OffsetDateTime::from_unix_timestamp(unix).unwrap()
+}
+
+// ---------------------------------------------------------------------------
+// The fake authority's records.
+
+#[derive(Clone, Debug)]
+struct AChallenge {
+    kind: ChallengeKind,
+    url: String,
+    token: String,
+    status: ChallengeStatus,
+    error: Option<Problem>,
+}
+
+#[derive(Clone, Debug)]
+struct AAuthz {
+    url: String,
+    name: String,
+    status: AuthzStatus,
+    challenges: Vec<AChallenge>,
+    order: String,
+}
+
+#[derive(Clone, Debug)]
+struct AOrder {
+    url: String,
+    names: Vec<String>,
+    authzs: Vec<String>,
+    status: OrderStatus,
+    expires: i64,
+    error: Option<Problem>,
+    csr_key: Option<Spki>,
+    pem: Option<String>,
+    /// The store's epoch when `newOrder` was sent.
+    label: i64,
+    account: String,
+}
+
+#[derive(Clone, Debug)]
+struct ACert {
+    dir: String,
+    order: String,
+    good: bool,
+    key_bits: Vec<u8>,
+    names: Vec<String>,
+    not_before: i64,
+    not_after: i64,
+    window: (i64, i64),
+}
+
+struct Auth {
+    info: DirectoryInfo,
+    accounts: BTreeSet<String>,
+    orders: BTreeMap<String, AOrder>,
+    authzs: BTreeMap<String, AAuthz>,
+    /// Challenge URL to authorization URL.
+    challenge_urls: BTreeMap<String, String>,
+    /// Server certificate DER to its record.
+    certs: BTreeMap<Vec<u8>, ACert>,
+}
+
+impl std::fmt::Debug for Spki {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Spki({} bytes)", self.bits.len())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Requests in flight.
+
+#[derive(Clone, Debug)]
+enum Call {
+    Open {
+        dir: String,
+        credentials: Option<String>,
+    },
+    NewOrder {
+        dir: String,
+        account: String,
+        names: Vec<String>,
+        replaces: Option<Vec<u8>>,
+    },
+    Order {
+        dir: String,
+        url: String,
+    },
+    Authz {
+        dir: String,
+        url: String,
+    },
+    Ready {
+        dir: String,
+        url: String,
+    },
+    Finalize {
+        dir: String,
+        url: String,
+        csr: Vec<u8>,
+    },
+    Certificate {
+        dir: String,
+        url: String,
+    },
+    RenewalInfo {
+        dir: String,
+        der: Vec<u8>,
+    },
+    Resolve {
+        name: String,
+    },
+}
+
+impl Call {
+    fn short(&self) -> String {
+        match self {
+            Call::Open { dir, .. } => format!("open {dir}"),
+            Call::NewOrder { names, .. } => format!("newOrder {names:?}"),
+            Call::Order { url, .. } => format!("order {url}"),
+            Call::Authz { url, .. } => format!("authz {url}"),
+            Call::Ready { url, .. } => format!("ready {url}"),
+            Call::Finalize { url, .. } => format!("finalize {url}"),
+            Call::Certificate { url, .. } => format!("certificate {url}"),
+            Call::RenewalInfo { .. } => "renewalInfo".into(),
+            Call::Resolve { name } => format!("resolve {name}"),
+        }
+    }
+    fn is_order_request(&self) -> bool {
+        matches!(
+            self,
+            Call::NewOrder { .. }
+                | Call::Order { .. }
+                | Call::Authz { .. }
+                | Call::Ready { .. }
+                | Call::Finalize { .. }
+                | Call::Certificate { .. }
+        )
+    }
+}
+
+#[derive(Clone, Debug)]
+enum Reply {
+    Opened { new_credentials: Option<String> },
+    Order(OrderSnapshot),
+    Authz(AuthzSnapshot),
+    Unit,
+    Pem(String),
+    Window(RenewalWindow),
+    Addresses(Vec<IpAddr>),
+    Acme(AcmeError),
+    Dns(ResolveError),
+}
+
+#[derive(Clone, Debug)]
+enum Stage {
+    Sent,
+    Acted(Reply),
+    Ready(Reply),
+    Done,
+}
+
+struct Op {
+    node: usize,
+    inc: u64,
+    call: Call,
+    sent: i64,
+    /// The epoch label of the order the request is about.
+    label: Option<i64>,
+    stage: Stage,
+    dropped: bool,
+}
+
+// ---------------------------------------------------------------------------
+// The world.
+
+#[derive(Clone, Copy, Debug)]
+enum Action {
+    Act,
+    Deliver,
+    Background,
+    Tick,
+    NextTimer,
+    Jump,
+    Settings,
+    RenewNow,
+    Key,
+    Upload,
+    Dns,
+    Validation,
+    Restart,
+    Expire,
+    Revoke,
+    Outage,
+    Pause,
+    Nothing,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Dns {
+    Here,
+    Elsewhere,
+    Missing,
+    Flaky,
+}
+
+#[derive(Default)]
+struct NodeView {
+    name: String,
+    inc: u64,
+    wakes: u64,
+    /// The responder: (kind, name, token) to key authorization.
+    memory: BTreeMap<(String, String, String), String>,
+    /// Tokens whose authorization this incarnation saw final.
+    known_final: BTreeSet<String>,
+    /// The newest epoch this incarnation saw.
+    observed_epoch: i64,
+    notified: Vec<i64>,
+    last_install: Option<i64>,
+    /// An install whose answer reached the node and is not announced yet.
+    unannounced: Option<i64>,
+    /// The names of the last state this node wrote: the hostname and the
+    /// ticked names not left out.
+    wanted: Option<BTreeSet<String>>,
+    /// The process is paused (not polled) until then.
+    paused_until: i64,
+    /// First order request of the current step (rule 9).
+    step_order_start: Option<i64>,
+    polls: BTreeMap<String, i64>,
+    sleeps: BTreeMap<u64, i64>,
+    steps_this_poll: u32,
+    store_calls_this_poll: u32,
+    /// Clock reads in this poll: a loop that never waits reads it forever.
+    clock_reads_this_poll: u32,
+}
+
+struct Row {
+    challenge: StoredChallenge,
+    publisher: (usize, u64),
+}
+
+#[derive(Default, Clone, Debug)]
+struct Stats {
+    installs: u64,
+    renewals: u64,
+    orders: u64,
+    failures: u64,
+    rate_limited: u64,
+    ari_windows: u64,
+    restarts: u64,
+    stale: u64,
+    validations: u64,
+    bad_issued: u64,
+}
+
+impl Stats {
+    fn add(&mut self, o: &Stats) {
+        self.installs += o.installs;
+        self.renewals += o.renewals;
+        self.orders += o.orders;
+        self.failures += o.failures;
+        self.rate_limited += o.rate_limited;
+        self.ari_windows += o.ari_windows;
+        self.restarts += o.restarts;
+        self.stale += o.stale;
+        self.validations += o.validations;
+        self.bad_issued += o.bad_issued;
+    }
+}
+
+struct World {
+    seed: u64,
+    rng: Rng,
+    /// How often the disruptive things happen, for this seed.
+    chaos: f64,
+    /// No random problems, losses or bad certificates (the direct tests).
+    calm: bool,
+    /// The authority answers nothing before this.
+    outage_until: i64,
+    /// Fail the next write of the controller state: `true` after it
+    /// committed, `false` before.
+    fail_next_save: Option<bool>,
+    now: i64,
+    trace: Vec<String>,
+    violations: Vec<String>,
+    stats: Stats,
+
+    // The store.
+    settings: Option<TlsSettings>,
+    keys: Vec<TlsKey>,
+    next_key: i64,
+    certs: Vec<StoredCertificate>,
+    next_generation: i64,
+    state_json: Option<String>,
+    rows: BTreeMap<(String, &'static str, String), Row>,
+    accounts: BTreeMap<String, String>,
+    remove_failed: BTreeSet<String>,
+    lease: Option<(String, i64)>,
+
+    nodes: Vec<NodeView>,
+    auth: BTreeMap<String, Auth>,
+    tokens: BTreeMap<String, (String, String)>,
+    ops: BTreeMap<u64, Op>,
+    next_id: u64,
+    dns: BTreeMap<String, Dns>,
+    fails_validation: BTreeSet<String>,
+    lifetimes: Vec<i64>,
+
+    // What the model tracks for the rules.
+    order_sends: Vec<i64>,
+    finalized: BTreeMap<String, (i64, Vec<String>)>,
+    failed_orders: BTreeSet<String>,
+    failures_in_row: u32,
+    backoff_until: i64,
+    rate_limited_until: i64,
+    ari_earliest: BTreeMap<Vec<u8>, i64>,
+    key_bits: BTreeMap<i64, Vec<u8>>,
+}
+
+type W = Arc<Mutex<World>>;
+
+fn lock(world: &W) -> MutexGuard<'_, World> {
+    world.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl World {
+    fn new(seed: u64) -> Self {
+        let mut rng = Rng(seed.wrapping_mul(0x2545_F491_4F6C_DD1D) ^ 0x5DEE_CE66);
+        let mut auth = BTreeMap::new();
+        for dir in DIRS {
+            let ari = rng.chance(0.6);
+            auth.insert(
+                dir.to_string(),
+                Auth {
+                    info: DirectoryInfo {
+                        ari,
+                        terms_of_service: None,
+                        eab_required: false,
+                    },
+                    accounts: BTreeSet::new(),
+                    orders: BTreeMap::new(),
+                    authzs: BTreeMap::new(),
+                    challenge_urls: BTreeMap::new(),
+                    certs: BTreeMap::new(),
+                },
+            );
+        }
+        let mut dns = BTreeMap::new();
+        dns.insert(HOST.to_string(), Dns::Here);
+        for name in OPTIONAL {
+            let state = match rng.below(10) {
+                0 => Dns::Elsewhere,
+                1 => Dns::Missing,
+                2 => Dns::Flaky,
+                _ => Dns::Here,
+            };
+            dns.insert(name.to_string(), state);
+        }
+        let lifetimes = match rng.below(4) {
+            0 => vec![6],
+            1 => vec![45],
+            2 => vec![90],
+            _ => vec![6, 45, 90],
+        };
+        let nodes = (0..NODES)
+            .map(|i| NodeView {
+                name: format!("node{i}"),
+                ..NodeView::default()
+            })
+            .collect();
+        let chaos = [0.05, 0.2, 0.5, 1.0][rng.below(4)];
+        Self {
+            seed,
+            rng,
+            chaos,
+            calm: false,
+            outage_until: i64::MIN,
+            fail_next_save: None,
+            now: T0,
+            trace: Vec::new(),
+            violations: Vec::new(),
+            stats: Stats::default(),
+            settings: None,
+            keys: Vec::new(),
+            next_key: 1,
+            certs: Vec::new(),
+            next_generation: 1,
+            state_json: None,
+            rows: BTreeMap::new(),
+            accounts: BTreeMap::new(),
+            remove_failed: BTreeSet::new(),
+            lease: None,
+            nodes,
+            auth,
+            tokens: BTreeMap::new(),
+            ops: BTreeMap::new(),
+            next_id: 1,
+            dns,
+            fails_validation: BTreeSet::new(),
+            lifetimes,
+            order_sends: Vec::new(),
+            finalized: BTreeMap::new(),
+            failed_orders: BTreeSet::new(),
+            failures_in_row: 0,
+            backoff_until: i64::MIN,
+            rate_limited_until: i64::MIN,
+            ari_earliest: BTreeMap::new(),
+            key_bits: BTreeMap::new(),
+        }
+    }
+
+    fn log(&mut self, line: impl Into<String>) {
+        let line = format!("[{:>9}] {}", self.now - T0, line.into());
+        self.trace.push(line);
+    }
+
+    fn violate(&mut self, rule: &str, what: impl Into<String>) {
+        let line = format!("rule {rule}: {}", what.into());
+        self.log(format!("VIOLATION {line}"));
+        self.violations.push(line);
+    }
+
+    fn epoch(&self) -> i64 {
+        self.settings.as_ref().map_or(0, |s| s.epoch)
+    }
+
+    fn current_cert(&self) -> Option<&StoredCertificate> {
+        self.certs.iter().max_by_key(|c| c.generation)
+    }
+
+    fn current_key(&self) -> Option<&TlsKey> {
+        self.keys.iter().find(|k| k.state == KeyState::Current)
+    }
+
+    fn bits_of_key(&mut self, id: i64) -> Option<Vec<u8>> {
+        if let Some(bits) = self.key_bits.get(&id) {
+            return Some(bits.clone());
+        }
+        let key = self.keys.iter().find(|k| k.id == id)?;
+        let bits = spki_of_pkcs8(&key.pkcs8)?.bits;
+        self.key_bits.insert(id, bits.clone());
+        Some(bits)
+    }
+
+    fn alive(&self, node: usize, inc: u64) -> bool {
+        self.nodes[node].inc == inc
+    }
+
+    fn lease_held_by(&self, node: usize, at: i64) -> bool {
+        self.lease
+            .as_ref()
+            .is_some_and(|(owner, until)| *owner == self.nodes[node].name && *until > at)
+    }
+
+    fn guard_holds(&self, guard: &LeaseGuard) -> bool {
+        guard.epoch == self.epoch()
+            && self
+                .lease
+                .as_ref()
+                .is_some_and(|(owner, until)| *owner == guard.owner && *until > guard.now)
+    }
+
+    /// The epoch changed: the failure backoff starts over (as the
+    /// controller's does); the `rateLimited` wait stays.
+    fn epoch_bumped(&mut self) {
+        self.failures_in_row = 0;
+        self.backoff_until = i64::MIN;
+    }
+
+    fn wake_some(&mut self) {
+        // The administrator's request reaches one node; the other finds the
+        // change by itself.
+        let woken = self.rng.below(NODES);
+        self.nodes[woken].wakes += 1;
+        if self.rng.chance(0.5) {
+            for node in &mut self.nodes {
+                node.wakes += 1;
+            }
+        }
+    }
+
+    fn order_of_token(&self, token: &str) -> Option<&AOrder> {
+        let (dir, authz) = self.tokens.get(token)?;
+        let auth = self.auth.get(dir)?;
+        auth.orders.get(&auth.authzs.get(authz)?.order)
+    }
+
+    fn find_order(&self, url: &str) -> Option<&AOrder> {
+        self.auth.values().find_map(|a| a.orders.get(url))
+    }
+
+    fn find_cert(&self, der: &[u8]) -> Option<&ACert> {
+        self.auth.values().find_map(|a| a.certs.get(der))
+    }
+
+    fn expected_key_auth(&self, token: &str) -> Option<String> {
+        let order = self.order_of_token(token)?;
+        Some(format!("{token}.thumb-{}", order.account))
+    }
+
+    // -- Rule checks at points where a node blocks -------------------------
+
+    /// Rule 6: what a node serves and stored, at a point where it blocks.
+    fn check_withdrawn(&mut self, node: usize, inc: u64, at: &str) {
+        if !self.alive(node, inc) {
+            return;
+        }
+        if let Some(generation) = self.nodes[node].unannounced {
+            self.violate(
+                "2",
+                format!("node{node} did not announce generation {generation} ({at})"),
+            );
+            self.nodes[node].unannounced = None;
+        }
+        let view = &self.nodes[node];
+        let mut problems = Vec::new();
+        for (kind, name, token) in view.memory.keys() {
+            let label = self.order_of_token(token).map(|o| o.label);
+            if view.known_final.contains(token) {
+                problems.push(format!("{name}/{kind} {token} still served from memory after its authorization was seen final ({at})"));
+            }
+            if label.is_some_and(|l| l < view.observed_epoch) {
+                problems.push(format!("{name}/{kind} {token} still served from memory after the epoch was seen stale ({at})"));
+            }
+        }
+        for row in self.rows.values() {
+            if row.publisher != (node, inc) || self.remove_failed.contains(&row.challenge.token) {
+                continue;
+            }
+            let token = &row.challenge.token;
+            if view.known_final.contains(token) {
+                problems.push(format!(
+                    "{} {token} still in the store after its authorization was seen final ({at})",
+                    row.challenge.name
+                ));
+            }
+            if row.challenge.epoch < view.observed_epoch {
+                problems.push(format!(
+                    "{} {token} still in the store after the epoch was seen stale ({at})",
+                    row.challenge.name
+                ));
+            }
+        }
+        for p in problems {
+            self.violate("6", format!("node{node}: {p}"));
+        }
+    }
+
+    // -- Requests ----------------------------------------------------------
+
+    fn label_of(&self, call: &Call) -> Option<i64> {
+        match call {
+            Call::Order { url, .. }
+            | Call::Finalize { url, .. }
+            | Call::Certificate { url, .. } => self.find_order(url).map(|o| o.label),
+            Call::Authz { dir, url } => {
+                let auth = self.auth.get(dir)?;
+                auth.orders
+                    .get(&auth.authzs.get(url)?.order)
+                    .map(|o| o.label)
+            }
+            Call::Ready { dir, url } => {
+                let auth = self.auth.get(dir)?;
+                let authz = auth.challenge_urls.get(url)?;
+                auth.orders
+                    .get(&auth.authzs.get(authz)?.order)
+                    .map(|o| o.label)
+            }
+            Call::NewOrder { .. } => Some(self.epoch()),
+            _ => None,
+        }
+    }
+
+    fn register(&mut self, node: usize, inc: u64, call: Call) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        let label = self.label_of(&call);
+        self.log(format!("node{node} sends #{id} {}", call.short()));
+        self.check_send(node, inc, &call, label);
+        self.ops.insert(
+            id,
+            Op {
+                node,
+                inc,
+                call,
+                sent: self.now,
+                label,
+                stage: Stage::Sent,
+                dropped: false,
+            },
+        );
+        id
+    }
+
+    /// The rules a request must keep when it is sent.
+    fn check_send(&mut self, node: usize, inc: u64, call: &Call, label: Option<i64>) {
+        let now = self.now;
+        if !self.alive(node, inc) {
+            self.violate(
+                "3",
+                format!("node{node}: a dead incarnation sent {}", call.short()),
+            );
+        }
+        if matches!(call, Call::Resolve { .. }) {
+            return;
+        }
+        self.check_withdrawn(node, inc, "request");
+        if call.is_order_request() {
+            // Rule 3: under the lease.
+            if !self.lease_held_by(node, now) {
+                self.violate(
+                    "3",
+                    format!("node{node} sent {} without the lease", call.short()),
+                );
+            }
+            // Rule 4: the order's epoch is the store's.
+            if let Some(label) = label
+                && label != self.epoch()
+            {
+                self.violate(
+                    "4",
+                    format!(
+                        "node{node} sent {} for an order of epoch {label} at epoch {}",
+                        call.short(),
+                        self.epoch()
+                    ),
+                );
+            }
+            // Rule 9: the attempt's deadline.
+            let view = &mut self.nodes[node];
+            let start = *view.step_order_start.get_or_insert(now);
+            if now > start + ORDER_DEADLINE {
+                self.violate(
+                    "9",
+                    format!(
+                        "node{node} sent {} {}s after its attempt started",
+                        call.short(),
+                        now - start
+                    ),
+                );
+            }
+        }
+        match call {
+            Call::NewOrder {
+                dir,
+                names,
+                replaces,
+                ..
+            } => {
+                // docs/acme.md 5.2: `replaces` names the served certificate,
+                // and only where the directory has ARI.
+                if let Some(der) = replaces {
+                    let served = self
+                        .current_cert()
+                        .and_then(|c| x509::parse_chain(&c.chain_pem).ok())
+                        .and_then(|i| i.chain.into_iter().next());
+                    if served.as_ref() != Some(der) || !self.auth[dir].info.ari {
+                        self.violate(
+                            "8",
+                            format!("node{node} sent replaces for a certificate not served"),
+                        );
+                    }
+                }
+                self.check_new_order(node, names);
+            }
+            Call::Order { url, .. } | Call::Authz { url, .. } => {
+                // Rule 7: polls are spaced.
+                if let Some(last) = self.nodes[node].polls.get(url).copied()
+                    && now - last < POLL_MIN
+                {
+                    self.violate(
+                        "7",
+                        format!(
+                            "node{node} polled {url} {}s after the last poll",
+                            now - last
+                        ),
+                    );
+                }
+                self.nodes[node].polls.insert(url.clone(), now);
+            }
+            Call::Ready { dir, url } => self.check_ready(node, dir, url),
+            Call::Finalize { url, csr, .. } => self.check_finalize(node, url, csr),
+            _ => {}
+        }
+    }
+
+    fn check_new_order(&mut self, node: usize, names: &[String]) {
+        let now = self.now;
+        self.stats.orders += 1;
+        let settings = self.settings.clone().expect("settings");
+        // Rule 4 and docs/acme.md 4: the names of this epoch, hostname in.
+        if !names.iter().any(|n| n == HOST) {
+            self.violate(
+                "4",
+                format!("node{node} ordered {names:?} without the hostname"),
+            );
+        }
+        for name in names {
+            if name != HOST && !settings.names.contains(name) {
+                self.violate(
+                    "4",
+                    format!("node{node} ordered {name}, not in the settings"),
+                );
+            }
+        }
+        // Rule 7: counters, backoff, rateLimited.
+        self.order_sends.push(now);
+        let hour = self
+            .order_sends
+            .iter()
+            .filter(|t| **t > now - 3_600)
+            .count();
+        let day = self.order_sends.iter().filter(|t| **t > now - DAY).count();
+        if hour > ORDERS_PER_HOUR || day > ORDERS_PER_DAY {
+            self.violate("7", format!("{hour} orders in an hour, {day} in a day"));
+        }
+        if now < self.backoff_until {
+            self.violate(
+                "7",
+                format!(
+                    "order {}s before the backoff after {} failures ends",
+                    self.backoff_until - now,
+                    self.failures_in_row
+                ),
+            );
+        }
+        if now < self.rate_limited_until {
+            self.violate(
+                "7",
+                format!(
+                    "order {}s before the rateLimited wait ends",
+                    self.rate_limited_until - now
+                ),
+            );
+        }
+        // Rule 11 (and 7): a renewal with nothing new starts no earlier
+        // than the authority's window or the floor.
+        // "Renew now" pending in the store.
+        let pending_request = self
+            .settings
+            .as_ref()
+            .and_then(|s| s.renew_requested_at)
+            .is_some_and(|at| {
+                self.current_cert()
+                    .is_none_or(|c| c.source != CertSource::Acme || c.installed_at < at)
+            });
+        let exempt_request = pending_request;
+        let current_key = self.current_key().map(|k| k.id);
+        if let Some(cert) = self.current_cert().cloned()
+            && cert.source == CertSource::Acme
+            && !exempt_request
+            && limits::name_set(&cert.names) == limits::name_set(names)
+            && Some(cert.key_id) == current_key
+        {
+            let der = x509::parse_chain(&cert.chain_pem)
+                .ok()
+                .and_then(|i| i.chain.into_iter().next())
+                .unwrap_or_default();
+            let same_dir = self
+                .find_cert(&der)
+                .is_some_and(|c| Some(&c.dir) == settings.directory_url.as_ref());
+            if same_dir {
+                let lifetime = cert.not_after - cert.not_before;
+                let floor = cert.not_after - lifetime / 3 - lifetime / 100;
+                let earliest = self.ari_earliest.get(&der).map_or(floor, |s| floor.min(*s));
+                if now < earliest {
+                    self.violate(
+                        "11",
+                        format!("renewal ordered {}s before it was due", earliest - now),
+                    );
+                }
+            }
+        }
+    }
+
+    fn check_ready(&mut self, node: usize, dir: &str, url: &str) {
+        let Some(auth) = self.auth.get(dir) else {
+            return;
+        };
+        let Some(authz) = auth
+            .challenge_urls
+            .get(url)
+            .and_then(|a| auth.authzs.get(a))
+        else {
+            return;
+        };
+        let Some(challenge) = authz.challenges.iter().find(|c| c.url == url) else {
+            return;
+        };
+        let (name, token, kind) = (authz.name.clone(), challenge.token.clone(), challenge.kind);
+        let expected = self.expected_key_auth(&token);
+        // Rule 6 (store first, then memory, then ready): both serve it.
+        let key = (name.clone(), kind.as_str(), token.clone());
+        let stored = self.rows.get(&key).is_some_and(|row| {
+            Some(&row.challenge.key_authorization) == expected.as_ref()
+                && row.challenge.epoch == self.epoch()
+                && row.challenge.expires_at > self.now
+        });
+        let in_memory = self.nodes[node]
+            .memory
+            .get(&(kind.as_str().to_string(), name.clone(), token.clone()))
+            .is_some_and(|k| Some(k) == expected.as_ref());
+        if !stored || !in_memory {
+            self.violate(
+                "6",
+                format!(
+                    "node{node} said {name} {token} is ready (store: {stored}, memory: {in_memory})"
+                ),
+            );
+        }
+    }
+
+    fn check_finalize(&mut self, node: usize, url: &str, csr: &[u8]) {
+        let now = self.now;
+        // Rule 10: the CSR's key is the Current key.
+        let csr_key = spki_of_csr(csr).map(|s| s.bits);
+        let current = self.current_key().map(|k| k.id);
+        let current_bits = current.and_then(|id| self.bits_of_key(id));
+        if csr_key.is_none() || csr_key != current_bits {
+            self.violate(
+                "10",
+                format!("node{node} finalized {url} with a key that is not the Current key"),
+            );
+        }
+        // Rule 7: certificates per set of names.
+        if !self.finalized.contains_key(url) {
+            let names = self
+                .find_order(url)
+                .map(|o| limits::name_set(&o.names))
+                .unwrap_or_default();
+            self.finalized.insert(url.to_string(), (now, names.clone()));
+            let week = self
+                .finalized
+                .values()
+                .filter(|(t, n)| *t > now - 7 * DAY && *n == names)
+                .count();
+            if week > CERTS_PER_NAMES_PER_WEEK {
+                self.violate("7", format!("{week} certificates for {names:?} in a week"));
+            }
+        }
+    }
+
+    // -- The authority acts ------------------------------------------------
+
+    fn new_token(&mut self) -> String {
+        let id = self.next_id;
+        self.next_id += 1;
+        format!("tok{id}")
+    }
+
+    fn act(&mut self, id: u64) {
+        let Some(op) = self.ops.get(&id) else { return };
+        let call = op.call.clone();
+        let node = op.node;
+        let reply = self.answer(&call, node);
+        self.log(format!(
+            "authority acts on #{id} {}: {}",
+            call.short(),
+            reply_short(&reply)
+        ));
+        if let Some(op) = self.ops.get_mut(&id) {
+            op.stage = Stage::Acted(reply);
+        }
+    }
+
+    fn transient_problem(&mut self, new_order: bool) -> Option<Reply> {
+        if self.calm {
+            return None;
+        }
+        if new_order && self.rng.chance(0.04) {
+            let retry_after = self
+                .rng
+                .chance(0.5)
+                .then(|| self.now + self.rng.range(600, 7_200));
+            return Some(Reply::Acme(AcmeError::Problem {
+                problem: problem("rateLimited", "too many new orders"),
+                retry_after,
+            }));
+        }
+        if self.rng.chance(0.03) {
+            return Some(Reply::Acme(AcmeError::Problem {
+                problem: problem("badNonce", "bad nonce"),
+                retry_after: None,
+            }));
+        }
+        if self.rng.chance(0.02) {
+            return Some(Reply::Acme(AcmeError::Problem {
+                problem: problem("serverInternal", "oops"),
+                retry_after: None,
+            }));
+        }
+        None
+    }
+
+    fn answer(&mut self, call: &Call, _node: usize) -> Reply {
+        if let Call::Resolve { name } = call {
+            let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+            return match self.dns.get(name).copied().unwrap_or(Dns::Missing) {
+                Dns::Here => Reply::Addresses(vec![ip(HOST_IP)]),
+                Dns::Elsewhere => Reply::Addresses(vec![ip(OTHER_IP)]),
+                Dns::Missing => Reply::Dns(ResolveError::NotFound),
+                Dns::Flaky if self.rng.chance(0.5) => Reply::Addresses(vec![ip(HOST_IP)]),
+                Dns::Flaky => Reply::Dns(ResolveError::Failed("SERVFAIL".into())),
+            };
+        }
+        if let Some(reply) = self.transient_problem(matches!(call, Call::NewOrder { .. })) {
+            return reply;
+        }
+        let now = self.now;
+        match call.clone() {
+            Call::Resolve { .. } => unreachable!(),
+            Call::Open { dir, credentials } => {
+                let auth = self.auth.get_mut(&dir).expect("dir");
+                match credentials {
+                    None => {
+                        let account = format!("acct{}", self.next_id);
+                        self.next_id += 1;
+                        auth.accounts.insert(account.clone());
+                        Reply::Opened {
+                            new_credentials: Some(account),
+                        }
+                    }
+                    Some(c) if auth.accounts.contains(&c) => Reply::Opened {
+                        new_credentials: None,
+                    },
+                    Some(_) => Reply::Acme(AcmeError::Problem {
+                        problem: problem("accountDoesNotExist", "no such account"),
+                        retry_after: None,
+                    }),
+                }
+            }
+            Call::NewOrder {
+                dir,
+                account,
+                names,
+                ..
+            } => {
+                let label = self.epoch();
+                let n = self.next_id;
+                self.next_id += 1;
+                let url = format!("{dir}/order/{n}");
+                let mut authzs = Vec::new();
+                for name in &names {
+                    let a = self.next_id;
+                    self.next_id += 1;
+                    let authz_url = format!("{dir}/authz/{a}");
+                    let reused = self.rng.chance(0.15);
+                    let mut challenges = Vec::new();
+                    for kind in [ChallengeKind::TlsAlpn01, ChallengeKind::Http01] {
+                        let token = self.new_token();
+                        let challenge_url = format!("{dir}/chall/{token}");
+                        self.tokens
+                            .insert(token.clone(), (dir.clone(), authz_url.clone()));
+                        challenges.push(AChallenge {
+                            kind,
+                            url: challenge_url,
+                            token,
+                            status: if reused {
+                                ChallengeStatus::Valid
+                            } else {
+                                ChallengeStatus::Pending
+                            },
+                            error: None,
+                        });
+                    }
+                    let auth = self.auth.get_mut(&dir).expect("dir");
+                    for c in &challenges {
+                        auth.challenge_urls.insert(c.url.clone(), authz_url.clone());
+                    }
+                    auth.authzs.insert(
+                        authz_url.clone(),
+                        AAuthz {
+                            url: authz_url.clone(),
+                            name: name.clone(),
+                            status: if reused {
+                                AuthzStatus::Valid
+                            } else {
+                                AuthzStatus::Pending
+                            },
+                            challenges,
+                            order: url.clone(),
+                        },
+                    );
+                    authzs.push(authz_url);
+                }
+                let order = AOrder {
+                    url: url.clone(),
+                    names,
+                    authzs,
+                    status: OrderStatus::Pending,
+                    expires: now + 7 * DAY,
+                    error: None,
+                    csr_key: None,
+                    pem: None,
+                    label,
+                    account,
+                };
+                self.auth
+                    .get_mut(&dir)
+                    .expect("dir")
+                    .orders
+                    .insert(url.clone(), order);
+                self.update_order(&dir, &url);
+                Reply::Order(self.order_snapshot(&dir, &url))
+            }
+            Call::Order { dir, url } => {
+                if !self.auth[&dir].orders.contains_key(&url) {
+                    return Reply::Acme(AcmeError::Problem {
+                        problem: problem("malformed", "no such order"),
+                        retry_after: None,
+                    });
+                }
+                self.update_order(&dir, &url);
+                Reply::Order(self.order_snapshot(&dir, &url))
+            }
+            Call::Authz { dir, url } => match self.auth[&dir].authzs.get(&url) {
+                Some(authz) => Reply::Authz(authz_snapshot(authz)),
+                None => Reply::Acme(AcmeError::Problem {
+                    problem: problem("malformed", "no such authorization"),
+                    retry_after: None,
+                }),
+            },
+            Call::Ready { dir, url } => {
+                let auth = self.auth.get_mut(&dir).expect("dir");
+                let Some(authz_url) = auth.challenge_urls.get(&url).cloned() else {
+                    return Reply::Acme(AcmeError::Problem {
+                        problem: problem("malformed", "no such challenge"),
+                        retry_after: None,
+                    });
+                };
+                let authz = auth.authzs.get_mut(&authz_url).expect("authz");
+                if authz.status == AuthzStatus::Pending {
+                    for c in &mut authz.challenges {
+                        if c.url == url && c.status == ChallengeStatus::Pending {
+                            c.status = ChallengeStatus::Processing;
+                        }
+                    }
+                }
+                Reply::Unit
+            }
+            Call::Finalize { dir, url, csr } => {
+                if !self.auth[&dir].orders.contains_key(&url) {
+                    return Reply::Acme(AcmeError::Problem {
+                        problem: problem("malformed", "no such order"),
+                        retry_after: None,
+                    });
+                }
+                self.update_order(&dir, &url);
+                let status = self.auth[&dir].orders[&url].status;
+                if status != OrderStatus::Ready {
+                    return Reply::Acme(AcmeError::Problem {
+                        problem: problem("orderNotReady", "not ready"),
+                        retry_after: None,
+                    });
+                }
+                let Some(key) = spki_of_csr(&csr) else {
+                    return Reply::Acme(AcmeError::Problem {
+                        problem: problem("badCSR", "unreadable CSR"),
+                        retry_after: None,
+                    });
+                };
+                {
+                    let order = self
+                        .auth
+                        .get_mut(&dir)
+                        .expect("dir")
+                        .orders
+                        .get_mut(&url)
+                        .expect("order");
+                    order.status = OrderStatus::Processing;
+                    order.csr_key = Some(key);
+                }
+                if !self.calm && self.rng.chance(0.3) {
+                    self.issue(&dir, &url);
+                }
+                Reply::Order(self.order_snapshot(&dir, &url))
+            }
+            Call::Certificate { dir, url } => match self.auth[&dir].orders.get(&url) {
+                Some(order) if order.status == OrderStatus::Valid => {
+                    Reply::Pem(order.pem.clone().unwrap_or_default())
+                }
+                _ => Reply::Acme(AcmeError::Problem {
+                    problem: problem("malformed", "no certificate"),
+                    retry_after: None,
+                }),
+            },
+            Call::RenewalInfo { dir, der } => match self.auth[&dir].certs.get(&der) {
+                Some(cert) if self.auth[&dir].info.ari => {
+                    let retry_after = self
+                        .rng
+                        .chance(0.5)
+                        .then(|| now + self.rng.range(3_600, 12 * 3_600));
+                    Reply::Window(RenewalWindow {
+                        start: cert.window.0,
+                        end: cert.window.1,
+                        retry_after,
+                    })
+                }
+                _ => Reply::Acme(AcmeError::Problem {
+                    problem: problem("malformed", "no such certificate"),
+                    retry_after: None,
+                }),
+            },
+        }
+    }
+
+    fn order_snapshot(&mut self, dir: &str, url: &str) -> OrderSnapshot {
+        let retry_after = self
+            .rng
+            .chance(0.5)
+            .then(|| self.now + self.rng.range(1, 20));
+        let order = &self.auth[dir].orders[url];
+        OrderSnapshot {
+            url: order.url.clone(),
+            status: order.status,
+            names: order.names.clone(),
+            authorizations: order.authzs.clone(),
+            error: order.error.clone(),
+            expires: Some(order.expires),
+            retry_after,
+        }
+    }
+
+    /// Expiry and the authorizations decide the order's status.
+    fn update_order(&mut self, dir: &str, url: &str) {
+        let now = self.now;
+        let auth = self.auth.get_mut(dir).expect("dir");
+        let statuses: Vec<AuthzStatus> = auth.orders[url]
+            .authzs
+            .iter()
+            .map(|a| auth.authzs[a].status)
+            .collect();
+        let order = auth.orders.get_mut(url).expect("order");
+        if matches!(
+            order.status,
+            OrderStatus::Pending | OrderStatus::Ready | OrderStatus::Processing
+        ) && now >= order.expires
+        {
+            order.status = OrderStatus::Invalid;
+            order.error = Some(problem("malformed", "order expired"));
+            return;
+        }
+        if order.status == OrderStatus::Pending {
+            if statuses.contains(&AuthzStatus::Invalid) {
+                order.status = OrderStatus::Invalid;
+                order.error = Some(problem("unauthorized", "an authorization failed"));
+            } else if statuses.iter().all(|s| *s == AuthzStatus::Valid) {
+                order.status = OrderStatus::Ready;
+            }
+        }
+    }
+
+    /// The authority validates a challenge, against what a node serves now.
+    fn validate(&mut self, dir: &str, authz_url: &str) {
+        let auth = &self.auth[dir];
+        let authz = auth.authzs[authz_url].clone();
+        let Some(challenge) = authz
+            .challenges
+            .iter()
+            .find(|c| c.status == ChallengeStatus::Processing)
+            .cloned()
+        else {
+            return;
+        };
+        let expected = self.expected_key_auth(&challenge.token);
+        let node = self.rng.below(NODES);
+        let memory_key = (
+            challenge.kind.as_str().to_string(),
+            authz.name.clone(),
+            challenge.token.clone(),
+        );
+        let in_memory = self.nodes[node].memory.get(&memory_key).cloned();
+        let served = match in_memory {
+            Some(k) => Some(k),
+            None => self
+                .rows
+                .get(&(
+                    authz.name.clone(),
+                    challenge.kind.as_str(),
+                    challenge.token.clone(),
+                ))
+                .filter(|r| r.challenge.epoch == self.epoch() && r.challenge.expires_at > self.now)
+                .map(|r| r.challenge.key_authorization.clone()),
+        };
+        let reachable = !self.fails_validation.contains(&authz.name);
+        let ok = served.is_some() && served == expected && reachable;
+        self.stats.validations += 1;
+        self.log(format!(
+            "authority validates {} {} via node{node}: {}",
+            authz.name,
+            challenge.token,
+            if ok { "valid" } else { "invalid" }
+        ));
+        let auth = self.auth.get_mut(dir).expect("dir");
+        let a = auth.authzs.get_mut(authz_url).expect("authz");
+        for c in &mut a.challenges {
+            if c.token == challenge.token {
+                c.status = if ok {
+                    ChallengeStatus::Valid
+                } else {
+                    ChallengeStatus::Invalid
+                };
+                if !ok {
+                    c.error = Some(problem(
+                        "unauthorized",
+                        if served.is_none() {
+                            "no answer"
+                        } else {
+                            "wrong answer"
+                        },
+                    ));
+                }
+            }
+        }
+        a.status = if ok {
+            AuthzStatus::Valid
+        } else {
+            AuthzStatus::Invalid
+        };
+        let order = a.order.clone();
+        self.update_order(dir, &order);
+    }
+
+    /// The authority issues the certificate of a processing order.
+    fn issue(&mut self, dir: &str, url: &str) {
+        let now = self.now;
+        let lifetime = if self.calm {
+            90 * DAY
+        } else {
+            self.lifetimes[self.rng.below(self.lifetimes.len())] * DAY
+        };
+        let order = self.auth[dir].orders[url].clone();
+        let Some(mut key) = order.csr_key.clone() else {
+            return;
+        };
+        let mut names = order.names.clone();
+        let mut not_before = now - 3_600;
+        let mut not_after = not_before + lifetime;
+        let mut good = true;
+        let mut garbage = false;
+        let mode = if self.calm { 99 } else { self.rng.below(100) };
+        match mode {
+            0 => {
+                let other = pool_keys()
+                    .iter()
+                    .filter_map(|k| spki_of_pkcs8(k))
+                    .find(|k| k.bits != key.bits)
+                    .unwrap();
+                key = other;
+                good = false;
+            }
+            1 => {
+                names.retain(|n| n != HOST);
+                if names.is_empty() {
+                    names.push("other.example.org".into());
+                }
+                good = false;
+            }
+            2 => {
+                not_before = now - 100 * DAY;
+                not_after = now - DAY;
+                good = false;
+            }
+            3 => {
+                garbage = true;
+                good = false;
+            }
+            _ => {}
+        }
+        if !good {
+            self.stats.bad_issued += 1;
+        }
+        let pem = if garbage {
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n".to_string()
+        } else {
+            let mut params = CertificateParams::new(names.clone()).unwrap();
+            params.not_before = time(not_before);
+            params.not_after = time(not_after);
+            let cert = params.signed_by(&key, &ca().issuer).unwrap();
+            let (start, end) = if self.rng.chance(0.7) {
+                let start = not_before + lifetime * 60 / 100;
+                (start, start + lifetime * 5 / 100)
+            } else {
+                let start = not_before + lifetime * 75 / 100;
+                (start, start + lifetime * 5 / 100)
+            };
+            self.auth.get_mut(dir).expect("dir").certs.insert(
+                cert.der().to_vec(),
+                ACert {
+                    dir: dir.to_string(),
+                    order: url.to_string(),
+                    good,
+                    key_bits: key.bits.clone(),
+                    names: names.clone(),
+                    not_before,
+                    not_after,
+                    window: (start, end),
+                },
+            );
+            format!("{}{}", cert.pem(), ca().pem)
+        };
+        let order = self
+            .auth
+            .get_mut(dir)
+            .expect("dir")
+            .orders
+            .get_mut(url)
+            .expect("order");
+        order.status = OrderStatus::Valid;
+        order.pem = Some(pem);
+        self.log(format!(
+            "authority issues {url} ({} days, good: {good})",
+            lifetime / DAY
+        ));
+    }
+
+    // -- Answers arrive ----------------------------------------------------
+
+    /// An answer reaches its caller now: what the caller learns.
+    fn delivered(&mut self, id: u64, reply: &Reply) {
+        let Some(op) = self.ops.get(&id) else { return };
+        if !self.alive(op.node, op.inc) {
+            return;
+        }
+        let (node, call, label) = (op.node, op.call.clone(), op.label);
+        let now = self.now;
+        // What the node now knows is final (rule 6).
+        let mut final_tokens = Vec::new();
+        match reply {
+            Reply::Authz(a) if a.status != AuthzStatus::Pending => {
+                final_tokens.extend(a.challenges.iter().map(|c| c.token.clone()));
+            }
+            Reply::Order(o) if o.status != OrderStatus::Pending => {
+                for authz_url in &o.authorizations {
+                    if let Some(a) = self.auth.values().find_map(|a| a.authzs.get(authz_url)) {
+                        final_tokens.extend(a.challenges.iter().map(|c| c.token.clone()));
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.nodes[node].known_final.extend(final_tokens);
+
+        if let Reply::Window(window) = reply
+            && let Call::RenewalInfo { der, .. } = &call
+        {
+            self.stats.ari_windows += 1;
+            let e = self.ari_earliest.entry(der.clone()).or_insert(window.start);
+            *e = (*e).min(window.start);
+        }
+
+        // Rule 7: failures the controller must back off from. Counted
+        // only when the controller can record them: the order's epoch is
+        // current and the node holds the lease.
+        let countable = label == Some(self.epoch()) && self.lease_held_by(node, now);
+        if !countable {
+            return;
+        }
+        let order_url = match &call {
+            Call::Order { url, .. } | Call::Finalize { url, .. } => Some(url.clone()),
+            Call::Authz { dir, url } => self.auth[dir].authzs.get(url).map(|a| a.order.clone()),
+            _ => None,
+        };
+        let failure = match reply {
+            Reply::Order(o) => o.status == OrderStatus::Invalid,
+            Reply::Authz(a) => a.status == AuthzStatus::Invalid,
+            Reply::Acme(AcmeError::Problem { problem, .. }) => {
+                matches!(call, Call::Finalize { .. })
+                    && !is_problem(problem, "orderNotReady")
+                    && !is_problem(problem, "badNonce")
+                    && !is_problem(problem, "serverInternal")
+                    && !is_problem(problem, "rateLimited")
+            }
+            _ => false,
+        };
+        if failure
+            && let Some(url) = order_url
+            && self.failed_orders.insert(url)
+        {
+            self.failures_in_row += 1;
+            self.stats.failures += 1;
+            let expires_in = self.current_cert().map(|c| c.not_after - now);
+            let wait = limits::backoff_floor(self.failures_in_row, expires_in);
+            self.backoff_until = self.backoff_until.max(now + wait);
+        }
+        if let (
+            Call::NewOrder { .. },
+            Reply::Acme(AcmeError::Problem {
+                problem,
+                retry_after,
+            }),
+        ) = (&call, reply)
+            && is_problem(problem, "rateLimited")
+        {
+            self.stats.rate_limited += 1;
+            let until = retry_after
+                .filter(|t| *t > now)
+                .unwrap_or(now + limits::RATE_LIMITED_DEFAULT);
+            self.rate_limited_until = self.rate_limited_until.max(until);
+        }
+    }
+}
+
+fn authz_snapshot(a: &AAuthz) -> AuthzSnapshot {
+    AuthzSnapshot {
+        url: a.url.clone(),
+        name: a.name.clone(),
+        status: a.status,
+        challenges: a
+            .challenges
+            .iter()
+            .map(|c| ChallengeSnapshot {
+                kind: Some(c.kind),
+                url: c.url.clone(),
+                token: c.token.clone(),
+                status: c.status,
+                error: c.error.clone(),
+            })
+            .collect(),
+        expires: None,
+    }
+}
+
+fn reply_short(reply: &Reply) -> String {
+    match reply {
+        Reply::Opened { new_credentials } => format!("opened {new_credentials:?}"),
+        Reply::Order(o) => format!("order {:?}", o.status),
+        Reply::Authz(a) => format!("authz {} {:?}", a.name, a.status),
+        Reply::Unit => "ok".into(),
+        Reply::Pem(_) => "pem".into(),
+        Reply::Window(w) => format!("window {}..{}", w.start - T0, w.end - T0),
+        Reply::Addresses(a) => format!("{a:?}"),
+        Reply::Acme(e) => format!("{e}"),
+        Reply::Dns(e) => format!("{e}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Futures of the fakes.
+
+struct OpFuture {
+    world: W,
+    id: u64,
+}
+
+impl Future for OpFuture {
+    type Output = Reply;
+    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Reply> {
+        let mut world = lock(&self.world);
+        let reply = match world.ops.get_mut(&self.id) {
+            Some(op) => match op.stage.clone() {
+                Stage::Ready(reply) => {
+                    op.stage = Stage::Done;
+                    reply
+                }
+                _ => return Poll::Pending,
+            },
+            None => return Poll::Pending,
+        };
+        // The caller learns the answer now, not when it was sent off.
+        world.delivered(self.id, &reply);
+        Poll::Ready(reply)
+    }
+}
+
+impl Drop for OpFuture {
+    fn drop(&mut self) {
+        let mut world = lock(&self.world);
+        if let Some(op) = world.ops.get_mut(&self.id)
+            && !matches!(op.stage, Stage::Done)
+        {
+            op.dropped = true;
+        }
+    }
+}
+
+struct SleepFuture {
+    world: W,
+    node: usize,
+    id: u64,
+    at: i64,
+    wakes: u64,
+}
+
+impl Future for SleepFuture {
+    type Output = ();
+    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+        let world = lock(&self.world);
+        if world.now >= self.at || world.nodes[self.node].wakes != self.wakes {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+impl Drop for SleepFuture {
+    fn drop(&mut self) {
+        let mut world = lock(&self.world);
+        world.nodes[self.node].sleeps.remove(&self.id);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The fakes, one set per node incarnation.
+
+#[derive(Clone)]
+struct Handle {
+    world: W,
+    node: usize,
+    inc: u64,
+}
+
+impl Handle {
+    fn lock(&self) -> MutexGuard<'_, World> {
+        let mut world = lock(&self.world);
+        if self.node < NODES {
+            world.nodes[self.node].store_calls_this_poll += 1;
+        }
+        world
+    }
+
+    fn is_admin(&self) -> bool {
+        self.node >= NODES
+    }
+
+    async fn call(&self, call: Call) -> Reply {
+        let id = lock(&self.world).register(self.node, self.inc, call);
+        OpFuture {
+            world: self.world.clone(),
+            id,
+        }
+        .await
+    }
+
+    /// A store failure that happens before the write (reads) or, for
+    /// writes, after it committed.
+    fn flaky(world: &mut World, p: f64) -> bool {
+        !world.calm && world.rng.chance(p)
+    }
+}
+
+fn backend() -> StoreError {
+    StoreError::Backend("injected".into())
+}
+
+#[async_trait]
+impl TlsStore for Handle {
+    async fn tls_settings(&self) -> rp_store::Result<Option<TlsSettings>> {
+        let mut world = self.lock();
+        if !self.is_admin() && Handle::flaky(&mut world, 0.005) {
+            return Err(backend());
+        }
+        let settings = world.settings.clone();
+        if !self.is_admin() && world.alive(self.node, self.inc) {
+            let epoch = world.epoch();
+            let view = &mut world.nodes[self.node];
+            view.observed_epoch = view.observed_epoch.max(epoch);
+        }
+        Ok(settings)
+    }
+
+    async fn put_tls_settings(
+        &self,
+        update: TlsSettingsUpdate,
+        now: i64,
+    ) -> rp_store::Result<TlsSettings> {
+        let mut world = self.lock();
+        let epoch = world.epoch() + 1;
+        let settings = TlsSettings {
+            source: update.source,
+            epoch,
+            directory_url: update.directory_url,
+            contact: update.contact,
+            eab: update.eab,
+            challenge: update.challenge,
+            key_type: update.key_type,
+            names: update.names,
+            renew_requested_at: world.settings.as_ref().and_then(|s| s.renew_requested_at),
+            updated_at: now,
+        };
+        world.settings = Some(settings.clone());
+        world.epoch_bumped();
+        Ok(settings)
+    }
+
+    async fn request_renewal(&self, now: i64) -> rp_store::Result<()> {
+        let mut world = self.lock();
+        if let Some(s) = world.settings.as_mut() {
+            s.renew_requested_at = Some(now);
+        }
+        Ok(())
+    }
+
+    async fn clear_renewal_request(&self, requested_at: i64) -> rp_store::Result<()> {
+        let mut world = self.lock();
+        if let Some(s) = world.settings.as_mut()
+            && s.renew_requested_at == Some(requested_at)
+        {
+            s.renew_requested_at = None;
+        }
+        Ok(())
+    }
+
+    async fn acme_account(&self, directory_url: &str) -> rp_store::Result<Option<String>> {
+        let world = self.lock();
+        Ok(world.accounts.get(directory_url).cloned())
+    }
+
+    async fn put_acme_account(
+        &self,
+        directory_url: &str,
+        credentials: &str,
+        _now: i64,
+    ) -> rp_store::Result<String> {
+        let mut world = self.lock();
+        Ok(world
+            .accounts
+            .entry(directory_url.to_string())
+            .or_insert_with(|| credentials.to_string())
+            .clone())
+    }
+
+    async fn tls_keys(&self) -> rp_store::Result<Vec<TlsKey>> {
+        let mut world = self.lock();
+        if !self.is_admin() && Handle::flaky(&mut world, 0.005) {
+            return Err(backend());
+        }
+        Ok(world.keys.clone())
+    }
+
+    async fn add_tls_key(
+        &self,
+        key_type: KeyType,
+        pkcs8: &[u8],
+        state: KeyState,
+        now: i64,
+    ) -> rp_store::Result<TlsKey> {
+        let mut world = self.lock();
+        if world.keys.iter().any(|k| k.state == state) {
+            return Err(StoreError::Conflict("tls_key"));
+        }
+        if state == KeyState::Current && !self.is_admin() && world.current_cert().is_some() {
+            // Rule 10: a node makes a key only when there is none at all
+            // (the placeholder's key is Current).
+            let any_current = world.keys.iter().any(|k| k.state == KeyState::Current);
+            if any_current {
+                world.violate("10", "a node replaced the Current key");
+            }
+        }
+        let key = TlsKey {
+            id: world.next_key,
+            key_type,
+            pkcs8: pkcs8.to_vec(),
+            state,
+            created_at: now,
+            first_seen_in_dns: None,
+        };
+        world.next_key += 1;
+        world.keys.push(key.clone());
+        let line = format!("key {} added as {state:?} by node{}", key.id, self.node);
+        world.log(line);
+        Ok(key)
+    }
+
+    async fn switch_tls_key(&self, _now: i64) -> rp_store::Result<TlsSettings> {
+        let mut world = self.lock();
+        if !world.keys.iter().any(|k| k.state == KeyState::Next) {
+            return Err(StoreError::NotFound("tls_key"));
+        }
+        for key in &mut world.keys {
+            key.state = match key.state {
+                KeyState::Current => KeyState::Retired,
+                KeyState::Next => KeyState::Current,
+                KeyState::Retired => KeyState::Retired,
+            };
+        }
+        let settings = world.settings.as_mut().expect("settings");
+        settings.epoch += 1;
+        let settings = settings.clone();
+        world.epoch_bumped();
+        Ok(settings)
+    }
+
+    async fn drop_next_tls_key(&self) -> rp_store::Result<()> {
+        let mut world = self.lock();
+        world.keys.retain(|k| k.state != KeyState::Next);
+        Ok(())
+    }
+
+    async fn mark_tls_key_seen(&self, key_id: i64, at: i64) -> rp_store::Result<()> {
+        let mut world = self.lock();
+        for key in &mut world.keys {
+            if key.id == key_id {
+                key.first_seen_in_dns = Some(at);
+            }
+        }
+        Ok(())
+    }
+
+    async fn current_certificate(&self) -> rp_store::Result<Option<StoredCertificate>> {
+        let mut world = self.lock();
+        if !self.is_admin() && Handle::flaky(&mut world, 0.005) {
+            return Err(backend());
+        }
+        Ok(world.current_cert().cloned())
+    }
+
+    async fn certificate_generation(&self) -> rp_store::Result<Option<i64>> {
+        let world = self.lock();
+        Ok(world.current_cert().map(|c| c.generation))
+    }
+
+    async fn install_acme_certificate(
+        &self,
+        guard: &LeaseGuard,
+        certificate: NewCertificate,
+    ) -> rp_store::Result<Option<i64>> {
+        let mut world = self.lock();
+        let node = self.node;
+        if guard.now != world.now {
+            let line = format!(
+                "node{node} installed with a guard of time {}",
+                guard.now - T0
+            );
+            world.violate("3", line);
+        }
+        if !world.guard_holds(guard) {
+            world.log(format!("node{node} install refused by the guard"));
+            if guard.epoch != world.epoch() && world.alive(node, self.inc) {
+                let epoch = world.epoch();
+                world.nodes[node].observed_epoch = epoch;
+            }
+            return Ok(None);
+        }
+        // Rules 1, 4 and 10, at the moment of the install.
+        let now = world.now;
+        let der = x509::parse_chain(&certificate.chain_pem)
+            .ok()
+            .and_then(|i| i.chain.into_iter().next());
+        let record = der.as_ref().and_then(|d| world.find_cert(d).cloned());
+        match &record {
+            None => world.violate(
+                "1",
+                format!("node{node} installed a chain the authority never issued"),
+            ),
+            Some(r) => {
+                if !r.good {
+                    world.violate(
+                        "1",
+                        format!("node{node} installed a bad certificate of {}", r.order),
+                    );
+                }
+                if !(r.not_before <= now && now < r.not_after) {
+                    world.violate(
+                        "1",
+                        format!("node{node} installed a certificate not valid now"),
+                    );
+                }
+                if !r.names.iter().any(|n| n == HOST) {
+                    world.violate(
+                        "1",
+                        format!("node{node} installed a certificate without the hostname"),
+                    );
+                }
+                if world.bits_of_key(certificate.key_id).as_ref() != Some(&r.key_bits) {
+                    world.violate(
+                        "1",
+                        format!(
+                            "node{node} installed a certificate whose key is not key {}",
+                            certificate.key_id
+                        ),
+                    );
+                }
+                let order_names: Option<BTreeSet<String>> = world
+                    .find_order(&r.order)
+                    .map(|o| o.names.iter().cloned().collect());
+                if world.alive(node, self.inc) && order_names != world.nodes[node].wanted {
+                    let wanted = world.nodes[node].wanted.clone();
+                    world.violate("4", format!("node{node} installed an order for {order_names:?}, its preflight chose {wanted:?}"));
+                }
+                let label = world.find_order(&r.order).map(|o| o.label);
+                let epoch = world.epoch();
+                if label != Some(epoch) {
+                    world.violate("4", format!("node{node} installed the certificate of an order of epoch {label:?} at epoch {epoch}"));
+                }
+            }
+        }
+        if world.current_key().map(|k| k.id) != Some(certificate.key_id) {
+            world.violate(
+                "10",
+                format!("node{node} installed a certificate for a key that is not Current"),
+            );
+        }
+        let generation = world.next_generation;
+        world.next_generation += 1;
+        let renewal = world
+            .current_cert()
+            .is_some_and(|c| c.source == CertSource::Acme);
+        world.certs.push(StoredCertificate {
+            generation,
+            source: CertSource::Acme,
+            key_id: certificate.key_id,
+            chain_pem: certificate.chain_pem,
+            names: certificate.names,
+            not_before: certificate.not_before,
+            not_after: certificate.not_after,
+            installed_at: now,
+        });
+        world.stats.installs += 1;
+        if renewal {
+            world.stats.renewals += 1;
+        }
+        world.failures_in_row = 0;
+        world.backoff_until = i64::MIN;
+        world.log(format!("node{node} installed generation {generation}"));
+        if world.alive(node, self.inc) {
+            world.nodes[node].last_install = Some(generation);
+        }
+        if Handle::flaky(&mut world, 0.02) {
+            world.log("the install committed but its answer failed");
+            return Err(backend());
+        }
+        if world.alive(node, self.inc) {
+            world.nodes[node].unannounced = Some(generation);
+        }
+        Ok(Some(generation))
+    }
+
+    async fn install_certificate(
+        &self,
+        certificate: NewCertificate,
+        now: i64,
+    ) -> rp_store::Result<i64> {
+        let mut world = self.lock();
+        if !self.is_admin() {
+            let node = self.node;
+            world.violate(
+                "3",
+                format!("node{node} installed a certificate without a guard"),
+            );
+        }
+        let generation = world.next_generation;
+        world.next_generation += 1;
+        if certificate.source == CertSource::Uploaded
+            && let Some(settings) = world.settings.as_mut()
+        {
+            settings.source = CertSource::Uploaded;
+            settings.epoch += 1;
+            world.epoch_bumped();
+        }
+        world.certs.push(StoredCertificate {
+            generation,
+            source: certificate.source,
+            key_id: certificate.key_id,
+            chain_pem: certificate.chain_pem,
+            names: certificate.names,
+            not_before: certificate.not_before,
+            not_after: certificate.not_after,
+            installed_at: now,
+        });
+        Ok(generation)
+    }
+
+    async fn acme_state(&self) -> rp_store::Result<Option<String>> {
+        let mut world = self.lock();
+        if !self.is_admin() && Handle::flaky(&mut world, 0.005) {
+            return Err(backend());
+        }
+        Ok(world.state_json.clone())
+    }
+
+    async fn save_acme_state(&self, guard: &LeaseGuard, state: &str) -> rp_store::Result<bool> {
+        let mut world = self.lock();
+        let node = self.node;
+        if guard.now != world.now {
+            let line = format!("node{node} wrote with a guard of time {}", guard.now - T0);
+            world.violate("3", line);
+        }
+        if world.fail_next_save == Some(false) {
+            world.fail_next_save = None;
+            world.log(format!(
+                "node{node}: the state write fails before it commits"
+            ));
+            return Err(backend());
+        }
+        if !world.guard_holds(guard) {
+            if guard.epoch != world.epoch() && world.alive(node, self.inc) {
+                let epoch = world.epoch();
+                world.nodes[node].observed_epoch = epoch;
+            }
+            return Ok(false);
+        }
+        world.check_state_write(node, state);
+        world.state_json = Some(state.to_string());
+        if world.fail_next_save == Some(true) {
+            world.fail_next_save = None;
+            world.log(format!(
+                "node{node}: the state write commits, its answer fails"
+            ));
+            return Err(backend());
+        }
+        if Handle::flaky(&mut world, 0.01) {
+            return Err(backend());
+        }
+        Ok(true)
+    }
+
+    async fn put_challenge(
+        &self,
+        guard: &LeaseGuard,
+        challenge: StoredChallenge,
+    ) -> rp_store::Result<bool> {
+        let mut world = self.lock();
+        if Handle::flaky(&mut world, 0.005) {
+            return Err(backend());
+        }
+        if !world.guard_holds(guard) {
+            if guard.epoch != world.epoch() && world.alive(self.node, self.inc) {
+                let epoch = world.epoch();
+                world.nodes[self.node].observed_epoch = epoch;
+            }
+            return Ok(false);
+        }
+        world.check_publish(self.node, &challenge);
+        world.remove_failed.remove(&challenge.token);
+        let key = (
+            challenge.name.clone(),
+            challenge.kind.as_str(),
+            challenge.token.clone(),
+        );
+        world.rows.insert(
+            key,
+            Row {
+                challenge,
+                publisher: (self.node, self.inc),
+            },
+        );
+        if Handle::flaky(&mut world, 0.01) {
+            return Err(backend());
+        }
+        Ok(true)
+    }
+
+    async fn remove_challenge(
+        &self,
+        name: &str,
+        kind: ChallengeKind,
+        token: &str,
+    ) -> rp_store::Result<()> {
+        let mut world = self.lock();
+        if Handle::flaky(&mut world, 0.01) {
+            world.remove_failed.insert(token.to_string());
+            return Err(backend());
+        }
+        world
+            .rows
+            .remove(&(name.to_string(), kind.as_str(), token.to_string()));
+        Ok(())
+    }
+
+    async fn challenges_for(
+        &self,
+        name: &str,
+        kind: ChallengeKind,
+        now: i64,
+    ) -> rp_store::Result<Vec<StoredChallenge>> {
+        let world = self.lock();
+        let epoch = world.epoch();
+        Ok(world
+            .rows
+            .values()
+            .map(|r| &r.challenge)
+            .filter(|c| c.name == name && c.kind == kind && c.epoch == epoch && c.expires_at > now)
+            .cloned()
+            .collect())
+    }
+
+    async fn http_challenge(
+        &self,
+        token: &str,
+        now: i64,
+    ) -> rp_store::Result<Option<StoredChallenge>> {
+        let world = self.lock();
+        let epoch = world.epoch();
+        Ok(world
+            .rows
+            .values()
+            .map(|r| &r.challenge)
+            .find(|c| c.token == token && c.epoch == epoch && c.expires_at > now)
+            .cloned())
+    }
+
+    async fn purge_challenges(&self, now: i64) -> rp_store::Result<u64> {
+        let mut world = self.lock();
+        let epoch = world.epoch();
+        let before = world.rows.len();
+        world
+            .rows
+            .retain(|_, r| r.challenge.epoch == epoch && r.challenge.expires_at > now);
+        Ok((before - world.rows.len()) as u64)
+    }
+}
+
+impl World {
+    /// Rules 5 and 6 when an answer is published to the store.
+    fn check_publish(&mut self, node: usize, challenge: &StoredChallenge) {
+        let token = challenge.token.clone();
+        let expected = self.expected_key_auth(&token);
+        let settings_kind = self.settings.as_ref().map(|s| s.challenge);
+        let found = self.tokens.get(&token).and_then(|(dir, authz)| {
+            let a = self.auth[dir].authzs.get(authz)?;
+            let c = a.challenges.iter().find(|c| c.token == token)?;
+            Some((a.name.clone(), a.status, c.kind, c.status))
+        });
+        match found {
+            None => self.violate(
+                "5",
+                format!("node{node} published an unknown token {token}"),
+            ),
+            Some((name, status, kind, chal_status)) => {
+                if name != challenge.name
+                    || Some(kind) != settings_kind
+                    || kind != challenge.kind
+                    || Some(&challenge.key_authorization) != expected.as_ref()
+                {
+                    self.violate(
+                        "5",
+                        format!("node{node} published a wrong answer for {name} {token}"),
+                    );
+                }
+                if status != AuthzStatus::Pending
+                    || !matches!(
+                        chal_status,
+                        ChallengeStatus::Pending | ChallengeStatus::Processing
+                    )
+                {
+                    // Allowed only if the node could not know yet.
+                    if self.nodes[node].known_final.contains(&token) {
+                        self.violate(
+                            "6",
+                            format!("node{node} published {token} after it saw it final"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Rule 8 when the controller's state is written.
+    fn check_state_write(&mut self, node: usize, json: &str) {
+        let Ok(new) = serde_json::from_str::<AcmeState>(json) else {
+            self.violate("8", format!("node{node} wrote unreadable state"));
+            return;
+        };
+        let old = self
+            .state_json
+            .as_deref()
+            .and_then(|j| serde_json::from_str::<AcmeState>(j).ok())
+            .unwrap_or_default();
+        // A name is marked failed only after the authority said so.
+        for (name, left) in &new.left_out {
+            if left.reason == VALIDATION_FAILED
+                && !old
+                    .left_out
+                    .get(name)
+                    .is_some_and(|o| o.reason == VALIDATION_FAILED)
+            {
+                let invalid = self.auth.values().any(|a| {
+                    a.authzs
+                        .values()
+                        .any(|z| z.name == *name && z.status == AuthzStatus::Invalid)
+                });
+                if !invalid {
+                    self.violate(
+                        "8",
+                        format!("node{node} marked {name} failed without an invalid authorization"),
+                    );
+                }
+            }
+            if name == HOST {
+                self.violate("4", format!("node{node} left the hostname out"));
+            }
+        }
+        // Rule 7: the counters are never lost while they count.
+        let now = self.now;
+        for t in old.attempts.iter().filter(|t| **t > now - DAY) {
+            if !new.attempts.contains(t) {
+                self.violate(
+                    "7",
+                    format!("node{node} lost the order attempt of {}", t - T0),
+                );
+            }
+        }
+        // An issuance may move later (a send again), never away.
+        let sets: BTreeSet<&Vec<String>> = old.issued.iter().map(|(_, n)| n).collect();
+        for set in sets {
+            let times = |state: &AcmeState| {
+                let mut t: Vec<i64> = state
+                    .issued
+                    .iter()
+                    .filter(|(t, n)| n == set && *t > now - 7 * DAY)
+                    .map(|(t, _)| *t)
+                    .collect();
+                t.sort_unstable();
+                t
+            };
+            let (before, after) = (times(&old), times(&new));
+            let kept = after.len() >= before.len()
+                && before
+                    .iter()
+                    .rev()
+                    .zip(after.iter().rev())
+                    .all(|(b, a)| a >= b);
+            if !kept {
+                self.violate("7", format!("node{node} lost an issuance of {set:?}"));
+            }
+        }
+        if old.rate_limited_until.is_some_and(|t| t > now)
+            && new.rate_limited_until < old.rate_limited_until
+        {
+            self.violate("7", format!("node{node} shortened the rateLimited wait"));
+        }
+        // The names this node's preflight chose (docs/acme.md 4).
+        if let Some(settings) = &self.settings {
+            let mut wanted: BTreeSet<String> = settings
+                .names
+                .iter()
+                .map(|n| n.to_ascii_lowercase())
+                .filter(|n| !new.left_out.contains_key(n))
+                .collect();
+            wanted.insert(HOST.to_string());
+            self.nodes[node].wanted = Some(wanted);
+        }
+        // The order URL is dropped only for an answer, an install or a
+        // new epoch.
+        if let Some(url) = &old.order_url
+            && new.order_url.as_ref() != Some(url)
+        {
+            let order = self.find_order(url).cloned();
+            let finished = order.as_ref().is_none_or(|o| {
+                matches!(o.status, OrderStatus::Valid | OrderStatus::Invalid)
+                    || self.now >= o.expires
+            });
+            let stale = old.order_epoch != Some(new.epoch);
+            let replaced = new.order_url.as_ref().is_some_and(|v| {
+                let v_names = self.find_order(v).map(|o| limits::name_set(&o.names));
+                v_names != order.as_ref().map(|o| limits::name_set(&o.names))
+            });
+            if !(finished || stale || replaced) {
+                self.violate("8", format!("node{node} dropped the live order {url}"));
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl Leases for Handle {
+    async fn claim(&self, name: &str, owner: &str, now: i64, until: i64) -> rp_store::Result<bool> {
+        let mut world = self.lock();
+        if name != rp_store::tls::ACME_LEASE {
+            world.violate("3", format!("lease {name}"));
+        }
+        if Handle::flaky(&mut world, 0.005) {
+            return Err(backend());
+        }
+        let free = match &world.lease {
+            None => true,
+            Some((holder, expires)) => *expires <= now || holder == owner,
+        };
+        if free {
+            world.lease = Some((owner.to_string(), until));
+        }
+        Ok(free)
+    }
+}
+
+struct FakeAuthority {
+    handle: Handle,
+    dir: String,
+    account: String,
+    info: DirectoryInfo,
+}
+
+fn expect<T>(reply: Reply, f: impl FnOnce(Reply) -> Option<T>) -> Result<T, AcmeError> {
+    match reply {
+        Reply::Acme(e) => Err(e),
+        other => f(other).ok_or_else(|| AcmeError::Transport("wrong reply".into())),
+    }
+}
+
+#[async_trait]
+impl Authority for FakeAuthority {
+    fn directory(&self) -> &DirectoryInfo {
+        &self.info
+    }
+    fn key_authorization(&self, token: &str) -> String {
+        format!("{token}.thumb-{}", self.account)
+    }
+    async fn new_order(
+        &self,
+        names: &[String],
+        replaces: Option<&[u8]>,
+    ) -> Result<OrderSnapshot, AcmeError> {
+        let reply = self
+            .handle
+            .call(Call::NewOrder {
+                dir: self.dir.clone(),
+                account: self.account.clone(),
+                names: names.to_vec(),
+                replaces: replaces.map(<[u8]>::to_vec),
+            })
+            .await;
+        expect(reply, |r| match r {
+            Reply::Order(o) => Some(o),
+            _ => None,
+        })
+    }
+    async fn order(&self, url: &str) -> Result<OrderSnapshot, AcmeError> {
+        let reply = self
+            .handle
+            .call(Call::Order {
+                dir: self.dir.clone(),
+                url: url.to_string(),
+            })
+            .await;
+        expect(reply, |r| match r {
+            Reply::Order(o) => Some(o),
+            _ => None,
+        })
+    }
+    async fn authorization(&self, url: &str) -> Result<AuthzSnapshot, AcmeError> {
+        let reply = self
+            .handle
+            .call(Call::Authz {
+                dir: self.dir.clone(),
+                url: url.to_string(),
+            })
+            .await;
+        expect(reply, |r| match r {
+            Reply::Authz(a) => Some(a),
+            _ => None,
+        })
+    }
+    async fn challenge_ready(&self, url: &str) -> Result<(), AcmeError> {
+        let reply = self
+            .handle
+            .call(Call::Ready {
+                dir: self.dir.clone(),
+                url: url.to_string(),
+            })
+            .await;
+        expect(reply, |r| match r {
+            Reply::Unit => Some(()),
+            _ => None,
+        })
+    }
+    async fn finalize(&self, order_url: &str, csr_der: &[u8]) -> Result<OrderSnapshot, AcmeError> {
+        let reply = self
+            .handle
+            .call(Call::Finalize {
+                dir: self.dir.clone(),
+                url: order_url.to_string(),
+                csr: csr_der.to_vec(),
+            })
+            .await;
+        expect(reply, |r| match r {
+            Reply::Order(o) => Some(o),
+            _ => None,
+        })
+    }
+    async fn certificate(&self, order_url: &str) -> Result<String, AcmeError> {
+        let reply = self
+            .handle
+            .call(Call::Certificate {
+                dir: self.dir.clone(),
+                url: order_url.to_string(),
+            })
+            .await;
+        expect(reply, |r| match r {
+            Reply::Pem(p) => Some(p),
+            _ => None,
+        })
+    }
+    async fn renewal_info(&self, certificate_der: &[u8]) -> Result<RenewalWindow, AcmeError> {
+        let reply = self
+            .handle
+            .call(Call::RenewalInfo {
+                dir: self.dir.clone(),
+                der: certificate_der.to_vec(),
+            })
+            .await;
+        expect(reply, |r| match r {
+            Reply::Window(w) => Some(w),
+            _ => None,
+        })
+    }
+}
+
+#[async_trait]
+impl Authorities for Handle {
+    async fn open(&self, request: &AccountRequest) -> Result<OpenedAccount, AcmeError> {
+        let reply = self
+            .call(Call::Open {
+                dir: request.directory_url.clone(),
+                credentials: request.credentials.clone(),
+            })
+            .await;
+        let new_credentials = expect(reply, |r| match r {
+            Reply::Opened { new_credentials } => Some(new_credentials),
+            _ => None,
+        })?;
+        let account = new_credentials
+            .clone()
+            .or_else(|| request.credentials.clone())
+            .unwrap_or_default();
+        let info = lock(&self.world).auth[&request.directory_url].info.clone();
+        Ok(OpenedAccount {
+            authority: Arc::new(FakeAuthority {
+                handle: self.clone(),
+                dir: request.directory_url.clone(),
+                account,
+                info,
+            }),
+            new_credentials,
+        })
+    }
+}
+
+#[async_trait]
+impl Clock for Handle {
+    fn now(&self) -> i64 {
+        let mut world = lock(&self.world);
+        if self.node < NODES {
+            let reads = &mut world.nodes[self.node].clock_reads_this_poll;
+            *reads += 1;
+            if *reads > 100_000 {
+                *reads = 0;
+                let node = self.node;
+                drop(world);
+                panic!("rule 9: node{node} loops without waiting");
+            }
+        }
+        world.now
+    }
+    async fn sleep_until(&self, at: i64) {
+        let (id, wakes) = {
+            let mut world = lock(&self.world);
+            world.check_withdrawn(self.node, self.inc, "sleep");
+            let id = world.next_id;
+            world.next_id += 1;
+            world.nodes[self.node].sleeps.insert(id, at);
+            (id, world.nodes[self.node].wakes)
+        };
+        SleepFuture {
+            world: self.world.clone(),
+            node: self.node,
+            id,
+            at,
+            wakes,
+        }
+        .await
+    }
+    fn wake(&self) {
+        lock(&self.world).nodes[self.node].wakes += 1;
+    }
+}
+
+#[async_trait]
+impl Resolver for Handle {
+    async fn addresses(&self, name: &str) -> Result<Vec<IpAddr>, ResolveError> {
+        match self
+            .call(Call::Resolve {
+                name: name.to_string(),
+            })
+            .await
+        {
+            Reply::Addresses(a) => Ok(a),
+            Reply::Dns(e) => Err(e),
+            Reply::Acme(e) => Err(ResolveError::Failed(e.to_string())),
+            _ => Err(ResolveError::Failed("wrong reply".into())),
+        }
+    }
+}
+
+impl Responder for Handle {
+    fn publish(&self, kind: ChallengeKind, name: &str, token: &str, key_authorization: &str) {
+        let mut world = lock(&self.world);
+        // Rule 6: the store holds it before the memory does.
+        let stored = world
+            .rows
+            .get(&(name.to_string(), kind.as_str(), token.to_string()))
+            .is_some_and(|r| r.challenge.key_authorization == key_authorization);
+        if !stored {
+            let node = self.node;
+            world.violate(
+                "6",
+                format!("node{node} served {name} {token} from memory before the store had it"),
+            );
+        }
+        if world.alive(self.node, self.inc) {
+            world.nodes[self.node].memory.insert(
+                (
+                    kind.as_str().to_string(),
+                    name.to_string(),
+                    token.to_string(),
+                ),
+                key_authorization.to_string(),
+            );
+        }
+    }
+    fn withdraw(&self, kind: ChallengeKind, name: &str, token: &str) {
+        let mut world = lock(&self.world);
+        if world.alive(self.node, self.inc) {
+            world.nodes[self.node].memory.remove(&(
+                kind.as_str().to_string(),
+                name.to_string(),
+                token.to_string(),
+            ));
+        }
+    }
+}
+
+impl Installed for Handle {
+    fn installed(&self, generation: i64) {
+        let mut world = lock(&self.world);
+        let node = self.node;
+        // Rule 2: exactly what the install returned, never going back.
+        if !world.alive(node, self.inc) {
+            return;
+        }
+        if world.nodes[node].last_install != Some(generation) {
+            let last = world.nodes[node].last_install;
+            world.violate(
+                "2",
+                format!(
+                    "node{node} announced generation {generation}, its install returned {last:?}"
+                ),
+            );
+        }
+        if world.nodes[node]
+            .notified
+            .last()
+            .is_some_and(|g| *g >= generation)
+        {
+            world.violate(
+                "2",
+                format!("node{node} announced generation {generation} after a newer one"),
+            );
+        }
+        world.nodes[node].notified.push(generation);
+        world.nodes[node].unannounced = None;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The driver.
+
+type NodeFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+fn spawn(world: &W, node: usize) -> NodeFuture {
+    let inc = {
+        let mut w = lock(world);
+        w.nodes[node].inc += 1;
+        w.nodes[node].inc
+    };
+    let handle = Handle {
+        world: world.clone(),
+        node,
+        inc,
+    };
+    let parts = Parts {
+        hostname: HOST.to_string(),
+        node: format!("node{node}"),
+        store: Arc::new(handle.clone()),
+        leases: Arc::new(handle.clone()),
+        authorities: Arc::new(handle.clone()),
+        clock: Arc::new(handle.clone()),
+        resolver: Arc::new(handle.clone()),
+        responder: Arc::new(handle.clone()),
+        installed: Arc::new(handle.clone()),
+    };
+    let world = world.clone();
+    Box::pin(async move {
+        let mut controller = Controller::new(parts);
+        loop {
+            {
+                let mut w = lock(&world);
+                w.nodes[node].step_order_start = None;
+                w.nodes[node].steps_this_poll += 1;
+            }
+            let step = controller.step().await;
+            let busy = {
+                let mut w = lock(&world);
+                w.step_ended(node, inc, step);
+                w.nodes[node].steps_this_poll > 50
+            };
+            let clock = handle.clone();
+            let until = if busy {
+                lock(&world).violate("9", format!("node{node} loops without waiting"));
+                clock.now() + 1
+            } else {
+                step.until
+            };
+            if until > clock.now() {
+                clock.sleep_until(until).await;
+            }
+        }
+    })
+}
+
+impl World {
+    fn step_ended(&mut self, node: usize, inc: u64, step: Step) {
+        if !self.alive(node, inc) {
+            return;
+        }
+        self.log(format!(
+            "node{node} step: {:?} until {}",
+            step.why,
+            step.until - T0
+        ));
+        if step.why == Why::Stale {
+            self.stats.stale += 1;
+        }
+        // Rule 6: an attempt leaves nothing published.
+        if !self.nodes[node].memory.is_empty() {
+            self.violate(
+                "6",
+                format!("node{node} ended a step with answers in memory"),
+            );
+        }
+        let leftover: Vec<String> = self
+            .rows
+            .values()
+            .filter(|r| {
+                r.publisher == (node, inc) && !self.remove_failed.contains(&r.challenge.token)
+            })
+            .map(|r| r.challenge.token.clone())
+            .collect();
+        if !leftover.is_empty() {
+            self.violate(
+                "6",
+                format!("node{node} ended a step with answers in the store: {leftover:?}"),
+            );
+        }
+        self.check_withdrawn(node, inc, "step end");
+        // Rule 11: never idle past the renewal floor.
+        if step.why == Why::NotDue
+            && self
+                .settings
+                .as_ref()
+                .is_some_and(|s| s.source == CertSource::Acme)
+            && let Some(cert) = self.current_cert()
+            && cert.source == CertSource::Acme
+        {
+            let floor = cert.not_after - (cert.not_after - cert.not_before) / 3;
+            if step.until > floor {
+                let late = step.until - floor;
+                self.violate(
+                    "11",
+                    format!("node{node} idles {late}s past the renewal floor"),
+                );
+            }
+        }
+        // The state's own renewal time obeys the floor too.
+        if let Some(state) = self
+            .state_json
+            .as_deref()
+            .and_then(|j| serde_json::from_str::<AcmeState>(j).ok())
+            && let Some(cert) = self.current_cert()
+            && state.renew_for_generation == Some(cert.generation)
+            && let Some(at) = state.renew_at
+        {
+            let floor = cert.not_after - (cert.not_after - cert.not_before) / 3;
+            if at > floor {
+                self.violate(
+                    "11",
+                    format!("renewal stored {}s past the floor", at - floor),
+                );
+            }
+        }
+    }
+
+    /// Rule 9 after the nodes ran: no request outlives its time limit.
+    fn check_time_limits(&mut self) {
+        let now = self.now;
+        let late: Vec<String> = self
+            .ops
+            .values()
+            .filter(|op| {
+                !op.dropped
+                    && !matches!(op.stage, Stage::Done)
+                    && self.alive(op.node, op.inc)
+                    && self.nodes[op.node].paused_until <= now
+                    && now - op.sent > REQUEST_TIMEOUT
+            })
+            .map(|op| {
+                format!(
+                    "node{} waits {}s for {}",
+                    op.node,
+                    now - op.sent,
+                    op.call.short()
+                )
+            })
+            .collect();
+        for line in late {
+            self.violate("9", line);
+        }
+        // Forget what can no longer matter.
+        self.ops.retain(|_, op| {
+            !(matches!(op.stage, Stage::Done) || (op.dropped && now - op.sent > DAY))
+        });
+    }
+
+    fn pending(&self, f: impl Fn(&Op) -> bool) -> Vec<u64> {
+        self.ops
+            .iter()
+            .filter(|(_, op)| f(op))
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    fn earliest_sleep(&self) -> Option<i64> {
+        self.nodes
+            .iter()
+            .flat_map(|n| n.sleeps.values().copied())
+            .filter(|at| *at > self.now)
+            .min()
+    }
+
+    /// One driver step, except restarts (done outside the lock).
+    fn act_randomly(&mut self) -> Option<usize> {
+        let in_flight = self
+            .ops
+            .values()
+            .any(|op| !op.dropped && matches!(op.stage, Stage::Sent | Stage::Acted(_)));
+        let sent = self.pending(|op| matches!(op.stage, Stage::Sent));
+        let acted = self.pending(|op| matches!(op.stage, Stage::Acted(_)));
+        let background = self.background_work();
+        let chaos = self.chaos;
+        let outage = self.now < self.outage_until;
+        let mut choices: Vec<(f64, Action)> = Vec::new();
+        if !sent.is_empty() && !outage {
+            choices.push((30.0, Action::Act));
+        }
+        if !acted.is_empty() && !outage {
+            choices.push((30.0, Action::Deliver));
+        }
+        if !background.is_empty() {
+            choices.push((if in_flight { 10.0 } else { 30.0 }, Action::Background));
+        }
+        choices.push((10.0, Action::Tick));
+        choices.push((
+            if in_flight && !outage { 1.0 } else { 40.0 },
+            Action::NextTimer,
+        ));
+        choices.push((0.3 * chaos, Action::Outage));
+        choices.push((0.5 * chaos, Action::Pause));
+        choices.push((if in_flight { 0.3 } else { 2.0 }, Action::Jump));
+        choices.push((2.0 * chaos, Action::Settings));
+        choices.push((1.5 * chaos, Action::RenewNow));
+        choices.push((1.0 * chaos, Action::Key));
+        choices.push((0.4 * chaos, Action::Upload));
+        choices.push((1.5 * chaos, Action::Dns));
+        choices.push((1.5 * chaos, Action::Validation));
+        choices.push((1.5 * chaos, Action::Restart));
+        choices.push((0.5 * chaos, Action::Expire));
+        choices.push((0.3 * chaos, Action::Revoke));
+        choices.push((3.0, Action::Nothing));
+        let total: f64 = choices.iter().map(|(w, _)| w).sum();
+        let mut x = (self.rng.next() >> 11) as f64 / (1u64 << 53) as f64 * total;
+        let mut action = Action::Nothing;
+        for (w, a) in choices {
+            if x < w {
+                action = a;
+                break;
+            }
+            x -= w;
+        }
+        match action {
+            Action::Act => {
+                let id = sent[self.rng.below(sent.len())];
+                if self.rng.chance(0.04) {
+                    self.log(format!("#{id} lost before the authority acted"));
+                    let reply = lost_reply(&self.ops[&id].call);
+                    self.ops.get_mut(&id).expect("op").stage = Stage::Ready(reply);
+                } else {
+                    self.act(id);
+                }
+            }
+            Action::Deliver => {
+                // Any answer, in any order; some are lost.
+                let id = acted[self.rng.below(acted.len())];
+                let Stage::Acted(reply) = self.ops[&id].stage.clone() else {
+                    unreachable!()
+                };
+                let reply = if self.rng.chance(0.08) {
+                    self.log(format!("#{id} answer lost after the authority acted"));
+                    lost_reply(&self.ops[&id].call)
+                } else {
+                    self.log(format!("#{id} answer arrives: {}", reply_short(&reply)));
+                    reply
+                };
+                self.ops.get_mut(&id).expect("op").stage = Stage::Ready(reply);
+            }
+            Action::Background => {
+                let (dir, url, validate) = background[self.rng.below(background.len())].clone();
+                if validate {
+                    self.validate(&dir, &url);
+                } else {
+                    self.issue(&dir, &url);
+                }
+            }
+            Action::Tick => {
+                let d = self.rng.range(1, 15);
+                self.now += d;
+                self.log(format!("+{d}s"));
+            }
+            Action::NextTimer => match self.earliest_sleep() {
+                Some(at) => {
+                    self.now = at;
+                    self.log("time to the next timer");
+                }
+                None => self.now += 60,
+            },
+            Action::Jump => {
+                let d = self.rng.range(600, 10 * DAY);
+                self.now += d;
+                self.log(format!("clock jumps +{d}s"));
+            }
+            Action::Settings => self.change_settings(),
+            Action::RenewNow => {
+                let now = self.now;
+                if let Some(s) = self.settings.as_mut() {
+                    s.renew_requested_at = Some(now);
+                    self.log("renew now");
+                    self.wake_some();
+                }
+            }
+            Action::Key => self.stage_or_switch_key(),
+            Action::Upload => self.upload(),
+            Action::Dns => {
+                let name = if self.rng.chance(0.1) {
+                    HOST.to_string()
+                } else {
+                    OPTIONAL[self.rng.below(OPTIONAL.len())].to_string()
+                };
+                let state = match self.rng.below(5) {
+                    0 => Dns::Elsewhere,
+                    1 => Dns::Missing,
+                    2 => Dns::Flaky,
+                    _ => Dns::Here,
+                };
+                self.log(format!("dns: {name} {state:?}"));
+                self.dns.insert(name, state);
+            }
+            Action::Validation => {
+                let name = if self.rng.chance(0.15) {
+                    HOST.to_string()
+                } else {
+                    OPTIONAL[self.rng.below(OPTIONAL.len())].to_string()
+                };
+                if self.fails_validation.remove(&name) {
+                    self.log(format!("{name} validates again"));
+                } else {
+                    self.log(format!("{name} fails validation"));
+                    self.fails_validation.insert(name);
+                }
+            }
+            Action::Restart => {
+                let node = self.rng.below(NODES);
+                self.log(format!("node{node} restarts"));
+                self.stats.restarts += 1;
+                return Some(node);
+            }
+            Action::Expire => {
+                let live: Vec<(String, String)> = self
+                    .auth
+                    .iter()
+                    .flat_map(|(d, a)| {
+                        a.orders
+                            .values()
+                            .filter(|o| {
+                                matches!(
+                                    o.status,
+                                    OrderStatus::Pending
+                                        | OrderStatus::Ready
+                                        | OrderStatus::Processing
+                                )
+                            })
+                            .map(move |o| (d.clone(), o.url.clone()))
+                    })
+                    .collect();
+                if !live.is_empty() {
+                    let (dir, url) = live[self.rng.below(live.len())].clone();
+                    self.log(format!("authority expires {url}"));
+                    let now = self.now;
+                    if let Some(order) =
+                        self.auth.get_mut(&dir).and_then(|a| a.orders.get_mut(&url))
+                    {
+                        order.expires = now;
+                    }
+                    self.update_order(&dir, &url);
+                }
+            }
+            Action::Revoke => {
+                // The authority moves a window earlier.
+                let der = self
+                    .current_cert()
+                    .and_then(|c| x509::parse_chain(&c.chain_pem).ok())
+                    .and_then(|i| i.chain.into_iter().next());
+                let now = self.now;
+                if let Some(der) = der
+                    && let Some(record) = self.auth.values_mut().find_map(|a| a.certs.get_mut(&der))
+                {
+                    record.window = (now - 60, now + 3_600);
+                    self.log("authority asks for an early renewal");
+                }
+            }
+            Action::Outage => {
+                let length = self.rng.range(600, 3_600);
+                self.outage_until = self.now + length;
+                self.log(format!("the authority is out for {length}s"));
+            }
+            Action::Pause => {
+                let node = self.rng.below(NODES);
+                let length = self.rng.range(60, 2_000);
+                self.nodes[node].paused_until = self.now + length;
+                self.log(format!("node{node} is paused for {length}s"));
+            }
+            Action::Nothing => {}
+        }
+        None
+    }
+
+    /// (directory, URL, validate or issue) of what the authority could do
+    /// by itself now.
+    fn background_work(&self) -> Vec<(String, String, bool)> {
+        let mut work = Vec::new();
+        for (dir, auth) in &self.auth {
+            for (url, authz) in &auth.authzs {
+                if authz.status == AuthzStatus::Pending
+                    && authz
+                        .challenges
+                        .iter()
+                        .any(|c| c.status == ChallengeStatus::Processing)
+                {
+                    work.push((dir.clone(), url.clone(), true));
+                }
+            }
+            for (url, order) in &auth.orders {
+                if order.status == OrderStatus::Processing {
+                    work.push((dir.clone(), url.clone(), false));
+                }
+            }
+        }
+        work
+    }
+
+    fn change_settings(&mut self) {
+        let Some(old) = self.settings.clone() else {
+            return;
+        };
+        let mut names: Vec<String> = OPTIONAL
+            .iter()
+            .filter(|_| self.rng.chance(0.4))
+            .map(|n| n.to_string())
+            .collect();
+        if self.rng.chance(0.2) {
+            names.clear();
+        }
+        let directory = if self.rng.chance(0.15) {
+            Some(DIRS[self.rng.below(DIRS.len())].to_string())
+        } else {
+            old.directory_url.clone()
+        };
+        let challenge = if self.rng.chance(0.1) {
+            ChallengeKind::Http01
+        } else {
+            ChallengeKind::TlsAlpn01
+        };
+        let epoch = old.epoch + 1;
+        self.settings = Some(TlsSettings {
+            source: CertSource::Acme,
+            epoch,
+            directory_url: directory,
+            contact: old.contact.clone(),
+            eab: None,
+            challenge,
+            key_type: old.key_type,
+            names,
+            renew_requested_at: old.renew_requested_at,
+            updated_at: self.now,
+        });
+        self.epoch_bumped();
+        let line = format!(
+            "settings: epoch {epoch} {:?}",
+            self.settings
+                .as_ref()
+                .map(|s| (&s.names, &s.directory_url, s.challenge))
+        );
+        self.log(line);
+        self.wake_some();
+    }
+
+    fn stage_or_switch_key(&mut self) {
+        let has_next = self.keys.iter().any(|k| k.state == KeyState::Next);
+        if !has_next {
+            let key_type = self
+                .settings
+                .as_ref()
+                .map_or(KeyType::EcdsaP256, |s| s.key_type);
+            let pkcs8 = match key_type {
+                KeyType::EcdsaP256 => pool_keys()[self.rng.below(pool_keys().len())].clone(),
+                KeyType::Rsa2048 => rsa_key().clone(),
+            };
+            let id = self.next_key;
+            self.next_key += 1;
+            self.keys.push(TlsKey {
+                id,
+                key_type,
+                pkcs8,
+                state: KeyState::Next,
+                created_at: self.now,
+                first_seen_in_dns: None,
+            });
+            self.log(format!("key {id} staged"));
+        } else if self.rng.chance(0.2) {
+            self.keys.retain(|k| k.state != KeyState::Next);
+            self.log("staged key dropped");
+        } else {
+            for key in &mut self.keys {
+                key.state = match key.state {
+                    KeyState::Current => KeyState::Retired,
+                    KeyState::Next => KeyState::Current,
+                    KeyState::Retired => KeyState::Retired,
+                };
+            }
+            if let Some(s) = self.settings.as_mut() {
+                s.epoch += 1;
+            }
+            self.epoch_bumped();
+            self.log("key switched");
+            self.wake_some();
+        }
+    }
+
+    fn upload(&mut self) {
+        let Some(key) = self.current_key().cloned() else {
+            return;
+        };
+        let Some(settings) = self.settings.as_mut() else {
+            return;
+        };
+        if settings.source != CertSource::Acme {
+            return;
+        }
+        settings.source = CertSource::Uploaded;
+        settings.epoch += 1;
+        let pem = x509::self_signed(&key.pkcs8, &[HOST.to_string()], self.now, 90).unwrap();
+        let generation = self.next_generation;
+        self.next_generation += 1;
+        self.certs.push(StoredCertificate {
+            generation,
+            source: CertSource::Uploaded,
+            key_id: key.id,
+            chain_pem: pem,
+            names: vec![HOST.to_string()],
+            not_before: self.now,
+            not_after: self.now + 90 * DAY,
+            installed_at: self.now,
+        });
+        self.epoch_bumped();
+        self.log(format!("upload: generation {generation}"));
+        self.wake_some();
+    }
+}
+
+fn lost_reply(call: &Call) -> Reply {
+    match call {
+        Call::Resolve { .. } => Reply::Dns(ResolveError::Failed("lost".into())),
+        _ => Reply::Acme(AcmeError::Transport("connection reset".into())),
+    }
+}
+
+fn poll_once(future: &mut NodeFuture) {
+    let mut cx = Context::from_waker(Waker::noop());
+    let _ = future.as_mut().poll(&mut cx);
+}
+
+/// Runs a future whose every await completes at once (the admin's store
+/// calls).
+fn block_on<T>(future: impl Future<Output = T>) -> T {
+    let mut future = std::pin::pin!(future);
+    let mut cx = Context::from_waker(Waker::noop());
+    for _ in 0..1000 {
+        if let Poll::Ready(value) = future.as_mut().poll(&mut cx) {
+            return value;
+        }
+    }
+    panic!("an admin call did not complete");
+}
+
+fn setup(world: &W) {
+    let admin = Handle {
+        world: world.clone(),
+        node: NODES,
+        inc: 0,
+    };
+    let (key_type, names, directory, placeholder) = {
+        let mut w = lock(world);
+        let key_type = if w.rng.chance(0.08) {
+            KeyType::Rsa2048
+        } else {
+            KeyType::EcdsaP256
+        };
+        let names: Vec<String> = OPTIONAL
+            .iter()
+            .filter(|_| w.rng.chance(0.5))
+            .map(|n| n.to_string())
+            .collect();
+        let directory = DIRS[w.rng.below(DIRS.len())].to_string();
+        let placeholder = w.rng.chance(0.7);
+        (key_type, names, directory, placeholder)
+    };
+    block_on(admin.put_tls_settings(
+        TlsSettingsUpdate {
+            source: CertSource::Acme,
+            directory_url: Some(directory),
+            contact: None,
+            eab: None,
+            challenge: ChallengeKind::TlsAlpn01,
+            key_type,
+            names,
+        },
+        T0,
+    ))
+    .unwrap();
+    if placeholder {
+        let generation = block_on(rp_acme::ensure_placeholder(&admin, HOST, T0)).unwrap();
+        assert!(generation.is_some());
+        assert_eq!(
+            block_on(rp_acme::ensure_placeholder(&admin, HOST, T0)).unwrap(),
+            None
+        );
+    }
+    let mut w = lock(world);
+    let line = format!(
+        "setup: {key_type:?}, placeholder {placeholder}, settings {:?}",
+        w.settings
+    );
+    w.log(line);
+}
+
+fn report(world: &World) -> String {
+    let start = if std::env::var("ACME_MODEL_TRACE").is_ok() {
+        0
+    } else {
+        world.trace.len().saturating_sub(250)
+    };
+    format!(
+        "seed {} failed:\n  {}\n--- trace (last {} lines) ---\n{}",
+        world.seed,
+        world.violations.join("\n  "),
+        world.trace.len() - start,
+        world.trace[start..].join("\n")
+    )
+}
+
+fn run_seed(seed: u64, steps: usize) -> Result<Stats, String> {
+    let world: W = Arc::new(Mutex::new(World::new(seed)));
+    setup(&world);
+    let mut nodes: Vec<Option<NodeFuture>> = (0..NODES).map(|i| Some(spawn(&world, i))).collect();
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        for _ in 0..steps {
+            {
+                let mut w = lock(&world);
+                for n in &mut w.nodes {
+                    n.steps_this_poll = 0;
+                    n.store_calls_this_poll = 0;
+                    n.clock_reads_this_poll = 0;
+                }
+            }
+            let restart = lock(&world).act_randomly();
+            if let Some(node) = restart {
+                // Dropped mid-await; the process's memory goes with it.
+                nodes[node] = None;
+                {
+                    let mut w = lock(&world);
+                    let view = &mut w.nodes[node];
+                    view.memory.clear();
+                    view.known_final.clear();
+                    view.polls.clear();
+                    view.notified.clear();
+                    view.last_install = None;
+                    view.unannounced = None;
+                    view.wanted = None;
+                    view.paused_until = i64::MIN;
+                    view.observed_epoch = 0;
+                    view.step_order_start = None;
+                }
+                nodes[node] = Some(spawn(&world, node));
+            }
+            for (node, future) in nodes.iter_mut().enumerate() {
+                let paused = {
+                    let w = lock(&world);
+                    w.nodes[node].paused_until > w.now
+                };
+                if let Some(future) = future.as_mut()
+                    && !paused
+                {
+                    poll_once(future);
+                }
+            }
+            let mut w = lock(&world);
+            for n in 0..NODES {
+                let calls = w.nodes[n].store_calls_this_poll;
+                if calls > 5_000 {
+                    w.violate(
+                        "9",
+                        format!("node{n} made {calls} store calls without waiting"),
+                    );
+                }
+            }
+            w.check_time_limits();
+            if !w.violations.is_empty() {
+                return Err(report(&w));
+            }
+        }
+        Ok(())
+    }));
+    drop(nodes);
+    let w = lock(&world);
+    match outcome {
+        Ok(Ok(())) => Ok(w.stats.clone()),
+        Ok(Err(report)) => Err(report),
+        Err(panic) => {
+            let message = panic
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default();
+            Err(format!("seed {seed} panicked: {message}\n{}", report(&w)))
+        }
+    }
+}
+
+fn env(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+#[test]
+fn model() {
+    let steps = env("ACME_MODEL_STEPS", 1500) as usize;
+    let seeds: Vec<u64> = match std::env::var("ACME_MODEL_SEED") {
+        Ok(seed) => vec![seed.parse().expect("ACME_MODEL_SEED")],
+        Err(_) => (0..env("ACME_MODEL_SEEDS", 300)).collect(),
+    };
+    let mut total = Stats::default();
+    for seed in &seeds {
+        match run_seed(*seed, steps) {
+            Ok(stats) => total.add(&stats),
+            Err(report) => panic!("{report}"),
+        }
+    }
+    eprintln!("{} seeds x {steps} steps: {total:?}", seeds.len());
+    // The model must reach the paths it claims to test.
+    if seeds.len() >= 100 {
+        assert!(total.installs > seeds.len() as u64 / 2, "{total:?}");
+        assert!(
+            total.renewals > 0 && total.failures > 0 && total.rate_limited > 0,
+            "{total:?}"
+        );
+        assert!(
+            total.ari_windows > 0 && total.stale > 0 && total.bad_issued > 0,
+            "{total:?}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Direct tests: one per case the model or a review found. Each drives a
+// calm world (no random problems) through the case step by step, with the
+// same rule checks as the model.
+
+struct Sim {
+    world: W,
+    nodes: Vec<Option<NodeFuture>>,
+}
+
+impl Sim {
+    /// A calm world, the placeholder served, `active` nodes running.
+    fn new(active: &[usize], names: &[&str]) -> Self {
+        let mut world = World::new(1);
+        world.calm = true;
+        for auth in world.auth.values_mut() {
+            auth.info.ari = false;
+        }
+        for name in OPTIONAL {
+            world.dns.insert(name.to_string(), Dns::Here);
+        }
+        let world: W = Arc::new(Mutex::new(world));
+        let admin = Handle {
+            world: world.clone(),
+            node: NODES,
+            inc: 0,
+        };
+        block_on(admin.put_tls_settings(
+            TlsSettingsUpdate {
+                source: CertSource::Acme,
+                directory_url: Some(DIRS[0].to_string()),
+                contact: None,
+                eab: None,
+                challenge: ChallengeKind::TlsAlpn01,
+                key_type: KeyType::EcdsaP256,
+                names: names.iter().map(|n| n.to_string()).collect(),
+            },
+            T0,
+        ))
+        .unwrap();
+        block_on(rp_acme::ensure_placeholder(&admin, HOST, T0)).unwrap();
+        let nodes = (0..NODES)
+            .map(|i| active.contains(&i).then(|| spawn(&world, i)))
+            .collect();
+        let mut sim = Self { world, nodes };
+        sim.poll();
+        sim
+    }
+
+    fn w(&self) -> MutexGuard<'_, World> {
+        lock(&self.world)
+    }
+
+    fn poll(&mut self) {
+        for node in &mut self.w().nodes {
+            node.steps_this_poll = 0;
+            node.store_calls_this_poll = 0;
+            node.clock_reads_this_poll = 0;
+        }
+        for future in self.nodes.iter_mut().flatten() {
+            poll_once(future);
+        }
+        self.w().check_time_limits();
+    }
+
+    /// The first request in flight that `f` picks.
+    fn sent(&self, f: impl Fn(&Call) -> bool) -> Option<u64> {
+        let w = self.w();
+        w.pending(|op| matches!(op.stage, Stage::Sent) && !op.dropped && f(&op.call))
+            .first()
+            .copied()
+    }
+
+    /// The authority answers request `id` now.
+    fn answer(&mut self, id: u64) {
+        {
+            let mut w = self.w();
+            w.act(id);
+            let Stage::Acted(reply) = w.ops[&id].stage.clone() else {
+                unreachable!()
+            };
+            w.ops.get_mut(&id).expect("op").stage = Stage::Ready(reply);
+        }
+        self.poll();
+    }
+
+    /// Request `id` gets `reply` without the authority acting.
+    fn reply(&mut self, id: u64, reply: Reply) {
+        {
+            let mut w = self.w();
+            w.ops.get_mut(&id).expect("op").stage = Stage::Ready(reply);
+        }
+        self.poll();
+    }
+
+    /// One calm step: the oldest request is answered, else the authority
+    /// works, else the clock moves to the next timer.
+    fn tick(&mut self) {
+        if let Some(id) = self.sent(|_| true) {
+            return self.answer(id);
+        }
+        {
+            let mut w = self.w();
+            let work = w.background_work();
+            if let Some((dir, url, validate)) = work.first().cloned() {
+                if validate {
+                    w.validate(&dir, &url);
+                } else {
+                    w.issue(&dir, &url);
+                }
+            } else if let Some(at) = w.earliest_sleep() {
+                w.now = at;
+            } else {
+                w.now += 60;
+            }
+        }
+        self.poll();
+    }
+
+    fn run_until(&mut self, what: &str, done: impl Fn(&World) -> bool) {
+        for _ in 0..5_000 {
+            if done(&self.w()) {
+                return;
+            }
+            self.tick();
+        }
+        panic!("never reached: {what}\n{}", report(&self.w()));
+    }
+
+    fn wake(&mut self, node: usize) {
+        self.w().nodes[node].wakes += 1;
+        self.poll();
+    }
+
+    fn assert_clean(&self) {
+        let w = self.w();
+        assert!(w.violations.is_empty(), "{}", report(&w));
+    }
+}
+
+fn is_new_order(call: &Call) -> bool {
+    matches!(call, Call::NewOrder { .. })
+}
+
+/// "Renew now" pressed while an attempt is under way is answered by the
+/// certificate that attempt installs; it starts no second order.
+#[test]
+fn renew_now_during_an_attempt_is_answered_by_its_certificate() {
+    let mut sim = Sim::new(&[0], &[]);
+    sim.run_until("the first order", |w| !w.order_sends.is_empty());
+    {
+        let mut w = sim.w();
+        let now = w.now;
+        w.settings.as_mut().unwrap().renew_requested_at = Some(now);
+    }
+    sim.run_until("the install", |w| w.stats.installs == 1);
+    for _ in 0..300 {
+        sim.tick();
+    }
+    sim.assert_clean();
+    let w = sim.w();
+    assert_eq!(w.order_sends.len(), 1, "{}", report(&w));
+    assert_eq!(w.settings.as_ref().unwrap().renew_requested_at, None);
+}
+
+/// A failed attempt does not drop "Renew now": the request stays until a
+/// certificate installed after it answers it.
+#[test]
+fn renew_now_survives_a_failed_attempt() {
+    let mut sim = Sim::new(&[0], &[]);
+    sim.run_until("the first certificate", |w| w.stats.installs == 1);
+    for _ in 0..50 {
+        sim.tick();
+    }
+    {
+        let mut w = sim.w();
+        let now = w.now;
+        w.settings.as_mut().unwrap().renew_requested_at = Some(now);
+        w.nodes[0].wakes += 1;
+    }
+    sim.poll();
+    sim.run_until("the renewal order", |w| {
+        w.ops
+            .values()
+            .any(|op| is_new_order(&op.call) && matches!(op.stage, Stage::Sent))
+    });
+    let id = sim.sent(is_new_order).unwrap();
+    sim.reply(
+        id,
+        Reply::Acme(AcmeError::Problem {
+            problem: problem("rejectedIdentifier", "no"),
+            retry_after: None,
+        }),
+    );
+    assert!(
+        sim.w()
+            .settings
+            .as_ref()
+            .unwrap()
+            .renew_requested_at
+            .is_some()
+    );
+    sim.run_until("the renewal", |w| w.stats.installs == 2);
+    sim.assert_clean();
+}
+
+/// Wakes while the controller waits between polls do not make it poll the
+/// same URL again at once (rule 7).
+#[test]
+fn wakes_do_not_shorten_the_poll_spacing() {
+    let mut sim = Sim::new(&[0], &[]);
+    sim.run_until("the challenge is ready", |w| {
+        !w.background_work().is_empty()
+    });
+    for _ in 0..10 {
+        sim.wake(0);
+        if let Some(id) = sim.sent(|c| matches!(c, Call::Authz { .. })) {
+            sim.answer(id);
+        }
+    }
+    sim.assert_clean();
+}
+
+/// A step that ends on a store error and a wake right after it do not
+/// make the controller poll the order again at once (rule 7).
+#[test]
+fn poll_spacing_holds_across_steps() {
+    let mut sim = Sim::new(&[0], &[]);
+    let valid_poll = |sim: &Sim| {
+        let w = sim.w();
+        w.pending(|op| {
+            matches!(op.stage, Stage::Sent)
+                && matches!(&op.call, Call::Order { url, .. }
+                    if w.find_order(url).is_some_and(|o| o.status == OrderStatus::Valid))
+        })
+        .first()
+        .copied()
+    };
+    for _ in 0..5_000 {
+        if valid_poll(&sim).is_some() {
+            break;
+        }
+        sim.tick();
+    }
+    let id = valid_poll(&sim).expect("a poll of a valid order");
+    sim.w().fail_next_save = Some(true);
+    sim.answer(id);
+    sim.wake(0);
+    sim.run_until("the install", |w| w.stats.installs == 1);
+    sim.assert_clean();
+}
+
+/// When the write of a `rateLimited` wait fails, the process still keeps
+/// the wait (rule 7): no order URL is left that would show it again.
+#[test]
+fn backoff_holds_when_the_state_write_fails() {
+    let mut sim = Sim::new(&[0], &[]);
+    sim.run_until("the first order", |w| {
+        w.ops
+            .values()
+            .any(|op| is_new_order(&op.call) && matches!(op.stage, Stage::Sent))
+    });
+    let id = sim.sent(is_new_order).unwrap();
+    let retry_after = sim.w().now + 3_600;
+    sim.w().fail_next_save = Some(false);
+    sim.reply(
+        id,
+        Reply::Acme(AcmeError::Problem {
+            problem: problem("rateLimited", "slow down"),
+            retry_after: Some(retry_after),
+        }),
+    );
+    sim.run_until("the certificate", |w| w.stats.installs == 1);
+    sim.assert_clean();
+    assert!(
+        sim.w()
+            .order_sends
+            .last()
+            .is_some_and(|t| *t >= retry_after)
+    );
+}
+
+/// A count of an issuance whose write committed but whose `finalize` was
+/// not sent moves to the `finalize` that is sent later (rule 7): the week
+/// of the limit starts at the real send.
+#[test]
+fn issuance_is_counted_at_the_finalize_sent() {
+    let mut sim = Sim::new(&[0], &[]);
+    let ready_poll = |sim: &Sim| {
+        let w = sim.w();
+        w.pending(|op| {
+            matches!(op.stage, Stage::Sent)
+                && matches!(&op.call, Call::Order { url, .. }
+                    if w.find_order(url).is_some_and(|o| o.status == OrderStatus::Ready))
+        })
+        .first()
+        .copied()
+    };
+    for _ in 0..5_000 {
+        if ready_poll(&sim).is_some() {
+            break;
+        }
+        sim.tick();
+    }
+    let id = ready_poll(&sim).expect("a poll of a ready order");
+    sim.w().fail_next_save = Some(true);
+    sim.answer(id);
+    sim.run_until("the certificate", |w| w.stats.installs == 1);
+    sim.assert_clean();
+    let w = sim.w();
+    let sent = w.finalized.values().map(|(t, _)| *t).max().unwrap();
+    let state: AcmeState = serde_json::from_str(w.state_json.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        state.issued.last().map(|(t, _)| *t),
+        Some(sent),
+        "{}",
+        report(&w)
+    );
+}
