@@ -117,34 +117,28 @@ fn clip(text: &str, max: usize) -> String {
     }
 }
 
-/// Characters that could make a name pass for an address, or reorder what
-/// a reader sees: `@ < > "`, and Unicode format characters (bidirectional
-/// controls, zero-width characters, the byte order mark).
-fn misleading(c: char) -> bool {
-    matches!(c, '@' | '<' | '>' | '"')
-        || matches!(
-            c,
-            '\u{00AD}'
-                | '\u{061C}'
-                | '\u{180E}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2060}'..='\u{2064}'
-                | '\u{2066}'..='\u{206F}'
-                | '\u{FEFF}'
-                | '\u{FFF9}'..='\u{FFFB}'
-        )
+/// What a sender's name may hold: letters and digits of any script, spaces
+/// and a few ASCII marks. Listed rather than the misleading ones: anything
+/// else could make the name pass for an address (`@`, its fullwidth and
+/// small forms, angle brackets), reorder what a reader sees or hide in it
+/// (format characters). The fillers are letters to Unicode, yet blank.
+fn plain(c: char) -> bool {
+    let filler = matches!(
+        c,
+        '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}' | '\u{3164}' | '\u{FFA0}'
+    );
+    (c.is_alphanumeric() && !filler) || " -_.,:;'&+!?/#()[]".contains(c)
 }
 
 /// The name a note is signed with: the client's, cleaned, or "Assistant".
 /// The sender shows it as "<name> (assistant)" (see [`note_message`]), so
 /// it reads as an assistant's and never as an address.
 pub fn author_name(client_name: &str) -> String {
-    let plain: String = client_name
+    let text: String = client_name
         .chars()
-        .map(|c| if misleading(c) { ' ' } else { c })
+        .map(|c| if plain(c) { c } else { ' ' })
         .collect();
-    let name = clip(&clean_line(&plain), MAX_CLIENT_NAME_CHARS);
+    let name = clip(&clean_line(&text), MAX_CLIENT_NAME_CHARS);
     if name.is_empty() {
         "Assistant".to_owned()
     } else {
@@ -394,28 +388,29 @@ impl Mail {
     }
 
     /// Ends one of the account's grants as [`Mail::oauth_delete_grant`]
-    /// does, and with `remove_notes` destroys the notes of its client that
-    /// are only in the notes folder. Returns how many notes went.
+    /// does, and takes the notes of `client`, the grant's, out of the notes
+    /// folder, also when the grant was already gone (rules 5 and 6 of
+    /// docs/virtual-folders.md). Returns how many.
     pub async fn oauth_delete_grant_with_notes(
         &self,
         account: &Account,
         grant: &str,
-        remove_notes: bool,
+        client: &str,
     ) -> Result<usize> {
         let removed = self
             .store
             .notes()
-            .delete_grant_with_notes(account.id, grant, remove_notes)
+            .delete_grant_with_notes(account.id, grant, client)
             .await?;
-        let Some(removed) = removed else {
-            return Ok(0);
-        };
-        tracing::info!(
-            grant = %removed.grant.id,
-            client = %removed.grant.client_id,
-            notes = removed.notes.len(),
-            "grant revoked by its user"
-        );
+        if removed.grant.is_some() || !removed.notes.is_empty() {
+            tracing::info!(
+                %grant,
+                %client,
+                live = removed.grant.is_some(),
+                notes = removed.notes.len(),
+                "grant revoked by its user, with its notes"
+            );
+        }
         if !removed.notes.is_empty() {
             self.changed(account.id);
         }
@@ -515,7 +510,43 @@ mod tests {
             "Boss boss corp.example"
         );
         assert_eq!(author_name("\u{202E}evil\u{200B}"), "evil");
+        assert_eq!(
+            author_name("boss\u{FF20}corp\u{FE6B}x \u{FF1C}a\u{FF1E}"),
+            "boss corp x a"
+        );
+        for hidden in [
+            '\u{AD}',
+            '\u{600}',
+            '\u{61C}',
+            '\u{180E}',
+            '\u{200E}',
+            '\u{202A}',
+            '\u{2060}',
+            '\u{2068}',
+            '\u{FEFF}',
+            '\u{FFFA}',
+            '\u{E0041}',
+            '\u{2800}',
+            '\u{3164}',
+            '\u{115F}',
+            '\u{FFA0}',
+            '\u{0}',
+        ] {
+            assert_eq!(author_name(&hidden.to_string()), "Assistant", "{hidden:?}");
+        }
         assert_eq!(author_name(" \r\n"), "Assistant");
+        assert_eq!(
+            author_name("Asistente Ñandú 助手 2"),
+            "Asistente Ñandú 助手 2"
+        );
+        assert_eq!(
+            author_name(&"x".repeat(MAX_CLIENT_NAME_CHARS + 1))
+                .chars()
+                .count(),
+            MAX_CLIENT_NAME_CHARS + 1,
+            "clipped, with an ellipsis"
+        );
+        assert!(author_name(&"x".repeat(500)).ends_with('…'));
         let sources = [Source {
             subject: "Budget".into(),
             date: Some("Wed, 10 Dec 2026 09:00:00 +0000".into()),

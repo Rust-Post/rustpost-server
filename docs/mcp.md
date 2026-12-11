@@ -1085,9 +1085,11 @@ account's grants would, after another tab signed in as someone else, be
 told 204 for a grant that stays.
 
 Each grant also carries `notes`: how many notes its client has in the notes
-folder (docs/virtual-folders.md). `removeNotes=true` on the `DELETE` takes
-those notes out of the folder with the grant, in one transaction; any other
-value than `true` or `false` is 400 `request.invalid`. The list also has
+folder (docs/virtual-folders.md). `removeNotes=true&clientId=...` on the `DELETE`,
+with the `client.id` of the grant, takes those notes out of the folder with
+the grant, in one transaction, also when the grant was already gone; any
+other value than `true` or `false`, or no `clientId`, is 400
+`request.invalid`. The list also has
 `noteAuthors`: clients with notes in the folder and no grant left, which
 `DELETE /api/oauth/notes?accountId=...&clientId=...` (204) clears the same
 way, with the same `accountId` checks.

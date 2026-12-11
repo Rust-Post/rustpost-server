@@ -185,7 +185,6 @@ enum Op {
     },
     DeleteGrantWithNotes {
         grant: usize,
-        remove: bool,
     },
     NewGrant {
         account: usize,
@@ -634,10 +633,7 @@ fn generate(world: &mut World, rng: &mut Rng, snaps: &[Snapshot], batch: usize) 
                 match rng.pick(&live) {
                     _ if rng.chance(60) => continue,
                     Some(grant) if rng.chance(40) => Op::DeleteGrant { grant },
-                    Some(grant) => Op::DeleteGrantWithNotes {
-                        grant,
-                        remove: rng.chance(80),
-                    },
+                    Some(grant) => Op::DeleteGrantWithNotes { grant },
                     None => continue,
                 }
             }
@@ -843,15 +839,16 @@ async fn run(store: Arc<PostgresStore>, world_view: Arc<WorldView>, op: Op, tag:
                 Err(error) => Outcome::Failed(error.to_string()),
             }
         }
-        Op::DeleteGrantWithNotes { grant, remove } => {
+        Op::DeleteGrantWithNotes { grant } => {
             let grant = &world_view.grants[*grant];
+            let client = &world_view.clients[grant.client].id;
             let account = info(grant.account).account.id;
             match store
                 .notes()
-                .delete_grant_with_notes(account, &grant.id, *remove)
+                .delete_grant_with_notes(account, &grant.id, client)
                 .await
             {
-                Ok(found) => Outcome::Removed(found.map(|removed| removed.notes)),
+                Ok(removed) => Outcome::Removed(Some(removed.notes)),
                 Err(error) => Outcome::Failed(error.to_string()),
             }
         }
@@ -985,6 +982,19 @@ async fn check(world: &World) -> Vec<String> {
         broken.push(format!(
             "rule 1: messages in the notes folder without a note: {strays:?}"
         ));
+    }
+
+    // Whatever moved, the mailboxes' counts are what they hold.
+    let counts: Vec<String> = sqlx::query_scalar(
+        "SELECT b.account_id || ' ' || b.name FROM mailbox b \
+         WHERE b.total <> (SELECT COUNT(*) FROM mailbox_message m \
+           WHERE m.account_id = b.account_id AND m.mailbox_id = b.id)",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    if !counts.is_empty() {
+        broken.push(format!("mailboxes with a wrong total: {counts:?}"));
     }
 
     // Rule 2: no children, nothing named under it, one per account.
@@ -1367,16 +1377,13 @@ async fn notes_keep_their_rules_under_random_concurrent_changes() {
                 (Op::DeleteGrant { grant }, Outcome::Removed(Some(_))) => {
                     world.grants[*grant].deleted = Some(batch);
                 }
-                (Op::DeleteGrantWithNotes { grant, remove }, Outcome::Removed(Some(notes))) => {
+                (Op::DeleteGrantWithNotes { grant }, Outcome::Removed(Some(notes))) => {
                     let info = world.grants[*grant].clone();
-                    world.grants[*grant].deleted = Some(batch);
-                    if *remove {
-                        let client = world.clients[info.client].id.clone();
-                        let removal = (batch, info.account, client, info.id.clone());
-                        took_out.push((removal, notes.clone()));
-                    } else if !notes.is_empty() {
-                        failures.push(format!("{op:?} removed notes it was not asked to"));
-                    }
+                    // It may have gone before, some other way.
+                    world.grants[*grant].deleted.get_or_insert(batch);
+                    let client = world.clients[info.client].id.clone();
+                    let removal = (batch, info.account, client, info.id.clone());
+                    took_out.push((removal, notes.clone()));
                 }
                 (Op::RemoveClientNotes { account, client }, Outcome::Removed(Some(notes))) => {
                     let client = world.clients[*client].id.clone();
@@ -1658,13 +1665,33 @@ async fn removal_takes_every_note_out_of_the_folder() {
         .unwrap();
     let authors = store.notes().note_authors(account).await.unwrap();
     assert_eq!(authors[0].notes, 2);
+    let grant = &direct.world.grants[0];
+    let before = store.state(account, "email").await.unwrap();
     let removed = store
         .notes()
-        .delete_grant_with_notes(account, &direct.world.grants[0].id, true)
+        .delete_grant_with_notes(account, &grant.id, &direct.world.clients[grant.client].id)
+        .await
+        .unwrap();
+    assert_eq!(removed.grant.unwrap().id, grant.id);
+    assert_eq!(removed.notes, vec![filed, only]);
+    // Sessions and JMAP clients hear of each.
+    let mut changed: Vec<(String, i64, String)> = store
+        .changes_since(account, before, 100)
         .await
         .unwrap()
-        .unwrap();
-    assert_eq!(removed.notes, vec![filed, only]);
+        .into_iter()
+        .map(|change| (change.kind, change.object_id, change.op))
+        .collect();
+    changed.retain(|(kind, _, _)| kind == "email");
+    changed.sort();
+    changed.dedup();
+    assert_eq!(
+        changed,
+        vec![
+            ("email".to_owned(), filed, "u".to_owned()),
+            ("email".to_owned(), only, "d".to_owned()),
+        ]
+    );
     assert!(store.messages(account, folder).await.unwrap().is_empty());
     assert!(store.email(account, only).await.unwrap().is_none());
     let archived: Vec<EmailId> = store
@@ -1685,8 +1712,9 @@ async fn removal_takes_every_note_out_of_the_folder() {
     );
 }
 
-/// Rule 6 without a grant: an app whose grant expired or went without its
-/// notes still has them removed by client.
+/// Rules 5 and 6: an app's notes go although its grant went first, some
+/// other way (it expired, the app revoked it, another tab removed it):
+/// with the removal the user asked for then, and by client alone.
 #[tokio::test]
 async fn notes_of_an_app_without_a_grant_can_go() {
     let direct = Direct::new().await;
@@ -1700,20 +1728,116 @@ async fn notes_of_an_app_without_a_grant_can_go() {
         .await
         .unwrap()
         .unwrap();
-    let again = store
-        .notes()
-        .delete_grant_with_notes(account, &grant.id, true)
-        .await
-        .unwrap();
-    assert_eq!(again, None);
     let client = &direct.world.clients[grant.client].id;
-    let taken = store
+    let removed = store
         .notes()
-        .remove_client_notes(account, client)
+        .delete_grant_with_notes(account, &grant.id, client)
         .await
         .unwrap();
-    assert_eq!(taken, vec![note]);
+    assert_eq!(removed.grant, None);
+    assert_eq!(removed.notes, vec![note]);
     assert!(store.messages(account, folder).await.unwrap().is_empty());
+
+    let live = direct
+        .world
+        .grants
+        .iter()
+        .find(|g| g.account == 0 && g.client != grant.client)
+        .unwrap();
+    let op = Op::Write {
+        account: 0,
+        grant: live.id.clone(),
+        kind: "note",
+        key: None,
+        about: Vec::new(),
+        sources: Vec::new(),
+        bogus: false,
+    };
+    let written = store.notes().write_note(direct.view().note(&op, 2)).await;
+    let NoteWritten::Written { email_id, .. } = written.unwrap() else {
+        panic!("not written");
+    };
+    let other = &direct.world.clients[live.client].id;
+    let taken = store.notes().remove_client_notes(account, client).await;
+    assert_eq!(taken.unwrap(), Vec::<EmailId>::new());
+    let taken = store.notes().remove_client_notes(account, other).await;
+    assert_eq!(taken.unwrap(), vec![email_id]);
+}
+
+/// Rule 6: a note the user files elsewhere while its app's notes are taken
+/// out stays there. A removal that read the notes before it had the
+/// account's lock would still see it only in the folder, and destroy it.
+#[tokio::test]
+async fn a_note_filed_during_a_removal_is_kept() {
+    let direct = Direct::new().await;
+    let (note, folder, _) = direct.write(None, 1).await;
+    let info = &direct.world.accounts[0];
+    let account = info.account.id;
+    let store = direct.store().clone();
+    let mut filing = store.pool.begin().await.unwrap();
+    let change = EmailChange {
+        add_mailboxes: vec![info.archive],
+        ..EmailChange::default()
+    };
+    crate::ops::update_email(&mut filing, account, note, change)
+        .await
+        .unwrap();
+    let client = direct.world.clients[direct.world.grants[0].client]
+        .id
+        .clone();
+    let removal = {
+        let store = store.clone();
+        tokio::spawn(async move { store.notes().remove_client_notes(account, &client).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!removal.is_finished(), "the removal did not wait");
+    filing.commit().await.unwrap();
+    assert_eq!(removal.await.unwrap().unwrap(), vec![note]);
+    assert!(store.messages(account, folder).await.unwrap().is_empty());
+    let archived = store.messages(account, info.archive).await.unwrap();
+    assert_eq!(archived[0].email_id, note);
+}
+
+/// A note's links to messages that are gone are left out.
+#[tokio::test]
+async fn links_to_deleted_messages_are_left_out() {
+    let direct = Direct::new().await;
+    let info = &direct.world.accounts[0];
+    let account = info.account.id;
+    let store = direct.store();
+    let mut mail = Vec::new();
+    for tag in [10, 11] {
+        let new = new_email(&info.account, info.inbox, tag);
+        mail.push(store.deliver(new).await.unwrap().email_id);
+    }
+    let mut note = direct.note(None, 1);
+    note.about = mail.clone();
+    note.sources = mail.clone();
+    store.notes().write_note(note).await.unwrap();
+    store.destroy_emails(account, vec![mail[0]]).await.unwrap();
+    let all = NoteQuery::default();
+    let (found, _) = store.notes().list_notes(account, all).await.unwrap();
+    assert_eq!(found[0].about, vec![mail[1]]);
+    assert_eq!(found[0].sources, vec![mail[1]]);
+}
+
+/// Connected apps name an app as its newest note does.
+#[tokio::test]
+async fn an_author_goes_by_its_newest_name() {
+    let direct = Direct::new().await;
+    for (tag, name, created_at) in [(1, "New", 200), (2, "Old", 100)] {
+        let mut note = direct.note(None, tag);
+        note.client_name = name.into();
+        note.created_at = created_at;
+        direct.store().notes().write_note(note).await.unwrap();
+    }
+    let account = direct.world.accounts[0].account.id;
+    let authors = direct.store().notes().note_authors(account).await.unwrap();
+    assert_eq!(authors.len(), 1);
+    assert_eq!(
+        (authors[0].client_name.as_str(), authors[0].notes),
+        ("New", 2)
+    );
 }
 
 /// Rule 5's lock order: a removal with notes takes the account before the
@@ -1749,10 +1873,11 @@ async fn removals_and_writes_do_not_deadlock() {
         }));
         let store = direct.store().clone();
         let id = grant.id.clone();
+        let client = direct.world.clients[grant.client].id.clone();
         tasks.push(tokio::spawn(async move {
             store
                 .notes()
-                .delete_grant_with_notes(account, &id, true)
+                .delete_grant_with_notes(account, &id, &client)
                 .await
                 .map(|_| ())
         }));
@@ -1826,10 +1951,15 @@ async fn notes_stay_in_their_account() {
     // Ben cannot remove Ana's grant.
     let removed = store
         .notes()
-        .delete_grant_with_notes(ben.account.id, &ana_grant.id, true)
+        .delete_grant_with_notes(
+            ben.account.id,
+            &ana_grant.id,
+            &world.clients[ana_grant.client].id,
+        )
         .await
         .unwrap();
-    assert_eq!(removed, None);
+    assert_eq!(removed.grant, None);
+    assert!(removed.notes.is_empty());
     assert!(direct.write(None, 5).await.0 > 0);
     assert!(store.email(ana.account.id, note).await.unwrap().is_some());
 }

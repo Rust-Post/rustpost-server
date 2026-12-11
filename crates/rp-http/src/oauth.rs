@@ -988,7 +988,7 @@ async fn decide(
 }
 
 /// `notes`: how many notes of the grant's client are in the notes folder,
-/// which removing it with `removeNotes=true` deletes (docs/virtual-folders.md
+/// which removing it with `removeNotes=true` takes out (docs/virtual-folders.md
 /// 7).
 fn grant_json(grant: &OauthGrant, notes: u64) -> Value {
     let scopes: Vec<&str> = grant.scope.split(' ').filter(|s| !s.is_empty()).collect();
@@ -1064,6 +1064,14 @@ fn shown_account(authed: &Authed, query: &mut HashMap<String, String>) -> Result
     Ok(())
 }
 
+/// The app whose notes are to go, from `clientId`. PostgreSQL takes no NUL.
+fn named_client(query: &mut HashMap<String, String>) -> Result<String, Problem> {
+    query
+        .remove("clientId")
+        .filter(|client| !client.is_empty() && !client.contains('\0'))
+        .ok_or_else(|| Problem::invalid("Expected clientId, a query parameter"))
+}
+
 /// Takes the notes of one app out of the notes folder, whether or not it
 /// still has a grant (docs/virtual-folders.md 2, rule 6). 204 also when it
 /// had none.
@@ -1074,10 +1082,7 @@ async fn delete_notes(
 ) -> Result<StatusCode, Problem> {
     let mut query = query.map(|Query(query)| query).unwrap_or_default();
     shown_account(&authed, &mut query)?;
-    let client = query
-        .remove("clientId")
-        .filter(|client| !client.is_empty())
-        .ok_or_else(|| Problem::invalid("Expected clientId, a query parameter"))?;
+    let client = named_client(&mut query)?;
     app.mail
         .remove_client_notes(&authed.account, &client)
         .await
@@ -1086,9 +1091,10 @@ async fn delete_notes(
 }
 
 /// 204 also when the grant was already gone, or was never the caller's.
-/// With `removeNotes=true`, its client's notes are taken out of the notes
-/// folder in the same transaction (docs/virtual-folders.md 2, rules 5 and
-/// 6).
+/// With `removeNotes=true`, the notes of `clientId`, the grant's app, are
+/// taken out of the notes folder in the same transaction, also when the
+/// grant was gone (docs/virtual-folders.md 2, rules 5 and 6): the page
+/// cannot tell that 204 from one that removed it.
 async fn delete_grant(
     State(app): State<App>,
     authed: Authed,
@@ -1106,9 +1112,13 @@ async fn delete_grant(
         Some(_) => return Err(Problem::invalid("removeNotes is true or false")),
     };
     let Path(id) = path.map_err(|_| Problem::invalid("Invalid path"))?;
+    if id.contains('\0') {
+        return Err(Problem::invalid("Invalid path"));
+    }
     if remove_notes {
+        let client = named_client(&mut query)?;
         app.mail
-            .oauth_delete_grant_with_notes(&authed.account, &id, true)
+            .oauth_delete_grant_with_notes(&authed.account, &id, &client)
             .await
             .map_err(Problem::server_error)?;
     } else {

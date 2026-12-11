@@ -129,7 +129,9 @@ pub struct NoteQuery {
 /// What [`NoteStore::delete_grant_with_notes`] did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GrantRemoved {
-    pub grant: OauthGrant,
+    /// The grant deleted; `None` if the account had no such grant (any
+    /// more).
+    pub grant: Option<OauthGrant>,
     /// The notes taken out of the folder (rule 6).
     pub notes: Vec<EmailId>,
 }
@@ -159,16 +161,16 @@ pub trait NoteStore: Send + Sync + 'static {
     async fn notes_folder(&self, account: AccountId) -> Result<Option<Mailbox>>;
     /// The clients with notes in the notes folder, and how many.
     async fn note_authors(&self, account: AccountId) -> Result<Vec<NoteClient>>;
-    /// Deletes the account's grant `grant` and, with `remove_notes`, takes
-    /// its client's notes out of the notes folder (rule 6), in one
-    /// transaction. `None` if the account has no such grant: then nothing
-    /// is removed.
+    /// Deletes the account's grant `grant` and takes `client`'s notes out
+    /// of the notes folder (rule 6), in one transaction. The client is the
+    /// caller's to name, so its notes go also when the grant went first
+    /// some other way (it expired, the app revoked it).
     async fn delete_grant_with_notes(
         &self,
         account: AccountId,
         grant: &str,
-        remove_notes: bool,
-    ) -> Result<Option<GrantRemoved>>;
+        client: &str,
+    ) -> Result<GrantRemoved>;
     /// Takes `client`'s notes out of the notes folder (rule 6), whether or
     /// not it has a grant left, and returns them.
     async fn remove_client_notes(&self, account: AccountId, client: &str) -> Result<Vec<EmailId>>;

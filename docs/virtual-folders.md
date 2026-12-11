@@ -17,7 +17,7 @@ this document closes its open questions.
 | What the user can do | Read, mark, flag, delete, move or copy notes out and back in (undo, restore from Trash), delete the folder. The folder comes back with the next note |
 | Kinds | A fixed list: `brief`, `summary`, `note`, `tasks`. Shown as a keyword (`$brief`, `$summary`, `$note`, `$tasks`; keywords are stored in lower case), as a subject prefix (`[Brief] ...`), and as tabs and chips in the webmail |
 | Format | The assistant writes Markdown. The server sends it as `multipart/alternative`: the Markdown as text, and HTML it renders itself, where raw HTML is shown as text, an image as its description, and a link other than `http`, `https` and `mailto` as its text |
-| Sender | Set by the server: `From: "<client name> (assistant)" <assistant@rustpost.invalid>`, `To:` the user. `.invalid` (RFC 2606) is nobody's domain, so a note cannot pass for mail from a person and a reply goes nowhere. The name loses `@ < > "` and Unicode format characters, so it cannot read as an address or be reordered |
+| Sender | Set by the server: `From: "<client name> (assistant)" <assistant@rustpost.invalid>`, `To:` the user. `.invalid` (RFC 2606) is nobody's domain, so a note cannot pass for mail from a person and a reply goes nowhere. The name keeps only letters, digits, spaces and common ASCII punctuation, so it cannot read as an address, be reordered or look empty |
 | Replacing | A note may carry a `key` (`daily-2026-12-10`). Writing again with a key the same client used replaces its note, so a regenerated summary or a retried call does not leave two |
 | Links | `about`: the messages the note is about; the webmail shows the note as a card on top of each of them. `sources`: the messages it drew on; the webmail lists them ("Based on 5 messages") |
 | Lifetime | Notes do not expire. They stay until the user deletes them |
@@ -32,7 +32,9 @@ protocol; each is checked by the model test of section 8.
 
 1. The IA folder holds only notes: every message in it has a `note` row.
    A new message gets there only through `write_note`; a note the user
-   moved out may come back (undo, restore from Trash).
+   moved out may come back (undo, restore from Trash). A copy of a note
+   made while the note is still in IA would be a new message, so it is
+   refused as any other mail is.
 2. An account has at most one IA folder, and it has no children. It cannot
    be renamed or moved, and no folder can be created or renamed under it.
 3. A note's attribution (client, grant, kind, sources, about) is the one
@@ -45,7 +47,9 @@ protocol; each is checked by the model test of section 8.
 5. A `write_note` that commits after the grant it runs under was removed
    writes nothing. So after "remove the app and its notes" returns, no note
    its client wrote before is left in IA, and none of that grant appears
-   later.
+   later. That holds also when the grant went first some other way (it
+   expired, the app revoked it, another tab removed it): the request names
+   the client.
 6. Removing an app's notes takes each note of that client out of IA: a
    note only in IA is destroyed, a note the user also filed elsewhere stays
    there. Nothing else changes. The count connected apps show is exactly
@@ -54,9 +58,15 @@ protocol; each is checked by the model test of section 8.
    as a mailbox that does not exist: the message goes where the rule's
    default goes, and the delivery does not fail.
 
-Every rule is enforced in the store (`rp-store-postgres`), in the
+Rules 1 to 6 are enforced in the store (`rp-store-postgres`), in the
 transaction that makes the change, under the account lock, so no protocol
-can skip it. Protocol layers check too, to answer with the right error.
+can skip them. Protocol layers check too, to answer with the right error.
+Rule 7 is Sieve's: it never sees the folder (section 4).
+
+A node from before migration 0022 that is still running knows none of
+this: it can put mail in IA and folders under it, and nothing repairs that
+later. In a rolling upgrade, let no app ask for `folders:write` until no
+older node runs.
 
 Lock order: the account lock (`lock_account`) before any `oauth_grant` row.
 `write_note` takes the account lock, then reads its grant `FOR KEY SHARE`;
@@ -96,7 +106,7 @@ it, and readers leave out ids that no longer exist.
 
 ## 4. Store
 
-New `Store` methods (rp-store trait, conformance checks, PostgreSQL):
+The `NoteStore` methods (rp-store trait, PostgreSQL):
 
 - `write_note(NewNote) -> NoteWritten`: lock the account; read the grant
   `FOR KEY SHARE` (gone: `NoteWritten::GrantGone`); find the `notes` mailbox or
@@ -108,9 +118,9 @@ New `Store` methods (rp-store trait, conformance checks, PostgreSQL):
   position and limit.
 - `notes_folder(account)` and `note_authors(account)` (the clients with
   notes in the folder and how many, for connected apps).
-- `delete_grant_with_notes(account, grant, remove_notes)`: lock the
-  account; delete the grant (if it is the account's); with `remove_notes`,
-  take its client's notes out of IA (rule 6). One transaction.
+- `delete_grant_with_notes(account, grant, client)`: lock the account;
+  delete the grant (if it is the account's and still there); take the
+  client's notes out of IA (rule 6). One transaction.
 - `remove_client_notes(account, client)`: the same removal for a client
   with no grant left.
 
@@ -122,7 +132,7 @@ Existing paths gain a check:
   rename of INBOX, a new email's other mailboxes) refuses it unless the
   email is a note.
 - `insert_mailbox` and `relocate_mailbox` refuse a parent that is the
-  `notes` mailbox or lies under it (`Refusal::NotesMailbox`);
+  `notes` mailbox (`Refusal::NotesMailbox`), so nothing lies under it;
   `relocate_mailbox` already refuses to move a role mailbox.
 - `destroy_mailbox` allows the `notes` role, as it allows a plain folder.
 
@@ -139,7 +149,7 @@ by the store and goes to the default too.
 ## 5. The message
 
 ```
-From: "Claude" <assistant@rustpost.invalid>
+From: "Claude (assistant)" <assistant@rustpost.invalid>
 To: <the account's address>
 Subject: [Summary] Wednesday 10 December
 Date: ...
@@ -156,8 +166,8 @@ text/plain: the Markdown, then
 text/html: the rendered Markdown and the same footer
 ```
 
-The client name comes from the client's metadata, so it is cleaned: control
-characters removed, at most 64 characters, RFC 2047 encoded when not ASCII.
+The client name comes from the client's metadata, so it is cleaned: only
+the characters of section 1 kept, at most 64 of them, RFC 2047 encoded when not ASCII.
 The subjects in the footer are those of the user's own messages.
 
 Markdown rendering uses `pulldown-cmark` (MIT) with tables,
@@ -192,17 +202,20 @@ Capability `https://rustpost.org/ns/jmap/notes`.
 
 - `Mailbox` gains `isNotes` (true for the IA folder). Its `role` stays
   null, as RFC 8621 only allows registered roles, and `myRights` has
-  `mayAddItems`, `mayCreateChild` and `mayRename` false.
+  `mayAddItems`, `mayCreateChild` and `mayRename` false. `mayAddItems` is
+  about mail: a note that was moved out may be put back all the same, which
+  the webmail does for an undo.
 - `Note/get`: ids are email ids (an email that is not a note is in
   `notFound`), so `#ids` of an `Email/query` works. Properties: `id`,
-  `kind`, `clientId`, `clientName`, `createdAt`, `about`, `sources` (ids
-  that still exist). `state` is the Email state.
-- `Note/query`: filter `kind`, `about` (an email id), `inNotesFolder`;
-  newest first; `position` and `limit`.
+  `kind`, `key`, `clientId`, `clientName`, `createdAt`, `about`, `sources`
+  (ids that still exist), `inNotesFolder`. `state` is the Email state.
+- `Note/query`: filter `kind`, `about` (an email id), `clientId`,
+  `inNotesFolder`; newest first; `position` and `limit`.
 
 Connected apps (docs/mcp.md 6.3): each grant gains `notes`, the number of
 notes of its client in IA, and `DELETE /api/oauth/grants/{id}` accepts
-`removeNotes=true` (rules 5 and 6). The list gains `noteAuthors`, the
+`removeNotes=true` with `clientId`, the app whose notes go (rules 5 and 6;
+400 without it). The list gains `noteAuthors`, the
 clients with notes in IA and no grant left, each with `clientId`,
 `clientName` and `notes`; `DELETE /api/oauth/notes?accountId=...&clientId=...`
 takes such a client's notes out of IA (rule 6).
@@ -238,7 +251,8 @@ The webmail:
   other mail does not, a replaced note the user had filed, a removal that
   leaves filed notes where the user put them, notes of an app without a
   grant, removals racing writes on the same grants (the deadlock of the
-  other lock order), and every query scoped to its account (email ids are
+  other lock order), a note filed elsewhere while its app's notes are taken
+  out, and every query scoped to its account (email ids are
   per account, so the same number names another account's objects).
 - **Mutation check**: each guard of section 4 removed in turn must fail the
   model test or a direct test. The count is in the pull request.

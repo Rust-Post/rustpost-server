@@ -336,21 +336,17 @@ pub(crate) async fn delete_grant_with_notes(
     conn: &mut Conn,
     account: AccountId,
     grant: &str,
-    remove_notes: bool,
-) -> Result<Option<GrantRemoved>> {
+    client: &str,
+) -> Result<GrantRemoved> {
     // The account first, as `write_note` takes it: a note being written
     // under this grant is either committed before, and taken out below, or
     // finds the grant gone (rule 5). The other order deadlocks with it.
     ops::lock_account(conn, account).await?;
-    let Some(grant) = crate::oauth::delete_grant(conn, grant, Some(account)).await? else {
-        return Ok(None);
-    };
-    let notes = if remove_notes {
-        take_out_notes(conn, account, &grant.client_id).await?
-    } else {
-        Vec::new()
-    };
-    Ok(Some(GrantRemoved { grant, notes }))
+    let grant = crate::oauth::delete_grant(conn, grant, Some(account)).await?;
+    // Also when the grant was gone: the user asked for an app without its
+    // notes, whoever ended the grant.
+    let notes = take_out_notes(conn, account, client).await?;
+    Ok(GrantRemoved { grant, notes })
 }
 
 pub(crate) async fn remove_client_notes(
@@ -358,6 +354,8 @@ pub(crate) async fn remove_client_notes(
     account: AccountId,
     client: &str,
 ) -> Result<Vec<EmailId>> {
+    // Before the notes are read: one the user files elsewhere meanwhile
+    // must not be taken for one only in the folder, and destroyed.
     ops::lock_account(conn, account).await?;
     take_out_notes(conn, account, client).await
 }
@@ -388,13 +386,11 @@ impl NoteStore for PostgresStore {
         &self,
         account: AccountId,
         grant: &str,
-        remove_notes: bool,
-    ) -> Result<Option<GrantRemoved>> {
+        client: &str,
+    ) -> Result<GrantRemoved> {
+        let client = client.to_owned();
         write!(self, |c| delete_grant_with_notes(
-            c,
-            account,
-            grant,
-            remove_notes
+            c, account, grant, &client
         ))
     }
 

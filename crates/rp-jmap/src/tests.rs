@@ -1714,6 +1714,50 @@ async fn the_notes_folder_over_jmap() {
     assert_eq!(r[2][1]["type"], "unsupportedFilter");
     assert_eq!(r[3][1]["ids"], json!([written[1].0]));
     assert_eq!(r[3][1]["total"], 3);
+    assert_eq!(r[3][1]["limit"], 1);
+
+    // A note moved out is still a note, and an undo brings it back.
+    let put = async |from: &str, to: &str| {
+        let moved = env
+            .call(
+                "Email/set",
+                json!({ "accountId": env.id(), "update": { &written[0].0: {
+                    format!("mailboxIds/{from}"): null, format!("mailboxIds/{to}"): true } } }),
+            )
+            .await;
+        assert!(moved[1]["updated"].get(&written[0].0).is_some(), "{moved}");
+    };
+    let query = async |filter: Value| {
+        let answers = notes(json!([["Note/query",
+            { "accountId": env.id(), "filter": filter, "limit": 1000 }, "q"]]))
+        .await
+        .unwrap();
+        answers["methodResponses"][0][1].clone()
+    };
+    let inbox_id = env.inbox().await;
+    put(&folder, &inbox_id).await;
+    let out = query(json!({ "inNotesFolder": false })).await;
+    assert_eq!(out["ids"], json!([written[0].0]), "{out}");
+    assert_eq!(out["limit"], 256, "no more than a page");
+    let inside = query(json!({ "inNotesFolder": true, "kind": "brief" })).await;
+    assert_eq!(inside["ids"], json!([written[2].0]), "{inside}");
+    put(&inbox_id, &folder).await;
+    assert_eq!(query(json!({ "inNotesFolder": true })).await["total"], 3);
+
+    for (filter, total) in [
+        (json!({ "clientId": "https://c.example/c.json" }), 3),
+        (json!({ "clientId": "https://other.example/" }), 0),
+        (json!({ "about": inbox[0] }), 0),
+        (json!({ "about": "nonsense" }), 0),
+    ] {
+        assert_eq!(query(filter.clone()).await["total"], total, "{filter}");
+    }
+    let unknown = query(json!({ "kind": "poem" })).await;
+    assert_eq!(unknown["type"], "unsupportedFilter", "{unknown}");
+    assert_eq!(
+        unknown["description"],
+        "kind is one of brief, summary, note, tasks"
+    );
 
     let gone = env
         .call(

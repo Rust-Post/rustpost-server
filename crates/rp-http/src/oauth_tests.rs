@@ -693,6 +693,7 @@ async fn everything_answers_404_while_mcp_is_off() {
         ("POST", "/api/oauth/authorize/decide"),
         ("GET", "/api/oauth/grants"),
         ("DELETE", "/api/oauth/grants/abc"),
+        ("DELETE", "/api/oauth/notes"),
     ];
     // Signed in, signed out or with a session that ended: the routes are
     // not there, rather than asking for a session first.
@@ -794,6 +795,7 @@ async fn only_a_served_metadata_document_may_be_cached() {
         "/api/oauth/authorize/decide",
         "/api/oauth/grants",
         "/api/oauth/grants/abc",
+        "/api/oauth/notes",
     ];
     let paths: Vec<&str> = PUBLIC_PATHS
         .iter()
@@ -3737,7 +3739,8 @@ async fn an_approval_needs_the_session_live_by_the_configured_idle_timeout() {
 #[tokio::test(flavor = "multi_thread")]
 async fn removing_an_app_can_remove_its_notes() {
     let env = env().await;
-    let (_, cookie, tokens) = env.connect("ana", "folders:write").await;
+    let (client, cookie, tokens) = env.connect("ana", "folders:write").await;
+    let (unused, ..) = env.connect("ana", "folders:write").await;
     let bearer = format!("Bearer {}", tokens.access);
     for title in ["one", "two"] {
         let call = json!({
@@ -3755,35 +3758,98 @@ async fn removing_an_app_can_remove_its_notes() {
         );
     }
     let grants = env.grants(&cookie).await;
-    assert_eq!(grants[0]["notes"], 2, "{grants:?}");
-    let id = grants[0]["id"].as_str().unwrap().to_owned();
+    let of = |client: &str| {
+        let grant = grants.iter().find(|g| g["client"]["id"] == client).unwrap();
+        (grant["id"].as_str().unwrap().to_owned(), &grant["notes"])
+    };
+    assert_eq!(of(&client).1, 2, "{grants:?}");
+    assert_eq!(of(&unused).1, 0, "{grants:?}");
+    let reply = env.get("/api/oauth/grants", Some(&cookie)).await;
+    assert_eq!(reply.json()["noteAuthors"], json!([]), "it has its grant");
+    let id = of(&client).0;
 
     let account = env.account(&cookie).await;
-    let bad = env
-        .api(
-            "DELETE",
-            &format!("/api/oauth/grants/{id}?accountId={account}&removeNotes=yes"),
-            Value::Null,
-            Some(&cookie),
-        )
-        .await;
-    assert_eq!(bad.status, StatusCode::BAD_REQUEST);
-    assert_eq!(env.grants(&cookie).await.len(), 1);
+    let delete = async |query: &str| {
+        let path = format!("/api/oauth/grants/{id}?accountId={account}{query}");
+        env.api("DELETE", &path, Value::Null, Some(&cookie))
+            .await
+            .status
+    };
+    let named = format!("&clientId={}", encoded(&client));
+    for bad in [
+        format!("&removeNotes=yes{named}"),
+        // The notes of which app? Asked for, not ignored.
+        "&removeNotes=true".to_owned(),
+        "&removeNotes=true&clientId=".to_owned(),
+        "&removeNotes=true&clientId=%00".to_owned(),
+    ] {
+        assert_eq!(delete(&bad).await, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    let nul = format!("/api/oauth/grants/%00?accountId={account}");
+    let nul = env.api("DELETE", &nul, Value::Null, Some(&cookie)).await;
+    assert_eq!(nul.status, StatusCode::BAD_REQUEST);
+    assert_eq!(env.grants(&cookie).await.len(), 2);
 
-    let removed = env
-        .api(
-            "DELETE",
-            &format!("/api/oauth/grants/{id}?accountId={account}&removeNotes=true"),
-            Value::Null,
-            Some(&cookie),
-        )
-        .await;
+    // The grant goes some other way (here the plain removal, which leaves
+    // the notes), and then the user confirms on a page that still lists
+    // it: 204 means the notes went.
+    let ana: rp_core::AccountId = account.parse().unwrap();
+    let left = async || {
+        let folder = env.mail.notes_folder(ana).await.unwrap().unwrap();
+        env.mail.messages(ana, folder.id).await.unwrap().len()
+    };
+    assert_eq!(
+        delete(&format!("&removeNotes=false{named}")).await,
+        StatusCode::NO_CONTENT
+    );
+    assert!(!env.works(&tokens.access).await);
+    assert_eq!(left().await, 2);
+    assert_eq!(
+        delete(&format!("&removeNotes=true{named}")).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(left().await, 0);
+}
+
+/// Removing an app that is still connected with `removeNotes=true`: the
+/// grant, its tokens and its notes go at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn removing_a_connected_app_takes_its_notes_along() {
+    let env = env().await;
+    let (client, cookie, tokens) = env.connect("ana", "folders:write").await;
+    let call = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": { "name": "write_note",
+                    "arguments": { "kind": "note", "title": "t", "body": "b" } },
+    });
+    let bearer = format!("Bearer {}", tokens.access);
+    let reply = env.mcp_with(Some(&bearer), &call.to_string()).await;
+    assert_eq!(reply.json()["result"]["isError"], false);
+    let account = env.account(&cookie).await;
+    let ana: rp_core::AccountId = account.parse().unwrap();
+    let mut watch = env.mail.subscribe(ana);
+    let id = env.grants(&cookie).await[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let path = format!(
+        "/api/oauth/grants/{id}?accountId={account}&removeNotes=true&clientId={}",
+        encoded(&client)
+    );
+    let removed = env.api("DELETE", &path, Value::Null, Some(&cookie)).await;
     assert_eq!(removed.status, StatusCode::NO_CONTENT);
     assert!(env.grants(&cookie).await.is_empty());
     assert!(!env.works(&tokens.access).await);
-    let ana: rp_core::AccountId = account.parse().unwrap();
     let folder = env.mail.notes_folder(ana).await.unwrap().unwrap();
     assert_eq!(env.mail.messages(ana, folder.id).await.unwrap().len(), 0);
+    // Sessions watching the account look again.
+    tokio::time::timeout(Duration::from_secs(5), watch.changed())
+        .await
+        .expect("no session was woken");
+}
+
+fn encoded(client: &str) -> String {
+    percent_encoding::utf8_percent_encode(client, percent_encoding::NON_ALPHANUMERIC).to_string()
 }
 
 /// An app whose grant went without its notes (removed alone, or expired)
@@ -3822,26 +3888,27 @@ async fn notes_of_an_app_without_a_grant_can_go() {
     let path = |account: &str| {
         format!(
             "/api/oauth/notes?accountId={account}&clientId={}",
-            percent_encoding::utf8_percent_encode(&client, percent_encoding::NON_ALPHANUMERIC)
+            encoded(&client)
         )
     };
     let other = env
         .api("DELETE", &path("someone-else"), Value::Null, Some(&cookie))
         .await;
     assert_eq!(other.status, StatusCode::CONFLICT);
-    let missing = env
-        .api(
-            "DELETE",
-            &format!("/api/oauth/notes?accountId={account}"),
-            Value::Null,
-            Some(&cookie),
-        )
-        .await;
-    assert_eq!(missing.status, StatusCode::BAD_REQUEST);
+    for client in ["", "&clientId=", "&clientId=%00"] {
+        let path = format!("/api/oauth/notes?accountId={account}{client}");
+        let bad = env.api("DELETE", &path, Value::Null, Some(&cookie)).await;
+        assert_eq!(bad.status, StatusCode::BAD_REQUEST, "{client}");
+    }
+    let ana: rp_core::AccountId = account.parse().unwrap();
+    let mut watch = env.mail.subscribe(ana);
     let removed = env
         .api("DELETE", &path(&account), Value::Null, Some(&cookie))
         .await;
     assert_eq!(removed.status, StatusCode::NO_CONTENT);
+    tokio::time::timeout(Duration::from_secs(5), watch.changed())
+        .await
+        .expect("no session was woken");
     assert_eq!(
         env.get("/api/oauth/grants", Some(&cookie)).await.json()["noteAuthors"],
         json!([])
