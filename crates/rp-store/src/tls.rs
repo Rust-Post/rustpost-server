@@ -128,8 +128,9 @@ pub struct TlsSettings {
     /// The optional names the administrator ticked; the hostname is
     /// always added by the controller and is not stored here.
     pub names: Vec<String>,
-    /// "Renew now": set by the console, cleared by the controller when an
-    /// order for it starts.
+    /// "Renew now": set by the console, cleared by the controller once an
+    /// ACME certificate installed at or after this time answers it
+    /// (docs/acme.md 5.1).
     pub renew_requested_at: Option<i64>,
     pub updated_at: i64,
 }
