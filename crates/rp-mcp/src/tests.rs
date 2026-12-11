@@ -392,7 +392,8 @@ fn tool_definitions_follow_the_contract() {
         }
         assert!(!definition["description"].as_str().unwrap().is_empty());
         let annotations = &definition["annotations"];
-        let read_only = ["list_mailboxes", "search_emails", "get_email"].contains(&name);
+        let read_only =
+            ["list_mailboxes", "search_emails", "get_email", "list_notes"].contains(&name);
         assert_eq!(annotations["readOnlyHint"], read_only, "{name}");
         assert_eq!(annotations["openWorldHint"], name == "send_email", "{name}");
         assert_eq!(
@@ -400,7 +401,13 @@ fn tool_definitions_follow_the_contract() {
             name == "send_email",
             "{name}"
         );
-        assert_eq!(tool.scope == "mail:read", read_only, "{name}");
+        // `list_notes` reads only what its caller wrote, under the scope
+        // that lets it write.
+        assert_eq!(
+            tool.scope == "mail:read",
+            read_only && name != "list_notes",
+            "{name}"
+        );
     }
     assert_eq!(
         tool::all().map(|t| (t.name, t.scope)).collect::<Vec<_>>(),
@@ -411,6 +418,8 @@ fn tool_definitions_follow_the_contract() {
             ("update_emails", "mail:write"),
             ("create_draft", "mail:write"),
             ("send_email", "mail:send"),
+            ("write_note", "folders:write"),
+            ("list_notes", "folders:write"),
         ]
     );
     assert!(SCOPES.iter().any(|scope| scope.name == DEFAULT_SCOPE));

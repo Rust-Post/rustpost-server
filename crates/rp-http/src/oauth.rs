@@ -986,7 +986,10 @@ async fn decide(
     })
 }
 
-fn grant_json(grant: &OauthGrant) -> Value {
+/// `notes`: how many notes of the grant's client are in the notes folder,
+/// which removing it with `removeNotes=true` deletes (docs/virtual-folders.md
+/// 7).
+fn grant_json(grant: &OauthGrant, notes: u64) -> Value {
     let scopes: Vec<&str> = grant.scope.split(' ').filter(|s| !s.is_empty()).collect();
     json!({
         "id": grant.id,
@@ -999,6 +1002,7 @@ fn grant_json(grant: &OauthGrant) -> Value {
         "scopes": scopes,
         "createdAt": grant.created_at,
         "lastUsedAt": grant.last_used_at,
+        "notes": notes,
     })
 }
 
@@ -1011,13 +1015,30 @@ async fn grants(State(app): State<App>, authed: Authed) -> Result<Json<Value>, P
         .oauth_grants(&authed.account)
         .await
         .map_err(Problem::server_error)?;
+    let counts = app
+        .mail
+        .note_counts(authed.account.id)
+        .await
+        .map_err(Problem::server_error)?;
+    let notes_of = |client: &str| {
+        counts
+            .iter()
+            .find(|(id, _)| id == client)
+            .map_or(0, |(_, notes)| *notes)
+    };
     Ok(Json(json!({
         "accountId": authed.account.id.to_string(),
-        "grants": grants.iter().map(grant_json).collect::<Vec<_>>(),
+        "grants": grants
+            .iter()
+            .map(|grant| grant_json(grant, notes_of(&grant.client_id)))
+            .collect::<Vec<_>>(),
     })))
 }
 
 /// 204 also when the grant was already gone, or was never the caller's.
+/// With `removeNotes=true`, the notes its client wrote that are only in the
+/// notes folder go with it, in the same transaction (docs/virtual-folders.md
+/// 2, rules 5 and 6).
 async fn delete_grant(
     State(app): State<App>,
     authed: Authed,
@@ -1027,19 +1048,31 @@ async fn delete_grant(
     // The page listed the grants of the account it signed in as, and
     // another tab may have replaced the shared cookie since: the grant
     // removed is one of the account's the user was shown, or none.
+    let mut query = query.map(|Query(query)| query).unwrap_or_default();
     let shown = query
-        .ok()
-        .and_then(|Query(mut query)| query.remove("accountId"))
+        .remove("accountId")
         .filter(|shown| !shown.is_empty())
         .ok_or_else(|| Problem::invalid("Expected accountId, a query parameter"))?;
+    let remove_notes = match query.remove("removeNotes").as_deref() {
+        None | Some("false") => false,
+        Some("true") => true,
+        Some(_) => return Err(Problem::invalid("removeNotes is true or false")),
+    };
     if shown != authed.account.id.to_string() {
         return Err(account_changed());
     }
     let Path(id) = path.map_err(|_| Problem::invalid("Invalid path"))?;
-    app.mail
-        .oauth_delete_grant(&authed.account, &id)
-        .await
-        .map_err(Problem::server_error)?;
+    if remove_notes {
+        app.mail
+            .oauth_delete_grant_with_notes(&authed.account, &id, true)
+            .await
+            .map_err(Problem::server_error)?;
+    } else {
+        app.mail
+            .oauth_delete_grant(&authed.account, &id)
+            .await
+            .map_err(Problem::server_error)?;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

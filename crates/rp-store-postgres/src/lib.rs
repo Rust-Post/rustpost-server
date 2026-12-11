@@ -96,6 +96,8 @@ macro_rules! read {
 
 // After the macros above, which they use.
 mod note;
+#[cfg(test)]
+mod note_tests;
 mod oauth;
 mod sched_queue;
 

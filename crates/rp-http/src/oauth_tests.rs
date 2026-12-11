@@ -486,7 +486,7 @@ async fn metadata_is_built_from_the_public_url_and_never_from_host() {
     let expected_resource = json!({
         "resource": "https://mail.example.org/mcp",
         "authorization_servers": ["https://mail.example.org"],
-        "scopes_supported": ["mail:read", "mail:write", "mail:send"],
+        "scopes_supported": ["mail:read", "mail:write", "mail:send", "folders:write"],
         "bearer_methods_supported": ["header"],
         "resource_name": "RustPost",
     });
@@ -496,7 +496,7 @@ async fn metadata_is_built_from_the_public_url_and_never_from_host() {
         "token_endpoint": "https://mail.example.org/oauth/token",
         "registration_endpoint": "https://mail.example.org/oauth/register",
         "revocation_endpoint": "https://mail.example.org/oauth/revoke",
-        "scopes_supported": ["mail:read", "mail:write", "mail:send"],
+        "scopes_supported": ["mail:read", "mail:write", "mail:send", "folders:write"],
         "response_types_supported": ["code"],
         "response_modes_supported": ["query"],
         "grant_types_supported": ["authorization_code", "refresh_token"],
@@ -3231,7 +3231,9 @@ async fn the_transport_authenticates_limits_and_hands_over() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_longest_call_of_every_tool_passes_the_transport() {
     let env = env().await;
-    let (_, _, tokens) = env.connect("ana", "mail:read mail:write mail:send").await;
+    let (_, _, tokens) = env
+        .connect("ana", "mail:read mail:write mail:send folders:write")
+        .await;
     let bearer = format!("Bearer {}", tokens.access);
     for tool in rp_mcp::tool::all() {
         let call = crate::mcp::tests::longest_call(tool);
@@ -3268,6 +3270,10 @@ async fn the_longest_call_of_every_tool_passes_the_transport() {
             "create_draft" | "send_email" => {
                 Some("from is not one of the user's own addresses. Omit it to use the main one.")
             }
+            "write_note" => {
+                Some("`about` holds something that is no email id. Ids come from search_emails.")
+            }
+            "list_notes" => None,
             other => panic!("{other}: say what its handler answers to its longest call"),
         };
         match expected {

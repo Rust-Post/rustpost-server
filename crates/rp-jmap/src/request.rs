@@ -3,8 +3,8 @@
 
 use crate::{
     CALENDARS, CONTACTS, CORE, MAIL, MAX_CALLS_IN_REQUEST, PRINCIPALS, RUSTPOST_CALENDARS,
-    RUSTPOST_CONTACTS, RUSTPOST_CRYPTO, RUSTPOST_SIEVE, RequestError, SIEVE, SUBMISSION,
-    VACATION_RESPONSE,
+    RUSTPOST_CONTACTS, RUSTPOST_CRYPTO, RUSTPOST_NOTES, RUSTPOST_SIEVE, RequestError, SIEVE,
+    SUBMISSION, VACATION_RESPONSE,
 };
 use rp_mail::{Account, Mail, MailError};
 use serde_json::{Map, Value, json};
@@ -34,6 +34,8 @@ pub(crate) struct Using {
     pub sieve: bool,
     pub vacation: bool,
     pub rustpost_sieve: bool,
+    /// docs/virtual-folders.md 7; with `mail`.
+    pub notes: bool,
 }
 
 pub(crate) struct Request {
@@ -63,6 +65,7 @@ impl Request {
         let (mut contacts, mut rustpost_contacts) = (false, false);
         let mut crypto = false;
         let (mut sieve, mut vacation, mut rustpost_sieve) = (false, false, false);
+        let mut notes = false;
         for capability in using {
             match capability.as_str() {
                 Some(CORE) => using_core = true,
@@ -77,6 +80,7 @@ impl Request {
                 Some(SIEVE) => sieve = true,
                 Some(VACATION_RESPONSE) => vacation = true,
                 Some(RUSTPOST_SIEVE) => rustpost_sieve = true,
+                Some(RUSTPOST_NOTES) => notes = true,
                 Some(other) => {
                     return Err(RequestError {
                         status: 400,
@@ -136,6 +140,7 @@ impl Request {
                 sieve,
                 vacation,
                 rustpost_sieve,
+                notes: notes && using_mail,
             },
             calls,
             created_ids,
