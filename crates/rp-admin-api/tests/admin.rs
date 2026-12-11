@@ -1722,11 +1722,17 @@ async fn dns_check_judges_the_servers_own_name() {
     assert_eq!(other.body["server"], check["server"]);
 }
 
-/// A self-signed certificate in a PEM file, and its DER.
+/// A self-signed certificate in a PEM file, its key next to it in
+/// `<file>.key`, and its DER.
 fn certificate(dir: &std::path::Path, file: &str) -> (std::path::PathBuf, Vec<u8>) {
     let certified = rcgen::generate_simple_self_signed(vec![HOST.into()]).unwrap();
     let path = dir.join(file);
     std::fs::write(&path, certified.cert.pem()).unwrap();
+    std::fs::write(
+        dir.join(format!("{file}.key")),
+        certified.signing_key.serialize_pem(),
+    )
+    .unwrap();
     (path, certified.cert.der().to_vec())
 }
 
@@ -1735,9 +1741,9 @@ async fn dns_check_judges_dnssec_and_the_tlsa_records() {
     let dir = tempfile::tempdir().unwrap();
     let (path, served) = certificate(dir.path(), "cert.pem");
     let config_path = path.clone();
-    let chain = vec![served.clone()];
+    let store = rp_net::CertStore::from_files(&path, &dir.path().join("cert.pem.key")).unwrap();
     let env = env_with(move |config| {
-        config.tls_chain = chain;
+        config.certificates = Some(std::sync::Arc::new(store));
         config.tls_cert_path = Some(config_path);
     })
     .await;

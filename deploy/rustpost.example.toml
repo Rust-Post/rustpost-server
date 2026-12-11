@@ -116,6 +116,12 @@ allow_plaintext_auth = false
 listen = "0.0.0.0:443"
 web_root = "/usr/share/rustpost/webmail"
 admin_root = "/usr/share/rustpost/admin"
+# A plain HTTP listener for ACME HTTP-01 challenges (docs/acme.md 3.2),
+# for when port 80 is published. It answers only
+# /.well-known/acme-challenge/<token> and redirects everything else to
+# https://<hostname>/. Off unless set; TLS-ALPN-01 on the listener above
+# needs no extra port.
+# acme_listen = "0.0.0.0:80"
 
 # Protection for mail arriving on port 25. Mail that logged-in users send
 # through submission is never filtered. Every message is checked against the

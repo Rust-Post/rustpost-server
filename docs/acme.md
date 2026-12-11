@@ -113,11 +113,22 @@ completes the handshake with the challenge certificate, and closes. Any
 other handshake gets the normal configuration. The mail listeners never
 answer challenges.
 
+An `acme-tls/1` handshake without a server name, or for a name with no
+pending challenge, is aborted: it gets no certificate at all. When
+several answers are pending for one name, the one published last is
+served. The challenge certificate is made at the handshake (a new P-256
+key each time), names only the SNI name, and is never cached. The
+database lookup has a time limit of 5 seconds, and the listener's
+handshake timeout (10 seconds) covers the whole handshake.
+
 ### 3.2 HTTP-01, when port 80 is published
 
 `[http] acme_listen = "[::]:1080"` adds a plain HTTP listener that only
 serves `/.well-known/acme-challenge/<token>` and redirects every other
-path to `https://<hostname>/`. With it, the administrator may choose
+path to `https://<hostname>/`. A `GET` or `HEAD` of a pending token
+answers its key authorization as `text/plain`; an unknown or malformed
+token (anything but base64url) is a 404; every other request, a `POST`
+to a token's path included, gets the 301. With it, the administrator may choose
 HTTP-01 in the console, which also works behind a proxy that passes
 port 80 through. Off by default: no new port is opened by an upgrade.
 
@@ -218,6 +229,19 @@ swaps only to a higher generation (rule 2) and only after the checks of
 rule 1. The other places that read the certificate today (the autoconfig
 names, the admin DNS checks, the WKD check, the DANE check) read the
 `CertStore` instead of the file.
+
+`CertStore::install(generation, chain, key)` refuses a generation that is
+not higher than the served one, a key that is not the certificate's, a
+certificate outside its validity at that moment (both bounds included),
+one that does not name the hostname, and a chain with a certificate that
+does not parse; it leaves the served certificate as it was. The listeners
+resume no TLS session (no session cache, no tickets): a resumed handshake
+skips the certificate, so a client could stay on a replaced one for as
+long as its session lasts. With
+`[tls]` naming files, the store is built once at startup from them, with
+generation 0, and taken as `rustls` took it before (an expired file still
+starts the server). The DANE check still reads the file again for the
+next key (docs/dane.md 5).
 
 Until the first ACME certificate arrives, the store serves a self-signed
 certificate for the hostname, made once and kept in the database, so the

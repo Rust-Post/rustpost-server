@@ -481,7 +481,7 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
     let mut server = tokio::spawn(rp_http::serve_router(
         listener,
         router,
-        Some(acceptor),
+        Some(acceptor.into()),
         MAX_CONNECTIONS,
     ));
     tokio::select! {

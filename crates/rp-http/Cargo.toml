@@ -38,6 +38,7 @@ tracing.workspace = true
 workspace = true
 
 [dev-dependencies]
+rp-acme.workspace = true
 rp-bus.workspace = true
 rp-vcard.workspace = true
 rcgen.workspace = true

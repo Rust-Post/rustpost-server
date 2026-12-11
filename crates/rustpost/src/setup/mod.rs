@@ -908,16 +908,11 @@ pub async fn apply(
     write_private(&target.config, text.as_bytes())
         .map_err(|e| failed("writing the configuration", e))?;
 
-    let pem = std::fs::read(&cert).unwrap_or_default();
-    let chain = rp_crypto::x509::pem_chain(&pem).unwrap_or_default();
+    let certificates = rp_net::CertStore::from_files(&cert, &key)
+        .ok()
+        .map(std::sync::Arc::new);
     let admin = rp_admin_api::Admin::new(mail.clone(), &plan.hostname)
-        .with_tls_names(
-            chain
-                .first()
-                .map(|leaf| rp_crypto::x509::dns_names(leaf))
-                .unwrap_or_default(),
-        )
-        .with_tls_certificate(chain, Some(cert.clone()));
+        .with_certificates(certificates, Some(cert.clone()));
     let records = admin
         .domain_dns_records(&plan.domain)
         .await
