@@ -545,7 +545,11 @@ fn zone_line(record: &rp_admin_api::DnsRecord) -> String {
 async fn print_dns(config: &Config, domain: &str, check: bool) -> anyhow::Result<()> {
     let (mail, postgres, _) = open_stores(config).await?;
     let certificates = cert_store(config).unwrap_or_else(|error| {
-        eprintln!("warning: the [tls] certificate cannot be read: {error:#}");
+        // The same files the server loads, the key included.
+        eprintln!(
+            "warning: the [tls] certificate cannot be loaded ({error:#}): the TLSA records \
+             and the certificate's names are left out"
+        );
         None
     });
     let mut admin = rp_admin_api::Admin::new(mail.clone(), &config.hostname)

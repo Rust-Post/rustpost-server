@@ -63,6 +63,9 @@ async fn http_01_answers_pending_tokens_only() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(headers[header::CONTENT_TYPE], "text/plain");
     assert_eq!(body, key_authorization);
+    let (status, headers, _) = get(&router, Method::HEAD, &path).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CONTENT_TYPE], "text/plain");
 
     // From the fallback lookup.
     let (status, _, body) = get(&router, Method::GET, "/.well-known/acme-challenge/stored").await;
@@ -71,9 +74,11 @@ async fn http_01_answers_pending_tokens_only() {
         (StatusCode::OK, "stored.thumbprint")
     );
 
-    // Unknown, withdrawn, malformed, or a TLS-ALPN-01 token.
+    // Unknown, withdrawn, malformed, too long, or a TLS-ALPN-01 token.
     challenges.publish(ChallengeKind::TlsAlpn01, HOST, "alpn", "alpn.thumbprint");
+    let long = format!("/.well-known/acme-challenge/{}", "a".repeat(129));
     for path in [
+        long.as_str(),
         "/.well-known/acme-challenge/unknown",
         "/.well-known/acme-challenge/alpn",
         "/.well-known/acme-challenge/a.b",

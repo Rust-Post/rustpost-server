@@ -18,7 +18,10 @@
 //!    installs racing end with the higher generation served.
 //! 3. A handshake that starts after `install` returned gets that
 //!    certificate or a newer one. Connections already open keep the
-//!    certificate they were made with.
+//!    certificate they were made with. No TLS session is resumed (no
+//!    session cache, no tickets): a resumed handshake would skip the
+//!    certificate and keep the client on the one it saw first. A full
+//!    handshake costs one signature more, which a mail server can afford.
 //!
 //! The first certificate (from the `[tls]` files, or what the database
 //! holds when the server starts) is taken as it is: refusing to start with
@@ -27,7 +30,7 @@
 use anyhow::Context;
 use rustls::ServerConfig;
 use rustls::crypto::CryptoProvider;
-use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::server::{ClientHello, NoServerSessionStorage, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -188,16 +191,21 @@ impl Served {
         hostname: Option<&str>,
         now: i64,
     ) -> Result<Self, CertError> {
-        if chain.is_empty() {
-            return Err(CertError::new("the chain holds no certificate"));
+        // Every certificate of the chain goes to the clients, so every one
+        // must parse; the server certificate is read below.
+        for (index, der) in chain.iter().enumerate().skip(1) {
+            Certificate::from_der(der).map_err(|error| {
+                CertError(format!("certificate {} of the chain: {error}", index + 1))
+            })?;
         }
         let signing = provider()
             .key_provider
             .load_private_key(key)
             .map_err(CertError::new)?;
+        // Refuses an empty chain too.
         let key = CertifiedKey::new(chain, signing);
         key.keys_match()
-            .map_err(|_| CertError::new("the key is not the certificate's"))?;
+            .map_err(|error| CertError(format!("the key is not the certificate's: {error}")))?;
         let chain: Vec<Vec<u8>> = key.cert.iter().map(|der| der.to_vec()).collect();
         let leaf = read_leaf(&chain[0])?;
         if now < leaf.not_before {
@@ -311,7 +319,7 @@ impl CertStore {
 
     /// Every later install must name `hostname` (rule 1).
     pub fn with_hostname(mut self, hostname: &str) -> Self {
-        self.hostname = Some(hostname.trim_end_matches('.').to_ascii_lowercase());
+        self.hostname = Some(hostname.to_owned());
         self
     }
 
@@ -387,6 +395,9 @@ impl CertStore {
             .with_no_client_auth()
             .with_cert_resolver(self.clone());
         config.alpn_protocols = protocols;
+        // Rule 3: nothing to resume from. Without a session store no
+        // TLS 1.3 ticket is sent either (the ticketer is off by default).
+        config.session_storage = Arc::new(NoServerSessionStorage {});
         Ok(Arc::new(config))
     }
 

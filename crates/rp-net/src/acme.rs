@@ -171,6 +171,16 @@ impl Challenges {
         }
     }
 
+    /// How many answers this node holds.
+    #[cfg(test)]
+    pub(crate) fn pending_count(&self) -> usize {
+        self.inner
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
     fn in_memory(&self, find: impl Fn(&Pending) -> bool) -> Option<String> {
         self.inner
             .pending
@@ -182,14 +192,18 @@ impl Challenges {
             .map(|pending| pending.key_authorization.clone())
     }
 
-    async fn fallback<F>(&self, lookup: F) -> Option<String>
+    async fn fallback<F>(&self, kind: ChallengeKind, key: &str, lookup: F) -> Option<String>
     where
         F: Future<Output = Option<String>>,
     {
         match tokio::time::timeout(self.inner.limit, lookup).await {
             Ok(found) => found,
             Err(_) => {
-                tracing::warn!("looking up a challenge timed out");
+                tracing::warn!(
+                    kind = kind.as_str(),
+                    key,
+                    "looking up a challenge timed out"
+                );
                 None
             }
         }
@@ -204,7 +218,8 @@ impl Challenges {
         {
             return Some(found);
         }
-        self.fallback(self.inner.lookup.tls_alpn(&name)).await
+        let lookup = self.inner.lookup.tls_alpn(&name);
+        self.fallback(ChallengeKind::TlsAlpn01, &name, lookup).await
     }
 
     /// The key authorization of the HTTP-01 challenge `token`, if pending.
@@ -214,7 +229,8 @@ impl Challenges {
         {
             return Some(found);
         }
-        self.fallback(self.inner.lookup.http(token)).await
+        let lookup = self.inner.lookup.http(token);
+        self.fallback(ChallengeKind::Http01, token, lookup).await
     }
 }
 
@@ -339,10 +355,20 @@ impl HttpsAcceptor {
             return Err(refused("acme-tls/1 without a server name"));
         };
         let Some(key_authorization) = challenges.tls_alpn_answer(&name).await else {
+            tracing::info!(
+                name,
+                "acme-tls/1 handshake without a pending challenge refused"
+            );
             return Err(refused("acme-tls/1 without a pending challenge"));
         };
-        let config = challenge_config(&name, &key_authorization)
-            .map_err(|error| io::Error::other(format!("challenge certificate: {error:#}")))?;
+        let config = challenge_config(&name, &key_authorization).map_err(|error| {
+            tracing::warn!(
+                name,
+                error = format!("{error:#}"),
+                "cannot make the challenge certificate"
+            );
+            io::Error::other(format!("challenge certificate: {error:#}"))
+        })?;
         let mut stream = start.into_stream(config).await?;
         // Rule 3: close_notify, and nothing read.
         let _ = stream.shutdown().await;

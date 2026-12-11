@@ -232,8 +232,12 @@ names, the admin DNS checks, the WKD check, the DANE check) read the
 
 `CertStore::install(generation, chain, key)` refuses a generation that is
 not higher than the served one, a key that is not the certificate's, a
-certificate outside its validity at that moment, and one that does not
-name the hostname; it leaves the served certificate as it was. With
+certificate outside its validity at that moment (both bounds included),
+one that does not name the hostname, and a chain with a certificate that
+does not parse; it leaves the served certificate as it was. The listeners
+resume no TLS session (no session cache, no tickets): a resumed handshake
+skips the certificate, so a client could stay on a replaced one for as
+long as its session lasts. With
 `[tls]` naming files, the store is built once at startup from them, with
 generation 0, and taken as `rustls` took it before (an expired file still
 starts the server). The DANE check still reads the file again for the

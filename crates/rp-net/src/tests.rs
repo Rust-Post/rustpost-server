@@ -157,6 +157,8 @@ fn connector(alpn: &[&[u8]], sni: bool) -> TlsConnector {
 struct Seen {
     leaf: Vec<u8>,
     alpn: Option<Vec<u8>>,
+    /// The server ended the connection with close_notify and sent nothing.
+    closed_cleanly: bool,
 }
 
 /// A client handshake against `server`, which gets the other end of the
@@ -183,15 +185,19 @@ where
         let seen = Seen {
             leaf: connection.peer_certificates().unwrap()[0].to_vec(),
             alpn: connection.alpn_protocol().map(<[u8]>::to_vec),
+            closed_cleanly: false,
         };
         // Whatever the server does next: a challenge connection ends here.
         let mut rest = Vec::new();
-        let _ = tokio::time::timeout(
+        let read = tokio::time::timeout(
             std::time::Duration::from_millis(200),
             tls.read_to_end(&mut rest),
         )
         .await;
-        Ok(seen)
+        Ok(Seen {
+            closed_cleanly: matches!(read, Ok(Ok(0))),
+            ..seen
+        })
     };
     tokio::join!(client, server)
 }
@@ -289,6 +295,45 @@ fn generations_only_grow() {
     assert_eq!(store.chain(), vec![second.der.to_vec()]);
 }
 
+/// The validity bounds are inclusive (RFC 5280, section 4.1.2.5).
+#[test]
+fn validity_bounds_are_inclusive() {
+    let (store, key, _) = store_at(NOW);
+    let starts_now = issue(&key, &[HOST], NOW, NOW + DAY, 2);
+    store
+        .install(2, vec![starts_now.der.clone()], key_der(&key))
+        .unwrap();
+    let ends_now = issue(&key, &[HOST], NOW - DAY, NOW, 3);
+    store
+        .install(3, vec![ends_now.der.clone()], key_der(&key))
+        .unwrap();
+    assert_eq!(store.chain(), vec![ends_now.der.to_vec()]);
+}
+
+#[test]
+fn names_cover_exact_names_and_one_label_wildcards() {
+    let names = |list: &[&str]| list.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+    assert!(names_cover(
+        &names(&["mail.example.org"]),
+        "MAIL.example.org."
+    ));
+    assert!(names_cover(
+        &names(&["Mail.Example.org."]),
+        "mail.example.org"
+    ));
+    assert!(names_cover(&names(&["*.example.org"]), "mail.example.org"));
+    for (list, name) in [
+        (&["*.example.org"][..], "mail.notexample.org"),
+        (&["*.example.org"][..], "a.mail.example.org"),
+        (&["*.example.org"][..], "example.org"),
+        (&["*.example.org"][..], ".example.org"),
+        (&["mail.example.org"][..], "example.org"),
+        (&[][..], "mail.example.org"),
+    ] {
+        assert!(!names_cover(&names(list), name), "{list:?} {name}");
+    }
+}
+
 #[test]
 fn invalid_chains_are_refused_and_the_old_one_stays() {
     let (store, key, first) = store_at(NOW);
@@ -323,6 +368,14 @@ fn invalid_chains_are_refused_and_the_old_one_stays() {
         (
             "garbage",
             vec![CertificateDer::from(vec![0x30, 0x03, 0x02, 0x01, 0x01])],
+            key_der(&key),
+        ),
+        (
+            "garbage intermediate",
+            vec![
+                issue(&key, &[HOST], NOW - DAY, NOW + DAY, 8).der,
+                CertificateDer::from(vec![0xde, 0xad, 0xbe, 0xef]),
+            ],
             key_der(&key),
         ),
         (
@@ -401,6 +454,57 @@ async fn a_swap_reaches_new_handshakes_and_spares_open_connections() {
     assert_eq!(&buf, b"pong");
     drop(open);
     server.await.unwrap();
+}
+
+/// A client that resumes a session after an install still gets the new
+/// certificate: nothing is resumed (rule 3), in TLS 1.3 and 1.2.
+#[tokio::test]
+async fn no_session_outlives_a_swap() {
+    for version in [&rustls::version::TLS13, &rustls::version::TLS12] {
+        let (store, key, first) = store_at(NOW);
+        let acceptor = store.acceptor().unwrap();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let config = ClientConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[version])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AnyCertificate(provider)))
+            .with_no_client_auth();
+        let connector = TlsConnector::from(Arc::new(config));
+        // A connection that lives long enough for the client to take any
+        // ticket the server sends.
+        let connect = |acceptor: TlsAcceptor, connector: TlsConnector| async move {
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let server = tokio::spawn(async move {
+                let mut tls = acceptor.accept(server_io).await.unwrap();
+                tls.write_all(b"x").await.unwrap();
+                tls.flush().await.unwrap();
+                let mut rest = Vec::new();
+                let _ = tls.read_to_end(&mut rest).await;
+            });
+            let name = ServerName::try_from(HOST).unwrap();
+            let mut tls = connector.connect(name, client_io).await.unwrap();
+            let mut byte = [0u8; 1];
+            tls.read_exact(&mut byte).await.unwrap();
+            let (_, connection) = tls.get_ref();
+            let seen = (
+                connection.peer_certificates().unwrap()[0].to_vec(),
+                connection.handshake_kind(),
+            );
+            drop(tls);
+            server.await.unwrap();
+            seen
+        };
+        let (leaf, _) = connect(acceptor.clone(), connector.clone()).await;
+        assert_eq!(leaf, first.der.to_vec());
+        let second = issue(&key, &[HOST], NOW - DAY, NOW + DAY, 2);
+        store
+            .install(2, vec![second.der.clone()], key_der(&key))
+            .unwrap();
+        let (leaf, kind) = connect(acceptor, connector).await;
+        assert_eq!(kind, Some(rustls::HandshakeKind::Full), "{version:?}");
+        assert_eq!(leaf, second.der.to_vec(), "{version:?}");
+    }
 }
 
 /// The store against a model of it, under a seeded random sequence of
@@ -649,6 +753,7 @@ async fn exactly_acme_tls_gets_the_challenge_certificate() {
     assert_eq!(server, Ok(true));
     let seen = seen.unwrap();
     assert_eq!(seen.alpn.as_deref(), Some(ACME_TLS_ALPN));
+    assert!(seen.closed_cleanly, "close_notify, and nothing else");
     let digest = Sha256::digest(KEY_AUTH.as_bytes()).to_vec();
     assert_eq!(acme_identifier(&seen.leaf), Some((true, digest)));
     let cert = x509_cert::Certificate::from_der(&seen.leaf).unwrap();
@@ -739,7 +844,11 @@ async fn the_last_published_answer_wins() {
             .as_deref(),
         Some("second.key")
     );
-    challenges.withdraw(ChallengeKind::TlsAlpn01, HOST, "token-2");
+    // Publishing the same answer again replaces it.
+    challenges.publish(ChallengeKind::TlsAlpn01, HOST, "token-2", "second.key");
+    assert_eq!(challenges.pending_count(), 2);
+    // Withdrawn under another spelling of the name.
+    challenges.withdraw(ChallengeKind::TlsAlpn01, "Mail.Example.ORG.", "token-2");
     let (seen, _) = https_handshake(&acceptor, HOST, &[ACME_TLS_ALPN], true).await;
     let digest = Sha256::digest(b"first.key").to_vec();
     assert_eq!(acme_identifier(&seen.unwrap().leaf), Some((true, digest)));
@@ -872,4 +981,177 @@ async fn without_challenges_the_https_acceptor_is_the_plain_one() {
     assert_eq!(seen.unwrap().leaf, first.der.to_vec());
     let (seen, server) = https_handshake(&acceptor, HOST, &[ACME_TLS_ALPN], true).await;
     assert!(seen.is_err() && server.is_err(), "{seen:?} {server:?}");
+}
+
+// ---------------------------------------------------------------------------
+// The store's challenges as the fallback lookup.
+
+/// A `TlsStore` that only knows challenges; anything else is a test bug.
+#[derive(Default)]
+struct ChallengeStore {
+    challenges: Vec<rp_store::tls::StoredChallenge>,
+    fail: bool,
+}
+
+#[async_trait]
+impl rp_store::TlsStore for ChallengeStore {
+    async fn tls_settings(&self) -> rp_store::Result<Option<rp_store::tls::TlsSettings>> {
+        unimplemented!()
+    }
+    async fn put_tls_settings(
+        &self,
+        _: rp_store::tls::TlsSettingsUpdate,
+        _: i64,
+    ) -> rp_store::Result<rp_store::tls::TlsSettings> {
+        unimplemented!()
+    }
+    async fn request_renewal(&self, _: i64) -> rp_store::Result<()> {
+        unimplemented!()
+    }
+    async fn clear_renewal_request(&self, _: i64) -> rp_store::Result<()> {
+        unimplemented!()
+    }
+    async fn acme_account(&self, _: &str) -> rp_store::Result<Option<String>> {
+        unimplemented!()
+    }
+    async fn put_acme_account(&self, _: &str, _: &str, _: i64) -> rp_store::Result<String> {
+        unimplemented!()
+    }
+    async fn tls_keys(&self) -> rp_store::Result<Vec<rp_store::tls::TlsKey>> {
+        unimplemented!()
+    }
+    async fn add_tls_key(
+        &self,
+        _: rp_store::tls::KeyType,
+        _: &[u8],
+        _: rp_store::tls::KeyState,
+        _: i64,
+    ) -> rp_store::Result<rp_store::tls::TlsKey> {
+        unimplemented!()
+    }
+    async fn switch_tls_key(&self, _: i64) -> rp_store::Result<rp_store::tls::TlsSettings> {
+        unimplemented!()
+    }
+    async fn drop_next_tls_key(&self) -> rp_store::Result<()> {
+        unimplemented!()
+    }
+    async fn mark_tls_key_seen(&self, _: i64, _: i64) -> rp_store::Result<()> {
+        unimplemented!()
+    }
+    async fn current_certificate(
+        &self,
+    ) -> rp_store::Result<Option<rp_store::tls::StoredCertificate>> {
+        unimplemented!()
+    }
+    async fn certificate_generation(&self) -> rp_store::Result<Option<i64>> {
+        unimplemented!()
+    }
+    async fn install_acme_certificate(
+        &self,
+        _: &rp_store::tls::LeaseGuard,
+        _: rp_store::tls::NewCertificate,
+    ) -> rp_store::Result<Option<i64>> {
+        unimplemented!()
+    }
+    async fn install_certificate(
+        &self,
+        _: rp_store::tls::NewCertificate,
+        _: i64,
+    ) -> rp_store::Result<i64> {
+        unimplemented!()
+    }
+    async fn acme_state(&self) -> rp_store::Result<Option<String>> {
+        unimplemented!()
+    }
+    async fn save_acme_state(
+        &self,
+        _: &rp_store::tls::LeaseGuard,
+        _: &str,
+    ) -> rp_store::Result<bool> {
+        unimplemented!()
+    }
+    async fn put_challenge(
+        &self,
+        _: &rp_store::tls::LeaseGuard,
+        _: rp_store::tls::StoredChallenge,
+    ) -> rp_store::Result<bool> {
+        unimplemented!()
+    }
+    async fn remove_challenge(&self, _: &str, _: ChallengeKind, _: &str) -> rp_store::Result<()> {
+        unimplemented!()
+    }
+    async fn challenges_for(
+        &self,
+        name: &str,
+        kind: ChallengeKind,
+        _now: i64,
+    ) -> rp_store::Result<Vec<rp_store::tls::StoredChallenge>> {
+        if self.fail {
+            return Err(rp_store::StoreError::Backend("down".into()));
+        }
+        Ok(self
+            .challenges
+            .iter()
+            .filter(|c| c.name == name && c.kind == kind)
+            .cloned()
+            .collect())
+    }
+    async fn http_challenge(
+        &self,
+        token: &str,
+        _now: i64,
+    ) -> rp_store::Result<Option<rp_store::tls::StoredChallenge>> {
+        if self.fail {
+            return Err(rp_store::StoreError::Backend("down".into()));
+        }
+        Ok(self
+            .challenges
+            .iter()
+            .find(|c| c.token == token && c.kind == ChallengeKind::Http01)
+            .cloned())
+    }
+    async fn purge_challenges(&self, _: i64) -> rp_store::Result<u64> {
+        unimplemented!()
+    }
+}
+
+fn stored(
+    kind: ChallengeKind,
+    token: &str,
+    epoch: i64,
+    expires_at: i64,
+) -> rp_store::tls::StoredChallenge {
+    rp_store::tls::StoredChallenge {
+        name: HOST.into(),
+        kind,
+        token: token.into(),
+        key_authorization: format!("{token}.key"),
+        epoch,
+        expires_at,
+    }
+}
+
+#[tokio::test]
+async fn the_store_lookup_prefers_the_newest_epoch() {
+    let store = ChallengeStore {
+        challenges: vec![
+            stored(ChallengeKind::TlsAlpn01, "old-epoch", 1, NOW + 2 * DAY),
+            stored(ChallengeKind::TlsAlpn01, "newest", 2, NOW + DAY),
+            stored(ChallengeKind::TlsAlpn01, "shorter", 2, NOW + 1),
+            stored(ChallengeKind::Http01, "web", 2, NOW + DAY),
+        ],
+        fail: false,
+    };
+    let lookup = StoreChallenges::new(Arc::new(store));
+    assert_eq!(lookup.tls_alpn(HOST).await.as_deref(), Some("newest.key"));
+    assert_eq!(lookup.tls_alpn("other.example.org").await, None);
+    assert_eq!(lookup.http("web").await.as_deref(), Some("web.key"));
+    assert_eq!(lookup.http("newest").await, None);
+
+    let failing = StoreChallenges::new(Arc::new(ChallengeStore {
+        challenges: Vec::new(),
+        fail: true,
+    }));
+    assert_eq!(failing.tls_alpn(HOST).await, None);
+    assert_eq!(failing.http("web").await, None);
 }
