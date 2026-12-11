@@ -104,7 +104,7 @@ impl Tool {
 }
 
 /// Every tool module's table.
-pub static MODULES: &[&[Tool]] = &[crate::mail::TOOLS];
+pub static MODULES: &[&[Tool]] = &[crate::mail::TOOLS, crate::folders::TOOLS];
 
 /// All tools, in the order `tools/list` shows them.
 pub fn all() -> impl Iterator<Item = &'static Tool> {

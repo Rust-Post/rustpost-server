@@ -70,7 +70,9 @@ PASSWORD = e2e.PASSWORD
 HOST = e2e.HOST
 check = e2e.check
 
-SCOPES = ["mail:read", "mail:write", "mail:send"]
+SCOPES = ["mail:read", "mail:write", "mail:send", "folders:write"]
+# What the assistant of these tests asks for: not to write notes.
+ASKED = ["mail:read", "mail:write", "mail:send"]
 READ_TOOLS = {"list_mailboxes", "search_emails", "get_email"}
 WRITE_TOOLS = {"update_emails", "create_draft"}
 HANDSHAKE = "2025-11-25"
@@ -316,7 +318,7 @@ class Browser:
         listed = reply.json()
         # The list names the account it belongs to, which the page checks
         # against the one it shows.
-        if set(listed) != {"accountId", "grants"} or listed["accountId"] != self.account_id:
+        if set(listed) != {"accountId", "grants", "noteAuthors"} or listed["accountId"] != self.account_id:
             raise AssertionError(f"grants answered {reply.body}")
         return listed["grants"]
 
@@ -503,7 +505,7 @@ def test_consent(server, browser, public):
         "id": public["client_id"], "name": "Interop assistant", "uri": None,
         "kind": "registered", "redirectHost": f"127.0.0.1:{port}", "loopback": True,
     }, "check shows the registered client, its loopback redirect host and any port")
-    check(shown["scopes"] == SCOPES and shown["resource"] == server.resource and "redirect" not in shown,
+    check(shown["scopes"] == ASKED and shown["resource"] == server.resource and "redirect" not in shown,
           "check shows the three scopes asked for and the resource")
     check(browser.grants() == [], "nothing is connected before the decision")
 

@@ -801,6 +801,7 @@ pub(crate) fn cookie_routes(app: &App) -> Router<App> {
         .route("/api/oauth/authorize/decide", post(decide))
         .route("/api/oauth/grants", get(grants))
         .route("/api/oauth/grants/{id}", delete(delete_grant))
+        .route("/api/oauth/notes", delete(delete_notes))
         .layer(axum::middleware::from_fn_with_state(app.clone(), mcp_on))
 }
 
@@ -986,7 +987,10 @@ async fn decide(
     })
 }
 
-fn grant_json(grant: &OauthGrant) -> Value {
+/// `notes`: how many notes of the grant's client are in the notes folder,
+/// which removing it with `removeNotes=true` takes out (docs/virtual-folders.md
+/// 7).
+fn grant_json(grant: &OauthGrant, notes: u64) -> Value {
     let scopes: Vec<&str> = grant.scope.split(' ').filter(|s| !s.is_empty()).collect();
     json!({
         "id": grant.id,
@@ -999,6 +1003,7 @@ fn grant_json(grant: &OauthGrant) -> Value {
         "scopes": scopes,
         "createdAt": grant.created_at,
         "lastUsedAt": grant.last_used_at,
+        "notes": notes,
     })
 }
 
@@ -1011,13 +1016,85 @@ async fn grants(State(app): State<App>, authed: Authed) -> Result<Json<Value>, P
         .oauth_grants(&authed.account)
         .await
         .map_err(Problem::server_error)?;
+    let authors = app
+        .mail
+        .note_authors(authed.account.id)
+        .await
+        .map_err(Problem::server_error)?;
+    let notes_of = |client: &str| {
+        authors
+            .iter()
+            .find(|author| author.client_id == client)
+            .map_or(0, |author| author.notes)
+    };
+    // Apps whose notes are in the folder but that have no grant left (it
+    // expired, or was removed without them): their notes can still go
+    // (`DELETE /api/oauth/notes`).
+    let without_grant: Vec<Value> = authors
+        .iter()
+        .filter(|author| !grants.iter().any(|g| g.client_id == author.client_id))
+        .map(|author| {
+            json!({
+                "clientId": author.client_id,
+                "clientName": author.client_name,
+                "notes": author.notes,
+            })
+        })
+        .collect();
     Ok(Json(json!({
         "accountId": authed.account.id.to_string(),
-        "grants": grants.iter().map(grant_json).collect::<Vec<_>>(),
+        "grants": grants
+            .iter()
+            .map(|grant| grant_json(grant, notes_of(&grant.client_id)))
+            .collect::<Vec<_>>(),
+        "noteAuthors": without_grant,
     })))
 }
 
+/// The account the page showed, from `accountId`: 400 without it, 409 if
+/// another tab signed in as someone else since (see [`delete_grant`]).
+fn shown_account(authed: &Authed, query: &mut HashMap<String, String>) -> Result<(), Problem> {
+    let shown = query
+        .remove("accountId")
+        .filter(|shown| !shown.is_empty())
+        .ok_or_else(|| Problem::invalid("Expected accountId, a query parameter"))?;
+    if shown != authed.account.id.to_string() {
+        return Err(account_changed());
+    }
+    Ok(())
+}
+
+/// The app whose notes are to go, from `clientId`. PostgreSQL takes no NUL.
+fn named_client(query: &mut HashMap<String, String>) -> Result<String, Problem> {
+    query
+        .remove("clientId")
+        .filter(|client| !client.is_empty() && !client.contains('\0'))
+        .ok_or_else(|| Problem::invalid("Expected clientId, a query parameter"))
+}
+
+/// Takes the notes of one app out of the notes folder, whether or not it
+/// still has a grant (docs/virtual-folders.md 2, rule 6). 204 also when it
+/// had none.
+async fn delete_notes(
+    State(app): State<App>,
+    authed: Authed,
+    query: Result<Query<HashMap<String, String>>, QueryRejection>,
+) -> Result<StatusCode, Problem> {
+    let mut query = query.map(|Query(query)| query).unwrap_or_default();
+    shown_account(&authed, &mut query)?;
+    let client = named_client(&mut query)?;
+    app.mail
+        .remove_client_notes(&authed.account, &client)
+        .await
+        .map_err(Problem::server_error)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// 204 also when the grant was already gone, or was never the caller's.
+/// With `removeNotes=true`, the notes of `clientId`, the grant's app, are
+/// taken out of the notes folder in the same transaction, also when the
+/// grant was gone (docs/virtual-folders.md 2, rules 5 and 6): the page
+/// cannot tell that 204 from one that removed it.
 async fn delete_grant(
     State(app): State<App>,
     authed: Authed,
@@ -1027,19 +1104,29 @@ async fn delete_grant(
     // The page listed the grants of the account it signed in as, and
     // another tab may have replaced the shared cookie since: the grant
     // removed is one of the account's the user was shown, or none.
-    let shown = query
-        .ok()
-        .and_then(|Query(mut query)| query.remove("accountId"))
-        .filter(|shown| !shown.is_empty())
-        .ok_or_else(|| Problem::invalid("Expected accountId, a query parameter"))?;
-    if shown != authed.account.id.to_string() {
-        return Err(account_changed());
-    }
+    let mut query = query.map(|Query(query)| query).unwrap_or_default();
+    shown_account(&authed, &mut query)?;
+    let remove_notes = match query.remove("removeNotes").as_deref() {
+        None | Some("false") => false,
+        Some("true") => true,
+        Some(_) => return Err(Problem::invalid("removeNotes is true or false")),
+    };
     let Path(id) = path.map_err(|_| Problem::invalid("Invalid path"))?;
-    app.mail
-        .oauth_delete_grant(&authed.account, &id)
-        .await
-        .map_err(Problem::server_error)?;
+    if id.contains('\0') {
+        return Err(Problem::invalid("Invalid path"));
+    }
+    if remove_notes {
+        let client = named_client(&mut query)?;
+        app.mail
+            .oauth_delete_grant_with_notes(&authed.account, &id, &client)
+            .await
+            .map_err(Problem::server_error)?;
+    } else {
+        app.mail
+            .oauth_delete_grant(&authed.account, &id)
+            .await
+            .map_err(Problem::server_error)?;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

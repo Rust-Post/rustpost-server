@@ -12,6 +12,7 @@ mod compose;
 pub mod conformance;
 pub mod contacts;
 pub mod crypto;
+pub mod note;
 mod oauth;
 pub mod sieve;
 mod trace;
@@ -25,6 +26,7 @@ pub use calendar::CalendarStore;
 pub use compose::{IdentityRecord, NewSubmission, NewUpload, Submission, Upload};
 pub use contacts::{ContactStore, DirectoryFields, DirectoryUpdate};
 pub use crypto::CryptoStore;
+pub use note::NoteStore;
 pub use oauth::{
     NewOauthGrant, NewOauthToken, OAUTH_CLIENT_METADATA, OAUTH_CLIENT_REGISTERED,
     OAUTH_TOKEN_ACCESS, OAUTH_TOKEN_REFRESH, OauthClient, OauthClock, OauthGrant, OauthGranted,
@@ -81,6 +83,9 @@ pub enum Refusal {
     NoMailboxes,
     /// More than [`MAX_KEYWORDS`] user keywords on one email.
     TooManyKeywords,
+    /// Only notes go in the notes folder, and nothing goes under it
+    /// (docs/virtual-folders.md 2, rules 1 and 2).
+    NotesMailbox,
 }
 
 /// The hierarchy delimiter. `mailbox.name` is the full path joined with it,
@@ -653,6 +658,9 @@ pub trait Store: Send + Sync + 'static {
     /// The OAuth authorization server's half (docs/mcp.md 4.7), which only
     /// `rp-mail`'s OAuth code calls.
     fn oauth(&self) -> &dyn OauthStore;
+    /// The notes half (docs/virtual-folders.md), which only `rp-mail`'s
+    /// note code calls.
+    fn notes(&self) -> &dyn NoteStore;
 
     async fn create_org(&self, name: &str) -> Result<OrgId>;
     async fn add_domain(&self, org: OrgId, domain: &str) -> Result<()>;

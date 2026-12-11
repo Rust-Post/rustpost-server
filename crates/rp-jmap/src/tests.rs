@@ -1587,3 +1587,183 @@ impl Env {
         self.call(method, args).await[1].clone()
     }
 }
+
+/// The notes folder over JMAP (docs/virtual-folders.md 7): it takes no
+/// email and no child, says what it is with `isNotes`, and its notes are
+/// read with `Note/get` and `Note/query` under their own capability.
+#[tokio::test]
+async fn the_notes_folder_over_jmap() {
+    let env = Env::new().await;
+    env.pg
+        .insert_grant(env.ana.id, "https://c.example/c.json", "Claude", "g")
+        .await;
+    let mut written = Vec::new();
+    for (kind, key) in [("brief", None), ("tasks", Some("today")), ("brief", None)] {
+        let author = rp_mail::note::NoteAuthor {
+            grant_id: "g",
+            client_id: "https://c.example/c.json",
+            client_name: "Claude",
+        };
+        let input = rp_mail::note::NoteInput {
+            kind: kind.into(),
+            title: "t".into(),
+            body: "b".into(),
+            key: key.map(str::to_owned),
+            ..Default::default()
+        };
+        match env
+            .mail
+            .write_note(&env.ana, author, input, 1_796_000_000)
+            .await
+            .unwrap()
+        {
+            rp_mail::note::NoteWritten::Written {
+                email_id,
+                mailbox_id,
+                ..
+            } => {
+                written.push((format!("E{email_id}"), format!("M{mailbox_id}")));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    let folder = written[0].1.clone();
+
+    // No email goes in, whole or in part.
+    let create = env
+        .call(
+            "Email/set",
+            json!({ "accountId": env.id(), "create": { "a": {
+                "mailboxIds": { &folder: true },
+                "subject": "x",
+                "bodyValues": { "1": { "value": "x" } },
+                "textBody": [{ "partId": "1", "type": "text/plain" }],
+            } } }),
+        )
+        .await;
+    assert_eq!(create[0], "Email/set", "{create}");
+    assert_eq!(
+        create[1]["notCreated"]["a"]["type"], "invalidProperties",
+        "{create}"
+    );
+    assert_eq!(
+        create[1]["notCreated"]["a"]["description"],
+        "the notes folder takes only notes an assistant writes"
+    );
+    env.deliver(b"From: a@b.test\r\nSubject: s\r\n\r\nx\r\n", 1_796_000_000)
+        .await;
+    let inbox = env.inbox_ids().await;
+    let update = env
+        .call(
+            "Email/set",
+            json!({ "accountId": env.id(), "update": { &inbox[0]: { format!("mailboxIds/{folder}"): true } } }),
+        )
+        .await;
+    assert_eq!(
+        update[1]["notUpdated"][&inbox[0]]["description"],
+        "the notes folder takes only notes an assistant writes",
+        "{update}"
+    );
+
+    // No child, no rename; it may go.
+    let mailboxes = env
+        .call(
+            "Mailbox/set",
+            json!({ "accountId": env.id(),
+                    "create": { "c": { "name": "Sub", "parentId": &folder } },
+                    "update": { &folder: { "name": "Other" } } }),
+        )
+        .await;
+    assert_eq!(
+        mailboxes[1]["notCreated"]["c"]["type"], "forbidden",
+        "{mailboxes}"
+    );
+    assert_eq!(
+        mailboxes[1]["notUpdated"][&folder]["type"], "forbidden",
+        "{mailboxes}"
+    );
+
+    // Note/* need the capability.
+    let without = env
+        .call(
+            "Note/get",
+            json!({ "accountId": env.id(), "ids": [written[0].0] }),
+        )
+        .await;
+    assert_eq!(without[1]["type"], "unknownMethod", "{without}");
+    let notes = |calls: Value| {
+        api(
+            &env.mail,
+            &env.ana,
+            json!({ "using": [CORE, MAIL, crate::RUSTPOST_NOTES], "methodCalls": calls }),
+        )
+    };
+    let answers = notes(json!([
+        ["Note/query", { "accountId": env.id(), "filter": { "kind": "brief" } }, "q"],
+        ["Note/get", { "accountId": env.id(), "#ids": { "resultOf": "q", "name": "Note/query", "path": "/ids" } }, "g"],
+        ["Note/query", { "accountId": env.id(), "filter": { "subject": "x" } }, "bad"],
+        ["Note/query", { "accountId": env.id(), "limit": 1, "position": 1 }, "page"],
+    ]))
+    .await
+    .unwrap();
+    let r = &answers["methodResponses"];
+    assert_eq!(r[0][1]["ids"], json!([written[2].0, written[0].0]), "{r}");
+    assert_eq!(r[0][1]["total"], 2);
+    assert_eq!(r[1][1]["list"][0]["kind"], "brief");
+    assert_eq!(r[1][1]["list"][0]["clientName"], "Claude");
+    assert_eq!(r[2][1]["type"], "unsupportedFilter");
+    assert_eq!(r[3][1]["ids"], json!([written[1].0]));
+    assert_eq!(r[3][1]["total"], 3);
+    assert_eq!(r[3][1]["limit"], 1);
+
+    // A note moved out is still a note, and an undo brings it back.
+    let put = async |from: &str, to: &str| {
+        let moved = env
+            .call(
+                "Email/set",
+                json!({ "accountId": env.id(), "update": { &written[0].0: {
+                    format!("mailboxIds/{from}"): null, format!("mailboxIds/{to}"): true } } }),
+            )
+            .await;
+        assert!(moved[1]["updated"].get(&written[0].0).is_some(), "{moved}");
+    };
+    let query = async |filter: Value| {
+        let answers = notes(json!([["Note/query",
+            { "accountId": env.id(), "filter": filter, "limit": 1000 }, "q"]]))
+        .await
+        .unwrap();
+        answers["methodResponses"][0][1].clone()
+    };
+    let inbox_id = env.inbox().await;
+    put(&folder, &inbox_id).await;
+    let out = query(json!({ "inNotesFolder": false })).await;
+    assert_eq!(out["ids"], json!([written[0].0]), "{out}");
+    assert_eq!(out["limit"], 256, "no more than a page");
+    let inside = query(json!({ "inNotesFolder": true, "kind": "brief" })).await;
+    assert_eq!(inside["ids"], json!([written[2].0]), "{inside}");
+    put(&inbox_id, &folder).await;
+    assert_eq!(query(json!({ "inNotesFolder": true })).await["total"], 3);
+
+    for (filter, total) in [
+        (json!({ "clientId": "https://c.example/c.json" }), 3),
+        (json!({ "clientId": "https://other.example/" }), 0),
+        (json!({ "about": inbox[0] }), 0),
+        (json!({ "about": "nonsense" }), 0),
+    ] {
+        assert_eq!(query(filter.clone()).await["total"], total, "{filter}");
+    }
+    let unknown = query(json!({ "kind": "poem" })).await;
+    assert_eq!(unknown["type"], "unsupportedFilter", "{unknown}");
+    assert_eq!(
+        unknown["description"],
+        "kind is one of brief, summary, note, tasks"
+    );
+
+    let gone = env
+        .call(
+            "Mailbox/set",
+            json!({ "accountId": env.id(), "destroy": [&folder], "onDestroyRemoveEmails": true }),
+        )
+        .await;
+    assert_eq!(gone[1]["destroyed"], json!([folder]), "{gone}");
+}

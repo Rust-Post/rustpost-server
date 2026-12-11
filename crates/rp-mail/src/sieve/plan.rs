@@ -582,6 +582,14 @@ impl DeliveryPlan {
     }
 }
 
+/// The mailboxes a filter can file into: all but the notes folder, which
+/// takes only an assistant's notes (docs/virtual-folders.md 2, rule 7). A
+/// `fileinto` aimed at it finds no mailbox and goes where the default goes.
+pub(crate) fn filing_mailboxes(mut mailboxes: Vec<Mailbox>) -> Vec<Mailbox> {
+    mailboxes.retain(|m| m.role.as_deref() != Some(crate::note::NOTES_ROLE));
+    mailboxes
+}
+
 /// The default destination: the INBOX, or Junk with `$junk` for a junk
 /// verdict (falling back to the INBOX, still marked).
 fn default_target(mailboxes: &[Mailbox], junk: bool) -> Option<(MailboxId, KeywordSet)> {
@@ -1001,7 +1009,7 @@ impl Mail {
         inbound: &Inbound<'_>,
     ) -> Result<DeliveryPlan> {
         let context = lift(self.sieve_store().sieve_delivery_context(account.id).await)?;
-        let mailboxes = self.store.mailboxes(account.id).await?;
+        let mailboxes = filing_mailboxes(self.store.mailboxes(account.id).await?);
         self.plan_with(account, inbound, &context, &mailboxes, unix_now())
             .await
     }

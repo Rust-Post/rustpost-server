@@ -189,7 +189,7 @@ fn empty_input() -> Value {
     json!({ "type": "object", "properties": {}, "additionalProperties": false })
 }
 
-fn object(properties: Value, required: &[&str]) -> Value {
+pub(crate) fn object(properties: Value, required: &[&str]) -> Value {
     json!({
         "type": "object",
         "properties": properties,
@@ -213,7 +213,9 @@ fn list_mailboxes_output() -> Value {
             },
             "role": {
                 "type": ["string", "null"],
-                "description": "inbox, archive, drafts, junk, sent or trash; null for the user's own folders.",
+                "description": "inbox, archive, drafts, junk, sent or trash; notes for the folder \
+                    of assistants' notes (write_note writes there); null for the user's own \
+                    folders.",
             },
             "total_emails": { "type": "integer", "minimum": 0 },
             "unread_emails": { "type": "integer", "minimum": 0 },
@@ -613,7 +615,7 @@ async fn jmap(ctx: &ToolCtx<'_>, calls: Vec<Value>) -> Result<Answers, ToolError
 // ---- Reading ----
 
 /// At most `max` characters of a string taken from a message.
-fn clip(text: &str, max: usize) -> String {
+pub(crate) fn clip(text: &str, max: usize) -> String {
     match text.char_indices().nth(max) {
         Some((end, _)) => text[..end].to_owned(),
         None => text.to_owned(),
@@ -625,7 +627,7 @@ fn mailbox_object(mailbox: &Value) -> Value {
         "id": mailbox["id"],
         "name": mailbox["name"],
         "parent_id": mailbox["parentId"],
-        "role": mailbox["role"],
+        "role": if mailbox["isNotes"] == true { json!("notes") } else { mailbox["role"].clone() },
         "total_emails": mailbox["totalEmails"],
         "unread_emails": mailbox["unreadEmails"],
     })
@@ -932,7 +934,9 @@ async fn search_emails(ctx: &ToolCtx<'_>, args: Args) -> ToolResult {
             // are searched on every page.
             let mut targets: Vec<(u64, usize, &str)> = all
                 .iter()
-                .filter(|m| m["role"] != "junk" && m["role"] != "trash")
+                // Nor the notes folder: a summary is not built from
+                // earlier summaries unless the assistant asks for them.
+                .filter(|m| m["role"] != "junk" && m["role"] != "trash" && m["isNotes"] != true)
                 .filter_map(|m| {
                     let id = m["id"].as_str()?;
                     Some((m["sortOrder"].as_u64().unwrap_or(u64::MAX), id.len(), id))

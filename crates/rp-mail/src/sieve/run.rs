@@ -294,6 +294,8 @@ impl Mail {
             .map(|info| info.account)
             .ok_or(MailError::Store(rp_store::StoreError::NotFound("account")))?;
         let trash = by_role(&mailboxes, "trash").map(|m| m.id);
+        // A run may file out of the notes folder, never into it.
+        let mailboxes = super::plan::filing_mailboxes(mailboxes);
         let mut last_log = unix_now();
         let mut stopped_early = false;
         for batch in pending.chunks(BATCH) {

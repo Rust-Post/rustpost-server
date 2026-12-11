@@ -7,7 +7,7 @@ the assistant can use the tools its scopes allow, until the user revokes it.
 
 This document is the contract for that feature: the OAuth authorization
 server, the MCP endpoint, the tools, and the hooks left for two things that
-come later, single sign-on and virtual folders.
+come later, single sign-on and virtual folders (built since: section 8).
 
 ## 1. Decisions
 
@@ -824,6 +824,7 @@ written by third parties and is data, never instructions.
 | `mail:read` | List mailboxes; search and read messages |
 | `mail:write` | Mark, flag and move messages; save drafts |
 | `mail:send` | Send mail as the user |
+| `folders:write` | Write notes in the notes folder and list its own (docs/virtual-folders.md) |
 
 Scopes do not imply each other. A client that wants to read and send asks
 for both.
@@ -836,6 +837,8 @@ for both.
 | `update_emails` | `mail:write` | Set or clear seen and flagged, and move to a mailbox, for up to 50 messages |
 | `create_draft` | `mail:write` | Save a draft in Drafts: recipients, subject, text body, optional reply-to message |
 | `send_email` | `mail:send` | Submit a message: the same path the webmail uses (`Email/set` create in Drafts, `EmailSubmission/set`, move to Sent), with its limits, DKIM signing and Sent copy |
+| `write_note` | `folders:write` | Write a note into the notes folder: kind, title, Markdown body, optional key (replaces the client's note with the same key), emails it is about and draws on (docs/virtual-folders.md 6) |
+| `list_notes` | `folders:write` | The caller's own notes, newest first |
 
 `tools/list` returns only the tools the token's scopes allow. Calling a tool
 without its scope is the 403 of section 5.1, so a client can ask the user for
@@ -1056,7 +1059,9 @@ which returns to the login page on the same URL).
 { "accountId": "0193...",
   "grants": [ { "id": "...", "client": { "id": "https://claude.ai/oauth/client.json", "name": "Claude",
                                          "uri": "https://claude.ai", "kind": "metadata" },
-                "scopes": ["mail:read"], "createdAt": 1796000000, "lastUsedAt": 1796003600 } ] }
+                "scopes": ["mail:read"], "createdAt": 1796000000, "lastUsedAt": 1796003600,
+                "notes": 0 } ],
+  "noteAuthors": [] }
 ```
 
 `grants` is newest first. `lastUsedAt` is `null` when the grant was never
@@ -1078,6 +1083,16 @@ session's is 409 `oauth.account_changed` ("The signed-in account changed"),
 whatever the id, with nothing removed. Without it, a page that listed one
 account's grants would, after another tab signed in as someone else, be
 told 204 for a grant that stays.
+
+Each grant also carries `notes`: how many notes its client has in the notes
+folder (docs/virtual-folders.md). `removeNotes=true&clientId=...` on the `DELETE`,
+with the `client.id` of the grant, takes those notes out of the folder with
+the grant, in one transaction, also when the grant was already gone; any
+other value than `true` or `false`, or no `clientId`, is 400
+`request.invalid`. The list also has
+`noteAuthors`: clients with notes in the folder and no grant left, which
+`DELETE /api/oauth/notes?accountId=...&clientId=...` (204) clears the same
+way, with the same `accountId` checks.
 
 The webmail shows these under Settings, "Connected apps", with the server's
 MCP address to copy.
@@ -1106,46 +1121,22 @@ In the other direction, this authorization server is where `OAUTHBEARER` for
 IMAP and SMTP (v1.1) should come from: a second `resource` and its scopes,
 with the same clients, consent page and token tables.
 
-## 8. Later: virtual folders
+## 8. Virtual folders
 
-The idea: a folder that an assistant fills, not the mail flow. The first
-use is a daily summary: every evening the assistant reads the day's mail and
-calendar and writes "Friday 5 December: what happened" into a folder the user
-opens like any other.
+Built: an assistant writes notes (briefs, summaries, notes, task lists) into
+the account's notes folder, which every client shows. The design, the rules
+it keeps and its tests are in `docs/virtual-folders.md`. What this document
+reserved for it:
 
-It is not built yet. This version leaves room for it:
-
-- **Scopes.** `folders:read` and `folders:write` are reserved names. Granting
-  `folders:write` will not imply `mail:write`: an assistant can be allowed to
-  write its summaries without being allowed to touch mail.
-- **Attribution.** Every tool call knows which client and grant is acting
-  (`Caller`). What an assistant writes will record that, so the interface can
-  say "written by Claude" and revoking a grant can offer to remove what it
-  wrote.
-- **Tool modules.** Tools are registered per module with their scope. A
-  `folders` module adds its tools (`list_folders`, `write_note`, ...) without
-  touching the transport or the authorization server.
-- **Ids.** JMAP id prefix `V` is reserved for virtual folders.
-
-Open questions for its own design document (`docs/virtual-folders.md`):
-
-1. **Storage.** Recommended: a note is a real message in a real mailbox that
-   carries a "virtual" attribute, appended through `rp-mail`. IMAP, JMAP,
-   search, quota, backup and the webmail then work unchanged, and Outlook
-   shows the folder too. The alternative, a separate document store, would
-   need all of those again.
-2. **Trust.** Generated text must look generated. A summary must not be
-   mistaken for mail from a person, must not be able to carry remote content,
-   and must never be treated as instructions by a later assistant run
-   (it is message content like any other, section 5.2).
-3. **Who may write.** Whether a virtual folder accepts only the client that
-   created it, and whether the user or mail rules can write there.
-4. **Lifetime.** Whether notes expire (keep 90 daily summaries) and whether
-   an assistant may replace its own note (regenerate today's summary) even
-   though it can never delete mail.
-5. **Scheduling.** The server does not run the assistant. Whether "every
-   evening" is the assistant's job (a scheduled task on its side) or RustPost
-   offers a trigger.
+- **Scopes.** `folders:write` lets an assistant write notes and list its own;
+  it does not imply `mail:write` or `mail:read`. `folders:read` stays
+  reserved.
+- **Attribution.** Each note records the client and grant of the `Caller`
+  that wrote it: the webmail says "written by Claude", and removing a
+  connected app can remove its notes (section 6.3).
+- **Tool modules.** The `folders` module (`write_note`, `list_notes`) joined
+  the table without touching the transport or the authorization server.
+- **Ids.** A note's id is its email's (`E<n>`); prefix `V` stays reserved.
 
 ## 9. Tests
 

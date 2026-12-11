@@ -392,7 +392,8 @@ fn tool_definitions_follow_the_contract() {
         }
         assert!(!definition["description"].as_str().unwrap().is_empty());
         let annotations = &definition["annotations"];
-        let read_only = ["list_mailboxes", "search_emails", "get_email"].contains(&name);
+        let read_only =
+            ["list_mailboxes", "search_emails", "get_email", "list_notes"].contains(&name);
         assert_eq!(annotations["readOnlyHint"], read_only, "{name}");
         assert_eq!(annotations["openWorldHint"], name == "send_email", "{name}");
         assert_eq!(
@@ -400,7 +401,13 @@ fn tool_definitions_follow_the_contract() {
             name == "send_email",
             "{name}"
         );
-        assert_eq!(tool.scope == "mail:read", read_only, "{name}");
+        // `list_notes` reads only what its caller wrote, under the scope
+        // that lets it write.
+        assert_eq!(
+            tool.scope == "mail:read",
+            read_only && name != "list_notes",
+            "{name}"
+        );
     }
     assert_eq!(
         tool::all().map(|t| (t.name, t.scope)).collect::<Vec<_>>(),
@@ -411,6 +418,8 @@ fn tool_definitions_follow_the_contract() {
             ("update_emails", "mail:write"),
             ("create_draft", "mail:write"),
             ("send_email", "mail:send"),
+            ("write_note", "folders:write"),
+            ("list_notes", "folders:write"),
         ]
     );
     assert!(SCOPES.iter().any(|scope| scope.name == DEFAULT_SCOPE));
@@ -2887,4 +2896,314 @@ async fn the_merge_matches_a_sort_of_every_live_email() {
             "round {round}: {reads} dates read, bound {bound}, {replay}"
         );
     }
+}
+
+// ---- Notes (docs/virtual-folders.md) ----
+
+const CLAUDE: &str = "https://claude.example/client.json";
+const OTHER: &str = "https://other.example/client.json";
+const NOTES: &[&str] = &["mail:read", "folders:write"];
+
+impl Env {
+    /// A live grant of `client` to Ana, which `write_note` checks.
+    async fn grant(&self, client: &str, grant: &str) {
+        self.store
+            .insert_grant(self.ana.id, client, "Claude", grant)
+            .await;
+    }
+
+    /// A tool call as `client` under `grant`: its `CallToolResult`.
+    async fn as_client(
+        &self,
+        client: &str,
+        grant: &str,
+        scopes: &[&str],
+        name: &str,
+        arguments: Value,
+    ) -> Value {
+        let scopes: Vec<String> = scopes.iter().map(|s| (*s).to_owned()).collect();
+        let caller = Caller {
+            account: &self.ana,
+            client_id: client,
+            client_name: "Claude\r\nBcc: eve@example.net",
+            grant_id: grant,
+            scopes: &scopes,
+        };
+        let params = json!({ "name": name, "arguments": arguments });
+        let body = modern_body("tools/call", params);
+        let reply = handle(
+            &self.mail,
+            rp_jmap::Domains::default(),
+            &caller,
+            &modern_headers("tools/call", Some(name)),
+            body.to_string().as_bytes(),
+        )
+        .await;
+        assert_eq!(reply.status, 200);
+        reply.body.unwrap()["result"].clone()
+    }
+
+    async fn note(&self, arguments: Value) -> Value {
+        let result = self
+            .as_client(CLAUDE, "grant-c", NOTES, "write_note", arguments)
+            .await;
+        assert_eq!(result["isError"], false, "{result}");
+        let structured = result["structuredContent"].clone();
+        let schema = (tool::find("write_note").unwrap().output_schema)();
+        assert_eq!(schema::validate(&schema, &structured), Ok(()));
+        structured
+    }
+
+    async fn note_error(&self, grant: &str, arguments: Value) -> String {
+        let result = self
+            .as_client(CLAUDE, grant, NOTES, "write_note", arguments)
+            .await;
+        assert_eq!(result["isError"], true, "{result}");
+        result["content"][0]["text"].as_str().unwrap().to_owned()
+    }
+
+    /// JMAP calls with the notes capability.
+    async fn jmap_notes(&self, calls: Value) -> Value {
+        rp_jmap::api(
+            &self.mail,
+            &self.ana,
+            json!({
+                "using": [rp_jmap::CORE, rp_jmap::MAIL, rp_jmap::RUSTPOST_NOTES],
+                "methodCalls": calls,
+            }),
+        )
+        .await
+        .unwrap()["methodResponses"]
+            .clone()
+    }
+}
+
+#[tokio::test]
+async fn write_note_needs_its_own_scope() {
+    let env = Env::new().await;
+    env.grant(CLAUDE, "grant-c").await;
+    let listed = env.modern(ALL, "tools/list", json!({})).await;
+    let names = tool_names(listed.result());
+    assert!(!names.contains(&"write_note") && !names.contains(&"list_notes"));
+    let answer = env
+        .modern(
+            ALL,
+            "tools/call",
+            json!({ "name": "write_note", "arguments": { "kind": "note", "title": "t", "body": "b" } }),
+        )
+        .await;
+    assert_eq!(answer.status, 403);
+    assert_eq!(answer.insufficient_scope, Some(vec!["folders:write"]));
+    // folders:write alone writes notes, and shows no mail tool.
+    let listed = env
+        .modern(&["folders:write"], "tools/list", json!({}))
+        .await;
+    assert_eq!(tool_names(listed.result()), ["write_note", "list_notes"]);
+}
+
+#[tokio::test]
+async fn a_note_is_a_message_in_the_notes_folder_signed_by_the_server() {
+    let env = Env::new().await;
+    env.grant(CLAUDE, "grant-c").await;
+    env.deliver(
+        &plain("Luis <luis@example.com>", "Budget", INJECTION),
+        1_796_000_000,
+    )
+    .await;
+    let inbox = env.ids_in("inbox").await;
+    let written = env
+        .note(json!({
+            "kind": "summary",
+            "title": "Wednesday\r\nBcc: eve@example.net",
+            "body": "# Day\n\n- [ ] call Luis\n\n<img src=\"https://t.example/p.gif\">",
+            "about": [inbox[0]],
+            "sources": [inbox[0]],
+        }))
+        .await;
+    assert_eq!(written["replaced"], Value::Null);
+    let folder = written["mailbox_id"].as_str().unwrap();
+
+    // The folder: made on the first note, named IA, role "notes" here.
+    let list = env.tool("list_mailboxes", json!({})).await;
+    let notes = list["mailboxes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == folder)
+        .unwrap()
+        .clone();
+    assert_eq!(notes["name"], "IA");
+    assert_eq!(notes["role"], "notes");
+
+    // The message the user reads.
+    let email = env.tool("get_email", json!({ "id": written["id"] })).await;
+    assert_eq!(email["subject"], "[Summary] Wednesday Bcc: eve@example.net");
+    assert_eq!(email["from"][0]["email"], "assistant@rustpost.invalid");
+    assert_eq!(
+        email["from"][0]["name"],
+        "Claude Bcc: eve example.net (assistant)"
+    );
+    assert_eq!(email["bcc"], json!([]));
+    let body = email["body_text"].as_str().unwrap();
+    assert!(body.contains("- [ ] call Luis"), "{body}");
+    assert!(body.contains("Written by Claude Bcc: eve example.net through MCP."));
+    assert!(body.contains("- Budget ("), "{body}");
+
+    // JMAP: the folder and the note's record.
+    let answers = env
+        .jmap_notes(json!([
+            ["Mailbox/get", { "accountId": env.ana.id.to_string(), "ids": [folder] }, "m"],
+            ["Note/get", { "accountId": env.ana.id.to_string(), "ids": [written["id"], inbox[0]] }, "n"],
+            ["Note/query", { "accountId": env.ana.id.to_string(), "filter": { "about": inbox[0] } }, "q"],
+        ]))
+        .await;
+    let mailbox = &answers[0][1]["list"][0];
+    assert_eq!(mailbox["isNotes"], true);
+    assert_eq!(mailbox["role"], Value::Null);
+    assert_eq!(mailbox["myRights"]["mayAddItems"], false);
+    assert_eq!(mailbox["myRights"]["mayCreateChild"], false);
+    assert_eq!(mailbox["myRights"]["mayDelete"], true);
+    let note = &answers[1][1]["list"][0];
+    assert_eq!(note["kind"], "summary");
+    assert_eq!(note["clientId"], CLAUDE);
+    assert_eq!(note["about"], json!([inbox[0]]));
+    assert_eq!(note["inNotesFolder"], true);
+    assert_eq!(answers[1][1]["notFound"], json!([inbox[0]]));
+    assert_eq!(answers[2][1]["ids"], json!([written["id"]]));
+
+    // Searches across mailboxes leave the folder out; in it, it is there.
+    let all = env.tool("search_emails", json!({})).await;
+    assert!(
+        !all["emails"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["id"] == written["id"])
+    );
+    let inside = env
+        .tool("search_emails", json!({ "mailbox_id": folder }))
+        .await;
+    assert_eq!(inside["emails"][0]["id"], written["id"]);
+}
+
+#[tokio::test]
+async fn a_key_replaces_the_clients_own_note_only() {
+    let env = Env::new().await;
+    env.grant(CLAUDE, "grant-c").await;
+    env.grant(OTHER, "grant-o").await;
+    let args =
+        |title: &str| json!({ "kind": "summary", "title": title, "body": "x", "key": "daily" });
+    let first = env.note(args("one")).await;
+    let second = env.note(args("two")).await;
+    assert_eq!(second["replaced"], first["id"]);
+    // Another client's key is its own.
+    let other = env
+        .as_client(OTHER, "grant-o", NOTES, "write_note", args("theirs"))
+        .await;
+    assert_eq!(other["structuredContent"]["replaced"], Value::Null);
+    let error = env
+        .tool_error("get_email", json!({ "id": first["id"] }))
+        .await;
+    assert_eq!(error, "No email has this id. Use an id from search_emails.");
+
+    // list_notes shows the caller's own notes only.
+    let listed = env
+        .as_client(CLAUDE, "grant-c", NOTES, "list_notes", json!({}))
+        .await;
+    let listed = &listed["structuredContent"];
+    assert_eq!(listed["total"], 1);
+    assert_eq!(listed["notes"][0]["id"], second["id"]);
+    assert_eq!(listed["notes"][0]["key"], "daily");
+    assert_eq!(listed["notes"][0]["title"], "[Summary] two");
+    assert_eq!(listed["notes"][0]["in_notes_folder"], true);
+    assert_eq!(listed["next_position"], Value::Null);
+    // Any position a list continues at is one it takes.
+    let beyond = env
+        .as_client(
+            CLAUDE,
+            "grant-c",
+            NOTES,
+            "list_notes",
+            json!({ "position": 100_001 }),
+        )
+        .await;
+    assert_eq!(beyond["structuredContent"]["notes"], json!([]), "{beyond}");
+    assert_eq!(beyond["structuredContent"]["next_position"], Value::Null);
+}
+
+#[tokio::test]
+async fn a_note_refused_writes_nothing() {
+    let env = Env::new().await;
+    env.grant(CLAUDE, "grant-c").await;
+    let base = json!({ "kind": "note", "title": "t", "body": "b" });
+    let with = |name: &str, value: Value| {
+        let mut args = base.clone();
+        args[name] = value;
+        args
+    };
+    assert_eq!(
+        env.note_error("grant-c", with("sources", json!(["E999999"])))
+            .await,
+        "No email has the id E999999: it may have been deleted. Nothing was written."
+    );
+    assert_eq!(
+        env.note_error("grant-c", with("about", json!(["M1"])))
+            .await,
+        "`about` holds something that is no email id. Ids come from search_emails."
+    );
+    assert!(
+        env.note_error("grant-c", with("key", json!("a b")))
+            .await
+            .starts_with("`key` must be")
+    );
+    // The user removed the app while the call ran.
+    assert_eq!(
+        env.note_error("grant-gone", base.clone()).await,
+        "This app's access ended while the call ran: the user disconnected it, or it \
+         expired. Nothing was written."
+    );
+    let list = env.tool("list_mailboxes", json!({})).await;
+    assert!(
+        !list["mailboxes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["role"] == "notes"),
+        "a refused note made the folder"
+    );
+}
+
+#[tokio::test]
+async fn mail_tools_cannot_put_mail_into_the_notes_folder() {
+    let env = Env::new().await;
+    env.grant(CLAUDE, "grant-c").await;
+    env.deliver(
+        &plain("Luis <luis@example.com>", "Budget", "hi"),
+        1_796_000_000,
+    )
+    .await;
+    let written = env
+        .note(json!({ "kind": "note", "title": "t", "body": "b" }))
+        .await;
+    let inbox = env.ids_in("inbox").await;
+    let moved = env
+        .tool_error(
+            "update_emails",
+            json!({ "ids": [inbox[0]], "mailbox_id": written["mailbox_id"] }),
+        )
+        .await;
+    assert_eq!(
+        moved,
+        "No email was changed: the notes folder takes only notes an assistant writes. \
+         Use ids from search_emails."
+    );
+    // Out of it is the user's to do, and the assistant's with mail:write.
+    let archive = env.mailbox("archive").await;
+    let out = env
+        .tool(
+            "update_emails",
+            json!({ "ids": [written["id"]], "mailbox_id": archive }),
+        )
+        .await;
+    assert_eq!(out["updated"], json!([written["id"]]));
 }

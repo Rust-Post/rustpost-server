@@ -59,6 +59,8 @@ fn invalid(property: &str, description: impl Into<String>) -> Value {
 /// What the whole `create` argument shares, loaded once.
 struct Account {
     mailboxes: Vec<MailboxId>,
+    /// The notes folder, which takes no email from JMAP.
+    notes: Option<MailboxId>,
     addresses: HashSet<String>,
 }
 
@@ -73,14 +75,10 @@ pub(crate) async fn create(
     if create.is_empty() {
         return Ok((created, not_created));
     }
+    let all = ctx.mail.mailboxes(ctx.account.id).await?;
     let account = Account {
-        mailboxes: ctx
-            .mail
-            .mailboxes(ctx.account.id)
-            .await?
-            .iter()
-            .map(|m| m.id)
-            .collect(),
+        mailboxes: all.iter().map(|m| m.id).collect(),
+        notes: notes_folder(&all),
         addresses: ctx
             .mail
             .identities(ctx.account)
@@ -235,7 +233,12 @@ fn parse(ctx: &Ctx<'_>, account: &Account, object: &Map<String, Value>) -> SetRe
         ));
     }
 
-    let mailboxes = parse_mailboxes(ctx, &account.mailboxes, object.get("mailboxIds"))?;
+    let mailboxes = parse_mailboxes(
+        ctx,
+        &account.mailboxes,
+        account.notes,
+        object.get("mailboxIds"),
+    )?;
     let keywords = parse_keywords(object.get("keywords"))?;
     let received_at = match object.get("receivedAt") {
         None | Some(Value::Null) => None,
@@ -343,10 +346,27 @@ fn parse(ctx: &Ctx<'_>, account: &Account, object: &Map<String, Value>) -> SetRe
     })
 }
 
+/// The account's notes folder (docs/virtual-folders.md), if it has one.
+pub(crate) fn notes_folder(mailboxes: &[rp_mail::Mailbox]) -> Option<MailboxId> {
+    mailboxes
+        .iter()
+        .find(|m| m.role.as_deref() == Some(rp_mail::note::NOTES_ROLE))
+        .map(|m| m.id)
+}
+
+/// The SetError for an email put into the notes folder.
+pub(crate) fn notes_folder_refused() -> Value {
+    invalid(
+        "mailboxIds",
+        "the notes folder takes only notes an assistant writes",
+    )
+}
+
 /// The mailboxes of the new email, without repeats, in the order given.
 pub(crate) fn parse_mailboxes(
     ctx: &Ctx<'_>,
     existing: &[MailboxId],
+    notes: Option<MailboxId>,
     value: Option<&Value>,
 ) -> SetResult<Vec<MailboxId>> {
     let Some(Value::Object(map)) = value else {
@@ -362,6 +382,9 @@ pub(crate) fn parse_mailboxes(
             .and_then(|id| ids::parse_mailbox(&id))
             .filter(|m| existing.contains(m))
             .ok_or_else(|| invalid("mailboxIds", format!("no such mailbox {id}")))?;
+        if Some(mailbox) == notes {
+            return Err(notes_folder_refused());
+        }
         if !chosen.contains(&mailbox) {
             chosen.push(mailbox);
         }

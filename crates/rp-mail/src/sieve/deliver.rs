@@ -121,11 +121,26 @@ impl Mail {
                     match self.create_mailbox_path(account.id, path, true).await {
                         Ok(mailbox) => mailbox.id,
                         Err(error) if error.refusal() == Some(Refusal::NameTaken) => {
-                            // Made by a delivery in between.
+                            // Made by a delivery in between, or the notes
+                            // folder, which takes no filed mail (rule 7 of
+                            // docs/virtual-folders.md).
                             match self.mailbox_by_path(account.id, path).await? {
-                                Some(mailbox) => mailbox.id,
-                                None => default,
+                                Some(mailbox)
+                                    if mailbox.role.as_deref() != Some(crate::note::NOTES_ROLE) =>
+                                {
+                                    mailbox.id
+                                }
+                                _ => {
+                                    trace.notes.push(Note::MissingMailbox.as_str());
+                                    default
+                                }
                             }
+                        }
+                        // Under the notes folder: no such mailbox for a
+                        // filter (rule 7 of docs/virtual-folders.md).
+                        Err(error) if error.refusal() == Some(Refusal::NotesMailbox) => {
+                            trace.notes.push(Note::MissingMailbox.as_str());
+                            default
                         }
                         Err(error) => {
                             tracing::info!(%error, account = %account.id, %path,

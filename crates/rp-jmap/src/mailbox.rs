@@ -10,6 +10,7 @@ use crate::request::{
     Args, Ctx, MethodError, MethodResult, into_map, opt_bool, opt_ids, properties, select,
 };
 use rp_core::MailboxId;
+use rp_mail::note::NOTES_ROLE;
 use rp_mail::{MailError, Mailbox, MailboxChange, Refusal};
 use serde_json::{Map, Value, json};
 
@@ -25,6 +26,7 @@ const MAILBOX_PROPERTIES: &[&str] = &[
     "unreadThreads",
     "myRights",
     "isSubscribed",
+    "isNotes",
 ];
 
 const THREAD_PROPERTIES: &[&str] = &["id", "emailIds"];
@@ -52,23 +54,27 @@ fn sort_order(role: Option<&str>) -> u32 {
         Some("archive") => 4,
         Some("junk") => 5,
         Some("trash") => 6,
+        Some(NOTES_ROLE) => 7,
         _ => 10,
     }
 }
 
 fn mailbox_object(mailbox: &Mailbox) -> Map<String, Value> {
     // Role mailboxes cannot be renamed, moved or destroyed; everything
-    // else is the owner's to do.
+    // else is the owner's to do. The notes folder takes only notes and has
+    // no children, and may go like a folder of the user's
+    // (docs/virtual-folders.md).
+    let notes = mailbox.role.as_deref() == Some(NOTES_ROLE);
     let fixed = mailbox.role.is_some();
     let rights = [
         ("mayReadItems", true),
-        ("mayAddItems", true),
+        ("mayAddItems", !notes),
         ("mayRemoveItems", true),
         ("maySetSeen", true),
         ("maySetKeywords", true),
-        ("mayCreateChild", true),
+        ("mayCreateChild", !notes),
         ("mayRename", !fixed),
-        ("mayDelete", !fixed),
+        ("mayDelete", !fixed || notes),
         ("maySubmit", true),
     ]
     .into_iter()
@@ -81,7 +87,9 @@ fn mailbox_object(mailbox: &Mailbox) -> Map<String, Value> {
         "id": ids::mailbox(mailbox.id),
         "name": mailbox.leaf(),
         "parentId": mailbox.parent_id.map(ids::mailbox),
-        "role": mailbox.role,
+        // RFC 8621 allows only registered roles: the notes folder says
+        // what it is with `isNotes`.
+        "role": mailbox.role.as_deref().filter(|role| *role != NOTES_ROLE),
         "sortOrder": sort_order(mailbox.role.as_deref()),
         "totalEmails": mailbox.total,
         "unreadEmails": mailbox.unseen,
@@ -89,6 +97,7 @@ fn mailbox_object(mailbox: &Mailbox) -> Map<String, Value> {
         "unreadThreads": mailbox.unseen,
         "myRights": rights,
         "isSubscribed": mailbox.subscribed,
+        "isNotes": notes,
     });
     into_map(object)
 }
@@ -150,6 +159,11 @@ fn mailbox_refusal(why: Refusal) -> Value {
         Refusal::RoleMailbox => set_error(
             "forbidden",
             "mailboxes with a role cannot be renamed, moved or destroyed",
+            None,
+        ),
+        Refusal::NotesMailbox => set_error(
+            "forbidden",
+            "the notes folder has no children and cannot be renamed or moved",
             None,
         ),
         Refusal::HasChild => set_error("mailboxHasChild", "the mailbox has children", None),

@@ -55,6 +55,8 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
 hyper-util = { version = "0.1", features = ["server-auto", "service", "tokio"] }
 percent-encoding = "2"
+# Markdown of an assistant's notes to HTML (docs/virtual-folders.md 5).
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 # Keys hold no compressed data: bzip2 (and its non-SPDX licence) stays out.
 pgp = { version = "0.21", default-features = false }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }

@@ -33,6 +33,7 @@ mod jscalendar;
 mod jscontact;
 mod key_lookup;
 mod mailbox;
+mod note;
 mod participant_identity;
 mod peer_key;
 mod pki;
@@ -55,6 +56,16 @@ pub use email::MAX_QUERY_LIMIT;
 /// The store ids behind JMAP email and mailbox ids, for a caller that
 /// goes on to `rp-mail` with ids it got from JMAP (the MCP tools).
 pub use ids::{parse_email as email_id, parse_mailbox as mailbox_id};
+
+/// The JMAP id of an email (`E<n>`), for callers that hold a store id.
+pub fn email_jmap_id(id: rp_core::EmailId) -> String {
+    ids::email(id)
+}
+
+/// The JMAP id of a mailbox (`M<n>`).
+pub fn mailbox_jmap_id(id: rp_core::MailboxId) -> String {
+    ids::mailbox(id)
+}
 
 /// Package B's name for [`Domains`].
 pub type Services<'a> = Domains<'a>;
@@ -92,6 +103,8 @@ pub const RUSTPOST_CRYPTO: &str = "https://rustpost.org/ns/jmap/crypto";
 pub const SIEVE: &str = "urn:ietf:params:jmap:sieve";
 pub const VACATION_RESPONSE: &str = "urn:ietf:params:jmap:vacationresponse";
 pub const RUSTPOST_SIEVE: &str = "https://rustpost.org/ns/jmap/sieve";
+/// The notes an assistant writes over MCP (docs/virtual-folders.md 7).
+pub const RUSTPOST_NOTES: &str = "https://rustpost.org/ns/jmap/notes";
 
 /// Limits announced in the session. The HTTP layer enforces the request
 /// size and concurrency ones; this crate enforces the others.
@@ -327,6 +340,11 @@ pub async fn session_in(mail: &Mail, domains: Domains<'_>, account: &Account) ->
         session["primaryAccounts"][RUSTPOST_CRYPTO] = json!(&id);
     }
     add_sieve_capabilities(mail, account, &mut session).await;
+    session["capabilities"][RUSTPOST_NOTES] = json!({});
+    session["accounts"][&id]["accountCapabilities"][RUSTPOST_NOTES] = json!({
+        "kinds": rp_mail::note::NOTE_KINDS.iter().map(|(kind, _)| *kind).collect::<Vec<_>>(),
+    });
+    session["primaryAccounts"][RUSTPOST_NOTES] = json!(&id);
     if domains.calendars.is_none() && domains.contacts.is_none() {
         return session;
     }
@@ -643,6 +661,16 @@ async fn dispatch(
     }
     if !using.mail {
         return one(Err(unknown_method(name)));
+    }
+    if name.starts_with("Note/") {
+        if !using.notes {
+            return one(Err(unknown_method(name)));
+        }
+        return one(match name {
+            "Note/get" => note::get(ctx, &args).await,
+            "Note/query" => note::query(ctx, &args).await,
+            _ => Err(unknown_method(name)),
+        });
     }
     let args = &mut args;
     one(match name {

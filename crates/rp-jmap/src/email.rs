@@ -664,6 +664,7 @@ async fn update_one(
         Err(error) => match error.refusal() {
             Some(Refusal::TooManyKeywords) => Ok(Err(too_many_keywords())),
             Some(Refusal::NoMailboxes) => Ok(Err(no_mailboxes())),
+            Some(Refusal::NotesMailbox) => Ok(Err(crate::compose::notes_folder_refused())),
             Some(_) => Ok(Err(set_error(
                 "invalidProperties",
                 "no such mailbox",

@@ -7,6 +7,7 @@
 
 use crate::map_err;
 use rp_core::{AccountId, BlobHash, EmailId, MailboxId, OrgId, Seq, Uid, flags, normalize_address};
+use rp_store::note::NOTES_ROLE;
 use rp_store::{
     Account, Change, ConditionalFlags, CountsWanted, DELIMITER, Delivered, EmailChange, FlagChange,
     FlagOp, FlagUpdate, MAX_KEYWORDS, Mailbox, MailboxChange, MailboxCounts, MessageRow, NewEmail,
@@ -116,7 +117,7 @@ pub(crate) fn account_from(row: &sqlx::postgres::PgRow) -> Result<Account> {
     })
 }
 
-fn mailbox_from(row: &sqlx::postgres::PgRow) -> Result<Mailbox> {
+pub(crate) fn mailbox_from(row: &sqlx::postgres::PgRow) -> Result<Mailbox> {
     Ok(Mailbox {
         id: row.try_get("id").map_err(map_err)?,
         parent_id: row.try_get("parent_id").map_err(map_err)?,
@@ -1516,6 +1517,12 @@ pub async fn state(conn: &mut Conn, account: AccountId, kind: &str) -> Result<Se
 }
 
 pub async fn deliver(conn: &mut Conn, email: NewEmail) -> Result<Delivered> {
+    deliver_to(conn, email, false).await
+}
+
+/// [`deliver`], and with `note` into the notes folder too: only
+/// `write_note` passes it (docs/virtual-folders.md 2, rule 1).
+pub(crate) async fn deliver_to(conn: &mut Conn, email: NewEmail, note: bool) -> Result<Delivered> {
     let account = email.account_id;
     let mut extra = email.extra_mailboxes.clone();
     extra.sort_unstable();
@@ -1534,20 +1541,26 @@ pub async fn deliver(conn: &mut Conn, email: NewEmail) -> Result<Delivered> {
 
     // A mailbox that is gone is refused, as for the other mailboxes
     // (`add_placement`) and for a copy: the caller named it, maybe after
-    // looking it up just before another session deleted it.
-    let uid: i64 = sqlx::query_scalar(
+    // looking it up just before another session deleted it. So is the
+    // notes folder, but for a note.
+    let uid: Option<i64> = sqlx::query_scalar(
         "UPDATE mailbox SET uid_next = uid_next + 1, highest_modseq = $1, \
          total = total + 1, unseen = unseen + $2 \
-         WHERE account_id = $3 AND id = $4 RETURNING uid_next - 1",
+         WHERE account_id = $3 AND id = $4 AND (role IS DISTINCT FROM $5 OR $6) \
+         RETURNING uid_next - 1",
     )
     .bind(modseq)
     .bind(unseen)
     .bind(account.to_string())
     .bind(email.mailbox_id)
+    .bind(NOTES_ROLE)
+    .bind(note)
     .fetch_optional(&mut *conn)
     .await
-    .map_err(map_err)?
-    .ok_or(refused(Refusal::NoMailbox))?;
+    .map_err(map_err)?;
+    let Some(uid) = uid else {
+        return Err(placement_refusal(conn, account, email.mailbox_id).await);
+    };
 
     sqlx::query(
         "INSERT INTO email (account_id, id, org_id, blob_hash, thread_id, \
@@ -1817,7 +1830,7 @@ pub async fn expunge(
     Ok(expunged)
 }
 
-fn refused(why: Refusal) -> StoreError {
+pub(crate) fn refused(why: Refusal) -> StoreError {
     StoreError::Refused(why)
 }
 
@@ -2324,7 +2337,7 @@ async fn apply_flags(
     Ok(result)
 }
 
-async fn mailbox_row(
+pub(crate) async fn mailbox_row(
     conn: &mut Conn,
     account: AccountId,
     mailbox: MailboxId,
@@ -2362,7 +2375,18 @@ async fn uid_in(
     Ok(uid.map(|uid| uid as u32))
 }
 
-/// Puts an email in a mailbox under the next UID.
+/// Why a mailbox took no message: gone, or the notes folder.
+async fn placement_refusal(conn: &mut Conn, account: AccountId, mailbox: MailboxId) -> StoreError {
+    match mailbox_row(conn, account, mailbox).await {
+        Ok(Some(_)) => refused(Refusal::NotesMailbox),
+        Ok(None) => refused(Refusal::NoMailbox),
+        Err(error) => error,
+    }
+}
+
+/// Puts an email in a mailbox under the next UID. In the notes folder only
+/// a note: one the user moved out and puts back (docs/virtual-folders.md
+/// 2, rule 1). A new note goes there as a new email (`deliver_to`).
 async fn add_placement(
     conn: &mut Conn,
     account: AccountId,
@@ -2372,19 +2396,25 @@ async fn add_placement(
     seen: i64,
     seq: Seq,
 ) -> Result<Uid> {
-    let uid: i64 = sqlx::query_scalar(
+    let uid: Option<i64> = sqlx::query_scalar(
         "UPDATE mailbox SET uid_next = uid_next + 1, highest_modseq = $1, \
          total = total + 1, unseen = unseen + $2 \
-         WHERE account_id = $3 AND id = $4 RETURNING uid_next - 1",
+         WHERE account_id = $3 AND id = $4 AND (role IS DISTINCT FROM $5 \
+           OR EXISTS (SELECT 1 FROM note n WHERE n.account_id = $3 AND n.email_id = $6)) \
+         RETURNING uid_next - 1",
     )
     .bind(seq)
     .bind(1 - seen)
     .bind(account.to_string())
     .bind(mailbox)
+    .bind(NOTES_ROLE)
+    .bind(email)
     .fetch_optional(&mut *conn)
     .await
-    .map_err(map_err)?
-    .ok_or(refused(Refusal::NoMailbox))?;
+    .map_err(map_err)?;
+    let Some(uid) = uid else {
+        return Err(placement_refusal(conn, account, mailbox).await);
+    };
     sqlx::query(
         "INSERT INTO mailbox_message (account_id, mailbox_id, uid, email_id, modseq, \
          deleted) VALUES ($1, $2, $3, $4, $5, $6)",
@@ -2866,7 +2896,7 @@ fn full_name(parent: Option<&Mailbox>, name: &str) -> Result<String> {
 /// Who owns a subscription when a mailbox is made, renamed or deleted
 /// (see migration 0017).
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Subscriptions {
+pub(crate) enum Subscriptions {
     /// IMAP: subscriptions belong to names (RFC 9051 6.3.7). A mailbox
     /// made at a name that stayed subscribed takes the subscription back;
     /// a rename leaves the old names subscribed (RFC 9051 6.3.6) and
@@ -2894,6 +2924,18 @@ async fn insert_mailbox(
     new: NewMailbox,
     subscriptions: Subscriptions,
 ) -> Result<Mailbox> {
+    insert_mailbox_with_role(conn, account, new, subscriptions, None).await
+}
+
+/// [`insert_mailbox`] with a role: only `write_note` gives one, the notes
+/// folder's.
+pub(crate) async fn insert_mailbox_with_role(
+    conn: &mut Conn,
+    account: AccountId,
+    new: NewMailbox,
+    subscriptions: Subscriptions,
+    role: Option<&str>,
+) -> Result<Mailbox> {
     check_mailbox_name(&new.name)?;
     let id = next_seq(conn, account).await?;
     let parent = match new.parent_id {
@@ -2904,6 +2946,10 @@ async fn insert_mailbox(
         ),
         None => None,
     };
+    // Nothing goes under the notes folder (rule 2).
+    if parent.as_ref().and_then(|p| p.role.as_deref()) == Some(NOTES_ROLE) {
+        return Err(refused(Refusal::NotesMailbox));
+    }
     let name = full_name(parent.as_ref(), &new.name)?;
     if mailbox_by_name(conn, account, &name).await?.is_some() {
         return Err(refused(Refusal::NameTaken));
@@ -2913,7 +2959,7 @@ async fn insert_mailbox(
     sqlx::query(
         "INSERT INTO mailbox (account_id, id, parent_id, name, role, uidvalidity, \
          uid_next, highest_modseq, tombstone_floor, total, unseen, subscribed) \
-         VALUES ($1, $2, $3, $4, NULL, $5, 1, $2, 0, 0, 0, $6)",
+         VALUES ($1, $2, $3, $4, $7, $5, 1, $2, 0, 0, 0, $6)",
     )
     .bind(account.to_string())
     .bind(id)
@@ -2921,6 +2967,7 @@ async fn insert_mailbox(
     .bind(&name)
     .bind(uidvalidity_for(id))
     .bind(i64::from(subscribed))
+    .bind(role)
     .execute(&mut *conn)
     .await
     .map_err(map_err)?;
@@ -3108,6 +3155,10 @@ async fn relocate_mailbox(
                 if parent.id == id || parent.name.starts_with(&prefix) {
                     return Err(refused(Refusal::ParentCycle));
                 }
+                // Nothing goes under the notes folder (rule 2).
+                if parent.role.as_deref() == Some(NOTES_ROLE) {
+                    return Err(refused(Refusal::NotesMailbox));
+                }
                 Some(parent)
             }
             None => None,
@@ -3206,7 +3257,9 @@ pub async fn destroy_mailbox(
     let current = mailbox_row(conn, account, id)
         .await?
         .ok_or(StoreError::NotFound("mailbox"))?;
-    if current.role.is_some() {
+    // The notes folder may go, as a folder of the user's may: the next
+    // note makes it again.
+    if current.role.is_some() && current.role.as_deref() != Some(NOTES_ROLE) {
         return Err(refused(Refusal::RoleMailbox));
     }
     let children: i64 =

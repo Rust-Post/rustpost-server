@@ -1177,3 +1177,80 @@ async fn a_run_moves_matching_messages() {
     assert!(mail.runs(&ana).await.unwrap().is_empty());
     assert_eq!(mail.purge_sieve("node", unix_now()).await.unwrap(), 0);
 }
+
+/// Rule 7 of docs/virtual-folders.md: a filter files nothing into the
+/// notes folder, by name, by `:create` under it, or by id. The message
+/// goes where the default goes, and the delivery does not fail.
+#[tokio::test(flavor = "multi_thread")]
+async fn filters_file_nothing_into_the_notes_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(rp_store_postgres::testing::store().await);
+    let blobs = FsBlobStore::new(dir.path().join("blobs"));
+    let mail = Mail::new(store.clone(), Arc::new(blobs));
+    let org = mail.create_org("o").await.unwrap();
+    mail.add_domain(org, "example.org").await.unwrap();
+    let ana = mail
+        .create_user(
+            org,
+            "ana@example.org",
+            "Ana",
+            rp_core::AccountId::generate().to_string(),
+        )
+        .await
+        .unwrap();
+    store
+        .insert_grant(ana.id, "https://c.example/c.json", "Claude", "g")
+        .await;
+    let author = crate::note::NoteAuthor {
+        grant_id: "g",
+        client_id: "https://c.example/c.json",
+        client_name: "Claude",
+    };
+    let input = crate::note::NoteInput {
+        kind: "note".into(),
+        title: "t".into(),
+        body: "b".into(),
+        ..Default::default()
+    };
+    let crate::note::NoteWritten::Written { mailbox_id, .. } =
+        mail.write_note(&ana, author, input, 1).await.unwrap()
+    else {
+        panic!("not written");
+    };
+    for action in [
+        "fileinto \"IA\";".to_owned(),
+        "fileinto :create \"IA\";".to_owned(),
+        "fileinto :create \"IA/Lists\";".to_owned(),
+        format!("fileinto :mailboxid \"M{mailbox_id}\" \"IA\";"),
+    ] {
+        let script = format!("require [\"fileinto\", \"mailbox\", \"mailboxid\"];\r\n{action}\r\n");
+        activate(&mail, &ana, &script).await;
+        let before = folder(&mail, &ana, "INBOX").await.0;
+        mail.deliver_inbound(&ana, &inbound(NEWS, "news@list.example", "ana@example.org"))
+            .await
+            .unwrap_or_else(|error| panic!("{action}: {error}"));
+        assert_eq!(folder(&mail, &ana, "INBOX").await.0, before + 1, "{action}");
+        assert_eq!(folder(&mail, &ana, "IA").await.0, 1, "{action}");
+        assert!(
+            mail.mailbox(ana.id, "IA/Lists").await.unwrap().is_none(),
+            "{action}"
+        );
+    }
+
+    // A run on a folder: the copy into IA is left out, the rest is done.
+    let news = mail
+        .create_mailbox_path(ana.id, "News", true)
+        .await
+        .unwrap();
+    let inbox = mail.mailbox(ana.id, "INBOX").await.unwrap().unwrap();
+    let script = "require [\"fileinto\", \"copy\"];\r\n\
+                  fileinto :copy \"IA\";\r\nfileinto \"News\";\r\n";
+    mail.start_run(&ana, inbox.id, "Into IA", script)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(mail.run_sieve_jobs("node").await.unwrap(), 1);
+    assert_eq!(folder(&mail, &ana, "IA").await.0, 1);
+    assert_eq!(folder(&mail, &ana, "News").await.0, 4);
+    assert_eq!(news.total, 0);
+}

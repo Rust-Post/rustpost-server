@@ -3,6 +3,7 @@
 //! nothing about HTTP, OAuth or tokens: `rp-http` authenticates the request
 //! and hands it over with the [`Caller`] it found.
 
+mod folders;
 mod mail;
 mod protocol;
 pub mod schema;
@@ -42,6 +43,10 @@ pub const SCOPES: &[ScopeInfo] = &[
     ScopeInfo {
         name: "mail:send",
         description: "Send mail as the user",
+    },
+    ScopeInfo {
+        name: "folders:write",
+        description: "Write notes (briefs, summaries, notes, task lists) in the IA folder",
     },
 ];
 

@@ -35,20 +35,17 @@ pub(crate) async fn import(ctx: &Ctx<'_>, args: &Args) -> MethodResult {
             ),
         ));
     }
-    let mailboxes: Vec<MailboxId> = if emails.is_empty() {
+    let all = if emails.is_empty() {
         Vec::new()
     } else {
-        ctx.mail
-            .mailboxes(ctx.account.id)
-            .await?
-            .iter()
-            .map(|m| m.id)
-            .collect()
+        ctx.mail.mailboxes(ctx.account.id).await?
     };
+    let notes = crate::compose::notes_folder(&all);
+    let mailboxes: Vec<MailboxId> = all.iter().map(|m| m.id).collect();
     let mut created = Map::new();
     let mut not_created = Map::new();
     for (creation_id, object) in emails {
-        match import_one(ctx, &mailboxes, &object).await? {
+        match import_one(ctx, &mailboxes, notes, &object).await? {
             Ok(email) => {
                 if let Some(id) = email["id"].as_str() {
                     ctx.record_created(&creation_id, id);
@@ -86,6 +83,7 @@ fn looks_like_message(raw: &[u8]) -> bool {
 async fn import_one(
     ctx: &Ctx<'_>,
     mailboxes: &[MailboxId],
+    notes: Option<MailboxId>,
     object: &Value,
 ) -> Result<Result<Value, Value>, MethodError> {
     let Value::Object(object) = object else {
@@ -110,7 +108,7 @@ async fn import_one(
     let Some(blob_id) = object.get("blobId").and_then(Value::as_str) else {
         return Ok(Err(invalid("blobId", "blobId is required")));
     };
-    let chosen = match parse_mailboxes(ctx, mailboxes, object.get("mailboxIds")) {
+    let chosen = match parse_mailboxes(ctx, mailboxes, notes, object.get("mailboxIds")) {
         Ok(chosen) => chosen,
         Err(error) => return Ok(Err(error)),
     };
