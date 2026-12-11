@@ -732,8 +732,14 @@ impl World {
                 problems.push(format!("{name}/{kind} {token} still served from memory after the epoch was seen stale ({at})"));
             }
         }
+        let holds = self.lease_held_by(node, self.now);
         for row in self.rows.values() {
-            if row.publisher != (node, inc) || self.remove_failed.contains(&row.challenge.token) {
+            // A node without the lease leaves its rows to their expiry or
+            // to the next holder.
+            if row.publisher != (node, inc)
+                || self.remove_failed.contains(&row.challenge.token)
+                || !holds
+            {
                 continue;
             }
             let token = &row.challenge.token;
@@ -2105,6 +2111,7 @@ impl TlsStore for Handle {
         let slow = match world.slow_save.take() {
             Some(d) => Some(d),
             None if !world.calm && world.rng.chance(0.003) => Some(world.rng.range(100, 400)),
+            None if !world.calm && world.rng.chance(0.02) => Some(world.rng.range(1, WRITE_LIMIT)),
             None => None,
         };
         if let Some(d) = slow {
@@ -2747,11 +2754,14 @@ impl World {
                 format!("node{node} ended a step with answers in memory"),
             );
         }
+        let holds = self.lease_held_by(node, self.now);
         let leftover: Vec<String> = self
             .rows
             .values()
             .filter(|r| {
-                r.publisher == (node, inc) && !self.remove_failed.contains(&r.challenge.token)
+                holds
+                    && r.publisher == (node, inc)
+                    && !self.remove_failed.contains(&r.challenge.token)
             })
             .map(|r| r.challenge.token.clone())
             .collect();
@@ -2760,6 +2770,15 @@ impl World {
                 "6",
                 format!("node{node} ended a step with answers in the store: {leftover:?}"),
             );
+        }
+        if !holds {
+            // Left to their expiry or to the next holder: no longer this
+            // node's, also if it takes the lease again later.
+            for row in self.rows.values_mut() {
+                if row.publisher == (node, inc) {
+                    row.publisher = (usize::MAX, 0);
+                }
+            }
         }
         self.check_withdrawn(node, inc, "step end");
         // Rule 11: never idle past the renewal floor.
@@ -3999,5 +4018,69 @@ fn a_wait_held_in_memory_is_written() {
         second >= failed_at + 300,
         "second order {}s after the failure",
         second - failed_at
+    );
+}
+
+/// Found by the seeded-bug run: a node that lost the lease (paused past
+/// it) must not withdraw from the store the answer the next holder
+/// published again for the same order (rule 6).
+#[test]
+fn a_node_without_the_lease_leaves_the_store_alone() {
+    let mut sim = Sim::new(&[0, 1], &[]);
+    // Answer requests and move time, but let the authority validate
+    // nothing.
+    let quiet = |sim: &mut Sim| {
+        if let Some(id) = sim.sent(|_| true) {
+            sim.answer(id);
+        } else {
+            {
+                let mut w = sim.w();
+                let at = w.earliest_sleep().unwrap_or(w.now + 60);
+                w.now = at;
+            }
+            sim.poll();
+        }
+    };
+    for _ in 0..1_000 {
+        if !sim.w().background_work().is_empty() {
+            break;
+        }
+        quiet(&mut sim);
+    }
+    let (holder, token) = {
+        let w = sim.w();
+        let row = w.rows.values().next().expect("a published answer");
+        (row.publisher.0, row.challenge.token.clone())
+    };
+    let other = 1 - holder;
+    // The holder stops; the other node takes the order over.
+    {
+        let mut w = sim.w();
+        w.nodes[holder].paused_until = w.now + 100_000;
+        w.now += 400;
+    }
+    sim.poll();
+    for _ in 0..1_000 {
+        let taken = sim
+            .w()
+            .rows
+            .values()
+            .any(|r| r.challenge.token == token && r.publisher.0 == other);
+        if taken {
+            break;
+        }
+        quiet(&mut sim);
+    }
+    // The holder wakes up, finds the lease gone, and gives up.
+    sim.w().nodes[holder].paused_until = i64::MIN;
+    sim.poll();
+    sim.assert_clean();
+    let w = sim.w();
+    assert!(
+        w.rows
+            .values()
+            .any(|r| r.challenge.token == token && r.publisher.0 == other),
+        "{}",
+        report(&w)
     );
 }

@@ -320,11 +320,11 @@ BUGS = [
         "",
     ),
     (
-        "lease-margin-not-checked-after-write",
-        "3",
+        "stale-node-withdraws-from-store",
+        "6",
         CONTROLLER,
-        "        if now + REQUEST_TIMEOUT >= self.lease_until {\n            return Err(Abort::LostLease);\n        }\n",
-        "",
+        "        if !self.holds_lease() {\n            return;\n        }\n        for p in &published {",
+        "        for p in &published {",
     ),
     (
         "attempt-stamped-at-call",

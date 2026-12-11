@@ -194,6 +194,11 @@ Idle ──due──▶ Leasing ──lease──▶ Ordering ──▶ Authoriz
   next attempt comes after the backoff. It puts back the names that failed
   validation once per press, so a name that keeps failing is left out
   again and does not block the renewal.
+- **A node that lost the lease** (a stopped process that wakes up)
+  withdraws its answers from memory only: the next holder may have
+  published the same token again for the same order. Its rows expire with
+  its attempt's deadline, and every step under the lease purges rows of
+  older epochs and expired ones.
 - **A lost write after an install** (the install committed, the write of
   the state did not) is repaired by the next step: the controller takes
   in an ACME certificate newer than the one its state knows, with the

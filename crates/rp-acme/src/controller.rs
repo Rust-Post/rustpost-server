@@ -75,7 +75,7 @@ pub const LEASE_TTL: i64 = 300;
 pub const LEASE_RENEW: i64 = 150;
 // The lease outlives every request sent under it, with a margin for
 // clocks that differ between nodes (LEASE_RENEW - REQUEST_TIMEOUT).
-const _: () = assert!(LEASE_RENEW > REQUEST_TIMEOUT + 60);
+const _: () = assert!(LEASE_RENEW > WRITE_LIMIT + REQUEST_TIMEOUT + 60);
 
 /// Wait when another node holds the lease.
 pub const LEASE_RETRY: i64 = 120;
@@ -580,14 +580,11 @@ impl Controller {
         self.keep_lease().await?;
         self.save(run).await?;
         // A write that took long proves nothing for the request: the
-        // counters were stamped for a send within WRITE_LIMIT, and the
-        // lease must still outlive the request.
+        // counters were stamped for a send within WRITE_LIMIT. Within it,
+        // the lease (renewed with LEASE_RENEW left) outlives the request.
         let now = self.now();
         if now - started > WRITE_LIMIT {
             return Err(Abort::Store);
-        }
-        if now + REQUEST_TIMEOUT >= self.lease_until {
-            return Err(Abort::LostLease);
         }
         Ok(())
     }
@@ -708,6 +705,9 @@ impl Controller {
     async fn withdraw(&self, run: &mut Run, kind: ChallengeKind, name: &str, token: &str) {
         run.published.retain(|p| p.token != token);
         self.p.responder.withdraw(kind, name, token);
+        if !self.holds_lease() {
+            return;
+        }
         // Withdrawing is always allowed; a failure leaves the row to its
         // expiry, the attempt's deadline.
         let _ = self.p.store.remove_challenge(name, kind, token).await;
@@ -722,10 +722,20 @@ impl Controller {
         }
     }
 
+    /// Whether the lease is surely still this node's. A node that lost it
+    /// leaves its stored answers to their expiry or to the next holder,
+    /// which may have published the same token again for the same order.
+    fn holds_lease(&self) -> bool {
+        self.now() < self.lease_until
+    }
+
     async fn withdraw_all(&self, run: &mut Run) {
         let published = std::mem::take(&mut run.published);
         for p in &published {
             self.p.responder.withdraw(p.kind, &p.name, &p.token);
+        }
+        if !self.holds_lease() {
+            return;
         }
         for p in &published {
             let _ = self
@@ -740,6 +750,8 @@ impl Controller {
 
     async fn work(&mut self, run: &mut Run) -> Result<Step, Abort> {
         let now = self.now();
+        // Answers a node left when it lost the lease or the epoch moved.
+        let _ = self.p.store.purge_challenges(now).await;
         let key = current_key(&*self.p.store, run.settings.key_type, now)
             .await
             .map_err(|_| Abort::Store)?;
