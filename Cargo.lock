@@ -3241,10 +3241,17 @@ name = "rp-acme"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "aws-lc-rs",
+ "base64 0.22.1",
+ "rcgen",
  "rp-store",
+ "rustls-pki-types",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror",
+ "time",
+ "x509-cert",
 ]
 
 [[package]]
