@@ -1279,6 +1279,20 @@ async fn notes_keep_their_rules_under_random_concurrent_changes() {
                 _ => None,
             })
             .collect();
+        let made_path: HashSet<usize> = results
+            .iter()
+            .filter_map(|(op, _, outcome)| match (op, outcome) {
+                (
+                    Op::CreateUnder {
+                        account,
+                        by_path: true,
+                        ..
+                    },
+                    Outcome::Done,
+                ) => Some(*account),
+                _ => None,
+            })
+            .collect();
         for (op, _tag, outcome) in results {
             if let Outcome::Failed(error) = &outcome {
                 failures.push(format!("{op:?} failed: {error}"));
@@ -1288,10 +1302,14 @@ async fn notes_keep_their_rules_under_random_concurrent_changes() {
                     // Made the path anew after the folder went in the same
                     // batch: a folder of the user's (rule 2 is checked on
                     // the database below).
-                    // A second one then finds the path taken.
-                    Outcome::Done | Outcome::Refused(Refusal::NameTaken)
+                    Outcome::Done
                         if matches!(op, Op::CreateUnder { by_path: true, .. })
                             && destroyed_now.contains(&op.account()) => {}
+                    // Another such one then finds that path taken.
+                    Outcome::Refused(Refusal::NameTaken)
+                        if matches!(op, Op::CreateUnder { by_path: true, .. })
+                            && destroyed_now.contains(&op.account())
+                            && made_path.contains(&op.account()) => {}
                     Outcome::Done => failures.push(format!("rules 1-2: {op:?} succeeded")),
                     Outcome::Refused(
                         Refusal::NotesMailbox | Refusal::RoleMailbox | Refusal::NoMailbox,

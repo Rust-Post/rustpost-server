@@ -323,6 +323,15 @@ impl Mail {
         if let Err(why) = check_note(&input) {
             return Err(crate::MailError::Submission(why));
         }
+        // Before the message is stored: one no email refers to would stay.
+        let mut linked = [&input.about[..], &input.sources[..]].concat();
+        linked.sort_unstable();
+        linked.dedup();
+        let notes = self.store.notes();
+        let unknown = notes.unknown_emails(account.id, linked).await?;
+        if !unknown.is_empty() {
+            return Ok(NoteWritten::UnknownEmails(unknown));
+        }
         let name = author_name(author.client_name);
         let mut sources = Vec::new();
         for id in input.sources.iter().take(FOOTER_SOURCES) {
@@ -588,5 +597,64 @@ mod tests {
         assert!(text.contains("Written by Claude X-Evil: 1 through MCP."));
         assert!(text.contains("- Budget (Wed, 10 Dec 2026 09:00:00 +0000)"));
         assert!(text.contains("- and 1 more"));
+    }
+
+    /// A note refused for an email it names stores no message: nothing
+    /// would ever refer to it, and no quota counts it.
+    #[tokio::test]
+    async fn a_refused_note_stores_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(rp_store_postgres::testing::store().await);
+        let blobs = rp_blob::FsBlobStore::new(dir.path().join("blobs"));
+        let mail = Mail::new(store.clone(), Arc::new(blobs));
+        let org = mail.create_org("o").await.unwrap();
+        mail.add_domain(org, "example.org").await.unwrap();
+        let ana = mail
+            .create_user(
+                org,
+                "ana@example.org",
+                "Ana",
+                rp_core::AccountId::generate().to_string(),
+            )
+            .await
+            .unwrap();
+        store.insert_grant(ana.id, "c", "Claude", "g").await;
+        let write = async |about: Vec<i64>, sources: Vec<i64>| {
+            let author = NoteAuthor {
+                grant_id: "g",
+                client_id: "c",
+                client_name: "Claude",
+            };
+            let input = NoteInput {
+                kind: "note".into(),
+                title: "t".into(),
+                body: "b".into(),
+                about,
+                sources,
+                ..NoteInput::default()
+            };
+            mail.write_note(&ana, author, input, 1).await.unwrap()
+        };
+        fn files(path: &std::path::Path) -> usize {
+            std::fs::read_dir(path).map_or(0, |entries| {
+                entries
+                    .map(|entry| {
+                        let path = entry.unwrap().path();
+                        if path.is_dir() { files(&path) } else { 1 }
+                    })
+                    .sum()
+            })
+        }
+        for (about, sources) in [(vec![7], vec![]), (vec![], vec![9, 7])] {
+            let refused = write(about, sources).await;
+            assert!(
+                matches!(&refused, NoteWritten::UnknownEmails(ids) if ids.contains(&7)),
+                "{refused:?}"
+            );
+        }
+        assert_eq!(files(dir.path()), 0);
+        let written = write(vec![], vec![]).await;
+        assert!(matches!(written, NoteWritten::Written { .. }));
+        assert_eq!(files(dir.path()), 1);
     }
 }

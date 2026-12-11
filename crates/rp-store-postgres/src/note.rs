@@ -90,6 +90,24 @@ async fn folder_or_make(conn: &mut Conn, account: AccountId, base: &str) -> Resu
     ops::insert_mailbox_with_role(conn, account, new, Subscriptions::ByName, Some(NOTES_ROLE)).await
 }
 
+async fn unknown_emails(
+    conn: &mut Conn,
+    account: AccountId,
+    ids: Vec<EmailId>,
+) -> Result<Vec<EmailId>> {
+    if ids.is_empty() {
+        return Ok(ids);
+    }
+    let known: Vec<i64> =
+        sqlx::query_scalar("SELECT id FROM email WHERE account_id = $1 AND id = ANY($2)")
+            .bind(account.to_string())
+            .bind(&ids)
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(map_err)?;
+    Ok(ids.into_iter().filter(|id| !known.contains(id)).collect())
+}
+
 pub(crate) async fn write_note(conn: &mut Conn, note: NewNote) -> Result<NoteWritten> {
     let account = note.account_id;
     let keyword = note_keyword(&note.kind).ok_or(StoreError::Backend(format!(
@@ -116,21 +134,9 @@ pub(crate) async fn write_note(conn: &mut Conn, note: NewNote) -> Result<NoteWri
     let mut linked: Vec<EmailId> = note.about.iter().chain(&note.sources).copied().collect();
     linked.sort_unstable();
     linked.dedup();
-    if !linked.is_empty() {
-        let known: Vec<i64> =
-            sqlx::query_scalar("SELECT id FROM email WHERE account_id = $1 AND id = ANY($2)")
-                .bind(account.to_string())
-                .bind(&linked)
-                .fetch_all(&mut *conn)
-                .await
-                .map_err(map_err)?;
-        let unknown: Vec<EmailId> = linked
-            .into_iter()
-            .filter(|id| !known.contains(id))
-            .collect();
-        if !unknown.is_empty() {
-            return Ok(NoteWritten::UnknownEmails(unknown));
-        }
+    let unknown = unknown_emails(conn, account, linked).await?;
+    if !unknown.is_empty() {
+        return Ok(NoteWritten::UnknownEmails(unknown));
     }
 
     let folder = folder_or_make(conn, account, &note.folder_name).await?;
@@ -354,6 +360,10 @@ pub(crate) async fn remove_client_notes(
 impl NoteStore for PostgresStore {
     async fn write_note(&self, note: NewNote) -> Result<NoteWritten> {
         write!(self, |c| write_note(c, note))
+    }
+
+    async fn unknown_emails(&self, account: AccountId, ids: Vec<EmailId>) -> Result<Vec<EmailId>> {
+        read!(self, |c| unknown_emails(c, account, ids))
     }
 
     async fn list_notes(

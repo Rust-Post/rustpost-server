@@ -151,6 +151,9 @@ pub trait NoteStore: Send + Sync + 'static {
     /// note holding `key` replaced (rule 4), the message appended with the
     /// kind's keyword and the record stored.
     async fn write_note(&self, note: NewNote) -> Result<NoteWritten>;
+    /// Which of `ids` are no emails of the account, for a caller to refuse
+    /// a note before it stores the message; `write_note` checks again.
+    async fn unknown_emails(&self, account: AccountId, ids: Vec<EmailId>) -> Result<Vec<EmailId>>;
     /// The account's notes that match, and how many match in all.
     async fn list_notes(
         &self,
