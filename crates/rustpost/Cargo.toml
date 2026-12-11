@@ -15,6 +15,8 @@ base64.workspace = true
 clap.workspace = true
 getrandom.workspace = true
 rcgen.workspace = true
+# The setup wizard reads the ACME directory it is given.
+rp-acme = { workspace = true, features = ["client"] }
 rp-admin-api.workspace = true
 rp-antispam.workspace = true
 rp-blob.workspace = true

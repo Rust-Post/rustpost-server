@@ -3977,6 +3977,7 @@ dependencies = [
  "getrandom 0.4.3",
  "http-body-util",
  "rcgen",
+ "rp-acme",
  "rp-admin-api",
  "rp-antispam",
  "rp-blob",
