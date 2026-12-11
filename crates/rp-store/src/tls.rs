@@ -254,11 +254,7 @@ pub trait TlsStore: Send + Sync {
     /// Installs an uploaded or self-signed certificate, unguarded. An
     /// upload also writes `source` in the settings and bumps the epoch, so
     /// a running order of the old source is dropped (docs/acme.md, rule 4).
-    async fn install_certificate(
-        &self,
-        certificate: NewCertificate,
-        now: i64,
-    ) -> Result<i64>;
+    async fn install_certificate(&self, certificate: NewCertificate, now: i64) -> Result<i64>;
 
     /// The controller's own state (`rp_acme::AcmeState`, JSON), opaque here.
     async fn acme_state(&self) -> Result<Option<String>>;

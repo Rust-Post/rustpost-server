@@ -122,6 +122,23 @@ impl PostgresStore {
         let _ = conn.close().await;
     }
 
+    /// A connection of its own to the store's schema, inside a transaction
+    /// that the test commits: for holding locks at a chosen step.
+    #[cfg(test)]
+    pub(crate) async fn begin_alone(&self) -> sqlx::PgConnection {
+        let schema = self
+            .schema
+            .as_ref()
+            .expect("begin_alone is for stores made by testing::store");
+        let mut conn = schema
+            .options()
+            .connect()
+            .await
+            .unwrap_or_else(|error| panic!("cannot connect to {}: {error}", schema.name));
+        sqlx::raw_sql("BEGIN").execute(&mut conn).await.unwrap();
+        conn
+    }
+
     /// Takes the lock of an account's row on a connection of its own and
     /// keeps it (see [`HeldAccount`]).
     pub async fn hold_account(&self, account: AccountId) -> HeldAccount {

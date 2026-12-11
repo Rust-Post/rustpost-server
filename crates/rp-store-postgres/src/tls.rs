@@ -1,0 +1,760 @@
+//! The SQL behind [`rp_store::TlsStore`] (docs/acme.md 8). The rules are
+//! listed in `rp_store::tls`; this is how each is kept.
+//!
+//! - Rule 1: the epoch is bumped by the same statement that writes the
+//!   settings (`epoch = tls_settings.epoch + 1` in the upsert).
+//! - Rule 2: a guarded write first reads the settings row `FOR SHARE` and
+//!   then the `acme` row of `job_lease` `FOR SHARE`, in its own
+//!   transaction, and writes only if both still say what the guard says.
+//!   `FOR SHARE` conflicts with the row lock every writer of those rows
+//!   takes (`put_tls_settings`, `switch_tls_key` and uploads update the
+//!   settings row; `claim_job` upserts the lease row), so neither can
+//!   commit between the check and the write: a settings change or a lease
+//!   takeover either committed before the check, which then sees it, or
+//!   waits until the write committed, and comes after it. `FOR KEY SHARE`
+//!   would not do: it lets an update of non-key columns, which both are,
+//!   through. `FOR SHARE` rather than `FOR UPDATE` because the controller's
+//!   own guarded writes need not wait for each other.
+//! - Rule 3: every install takes [`INSTALL_LOCK`] (a transaction-level
+//!   advisory lock) and then numbers its certificate one above the highest,
+//!   so generations follow commit order. A guarded install also holds the
+//!   settings row `FOR UPDATE`, taken before the lease and the advisory
+//!   lock; every path takes these in the order settings, lease, install
+//!   lock, keys, so none waits for another in a circle.
+//! - Rule 4: a partial unique index on `tls_key (state)`; a concurrent
+//!   second key in the same state fails at its insert.
+//! - Rule 5: `INSERT .. ON CONFLICT DO NOTHING`, then a read of what is
+//!   stored, which is the winner's after the insert waited for it.
+
+use crate::{PostgresStore, map_err};
+use async_trait::async_trait;
+use rp_store::tls::{
+    ACME_LEASE, CertSource, ChallengeKind, Eab, KeyState, KeyType, LeaseGuard, NewCertificate,
+    StoredCertificate, StoredChallenge, TlsKey, TlsSettings, TlsSettingsUpdate, TlsStore,
+};
+use rp_store::{Result, StoreError};
+use sqlx::Row;
+use sqlx::postgres::PgRow;
+
+type Conn = sqlx::PgConnection;
+
+/// The advisory lock every certificate install holds (rule 3). A constant
+/// of its own: no other code takes advisory locks.
+pub(crate) const INSTALL_LOCK: i64 = 0x7470_6c73_6365_7274;
+
+const SETTINGS_COLUMNS: &str = "source, epoch, directory_url, contact, eab_key_id, \
+     eab_hmac_key, challenge, key_type, names, renew_requested_at, updated_at";
+const KEY_COLUMNS: &str = "id, key_type, private_key, state, created_at, first_seen_in_dns";
+const CERTIFICATE_COLUMNS: &str =
+    "generation, source, key_id, chain_pem, names, not_before, not_after, installed_at";
+const CHALLENGE_COLUMNS: &str = "c.name, c.kind, c.token, c.key_auth, c.epoch, c.expires_at";
+
+fn corrupt(what: &str, value: &str) -> StoreError {
+    StoreError::Backend(format!("unknown {what} {value:?} in the database"))
+}
+
+fn source_from(value: &str) -> Result<CertSource> {
+    CertSource::parse(value).ok_or_else(|| corrupt("certificate source", value))
+}
+
+fn key_type_from(value: &str) -> Result<KeyType> {
+    KeyType::parse(value).ok_or_else(|| corrupt("key type", value))
+}
+
+fn challenge_from(value: &str) -> Result<ChallengeKind> {
+    ChallengeKind::parse(value).ok_or_else(|| corrupt("challenge kind", value))
+}
+
+fn key_state_str(state: KeyState) -> &'static str {
+    match state {
+        KeyState::Current => "current",
+        KeyState::Next => "next",
+        KeyState::Retired => "retired",
+    }
+}
+
+fn key_state_from(value: &str) -> Result<KeyState> {
+    match value {
+        "current" => Ok(KeyState::Current),
+        "next" => Ok(KeyState::Next),
+        "retired" => Ok(KeyState::Retired),
+        other => Err(corrupt("key state", other)),
+    }
+}
+
+fn settings_from(row: &PgRow) -> Result<TlsSettings> {
+    let get_str = |name: &str| -> Result<String> { row.try_get(name).map_err(map_err) };
+    let key_id: Option<String> = row.try_get("eab_key_id").map_err(map_err)?;
+    let hmac_key: Option<String> = row.try_get("eab_hmac_key").map_err(map_err)?;
+    Ok(TlsSettings {
+        source: source_from(&get_str("source")?)?,
+        epoch: row.try_get("epoch").map_err(map_err)?,
+        directory_url: row.try_get("directory_url").map_err(map_err)?,
+        contact: row.try_get("contact").map_err(map_err)?,
+        eab: match (key_id, hmac_key) {
+            (Some(key_id), Some(hmac_key)) => Some(Eab { key_id, hmac_key }),
+            _ => None,
+        },
+        challenge: challenge_from(&get_str("challenge")?)?,
+        key_type: key_type_from(&get_str("key_type")?)?,
+        names: row.try_get("names").map_err(map_err)?,
+        renew_requested_at: row.try_get("renew_requested_at").map_err(map_err)?,
+        updated_at: row.try_get("updated_at").map_err(map_err)?,
+    })
+}
+
+fn key_from(row: &PgRow) -> Result<TlsKey> {
+    let key_type: String = row.try_get("key_type").map_err(map_err)?;
+    let state: String = row.try_get("state").map_err(map_err)?;
+    Ok(TlsKey {
+        id: row.try_get("id").map_err(map_err)?,
+        key_type: key_type_from(&key_type)?,
+        pkcs8: row.try_get("private_key").map_err(map_err)?,
+        state: key_state_from(&state)?,
+        created_at: row.try_get("created_at").map_err(map_err)?,
+        first_seen_in_dns: row.try_get("first_seen_in_dns").map_err(map_err)?,
+    })
+}
+
+fn certificate_from(row: &PgRow) -> Result<StoredCertificate> {
+    let source: String = row.try_get("source").map_err(map_err)?;
+    Ok(StoredCertificate {
+        generation: row.try_get("generation").map_err(map_err)?,
+        source: source_from(&source)?,
+        key_id: row.try_get("key_id").map_err(map_err)?,
+        chain_pem: row.try_get("chain_pem").map_err(map_err)?,
+        names: row.try_get("names").map_err(map_err)?,
+        not_before: row.try_get("not_before").map_err(map_err)?,
+        not_after: row.try_get("not_after").map_err(map_err)?,
+        installed_at: row.try_get("installed_at").map_err(map_err)?,
+    })
+}
+
+fn challenge_row(row: &PgRow) -> Result<StoredChallenge> {
+    let kind: String = row.try_get("kind").map_err(map_err)?;
+    Ok(StoredChallenge {
+        name: row.try_get("name").map_err(map_err)?,
+        kind: challenge_from(&kind)?,
+        token: row.try_get("token").map_err(map_err)?,
+        key_authorization: row.try_get("key_auth").map_err(map_err)?,
+        epoch: row.try_get("epoch").map_err(map_err)?,
+        expires_at: row.try_get("expires_at").map_err(map_err)?,
+    })
+}
+
+async fn tls_settings(conn: &mut Conn) -> Result<Option<TlsSettings>> {
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {SETTINGS_COLUMNS} FROM tls_settings WHERE id = 1"
+    )))
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(map_err)?
+    .map(|row| settings_from(&row))
+    .transpose()
+}
+
+pub(crate) async fn put_tls_settings(
+    conn: &mut Conn,
+    update: TlsSettingsUpdate,
+    now: i64,
+) -> Result<TlsSettings> {
+    let (eab_key_id, eab_hmac_key) = match update.eab {
+        Some(eab) => (Some(eab.key_id), Some(eab.hmac_key)),
+        None => (None, None),
+    };
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO tls_settings (id, source, epoch, directory_url, contact, eab_key_id, \
+         eab_hmac_key, challenge, key_type, names, updated_at) \
+         VALUES (1, $1, 1, $2, $3, $4, $5, $6, $7, $8, $9) \
+         ON CONFLICT (id) DO UPDATE SET source = EXCLUDED.source, \
+         epoch = tls_settings.epoch + 1, directory_url = EXCLUDED.directory_url, \
+         contact = EXCLUDED.contact, eab_key_id = EXCLUDED.eab_key_id, \
+         eab_hmac_key = EXCLUDED.eab_hmac_key, challenge = EXCLUDED.challenge, \
+         key_type = EXCLUDED.key_type, names = EXCLUDED.names, \
+         updated_at = EXCLUDED.updated_at \
+         RETURNING {SETTINGS_COLUMNS}"
+    )))
+    .bind(update.source.as_str())
+    .bind(update.directory_url)
+    .bind(update.contact)
+    .bind(eab_key_id)
+    .bind(eab_hmac_key)
+    .bind(update.challenge.as_str())
+    .bind(update.key_type.as_str())
+    .bind(update.names)
+    .bind(now)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(map_err)?;
+    settings_from(&row)
+}
+
+/// Bumps the epoch (rule 1), making the settings row with `source` and the
+/// defaults when there is none; with `source`, also sets it. Locks the row.
+async fn bump_epoch(
+    conn: &mut Conn,
+    source: Option<CertSource>,
+    default_key_type: KeyType,
+    now: i64,
+) -> Result<TlsSettings> {
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO tls_settings (id, source, epoch, challenge, key_type, names, updated_at) \
+         VALUES (1, COALESCE($1, $2), 1, $3, $4, '{{}}', $5) \
+         ON CONFLICT (id) DO UPDATE SET epoch = tls_settings.epoch + 1, \
+         source = COALESCE($1, tls_settings.source), updated_at = EXCLUDED.updated_at \
+         RETURNING {SETTINGS_COLUMNS}"
+    )))
+    .bind(source.map(CertSource::as_str))
+    .bind(CertSource::SelfSigned.as_str())
+    .bind(ChallengeKind::TlsAlpn01.as_str())
+    .bind(default_key_type.as_str())
+    .bind(now)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(map_err)?;
+    settings_from(&row)
+}
+
+async fn request_renewal(conn: &mut Conn, now: i64) -> Result<()> {
+    let updated = sqlx::query("UPDATE tls_settings SET renew_requested_at = $1 WHERE id = 1")
+        .bind(now)
+        .execute(&mut *conn)
+        .await
+        .map_err(map_err)?
+        .rows_affected();
+    if updated == 0 {
+        return Err(StoreError::NotFound("tls_settings"));
+    }
+    Ok(())
+}
+
+async fn clear_renewal_request(conn: &mut Conn, requested_at: i64) -> Result<()> {
+    sqlx::query(
+        "UPDATE tls_settings SET renew_requested_at = NULL \
+         WHERE id = 1 AND renew_requested_at = $1",
+    )
+    .bind(requested_at)
+    .execute(&mut *conn)
+    .await
+    .map_err(map_err)?;
+    Ok(())
+}
+
+async fn acme_account(conn: &mut Conn, directory_url: &str) -> Result<Option<String>> {
+    sqlx::query_scalar("SELECT credentials FROM acme_account WHERE directory_url = $1")
+        .bind(directory_url)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(map_err)
+}
+
+async fn put_acme_account(
+    conn: &mut Conn,
+    directory_url: String,
+    credentials: String,
+    now: i64,
+) -> Result<String> {
+    // A concurrent insert of the same directory makes this one wait for
+    // its commit and then do nothing; the read that follows is a new
+    // statement and sees the winner's row.
+    sqlx::query(
+        "INSERT INTO acme_account (directory_url, credentials, created_at) \
+         VALUES ($1, $2, $3) ON CONFLICT (directory_url) DO NOTHING",
+    )
+    .bind(&directory_url)
+    .bind(&credentials)
+    .bind(now)
+    .execute(&mut *conn)
+    .await
+    .map_err(map_err)?;
+    acme_account(conn, &directory_url)
+        .await?
+        .ok_or(StoreError::NotFound("acme_account"))
+}
+
+async fn tls_keys(conn: &mut Conn) -> Result<Vec<TlsKey>> {
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {KEY_COLUMNS} FROM tls_key ORDER BY id"
+    )))
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(map_err)?
+    .iter()
+    .map(key_from)
+    .collect()
+}
+
+async fn add_tls_key(
+    conn: &mut Conn,
+    key_type: KeyType,
+    pkcs8: Vec<u8>,
+    state: KeyState,
+    now: i64,
+) -> Result<TlsKey> {
+    if state == KeyState::Retired {
+        return Err(StoreError::Backend(
+            "a key is added as the current or the next one".into(),
+        ));
+    }
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO tls_key (key_type, private_key, state, created_at) \
+         VALUES ($1, $2, $3, $4) RETURNING {KEY_COLUMNS}"
+    )))
+    .bind(key_type.as_str())
+    .bind(pkcs8)
+    .bind(key_state_str(state))
+    .bind(now)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(|error| match map_err(error) {
+        // Rule 4: the partial unique index on the state.
+        StoreError::Conflict(_) => StoreError::Conflict("tls_key"),
+        other => other,
+    })?;
+    key_from(&row)
+}
+
+async fn switch_tls_key(conn: &mut Conn, now: i64) -> Result<TlsSettings> {
+    // The settings row first, as every other path takes it.
+    let next: Option<(i64, String)> =
+        sqlx::query_as("SELECT id, key_type FROM tls_key WHERE state = 'next'")
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(map_err)?;
+    let default_type = next
+        .as_ref()
+        .and_then(|(_, kind)| KeyType::parse(kind))
+        .unwrap_or(KeyType::EcdsaP256);
+    let settings = bump_epoch(conn, None, default_type, now).await?;
+    // Read again under the lock: a concurrent switch or drop that came
+    // first is visible now.
+    let next: Option<i64> =
+        sqlx::query_scalar("SELECT id FROM tls_key WHERE state = 'next' FOR UPDATE")
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(map_err)?;
+    let Some(next) = next else {
+        // The caller's transaction is rolled back, and the epoch with it.
+        return Err(StoreError::NotFound("tls_key"));
+    };
+    // Retire first: the index allows one current key at any moment.
+    sqlx::query("UPDATE tls_key SET state = 'retired' WHERE state = 'current'")
+        .execute(&mut *conn)
+        .await
+        .map_err(map_err)?;
+    sqlx::query("UPDATE tls_key SET state = 'current' WHERE id = $1")
+        .bind(next)
+        .execute(&mut *conn)
+        .await
+        .map_err(map_err)?;
+    Ok(settings)
+}
+
+async fn drop_next_tls_key(conn: &mut Conn) -> Result<()> {
+    // Locked first, so an install that names the key either committed
+    // before (and the key is then only retired, as its certificate needs
+    // it) or fails its reference after this commits.
+    let next: Option<i64> =
+        sqlx::query_scalar("SELECT id FROM tls_key WHERE state = 'next' FOR UPDATE")
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(map_err)?;
+    let Some(next) = next else {
+        return Ok(());
+    };
+    let used: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM tls_certificate WHERE key_id = $1)")
+            .bind(next)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(map_err)?;
+    let sql = if used {
+        "UPDATE tls_key SET state = 'retired' WHERE id = $1"
+    } else {
+        "DELETE FROM tls_key WHERE id = $1"
+    };
+    sqlx::query(sql)
+        .bind(next)
+        .execute(&mut *conn)
+        .await
+        .map_err(map_err)?;
+    Ok(())
+}
+
+async fn mark_tls_key_seen(conn: &mut Conn, key_id: i64, at: i64) -> Result<()> {
+    sqlx::query(
+        "UPDATE tls_key SET first_seen_in_dns = $2 \
+         WHERE id = $1 AND first_seen_in_dns IS NULL",
+    )
+    .bind(key_id)
+    .bind(at)
+    .execute(&mut *conn)
+    .await
+    .map_err(map_err)?;
+    Ok(())
+}
+
+async fn current_certificate(conn: &mut Conn) -> Result<Option<StoredCertificate>> {
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {CERTIFICATE_COLUMNS} FROM tls_certificate ORDER BY generation DESC LIMIT 1"
+    )))
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(map_err)?
+    .map(|row| certificate_from(&row))
+    .transpose()
+}
+
+async fn certificate_generation(conn: &mut Conn) -> Result<Option<i64>> {
+    sqlx::query_scalar("SELECT MAX(generation) FROM tls_certificate")
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(map_err)
+}
+
+/// Rule 2's check, in the caller's transaction. `settings_lock` is
+/// `FOR SHARE`, or `FOR UPDATE` for an install, which also orders
+/// generations.
+async fn guard_holds(conn: &mut Conn, guard: &LeaseGuard, settings_lock: &str) -> Result<bool> {
+    let epoch: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT epoch FROM tls_settings WHERE id = 1 {settings_lock}"
+    )))
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(map_err)?;
+    if epoch != Some(guard.epoch) {
+        return Ok(false);
+    }
+    let lease: Option<(String, i64)> =
+        sqlx::query_as("SELECT owner, expires_at FROM job_lease WHERE name = $1 FOR SHARE")
+            .bind(ACME_LEASE)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(map_err)?;
+    Ok(lease.is_some_and(|(owner, expires_at)| owner == guard.owner && expires_at > guard.now))
+}
+
+/// Numbers and writes a certificate; the caller holds what rule 3 needs.
+async fn insert_certificate(conn: &mut Conn, certificate: NewCertificate, now: i64) -> Result<i64> {
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(INSTALL_LOCK)
+        .execute(&mut *conn)
+        .await
+        .map_err(map_err)?;
+    sqlx::query_scalar(
+        "INSERT INTO tls_certificate (generation, source, key_id, chain_pem, names, \
+         not_before, not_after, installed_at) \
+         SELECT COALESCE(MAX(generation), 0) + 1, $1, $2, $3, $4, $5, $6, $7 \
+         FROM tls_certificate RETURNING generation",
+    )
+    .bind(certificate.source.as_str())
+    .bind(certificate.key_id)
+    .bind(certificate.chain_pem)
+    .bind(certificate.names)
+    .bind(certificate.not_before)
+    .bind(certificate.not_after)
+    .bind(now)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(map_err)
+}
+
+pub(crate) async fn install_acme_certificate(
+    conn: &mut Conn,
+    guard: LeaseGuard,
+    certificate: NewCertificate,
+) -> Result<Option<i64>> {
+    if certificate.source != CertSource::Acme {
+        return Err(StoreError::Backend(
+            "a guarded install is for ACME certificates".into(),
+        ));
+    }
+    if !guard_holds(conn, &guard, "FOR UPDATE").await? {
+        return Ok(None);
+    }
+    insert_certificate(conn, certificate, guard.now)
+        .await
+        .map(Some)
+}
+
+pub(crate) async fn install_certificate(
+    conn: &mut Conn,
+    certificate: NewCertificate,
+    now: i64,
+) -> Result<i64> {
+    match certificate.source {
+        // The upload becomes the source, and a running order is stale.
+        CertSource::Uploaded => {
+            let key_type: Option<String> =
+                sqlx::query_scalar("SELECT key_type FROM tls_key WHERE id = $1")
+                    .bind(certificate.key_id)
+                    .fetch_optional(&mut *conn)
+                    .await
+                    .map_err(map_err)?;
+            let key_type = key_type
+                .as_deref()
+                .and_then(KeyType::parse)
+                .unwrap_or(KeyType::EcdsaP256);
+            bump_epoch(conn, Some(CertSource::Uploaded), key_type, now).await?;
+        }
+        // The certificate served until ACME's first arrives: the settings
+        // stay as they are.
+        CertSource::SelfSigned => {}
+        CertSource::Acme => {
+            return Err(StoreError::Backend(
+                "an ACME certificate is installed under a lease guard".into(),
+            ));
+        }
+    }
+    insert_certificate(conn, certificate, now).await
+}
+
+async fn acme_state(conn: &mut Conn) -> Result<Option<String>> {
+    sqlx::query_scalar("SELECT state::TEXT FROM acme_state WHERE id = 1")
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(map_err)
+}
+
+pub(crate) async fn save_acme_state(
+    conn: &mut Conn,
+    guard: LeaseGuard,
+    state: String,
+) -> Result<bool> {
+    if !guard_holds(conn, &guard, "FOR SHARE").await? {
+        return Ok(false);
+    }
+    sqlx::query(
+        "INSERT INTO acme_state (id, epoch, state, updated_at) VALUES (1, $1, $2::JSONB, $3) \
+         ON CONFLICT (id) DO UPDATE SET epoch = EXCLUDED.epoch, state = EXCLUDED.state, \
+         updated_at = EXCLUDED.updated_at",
+    )
+    .bind(guard.epoch)
+    .bind(state)
+    .bind(guard.now)
+    .execute(&mut *conn)
+    .await
+    .map_err(map_err)?;
+    Ok(true)
+}
+
+pub(crate) async fn put_challenge(
+    conn: &mut Conn,
+    guard: LeaseGuard,
+    challenge: StoredChallenge,
+) -> Result<bool> {
+    if !guard_holds(conn, &guard, "FOR SHARE").await? {
+        return Ok(false);
+    }
+    sqlx::query(
+        "INSERT INTO acme_challenge (name, kind, token, key_auth, epoch, expires_at) \
+         VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (name, kind, token) DO UPDATE SET \
+         key_auth = EXCLUDED.key_auth, epoch = EXCLUDED.epoch, \
+         expires_at = EXCLUDED.expires_at",
+    )
+    .bind(challenge.name.to_ascii_lowercase())
+    .bind(challenge.kind.as_str())
+    .bind(challenge.token)
+    .bind(challenge.key_authorization)
+    .bind(challenge.epoch)
+    .bind(challenge.expires_at)
+    .execute(&mut *conn)
+    .await
+    .map_err(map_err)?;
+    Ok(true)
+}
+
+async fn remove_challenge(
+    conn: &mut Conn,
+    name: String,
+    kind: ChallengeKind,
+    token: String,
+) -> Result<()> {
+    sqlx::query("DELETE FROM acme_challenge WHERE name = $1 AND kind = $2 AND token = $3")
+        .bind(name.to_ascii_lowercase())
+        .bind(kind.as_str())
+        .bind(token)
+        .execute(&mut *conn)
+        .await
+        .map_err(map_err)?;
+    Ok(())
+}
+
+/// The answers that count: unexpired, of the settings' epoch.
+const LIVE: &str = "c.expires_at > $1 AND EXISTS \
+     (SELECT 1 FROM tls_settings s WHERE s.id = 1 AND s.epoch = c.epoch)";
+
+async fn challenges_for(
+    conn: &mut Conn,
+    name: String,
+    kind: ChallengeKind,
+    now: i64,
+) -> Result<Vec<StoredChallenge>> {
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {CHALLENGE_COLUMNS} FROM acme_challenge c \
+         WHERE {LIVE} AND c.name = $2 AND c.kind = $3 ORDER BY c.token"
+    )))
+    .bind(now)
+    .bind(name.to_ascii_lowercase())
+    .bind(kind.as_str())
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(map_err)?
+    .iter()
+    .map(challenge_row)
+    .collect()
+}
+
+async fn http_challenge(
+    conn: &mut Conn,
+    token: String,
+    now: i64,
+) -> Result<Option<StoredChallenge>> {
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {CHALLENGE_COLUMNS} FROM acme_challenge c \
+         WHERE {LIVE} AND c.token = $2 AND c.kind = $3 ORDER BY c.name LIMIT 1"
+    )))
+    .bind(now)
+    .bind(token)
+    .bind(ChallengeKind::Http01.as_str())
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(map_err)?
+    .map(|row| challenge_row(&row))
+    .transpose()
+}
+
+async fn purge_challenges(conn: &mut Conn, now: i64) -> Result<u64> {
+    Ok(sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DELETE FROM acme_challenge c WHERE NOT ({LIVE})"
+    )))
+    .bind(now)
+    .execute(&mut *conn)
+    .await
+    .map_err(map_err)?
+    .rows_affected())
+}
+
+#[async_trait]
+impl TlsStore for PostgresStore {
+    async fn tls_settings(&self) -> Result<Option<TlsSettings>> {
+        read!(self, |c| tls_settings(c))
+    }
+
+    async fn put_tls_settings(&self, update: TlsSettingsUpdate, now: i64) -> Result<TlsSettings> {
+        write!(self, |c| put_tls_settings(c, update, now))
+    }
+
+    async fn request_renewal(&self, now: i64) -> Result<()> {
+        write!(self, |c| request_renewal(c, now))
+    }
+
+    async fn clear_renewal_request(&self, requested_at: i64) -> Result<()> {
+        write!(self, |c| clear_renewal_request(c, requested_at))
+    }
+
+    async fn acme_account(&self, directory_url: &str) -> Result<Option<String>> {
+        read!(self, |c| acme_account(c, directory_url))
+    }
+
+    async fn put_acme_account(
+        &self,
+        directory_url: &str,
+        credentials: &str,
+        now: i64,
+    ) -> Result<String> {
+        let (directory_url, credentials) = (directory_url.to_owned(), credentials.to_owned());
+        write!(self, |c| put_acme_account(
+            c,
+            directory_url,
+            credentials,
+            now
+        ))
+    }
+
+    async fn tls_keys(&self) -> Result<Vec<TlsKey>> {
+        read!(self, |c| tls_keys(c))
+    }
+
+    async fn add_tls_key(
+        &self,
+        key_type: KeyType,
+        pkcs8: &[u8],
+        state: KeyState,
+        now: i64,
+    ) -> Result<TlsKey> {
+        let pkcs8 = pkcs8.to_vec();
+        write!(self, |c| add_tls_key(c, key_type, pkcs8, state, now))
+    }
+
+    async fn switch_tls_key(&self, now: i64) -> Result<TlsSettings> {
+        write!(self, |c| switch_tls_key(c, now))
+    }
+
+    async fn drop_next_tls_key(&self) -> Result<()> {
+        write!(self, |c| drop_next_tls_key(c))
+    }
+
+    async fn mark_tls_key_seen(&self, key_id: i64, at: i64) -> Result<()> {
+        write!(self, |c| mark_tls_key_seen(c, key_id, at))
+    }
+
+    async fn current_certificate(&self) -> Result<Option<StoredCertificate>> {
+        read!(self, |c| current_certificate(c))
+    }
+
+    async fn certificate_generation(&self) -> Result<Option<i64>> {
+        read!(self, |c| certificate_generation(c))
+    }
+
+    async fn install_acme_certificate(
+        &self,
+        guard: &LeaseGuard,
+        certificate: NewCertificate,
+    ) -> Result<Option<i64>> {
+        let guard = guard.clone();
+        write!(self, |c| install_acme_certificate(c, guard, certificate))
+    }
+
+    async fn install_certificate(&self, certificate: NewCertificate, now: i64) -> Result<i64> {
+        write!(self, |c| install_certificate(c, certificate, now))
+    }
+
+    async fn acme_state(&self) -> Result<Option<String>> {
+        read!(self, |c| acme_state(c))
+    }
+
+    async fn save_acme_state(&self, guard: &LeaseGuard, state: &str) -> Result<bool> {
+        let (guard, state) = (guard.clone(), state.to_owned());
+        write!(self, |c| save_acme_state(c, guard, state))
+    }
+
+    async fn put_challenge(&self, guard: &LeaseGuard, challenge: StoredChallenge) -> Result<bool> {
+        let guard = guard.clone();
+        write!(self, |c| put_challenge(c, guard, challenge))
+    }
+
+    async fn remove_challenge(&self, name: &str, kind: ChallengeKind, token: &str) -> Result<()> {
+        let (name, token) = (name.to_owned(), token.to_owned());
+        write!(self, |c| remove_challenge(c, name, kind, token))
+    }
+
+    async fn challenges_for(
+        &self,
+        name: &str,
+        kind: ChallengeKind,
+        now: i64,
+    ) -> Result<Vec<StoredChallenge>> {
+        let name = name.to_owned();
+        read!(self, |c| challenges_for(c, name, kind, now))
+    }
+
+    async fn http_challenge(&self, token: &str, now: i64) -> Result<Option<StoredChallenge>> {
+        let token = token.to_owned();
+        read!(self, |c| http_challenge(c, token, now))
+    }
+
+    async fn purge_challenges(&self, now: i64) -> Result<u64> {
+        write!(self, |c| purge_challenges(c, now))
+    }
+}

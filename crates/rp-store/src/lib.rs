@@ -16,6 +16,7 @@ pub mod note;
 mod oauth;
 pub mod sieve;
 pub mod tls;
+mod tls_conformance;
 mod trace;
 
 pub use antispam::{
@@ -663,6 +664,10 @@ pub trait Store: Send + Sync + 'static {
     /// The notes half (docs/virtual-folders.md), which only `rp-mail`'s
     /// note code calls.
     fn notes(&self) -> &dyn NoteStore;
+    /// The server's TLS certificate and its ACME state (docs/acme.md),
+    /// which `rp-acme`'s controller, the admin API and the certificate
+    /// loader call.
+    fn tls(&self) -> &dyn TlsStore;
 
     async fn create_org(&self, name: &str) -> Result<OrgId>;
     async fn add_domain(&self, org: OrgId, domain: &str) -> Result<()>;
