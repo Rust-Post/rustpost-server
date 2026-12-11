@@ -10,7 +10,7 @@ permissions:
 
 # A new push to a pull request cancels the run of the push before it. Each
 # commit to main gets a group of its own, so none of them is cancelled or
-# left waiting: the image is published from main's completed runs.
+# left waiting: images are only published from commits whose run passed.
 concurrency:
   group: ci-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -144,7 +144,8 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
       - name: Dependency provenance
         run: cargo metadata --format-version 1 | python3 -I scripts/check_provenance.py
-
+      - name: Release script
+        run: python3 -I scripts/test_release.py
 
   # The Helm chart renders in both setup modes and with an external
   # database and S3 (helm is preinstalled on the runner image).

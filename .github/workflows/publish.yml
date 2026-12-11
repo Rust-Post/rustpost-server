@@ -1,42 +1,114 @@
 name: Publish image
 
-# Images are only built from commits that passed CI, from version tags, and
-# nightly so they pick up the latest webmail build.
+# How a release is made: docs/releasing.md. The rules this workflow keeps:
+#
+# 1. A push to main publishes nothing. A version tag publishes a release, and
+#    a run started by hand publishes main's head as edge, for testing.
+# 2. Images are only built from commits of main that passed CI.
+# 3. A version tag publishes only if the files of its commit carry that version.
+# 4. A release contains the web build of the same version, by digest, signed
+#    by the rustpost-web workflow run of the same tag.
+# 5. The GitHub release appears after its image is in both registries, signed.
+# 6. A published version is never replaced.
+# 7. A prerelease never moves the latest tag.
 #
 # Each architecture builds natively on its own runner (amd64 and arm64, both
-# free for public repositories), pushes by digest only, and a last job joins
+# free for public repositories), pushes by digest only, and the merge job joins
 # the two into one multi-platform image, tags it and signs it.
 on:
-  workflow_run:
-    workflows: [CI]
-    types: [completed]
-    branches: [main]
   push:
     tags: ["v*"]
-  schedule:
-    - cron: "17 4 * * *"
   workflow_dispatch:
 
 permissions:
   contents: read
-  packages: write
-  id-token: write
 
-# The commit the image is built from. For workflow_run, github.sha is the
-# head of main when the run starts, which can already be a later commit than
-# the one whose CI finished: label and tag the image with what was built.
-env:
-  BUILT_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
-
-# Keep pending publishes instead of replacing them in CI completion order.
-# Failed CI runs build nothing and do not use a slot in the publish queue.
+# Keep pending publishes instead of replacing them.
 concurrency:
-  group: publish-${{ github.ref }}-${{ (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success') && 'run' || 'skipped' }}
+  group: publish-${{ github.ref }}
   queue: max
 
 jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      web_image: ${{ steps.web.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: The commit is on main and passed CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::$GITHUB_SHA is not on main"
+            exit 1
+          fi
+          ci=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&event=push&branch=main" \
+            --jq '.workflow_runs[0].conclusion // "not finished"')
+          if [ "$ci" != success ]; then
+            echo "::error::CI of $GITHUB_SHA on main: $ci. Run this again once it passes."
+            exit 1
+          fi
+      - name: The files carry the tag's version
+        if: startsWith(github.ref, 'refs/tags/')
+        run: python3 -I scripts/release.py check "${GITHUB_REF_NAME#v}"
+      # "Re-run failed jobs" does not come through here again, so a release that
+      # stopped halfway can still be finished.
+      - name: The version is not published yet
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          IMAGE: ${{ vars.ECR_PUBLIC_REGISTRY }}/rustpost-server
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          if found=$(docker buildx imagetools inspect "$IMAGE:$version" 2>&1); then
+            echo "::error::$version is already published and is never replaced. Release the next version, or use \"Re-run failed jobs\" to finish this one."
+            exit 1
+          elif [[ "$found" != *"not found"* ]]; then
+            echo "$found"
+            echo "::error::Could not tell whether $version is already published. Run this again."
+            exit 1
+          fi
+      - uses: sigstore/cosign-installer@v3
+        if: startsWith(github.ref, 'refs/tags/')
+      # The two tags are pushed one after the other, so the web image may
+      # still be building. Its signature is the last thing it gets.
+      - name: Find the web build
+        id: web
+        env:
+          # Public, so no package permission is needed to read it.
+          IMAGE: ${{ vars.ECR_PUBLIC_REGISTRY }}/rustpost-web
+          IDENTITY: https://github.com/${{ github.repository_owner }}/rustpost-web/.github/workflows/publish.yml@${{ github.ref }}
+        run: |
+          if [[ "$GITHUB_REF" != refs/tags/* ]]; then
+            echo "image=$IMAGE:edge" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          for _ in {1..60}; do
+            if digest=$(docker buildx imagetools inspect "$IMAGE:${GITHUB_REF_NAME#v}" --format '{{json .Manifest}}' | jq -er .digest) \
+              && cosign verify "$IMAGE@$digest" --certificate-identity "$IDENTITY" \
+                --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null; then
+              echo "Web build: $IMAGE@$digest"
+              echo "image=$IMAGE@$digest" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            sleep 30
+          done
+          echo "::error::No signed web image for $GITHUB_REF_NAME. See that tag's \"Publish image\" run in rustpost-web, then run this again."
+          exit 1
+
   build:
-    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    needs: check
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
     strategy:
       fail-fast: true
       matrix:
@@ -51,7 +123,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.BUILT_SHA }}
+          persist-credentials: false
       - uses: docker/setup-buildx-action@v3
       # GHCR names must be lowercase; the organization is Rust-Post.
       - name: Lowercase owner for GHCR
@@ -76,17 +148,14 @@ jobs:
           images: |
             ${{ vars.ECR_PUBLIC_REGISTRY }}/rustpost-server
             ghcr.io/${{ env.GHCR_OWNER }}/rustpost-server
-          labels: |
-            org.opencontainers.image.revision=${{ env.BUILT_SHA }}
       # Untagged: the merge job below tags the multi-platform index.
       - id: build
         uses: docker/build-push-action@v6
         with:
           context: .
           platforms: ${{ matrix.platform }}
-          # Public, so no package permission is needed to read it. It is a
-          # multi-platform image as well.
-          build-args: WEB_IMAGE=${{ vars.ECR_PUBLIC_REGISTRY }}/rustpost-web:edge
+          # A multi-platform image as well.
+          build-args: WEB_IMAGE=${{ needs.check.outputs.web_image }}
           labels: ${{ steps.meta.outputs.labels }}
           # One image exporter for both registries (two exporters pushed to
           # only one of them).
@@ -94,7 +163,8 @@ jobs:
           sbom: true
           provenance: mode=max
           cache-from: type=gha,scope=${{ matrix.arch }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
+          # No other ref can read a tag's cache, and it would push main's out.
+          cache-to: ${{ github.ref == 'refs/heads/main' && format('type=gha,mode=max,scope={0}', matrix.arch) || '' }}
       - name: Keep the digest for the merge job
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
@@ -106,16 +176,22 @@ jobs:
           name: digest-${{ matrix.arch }}
           path: ${{ runner.temp }}/digests/*
           if-no-files-found: error
-          retention-days: 1
+          # As long as GitHub offers to run the merge job again.
+          retention-days: 30
 
   merge:
     needs: build
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    outputs:
+      digest: ${{ steps.index.outputs.digest }}
     steps:
       - uses: actions/checkout@v4
         if: github.ref == 'refs/heads/main'
         with:
-          ref: ${{ env.BUILT_SHA }}
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/download-artifact@v4
@@ -147,7 +223,7 @@ jobs:
           ECR: ${{ vars.ECR_PUBLIC_REGISTRY }}/rustpost-server
           GHCR: ghcr.io/${{ env.GHCR_OWNER }}/rustpost-server
         run: |
-          # The queue serializes writers but cannot order CI completions by SHA.
+          # The queue serializes writers, but an old run can be run again.
           # Check both registries because a previous push may have updated only one.
           for image in "$ECR" "$GHCR"; do
             if ! configs=$(docker buildx imagetools inspect "$image:edge" --format '{{json .Image}}' 2>&1); then
@@ -166,20 +242,20 @@ jobs:
               echo "No consistent commit revision found on $image:edge" >&2
               exit 1
             fi
-            if git merge-base --is-ancestor "$published_sha" "$BUILT_SHA"; then
+            if git merge-base --is-ancestor "$published_sha" "$GITHUB_SHA"; then
               continue
             fi
-            if git merge-base --is-ancestor "$BUILT_SHA" "$published_sha"; then
-              echo "Not moving edge to $BUILT_SHA: $image:edge already points to newer commit $published_sha"
+            if git merge-base --is-ancestor "$GITHUB_SHA" "$published_sha"; then
+              echo "Not moving edge to $GITHUB_SHA: $image:edge already points to newer commit $published_sha"
               echo "stale=true" >> "$GITHUB_OUTPUT"
               exit 0
             fi
-            echo "Cannot order $BUILT_SHA against $published_sha from $image:edge" >&2
+            echo "Cannot order $GITHUB_SHA against $published_sha from $image:edge" >&2
             exit 1
           done
       - name: Short commit for the sha tag
         id: built
-        run: echo "short=${BUILT_SHA::7}" >> "$GITHUB_OUTPUT"
+        run: echo "short=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
       - id: meta
         uses: docker/metadata-action@v5
         with:
@@ -189,7 +265,8 @@ jobs:
           tags: |
             type=edge,branch=main,enable=${{ steps.freshness.outputs.stale != 'true' }}
             type=semver,pattern={{version}}
-            type=semver,pattern={{major}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}},enable=${{ !startsWith(github.ref, 'refs/tags/v0.') }}
             type=raw,value=sha-${{ steps.built.outputs.short }}
       - name: Create the multi-platform image in both registries
         working-directory: ${{ runner.temp }}/digests
@@ -219,3 +296,42 @@ jobs:
         run: |
           cosign sign --yes "${{ vars.ECR_PUBLIC_REGISTRY }}/rustpost-server@$DIGEST"
           cosign sign --yes "ghcr.io/${{ env.GHCR_OWNER }}/rustpost-server@$DIGEST"
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: merge
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE: ${{ vars.ECR_PUBLIC_REGISTRY }}/rustpost-server
+          DIGEST: ${{ needs.merge.outputs.digest }}
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          mkdir dist
+          cp deploy/compose.image.yaml deploy/rustpost.docker.toml dist/
+          cp deploy/.env.example dist/env.example
+          helm package deploy/helm/rustpost --destination dist
+          mv "dist/rustpost-$version.tgz" "dist/rustpost-helm-$version.tgz"
+          python3 -I scripts/release.py notes "$version" \
+            --image "$IMAGE" --digest "$DIGEST" --owner "$GITHUB_REPOSITORY_OWNER" > notes.md
+          prerelease=false
+          if [[ "$version" == *-* ]]; then
+            prerelease=true
+          fi
+          # One that exists is a draft left by an attempt that was cut short,
+          # or was made by hand on GitHub: finish it, with the notes it has.
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" --clobber dist/*
+            gh release edit "$GITHUB_REF_NAME" --verify-tag --draft=false --prerelease="$prerelease"
+          else
+            gh release create "$GITHUB_REF_NAME" --verify-tag --title "RustPost $version" \
+              --notes-file notes.md --generate-notes --prerelease="$prerelease" dist/*
+          fi
