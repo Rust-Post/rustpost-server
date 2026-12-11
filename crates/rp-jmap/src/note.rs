@@ -101,9 +101,13 @@ pub(crate) async fn query(ctx: &Ctx<'_>, args: &Args) -> MethodResult {
         Some(Value::Object(filter)) => {
             for (name, value) in filter {
                 match (name.as_str(), value) {
-                    ("kind", Value::String(kind))
-                        if NOTE_KINDS.iter().any(|(known, _)| known == kind) =>
-                    {
+                    ("kind", Value::String(kind)) => {
+                        if !NOTE_KINDS.iter().any(|(known, _)| known == kind) {
+                            return Err(unsupported(format!(
+                                "kind is one of {}",
+                                NOTE_KINDS.map(|(known, _)| known).join(", ")
+                            )));
+                        }
                         query.kind = Some(kind.clone());
                     }
                     ("about", Value::String(id)) => {
@@ -126,11 +130,10 @@ pub(crate) async fn query(ctx: &Ctx<'_>, args: &Args) -> MethodResult {
             .ok_or_else(|| MethodError::invalid("position must be 0 or more"))?,
     };
     query.position = position;
-    query.limit = Some(
-        opt_uint(args, "limit")?
-            .unwrap_or(MAX_QUERY_LIMIT)
-            .min(MAX_QUERY_LIMIT),
-    );
+    let limit = opt_uint(args, "limit")?
+        .unwrap_or(MAX_QUERY_LIMIT)
+        .min(MAX_QUERY_LIMIT);
+    query.limit = Some(limit);
     let state = crate::mailbox::email_state(ctx).await?;
     let (notes, total) = ctx.mail.notes(ctx.account.id, query).await?;
     let found: Vec<String> = notes.iter().map(|note| ids::email(note.email_id)).collect();
@@ -141,6 +144,6 @@ pub(crate) async fn query(ctx: &Ctx<'_>, args: &Args) -> MethodResult {
         "position": position,
         "ids": found,
         "total": total,
-        "limit": MAX_QUERY_LIMIT,
+        "limit": limit,
     }))
 }

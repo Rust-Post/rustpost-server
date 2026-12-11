@@ -3039,11 +3039,14 @@ async fn a_note_is_a_message_in_the_notes_folder_signed_by_the_server() {
     let email = env.tool("get_email", json!({ "id": written["id"] })).await;
     assert_eq!(email["subject"], "[Summary] Wednesday Bcc: eve@example.net");
     assert_eq!(email["from"][0]["email"], "assistant@rustpost.invalid");
-    assert_eq!(email["from"][0]["name"], "Claude Bcc: eve@example.net");
+    assert_eq!(
+        email["from"][0]["name"],
+        "Claude Bcc: eve example.net (assistant)"
+    );
     assert_eq!(email["bcc"], json!([]));
     let body = email["body_text"].as_str().unwrap();
     assert!(body.contains("- [ ] call Luis"), "{body}");
-    assert!(body.contains("Written by Claude Bcc: eve@example.net through MCP."));
+    assert!(body.contains("Written by Claude Bcc: eve example.net through MCP."));
     assert!(body.contains("- Budget ("), "{body}");
 
     // JMAP: the folder and the note's record.
@@ -3144,7 +3147,8 @@ async fn a_note_refused_writes_nothing() {
     // The user removed the app while the call ran.
     assert_eq!(
         env.note_error("grant-gone", base.clone()).await,
-        "The user disconnected this app while the call ran. Nothing was written."
+        "This app's access ended while the call ran: the user disconnected it, or it \
+         expired. Nothing was written."
     );
     let list = env.tool("list_mailboxes", json!({})).await;
     assert!(

@@ -2384,20 +2384,9 @@ async fn placement_refusal(conn: &mut Conn, account: AccountId, mailbox: Mailbox
     }
 }
 
-/// Refuses `mailbox` as the place for a message that is not a new note:
-/// gone, or the notes folder (docs/virtual-folders.md 2, rule 1).
-async fn check_target(conn: &mut Conn, account: AccountId, mailbox: MailboxId) -> Result<()> {
-    match mailbox_row(conn, account, mailbox).await? {
-        None => Err(refused(Refusal::NoMailbox)),
-        Some(found) if found.role.as_deref() == Some(NOTES_ROLE) => {
-            Err(refused(Refusal::NotesMailbox))
-        }
-        Some(_) => Ok(()),
-    }
-}
-
-/// Puts an email in a mailbox under the next UID. Never in the notes
-/// folder: a note goes there only as a new email (`deliver_to`).
+/// Puts an email in a mailbox under the next UID. In the notes folder only
+/// a note: one the user moved out and puts back (docs/virtual-folders.md
+/// 2, rule 1). A new note goes there as a new email (`deliver_to`).
 async fn add_placement(
     conn: &mut Conn,
     account: AccountId,
@@ -2410,7 +2399,8 @@ async fn add_placement(
     let uid: Option<i64> = sqlx::query_scalar(
         "UPDATE mailbox SET uid_next = uid_next + 1, highest_modseq = $1, \
          total = total + 1, unseen = unseen + $2 \
-         WHERE account_id = $3 AND id = $4 AND role IS DISTINCT FROM $5 \
+         WHERE account_id = $3 AND id = $4 AND (role IS DISTINCT FROM $5 \
+           OR EXISTS (SELECT 1 FROM note n WHERE n.account_id = $3 AND n.email_id = $6)) \
          RETURNING uid_next - 1",
     )
     .bind(seq)
@@ -2418,6 +2408,7 @@ async fn add_placement(
     .bind(account.to_string())
     .bind(mailbox)
     .bind(NOTES_ROLE)
+    .bind(email)
     .fetch_optional(&mut *conn)
     .await
     .map_err(map_err)?;
@@ -2631,7 +2622,9 @@ pub async fn copy_messages(
     to: MailboxId,
 ) -> Result<Vec<(Uid, Uid)>> {
     lock_account(conn, account).await?;
-    check_target(conn, account, to).await?;
+    if mailbox_row(conn, account, to).await?.is_none() {
+        return Err(refused(Refusal::NoMailbox));
+    }
     let mut pairs = Vec::with_capacity(uids.len());
     for uid in uids {
         let Some(row) = message_by_uid(conn, account, from, uid).await? else {
@@ -2668,7 +2661,9 @@ pub async fn move_messages(
     to: MailboxId,
 ) -> Result<Vec<(Uid, Uid)>> {
     lock_account(conn, account).await?;
-    check_target(conn, account, to).await?;
+    if mailbox_row(conn, account, to).await?.is_none() {
+        return Err(refused(Refusal::NoMailbox));
+    }
     let mut pairs = Vec::with_capacity(uids.len());
     for uid in uids {
         let Some(row) = message_by_uid(conn, account, from, uid).await? else {
@@ -2743,7 +2738,9 @@ pub async fn update_email(
 
     let seq = next_seq(conn, account).await?;
     for mailbox in &added {
-        check_target(conn, account, *mailbox).await?;
+        if mailbox_row(conn, account, *mailbox).await?.is_none() {
+            return Err(refused(Refusal::NoMailbox));
+        }
     }
     let (old_seen, new_seen) = (seen_of(current.sys_flags), seen_of(sys_flags));
     // Removals count the old flags and additions the new ones, so

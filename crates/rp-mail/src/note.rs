@@ -10,7 +10,8 @@ use rp_store::note::{NewNote, note_keyword};
 use std::sync::Arc;
 
 pub use rp_store::note::{
-    MAX_NOTE_ABOUT, MAX_NOTE_SOURCES, NOTE_KINDS, NOTES_ROLE, NoteQuery, NoteRecord, NoteWritten,
+    MAX_NOTE_ABOUT, MAX_NOTE_SOURCES, NOTE_KINDS, NOTES_ROLE, NoteClient, NoteQuery, NoteRecord,
+    NoteWritten,
 };
 
 /// The folder's name when it is made; taken by a folder of the user's,
@@ -116,9 +117,34 @@ fn clip(text: &str, max: usize) -> String {
     }
 }
 
+/// Characters that could make a name pass for an address, or reorder what
+/// a reader sees: `@ < > "`, and Unicode format characters (bidirectional
+/// controls, zero-width characters, the byte order mark).
+fn misleading(c: char) -> bool {
+    matches!(c, '@' | '<' | '>' | '"')
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{061C}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{206F}'
+                | '\u{FEFF}'
+                | '\u{FFF9}'..='\u{FFFB}'
+        )
+}
+
 /// The name a note is signed with: the client's, cleaned, or "Assistant".
+/// The sender shows it as "<name> (assistant)" (see [`note_message`]), so
+/// it reads as an assistant's and never as an address.
 pub fn author_name(client_name: &str) -> String {
-    let name = clip(&clean_line(client_name), MAX_CLIENT_NAME_CHARS);
+    let plain: String = client_name
+        .chars()
+        .map(|c| if misleading(c) { ' ' } else { c })
+        .collect();
+    let name = clip(&clean_line(&plain), MAX_CLIENT_NAME_CHARS);
     if name.is_empty() {
         "Assistant".to_owned()
     } else {
@@ -245,7 +271,7 @@ fn note_message(
     let id = uuid::Uuid::now_v7().simple().to_string();
     let message = rp_mime::Message {
         from: vec![rp_mime::Mailbox {
-            name: Some(author.to_owned()),
+            name: Some(format!("{author} (assistant)")),
             email: NOTE_SENDER.to_owned(),
         }],
         sender: None,
@@ -346,9 +372,25 @@ impl Mail {
         Ok(self.store.notes().notes_folder(account).await?)
     }
 
-    /// How many notes of each client are in the notes folder.
-    pub async fn note_counts(&self, account: AccountId) -> Result<Vec<(String, u64)>> {
-        Ok(self.store.notes().note_counts(account).await?)
+    /// The clients with notes in the notes folder, and how many.
+    pub async fn note_authors(&self, account: AccountId) -> Result<Vec<NoteClient>> {
+        Ok(self.store.notes().note_authors(account).await?)
+    }
+
+    /// Takes a client's notes out of the notes folder, whether or not it
+    /// still has a grant (rule 6 of docs/virtual-folders.md). Returns how
+    /// many.
+    pub async fn remove_client_notes(&self, account: &Account, client: &str) -> Result<usize> {
+        let taken = self
+            .store
+            .notes()
+            .remove_client_notes(account.id, client)
+            .await?;
+        if !taken.is_empty() {
+            tracing::info!(%client, notes = taken.len(), "notes removed by their user");
+            self.changed(account.id);
+        }
+        Ok(taken.len())
     }
 
     /// Ends one of the account's grants as [`Mail::oauth_delete_grant`]
@@ -467,6 +509,13 @@ mod tests {
             ..NoteInput::default()
         };
         let author = author_name("Claude\r\nX-Evil: 1");
+        // A name made to look like a person's address, or reordered.
+        assert_eq!(
+            author_name("Boss\" <boss@corp.example>"),
+            "Boss boss corp.example"
+        );
+        assert_eq!(author_name("\u{202E}evil\u{200B}"), "evil");
+        assert_eq!(author_name(" \r\n"), "Assistant");
         let sources = [Source {
             subject: "Budget".into(),
             date: Some("Wed, 10 Dec 2026 09:00:00 +0000".into()),
@@ -482,7 +531,7 @@ mod tests {
         assert_eq!(meta.envelope.from[0].address.as_deref(), Some(NOTE_SENDER));
         assert_eq!(
             meta.envelope.from[0].name.as_deref(),
-            Some("Claude X-Evil: 1")
+            Some("Claude X-Evil: 1 (assistant)")
         );
         assert!(meta.envelope.bcc.is_empty());
         assert!(!text.contains("\r\nX-Evil"));

@@ -130,8 +130,17 @@ impl Mail {
                                 {
                                     mailbox.id
                                 }
-                                _ => default,
+                                _ => {
+                                    trace.notes.push(Note::MissingMailbox.as_str());
+                                    default
+                                }
                             }
+                        }
+                        // Under the notes folder: no such mailbox for a
+                        // filter (rule 7 of docs/virtual-folders.md).
+                        Err(error) if error.refusal() == Some(Refusal::NotesMailbox) => {
+                            trace.notes.push(Note::MissingMailbox.as_str());
+                            default
                         }
                         Err(error) => {
                             tracing::info!(%error, account = %account.id, %path,

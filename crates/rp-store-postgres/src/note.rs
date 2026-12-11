@@ -8,9 +8,12 @@ use crate::{PostgresStore, map_err};
 use async_trait::async_trait;
 use rp_core::{AccountId, EmailId};
 use rp_store::note::{
-    GrantRemoved, NOTES_ROLE, NewNote, NoteQuery, NoteRecord, NoteStore, NoteWritten, note_keyword,
+    GrantRemoved, NOTES_ROLE, NewNote, NoteClient, NoteQuery, NoteRecord, NoteStore, NoteWritten,
+    note_keyword,
 };
-use rp_store::{KeywordSet, Mailbox, NewEmail, NewMailbox, Refusal, Result, StoreError};
+use rp_store::{
+    EmailChange, KeywordSet, Mailbox, NewEmail, NewMailbox, Refusal, Result, StoreError,
+};
 use sqlx::Row;
 
 type Conn = sqlx::PgConnection;
@@ -267,10 +270,12 @@ pub(crate) async fn list_notes(
     Ok((notes, total as u64))
 }
 
-pub(crate) async fn note_counts(conn: &mut Conn, account: AccountId) -> Result<Vec<(String, u64)>> {
+pub(crate) async fn note_authors(conn: &mut Conn, account: AccountId) -> Result<Vec<NoteClient>> {
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "SELECT n.client_id, COUNT(*) AS notes FROM note n \
-         WHERE n.account_id = $1 AND {IN_FOLDER} GROUP BY n.client_id ORDER BY n.client_id"
+        "SELECT n.client_id, COUNT(*) AS notes, \
+           (array_agg(n.client_name ORDER BY n.created_at DESC, n.email_id DESC))[1] AS name \
+         FROM note n WHERE n.account_id = $1 AND {IN_FOLDER} \
+         GROUP BY n.client_id ORDER BY n.client_id"
     )))
     .bind(account.to_string())
     .fetch_all(&mut *conn)
@@ -278,11 +283,53 @@ pub(crate) async fn note_counts(conn: &mut Conn, account: AccountId) -> Result<V
     .map_err(map_err)?;
     rows.iter()
         .map(|row| {
-            let client: String = row.try_get("client_id").map_err(map_err)?;
-            let notes: i64 = row.try_get("notes").map_err(map_err)?;
-            Ok((client, notes as u64))
+            Ok(NoteClient {
+                client_id: row.try_get("client_id").map_err(map_err)?,
+                client_name: row.try_get("name").map_err(map_err)?,
+                notes: row.try_get::<i64, _>("notes").map_err(map_err)? as u64,
+            })
         })
         .collect()
+}
+
+/// Takes `client`'s notes out of the notes folder (rule 6). The caller
+/// holds the account's lock.
+async fn take_out_notes(conn: &mut Conn, account: AccountId, client: &str) -> Result<Vec<EmailId>> {
+    let Some(folder) = notes_folder(conn, account).await? else {
+        return Ok(Vec::new());
+    };
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT n.email_id, {ONLY_IN_FOLDER} AS only_in_folder FROM note n \
+         WHERE n.account_id = $1 AND n.client_id = $2 AND {IN_FOLDER} ORDER BY n.email_id"
+    )))
+    .bind(account.to_string())
+    .bind(client)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(map_err)?;
+    let mut only = Vec::new();
+    let mut filed = Vec::new();
+    for row in rows {
+        let id: EmailId = row.try_get("email_id").map_err(map_err)?;
+        match row
+            .try_get::<Option<bool>, _>("only_in_folder")
+            .map_err(map_err)?
+        {
+            Some(true) => only.push(id),
+            _ => filed.push(id),
+        }
+    }
+    let mut taken = ops::destroy_emails(conn, account, only).await?;
+    for id in filed {
+        let change = EmailChange {
+            remove_mailboxes: vec![folder.id],
+            ..EmailChange::default()
+        };
+        ops::update_email(conn, account, id, change).await?;
+        taken.push(id);
+    }
+    taken.sort_unstable();
+    Ok(taken)
 }
 
 pub(crate) async fn delete_grant_with_notes(
@@ -292,27 +339,27 @@ pub(crate) async fn delete_grant_with_notes(
     remove_notes: bool,
 ) -> Result<Option<GrantRemoved>> {
     // The account first, as `write_note` takes it: a note being written
-    // under this grant is either committed before, and removed below, or
-    // finds the grant gone (rule 5).
+    // under this grant is either committed before, and taken out below, or
+    // finds the grant gone (rule 5). The other order deadlocks with it.
     ops::lock_account(conn, account).await?;
     let Some(grant) = crate::oauth::delete_grant(conn, grant, Some(account)).await? else {
         return Ok(None);
     };
-    let mut notes = Vec::new();
-    if remove_notes {
-        let ids: Vec<EmailId> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "SELECT n.email_id FROM note n \
-             WHERE n.account_id = $1 AND n.client_id = $2 AND {ONLY_IN_FOLDER} \
-             ORDER BY n.email_id"
-        )))
-        .bind(account.to_string())
-        .bind(&grant.client_id)
-        .fetch_all(&mut *conn)
-        .await
-        .map_err(map_err)?;
-        notes = ops::destroy_emails(conn, account, ids).await?;
-    }
+    let notes = if remove_notes {
+        take_out_notes(conn, account, &grant.client_id).await?
+    } else {
+        Vec::new()
+    };
     Ok(Some(GrantRemoved { grant, notes }))
+}
+
+pub(crate) async fn remove_client_notes(
+    conn: &mut Conn,
+    account: AccountId,
+    client: &str,
+) -> Result<Vec<EmailId>> {
+    ops::lock_account(conn, account).await?;
+    take_out_notes(conn, account, client).await
 }
 
 #[async_trait]
@@ -333,8 +380,8 @@ impl NoteStore for PostgresStore {
         read!(self, |c| notes_folder(c, account))
     }
 
-    async fn note_counts(&self, account: AccountId) -> Result<Vec<(String, u64)>> {
-        read!(self, |c| note_counts(c, account))
+    async fn note_authors(&self, account: AccountId) -> Result<Vec<NoteClient>> {
+        read!(self, |c| note_authors(c, account))
     }
 
     async fn delete_grant_with_notes(
@@ -349,5 +396,10 @@ impl NoteStore for PostgresStore {
             grant,
             remove_notes
         ))
+    }
+
+    async fn remove_client_notes(&self, account: AccountId, client: &str) -> Result<Vec<EmailId>> {
+        let client = client.to_owned();
+        write!(self, |c| remove_client_notes(c, account, &client))
     }
 }

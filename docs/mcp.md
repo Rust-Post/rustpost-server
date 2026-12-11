@@ -1059,7 +1059,9 @@ which returns to the login page on the same URL).
 { "accountId": "0193...",
   "grants": [ { "id": "...", "client": { "id": "https://claude.ai/oauth/client.json", "name": "Claude",
                                          "uri": "https://claude.ai", "kind": "metadata" },
-                "scopes": ["mail:read"], "createdAt": 1796000000, "lastUsedAt": 1796003600 } ] }
+                "scopes": ["mail:read"], "createdAt": 1796000000, "lastUsedAt": 1796003600,
+                "notes": 0 } ],
+  "noteAuthors": [] }
 ```
 
 `grants` is newest first. `lastUsedAt` is `null` when the grant was never
@@ -1083,9 +1085,12 @@ account's grants would, after another tab signed in as someone else, be
 told 204 for a grant that stays.
 
 Each grant also carries `notes`: how many notes its client has in the notes
-folder (docs/virtual-folders.md). `removeNotes=true` on the `DELETE` removes
-those notes with the grant, in one transaction; any other value than `true`
-or `false` is 400 `request.invalid`.
+folder (docs/virtual-folders.md). `removeNotes=true` on the `DELETE` takes
+those notes out of the folder with the grant, in one transaction; any other
+value than `true` or `false` is 400 `request.invalid`. The list also has
+`noteAuthors`: clients with notes in the folder and no grant left, which
+`DELETE /api/oauth/notes?accountId=...&clientId=...` (204) clears the same
+way, with the same `accountId` checks.
 
 The webmail shows these under Settings, "Connected apps", with the server's
 MCP address to copy.

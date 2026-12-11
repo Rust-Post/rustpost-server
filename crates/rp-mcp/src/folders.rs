@@ -253,7 +253,8 @@ async fn write_note(ctx: &ToolCtx<'_>, args: Args) -> ToolResult {
             "replaced": replaced.map(rp_jmap::email_jmap_id),
         })),
         NoteWritten::GrantGone => Err(ToolError::failed(
-            "The user disconnected this app while the call ran. Nothing was written.",
+            "This app's access ended while the call ran: the user disconnected it, or it \
+             expired. Nothing was written.",
         )),
         NoteWritten::UnknownEmails(ids) => {
             let ids: Vec<String> = ids.into_iter().map(rp_jmap::email_jmap_id).collect();

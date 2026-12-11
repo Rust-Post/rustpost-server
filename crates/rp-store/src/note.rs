@@ -6,7 +6,8 @@
 //! trait's changes and the OAuth trait's (docs/virtual-folders.md 2):
 //!
 //! 1. The notes folder holds only notes: every message in it has a note
-//!    record, and only [`NoteStore::write_note`] puts a message there.
+//!    record. A new message gets there only through
+//!    [`NoteStore::write_note`]; a note the user moved out may come back.
 //! 2. An account has at most one notes folder, and it has no children. It
 //!    cannot be renamed or moved, and no mailbox can be made or moved
 //!    under it.
@@ -18,9 +19,11 @@
 //!    put it somewhere too, and it keeps its message and loses the key.
 //! 5. A `write_note` that would commit after its grant was deleted writes
 //!    nothing. So once [`NoteStore::delete_grant_with_notes`] returns, no
-//!    note of that grant is left in the folder and none appears later.
-//! 6. Removing a client's notes removes only messages that are notes of
-//!    that client and whose only mailbox is the notes folder.
+//!    note its client wrote before is left in the folder, and none of that
+//!    grant appears later.
+//! 6. Removing a client's notes takes each of them out of the notes
+//!    folder: a note only there is destroyed, one the user also filed
+//!    elsewhere stays there. Nothing else changes.
 
 use crate::{Mailbox, OauthGrant, Result};
 use async_trait::async_trait;
@@ -127,8 +130,16 @@ pub struct NoteQuery {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GrantRemoved {
     pub grant: OauthGrant,
-    /// The emails destroyed (rule 6).
+    /// The notes taken out of the folder (rule 6).
     pub notes: Vec<EmailId>,
+}
+
+/// A client's notes in the notes folder, under the name of its newest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoteClient {
+    pub client_id: String,
+    pub client_name: String,
+    pub notes: u64,
 }
 
 #[async_trait]
@@ -146,16 +157,19 @@ pub trait NoteStore: Send + Sync + 'static {
     ) -> Result<(Vec<NoteRecord>, u64)>;
     /// The account's notes folder, if it has one.
     async fn notes_folder(&self, account: AccountId) -> Result<Option<Mailbox>>;
-    /// How many notes of each client are in the notes folder.
-    async fn note_counts(&self, account: AccountId) -> Result<Vec<(String, u64)>>;
-    /// Deletes the account's grant `grant` and, with `remove_notes`, the
-    /// notes of its client that are only in the notes folder (rule 6), in
-    /// one transaction. `None` if the account has no such grant: then
-    /// nothing is removed.
+    /// The clients with notes in the notes folder, and how many.
+    async fn note_authors(&self, account: AccountId) -> Result<Vec<NoteClient>>;
+    /// Deletes the account's grant `grant` and, with `remove_notes`, takes
+    /// its client's notes out of the notes folder (rule 6), in one
+    /// transaction. `None` if the account has no such grant: then nothing
+    /// is removed.
     async fn delete_grant_with_notes(
         &self,
         account: AccountId,
         grant: &str,
         remove_notes: bool,
     ) -> Result<Option<GrantRemoved>>;
+    /// Takes `client`'s notes out of the notes folder (rule 6), whether or
+    /// not it has a grant left, and returns them.
+    async fn remove_client_notes(&self, account: AccountId, client: &str) -> Result<Vec<EmailId>>;
 }

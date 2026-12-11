@@ -449,7 +449,8 @@ impl Env {
         assert_eq!(reply.status, StatusCode::OK);
         let body = reply.json();
         assert_eq!(body["accountId"], json!(self.account(cookie).await));
-        assert_eq!(body.as_object().unwrap().len(), 2, "{body}");
+        assert_eq!(body.as_object().unwrap().len(), 3, "{body}");
+        assert!(body["noteAuthors"].is_array(), "{body}");
         body["grants"].as_array().unwrap().clone()
     }
 
@@ -3783,4 +3784,66 @@ async fn removing_an_app_can_remove_its_notes() {
     let ana: rp_core::AccountId = account.parse().unwrap();
     let folder = env.mail.notes_folder(ana).await.unwrap().unwrap();
     assert_eq!(env.mail.messages(ana, folder.id).await.unwrap().len(), 0);
+}
+
+/// An app whose grant went without its notes (removed alone, or expired)
+/// is listed under `noteAuthors`, and its notes can still go.
+#[tokio::test(flavor = "multi_thread")]
+async fn notes_of_an_app_without_a_grant_can_go() {
+    let env = env().await;
+    let (_, cookie, tokens) = env.connect("ana", "folders:write").await;
+    let call = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": { "name": "write_note",
+                    "arguments": { "kind": "brief", "title": "t", "body": "b" } },
+    });
+    let bearer = format!("Bearer {}", tokens.access);
+    let reply = env.mcp_with(Some(&bearer), &call.to_string()).await;
+    assert_eq!(reply.json()["result"]["isError"], false);
+    let id = env.grants(&cookie).await[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        env.remove_grant(&cookie, &id).await.status,
+        StatusCode::NO_CONTENT
+    );
+
+    let reply = env.get("/api/oauth/grants", Some(&cookie)).await;
+    let body = reply.json();
+    assert_eq!(body["grants"], json!([]));
+    let authors = body["noteAuthors"].as_array().unwrap();
+    assert_eq!(authors.len(), 1, "{body}");
+    assert_eq!(authors[0]["notes"], 1);
+    assert_eq!(authors[0]["clientName"], "Test App");
+    let client = authors[0]["clientId"].as_str().unwrap().to_owned();
+
+    let account = env.account(&cookie).await;
+    let path = |account: &str| {
+        format!(
+            "/api/oauth/notes?accountId={account}&clientId={}",
+            percent_encoding::utf8_percent_encode(&client, percent_encoding::NON_ALPHANUMERIC)
+        )
+    };
+    let other = env
+        .api("DELETE", &path("someone-else"), Value::Null, Some(&cookie))
+        .await;
+    assert_eq!(other.status, StatusCode::CONFLICT);
+    let missing = env
+        .api(
+            "DELETE",
+            &format!("/api/oauth/notes?accountId={account}"),
+            Value::Null,
+            Some(&cookie),
+        )
+        .await;
+    assert_eq!(missing.status, StatusCode::BAD_REQUEST);
+    let removed = env
+        .api("DELETE", &path(&account), Value::Null, Some(&cookie))
+        .await;
+    assert_eq!(removed.status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        env.get("/api/oauth/grants", Some(&cookie)).await.json()["noteAuthors"],
+        json!([])
+    );
 }
