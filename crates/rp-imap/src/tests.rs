@@ -6493,3 +6493,68 @@ async fn imap4rev2_sample_connection_of_rfc9051_section_8() {
     let reply = client.run_as("a006", "logout").await;
     assert_eq!(reply, "* BYE logging out\r\na006 OK LOGOUT completed\r\n");
 }
+
+/// The notes folder (docs/virtual-folders.md): IMAP clients read, flag,
+/// move out of and delete notes, and put nothing in it or under it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_notes_folder_takes_nothing_over_imap() {
+    let server = start(true).await;
+    server
+        .pg
+        .insert_grant(server.account.id, "https://c.example/c.json", "Claude", "g")
+        .await;
+    let author = rp_mail::note::NoteAuthor {
+        grant_id: "g",
+        client_id: "https://c.example/c.json",
+        client_name: "Claude",
+    };
+    let input = rp_mail::note::NoteInput {
+        kind: "brief".into(),
+        title: "Meeting with Acme".into(),
+        body: "What to know".into(),
+        ..Default::default()
+    };
+    let written = server
+        .mail
+        .write_note(&server.account, author, input, 1_796_000_000)
+        .await
+        .unwrap();
+    assert!(matches!(
+        written,
+        rp_mail::note::NoteWritten::Written { .. }
+    ));
+    let mut client = select_with_message(&server).await;
+
+    client.run("CREATE Work").await;
+    let list = client.run("LIST \"\" \"IA*\"").await;
+    assert!(list.contains("\"IA\""), "{list}");
+    let cannot = "NO [CANNOT] only an assistant's notes go in the notes folder";
+    for command in [
+        "APPEND IA {5+}\r\nhello".to_owned(),
+        "COPY 1 IA".to_owned(),
+        "MOVE 1 IA".to_owned(),
+        "CREATE IA/Sub".to_owned(),
+        "RENAME Work IA/Work".to_owned(),
+    ] {
+        let reply = client.run(&command).await;
+        assert!(reply.contains(cannot), "{command}: {reply}");
+    }
+    let reply = client.run("RENAME IA Other").await;
+    assert!(reply.contains("NO [CANNOT]"), "{reply}");
+
+    // Reading, flagging and moving out work as anywhere.
+    let reply = client.run("SELECT IA").await;
+    assert!(reply.contains("* 1 EXISTS"), "{reply}");
+    let reply = client.run("FETCH 1 (FLAGS ENVELOPE)").await;
+    assert!(reply.contains("$brief"), "{reply}");
+    assert!(reply.contains("[Brief] Meeting with Acme"), "{reply}");
+    assert!(reply.contains("assistant"), "{reply}");
+    let reply = client.run("STORE 1 +FLAGS (\\Flagged)").await;
+    assert!(reply.contains(" OK "), "{reply}");
+    let reply = client.run("MOVE 1 Archive").await;
+    assert!(reply.contains(" OK "), "{reply}");
+    // The folder may go; the next note makes it again.
+    client.run("SELECT INBOX").await;
+    let reply = client.run("DELETE IA").await;
+    assert!(reply.contains(" OK "), "{reply}");
+}

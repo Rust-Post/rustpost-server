@@ -168,6 +168,33 @@ impl PostgresStore {
 }
 
 impl PostgresStore {
+    /// Stores a metadata client (if it is not there) and a grant of it to
+    /// `account`, without the authorization flow: for tests that need a
+    /// live grant, such as writing notes (docs/virtual-folders.md).
+    pub async fn insert_grant(&self, account: AccountId, client_id: &str, name: &str, grant: &str) {
+        sqlx::query(
+            "INSERT INTO oauth_client (id, kind, name, uri, redirect_uris, auth_method, \
+             secret_hash, created_at) \
+             VALUES ($1, 'metadata', $2, NULL, '[]', 'none', NULL, 0) ON CONFLICT (id) DO NOTHING",
+        )
+        .bind(client_id)
+        .bind(name)
+        .execute(&self.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO oauth_grant (id, account_id, client_id, scope, resource, created_at, \
+             expires_at) VALUES ($1, $2, $3, 'folders:write', 'https://mail.example.org/mcp', 0, \
+             9223372036854775807)",
+        )
+        .bind(grant)
+        .bind(account.to_string())
+        .bind(client_id)
+        .execute(&self.pool)
+        .await
+        .unwrap();
+    }
+
     /// Takes the OAuth token table for itself on a connection of its own
     /// and keeps it (see [`HeldTable`]): a lookup of a token waits.
     pub async fn hold_oauth_tokens(&self) -> HeldTable {

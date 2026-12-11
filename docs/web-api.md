@@ -372,7 +372,7 @@ no cookie, mistype an endpoint.
 | `POST /api/oauth/authorize/check` `{"request": {...}}` | Validates the authorization request of the page's URL. 200 with the client, scopes and resource to show, or 200 `{"redirect": "..."}` for an error the client must hear about |
 | `POST /api/oauth/authorize/decide` `{"request": {...}, "accountId": "...", "approve": true, "scopes": [...]}` | Records the decision for the account the page showed (`Me.accountId`). 200 `{"redirect": "..."}`: where the page navigates next |
 | `GET /api/oauth/grants` | The user's connected apps: `{"accountId": "...", "grants": [...]}`, with the account the list belongs to (the session's, as `Me.accountId`) |
-| `DELETE /api/oauth/grants/{id}?accountId=...` | Disconnects one of the account whose list the page showed (`Me.accountId`). 204, also when it was already gone |
+| `DELETE /api/oauth/grants/{id}?accountId=...` | Disconnects one of the account whose list the page showed (`Me.accountId`). 204, also when it was already gone. `&removeNotes=true` also removes the notes its client wrote that are only in the notes folder (docs/virtual-folders.md) |
 
 Extra codes: `oauth.invalid_client`, `oauth.invalid_redirect_uri` and
 `oauth.client_unreachable` (400: the page shows the error and offers no way

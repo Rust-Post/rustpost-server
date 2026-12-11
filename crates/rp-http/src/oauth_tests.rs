@@ -3729,3 +3729,58 @@ async fn an_approval_needs_the_session_live_by_the_configured_idle_timeout() {
     assert_eq!(reply.code(), "auth.required");
     assert!(env.grants(&env.login("ana").await).await.is_empty());
 }
+
+/// Connected apps and notes (docs/virtual-folders.md 7): the list says how
+/// many notes each app has in the notes folder, and removing an app with
+/// `removeNotes=true` takes those notes with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn removing_an_app_can_remove_its_notes() {
+    let env = env().await;
+    let (_, cookie, tokens) = env.connect("ana", "folders:write").await;
+    let bearer = format!("Bearer {}", tokens.access);
+    for title in ["one", "two"] {
+        let call = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "write_note",
+                        "arguments": { "kind": "note", "title": title, "body": "b" } },
+        });
+        let reply = env.mcp_with(Some(&bearer), &call.to_string()).await;
+        assert_eq!(reply.status, StatusCode::OK);
+        assert_eq!(
+            reply.json()["result"]["isError"],
+            false,
+            "{:?}",
+            reply.json()
+        );
+    }
+    let grants = env.grants(&cookie).await;
+    assert_eq!(grants[0]["notes"], 2, "{grants:?}");
+    let id = grants[0]["id"].as_str().unwrap().to_owned();
+
+    let account = env.account(&cookie).await;
+    let bad = env
+        .api(
+            "DELETE",
+            &format!("/api/oauth/grants/{id}?accountId={account}&removeNotes=yes"),
+            Value::Null,
+            Some(&cookie),
+        )
+        .await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+    assert_eq!(env.grants(&cookie).await.len(), 1);
+
+    let removed = env
+        .api(
+            "DELETE",
+            &format!("/api/oauth/grants/{id}?accountId={account}&removeNotes=true"),
+            Value::Null,
+            Some(&cookie),
+        )
+        .await;
+    assert_eq!(removed.status, StatusCode::NO_CONTENT);
+    assert!(env.grants(&cookie).await.is_empty());
+    assert!(!env.works(&tokens.access).await);
+    let ana: rp_core::AccountId = account.parse().unwrap();
+    let folder = env.mail.notes_folder(ana).await.unwrap().unwrap();
+    assert_eq!(env.mail.messages(ana, folder.id).await.unwrap().len(), 0);
+}

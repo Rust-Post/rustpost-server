@@ -15,8 +15,8 @@ this document closes its open questions.
 | Storage | A note is a real message, appended through the same store path as any other, in the IA folder. IMAP, JMAP, search, quota and backups need nothing new. A row in `note` next to the message records what the message alone cannot: kind, author, key, sources |
 | Who writes | Only the `write_note` tool. IMAP APPEND, COPY and MOVE, JMAP `Email/set` and `Email/import`, Sieve and delivery cannot place a message there |
 | What the user can do | Read, mark, flag, delete, move or copy notes out, delete the folder. The folder comes back with the next note |
-| Kinds | A fixed list: `brief`, `summary`, `note`, `tasks`. Shown as a keyword (`$Brief`, `$Summary`, `$Note`, `$Tasks`), as a subject prefix (`[Brief] ...`), and as tabs and chips in the webmail |
-| Format | The assistant writes Markdown. The server sends it as `multipart/alternative`: the Markdown as text, and HTML it renders itself, without raw HTML, images or links other than `http`, `https` and `mailto` |
+| Kinds | A fixed list: `brief`, `summary`, `note`, `tasks`. Shown as a keyword (`$brief`, `$summary`, `$note`, `$tasks`; keywords are stored in lower case), as a subject prefix (`[Brief] ...`), and as tabs and chips in the webmail |
+| Format | The assistant writes Markdown. The server sends it as `multipart/alternative`: the Markdown as text, and HTML it renders itself, where raw HTML is shown as text, an image as its description, and a link other than `http`, `https` and `mailto` as its text |
 | Sender | Set by the server: `From: "<client name>" <assistant@rustpost.invalid>`, `To:` the user. `.invalid` (RFC 2606) is nobody's domain, so a note cannot pass for mail from a person and a reply goes nowhere |
 | Replacing | A note may carry a `key` (`daily-2026-12-10`). Writing again with a key the same client used replaces its note, so a regenerated summary or a retried call does not leave two |
 | Links | `about`: the messages the note is about; the webmail shows the note as a card on top of each of them. `sources`: the messages it drew on; the webmail lists them ("Based on 5 messages") |
@@ -99,11 +99,14 @@ New `Store` methods (rp-store trait, conformance checks, PostgreSQL):
   create it (first free of `IA`, `IA 2`, ...); with a key, apply rule 4
   to the note holding it; append the message with its keyword; insert the
   `note` row. One transaction.
-- `notes(account, NoteQuery) -> Vec<NoteRecord>`: by client, kind, about,
-  or ids; newest first; with position and limit.
-- `remove_grant_with_notes(account, grant) -> u64`: lock the account;
-  delete the grant (if it is the account's); destroy the messages of rule 6
-  for its client. One transaction.
+- `list_notes(account, NoteQuery) -> (Vec<NoteRecord>, total)`: by ids,
+  client, kind, about, or whether in the folder; newest first; with
+  position and limit.
+- `notes_folder(account)` and `note_counts(account)` (notes in the folder
+  per client, for connected apps).
+- `delete_grant_with_notes(account, grant, remove_notes)`: lock the
+  account; delete the grant (if it is the account's); with `remove_notes`,
+  destroy the messages of rule 6 for its client. One transaction.
 
 Existing paths gain a check:
 
@@ -114,14 +117,19 @@ Existing paths gain a check:
   `notes` mailbox or lies under it (`Refusal::NotesMailbox`);
   `relocate_mailbox` already refuses to move a role mailbox.
 - `destroy_mailbox` allows the `notes` role, as it allows a plain folder.
+- `copy_messages`, `move_messages` and `update_email` check the target
+  first, so a copy that finds none of its messages is refused too (IMAP
+  answers NO, not an OK that copied nothing).
 
 `Refusal::NotesMailbox` reads "Only notes can be put in the notes folder"
 and maps to IMAP `NO [CANNOT]` and to JMAP `forbidden` (Mailbox/set) or
 `invalidProperties` on `mailboxIds` (Email/set, Email/import).
 
-Sieve planning leaves the notes mailbox out of the mailboxes it can find,
-so rule 7 falls out of the existing "missing mailbox" path; `:create`
-under it is refused at planning, before anything is created.
+Sieve planning, and a run on a folder, leave the notes mailbox out of the
+mailboxes they can find, so rule 7 falls out of the existing "missing
+mailbox" path. `fileinto :create "IA"` finds the name taken when the
+delivery creates it and goes to the default; `:create` under it is refused
+by the store and goes to the default too.
 
 ## 5. The message
 
@@ -158,6 +166,12 @@ alt text, a link with another scheme as its text; task list markers become
 |---|---|---|
 | `write_note` | `folders:write` | `kind`, `title` (at most 200 characters), `body` (Markdown, at most 100,000 characters), optional `key` (at most 100 characters of `A-Za-z0-9._-`), optional `about` (at most 20 email ids) and `sources` (at most 100 email ids). Unknown email ids are an error. Answers `id`, `mailbox_id`, and `replaced` (the id of the note it replaced, or null) |
 | `list_notes` | `folders:write` | The calling client's own notes, newest first, paged (at most 50): id, key, kind, title, created, and whether it is still in IA. Lets the assistant find "today's summary" without `mail:read` |
+
+Errors the model can act on: an unknown kind, an empty or too long title or
+body, a key with other characters, more ids than allowed, an id that is no
+email id, ids of emails that do not exist ("it may have been deleted"), and
+a grant removed while the call ran. In each case nothing is written. MCP's
+`list_mailboxes` calls the folder's role `notes`.
 
 `search_emails` without `mailbox_id` leaves IA out, as it leaves out junk
 and trash, so a summary is not built from earlier summaries unless the
@@ -209,8 +223,12 @@ The webmail:
   removal with notes. After every batch, rules 1 to 6 are checked against
   the database, and rule 5 against a record of which writes committed
   after which removal. The seed and the trace are printed on failure.
+- **Direct tests** for what the model cannot see: a write that waits for a
+  grant deletion under way (the share lock), a copy that finds no message,
+  and a replaced note the user had filed.
 - **Mutation check**: each guard of section 4 removed in turn must fail the
-  model test; the count is reported in the pull request.
+  model test or a direct test: 17 of 17 in the store, and 4 of 4 in Sieve
+  and JMAP.
 - **Protocol tests**: IMAP APPEND/COPY/MOVE/CREATE/RENAME answers; JMAP
   `Email/set`, `Email/import`, `Mailbox/set`, `Note/get`, `Note/query`;
   Sieve `fileinto` and `fileinto :create` into IA delivering to INBOX;
