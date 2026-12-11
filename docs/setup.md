@@ -80,7 +80,7 @@ errors are RFC 9457 problem documents shaped like the admin API's
 | 1. Database | `POST /database {url}` | connects, applies the migrations, counts domains and users already there |
 | 2. Server | `POST /server {hostname, domain}` | validates and normalizes both names |
 | 3. Storage | `POST /storage {backend: "fs", path}` or `{backend: "s3", bucket, region?, endpoint?, prefix?, forcePathStyle?, accessKeyId?, secretAccessKey?}` | builds the backend and runs the probe of docs/storage.md 3.2: write, read back, compare the hash, delete |
-| 4. TLS | `POST /tls {hostname, tls: {mode: "files", cert, key} \| {mode: "selfSigned"} \| {mode: "acme", contact, agreeTerms, directory?}}` | files: loads the pair as the server will; reports the certificate's names, whether they cover the host name, and its expiry. ACME: checks that the host name resolves and that the directory (Let's Encrypt unless `directory` names another) can be read; reports the addresses (`addresses`) and the authority's `termsOfService` |
+| 4. TLS | `POST /tls {hostname, tls: {mode: "files", cert, key} \| {mode: "selfSigned"} \| {mode: "acme", contact, agreeTerms, directory?}}` | files: loads the pair as the server will; reports the certificate's names, whether they cover the host name, and its expiry. ACME: checks that the host name resolves and that the directory (Let's Encrypt unless `directory` names another) can be read; reports the addresses (`addresses`, empty while the host name has none: setup may still finish, and the server keeps trying) and the authority's `termsOfService` |
 | 5. Administrator | `POST /admin {domain, admin: {email, password, name?}}` | an address in the mail domain, a password of 10 to 1024 characters (the console's rule) |
 | 6. Finish | `POST /finish {database, server, storage, tls, admin}` | section 4 |
 
@@ -99,7 +99,7 @@ account binding is set up from the admin console after setup instead.
 | `setup.rate_limited` (429, `Retry-After`) | ten wrong tokens from one address within five minutes, or 200 from all addresses |
 | `setup.done` (409) | setup finished, or the configuration file appeared |
 | `request.invalid` (422) | field errors: `value.required`, `url.invalid`, `hostname.invalid`, `domain.invalid`, `path.relative`, `address.invalid`, `address.domain`, `address.taken`, `password.weak`, `password.long`, `acme.terms` (on `tls.agreeTerms`) |
-| `database.failed`, `storage.failed`, `storage.invalid`, `tls.failed`, `dns.hostname`, `dns.failed`, `acme.eab_required` (422) | a live check failed; `detail` says why |
+| `database.failed`, `storage.failed`, `storage.invalid`, `tls.failed`, `dns.failed`, `acme.eab_required` (422) | a live check failed; `detail` says why |
 | `acme.unreachable` (502) | the ACME directory could not be read |
 | `config.unwritable` (500) | the configuration directory cannot be written |
 

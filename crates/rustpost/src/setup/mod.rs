@@ -769,9 +769,10 @@ pub struct TlsReport {
     /// Unix seconds; absent for a certificate not generated yet.
     pub expires_at: Option<i64>,
     /// ACME: the addresses the hostname resolves to, which the authority
-    /// will connect to.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub addresses: Vec<String>,
+    /// will connect to; empty while it has none (setup may still finish:
+    /// the server keeps trying, docs/acme.md 7). Absent for other plans.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub addresses: Option<Vec<String>>,
     /// ACME: the authority's terms of service, when its directory names
     /// them.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -789,7 +790,7 @@ pub fn test_tls(tls: &TlsPlan, hostname: &str) -> Result<TlsReport, Failure> {
                 names: vec![hostname.to_owned()],
                 covers_hostname: true,
                 expires_at: None,
-                addresses: Vec::new(),
+                addresses: None,
                 terms_of_service: None,
             });
         }
@@ -810,7 +811,7 @@ pub fn test_tls(tls: &TlsPlan, hostname: &str) -> Result<TlsReport, Failure> {
         covers_hostname: rp_crypto::x509::names_cover(&names, hostname),
         names,
         expires_at,
-        addresses: Vec::new(),
+        addresses: None,
         terms_of_service: None,
     })
 }
@@ -829,6 +830,7 @@ pub async fn test_acme(
         return Ok(report);
     };
     let name = format!("{hostname}.");
+    let mut addresses = Vec::new();
     for kind in [rp_admin_api::RecordKind::A, rp_admin_api::RecordKind::Aaaa] {
         let found = resolver.lookup(&name, kind).await.map_err(|error| {
             Failure::check(
@@ -836,14 +838,9 @@ pub async fn test_acme(
                 format!("looking {hostname} up failed ({})", error.code()),
             )
         })?;
-        report.addresses.extend(found);
+        addresses.extend(found);
     }
-    if report.addresses.is_empty() {
-        return Err(Failure::check(
-            "dns.hostname",
-            format!("{hostname} has no address in DNS, so the authority cannot reach it"),
-        ));
-    }
+    report.addresses = Some(addresses);
     let client = rp_acme::client::AcmeClient::new()
         .map_err(|error| Failure::check("tls.failed", error.to_string()))?;
     let info = client.directory(directory).await.map_err(|error| {

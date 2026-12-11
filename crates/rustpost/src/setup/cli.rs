@@ -259,12 +259,22 @@ pub async fn run(config: &Path, args: SetupArgs) -> anyhow::Result<()> {
     let resolver = rp_admin_api::SystemResolver::new();
     let tls = super::test_acme(&plan.tls, &plan.hostname, &resolver).await?;
     if let super::TlsPlan::Acme { directory, .. } = &plan.tls {
-        println!(
-            "tls: {} resolves to {}; a certificate from {directory} will be ordered when \
-             the server starts",
-            plan.hostname,
-            tls.addresses.join(", ")
-        );
+        let addresses = tls.addresses.unwrap_or_default();
+        if addresses.is_empty() {
+            println!(
+                "tls: warning: {} has no address in DNS yet, so {directory} cannot reach \
+                 it; add its A or AAAA record. The server orders the certificate when it \
+                 starts and keeps trying",
+                plan.hostname
+            );
+        } else {
+            println!(
+                "tls: {} resolves to {}; a certificate from {directory} will be ordered \
+                 when the server starts",
+                plan.hostname,
+                addresses.join(", ")
+            );
+        }
     } else if tls.self_signed {
         println!(
             "tls: a self-signed certificate for {} will be made",
