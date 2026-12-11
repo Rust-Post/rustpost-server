@@ -311,7 +311,7 @@ async fn lock_grant(conn: &mut Conn, id: &str) -> Result<Option<OauthGrant>> {
         .transpose()
 }
 
-async fn delete_grant(
+pub(crate) async fn delete_grant(
     conn: &mut Conn,
     id: &str,
     account: Option<AccountId>,

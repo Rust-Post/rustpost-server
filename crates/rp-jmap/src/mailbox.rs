@@ -152,6 +152,11 @@ fn mailbox_refusal(why: Refusal) -> Value {
             "mailboxes with a role cannot be renamed, moved or destroyed",
             None,
         ),
+        Refusal::NotesMailbox => set_error(
+            "forbidden",
+            "the notes folder has no children and cannot be renamed or moved",
+            None,
+        ),
         Refusal::HasChild => set_error("mailboxHasChild", "the mailbox has children", None),
         Refusal::HasEmail => set_error("mailboxHasEmail", "the mailbox holds email", None),
         Refusal::NoMailboxes | Refusal::TooManyKeywords => {

@@ -95,6 +95,7 @@ macro_rules! read {
 }
 
 // After the macros above, which they use.
+mod note;
 mod oauth;
 mod sched_queue;
 
@@ -105,6 +106,10 @@ impl Store for PostgresStore {
     }
 
     fn oauth(&self) -> &dyn rp_store::OauthStore {
+        self
+    }
+
+    fn notes(&self) -> &dyn rp_store::NoteStore {
         self
     }
 
