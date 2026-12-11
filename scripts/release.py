@@ -70,10 +70,12 @@ def mismatches(root, version):
         found = find((root / path).read_text(), path, pattern)[2]
         if found != version:
             yield f"{path} has {found}, not {version}"
-    # An image tag here would win over the chart's appVersion.
+    # Either of these would win over the chart's appVersion.
     path = "deploy/helm/rustpost/values.yaml"
-    if tag := find((root / path).read_text(), path, r'(?m)^(  tag: )"?([^"\n]*)"?()$')[2]:
-        yield f"{path} has the image tag {tag}, which must be empty"
+    for key in ["tag", "digest"]:
+        pattern = rf'(?m)^(  {key}: )"?([^"\n]*)"?()$'
+        if value := find((root / path).read_text(), path, pattern)[2]:
+            yield f"{path} has the image {key} {value}, which must be empty"
     lock = tomllib.loads((root / "Cargo.lock").read_text())
     for package in lock["package"]:
         # A package without a source is one of this workspace.

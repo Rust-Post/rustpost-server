@@ -157,15 +157,15 @@ class Tree(unittest.TestCase):
         status, errors = self.run_command("check", "9.8.7")
         self.assertEqual((status, errors), (1, "release: Cargo.lock has rp-smtp 9.8.6, not 9.8.7\n"))
 
-    def test_check_refuses_an_image_tag_that_wins_over_the_version(self):
+    def test_check_refuses_an_image_that_wins_over_the_version(self):
         self.run_command("prepare", "9.8.7")
         path = self.root / VALUES
         text = path.read_text()
-        for tag in ["edge", '"edge"']:
-            path.write_text(text.replace('\n  tag: ""\n', f"\n  tag: {tag}\n"))
+        for key, value in [("tag", "edge"), ("tag", '"edge"'), ("digest", '"sha256:ab"')]:
+            path.write_text(text.replace(f'\n  {key}: ""\n', f"\n  {key}: {value}\n"))
             status, errors = self.run_command("check", "9.8.7")
             self.assertEqual(status, 1)
-            self.assertIn("has the image tag edge", errors)
+            self.assertIn(f"has the image {key} {value.strip(chr(34))}", errors)
 
     def test_prepare_fails_if_something_is_left_behind(self):
         with mock.patch.object(Tree, "cargo_update"):

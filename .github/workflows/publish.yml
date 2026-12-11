@@ -9,12 +9,13 @@ name: Publish image
 # 4. A release contains the web build of the same version, by digest, signed
 #    by the rustpost-web workflow run of the same tag.
 # 5. The GitHub release appears after its image is in both registries, signed.
-# 6. A published version is never replaced.
+# 6. A published version is never replaced. Its tag comes last, on an image that
+#    is already signed, and never moves to another one.
 # 7. A prerelease never moves the latest tag.
 #
 # Each architecture builds natively on its own runner (amd64 and arm64, both
 # free for public repositories), pushes by digest only, and the merge job joins
-# the two into one multi-platform image, tags it and signs it.
+# the two into one multi-platform image and signs it. The tag job tags it.
 on:
   push:
     tags: ["v*"]
@@ -38,6 +39,11 @@ jobs:
     outputs:
       web_image: ${{ steps.web.outputs.image }}
     steps:
+      - name: A run by hand is of main
+        if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::A run by hand publishes main as edge. To finish a release, use \"Re-run failed jobs\" in the run of its tag."
+          exit 1
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -59,8 +65,9 @@ jobs:
       - name: The files carry the tag's version
         if: startsWith(github.ref, 'refs/tags/')
         run: python3 -I scripts/release.py check "${GITHUB_REF_NAME#v}"
-      # "Re-run failed jobs" does not come through here again, so a release that
-      # stopped halfway can still be finished.
+      # The tag job holds to this; here it saves building for nothing. After a
+      # later job fails, "Re-run failed jobs" does not come through here again
+      # and can finish the release. "Re-run all jobs" does, and cannot.
       - name: The version is not published yet
         if: startsWith(github.ref, 'refs/tags/')
         env:
@@ -68,7 +75,7 @@ jobs:
         run: |
           version=${GITHUB_REF_NAME#v}
           if found=$(docker buildx imagetools inspect "$IMAGE:$version" 2>&1); then
-            echo "::error::$version is already published and is never replaced. Release the next version, or use \"Re-run failed jobs\" to finish this one."
+            echo "::error::$version is already published and is never replaced. Release the next version."
             exit 1
           elif [[ "$found" != *"not found"* ]]; then
             echo "$found"
@@ -78,7 +85,7 @@ jobs:
       - uses: sigstore/cosign-installer@v3
         if: startsWith(github.ref, 'refs/tags/')
       # The two tags are pushed one after the other, so the web image may
-      # still be building. Its signature is the last thing it gets.
+      # still be building. Its version tag is the last thing it gets.
       - name: Find the web build
         id: web
         env:
@@ -148,7 +155,7 @@ jobs:
           images: |
             ${{ vars.ECR_PUBLIC_REGISTRY }}/rustpost-server
             ghcr.io/${{ env.GHCR_OWNER }}/rustpost-server
-      # Untagged: the merge job below tags the multi-platform index.
+      # Untagged: the merge job below joins the two.
       - id: build
         uses: docker/build-push-action@v6
         with:
@@ -189,11 +196,6 @@ jobs:
     outputs:
       digest: ${{ steps.index.outputs.digest }}
     steps:
-      - uses: actions/checkout@v4
-        if: github.ref == 'refs/heads/main'
-        with:
-          fetch-depth: 0
-          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           path: ${{ runner.temp }}/digests
@@ -214,8 +216,62 @@ jobs:
       - uses: aws-actions/amazon-ecr-login@v2
         with:
           registry-type: public
-      # A commit older than the one edge points to still gets its image, its
+      - name: Create the multi-platform image in both registries
+        id: index
+        working-directory: ${{ runner.temp }}/digests
+        env:
+          ECR: ${{ vars.ECR_PUBLIC_REGISTRY }}/rustpost-server
+          GHCR: ghcr.io/${{ env.GHCR_OWNER }}/rustpost-server
+        run: |
+          digests=(*)
+          metadata=$RUNNER_TEMP/index.json
+          for image in "$ECR" "$GHCR"; do
+            docker buildx imagetools create --metadata-file "$metadata" \
+              -t "$image:sha-${GITHUB_SHA::7}" "${digests[@]/#/$image@sha256:}"
+          done
+          digest=$(jq -er '."containerimage.descriptor".digest' "$metadata")
+          docker buildx imagetools inspect "$ECR@$digest"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - uses: sigstore/cosign-installer@v3
+      - name: Sign the image
+        env:
+          DIGEST: ${{ steps.index.outputs.digest }}
+        run: |
+          cosign sign --yes "${{ vars.ECR_PUBLIC_REGISTRY }}/rustpost-server@$DIGEST"
+          cosign sign --yes "ghcr.io/${{ env.GHCR_OWNER }}/rustpost-server@$DIGEST"
+
+  tag:
+    needs: merge
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    steps:
+      - uses: docker/setup-buildx-action@v3
+      # GHCR names must be lowercase; the organization is Rust-Post.
+      - name: Lowercase owner for GHCR
+        run: echo "GHCR_OWNER=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_ENV"
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ECR_ROLE_ARN }}
+          aws-region: us-east-1
+      - uses: aws-actions/amazon-ecr-login@v2
+        with:
+          registry-type: public
+      # A commit older than the one edge points to still got its image, its
       # sha- tag and its signature; only edge stays where it is.
+      - uses: actions/checkout@v4
+        if: github.ref == 'refs/heads/main'
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - name: Check the published commit before moving edge
         id: freshness
         if: github.ref == 'refs/heads/main'
@@ -253,9 +309,6 @@ jobs:
             echo "Cannot order $GITHUB_SHA against $published_sha from $image:edge" >&2
             exit 1
           done
-      - name: Short commit for the sha tag
-        id: built
-        run: echo "short=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
       - id: meta
         uses: docker/metadata-action@v5
         with:
@@ -267,39 +320,40 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=semver,pattern={{major}},enable=${{ !startsWith(github.ref, 'refs/tags/v0.') }}
-            type=raw,value=sha-${{ steps.built.outputs.short }}
-      - name: Create the multi-platform image in both registries
-        working-directory: ${{ runner.temp }}/digests
+      # ECR last: a version it has is one that is in both registries.
+      - name: Tag the signed image
         env:
           ECR: ${{ vars.ECR_PUBLIC_REGISTRY }}/rustpost-server
           GHCR: ghcr.io/${{ env.GHCR_OWNER }}/rustpost-server
+          DIGEST: ${{ needs.merge.outputs.digest }}
         run: |
-          digests=(*)
-          for image in "$ECR" "$GHCR"; do
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            version=${GITHUB_REF_NAME#v}
+            for image in "$GHCR" "$ECR"; do
+              if found=$(docker buildx imagetools inspect "$image:$version" --format '{{.Manifest.Digest}}' 2>&1); then
+                if [ "$found" != "$DIGEST" ]; then
+                  echo "::error::$image:$version is already published as $found and is never replaced by $DIGEST. Release the next version."
+                  exit 1
+                fi
+              elif [[ "$found" != *"not found"* ]]; then
+                echo "$found"
+                echo "::error::Could not tell whether $image:$version is already published. Re-run this job."
+                exit 1
+              fi
+            done
+          fi
+          for image in "$GHCR" "$ECR"; do
             tags=$(jq -cr --arg image "$image" '.tags | map(select(startswith($image + ":"))) | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON")
-            # shellcheck disable=SC2086
-            docker buildx imagetools create $tags "${digests[@]/#/$image@sha256:}"
+            # A commit older than the one edge points to gets no tag here.
+            if [ -n "$tags" ]; then
+              # shellcheck disable=SC2086
+              docker buildx imagetools create $tags "$image@$DIGEST"
+            fi
           done
-      - name: Read the index digest
-        id: index
-        env:
-          ECR: ${{ vars.ECR_PUBLIC_REGISTRY }}/rustpost-server
-          VERSION: ${{ steps.meta.outputs.version }}
-        run: |
-          digest=$(docker buildx imagetools inspect "$ECR:$VERSION" --format '{{json .Manifest}}' | jq -r .digest)
-          docker buildx imagetools inspect "$ECR:$VERSION"
-          echo "digest=$digest" >> "$GITHUB_OUTPUT"
-      - uses: sigstore/cosign-installer@v3
-      - name: Sign the image
-        env:
-          DIGEST: ${{ steps.index.outputs.digest }}
-        run: |
-          cosign sign --yes "${{ vars.ECR_PUBLIC_REGISTRY }}/rustpost-server@$DIGEST"
-          cosign sign --yes "ghcr.io/${{ env.GHCR_OWNER }}/rustpost-server@$DIGEST"
 
   release:
     if: startsWith(github.ref, 'refs/tags/')
-    needs: merge
+    needs: [merge, tag]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -326,12 +380,7 @@ jobs:
           if [[ "$version" == *-* ]]; then
             prerelease=true
           fi
-          # One that exists is a draft left by an attempt that was cut short,
-          # or was made by hand on GitHub: finish it, with the notes it has.
-          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" --clobber dist/*
-            gh release edit "$GITHUB_REF_NAME" --verify-tag --draft=false --prerelease="$prerelease"
-          else
-            gh release create "$GITHUB_REF_NAME" --verify-tag --title "RustPost $version" \
-              --notes-file notes.md --generate-notes --prerelease="$prerelease" dist/*
-          fi
+          # Fails if the tag has a published release already. A draft does not
+          # count: an attempt that was cut short may have left one.
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "RustPost $version" \
+            --notes-file notes.md --generate-notes --prerelease="$prerelease" dist/*

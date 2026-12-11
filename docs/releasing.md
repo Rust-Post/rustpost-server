@@ -57,8 +57,16 @@ it and creates its GitHub release, with the Compose and Helm files that install
 that version. It takes about fifteen minutes.
 
 If a run fails because of something outside the code (a registry that did not
-answer, CI that had not finished), use "Re-run failed jobs" in GitHub Actions. If the commit itself is wrong, fix it on main and release the next
-version. A published version is never replaced, and its tag never moves.
+answer, CI that had not finished), use "Re-run failed jobs" in GitHub Actions.
+If the commit itself is wrong, fix it on main and release the next version. A
+published version is never replaced, and its tag never moves.
+
+"Re-run all jobs" is not the same: it builds another image, which is refused once
+the version has one, and then that release can no longer be finished. And do not
+finish an older release after a newer one, which would move `latest` back.
+
+Do not write the release on GitHub by hand: the workflow makes it, and fails if
+one is already published.
 
 ## Testing main without a release
 
