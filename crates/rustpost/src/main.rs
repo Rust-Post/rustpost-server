@@ -53,6 +53,8 @@ const CONTACTS_PURGE_EVERY: Duration = Duration::from_secs(3600);
 const SIEVE_RUNS_EVERY: Duration = Duration::from_secs(5);
 /// Reply records, counters and finished runs: hourly (docs/sieve.md 2.7).
 const SIEVE_PURGE_EVERY: Duration = Duration::from_secs(3600);
+/// Connections the HTTP-01 listener holds at once (docs/acme.md 3.2).
+const ACME_HTTP_CONNECTIONS: usize = 256;
 
 fn unix_now() -> i64 {
     std::time::SystemTime::now()
@@ -272,25 +274,26 @@ fn binds_any_address(address: std::net::IpAddr) -> bool {
         .is_ok_and(|setting| setting.trim() != "0")
 }
 
-/// The DNS names of the configured TLS certificate (the WKD DNS check).
-fn tls_names(config: &Config) -> Vec<String> {
-    config
-        .tls
-        .as_ref()
-        .and_then(|tls| std::fs::read(&tls.cert).ok())
-        .map(|pem| rp_crypto::x509::dns_names(&pem))
-        .unwrap_or_default()
+/// The certificate every TLS listener serves (docs/acme.md 5.3), and
+/// what the autoconfig answers and the admin DNS checks read; `None`
+/// without `[tls]`.
+///
+/// `[tls]` names files: they are read once, here, and served until the
+/// process ends. The managed mode (`[tls] managed = true`, docs/acme.md 1)
+/// builds the store here instead, from the database's current certificate,
+/// and the ACME controller installs into it (`CertStore::install_pem`).
+fn cert_store(config: &Config) -> anyhow::Result<Option<Arc<rp_net::CertStore>>> {
+    let Some(tls) = &config.tls else {
+        return Ok(None);
+    };
+    let store = rp_net::CertStore::from_files(&tls.cert, &tls.key)?.with_hostname(&config.hostname);
+    Ok(Some(Arc::new(store)))
 }
 
-/// The configured TLS certificate chain, DER, server certificate first:
-/// what the server serves, read when it starts (the DANE DNS check).
-fn tls_chain(config: &Config) -> Vec<Vec<u8>> {
-    config
-        .tls
-        .as_ref()
-        .and_then(|tls| std::fs::read(&tls.cert).ok())
-        .and_then(|pem| rp_crypto::x509::pem_chain(&pem).ok())
-        .unwrap_or_default()
+/// The `[tls] cert` file, which the DNS check reads again for the next
+/// key's TLSA entry (docs/dane.md 5).
+fn tls_cert_path(config: &Config) -> Option<PathBuf> {
+    config.tls.as_ref().map(|tls| tls.cert.clone())
 }
 
 /// Deletes old calendar tombstones and finished queue rows. Idempotent, so
@@ -541,12 +544,12 @@ fn zone_line(record: &rp_admin_api::DnsRecord) -> String {
 /// `rustpost dns`: the records to publish, or with `check` how they stand.
 async fn print_dns(config: &Config, domain: &str, check: bool) -> anyhow::Result<()> {
     let (mail, postgres, _) = open_stores(config).await?;
+    let certificates = cert_store(config).unwrap_or_else(|error| {
+        eprintln!("warning: the [tls] certificate cannot be read: {error:#}");
+        None
+    });
     let mut admin = rp_admin_api::Admin::new(mail.clone(), &config.hostname)
-        .with_tls_names(tls_names(config))
-        .with_tls_certificate(
-            tls_chain(config),
-            config.tls.as_ref().map(|tls| tls.cert.clone()),
-        );
+        .with_certificates(certificates, tls_cert_path(config));
     if config.crypto.enabled {
         admin = admin.with_crypto(open_crypto(config, &mail, postgres, None).await?);
     }
@@ -845,11 +848,18 @@ async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<
         tracing::warn!("[calendar] is disabled: CalDAV answers 404");
         None
     };
-    let tls = config
-        .tls
+    let certificates = cert_store(&config)?;
+    // Every mail listener shares this acceptor; the HTTP listener has one
+    // of its own (ALPN), on the same store.
+    let tls = certificates
         .as_ref()
-        .map(|tls| rp_net::load_tls(&tls.cert, &tls.key))
+        .map(|store| store.acceptor())
         .transpose()?;
+    // This node's ACME challenge answers: the HTTP listeners serve them.
+    // The managed mode hands the same value to the ACME controller as its
+    // `rp_acme::Responder`, with `rp_net::StoreChallenges` as the fallback
+    // lookup (`Challenges::with_lookup`).
+    let challenges = rp_net::Challenges::new();
     if tls.is_none() {
         tracing::warn!("no [tls] configured: IMAP logins will be refused");
     }
@@ -958,14 +968,11 @@ async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<
     if let Some(http) = &config.http {
         let mut web = rp_http::Config::new();
         // A separate acceptor, because only HTTP offers h2 through ALPN.
-        web.tls = config
-            .tls
+        web.tls = certificates
             .as_ref()
-            .map(|tls| {
-                let alpn = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-                rp_net::load_tls_alpn(&tls.cert, &tls.key, alpn)
-            })
+            .map(|store| store.acceptor_alpn(vec![b"h2".to_vec(), b"http/1.1".to_vec()]))
             .transpose()?;
+        web.acme = Some(challenges.clone());
         web.web_root = http.web_root.clone();
         web.admin_root = http.admin_root.clone();
         web.hostname = config.hostname.clone();
@@ -975,9 +982,8 @@ async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<
         web.antispam = filter.as_ref().map(|(filter, _)| filter.clone());
         web.calendars = calendars.clone();
         web.crypto = crypto.clone();
-        web.tls_names = tls_names(&config);
-        web.tls_chain = tls_chain(&config);
-        web.tls_cert_path = config.tls.as_ref().map(|tls| tls.cert.clone());
+        web.certificates = certificates.clone();
+        web.tls_cert_path = tls_cert_path(&config);
         web.contacts = contacts.clone();
         web.autoconfig = config.autoconfig();
         web.mcp = mcp;
@@ -1008,6 +1014,18 @@ async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<
             ));
         }
         tasks.spawn(rp_http::serve(listener, mail.clone(), web));
+        if let Some(addr) = &http.acme_listen {
+            let listener = TcpListener::bind(addr)
+                .await
+                .with_context(|| format!("binding the ACME HTTP-01 listener on {addr}"))?;
+            tracing::info!(%addr, "acme http-01 listening");
+            tasks.spawn(rp_http::serve_acme_http(
+                listener,
+                config.hostname.clone(),
+                challenges.clone(),
+                ACME_HTTP_CONNECTIONS,
+            ));
+        }
     }
 
     tokio::select! {

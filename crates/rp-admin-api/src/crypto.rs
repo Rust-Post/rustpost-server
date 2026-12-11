@@ -170,11 +170,6 @@ impl Admin {
     pub(crate) async fn with_keys_one(&self, user: User) -> Result<User> {
         Ok(self.with_keys(vec![user]).await?.remove(0))
     }
-
-    /// Whether the server's certificate names `name` (the DNS check).
-    pub(crate) fn tls_names(&self) -> &[String] {
-        &self.tls_names
-    }
 }
 
 async fn policy_of(crypto: &Crypto) -> Result<CryptoPolicy> {

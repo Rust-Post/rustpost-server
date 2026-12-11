@@ -56,11 +56,11 @@ pub struct Admin {
     logs: LogBuffer,
     /// OpenPGP and S/MIME. `None`: the crypto endpoints answer 404.
     crypto: Option<rp_crypto::Crypto>,
-    /// The names of the server's TLS certificate (the WKD DNS check).
-    tls_names: Vec<String>,
-    /// The chain the server serves, server certificate first, and the
-    /// file it came from, read again for each check (the DANE entries).
-    tls_chain: Arc<[Vec<u8>]>,
+    /// The certificate the server serves, read at each check: its names
+    /// (the WKD DNS check) and its chain (the DANE entries). `None`: no TLS.
+    certificates: Option<Arc<rp_net::CertStore>>,
+    /// The `[tls] cert` file, read again for each check: the next key's
+    /// TLSA entry (docs/dane.md 5). `None` unless `[tls]` names files.
     tls_cert_path: Option<PathBuf>,
     /// This node's `[managesieve] listen`, shown on the filter settings.
     sieve_listener: Option<String>,
@@ -77,8 +77,7 @@ impl Admin {
             antispam: None,
             logs: LogBuffer::new(hostname, DEFAULT_LOG_LINES),
             crypto: None,
-            tls_names: Vec::new(),
-            tls_chain: Arc::new([]),
+            certificates: None,
             tls_cert_path: None,
             sieve_listener: None,
         }
@@ -90,25 +89,34 @@ impl Admin {
         self
     }
 
-    /// The DNS names the server's TLS certificate covers, from
-    /// `rp_crypto::x509::dns_names`.
-    pub fn with_tls_names(mut self, names: Vec<String>) -> Self {
-        self.tls_names = names;
+    /// The certificate the server serves, and the `[tls] cert` file it was
+    /// read from, if any, for the DNS check (WKD names, TLSA entries).
+    pub fn with_certificates(
+        mut self,
+        certificates: Option<Arc<rp_net::CertStore>>,
+        path: Option<PathBuf>,
+    ) -> Self {
+        self.certificates = certificates;
+        self.tls_cert_path = path;
         self
     }
 
-    /// The certificate chain the server serves (DER, server certificate
-    /// first) and its PEM file, for the TLSA entries of the DNS check.
-    pub fn with_tls_certificate(mut self, chain: Vec<Vec<u8>>, path: Option<PathBuf>) -> Self {
-        self.tls_chain = chain.into();
-        self.tls_cert_path = path;
-        self
+    /// The DNS names of the served certificate, lowercase.
+    pub(crate) fn tls_names(&self) -> Vec<String> {
+        self.certificates
+            .as_ref()
+            .map(|certificates| certificates.names())
+            .unwrap_or_default()
     }
 
     /// The served chain, and what the certificate file holds now (the
     /// served chain again when it cannot be read).
     fn certificates(&self) -> Certificates {
-        let served = self.tls_chain.to_vec();
+        let served = self
+            .certificates
+            .as_ref()
+            .map(|certificates| certificates.chain())
+            .unwrap_or_default();
         let on_disk = self
             .tls_cert_path
             .as_ref()

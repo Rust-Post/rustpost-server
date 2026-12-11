@@ -3264,6 +3264,7 @@ dependencies = [
  "rp-dane",
  "rp-http",
  "rp-mail",
+ "rp-net",
  "rp-store-postgres",
  "serde",
  "serde_json",
@@ -3454,6 +3455,7 @@ dependencies = [
  "hyper-util",
  "percent-encoding",
  "rcgen",
+ "rp-acme",
  "rp-admin-api",
  "rp-blob",
  "rp-bus",
@@ -3665,10 +3667,19 @@ name = "rp-net"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
+ "rcgen",
+ "rp-acme",
+ "rp-store",
  "rustls",
  "rustls-pki-types",
+ "sha2 0.10.9",
+ "thiserror",
+ "time",
  "tokio",
  "tokio-rustls",
+ "tracing",
+ "x509-cert",
 ]
 
 [[package]]

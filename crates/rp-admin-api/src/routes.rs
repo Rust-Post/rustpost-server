@@ -253,7 +253,7 @@ pub(crate) async fn run_check(admin: &Admin, wanted: Vec<DnsRecord>) -> DnsCheck
         &admin.resolver,
         &admin.hostname,
         wanted,
-        admin.tls_names(),
+        &admin.tls_names(),
         &certificates,
     )
     .await;

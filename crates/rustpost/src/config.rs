@@ -531,6 +531,11 @@ pub struct HttpConfig {
     /// only: passwords and session cookies would cross the network in clear.
     #[serde(default)]
     pub allow_insecure_http: bool,
+    /// A plain HTTP listener for ACME HTTP-01 challenges (docs/acme.md
+    /// 3.2), usually what port 80 reaches. It serves only
+    /// `/.well-known/acme-challenge/` and redirects the rest to HTTPS. Off
+    /// when absent.
+    pub acme_listen: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]

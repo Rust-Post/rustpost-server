@@ -1,0 +1,264 @@
+//! HTTP-01 answers, and TLS-ALPN-01 on the real HTTPS listener.
+
+use super::*;
+use async_trait::async_trait;
+use axum::body::Body;
+use axum::http::{Request as HttpRequest, StatusCode};
+use http_body_util::BodyExt;
+use rp_acme::Responder;
+use rp_net::{ACME_TLS_ALPN, ChallengeLookup, Challenges};
+use rp_store::tls::ChallengeKind;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{DigitallySignedStruct, SignatureScheme};
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+const HOST: &str = "mail.example.org";
+const TOKEN: &str = "evaGxfADs6pSRb2LAv9IZf17Dt3juxGJ-PCt92wr-oA";
+
+/// The store's answers, and the tokens it was asked for.
+#[derive(Default)]
+struct Stored(std::sync::Mutex<Vec<String>>);
+
+#[async_trait]
+impl ChallengeLookup for Stored {
+    async fn tls_alpn(&self, _name: &str) -> Option<String> {
+        None
+    }
+
+    async fn http(&self, token: &str) -> Option<String> {
+        self.0.lock().unwrap().push(token.to_owned());
+        (token == "stored").then(|| "stored.thumbprint".to_owned())
+    }
+}
+
+async fn get(router: &Router, method: Method, path: &str) -> (StatusCode, HeaderMap, String) {
+    let mut request = HttpRequest::builder()
+        .method(method)
+        .uri(path)
+        .header("host", HOST)
+        .body(Body::empty())
+        .unwrap();
+    request
+        .extensions_mut()
+        .insert(Peer("192.0.2.1:50000".parse().unwrap()));
+    let response = router.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    (status, headers, String::from_utf8(body.to_vec()).unwrap())
+}
+
+#[tokio::test]
+async fn http_01_answers_pending_tokens_only() {
+    let stored = Arc::new(Stored::default());
+    let challenges = Challenges::with_lookup(stored.clone());
+    let key_authorization = format!("{TOKEN}.thumbprint");
+    challenges.publish(ChallengeKind::Http01, HOST, TOKEN, &key_authorization);
+    let router = acme_http_router("mail.example.org.", challenges.clone());
+
+    let path = format!("/.well-known/acme-challenge/{TOKEN}");
+    let (status, headers, body) = get(&router, Method::GET, &path).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CONTENT_TYPE], "text/plain");
+    assert_eq!(body, key_authorization);
+
+    // From the fallback lookup.
+    let (status, _, body) = get(&router, Method::GET, "/.well-known/acme-challenge/stored").await;
+    assert_eq!(
+        (status, body.as_str()),
+        (StatusCode::OK, "stored.thumbprint")
+    );
+
+    // Unknown, withdrawn, malformed, or a TLS-ALPN-01 token.
+    challenges.publish(ChallengeKind::TlsAlpn01, HOST, "alpn", "alpn.thumbprint");
+    for path in [
+        "/.well-known/acme-challenge/unknown",
+        "/.well-known/acme-challenge/alpn",
+        "/.well-known/acme-challenge/a.b",
+        "/.well-known/acme-challenge/",
+        "/.well-known/acme-challenge/a/b",
+    ] {
+        let (status, _, _) = get(&router, Method::GET, path).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+    }
+    // Malformed tokens never reach the store.
+    assert_eq!(*stored.0.lock().unwrap(), ["stored", "unknown", "alpn"]);
+    challenges.withdraw(ChallengeKind::Http01, HOST, TOKEN);
+    let (status, _, _) = get(&router, Method::GET, &path).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn http_01_sends_everything_else_to_https() {
+    let challenges = Challenges::new();
+    challenges.publish(ChallengeKind::Http01, HOST, TOKEN, "x");
+    let router = acme_http_router(HOST, challenges);
+    let challenge = format!("/.well-known/acme-challenge/{TOKEN}");
+    for (method, path) in [
+        (Method::GET, "/"),
+        (Method::GET, "/admin/"),
+        (Method::GET, "/.well-known/acme-challenge"),
+        (Method::POST, "/api/auth/login"),
+        (Method::POST, challenge.as_str()),
+    ] {
+        let (status, headers, _) = get(&router, method.clone(), path).await;
+        assert_eq!(status, StatusCode::MOVED_PERMANENTLY, "{method} {path}");
+        assert_eq!(headers[header::LOCATION], "https://mail.example.org/");
+    }
+}
+
+#[derive(Debug)]
+struct AnyCertificate;
+
+impl ServerCertVerifier for AnyCertificate {
+    fn verify_server_cert(
+        &self,
+        _: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _: &[u8],
+        _: &CertificateDer<'_>,
+        _: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _: &[u8],
+        _: &CertificateDer<'_>,
+        _: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        rustls::crypto::aws_lc_rs::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// A handshake offering `alpn`: the server's certificate and the
+/// negotiated protocol, and what an HTTP/1.1 request got, if one was sent.
+async fn connect(
+    port: u16,
+    alpn: &[&[u8]],
+    request: Option<&str>,
+) -> Result<(Vec<u8>, Option<Vec<u8>>, String), String> {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AnyCertificate))
+        .with_no_client_auth();
+    config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let mut tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(ServerName::try_from(HOST).unwrap(), tcp)
+        .await
+        .map_err(|error| error.to_string())?;
+    let (_, connection) = tls.get_ref();
+    let leaf = connection.peer_certificates().unwrap()[0].to_vec();
+    let negotiated = connection.alpn_protocol().map(<[u8]>::to_vec);
+    let mut response = Vec::new();
+    if let Some(request) = request {
+        tls.write_all(request.as_bytes()).await.unwrap();
+    }
+    let _ = tls.read_to_end(&mut response).await;
+    Ok((
+        leaf,
+        negotiated,
+        String::from_utf8_lossy(&response).into_owned(),
+    ))
+}
+
+/// The HTTPS listener answers TLS-ALPN-01 from the challenges in its
+/// configuration, and serves HTTP on every other handshake.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_https_listener_answers_tls_alpn_01() {
+    let store =
+        Arc::new(rp_net::CertStore::self_signed(&[HOST.to_owned()], 1_797_000_000, 30).unwrap());
+    let challenges = Challenges::new();
+    challenges.publish(ChallengeKind::TlsAlpn01, HOST, TOKEN, "key.authorization");
+    let router = Router::new().fallback(|| async { "hello" });
+    let tls = rp_net::HttpsAcceptor::with_challenges(
+        store
+            .acceptor_alpn(vec![b"h2".to_vec(), b"http/1.1".to_vec()])
+            .unwrap(),
+        challenges.clone(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(serve_router(listener, router, Some(tls), 16));
+
+    // The challenge: its certificate, and the connection closed at once.
+    let (leaf, negotiated, rest) = connect(port, &[ACME_TLS_ALPN], None).await.unwrap();
+    assert_eq!(negotiated.as_deref(), Some(ACME_TLS_ALPN));
+    assert_ne!(leaf, store.chain()[0]);
+    let digest = Sha256::digest(b"key.authorization");
+    assert!(leaf.windows(digest.len()).any(|w| w == &digest[..]));
+    assert_eq!(rest, "");
+
+    // Anything else is the web server.
+    let request = format!("GET / HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\n\r\n");
+    let (leaf, negotiated, response) = connect(port, &[ACME_TLS_ALPN, b"http/1.1"], Some(&request))
+        .await
+        .unwrap();
+    assert_eq!(leaf, store.chain()[0]);
+    assert_eq!(negotiated.as_deref(), Some(&b"http/1.1"[..]));
+    assert!(
+        response.starts_with("HTTP/1.1 200") && response.ends_with("hello"),
+        "{response}"
+    );
+
+    // No pending challenge: no certificate at all.
+    challenges.withdraw(ChallengeKind::TlsAlpn01, HOST, TOKEN);
+    assert!(connect(port, &[ACME_TLS_ALPN], None).await.is_err());
+    server.abort();
+}
+
+/// `serve` hands the configuration's challenges to its listener.
+#[tokio::test(flavor = "multi_thread")]
+async fn serve_answers_tls_alpn_01_from_the_configuration() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(rp_store_postgres::testing::store().await);
+    let mail = Mail::new(
+        store,
+        Arc::new(rp_blob::FsBlobStore::new(dir.path().join("blobs"))),
+    );
+    let certificates =
+        Arc::new(rp_net::CertStore::self_signed(&[HOST.to_owned()], 1_797_000_000, 30).unwrap());
+    let challenges = Challenges::new();
+    challenges.publish(ChallengeKind::TlsAlpn01, HOST, TOKEN, "key.authorization");
+    let mut config = Config::new();
+    config.tls = Some(
+        certificates
+            .acceptor_alpn(vec![b"h2".to_vec(), b"http/1.1".to_vec()])
+            .unwrap(),
+    );
+    config.certificates = Some(certificates.clone());
+    config.acme = Some(challenges);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(serve(listener, mail, config));
+
+    let (leaf, negotiated, _) = connect(port, &[ACME_TLS_ALPN], None).await.unwrap();
+    assert_eq!(negotiated.as_deref(), Some(ACME_TLS_ALPN));
+    let digest = Sha256::digest(b"key.authorization");
+    assert!(leaf.windows(digest.len()).any(|w| w == &digest[..]));
+    server.abort();
+}
