@@ -292,6 +292,12 @@ pub struct AcmeState {
     /// controller installed (a new directory makes a renewal due).
     pub cert_generation: Option<i64>,
     pub cert_directory: Option<String>,
+    /// The directory of the certificate about to be installed, written
+    /// before the install.
+    pub install_directory: Option<String>,
+    /// The "Renew now" press whose names failing validation were already
+    /// put back.
+    pub renew_request_seen: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -39,7 +39,7 @@ use rcgen::{
     CertificateParams, DnType, KeyPair, PKCS_ECDSA_P256_SHA256, PKCS_RSA_SHA256, PublicKeyData,
     SignatureAlgorithm,
 };
-use rp_acme::controller::{ORDER_DEADLINE, POLL_MIN, REQUEST_TIMEOUT};
+use rp_acme::controller::{ORDER_DEADLINE, POLL_MIN, REQUEST_TIMEOUT, WRITE_LIMIT};
 use rp_acme::limits::{self, CERTS_PER_NAMES_PER_WEEK, ORDERS_PER_DAY, ORDERS_PER_HOUR};
 use rp_acme::plan::VALIDATION_FAILED;
 use rp_acme::{
@@ -485,6 +485,9 @@ struct World {
     /// Fail the next write of the controller state: `true` after it
     /// committed, `false` before.
     fail_next_save: Option<bool>,
+    /// The answer of the next write of the controller state takes this
+    /// long (a lock wait, a stalled connection).
+    slow_save: Option<i64>,
     now: i64,
     trace: Vec<String>,
     violations: Vec<String>,
@@ -581,6 +584,7 @@ impl World {
             calm: false,
             outage_until: i64::MIN,
             fail_next_save: None,
+            slow_save: None,
             now: T0,
             trace: Vec::new(),
             violations: Vec::new(),
@@ -810,14 +814,14 @@ impl World {
             return;
         }
         self.check_withdrawn(node, inc, "request");
+        // Rule 3: every request to the authority under the lease.
+        if !self.lease_held_by(node, now) {
+            self.violate(
+                "3",
+                format!("node{node} sent {} without the lease", call.short()),
+            );
+        }
         if call.is_order_request() {
-            // Rule 3: under the lease.
-            if !self.lease_held_by(node, now) {
-                self.violate(
-                    "3",
-                    format!("node{node} sent {} without the lease", call.short()),
-                );
-            }
             // Rule 4: the order's epoch is the store's.
             if let Some(label) = label
                 && label != self.epoch()
@@ -1149,7 +1153,7 @@ impl World {
                     let a = self.next_id;
                     self.next_id += 1;
                     let authz_url = format!("{dir}/authz/{a}");
-                    let reused = self.rng.chance(0.15);
+                    let reused = self.rng.chance(0.15) && !self.fails_validation.contains(name);
                     let mut challenges = Vec::new();
                     for kind in [ChallengeKind::TlsAlpn01, ChallengeKind::Http01] {
                         let token = self.new_token();
@@ -2098,6 +2102,15 @@ impl TlsStore for Handle {
         }
         world.check_state_write(node, state);
         world.state_json = Some(state.to_string());
+        let slow = match world.slow_save.take() {
+            Some(d) => Some(d),
+            None if !world.calm && world.rng.chance(0.003) => Some(world.rng.range(100, 400)),
+            None => None,
+        };
+        if let Some(d) = slow {
+            world.now += d;
+            world.log(format!("node{node}: the state write's answer takes {d}s"));
+        }
         if world.fail_next_save == Some(true) {
             world.fail_next_save = None;
             world.log(format!(
@@ -3188,6 +3201,49 @@ fn lost_reply(call: &Call) -> Reply {
     }
 }
 
+/// A node's process restarts: its controller is dropped mid-await and its
+/// memory goes with it.
+fn restart_node(world: &W, nodes: &mut [Option<NodeFuture>], node: usize) {
+    nodes[node] = None;
+    {
+        let mut w = lock(world);
+        let view = &mut w.nodes[node];
+        view.memory.clear();
+        view.known_final.clear();
+        view.polls.clear();
+        view.notified.clear();
+        view.last_install = None;
+        view.unannounced = None;
+        view.wanted = None;
+        view.paused_until = i64::MIN;
+        view.observed_epoch = 0;
+        view.step_order_start = None;
+    }
+    nodes[node] = Some(spawn(world, node));
+}
+
+/// Polls every running node until each blocks. A node whose store call
+/// took time (a slow write) moved the clock: the others look again.
+fn poll_nodes(world: &W, nodes: &mut [Option<NodeFuture>]) {
+    for _ in 0..10 {
+        let before = lock(world).now;
+        for (node, future) in nodes.iter_mut().enumerate() {
+            let paused = {
+                let w = lock(world);
+                w.nodes[node].paused_until > w.now
+            };
+            if let Some(future) = future.as_mut()
+                && !paused
+            {
+                poll_once(future);
+            }
+        }
+        if lock(world).now == before {
+            return;
+        }
+    }
+}
+
 fn poll_once(future: &mut NodeFuture) {
     let mut cx = Context::from_waker(Waker::noop());
     let _ = future.as_mut().poll(&mut cx);
@@ -3257,6 +3313,138 @@ fn setup(world: &W) {
     w.log(line);
 }
 
+/// One step of a calm world: the oldest request is answered at once, else
+/// the authority works, else the clock moves to the next timer.
+fn calm_step(world: &W) {
+    let mut w = lock(world);
+    let sent = w.pending(|op| matches!(op.stage, Stage::Sent) && !op.dropped);
+    if let Some(id) = sent.first().copied() {
+        w.act(id);
+        let Stage::Acted(reply) = w.ops[&id].stage.clone() else {
+            unreachable!()
+        };
+        w.ops.get_mut(&id).expect("op").stage = Stage::Ready(reply);
+        return;
+    }
+    let work = w.background_work();
+    if let Some((dir, url, validate)) = work.first().cloned() {
+        if validate {
+            w.validate(&dir, &url);
+        } else {
+            w.issue(&dir, &url);
+        }
+    } else if let Some(at) = w.earliest_sleep() {
+        w.now = at;
+    } else {
+        w.now += 60;
+    }
+}
+
+/// Liveness: what the calm world must reach. An ACME certificate valid
+/// now, for the Current key and the names in the settings, that the
+/// controller's state knows (and has asked the ARI window of, where the
+/// directory has ARI).
+fn served(w: &World) -> Result<(), String> {
+    let settings = w.settings.as_ref().ok_or("no settings")?;
+    let cert = w.current_cert().ok_or("no certificate")?;
+    if cert.source != CertSource::Acme {
+        return Err(format!("a {:?} certificate", cert.source));
+    }
+    if !(cert.not_before <= w.now && w.now < cert.not_after) {
+        return Err("the certificate is not valid now".into());
+    }
+    if w.current_key().map(|k| k.id) != Some(cert.key_id) {
+        return Err("the certificate is not for the Current key".into());
+    }
+    let mut wanted = vec![HOST.to_string()];
+    wanted.extend(settings.names.iter().cloned());
+    if limits::name_set(&wanted) != limits::name_set(&cert.names) {
+        return Err(format!("the certificate names {:?}", cert.names));
+    }
+    let state: AcmeState = w
+        .state_json
+        .as_deref()
+        .and_then(|j| serde_json::from_str(j).ok())
+        .unwrap_or_default();
+    if state.cert_generation != Some(cert.generation)
+        || state.cert_directory != settings.directory_url
+    {
+        return Err(format!(
+            "the state does not know the certificate: {:?} {:?}",
+            state.cert_generation, state.cert_directory
+        ));
+    }
+    let directory = settings.directory_url.clone().unwrap_or_default();
+    if w.auth.get(&directory).is_some_and(|a| a.info.ari) {
+        let der = x509::parse_chain(&cert.chain_pem)
+            .ok()
+            .and_then(|i| i.chain.into_iter().next())
+            .unwrap_or_default();
+        if !w.ari_earliest.contains_key(&der) {
+            return Err("the ARI window of the certificate was never asked".into());
+        }
+    }
+    Ok(())
+}
+
+/// After the storm, calm: no problems, losses, outages or pauses, every
+/// name in the DNS, the source back to ACME. The nodes must then reach
+/// [`served`] within 40 days.
+fn calm_tail(world: &W, nodes: &mut [Option<NodeFuture>]) -> Result<(), String> {
+    {
+        let mut w = lock(world);
+        w.calm = true;
+        w.outage_until = i64::MIN;
+        for node in &mut w.nodes {
+            node.paused_until = i64::MIN;
+            node.wakes += 1;
+        }
+        for name in std::iter::once(HOST).chain(OPTIONAL) {
+            w.dns.insert(name.to_string(), Dns::Here);
+        }
+        w.fails_validation.clear();
+        if let Some(settings) = w.settings.as_mut()
+            && settings.source != CertSource::Acme
+        {
+            settings.source = CertSource::Acme;
+            settings.epoch += 1;
+            w.epoch_bumped();
+        }
+        w.log("calm from here on");
+    }
+    let start = lock(world).now;
+    loop {
+        {
+            let mut w = lock(world);
+            for n in &mut w.nodes {
+                n.steps_this_poll = 0;
+                n.store_calls_this_poll = 0;
+                n.clock_reads_this_poll = 0;
+            }
+        }
+        poll_nodes(world, nodes);
+        let mut w = lock(world);
+        w.check_time_limits();
+        if !w.violations.is_empty() {
+            return Err(report(&w));
+        }
+        let outcome = served(&w);
+        if outcome.is_ok() {
+            return Ok(());
+        }
+        if w.now > start + 40 * DAY {
+            let why = outcome.unwrap_err();
+            w.violate(
+                "liveness",
+                format!("40 calm days without a valid certificate: {why}"),
+            );
+            return Err(report(&w));
+        }
+        drop(w);
+        calm_step(world);
+    }
+}
+
 fn report(world: &World) -> String {
     let start = if std::env::var("ACME_MODEL_TRACE").is_ok() {
         0
@@ -3288,35 +3476,9 @@ fn run_seed(seed: u64, steps: usize) -> Result<Stats, String> {
             }
             let restart = lock(&world).act_randomly();
             if let Some(node) = restart {
-                // Dropped mid-await; the process's memory goes with it.
-                nodes[node] = None;
-                {
-                    let mut w = lock(&world);
-                    let view = &mut w.nodes[node];
-                    view.memory.clear();
-                    view.known_final.clear();
-                    view.polls.clear();
-                    view.notified.clear();
-                    view.last_install = None;
-                    view.unannounced = None;
-                    view.wanted = None;
-                    view.paused_until = i64::MIN;
-                    view.observed_epoch = 0;
-                    view.step_order_start = None;
-                }
-                nodes[node] = Some(spawn(&world, node));
+                restart_node(&world, &mut nodes, node);
             }
-            for (node, future) in nodes.iter_mut().enumerate() {
-                let paused = {
-                    let w = lock(&world);
-                    w.nodes[node].paused_until > w.now
-                };
-                if let Some(future) = future.as_mut()
-                    && !paused
-                {
-                    poll_once(future);
-                }
-            }
+            poll_nodes(&world, &mut nodes);
             let mut w = lock(&world);
             for n in 0..NODES {
                 let calls = w.nodes[n].store_calls_this_poll;
@@ -3332,7 +3494,7 @@ fn run_seed(seed: u64, steps: usize) -> Result<Stats, String> {
                 return Err(report(&w));
             }
         }
-        Ok(())
+        calm_tail(&world, &mut nodes)
     }));
     drop(nodes);
     let w = lock(&world);
@@ -3445,9 +3607,7 @@ impl Sim {
             node.store_calls_this_poll = 0;
             node.clock_reads_this_poll = 0;
         }
-        for future in self.nodes.iter_mut().flatten() {
-            poll_once(future);
-        }
+        poll_nodes(&self.world, &mut self.nodes);
         self.w().check_time_limits();
     }
 
@@ -3484,24 +3644,7 @@ impl Sim {
     /// One calm step: the oldest request is answered, else the authority
     /// works, else the clock moves to the next timer.
     fn tick(&mut self) {
-        if let Some(id) = self.sent(|_| true) {
-            return self.answer(id);
-        }
-        {
-            let mut w = self.w();
-            let work = w.background_work();
-            if let Some((dir, url, validate)) = work.first().cloned() {
-                if validate {
-                    w.validate(&dir, &url);
-                } else {
-                    w.issue(&dir, &url);
-                }
-            } else if let Some(at) = w.earliest_sleep() {
-                w.now = at;
-            } else {
-                w.now += 60;
-            }
-        }
+        calm_step(&self.world);
         self.poll();
     }
 
@@ -3698,10 +3841,163 @@ fn issuance_is_counted_at_the_finalize_sent() {
     let w = sim.w();
     let sent = w.finalized.values().map(|(t, _)| *t).max().unwrap();
     let state: AcmeState = serde_json::from_str(w.state_json.as_deref().unwrap()).unwrap();
+    // Stamped at the latest moment the send could go out.
     assert_eq!(
         state.issued.last().map(|(t, _)| *t),
-        Some(sent),
+        Some(sent + WRITE_LIMIT),
         "{}",
         report(&w)
+    );
+}
+
+fn state_of(w: &World) -> AcmeState {
+    w.state_json
+        .as_deref()
+        .and_then(|j| serde_json::from_str(j).ok())
+        .unwrap_or_default()
+}
+
+/// Review D1: with "Renew now" pending, an optional name that keeps failing
+/// validation is put back once per press, not at every attempt, so the
+/// certificate is still renewed (rule 11, docs/acme.md 4).
+#[test]
+fn renew_now_puts_failed_names_back_once() {
+    let name = OPTIONAL[0];
+    let mut sim = Sim::new(&[0], &[name]);
+    sim.w().fails_validation.insert(name.to_string());
+    sim.run_until("the first certificate", |w| w.stats.installs == 1);
+    {
+        let mut w = sim.w();
+        w.now += 600;
+        let now = w.now;
+        w.settings.as_mut().unwrap().renew_requested_at = Some(now);
+        w.nodes[0].wakes += 1;
+    }
+    sim.poll();
+    let start = sim.w().now;
+    while sim.w().now < start + 5 * DAY && sim.w().stats.installs < 2 {
+        sim.tick();
+    }
+    sim.assert_clean();
+    let w = sim.w();
+    assert_eq!(w.stats.installs, 2, "{}", report(&w));
+}
+
+/// Review D2: a guarded write whose answer takes long proves nothing for
+/// the request after it: neither the lease (rule 3) nor the time the
+/// counters were stamped with (rule 7).
+#[test]
+fn a_slow_write_sends_nothing() {
+    let mut sim = Sim::new(&[0], &[]);
+    let id = sim.sent(|c| matches!(c, Call::Resolve { .. })).unwrap();
+    sim.answer(id);
+    let id = sim.sent(|c| matches!(c, Call::Open { .. })).unwrap();
+    sim.w().slow_save = Some(310);
+    sim.answer(id);
+    sim.assert_clean();
+    sim.run_until("the certificate", |w| w.stats.installs == 1);
+    sim.assert_clean();
+}
+
+/// Review D3: when the write after an install is lost, the next step takes
+/// the certificate in, so a later change of directory still renews it.
+#[test]
+fn an_install_whose_write_is_lost_is_taken_in() {
+    let mut sim = Sim::new(&[0], &[]);
+    sim.run_until("the download", |w| {
+        w.ops.values().any(|op| {
+            matches!(op.call, Call::Certificate { .. }) && matches!(op.stage, Stage::Sent)
+        })
+    });
+    let id = sim.sent(|c| matches!(c, Call::Certificate { .. })).unwrap();
+    sim.w().fail_next_save = Some(false);
+    sim.answer(id);
+    assert_eq!(sim.w().stats.installs, 1);
+    for _ in 0..20 {
+        sim.tick();
+    }
+    {
+        let mut w = sim.w();
+        let settings = w.settings.as_mut().unwrap();
+        settings.directory_url = Some(DIRS[1].into());
+        settings.epoch += 1;
+        w.epoch_bumped();
+        w.nodes[0].wakes += 1;
+    }
+    sim.poll();
+    let start = sim.w().now;
+    while sim.w().now < start + 2 * DAY && sim.w().auth[DIRS[1]].orders.is_empty() {
+        sim.tick();
+    }
+    sim.assert_clean();
+    let w = sim.w();
+    assert!(!w.auth[DIRS[1]].orders.is_empty(), "{}", report(&w));
+}
+
+/// Review D4: an account the authority refuses backs off like a failed
+/// order (rule 7), and the authority's problem is kept for the console.
+#[test]
+fn a_refused_account_backs_off() {
+    let mut sim = Sim::new(&[0], &[]);
+    let start = sim.w().now;
+    let mut opens = 0;
+    while sim.w().now < start + 6 * 3_600 {
+        if let Some(id) = sim.sent(|c| matches!(c, Call::Open { .. })) {
+            opens += 1;
+            sim.reply(
+                id,
+                Reply::Acme(AcmeError::Problem {
+                    problem: problem("invalidContact", "bad contact"),
+                    retry_after: None,
+                }),
+            );
+        } else {
+            sim.tick();
+        }
+    }
+    sim.assert_clean();
+    let state = state_of(&sim.w());
+    assert!(opens <= 5, "{opens} account requests in 6 hours");
+    let error = state.last_error.expect("an error");
+    assert_eq!(
+        error.problem.map(|p| p.kind),
+        Some(acme_error("invalidContact"))
+    );
+    assert!(state.next_attempt.is_some());
+}
+
+/// Review D5: a wait held only in memory (its write failed) is written by
+/// the next write, so a restart keeps it (rule 7).
+#[test]
+fn a_wait_held_in_memory_is_written() {
+    let mut sim = Sim::new(&[0], &[]);
+    sim.run_until("the first order", |w| {
+        w.ops
+            .values()
+            .any(|op| is_new_order(&op.call) && matches!(op.stage, Stage::Sent))
+    });
+    let id = sim.sent(is_new_order).unwrap();
+    let failed_at = sim.w().now;
+    sim.w().fail_next_save = Some(false);
+    sim.reply(
+        id,
+        Reply::Acme(AcmeError::Problem {
+            problem: problem("rejectedIdentifier", "no"),
+            retry_after: None,
+        }),
+    );
+    sim.w().now += 61;
+    sim.poll();
+    while let Some(id) = sim.sent(|c| matches!(c, Call::Resolve { .. })) {
+        sim.answer(id);
+    }
+    restart_node(&sim.world, &mut sim.nodes, 0);
+    sim.poll();
+    sim.run_until("the second order", |w| w.order_sends.len() >= 2);
+    let second = sim.w().order_sends[1];
+    assert!(
+        second >= failed_at + 300,
+        "second order {}s after the failure",
+        second - failed_at
     );
 }

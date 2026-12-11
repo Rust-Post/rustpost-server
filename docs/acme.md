@@ -191,7 +191,13 @@ Idle ──due──▶ Leasing ──lease──▶ Ordering ──▶ Authoriz
 - **"Renew now"** stays pending until an ACME certificate installed after
   the press answers it, also one an attempt already under way installs;
   the controller then clears it. A failed attempt does not drop it: the
-  next attempt comes after the backoff.
+  next attempt comes after the backoff. It puts back the names that failed
+  validation once per press, so a name that keeps failing is left out
+  again and does not block the renewal.
+- **A lost write after an install** (the install committed, the write of
+  the state did not) is repaired by the next step: the controller takes
+  in an ACME certificate newer than the one its state knows, with the
+  directory it wrote before the install.
 - **Ordering** creates the order, or resumes the stored order URL when
   its epoch is current and the authority still has it (`pending` or
   `ready`).
@@ -207,7 +213,9 @@ Idle ──due──▶ Leasing ──lease──▶ Ordering ──▶ Authoriz
 Every request to the authority comes right after a guarded write of the
 controller state (`save_acme_state`), which checks the epoch and the
 lease in one transaction and persists the counters first; nothing is
-awaited between the two. The lease lasts 5 minutes and is renewed when
+awaited between the two. A write that took more than 5 seconds proves
+nothing (the request is not sent, the step ends), and the counters are
+stamped 5 seconds ahead, so they are never earlier than the send. The lease lasts 5 minutes and is renewed when
 less than half of it is left; a lease found expired counts as lost even
 if a renewal would succeed, since another node may have held it in
 between. Each request has 30 seconds and an attempt 30 minutes; polls of
@@ -305,12 +313,17 @@ well inside them:
 - A `rateLimited` problem from the authority sets the next attempt to its
   `Retry-After` (or 1 hour without one), and does not count as a failure
   of the names.
-- A failed order is one the authority answered as invalid (an
-  authorization or the order), a `finalize` it refused, a chain that fails
-  the checks of rule 1, a hostname that does not resolve, or an attempt
-  that ran out of time (rule 9; its order URL is kept). A transport error
-  or timeout on `newOrder` is not a failure: the next attempt comes 5
-  minutes later, and counts as an order.
+- Every attempt that ends without a certificate backs off this way: an
+  order the authority answered as invalid (an authorization or the
+  order), a `finalize` it refused, a chain that fails the checks of rule
+  1, an attempt that ran out of time (rule 9; its order URL is kept), but
+  also an authority, an account or a DNS that could not be reached or
+  refused. Backing off is not a verdict on the order (rule 8): the order
+  URL is dropped only for the authority's answer. The authority's problem
+  is kept in `lastError`.
+- While the controller waits, `nextAttempt` holds the time it waits for
+  (backoff, `rateLimited`, the counters), so the console shows it and a
+  restart keeps it.
 - A new epoch (the administrator changed the settings) starts the failure
   backoff over and puts back the names that were left out; the counters
   and a `rateLimited` wait stay. The controller also keeps the latest wait
@@ -438,9 +451,13 @@ the system before the checks. A request carries the epoch of when it was
 sent; a side effect (a certificate issued, a challenge accepted) happens
 when the fake authority acts, not when the answer arrives.
 
-Store calls complete at once in the model (a transaction each), so the
-moment between a store answer and the next request is not modelled; the
-guarded write before every request is what closes it in production.
+Store calls are transactions in the model; most complete at once, and
+some writes answer late (the clock moves on while they wait). Nodes are
+also paused (a stopped process), the authority has outages, and orders
+expire early. Each seed ends with a calm tail: no more problems, every
+name in the DNS, and within 40 days the nodes must serve a valid ACME
+certificate for the current key and the configured names, which the
+controller's state knows (liveness).
 `ACME_MODEL_SEEDS` (300 by default), `ACME_MODEL_SEED` (one seed) and
 `ACME_MODEL_STEPS` (1500 by default) set the run. Next to the model, one
 direct test per case the model found drives a calm world through it.

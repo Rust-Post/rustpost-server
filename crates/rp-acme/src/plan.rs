@@ -102,6 +102,26 @@ pub fn normalize(state: &mut AcmeState, epoch: i64, now: i64) {
     }
 }
 
+/// Takes in an ACME certificate the state does not know: one this
+/// controller installed whose following write was lost (the install
+/// committed, the write failed). The install ended the order; the
+/// certificate's directory is the one written before the install.
+pub fn adopt(state: &mut AcmeState, cert: &StoredCertificate, seed: &str, now: i64) {
+    if cert.source != CertSource::Acme || state.cert_generation >= Some(cert.generation) {
+        return;
+    }
+    state.cert_generation = Some(cert.generation);
+    state.cert_directory = state.install_directory.take();
+    state.renew_for_generation = Some(cert.generation);
+    state.renew_at = Some(renewal_floor(cert.not_before, cert.not_after, seed));
+    state.ari_check_at = Some(now);
+    state.failures = 0;
+    state.next_attempt = None;
+    state.last_error = None;
+    state.phase = Phase::Idle;
+    clear_order(state);
+}
+
 pub fn clear_order(state: &mut AcmeState) {
     state.order_url = None;
     state.order_epoch = None;

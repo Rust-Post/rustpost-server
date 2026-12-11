@@ -10,7 +10,7 @@
 //! 1. It installs only a chain that parses, that names the hostname, that
 //!    is valid at that moment and whose key is the stored key the CSR was
 //!    made with. A failed order changes nothing that is served.
-//! 2. It tells [`Installed`] exactly the generation the store gave the
+//! 2. It tells [`Installed`](crate::Installed) exactly the generation the store gave the
 //!    install, and only after the install.
 //! 3. Every request to the authority is sent while this node holds the
 //!    `acme` lease with at least a request's time limit left. The lease is
@@ -19,18 +19,21 @@
 //!    it in between.
 //! 4. Every request is sent right after a guarded write of the order's
 //!    epoch committed (epoch and lease checked in one transaction), so a
-//!    stale order sends nothing more. The install's guard carries the
-//!    order's epoch, never a newer one.
+//!    stale order sends nothing more; a write that took longer than
+//!    [`WRITE_LIMIT`] proves nothing and nothing is sent. The install's
+//!    guard carries the order's epoch, never a newer one.
 //! 5. It publishes an answer only for a pending challenge of the kind the
 //!    settings name, with the authority's key authorization.
-//! 6. It publishes to the store first, then to the [`Responder`], and only
+//! 6. It publishes to the store first, then to the [`Responder`](crate::Responder), and only
 //!    then tells the authority the challenge is ready. It withdraws (the
 //!    responder first, then the store) as soon as it sees the
 //!    authorization final, and every answer when the attempt ends, in any
 //!    way, stale epoch included.
 //! 7. It writes an order attempt before sending `newOrder` and an issuance
-//!    before sending `finalize`, and starts no order before the failure
-//!    backoff, the `rateLimited` wait and the counters allow.
+//!    before sending `finalize`, stamped no earlier than the send, and
+//!    starts no order before the failure backoff, the `rateLimited` wait
+//!    and the counters allow. Every attempt that ends without a
+//!    certificate backs off, and the wait is written.
 //! 8. Only the authority's answers about this order change the order's
 //!    state. Transport errors, timeouts, `badNonce`, `serverInternal` and
 //!    every ARI failure are retried. The order URL is dropped only when
@@ -89,10 +92,12 @@ pub const POLL_MAX: i64 = 60;
 /// The first wait after a transient error inside an attempt; it doubles.
 pub const RETRY_MIN: i64 = 5;
 pub const RETRY_MAX: i64 = 60;
+/// The longest the lease renewal and the guarded write before a request may
+/// take; the counters are stamped this far ahead, so they are never
+/// earlier than the send.
+pub const WRITE_LIMIT: i64 = 5;
 /// After a store error.
 pub const ERROR_RETRY: i64 = 60;
-/// After the authority or the DNS could not be reached at all.
-pub const UNREACHABLE_RETRY: i64 = 300;
 /// After a failed lookup, a name not on the certificate stays out this
 /// long.
 pub const DNS_FAILED_FOR: i64 = 3_600;
@@ -226,13 +231,26 @@ enum End {
     },
     /// Out of time (rule 9); the URL is kept.
     Deadline,
-    /// Nothing usable came back (no order exists): try again later.
+    /// Nothing usable came back and no order exists (the authority or the
+    /// DNS unreachable, the account refused): backs off like a failure,
+    /// keeping the authority's problem if there is one.
     Retry {
         code: &'static str,
-        detail: Option<String>,
+        problem: Option<Problem>,
     },
     /// The weekly count for these names is used up.
     Blocked { until: i64 },
+}
+
+fn retry(code: &'static str, detail: Option<String>) -> End {
+    End::Retry {
+        code,
+        problem: detail.map(|detail| Problem {
+            kind: code.into(),
+            detail: Some(detail),
+            subproblems: Vec::new(),
+        }),
+    }
 }
 
 fn failed(code: &'static str, problem: Option<Problem>, final_order: bool) -> End {
@@ -456,6 +474,14 @@ impl Controller {
             .unwrap_or_default();
         plan::normalize(&mut state, settings.epoch, self.p.clock.now());
         let cert = store.current_certificate().await?;
+        if let Some(cert) = &cert {
+            plan::adopt(
+                &mut state,
+                cert,
+                &self.p.hostname.to_ascii_lowercase(),
+                self.p.clock.now(),
+            );
+        }
         let key = store
             .tls_keys()
             .await?
@@ -548,11 +574,22 @@ impl Controller {
     /// Before every request: the lease renewed if needed, then a guarded
     /// write of the state, which proves the epoch and the lease in one
     /// transaction and persists the counters first (rule 7). Nothing is
-    /// awaited between this and the request, and the lease has more than
-    /// [`LEASE_RENEW`] left, so it outlives the request.
+    /// awaited between this and the request.
     async fn before_request(&mut self, run: &Run) -> Result<(), Abort> {
+        let started = self.now();
         self.keep_lease().await?;
-        self.save(run).await
+        self.save(run).await?;
+        // A write that took long proves nothing for the request: the
+        // counters were stamped for a send within WRITE_LIMIT, and the
+        // lease must still outlive the request.
+        let now = self.now();
+        if now - started > WRITE_LIMIT {
+            return Err(Abort::Store);
+        }
+        if now + REQUEST_TIMEOUT >= self.lease_until {
+            return Err(Abort::LostLease);
+        }
+        Ok(())
     }
 
     /// One timed request (rule 9), sent under [`Self::before_request`].
@@ -603,10 +640,7 @@ impl Controller {
                     return Ok(Asked::Problem(problem));
                 }
                 Err(AcmeError::Unsupported(detail)) => {
-                    return Ok(Asked::End(End::Retry {
-                        code: "acme.unsupported",
-                        detail: Some(detail),
-                    }));
+                    return Ok(Asked::End(retry("acme.unsupported", Some(detail))));
                 }
                 Err(_) => {
                     retries += 1;
@@ -721,9 +755,12 @@ impl Controller {
             self.save(run).await?;
             return Ok(Step::at(plan.wake, Why::NotDue));
         }
-        if plan.reasons.requested {
+        if plan.reasons.requested && run.state.renew_request_seen != run.settings.renew_requested_at
+        {
             // "Renew now" is the administrator asking for the names that
-            // failed validation again (docs/acme.md 4).
+            // failed validation again (docs/acme.md 4): once per press, or
+            // a name that keeps failing would block every renewal.
+            run.state.renew_request_seen = run.settings.renew_requested_at;
             run.state
                 .left_out
                 .retain(|_, left| left.reason != plan::VALIDATION_FAILED);
@@ -751,6 +788,9 @@ impl Controller {
         let now = self.now();
         let allowed = self.allowed_at(run, &names, now);
         if allowed > now {
+            // Written, so a wait held only in memory (a write that failed)
+            // survives a restart, and the console sees it.
+            run.state.next_attempt = Some(allowed);
             run.state.phase = Phase::Backoff;
             self.save(run).await?;
             return Ok(Step::at(allowed, Why::Backoff));
@@ -856,14 +896,11 @@ impl Controller {
                 Some(Err(AcmeError::Problem { problem, .. })) if !transient(&problem) => {
                     return Ok(Err(End::Retry {
                         code: "acme.account",
-                        detail: problem.detail.clone(),
+                        problem: Some(problem),
                     }));
                 }
                 _ => {
-                    return Ok(Err(End::Retry {
-                        code: "acme.unreachable",
-                        detail: None,
-                    }));
+                    return Ok(Err(retry("acme.unreachable", None)));
                 }
             };
             let credentials = match (opened.new_credentials, stored.clone()) {
@@ -890,10 +927,7 @@ impl Controller {
             });
             return Ok(Ok(opened.authority));
         }
-        Ok(Err(End::Retry {
-            code: "acme.account",
-            detail: None,
-        }))
+        Ok(Err(retry("acme.account", None)))
     }
 
     /// The names to order: the hostname, and the optional names whose DNS
@@ -917,16 +951,10 @@ impl Controller {
                 });
             }
             Some(Err(ResolveError::Failed(detail))) => {
-                return Err(End::Retry {
-                    code: "dns.hostname",
-                    detail: Some(detail),
-                });
+                return Err(retry("dns.hostname", Some(detail)));
             }
             None => {
-                return Err(End::Retry {
-                    code: "dns.hostname",
-                    detail: Some("timed out".into()),
-                });
+                return Err(retry("dns.hostname", Some("timed out".into())));
             }
         };
         let mut lookups = Vec::new();
@@ -1061,7 +1089,7 @@ impl Controller {
             .and_then(|info| info.chain.into_iter().next());
         // Counted before it is sent (rule 7): the write in before_request
         // persists it.
-        run.state.attempts.push(self.now());
+        run.state.attempts.push(self.now() + WRITE_LIMIT);
         run.state.phase = Phase::Ordering;
         match self
             .call(run, Req::NewOrder(names, replaces.as_deref()))
@@ -1087,10 +1115,7 @@ impl Controller {
             Err(AcmeError::Problem { problem, .. }) if !transient(&problem) => {
                 Ok(Err(failed("acme.order", Some(problem), false)))
             }
-            Err(error) => Ok(Err(End::Retry {
-                code: "acme.unreachable",
-                detail: Some(error.to_string()),
-            })),
+            Err(error) => Ok(Err(retry("acme.unreachable", Some(error.to_string())))),
         }
     }
 
@@ -1258,6 +1283,7 @@ impl Controller {
         // earlier send of this order (which may not have gone out: the
         // write commits, its answer fails) moves to this send, so the week
         // never ends early.
+        let now = now + WRITE_LIMIT;
         let set = limits::name_set(&snap.names);
         let earlier = run
             .state
@@ -1288,6 +1314,10 @@ impl Controller {
     /// Downloads the chain, checks it (rule 1) and installs it.
     async fn download(&mut self, run: &mut Run, snap: &OrderSnapshot) -> Result<End, Abort> {
         run.state.phase = Phase::Downloading;
+        // Written before the install (with the request below), so a later
+        // step knows where a certificate came from even if the write after
+        // the install is lost.
+        run.state.install_directory = run.settings.directory_url.clone();
         let pem = match self.ask(run, Req::Certificate(&snap.url)).await? {
             Asked::Answer(Ans::Pem(pem)) => pem,
             Asked::Answer(_) => return Ok(failed("acme.answer", None, false)),
@@ -1381,6 +1411,7 @@ impl Controller {
                     let ari = run.authority.as_ref().is_some_and(|a| a.directory().ari);
                     state.cert_generation = Some(generation);
                     state.cert_directory = run.settings.directory_url.clone();
+                    state.install_directory = None;
                     state.renew_for_generation = Some(generation);
                     state.renew_at = Some(plan::renewal_floor(
                         info.not_before,
@@ -1413,6 +1444,7 @@ impl Controller {
                     .filter(|t| *t > now)
                     .unwrap_or(now + limits::RATE_LIMITED_DEFAULT);
                 state.rate_limited_until = Some(until);
+                state.next_attempt = Some(state.next_attempt.map_or(until, |t| t.max(until)));
                 state.last_error = Some(LastError {
                     at: now,
                     code: "acme.rate_limited".into(),
@@ -1423,22 +1455,13 @@ impl Controller {
                 self.hold_until(run.epoch, until);
                 Step::at(until, Why::Backoff)
             }
-            End::Retry { code, detail } => {
-                state.last_error = Some(LastError {
-                    at: now,
-                    code: code.into(),
-                    problem: detail.map(|detail| Problem {
-                        kind: code.into(),
-                        detail: Some(detail),
-                        subproblems: Vec::new(),
-                    }),
-                    names: Vec::new(),
-                });
-                state.phase = Phase::Backoff;
-                Step::at(now + UNREACHABLE_RETRY, Why::Retry)
+            End::Retry { code, problem } => {
+                self.failure(run, now, code, problem, Vec::new(), false);
+                Step::at(run.state.next_attempt.unwrap_or(now), Why::Retry)
             }
             End::Blocked { until } => {
                 state.phase = Phase::Backoff;
+                state.next_attempt = Some(state.next_attempt.map_or(until, |t| t.max(until)));
                 Step::at(until, Why::Backoff)
             }
         };
