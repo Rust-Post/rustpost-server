@@ -1,0 +1,458 @@
+# Built-in certificates (ACME)
+
+The server gets and renews its own TLS certificate from an ACME
+certificate authority (RFC 8555), Let's Encrypt by default, and the
+administrator manages it from the admin console or the setup wizard. No
+certbot, no cron job, no restart after a renewal. Plan milestone M5.
+
+The code will be in `crates/rp-acme` (the controller and its model test,
+no real I/O), `crates/rp-net` (the certificate store every listener reads,
+and the TLS-ALPN-01 answer), `crates/rp-store-postgres` (migration 0023)
+and `crates/rp-admin-api` (the console's routes).
+
+Sources (no other mail server's source code was read): RFC 8555 (ACME),
+RFC 8737 (TLS-ALPN-01), RFC 9773 (ACME Renewal Information, ARI),
+RFC 7672 and RFC 7671 (DANE), Let's Encrypt's published rate limits and
+the documentation of the `instant-acme` crate.
+
+---
+
+## 1. What changes for the administrator
+
+Today the `[tls]` section names a certificate file and a key file, read
+once at startup. With this design the server's certificate has one of
+four sources:
+
+| Source | Where it lives | Renewal | Managed from |
+|---|---|---|---|
+| `acme` | the database | automatic | console, wizard |
+| `uploaded` | the database | by hand (upload again) | console |
+| `files` | `[tls] cert` and `key` in the file, as today | outside RustPost (certbot) | the file |
+| `selfSigned` | the database | a new one a year | console, wizard |
+
+`files` keeps working exactly as today, so existing installs (the EC2
+test server among them) change nothing until the administrator moves to
+`acme`. When `[tls]` names files, the console shows the certificate but
+does not let anyone change it, and says that the configuration file
+manages it.
+
+When `[tls]` does not name files, the database holds the choice. A new
+install that picks ACME in the wizard writes `[tls] managed = true` (and
+no paths) to the file: that is the bootstrap value that tells the server
+to serve TLS at all, and everything else is in the database (plan,
+scaling contract 4).
+
+---
+
+## 2. Rules
+
+These are the rules the component keeps. The model test (section 10)
+checks every one after every step.
+
+1. **Something valid is always served.** Once the server serves a
+   certificate, it replaces it only with one whose chain parses, whose
+   key matches, that names the hostname, and that is valid at that
+   moment. A failed order never removes or damages what is served.
+2. **Older is never newer.** A node never replaces the certificate it
+   serves with one whose generation number is lower. Two nodes that
+   read the store at different times converge on the highest generation.
+3. **One issuer.** At most one node runs an order at a time, holding the
+   `acme` job lease. A node that lost the lease, or whose lease it cannot
+   confirm, sends no further request for that order and installs nothing.
+4. **Stale work is dropped.** Every change to the ACME settings (names,
+   authority, key type, account) starts a new epoch. An order started
+   in an older epoch is not finalized and its certificate is not
+   installed. The epoch is checked after every `await`.
+5. **The challenge certificate only answers the challenge.** It is
+   served only on a handshake whose ALPN list is exactly `acme-tls/1`
+   (RFC 8737, section 3), for a name that has a pending challenge right
+   now. Nothing else is ever done on such a connection.
+6. **Challenges do not outlive their order.** A challenge answer is
+   withdrawn once its authorization is final (valid or invalid), once its
+   order ends, or once its epoch is stale, whichever comes first.
+7. **The authority is not hammered.** Failures back off, and the backoff
+   is in the database, so a crash loop or a restart does not reset it.
+   The limits in section 7 hold across restarts.
+8. **An answer is not a hint.** Only the authority's answer about this
+   order changes the order's state. A timeout, a dropped connection, or an
+   error about something else (the ARI lookup, the directory) is a reason
+   to ask again later, never a verdict on the order or the certificate.
+9. **Every request ends.** Each request to the authority has a time
+   limit, and a whole order has a deadline; an order past its deadline is
+   abandoned, and its URL is kept so a later attempt can resume it while
+   the authority still has it.
+10. **The key changes only when asked.** Renewals keep the certificate's
+    key (so a `3 1 1` TLSA record keeps matching, docs/dane.md 5). A new
+    key is served only after the administrator staged it, saw its TLSA
+    record, and confirmed the switch (section 6).
+11. **Renewal starts in time.** A certificate gets its first renewal
+    attempt no later than when a third of its lifetime is left, or
+    earlier when the authority's renewal window (ARI) says so.
+
+---
+
+## 3. Challenges
+
+### 3.1 TLS-ALPN-01, the default
+
+The authority opens a TLS connection to port 443 of the name, offering
+only the ALPN protocol `acme-tls/1`, and expects a self-signed
+certificate for that name carrying the `acmeIdentifier` extension with
+the SHA-256 of the key authorization (RFC 8737).
+
+It needs nothing beyond what RustPost already listens on: the HTTP
+listener is the one published on 443 (Docker maps `443:1443`). It does
+not need port 80, and it does not work behind a proxy that terminates
+TLS in front of RustPost; section 9 says what to do then.
+
+The HTTP listener reads the ClientHello before it picks a configuration
+(`tokio_rustls::LazyConfigAcceptor`). When the ALPN list is exactly
+`acme-tls/1`, it looks the SNI name up in the pending challenges (memory
+first, then the database, so any node can answer once clusters exist),
+completes the handshake with the challenge certificate, and closes. Any
+other handshake gets the normal configuration. The mail listeners never
+answer challenges.
+
+### 3.2 HTTP-01, when port 80 is published
+
+`[http] acme_listen = "[::]:1080"` adds a plain HTTP listener that only
+serves `/.well-known/acme-challenge/<token>` and redirects every other
+path to `https://<hostname>/`. With it, the administrator may choose
+HTTP-01 in the console, which also works behind a proxy that passes
+port 80 through. Off by default: no new port is opened by an upgrade.
+
+### 3.3 DNS-01, later
+
+DNS-01 needs a DNS provider's API (Route 53, Cloudflare, RFC 2136). It is
+the only way to get a wildcard certificate and to issue before the DNS
+points at the server. Not in this milestone; the controller takes the
+challenge kind as data, so adding it is a new `Responder`, not a new
+flow.
+
+---
+
+## 4. Names
+
+The certificate always names `hostname`. For each hosted domain the
+console offers, ticked when the DNS already points at this server:
+
+- `autoconfig.<domain>` and `autodiscover.<domain>` (docs/autoconfig.md:
+  clients that follow these names need them on the certificate),
+- `mta-sts.<domain>` (for when the domain publishes an MTA-STS policy),
+- `openpgpkey.<domain>` (WKD, docs/crypto.md 4.2).
+
+One certificate holds every name (Let's Encrypt allows 100). The
+listeners serve it whatever the SNI says, as today.
+
+**Preflight.** Before an order, each optional name is resolved. A name
+whose addresses (after CNAMEs) are not the addresses of `hostname` is
+left out of the order and reported as `dns.elsewhere`; a name that does
+not resolve is reported as `dns.missing`. The hostname is never left out:
+if it does not resolve, nothing is ordered (`dns.hostname`). This keeps
+one forgotten CNAME from failing the whole certificate.
+
+**A name that fails validation.** The order fails as a whole. The next
+attempt leaves out every optional name whose authorization was
+`invalid`, marks it `validation.failed` with the authority's detail, and
+puts it back only when the administrator asks or a day later. A failing
+hostname fails the order, and the backoff of section 7 applies.
+
+---
+
+## 5. Lifecycle
+
+### 5.1 The controller
+
+`rp_acme::Controller` holds the state and makes every decision. It has no
+UI and no real I/O: it gets the authority, the store, the clock, the
+resolver and the challenge responder as traits. The node runs it in one
+task; the console only writes settings and reads status.
+
+```
+Idle ──due──▶ Leasing ──lease──▶ Ordering ──▶ Authorizing ──▶ Finalizing ──▶ Downloading ──▶ Installing ──▶ Idle
+  ▲             │ no lease          │ any failure, stale epoch or lost lease
+  └─────────────┴───────────────────┴──────────────▶ Backoff ──due──▶ Idle
+```
+
+- **Due** means: no certificate yet; or the renewal time of section 5.2
+  has come; or the names, the authority or the key type changed; or the
+  administrator pressed "Renew now" (still subject to section 7).
+- **Ordering** creates the order, or resumes the stored order URL when
+  its epoch is current and the authority still has it (`pending` or
+  `ready`).
+- **Authorizing** publishes the answer for each pending authorization
+  (store first, then memory), tells the authority it is ready, and polls
+  with the authority's `Retry-After`, bounded.
+- **Finalizing** sends a CSR made with the stored certificate key
+  (`Order::finalize_csr`), never a fresh key (rule 10).
+- **Installing** writes the certificate, its chain and a new generation
+  number in one transaction, only if the epoch and the lease still hold
+  inside that transaction.
+
+### 5.2 When to renew
+
+When the directory offers `renewalInfo` (RFC 9773), the controller asks
+for the window of the served certificate, picks a random time inside it,
+and asks again when the authority's `Retry-After` says. A failed ARI
+lookup changes nothing (rule 8); the fallback below still applies.
+
+Without ARI, or as a floor: renewal is due when a third of the lifetime
+is left (30 days of a 90-day certificate, 15 of a 45-day one, 2 of a
+6-day one), plus a random delay of up to 1 % of the lifetime so that
+servers do not renew at the same minute. A renewal order names the
+certificate it replaces (`replaces`, RFC 9773 section 5) when the
+directory supports it.
+
+### 5.3 Serving a new certificate
+
+Every listener (SMTP STARTTLS, submission, IMAP, ManageSieve, HTTP)
+reads the certificate through one `rp_net::CertStore`, a
+`rustls::server::ResolvesServerCert` that holds the current
+`CertifiedKey` behind an atomic pointer. Installing a certificate swaps
+the pointer; handshakes that start afterwards get the new certificate,
+and connections already open keep theirs.
+
+A node learns about a new generation from a notice on the bus and, as a
+backstop, by reading the generation from the database every minute. It
+swaps only to a higher generation (rule 2) and only after the checks of
+rule 1. The other places that read the certificate today (the autoconfig
+names, the admin DNS checks, the WKD check, the DANE check) read the
+`CertStore` instead of the file.
+
+Until the first ACME certificate arrives, the store serves a self-signed
+certificate for the hostname, made once and kept in the database, so the
+server starts and the console works. The overview shows "Waiting for
+the first certificate".
+
+---
+
+## 6. Keys and DANE
+
+The certificate key is made once (ECDSA P-256 by default; RSA 2048 when
+the administrator picks it for old senders) and kept across renewals.
+`3 1 1` TLSA records name the key, so they keep matching (docs/dane.md
+section 5).
+
+Changing the key is a staged action in the console, the same procedure
+as docs/dane.md section 5, done by the server:
+
+1. **Stage.** The server makes the next key and stores it unused. The
+   DNS page shows its TLSA record as `dane.next_key`.
+2. **Wait.** Once a secure lookup finds the new record, the console
+   offers the switch after the record's TTL has passed since it was
+   first seen.
+3. **Switch.** The next renewal (started at once) uses the staged key.
+   The old record can go after another TTL; the DNS page says when.
+
+A key change also happens without DANE (no TLSA published): then the
+console skips the wait.
+
+An uploaded certificate brings its own key. When it differs from the
+served key and a secure TLSA record is published, the console warns
+before the upload replaces the certificate.
+
+---
+
+## 7. Limits and backoff
+
+Let's Encrypt's limits (as published in 2026) that matter here are 5
+failed validations per name per account per hour, 300 new orders per
+account per 3 hours, 50 certificates per registered domain per week, and
+5 certificates for the same set of names per week. The controller stays
+well inside them:
+
+- After a failed order: wait 5 minutes, then 30 minutes, 2 hours, 6
+  hours, and 12 hours from then on, each with up to 10 % random jitter.
+  When the served certificate expires in less than 3 days, the wait is
+  capped at 1 hour.
+- At most 3 orders per hour and 10 per day, whatever the reason,
+  "Renew now" included. The console says when the next one is allowed.
+- At most 4 certificates for the same set of names in 7 days.
+- A `rateLimited` problem from the authority sets the next attempt to its
+  `Retry-After` (or 1 hour without one), and does not count as a failure
+  of the names.
+
+The counters and the next allowed time are in the database (rule 7).
+
+---
+
+## 8. Data
+
+Migration 0023. One row per server for now; the key leaves room for a
+certificate per name set later.
+
+```sql
+CREATE TABLE tls_settings (
+    id            SMALLINT PRIMARY KEY CHECK (id = 1),
+    source        TEXT NOT NULL,          -- acme, uploaded, selfSigned
+    epoch         BIGINT NOT NULL,        -- rule 4
+    directory_url TEXT,                   -- the authority
+    contact       TEXT,                   -- mailto: address, optional
+    challenge     TEXT NOT NULL DEFAULT 'tls-alpn-01',
+    key_type      TEXT NOT NULL DEFAULT 'ecdsa-p256',
+    names         TEXT[] NOT NULL,        -- optional names the admin ticked
+    updated_at    TIMESTAMPTZ NOT NULL
+);
+
+CREATE TABLE acme_account (
+    directory_url TEXT PRIMARY KEY,
+    credentials   TEXT NOT NULL,          -- instant-acme AccountCredentials (JSON)
+    created_at    TIMESTAMPTZ NOT NULL
+);
+
+CREATE TABLE tls_key (
+    id          BIGSERIAL PRIMARY KEY,
+    key_type    TEXT NOT NULL,
+    private_key TEXT NOT NULL,            -- PKCS #8, base64, like dkim_key
+    state       TEXT NOT NULL,            -- current, next, retired
+    created_at  TIMESTAMPTZ NOT NULL,
+    first_seen_in_dns TIMESTAMPTZ         -- section 6, step 2
+);
+
+CREATE TABLE tls_certificate (
+    generation  BIGSERIAL PRIMARY KEY,    -- rule 2
+    source      TEXT NOT NULL,
+    key_id      BIGINT NOT NULL REFERENCES tls_key (id),
+    chain_pem   TEXT NOT NULL,
+    names       TEXT[] NOT NULL,
+    not_before  TIMESTAMPTZ NOT NULL,
+    not_after   TIMESTAMPTZ NOT NULL,
+    installed_at TIMESTAMPTZ NOT NULL
+);
+
+CREATE TABLE acme_state (
+    id            SMALLINT PRIMARY KEY CHECK (id = 1),
+    epoch         BIGINT NOT NULL,
+    order_url     TEXT,                   -- resumed while the epoch holds
+    next_attempt  TIMESTAMPTZ,            -- backoff and ARI
+    failures      INT NOT NULL DEFAULT 0,
+    attempts      TIMESTAMPTZ[] NOT NULL DEFAULT '{}', -- section 7 counters
+    last_error    JSONB,                  -- problem type, detail, names
+    failed_names  JSONB NOT NULL DEFAULT '{}'
+);
+
+CREATE TABLE acme_challenge (
+    name        TEXT NOT NULL,
+    kind        TEXT NOT NULL,            -- tls-alpn-01, http-01
+    token       TEXT NOT NULL,
+    key_auth    TEXT NOT NULL,
+    epoch       BIGINT NOT NULL,
+    expires_at  TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (name, kind, token)
+);
+```
+
+Private keys are stored like DKIM keys today: in PostgreSQL, not
+encrypted. Scaling contract 4 asks for encryption at rest of
+configuration and ACME data; that is one change for every secret the
+database holds (DKIM, ACME, TLS keys) and is left to its own piece of
+work rather than done here for ACME alone.
+
+---
+
+## 9. Behind a proxy, and other cases
+
+- **A proxy that terminates TLS on 443** (a load balancer, a CDN): the
+  authority reaches the proxy, not RustPost, so TLS-ALPN-01 fails. Use
+  HTTP-01 with port 80 passed through, or keep `files` with a
+  certificate the proxy side provides.
+- **A proxy that passes TCP through** (HAProxy in TCP mode, the AWS
+  network load balancer): TLS-ALPN-01 works.
+- **Several nodes** (scaling stage S2): one node orders (the lease); the
+  challenge answer is in the database, so whichever node the authority
+  reaches answers it; every node picks up the certificate by generation.
+- **A private CA** (step-ca, Pebble): any ACME directory URL works; a
+  custom root for the directory's HTTPS is a later option.
+- **External account binding** (ZeroSSL, Google Trust Services): the
+  console takes the EAB key id and HMAC key when the directory requires
+  them.
+
+---
+
+## 10. Tests
+
+**Model test** (`crates/rp-acme/tests/model.rs`). A fake authority,
+fake clock, fake resolver, fake store and fake responder, driven by a
+seeded random number generator, run one or two controllers (two nodes)
+against them. The fake authority:
+
+- answers in any order, late, or not at all; loses a request before or
+  after it acted (an order created, a challenge accepted, a certificate
+  issued, with the answer lost);
+- reports `rateLimited`, `badNonce`, `serverInternal`, an `invalid`
+  authorization for some names, an order that expires;
+- issues certificates whose lifetime is drawn (6, 45, 90 days), with and
+  without ARI;
+- checks the TLS-ALPN answer at the moment it validates, against what
+  the responder serves then.
+
+The driver interleaves settings changes, "Renew now", key staging,
+restarts (the controller dropped mid-await and rebuilt from the store),
+lease expiry and clock jumps. After every step it checks all eleven
+rules, and on failure prints the seed and the trace. Nothing settles
+the system before the checks. A request carries the epoch of when it was
+sent; a side effect (a certificate issued, a challenge accepted) happens
+when the fake authority acts, not when the answer arrives.
+
+**Proof that it bites.** Each guard in the controller is removed in turn
+(the epoch checks, the lease checks, the generation check, the backoff
+persistence, the challenge withdrawal, the key reuse) and the run must
+fail. The count goes in the PR ("detects N of N seeded bugs").
+
+**Against a real authority.** An integration test runs Pebble (Let's
+Encrypt's test authority, Docker image pinned by digest) and issues,
+renews and swaps a certificate on a running server, checking with a TLS
+client that every listener serves the new one without a restart. It
+runs in CI next to imaptest.
+
+**On the EC2.** Let's Encrypt's staging directory first, then
+production, moving mail.rustpost.org from certbot (`files`) to `acme`.
+
+---
+
+## 11. Admin API and console
+
+| Method and path | Does |
+|---|---|
+| `GET /api/admin/tls` | the source, the served certificate (names, issuer, validity, key type, TLSA `3 1 1` value, generation), ACME status (state, next renewal, next allowed attempt, last error, names left out and why) |
+| `PUT /api/admin/tls/acme` | `{directory, contact?, challenge, keyType, names, agreeTerms: true, eab?}`: switch to ACME or change it (new epoch) |
+| `POST /api/admin/tls/acme/renew` | start an order now, within section 7 |
+| `POST /api/admin/tls/preflight` | `{names}`: the DNS check of section 4, without ordering |
+| `PUT /api/admin/tls/upload` | `{cert, key}` (PEM): checks rule 1, warns about DANE (section 6) |
+| `POST /api/admin/tls/key/next` | stage the next key (section 6) |
+| `POST /api/admin/tls/key/switch` | switch to the staged key when allowed |
+| `DELETE /api/admin/tls/key/next` | drop the staged key |
+
+Server administrators only. Problem codes: `tls.managed_by_file` (409),
+`tls.invalid` (422, with the reason), `acme.rate_limited` (429 with
+`Retry-After`), `acme.terms` (422), `acme.unreachable` (502, the
+directory could not be read).
+
+The console gets a "Certificates" page under server settings: the served
+certificate, the source, the ACME form (authority: Let's Encrypt,
+Let's Encrypt staging, or a URL; contact; names per domain with the
+preflight result; challenge; key type), the status and its last error in
+plain words, "Renew now" with the next allowed time, and the key
+rotation steps. The overview shows a warning from 21 days before expiry
+and an error from 7 days.
+
+**Setup wizard.** The TLS step gets a third choice, "Get a certificate
+from Let's Encrypt", with the contact address and the terms. The wizard
+already listens on the HTTP port, so it can answer TLS-ALPN-01: "Check"
+runs the DNS preflight, and finishing writes the settings; the server
+then orders the first certificate as it starts, serving the
+self-signed one meanwhile (section 5.3).
+
+---
+
+## 12. Work packages
+
+| Lane | Branch | Content |
+|---|---|---|
+| A | `feature/acme-controller` | `rp-acme`: controller, traits, backoff, the model test and the seeded-bug check |
+| B | `feature/acme-serving` | `rp-net::CertStore`, every listener on it, `LazyConfigAcceptor` and TLS-ALPN-01, the HTTP-01 listener, the readers of the certificate moved to the store |
+| C | `feature/acme-admin` | migration 0023, the store, the instant-acme adapter, admin API, setup, Pebble test |
+| D | web `feature/acme-console` | the Certificates page, the overview warning, the wizard choice |
+
+A and B can start at once; C needs A's traits; D needs C's API shapes
+(this section) and can start on mocks.
