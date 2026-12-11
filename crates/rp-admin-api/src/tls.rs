@@ -1278,8 +1278,11 @@ mod tests {
 
     #[test]
     fn pem_round_trips_der() {
-        let pem = der_to_pem(&[vec![1, 2, 3], vec![4; 100]]);
-        let chain = rp_crypto::x509::pem_chain(pem.as_bytes()).unwrap();
-        assert_eq!(chain, [vec![1, 2, 3], vec![4; 100]]);
+        let fixture = include_bytes!("../../../interop/fixtures/crypto/tls-server.pem");
+        let chain = rp_crypto::x509::pem_chain(fixture).unwrap();
+        assert!(!chain.is_empty());
+        let pem = der_to_pem(&chain);
+        assert!(pem.lines().all(|line| line.len() <= 64));
+        assert_eq!(rp_crypto::x509::pem_chain(pem.as_bytes()).unwrap(), chain);
     }
 }
