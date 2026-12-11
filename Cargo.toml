@@ -10,6 +10,7 @@ license = "AGPL-3.0-or-later"
 publish = false
 
 [workspace.dependencies]
+rp-acme = { path = "crates/rp-acme" }
 rp-admin-api = { path = "crates/rp-admin-api" }
 rp-antispam = { path = "crates/rp-antispam" }
 rp-blob = { path = "crates/rp-blob" }

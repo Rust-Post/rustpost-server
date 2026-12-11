@@ -1,0 +1,284 @@
+//! The server's TLS certificate and its ACME state (docs/acme.md). A trait
+//! of its own: `rp-acme`'s controller, the admin API and the certificate
+//! loader call it.
+//!
+//! Times are Unix seconds. The rules every store keeps, under any
+//! interleaving of these calls:
+//!
+//! 1. [`TlsStore::put_tls_settings`] and [`TlsStore::switch_tls_key`] bump
+//!    the settings epoch by one, atomically with the change.
+//! 2. A [`LeaseGuard`] write ([`TlsStore::install_acme_certificate`],
+//!    [`TlsStore::save_acme_state`], [`TlsStore::put_challenge`]) commits
+//!    only if, inside the same transaction, the settings epoch equals the
+//!    guard's and the `acme` job lease is held by the guard's owner and
+//!    expires after the guard's `now`. Otherwise it writes nothing and
+//!    returns `false`.
+//! 3. Generations only grow: every installed certificate gets a generation
+//!    higher than any before it, and [`TlsStore::current_certificate`] is
+//!    the one with the highest.
+//! 4. At most one key is `Current` and at most one is `Next`.
+//! 5. [`TlsStore::put_acme_account`] never replaces stored credentials: it
+//!    returns the credentials stored for that directory, which are the
+//!    caller's only if none were there.
+
+use crate::Result;
+use async_trait::async_trait;
+
+/// The `job_lease` name of the ACME issuer.
+pub const ACME_LEASE: &str = "acme";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CertSource {
+    Acme,
+    Uploaded,
+    SelfSigned,
+}
+
+impl CertSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Acme => "acme",
+            Self::Uploaded => "uploaded",
+            Self::SelfSigned => "selfSigned",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "acme" => Some(Self::Acme),
+            "uploaded" => Some(Self::Uploaded),
+            "selfSigned" => Some(Self::SelfSigned),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ChallengeKind {
+    TlsAlpn01,
+    Http01,
+}
+
+impl ChallengeKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::TlsAlpn01 => "tls-alpn-01",
+            Self::Http01 => "http-01",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "tls-alpn-01" => Some(Self::TlsAlpn01),
+            "http-01" => Some(Self::Http01),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum KeyType {
+    EcdsaP256,
+    Rsa2048,
+}
+
+impl KeyType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::EcdsaP256 => "ecdsa-p256",
+            Self::Rsa2048 => "rsa-2048",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "ecdsa-p256" => Some(Self::EcdsaP256),
+            "rsa-2048" => Some(Self::Rsa2048),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum KeyState {
+    Current,
+    Next,
+    Retired,
+}
+
+/// External account binding (docs/acme.md 9).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Eab {
+    pub key_id: String,
+    /// The HMAC key, base64url as the authority hands it out.
+    pub hmac_key: String,
+}
+
+/// The administrator's choice (docs/acme.md 8, `tls_settings`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TlsSettings {
+    pub source: CertSource,
+    pub epoch: i64,
+    pub directory_url: Option<String>,
+    /// A `mailto:` URL, or none.
+    pub contact: Option<String>,
+    pub eab: Option<Eab>,
+    pub challenge: ChallengeKind,
+    pub key_type: KeyType,
+    /// The optional names the administrator ticked; the hostname is
+    /// always added by the controller and is not stored here.
+    pub names: Vec<String>,
+    /// "Renew now": set by the console, cleared by the controller when an
+    /// order for it starts.
+    pub renew_requested_at: Option<i64>,
+    pub updated_at: i64,
+}
+
+/// What [`TlsStore::put_tls_settings`] writes; the epoch is the store's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TlsSettingsUpdate {
+    pub source: CertSource,
+    pub directory_url: Option<String>,
+    pub contact: Option<String>,
+    pub eab: Option<Eab>,
+    pub challenge: ChallengeKind,
+    pub key_type: KeyType,
+    pub names: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TlsKey {
+    pub id: i64,
+    pub key_type: KeyType,
+    /// PKCS #8, DER.
+    pub pkcs8: Vec<u8>,
+    pub state: KeyState,
+    pub created_at: i64,
+    /// When a secure lookup first found this key's TLSA record
+    /// (docs/acme.md 6, step 2).
+    pub first_seen_in_dns: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredCertificate {
+    pub generation: i64,
+    pub source: CertSource,
+    pub key_id: i64,
+    /// The chain, server certificate first.
+    pub chain_pem: String,
+    pub names: Vec<String>,
+    pub not_before: i64,
+    pub not_after: i64,
+    pub installed_at: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewCertificate {
+    pub source: CertSource,
+    pub key_id: i64,
+    pub chain_pem: String,
+    pub names: Vec<String>,
+    pub not_before: i64,
+    pub not_after: i64,
+}
+
+/// What a guarded write is checked against (rule 2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeaseGuard {
+    pub epoch: i64,
+    pub owner: String,
+    pub now: i64,
+}
+
+/// A pending challenge answer (docs/acme.md 3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredChallenge {
+    pub name: String,
+    pub kind: ChallengeKind,
+    pub token: String,
+    /// `token.thumbprint` (RFC 8555, section 8.1).
+    pub key_authorization: String,
+    pub epoch: i64,
+    pub expires_at: i64,
+}
+
+#[async_trait]
+pub trait TlsStore: Send + Sync {
+    async fn tls_settings(&self) -> Result<Option<TlsSettings>>;
+    /// Writes the settings and returns them with the new epoch (rule 1).
+    async fn put_tls_settings(&self, update: TlsSettingsUpdate, now: i64) -> Result<TlsSettings>;
+    /// Sets "Renew now". Does not change the epoch.
+    async fn request_renewal(&self, now: i64) -> Result<()>;
+    /// Clears "Renew now" if it is still the request made at `requested_at`.
+    async fn clear_renewal_request(&self, requested_at: i64) -> Result<()>;
+
+    /// Stored account credentials (instant-acme `AccountCredentials`,
+    /// JSON) for a directory.
+    async fn acme_account(&self, directory_url: &str) -> Result<Option<String>>;
+    /// Rule 5.
+    async fn put_acme_account(
+        &self,
+        directory_url: &str,
+        credentials: &str,
+        now: i64,
+    ) -> Result<String>;
+
+    async fn tls_keys(&self) -> Result<Vec<TlsKey>>;
+    /// Adds a key in `state` (`Current` or `Next`). Fails with
+    /// `Conflict("tls_key")` if a key already holds that state (rule 4).
+    async fn add_tls_key(
+        &self,
+        key_type: KeyType,
+        pkcs8: &[u8],
+        state: KeyState,
+        now: i64,
+    ) -> Result<TlsKey>;
+    /// Makes the `Next` key `Current` and the old one `Retired`, and bumps
+    /// the epoch (rule 1). `NotFound` without a `Next` key.
+    async fn switch_tls_key(&self, now: i64) -> Result<TlsSettings>;
+    /// Deletes the `Next` key, if any.
+    async fn drop_next_tls_key(&self) -> Result<()>;
+    async fn mark_tls_key_seen(&self, key_id: i64, at: i64) -> Result<()>;
+
+    /// The certificate with the highest generation (rule 3).
+    async fn current_certificate(&self) -> Result<Option<StoredCertificate>>;
+    /// Only the highest generation: what nodes poll.
+    async fn certificate_generation(&self) -> Result<Option<i64>>;
+    /// Installs an ACME certificate under rule 2. `None` if the guard did
+    /// not hold.
+    async fn install_acme_certificate(
+        &self,
+        guard: &LeaseGuard,
+        certificate: NewCertificate,
+    ) -> Result<Option<i64>>;
+    /// Installs an uploaded or self-signed certificate, unguarded. An
+    /// upload also writes `source` in the settings and bumps the epoch, so
+    /// a running order of the old source is dropped (docs/acme.md, rule 4).
+    async fn install_certificate(
+        &self,
+        certificate: NewCertificate,
+        now: i64,
+    ) -> Result<i64>;
+
+    /// The controller's own state (`rp_acme::AcmeState`, JSON), opaque here.
+    async fn acme_state(&self) -> Result<Option<String>>;
+    /// Rule 2.
+    async fn save_acme_state(&self, guard: &LeaseGuard, state: &str) -> Result<bool>;
+
+    /// Rule 2.
+    async fn put_challenge(&self, guard: &LeaseGuard, challenge: StoredChallenge) -> Result<bool>;
+    /// Unguarded: withdrawing is always allowed.
+    async fn remove_challenge(&self, name: &str, kind: ChallengeKind, token: &str) -> Result<()>;
+    /// The answers for a name, those of older epochs and expired ones left
+    /// out (`now` against `expires_at`, the epoch against the settings').
+    async fn challenges_for(
+        &self,
+        name: &str,
+        kind: ChallengeKind,
+        now: i64,
+    ) -> Result<Vec<StoredChallenge>>;
+    /// The HTTP-01 answer for a token, same filtering.
+    async fn http_challenge(&self, token: &str, now: i64) -> Result<Option<StoredChallenge>>;
+    /// Deletes expired answers and those of older epochs.
+    async fn purge_challenges(&self, now: i64) -> Result<u64>;
+}

@@ -3237,6 +3237,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rp-acme"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "rp-store",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "rp-admin-api"
 version = "0.1.0"
 dependencies = [

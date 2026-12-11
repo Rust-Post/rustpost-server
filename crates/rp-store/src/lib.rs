@@ -15,6 +15,7 @@ pub mod crypto;
 pub mod note;
 mod oauth;
 pub mod sieve;
+pub mod tls;
 mod trace;
 
 pub use antispam::{
@@ -33,6 +34,7 @@ pub use oauth::{
     OauthRedeemed, OauthRotated, OauthStore, OauthToken, RedeemOauthCode, RotateOauthToken,
 };
 pub use sieve::SieveStore;
+pub use tls::TlsStore;
 pub use trace::{
     NewTrace, TRACE_BOUNCED, TRACE_DEFERRED, TRACE_DELIVERED, TRACE_DISCARDED, TRACE_INBOUND,
     TRACE_JUNK, TRACE_OUTBOUND, TRACE_QUEUED, TRACE_REJECTED, Trace, TraceEvent, TracePage,
