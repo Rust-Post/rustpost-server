@@ -6,12 +6,47 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# The real authority over HTTPS (`client`, instant-acme). The controller and
+# its model test need none of it.
+client = [
+    "dep:base64",
+    "dep:bytes",
+    "dep:http-body-util",
+    "dep:hyper",
+    "dep:hyper-rustls",
+    "dep:hyper-util",
+    "dep:instant-acme",
+    "dep:rustls",
+    "dep:rustls-pki-types",
+    "dep:time",
+    "dep:tokio",
+    "dep:tracing",
+    "dep:webpki-roots",
+]
+
 [dependencies]
 async-trait.workspace = true
 rp-store.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 thiserror.workspace = true
+base64 = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
+http-body-util = { workspace = true, optional = true }
+hyper = { workspace = true, optional = true }
+hyper-rustls = { workspace = true, optional = true }
+hyper-util = { workspace = true, features = ["client-legacy", "http1", "http2"], optional = true }
+instant-acme = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+rustls-pki-types = { workspace = true, optional = true }
+time = { workspace = true, features = ["parsing"], optional = true }
+tokio = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+webpki-roots = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio.workspace = true
 
 [lints]
 workspace = true

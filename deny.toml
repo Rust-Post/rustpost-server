@@ -47,6 +47,8 @@ deny = [
     # OpenPGP and X.509 parsing stay behind rp-crypto (docs/crypto.md 2.1).
     { crate = "pgp", wrappers = ["rp-crypto"] },
     { crate = "x509-cert", wrappers = ["rp-crypto"] },
+    # The ACME client stays behind rp-acme's `client` feature (docs/acme.md).
+    { crate = "instant-acme", wrappers = ["rp-acme"] },
     # OpenSSL would break the single static crypto stack.
     { crate = "openssl" },
     { crate = "openssl-sys" },
