@@ -423,7 +423,74 @@ production, moving mail.rustpost.org from certbot (`files`) to `acme`.
 | `POST /api/admin/tls/key/switch` | switch to the staged key when allowed |
 | `DELETE /api/admin/tls/key/next` | drop the staged key |
 
-Server administrators only. Problem codes: `tls.managed_by_file` (409),
+`GET /api/admin/tls` answers (times RFC 3339, as elsewhere in the admin
+API):
+
+```jsonc
+{
+  "hostname": "mail.example.org",
+  "source": "acme",                 // acme | uploaded | files | selfSigned | none
+  "editable": true,                 // false when [tls] names files
+  "httpChallengeAvailable": false,  // [http] acme_listen is set
+  "certificate": {                  // null when nothing is served
+    "generation": 7,                // null for files
+    "names": ["mail.example.org", "autoconfig.example.org"],
+    "issuer": "CN=E7, O=Let's Encrypt, C=US",
+    "notBefore": "2026-12-01T00:00:00Z",
+    "notAfter": "2027-03-01T00:00:00Z",
+    "keyType": "ecdsa-p256",        // ecdsa-p256 | rsa-2048 | null (other)
+    "tlsa": "3 1 1 0f3a…",
+    "selfSigned": false
+  },
+  "acme": {                         // null unless source is acme
+    "directory": "https://acme-v02.api.letsencrypt.org/directory",
+    "contact": "mailto:postmaster@example.org",   // or null
+    "challenge": "tls-alpn-01",     // tls-alpn-01 | http-01
+    "keyType": "ecdsa-p256",
+    "names": ["autoconfig.example.org"],          // the optional names ticked
+    "eab": false,                   // an EAB key is stored (never returned)
+    "phase": "idle",                // idle | ordering | authorizing | finalizing | downloading | installing | backoff
+    "renewAt": "2027-01-30T04:12:00Z",            // or null
+    "nextAttempt": null,            // earliest next order (backoff, limits)
+    "renewRequested": false,
+    "lastError": {                  // or null
+      "at": "2026-12-11T10:00:00Z", "code": "acme.validation",
+      "detail": "Timeout during connect", "names": ["autoconfig.example.org"]
+    },
+    "leftOut": [
+      { "name": "autodiscover.example.org", "reason": "dns.elsewhere", "detail": null, "until": null }
+    ]
+  },
+  "keys": {
+    "current": { "keyType": "ecdsa-p256", "tlsa": "3 1 1 0f3a…", "createdAt": "…" },   // or null
+    "next": {                       // or null
+      "keyType": "ecdsa-p256", "tlsa": "3 1 1 9b1c…", "createdAt": "…",
+      "firstSeenInDns": null,       // when a secure lookup first found its TLSA record
+      "switchAllowedAt": null       // null until it can be switched; past or now when allowed
+    }
+  },
+  "candidates": [                   // optional names the console offers, per hosted domain
+    { "domain": "example.org",
+      "names": ["autoconfig.example.org", "autodiscover.example.org", "mta-sts.example.org", "openpgpkey.example.org"] }
+  ]
+}
+```
+
+`PUT /api/admin/tls/acme` takes `{ "directory": "<url>", "contact":
+"<address or null>", "challenge": "tls-alpn-01", "keyType": "ecdsa-p256",
+"names": [...], "agreeTerms": true, "eab": { "keyId": "…", "hmacKey": "…" } | null }`
+and answers like `GET`. `POST /api/admin/tls/preflight` takes `{ "names":
+[...] }` and answers `{ "results": [ { "name": "…", "status": "ok" |
+"dns.elsewhere" | "dns.missing" | "dns.failed", "addresses": ["192.0.2.1"] } ],
+"hostnameAddresses": ["192.0.2.1"] }`. `PUT /api/admin/tls/upload` takes
+`{ "cert": "<PEM chain>", "key": "<PEM key>", "confirmKeyChange": false }`
+and answers like `GET`; it refuses with `tls.dane_key_change` (409) when
+the key differs from the served one, a secure TLSA record is published,
+and `confirmKeyChange` is false. The other `POST` and `DELETE` routes
+answer like `GET`.
+
+Server administrators only. Problem codes: `tls.managed_by_file` (409), `tls.dane_key_change`
+(409), `tls.key_switch_early` (409),
 `tls.invalid` (422, with the reason), `acme.rate_limited` (429 with
 `Retry-After`), `acme.terms` (422), `acme.unreachable` (502, the
 directory could not be read).
