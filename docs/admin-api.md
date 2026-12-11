@@ -767,7 +767,8 @@ These follow from the rules above; the OpenAPI document states them too.
     EAB given), `contact` `address.invalid`, `acme.terms`,
     `acme.rate_limited`, and `tls.invalid` with the authority's detail for
     anything else; no answer is `acme.unreachable`. Nothing is stored
-    before the directory answered.
+    before the directory answered. `eab: null` keeps the binding stored for the
+    same directory; a new directory starts without one.
   - Names: lowercase, without a trailing dot, each once, sorted; the
     hostname is left out (it is always on the certificate). A name must be
     one of `candidates` or below a hosted domain. `challenge` and

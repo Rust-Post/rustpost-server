@@ -1031,3 +1031,28 @@ async fn a_certificate_from_files_is_described() {
     assert!(served["tlsa"].as_str().unwrap().starts_with("3 1 1 "));
     assert_eq!(served["selfSigned"], true);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_null_eab_keeps_the_stored_binding_for_the_same_directory() {
+    let env = managed().await;
+    let mut body = acme_body(&[]);
+    body["eab"] = json!({"keyId": "kid-1", "hmacKey": "aG1hYw"});
+    let first = env.root("PUT", "/tls/acme", Some(body)).await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+    assert_eq!(first.body["acme"]["eab"], true);
+
+    // The console sends null when nothing new was typed: the key stays.
+    let again = env.root("PUT", "/tls/acme", Some(acme_body(&[]))).await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+    assert_eq!(again.body["acme"]["eab"], true);
+    let settings = env.store.tls_settings().await.unwrap().unwrap();
+    assert_eq!(settings.eab.map(|e| e.key_id).as_deref(), Some("kid-1"));
+    assert_eq!(settings.epoch, 1);
+
+    // Another directory starts without it.
+    let mut other = acme_body(&[]);
+    other["directory"] = json!("https://other.test/directory");
+    let moved = env.root("PUT", "/tls/acme", Some(other)).await;
+    assert_eq!(moved.status, StatusCode::OK, "{}", moved.body);
+    assert_eq!(moved.body["acme"]["eab"], false);
+}

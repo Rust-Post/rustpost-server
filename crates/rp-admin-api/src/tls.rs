@@ -463,7 +463,9 @@ async fn switch_window(
                     now
                 }
             };
-            Ok((Some(first), Some(first.saturating_add(ttl))))
+            // docs/acme.md 11: null until the switch is allowed.
+            let allowed = first.saturating_add(ttl);
+            Ok((Some(first), (allowed <= now).then_some(allowed)))
         }
     }
 }
@@ -809,8 +811,14 @@ pub async fn put_acme(
     };
     let candidates = candidates(&admin).await?;
     let names = checked_names(&body.names, &candidates, &hostname, &mut errors);
+    // `null` keeps the binding stored for the same directory (the console
+    // never reads it back); another directory starts without one.
+    let current = store.tls_settings().await.map_err(store_error)?;
     let eab = match body.eab {
-        None => None,
+        None => current
+            .as_ref()
+            .filter(|s| s.directory_url.as_deref() == Some(directory.as_str()))
+            .and_then(|s| s.eab.clone()),
         Some(eab) => {
             let (key_id, hmac_key) = (eab.key_id.trim(), eab.hmac_key.trim());
             if key_id.is_empty() {
@@ -866,7 +874,6 @@ pub async fn put_acme(
         key_type,
         names,
     };
-    let current = store.tls_settings().await.map_err(store_error)?;
     let unchanged = current.as_ref().is_some_and(|s| {
         s.source == update.source
             && s.directory_url == update.directory_url
