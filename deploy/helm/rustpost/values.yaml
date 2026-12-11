@@ -5,8 +5,8 @@
 
 image:
   repository: public.ecr.aws/u7v0p2s3/rustpost-server
-  # edge follows the main branch. Version tags come with the first releases.
-  tag: edge
+  # Empty: the version this chart was released with (Chart.yaml's appVersion).
+  tag: ""
   # Pin a build: "sha256:…". Takes precedence over the tag.
   digest: ""
   pullPolicy: Always

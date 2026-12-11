@@ -190,6 +190,7 @@ optional, so without `RUSTPOST_TEST_S3_URL` they say they are skipped.
 The webmail and admin panel live in a separate repository, `rustpost-web`.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) before sending changes.
+How a release is made is in [docs/releasing.md](docs/releasing.md).
 
 ## License
 

@@ -12,7 +12,9 @@
 # (docs/setup.md). Then:
 #
 #   docker compose -f compose.image.yaml up -d
-#   docker compose -f compose.image.yaml pull && docker compose -f compose.image.yaml up -d   # update
+#
+# To update, back up, take the file of the new release (or set RUSTPOST_IMAGE
+# in .env to its image) and run the same command.
 #
 # PostgreSQL is reachable only by the server, on the compose network; its
 # port is not published. Its data is in the postgres volume and message
