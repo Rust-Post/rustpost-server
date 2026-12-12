@@ -773,7 +773,9 @@ These follow from the rules above; the OpenAPI document states them too.
     `acme.rate_limited`, and `tls.invalid` with the authority's detail for
     anything else; no answer is `acme.unreachable`. Nothing is stored
     before the directory answered. `eab: null` keeps the binding stored for the
-    same directory; a new directory starts without one. The authority gets 25 s in all (the
+    same directory when the settings are written (one another
+    administrator stored meanwhile included); a new directory starts
+    without one. The authority gets 25 s in all (the
     directory, then the account); after that the answer is
     `acme.unreachable`.
   - Names: lowercase, without a trailing dot, each once, sorted; the
@@ -781,7 +783,8 @@ These follow from the rules above; the OpenAPI document states them too.
     one of `candidates` or below a hosted domain. `challenge` and
     `keyType` default to `tls-alpn-01` and `ecdsa-p256`.
   - Sending the settings that are stored already changes nothing: a
-    running order is not dropped.
+    running order is not dropped. The store decides that when it writes,
+    against what it holds then. `keyType` is `ecdsa-p256` or `rsa-2048`.
   - `nextAttempt` is the later of the stored backoff and the order limits
     (3 an hour, 10 a day), or null when an order may start now; "Renew
     now" before it is 429 with `Retry-After` in seconds.
@@ -793,16 +796,20 @@ These follow from the rules above; the OpenAPI document states them too.
     hostname's).
   - Uploads: the chain must parse, the key must be the certificate's, the
     certificate must name the hostname and be valid now, and the key must
-    be ECDSA P-256 or RSA 2048. The uploaded key becomes the current key
-    (a staged key is dropped), and `source` becomes `uploaded`.
-    `tls.dane_key_change` is answered when the key differs from the served
-    one and the hostname has TLSA records that are secure, or that cannot
-    be checked (a resolver without DNSSEC, a failed lookup).
+    be ECDSA P-256 or P-384, or RSA 2048, 3072 or 4096. The uploaded key
+    becomes the current key (a staged key is dropped), and `source`
+    becomes `uploaded`. `tls.dane_key_change` is answered when the
+    hostname has TLSA records that are secure, or that cannot be checked
+    (a resolver without DNSSEC, a failed lookup), and none of them names
+    the new key; never when one names it.
   - Key switch: allowed when the hostname publishes no secure TLSA record,
     or once the staged key's `3 1 1` record has been seen for the TTL the
     resolver reports (an hour when it reports none) and for at least 24
-    hours. The first sighting is recorded by `GET` and by the switch. A
-    lookup that fails is no sighting. The switch and the drop compare
+    hours. The first sighting is recorded by `GET` and by the switch; a
+    lookup that finds the record gone forgets it, so a record that comes
+    back waits again. A lookup that fails is no sighting. Staging and
+    switching answer `tls.not_acme` when the source is not ACME as the
+    change is written (an upload meanwhile). The switch and the drop compare
     `tlsa` with the staged key in the same transaction as the change, so
     a key staged by someone else meanwhile is never switched or dropped.
   - Uploads are checked against the newest certificate in the database
@@ -810,16 +817,17 @@ These follow from the rules above; the OpenAPI document states them too.
     only if it is still the newest; otherwise checked again, at most
     three times (`tls.changed`). Every certificate of the chain is read
     as the listener reads it.
-  - `certificate` is what the listener of the node that answers serves
-    (one snapshot); after a change it may still be the old one, with the
+  - `certificate` and `pendingGeneration` are about the listener of the
+    node that answers only (one snapshot); after a change it may still be the old one, with the
     new generation in `pendingGeneration` until the node loads it (at
     once when it is told, within a minute otherwise). A generation the
     listener refused stays pending.
   - DNS check: the served key's TLSA record has `detail` `dane.in_use`
     while another key waits to be served, and every such key (the current
     one after a switch, and a staged one) is listed with
-    `dane.next_key` until it is published. Remove the old record only
-    once the served certificate carries the new key.
+    `dane.next_key` until it is published. Like `pendingGeneration`,
+    `dane.in_use` is about the node that answers; with several nodes,
+    remove the old record only once each serves the new key.
   - `keys.current.tlsa` and `keys.next.tlsa` are null when the key cannot
     be read. A certificate in the database that no longer parses is shown
     from its stored names and dates, with empty `issuer` and `tlsa`.

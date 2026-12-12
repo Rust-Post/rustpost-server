@@ -6,7 +6,8 @@
 //! interleaving of these calls:
 //!
 //! 1. [`TlsStore::put_tls_settings`] and [`TlsStore::switch_tls_key`] bump
-//!    the settings epoch by one, atomically with the change.
+//!    the settings epoch by one, atomically with the change. Settings that
+//!    are already stored are no change: no bump.
 //! 2. A [`LeaseGuard`] write ([`TlsStore::install_acme_certificate`],
 //!    [`TlsStore::save_acme_state`], [`TlsStore::put_challenge`]) commits
 //!    only if, inside the same transaction, the settings epoch equals the
@@ -28,6 +29,14 @@
 //!    [`TlsStore::upload_certificate`] the generation it replaces. Each
 //!    compares inside its own transaction, under the lock its write takes,
 //!    and changes nothing on a difference.
+//! 8. Every rule an administrator's change depends on is decided inside
+//!    the store transaction that writes, never on a value read before: a
+//!    key is staged ([`TlsStore::add_tls_key`] with `Next`) or switched only
+//!    while the source is `Acme`; [`EabUpdate::Keep`] keeps the binding
+//!    stored at the moment of the write; whether settings changed at all
+//!    is decided by the write; a key's first sighting in DNS is cleared by
+//!    [`TlsStore::forget_tls_key_seen`] only if it is the one the caller
+//!    saw.
 
 use crate::Result;
 use async_trait::async_trait;
@@ -84,17 +93,29 @@ impl ChallengeKind {
     }
 }
 
+/// A certificate key's type. The server makes P-256 and RSA 2048 keys for
+/// ACME ([`KeyType::ACME`]); an uploaded or imported certificate may bring
+/// any of these (certbot makes P-384 and RSA 3072/4096 keys too).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum KeyType {
     EcdsaP256,
     Rsa2048,
+    EcdsaP384,
+    Rsa3072,
+    Rsa4096,
 }
 
 impl KeyType {
+    /// The types the ACME settings may name.
+    pub const ACME: [KeyType; 2] = [KeyType::EcdsaP256, KeyType::Rsa2048];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::EcdsaP256 => "ecdsa-p256",
             Self::Rsa2048 => "rsa-2048",
+            Self::EcdsaP384 => "ecdsa-p384",
+            Self::Rsa3072 => "rsa-3072",
+            Self::Rsa4096 => "rsa-4096",
         }
     }
 
@@ -102,6 +123,9 @@ impl KeyType {
         match value {
             "ecdsa-p256" => Some(Self::EcdsaP256),
             "rsa-2048" => Some(Self::Rsa2048),
+            "ecdsa-p384" => Some(Self::EcdsaP384),
+            "rsa-3072" => Some(Self::Rsa3072),
+            "rsa-4096" => Some(Self::Rsa4096),
             _ => None,
         }
     }
@@ -143,13 +167,32 @@ pub struct TlsSettings {
     pub updated_at: i64,
 }
 
+/// The external account binding a settings write leaves (rule 8).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EabUpdate {
+    /// The binding stored when the write commits, if it is for the same
+    /// directory; none for another directory.
+    Keep,
+    Set(Eab),
+    Clear,
+}
+
+/// What [`TlsStore::put_tls_settings`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingsWritten {
+    pub settings: TlsSettings,
+    /// False when the settings were stored already: nothing was written
+    /// and the epoch is the same (rule 1).
+    pub changed: bool,
+}
+
 /// What [`TlsStore::put_tls_settings`] writes; the epoch is the store's.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TlsSettingsUpdate {
     pub source: CertSource,
     pub directory_url: Option<String>,
     pub contact: Option<String>,
-    pub eab: Option<Eab>,
+    pub eab: EabUpdate,
     pub challenge: ChallengeKind,
     pub key_type: KeyType,
     pub names: Vec<String>,
@@ -223,8 +266,13 @@ pub struct StoredChallenge {
 #[async_trait]
 pub trait TlsStore: Send + Sync {
     async fn tls_settings(&self) -> Result<Option<TlsSettings>>;
-    /// Writes the settings and returns them with the new epoch (rule 1).
-    async fn put_tls_settings(&self, update: TlsSettingsUpdate, now: i64) -> Result<TlsSettings>;
+    /// Writes the settings, with a new epoch, unless they are stored
+    /// already (rules 1 and 8).
+    async fn put_tls_settings(
+        &self,
+        update: TlsSettingsUpdate,
+        now: i64,
+    ) -> Result<SettingsWritten>;
     /// Sets "Renew now". Does not change the epoch.
     async fn request_renewal(&self, now: i64) -> Result<()>;
     /// Clears "Renew now" if it is still the request made at `requested_at`.
@@ -243,7 +291,9 @@ pub trait TlsStore: Send + Sync {
 
     async fn tls_keys(&self) -> Result<Vec<TlsKey>>;
     /// Adds a key in `state` (`Current` or `Next`). Fails with
-    /// `Conflict("tls_key")` if a key already holds that state (rule 4).
+    /// `Conflict("tls_key")` if a key already holds that state (rule 4); a
+    /// `Next` key with `Conflict("tls_source")` unless the source is
+    /// `Acme` when it commits (rule 8).
     async fn add_tls_key(
         &self,
         key_type: KeyType,
@@ -254,13 +304,23 @@ pub trait TlsStore: Send + Sync {
     /// Makes the `Next` key `Current` and the old one `Retired`, and bumps
     /// the epoch (rule 1), if the `Next` key is `expected_next` (rule 7).
     /// `NotFound` without a `Next` key, `Conflict("tls_key")` when it is
-    /// another one.
+    /// another one, `Conflict("tls_source")` unless the source is `Acme`
+    /// (rule 8).
     async fn switch_tls_key(&self, expected_next: i64, now: i64) -> Result<TlsSettings>;
     /// Deletes the `Next` key if it is `expected_next` (rule 7); retires it
     /// instead when a certificate names it. `NotFound` without a `Next`
     /// key, `Conflict("tls_key")` when it is another one.
     async fn drop_next_tls_key(&self, expected_next: i64) -> Result<()>;
     async fn mark_tls_key_seen(&self, key_id: i64, at: i64) -> Result<()>;
+    /// Clears the first sighting of `key_id`, if it is still `seen_at`: its
+    /// record is gone from DNS, and a later sighting starts the wait again
+    /// (docs/acme.md 6, rule 8).
+    async fn forget_tls_key_seen(&self, key_id: i64, seen_at: i64) -> Result<()> {
+        let _ = (key_id, seen_at);
+        Err(crate::StoreError::Backend(
+            "forgetting a sighting is not supported".into(),
+        ))
+    }
 
     /// The certificate with the highest generation (rule 3).
     async fn current_certificate(&self) -> Result<Option<StoredCertificate>>;

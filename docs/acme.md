@@ -53,8 +53,13 @@ else in between:
    server serves the imported certificate: clients keep trusting it, and
    `3 1 1` TLSA records keep matching its key.
 3. Choose the authority in the console. The first ACME order keeps the
-   current key (rule 10), so the TLSA records still match after it; pick
-   the key type of the imported key.
+   current key whatever its type (rule 10), so the TLSA records still
+   match after it. The key type of the ACME settings (P-256 or RSA 2048)
+   is the type of the next key staged; an imported P-384 or RSA
+   3072/4096 key is kept until then.
+
+The import asks for `--confirm-key-change` when secure TLSA records are
+published and none names the imported key, as an upload does.
 
 Without the import, the server serves a self-signed certificate until
 the first ACME certificate arrives (section 5.3), which DANE senders and
@@ -155,7 +160,9 @@ port 80 through. Off by default: no new port is opened by an upgrade.
 The listener speaks HTTP/1.1 only (no h2c), gives a client 10 seconds
 for its request headers and closes every connection after 30 seconds
 whatever it does, so idle clients cannot hold its connection slots (an
-authority asks once and goes).
+authority asks once and goes). One client address holds at most 4
+connections at once, so a single peer that keeps reconnecting cannot
+take every slot.
 
 ### 3.3 DNS-01, later
 
@@ -377,26 +384,38 @@ as docs/dane.md section 5, done by the server:
    offers the switch after the record's TTL, and at least 24 hours, have
    passed since it was first seen. The 24 hours cover a cache that still
    holds the RRset from before the new record was added, under the TTL it
-   had then: a TTL lowered for the change does not show it.
+   had then: a TTL lowered for the change does not show it. A lookup that
+   finds the record gone again forgets the sighting: when it comes back,
+   the wait starts again.
 3. **Switch.** The next renewal (started at once) uses the staged key.
    The old record stays in use until the served certificate carries the
-   new key on every node: a renewal can fail or wait in backoff for
-   longer than any TTL. The DNS page lists it as `dane.in_use` until
-   then, and lists every key a future certificate may carry that is not
-   served yet (the switched key, and a key staged after it) as
-   `dane.next_key`. Remove the old record only after that, and after its
-   TTL.
+   new key: a renewal can fail or wait in backoff for longer than any
+   TTL. What the API can tell is what the node that answers serves: its
+   DNS page lists the old record as `dane.in_use` and the status shows a
+   newer certificate it does not serve yet as `pendingGeneration`, both
+   about that node's listener only. Every node loads a new certificate
+   when it is told, and by itself within a minute; with several nodes,
+   check each (or wait a few minutes after the new certificate shows on
+   one) before removing the old record, and only after its TTL. Every
+   key a future certificate may carry that is not served yet (the
+   switched key, and a key staged after it) is listed as
+   `dane.next_key`.
 
 The switch and the drop of a staged key name the key by its TLSA record,
 as the console showed it; when another key is staged by then, nothing
 changes (`tls.key_changed`).
 
 A key change also happens without DANE (no TLSA published): then the
-console skips the wait.
+console skips the wait. A key is staged and switched only while the
+source is ACME, as the database says when the change is written: an
+upload that comes in meanwhile makes the switch answer `tls.not_acme`.
 
-An uploaded certificate brings its own key. When it differs from the
-served key and a secure TLSA record is published, the console warns
-before the upload replaces the certificate.
+An uploaded (or imported) certificate brings its own key, which may be
+ECDSA P-256 or P-384, or RSA 2048, 3072 or 4096. The published records
+decide whether to ask: when secure TLSA records are published and none
+names the new key (or that cannot be told), the console asks before the
+upload replaces the certificate; when one names it, it does not, whatever
+was stored before.
 
 ---
 
@@ -651,7 +670,7 @@ API):
     "issuer": "CN=E7, O=Let's Encrypt, C=US",
     "notBefore": "2026-12-01T00:00:00Z",
     "notAfter": "2027-03-01T00:00:00Z",
-    "keyType": "ecdsa-p256",        // ecdsa-p256 | rsa-2048 | null (other)
+    "keyType": "ecdsa-p256",        // ecdsa-p256 | ecdsa-p384 | rsa-2048 | rsa-3072 | rsa-4096 | null
     "tlsa": "3 1 1 0f3a…",
     "selfSigned": false
   },
@@ -700,8 +719,13 @@ and answers like `GET`. `POST /api/admin/tls/preflight` takes `{ "names":
 "hostnameAddresses": ["192.0.2.1"] }`. `PUT /api/admin/tls/upload` takes
 `{ "cert": "<PEM chain>", "key": "<PEM key>", "confirmKeyChange": false }`
 and answers like `GET`; it refuses with `tls.dane_key_change` (409) when
-the key differs from the served one, a secure TLSA record is published,
-and `confirmKeyChange` is false. An upload is checked against the newest
+secure TLSA records are published (or cannot be checked) and none names
+the new key, and `confirmKeyChange` is false. `"eab": null` in `PUT
+/api/admin/tls/acme` keeps the binding stored for the same directory at
+the moment the settings are written, and settings already stored are no
+change (no new epoch); `keyType` there is `ecdsa-p256` or `rsa-2048`.
+Staging a key and switching to it answer `tls.not_acme` when the source
+is not ACME as the change is written. An upload is checked against the newest
 certificate in the database and stored only if that is still the newest;
 when another came in meanwhile, the checks (the DANE one included) run
 again against it, at most three times, then `tls.changed` (409). Every

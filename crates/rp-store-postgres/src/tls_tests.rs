@@ -7,8 +7,8 @@ use crate::testing::{self, wait_for_waiter};
 use crate::{PostgresStore, ops, tls};
 use rp_store::TlsStore;
 use rp_store::tls::{
-    ACME_LEASE, CertSource, ChallengeKind, KeyState, KeyType, LeaseGuard, NewCertificate,
-    StoredChallenge, TlsSettingsUpdate, UploadKey,
+    ACME_LEASE, CertSource, ChallengeKind, EabUpdate, KeyState, KeyType, LeaseGuard,
+    NewCertificate, StoredChallenge, TlsSettingsUpdate, UploadKey,
 };
 use rp_store::{Store, StoreError};
 use std::sync::Arc;
@@ -18,12 +18,16 @@ const NOW: i64 = 1_000_000;
 /// How long a call that must wait is watched for not finishing.
 const WAITS: Duration = Duration::from_millis(300);
 
+/// ACME settings, different from every earlier call, so that storing
+/// them is a change.
 fn update() -> TlsSettingsUpdate {
+    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     TlsSettingsUpdate {
         source: CertSource::Acme,
         directory_url: Some("https://acme.test/directory".into()),
-        contact: None,
-        eab: None,
+        contact: Some(format!("mailto:postmaster+{call}@example.test")),
+        eab: EabUpdate::Clear,
         challenge: ChallengeKind::TlsAlpn01,
         key_type: KeyType::EcdsaP256,
         names: Vec::new(),
@@ -55,7 +59,11 @@ fn challenge(epoch: i64) -> StoredChallenge {
 /// Settings, a current key and the lease held by node-a until `NOW + 600`.
 async fn leased() -> (Arc<PostgresStore>, LeaseGuard, i64) {
     let store = Arc::new(testing::store().await);
-    let settings = store.put_tls_settings(update(), NOW).await.unwrap();
+    let settings = store
+        .put_tls_settings(update(), NOW)
+        .await
+        .unwrap()
+        .settings;
     assert!(
         store
             .claim_job(ACME_LEASE, "node-a", NOW, NOW + 600)
@@ -160,7 +168,13 @@ async fn a_settings_change_waits_for_a_guarded_write() {
         assert!(guarded_on(&mut held, write, guard.clone(), key).await);
         let mut change = tokio::spawn({
             let store = store.clone();
-            async move { store.put_tls_settings(update(), NOW).await.unwrap() }
+            async move {
+                store
+                    .put_tls_settings(update(), NOW)
+                    .await
+                    .unwrap()
+                    .settings
+            }
         });
         assert!(
             tokio::time::timeout(WAITS, &mut change).await.is_err(),
@@ -313,6 +327,7 @@ async fn an_upload_under_way_ends_a_guarded_install() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_staged_key_and_an_install_naming_it_do_not_both_go_through() {
     let store = Arc::new(testing::store().await);
+    store.put_tls_settings(update(), NOW).await.unwrap();
     let next = store
         .add_tls_key(KeyType::EcdsaP256, b"n", KeyState::Next, NOW)
         .await
@@ -580,4 +595,83 @@ async fn an_upload_waits_for_an_install_under_way_and_then_fails() {
     assert_eq!(served.source, CertSource::SelfSigned);
     assert_eq!(store.tls_settings().await.unwrap().unwrap().epoch, epoch);
     assert_eq!(store.tls_keys().await.unwrap().len(), 1);
+}
+
+/// Rule 8 at the moment it matters: an upload under way (the source
+/// becoming `uploaded`) when a key is staged. The staging waits for the
+/// settings row, then sees the new source and stages nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_staging_waits_for_an_upload_under_way_and_then_fails() {
+    let store = Arc::new(testing::store().await);
+    store.put_tls_settings(update(), NOW).await.unwrap();
+    let key = store
+        .add_tls_key(KeyType::EcdsaP256, b"k", KeyState::Current, NOW)
+        .await
+        .unwrap();
+    let mut upload = store.begin_alone().await;
+    tls::install_certificate(&mut upload, certificate(CertSource::Uploaded, key.id), NOW)
+        .await
+        .unwrap();
+    let stage = tokio::spawn({
+        let store = store.clone();
+        async move {
+            store
+                .add_tls_key(KeyType::EcdsaP256, b"n", KeyState::Next, NOW)
+                .await
+        }
+    });
+    wait_for_waiter(&mut upload, "the staging did not wait for the upload").await;
+    commit(upload).await;
+    assert!(matches!(
+        stage.await.unwrap(),
+        Err(StoreError::Conflict("tls_source"))
+    ));
+    assert_eq!(store.tls_keys().await.unwrap().len(), 1);
+}
+
+/// A drop of the staged key under way when a switch reads it: the switch
+/// reads the staged key under its row lock, so it waits, finds it gone
+/// and changes nothing (the current key is not retired for a key that is
+/// not there).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_switch_waits_for_a_drop_under_way_and_changes_nothing() {
+    let store = Arc::new(testing::store().await);
+    let settings = store
+        .put_tls_settings(update(), NOW)
+        .await
+        .unwrap()
+        .settings;
+    let current = store
+        .add_tls_key(KeyType::EcdsaP256, b"c", KeyState::Current, NOW)
+        .await
+        .unwrap();
+    let next = store
+        .add_tls_key(KeyType::EcdsaP256, b"n", KeyState::Next, NOW)
+        .await
+        .unwrap();
+    let mut dropping = store.begin_alone().await;
+    sqlx::query("SELECT id FROM tls_key WHERE state = 'next' FOR UPDATE")
+        .execute(&mut dropping)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM tls_key WHERE id = $1")
+        .bind(next.id)
+        .execute(&mut dropping)
+        .await
+        .unwrap();
+    let switch = tokio::spawn({
+        let store = store.clone();
+        async move { store.switch_tls_key(next.id, NOW).await }
+    });
+    wait_for_waiter(&mut dropping, "the switch did not wait for the drop").await;
+    commit(dropping).await;
+    assert!(switch.await.unwrap().is_err());
+    let keys = store.tls_keys().await.unwrap();
+    assert_eq!(keys.len(), 1);
+    assert_eq!(keys[0].id, current.id);
+    assert_eq!(keys[0].state, KeyState::Current);
+    assert_eq!(
+        store.tls_settings().await.unwrap().unwrap().epoch,
+        settings.epoch
+    );
 }

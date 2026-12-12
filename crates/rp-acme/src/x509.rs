@@ -6,7 +6,10 @@
 //! ECDSA P-256 and RSA 2048. The crypto is aws-lc-rs, through rcgen for
 //! signing and x509-cert for parsing.
 
-use rcgen::{CertificateParams, DnType, KeyPair, PKCS_ECDSA_P256_SHA256, PKCS_RSA_SHA256};
+use rcgen::{
+    CertificateParams, DnType, KeyPair, PKCS_ECDSA_P256_SHA256, PKCS_ECDSA_P384_SHA384,
+    PKCS_RSA_SHA256,
+};
 use rp_store::tls::KeyType;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -45,36 +48,53 @@ pub struct ChainInfo {
 const OID_RSA: &str = "1.2.840.113549.1.1.1";
 const OID_EC: &str = "1.2.840.10045.2.1";
 const OID_P256: &str = "1.2.840.10045.3.1.7";
+const OID_P384: &str = "1.3.132.0.34";
+
+/// The type of an RSA key of `bits`, if it is one the server knows.
+fn rsa_type(bits: usize) -> Option<KeyType> {
+    match bits {
+        2048 => Some(KeyType::Rsa2048),
+        3072 => Some(KeyType::Rsa3072),
+        4096 => Some(KeyType::Rsa4096),
+        _ => None,
+    }
+}
 
 /// A new private key, PKCS #8 DER.
 pub fn generate_key(key_type: KeyType) -> Result<Vec<u8>, X509Error> {
     let key = match key_type {
         KeyType::EcdsaP256 => KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256),
         KeyType::Rsa2048 => KeyPair::generate_rsa_for(&PKCS_RSA_SHA256, rcgen::RsaKeySize::_2048),
+        KeyType::EcdsaP384 => KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384),
+        KeyType::Rsa3072 => KeyPair::generate_rsa_for(&PKCS_RSA_SHA256, rcgen::RsaKeySize::_3072),
+        KeyType::Rsa4096 => KeyPair::generate_rsa_for(&PKCS_RSA_SHA256, rcgen::RsaKeySize::_4096),
     }
     .map_err(|e| error("generating a key", e))?;
     Ok(key.serialize_der())
 }
 
-/// The key pair of a PKCS #8 key, P-256 or RSA.
+/// The key pair of a PKCS #8 key, P-256, P-384 or RSA.
 fn key_pair(pkcs8: &[u8]) -> Result<KeyPair, X509Error> {
     let der = PrivatePkcs8KeyDer::from(pkcs8);
     KeyPair::from_pkcs8_der_and_sign_algo(&der, &PKCS_ECDSA_P256_SHA256)
+        .or_else(|_| KeyPair::from_pkcs8_der_and_sign_algo(&der, &PKCS_ECDSA_P384_SHA384))
         .or_else(|_| KeyPair::from_pkcs8_der_and_sign_algo(&der, &PKCS_RSA_SHA256))
         .map_err(|e| error("reading the key", e))
 }
 
-/// The type of a PKCS #8 key, if it is one of the two the server makes.
+/// The type of a PKCS #8 key, if it is one of [`KeyType`].
 pub fn key_type(pkcs8: &[u8]) -> Option<KeyType> {
     let key = key_pair(pkcs8).ok()?;
     if key.algorithm() == &PKCS_ECDSA_P256_SHA256 {
         Some(KeyType::EcdsaP256)
+    } else if key.algorithm() == &PKCS_ECDSA_P384_SHA384 {
+        Some(KeyType::EcdsaP384)
     } else {
         let bits = aws_lc_rs::rsa::KeyPair::from_pkcs8(pkcs8)
             .ok()?
             .public_modulus_len()
             * 8;
-        (bits == 2048).then_some(KeyType::Rsa2048)
+        rsa_type(bits)
     }
 }
 
@@ -200,11 +220,13 @@ pub fn parse_chain(pem: &str) -> Result<ChainInfo, X509Error> {
             .as_ref()
             .and_then(|p| p.decode_as::<x509_cert::der::asn1::ObjectIdentifier>().ok())
             .map(|oid| oid.to_string());
-        (curve.as_deref() == Some(OID_P256)).then_some(KeyType::EcdsaP256)
+        match curve.as_deref() {
+            Some(OID_P256) => Some(KeyType::EcdsaP256),
+            Some(OID_P384) => Some(KeyType::EcdsaP384),
+            _ => None,
+        }
     } else if algorithm == OID_RSA {
-        rsa_modulus_bits(spki.subject_public_key.raw_bytes())
-            .filter(|bits| *bits == 2048)
-            .map(|_| KeyType::Rsa2048)
+        rsa_modulus_bits(spki.subject_public_key.raw_bytes()).and_then(rsa_type)
     } else {
         None
     };
@@ -252,7 +274,9 @@ pub fn key_matches(chain: &ChainInfo, pkcs8: &[u8]) -> bool {
     let (Some((algorithm, bits)), Ok(key)) = (server_key(chain), key_pair(pkcs8)) else {
         return false;
     };
-    let expected = if key.algorithm() == &PKCS_ECDSA_P256_SHA256 {
+    let expected = if key.algorithm() == &PKCS_ECDSA_P256_SHA256
+        || key.algorithm() == &PKCS_ECDSA_P384_SHA384
+    {
         OID_EC
     } else {
         OID_RSA
@@ -275,11 +299,21 @@ pub fn key_from_pem(pem: &str) -> Result<Vec<u8>, X509Error> {
             encoded.as_ref().to_vec()
         }
         PrivateKeyDer::Sec1(der) => {
-            let ec = aws_lc_rs::signature::EcdsaKeyPair::from_private_key_der(
+            let ec = [
                 &aws_lc_rs::signature::ECDSA_P256_SHA256_ASN1_SIGNING,
-                der.secret_sec1_der(),
-            )
-            .map_err(|e| error("reading the EC key (only P-256 is supported)", e))?;
+                &aws_lc_rs::signature::ECDSA_P384_SHA384_ASN1_SIGNING,
+            ]
+            .into_iter()
+            .find_map(|curve| {
+                aws_lc_rs::signature::EcdsaKeyPair::from_private_key_der(
+                    curve,
+                    der.secret_sec1_der(),
+                )
+                .ok()
+            })
+            .ok_or_else(|| {
+                X509Error("reading the EC key: only P-256 and P-384 are supported".into())
+            })?;
             ec.to_pkcs8v1()
                 .map_err(|e| error("encoding the EC key", e))?
                 .as_ref()

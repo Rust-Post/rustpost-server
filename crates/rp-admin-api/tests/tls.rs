@@ -84,6 +84,9 @@ enum Answer {
 struct FakeAuthorities {
     answer: Mutex<Answer>,
     requests: Mutex<Vec<AccountRequest>>,
+    /// Runs while the next account is opened, as another administrator's
+    /// request would.
+    during_open: Mutex<Option<Hook>>,
 }
 
 struct NoAuthority(rp_acme::DirectoryInfo);
@@ -127,6 +130,10 @@ impl rp_acme::Authority for NoAuthority {
 impl Authorities for FakeAuthorities {
     async fn open(&self, request: &AccountRequest) -> Result<OpenedAccount, AcmeError> {
         self.requests.lock().unwrap().push(request.clone());
+        let hook = self.during_open.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook.await;
+        }
         let answer = self.answer.lock().unwrap().clone();
         match answer {
             Answer::Fails(error) => Err(error),
@@ -213,6 +220,7 @@ async fn env_with(mode: TlsMode, served: Option<Arc<rp_net::CertStore>>) -> Env 
     let acme = Arc::new(FakeAuthorities {
         answer: Mutex::new(Answer::Opens),
         requests: Mutex::new(Vec::new()),
+        during_open: Mutex::new(None),
     });
     let changes = Arc::new(AtomicUsize::new(0));
     let clock = Arc::new(AtomicI64::new(NOW));
@@ -899,6 +907,8 @@ async fn with_dane_a_key_whose_record_is_not_seen_waits() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_staged_key_can_be_dropped() {
     let env = managed().await;
+    env.put_acme().await;
+    let changes = env.changes();
     stage_directly(&env).await;
     let tlsa = env.staged_tlsa().await;
     // The old body-less form names no key: refused.
@@ -911,12 +921,12 @@ async fn a_staged_key_can_be_dropped() {
     assert_eq!(dropped.status, StatusCode::OK, "{}", dropped.body);
     assert_eq!(dropped.body["keys"]["next"], Value::Null);
     assert!(env.store.tls_keys().await.unwrap().is_empty());
-    assert_eq!(env.changes(), 1);
+    assert_eq!(env.changes(), changes + 1);
     // Twice: the key it names is gone.
     let again = env.drop_staged(&tlsa).await;
     assert_eq!(again.status, StatusCode::CONFLICT);
     assert_eq!(again.code(), "tls.key_changed");
-    assert_eq!(env.changes(), 1);
+    assert_eq!(env.changes(), changes + 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1589,4 +1599,301 @@ async fn a_certificate_from_files_is_imported_with_its_key() {
         tls.body["keys"]["current"]["tlsa"],
         tls.body["certificate"]["tlsa"]
     );
+}
+
+// ---------------------------------------------------------------------------
+// Decisions made inside the store's write (second review of feature/acme).
+
+/// A request to the router as `caller`, from inside a hook.
+fn request_as(caller: &Caller, method: &str, path: &str, body: Value) -> Request<Body> {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    request.extensions_mut().insert(caller.clone());
+    request
+}
+
+/// A certificate for the hostname with a key of the test's own (PEM).
+fn certificate_with(key: &rcgen::KeyPair) -> String {
+    let mut params = rcgen::CertificateParams::new(vec![HOST.to_owned()]).unwrap();
+    params.not_before = time::OffsetDateTime::from_unix_timestamp(NOW - 86_400).unwrap();
+    params.not_after = time::OffsetDateTime::from_unix_timestamp(NOW + 90 * 86_400).unwrap();
+    params.self_signed(key).unwrap().pem()
+}
+
+/// D1: the switch is decided ACME or not when it writes. An upload that
+/// keeps the current key commits during the switch's DNS lookup: the
+/// source is `uploaded` then, and the staged key is not made current.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_switch_after_an_upload_came_in_is_refused() {
+    let env = env_with(TlsMode::Managed, Some(served_managed())).await;
+    env.put_acme().await;
+    let current = rcgen::KeyPair::generate().unwrap();
+    env.store
+        .add_tls_key(
+            KeyType::EcdsaP256,
+            &current.serialize_der(),
+            KeyState::Current,
+            NOW,
+        )
+        .await
+        .unwrap();
+    let staged = stage_directly(&env).await;
+    let tlsa = env.staged_tlsa().await;
+    let (router, root) = (env.router.clone(), env.root.clone());
+    let upload = json!({"cert": certificate_with(&current), "key": current.serialize_pem(),
+                        "confirmKeyChange": true});
+    env.dns.during_next_tlsa_lookup(Box::pin(async move {
+        let response = router
+            .oneshot(request_as(&root, "PUT", "/tls/upload", upload))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }));
+    let switched = env.switch(&tlsa).await;
+    assert_eq!(switched.status, StatusCode::CONFLICT, "{}", switched.body);
+    assert_eq!(switched.code(), "tls.not_acme");
+    let keys = env.store.tls_keys().await.unwrap();
+    let state = |id: i64| keys.iter().find(|k| k.id == id).map(|k| k.state);
+    assert_eq!(
+        state(staged),
+        Some(KeyState::Next),
+        "the staged key stays staged"
+    );
+    let settings = env.store.tls_settings().await.unwrap().unwrap();
+    assert_eq!(settings.source, CertSource::Uploaded);
+}
+
+/// D2: a `null` binding keeps the one stored when the settings are
+/// written, not the one read before the account was opened: another
+/// administrator's binding, stored meanwhile, stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_null_eab_keeps_a_binding_stored_while_the_account_opened() {
+    let env = managed().await;
+    let mut body = acme_body(&[]);
+    body["eab"] = json!({"keyId": "kid-1", "hmacKey": generated_hmac()});
+    assert_eq!(
+        env.root("PUT", "/tls/acme", Some(body)).await.status,
+        StatusCode::OK
+    );
+    let store = env.store.clone();
+    *env.acme.during_open.lock().unwrap() = Some(Box::pin(async move {
+        let stored = store.tls_settings().await.unwrap().unwrap();
+        let other = rp_store::tls::TlsSettingsUpdate {
+            source: stored.source,
+            directory_url: stored.directory_url,
+            contact: stored.contact,
+            eab: rp_store::tls::EabUpdate::Set(rp_store::tls::Eab {
+                key_id: "kid-2".into(),
+                hmac_key: generated_hmac(),
+            }),
+            challenge: stored.challenge,
+            key_type: stored.key_type,
+            names: stored.names,
+        };
+        store.put_tls_settings(other, NOW).await.unwrap();
+    }));
+    let changed = env
+        .root(
+            "PUT",
+            "/tls/acme",
+            Some(acme_body(&["autoconfig.example.test"])),
+        )
+        .await;
+    assert_eq!(changed.status, StatusCode::OK, "{}", changed.body);
+    let settings = env.store.tls_settings().await.unwrap().unwrap();
+    assert_eq!(settings.eab.map(|e| e.key_id).as_deref(), Some("kid-2"));
+    assert_eq!(settings.names, ["autoconfig.example.test"]);
+}
+
+/// D2: whether a PUT changes anything is decided when it writes: settings
+/// another administrator changed meanwhile to what this PUT asks are no
+/// change, and wake nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_put_that_another_admin_already_made_changes_nothing() {
+    let env = managed().await;
+    assert_eq!(env.put_acme().await.status, StatusCode::OK);
+    let (router, root) = (env.router.clone(), env.root.clone());
+    let wanted = acme_body(&["www.other.org"]);
+    let same = wanted.clone();
+    *env.acme.during_open.lock().unwrap() = Some(Box::pin(async move {
+        let response = router
+            .oneshot(request_as(&root, "PUT", "/tls/acme", same))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }));
+    let changes = env.changes();
+    let epoch = env.store.tls_settings().await.unwrap().unwrap().epoch;
+    let reply = env.root("PUT", "/tls/acme", Some(wanted)).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    // The other administrator's PUT made the change, this one none.
+    assert_eq!(env.changes(), changes + 1);
+    assert_eq!(
+        env.store.tls_settings().await.unwrap().unwrap().epoch,
+        epoch + 1
+    );
+}
+
+/// D4: the DANE question is decided by the published records. Into an
+/// empty database, a key no published record names needs confirming.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_into_an_empty_database_asks_when_records_name_another_key() {
+    let env = managed().await;
+    env.dns.set(
+        &format!("_25._tcp.{HOST}"),
+        RecordKind::Tlsa,
+        &["3 1 1 0f3a0f3a0f3a0f3a0f3a0f3a0f3a0f3a0f3a0f3a0f3a0f3a0f3a0f3a0f3a0f3a"],
+    );
+    let (cert, key) = certificate(&[HOST]);
+    let asked = env
+        .root(
+            "PUT",
+            "/tls/upload",
+            Some(json!({"cert": cert, "key": key})),
+        )
+        .await;
+    assert_eq!(asked.status, StatusCode::CONFLICT, "{}", asked.body);
+    assert_eq!(asked.code(), "tls.dane_key_change");
+    assert_eq!(env.store.current_certificate().await.unwrap(), None);
+    // `rustpost tls import` decides the same way.
+    let imported = env.admin.import_certificate(&cert, &key, false).await;
+    assert_eq!(imported.unwrap_err(), "tls.dane_key_change");
+    let confirmed = env
+        .root(
+            "PUT",
+            "/tls/upload",
+            Some(json!({"cert": cert, "key": key, "confirmKeyChange": true})),
+        )
+        .await;
+    assert_eq!(confirmed.status, StatusCode::OK, "{}", confirmed.body);
+}
+
+/// D4: a new key whose record is already published needs no confirming,
+/// whatever was stored before.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_whose_key_is_published_needs_no_confirmation() {
+    let env = managed().await;
+    let (first, first_key) = certificate(&[HOST]);
+    assert_eq!(
+        env.root(
+            "PUT",
+            "/tls/upload",
+            Some(json!({"cert": first, "key": first_key}))
+        )
+        .await
+        .status,
+        StatusCode::OK
+    );
+    let (next, next_key) = certificate(&[HOST]);
+    let first_tlsa = format!(
+        "3 1 1 {}",
+        rp_acme::x509::parse_chain(&first).unwrap().spki_sha256
+    );
+    let next_tlsa = format!(
+        "3 1 1 {}",
+        rp_acme::x509::parse_chain(&next).unwrap().spki_sha256
+    );
+    env.dns.set(
+        &format!("_25._tcp.{HOST}"),
+        RecordKind::Tlsa,
+        &[&first_tlsa, &next_tlsa],
+    );
+    let uploaded = env
+        .root(
+            "PUT",
+            "/tls/upload",
+            Some(json!({"cert": next, "key": next_key})),
+        )
+        .await;
+    assert_eq!(uploaded.status, StatusCode::OK, "{}", uploaded.body);
+}
+
+/// D5: a record seen, then gone, then back is a new sighting: the wait
+/// starts again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_record_that_was_gone_starts_the_wait_again() {
+    let env = managed().await;
+    env.put_acme().await;
+    stage_directly(&env).await;
+    let next = env.staged_tlsa().await;
+    let name = format!("_25._tcp.{HOST}");
+    let other = "3 1 1 0f3a0f3a0f3a0f3a0f3a0f3a0f3a0f3a0f3a0f3a0f3a0f3a0f3a0f3a0f3a0f3a";
+    env.dns.set(&name, RecordKind::Tlsa, &[other, &next]);
+    let seen = env.root("GET", "/tls", None).await;
+    assert_eq!(
+        seen.body["keys"]["next"]["firstSeenInDns"],
+        "2027-01-15T08:00:00Z"
+    );
+    // Gone again.
+    env.clock.store(NOW + 3600, Ordering::SeqCst);
+    env.dns.set(&name, RecordKind::Tlsa, &[other]);
+    let gone = env.root("GET", "/tls", None).await;
+    assert_eq!(gone.body["keys"]["next"]["firstSeenInDns"], Value::Null);
+    // Back a day after the first sighting: not allowed at once.
+    env.clock.store(NOW + 86_400, Ordering::SeqCst);
+    env.dns.set(&name, RecordKind::Tlsa, &[other, &next]);
+    let back = env.root("GET", "/tls", None).await;
+    assert_eq!(
+        back.body["keys"]["next"]["firstSeenInDns"],
+        "2027-01-16T08:00:00Z"
+    );
+    assert_eq!(back.body["keys"]["next"]["switchAllowedAt"], Value::Null);
+    assert_eq!(env.switch(&next).await.code(), "tls.key_switch_early");
+    env.clock.store(NOW + 2 * 86_400, Ordering::SeqCst);
+    assert_eq!(env.switch(&next).await.status, StatusCode::OK);
+}
+
+/// D6: an uploaded or imported certificate may bring a P-384 or a larger
+/// RSA key (certbot makes them); ACME settings still name only P-256 and
+/// RSA 2048.
+#[tokio::test(flavor = "multi_thread")]
+async fn uploads_take_p384_and_larger_rsa_keys() {
+    let env = env_with(TlsMode::Managed, Some(served_managed())).await;
+    for (algorithm, key_type) in [
+        (&rcgen::PKCS_ECDSA_P384_SHA384, "ecdsa-p384"),
+        (&rcgen::PKCS_RSA_SHA256, "rsa-3072"),
+    ] {
+        let key = if key_type == "rsa-3072" {
+            rcgen::KeyPair::generate_rsa_for(algorithm, rcgen::RsaKeySize::_3072).unwrap()
+        } else {
+            rcgen::KeyPair::generate_for(algorithm).unwrap()
+        };
+        let cert = certificate_with(&key);
+        let uploaded = env
+            .root(
+                "PUT",
+                "/tls/upload",
+                Some(json!({"cert": cert, "key": key.serialize_pem(), "confirmKeyChange": true})),
+            )
+            .await;
+        assert_eq!(
+            uploaded.status,
+            StatusCode::OK,
+            "{key_type}: {}",
+            uploaded.body
+        );
+        env.reload().await;
+        let tls = env.root("GET", "/tls", None).await;
+        assert_eq!(tls.body["certificate"]["keyType"], key_type);
+        assert_eq!(tls.body["keys"]["current"]["keyType"], key_type);
+        assert_eq!(
+            tls.body["keys"]["current"]["tlsa"],
+            tls.body["certificate"]["tlsa"]
+        );
+    }
+    let mut body = acme_body(&[]);
+    body["keyType"] = json!("ecdsa-p384");
+    assert_eq!(
+        env.root("PUT", "/tls/acme", Some(body)).await.errors(),
+        [("keyType".to_owned(), "value.invalid".to_owned())]
+    );
+}
+
+/// An EAB HMAC key made for the run (base64url): no key in the source.
+fn generated_hmac() -> String {
+    uuid::Uuid::now_v7().simple().to_string()
 }
