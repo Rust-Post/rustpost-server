@@ -5248,3 +5248,58 @@ fn a_resend_beyond_the_counters_waits() {
         Some("acme.limit".to_string())
     );
 }
+
+/// An order attempt is stamped no earlier than its `newOrder` goes out,
+/// also when the guarded write before it takes a few seconds (rule 7).
+#[test]
+fn an_attempt_is_stamped_no_earlier_than_its_send() {
+    let mut sim = Sim::new(&[0], &[]);
+    let id = loop {
+        if let Some(id) = sim.sent(|c| matches!(c, Call::Open { .. })) {
+            break id;
+        }
+        sim.tick();
+    };
+    // The write before newOrder takes 3 s (under WRITE_LIMIT).
+    sim.w().slow_save = Some(3);
+    sim.answer(id);
+    let w = sim.w();
+    let sent = *w.order_sends.last().expect("newOrder sent");
+    let state = state_of(&w);
+    let stamp = *state.attempts.last().unwrap();
+    assert!(stamp >= sent, "stamped {}s before the send", sent - stamp);
+}
+
+/// A rateLimited wait holds for opening the account on the ARI path too: a
+/// new process (no account in memory) does not open one during the wait.
+#[test]
+fn no_account_opened_for_ari_during_a_rate_limited_wait() {
+    let mut sim = Sim::new(&[0], &[]);
+    for auth in sim.w().auth.values_mut() {
+        auth.info.ari = true;
+    }
+    sim.run_until("the first certificate", |w| w.stats.installs == 1);
+    for _ in 0..50 {
+        sim.tick();
+    }
+    let until = {
+        let mut w = sim.w();
+        let now = w.now;
+        let mut state = state_of(&w);
+        state.rate_limited_until = Some(now + 5_000);
+        state.rate_limited_directory = Some(DIRS[0].to_string());
+        state.ari_check_at = Some(now);
+        w.state_json = Some(serde_json::to_string(&state).unwrap());
+        now + 5_000
+    };
+    restart_node(&sim.world, &mut sim.nodes, 0);
+    sim.poll();
+    while sim.w().now < until - 1 {
+        assert!(
+            sim.sent(|c| matches!(c, Call::Open { .. })).is_none(),
+            "opened the account during the wait\n{}",
+            report(&sim.w())
+        );
+        sim.tick();
+    }
+}
