@@ -19,12 +19,14 @@ type Answer = Result<Vec<String>, DnsError>;
 type Validated = Result<(Vec<String>, Status), DnsError>;
 
 /// The server's certificate chains, server certificate first, for the
-/// DANE entries: the one it serves (loaded at startup) and the one in the
-/// certificate file now. Both empty without `[tls]`.
+/// DANE entries: the one the listener serves, and those carrying a key a
+/// future certificate may have that the listener does not serve yet (the
+/// certificate file now; in managed mode the current key after a switch
+/// and the staged one). Empty without `[tls]`.
 #[derive(Clone, Debug, Default)]
 pub struct Certificates {
     pub served: Vec<Vec<u8>>,
-    pub on_disk: Vec<Vec<u8>>,
+    pub upcoming: Vec<Vec<Vec<u8>>>,
 }
 
 /// How one record stands.
@@ -233,9 +235,9 @@ pub async fn run(
         .collect();
     let host_dnssec = crate::dns::host_dnssec_record(hostname);
     let host_secure = spawn_validated(resolver, host_dnssec.name.clone(), RecordKind::A);
-    let tlsa = crate::dns::tlsa_records(hostname, &certificates.served, &certificates.on_disk);
+    let tlsa = crate::dns::tlsa_entries(hostname, &certificates.served, &certificates.upcoming);
     let tlsa_lookup = (!tlsa.is_empty())
-        .then(|| spawn_validated(resolver, tlsa[0].name.clone(), RecordKind::Tlsa));
+        .then(|| spawn_validated(resolver, tlsa[0].record.name.clone(), RecordKind::Tlsa));
     // WKD's name may hold the server's addresses instead of a CNAME.
     let wkd_addresses: Vec<_> = records
         .iter()
@@ -311,15 +313,15 @@ pub async fn run(
     about_server.push(dnssec(host_dnssec, finish_validated(host_secure).await));
     if let Some(lookup) = tlsa_lookup {
         let answer = finish_validated(lookup).await;
-        let served = !certificates.served.is_empty();
-        for (at, record) in tlsa.into_iter().enumerate() {
-            let next = !served || at > 0;
-            let chain = if next {
-                &certificates.on_disk
-            } else {
-                &certificates.served
-            };
-            about_server.push(dane(record, answer.clone(), chain, next));
+        let upcoming = tlsa.iter().any(|entry| entry.next);
+        for entry in tlsa {
+            let mut check = dane(entry.record, answer.clone(), &entry.chain, entry.next);
+            // The served key's record stays until the served certificate
+            // carries the new key (docs/acme.md 6): say so while one waits.
+            if upcoming && !entry.next && check.status == "ok" {
+                check.detail = Some("dane.in_use");
+            }
+            about_server.push(check);
         }
     }
     (checks, about_server)

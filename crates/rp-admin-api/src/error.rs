@@ -26,7 +26,8 @@ pub struct Problem {
     /// `dkim.active`, `sender.limit`, `antispam.unavailable`,
     /// `csrf.missing_header`, `csrf.bad_origin` or `server.error`; for
     /// certificates `tls.managed_by_file`, `tls.not_acme`,
-    /// `tls.dane_key_change`, `tls.key_switch_early`, `tls.invalid`,
+    /// `tls.dane_key_change`, `tls.key_switch_early`, `tls.key_changed`,
+    /// `tls.changed`, `tls.invalid`,
     /// `acme.rate_limited`, `acme.terms` or `acme.unreachable`.
     pub code: &'static str,
     /// Why, in English, where the code alone does not say: `tls.invalid`
@@ -72,6 +73,14 @@ impl ApiError {
         self.0.code
     }
 
+    /// The code, with the detail when there is one: for the command line.
+    pub fn describe(&self) -> String {
+        match &self.0.detail {
+            Some(detail) => format!("{}: {detail}", self.0.code),
+            None => self.0.code.to_owned(),
+        }
+    }
+
     pub fn new(status: StatusCode, code: &'static str, title: &'static str) -> Self {
         Self(
             Problem {
@@ -110,6 +119,14 @@ impl ApiError {
             "tls.key_switch_early" => (
                 StatusCode::CONFLICT,
                 "The staged key's TLSA record is not in DNS long enough yet",
+            ),
+            "tls.key_changed" => (
+                StatusCode::CONFLICT,
+                "The staged key is not the one the request names",
+            ),
+            "tls.changed" => (
+                StatusCode::CONFLICT,
+                "The served certificate kept changing; try again",
             ),
             "tls.invalid" => (
                 StatusCode::UNPROCESSABLE_ENTITY,

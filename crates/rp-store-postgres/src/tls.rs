@@ -316,7 +316,7 @@ async fn add_tls_key(
     key_from(&row)
 }
 
-async fn switch_tls_key(conn: &mut Conn, now: i64) -> Result<TlsSettings> {
+async fn switch_tls_key(conn: &mut Conn, expected_next: i64, now: i64) -> Result<TlsSettings> {
     // The settings row first, as every other path takes it.
     let next: Option<(i64, String)> =
         sqlx::query_as("SELECT id, key_type FROM tls_key WHERE state = 'next'")
@@ -339,6 +339,10 @@ async fn switch_tls_key(conn: &mut Conn, now: i64) -> Result<TlsSettings> {
         // The caller's transaction is rolled back, and the epoch with it.
         return Err(StoreError::NotFound("tls_key"));
     };
+    // Rule 7: the key the administrator's checks were made for.
+    if next != expected_next {
+        return Err(StoreError::Conflict("tls_key"));
+    }
     // Retire first: the index allows one current key at any moment.
     sqlx::query("UPDATE tls_key SET state = 'retired' WHERE state = 'current'")
         .execute(&mut *conn)
@@ -352,18 +356,35 @@ async fn switch_tls_key(conn: &mut Conn, now: i64) -> Result<TlsSettings> {
     Ok(settings)
 }
 
-async fn drop_next_tls_key(conn: &mut Conn) -> Result<()> {
-    // Locked first, so an install that names the key either committed
-    // before (and the key is then only retired, as its certificate needs
-    // it) or fails its reference after this commits.
-    let next: Option<i64> =
-        sqlx::query_scalar("SELECT id FROM tls_key WHERE state = 'next' FOR UPDATE")
-            .fetch_optional(&mut *conn)
-            .await
-            .map_err(map_err)?;
-    let Some(next) = next else {
-        return Ok(());
-    };
+/// Drops the staged key `expected_next` (rule 7).
+async fn drop_next_tls_key(conn: &mut Conn, expected_next: i64) -> Result<()> {
+    match staged_key(conn).await? {
+        None => Err(StoreError::NotFound("tls_key")),
+        Some(next) if next != expected_next => Err(StoreError::Conflict("tls_key")),
+        Some(next) => drop_key(conn, next).await,
+    }
+}
+
+/// The staged key, locked: an install that names it either committed
+/// before (and the key is then only retired, as its certificate needs it)
+/// or fails its reference after the caller commits.
+async fn staged_key(conn: &mut Conn) -> Result<Option<i64>> {
+    sqlx::query_scalar("SELECT id FROM tls_key WHERE state = 'next' FOR UPDATE")
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(map_err)
+}
+
+/// Drops whatever key is staged (an upload replaces it).
+async fn drop_any_staged_key(conn: &mut Conn) -> Result<()> {
+    match staged_key(conn).await? {
+        Some(next) => drop_key(conn, next).await,
+        None => Ok(()),
+    }
+}
+
+/// Deletes the locked key `next`, or retires it when a certificate names it.
+async fn drop_key(conn: &mut Conn, next: i64) -> Result<()> {
     let used: bool =
         sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM tls_certificate WHERE key_id = $1)")
             .bind(next)
@@ -433,13 +454,20 @@ async fn guard_holds(conn: &mut Conn, guard: &LeaseGuard) -> Result<bool> {
     Ok(lease.is_some_and(|(owner, expires_at)| owner == guard.owner && expires_at > guard.now))
 }
 
-/// Numbers and writes a certificate; the caller holds what rule 3 needs.
-async fn insert_certificate(conn: &mut Conn, certificate: NewCertificate, now: i64) -> Result<i64> {
+/// Takes [`INSTALL_LOCK`] until the transaction ends; taking it again in
+/// the same transaction is free.
+async fn lock_installs(conn: &mut Conn) -> Result<()> {
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(INSTALL_LOCK)
         .execute(&mut *conn)
         .await
         .map_err(map_err)?;
+    Ok(())
+}
+
+/// Numbers and writes a certificate; the caller holds what rule 3 needs.
+async fn insert_certificate(conn: &mut Conn, certificate: NewCertificate, now: i64) -> Result<i64> {
+    lock_installs(conn).await?;
     sqlx::query_scalar(
         "INSERT INTO tls_certificate (generation, source, key_id, chain_pem, names, \
          not_before, not_after, installed_at) \
@@ -480,6 +508,7 @@ async fn upload_certificate(
     conn: &mut Conn,
     key: UploadKey,
     mut certificate: NewCertificate,
+    expected_generation: Option<i64>,
     now: i64,
 ) -> Result<i64> {
     // The settings row first, as every other path takes it.
@@ -488,6 +517,13 @@ async fn upload_certificate(
         UploadKey::Current(_) => KeyType::EcdsaP256,
     };
     bump_epoch(conn, Some(CertSource::Uploaded), key_type, now).await?;
+    // Rule 7: the certificate the upload was decided against is still the
+    // newest. Generations only change under the install lock, held from
+    // here to the commit (insert_certificate takes it again).
+    lock_installs(conn).await?;
+    if certificate_generation(conn).await? != expected_generation {
+        return Err(StoreError::Conflict("tls_certificate"));
+    }
     let current: Option<i64> =
         sqlx::query_scalar("SELECT id FROM tls_key WHERE state = 'current' FOR UPDATE")
             .fetch_optional(&mut *conn)
@@ -497,7 +533,7 @@ async fn upload_certificate(
         UploadKey::Current(id) if current == Some(id) => id,
         UploadKey::Current(_) => return Err(StoreError::Conflict("tls_key")),
         UploadKey::New { key_type, pkcs8 } => {
-            drop_next_tls_key(conn).await?;
+            drop_any_staged_key(conn).await?;
             sqlx::query("UPDATE tls_key SET state = 'retired' WHERE state = 'current'")
                 .execute(&mut *conn)
                 .await
@@ -721,12 +757,12 @@ impl TlsStore for PostgresStore {
         write!(self, |c| add_tls_key(c, key_type, pkcs8, state, now))
     }
 
-    async fn switch_tls_key(&self, now: i64) -> Result<TlsSettings> {
-        write!(self, |c| switch_tls_key(c, now))
+    async fn switch_tls_key(&self, expected_next: i64, now: i64) -> Result<TlsSettings> {
+        write!(self, |c| switch_tls_key(c, expected_next, now))
     }
 
-    async fn drop_next_tls_key(&self) -> Result<()> {
-        write!(self, |c| drop_next_tls_key(c))
+    async fn drop_next_tls_key(&self, expected_next: i64) -> Result<()> {
+        write!(self, |c| drop_next_tls_key(c, expected_next))
     }
 
     async fn mark_tls_key_seen(&self, key_id: i64, at: i64) -> Result<()> {
@@ -758,9 +794,16 @@ impl TlsStore for PostgresStore {
         &self,
         key: UploadKey,
         certificate: NewCertificate,
+        expected_generation: Option<i64>,
         now: i64,
     ) -> Result<i64> {
-        write!(self, |c| upload_certificate(c, key, certificate, now))
+        write!(self, |c| upload_certificate(
+            c,
+            key,
+            certificate,
+            expected_generation,
+            now
+        ))
     }
 
     async fn acme_state(&self) -> Result<Option<String>> {

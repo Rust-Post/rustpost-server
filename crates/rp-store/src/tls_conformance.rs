@@ -7,7 +7,7 @@
 
 use crate::tls::{
     ACME_LEASE, CertSource, ChallengeKind, Eab, KeyState, KeyType, LeaseGuard, NewCertificate,
-    StoredChallenge, TlsSettingsUpdate,
+    StoredChallenge, TlsSettingsUpdate, UploadKey,
 };
 use crate::{Store, StoreError};
 use std::sync::Arc;
@@ -131,10 +131,11 @@ pub(crate) async fn settings_changes_bump_the_epoch(store: Arc<dyn Store>) {
 
     // A key switch is a change.
     let key = current_key(&*store).await;
-    tls.add_tls_key(KeyType::EcdsaP256, b"next", KeyState::Next, NOW)
+    let next = tls
+        .add_tls_key(KeyType::EcdsaP256, b"next", KeyState::Next, NOW)
         .await
         .unwrap();
-    let switched = tls.switch_tls_key(NOW + 3).await.unwrap();
+    let switched = tls.switch_tls_key(next.id, NOW + 3).await.unwrap();
     assert_eq!(switched.epoch, 3);
     assert_eq!(switched.source, CertSource::Acme);
 
@@ -159,7 +160,7 @@ pub(crate) async fn a_key_switch_needs_a_staged_key(store: Arc<dyn Store>) {
     let before = tls.put_tls_settings(acme_update(&[]), NOW).await.unwrap();
     current_key(&*store).await;
     assert!(matches!(
-        tls.switch_tls_key(NOW).await,
+        tls.switch_tls_key(1, NOW).await,
         Err(StoreError::NotFound(_))
     ));
     assert_eq!(tls.tls_settings().await.unwrap(), Some(before));
@@ -645,7 +646,8 @@ pub(crate) async fn one_current_key_and_one_next_key(store: Arc<dyn Store>) {
     // A switch and a staging at once never leave two of a kind.
     let switch = {
         let store = store.clone();
-        tokio::spawn(async move { store.tls().switch_tls_key(NOW + 6).await })
+        let id = next.id;
+        tokio::spawn(async move { store.tls().switch_tls_key(id, NOW + 6).await })
     };
     let stage = {
         let store = store.clone();
@@ -666,15 +668,20 @@ pub(crate) async fn one_current_key_and_one_next_key(store: Arc<dyn Store>) {
     assert_eq!(current.id, next.id);
     let old = keys.iter().find(|k| k.id == first.id).unwrap();
     assert_eq!(old.state, KeyState::Retired);
-    match staged {
+    match &staged {
         Ok(key) => assert_eq!(count(KeyState::Next), 1, "{key:?}"),
         Err(StoreError::Conflict("tls_key")) => assert_eq!(count(KeyState::Next), 0),
         Err(other) => panic!("{other}"),
     }
 
     // Dropping the next key, twice, and staging again.
-    tls.drop_next_tls_key().await.unwrap();
-    tls.drop_next_tls_key().await.unwrap();
+    if let Ok(staged) = &staged {
+        tls.drop_next_tls_key(staged.id).await.unwrap();
+    }
+    assert!(matches!(
+        tls.drop_next_tls_key(next.id).await,
+        Err(StoreError::NotFound(_))
+    ));
     let keys = tls.tls_keys().await.unwrap();
     assert!(keys.iter().all(|k| k.state != KeyState::Next));
     tls.add_tls_key(KeyType::EcdsaP256, b"four", KeyState::Next, NOW + 7)
@@ -693,10 +700,96 @@ pub(crate) async fn a_dropped_key_in_use_is_retired(store: Arc<dyn Store>) {
     tls.install_certificate(certificate(CertSource::SelfSigned, next.id, "n"), NOW)
         .await
         .unwrap();
-    tls.drop_next_tls_key().await.unwrap();
+    tls.drop_next_tls_key(next.id).await.unwrap();
     let keys = tls.tls_keys().await.unwrap();
     let kept = keys.iter().find(|k| k.id == next.id).unwrap();
     assert_eq!(kept.state, KeyState::Retired);
+}
+
+/// Rule 7: a key switch and a key drop act only on the staged key they
+/// name, and an upload only replaces the generation it names. A change in
+/// between (another administrator dropping the key and staging another,
+/// another upload or an install) makes them change nothing.
+pub(crate) async fn admin_changes_commit_only_against_their_baseline(store: Arc<dyn Store>) {
+    let tls = store.tls();
+    let settings = tls.put_tls_settings(acme_update(&[]), NOW).await.unwrap();
+    let current = current_key(&*store).await;
+    let checked = tls
+        .add_tls_key(KeyType::EcdsaP256, b"checked", KeyState::Next, NOW)
+        .await
+        .unwrap();
+    // Another administrator drops it and stages another.
+    tls.drop_next_tls_key(checked.id).await.unwrap();
+    let other = tls
+        .add_tls_key(KeyType::EcdsaP256, b"other", KeyState::Next, NOW)
+        .await
+        .unwrap();
+    assert!(matches!(
+        tls.switch_tls_key(checked.id, NOW).await,
+        Err(StoreError::Conflict("tls_key"))
+    ));
+    assert!(matches!(
+        tls.drop_next_tls_key(checked.id).await,
+        Err(StoreError::Conflict("tls_key"))
+    ));
+    let keys = tls.tls_keys().await.unwrap();
+    let state = |id: i64| keys.iter().find(|k| k.id == id).map(|k| k.state);
+    assert_eq!(state(other.id), Some(KeyState::Next));
+    assert_eq!(state(current), Some(KeyState::Current));
+    assert_eq!(
+        tls.tls_settings().await.unwrap().unwrap().epoch,
+        settings.epoch
+    );
+    // The one that is staged goes through.
+    tls.switch_tls_key(other.id, NOW).await.unwrap();
+
+    // Uploads: decided against "no certificate", then against generation 1.
+    let key = |name: &[u8]| UploadKey::New {
+        key_type: KeyType::EcdsaP256,
+        pkcs8: name.to_vec(),
+    };
+    let first = tls
+        .install_certificate(certificate(CertSource::SelfSigned, other.id, "s"), NOW)
+        .await
+        .unwrap();
+    let before = tls.tls_settings().await.unwrap().unwrap();
+    let keys_before = tls.tls_keys().await.unwrap();
+    assert!(matches!(
+        tls.upload_certificate(
+            key(b"a"),
+            certificate(CertSource::Uploaded, 0, "a"),
+            None,
+            NOW
+        )
+        .await,
+        Err(StoreError::Conflict("tls_certificate"))
+    ));
+    assert_eq!(tls.tls_settings().await.unwrap(), Some(before));
+    assert_eq!(tls.tls_keys().await.unwrap(), keys_before);
+    assert_eq!(tls.certificate_generation().await.unwrap(), Some(first));
+    let uploaded = tls
+        .upload_certificate(
+            key(b"b"),
+            certificate(CertSource::Uploaded, 0, "b"),
+            Some(first),
+            NOW,
+        )
+        .await
+        .unwrap();
+    // A second upload decided before the first committed changes nothing.
+    assert!(matches!(
+        tls.upload_certificate(
+            key(b"c"),
+            certificate(CertSource::Uploaded, 0, "c"),
+            Some(first),
+            NOW
+        )
+        .await,
+        Err(StoreError::Conflict("tls_certificate"))
+    ));
+    let served = tls.current_certificate().await.unwrap().unwrap();
+    assert_eq!(served.generation, uploaded);
+    assert!(served.chain_pem.contains("\nb\n"));
 }
 
 /// The challenge answers: those of older epochs and expired ones are left

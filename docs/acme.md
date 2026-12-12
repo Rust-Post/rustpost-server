@@ -42,10 +42,23 @@ no paths) to the file: that is the bootstrap value that tells the server
 to serve TLS at all, and everything else is in the database (plan,
 scaling contract 4).
 
-To move an existing install from files to ACME: replace `cert` and `key`
-with `managed = true`, restart, and choose the authority in the console.
-Until the first certificate arrives the server serves a self-signed one
-(section 5.3). `[tls] acme_roots = "<PEM file>"` trusts other roots for
+To move an existing install from files to ACME without serving anything
+else in between:
+
+1. `rustpost tls import --cert <file> --key <file>` (the files `[tls]`
+   names now) stores the pair in the database as the `uploaded`
+   certificate, with the checks of an upload (section 11); its key
+   becomes the current key.
+2. Replace `cert` and `key` with `managed = true`, and restart. The
+   server serves the imported certificate: clients keep trusting it, and
+   `3 1 1` TLSA records keep matching its key.
+3. Choose the authority in the console. The first ACME order keeps the
+   current key (rule 10), so the TLSA records still match after it; pick
+   the key type of the imported key.
+
+Without the import, the server serves a self-signed certificate until
+the first ACME certificate arrives (section 5.3), which DANE senders and
+other clients do not accept. `[tls] acme_roots = "<PEM file>"` trusts other roots for
 the authority's HTTPS than the web PKI (a private authority; Pebble in
 `interop/acme.py`). The preflight of section 4 asks the `[outbound]`
 name servers when they are set.
@@ -139,6 +152,10 @@ token (anything but base64url) is a 404; every other request, a `POST`
 to a token's path included, gets the 301. With it, the administrator may choose
 HTTP-01 in the console, which also works behind a proxy that passes
 port 80 through. Off by default: no new port is opened by an upgrade.
+The listener speaks HTTP/1.1 only (no h2c), gives a client 10 seconds
+for its request headers and closes every connection after 30 seconds
+whatever it does, so idle clients cannot hold its connection slots (an
+authority asks once and goes).
 
 ### 3.3 DNS-01, later
 
@@ -160,8 +177,13 @@ console offers, ticked when the DNS already points at this server:
 - `mta-sts.<domain>` (for when the domain publishes an MTA-STS policy),
 - `openpgpkey.<domain>` (WKD, docs/crypto.md 4.2).
 
-One certificate holds every name (Let's Encrypt allows 100). The
-listeners serve it whatever the SNI says, as today.
+One certificate holds every name, and an order may hold at most 100
+(Let's Encrypt's limit): the hostname and up to 99 optional names. The
+console cannot tick more: `PUT /api/admin/tls/acme` refuses more than 99
+with `names.too_many` (section 11), so a server with more than 24 hosted
+domains picks which of their names go on the certificate rather than
+getting a second certificate. The listeners serve it whatever the SNI
+says, as today.
 
 **Preflight.** Before an order, each optional name is resolved. A name
 whose addresses (after CNAMEs) are not the addresses of `hostname` is
@@ -343,10 +365,22 @@ as docs/dane.md section 5, done by the server:
 1. **Stage.** The server makes the next key and stores it unused. The
    DNS page shows its TLSA record as `dane.next_key`.
 2. **Wait.** Once a secure lookup finds the new record, the console
-   offers the switch after the record's TTL has passed since it was
-   first seen.
+   offers the switch after the record's TTL, and at least 24 hours, have
+   passed since it was first seen. The 24 hours cover a cache that still
+   holds the RRset from before the new record was added, under the TTL it
+   had then: a TTL lowered for the change does not show it.
 3. **Switch.** The next renewal (started at once) uses the staged key.
-   The old record can go after another TTL; the DNS page says when.
+   The old record stays in use until the served certificate carries the
+   new key on every node: a renewal can fail or wait in backoff for
+   longer than any TTL. The DNS page lists it as `dane.in_use` until
+   then, and lists every key a future certificate may carry that is not
+   served yet (the switched key, and a key staged after it) as
+   `dane.next_key`. Remove the old record only after that, and after its
+   TTL.
+
+The switch and the drop of a staged key name the key by its TLSA record,
+as the console showed it; when another key is staged by then, nothing
+changes (`tls.key_changed`).
 
 A key change also happens without DANE (no TLSA published): then the
 console skips the wait.
@@ -584,14 +618,14 @@ production, moving mail.rustpost.org from certbot (`files`) to `acme`.
 
 | Method and path | Does |
 |---|---|
-| `GET /api/admin/tls` | the source, the served certificate (names, issuer, validity, key type, TLSA `3 1 1` value, generation), ACME status (state, next renewal, next allowed attempt, last error, names left out and why) |
+| `GET /api/admin/tls` | the source, the certificate this node's listener serves (names, issuer, validity, key type, TLSA `3 1 1` value, generation) and a newer one in the database not served yet, ACME status (state, next renewal, next allowed attempt, last error, names left out and why) |
 | `PUT /api/admin/tls/acme` | `{directory, contact?, challenge, keyType, names, agreeTerms: true, eab?}`: switch to ACME or change it (new epoch) |
 | `POST /api/admin/tls/acme/renew` | start an order now, within section 7 |
 | `POST /api/admin/tls/preflight` | `{names}`: the DNS check of section 4, without ordering |
 | `PUT /api/admin/tls/upload` | `{cert, key}` (PEM): checks rule 1, warns about DANE (section 6) |
 | `POST /api/admin/tls/key/next` | stage the next key (section 6) |
-| `POST /api/admin/tls/key/switch` | switch to the staged key when allowed |
-| `DELETE /api/admin/tls/key/next` | drop the staged key |
+| `POST /api/admin/tls/key/switch` | `{tlsa}`: switch to the staged key when allowed |
+| `DELETE /api/admin/tls/key/next` | `{tlsa}`: drop the staged key |
 
 `GET /api/admin/tls` answers (times RFC 3339, as elsewhere in the admin
 API):
@@ -602,8 +636,8 @@ API):
   "source": "acme",                 // acme | uploaded | files | selfSigned | none
   "editable": true,                 // false when [tls] names files
   "httpChallengeAvailable": false,  // [http] acme_listen is set
-  "certificate": {                  // null when nothing is served
-    "generation": 7,                // null for files
+  "certificate": {                  // what this node's listener serves; null when nothing is
+    "generation": 7,                // null for files, or a certificate not from the database
     "names": ["mail.example.org", "autoconfig.example.org"],
     "issuer": "CN=E7, O=Let's Encrypt, C=US",
     "notBefore": "2026-12-01T00:00:00Z",
@@ -612,6 +646,8 @@ API):
     "tlsa": "3 1 1 0f3a…",
     "selfSigned": false
   },
+  "pendingGeneration": null,        // a newer generation in the database the listener does
+                                    // not serve yet (loaded within a minute, or refused); or null
   "acme": {                         // null unless source is acme
     "directory": "https://acme-v02.api.letsencrypt.org/directory",
     "contact": "mailto:postmaster@example.org",   // or null
@@ -656,11 +692,26 @@ and answers like `GET`. `POST /api/admin/tls/preflight` takes `{ "names":
 `{ "cert": "<PEM chain>", "key": "<PEM key>", "confirmKeyChange": false }`
 and answers like `GET`; it refuses with `tls.dane_key_change` (409) when
 the key differs from the served one, a secure TLSA record is published,
-and `confirmKeyChange` is false. The other `POST` and `DELETE` routes
-answer like `GET`.
+and `confirmKeyChange` is false. An upload is checked against the newest
+certificate in the database and stored only if that is still the newest;
+when another came in meanwhile, the checks (the DANE one included) run
+again against it, at most three times, then `tls.changed` (409). Every
+certificate of the chain must read as the listener reads it, or
+`tls.invalid`. `POST /api/admin/tls/key/switch` and
+`DELETE /api/admin/tls/key/next` take `{ "tlsa": "3 1 1 <hex>" }`, the
+staged key's record as `keys.next.tlsa` shows it (spaces and case do not
+matter); without it they answer 422 `request.invalid` with
+`value.required` on `tlsa`, and when no key is staged or another one is,
+409 `tls.key_changed` with nothing changed. The other `POST` and
+`DELETE` routes answer like `GET`, and so do these. The answers of
+changes show the certificate the listener served when the answer was
+made: a certificate just stored is `pendingGeneration` until the node
+loads it.
 
 Server administrators only. Problem codes: `tls.managed_by_file` (409), `tls.dane_key_change`
-(409), `tls.key_switch_early` (409), `tls.not_acme` (409, "Renew now"
+(409), `tls.key_switch_early` (409), `tls.key_changed` (409, the staged
+key is not the one named), `tls.changed` (409, other certificates kept
+coming in during an upload), `tls.not_acme` (409, "Renew now"
 or a staged key when the source is not ACME),
 `tls.invalid` (422, with the reason), `acme.rate_limited` (429 with
 `Retry-After`), `acme.terms` (422), `acme.unreachable` (502, the

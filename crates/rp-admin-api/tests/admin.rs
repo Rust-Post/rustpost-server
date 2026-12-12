@@ -1875,12 +1875,14 @@ async fn dns_check_judges_dnssec_and_the_tlsa_records() {
     let dane = entries(&check);
     assert_eq!(dane.len(), 2);
     assert_eq!(dane[0]["value"], ours.as_str());
-    assert_eq!(standing(&dane[0]), ("ok", None));
+    // The served key's record is in use until the served certificate
+    // carries the new key (docs/acme.md 6, CodeRabbit 4894302495).
+    assert_eq!(standing(&dane[0]), ("ok", Some("dane.in_use")));
     assert_eq!(dane[1]["value"], next.as_str());
     assert_eq!(standing(&dane[1]), ("warning", Some("dane.next_key")));
     assert_eq!(
         tlsa_standing(&[&ours, &next], Ok(Status::Secure)).await,
-        [pair("ok", None), pair("ok", None)]
+        [pair("ok", Some("dane.in_use")), pair("ok", None)]
     );
     // Published the new one alone too early: the served key is not covered.
     assert_eq!(

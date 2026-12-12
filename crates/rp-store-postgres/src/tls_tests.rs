@@ -327,7 +327,8 @@ async fn a_staged_key_and_an_install_naming_it_do_not_both_go_through() {
     .unwrap();
     let drop = tokio::spawn({
         let store = store.clone();
-        async move { store.drop_next_tls_key().await }
+        let id = next.id;
+        async move { store.drop_next_tls_key(id).await }
     });
     wait_for_waiter(&mut install, "the drop did not wait for the install").await;
     commit(install).await;
@@ -398,6 +399,7 @@ async fn an_upload_is_all_or_nothing() {
         .upload_certificate(
             UploadKey::Current(old.id + 100),
             certificate(CertSource::Uploaded, 0),
+            None,
             NOW + 1,
         )
         .await;
@@ -418,6 +420,7 @@ async fn an_upload_is_all_or_nothing() {
                 pkcs8: b"uploaded".to_vec(),
             },
             certificate(CertSource::Uploaded, 0),
+            None,
             NOW + 2,
         )
         .await
@@ -441,10 +444,61 @@ async fn an_upload_is_all_or_nothing() {
         .upload_certificate(
             UploadKey::Current(current.id),
             certificate(CertSource::Uploaded, 0),
+            Some(generation),
             NOW + 3,
         )
         .await
         .unwrap();
     assert!(again > generation);
     assert_eq!(tls.tls_keys().await.unwrap().len(), keys.len());
+}
+
+/// Rule 7 at the moment it matters: an install under way when an upload
+/// decided against the generation before it reaches its check. The upload
+/// waits for the install lock, then sees the new generation and changes
+/// nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_waits_for_an_install_under_way_and_then_fails() {
+    let store = Arc::new(testing::store().await);
+    store.put_tls_settings(update(), NOW).await.unwrap();
+    let key = store
+        .add_tls_key(KeyType::EcdsaP256, b"k", KeyState::Current, NOW)
+        .await
+        .unwrap();
+    let decided_against = store.certificate_generation().await.unwrap();
+    let epoch = store.tls_settings().await.unwrap().unwrap().epoch;
+    let mut install = store.begin_alone().await;
+    tls::install_certificate(
+        &mut install,
+        certificate(CertSource::SelfSigned, key.id),
+        NOW,
+    )
+    .await
+    .unwrap();
+    let upload = tokio::spawn({
+        let store = store.clone();
+        async move {
+            store
+                .upload_certificate(
+                    UploadKey::New {
+                        key_type: KeyType::EcdsaP256,
+                        pkcs8: b"uploaded".to_vec(),
+                    },
+                    certificate(CertSource::Uploaded, 0),
+                    decided_against,
+                    NOW,
+                )
+                .await
+        }
+    });
+    wait_for_waiter(&mut install, "the upload did not wait for the install").await;
+    commit(install).await;
+    assert!(matches!(
+        upload.await.unwrap(),
+        Err(StoreError::Conflict("tls_certificate"))
+    ));
+    let served = store.current_certificate().await.unwrap().unwrap();
+    assert_eq!(served.source, CertSource::SelfSigned);
+    assert_eq!(store.tls_settings().await.unwrap().unwrap().epoch, epoch);
+    assert_eq!(store.tls_keys().await.unwrap().len(), 1);
 }

@@ -20,14 +20,24 @@
 //!    now; and, with a secure TLSA record published, a different key only
 //!    when the administrator confirmed it.
 //! 5. The staged key becomes current only once its TLSA record has been
-//!    seen in DNS for its TTL, or when the hostname publishes no secure
-//!    TLSA record at all (docs/acme.md 6). A DNS lookup that fails is not
-//!    a sighting.
+//!    seen in DNS for its TTL and for at least [`MIN_TLSA_WAIT`], or when
+//!    the hostname publishes no secure TLSA record at all (docs/acme.md 6).
+//!    A DNS lookup that fails is not a sighting.
+//! 6. A change commits only against the state it was checked on, compared
+//!    inside the store's transaction (`rp_store::tls` rule 7): a key switch
+//!    or drop names the staged key by the TLSA record the administrator
+//!    saw, and an upload the generation its checks (the DANE one
+//!    included) were made against. Another change in between makes it
+//!    answer `tls.key_changed`, or, for an upload, check again against the
+//!    new certificate (at most [`UPLOAD_ATTEMPTS`] times).
+//! 7. The certificate shown as served is the one this node's listener
+//!    serves (one `CertStore` snapshot); a newer one the database holds is
+//!    `pendingGeneration`.
 
 use crate::Admin;
 use crate::auth::Authz;
 use crate::error::{ApiError, FieldError, Problem};
-use crate::extract::JsonBody;
+use crate::extract::{JsonBody, OptionalJsonBody};
 use crate::model::timestamp;
 use crate::resolve::{DnsError, RecordKind, Status};
 use axum::Json;
@@ -36,8 +46,8 @@ use rp_acme::{AccountRequest, AcmeError, AcmeState, Authorities};
 use rp_mail::admin::ListQuery;
 use rp_store::StoreError;
 use rp_store::tls::{
-    CertSource, ChallengeKind, Eab, KeyState, KeyType, NewCertificate, StoredCertificate, TlsKey,
-    TlsSettings, TlsSettingsUpdate, TlsStore, UploadKey,
+    CertSource, ChallengeKind, Eab, KeyState, KeyType, NewCertificate, TlsKey, TlsSettings,
+    TlsSettingsUpdate, TlsStore, UploadKey,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -61,6 +71,13 @@ const MAX_NAMES: usize = 99;
 /// How long a TLSA record is assumed to be cached when the resolver does
 /// not tell its TTL.
 const DEFAULT_TLSA_TTL: i64 = 3600;
+/// The least a staged key's record must have been in DNS before the
+/// switch: a cache may still hold the RRset from before the record was
+/// added, under the TTL it had then, which a lowered TTL now does not show.
+pub const MIN_TLSA_WAIT: i64 = 86_400;
+/// How often an upload checks again when the served certificate changed
+/// under it.
+const UPLOAD_ATTEMPTS: usize = 3;
 /// Orders per hour and per day, whatever the reason (docs/acme.md 7).
 const ORDERS_PER_HOUR: usize = 3;
 const ORDERS_PER_DAY: usize = 10;
@@ -219,7 +236,12 @@ pub struct TlsStatus {
     pub editable: bool,
     /// `[http] acme_listen` is set.
     pub http_challenge_available: bool,
+    /// What this node's listener serves now.
     pub certificate: Option<ServedCertificate>,
+    /// A newer generation the database holds that the listener does not
+    /// serve yet (it loads it within a minute, or refused it); `null`
+    /// otherwise.
+    pub pending_generation: Option<i64>,
     /// `null` unless the source is `acme`.
     pub acme: Option<AcmeStatus>,
     pub keys: TlsKeys,
@@ -280,6 +302,16 @@ pub struct PreflightResult {
 pub struct Preflight {
     pub results: Vec<PreflightResult>,
     pub hostname_addresses: Vec<String>,
+}
+
+/// The staged key a switch or a drop is meant for.
+#[derive(Debug, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StagedKeyChoice {
+    /// The staged key's record as `GET /api/admin/tls` shows it
+    /// (`keys.next.tlsa`, `3 1 1 <hex>`). Required.
+    #[serde(default)]
+    pub tlsa: Option<String>,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -368,38 +400,37 @@ fn der_to_pem(chain: &[Vec<u8>]) -> String {
     pem
 }
 
-fn served_from_pem(pem: &str, stored: Option<&StoredCertificate>) -> Option<ServedCertificate> {
-    let parsed = rp_acme::x509::parse_chain(pem);
-    let self_signed = stored.is_some_and(|c| c.source == CertSource::SelfSigned);
-    match (parsed, stored) {
-        (Ok(info), _) => Some(ServedCertificate {
-            // A row says how it was made; files say it by their issuer.
-            self_signed: self_signed || (stored.is_none() && info.self_signed),
-            generation: stored.map(|c| c.generation),
+/// What a listener serves, as the status shows it. The generation is
+/// `null` for a certificate that is not from the database.
+fn describe_served(served: &rp_net::Served) -> Option<ServedCertificate> {
+    if served.chain.is_empty() {
+        return None;
+    }
+    let generation = (served.generation > 0).then_some(served.generation);
+    match rp_acme::x509::parse_chain(&der_to_pem(&served.chain)) {
+        Ok(info) => Some(ServedCertificate {
+            generation,
             names: info.names,
             issuer: info.issuer,
             not_before: timestamp(info.not_before),
             not_after: timestamp(info.not_after),
             key_type: info.key_type.map(|k| k.as_str().to_owned()),
             tlsa: tlsa_value(&info.spki_sha256),
+            self_signed: info.self_signed,
         }),
-        // A stored chain that no longer parses: what the row says.
-        (Err(error), Some(stored)) => {
-            tracing::warn!(%error, generation = stored.generation, "cannot read the stored certificate");
+        // Served, but not readable here: what the listener read of it.
+        Err(error) => {
+            tracing::warn!(%error, generation = served.generation, "cannot read the served certificate");
             Some(ServedCertificate {
-                generation: Some(stored.generation),
-                names: stored.names.clone(),
+                generation,
+                names: served.names.clone(),
                 issuer: String::new(),
-                not_before: timestamp(stored.not_before),
-                not_after: timestamp(stored.not_after),
+                not_before: timestamp(served.not_before),
+                not_after: timestamp(served.not_after),
                 key_type: None,
                 tlsa: String::new(),
-                self_signed,
+                self_signed: false,
             })
-        }
-        (Err(error), None) => {
-            tracing::warn!(%error, "cannot read the served certificate");
-            None
         }
     }
 }
@@ -490,8 +521,8 @@ async fn switch_window(
                     now
                 }
             };
-            // docs/acme.md 11: null until the switch is allowed.
-            let allowed = first.saturating_add(ttl);
+            // docs/acme.md 11: null until the switch is allowed (rule 5).
+            let allowed = first.saturating_add(ttl.max(MIN_TLSA_WAIT));
             Ok((Some(first), (allowed <= now).then_some(allowed)))
         }
     }
@@ -653,6 +684,7 @@ pub(crate) async fn status(admin: &Admin) -> Result<TlsStatus> {
         editable: admin.tls.mode == TlsMode::Managed,
         http_challenge_available: admin.tls.http_challenge,
         certificate: None,
+        pending_generation: None,
         acme: None,
         keys: TlsKeys {
             current: None,
@@ -660,15 +692,15 @@ pub(crate) async fn status(admin: &Admin) -> Result<TlsStatus> {
         },
         candidates,
     };
+    // Rule 7: one snapshot of what the listener serves.
+    let served = admin
+        .certificates
+        .as_ref()
+        .map(|certificates| certificates.current());
+    status.certificate = served.as_deref().and_then(describe_served);
     if admin.tls.mode == TlsMode::Files {
-        let chain = admin
-            .certificates
-            .as_ref()
-            .map(|certificates| certificates.chain())
-            .unwrap_or_default();
-        if !chain.is_empty() {
+        if status.certificate.is_some() {
             status.source = "files".into();
-            status.certificate = served_from_pem(&der_to_pem(&chain), None);
         }
         return Ok(status);
     }
@@ -681,9 +713,11 @@ pub(crate) async fn status(admin: &Admin) -> Result<TlsStatus> {
         .map(|s| s.source)
         .or(certificate.as_ref().map(|c| c.source));
     status.source = source.map_or("none", CertSource::as_str).into();
-    status.certificate = certificate
+    let serving = served.as_ref().map_or(0, |served| served.generation);
+    status.pending_generation = certificate
         .as_ref()
-        .and_then(|c| served_from_pem(&c.chain_pem, Some(c)));
+        .map(|c| c.generation)
+        .filter(|generation| *generation > serving);
     if let Some(settings) = settings.as_ref().filter(|s| s.source == CertSource::Acme) {
         let state = acme_state(
             store.acme_state().await.map_err(store_error)?,
@@ -1071,7 +1105,9 @@ pub async fn preflight(
          content_type = "application/problem+json"),
         (status = 409, description = "`tls.managed_by_file`; `tls.dane_key_change`: the key \
                                       differs from the served one, a secure TLSA record is \
-                                      published, and `confirmKeyChange` is not true",
+                                      published, and `confirmKeyChange` is not true; \
+                                      `tls.changed`: other certificates kept coming in \
+                                      while it was checked",
          body = Problem, content_type = "application/problem+json"),
         (status = 422, description = "`tls.invalid`, `detail` says why", body = Problem,
          content_type = "application/problem+json"),
@@ -1084,15 +1120,57 @@ pub async fn upload(
 ) -> Result<Json<TlsStatus>> {
     authz.require_server_admin()?;
     let store = admin.tls_store_for_change()?.clone();
+    let (info, key_type, pkcs8) = check_upload(&admin, &body.cert, &body.key)?;
+    upload_checked(
+        &admin,
+        &*store,
+        &info,
+        key_type,
+        &pkcs8,
+        body.confirm_key_change,
+    )
+    .await?;
+    admin.tls_changed();
+    Ok(Json(status(&admin).await?))
+}
+
+/// [`Admin::import_certificate`]: an upload from the command line.
+pub(crate) async fn import(
+    admin: &Admin,
+    cert: &str,
+    key: &str,
+    confirm_key_change: bool,
+) -> Result<i64> {
+    let store = admin.tls.store.as_ref().ok_or_else(ApiError::not_found)?;
+    let (info, key_type, pkcs8) = check_upload(admin, cert, key)?;
+    let generation =
+        upload_checked(admin, &**store, &info, key_type, &pkcs8, confirm_key_change).await?;
+    admin.tls_changed();
+    Ok(generation)
+}
+
+/// Rule 4, without the DANE check: the chain, the key, the names and the
+/// dates, as the listener will check them.
+fn check_upload(
+    admin: &Admin,
+    cert: &str,
+    key: &str,
+) -> Result<(rp_acme::x509::ChainInfo, KeyType, Vec<u8>)> {
     let now = admin.now();
     let hostname = admin.host();
     let invalid = |detail: &str| ApiError::tls("tls.invalid").with_detail(detail);
 
     // Rule 4.
-    let info =
-        rp_acme::x509::parse_chain(&body.cert).map_err(|e| invalid(&format!("the chain: {e}")))?;
-    let pkcs8 =
-        rp_acme::x509::key_from_pem(&body.key).map_err(|e| invalid(&format!("the key: {e}")))?;
+    let info = rp_acme::x509::parse_chain(cert).map_err(|e| invalid(&format!("the chain: {e}")))?;
+    // Every certificate goes to the clients, so every one must read as the
+    // listener reads it (rp_net::CertStore): an intermediate it refuses
+    // would leave the upload stored and never served.
+    for (index, der) in info.chain.iter().enumerate() {
+        rp_acme::x509::certificate_facts(der).map_err(|error| {
+            invalid(&format!("certificate {} of the chain: {error}", index + 1))
+        })?;
+    }
+    let pkcs8 = rp_acme::x509::key_from_pem(key).map_err(|e| invalid(&format!("the key: {e}")))?;
     if !rp_acme::x509::key_matches(&info, &pkcs8) {
         return Err(invalid("the key is not the certificate's"));
     }
@@ -1107,22 +1185,23 @@ pub async fn upload(
     let Some(key_type) = info.key_type else {
         return Err(invalid("the key is neither ECDSA P-256 nor RSA 2048"));
     };
-    let served = store.current_certificate().await.map_err(store_error)?;
-    let served_tlsa = served
-        .as_ref()
-        .and_then(|c| rp_acme::x509::parse_chain(&c.chain_pem).ok())
-        .map(|i| i.spki_sha256.to_ascii_lowercase());
-    let changes_key = served_tlsa.is_some_and(|t| t != info.spki_sha256.to_ascii_lowercase());
-    if changes_key
-        && !body.confirm_key_change
-        && !matches!(tlsa_records(&admin).await, Tlsa::Unpublished)
-    {
-        return Err(ApiError::tls("tls.dane_key_change"));
-    }
+    Ok((info, key_type, pkcs8))
+}
 
-    // The uploaded key becomes the current one, unless it is already; the
-    // key, the source and the certificate change in one transaction
-    // (TlsStore rule 6).
+/// Stores a checked upload against the certificate it replaces (rule 6):
+/// the DANE check and the key choice are made against the newest
+/// generation, and the store commits only if that is still the newest.
+/// When another certificate came in meanwhile, everything is checked
+/// again against it.
+async fn upload_checked(
+    admin: &Admin,
+    store: &dyn TlsStore,
+    info: &rp_acme::x509::ChainInfo,
+    key_type: KeyType,
+    pkcs8: &[u8],
+    confirm_key_change: bool,
+) -> Result<i64> {
+    let now = admin.now();
     let certificate = NewCertificate {
         source: CertSource::Uploaded,
         key_id: 0,
@@ -1131,37 +1210,46 @@ pub async fn upload(
         not_before: info.not_before,
         not_after: info.not_after,
     };
-    let mut uploaded = false;
-    for _ in 0..3 {
+    let uploaded_tlsa = info.spki_sha256.to_ascii_lowercase();
+    for _ in 0..UPLOAD_ATTEMPTS {
+        let baseline = store.current_certificate().await.map_err(store_error)?;
+        let replaced_tlsa = baseline
+            .as_ref()
+            .and_then(|c| rp_acme::x509::parse_chain(&c.chain_pem).ok())
+            .map(|i| i.spki_sha256.to_ascii_lowercase());
+        let changes_key = replaced_tlsa.is_some_and(|t| t != uploaded_tlsa);
+        if changes_key
+            && !confirm_key_change
+            && !matches!(tlsa_records(admin).await, Tlsa::Unpublished)
+        {
+            return Err(ApiError::tls("tls.dane_key_change"));
+        }
+        // The uploaded key becomes the current one, unless it is already;
+        // the key, the source and the certificate change in one
+        // transaction (TlsStore rule 6).
         let keys = store.tls_keys().await.map_err(store_error)?;
         let key = match keys
             .iter()
-            .find(|k| k.state == KeyState::Current && rp_acme::x509::key_matches(&info, &k.pkcs8))
+            .find(|k| k.state == KeyState::Current && rp_acme::x509::key_matches(info, &k.pkcs8))
         {
             Some(current) => UploadKey::Current(current.id),
             None => UploadKey::New {
                 key_type,
-                pkcs8: pkcs8.clone(),
+                pkcs8: pkcs8.to_vec(),
             },
         };
+        let expected = baseline.as_ref().map(|c| c.generation);
         match store
-            .upload_certificate(key, certificate.clone(), now)
+            .upload_certificate(key, certificate.clone(), expected, now)
             .await
         {
-            Ok(_) => {
-                uploaded = true;
-                break;
-            }
-            // The current key changed meanwhile: read it again.
+            Ok(generation) => return Ok(generation),
+            // Another certificate or key came in: check again against it.
             Err(StoreError::Conflict(_)) => continue,
             Err(error) => return Err(store_error(error)),
         }
     }
-    if !uploaded {
-        return Err(ApiError::server("the uploaded key could not be stored"));
-    }
-    admin.tls_changed();
-    Ok(Json(status(&admin).await?))
+    Err(ApiError::tls("tls.changed"))
 }
 
 /// Stages the next key (docs/acme.md 6); a key already staged stays
@@ -1209,43 +1297,89 @@ pub async fn stage_key(State(admin): State<Admin>, authz: Authz) -> Result<Json<
     Ok(Json(status(&admin).await?))
 }
 
+/// The staged key the request names by its TLSA record (rule 6): 422
+/// without one, `tls.key_changed` when no key is staged or another one is.
+fn named_staged_key<'a>(
+    admin: &Admin,
+    keys: &'a [TlsKey],
+    choice: &StagedKeyChoice,
+    now: i64,
+) -> Result<(&'a TlsKey, String)> {
+    let normalize = |value: &str| {
+        value
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase()
+    };
+    let wanted = choice
+        .tlsa
+        .as_deref()
+        .map(normalize)
+        .filter(|tlsa| !tlsa.is_empty())
+        .ok_or_else(|| ApiError::field("tlsa", "value.required"))?;
+    let next = keys
+        .iter()
+        .find(|k| k.state == KeyState::Next)
+        .ok_or_else(|| ApiError::tls("tls.key_changed"))?;
+    let tlsa = key_tlsa(&admin.host(), &next.pkcs8, now)
+        .ok_or_else(|| ApiError::server("the staged key cannot be read"))?;
+    if tlsa != wanted {
+        return Err(ApiError::tls("tls.key_changed"));
+    }
+    Ok((next, tlsa))
+}
+
+/// What the store says when the key changed between the check and the
+/// write (`rp_store::tls` rule 7).
+fn key_change_error(error: StoreError) -> ApiError {
+    match error {
+        StoreError::NotFound(_) | StoreError::Conflict(_) => ApiError::tls("tls.key_changed"),
+        other => store_error(other),
+    }
+}
+
 /// Makes the staged key current once allowed (docs/acme.md 6); with ACME
-/// a renewal starts at once (server_admin).
+/// a renewal starts at once (server_admin). The body names the staged key
+/// by the TLSA record the administrator saw.
 #[utoipa::path(
     post, path = "/api/admin/tls/key/switch", tag = "tls",
     params(("X-RustPost-Request" = String, Header, description = CSRF_DESCRIPTION)),
+    request_body = StagedKeyChoice,
     responses(
         (status = 200, body = TlsStatus),
         (status = 403, description = "`admin.forbidden`", body = Problem,
          content_type = "application/problem+json"),
-        (status = 404, description = "`not_found`: no key is staged", body = Problem,
+        (status = 409, description = "`tls.managed_by_file`; `tls.not_acme`; \
+                                      `tls.key_changed`: no key is staged, or not the one \
+                                      `tlsa` names; `tls.key_switch_early`: the staged key's \
+                                      TLSA record has not been in DNS for its TTL and 24 \
+                                      hours yet", body = Problem,
          content_type = "application/problem+json"),
-        (status = 409, description = "`tls.managed_by_file`; `tls.key_switch_early`: the \
-                                      staged key's TLSA record has not been in DNS for its \
-                                      TTL yet", body = Problem,
-         content_type = "application/problem+json"),
+        (status = 422, description = "`request.invalid` with `value.required` on `tlsa`",
+         body = Problem, content_type = "application/problem+json"),
     )
 )]
-pub async fn switch_key(State(admin): State<Admin>, authz: Authz) -> Result<Json<TlsStatus>> {
+pub async fn switch_key(
+    State(admin): State<Admin>,
+    authz: Authz,
+    OptionalJsonBody(choice): OptionalJsonBody<StagedKeyChoice>,
+) -> Result<Json<TlsStatus>> {
     authz.require_server_admin()?;
     let store = admin.tls_store_for_change()?.clone();
     require_acme(&*store).await?;
     let now = admin.now();
     let keys = store.tls_keys().await.map_err(store_error)?;
-    let next = keys
-        .iter()
-        .find(|k| k.state == KeyState::Next)
-        .ok_or_else(ApiError::not_found)?;
-    let tlsa = key_tlsa(&admin.host(), &next.pkcs8, now);
-    let (_, allowed) = switch_window(&admin, &*store, next, tlsa.as_deref(), now).await?;
+    let (next, tlsa) = named_staged_key(&admin, &keys, &choice, now)?;
+    let (_, allowed) = switch_window(&admin, &*store, next, Some(&tlsa), now).await?;
     if !allowed.is_some_and(|at| at <= now) {
         return Err(ApiError::tls("tls.key_switch_early"));
     }
-    let settings = match store.switch_tls_key(now).await {
-        Ok(settings) => settings,
-        Err(StoreError::NotFound(_)) => return Err(ApiError::not_found()),
-        Err(error) => return Err(store_error(error)),
-    };
+    // The store switches only the key checked above (rule 6).
+    let settings = store
+        .switch_tls_key(next.id, now)
+        .await
+        .map_err(key_change_error)?;
     let renewal = if settings.source == CertSource::Acme {
         store.request_renewal(now).await
     } else {
@@ -1257,22 +1391,35 @@ pub async fn switch_key(State(admin): State<Admin>, authz: Authz) -> Result<Json
     Ok(Json(status(&admin).await?))
 }
 
-/// Drops the staged key (server_admin).
+/// Drops the staged key the body names (server_admin).
 #[utoipa::path(
     delete, path = "/api/admin/tls/key/next", tag = "tls",
     params(("X-RustPost-Request" = String, Header, description = CSRF_DESCRIPTION)),
+    request_body = StagedKeyChoice,
     responses(
         (status = 200, body = TlsStatus),
         (status = 403, description = "`admin.forbidden`", body = Problem,
          content_type = "application/problem+json"),
-        (status = 409, description = "`tls.managed_by_file`", body = Problem,
+        (status = 409, description = "`tls.managed_by_file`; `tls.key_changed`: no key is \
+                                      staged, or not the one `tlsa` names", body = Problem,
          content_type = "application/problem+json"),
+        (status = 422, description = "`request.invalid` with `value.required` on `tlsa`",
+         body = Problem, content_type = "application/problem+json"),
     )
 )]
-pub async fn drop_key(State(admin): State<Admin>, authz: Authz) -> Result<Json<TlsStatus>> {
+pub async fn drop_key(
+    State(admin): State<Admin>,
+    authz: Authz,
+    OptionalJsonBody(choice): OptionalJsonBody<StagedKeyChoice>,
+) -> Result<Json<TlsStatus>> {
     authz.require_server_admin()?;
     let store = admin.tls_store_for_change()?.clone();
-    store.drop_next_tls_key().await.map_err(store_error)?;
+    let keys = store.tls_keys().await.map_err(store_error)?;
+    let (next, _) = named_staged_key(&admin, &keys, &choice, admin.now())?;
+    store
+        .drop_next_tls_key(next.id)
+        .await
+        .map_err(key_change_error)?;
     admin.tls_changed();
     Ok(Json(status(&admin).await?))
 }
