@@ -480,6 +480,12 @@ struct World {
     chaos: f64,
     /// No random problems, losses or bad certificates (the direct tests).
     calm: bool,
+    /// Event order, which the clock's whole seconds cannot tell: "Renew
+    /// now" presses (order, time) and ACME installs (order).
+    events: u64,
+    presses: Vec<(u64, i64)>,
+    /// (order, generation).
+    acme_installs: Vec<(u64, i64)>,
     /// The authority answers nothing before this.
     outage_until: i64,
     /// Fail the next write of the controller state: `true` after it
@@ -582,6 +588,9 @@ impl World {
             rng,
             chaos,
             calm: false,
+            events: 0,
+            presses: Vec::new(),
+            acme_installs: Vec::new(),
             outage_until: i64::MIN,
             fail_next_save: None,
             slow_save: None,
@@ -621,6 +630,16 @@ impl World {
     fn log(&mut self, line: impl Into<String>) {
         let line = format!("[{:>9}] {}", self.now - T0, line.into());
         self.trace.push(line);
+    }
+
+    /// "Renew now", in event order.
+    fn press(&mut self, now: i64) {
+        if let Some(s) = self.settings.as_mut() {
+            s.renew_requested_at = Some(now);
+            self.events += 1;
+            let order = self.events;
+            self.presses.push((order, now));
+        }
     }
 
     fn violate(&mut self, rule: &str, what: impl Into<String>) {
@@ -951,13 +970,31 @@ impl World {
         // Rule 11 (and 7): a renewal with nothing new starts no earlier
         // than the authority's window or the floor.
         // "Renew now" pending in the store.
+        // Pending in event order: no ACME certificate installed after the
+        // press. An install in the press's second may be answered again
+        // (the controller cannot tell the order there), so it is exempt
+        // too.
         let pending_request = self
             .settings
             .as_ref()
             .and_then(|s| s.renew_requested_at)
             .is_some_and(|at| {
-                self.current_cert()
-                    .is_none_or(|c| c.source != CertSource::Acme || c.installed_at < at)
+                let pressed = self
+                    .presses
+                    .iter()
+                    .rev()
+                    .find(|(_, t)| *t == at)
+                    .map_or(0, |(order, _)| *order);
+                self.current_cert().is_none_or(|c| {
+                    let installed = self
+                        .acme_installs
+                        .iter()
+                        .find(|(_, generation)| *generation == c.generation)
+                        .map(|(order, _)| *order);
+                    c.source != CertSource::Acme
+                        || installed.is_none_or(|order| order < pressed)
+                        || c.installed_at == at
+                })
             });
         let exempt_request = pending_request;
         let current_key = self.current_key().map(|k| k.id);
@@ -1801,18 +1838,38 @@ impl TlsStore for Handle {
 
     async fn request_renewal(&self, now: i64) -> rp_store::Result<()> {
         let mut world = self.lock();
-        if let Some(s) = world.settings.as_mut() {
-            s.renew_requested_at = Some(now);
-        }
+        world.press(now);
         Ok(())
     }
 
     async fn clear_renewal_request(&self, requested_at: i64) -> rp_store::Result<()> {
         let mut world = self.lock();
-        if let Some(s) = world.settings.as_mut()
+        if let Some(s) = world.settings.as_ref()
             && s.renew_requested_at == Some(requested_at)
         {
-            s.renew_requested_at = None;
+            // Only an ACME certificate installed after the press, in event
+            // order, answers it: one installed in the same second but
+            // before the press does not.
+            let pressed = world
+                .presses
+                .iter()
+                .rev()
+                .find(|(_, at)| *at == requested_at)
+                .map(|(order, _)| *order);
+            if let Some(pressed) = pressed
+                && !world
+                    .acme_installs
+                    .iter()
+                    .any(|(order, _)| *order > pressed)
+            {
+                world.violate(
+                    "renew-now",
+                    format!("the press at {requested_at} was cleared, unanswered"),
+                );
+            }
+            if let Some(s) = world.settings.as_mut() {
+                s.renew_requested_at = None;
+            }
         }
         Ok(())
     }
@@ -2012,6 +2069,9 @@ impl TlsStore for Handle {
         let renewal = world
             .current_cert()
             .is_some_and(|c| c.source == CertSource::Acme);
+        world.events += 1;
+        let order = world.events;
+        world.acme_installs.push((order, generation));
         world.certs.push(StoredCertificate {
             generation,
             source: CertSource::Acme,
@@ -2968,8 +3028,8 @@ impl World {
             Action::Settings => self.change_settings(),
             Action::RenewNow => {
                 let now = self.now;
-                if let Some(s) = self.settings.as_mut() {
-                    s.renew_requested_at = Some(now);
+                if self.settings.is_some() {
+                    self.press(now);
                     self.log("renew now");
                     self.wake_some();
                 }
@@ -3701,7 +3761,7 @@ fn renew_now_during_an_attempt_is_answered_by_its_certificate() {
     {
         let mut w = sim.w();
         let now = w.now;
-        w.settings.as_mut().unwrap().renew_requested_at = Some(now);
+        w.press(now);
     }
     sim.run_until("the install", |w| w.stats.installs == 1);
     for _ in 0..300 {
@@ -3725,7 +3785,7 @@ fn renew_now_survives_a_failed_attempt() {
     {
         let mut w = sim.w();
         let now = w.now;
-        w.settings.as_mut().unwrap().renew_requested_at = Some(now);
+        w.press(now);
         w.nodes[0].wakes += 1;
     }
     sim.poll();
@@ -3889,7 +3949,7 @@ fn renew_now_puts_failed_names_back_once() {
         let mut w = sim.w();
         w.now += 600;
         let now = w.now;
-        w.settings.as_mut().unwrap().renew_requested_at = Some(now);
+        w.press(now);
         w.nodes[0].wakes += 1;
     }
     sim.poll();
@@ -4083,4 +4143,29 @@ fn a_node_without_the_lease_leaves_the_store_alone() {
         "{}",
         report(&w)
     );
+}
+
+/// "Renew now" pressed in the second a certificate was installed, after the
+/// install: the install does not answer it, so a new order starts. Seen
+/// against Pebble (interop/acme.py), where a press followed an install
+/// within the same second and was cleared unanswered.
+#[test]
+fn renew_now_in_the_second_of_an_install_orders_again() {
+    let mut sim = Sim::new(&[0], &[]);
+    sim.run_until("the first certificate", |w| w.stats.installs == 1);
+    {
+        let mut w = sim.w();
+        let now = w.now;
+        let installed = w.current_cert().map(|c| c.installed_at);
+        assert_eq!(
+            installed,
+            Some(now),
+            "the press must share the install's second"
+        );
+        w.press(now);
+        w.nodes[0].wakes += 1;
+    }
+    sim.poll();
+    sim.run_until("the answer to the press", |w| w.stats.installs == 2);
+    sim.assert_clean();
 }

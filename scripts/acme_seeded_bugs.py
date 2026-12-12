@@ -306,6 +306,20 @@ BUGS = [
         "",
     ),
     (
+        "same-second-press-taken-as-answered",
+        "11",
+        PLAN,
+        "                || (c.installed_at == at\n",
+        "                || (c.installed_at == at && false\n",
+    ),
+    (
+        "install-forgets-the-press-it-answered",
+        "11",
+        CONTROLLER,
+        "                    state.cert_request = state.renew_request_seen;\n",
+        "",
+    ),
+    (
         "renew-now-puts-names-back-every-step",
         "11",
         CONTROLLER,

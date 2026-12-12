@@ -300,6 +300,10 @@ pub struct AcmeState {
     /// The "Renew now" press whose names failing validation were already
     /// put back.
     pub renew_request_seen: Option<i64>,
+    /// The press the attempt that installed `cert_generation` had seen
+    /// (`renew_request_seen` at the install): that certificate answers it
+    /// even when both fall in the same second.
+    pub cert_request: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
