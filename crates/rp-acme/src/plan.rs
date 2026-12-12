@@ -111,8 +111,6 @@ pub fn adopt(state: &mut AcmeState, cert: &StoredCertificate, seed: &str, now: i
         return;
     }
     state.cert_generation = Some(cert.generation);
-    // Which press its attempt had seen is not known.
-    state.cert_request = None;
     state.cert_directory = state.install_directory.take();
     state.renew_for_generation = Some(cert.generation);
     state.renew_at = Some(renewal_floor(cert.not_before, cert.not_after, seed));
@@ -187,25 +185,13 @@ pub fn renew_at(state: &AcmeState, cert: &StoredCertificate, seed: &str) -> i64 
 /// since (one that an attempt already under way installed answers it).
 ///
 /// Times are whole seconds, so an install in the second of the press may
-/// be before it or after it: it answers the press only if the attempt that
-/// installed it had seen the press (`cert_request`). Otherwise a press
-/// right after an install would be lost; when that is not known (another
-/// node installed it, or the write after the install was lost) the press
-/// stays pending, and costs at most one more order.
-pub fn renewal_requested(
-    settings: &TlsSettings,
-    state: &AcmeState,
-    cert: Option<&StoredCertificate>,
-) -> bool {
-    settings.renew_requested_at.is_some_and(|at| {
-        cert.is_none_or(|c| {
-            c.source != CertSource::Acme
-                || c.installed_at < at
-                || (c.installed_at == at
-                    && !(state.cert_generation == Some(c.generation)
-                        && state.cert_request == Some(at)))
-        })
-    })
+/// be before it or after it: it does not answer the press. Otherwise a
+/// press right after an install would be lost; the other order costs one
+/// more certificate, and only when a whole attempt fits in that second.
+pub fn renewal_requested(settings: &TlsSettings, cert: Option<&StoredCertificate>) -> bool {
+    settings
+        .renew_requested_at
+        .is_some_and(|at| cert.is_none_or(|c| c.source != CertSource::Acme || c.installed_at <= at))
 }
 
 /// Decides what is due. `state` is normalized to the settings' epoch.
@@ -219,7 +205,7 @@ pub fn plan(
 ) -> Plan {
     let desired = desired_names(hostname, settings, state);
     let mut reasons = Reasons {
-        requested: renewal_requested(settings, state, cert),
+        requested: renewal_requested(settings, cert),
         ..Reasons::default()
     };
     let mut names_changed = false;
@@ -402,21 +388,11 @@ mod tests {
                 .reasons
                 .requested
         );
-        // One installed in the second of the press answers it only if its
-        // attempt saw the press; else the press came just after it.
+        // One installed in the second of the press does not: the press may
+        // have come just after it.
         requested.renew_requested_at = Some(NOW);
         assert!(
             plan(host, &requested, &state, Some(&c), Some(1), NOW + 1)
-                .reasons
-                .requested
-        );
-        let seen = AcmeState {
-            cert_generation: Some(c.generation),
-            cert_request: Some(NOW),
-            ..state.clone()
-        };
-        assert!(
-            !plan(host, &requested, &seen, Some(&c), Some(1), NOW + 1)
                 .reasons
                 .requested
         );

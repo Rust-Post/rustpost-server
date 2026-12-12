@@ -429,7 +429,7 @@ impl Controller {
             Err(_) => return Step::at(now + ERROR_RETRY, Why::Error),
         };
         if let Some(at) = run.settings.renew_requested_at
-            && !plan::renewal_requested(&run.settings, &run.state, run.cert.as_ref())
+            && !plan::renewal_requested(&run.settings, run.cert.as_ref())
         {
             // "Renew now" was answered by a certificate installed since.
             let _ = self.p.store.clear_renewal_request(at).await;
@@ -1422,7 +1422,6 @@ impl Controller {
                 if let Some(generation) = generation {
                     let ari = run.authority.as_ref().is_some_and(|a| a.directory().ari);
                     state.cert_generation = Some(generation);
-                    state.cert_request = state.renew_request_seen;
                     state.cert_directory = run.settings.directory_url.clone();
                     state.install_directory = None;
                     state.renew_for_generation = Some(generation);
