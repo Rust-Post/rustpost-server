@@ -342,6 +342,17 @@ fn is_base64url(key: &str) -> bool {
     URL_SAFE_NO_PAD.decode(key.trim_end_matches('=')).is_ok() || URL_SAFE.decode(key).is_ok()
 }
 
+/// Staged keys are for ACME: an uploaded certificate brings its own key,
+/// and a key made current under it would not be the served one.
+async fn require_acme(store: &dyn TlsStore) -> Result<()> {
+    let settings = store.tls_settings().await.map_err(store_error)?;
+    if settings.is_some_and(|s| s.source == CertSource::Acme) {
+        Ok(())
+    } else {
+        Err(ApiError::tls("tls.not_acme"))
+    }
+}
+
 fn der_to_pem(chain: &[Vec<u8>]) -> String {
     use base64::Engine;
     let mut pem = String::new();
@@ -1169,6 +1180,7 @@ pub async fn upload(
 pub async fn stage_key(State(admin): State<Admin>, authz: Authz) -> Result<Json<TlsStatus>> {
     authz.require_server_admin()?;
     let store = admin.tls_store_for_change()?.clone();
+    require_acme(&*store).await?;
     let keys = store.tls_keys().await.map_err(store_error)?;
     if !keys.iter().any(|k| k.state == KeyState::Next) {
         let settings = store.tls_settings().await.map_err(store_error)?;
@@ -1179,7 +1191,11 @@ pub async fn stage_key(State(admin): State<Admin>, authz: Authz) -> Result<Json<
                 .find(|k| k.state == KeyState::Current)
                 .map(|k| k.key_type))
             .unwrap_or(KeyType::EcdsaP256);
-        let pkcs8 = rp_acme::x509::generate_key(key_type).map_err(ApiError::server)?;
+        // RSA key generation takes a while: off the async threads.
+        let pkcs8 = tokio::task::spawn_blocking(move || rp_acme::x509::generate_key(key_type))
+            .await
+            .map_err(ApiError::server)?
+            .map_err(ApiError::server)?;
         match store
             .add_tls_key(key_type, &pkcs8, KeyState::Next, admin.now())
             .await
@@ -1213,6 +1229,7 @@ pub async fn stage_key(State(admin): State<Admin>, authz: Authz) -> Result<Json<
 pub async fn switch_key(State(admin): State<Admin>, authz: Authz) -> Result<Json<TlsStatus>> {
     authz.require_server_admin()?;
     let store = admin.tls_store_for_change()?.clone();
+    require_acme(&*store).await?;
     let now = admin.now();
     let keys = store.tls_keys().await.map_err(store_error)?;
     let next = keys

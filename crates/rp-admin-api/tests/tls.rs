@@ -919,6 +919,12 @@ async fn an_upload_is_checked_and_becomes_the_source() {
     assert_eq!(settings.source, CertSource::Uploaded);
     // The nodes are told: they serve it at once.
     assert_eq!(env.changes(), changes + 1);
+
+    // Its key came with it: no key is staged or switched under it.
+    for path in ["/tls/key/next", "/tls/key/switch"] {
+        let refused = env.root("POST", path, None).await;
+        assert_eq!(refused.code(), "tls.not_acme", "{path}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1189,4 +1195,29 @@ async fn the_dns_check_shows_the_staged_key_as_next() {
     // here (tests/admin.rs covers that); only that it is listed.
     assert_eq!(found[0]["type"], "TLSA", "{}", found[0]);
     assert_eq!(found[0]["purpose"], "dane", "{}", found[0]);
+}
+
+/// After the switch, the key the next certificate carries is the current
+/// one, while the served certificate still has the old key: its TLSA record
+/// stays on the DNS check until that certificate is served, or a
+/// re-publish from the page would drop it before the install.
+#[tokio::test(flavor = "multi_thread")]
+async fn after_the_switch_the_new_key_stays_on_the_dns_check() {
+    let env = env_with(TlsMode::Managed, Some(served_files())).await;
+    env.put_acme().await;
+    let staged = env.root("POST", "/tls/key/next", None).await;
+    assert_eq!(staged.status, StatusCode::OK, "{}", staged.body);
+    let next = staged.body["keys"]["next"]["tlsa"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let switched = env.root("POST", "/tls/key/switch", None).await;
+    assert_eq!(switched.status, StatusCode::OK, "{}", switched.body);
+    assert_eq!(switched.body["keys"]["current"]["tlsa"], next.as_str());
+    let after = env
+        .root("GET", "/domains/example.test/dns/check", None)
+        .await;
+    let mut found = Vec::new();
+    objects_with(&after.body, "value", &next, &mut found);
+    assert_eq!(found.len(), 1, "{}", after.body);
 }

@@ -641,7 +641,7 @@ answer like `GET`.
 
 Server administrators only. Problem codes: `tls.managed_by_file` (409), `tls.dane_key_change`
 (409), `tls.key_switch_early` (409), `tls.not_acme` (409, "Renew now"
-when the source is not ACME),
+or a staged key when the source is not ACME),
 `tls.invalid` (422, with the reason), `acme.rate_limited` (429 with
 `Retry-After`), `acme.terms` (422), `acme.unreachable` (502, the
 directory could not be read).

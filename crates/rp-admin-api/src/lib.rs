@@ -172,26 +172,28 @@ impl Admin {
             .as_ref()
             .map(|certificates| certificates.chain())
             .unwrap_or_default();
-        // Managed: the staged key is the next one (docs/acme.md 6, step 1),
-        // shown through a throwaway certificate that carries it.
+        // Managed: the key the next certificate carries (docs/acme.md 6):
+        // the staged one, or after the switch the current one while the
+        // served certificate still has the old key. Shown through a
+        // throwaway certificate that carries it.
         if let (tls::TlsMode::Managed, Some(store)) = (self.tls.mode, &self.tls.store) {
-            let next = match store.tls_keys().await {
-                Ok(keys) => keys
-                    .into_iter()
-                    .find(|key| key.state == rp_store::tls::KeyState::Next),
-                Err(error) => {
-                    tracing::warn!(%error, "cannot read the staged key");
-                    None
-                }
+            let keys = store.tls_keys().await.unwrap_or_else(|error| {
+                tracing::warn!(%error, "cannot read the certificate keys");
+                Vec::new()
+            });
+            let chain_of = |pkcs8: &[u8]| {
+                let names = [self.hostname.to_string()];
+                rp_acme::x509::self_signed(pkcs8, &names, self.now(), 1)
+                    .ok()
+                    .and_then(|pem| rp_crypto::x509::pem_chain(pem.as_bytes()).ok())
+                    .filter(|chain| !chain.is_empty())
             };
-            let on_disk = next
-                .and_then(|key| {
-                    let names = [self.hostname.to_string()];
-                    rp_acme::x509::self_signed(&key.pkcs8, &names, self.now(), 1).ok()
-                })
-                .and_then(|pem| rp_crypto::x509::pem_chain(pem.as_bytes()).ok())
-                .filter(|chain| !chain.is_empty())
-                .unwrap_or_else(|| served.clone());
+            let state = |wanted| keys.iter().find(move |key| key.state == wanted);
+            let next = state(rp_store::tls::KeyState::Next).and_then(|key| chain_of(&key.pkcs8));
+            // The same key as the served one adds nothing (tlsa_records).
+            let current =
+                state(rp_store::tls::KeyState::Current).and_then(|key| chain_of(&key.pkcs8));
+            let on_disk = next.or(current).unwrap_or_else(|| served.clone());
             return Certificates { served, on_disk };
         }
         let on_disk = self
