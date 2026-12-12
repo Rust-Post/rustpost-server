@@ -583,10 +583,7 @@ async fn import_certificate(
         .import_certificate(&cert_pem, &key_pem, confirm_key_change)
         .await
         .map_err(|why| anyhow::anyhow!("the certificate was not imported: {why}"))?;
-    println!(
-        "imported {} as certificate generation {generation}",
-        cert.display()
-    );
+    println!("imported the certificate as generation {generation}");
     if !config.tls_managed {
         println!(
             "to serve it: replace cert and key in [tls] with managed = true and restart \
