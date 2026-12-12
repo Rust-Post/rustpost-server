@@ -313,3 +313,97 @@ pub async fn start(
         },
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rp_store::tls::{KeyState, KeyType, NewCertificate};
+
+    const HOST: &str = "mail.example.test";
+
+    async fn store() -> Arc<PostgresStore> {
+        Arc::new(rp_store_postgres::testing::store().await)
+    }
+
+    /// Stores a newer certificate for the hostname, as an upload would.
+    async fn newer(postgres: &PostgresStore) -> i64 {
+        let tls: &dyn TlsStore = postgres;
+        let key = rp_acme::x509::generate_key(KeyType::EcdsaP256).unwrap();
+        let row = tls
+            .add_tls_key(KeyType::EcdsaP256, &key, KeyState::Next, now())
+            .await
+            .unwrap();
+        let pem = rp_acme::x509::self_signed(&key, &[HOST.to_owned()], now(), 30).unwrap();
+        let info = rp_acme::x509::parse_chain(&pem).unwrap();
+        tls.install_certificate(
+            NewCertificate {
+                source: CertSource::Uploaded,
+                key_id: row.id,
+                chain_pem: pem,
+                names: info.names,
+                not_before: info.not_before,
+                not_after: info.not_after,
+            },
+            now(),
+        )
+        .await
+        .unwrap()
+    }
+
+    /// Waits up to two seconds, far less than [`RELOAD_EVERY`], for the
+    /// store to serve `generation`.
+    async fn served_soon(certificates: &CertStore, generation: i64) -> bool {
+        for _ in 0..40 {
+            if certificates.generation() == generation {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        false
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_empty_database_serves_a_placeholder() {
+        let postgres = store().await;
+        let certificates = load(&postgres, HOST).await.unwrap();
+        assert!(certificates.generation() >= 1);
+        assert_eq!(certificates.names(), [HOST]);
+        // Loading again makes no second placeholder.
+        let again = load(&postgres, HOST).await.unwrap();
+        assert_eq!(again.generation(), certificates.generation());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_install_is_served_at_once() {
+        let postgres = store().await;
+        let certificates = Arc::new(load(&postgres, HOST).await.unwrap());
+        let wake = Arc::new(Notify::new());
+        let tls: Arc<dyn TlsStore> = postgres.clone();
+        let task = tokio::spawn(reload_loop(tls, certificates.clone(), wake.clone()));
+        let generation = newer(&postgres).await;
+        Reload(wake).installed(generation);
+        assert!(served_soon(&certificates, generation).await);
+        task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_console_change_is_served_at_once() {
+        let postgres = store().await;
+        let mut tasks = JoinSet::new();
+        let managed = start(postgres.clone(), HOST, None, &[], &mut tasks)
+            .await
+            .unwrap();
+        let generation = newer(&postgres).await;
+        (managed.admin.on_change)();
+        assert!(served_soon(&managed.certificates, generation).await);
+        tasks.abort_all();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_wake_before_the_sleep_is_kept() {
+        let clock = WallClock(Notify::new());
+        clock.wake();
+        let woke = tokio::time::timeout(Duration::from_secs(2), clock.sleep_until(now() + 3600));
+        assert!(woke.await.is_ok(), "the wake made during a step was lost");
+    }
+}
