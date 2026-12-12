@@ -452,6 +452,14 @@ async fn acme_settings_are_checked_before_anything_is_stored() {
         env.root("PUT", "/tls/acme", Some(body)).await.errors(),
         [("eab.keyId".into(), "value.required".into())]
     );
+    // An HMAC key that is not base64url is the field's fault, not an
+    // unreachable authority.
+    let mut body = acme_body(&[]);
+    body["eab"] = json!({"keyId": "kid", "hmacKey": "not base64!"});
+    assert_eq!(
+        env.root("PUT", "/tls/acme", Some(body)).await.errors(),
+        [("eab.hmacKey".into(), "value.invalid".into())]
+    );
     // None of these reached the authority or the store.
     assert!(env.acme.requests.lock().unwrap().is_empty());
 

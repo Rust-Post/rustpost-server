@@ -335,6 +335,13 @@ fn key_tlsa(hostname: &str, pkcs8: &[u8], now: i64) -> Option<String> {
     Some(tlsa_value(&info.spki_sha256))
 }
 
+/// An EAB HMAC key as authorities hand it out: base64url, padded or not.
+fn is_base64url(key: &str) -> bool {
+    use base64::Engine;
+    use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
+    URL_SAFE_NO_PAD.decode(key.trim_end_matches('=')).is_ok() || URL_SAFE.decode(key).is_ok()
+}
+
 fn der_to_pem(chain: &[Vec<u8>]) -> String {
     use base64::Engine;
     let mut pem = String::new();
@@ -847,6 +854,9 @@ pub async fn put_acme(
             }
             if hmac_key.is_empty() {
                 errors.push(FieldError::new("eab.hmacKey", "value.required"));
+            } else if !is_base64url(hmac_key) {
+                // As the ACME client reads it (rp_acme::client).
+                errors.push(FieldError::new("eab.hmacKey", "value.invalid"));
             }
             Some(Eab {
                 key_id: key_id.to_owned(),

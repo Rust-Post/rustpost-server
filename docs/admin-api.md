@@ -759,7 +759,8 @@ These follow from the rules above; the OpenAPI document states them too.
     `value.invalid` on `challenge` and `keyType`, and
     `challenge.unavailable` for `http-01` without `[http] acme_listen`;
     `name.invalid` or `name.unknown` on `names[i]`, and `names.too_many`
-    over 99; `value.required` on `eab.keyId` and `eab.hmacKey`), then
+    over 99; `value.required` on `eab.keyId` and `eab.hmacKey`, `value.invalid` on
+    an `eab.hmacKey` that is not base64url), then
     `agreeTerms` (`acme.terms`), then opens the account at the directory:
     one is made when none is stored for that directory, and its
     credentials are kept. The authority's answers map to `eab`
