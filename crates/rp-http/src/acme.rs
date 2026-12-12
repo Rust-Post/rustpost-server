@@ -17,7 +17,9 @@ use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use rp_net::Challenges;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
@@ -81,9 +83,23 @@ pub const ACME_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 /// authority asks once and goes, so an idle client cannot keep a slot.
 pub const ACME_CONNECTION_LIFETIME: Duration = Duration::from_secs(30);
 
+/// Connections one client address may hold at once on the HTTP-01
+/// listener, so that one peer reconnecting cannot take every slot.
+pub const ACME_CONNECTIONS_PER_PEER: usize = 4;
+
+/// The limits of the HTTP-01 listener.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Limits {
+    pub max_connections: usize,
+    pub per_peer: usize,
+    pub header_timeout: Duration,
+    pub lifetime: Duration,
+}
+
 /// Serves [`acme_http_router`] on `listener`, plain HTTP/1.1 only (no h2c,
 /// whose idle connections have no header timeout), until the listener
-/// fails. At most `max_connections` at once, each for at most
+/// fails. At most `max_connections` at once, [`ACME_CONNECTIONS_PER_PEER`]
+/// of them from one address, each for at most
 /// [`ACME_CONNECTION_LIFETIME`].
 pub async fn serve_acme_http(
     listener: TcpListener,
@@ -92,14 +108,64 @@ pub async fn serve_acme_http(
     max_connections: usize,
 ) -> anyhow::Result<()> {
     let router = acme_http_router(&hostname, challenges);
-    serve_http1(
-        listener,
-        router,
+    let limits = Limits {
         max_connections,
-        ACME_HEADER_TIMEOUT,
-        ACME_CONNECTION_LIFETIME,
-    )
-    .await
+        per_peer: ACME_CONNECTIONS_PER_PEER,
+        header_timeout: ACME_HEADER_TIMEOUT,
+        lifetime: ACME_CONNECTION_LIFETIME,
+    };
+    serve_http1(listener, router, limits).await
+}
+
+/// How many connections each client address holds.
+pub(crate) struct PeerSlots {
+    limit: usize,
+    held: Mutex<HashMap<IpAddr, usize>>,
+}
+
+/// One connection's share of [`PeerSlots`], given back when dropped.
+pub(crate) struct PeerSlot {
+    slots: Arc<PeerSlots>,
+    ip: IpAddr,
+}
+
+impl PeerSlots {
+    pub(crate) fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            limit,
+            held: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// A slot for `ip`, unless it holds `limit` already.
+    pub(crate) fn take(self: &Arc<Self>, ip: IpAddr) -> Option<PeerSlot> {
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        let count = held.entry(ip).or_insert(0);
+        if *count >= self.limit {
+            return None;
+        }
+        *count += 1;
+        Some(PeerSlot {
+            slots: self.clone(),
+            ip,
+        })
+    }
+}
+
+impl Drop for PeerSlot {
+    fn drop(&mut self) {
+        let mut held = self
+            .slots
+            .held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = held.get_mut(&self.ip) {
+            *count -= 1;
+            if *count == 0 {
+                held.remove(&self.ip);
+            }
+        }
+    }
 }
 
 /// The accept loop of [`serve_acme_http`], with its limits as arguments
@@ -107,22 +173,26 @@ pub async fn serve_acme_http(
 pub(crate) async fn serve_http1(
     listener: TcpListener,
     router: Router,
-    max_connections: usize,
-    header_timeout: Duration,
-    lifetime: Duration,
+    limits: Limits,
 ) -> anyhow::Result<()> {
-    let slots = Arc::new(Semaphore::new(max_connections));
+    let slots = Arc::new(Semaphore::new(limits.max_connections));
+    let peers = PeerSlots::new(limits.per_peer);
     let mut connections = tokio::task::JoinSet::new();
     loop {
         let (tcp, peer) = listener.accept().await.context("accepting HTTP")?;
         while connections.try_join_next().is_some() {}
+        // The peer's share first: a peer over it takes no global slot.
+        let Some(peer_slot) = peers.take(peer.ip()) else {
+            drop(tcp);
+            continue;
+        };
         let Ok(permit) = slots.clone().try_acquire_owned() else {
             drop(tcp);
             continue;
         };
         let router = router.clone();
         connections.spawn(async move {
-            let _permit = permit;
+            let _slots = (permit, peer_slot);
             let service = hyper::service::service_fn(move |mut request: Request<Incoming>| {
                 request.extensions_mut().insert(Peer(peer));
                 router.clone().oneshot(request)
@@ -130,9 +200,9 @@ pub(crate) async fn serve_http1(
             let mut builder = http1::Builder::new();
             builder
                 .timer(TokioTimer::new())
-                .header_read_timeout(header_timeout);
+                .header_read_timeout(limits.header_timeout);
             let connection = builder.serve_connection(TokioIo::new(tcp), service);
-            match tokio::time::timeout(lifetime, connection).await {
+            match tokio::time::timeout(limits.lifetime, connection).await {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => {
                     tracing::debug!(%peer, %error, "acme http connection ended with error");
