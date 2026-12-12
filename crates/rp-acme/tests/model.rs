@@ -1545,10 +1545,12 @@ impl World {
             },
             Call::RenewalInfo { dir, der } => match self.auth[&dir].certs.get(&der) {
                 Some(cert) if self.auth[&dir].info.ari => {
-                    let retry_after = self
-                        .rng
-                        .chance(0.5)
-                        .then(|| now + self.rng.range(3_600, 12 * 3_600));
+                    // Sometimes the authority asks to be asked again soon.
+                    let retry_after = match self.rng.below(10) {
+                        0..=4 => None,
+                        5..=7 => Some(now + self.rng.range(3_600, 12 * 3_600)),
+                        _ => Some(now + self.rng.range(1, 600)),
+                    };
                     Reply::Window(RenewalWindow {
                         start: cert.window.0,
                         end: cert.window.1,
@@ -5710,4 +5712,68 @@ fn ari_is_asked_of_the_issuer_only() {
     sim.poll();
     let state = state_of(&sim.w());
     assert!(state.ari_check_at.is_some(), "{:?}", state.cert_directory);
+}
+
+/// An account opened for the ARI lookup and answered rateLimited is a
+/// wait too: the next opening waits for it (rule 7).
+#[test]
+fn a_rate_limited_account_on_the_ari_path_waits() {
+    let mut sim = Sim::new(&[0], &[]);
+    sim.w().auth.get_mut(DIRS[0]).unwrap().info.ari = true;
+    sim.run_until("the first certificate", |w| w.stats.installs == 1);
+    for _ in 0..20 {
+        sim.tick();
+    }
+    {
+        // A new process (no account in memory) with the lookup due.
+        let mut w = sim.w();
+        let mut state = state_of(&w);
+        state.ari_check_at = Some(w.now);
+        w.state_json = Some(serde_json::to_string(&state).unwrap());
+    }
+    restart_node(&sim.world, &mut sim.nodes, 0);
+    sim.poll();
+    let id = loop {
+        if let Some(id) = sim.sent(|c| matches!(c, Call::Open { .. })) {
+            break id;
+        }
+        sim.tick();
+    };
+    let until = sim.w().now + 5_000;
+    sim.reply(
+        id,
+        Reply::Acme(AcmeError::Problem {
+            problem: problem("rateLimited", "too many accounts"),
+            retry_after: Some(until),
+        }),
+    );
+    while sim.w().now < until - 1 {
+        assert!(
+            sim.sent(|c| matches!(c, Call::Open { .. })).is_none(),
+            "opened again during the wait"
+        );
+        sim.tick();
+    }
+    sim.assert_clean();
+}
+
+/// A store error after this step's own install is no failure: the state
+/// records the install, without a backoff (rule 7).
+#[test]
+fn a_store_error_after_an_install_is_no_failure() {
+    let mut sim = Sim::new(&[0], &[]);
+    let id = loop {
+        if let Some(id) = sim.sent(|c| matches!(c, Call::Certificate { .. })) {
+            break id;
+        }
+        sim.tick();
+    };
+    // The write after the install fails; the one after the store error
+    // goes through.
+    sim.w().fail_saves = 1;
+    sim.answer(id);
+    assert_eq!(sim.w().stats.installs, 1);
+    let state = state_of(&sim.w());
+    assert_eq!(state.failures, 0);
+    assert!(state.last_error.is_none(), "{:?}", state.last_error);
 }
