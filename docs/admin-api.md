@@ -768,7 +768,9 @@ These follow from the rules above; the OpenAPI document states them too.
     `acme.rate_limited`, and `tls.invalid` with the authority's detail for
     anything else; no answer is `acme.unreachable`. Nothing is stored
     before the directory answered. `eab: null` keeps the binding stored for the
-    same directory; a new directory starts without one.
+    same directory; a new directory starts without one. The authority gets 25 s in all (the
+    directory, then the account); after that the answer is
+    `acme.unreachable`.
   - Names: lowercase, without a trailing dot, each once, sorted; the
     hostname is left out (it is always on the certificate). A name must be
     one of `candidates` or below a hosted domain. `challenge` and

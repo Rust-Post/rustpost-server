@@ -50,6 +50,11 @@ type Result<T> = std::result::Result<T, ApiError>;
 
 const CSRF_DESCRIPTION: &str = "Must be `1` on every request that changes state.";
 /// The optional names offered per hosted domain (docs/acme.md 4).
+/// The most `PUT /tls/acme` waits for the authority (the directory, then
+/// the account), so its answer arrives before the console's own 45 s
+/// limit. An account made after this gave up is made again next time.
+pub const OPEN_LIMIT: Duration = Duration::from_secs(25);
+
 const CANDIDATE_LABELS: [&str; 4] = ["autoconfig", "autodiscover", "mta-sts", "openpgpkey"];
 /// Let's Encrypt allows 100 names per certificate; one is the hostname.
 const MAX_NAMES: usize = 99;
@@ -81,6 +86,8 @@ pub(crate) struct TlsConfig {
     pub on_change: Arc<dyn Fn() + Send + Sync>,
     pub http_challenge: bool,
     pub clock: Arc<dyn Fn() -> i64 + Send + Sync>,
+    /// [`OPEN_LIMIT`]; shorter in tests.
+    pub open_limit: Duration,
 }
 
 impl Default for TlsConfig {
@@ -92,6 +99,7 @@ impl Default for TlsConfig {
             on_change: Arc::new(|| {}),
             http_challenge: false,
             clock: Arc::new(unix_now),
+            open_limit: OPEN_LIMIT,
         }
     }
 }
@@ -854,9 +862,9 @@ pub async fn put_acme(
             eab: eab.clone(),
             credentials,
         };
-        let opened = authorities
-            .open(&request)
+        let opened = tokio::time::timeout(admin.tls.open_limit, authorities.open(&request))
             .await
+            .unwrap_or(Err(AcmeError::Timeout))
             .map_err(|error| acme_problem(error, eab.is_some()))?;
         if let Some(credentials) = opened.new_credentials {
             store

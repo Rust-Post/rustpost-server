@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tower::ServiceExt;
 
 const HOST: &str = "mail.example.net";
@@ -54,6 +55,8 @@ impl DnsResolver for FakeDns {
 /// What the fake authority answers to `open`.
 #[derive(Clone)]
 enum Answer {
+    /// Never answers (egress to the authority blocked).
+    Hangs,
     Opens,
     Fails(AcmeError),
 }
@@ -104,8 +107,10 @@ impl rp_acme::Authority for NoAuthority {
 impl Authorities for FakeAuthorities {
     async fn open(&self, request: &AccountRequest) -> Result<OpenedAccount, AcmeError> {
         self.requests.lock().unwrap().push(request.clone());
-        match self.answer.lock().unwrap().clone() {
+        let answer = self.answer.lock().unwrap().clone();
+        match answer {
             Answer::Fails(error) => Err(error),
+            Answer::Hangs => std::future::pending().await,
             Answer::Opens => Ok(OpenedAccount {
                 authority: Arc::new(NoAuthority(rp_acme::DirectoryInfo::default())),
                 new_credentials: request
@@ -180,6 +185,7 @@ async fn env_with(mode: TlsMode, served: Option<Arc<rp_net::CertStore>>) -> Env 
         .with_certificates(served, None)
         .with_tls_mode(mode)
         .with_tls_store(store.clone())
+        .with_acme_open_limit(Duration::from_millis(300))
         .with_acme(acme.clone())
         .on_tls_change({
             let changes = changes.clone();
@@ -1055,4 +1061,17 @@ async fn a_null_eab_keeps_the_stored_binding_for_the_same_directory() {
     let moved = env.root("PUT", "/tls/acme", Some(other)).await;
     assert_eq!(moved.status, StatusCode::OK, "{}", moved.body);
     assert_eq!(moved.body["acme"]["eab"], false);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_authority_that_never_answers_ends_in_acme_unreachable() {
+    let env = managed().await;
+    env.answer(Answer::Hangs);
+    let started = std::time::Instant::now();
+    let reply = env.root("PUT", "/tls/acme", Some(acme_body(&[]))).await;
+    assert_eq!(reply.status, StatusCode::BAD_GATEWAY, "{}", reply.body);
+    assert_eq!(reply.code(), "acme.unreachable");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(env.store.tls_settings().await.unwrap(), None);
+    assert_eq!(env.changes(), 0);
 }

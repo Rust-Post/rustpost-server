@@ -120,6 +120,12 @@ impl Admin {
     }
 
     /// `[http] acme_listen` is set, so HTTP-01 can be chosen.
+    /// How long `PUT /tls/acme` waits for the authority (tests).
+    pub fn with_acme_open_limit(mut self, limit: std::time::Duration) -> Self {
+        self.tls.open_limit = limit;
+        self
+    }
+
     pub fn with_http_challenge(mut self, available: bool) -> Self {
         self.tls.http_challenge = available;
         self
