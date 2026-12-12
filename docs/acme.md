@@ -651,8 +651,12 @@ certificate, the source, the ACME form (authority: Let's Encrypt,
 Let's Encrypt staging, or a URL; contact; names per domain with the
 preflight result; challenge; key type), the status and its last error in
 plain words, "Renew now" with the next allowed time, and the key
-rotation steps. The overview shows a warning from 21 days before expiry
-and an error from 7 days.
+rotation steps. The overview warns about a certificate that needs a
+person: for an ACME certificate, a warning once `renewAt` has passed (the
+renewal is late) and an error when less than a tenth of its lifetime is
+left, so short-lived certificates (45 days, or a private authority's 24
+hours) raise nothing while renewal is on time; for any other source, a
+warning from 21 days before expiry and an error from 7 days.
 
 **Setup wizard.** The TLS step gets a third choice, "Get a certificate
 from Let's Encrypt", with the contact address and the terms. "Check"
