@@ -30,9 +30,9 @@
 use crate::{PostgresStore, map_err};
 use async_trait::async_trait;
 use rp_store::tls::{
-    ACME_LEASE, CertSource, ChallengeKind, Eab, KeyState, KeyType, LeaseGuard, NewCertificate,
-    StoredCertificate, StoredChallenge, TlsKey, TlsSettings, TlsSettingsUpdate, TlsStore,
-    UploadKey,
+    ACME_LEASE, CertSource, ChallengeKind, Eab, EabUpdate, KeyState, KeyType, LeaseGuard,
+    NewCertificate, SettingsWritten, StoredCertificate, StoredChallenge, TlsKey, TlsSettings,
+    TlsSettingsUpdate, TlsStore, UploadKey,
 };
 use rp_store::{Result, StoreError};
 use sqlx::Row;
@@ -159,8 +159,40 @@ pub(crate) async fn put_tls_settings(
     conn: &mut Conn,
     update: TlsSettingsUpdate,
     now: i64,
-) -> Result<TlsSettings> {
-    let (eab_key_id, eab_hmac_key) = match update.eab {
+) -> Result<SettingsWritten> {
+    // Rule 8: the binding to keep and whether anything changes are decided
+    // against the row as it is now, locked until the commit.
+    let stored = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {SETTINGS_COLUMNS} FROM tls_settings WHERE id = 1 FOR UPDATE"
+    )))
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(map_err)?
+    .map(|row| settings_from(&row))
+    .transpose()?;
+    let eab = match update.eab {
+        EabUpdate::Set(eab) => Some(eab),
+        EabUpdate::Clear => None,
+        EabUpdate::Keep => stored
+            .as_ref()
+            .filter(|s| s.directory_url == update.directory_url)
+            .and_then(|s| s.eab.clone()),
+    };
+    if let Some(stored) = stored.filter(|s| {
+        s.source == update.source
+            && s.directory_url == update.directory_url
+            && s.contact == update.contact
+            && s.eab == eab
+            && s.challenge == update.challenge
+            && s.key_type == update.key_type
+            && s.names == update.names
+    }) {
+        return Ok(SettingsWritten {
+            settings: stored,
+            changed: false,
+        });
+    }
+    let (eab_key_id, eab_hmac_key) = match eab {
         Some(eab) => (Some(eab.key_id), Some(eab.hmac_key)),
         None => (None, None),
     };
@@ -188,7 +220,10 @@ pub(crate) async fn put_tls_settings(
     .fetch_one(&mut *conn)
     .await
     .map_err(map_err)?;
-    settings_from(&row)
+    Ok(SettingsWritten {
+        settings: settings_from(&row)?,
+        changed: true,
+    })
 }
 
 /// Bumps the epoch (rule 1), making the settings row with `source` and the
@@ -298,6 +333,11 @@ async fn add_tls_key(
             "a key is added as the current or the next one".into(),
         ));
     }
+    // Rule 8: a key is staged only for ACME. The settings row is read under
+    // a lock that an upload (which makes the source `uploaded`) waits for.
+    if state == KeyState::Next && !source_is_acme(conn, "FOR SHARE").await? {
+        return Err(StoreError::Conflict("tls_source"));
+    }
     let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO tls_key (key_type, private_key, state, created_at) \
          VALUES ($1, $2, $3, $4) RETURNING {KEY_COLUMNS}"
@@ -328,6 +368,10 @@ async fn switch_tls_key(conn: &mut Conn, expected_next: i64, now: i64) -> Result
         .and_then(|(_, kind)| KeyType::parse(kind))
         .unwrap_or(KeyType::EcdsaP256);
     let settings = bump_epoch(conn, None, default_type, now).await?;
+    // Rule 8, under the row lock the bump took.
+    if settings.source != CertSource::Acme {
+        return Err(StoreError::Conflict("tls_source"));
+    }
     // Read again under the lock: a concurrent switch or drop that came
     // first is visible now.
     let next: Option<i64> =
@@ -401,6 +445,30 @@ async fn drop_key(conn: &mut Conn, next: i64) -> Result<()> {
         .execute(&mut *conn)
         .await
         .map_err(map_err)?;
+    Ok(())
+}
+
+/// Whether the settings say ACME, read under `lock`.
+async fn source_is_acme(conn: &mut Conn, lock: &str) -> Result<bool> {
+    let source: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT source FROM tls_settings WHERE id = 1 {lock}"
+    )))
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(map_err)?;
+    Ok(source.as_deref() == Some(CertSource::Acme.as_str()))
+}
+
+async fn forget_tls_key_seen(conn: &mut Conn, key_id: i64, seen_at: i64) -> Result<()> {
+    sqlx::query(
+        "UPDATE tls_key SET first_seen_in_dns = NULL \
+         WHERE id = $1 AND first_seen_in_dns = $2",
+    )
+    .bind(key_id)
+    .bind(seen_at)
+    .execute(&mut *conn)
+    .await
+    .map_err(map_err)?;
     Ok(())
 }
 
@@ -759,7 +827,11 @@ impl TlsStore for PostgresStore {
         read!(self, |c| tls_settings(c))
     }
 
-    async fn put_tls_settings(&self, update: TlsSettingsUpdate, now: i64) -> Result<TlsSettings> {
+    async fn put_tls_settings(
+        &self,
+        update: TlsSettingsUpdate,
+        now: i64,
+    ) -> Result<SettingsWritten> {
         write!(self, |c| put_tls_settings(c, update, now))
     }
 
@@ -811,6 +883,10 @@ impl TlsStore for PostgresStore {
 
     async fn drop_next_tls_key(&self, expected_next: i64) -> Result<()> {
         write!(self, |c| drop_next_tls_key(c, expected_next))
+    }
+
+    async fn forget_tls_key_seen(&self, key_id: i64, seen_at: i64) -> Result<()> {
+        write!(self, |c| forget_tls_key_seen(c, key_id, seen_at))
     }
 
     async fn mark_tls_key_seen(&self, key_id: i64, at: i64) -> Result<()> {

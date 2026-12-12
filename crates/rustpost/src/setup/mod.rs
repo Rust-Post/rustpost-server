@@ -1043,7 +1043,7 @@ pub async fn apply(
             source: rp_store::tls::CertSource::Acme,
             directory_url: Some(directory.clone()),
             contact: contact.clone(),
-            eab: None,
+            eab: rp_store::tls::EabUpdate::Clear,
             challenge: rp_store::tls::ChallengeKind::TlsAlpn01,
             key_type: rp_store::tls::KeyType::EcdsaP256,
             names: Vec::new(),

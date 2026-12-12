@@ -332,7 +332,7 @@ pub async fn start(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rp_store::tls::{KeyState, KeyType, NewCertificate};
+    use rp_store::tls::{KeyType, NewCertificate, UploadKey};
 
     const HOST: &str = "mail.example.test";
 
@@ -344,21 +344,23 @@ mod tests {
     async fn newer(postgres: &PostgresStore) -> i64 {
         let tls: &dyn TlsStore = postgres;
         let key = rp_acme::x509::generate_key(KeyType::EcdsaP256).unwrap();
-        let row = tls
-            .add_tls_key(KeyType::EcdsaP256, &key, KeyState::Next, now())
-            .await
-            .unwrap();
         let pem = rp_acme::x509::self_signed(&key, &[HOST.to_owned()], now(), 30).unwrap();
         let info = rp_acme::x509::parse_chain(&pem).unwrap();
-        tls.install_certificate(
+        let replaced = tls.certificate_generation().await.unwrap();
+        tls.upload_certificate(
+            UploadKey::New {
+                key_type: KeyType::EcdsaP256,
+                pkcs8: key,
+            },
             NewCertificate {
                 source: CertSource::Uploaded,
-                key_id: row.id,
+                key_id: 0,
                 chain_pem: pem,
                 names: info.names,
                 not_before: info.not_before,
                 not_after: info.not_after,
             },
+            replaced,
             now(),
         )
         .await

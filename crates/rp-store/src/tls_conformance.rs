@@ -6,20 +6,24 @@
 //! tests, which hold a lock open at the step that matters.
 
 use crate::tls::{
-    ACME_LEASE, CertSource, ChallengeKind, Eab, KeyState, KeyType, LeaseGuard, NewCertificate,
-    StoredChallenge, TlsSettingsUpdate, UploadKey,
+    ACME_LEASE, CertSource, ChallengeKind, Eab, EabUpdate, KeyState, KeyType, LeaseGuard,
+    NewCertificate, StoredChallenge, TlsSettingsUpdate, UploadKey,
 };
 use crate::{Store, StoreError};
 use std::sync::Arc;
 
 const NOW: i64 = 1_000_000;
 
+/// ACME settings with `names`, different from every earlier call (a new
+/// contact each time), so that storing them is a change.
 fn acme_update(names: &[&str]) -> TlsSettingsUpdate {
+    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     TlsSettingsUpdate {
         source: CertSource::Acme,
         directory_url: Some("https://acme.test/directory".into()),
-        contact: Some("mailto:postmaster@example.test".into()),
-        eab: None,
+        contact: Some(format!("mailto:postmaster+{call}@example.test")),
+        eab: EabUpdate::Clear,
         challenge: ChallengeKind::TlsAlpn01,
         key_type: KeyType::EcdsaP256,
         names: names.iter().map(|n| (*n).to_owned()).collect(),
@@ -65,7 +69,8 @@ async fn leased(store: &dyn Store) -> (LeaseGuard, i64) {
         .tls()
         .put_tls_settings(acme_update(&[]), NOW)
         .await
-        .unwrap();
+        .unwrap()
+        .settings;
     assert!(
         store
             .claim_job(ACME_LEASE, "node-a", NOW, NOW + 600)
@@ -88,21 +93,44 @@ pub(crate) async fn settings_changes_bump_the_epoch(store: Arc<dyn Store>) {
     let tls = store.tls();
     assert_eq!(tls.tls_settings().await.unwrap(), None);
     let mut update = acme_update(&["autoconfig.example.test"]);
-    update.eab = Some(Eab {
+    let binding = Eab {
         key_id: "kid".into(),
-        hmac_key: "aG1hYw".into(),
-    });
+        hmac_key: generated_hmac(),
+    };
+    update.eab = EabUpdate::Set(binding.clone());
     let first = tls.put_tls_settings(update.clone(), NOW).await.unwrap();
+    assert!(first.changed);
+    let first = first.settings;
     assert_eq!(first.epoch, 1);
-    assert_eq!(first.eab, update.eab);
+    assert_eq!(first.eab, Some(binding.clone()));
     assert_eq!(first.names, ["autoconfig.example.test"]);
     assert_eq!(first.renew_requested_at, None);
     assert_eq!(tls.tls_settings().await.unwrap(), Some(first.clone()));
 
-    // The same settings again are still a change.
-    let second = tls.put_tls_settings(update, NOW + 1).await.unwrap();
+    // The same settings again are no change (rule 8): nothing is written,
+    // the epoch stays. Keeping the binding for the same directory is the
+    // same settings too.
+    for eab in [EabUpdate::Set(binding.clone()), EabUpdate::Keep] {
+        let again = TlsSettingsUpdate {
+            eab,
+            ..update.clone()
+        };
+        let written = tls.put_tls_settings(again, NOW + 1).await.unwrap();
+        assert!(!written.changed);
+        assert_eq!(written.settings, first);
+    }
+    // Another value is a change; a kept binding stays.
+    let other = TlsSettingsUpdate {
+        names: Vec::new(),
+        eab: EabUpdate::Keep,
+        ..update.clone()
+    };
+    let second = tls.put_tls_settings(other, NOW + 1).await.unwrap();
+    assert!(second.changed);
+    let second = second.settings;
     assert_eq!(second.epoch, 2);
     assert_eq!(second.updated_at, NOW + 1);
+    assert_eq!(second.eab, Some(binding));
 
     // "Renew now" is not a change of the settings.
     tls.request_renewal(NOW + 2).await.unwrap();
@@ -157,7 +185,11 @@ pub(crate) async fn settings_changes_bump_the_epoch(store: Arc<dyn Store>) {
 /// A switch without a staged key changes nothing.
 pub(crate) async fn a_key_switch_needs_a_staged_key(store: Arc<dyn Store>) {
     let tls = store.tls();
-    let before = tls.put_tls_settings(acme_update(&[]), NOW).await.unwrap();
+    let before = tls
+        .put_tls_settings(acme_update(&[]), NOW)
+        .await
+        .unwrap()
+        .settings;
     current_key(&*store).await;
     assert!(matches!(
         tls.switch_tls_key(1, NOW).await,
@@ -288,7 +320,11 @@ pub(crate) async fn guarded_writes_need_settings(store: Arc<dyn Store>) {
 /// Rule 2 without a lease: nobody holds it.
 pub(crate) async fn guarded_writes_need_a_lease(store: Arc<dyn Store>) {
     let tls = store.tls();
-    let settings = tls.put_tls_settings(acme_update(&[]), NOW).await.unwrap();
+    let settings = tls
+        .put_tls_settings(acme_update(&[]), NOW)
+        .await
+        .unwrap()
+        .settings;
     let guard = LeaseGuard {
         epoch: settings.epoch,
         owner: "node-a".into(),
@@ -427,7 +463,11 @@ pub(crate) async fn a_settings_change_racing_guarded_writes_wins_for_good(store:
         for _ in 0..(round % 4) {
             tokio::task::yield_now().await;
         }
-        let changed = tls.put_tls_settings(acme_update(&[]), NOW).await.unwrap();
+        let changed = tls
+            .put_tls_settings(acme_update(&[]), NOW)
+            .await
+            .unwrap()
+            .settings;
         assert_eq!(changed.epoch, epoch + 1);
         let state_after = tls.acme_state().await.unwrap();
         let generation_after = tls.certificate_generation().await.unwrap();
@@ -692,6 +732,7 @@ pub(crate) async fn one_current_key_and_one_next_key(store: Arc<dyn Store>) {
 /// A staged key a certificate already names is retired, not deleted.
 pub(crate) async fn a_dropped_key_in_use_is_retired(store: Arc<dyn Store>) {
     let tls = store.tls();
+    tls.put_tls_settings(acme_update(&[]), NOW).await.unwrap();
     current_key(&*store).await;
     let next = tls
         .add_tls_key(KeyType::EcdsaP256, b"next", KeyState::Next, NOW)
@@ -712,7 +753,11 @@ pub(crate) async fn a_dropped_key_in_use_is_retired(store: Arc<dyn Store>) {
 /// another upload or an install) makes them change nothing.
 pub(crate) async fn admin_changes_commit_only_against_their_baseline(store: Arc<dyn Store>) {
     let tls = store.tls();
-    let settings = tls.put_tls_settings(acme_update(&[]), NOW).await.unwrap();
+    let settings = tls
+        .put_tls_settings(acme_update(&[]), NOW)
+        .await
+        .unwrap()
+        .settings;
     let current = current_key(&*store).await;
     let checked = tls
         .add_tls_key(KeyType::EcdsaP256, b"checked", KeyState::Next, NOW)
@@ -790,6 +835,105 @@ pub(crate) async fn admin_changes_commit_only_against_their_baseline(store: Arc<
     let served = tls.current_certificate().await.unwrap().unwrap();
     assert_eq!(served.generation, uploaded);
     assert!(served.chain_pem.contains("\nb\n"));
+}
+
+/// Rule 8: a binding kept is the one stored when the write commits, for
+/// the same directory only; a cleared one is gone.
+pub(crate) async fn a_kept_binding_is_the_stored_one(store: Arc<dyn Store>) {
+    let tls = store.tls();
+    let hmac = generated_hmac();
+    let eab = |id: &str| Eab {
+        key_id: id.into(),
+        hmac_key: hmac.clone(),
+    };
+    let mut first = acme_update(&[]);
+    first.eab = EabUpdate::Set(eab("first"));
+    tls.put_tls_settings(first, NOW).await.unwrap();
+    // Another administrator stores another binding meanwhile.
+    let mut other = acme_update(&[]);
+    other.eab = EabUpdate::Set(eab("other"));
+    tls.put_tls_settings(other, NOW).await.unwrap();
+    // A change made without a binding keeps the one stored now.
+    let kept = tls
+        .put_tls_settings(acme_update(&[]).with_keep(), NOW)
+        .await
+        .unwrap();
+    assert_eq!(kept.settings.eab, Some(eab("other")));
+    // Another directory keeps none.
+    let mut elsewhere = acme_update(&[]).with_keep();
+    elsewhere.directory_url = Some("https://other.test/directory".into());
+    let moved = tls.put_tls_settings(elsewhere, NOW).await.unwrap();
+    assert_eq!(moved.settings.eab, None);
+    let mut cleared = acme_update(&[]);
+    cleared.eab = EabUpdate::Set(eab("again"));
+    tls.put_tls_settings(cleared.clone(), NOW).await.unwrap();
+    cleared.eab = EabUpdate::Clear;
+    let cleared = tls.put_tls_settings(cleared, NOW).await.unwrap();
+    assert!(cleared.changed);
+    assert_eq!(cleared.settings.eab, None);
+}
+
+/// Rule 8: a key is staged and switched only while the source is ACME, as
+/// the store sees it when it writes.
+pub(crate) async fn keys_are_staged_and_switched_only_under_acme(store: Arc<dyn Store>) {
+    let tls = store.tls();
+    let current = current_key(&*store).await;
+    // No settings at all: not ACME.
+    assert!(matches!(
+        tls.add_tls_key(KeyType::EcdsaP256, b"n", KeyState::Next, NOW)
+            .await,
+        Err(StoreError::Conflict("tls_source"))
+    ));
+    tls.put_tls_settings(acme_update(&[]), NOW).await.unwrap();
+    let staged = tls
+        .add_tls_key(KeyType::EcdsaP256, b"n", KeyState::Next, NOW)
+        .await
+        .unwrap();
+    // An upload commits: the source is `uploaded`, and the staged key is
+    // dropped with it.
+    tls.install_certificate(certificate(CertSource::Uploaded, current, "u"), NOW)
+        .await
+        .unwrap();
+    let epoch = tls.tls_settings().await.unwrap().unwrap().epoch;
+    assert!(matches!(
+        tls.switch_tls_key(staged.id, NOW).await,
+        Err(StoreError::Conflict("tls_source"))
+    ));
+    assert!(matches!(
+        tls.add_tls_key(KeyType::EcdsaP256, b"m", KeyState::Next, NOW)
+            .await,
+        Err(StoreError::Conflict("tls_source"))
+    ));
+    let keys = tls.tls_keys().await.unwrap();
+    let state = |id: i64| keys.iter().find(|k| k.id == id).map(|k| k.state);
+    assert_eq!(state(current), Some(KeyState::Current));
+    assert_eq!(state(staged.id), Some(KeyState::Next));
+    assert_eq!(keys.len(), 2);
+    assert_eq!(tls.tls_settings().await.unwrap().unwrap().epoch, epoch);
+}
+
+/// Rule 8: a key's first sighting in DNS is cleared only if it is the one
+/// the caller saw; a later sighting is a new one.
+pub(crate) async fn a_forgotten_sighting_starts_again(store: Arc<dyn Store>) {
+    let tls = store.tls();
+    tls.put_tls_settings(acme_update(&[]), NOW).await.unwrap();
+    let next = tls
+        .add_tls_key(KeyType::EcdsaP256, b"n", KeyState::Next, NOW)
+        .await
+        .unwrap();
+    let seen = |keys: Vec<crate::tls::TlsKey>| {
+        keys.into_iter()
+            .find(|k| k.id == next.id)
+            .and_then(|k| k.first_seen_in_dns)
+    };
+    tls.mark_tls_key_seen(next.id, NOW + 1).await.unwrap();
+    // Another sighting time is not the one stored: nothing is cleared.
+    tls.forget_tls_key_seen(next.id, NOW + 2).await.unwrap();
+    assert_eq!(seen(tls.tls_keys().await.unwrap()), Some(NOW + 1));
+    tls.forget_tls_key_seen(next.id, NOW + 1).await.unwrap();
+    assert_eq!(seen(tls.tls_keys().await.unwrap()), None);
+    tls.mark_tls_key_seen(next.id, NOW + 9).await.unwrap();
+    assert_eq!(seen(tls.tls_keys().await.unwrap()), Some(NOW + 9));
 }
 
 /// The challenge answers: those of older epochs and expired ones are left
@@ -1017,4 +1161,20 @@ pub(crate) async fn guarded_withdrawals_need_the_lease(store: Arc<dyn Store>) {
             .unwrap()
     );
     assert_eq!(tls.purge_challenges(NOW).await.unwrap(), 0);
+}
+
+trait KeepBinding {
+    fn with_keep(self) -> Self;
+}
+
+impl KeepBinding for TlsSettingsUpdate {
+    fn with_keep(mut self) -> Self {
+        self.eab = EabUpdate::Keep;
+        self
+    }
+}
+
+/// An EAB HMAC key made for the run (base64url): no key in the source.
+fn generated_hmac() -> String {
+    uuid::Uuid::now_v7().simple().to_string()
 }

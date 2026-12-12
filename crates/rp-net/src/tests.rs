@@ -986,7 +986,7 @@ impl rp_store::TlsStore for ChallengeStore {
         &self,
         _: rp_store::tls::TlsSettingsUpdate,
         _: i64,
-    ) -> rp_store::Result<rp_store::tls::TlsSettings> {
+    ) -> rp_store::Result<rp_store::tls::SettingsWritten> {
         unimplemented!()
     }
     async fn request_renewal(&self, _: i64) -> rp_store::Result<()> {

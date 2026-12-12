@@ -52,8 +52,9 @@ use rp_acme::{
 };
 use rp_store::StoreError;
 use rp_store::tls::{
-    CertSource, ChallengeKind, KeyState, KeyType, LeaseGuard, NewCertificate, StoredCertificate,
-    StoredChallenge, TlsKey, TlsSettings, TlsSettingsUpdate, TlsStore,
+    CertSource, ChallengeKind, EabUpdate, KeyState, KeyType, LeaseGuard, NewCertificate,
+    SettingsWritten, StoredCertificate, StoredChallenge, TlsKey, TlsSettings, TlsSettingsUpdate,
+    TlsStore,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -2148,15 +2149,38 @@ impl TlsStore for Handle {
         &self,
         update: TlsSettingsUpdate,
         now: i64,
-    ) -> rp_store::Result<TlsSettings> {
+    ) -> rp_store::Result<SettingsWritten> {
         let mut world = self.lock();
+        let eab = match update.eab {
+            EabUpdate::Set(eab) => Some(eab),
+            EabUpdate::Clear => None,
+            EabUpdate::Keep => world
+                .settings
+                .as_ref()
+                .filter(|s| s.directory_url == update.directory_url)
+                .and_then(|s| s.eab.clone()),
+        };
+        if let Some(stored) = world.settings.as_ref().filter(|s| {
+            s.source == update.source
+                && s.directory_url == update.directory_url
+                && s.contact == update.contact
+                && s.eab == eab
+                && s.challenge == update.challenge
+                && s.key_type == update.key_type
+                && s.names == update.names
+        }) {
+            return Ok(SettingsWritten {
+                settings: stored.clone(),
+                changed: false,
+            });
+        }
         let epoch = world.epoch() + 1;
         let settings = TlsSettings {
             source: update.source,
             epoch,
             directory_url: update.directory_url,
             contact: update.contact,
-            eab: update.eab,
+            eab,
             challenge: update.challenge,
             key_type: update.key_type,
             names: update.names,
@@ -2165,7 +2189,10 @@ impl TlsStore for Handle {
         };
         world.settings = Some(settings.clone());
         world.epoch_bumped();
-        Ok(settings)
+        Ok(SettingsWritten {
+            settings,
+            changed: true,
+        })
     }
 
     async fn request_renewal(&self, now: i64) -> rp_store::Result<()> {
@@ -3861,6 +3888,8 @@ impl World {
             let pkcs8 = match key_type {
                 KeyType::EcdsaP256 => pool_keys()[self.rng.below(pool_keys().len())].clone(),
                 KeyType::Rsa2048 => rsa_key().clone(),
+                // The settings only name the ACME types.
+                other => unreachable!("an ACME setting of {other:?}"),
             };
             let id = self.next_key;
             self.next_key += 1;
@@ -4024,7 +4053,7 @@ fn setup(world: &W) {
             source: CertSource::Acme,
             directory_url: Some(directory),
             contact: None,
-            eab: None,
+            eab: EabUpdate::Clear,
             challenge: ChallengeKind::TlsAlpn01,
             key_type,
             names,
@@ -4378,7 +4407,7 @@ impl Sim {
                 source: CertSource::Acme,
                 directory_url: Some(DIRS[0].to_string()),
                 contact: None,
-                eab: None,
+                eab: EabUpdate::Clear,
                 challenge: ChallengeKind::TlsAlpn01,
                 key_type: KeyType::EcdsaP256,
                 names: names.iter().map(|n| n.to_string()).collect(),
@@ -5926,7 +5955,7 @@ fn the_placeholder_never_covers_an_upload() {
             source: CertSource::Acme,
             directory_url: Some(DIRS[0].to_string()),
             contact: None,
-            eab: None,
+            eab: EabUpdate::Clear,
             challenge: ChallengeKind::TlsAlpn01,
             key_type: KeyType::EcdsaP256,
             names: Vec::new(),

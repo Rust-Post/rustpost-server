@@ -17,14 +17,19 @@
 //!    changes nothing.
 //! 4. An upload replaces the served certificate only with a chain that
 //!    parses, whose key matches, that names the hostname and that is valid
-//!    now; and, with a secure TLSA record published, a different key only
-//!    when the administrator confirmed it.
+//!    now; and, when secure TLSA records are published and none names its
+//!    key (or that cannot be told), only when the administrator confirmed
+//!    it. The published records decide, not the certificate stored before.
 //! 5. The staged key becomes current only once its TLSA record has been
 //!    seen in DNS for its TTL and for at least [`MIN_TLSA_WAIT`], or when
 //!    the hostname publishes no secure TLSA record at all (docs/acme.md 6).
 //!    A DNS lookup that fails is not a sighting.
-//! 6. A change commits only against the state it was checked on, compared
-//!    inside the store's transaction (`rp_store::tls` rule 7): a key switch
+//! 6. Every decision that depends on stored state is made inside the
+//!    store transaction that writes (`rp_store::tls` rules 7 and 8): staging
+//!    and switching a key need ACME as the source then, a `null` binding
+//!    keeps the one stored then, and only a write that changes something
+//!    starts an epoch and wakes the controller. A change commits only
+//!    against the state it was checked on: a key switch
 //!    or drop names the staged key by the TLSA record the administrator
 //!    saw, and an upload the generation its checks (the DANE one
 //!    included) were made against. Another change in between makes it
@@ -46,8 +51,8 @@ use rp_acme::{AccountRequest, AcmeError, AcmeState, Authorities};
 use rp_mail::admin::ListQuery;
 use rp_store::StoreError;
 use rp_store::tls::{
-    CertSource, ChallengeKind, Eab, KeyState, KeyType, NewCertificate, TlsKey, TlsSettings,
-    TlsSettingsUpdate, TlsStore, UploadKey,
+    CertSource, ChallengeKind, Eab, EabUpdate, KeyState, KeyType, NewCertificate, TlsKey,
+    TlsSettings, TlsSettingsUpdate, TlsStore, UploadKey,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -501,15 +506,31 @@ async fn switch_window(
     now: i64,
 ) -> Result<(Option<i64>, Option<i64>)> {
     let seen = key.first_seen_in_dns;
+    // A record that is gone again is no sighting any more: when it comes
+    // back, the wait starts again. Cleared in the store only if the
+    // sighting is still the one read here (rp_store::tls rule 8).
+    let forget = |seen: Option<i64>| async move {
+        if let Some(at) = seen {
+            store
+                .forget_tls_key_seen(key.id, at)
+                .await
+                .map_err(store_error)?;
+        }
+        Ok::<_, ApiError>(())
+    };
     match tlsa_records(admin).await {
-        Tlsa::Unpublished => Ok((seen, Some(now))),
+        Tlsa::Unpublished => {
+            forget(seen).await?;
+            Ok((None, Some(now)))
+        }
         Tlsa::Unknown => Ok((seen, None)),
         Tlsa::Published { values, ttl } => {
             let Some(tlsa) = tlsa else {
                 return Ok((seen, None));
             };
             if !values.iter().any(|v| v == tlsa) {
-                return Ok((seen, None));
+                forget(seen).await?;
+                return Ok((None, None));
             }
             let first = match seen {
                 Some(first) => first,
@@ -881,21 +902,28 @@ pub async fn put_acme(
     };
     let key_type = match body.key_type.as_deref() {
         None => Some(KeyType::EcdsaP256),
-        Some(value) => KeyType::parse(value).or_else(|| {
-            errors.push(FieldError::new("keyType", "value.invalid"));
-            None
-        }),
+        // The server makes only these for ACME; uploads may bring others.
+        Some(value) => KeyType::parse(value)
+            .filter(|k| KeyType::ACME.contains(k))
+            .or_else(|| {
+                errors.push(FieldError::new("keyType", "value.invalid"));
+                None
+            }),
     };
     let candidates = candidates(&admin).await?;
     let names = checked_names(&body.names, &candidates, &hostname, &mut errors);
     // `null` keeps the binding stored for the same directory (the console
-    // never reads it back); another directory starts without one.
-    let current = store.tls_settings().await.map_err(store_error)?;
+    // never reads it back); another directory starts without one. The store
+    // decides which one that is when it writes (rule 6); this read only
+    // gives the account to open the binding it has now.
+    let given = body.eab.is_some();
     let eab = match body.eab {
-        None => current
-            .as_ref()
+        None => store
+            .tls_settings()
+            .await
+            .map_err(store_error)?
             .filter(|s| s.directory_url.as_deref() == Some(directory.as_str()))
-            .and_then(|s| s.eab.clone()),
+            .and_then(|s| s.eab),
         Some(eab) => {
             let (key_id, hmac_key) = (eab.key_id.trim(), eab.hmac_key.trim());
             if key_id.is_empty() {
@@ -949,26 +977,21 @@ pub async fn put_acme(
         source: CertSource::Acme,
         directory_url: Some(directory),
         contact,
-        eab,
+        eab: match eab {
+            Some(eab) if given => EabUpdate::Set(eab),
+            _ => EabUpdate::Keep,
+        },
         challenge,
         key_type,
         names,
     };
-    let unchanged = current.as_ref().is_some_and(|s| {
-        s.source == update.source
-            && s.directory_url == update.directory_url
-            && s.contact == update.contact
-            && s.eab == update.eab
-            && s.challenge == update.challenge
-            && s.key_type == update.key_type
-            && s.names == update.names
-    });
-    // Saving the same settings again drops no running order.
-    if !unchanged {
-        store
-            .put_tls_settings(update, now)
-            .await
-            .map_err(store_error)?;
+    // Saving the same settings again drops no running order: the store
+    // decides that against what it holds when it writes.
+    let written = store
+        .put_tls_settings(update, now)
+        .await
+        .map_err(store_error)?;
+    if written.changed {
         admin.tls_changed();
     }
     Ok(Json(status(&admin).await?))
@@ -1183,7 +1206,9 @@ fn check_upload(
         return Err(invalid("the certificate is not valid now"));
     }
     let Some(key_type) = info.key_type else {
-        return Err(invalid("the key is neither ECDSA P-256 nor RSA 2048"));
+        return Err(invalid(
+            "the key is none of ECDSA P-256 or P-384, RSA 2048, 3072 or 4096",
+        ));
     };
     Ok((info, key_type, pkcs8))
 }
@@ -1210,19 +1235,22 @@ async fn upload_checked(
         not_before: info.not_before,
         not_after: info.not_after,
     };
-    let uploaded_tlsa = info.spki_sha256.to_ascii_lowercase();
+    let uploaded_tlsa = tlsa_value(&info.spki_sha256);
     for _ in 0..UPLOAD_ATTEMPTS {
         let baseline = store.current_certificate().await.map_err(store_error)?;
-        let replaced_tlsa = baseline
-            .as_ref()
-            .and_then(|c| rp_acme::x509::parse_chain(&c.chain_pem).ok())
-            .map(|i| i.spki_sha256.to_ascii_lowercase());
-        let changes_key = replaced_tlsa.is_some_and(|t| t != uploaded_tlsa);
-        if changes_key
-            && !confirm_key_change
-            && !matches!(tlsa_records(admin).await, Tlsa::Unpublished)
-        {
-            return Err(ApiError::tls("tls.dane_key_change"));
+        // DANE senders check the new key against what is published, not
+        // against what was served before (an empty database, a
+        // placeholder): asked when secure records are published and none
+        // names the key, or when that cannot be told.
+        if !confirm_key_change {
+            let covered = match tlsa_records(admin).await {
+                Tlsa::Unpublished => true,
+                Tlsa::Published { values, .. } => values.contains(&uploaded_tlsa),
+                Tlsa::Unknown => false,
+            };
+            if !covered {
+                return Err(ApiError::tls("tls.dane_key_change"));
+            }
         }
         // The uploaded key becomes the current one, unless it is already;
         // the key, the source and the certificate change in one
@@ -1288,6 +1316,8 @@ pub async fn stage_key(State(admin): State<Admin>, authz: Authz) -> Result<Json<
             .add_tls_key(key_type, &pkcs8, KeyState::Next, admin.now())
             .await
         {
+            // The store found the source is no longer ACME (rule 6).
+            Err(StoreError::Conflict("tls_source")) => return Err(ApiError::tls("tls.not_acme")),
             // Another request staged one at the same time: that one stays.
             Ok(_) | Err(StoreError::Conflict(_)) => {}
             Err(error) => return Err(store_error(error)),
@@ -1334,6 +1364,8 @@ fn named_staged_key<'a>(
 /// write (`rp_store::tls` rule 7).
 fn key_change_error(error: StoreError) -> ApiError {
     match error {
+        // Rule 6: the store found the source is no longer ACME.
+        StoreError::Conflict("tls_source") => ApiError::tls("tls.not_acme"),
         StoreError::NotFound(_) | StoreError::Conflict(_) => ApiError::tls("tls.key_changed"),
         other => store_error(other),
     }
