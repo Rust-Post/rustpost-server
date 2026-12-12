@@ -888,7 +888,17 @@ async fn an_upload_is_checked_and_becomes_the_source() {
         )
         .await;
     assert_eq!(expired.code(), "tls.invalid");
+    env.clock.store(NOW - 2 * 86_400, Ordering::SeqCst);
+    let not_yet = env
+        .root(
+            "PUT",
+            "/tls/upload",
+            Some(json!({"cert": cert, "key": key})),
+        )
+        .await;
+    assert_eq!(not_yet.code(), "tls.invalid");
     env.clock.store(NOW, Ordering::SeqCst);
+    let changes = env.changes();
 
     let uploaded = env
         .root(
@@ -907,6 +917,8 @@ async fn an_upload_is_checked_and_becomes_the_source() {
     assert_eq!(uploaded.body["keys"]["current"]["tlsa"], served["tlsa"]);
     let settings = env.store.tls_settings().await.unwrap().unwrap();
     assert_eq!(settings.source, CertSource::Uploaded);
+    // The nodes are told: they serve it at once.
+    assert_eq!(env.changes(), changes + 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]

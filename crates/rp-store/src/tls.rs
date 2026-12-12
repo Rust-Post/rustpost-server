@@ -20,6 +20,8 @@
 //! 5. [`TlsStore::put_acme_account`] never replaces stored credentials: it
 //!    returns the credentials stored for that directory, which are the
 //!    caller's only if none were there.
+//! 6. [`TlsStore::upload_certificate`] is all or nothing: the key, the
+//!    source, the epoch and the certificate change together, or none does.
 
 use crate::Result;
 use async_trait::async_trait;
@@ -183,6 +185,15 @@ pub struct NewCertificate {
     pub not_after: i64,
 }
 
+/// The key of an uploaded certificate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UploadKey {
+    /// The current key, by id: the upload renews with the same key.
+    Current(i64),
+    /// A new key, PKCS #8 DER.
+    New { key_type: KeyType, pkcs8: Vec<u8> },
+}
+
 /// What a guarded write is checked against (rule 2).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LeaseGuard {
@@ -256,6 +267,21 @@ pub trait TlsStore: Send + Sync {
     /// upload also writes `source` in the settings and bumps the epoch, so
     /// a running order of the old source is dropped (docs/acme.md, rule 4).
     async fn install_certificate(&self, certificate: NewCertificate, now: i64) -> Result<i64>;
+    /// Rule 6: makes `key` the current key (a staged one is dropped), the
+    /// source `Uploaded` with a new epoch, and installs `certificate` with
+    /// that key (its `key_id` is ignored). `Conflict("tls_key")` when
+    /// `UploadKey::Current` names a key that is no longer current.
+    async fn upload_certificate(
+        &self,
+        key: UploadKey,
+        certificate: NewCertificate,
+        now: i64,
+    ) -> Result<i64> {
+        let _ = (key, certificate, now);
+        Err(crate::StoreError::Backend(
+            "uploads are not supported".into(),
+        ))
+    }
 
     /// The controller's own state (`rp_acme::AcmeState`, JSON), opaque here.
     async fn acme_state(&self) -> Result<Option<String>>;

@@ -8,7 +8,7 @@ use crate::{PostgresStore, ops, tls};
 use rp_store::TlsStore;
 use rp_store::tls::{
     ACME_LEASE, CertSource, ChallengeKind, KeyState, KeyType, LeaseGuard, NewCertificate,
-    StoredChallenge, TlsSettingsUpdate,
+    StoredChallenge, TlsSettingsUpdate, UploadKey,
 };
 use rp_store::{Store, StoreError};
 use std::sync::Arc;
@@ -376,4 +376,72 @@ async fn tls_conformance_alone() {
         Arc::new(testing::store().await) as Arc<dyn Store>
     })
     .await;
+}
+
+/// Rule 6: an upload changes the key, the source, the epoch and the
+/// certificate together, or nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_is_all_or_nothing() {
+    let store = Arc::new(testing::store().await);
+    let tls: &dyn TlsStore = &*store;
+    tls.put_tls_settings(update(), NOW).await.unwrap();
+    let old = tls
+        .add_tls_key(KeyType::EcdsaP256, b"old", KeyState::Current, NOW)
+        .await
+        .unwrap();
+    tls.add_tls_key(KeyType::EcdsaP256, b"staged", KeyState::Next, NOW)
+        .await
+        .unwrap();
+
+    // A key that is no longer current: refused, and nothing changed.
+    let refused = tls
+        .upload_certificate(
+            UploadKey::Current(old.id + 100),
+            certificate(CertSource::Uploaded, 0),
+            NOW + 1,
+        )
+        .await;
+    assert!(matches!(refused, Err(StoreError::Conflict(_))), "{refused:?}");
+    let settings = tls.tls_settings().await.unwrap().unwrap();
+    assert_eq!((settings.epoch, settings.source), (1, CertSource::Acme));
+    assert_eq!(tls.current_certificate().await.unwrap(), None);
+    assert_eq!(tls.tls_keys().await.unwrap().len(), 2);
+
+    // A new key: it is current, the staged one is gone, the old retired.
+    let generation = tls
+        .upload_certificate(
+            UploadKey::New {
+                key_type: KeyType::Rsa2048,
+                pkcs8: b"uploaded".to_vec(),
+            },
+            certificate(CertSource::Uploaded, 0),
+            NOW + 2,
+        )
+        .await
+        .unwrap();
+    let settings = tls.tls_settings().await.unwrap().unwrap();
+    assert_eq!((settings.epoch, settings.source), (2, CertSource::Uploaded));
+    let keys = tls.tls_keys().await.unwrap();
+    let current = keys.iter().find(|k| k.state == KeyState::Current).unwrap();
+    assert_eq!(current.pkcs8, b"uploaded");
+    assert!(keys.iter().all(|k| k.state != KeyState::Next));
+    assert_eq!(
+        keys.iter().find(|k| k.id == old.id).unwrap().state,
+        KeyState::Retired
+    );
+    let served = tls.current_certificate().await.unwrap().unwrap();
+    assert_eq!((served.generation, served.key_id), (generation, current.id));
+    assert_eq!(served.source, CertSource::Uploaded);
+
+    // The same key again: kept, and only the certificate is new.
+    let again = tls
+        .upload_certificate(
+            UploadKey::Current(current.id),
+            certificate(CertSource::Uploaded, 0),
+            NOW + 3,
+        )
+        .await
+        .unwrap();
+    assert!(again > generation);
+    assert_eq!(tls.tls_keys().await.unwrap().len(), keys.len());
 }

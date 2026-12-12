@@ -37,7 +37,7 @@ use rp_mail::admin::ListQuery;
 use rp_store::StoreError;
 use rp_store::tls::{
     CertSource, ChallengeKind, Eab, KeyState, KeyType, NewCertificate, StoredCertificate, TlsKey,
-    TlsSettings, TlsSettingsUpdate, TlsStore,
+    TlsSettings, TlsSettingsUpdate, TlsStore, UploadKey,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -1105,47 +1105,46 @@ pub async fn upload(
         return Err(ApiError::tls("tls.dane_key_change"));
     }
 
-    // The uploaded key becomes the current one, unless it is already.
-    let mut key_id = None;
+    // The uploaded key becomes the current one, unless it is already; the
+    // key, the source and the certificate change in one transaction
+    // (TlsStore rule 6).
+    let certificate = NewCertificate {
+        source: CertSource::Uploaded,
+        key_id: 0,
+        chain_pem: der_to_pem(&info.chain),
+        names: info.names.clone(),
+        not_before: info.not_before,
+        not_after: info.not_after,
+    };
+    let mut uploaded = false;
     for _ in 0..3 {
         let keys = store.tls_keys().await.map_err(store_error)?;
-        if let Some(current) = keys
+        let key = match keys
             .iter()
             .find(|k| k.state == KeyState::Current && rp_acme::x509::key_matches(&info, &k.pkcs8))
         {
-            key_id = Some(current.id);
-            break;
-        }
-        store.drop_next_tls_key().await.map_err(store_error)?;
+            Some(current) => UploadKey::Current(current.id),
+            None => UploadKey::New {
+                key_type,
+                pkcs8: pkcs8.clone(),
+            },
+        };
         match store
-            .add_tls_key(key_type, &pkcs8, KeyState::Next, now)
+            .upload_certificate(key, certificate.clone(), now)
             .await
         {
-            Ok(_) => {}
-            // Someone staged a key meanwhile: drop it and try again.
+            Ok(_) => {
+                uploaded = true;
+                break;
+            }
+            // The current key changed meanwhile: read it again.
             Err(StoreError::Conflict(_)) => continue,
             Err(error) => return Err(store_error(error)),
         }
-        match store.switch_tls_key(now).await {
-            Ok(_) | Err(StoreError::NotFound(_)) => continue,
-            Err(error) => return Err(store_error(error)),
-        }
     }
-    let key_id = key_id.ok_or_else(|| ApiError::server("the uploaded key could not be stored"))?;
-    store
-        .install_certificate(
-            NewCertificate {
-                source: CertSource::Uploaded,
-                key_id,
-                chain_pem: der_to_pem(&info.chain),
-                names: info.names,
-                not_before: info.not_before,
-                not_after: info.not_after,
-            },
-            now,
-        )
-        .await
-        .map_err(store_error)?;
+    if !uploaded {
+        return Err(ApiError::server("the uploaded key could not be stored"));
+    }
     admin.tls_changed();
     Ok(Json(status(&admin).await?))
 }
@@ -1226,10 +1225,14 @@ pub async fn switch_key(State(admin): State<Admin>, authz: Authz) -> Result<Json
         Err(StoreError::NotFound(_)) => return Err(ApiError::not_found()),
         Err(error) => return Err(store_error(error)),
     };
-    if settings.source == CertSource::Acme {
-        store.request_renewal(now).await.map_err(store_error)?;
-    }
+    let renewal = if settings.source == CertSource::Acme {
+        store.request_renewal(now).await
+    } else {
+        Ok(())
+    };
+    // The switch committed: wake the controller whatever the request did.
     admin.tls_changed();
+    renewal.map_err(store_error)?;
     Ok(Json(status(&admin).await?))
 }
 

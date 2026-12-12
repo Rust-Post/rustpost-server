@@ -31,6 +31,7 @@ use async_trait::async_trait;
 use rp_store::tls::{
     ACME_LEASE, CertSource, ChallengeKind, Eab, KeyState, KeyType, LeaseGuard, NewCertificate,
     StoredCertificate, StoredChallenge, TlsKey, TlsSettings, TlsSettingsUpdate, TlsStore,
+    UploadKey,
 };
 use rp_store::{Result, StoreError};
 use sqlx::Row;
@@ -477,6 +478,41 @@ pub(crate) async fn install_acme_certificate(
         .map(Some)
 }
 
+async fn upload_certificate(
+    conn: &mut Conn,
+    key: UploadKey,
+    mut certificate: NewCertificate,
+    now: i64,
+) -> Result<i64> {
+    // The settings row first, as every other path takes it.
+    let key_type = match &key {
+        UploadKey::New { key_type, .. } => *key_type,
+        UploadKey::Current(_) => KeyType::EcdsaP256,
+    };
+    bump_epoch(conn, Some(CertSource::Uploaded), key_type, now).await?;
+    let current: Option<i64> =
+        sqlx::query_scalar("SELECT id FROM tls_key WHERE state = 'current' FOR UPDATE")
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(map_err)?;
+    certificate.key_id = match key {
+        UploadKey::Current(id) if current == Some(id) => id,
+        UploadKey::Current(_) => return Err(StoreError::Conflict("tls_key")),
+        UploadKey::New { key_type, pkcs8 } => {
+            drop_next_tls_key(conn).await?;
+            sqlx::query("UPDATE tls_key SET state = 'retired' WHERE state = 'current'")
+                .execute(&mut *conn)
+                .await
+                .map_err(map_err)?;
+            add_tls_key(conn, key_type, pkcs8, KeyState::Current, now)
+                .await?
+                .id
+        }
+    };
+    certificate.source = CertSource::Uploaded;
+    insert_certificate(conn, certificate, now).await
+}
+
 pub(crate) async fn install_certificate(
     conn: &mut Conn,
     certificate: NewCertificate,
@@ -718,6 +754,15 @@ impl TlsStore for PostgresStore {
 
     async fn install_certificate(&self, certificate: NewCertificate, now: i64) -> Result<i64> {
         write!(self, |c| install_certificate(c, certificate, now))
+    }
+
+    async fn upload_certificate(
+        &self,
+        key: UploadKey,
+        certificate: NewCertificate,
+        now: i64,
+    ) -> Result<i64> {
+        write!(self, |c| upload_certificate(c, key, certificate, now))
     }
 
     async fn acme_state(&self) -> Result<Option<String>> {
