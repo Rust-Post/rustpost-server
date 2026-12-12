@@ -719,13 +719,20 @@ impl AntispamConfig {
 }
 
 impl Config {
+    /// Whether the server serves TLS: `[tls]` names files, or the database
+    /// manages the certificate (`managed = true`). Ask this, not whether
+    /// `tls` is set, about anything but the files themselves.
+    pub fn tls_served(&self) -> bool {
+        self.tls.is_some() || self.tls_managed
+    }
+
     /// What autoconfiguration announces: each configured client listener,
     /// implicit TLS first. `None` when it is off or there is no [tls], since
     /// no login works without it.
     pub fn autoconfig(&self) -> Option<rp_http::Autoconfig> {
         use rp_http::{Endpoint, Security};
         let section = &self.autoconfig;
-        if !section.enabled || self.tls.is_none() {
+        if !section.enabled || !self.tls_served() {
             return None;
         }
         let endpoints = |pairs: [(bool, u16, Security); 2]| {
@@ -787,9 +794,10 @@ impl Config {
             None => {
                 // Without [tls] the server only starts with
                 // allow_insecure_http, and then it speaks plain HTTP.
-                let (scheme, default_port) = match self.tls {
-                    Some(_) => ("https", 443),
-                    None => ("http", 80),
+                let (scheme, default_port) = if self.tls_served() {
+                    ("https", 443)
+                } else {
+                    ("http", 80)
                 };
                 let port = http
                     .listen
@@ -876,6 +884,21 @@ mod tests {
         let neither = Config::parse(&with("managed = false\n"));
         assert!(neither.is_err());
         assert!(Config::parse(&with("managed = true\nkind = 1\n")).is_err());
+    }
+
+    /// Managed mode serves TLS as files do: autoconfiguration stays on and
+    /// MCP's default URL is https.
+    #[test]
+    fn managed_tls_counts_as_tls() {
+        let base = SAMPLE.split("\n[tls]\n").next().unwrap();
+        let rest = SAMPLE.split_once("\n[smtp]\n").unwrap().1;
+        let text = format!("{base}\n[tls]\nmanaged = true\n[smtp]\n{rest}")
+            .replace("[mcp]\nenabled = false", "[mcp]\nenabled = true");
+        let config = Config::parse(&text).unwrap();
+        assert!(config.tls_served());
+        assert!(config.autoconfig().is_some());
+        let mcp = config.mcp().unwrap().unwrap();
+        assert!(mcp.public_url.starts_with("https://"), "{}", mcp.public_url);
     }
 
     const SAMPLE: &str = include_str!("../../../deploy/rustpost.example.toml");

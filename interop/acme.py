@@ -220,6 +220,10 @@ def run(server, pebble):
     e2e.check(status["editable"] is True and status["httpChallengeAvailable"] is True,
               "managed mode, with HTTP-01 available")
     placeholder = everywhere(server)
+    # Managed mode serves TLS, so autoconfiguration is on as with files.
+    response, _ = e2e.https(
+        server, "GET", f"/mail/config-v1.1.xml?emailaddress={ADMIN}")
+    e2e.check(response.status == 200, f"autoconfig answers in managed mode: {response.status}")
     print("1. a self-signed certificate is served before ACME is chosen")
 
     settings = {
