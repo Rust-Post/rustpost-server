@@ -369,13 +369,6 @@ BUGS = [
         "",
     ),
     (
-        "no-already-served-check",
-        "2",
-        CONTROLLER,
-        "        if served.as_ref() == info.chain.first() {",
-        "        if false {",
-    ),
-    (
         "epoch-keeps-left-out",
         "4",
         PLAN,
@@ -402,13 +395,6 @@ BUGS = [
         LIMITS,
         "        Some(left) if left < URGENT_WITHIN => base.min(URGENT_BACKOFF),",
         "        Some(left) if left < URGENT_WITHIN => base,",
-    ),
-    (
-        "first-loop-valid-no-withdraw",
-        "6",
-        CONTROLLER,
-        "                AuthzStatus::Valid => self.withdraw_authz(run, &authz).await,",
-        "                AuthzStatus::Valid => {}",
     ),
     (
         "account-not-the-stored-one",

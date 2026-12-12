@@ -216,7 +216,8 @@ Idle ──due──▶ Leasing ──lease──▶ Ordering ──▶ Authoriz
 - **A node that lost the lease** (a stopped process that wakes up)
   withdraws its answers from memory only: the next holder may have
   published the same token again for the same order. Its rows expire with
-  its attempt's deadline; the store leaves rows of older epochs and
+  its attempt's deadline (so do those of a process that crashed, when
+  the next one resumes its order); the store leaves rows of older epochs and
   expired ones out of every answer, and purging them is the store's
   housekeeping (`purge_challenges`), not the controller's.
 - **A lost write after an install** (the install committed, the write of

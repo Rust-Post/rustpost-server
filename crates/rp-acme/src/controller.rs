@@ -213,8 +213,8 @@ enum Abort {
 /// How an attempt ended.
 #[derive(Debug)]
 enum End {
-    /// Installed (`None`: it was installed already) with what it holds.
-    Installed(Option<i64>, Box<ChainInfo>),
+    /// Installed, as that generation, with what it holds.
+    Installed(i64, Box<ChainInfo>),
     Failed {
         code: &'static str,
         problem: Option<Problem>,
@@ -1317,7 +1317,8 @@ impl Controller {
                 Asked::End(end) => return Ok(Some(end)),
             };
             match authz.status {
-                AuthzStatus::Valid => self.withdraw_authz(run, &authz).await,
+                // Seen valid by this attempt already, and withdrawn then.
+                AuthzStatus::Valid => {}
                 AuthzStatus::Pending => {
                     let Some(challenge) = authz
                         .challenges
@@ -1419,12 +1420,6 @@ impl Controller {
         snap: &OrderSnapshot,
     ) -> Result<Result<OrderSnapshot, End>, Abort> {
         let now = self.now();
-        if !run.state.order_finalized {
-            let allowed = limits::next_issue_allowed(&run.state.issued, &snap.names, now);
-            if allowed > now {
-                return Ok(Err(End::Blocked { until: allowed }));
-            }
-        }
         let Some(key) = run.key.clone() else {
             return Err(Abort::Store);
         };
@@ -1506,16 +1501,6 @@ impl Controller {
         if !(info.not_before <= now && now < info.not_after) {
             return Ok(bad("the certificate is not valid now"));
         }
-        let served = run
-            .cert
-            .as_ref()
-            .and_then(|c| x509::parse_chain(&c.chain_pem).ok())
-            .and_then(|served| served.chain.into_iter().next());
-        if served.as_ref() == info.chain.first() {
-            // An earlier attempt installed it and lost the answer.
-            return Ok(End::Installed(None, Box::new(info)));
-        }
-
         run.state.phase = Phase::Installing;
         let Some(epoch) = run.state.order_epoch else {
             return Err(Abort::Stale);
@@ -1536,7 +1521,7 @@ impl Controller {
         {
             Ok(Some(generation)) => {
                 self.p.installed.installed(generation);
-                Ok(End::Installed(Some(generation), Box::new(info)))
+                Ok(End::Installed(generation, Box::new(info)))
             }
             Ok(None) => Err(self.refused(run).await),
             // It may have committed: the next attempt resumes the order
@@ -1559,19 +1544,17 @@ impl Controller {
                 state.next_attempt = None;
                 state.last_error = None;
                 state.phase = Phase::Idle;
-                if let Some(generation) = generation {
-                    let ari = run.authority.as_ref().is_some_and(|a| a.directory().ari);
-                    state.cert_generation = Some(generation);
-                    state.cert_directory = run.settings.directory_url.clone();
-                    state.install_directory = None;
-                    state.renew_for_generation = Some(generation);
-                    state.renew_at = Some(plan::renewal_floor(
-                        info.not_before,
-                        info.not_after,
-                        &hostname,
-                    ));
-                    state.ari_check_at = ari.then_some(now);
-                }
+                let ari = run.authority.as_ref().is_some_and(|a| a.directory().ari);
+                state.cert_generation = Some(generation);
+                state.cert_directory = run.settings.directory_url.clone();
+                state.install_directory = None;
+                state.renew_for_generation = Some(generation);
+                state.renew_at = Some(plan::renewal_floor(
+                    info.not_before,
+                    info.not_after,
+                    &hostname,
+                ));
+                state.ari_check_at = ari.then_some(now);
                 self.hold = None;
                 self.hold_rate = None;
                 Step::at(now, Why::Installed)

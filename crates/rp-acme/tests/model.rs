@@ -544,6 +544,8 @@ struct World {
     /// The store keeps failing these writes (the direct tests).
     fail_put_account: bool,
     fail_install: bool,
+    /// The credentials another node stores first.
+    account_race: Option<String>,
     now: i64,
     trace: Vec<String>,
     violations: Vec<String>,
@@ -651,6 +653,7 @@ impl World {
             slow_save: None,
             fail_saves: 0,
             fail_put_account: false,
+            account_race: None,
             fail_install: false,
             now: T0,
             trace: Vec::new(),
@@ -1324,7 +1327,14 @@ impl World {
                                 || (o.status != OrderStatus::Invalid && now < o.expires))
                     })
                 {
+                    // The controller writes the generation it sent
+                    // `replaces` for before it sends it: it never earns
+                    // this answer.
                     self.stats.already_replaced += 1;
+                    self.violate(
+                        "8",
+                        "replaces sent again for a certificate already replaced",
+                    );
                     return Reply::Acme(AcmeError::Problem {
                         problem: problem("alreadyReplaced", "already replaced"),
                         retry_after: None,
@@ -2134,6 +2144,10 @@ impl TlsStore for Handle {
         if world.fail_put_account {
             return Err(backend());
         }
+        // Another node stored its account first (the direct tests).
+        if let Some(other) = world.account_race.take() {
+            world.accounts.insert(directory_url.to_string(), other);
+        }
         Ok(world
             .accounts
             .entry(directory_url.to_string())
@@ -2661,15 +2675,15 @@ impl World {
         // docs/acme.md 4: names left out come back at the documented
         // times, and a new epoch puts them all back.
         for (name, left) in &new.left_out {
-            let fresh = old.left_out.get(name) != Some(left);
-            if !fresh {
-                continue;
-            }
-            if left.since < self.epoch_changed_at {
+            if new.epoch == self.epoch() && left.since < self.epoch_changed_at {
                 self.violate(
                     "4",
                     format!("node{node} kept {name} left out across a new epoch"),
                 );
+            }
+            let fresh = old.left_out.get(name) != Some(left);
+            if !fresh {
+                continue;
             }
             let limit = if left.reason == rp_acme::plan::DNS_FAILED {
                 DNS_FAILED_FOR
@@ -5154,4 +5168,83 @@ fn a_backoff_whose_writes_failed_still_holds() {
     }
     sim.assert_clean();
     assert!(sim.w().order_sends.is_empty(), "{}", report(&sim.w()));
+}
+
+/// Store rule 5: when another node stored its account first, the
+/// controller orders with the stored account, not with the one it made.
+#[test]
+fn orders_use_the_stored_account() {
+    let mut sim = Sim::new(&[0], &[]);
+    {
+        // The other node's account exists at the authority.
+        let mut w = sim.w();
+        w.auth
+            .get_mut(DIRS[0])
+            .unwrap()
+            .accounts
+            .insert("acct-other".into());
+        w.account_race = Some("acct-other".into());
+    }
+    sim.run_until("the certificate", |w| w.stats.installs == 1);
+    sim.assert_clean();
+}
+
+/// The resend after alreadyReplaced is an order too: when the counters are
+/// used up, the attempt waits, and writes the time it waits for (rule 7).
+#[test]
+fn a_resend_beyond_the_counters_waits() {
+    let mut sim = Sim::new(&[0], &[]);
+    for auth in sim.w().auth.values_mut() {
+        auth.info.ari = true;
+    }
+    sim.run_until("the first certificate", |w| w.stats.installs == 1);
+    for _ in 0..50 {
+        sim.tick();
+    }
+    {
+        // Two more orders this hour (the state's counters).
+        let mut w = sim.w();
+        let now = w.now;
+        let mut state = state_of(&w);
+        state.attempts.push(now - 10);
+        state.attempts.push(now - 20);
+        w.state_json = Some(serde_json::to_string(&state).unwrap());
+        w.order_sends.push(now - 10);
+        w.order_sends.push(now - 20);
+        w.press(now);
+        w.nodes[0].wakes += 1;
+    }
+    sim.poll();
+    let id = loop {
+        if let Some(id) = sim.sent(|c| {
+            matches!(
+                c,
+                Call::NewOrder {
+                    replaces: Some(_),
+                    ..
+                }
+            )
+        }) {
+            break id;
+        }
+        sim.tick();
+    };
+    sim.reply(
+        id,
+        Reply::Acme(AcmeError::Problem {
+            problem: problem("alreadyReplaced", "already replaced"),
+            retry_after: None,
+        }),
+    );
+    let w = sim.w();
+    let state = state_of(&w);
+    assert!(
+        state.next_attempt.is_some_and(|t| t > w.now),
+        "{}",
+        report(&w)
+    );
+    assert_eq!(
+        state.last_error.map(|e| e.code),
+        Some("acme.limit".to_string())
+    );
 }
