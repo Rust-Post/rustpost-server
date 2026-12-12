@@ -14,7 +14,6 @@ use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_rustls::TlsConnector;
-use x509_cert::der::Decode;
 
 const HOST: &str = "mail.example.org";
 const DAY: i64 = 86_400;
@@ -695,18 +694,12 @@ async fn racing_installs_and_handshakes_converge_on_the_highest() {
 // TLS-ALPN-01.
 
 const KEY_AUTH: &str = "token-1.thumbprint";
-const ACME_OID: &str = "1.3.6.1.5.5.7.1.31";
 
 /// The `acmeIdentifier` extension of a certificate: (critical, digest).
 fn acme_identifier(der: &[u8]) -> Option<(bool, Vec<u8>)> {
-    let cert = x509_cert::Certificate::from_der(der).unwrap();
-    let extensions = cert.tbs_certificate().extensions()?;
-    let found = extensions
-        .iter()
-        .find(|ext| ext.extn_id.to_string() == ACME_OID)?;
-    // The value is itself a DER OCTET STRING of the digest.
-    let inner = x509_cert::der::asn1::OctetString::from_der(found.extn_value.as_bytes()).unwrap();
-    Some((found.critical, inner.as_bytes().to_vec()))
+    rp_acme::x509::certificate_facts(der)
+        .unwrap()
+        .acme_identifier
 }
 
 fn https(store: &Arc<CertStore>, challenges: &Challenges) -> HttpsAcceptor {
@@ -756,18 +749,9 @@ async fn exactly_acme_tls_gets_the_challenge_certificate() {
     assert!(seen.closed_cleanly, "close_notify, and nothing else");
     let digest = Sha256::digest(KEY_AUTH.as_bytes()).to_vec();
     assert_eq!(acme_identifier(&seen.leaf), Some((true, digest)));
-    let cert = x509_cert::Certificate::from_der(&seen.leaf).unwrap();
-    let san = cert
-        .tbs_certificate()
-        .get_extension::<x509_cert::ext::pkix::SubjectAltName>()
-        .unwrap()
-        .unwrap()
-        .1;
-    assert_eq!(san.0.len(), 1);
-    assert!(matches!(
-        &san.0[0],
-        x509_cert::ext::pkix::name::GeneralName::DnsName(name) if name.as_str() == HOST
-    ));
+    let facts = rp_acme::x509::certificate_facts(&seen.leaf).unwrap();
+    assert_eq!(facts.san_entries, 1);
+    assert_eq!(facts.names, [HOST]);
 
     // Names are compared without case, whatever the client sends.
     let (seen, server) =

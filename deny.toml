@@ -44,9 +44,10 @@ deny = [
     # it and its zone data is never consulted (docs/calendar.md 2.1).
     { crate = "rrule", wrappers = ["rp-ical"] },
     { crate = "chrono-tz", wrappers = ["rrule"] },
-    # OpenPGP and X.509 parsing stay behind rp-crypto (docs/crypto.md 2.1).
+    # OpenPGP and X.509 parsing stay behind rp-crypto (docs/crypto.md 2.1);
+    # rp-acme parses the server's own certificate chains too (docs/acme.md).
     { crate = "pgp", wrappers = ["rp-crypto"] },
-    { crate = "x509-cert", wrappers = ["rp-crypto"] },
+    { crate = "x509-cert", wrappers = ["rp-crypto", "rp-acme"] },
     # The ACME client stays behind rp-acme's `client` feature (docs/acme.md).
     { crate = "instant-acme", wrappers = ["rp-acme"] },
     # OpenSSL would break the single static crypto stack.

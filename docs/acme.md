@@ -165,8 +165,14 @@ one forgotten CNAME from failing the whole certificate.
 **A name that fails validation.** The order fails as a whole. The next
 attempt leaves out every optional name whose authorization was
 `invalid`, marks it `validation.failed` with the authority's detail, and
-puts it back only when the administrator asks or a day later. A failing
-hostname fails the order, and the backoff of section 7 applies.
+puts it back only when the administrator asks ("Renew now" or a change
+of the settings) or a day later. A failing hostname fails the order, and
+the backoff of section 7 applies.
+
+A name left out for its DNS (`dns.elsewhere`, `dns.missing`) is looked
+up again a day later. A lookup that fails (no answer, a time-out) is not
+a verdict (rule 8): the name stays when the served certificate already
+has it, and is otherwise left out for an hour as `dns.failed`.
 
 ---
 
@@ -185,9 +191,29 @@ Idle ──due──▶ Leasing ──lease──▶ Ordering ──▶ Authoriz
   └─────────────┴───────────────────┴──────────────▶ Backoff ──due──▶ Idle
 ```
 
-- **Due** means: no certificate yet; or the renewal time of section 5.2
-  has come; or the names, the authority or the key type changed; or the
-  administrator pressed "Renew now" (still subject to section 7).
+- **Due** means: no ACME certificate yet (none, the placeholder, or an
+  upload before the switch back to ACME); or the renewal time of section
+  5.2 has come; or the names (after the preflight of section 4) or the
+  authority changed; or the key was switched (section 6); or the
+  administrator pressed "Renew now" (still subject to section 7). The key
+  type in the settings is the type of the keys the server makes (the
+  first key, staged keys); changing it does not replace the current key
+  (rule 10).
+- **"Renew now"** stays pending until an ACME certificate installed after
+  the press answers it, also one an attempt already under way installs;
+  the controller then clears it. A failed attempt does not drop it: the
+  next attempt comes after the backoff. It puts back the names that failed
+  validation once per press, so a name that keeps failing is left out
+  again and does not block the renewal.
+- **A node that lost the lease** (a stopped process that wakes up)
+  withdraws its answers from memory only: the next holder may have
+  published the same token again for the same order. Its rows expire with
+  its attempt's deadline, and every step under the lease purges rows of
+  older epochs and expired ones.
+- **A lost write after an install** (the install committed, the write of
+  the state did not) is repaired by the next step: the controller takes
+  in an ACME certificate newer than the one its state knows, with the
+  directory it wrote before the install.
 - **Ordering** creates the order, or resumes the stored order URL when
   its epoch is current and the authority still has it (`pending` or
   `ready`).
@@ -200,6 +226,20 @@ Idle ──due──▶ Leasing ──lease──▶ Ordering ──▶ Authoriz
   number in one transaction, only if the epoch and the lease still hold
   inside that transaction.
 
+Every request to the authority comes right after a guarded write of the
+controller state (`save_acme_state`), which checks the epoch and the
+lease in one transaction and persists the counters first; nothing is
+awaited between the two. A write that took more than 5 seconds proves
+nothing (the request is not sent, the step ends), and the counters are
+stamped 5 seconds ahead, so they are never earlier than the send. The lease lasts 5 minutes and is renewed when
+less than half of it is left; a lease found expired counts as lost even
+if a renewal would succeed, since another node may have held it in
+between. Each request has 30 seconds and an attempt 30 minutes; polls of
+one URL are at least 2 seconds apart (5 without `Retry-After`, at most
+60). Transient errors inside an attempt (transport, timeout, `badNonce`,
+`serverInternal`) are retried after 10, 20, 40, then 60 seconds until the
+attempt's deadline.
+
 ### 5.2 When to renew
 
 When the directory offers `renewalInfo` (RFC 9773), the controller asks
@@ -209,8 +249,12 @@ lookup changes nothing (rule 8); the fallback below still applies.
 
 Without ARI, or as a floor: renewal is due when a third of the lifetime
 is left (30 days of a 90-day certificate, 15 of a 45-day one, 2 of a
-6-day one), plus a random delay of up to 1 % of the lifetime so that
-servers do not renew at the same minute. A renewal order names the
+6-day one), made earlier by a random delay of up to 1 % of the lifetime
+so that servers do not renew at the same minute (earlier, so that rule
+11 holds). The ARI time never moves the renewal past this floor. The
+random delays (here, in the ARI window and in the backoff) come from a
+hash of the hostname and the certificate, so a restart picks the same
+time again. A renewal order names the
 certificate it replaces (`replaces`, RFC 9773 section 5) when the
 directory supports it.
 
@@ -246,7 +290,10 @@ next key (docs/dane.md 5).
 Until the first ACME certificate arrives, the store serves a self-signed
 certificate for the hostname, made once and kept in the database, so the
 server starts and the console works. The overview shows "Waiting for
-the first certificate".
+the first certificate". `rp_acme::ensure_placeholder` makes it (and the
+current key, if there is none) when no certificate exists at all; it
+installs with `install_certificate` and source `selfSigned`, which does
+not change the settings' source or epoch.
 
 ---
 
@@ -295,6 +342,21 @@ well inside them:
 - A `rateLimited` problem from the authority sets the next attempt to its
   `Retry-After` (or 1 hour without one), and does not count as a failure
   of the names.
+- Every attempt that ends without a certificate backs off this way: an
+  order the authority answered as invalid (an authorization or the
+  order), a `finalize` it refused, a chain that fails the checks of rule
+  1, an attempt that ran out of time (rule 9; its order URL is kept), but
+  also an authority, an account or a DNS that could not be reached or
+  refused. Backing off is not a verdict on the order (rule 8): the order
+  URL is dropped only for the authority's answer. The authority's problem
+  is kept in `lastError`.
+- While the controller waits, `nextAttempt` holds the time it waits for
+  (backoff, `rateLimited`, the counters), so the console shows it and a
+  restart keeps it.
+- A new epoch (the administrator changed the settings) starts the failure
+  backoff over and puts back the names that were left out; the counters
+  and a `rateLimited` wait stay. The controller also keeps the latest wait
+  in memory, so a failed write of the state does not shorten it.
 
 The counters and the next allowed time are in the database (rule 7).
 
@@ -431,10 +493,22 @@ the system before the checks. A request carries the epoch of when it was
 sent; a side effect (a certificate issued, a challenge accepted) happens
 when the fake authority acts, not when the answer arrives.
 
+Store calls are transactions in the model; most complete at once, and
+some writes answer late (the clock moves on while they wait). Nodes are
+also paused (a stopped process), the authority has outages, and orders
+expire early. Each seed ends with a calm tail: no more problems, every
+name in the DNS, and within 40 days the nodes must serve a valid ACME
+certificate for the current key and the configured names, which the
+controller's state knows (liveness).
+`ACME_MODEL_SEEDS` (300 by default), `ACME_MODEL_SEED` (one seed) and
+`ACME_MODEL_STEPS` (1500 by default) set the run. Next to the model, one
+direct test per case the model found drives a calm world through it.
+
 **Proof that it bites.** Each guard in the controller is removed in turn
 (the epoch checks, the lease checks, the generation check, the backoff
 persistence, the challenge withdrawal, the key reuse) and the run must
 fail. The count goes in the PR ("detects N of N seeded bugs").
+`scripts/acme_seeded_bugs.py` seeds them one at a time and counts.
 
 **Against a real authority.** An integration test runs Pebble (Let's
 Encrypt's test authority, Docker image pinned by digest) and issues,

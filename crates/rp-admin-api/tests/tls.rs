@@ -843,7 +843,6 @@ fn certificate(names: &[&str]) -> (String, String) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs rp_acme::x509 (work package A)"]
 async fn an_upload_is_checked_and_becomes_the_source() {
     let env = managed().await;
     env.put_acme().await;
@@ -897,7 +896,6 @@ async fn an_upload_is_checked_and_becomes_the_source() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs rp_acme::x509 (work package A)"]
 async fn an_upload_with_another_key_asks_first_under_dane() {
     let env = managed().await;
     let (cert, key) = certificate(&[HOST]);
@@ -946,7 +944,6 @@ async fn an_upload_with_another_key_asks_first_under_dane() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs rp_acme::x509 (work package A)"]
 async fn with_dane_the_staged_key_waits_for_its_record_and_its_ttl() {
     let env = managed().await;
     env.put_acme().await;
@@ -972,24 +969,28 @@ async fn with_dane_the_staged_key_waits_for_its_record_and_its_ttl() {
         seen.body["keys"]["next"]["firstSeenInDns"],
         "2027-01-15T08:00:00Z"
     );
-    // A fake resolver tells no TTL: an hour.
-    assert_eq!(
-        seen.body["keys"]["next"]["switchAllowedAt"],
-        "2027-01-15T09:00:00Z"
-    );
+    // A fake resolver tells no TTL: an hour. Until then the switch is not
+    // allowed, and switchAllowedAt is null (docs/acme.md 11).
+    assert_eq!(seen.body["keys"]["next"]["switchAllowedAt"], Value::Null);
     env.clock.store(NOW + 3599, Ordering::SeqCst);
     assert_eq!(
         env.root("POST", "/tls/key/switch", None).await.code(),
         "tls.key_switch_early"
     );
+    let early = env.root("GET", "/tls", None).await;
+    assert_eq!(early.body["keys"]["next"]["switchAllowedAt"], Value::Null);
     env.clock.store(NOW + 3600, Ordering::SeqCst);
+    let allowed = env.root("GET", "/tls", None).await;
+    assert_eq!(
+        allowed.body["keys"]["next"]["switchAllowedAt"],
+        "2027-01-15T09:00:00Z"
+    );
     let switched = env.root("POST", "/tls/key/switch", None).await;
     assert_eq!(switched.status, StatusCode::OK, "{}", switched.body);
     assert_eq!(switched.body["keys"]["current"]["tlsa"], next.as_str());
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs rp_acme::x509 (work package A)"]
 async fn the_served_certificate_is_described() {
     let env = managed().await;
     let key = env
@@ -1021,7 +1022,6 @@ async fn the_served_certificate_is_described() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs rp_acme::x509 (work package A)"]
 async fn a_certificate_from_files_is_described() {
     let env = env_with(TlsMode::Files, Some(served_files())).await;
     let tls = env.root("GET", "/tls", None).await;

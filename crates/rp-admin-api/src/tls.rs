@@ -347,6 +347,8 @@ fn served_from_pem(pem: &str, stored: Option<&StoredCertificate>) -> Option<Serv
     let self_signed = stored.is_some_and(|c| c.source == CertSource::SelfSigned);
     match (parsed, stored) {
         (Ok(info), _) => Some(ServedCertificate {
+            // A row says how it was made; files say it by their issuer.
+            self_signed: self_signed || (stored.is_none() && info.self_signed),
             generation: stored.map(|c| c.generation),
             names: info.names,
             issuer: info.issuer,
@@ -354,7 +356,6 @@ fn served_from_pem(pem: &str, stored: Option<&StoredCertificate>) -> Option<Serv
             not_after: timestamp(info.not_after),
             key_type: info.key_type.map(|k| k.as_str().to_owned()),
             tlsa: tlsa_value(&info.spki_sha256),
-            self_signed,
         }),
         // A stored chain that no longer parses: what the row says.
         (Err(error), Some(stored)) => {

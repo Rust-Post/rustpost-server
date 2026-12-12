@@ -20,7 +20,6 @@ time.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
 tracing.workspace = true
-x509-cert.workspace = true
 
 [lints]
 workspace = true

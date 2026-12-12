@@ -1,0 +1,1518 @@
+//! The ACME controller (docs/acme.md 5.1): one task per node that gets
+//! and renews the server's certificate. It holds the state and makes every
+//! decision; the authority, the store, the lease, the clock, the resolver,
+//! the challenge responder and the serving nodes are traits, so the model
+//! test drives it with fakes, one [`Controller::step`] at a time.
+//!
+//! What the controller keeps, numbered as the rules of docs/acme.md
+//! section 2:
+//!
+//! 1. It installs only a chain that parses, that names the hostname, that
+//!    is valid at that moment and whose key is the stored key the CSR was
+//!    made with. A failed order changes nothing that is served.
+//! 2. It tells [`Installed`](crate::Installed) exactly the generation the store gave the
+//!    install, and only after the install.
+//! 3. Every request to the authority is sent while this node holds the
+//!    `acme` lease with at least a request's time limit left. The lease is
+//!    renewed before it runs out; a lease found expired counts as lost,
+//!    even if a renewal would succeed, because another node may have held
+//!    it in between.
+//! 4. Every request is sent right after a guarded write of the order's
+//!    epoch committed (epoch and lease checked in one transaction), so a
+//!    stale order sends nothing more; a write that took longer than
+//!    [`WRITE_LIMIT`] proves nothing and nothing is sent. The install's
+//!    guard carries the order's epoch, never a newer one.
+//! 5. It publishes an answer only for a pending challenge of the kind the
+//!    settings name, with the authority's key authorization.
+//! 6. It publishes to the store first, then to the [`Responder`](crate::Responder), and only
+//!    then tells the authority the challenge is ready. It withdraws (the
+//!    responder first, then the store) as soon as it sees the
+//!    authorization final, and every answer when the attempt ends, in any
+//!    way, stale epoch included.
+//! 7. It writes an order attempt before sending `newOrder` and an issuance
+//!    before sending `finalize`, stamped no earlier than the send, and
+//!    starts no order before the failure backoff, the `rateLimited` wait
+//!    and the counters allow. Every attempt that ends without a
+//!    certificate backs off, and the wait is written.
+//! 8. Only the authority's answers about this order change the order's
+//!    state. Transport errors, timeouts, `badNonce`, `serverInternal` and
+//!    every ARI failure are retried. The order URL is dropped only when
+//!    the authority says the order is invalid or gone, after an install,
+//!    or when the epoch is stale; a name is marked `validation.failed`
+//!    only after the authority said its authorization is invalid.
+//! 9. Every request is timed against the [`Clock`]; an attempt ends at
+//!    its deadline and keeps the order URL for the next attempt.
+//! 10. The CSR is made with the `Current` key. A key is made only when
+//!     there is no `Current` key at all; a `Next` key is used only after
+//!     the switch made it `Current`.
+//! 11. It never sleeps idle past the renewal time of the served
+//!     certificate, which is never later than when a third of its
+//!     lifetime is left.
+
+use crate::limits;
+use crate::plan::{self, Plan};
+use crate::preflight::{self, Lookup};
+use crate::x509::{self, ChainInfo, X509Error};
+use crate::{
+    AccountRequest, AcmeError, AcmeState, Authority, AuthzSnapshot, AuthzStatus, ChallengeStatus,
+    Clock, LastError, LeftOut, OrderSnapshot, OrderStatus, Parts, Phase, Problem, RenewalWindow,
+    ResolveError,
+};
+use rp_store::StoreError;
+use rp_store::tls::{
+    CertSource, ChallengeKind, KeyState, KeyType, LeaseGuard, NewCertificate, StoredCertificate,
+    StoredChallenge, TlsKey, TlsSettings, TlsStore,
+};
+use std::collections::HashMap;
+use std::future::{Future, poll_fn};
+use std::pin::pin;
+use std::sync::Arc;
+use std::task::Poll;
+
+/// How long a claim of the lease lasts.
+pub const LEASE_TTL: i64 = 300;
+/// Renew the lease when less than this is left.
+pub const LEASE_RENEW: i64 = 150;
+// The lease outlives every request sent under it, with a margin for
+// clocks that differ between nodes (LEASE_RENEW - REQUEST_TIMEOUT).
+const _: () = assert!(LEASE_RENEW > WRITE_LIMIT + REQUEST_TIMEOUT + 60);
+
+/// Wait when another node holds the lease.
+pub const LEASE_RETRY: i64 = 120;
+/// The time limit of one request (rule 9).
+pub const REQUEST_TIMEOUT: i64 = 30;
+/// The time limit of one attempt at an order (rule 9).
+pub const ORDER_DEADLINE: i64 = 1_800;
+/// The least time between two polls of one URL.
+pub const POLL_MIN: i64 = 2;
+/// Between polls without a `Retry-After`.
+pub const POLL_DEFAULT: i64 = 5;
+/// The longest a `Retry-After` makes a poll wait.
+pub const POLL_MAX: i64 = 60;
+/// The first wait after a transient error inside an attempt; it doubles.
+pub const RETRY_MIN: i64 = 5;
+pub const RETRY_MAX: i64 = 60;
+/// The longest the lease renewal and the guarded write before a request may
+/// take; the counters are stamped this far ahead, so they are never
+/// earlier than the send.
+pub const WRITE_LIMIT: i64 = 5;
+/// After a store error.
+pub const ERROR_RETRY: i64 = 60;
+/// After a failed lookup, a name not on the certificate stays out this
+/// long.
+pub const DNS_FAILED_FOR: i64 = 3_600;
+/// The placeholder's validity, days.
+pub const PLACEHOLDER_DAYS: i64 = 365;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ControllerError {
+    #[error("store: {0}")]
+    Store(#[from] StoreError),
+    #[error("x509: {0}")]
+    X509(#[from] X509Error),
+}
+
+/// Until the first certificate arrives the server serves a self-signed
+/// one for the hostname (docs/acme.md 5.3). Makes the `Current` key if
+/// there is none, and installs the placeholder when no certificate exists
+/// at all. Returns the placeholder's generation, `None` when a
+/// certificate exists already.
+pub async fn ensure_placeholder(
+    store: &dyn TlsStore,
+    hostname: &str,
+    now: i64,
+) -> Result<Option<i64>, ControllerError> {
+    if store.current_certificate().await?.is_some() {
+        return Ok(None);
+    }
+    let key_type = store
+        .tls_settings()
+        .await?
+        .map_or(KeyType::EcdsaP256, |s| s.key_type);
+    let key = current_key(store, key_type, now).await?;
+    let names = vec![hostname.to_ascii_lowercase()];
+    let chain_pem = x509::self_signed(&key.pkcs8, &names, now, PLACEHOLDER_DAYS)?;
+    let generation = store
+        .install_certificate(
+            NewCertificate {
+                source: CertSource::SelfSigned,
+                key_id: key.id,
+                chain_pem,
+                names,
+                not_before: now,
+                not_after: now + PLACEHOLDER_DAYS * 86_400,
+            },
+            now,
+        )
+        .await?;
+    Ok(Some(generation))
+}
+
+/// The `Current` key, made when there is none (rule 10).
+async fn current_key(
+    store: &dyn TlsStore,
+    key_type: KeyType,
+    now: i64,
+) -> Result<TlsKey, ControllerError> {
+    let current = |keys: Vec<TlsKey>| keys.into_iter().find(|k| k.state == KeyState::Current);
+    if let Some(key) = current(store.tls_keys().await?) {
+        return Ok(key);
+    }
+    let pkcs8 = x509::generate_key(key_type)?;
+    match store
+        .add_tls_key(key_type, &pkcs8, KeyState::Current, now)
+        .await
+    {
+        Ok(key) => Ok(key),
+        // Made by someone else meanwhile: use theirs.
+        Err(StoreError::Conflict(_)) => current(store.tls_keys().await?)
+            .ok_or(ControllerError::Store(StoreError::NotFound("tls_key"))),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// What [`Controller::step`] did, and when to call it again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Step {
+    /// Unix seconds. [`Clock::wake`] may end the wait earlier.
+    pub until: i64,
+    pub why: Why,
+}
+
+impl Step {
+    fn at(until: i64, why: Why) -> Self {
+        Self { until, why }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Why {
+    /// The source is not ACME.
+    Disabled,
+    /// Nothing is due before `until`.
+    NotDue,
+    /// Backoff, a `rateLimited` wait or a counter.
+    Backoff,
+    /// Another node holds the lease, or this node lost it.
+    Lease,
+    /// The authority or the DNS could not be reached.
+    Retry,
+    /// The store failed.
+    Error,
+    /// The settings changed under the work: look again at once.
+    Stale,
+    /// A certificate was installed: look again at once.
+    Installed,
+}
+
+/// Why a step stopped short.
+#[derive(Debug)]
+enum Abort {
+    Stale,
+    LostLease,
+    Store,
+}
+
+/// How an attempt ended.
+#[derive(Debug)]
+enum End {
+    /// Installed (`None`: it was installed already) with what it holds.
+    Installed(Option<i64>, Box<ChainInfo>),
+    Failed {
+        code: &'static str,
+        problem: Option<Problem>,
+        names: Vec<String>,
+        /// The authority ended the order: drop its URL.
+        final_order: bool,
+    },
+    RateLimited {
+        retry_after: Option<i64>,
+        problem: Problem,
+    },
+    /// Out of time (rule 9); the URL is kept.
+    Deadline,
+    /// Nothing usable came back and no order exists (the authority or the
+    /// DNS unreachable, the account refused): backs off like a failure,
+    /// keeping the authority's problem if there is one.
+    Retry {
+        code: &'static str,
+        problem: Option<Problem>,
+    },
+    /// The weekly count for these names is used up.
+    Blocked { until: i64 },
+}
+
+fn retry(code: &'static str, detail: Option<String>) -> End {
+    End::Retry {
+        code,
+        problem: detail.map(|detail| Problem {
+            kind: code.into(),
+            detail: Some(detail),
+            subproblems: Vec::new(),
+        }),
+    }
+}
+
+fn failed(code: &'static str, problem: Option<Problem>, final_order: bool) -> End {
+    End::Failed {
+        code,
+        problem,
+        names: Vec::new(),
+        final_order,
+    }
+}
+
+/// One request to the authority.
+#[derive(Clone, Copy)]
+enum Req<'a> {
+    NewOrder(&'a [String], Option<&'a [u8]>),
+    Order(&'a str),
+    Authz(&'a str),
+    Ready(&'a str),
+    Finalize(&'a str, &'a [u8]),
+    Certificate(&'a str),
+    RenewalInfo(&'a [u8]),
+}
+
+impl Req<'_> {
+    /// The URL whose polls are spaced (rule 7).
+    fn polled(&self) -> Option<&str> {
+        match self {
+            Req::Order(url) | Req::Authz(url) => Some(url),
+            _ => None,
+        }
+    }
+}
+
+enum Ans {
+    Order(OrderSnapshot),
+    Authz(AuthzSnapshot),
+    Unit,
+    Pem(String),
+    Window(RenewalWindow),
+}
+
+async fn send(authority: &dyn Authority, req: Req<'_>) -> Result<Ans, AcmeError> {
+    match req {
+        Req::NewOrder(names, replaces) => {
+            authority.new_order(names, replaces).await.map(Ans::Order)
+        }
+        Req::Order(url) => authority.order(url).await.map(Ans::Order),
+        Req::Authz(url) => authority.authorization(url).await.map(Ans::Authz),
+        Req::Ready(url) => authority.challenge_ready(url).await.map(|()| Ans::Unit),
+        Req::Finalize(url, csr) => authority.finalize(url, csr).await.map(Ans::Order),
+        Req::Certificate(url) => authority.certificate(url).await.map(Ans::Pem),
+        Req::RenewalInfo(der) => authority.renewal_info(der).await.map(Ans::Window),
+    }
+}
+
+/// The answer to a request after transient errors were retried.
+enum Asked {
+    Answer(Ans),
+    /// A problem document that is an answer about this request.
+    Problem(Problem),
+    End(End),
+}
+
+fn problem_is(problem: &Problem, kind: &str) -> bool {
+    problem
+        .kind
+        .strip_prefix("urn:ietf:params:acme:error:")
+        .unwrap_or(&problem.kind)
+        == kind
+}
+
+/// Problems that say nothing about the order (rule 8).
+fn transient(problem: &Problem) -> bool {
+    problem_is(problem, "badNonce") || problem_is(problem, "serverInternal")
+}
+
+/// Runs `fut` with a time limit on `clock`; `None` when it ran out.
+async fn timed<T>(clock: &dyn Clock, limit: i64, fut: impl Future<Output = T>) -> Option<T> {
+    let deadline = clock.now().saturating_add(limit);
+    let mut fut = pin!(fut);
+    loop {
+        let mut sleep = clock.sleep_until(deadline);
+        let done = poll_fn(|cx| {
+            if let Poll::Ready(value) = fut.as_mut().poll(cx) {
+                return Poll::Ready(Some(value));
+            }
+            match sleep.as_mut().poll(cx) {
+                Poll::Ready(()) => Poll::Ready(None),
+                Poll::Pending => Poll::Pending,
+            }
+        })
+        .await;
+        match done {
+            Some(value) => return Some(value),
+            // A wake() ends the sleep early; only the time counts.
+            None if clock.now() >= deadline => return None,
+            None => {}
+        }
+    }
+}
+
+struct Account {
+    directory: String,
+    credentials: String,
+    authority: Arc<dyn Authority>,
+}
+
+struct Published {
+    kind: ChallengeKind,
+    name: String,
+    token: String,
+}
+
+/// What one step works with.
+struct Run {
+    settings: TlsSettings,
+    epoch: i64,
+    state: AcmeState,
+    cert: Option<StoredCertificate>,
+    key: Option<TlsKey>,
+    authority: Option<Arc<dyn Authority>>,
+    /// The attempt's deadline (rule 9).
+    deadline: i64,
+    /// Answers this attempt published and has not withdrawn.
+    published: Vec<Published>,
+}
+
+pub struct Controller {
+    p: Parts,
+    lease_until: i64,
+    account: Option<Account>,
+    /// The latest backoff this process set, by epoch: holds even if the
+    /// write of the state failed.
+    hold: Option<(i64, i64)>,
+    /// When each polled URL was last asked, across steps.
+    asked: HashMap<String, i64>,
+}
+
+impl Controller {
+    pub fn new(parts: Parts) -> Self {
+        Self {
+            p: parts,
+            lease_until: i64::MIN,
+            account: None,
+            hold: None,
+            asked: HashMap::new(),
+        }
+    }
+
+    /// Runs the controller for good: a step, then a sleep until the step's
+    /// time or a [`Clock::wake`].
+    pub async fn run(mut self) {
+        loop {
+            let step = self.step().await;
+            if step.until > self.p.clock.now() {
+                self.p.clock.sleep_until(step.until).await;
+            }
+        }
+    }
+
+    fn now(&self) -> i64 {
+        self.p.clock.now()
+    }
+
+    fn hostname(&self) -> String {
+        self.p.hostname.to_ascii_lowercase()
+    }
+
+    /// Looks at the state and does what is due: at most one attempt at an
+    /// order. Returns when the next look is due.
+    pub async fn step(&mut self) -> Step {
+        let now = self.now();
+        let run = match self.load().await {
+            Ok(Some(run)) => run,
+            Ok(None) => return Step::at(now + plan::MAX_IDLE, Why::Disabled),
+            Err(_) => return Step::at(now + ERROR_RETRY, Why::Error),
+        };
+        if let Some(at) = run.settings.renew_requested_at
+            && !plan::renewal_requested(&run.settings, run.cert.as_ref())
+        {
+            // "Renew now" was answered by a certificate installed since.
+            let _ = self.p.store.clear_renewal_request(at).await;
+        }
+        let plan = self.plan(&run, now);
+        if !plan.work() {
+            return Step::at(plan.wake, Why::NotDue);
+        }
+        match self.acquire().await {
+            Ok(true) => {}
+            Ok(false) => return Step::at(self.now() + LEASE_RETRY, Why::Lease),
+            Err(_) => return Step::at(self.now() + ERROR_RETRY, Why::Error),
+        }
+        // Read again under the lease: another node may have written.
+        let mut run = match self.load().await {
+            Ok(Some(run)) => run,
+            Ok(None) => return Step::at(self.now() + plan::MAX_IDLE, Why::Disabled),
+            Err(_) => return Step::at(self.now() + ERROR_RETRY, Why::Error),
+        };
+        let result = self.work(&mut run).await;
+        self.withdraw_all(&mut run).await;
+        match result {
+            Ok(step) => step,
+            Err(Abort::Stale) => Step::at(self.now(), Why::Stale),
+            Err(Abort::LostLease) => Step::at(self.now() + LEASE_RETRY, Why::Lease),
+            Err(Abort::Store) => Step::at(self.now() + ERROR_RETRY, Why::Error),
+        }
+    }
+
+    async fn load(&mut self) -> Result<Option<Run>, StoreError> {
+        let store = &self.p.store;
+        let Some(settings) = store.tls_settings().await? else {
+            return Ok(None);
+        };
+        if settings.source != CertSource::Acme || settings.directory_url.is_none() {
+            return Ok(None);
+        }
+        let mut state: AcmeState = store
+            .acme_state()
+            .await?
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default();
+        plan::normalize(&mut state, settings.epoch, self.p.clock.now());
+        let cert = store.current_certificate().await?;
+        if let Some(cert) = &cert {
+            plan::adopt(
+                &mut state,
+                cert,
+                &self.p.hostname.to_ascii_lowercase(),
+                self.p.clock.now(),
+            );
+        }
+        let key = store
+            .tls_keys()
+            .await?
+            .into_iter()
+            .find(|k| k.state == KeyState::Current);
+        Ok(Some(Run {
+            epoch: settings.epoch,
+            settings,
+            state,
+            cert,
+            key,
+            authority: None,
+            deadline: i64::MAX,
+            published: Vec::new(),
+        }))
+    }
+
+    fn plan(&self, run: &Run, now: i64) -> Plan {
+        plan::plan(
+            &self.hostname(),
+            &run.settings,
+            &run.state,
+            run.cert.as_ref(),
+            run.key.as_ref().map(|k| k.id),
+            now,
+        )
+    }
+
+    // -- The lease and the guarded writes (rules 3 and 4) ------------------
+
+    async fn acquire(&mut self) -> Result<bool, StoreError> {
+        let now = self.now();
+        let until = now + LEASE_TTL;
+        let held = self
+            .p
+            .leases
+            .claim(rp_store::tls::ACME_LEASE, &self.p.node, now, until)
+            .await?;
+        if held {
+            self.lease_until = until;
+        }
+        Ok(held)
+    }
+
+    /// Renews the lease when it runs low. A lease that ran out is lost:
+    /// someone else may have held it since.
+    async fn keep_lease(&mut self) -> Result<(), Abort> {
+        let now = self.now();
+        if now >= self.lease_until {
+            return Err(Abort::LostLease);
+        }
+        if self.lease_until - now < LEASE_RENEW {
+            // A refused renewal shows in the guarded write that follows.
+            self.acquire().await.map_err(|_| Abort::Store)?;
+        }
+        Ok(())
+    }
+
+    fn guard(&self, epoch: i64) -> LeaseGuard {
+        LeaseGuard {
+            epoch,
+            owner: self.p.node.clone(),
+            now: self.now(),
+        }
+    }
+
+    /// Why a guarded write was refused.
+    async fn refused(&self, run: &Run) -> Abort {
+        match self.p.store.tls_settings().await {
+            Ok(Some(settings)) if settings.epoch == run.epoch => Abort::LostLease,
+            Ok(_) => Abort::Stale,
+            Err(_) => Abort::Store,
+        }
+    }
+
+    async fn save(&self, run: &Run) -> Result<(), Abort> {
+        let json = serde_json::to_string(&run.state).map_err(|_| Abort::Store)?;
+        match self
+            .p
+            .store
+            .save_acme_state(&self.guard(run.epoch), &json)
+            .await
+        {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(self.refused(run).await),
+            Err(_) => Err(Abort::Store),
+        }
+    }
+
+    /// Before every request: the lease renewed if needed, then a guarded
+    /// write of the state, which proves the epoch and the lease in one
+    /// transaction and persists the counters first (rule 7). Nothing is
+    /// awaited between this and the request.
+    async fn before_request(&mut self, run: &Run) -> Result<(), Abort> {
+        let started = self.now();
+        self.keep_lease().await?;
+        self.save(run).await?;
+        // A write that took long proves nothing for the request: the
+        // counters were stamped for a send within WRITE_LIMIT. Within it,
+        // the lease (renewed with LEASE_RENEW left) outlives the request.
+        let now = self.now();
+        if now - started > WRITE_LIMIT {
+            return Err(Abort::Store);
+        }
+        Ok(())
+    }
+
+    /// One timed request (rule 9), sent under [`Self::before_request`].
+    async fn call(&mut self, run: &mut Run, req: Req<'_>) -> Result<Result<Ans, AcmeError>, Abort> {
+        self.before_request(run).await?;
+        let authority = run.authority.clone().ok_or(Abort::Store)?;
+        if let Some(url) = req.polled() {
+            if self.asked.len() > 1_000 {
+                self.asked.clear();
+            }
+            self.asked.insert(url.to_string(), self.now());
+        }
+        let answer = timed(&*self.p.clock, REQUEST_TIMEOUT, send(&*authority, req)).await;
+        Ok(answer.unwrap_or(Err(AcmeError::Timeout)))
+    }
+
+    /// A request for the order, with transient errors retried until the
+    /// deadline (rule 8).
+    async fn ask(&mut self, run: &mut Run, req: Req<'_>) -> Result<Asked, Abort> {
+        let mut retries = 0u32;
+        loop {
+            // Polls of one URL are spaced, also across steps (rule 7).
+            if let Some(url) = req.polled()
+                && let Some(last) = self.asked.get(url).copied()
+            {
+                let at = last + POLL_MIN;
+                if self.now() < at {
+                    self.nap(run, at).await;
+                }
+            }
+            // After every wait, so a process that was paused sends nothing
+            // past the deadline (rule 9).
+            if self.now() >= run.deadline {
+                return Ok(Asked::End(End::Deadline));
+            }
+            match self.call(run, req).await? {
+                Ok(answer) => return Ok(Asked::Answer(answer)),
+                Err(AcmeError::Problem {
+                    problem,
+                    retry_after,
+                }) if problem_is(&problem, "rateLimited") => {
+                    return Ok(Asked::End(End::RateLimited {
+                        retry_after,
+                        problem,
+                    }));
+                }
+                Err(AcmeError::Problem { problem, .. }) if !transient(&problem) => {
+                    return Ok(Asked::Problem(problem));
+                }
+                Err(AcmeError::Unsupported(detail)) => {
+                    return Ok(Asked::End(retry("acme.unsupported", Some(detail))));
+                }
+                Err(_) => {
+                    retries += 1;
+                    let wait = (RETRY_MIN << retries.min(4)).min(RETRY_MAX);
+                    let at = self.now() + wait;
+                    self.nap(run, at).await;
+                }
+            }
+        }
+    }
+
+    /// Sleeps inside an attempt, never past its deadline. A wake does not
+    /// shorten it: the spacing of requests holds (rule 7), and a change of
+    /// the settings shows at the next guarded write.
+    async fn nap(&self, run: &Run, at: i64) {
+        let at = at.min(run.deadline);
+        while self.now() < at {
+            self.p.clock.sleep_until(at).await;
+        }
+    }
+
+    // -- Challenges (rules 5 and 6) ---------------------------------------
+
+    /// Store first, then this node's memory (rule 6).
+    async fn publish(&mut self, run: &mut Run, name: &str, token: &str) -> Result<(), Abort> {
+        if run.published.iter().any(|p| p.token == token) {
+            return Ok(());
+        }
+        let authority = run.authority.clone().ok_or(Abort::Store)?;
+        let kind = run.settings.challenge;
+        let key_authorization = authority.key_authorization(token);
+        // Listed before the write, so a write that committed but failed
+        // is withdrawn too.
+        run.published.push(Published {
+            kind,
+            name: name.to_string(),
+            token: token.to_string(),
+        });
+        let challenge = StoredChallenge {
+            name: name.to_string(),
+            kind,
+            token: token.to_string(),
+            key_authorization: key_authorization.clone(),
+            epoch: run.epoch,
+            expires_at: run.deadline,
+        };
+        match self
+            .p
+            .store
+            .put_challenge(&self.guard(run.epoch), challenge)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => return Err(self.refused(run).await),
+            Err(_) => return Err(Abort::Store),
+        }
+        self.p
+            .responder
+            .publish(kind, name, token, &key_authorization);
+        Ok(())
+    }
+
+    /// Withdraws one answer: memory first, then the store. Also removes
+    /// an answer an earlier process published (a resumed order).
+    async fn withdraw(&self, run: &mut Run, kind: ChallengeKind, name: &str, token: &str) {
+        run.published.retain(|p| p.token != token);
+        self.p.responder.withdraw(kind, name, token);
+        if !self.holds_lease() {
+            return;
+        }
+        // Withdrawing is always allowed; a failure leaves the row to its
+        // expiry, the attempt's deadline.
+        let _ = self.p.store.remove_challenge(name, kind, token).await;
+    }
+
+    /// The answers for a final authorization.
+    async fn withdraw_authz(&self, run: &mut Run, authz: &AuthzSnapshot) {
+        let kind = run.settings.challenge;
+        for challenge in authz.challenges.iter().filter(|c| c.kind == Some(kind)) {
+            self.withdraw(run, kind, &authz.name, &challenge.token)
+                .await;
+        }
+    }
+
+    /// Whether the lease is surely still this node's. A node that lost it
+    /// leaves its stored answers to their expiry or to the next holder,
+    /// which may have published the same token again for the same order.
+    fn holds_lease(&self) -> bool {
+        self.now() < self.lease_until
+    }
+
+    async fn withdraw_all(&self, run: &mut Run) {
+        let published = std::mem::take(&mut run.published);
+        for p in &published {
+            self.p.responder.withdraw(p.kind, &p.name, &p.token);
+        }
+        if !self.holds_lease() {
+            return;
+        }
+        for p in &published {
+            let _ = self
+                .p
+                .store
+                .remove_challenge(&p.name, p.kind, &p.token)
+                .await;
+        }
+    }
+
+    // -- The work of a step ------------------------------------------------
+
+    async fn work(&mut self, run: &mut Run) -> Result<Step, Abort> {
+        let now = self.now();
+        // Answers a node left when it lost the lease or the epoch moved.
+        let _ = self.p.store.purge_challenges(now).await;
+        let key = current_key(&*self.p.store, run.settings.key_type, now)
+            .await
+            .map_err(|_| Abort::Store)?;
+        run.key = Some(key);
+
+        let mut plan = self.plan(run, now);
+        if plan.ari_due {
+            self.check_ari(run).await?;
+            plan = self.plan(run, self.now());
+        }
+        if !(plan.reasons.any() || plan.names_changed) {
+            run.state.phase = plan::idle_phase(&run.state, self.now());
+            self.save(run).await?;
+            return Ok(Step::at(plan.wake, Why::NotDue));
+        }
+        if plan.reasons.requested && run.state.renew_request_seen != run.settings.renew_requested_at
+        {
+            // "Renew now" is the administrator asking for the names that
+            // failed validation again (docs/acme.md 4): once per press, or
+            // a name that keeps failing would block every renewal.
+            run.state.renew_request_seen = run.settings.renew_requested_at;
+            run.state
+                .left_out
+                .retain(|_, left| left.reason != plan::VALIDATION_FAILED);
+            plan = self.plan(run, self.now());
+        }
+
+        let names = match self.preflight(run, &plan.desired).await {
+            Ok(names) => names,
+            Err(end) => return self.finish(run, end).await,
+        };
+        let names_differ = run
+            .cert
+            .as_ref()
+            .filter(|c| c.source == CertSource::Acme)
+            .is_none_or(|c| !plan::same_names(&names, &c.names));
+        if !plan.reasons.any() && !names_differ {
+            // The names that changed were left out by the preflight.
+            let now = self.now();
+            run.state.phase = plan::idle_phase(&run.state, now);
+            self.save(run).await?;
+            let plan = self.plan(run, now);
+            return Ok(Step::at(plan.wake, Why::NotDue));
+        }
+
+        let now = self.now();
+        let allowed = self.allowed_at(run, &names, now);
+        if allowed > now {
+            // Written, so a wait held only in memory (a write that failed)
+            // survives a restart, and the console sees it.
+            run.state.next_attempt = Some(allowed);
+            run.state.phase = Phase::Backoff;
+            self.save(run).await?;
+            return Ok(Step::at(allowed, Why::Backoff));
+        }
+        let end = self.attempt(run, names).await?;
+        self.finish(run, end).await
+    }
+
+    /// The earliest time an attempt may start (rule 7).
+    fn allowed_at(&self, run: &Run, names: &[String], now: i64) -> i64 {
+        let state = &run.state;
+        let mut at = now;
+        if let Some(t) = state.next_attempt {
+            at = at.max(t);
+        }
+        if let Some(t) = state.rate_limited_until {
+            at = at.max(t);
+        }
+        if let Some((epoch, until)) = self.hold
+            && epoch == run.epoch
+        {
+            at = at.max(until);
+        }
+        at = at.max(limits::next_order_allowed(&state.attempts, now));
+        let finalized = state.order_finalized && plan::same_names(&state.order_names, names);
+        if !finalized {
+            at = at.max(limits::next_issue_allowed(&state.issued, names, now));
+        }
+        at
+    }
+
+    /// The ARI window of the served certificate (docs/acme.md 5.2). A
+    /// failure changes nothing but the time of the next lookup (rule 8).
+    async fn check_ari(&mut self, run: &mut Run) -> Result<(), Abort> {
+        let now = self.now();
+        let Some(cert) = run.cert.clone().filter(|c| c.source == CertSource::Acme) else {
+            run.state.ari_check_at = None;
+            return Ok(());
+        };
+        let authority = match self.authority(run).await? {
+            Ok(authority) => authority,
+            Err(_) => {
+                run.state.ari_check_at = Some(now + plan::ARI_RETRY);
+                return self.save(run).await;
+            }
+        };
+        let der = x509::parse_chain(&cert.chain_pem)
+            .ok()
+            .and_then(|info| info.chain.into_iter().next());
+        let (true, Some(der)) = (authority.directory().ari, der) else {
+            run.state.ari_check_at = None;
+            return self.save(run).await;
+        };
+        run.authority = Some(authority);
+        let answer = self.call(run, Req::RenewalInfo(&der)).await?;
+        let now = self.now();
+        match answer {
+            Ok(Ans::Window(window)) => {
+                let floor = plan::renewal_floor(cert.not_before, cert.not_after, &self.hostname());
+                let pick = plan::ari_pick(&window, &self.hostname(), now);
+                run.state.renew_at = Some(pick.min(floor));
+                run.state.renew_for_generation = Some(cert.generation);
+                run.state.ari_check_at = Some(plan::ari_next_check(&window, now));
+            }
+            _ => run.state.ari_check_at = Some(now + plan::ARI_RETRY),
+        }
+        self.save(run).await
+    }
+
+    /// The account at the settings' directory, opened (and created) once.
+    async fn authority(&mut self, run: &mut Run) -> Result<Result<Arc<dyn Authority>, End>, Abort> {
+        let directory = run.settings.directory_url.clone().unwrap_or_default();
+        let mut stored = self
+            .p
+            .store
+            .acme_account(&directory)
+            .await
+            .map_err(|_| Abort::Store)?;
+        if let Some(account) = &self.account
+            && account.directory == directory
+            && Some(&account.credentials) == stored.as_ref()
+        {
+            return Ok(Ok(account.authority.clone()));
+        }
+        // Twice at most: a node that created an account at the same time
+        // as another uses the one the store kept.
+        for _ in 0..2 {
+            let request = AccountRequest {
+                directory_url: directory.clone(),
+                contact: run.settings.contact.clone(),
+                eab: run.settings.eab.clone(),
+                credentials: stored.clone(),
+            };
+            self.before_request(run).await?;
+            let opened = match timed(
+                &*self.p.clock,
+                REQUEST_TIMEOUT,
+                self.p.authorities.open(&request),
+            )
+            .await
+            {
+                Some(Ok(opened)) => opened,
+                Some(Err(AcmeError::Problem { problem, .. })) if !transient(&problem) => {
+                    return Ok(Err(End::Retry {
+                        code: "acme.account",
+                        problem: Some(problem),
+                    }));
+                }
+                _ => {
+                    return Ok(Err(retry("acme.unreachable", None)));
+                }
+            };
+            let credentials = match (opened.new_credentials, stored.clone()) {
+                (Some(new), _) => {
+                    let kept = self
+                        .p
+                        .store
+                        .put_acme_account(&directory, &new, self.now())
+                        .await
+                        .map_err(|_| Abort::Store)?;
+                    if kept != new {
+                        stored = Some(kept);
+                        continue;
+                    }
+                    new
+                }
+                (None, Some(stored)) => stored,
+                (None, None) => String::new(),
+            };
+            self.account = Some(Account {
+                directory: directory.clone(),
+                credentials,
+                authority: opened.authority.clone(),
+            });
+            return Ok(Ok(opened.authority));
+        }
+        Ok(Err(retry("acme.account", None)))
+    }
+
+    /// The names to order: the hostname, and the optional names whose DNS
+    /// points here (docs/acme.md 4).
+    async fn preflight(&mut self, run: &mut Run, desired: &[String]) -> Result<Vec<String>, End> {
+        let hostname = self.hostname();
+        let host = timed(
+            &*self.p.clock,
+            REQUEST_TIMEOUT,
+            self.p.resolver.addresses(&hostname),
+        )
+        .await;
+        let host_addresses = match host {
+            Some(Ok(addresses)) if !addresses.is_empty() => addresses,
+            Some(Ok(_)) | Some(Err(ResolveError::NotFound)) => {
+                return Err(End::Failed {
+                    code: "dns.hostname",
+                    problem: None,
+                    names: vec![hostname],
+                    final_order: false,
+                });
+            }
+            Some(Err(ResolveError::Failed(detail))) => {
+                return Err(retry("dns.hostname", Some(detail)));
+            }
+            None => {
+                return Err(retry("dns.hostname", Some("timed out".into())));
+            }
+        };
+        let mut lookups = Vec::new();
+        for name in desired.iter().filter(|n| **n != hostname) {
+            let lookup = match timed(
+                &*self.p.clock,
+                REQUEST_TIMEOUT,
+                self.p.resolver.addresses(name),
+            )
+            .await
+            {
+                Some(Ok(addresses)) => Lookup::Addresses(addresses),
+                Some(Err(ResolveError::NotFound)) => Lookup::NotFound,
+                Some(Err(ResolveError::Failed(detail))) => Lookup::Failed(detail),
+                None => Lookup::Failed("timed out".into()),
+            };
+            lookups.push((name.clone(), lookup));
+        }
+        let on_certificate = run
+            .cert
+            .as_ref()
+            .filter(|c| c.source == CertSource::Acme)
+            .map(|c| c.names.clone())
+            .unwrap_or_default();
+        let (keep, omitted) = preflight::classify(&host_addresses, &lookups, &on_certificate);
+        let now = self.now();
+        for omitted in omitted {
+            let left_for = if omitted.reason == plan::DNS_FAILED {
+                DNS_FAILED_FOR
+            } else {
+                plan::LEFT_OUT_FOR
+            };
+            run.state.left_out.insert(
+                omitted.name,
+                LeftOut {
+                    reason: omitted.reason.to_string(),
+                    detail: omitted.detail,
+                    since: now,
+                    until: Some(now + left_for),
+                },
+            );
+        }
+        let mut names = vec![hostname];
+        names.extend(keep);
+        Ok(names)
+    }
+
+    /// One attempt at an order: resume the stored one or create one, then
+    /// authorize, finalize, download and install.
+    async fn attempt(&mut self, run: &mut Run, names: Vec<String>) -> Result<End, Abort> {
+        let authority = match self.authority(run).await? {
+            Ok(authority) => authority,
+            Err(end) => return Ok(end),
+        };
+        run.authority = Some(authority);
+        run.deadline = self.now() + ORDER_DEADLINE;
+
+        let mut resumed = None;
+        if let Some(url) = run.state.order_url.clone()
+            && plan::same_names(&run.state.order_names, &names)
+        {
+            run.state.phase = Phase::Ordering;
+            match self.ask(run, Req::Order(&url)).await? {
+                Asked::Answer(Ans::Order(snap)) => resumed = Some(snap),
+                // The authority no longer has it.
+                Asked::Problem(_) => plan::clear_order(&mut run.state),
+                Asked::End(end) => return Ok(end),
+                Asked::Answer(_) => return Ok(failed("acme.answer", None, false)),
+            }
+        }
+        let mut snap = match resumed {
+            Some(snap) => snap,
+            None => match self.new_order(run, &names).await? {
+                Ok(snap) => snap,
+                Err(end) => return Ok(end),
+            },
+        };
+
+        let mut failed_names: Vec<String> = Vec::new();
+        loop {
+            if self.now() >= run.deadline {
+                return Ok(End::Deadline);
+            }
+            snap = match snap.status {
+                OrderStatus::Pending => {
+                    run.state.phase = Phase::Authorizing;
+                    if let Some(end) = self.authorize(run, &snap, &mut failed_names).await? {
+                        return Ok(end);
+                    }
+                    match self.poll_order(run, &snap).await? {
+                        Ok(snap) => snap,
+                        Err(end) => return Ok(end),
+                    }
+                }
+                OrderStatus::Ready => match self.finalize(run, &snap).await? {
+                    Ok(snap) => snap,
+                    Err(end) => return Ok(end),
+                },
+                OrderStatus::Processing => match self.poll_order(run, &snap).await? {
+                    Ok(snap) => snap,
+                    Err(end) => return Ok(end),
+                },
+                OrderStatus::Valid => return self.download(run, &snap).await,
+                OrderStatus::Invalid => {
+                    return Ok(End::Failed {
+                        code: "acme.order_invalid",
+                        problem: snap.error.clone(),
+                        names: failed_names,
+                        final_order: true,
+                    });
+                }
+            };
+        }
+    }
+
+    async fn new_order(
+        &mut self,
+        run: &mut Run,
+        names: &[String],
+    ) -> Result<Result<OrderSnapshot, End>, Abort> {
+        let directory = run.settings.directory_url.clone();
+        let ari = run.authority.as_ref().is_some_and(|a| a.directory().ari);
+        let replaces = run
+            .cert
+            .as_ref()
+            .filter(|c| {
+                ari && c.source == CertSource::Acme
+                    && run.state.cert_generation == Some(c.generation)
+                    && run.state.cert_directory == directory
+            })
+            .and_then(|c| x509::parse_chain(&c.chain_pem).ok())
+            .and_then(|info| info.chain.into_iter().next());
+        // Counted before it is sent (rule 7): the write in before_request
+        // persists it.
+        run.state.attempts.push(self.now() + WRITE_LIMIT);
+        run.state.phase = Phase::Ordering;
+        match self
+            .call(run, Req::NewOrder(names, replaces.as_deref()))
+            .await?
+        {
+            Ok(Ans::Order(snap)) => {
+                run.state.order_url = Some(snap.url.clone());
+                run.state.order_epoch = Some(run.epoch);
+                run.state.order_names = names.to_vec();
+                run.state.order_finalized = false;
+                run.state.order_key_id = None;
+                self.save(run).await?;
+                Ok(Ok(snap))
+            }
+            Ok(_) => Ok(Err(failed("acme.answer", None, false))),
+            Err(AcmeError::Problem {
+                problem,
+                retry_after,
+            }) if problem_is(&problem, "rateLimited") => Ok(Err(End::RateLimited {
+                retry_after,
+                problem,
+            })),
+            Err(AcmeError::Problem { problem, .. }) if !transient(&problem) => {
+                Ok(Err(failed("acme.order", Some(problem), false)))
+            }
+            Err(error) => Ok(Err(retry("acme.unreachable", Some(error.to_string())))),
+        }
+    }
+
+    async fn poll_order(
+        &mut self,
+        run: &mut Run,
+        snap: &OrderSnapshot,
+    ) -> Result<Result<OrderSnapshot, End>, Abort> {
+        let now = self.now();
+        let wait = snap
+            .retry_after
+            .map_or(POLL_DEFAULT, |at| at - now)
+            .clamp(POLL_MIN, POLL_MAX);
+        self.nap(run, now + wait).await;
+        match self.ask(run, Req::Order(&snap.url)).await? {
+            Asked::Answer(Ans::Order(next)) => Ok(Ok(next)),
+            Asked::Answer(_) => Ok(Err(failed("acme.answer", None, false))),
+            Asked::Problem(problem) => Ok(Err(failed("acme.order", Some(problem), false))),
+            Asked::End(end) => Ok(Err(end)),
+        }
+    }
+
+    /// Publishes the answers of the pending authorizations, tells the
+    /// authority, and polls until each is final. `None` when all are
+    /// valid.
+    async fn authorize(
+        &mut self,
+        run: &mut Run,
+        order: &OrderSnapshot,
+        failed_names: &mut Vec<String>,
+    ) -> Result<Option<End>, Abort> {
+        let kind = run.settings.challenge;
+        let mut waiting: Vec<String> = Vec::new();
+        for url in &order.authorizations {
+            let authz = match self.ask(run, Req::Authz(url)).await? {
+                Asked::Answer(Ans::Authz(authz)) => authz,
+                Asked::Answer(_) => return Ok(Some(failed("acme.answer", None, false))),
+                Asked::Problem(problem) => {
+                    return Ok(Some(failed("acme.authorization", Some(problem), false)));
+                }
+                Asked::End(end) => return Ok(Some(end)),
+            };
+            match authz.status {
+                AuthzStatus::Valid => self.withdraw_authz(run, &authz).await,
+                AuthzStatus::Pending => {
+                    let Some(challenge) = authz
+                        .challenges
+                        .iter()
+                        .find(|c| c.kind == Some(kind))
+                        .cloned()
+                    else {
+                        return Ok(Some(failed("acme.challenge_kind", None, false)));
+                    };
+                    if matches!(
+                        challenge.status,
+                        ChallengeStatus::Pending | ChallengeStatus::Processing
+                    ) {
+                        self.publish(run, &authz.name, &challenge.token).await?;
+                    }
+                    if challenge.status == ChallengeStatus::Pending {
+                        match self.ask(run, Req::Ready(&challenge.url)).await? {
+                            Asked::Answer(_) => {}
+                            Asked::Problem(problem) => {
+                                return Ok(Some(failed("acme.challenge", Some(problem), false)));
+                            }
+                            Asked::End(end) => return Ok(Some(end)),
+                        }
+                    }
+                    waiting.push(url.clone());
+                }
+                AuthzStatus::Invalid => {
+                    self.withdraw_authz(run, &authz).await;
+                    return Ok(Some(self.invalid_name(run, &authz, failed_names)));
+                }
+                _ => {
+                    self.withdraw_authz(run, &authz).await;
+                    return Ok(Some(failed("acme.authorization", None, true)));
+                }
+            }
+        }
+        while let Some(url) = waiting.first().cloned() {
+            let at = self.now() + POLL_DEFAULT;
+            self.nap(run, at).await;
+            let authz = match self.ask(run, Req::Authz(&url)).await? {
+                Asked::Answer(Ans::Authz(authz)) => authz,
+                Asked::Answer(_) => return Ok(Some(failed("acme.answer", None, false))),
+                Asked::Problem(problem) => {
+                    return Ok(Some(failed("acme.authorization", Some(problem), false)));
+                }
+                Asked::End(end) => return Ok(Some(end)),
+            };
+            match authz.status {
+                AuthzStatus::Pending => {}
+                AuthzStatus::Valid => {
+                    self.withdraw_authz(run, &authz).await;
+                    waiting.remove(0);
+                }
+                AuthzStatus::Invalid => {
+                    self.withdraw_authz(run, &authz).await;
+                    return Ok(Some(self.invalid_name(run, &authz, failed_names)));
+                }
+                _ => {
+                    self.withdraw_authz(run, &authz).await;
+                    return Ok(Some(failed("acme.authorization", None, true)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// The authority said a name's authorization is invalid: the order
+    /// failed, and an optional name stays out for a day (docs/acme.md 4).
+    fn invalid_name(
+        &self,
+        run: &mut Run,
+        authz: &AuthzSnapshot,
+        failed_names: &mut Vec<String>,
+    ) -> End {
+        let problem = authz.challenges.iter().find_map(|c| c.error.clone());
+        let name = authz.name.to_ascii_lowercase();
+        if name != self.hostname() {
+            let now = self.now();
+            run.state.left_out.insert(
+                name.clone(),
+                LeftOut {
+                    reason: plan::VALIDATION_FAILED.to_string(),
+                    detail: problem.as_ref().and_then(|p| p.detail.clone()),
+                    since: now,
+                    until: Some(now + plan::LEFT_OUT_FOR),
+                },
+            );
+        }
+        failed_names.push(name);
+        End::Failed {
+            code: "acme.validation",
+            problem,
+            names: failed_names.clone(),
+            final_order: true,
+        }
+    }
+
+    async fn finalize(
+        &mut self,
+        run: &mut Run,
+        snap: &OrderSnapshot,
+    ) -> Result<Result<OrderSnapshot, End>, Abort> {
+        let now = self.now();
+        if !run.state.order_finalized {
+            let allowed = limits::next_issue_allowed(&run.state.issued, &snap.names, now);
+            if allowed > now {
+                return Ok(Err(End::Blocked { until: allowed }));
+            }
+        }
+        let Some(key) = run.key.clone() else {
+            return Err(Abort::Store);
+        };
+        let hostname = self.hostname();
+        let mut names: Vec<String> = snap.names.iter().map(|n| n.to_ascii_lowercase()).collect();
+        names.sort_by_key(|n| *n != hostname);
+        let csr = match x509::csr(&key.pkcs8, &names) {
+            Ok(csr) => csr,
+            Err(_) => return Ok(Err(failed("acme.csr", None, false))),
+        };
+        // Counted before it is sent (rule 7). A count written for an
+        // earlier send of this order (which may not have gone out: the
+        // write commits, its answer fails) moves to this send, so the week
+        // never ends early.
+        let now = now + WRITE_LIMIT;
+        let set = limits::name_set(&snap.names);
+        let earlier = run
+            .state
+            .issued
+            .iter_mut()
+            .rev()
+            .find(|(_, names)| *names == set)
+            .filter(|_| run.state.order_finalized);
+        match earlier {
+            Some(entry) => entry.0 = now,
+            None => run.state.issued.push((now, set)),
+        }
+        run.state.order_finalized = true;
+        run.state.order_key_id = Some(key.id);
+        run.state.phase = Phase::Finalizing;
+        match self.ask(run, Req::Finalize(&snap.url, &csr)).await? {
+            Asked::Answer(Ans::Order(next)) => Ok(Ok(next)),
+            Asked::Answer(_) => Ok(Err(failed("acme.answer", None, false))),
+            // Finalized already (an answer that was lost): look again.
+            Asked::Problem(problem) if problem_is(&problem, "orderNotReady") => {
+                self.poll_order(run, snap).await
+            }
+            Asked::Problem(problem) => Ok(Err(failed("acme.finalize", Some(problem), false))),
+            Asked::End(end) => Ok(Err(end)),
+        }
+    }
+
+    /// Downloads the chain, checks it (rule 1) and installs it.
+    async fn download(&mut self, run: &mut Run, snap: &OrderSnapshot) -> Result<End, Abort> {
+        run.state.phase = Phase::Downloading;
+        // Written before the install (with the request below), so a later
+        // step knows where a certificate came from even if the write after
+        // the install is lost.
+        run.state.install_directory = run.settings.directory_url.clone();
+        let pem = match self.ask(run, Req::Certificate(&snap.url)).await? {
+            Asked::Answer(Ans::Pem(pem)) => pem,
+            Asked::Answer(_) => return Ok(failed("acme.answer", None, false)),
+            Asked::Problem(problem) => return Ok(failed("acme.download", Some(problem), false)),
+            Asked::End(end) => return Ok(end),
+        };
+        let Some(key) = run.key.clone() else {
+            return Err(Abort::Store);
+        };
+        if run.state.order_key_id.is_some_and(|id| id != key.id) {
+            return Ok(failed("acme.key_changed", None, true));
+        }
+        let bad = |detail: &str| End::Failed {
+            code: "acme.bad_certificate",
+            problem: Some(Problem {
+                kind: "rustpost:bad-certificate".into(),
+                detail: Some(detail.to_string()),
+                subproblems: Vec::new(),
+            }),
+            names: Vec::new(),
+            final_order: true,
+        };
+        let Ok(info) = x509::parse_chain(&pem) else {
+            return Ok(bad("the chain does not parse"));
+        };
+        let now = self.now();
+        if !info.names.contains(&self.hostname()) {
+            return Ok(bad("the certificate does not name the hostname"));
+        }
+        if !x509::key_matches(&info, &key.pkcs8) {
+            return Ok(bad("the certificate is not for the stored key"));
+        }
+        if !(info.not_before <= now && now < info.not_after) {
+            return Ok(bad("the certificate is not valid now"));
+        }
+        let served = run
+            .cert
+            .as_ref()
+            .and_then(|c| x509::parse_chain(&c.chain_pem).ok())
+            .and_then(|served| served.chain.into_iter().next());
+        if served.as_ref() == info.chain.first() {
+            // An earlier attempt installed it and lost the answer.
+            return Ok(End::Installed(None, Box::new(info)));
+        }
+
+        self.keep_lease().await?;
+        run.state.phase = Phase::Installing;
+        let Some(epoch) = run.state.order_epoch else {
+            return Err(Abort::Stale);
+        };
+        let certificate = NewCertificate {
+            source: CertSource::Acme,
+            key_id: key.id,
+            chain_pem: pem,
+            names: info.names.clone(),
+            not_before: info.not_before,
+            not_after: info.not_after,
+        };
+        match self
+            .p
+            .store
+            .install_acme_certificate(&self.guard(epoch), certificate)
+            .await
+        {
+            Ok(Some(generation)) => {
+                self.p.installed.installed(generation);
+                Ok(End::Installed(Some(generation), Box::new(info)))
+            }
+            Ok(None) => Err(self.refused(run).await),
+            // It may have committed: the next attempt resumes the order
+            // and finds the chain served.
+            Err(_) => Err(Abort::Store),
+        }
+    }
+
+    /// Records how an attempt ended and says when to look again.
+    /// The answers are withdrawn by the caller, [`Self::step`], whatever
+    /// way the attempt ended.
+    async fn finish(&mut self, run: &mut Run, end: End) -> Result<Step, Abort> {
+        let now = self.now();
+        let hostname = self.hostname();
+        let state = &mut run.state;
+        let step = match end {
+            End::Installed(generation, info) => {
+                plan::clear_order(state);
+                state.failures = 0;
+                state.next_attempt = None;
+                state.last_error = None;
+                state.phase = Phase::Idle;
+                if let Some(generation) = generation {
+                    let ari = run.authority.as_ref().is_some_and(|a| a.directory().ari);
+                    state.cert_generation = Some(generation);
+                    state.cert_directory = run.settings.directory_url.clone();
+                    state.install_directory = None;
+                    state.renew_for_generation = Some(generation);
+                    state.renew_at = Some(plan::renewal_floor(
+                        info.not_before,
+                        info.not_after,
+                        &hostname,
+                    ));
+                    state.ari_check_at = ari.then_some(now);
+                }
+                self.hold = None;
+                Step::at(now, Why::Installed)
+            }
+            End::Failed {
+                code,
+                problem,
+                names,
+                final_order,
+            } => {
+                self.failure(run, now, code, problem, names, final_order);
+                Step::at(run.state.next_attempt.unwrap_or(now), Why::Backoff)
+            }
+            End::Deadline => {
+                self.failure(run, now, "acme.deadline", None, Vec::new(), false);
+                Step::at(run.state.next_attempt.unwrap_or(now), Why::Backoff)
+            }
+            End::RateLimited {
+                retry_after,
+                problem,
+            } => {
+                let until = retry_after
+                    .filter(|t| *t > now)
+                    .unwrap_or(now + limits::RATE_LIMITED_DEFAULT);
+                state.rate_limited_until = Some(until);
+                state.next_attempt = Some(state.next_attempt.map_or(until, |t| t.max(until)));
+                state.last_error = Some(LastError {
+                    at: now,
+                    code: "acme.rate_limited".into(),
+                    problem: Some(problem),
+                    names: Vec::new(),
+                });
+                state.phase = Phase::Backoff;
+                self.hold_until(run.epoch, until);
+                Step::at(until, Why::Backoff)
+            }
+            End::Retry { code, problem } => {
+                self.failure(run, now, code, problem, Vec::new(), false);
+                Step::at(run.state.next_attempt.unwrap_or(now), Why::Retry)
+            }
+            End::Blocked { until } => {
+                state.phase = Phase::Backoff;
+                state.next_attempt = Some(state.next_attempt.map_or(until, |t| t.max(until)));
+                Step::at(until, Why::Backoff)
+            }
+        };
+        self.save(run).await?;
+        Ok(step)
+    }
+
+    fn hold_until(&mut self, epoch: i64, until: i64) {
+        let until = match self.hold {
+            Some((e, held)) if e == epoch => held.max(until),
+            _ => until,
+        };
+        self.hold = Some((epoch, until));
+    }
+
+    fn failure(
+        &mut self,
+        run: &mut Run,
+        now: i64,
+        code: &'static str,
+        problem: Option<Problem>,
+        names: Vec<String>,
+        final_order: bool,
+    ) {
+        let expires_in = run.cert.as_ref().map(|c| c.not_after - now);
+        let state = &mut run.state;
+        state.failures += 1;
+        let wait = limits::backoff(state.failures, expires_in, &self.p.hostname, now);
+        state.next_attempt = Some(now + wait);
+        state.last_error = Some(LastError {
+            at: now,
+            code: code.into(),
+            problem,
+            names,
+        });
+        if final_order {
+            plan::clear_order(state);
+        }
+        state.phase = Phase::Backoff;
+        self.hold_until(run.epoch, now + wait);
+    }
+}

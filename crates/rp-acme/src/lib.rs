@@ -23,7 +23,13 @@
 
 #[cfg(feature = "client")]
 pub mod client;
+pub mod controller;
+pub mod limits;
+pub mod plan;
+pub mod preflight;
 pub mod x509;
+
+pub use controller::{Controller, ControllerError, Step, Why, ensure_placeholder};
 
 use async_trait::async_trait;
 use rp_store::tls::{ChallengeKind, Eab};
@@ -272,6 +278,28 @@ pub struct AcmeState {
     pub left_out: BTreeMap<String, LeftOut>,
     /// What the controller is doing, for the console.
     pub phase: Phase,
+    /// No order before this: the authority answered `rateLimited`. Kept
+    /// across a new epoch, unlike the failure backoff.
+    pub rate_limited_until: Option<i64>,
+    /// The names of `order_url`, so a resumed order is one for the names
+    /// wanted now.
+    pub order_names: Vec<String>,
+    /// A CSR was sent for `order_url`, and counted in `issued`.
+    pub order_finalized: bool,
+    /// The key the CSR of `order_url` was made with.
+    pub order_key_id: Option<i64>,
+    /// The certificate generation `renew_at` and `ari_check_at` belong to.
+    pub renew_for_generation: Option<i64>,
+    /// The generation and the directory of the last certificate the
+    /// controller installed (a new directory makes a renewal due).
+    pub cert_generation: Option<i64>,
+    pub cert_directory: Option<String>,
+    /// The directory of the certificate about to be installed, written
+    /// before the install.
+    pub install_directory: Option<String>,
+    /// The "Renew now" press whose names failing validation were already
+    /// put back.
+    pub renew_request_seen: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -38,10 +38,6 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio_rustls::TlsAcceptor;
-use x509_cert::Certificate;
-use x509_cert::der::Decode;
-use x509_cert::ext::pkix::SubjectAltName;
-use x509_cert::ext::pkix::name::GeneralName;
 
 /// The current time, Unix seconds. Tests set their own.
 pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
@@ -107,29 +103,12 @@ struct Leaf {
     not_after: i64,
 }
 
-fn unix(time: x509_cert::time::Time) -> i64 {
-    i64::try_from(time.to_unix_duration().as_secs()).unwrap_or(i64::MAX)
-}
-
 fn read_leaf(der: &[u8]) -> Result<Leaf, CertError> {
-    let cert = Certificate::from_der(der).map_err(CertError::new)?;
-    let tbs = cert.tbs_certificate();
-    let names = match tbs.get_extension::<SubjectAltName>() {
-        Ok(Some((_, san))) => san
-            .0
-            .iter()
-            .filter_map(|name| match name {
-                GeneralName::DnsName(dns) => Some(dns.as_str().to_ascii_lowercase()),
-                _ => None,
-            })
-            .collect(),
-        Ok(None) => Vec::new(),
-        Err(error) => return Err(CertError::new(error)),
-    };
+    let facts = rp_acme::x509::certificate_facts(der).map_err(CertError::new)?;
     Ok(Leaf {
-        names,
-        not_before: unix(tbs.validity().not_before),
-        not_after: unix(tbs.validity().not_after),
+        names: facts.names,
+        not_before: facts.not_before,
+        not_after: facts.not_after,
     })
 }
 
@@ -194,7 +173,7 @@ impl Served {
         // Every certificate of the chain goes to the clients, so every one
         // must parse; the server certificate is read below.
         for (index, der) in chain.iter().enumerate().skip(1) {
-            Certificate::from_der(der).map_err(|error| {
+            rp_acme::x509::certificate_facts(der).map_err(|error| {
                 CertError(format!("certificate {} of the chain: {error}", index + 1))
             })?;
         }
