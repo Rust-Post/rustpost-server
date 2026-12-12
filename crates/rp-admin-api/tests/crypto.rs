@@ -108,7 +108,15 @@ async fn env_with(tls_names: Vec<String>) -> Env {
     let dns = Arc::new(FakeDns::default());
     config.admin_dns = Some(dns.clone());
     config.crypto = Some(crypto.clone());
-    config.tls_names = tls_names;
+    if !tls_names.is_empty() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        config.certificates = Some(Arc::new(
+            rp_net::CertStore::self_signed(&tls_names, now, 30).unwrap(),
+        ));
+    }
     let router = rp_http::router(mail, &config).unwrap();
     Env {
         _dir: dir,

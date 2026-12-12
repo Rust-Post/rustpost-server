@@ -8,10 +8,18 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+async-trait.workspace = true
+rcgen.workspace = true
+rp-acme.workspace = true
+rp-store.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+time.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
+tracing.workspace = true
 
 [lints]
 workspace = true

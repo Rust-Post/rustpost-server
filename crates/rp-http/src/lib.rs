@@ -7,6 +7,9 @@
 //! The browser never holds a token it can read. Sessions are server-side
 //! rows keyed by the hash of an HttpOnly cookie (docs/web-api.md).
 
+mod acme;
+#[cfg(test)]
+mod acme_tests;
 mod autoconfig;
 #[cfg(test)]
 mod autoconfig_tests;
@@ -29,6 +32,7 @@ mod wkd;
 #[cfg(test)]
 mod wkd_tests;
 
+pub use acme::{acme_http_router, serve_acme_http};
 pub use autoconfig::{Autoconfig, Endpoint, Security};
 pub use limit::{LoginLimiter, LoginLimits, MemoryLimiter};
 pub use oauth::{HttpsClientDocuments, parse_public_url, public_url_host};
@@ -44,7 +48,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
 use problem::Problem;
 use rp_mail::Mail;
-use rp_net::Stream;
+use rp_net::{Accepted, HttpsAcceptor, Stream};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -58,6 +62,15 @@ use tower::ServiceExt;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 const CSRF_HEADER: &str = "x-rustpost-request";
+
+/// What the admin API needs to manage the certificate (docs/acme.md 11).
+#[derive(Clone)]
+pub struct ManagedTls {
+    pub store: Arc<dyn rp_store::TlsStore>,
+    pub authorities: Arc<dyn rp_acme::Authorities>,
+    /// Called after every change: wakes the controller and the reload.
+    pub on_change: Arc<dyn Fn() + Send + Sync>,
+}
 
 #[derive(Clone)]
 pub struct Config {
@@ -94,13 +107,21 @@ pub struct Config {
     /// false`): the session has no crypto capability and its methods are
     /// unknown, WKD answers 404 and so do the admin API's crypto endpoints.
     pub crypto: Option<rp_crypto::Crypto>,
-    /// The names of the server's TLS certificate, for the admin DNS check
-    /// of WKD (docs/crypto.md 6.2).
-    pub tls_names: Vec<String>,
-    /// The chain the server serves (DER, server certificate first) and its
-    /// PEM file, for the TLSA entries of the admin DNS check.
-    pub tls_chain: Vec<Vec<u8>>,
+    /// The certificate the server serves, read at each request: its names
+    /// (autoconfig, the admin DNS check of WKD, docs/crypto.md 6.2) and its
+    /// chain (the TLSA entries of the admin DNS check). `None` without TLS.
+    pub certificates: Option<Arc<rp_net::CertStore>>,
+    /// The `[tls] cert` file, read again for each DNS check: the TLSA entry
+    /// of the next key (docs/dane.md 5). `None` unless `[tls]` names files.
     pub tls_cert_path: Option<std::path::PathBuf>,
+    /// This node's ACME challenge answers (docs/acme.md 3). With `tls`,
+    /// the listener answers TLS-ALPN-01 from them; `None`: it never does.
+    pub acme: Option<rp_net::Challenges>,
+    /// `[tls] managed = true`: the console manages the certificate through
+    /// these (docs/acme.md 11). `None`: `[tls]` names files, read only.
+    pub managed_tls: Option<ManagedTls>,
+    /// `[http] acme_listen` is set, so HTTP-01 can be chosen.
+    pub acme_http: bool,
     /// WKD requests per minute per client network (docs/crypto.md 2.4).
     pub wkd_per_minute: u32,
     /// Contacts. `None` (contacts disabled): CardDAV paths answer 404.
@@ -179,9 +200,11 @@ impl Config {
             admin_logs: None,
             calendars: None,
             crypto: None,
-            tls_names: Vec::new(),
-            tls_chain: Vec::new(),
+            certificates: None,
             tls_cert_path: None,
+            acme: None,
+            managed_tls: None,
+            acme_http: false,
             wkd_per_minute: 120,
             contacts: None,
             managesieve_listen: None,
@@ -284,11 +307,7 @@ impl App {
                     smtp: auto.smtp.clone(),
                     https_port: auto.https_port,
                     autodiscover_host: auto.autodiscover_host.clone(),
-                    tls_names: config
-                        .tls_names
-                        .iter()
-                        .map(|name| name.to_ascii_lowercase())
-                        .collect(),
+                    certificates: config.certificates.clone(),
                     calendars: config.calendars.is_some(),
                     contacts: config.contacts.is_some(),
                 }),
@@ -391,8 +410,15 @@ pub fn router(mail: Mail, config: &Config) -> anyhow::Result<Router> {
     if let Some(crypto) = &config.crypto {
         admin = admin.with_crypto(crypto.clone());
     }
-    admin = admin.with_tls_names(config.tls_names.clone());
-    admin = admin.with_tls_certificate(config.tls_chain.clone(), config.tls_cert_path.clone());
+    admin = admin.with_certificates(config.certificates.clone(), config.tls_cert_path.clone());
+    if let Some(managed) = &config.managed_tls {
+        admin = admin
+            .with_tls_mode(rp_admin_api::TlsMode::Managed)
+            .with_tls_store(managed.store.clone())
+            .with_acme(managed.authorities.clone())
+            .on_tls_change(managed.on_change.clone());
+    }
+    admin = admin.with_http_challenge(config.acme_http);
     let admin = rp_admin_api::router(admin)
         .layer(middleware::from_fn_with_state(app.clone(), admin_session));
     // CalDAV and WKD are merged after the CSRF layer: DAV clients send no
@@ -484,7 +510,11 @@ pub async fn serve(listener: TcpListener, mail: Mail, config: Config) -> anyhow:
              allow_insecure_http is for local development only !!!"
         );
     }
-    serve_router(listener, router, config.tls, config.max_connections).await
+    let tls = config.tls.map(|normal| match config.acme {
+        Some(challenges) => HttpsAcceptor::with_challenges(normal, challenges),
+        None => HttpsAcceptor::from(normal),
+    });
+    serve_router(listener, router, tls, config.max_connections).await
 }
 
 /// The admin console's built files under `/admin/`, with the headers and
@@ -514,12 +544,13 @@ pub fn admin_files(admin_root: Option<&std::path::Path>) -> anyhow::Result<Route
 }
 
 /// Accepts connections for `router` until the listener fails, over TLS
-/// when `tls` is given. Dropping (or aborting) the future closes the
-/// listener and every connection it accepted.
+/// when `tls` is given (answering TLS-ALPN-01 challenges when it holds
+/// them). Dropping (or aborting) the future closes the listener and every
+/// connection it accepted.
 pub async fn serve_router(
     listener: TcpListener,
     router: Router,
-    tls: Option<TlsAcceptor>,
+    tls: Option<HttpsAcceptor>,
     max_connections: usize,
 ) -> anyhow::Result<()> {
     let slots = Arc::new(Semaphore::new(max_connections));
@@ -534,10 +565,14 @@ pub async fn serve_router(
         let (router, tls) = (router.clone(), tls.clone());
         connections.spawn(async move {
             let _permit = permit;
-            let mut stream = Stream::Plain(tcp);
-            if let Some(acceptor) = tls {
-                stream = match timeout(HANDSHAKE_TIMEOUT, stream.upgrade(&acceptor)).await {
-                    Ok(Ok(stream)) => stream,
+            let stream = match tls {
+                None => Stream::Plain(tcp),
+                Some(acceptor) => match timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp)).await {
+                    Ok(Ok(Accepted::Stream(tls))) => Stream::Tls(tls),
+                    Ok(Ok(Accepted::Challenge)) => {
+                        tracing::info!(%peer, "acme tls-alpn-01 challenge answered");
+                        return;
+                    }
                     Ok(Err(error)) => {
                         tracing::debug!(%peer, %error, "https handshake failed");
                         return;
@@ -546,8 +581,8 @@ pub async fn serve_router(
                         tracing::debug!(%peer, "https handshake timed out");
                         return;
                     }
-                };
-            }
+                },
+            };
             let service = hyper::service::service_fn(move |mut request: Request<Incoming>| {
                 request.extensions_mut().insert(Peer(peer));
                 router.clone().oneshot(request)

@@ -35,6 +35,12 @@ path = "/var/lib/rustpost/blobs"
 # used. `rustpost blobs check --backend s3` tests the settings.
 # secret_access_key_file = "/etc/rustpost/s3-secret"
 
+# A certificate and key managed outside RustPost (certbot), read at
+# startup. Or, instead of both, `managed = true`: the server gets its own
+# certificate from Let's Encrypt and keeps it in the database, managed from
+# the admin console (docs/acme.md). With managed = true, acme_roots names a
+# PEM file of roots to trust for the authority's HTTPS instead of the web
+# PKI (a private authority).
 [tls]
 cert = "/etc/rustpost/fullchain.pem"
 key = "/etc/rustpost/privkey.pem"
@@ -116,6 +122,12 @@ allow_plaintext_auth = false
 listen = "0.0.0.0:443"
 web_root = "/usr/share/rustpost/webmail"
 admin_root = "/usr/share/rustpost/admin"
+# A plain HTTP listener for ACME HTTP-01 challenges (docs/acme.md 3.2),
+# for when port 80 is published. It answers only
+# /.well-known/acme-challenge/<token> and redirects everything else to
+# https://<hostname>/. Off unless set; TLS-ALPN-01 on the listener above
+# needs no extra port.
+# acme_listen = "0.0.0.0:80"
 
 # Protection for mail arriving on port 25. Mail that logged-in users send
 # through submission is never filtered. Every message is checked against the

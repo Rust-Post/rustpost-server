@@ -2481,7 +2481,8 @@ fixture CA (`allow_private_fetch`, `fetch_roots`).
   handles the indefinite lengths some exporters write. `der` is used through
   `x509_cert::der`. rPGP is built without its default `bzip2` feature (keys
   hold no compressed data, and `libbz2-rs-sys`'s licence is not on the
-  allowlist). `deny.toml` also keeps `x509-cert` behind `rp-crypto`.
+  allowlist). `deny.toml` also keeps `x509-cert` behind `rp-crypto`, and `rp-acme`,
+  which reads the server's own certificate chains (docs/acme.md).
 - *API additions (3.1).* `Crypto::state(actor, kind)`, `wkd_domains`,
   `domain_wkd`, `peer_key`, `escrow_count`, `inbox_state`, `with_resolver`
   and `with_fetcher` (tests). `Lookup` gains `by_fingerprint`;

@@ -630,6 +630,30 @@ Logs (server admins only; 403 `admin.forbidden` for anyone else):
   `secret`, `token`, `cookie` or `authorization` is recorded as
   `[redacted]`. Lines and field values are cut at 2000 characters.
 
+### Certificates (server_admin)
+
+The server's TLS certificate and built-in ACME (docs/acme.md, whose
+section 11 has the full answer of `GET`). Every route answers like
+`GET /api/admin/tls` unless said otherwise.
+
+| Method and path | Does |
+|---|---|
+| `GET /api/admin/tls` | the source (`acme`, `uploaded`, `files`, `selfSigned` or `none`), the served certificate, the ACME settings and status, the current and the staged key, the optional names offered per hosted domain |
+| `PUT /api/admin/tls/acme` | `{directory, contact, challenge, keyType, names, agreeTerms, eab}`: switch to ACME or change it |
+| `POST /api/admin/tls/acme/renew` | "Renew now", within the limits of docs/acme.md 7 |
+| `POST /api/admin/tls/preflight` | `{names}` → `{results: [{name, status, addresses}], hostnameAddresses}`; changes nothing |
+| `PUT /api/admin/tls/upload` | `{cert, key, confirmKeyChange}` (PEM) |
+| `POST /api/admin/tls/key/next` | stage the next key; one already staged stays |
+| `POST /api/admin/tls/key/switch` | make the staged key current; with ACME a renewal starts at once |
+| `DELETE /api/admin/tls/key/next` | drop the staged key |
+
+Problem codes: `tls.managed_by_file` (409: `[tls]` names files, so every
+change is refused and `editable` is false), `tls.not_acme` (409: "Renew
+now" without ACME), `tls.dane_key_change` (409), `tls.key_switch_early`
+(409), `tls.invalid` (422, `detail` says why), `acme.rate_limited` (429
+with `Retry-After`), `acme.terms` (422), `acme.unreachable` (502,
+`detail` says why). A switch without a staged key is 404 `not_found`.
+
 ## Static files
 
 The console is a separate single-page app served under `/admin/` from the
@@ -728,6 +752,56 @@ These follow from the rules above; the OpenAPI document states them too.
     same name gets new ones.
   - An active Ed25519 key only signs when `dkim_ed25519` is on in the
     configuration, as before.
+- Certificates:
+  - `PUT /tls/acme` validates first (422 `request.invalid` with
+    `url.invalid` on `directory`, which must be `https`;
+    `address.invalid` on `contact`, an address or a `mailto:` URL;
+    `value.invalid` on `challenge` and `keyType`, and
+    `challenge.unavailable` for `http-01` without `[http] acme_listen`;
+    `name.invalid` or `name.unknown` on `names[i]`, and `names.too_many`
+    over 99; `value.required` on `eab.keyId` and `eab.hmacKey`, `value.invalid` on
+    an `eab.hmacKey` that is not base64url), then
+    `agreeTerms` (`acme.terms`), then opens the account at the directory:
+    one is made when none is stored for that directory, and its
+    credentials are kept. The authority's answers map to `eab`
+    `value.required` (EAB needed), `eab` `value.invalid` (refused with
+    EAB given), `contact` `address.invalid`, `acme.terms`,
+    `acme.rate_limited`, and `tls.invalid` with the authority's detail for
+    anything else; no answer is `acme.unreachable`. Nothing is stored
+    before the directory answered. `eab: null` keeps the binding stored for the
+    same directory; a new directory starts without one. The authority gets 25 s in all (the
+    directory, then the account); after that the answer is
+    `acme.unreachable`.
+  - Names: lowercase, without a trailing dot, each once, sorted; the
+    hostname is left out (it is always on the certificate). A name must be
+    one of `candidates` or below a hosted domain. `challenge` and
+    `keyType` default to `tls-alpn-01` and `ecdsa-p256`.
+  - Sending the settings that are stored already changes nothing: a
+    running order is not dropped.
+  - `nextAttempt` is the later of the stored backoff and the order limits
+    (3 an hour, 10 a day), or null when an order may start now; "Renew
+    now" before it is 429 with `Retry-After` in seconds.
+  - `acme.phase` is `idle` while the stored status belongs to settings
+    that have changed since.
+  - The preflight's `status`: `ok` when every address of the name is an
+    address of the hostname, `dns.elsewhere` when not, `dns.missing`
+    without any address, `dns.failed` when a lookup failed (also the
+    hostname's).
+  - Uploads: the chain must parse, the key must be the certificate's, the
+    certificate must name the hostname and be valid now, and the key must
+    be ECDSA P-256 or RSA 2048. The uploaded key becomes the current key
+    (a staged key is dropped), and `source` becomes `uploaded`.
+    `tls.dane_key_change` is answered when the key differs from the served
+    one and the hostname has TLSA records that are secure, or that cannot
+    be checked (a resolver without DNSSEC, a failed lookup).
+  - Key switch: allowed when the hostname publishes no secure TLSA record,
+    or once the staged key's `3 1 1` record has been seen for the TTL the
+    resolver reports (an hour when it reports none). The first sighting is
+    recorded by `GET` and by the switch. A lookup that fails is no
+    sighting.
+  - `keys.current.tlsa` and `keys.next.tlsa` are null when the key cannot
+    be read. A certificate in the database that no longer parses is shown
+    from its stored names and dates, with empty `issuer` and `tlsa`.
 - Antispam:
   - The lists of blocklists and of senders are not paginated: `limit` and
     `cursor` are not read, `nextCursor` is always null and `total` is the

@@ -106,6 +106,18 @@ pub trait DnsResolver: Send + Sync + 'static {
         let _ = (name, kind);
         Err(DnsError::Unvalidated)
     }
+
+    /// [`DnsResolver::lookup_validated`], with the lowest TTL of the
+    /// records found, when the resolver tells it (the key switch waits
+    /// that long, docs/acme.md 6). The default does not.
+    async fn lookup_validated_ttl(
+        &self,
+        name: &str,
+        kind: RecordKind,
+    ) -> Result<(Vec<String>, Status, Option<u32>), DnsError> {
+        let (records, status) = self.lookup_validated(name, kind).await?;
+        Ok((records, status, None))
+    }
 }
 
 /// `4.3.2.1.in-addr.arpa.` or the nibble form under `ip6.arpa.`.
@@ -260,19 +272,35 @@ impl DnsResolver for SystemResolver {
         name: &str,
         kind: RecordKind,
     ) -> Result<(Vec<String>, Status), DnsError> {
+        let (records, status, _) = self.lookup_validated_ttl(name, kind).await?;
+        Ok((records, status))
+    }
+
+    async fn lookup_validated_ttl(
+        &self,
+        name: &str,
+        kind: RecordKind,
+    ) -> Result<(Vec<String>, Status, Option<u32>), DnsError> {
         let resolver = self.validating().ok_or(DnsError::Failed)?;
         if resolver.validation().await != Ok(true) {
             return Err(DnsError::Unvalidated);
         }
         match resolver.lookup(name, record_type(kind)).await {
-            Ok(answer) => Ok((
-                answer
-                    .records()
-                    .iter()
-                    .filter_map(|record| render(&record.data, kind))
-                    .collect(),
-                answer.status,
-            )),
+            Ok(answer) => {
+                let wanted = || {
+                    answer
+                        .records()
+                        .iter()
+                        .filter(move |record| render(&record.data, kind).is_some())
+                };
+                Ok((
+                    wanted()
+                        .filter_map(|record| render(&record.data, kind))
+                        .collect(),
+                    answer.status,
+                    wanted().map(|record| record.ttl).min(),
+                ))
+            }
             Err(rp_dane::LookupError::Bogus(why)) => {
                 tracing::debug!(%name, kind = kind.as_str(), %why, "DNSSEC validation failed");
                 Err(DnsError::Bogus)
