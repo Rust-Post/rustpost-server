@@ -4160,7 +4160,12 @@ impl Sim {
             node.clock_reads_this_poll = 0;
         }
         poll_nodes(&self.world, &mut self.nodes);
-        self.w().check_time_limits();
+        // Fails at once on a broken rule, so a test loop that waits for
+        // time to pass cannot spin forever on a controller that polls
+        // without waiting.
+        let mut w = self.w();
+        w.check_time_limits();
+        assert!(w.violations.is_empty(), "{}", report(&w));
     }
 
     /// The first request in flight that `f` picks.
@@ -5117,4 +5122,36 @@ fn an_install_ends_a_backoff_held_in_memory() {
         "waits {wait}s\n{}",
         report(&w)
     );
+}
+
+/// A failure whose writes all fail keeps its backoff in memory: a press
+/// of "Renew now" meanwhile does not order early (rule 7).
+#[test]
+fn a_backoff_whose_writes_failed_still_holds() {
+    let mut sim = Sim::new(&[], &[]);
+    let epoch = sim.w().epoch();
+    sim.w().state_json = Some(format!("{{\"epoch\":{epoch},\"failures\":4}}"));
+    sim.w().dns.insert(HOST.to_string(), Dns::Missing);
+    sim.w().fail_saves = 2;
+    sim.nodes[0] = Some(spawn(&sim.world, 0));
+    sim.poll();
+    while let Some(id) = sim.sent(|c| matches!(c, Call::Resolve { .. })) {
+        sim.answer(id);
+    }
+    assert!(state_of(&sim.w()).next_attempt.is_none());
+    {
+        let mut w = sim.w();
+        w.dns.insert(HOST.to_string(), Dns::Here);
+        w.now += 600;
+        let at = w.now;
+        w.press(at);
+        w.nodes[0].wakes += 1;
+    }
+    sim.poll();
+    let start = sim.w().now;
+    while sim.w().now < start + 3_600 {
+        sim.tick();
+    }
+    sim.assert_clean();
+    assert!(sim.w().order_sends.is_empty(), "{}", report(&sim.w()));
 }
