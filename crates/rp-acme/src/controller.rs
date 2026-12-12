@@ -83,15 +83,12 @@ pub const LEASE_RETRY: i64 = 120;
 pub const REQUEST_TIMEOUT: i64 = 30;
 /// The time limit of one attempt at an order (rule 9).
 pub const ORDER_DEADLINE: i64 = 1_800;
-/// The least time between two polls of one URL.
-pub const POLL_MIN: i64 = 2;
-/// Between polls without a `Retry-After`.
-pub const POLL_DEFAULT: i64 = 5;
-/// The longest a `Retry-After` makes a poll wait.
-pub const POLL_MAX: i64 = 60;
-/// The first wait after a transient error inside an attempt; it doubles.
+/// The least time between two polls of one URL; a `Retry-After` of the
+/// authority may make it longer (bounded by the attempt's deadline).
+pub const POLL_INTERVAL: i64 = 3;
+/// The first wait after a transient error inside an attempt; it doubles,
+/// and a `Retry-After` of the authority may make it longer.
 pub const RETRY_MIN: i64 = 5;
-pub const RETRY_MAX: i64 = 60;
 /// The longest the lease renewal and the guarded write before a request may
 /// take; the counters are stamped this far ahead, so they are never
 /// earlier than the send.
@@ -216,8 +213,8 @@ enum Abort {
 /// How an attempt ended.
 #[derive(Debug)]
 enum End {
-    /// Installed (`None`: it was installed already) with what it holds.
-    Installed(Option<i64>, Box<ChainInfo>),
+    /// Installed, as that generation, with what it holds.
+    Installed(i64, Box<ChainInfo>),
     Failed {
         code: &'static str,
         problem: Option<Problem>,
@@ -382,9 +379,12 @@ pub struct Controller {
     p: Parts,
     lease_until: i64,
     account: Option<Account>,
-    /// The latest backoff this process set, by epoch: holds even if the
-    /// write of the state failed.
-    hold: Option<(i64, i64)>,
+    /// The latest backoff this process set, with the epoch and the served
+    /// generation it belongs to: holds even if the write of the state
+    /// failed, until the settings change or a certificate is installed.
+    hold: Option<(i64, Option<i64>, i64)>,
+    /// The latest `rateLimited` wait this process saw, by directory.
+    hold_rate: Option<(String, i64)>,
     /// When each polled URL was last asked, across steps.
     asked: HashMap<String, i64>,
 }
@@ -396,6 +396,7 @@ impl Controller {
             lease_until: i64::MIN,
             account: None,
             hold: None,
+            hold_rate: None,
             asked: HashMap::new(),
         }
     }
@@ -455,7 +456,19 @@ impl Controller {
             Ok(step) => step,
             Err(Abort::Stale) => Step::at(self.now(), Why::Stale),
             Err(Abort::LostLease) => Step::at(self.now() + LEASE_RETRY, Why::Lease),
-            Err(Abort::Store) => Step::at(self.now() + ERROR_RETRY, Why::Error),
+            // The authority may have acted before the store failed (an
+            // account made, a certificate issued): back off like any
+            // attempt without a certificate, held in memory if the write
+            // of the wait fails too.
+            Err(Abort::Store) => {
+                let now = self.now();
+                self.failure(&mut run, now, "store.failed", None, Vec::new(), false);
+                let _ = self.save(&run).await;
+                Step::at(
+                    run.state.next_attempt.unwrap_or(now + ERROR_RETRY),
+                    Why::Error,
+                )
+            }
         }
     }
 
@@ -467,13 +480,37 @@ impl Controller {
         if settings.source != CertSource::Acme || settings.directory_url.is_none() {
             return Ok(None);
         }
-        let mut state: AcmeState = store
+        let mut state = store
             .acme_state()
             .await?
-            .and_then(|json| serde_json::from_str(&json).ok())
+            .map(|json| plan::parse_state(&json))
             .unwrap_or_default();
-        plan::normalize(&mut state, settings.epoch, self.p.clock.now());
+        let now = self.p.clock.now();
+        plan::normalize(
+            &mut state,
+            settings.epoch,
+            settings.directory_url.as_deref(),
+            now,
+        );
+        // The waits this process holds in memory (their write may have
+        // failed) go into every state it writes from here (rule 7).
+        if let Some((directory, until)) = &self.hold_rate
+            && Some(directory) == settings.directory_url.as_ref()
+            && *until > now
+        {
+            state.rate_limited_until =
+                Some(state.rate_limited_until.map_or(*until, |t| t.max(*until)));
+            state.rate_limited_directory = Some(directory.clone());
+            state.next_attempt = Some(state.next_attempt.map_or(*until, |t| t.max(*until)));
+        }
         let cert = store.current_certificate().await?;
+        if let Some((epoch, generation, until)) = self.hold
+            && epoch == settings.epoch
+            && generation == cert.as_ref().map(|c| c.generation)
+            && until > now
+        {
+            state.next_attempt = Some(state.next_attempt.map_or(until, |t| t.max(until)));
+        }
         if let Some(cert) = &cert {
             plan::adopt(
                 &mut state,
@@ -612,14 +649,15 @@ impl Controller {
             if let Some(url) = req.polled()
                 && let Some(last) = self.asked.get(url).copied()
             {
-                let at = last + POLL_MIN;
+                let at = last + POLL_INTERVAL;
                 if self.now() < at {
                     self.nap(run, at).await;
                 }
             }
             // After every wait, so a process that was paused sends nothing
-            // past the deadline (rule 9).
-            if self.now() >= run.deadline {
+            // past the deadline, and with room for the guarded write
+            // before the request (rule 9).
+            if self.now() + WRITE_LIMIT >= run.deadline {
                 return Ok(Asked::End(End::Deadline));
             }
             match self.call(run, req).await? {
@@ -639,10 +677,17 @@ impl Controller {
                 Err(AcmeError::Unsupported(detail)) => {
                     return Ok(Asked::End(retry("acme.unsupported", Some(detail))));
                 }
-                Err(_) => {
+                Err(error) => {
                     retries += 1;
-                    let wait = (RETRY_MIN << retries.min(4)).min(RETRY_MAX);
-                    let at = self.now() + wait;
+                    let now = self.now();
+                    let mut at = now + (RETRY_MIN << retries.min(8));
+                    if let AcmeError::Problem {
+                        retry_after: Some(t),
+                        ..
+                    } = error
+                    {
+                        at = at.max(t);
+                    }
                     self.nap(run, at).await;
                 }
             }
@@ -705,12 +750,20 @@ impl Controller {
     async fn withdraw(&self, run: &mut Run, kind: ChallengeKind, name: &str, token: &str) {
         run.published.retain(|p| p.token != token);
         self.p.responder.withdraw(kind, name, token);
+        self.unstore(&[(kind, name.to_string(), token.to_string())])
+            .await;
+    }
+
+    /// Removes stored answers, only while the lease is surely this node's.
+    /// Withdrawing is always allowed; a failure leaves a row to its expiry,
+    /// the attempt's deadline.
+    async fn unstore(&self, answers: &[(ChallengeKind, String, String)]) {
         if !self.holds_lease() {
             return;
         }
-        // Withdrawing is always allowed; a failure leaves the row to its
-        // expiry, the attempt's deadline.
-        let _ = self.p.store.remove_challenge(name, kind, token).await;
+        for (kind, name, token) in answers {
+            let _ = self.p.store.remove_challenge(name, *kind, token).await;
+        }
     }
 
     /// The answers for a final authorization.
@@ -734,24 +787,17 @@ impl Controller {
         for p in &published {
             self.p.responder.withdraw(p.kind, &p.name, &p.token);
         }
-        if !self.holds_lease() {
-            return;
-        }
-        for p in &published {
-            let _ = self
-                .p
-                .store
-                .remove_challenge(&p.name, p.kind, &p.token)
-                .await;
-        }
+        let answers: Vec<_> = published
+            .into_iter()
+            .map(|p| (p.kind, p.name, p.token))
+            .collect();
+        self.unstore(&answers).await;
     }
 
     // -- The work of a step ------------------------------------------------
 
     async fn work(&mut self, run: &mut Run) -> Result<Step, Abort> {
         let now = self.now();
-        // Answers a node left when it lost the lease or the epoch moved.
-        let _ = self.p.store.purge_challenges(now).await;
         let key = current_key(&*self.p.store, run.settings.key_type, now)
             .await
             .map_err(|_| Abort::Store)?;
@@ -759,7 +805,9 @@ impl Controller {
 
         let mut plan = self.plan(run, now);
         if plan.ari_due {
-            self.check_ari(run).await?;
+            if let Some(end) = self.check_ari(run).await? {
+                return self.finish(run, end).await;
+            }
             plan = self.plan(run, self.now());
         }
         if !(plan.reasons.any() || plan.names_changed) {
@@ -802,6 +850,24 @@ impl Controller {
         if allowed > now {
             // Written, so a wait held only in memory (a write that failed)
             // survives a restart, and the console sees it.
+            let counters = limits::next_order_allowed(&run.state.attempts, now)
+                .max(limits::next_issue_allowed(&run.state.issued, &names, now));
+            let waits = run
+                .state
+                .next_attempt
+                .into_iter()
+                .chain(run.state.rate_limited_until)
+                .max()
+                .unwrap_or(now);
+            if counters > waits {
+                // The console says why nothing happens.
+                run.state.last_error = Some(LastError {
+                    at: now,
+                    code: "acme.limit".into(),
+                    problem: None,
+                    names: names.clone(),
+                });
+            }
             run.state.next_attempt = Some(allowed);
             run.state.phase = Phase::Backoff;
             self.save(run).await?;
@@ -812,6 +878,8 @@ impl Controller {
     }
 
     /// The earliest time an attempt may start (rule 7).
+    /// The holds of this process are in the state already (see
+    /// [`Self::load`]).
     fn allowed_at(&self, run: &Run, names: &[String], now: i64) -> i64 {
         let state = &run.state;
         let mut at = now;
@@ -821,32 +889,36 @@ impl Controller {
         if let Some(t) = state.rate_limited_until {
             at = at.max(t);
         }
-        if let Some((epoch, until)) = self.hold
-            && epoch == run.epoch
-        {
-            at = at.max(until);
-        }
-        at = at.max(limits::next_order_allowed(&state.attempts, now));
-        let finalized = state.order_finalized && plan::same_names(&state.order_names, names);
-        if !finalized {
-            at = at.max(limits::next_issue_allowed(&state.issued, names, now));
-        }
-        at
+        at.max(limits::next_order_allowed(&state.attempts, now))
+            .max(limits::next_issue_allowed(&state.issued, names, now))
     }
 
     /// The ARI window of the served certificate (docs/acme.md 5.2). A
     /// failure changes nothing but the time of the next lookup (rule 8).
-    async fn check_ari(&mut self, run: &mut Run) -> Result<(), Abort> {
+    /// `Some` when opening the account ended the step: it backs off like
+    /// an attempt (rule 7).
+    async fn check_ari(&mut self, run: &mut Run) -> Result<Option<End>, Abort> {
         let now = self.now();
         let Some(cert) = run.cert.clone().filter(|c| c.source == CertSource::Acme) else {
             run.state.ari_check_at = None;
-            return Ok(());
+            return Ok(None);
         };
+        // A rateLimited wait holds for opening the account too.
+        if let Some(until) = run.state.rate_limited_until.filter(|t| *t > now)
+            && self
+                .account
+                .as_ref()
+                .is_none_or(|a| Some(&a.directory) != run.settings.directory_url.as_ref())
+        {
+            run.state.ari_check_at = Some(until);
+            self.save(run).await?;
+            return Ok(None);
+        }
         let authority = match self.authority(run).await? {
             Ok(authority) => authority,
-            Err(_) => {
+            Err(end) => {
                 run.state.ari_check_at = Some(now + plan::ARI_RETRY);
-                return self.save(run).await;
+                return Ok(Some(end));
             }
         };
         let der = x509::parse_chain(&cert.chain_pem)
@@ -854,7 +926,8 @@ impl Controller {
             .and_then(|info| info.chain.into_iter().next());
         let (true, Some(der)) = (authority.directory().ari, der) else {
             run.state.ari_check_at = None;
-            return self.save(run).await;
+            self.save(run).await?;
+            return Ok(None);
         };
         run.authority = Some(authority);
         let answer = self.call(run, Req::RenewalInfo(&der)).await?;
@@ -869,7 +942,8 @@ impl Controller {
             }
             _ => run.state.ari_check_at = Some(now + plan::ARI_RETRY),
         }
-        self.save(run).await
+        self.save(run).await?;
+        Ok(None)
     }
 
     /// The account at the settings' directory, opened (and created) once.
@@ -883,9 +957,31 @@ impl Controller {
             .map_err(|_| Abort::Store)?;
         if let Some(account) = &self.account
             && account.directory == directory
-            && Some(&account.credentials) == stored.as_ref()
         {
-            return Ok(Ok(account.authority.clone()));
+            match &stored {
+                Some(credentials) if *credentials == account.credentials => {
+                    return Ok(Ok(account.authority.clone()));
+                }
+                // An account this process made whose credentials the store
+                // did not keep (the write failed): store them again rather
+                // than make another account (the authority acted, rule 7).
+                None => {
+                    let (credentials, authority) =
+                        (account.credentials.clone(), account.authority.clone());
+                    let kept = self
+                        .p
+                        .store
+                        .put_acme_account(&directory, &credentials, self.now())
+                        .await
+                        .map_err(|_| Abort::Store)?;
+                    if kept == credentials {
+                        return Ok(Ok(authority));
+                    }
+                    stored = Some(kept);
+                }
+                // Another node's account was stored first: use that one.
+                Some(_) => {}
+            }
         }
         // Twice at most: a node that created an account at the same time
         // as another uses the one the store kept.
@@ -905,6 +1001,15 @@ impl Controller {
             .await
             {
                 Some(Ok(opened)) => opened,
+                Some(Err(AcmeError::Problem {
+                    problem,
+                    retry_after,
+                })) if problem_is(&problem, "rateLimited") => {
+                    return Ok(Err(End::RateLimited {
+                        retry_after,
+                        problem,
+                    }));
+                }
                 Some(Err(AcmeError::Problem { problem, .. })) if !transient(&problem) => {
                     return Ok(Err(End::Retry {
                         code: "acme.account",
@@ -917,6 +1022,14 @@ impl Controller {
             };
             let credentials = match (opened.new_credentials, stored.clone()) {
                 (Some(new), _) => {
+                    // Kept in memory first: if the write fails, the next
+                    // step stores these again instead of making another
+                    // account.
+                    self.account = Some(Account {
+                        directory: directory.clone(),
+                        credentials: new.clone(),
+                        authority: opened.authority.clone(),
+                    });
                     let kept = self
                         .p
                         .store
@@ -1089,45 +1202,79 @@ impl Controller {
     ) -> Result<Result<OrderSnapshot, End>, Abort> {
         let directory = run.settings.directory_url.clone();
         let ari = run.authority.as_ref().is_some_and(|a| a.directory().ari);
-        let replaces = run
+        // `replaces` names the served certificate once: an authority
+        // refuses it while another order (even an abandoned one) replaces
+        // that certificate (RFC 9773, section 5).
+        let replaced = run
             .cert
             .as_ref()
             .filter(|c| {
                 ari && c.source == CertSource::Acme
                     && run.state.cert_generation == Some(c.generation)
                     && run.state.cert_directory == directory
+                    && run.state.replaces_sent_for != Some(c.generation)
             })
-            .and_then(|c| x509::parse_chain(&c.chain_pem).ok())
-            .and_then(|info| info.chain.into_iter().next());
-        // Counted before it is sent (rule 7): the write in before_request
-        // persists it.
-        run.state.attempts.push(self.now() + WRITE_LIMIT);
-        run.state.phase = Phase::Ordering;
-        match self
-            .call(run, Req::NewOrder(names, replaces.as_deref()))
-            .await?
-        {
-            Ok(Ans::Order(snap)) => {
-                run.state.order_url = Some(snap.url.clone());
-                run.state.order_epoch = Some(run.epoch);
-                run.state.order_names = names.to_vec();
-                run.state.order_finalized = false;
-                run.state.order_key_id = None;
-                self.save(run).await?;
-                Ok(Ok(snap))
+            .and_then(|c| {
+                let der = x509::parse_chain(&c.chain_pem)
+                    .ok()?
+                    .chain
+                    .into_iter()
+                    .next()?;
+                Some((c.generation, der))
+            });
+        let mut replaces = replaced.as_ref().map(|(_, der)| der.clone());
+        loop {
+            let now = self.now();
+            if limits::next_order_allowed(&run.state.attempts, now) > now {
+                return Ok(Err(End::Blocked {
+                    until: limits::next_order_allowed(&run.state.attempts, now),
+                }));
             }
-            Ok(_) => Ok(Err(failed("acme.answer", None, false))),
-            Err(AcmeError::Problem {
-                problem,
-                retry_after,
-            }) if problem_is(&problem, "rateLimited") => Ok(Err(End::RateLimited {
-                retry_after,
-                problem,
-            })),
-            Err(AcmeError::Problem { problem, .. }) if !transient(&problem) => {
-                Ok(Err(failed("acme.order", Some(problem), false)))
+            // Counted before it is sent (rule 7): the write in
+            // before_request persists it, with the generation `replaces`
+            // was sent for.
+            run.state.attempts.push(now + WRITE_LIMIT);
+            run.state.phase = Phase::Ordering;
+            if replaces.is_some() {
+                run.state.replaces_sent_for = replaced.as_ref().map(|(g, _)| *g);
             }
-            Err(error) => Ok(Err(retry("acme.unreachable", Some(error.to_string())))),
+            match self
+                .call(run, Req::NewOrder(names, replaces.as_deref()))
+                .await?
+            {
+                Ok(Ans::Order(snap)) => {
+                    run.state.order_url = Some(snap.url.clone());
+                    run.state.order_epoch = Some(run.epoch);
+                    run.state.order_names = names.to_vec();
+                    run.state.order_finalized = false;
+                    run.state.order_key_id = None;
+                    self.save(run).await?;
+                    return Ok(Ok(snap));
+                }
+                Ok(_) => return Ok(Err(failed("acme.answer", None, false))),
+                Err(AcmeError::Problem { problem, .. })
+                    if problem_is(&problem, "alreadyReplaced") && replaces.is_some() =>
+                {
+                    // Another order took `replaces` for this certificate:
+                    // order without it.
+                    replaces = None;
+                }
+                Err(AcmeError::Problem {
+                    problem,
+                    retry_after,
+                }) if problem_is(&problem, "rateLimited") => {
+                    return Ok(Err(End::RateLimited {
+                        retry_after,
+                        problem,
+                    }));
+                }
+                Err(AcmeError::Problem { problem, .. }) if !transient(&problem) => {
+                    return Ok(Err(failed("acme.order", Some(problem), false)));
+                }
+                Err(error) => {
+                    return Ok(Err(retry("acme.unreachable", Some(error.to_string()))));
+                }
+            }
         }
     }
 
@@ -1136,12 +1283,11 @@ impl Controller {
         run: &mut Run,
         snap: &OrderSnapshot,
     ) -> Result<Result<OrderSnapshot, End>, Abort> {
-        let now = self.now();
-        let wait = snap
-            .retry_after
-            .map_or(POLL_DEFAULT, |at| at - now)
-            .clamp(POLL_MIN, POLL_MAX);
-        self.nap(run, now + wait).await;
+        // The authority's Retry-After; without one, the spacing of polls
+        // in ask.
+        if let Some(at) = snap.retry_after {
+            self.nap(run, at).await;
+        }
         match self.ask(run, Req::Order(&snap.url)).await? {
             Asked::Answer(Ans::Order(next)) => Ok(Ok(next)),
             Asked::Answer(_) => Ok(Err(failed("acme.answer", None, false))),
@@ -1171,7 +1317,8 @@ impl Controller {
                 Asked::End(end) => return Ok(Some(end)),
             };
             match authz.status {
-                AuthzStatus::Valid => self.withdraw_authz(run, &authz).await,
+                // Seen valid by this attempt already, and withdrawn then.
+                AuthzStatus::Valid => {}
                 AuthzStatus::Pending => {
                     let Some(challenge) = authz
                         .challenges
@@ -1209,8 +1356,6 @@ impl Controller {
             }
         }
         while let Some(url) = waiting.first().cloned() {
-            let at = self.now() + POLL_DEFAULT;
-            self.nap(run, at).await;
             let authz = match self.ask(run, Req::Authz(&url)).await? {
                 Asked::Answer(Ans::Authz(authz)) => authz,
                 Asked::Answer(_) => return Ok(Some(failed("acme.answer", None, false))),
@@ -1275,12 +1420,6 @@ impl Controller {
         snap: &OrderSnapshot,
     ) -> Result<Result<OrderSnapshot, End>, Abort> {
         let now = self.now();
-        if !run.state.order_finalized {
-            let allowed = limits::next_issue_allowed(&run.state.issued, &snap.names, now);
-            if allowed > now {
-                return Ok(Err(End::Blocked { until: allowed }));
-            }
-        }
         let Some(key) = run.key.clone() else {
             return Err(Abort::Store);
         };
@@ -1339,9 +1478,6 @@ impl Controller {
         let Some(key) = run.key.clone() else {
             return Err(Abort::Store);
         };
-        if run.state.order_key_id.is_some_and(|id| id != key.id) {
-            return Ok(failed("acme.key_changed", None, true));
-        }
         let bad = |detail: &str| End::Failed {
             code: "acme.bad_certificate",
             problem: Some(Problem {
@@ -1365,17 +1501,6 @@ impl Controller {
         if !(info.not_before <= now && now < info.not_after) {
             return Ok(bad("the certificate is not valid now"));
         }
-        let served = run
-            .cert
-            .as_ref()
-            .and_then(|c| x509::parse_chain(&c.chain_pem).ok())
-            .and_then(|served| served.chain.into_iter().next());
-        if served.as_ref() == info.chain.first() {
-            // An earlier attempt installed it and lost the answer.
-            return Ok(End::Installed(None, Box::new(info)));
-        }
-
-        self.keep_lease().await?;
         run.state.phase = Phase::Installing;
         let Some(epoch) = run.state.order_epoch else {
             return Err(Abort::Stale);
@@ -1396,7 +1521,7 @@ impl Controller {
         {
             Ok(Some(generation)) => {
                 self.p.installed.installed(generation);
-                Ok(End::Installed(Some(generation), Box::new(info)))
+                Ok(End::Installed(generation, Box::new(info)))
             }
             Ok(None) => Err(self.refused(run).await),
             // It may have committed: the next attempt resumes the order
@@ -1419,20 +1544,19 @@ impl Controller {
                 state.next_attempt = None;
                 state.last_error = None;
                 state.phase = Phase::Idle;
-                if let Some(generation) = generation {
-                    let ari = run.authority.as_ref().is_some_and(|a| a.directory().ari);
-                    state.cert_generation = Some(generation);
-                    state.cert_directory = run.settings.directory_url.clone();
-                    state.install_directory = None;
-                    state.renew_for_generation = Some(generation);
-                    state.renew_at = Some(plan::renewal_floor(
-                        info.not_before,
-                        info.not_after,
-                        &hostname,
-                    ));
-                    state.ari_check_at = ari.then_some(now);
-                }
+                let ari = run.authority.as_ref().is_some_and(|a| a.directory().ari);
+                state.cert_generation = Some(generation);
+                state.cert_directory = run.settings.directory_url.clone();
+                state.install_directory = None;
+                state.renew_for_generation = Some(generation);
+                state.renew_at = Some(plan::renewal_floor(
+                    info.not_before,
+                    info.not_after,
+                    &hostname,
+                ));
+                state.ari_check_at = ari.then_some(now);
                 self.hold = None;
+                self.hold_rate = None;
                 Step::at(now, Why::Installed)
             }
             End::Failed {
@@ -1454,8 +1578,10 @@ impl Controller {
             } => {
                 let until = retry_after
                     .filter(|t| *t > now)
-                    .unwrap_or(now + limits::RATE_LIMITED_DEFAULT);
+                    .unwrap_or(now + limits::RATE_LIMITED_DEFAULT)
+                    .min(now + limits::RATE_LIMITED_MAX);
                 state.rate_limited_until = Some(until);
+                state.rate_limited_directory = run.settings.directory_url.clone();
                 state.next_attempt = Some(state.next_attempt.map_or(until, |t| t.max(until)));
                 state.last_error = Some(LastError {
                     at: now,
@@ -1464,7 +1590,9 @@ impl Controller {
                     names: Vec::new(),
                 });
                 state.phase = Phase::Backoff;
-                self.hold_until(run.epoch, until);
+                if let Some(directory) = &run.settings.directory_url {
+                    self.hold_rate = Some((directory.clone(), until));
+                }
                 Step::at(until, Why::Backoff)
             }
             End::Retry { code, problem } => {
@@ -1473,6 +1601,12 @@ impl Controller {
             }
             End::Blocked { until } => {
                 state.phase = Phase::Backoff;
+                state.last_error = Some(LastError {
+                    at: now,
+                    code: "acme.limit".into(),
+                    problem: None,
+                    names: Vec::new(),
+                });
                 state.next_attempt = Some(state.next_attempt.map_or(until, |t| t.max(until)));
                 Step::at(until, Why::Backoff)
             }
@@ -1481,12 +1615,12 @@ impl Controller {
         Ok(step)
     }
 
-    fn hold_until(&mut self, epoch: i64, until: i64) {
+    fn hold_until(&mut self, epoch: i64, generation: Option<i64>, until: i64) {
         let until = match self.hold {
-            Some((e, held)) if e == epoch => held.max(until),
+            Some((e, g, held)) if e == epoch && g == generation => held.max(until),
             _ => until,
         };
-        self.hold = Some((epoch, until));
+        self.hold = Some((epoch, generation, until));
     }
 
     fn failure(
@@ -1502,7 +1636,9 @@ impl Controller {
         let state = &mut run.state;
         state.failures += 1;
         let wait = limits::backoff(state.failures, expires_in, &self.p.hostname, now);
-        state.next_attempt = Some(now + wait);
+        // Never earlier than a wait already written (another node's
+        // backoff, a rateLimited wait, the counters).
+        state.next_attempt = Some(state.next_attempt.map_or(now + wait, |t| t.max(now + wait)));
         state.last_error = Some(LastError {
             at: now,
             code: code.into(),
@@ -1513,6 +1649,7 @@ impl Controller {
             plan::clear_order(state);
         }
         state.phase = Phase::Backoff;
-        self.hold_until(run.epoch, now + wait);
+        let generation = run.cert.as_ref().map(|c| c.generation);
+        self.hold_until(run.epoch, generation, now + wait);
     }
 }

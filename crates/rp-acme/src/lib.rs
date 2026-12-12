@@ -300,6 +300,13 @@ pub struct AcmeState {
     /// The "Renew now" press whose names failing validation were already
     /// put back.
     pub renew_request_seen: Option<i64>,
+    /// The directory `rate_limited_until` belongs to: the wait of one
+    /// authority does not hold at another.
+    pub rate_limited_directory: Option<String>,
+    /// The generation a `newOrder` with `replaces` was sent for: an
+    /// authority takes `replaces` for a certificate once (RFC 9773,
+    /// section 5), even when that order was abandoned.
+    pub replaces_sent_for: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -310,6 +317,7 @@ pub struct LastError {
     /// `acme.unreachable`, `dns.hostname`, ...).
     pub code: String,
     pub problem: Option<Problem>,
+    #[serde(default)]
     pub names: Vec<String>,
 }
 
@@ -318,6 +326,7 @@ pub struct LastError {
 pub struct LeftOut {
     pub reason: String,
     pub detail: Option<String>,
+    #[serde(default)]
     pub since: i64,
     /// When it is tried again by itself (a day after a failed validation).
     pub until: Option<i64>,

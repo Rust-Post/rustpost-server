@@ -82,7 +82,7 @@ pub fn same_names(a: &[String], b: &[String]) -> bool {
 /// names left out and drops the order of the old epoch; the counters and
 /// a `rateLimited` wait are kept (rule 7). Also prunes the counters and
 /// lets left-out names come back when their time is up.
-pub fn normalize(state: &mut AcmeState, epoch: i64, now: i64) {
+pub fn normalize(state: &mut AcmeState, epoch: i64, directory: Option<&str>, now: i64) {
     if state.epoch != epoch {
         state.epoch = epoch;
         state.failures = 0;
@@ -97,9 +97,39 @@ pub fn normalize(state: &mut AcmeState, epoch: i64, now: i64) {
     state
         .left_out
         .retain(|_, left| left.until.is_none_or(|until| until > now));
-    if state.rate_limited_until.is_some_and(|t| t <= now) {
+    // A wait of another authority does not hold here, and none is longer
+    // than the cap.
+    if state.rate_limited_until.is_some_and(|t| t <= now)
+        || state.rate_limited_directory.as_deref() != directory
+    {
         state.rate_limited_until = None;
+        state.rate_limited_directory = None;
     }
+    if let Some(t) = state.rate_limited_until.as_mut() {
+        *t = (*t).min(now + limits::RATE_LIMITED_MAX);
+    }
+}
+
+/// Reads the stored state leniently: a field this version cannot read (a
+/// newer version's value, after a rollback) takes its default, and the
+/// others, the counters among them, are kept (rule 7).
+pub fn parse_state(json: &str) -> AcmeState {
+    if let Ok(state) = serde_json::from_str(json) {
+        return state;
+    }
+    let Ok(serde_json::Value::Object(stored)) = serde_json::from_str::<serde_json::Value>(json)
+    else {
+        return AcmeState::default();
+    };
+    let mut kept = serde_json::Map::new();
+    for (key, value) in stored {
+        let mut one = serde_json::Map::new();
+        one.insert(key.clone(), value.clone());
+        if serde_json::from_value::<AcmeState>(serde_json::Value::Object(one)).is_ok() {
+            kept.insert(key, value);
+        }
+    }
+    serde_json::from_value(serde_json::Value::Object(kept)).unwrap_or_default()
 }
 
 /// Takes in an ACME certificate the state does not know: one this
@@ -429,7 +459,7 @@ mod tests {
             attempts: vec![NOW - 2 * DAY, NOW - 10],
             ..AcmeState::default()
         };
-        normalize(&mut state, 3, NOW);
+        normalize(&mut state, 3, None, NOW);
         assert_eq!(state.epoch, 3);
         assert_eq!(state.failures, 0);
         assert_eq!(state.next_attempt, None);

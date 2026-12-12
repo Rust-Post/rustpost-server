@@ -39,7 +39,9 @@ use rcgen::{
     CertificateParams, DnType, KeyPair, PKCS_ECDSA_P256_SHA256, PKCS_RSA_SHA256, PublicKeyData,
     SignatureAlgorithm,
 };
-use rp_acme::controller::{ORDER_DEADLINE, POLL_MIN, REQUEST_TIMEOUT, WRITE_LIMIT};
+use rp_acme::controller::{
+    DNS_FAILED_FOR, ORDER_DEADLINE, POLL_INTERVAL, REQUEST_TIMEOUT, RETRY_MIN, WRITE_LIMIT,
+};
 use rp_acme::limits::{self, CERTS_PER_NAMES_PER_WEEK, ORDERS_PER_DAY, ORDERS_PER_HOUR};
 use rp_acme::plan::VALIDATION_FAILED;
 use rp_acme::{
@@ -241,6 +243,10 @@ struct AOrder {
     /// The store's epoch when `newOrder` was sent.
     label: i64,
     account: String,
+    /// The certificate it replaces (RFC 9773, section 5).
+    replaces: Option<Vec<u8>>,
+    /// Forgotten by the authority (a day after it expired).
+    gone: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -331,6 +337,32 @@ impl Call {
             Call::Resolve { name } => format!("resolve {name}"),
         }
     }
+    /// The same request again (a retry).
+    fn key(&self) -> Option<String> {
+        match self {
+            Call::Order { url, .. } => Some(format!("order {url}")),
+            Call::Authz { url, .. } => Some(format!("authz {url}")),
+            Call::Ready { url, .. } => Some(format!("ready {url}")),
+            Call::Finalize { url, .. } => Some(format!("finalize {url}")),
+            Call::Certificate { url, .. } => Some(format!("certificate {url}")),
+            _ => None,
+        }
+    }
+
+    fn dir(&self) -> Option<&str> {
+        match self {
+            Call::Open { dir, .. }
+            | Call::NewOrder { dir, .. }
+            | Call::Order { dir, .. }
+            | Call::Authz { dir, .. }
+            | Call::Ready { dir, .. }
+            | Call::Finalize { dir, .. }
+            | Call::Certificate { dir, .. }
+            | Call::RenewalInfo { dir, .. } => Some(dir),
+            Call::Resolve { .. } => None,
+        }
+    }
+
     fn is_order_request(&self) -> bool {
         matches!(
             self,
@@ -429,6 +461,15 @@ struct NodeView {
     wanted: Option<BTreeSet<String>>,
     /// The process is paused (not polled) until then.
     paused_until: i64,
+    /// A write of its state failed before it committed: it holds waits
+    /// in memory that the store does not have.
+    unwritten: bool,
+    /// This step: the authority's Retry-After of an order's last answer,
+    /// by URL.
+    poll_not_before: BTreeMap<String, i64>,
+    /// This step: a request whose answer was a transient error (or none),
+    /// by request, with the time it may go out again.
+    retry_not_before: BTreeMap<String, i64>,
     /// First order request of the current step (rule 9).
     step_order_start: Option<i64>,
     polls: BTreeMap<String, i64>,
@@ -456,6 +497,8 @@ struct Stats {
     stale: u64,
     validations: u64,
     bad_issued: u64,
+    already_replaced: u64,
+    lost_writes: u64,
 }
 
 impl Stats {
@@ -470,6 +513,8 @@ impl Stats {
         self.stale += o.stale;
         self.validations += o.validations;
         self.bad_issued += o.bad_issued;
+        self.already_replaced += o.already_replaced;
+        self.lost_writes += o.lost_writes;
     }
 }
 
@@ -494,6 +539,13 @@ struct World {
     /// The answer of the next write of the controller state takes this
     /// long (a lock wait, a stalled connection).
     slow_save: Option<i64>,
+    /// This many next writes of the state fail before they commit.
+    fail_saves: u32,
+    /// The store keeps failing these writes (the direct tests).
+    fail_put_account: bool,
+    fail_install: bool,
+    /// The credentials another node stores first.
+    account_race: Option<String>,
     now: i64,
     trace: Vec<String>,
     violations: Vec<String>,
@@ -526,8 +578,13 @@ struct World {
     failed_orders: BTreeSet<String>,
     failures_in_row: u32,
     backoff_until: i64,
-    rate_limited_until: i64,
+    /// The `rateLimited` wait the controller must keep: (directory, until).
+    rate_limited: Option<(String, i64)>,
     ari_earliest: BTreeMap<Vec<u8>, i64>,
+    /// The last ARI window delivered for a certificate.
+    ari_latest: BTreeMap<Vec<u8>, (i64, i64)>,
+    /// When the epoch last changed.
+    epoch_changed_at: i64,
     key_bits: BTreeMap<i64, Vec<u8>>,
 }
 
@@ -594,6 +651,10 @@ impl World {
             outage_until: i64::MIN,
             fail_next_save: None,
             slow_save: None,
+            fail_saves: 0,
+            fail_put_account: false,
+            account_race: None,
+            fail_install: false,
             now: T0,
             trace: Vec::new(),
             violations: Vec::new(),
@@ -621,8 +682,10 @@ impl World {
             failed_orders: BTreeSet::new(),
             failures_in_row: 0,
             backoff_until: i64::MIN,
-            rate_limited_until: i64::MIN,
+            rate_limited: None,
             ari_earliest: BTreeMap::new(),
+            ari_latest: BTreeMap::new(),
+            epoch_changed_at: T0,
             key_bits: BTreeMap::new(),
         }
     }
@@ -691,6 +754,7 @@ impl World {
     /// The epoch changed: the failure backoff starts over (as the
     /// controller's does); the `rateLimited` wait stays.
     fn epoch_bumped(&mut self) {
+        self.epoch_changed_at = self.now;
         self.failures_in_row = 0;
         self.backoff_until = i64::MIN;
     }
@@ -839,6 +903,22 @@ impl World {
             return;
         }
         self.check_withdrawn(node, inc, "request");
+        // Rule 7: the authority's rateLimited wait holds for every request
+        // to it but the ARI lookup.
+        if let Some((dir, until)) = &self.rate_limited
+            && call.dir() == Some(dir.as_str())
+            && now < *until
+            && !matches!(call, Call::RenewalInfo { .. })
+        {
+            let early = until - now;
+            self.violate(
+                "7",
+                format!(
+                    "node{node} sent {} {early}s before the rateLimited wait ends",
+                    call.short()
+                ),
+            );
+        }
         // Rule 3: every request to the authority under the lease.
         if !self.lease_held_by(node, now) {
             self.violate(
@@ -874,13 +954,56 @@ impl World {
                 );
             }
         }
+        // Rule 7: a request retried after a transient error waits, and
+        // honours the authority's Retry-After; an order is polled no
+        // earlier than its last answer's Retry-After.
+        if let Some(key) = call.key()
+            && let Some(at) = self.nodes[node].retry_not_before.get(&key).copied()
+            && now < at
+        {
+            self.violate(
+                "7",
+                format!("node{node} sent {key} again {}s early", at - now),
+            );
+        }
+        if let Call::Order { url, .. } = call
+            && let Some(at) = self.nodes[node].poll_not_before.get(url).copied()
+            && now < at
+        {
+            self.violate(
+                "7",
+                format!(
+                    "node{node} polled {url} {}s before its Retry-After",
+                    at - now
+                ),
+            );
+        }
         match call {
             Call::NewOrder {
                 dir,
                 names,
                 replaces,
-                ..
+                account,
             } => {
+                // Store rule 5: orders belong to the stored account.
+                if let Some(stored) = self.accounts.get(dir)
+                    && stored != account
+                {
+                    self.violate(
+                        "5",
+                        format!(
+                            "node{node} ordered with account {account}, the store keeps {stored}"
+                        ),
+                    );
+                }
+                if let Some(der) = replaces
+                    && !self.auth[dir].certs.contains_key(der)
+                {
+                    self.violate(
+                        "8",
+                        format!("node{node} sent replaces for a certificate of another directory"),
+                    );
+                }
                 // docs/acme.md 5.2: `replaces` names the served certificate,
                 // and only where the directory has ARI.
                 if let Some(der) = replaces {
@@ -900,7 +1023,7 @@ impl World {
             Call::Order { url, .. } | Call::Authz { url, .. } => {
                 // Rule 7: polls are spaced.
                 if let Some(last) = self.nodes[node].polls.get(url).copied()
-                    && now - last < POLL_MIN
+                    && now - last < POLL_INTERVAL
                 {
                     self.violate(
                         "7",
@@ -955,15 +1078,6 @@ impl World {
                     "order {}s before the backoff after {} failures ends",
                     self.backoff_until - now,
                     self.failures_in_row
-                ),
-            );
-        }
-        if now < self.rate_limited_until {
-            self.violate(
-                "7",
-                format!(
-                    "order {}s before the rateLimited wait ends",
-                    self.rate_limited_until - now
                 ),
             );
         }
@@ -1119,7 +1233,7 @@ impl World {
         if self.calm {
             return None;
         }
-        if new_order && self.rng.chance(0.04) {
+        if self.rng.chance(if new_order { 0.04 } else { 0.004 }) {
             let retry_after = self
                 .rng
                 .chance(0.5)
@@ -1136,15 +1250,32 @@ impl World {
             }));
         }
         if self.rng.chance(0.02) {
+            let retry_after = self
+                .rng
+                .chance(0.5)
+                .then(|| self.now + self.rng.range(5, 120));
             return Some(Reply::Acme(AcmeError::Problem {
                 problem: problem("serverInternal", "oops"),
-                retry_after: None,
+                retry_after,
             }));
         }
         None
     }
 
+    /// The authority forgets orders a day after they expired.
+    fn forget_old_orders(&mut self) {
+        let now = self.now;
+        for auth in self.auth.values_mut() {
+            for order in auth.orders.values_mut() {
+                if now > order.expires + DAY {
+                    order.gone = true;
+                }
+            }
+        }
+    }
+
     fn answer(&mut self, call: &Call, _node: usize) -> Reply {
+        self.forget_old_orders();
         if let Call::Resolve { name } = call {
             let ip = |s: &str| s.parse::<IpAddr>().unwrap();
             return match self.dns.get(name).copied().unwrap_or(Dns::Missing) {
@@ -1185,8 +1316,30 @@ impl World {
                 dir,
                 account,
                 names,
-                ..
+                replaces,
             } => {
+                // RFC 9773, section 5: one order replaces a certificate.
+                if let Some(der) = &replaces
+                    && self.auth[&dir].orders.values().any(|o| {
+                        o.replaces.as_ref() == Some(der)
+                            && !o.gone
+                            && (o.status == OrderStatus::Valid
+                                || (o.status != OrderStatus::Invalid && now < o.expires))
+                    })
+                {
+                    // The controller writes the generation it sent
+                    // `replaces` for before it sends it: it never earns
+                    // this answer.
+                    self.stats.already_replaced += 1;
+                    self.violate(
+                        "8",
+                        "replaces sent again for a certificate already replaced",
+                    );
+                    return Reply::Acme(AcmeError::Problem {
+                        problem: problem("alreadyReplaced", "already replaced"),
+                        retry_after: None,
+                    });
+                }
                 let label = self.epoch();
                 let n = self.next_id;
                 self.next_id += 1;
@@ -1246,6 +1399,8 @@ impl World {
                     pem: None,
                     label,
                     account,
+                    replaces,
+                    gone: false,
                 };
                 self.auth
                     .get_mut(&dir)
@@ -1256,7 +1411,7 @@ impl World {
                 Reply::Order(self.order_snapshot(&dir, &url))
             }
             Call::Order { dir, url } => {
-                if !self.auth[&dir].orders.contains_key(&url) {
+                if self.auth[&dir].orders.get(&url).is_none_or(|o| o.gone) {
                     return Reply::Acme(AcmeError::Problem {
                         problem: problem("malformed", "no such order"),
                         retry_after: None,
@@ -1266,8 +1421,10 @@ impl World {
                 Reply::Order(self.order_snapshot(&dir, &url))
             }
             Call::Authz { dir, url } => match self.auth[&dir].authzs.get(&url) {
-                Some(authz) => Reply::Authz(authz_snapshot(authz)),
-                None => Reply::Acme(AcmeError::Problem {
+                Some(authz) if !self.auth[&dir].orders[&authz.order].gone => {
+                    Reply::Authz(authz_snapshot(authz))
+                }
+                _ => Reply::Acme(AcmeError::Problem {
                     problem: problem("malformed", "no such authorization"),
                     retry_after: None,
                 }),
@@ -1291,7 +1448,7 @@ impl World {
                 Reply::Unit
             }
             Call::Finalize { dir, url, csr } => {
-                if !self.auth[&dir].orders.contains_key(&url) {
+                if self.auth[&dir].orders.get(&url).is_none_or(|o| o.gone) {
                     return Reply::Acme(AcmeError::Problem {
                         problem: problem("malformed", "no such order"),
                         retry_after: None,
@@ -1328,7 +1485,7 @@ impl World {
                 Reply::Order(self.order_snapshot(&dir, &url))
             }
             Call::Certificate { dir, url } => match self.auth[&dir].orders.get(&url) {
-                Some(order) if order.status == OrderStatus::Valid => {
+                Some(order) if order.status == OrderStatus::Valid && !order.gone => {
                     Reply::Pem(order.pem.clone().unwrap_or_default())
                 }
                 _ => Reply::Acme(AcmeError::Problem {
@@ -1357,10 +1514,11 @@ impl World {
     }
 
     fn order_snapshot(&mut self, dir: &str, url: &str) -> OrderSnapshot {
-        let retry_after = self
-            .rng
-            .chance(0.5)
-            .then(|| self.now + self.rng.range(1, 20));
+        let retry_after = match self.rng.below(10) {
+            0..=4 => None,
+            5..=8 => Some(self.now + self.rng.range(1, 20)),
+            _ => Some(self.now + self.rng.range(60, 600)),
+        };
         let order = &self.auth[dir].orders[url];
         OrderSnapshot {
             url: order.url.clone(),
@@ -1375,6 +1533,7 @@ impl World {
 
     /// Expiry and the authorizations decide the order's status.
     fn update_order(&mut self, dir: &str, url: &str) {
+        let delay = !self.calm && self.rng.chance(0.4);
         let now = self.now;
         let auth = self.auth.get_mut(dir).expect("dir");
         let statuses: Vec<AuthzStatus> = auth.orders[url]
@@ -1396,7 +1555,9 @@ impl World {
             if statuses.contains(&AuthzStatus::Invalid) {
                 order.status = OrderStatus::Invalid;
                 order.error = Some(problem("unauthorized", "an authorization failed"));
-            } else if statuses.iter().all(|s| *s == AuthzStatus::Valid) {
+            } else if statuses.iter().all(|s| *s == AuthzStatus::Valid) && !delay {
+                // Not always at once: the order may stay pending a while
+                // after its last authorization turned valid.
                 order.status = OrderStatus::Ready;
             }
         }
@@ -1592,6 +1753,29 @@ impl World {
             _ => {}
         }
         self.nodes[node].known_final.extend(final_tokens);
+        // The latest answer about an order decides when to poll it.
+        if let Reply::Order(o) = reply {
+            match o.retry_after {
+                Some(at) => self.nodes[node].poll_not_before.insert(o.url.clone(), at),
+                None => self.nodes[node].poll_not_before.remove(&o.url),
+            };
+        }
+        if let Some(key) = call.key() {
+            let transient = match reply {
+                Reply::Acme(AcmeError::Transport(_) | AcmeError::Timeout) => Some(None),
+                Reply::Acme(AcmeError::Problem {
+                    problem,
+                    retry_after,
+                }) if is_problem(problem, "badNonce") || is_problem(problem, "serverInternal") => {
+                    Some(*retry_after)
+                }
+                _ => None,
+            };
+            if let Some(retry_after) = transient {
+                let at = (now + RETRY_MIN).max(retry_after.unwrap_or(i64::MIN));
+                self.nodes[node].retry_not_before.insert(key, at);
+            }
+        }
 
         if let Reply::Window(window) = reply
             && let Call::RenewalInfo { der, .. } = &call
@@ -1599,8 +1783,28 @@ impl World {
             self.stats.ari_windows += 1;
             let e = self.ari_earliest.entry(der.clone()).or_insert(window.start);
             *e = (*e).min(window.start);
+            self.ari_latest
+                .insert(der.clone(), (window.start, window.end));
         }
 
+        // A `rateLimited` answer to any request but the ARI lookup: the
+        // controller keeps the wait, if it can (it holds the lease and the
+        // request's epoch is current).
+        if let Reply::Acme(AcmeError::Problem {
+            problem,
+            retry_after,
+        }) = reply
+            && is_problem(problem, "rateLimited")
+            && !matches!(
+                call,
+                Call::NewOrder { .. } | Call::RenewalInfo { .. } | Call::Resolve { .. }
+            )
+            && self.lease_held_by(node, now)
+            && label.is_none_or(|l| l == self.epoch())
+        {
+            self.stats.rate_limited += 1;
+            self.rate_limited_answer(&call, *retry_after, now);
+        }
         // Rule 7: failures the controller must back off from. Counted
         // only when the controller can record them: the order's epoch is
         // current and the node holds the lease.
@@ -1645,11 +1849,50 @@ impl World {
             && is_problem(problem, "rateLimited")
         {
             self.stats.rate_limited += 1;
-            let until = retry_after
-                .filter(|t| *t > now)
-                .unwrap_or(now + limits::RATE_LIMITED_DEFAULT);
-            self.rate_limited_until = self.rate_limited_until.max(until);
+            self.rate_limited_answer(&call, *retry_after, now);
         }
+    }
+}
+
+impl World {
+    fn rate_limited_answer(&mut self, call: &Call, retry_after: Option<i64>, now: i64) {
+        let Some(dir) = call.dir() else { return };
+        let until = retry_after
+            .filter(|t| *t > now)
+            .unwrap_or(now + limits::RATE_LIMITED_DEFAULT)
+            .min(now + limits::RATE_LIMITED_MAX);
+        let until = match &self.rate_limited {
+            Some((d, t)) if d == dir => (*t).max(until),
+            _ => until,
+        };
+        self.rate_limited = Some((dir.to_string(), until));
+    }
+
+    /// The waits a process held only in memory are gone (it restarted, or
+    /// another node took the lease): what the model expects falls back to
+    /// what the store holds.
+    fn relax(&mut self) {
+        let state = state_of(self);
+        // An ACME certificate newer than the state knows ends the backoff
+        // (the controller takes it in, see `plan::adopt`).
+        let adopted = self.current_cert().is_some_and(|c| {
+            c.source == CertSource::Acme && state.cert_generation < Some(c.generation)
+        });
+        if state.epoch == self.epoch() && !adopted {
+            self.backoff_until = state.next_attempt.unwrap_or(i64::MIN);
+            self.failures_in_row = state.failures;
+        } else {
+            // A new epoch, or an install, starts the failure backoff over.
+            self.backoff_until = i64::MIN;
+            self.failures_in_row = 0;
+        }
+        // The controller keeps the wait of the configured directory only.
+        let directory = self.settings.as_ref().and_then(|s| s.directory_url.clone());
+        self.rate_limited = state
+            .rate_limited_directory
+            .zip(state.rate_limited_until)
+            .filter(|(d, _)| Some(d) == directory.as_ref());
+        self.log("the model expects only the waits the store holds");
     }
 }
 
@@ -1718,10 +1961,22 @@ impl Future for OpFuture {
 impl Drop for OpFuture {
     fn drop(&mut self) {
         let mut world = lock(&self.world);
+        let now = world.now;
+        let mut gave_up = None;
         if let Some(op) = world.ops.get_mut(&self.id)
             && !matches!(op.stage, Stage::Done)
         {
             op.dropped = true;
+            gave_up = op.call.key().map(|key| (op.node, op.inc, key));
+        }
+        // A request given up (its time limit) is retried like one that
+        // failed.
+        if let Some((node, inc, key)) = gave_up
+            && world.alive(node, inc)
+        {
+            world.nodes[node]
+                .retry_not_before
+                .insert(key, now + RETRY_MIN);
         }
     }
 }
@@ -1886,6 +2141,13 @@ impl TlsStore for Handle {
         _now: i64,
     ) -> rp_store::Result<String> {
         let mut world = self.lock();
+        if world.fail_put_account {
+            return Err(backend());
+        }
+        // Another node stored its account first (the direct tests).
+        if let Some(other) = world.account_race.take() {
+            world.accounts.insert(directory_url.to_string(), other);
+        }
         Ok(world
             .accounts
             .entry(directory_url.to_string())
@@ -1990,6 +2252,9 @@ impl TlsStore for Handle {
     ) -> rp_store::Result<Option<i64>> {
         let mut world = self.lock();
         let node = self.node;
+        if world.fail_install {
+            return Err(backend());
+        }
         if guard.now != world.now {
             let line = format!(
                 "node{node} installed with a guard of time {}",
@@ -2057,6 +2322,20 @@ impl TlsStore for Handle {
                     world.violate("4", format!("node{node} installed the certificate of an order of epoch {label:?} at epoch {epoch}"));
                 }
             }
+        }
+        if let Some(der) = &der
+            && world.certs.iter().any(|c| {
+                x509::parse_chain(&c.chain_pem)
+                    .ok()
+                    .and_then(|i| i.chain.into_iter().next())
+                    .as_ref()
+                    == Some(der)
+            })
+        {
+            world.violate(
+                "2",
+                format!("node{node} installed a certificate installed before"),
+            );
         }
         if world.current_key().map(|k| k.id) != Some(certificate.key_id) {
             world.violate(
@@ -2152,7 +2431,18 @@ impl TlsStore for Handle {
             let line = format!("node{node} wrote with a guard of time {}", guard.now - T0);
             world.violate("3", line);
         }
-        if world.fail_next_save == Some(false) {
+        let lost = world.fail_next_save == Some(false)
+            || world.fail_saves > 0
+            || (!world.calm && world.rng.chance(0.005));
+        world.fail_saves = world.fail_saves.saturating_sub(1);
+        if lost {
+            // The controller holds what it meant to write in memory: the
+            // model expects the waits it learnt only while that process
+            // lives and holds the lease (see `relax`).
+            if world.alive(node, self.inc) {
+                world.nodes[node].unwritten = true;
+            }
+            world.stats.lost_writes += 1;
             world.fail_next_save = None;
             world.log(format!(
                 "node{node}: the state write fails before it commits"
@@ -2160,6 +2450,10 @@ impl TlsStore for Handle {
             return Err(backend());
         }
         if !world.guard_holds(guard) {
+            // Refused: what it meant to write lives only in its memory.
+            if world.alive(node, self.inc) {
+                world.nodes[node].unwritten = true;
+            }
             if guard.epoch != world.epoch() && world.alive(node, self.inc) {
                 let epoch = world.epoch();
                 world.nodes[node].observed_epoch = epoch;
@@ -2168,6 +2462,9 @@ impl TlsStore for Handle {
         }
         world.check_state_write(node, state);
         world.state_json = Some(state.to_string());
+        if world.alive(node, self.inc) {
+            world.nodes[node].unwritten = false;
+        }
         let slow = match world.slow_save.take() {
             Some(d) => Some(d),
             None if !world.calm && world.rng.chance(0.003) => Some(world.rng.range(100, 400)),
@@ -2291,6 +2588,13 @@ impl World {
     /// Rules 5 and 6 when an answer is published to the store.
     fn check_publish(&mut self, node: usize, challenge: &StoredChallenge) {
         let token = challenge.token.clone();
+        // Rule 6: an answer expires with its attempt.
+        if challenge.expires_at > self.now + ORDER_DEADLINE {
+            self.violate(
+                "6",
+                format!("node{node} stored {token} past its attempt's deadline"),
+            );
+        }
         let expected = self.expected_key_auth(&token);
         let settings_kind = self.settings.as_ref().map(|s| s.challenge);
         let found = self.tokens.get(&token).and_then(|(dir, authz)| {
@@ -2367,8 +2671,80 @@ impl World {
                 self.violate("4", format!("node{node} left the hostname out"));
             }
         }
-        // Rule 7: the counters are never lost while they count.
         let now = self.now;
+        // docs/acme.md 4: names left out come back at the documented
+        // times, and a new epoch puts them all back.
+        for (name, left) in &new.left_out {
+            if new.epoch == self.epoch() && left.since < self.epoch_changed_at {
+                self.violate(
+                    "4",
+                    format!("node{node} kept {name} left out across a new epoch"),
+                );
+            }
+            let fresh = old.left_out.get(name) != Some(left);
+            if !fresh {
+                continue;
+            }
+            let limit = if left.reason == rp_acme::plan::DNS_FAILED {
+                DNS_FAILED_FOR
+            } else {
+                rp_acme::plan::LEFT_OUT_FOR
+            };
+            if left.until.is_none_or(|until| until - left.since > limit) {
+                self.violate(
+                    "4",
+                    format!("node{node} left {name} out for too long ({})", left.reason),
+                );
+            }
+        }
+        // Rule 7: near expiry, a failure waits at most an hour (plus the
+        // jitter), unless a rateLimited wait or the counters say longer.
+        // (Not after a store error: an install may have committed that the
+        // controller does not know about yet.)
+        if new.failures > old.failures
+            && new.epoch == old.epoch
+            && new.last_error.as_ref().is_none_or(|e| e.code != "store.failed")
+            // (Nor when a wait held in memory, from a write that failed,
+            // goes in now.)
+            && !self.nodes[node].unwritten
+            && let Some(cert) = self.current_cert()
+            && cert.not_after - now < limits::URGENT_WITHIN
+            && let Some(next) = new.next_attempt
+        {
+            let counters = limits::next_order_allowed(&new.attempts, now);
+            let rate = new.rate_limited_until.unwrap_or(i64::MIN);
+            let cap = now + limits::URGENT_BACKOFF + limits::URGENT_BACKOFF / 10 + 1;
+            let before = old.next_attempt.unwrap_or(i64::MIN);
+            if next > cap.max(counters).max(rate).max(before) {
+                self.violate(
+                    "7",
+                    format!(
+                        "node{node} waits {}s after a failure near expiry (failures {}, before {:?}, expires in {})",
+                        next - now,
+                        new.failures,
+                        old.next_attempt.map(|t| t - now),
+                        cert.not_after - now
+                    ),
+                );
+            }
+        }
+        // docs/acme.md 5.2: the renewal time honours the ARI window the
+        // authority gave for that certificate.
+        if new.renew_at != old.renew_at
+            && let (Some(at), Some(generation)) = (new.renew_at, new.renew_for_generation)
+            && let Some(cert) = self.certs.iter().find(|c| c.generation == generation)
+            && let Some(der) = x509::parse_chain(&cert.chain_pem)
+                .ok()
+                .and_then(|i| i.chain.into_iter().next())
+            && let Some((_, end)) = self.ari_latest.get(&der).copied()
+            && at > end.max(now)
+        {
+            self.violate(
+                "11",
+                format!("node{node} renews {}s after the ARI window ends", at - end),
+            );
+        }
+        // Rule 7: the counters are never lost while they count.
         for t in old.attempts.iter().filter(|t| **t > now - DAY) {
             if !new.attempts.contains(t) {
                 self.violate(
@@ -2401,8 +2777,13 @@ impl World {
                 self.violate("7", format!("node{node} lost an issuance of {set:?}"));
             }
         }
+        let directory = self.settings.as_ref().and_then(|s| s.directory_url.clone());
         if old.rate_limited_until.is_some_and(|t| t > now)
-            && new.rate_limited_until < old.rate_limited_until
+            && old.rate_limited_directory == directory
+            && new.rate_limited_until
+                < old
+                    .rate_limited_until
+                    .map(|t| t.min(now + limits::RATE_LIMITED_MAX))
         {
             self.violate("7", format!("node{node} shortened the rateLimited wait"));
         }
@@ -2454,6 +2835,15 @@ impl Leases for Handle {
             Some((holder, expires)) => *expires <= now || holder == owner,
         };
         if free {
+            let others_unwritten = world.nodes.iter().any(|n| n.unwritten && n.name != owner);
+            if others_unwritten {
+                for n in &mut world.nodes {
+                    if n.name != owner {
+                        n.unwritten = false;
+                    }
+                }
+                world.relax();
+            }
             world.lease = Some((owner.to_string(), until));
         }
         Ok(free)
@@ -2773,6 +3163,8 @@ fn spawn(world: &W, node: usize) -> NodeFuture {
                 let mut w = lock(&world);
                 w.nodes[node].step_order_start = None;
                 w.nodes[node].steps_this_poll += 1;
+                w.nodes[node].poll_not_before.clear();
+                w.nodes[node].retry_not_before.clear();
             }
             let step = controller.step().await;
             let busy = {
@@ -2841,6 +3233,39 @@ impl World {
             }
         }
         self.check_withdrawn(node, inc, "step end");
+        // Rule 7: every attempt that ends without a certificate writes
+        // the time it waits for.
+        let state = state_of(self);
+        if matches!(step.why, Why::Backoff | Why::Retry)
+            && !self.nodes[node].unwritten
+            && state.next_attempt.is_none_or(|t| t < step.until)
+        {
+            self.violate(
+                "7",
+                format!(
+                    "node{node} waits until {} but wrote {:?}",
+                    step.until - T0,
+                    state.next_attempt.map(|t| t - T0)
+                ),
+            );
+        }
+        // docs/acme.md 4: an idle node wakes when a left-out name is due
+        // back.
+        if step.why == Why::NotDue
+            && state.epoch == self.epoch()
+            && let Some(until) = state
+                .left_out
+                .values()
+                .filter_map(|l| l.until)
+                .filter(|until| *until > self.now)
+                .min()
+            && step.until > until
+        {
+            self.violate(
+                "4",
+                format!("node{node} idles past the return of a left-out name"),
+            );
+        }
         // Rule 11: never idle past the renewal floor.
         if step.why == Why::NotDue
             && self
@@ -3189,6 +3614,11 @@ impl World {
             renew_requested_at: old.renew_requested_at,
             updated_at: self.now,
         });
+        let directory = self.settings.as_ref().and_then(|s| s.directory_url.clone());
+        if self.rate_limited.as_ref().map(|(d, _)| Some(d)) != Some(directory.as_ref()) {
+            // The controller keeps the wait of one authority only.
+            self.rate_limited = None;
+        }
         self.epoch_bumped();
         let line = format!(
             "settings: epoch {epoch} {:?}",
@@ -3286,6 +3716,9 @@ fn restart_node(world: &W, nodes: &mut [Option<NodeFuture>], node: usize) {
     nodes[node] = None;
     {
         let mut w = lock(world);
+        if std::mem::take(&mut w.nodes[node].unwritten) {
+            w.relax();
+        }
         let view = &mut w.nodes[node];
         view.memory.clear();
         view.known_final.clear();
@@ -3295,6 +3728,8 @@ fn restart_node(world: &W, nodes: &mut [Option<NodeFuture>], node: usize) {
         view.unannounced = None;
         view.wanted = None;
         view.paused_until = i64::MIN;
+        view.poll_not_before.clear();
+        view.retry_not_before.clear();
         view.observed_epoch = 0;
         view.step_order_start = None;
     }
@@ -3491,6 +3926,58 @@ fn calm_tail(world: &W, nodes: &mut [Option<NodeFuture>]) -> Result<(), String> 
         }
         w.log("calm from here on");
     }
+    // Within 8 days (a week of the certificate counter, plus a day for a
+    // left-out name), the configured certificate is served.
+    calm_until(world, nodes, 8 * DAY, "a valid certificate", served)?;
+    // The authority asks for an early renewal (ARI): it comes within 8
+    // days too (the counters may hold it back a week), long before the
+    // floor of the certificate.
+    let (ari, gen_before) = {
+        let mut w = lock(world);
+        let directory = w
+            .settings
+            .as_ref()
+            .and_then(|s| s.directory_url.clone())
+            .unwrap_or_default();
+        let ari = w.auth.get(&directory).is_some_and(|a| a.info.ari);
+        let cert = w.current_cert().cloned().expect("served");
+        let der = x509::parse_chain(&cert.chain_pem)
+            .ok()
+            .and_then(|i| i.chain.into_iter().next())
+            .unwrap_or_default();
+        let now = w.now;
+        if ari && let Some(record) = w.auth.values_mut().find_map(|a| a.certs.get_mut(&der)) {
+            record.window = (now - 60, now + 3_600);
+            w.log("calm: the authority asks for an early renewal");
+        }
+        (ari, cert.generation)
+    };
+    if ari {
+        calm_until(
+            world,
+            nodes,
+            8 * DAY,
+            "a renewal the ARI window asked for",
+            |w| {
+                if w.current_cert().is_some_and(|c| c.generation > gen_before) {
+                    served(w)
+                } else {
+                    Err("not renewed".into())
+                }
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// Runs the calm world until `done` holds, or fails after `days`.
+fn calm_until(
+    world: &W,
+    nodes: &mut [Option<NodeFuture>],
+    limit: i64,
+    what: &str,
+    done: impl Fn(&World) -> Result<(), String>,
+) -> Result<(), String> {
     let start = lock(world).now;
     loop {
         {
@@ -3507,15 +3994,15 @@ fn calm_tail(world: &W, nodes: &mut [Option<NodeFuture>]) -> Result<(), String> 
         if !w.violations.is_empty() {
             return Err(report(&w));
         }
-        let outcome = served(&w);
+        let outcome = done(&w);
         if outcome.is_ok() {
             return Ok(());
         }
-        if w.now > start + 40 * DAY {
+        if w.now > start + limit {
             let why = outcome.unwrap_err();
             w.violate(
                 "liveness",
-                format!("40 calm days without a valid certificate: {why}"),
+                format!("{}s of calm without {what}: {why}", limit),
             );
             return Err(report(&w));
         }
@@ -3687,7 +4174,12 @@ impl Sim {
             node.clock_reads_this_poll = 0;
         }
         poll_nodes(&self.world, &mut self.nodes);
-        self.w().check_time_limits();
+        // Fails at once on a broken rule, so a test loop that waits for
+        // time to pass cannot spin forever on a controller that polls
+        // without waiting.
+        let mut w = self.w();
+        w.check_time_limits();
+        assert!(w.violations.is_empty(), "{}", report(&w));
     }
 
     /// The first request in flight that `f` picks.
@@ -4168,4 +4660,646 @@ fn renew_now_in_the_second_of_an_install_orders_again() {
     sim.poll();
     sim.run_until("the answer to the press", |w| w.stats.installs == 2);
     sim.assert_clean();
+}
+
+/// Review 2, D1: an order that took `replaces` and was then abandoned (here
+/// a new epoch after the certificate was issued) makes the authority refuse
+/// `replaces` for that certificate for good (alreadyReplaced, RFC 9773
+/// section 5). The renewal still comes.
+#[test]
+fn an_abandoned_replacing_order_does_not_block_renewal() {
+    let mut sim = Sim::new(&[0], &[]);
+    for auth in sim.w().auth.values_mut() {
+        auth.info.ari = true;
+    }
+    sim.run_until("the first certificate", |w| w.stats.installs == 1);
+    for _ in 0..50 {
+        sim.tick();
+    }
+    {
+        let mut w = sim.w();
+        let now = w.now;
+        w.press(now);
+        w.nodes[0].wakes += 1;
+    }
+    sim.poll();
+    // The replacing order is issued; a new epoch comes before the download.
+    sim.run_until("the download of the replacing order", |w| {
+        w.ops.values().any(|op| {
+            matches!(op.call, Call::Certificate { .. }) && matches!(op.stage, Stage::Sent)
+        })
+    });
+    {
+        let mut w = sim.w();
+        let s = w.settings.as_mut().unwrap();
+        s.names = vec![OPTIONAL[0].to_string()];
+        s.epoch += 1;
+        w.epoch_bumped();
+        w.nodes[0].wakes += 1;
+    }
+    sim.poll();
+    let start = sim.w().now;
+    while sim.w().now < start + 3 * DAY && sim.w().stats.installs < 2 {
+        sim.tick();
+    }
+    sim.assert_clean();
+    let w = sim.w();
+    assert_eq!(w.stats.installs, 2, "{}", report(&w));
+}
+
+/// Review 2, D2: a rateLimited wait whose write failed before it
+/// committed is kept in memory and written with the next state, so a new
+/// epoch does not drop it (rule 7).
+#[test]
+fn a_rate_limited_wait_survives_a_new_epoch() {
+    let mut sim = Sim::new(&[0], &[]);
+    sim.run_until("the first order", |w| {
+        w.ops
+            .values()
+            .any(|op| is_new_order(&op.call) && matches!(op.stage, Stage::Sent))
+    });
+    let id = sim.sent(is_new_order).unwrap();
+    let retry_after = sim.w().now + 7_200;
+    // The write of the wait fails, and so does the write after the store
+    // error: the wait is only in memory.
+    sim.w().fail_saves = 2;
+    sim.reply(
+        id,
+        Reply::Acme(AcmeError::Problem {
+            problem: problem("rateLimited", "slow down"),
+            retry_after: Some(retry_after),
+        }),
+    );
+    assert!(state_of(&sim.w()).rate_limited_until.is_none());
+    sim.w().now += 400;
+    sim.poll();
+    {
+        let mut w = sim.w();
+        let s = w.settings.as_mut().unwrap();
+        s.names = vec![OPTIONAL[0].to_string()];
+        s.epoch += 1;
+        w.epoch_bumped();
+        w.nodes[0].wakes += 1;
+    }
+    sim.poll();
+    sim.run_until("the second order", |w| w.order_sends.len() >= 2);
+    sim.assert_clean();
+    let second = sim.w().order_sends[1];
+    assert!(second >= retry_after, "{}s early", retry_after - second);
+}
+
+/// Review 2, L2: a rateLimited wait belongs to its authority and lasts at
+/// most a week.
+#[test]
+fn a_rate_limited_wait_is_capped_and_scoped() {
+    let mut sim = Sim::new(&[0], &[]);
+    sim.run_until("the first order", |w| {
+        w.ops
+            .values()
+            .any(|op| is_new_order(&op.call) && matches!(op.stage, Stage::Sent))
+    });
+    let id = sim.sent(is_new_order).unwrap();
+    let start = sim.w().now;
+    sim.reply(
+        id,
+        Reply::Acme(AcmeError::Problem {
+            problem: problem("rateLimited", "slow down"),
+            retry_after: Some(start + 400 * DAY),
+        }),
+    );
+    sim.assert_clean();
+    let state = state_of(&sim.w());
+    assert!(state.rate_limited_until.unwrap() <= start + 7 * DAY + WRITE_LIMIT);
+    {
+        // The administrator moves to the other authority.
+        let mut w = sim.w();
+        let s = w.settings.as_mut().unwrap();
+        s.directory_url = Some(DIRS[1].to_string());
+        s.epoch += 1;
+        w.epoch_bumped();
+        w.rate_limited = None;
+        w.nodes[0].wakes += 1;
+    }
+    sim.poll();
+    sim.run_until("a certificate from the other authority", |w| {
+        w.stats.installs == 1
+    });
+    sim.assert_clean();
+    assert!(sim.w().now < start + DAY);
+}
+
+/// Review 2, D3: a store that cannot keep new account credentials does
+/// not make the controller create an account at every step: it keeps the
+/// account in memory and stores it again.
+#[test]
+fn an_account_the_store_did_not_keep_is_not_made_again() {
+    let mut sim = Sim::new(&[0], &[]);
+    sim.w().fail_put_account = true;
+    let start = sim.w().now;
+    while sim.w().now < start + 3 * 3_600 {
+        sim.tick();
+    }
+    sim.assert_clean();
+    let w = sim.w();
+    let created: usize = w.auth.values().map(|a| a.accounts.len()).sum();
+    assert_eq!(created, 1, "{}", report(&w));
+    let state = state_of(&w);
+    assert_eq!(
+        state.last_error.map(|e| e.code),
+        Some("store.failed".to_string())
+    );
+    assert!(state.next_attempt.is_some());
+}
+
+/// Review 2, D3: an install that keeps failing backs off like any attempt
+/// without a certificate.
+#[test]
+fn a_failing_install_backs_off() {
+    let mut sim = Sim::new(&[0], &[]);
+    sim.w().fail_install = true;
+    sim.run_until("the download", |w| {
+        w.ops
+            .values()
+            .any(|op| matches!(op.call, Call::Certificate { .. }))
+    });
+    let start = sim.w().now;
+    while sim.w().now < start + 3_600 {
+        sim.tick();
+    }
+    sim.assert_clean();
+    let w = sim.w();
+    let downloads = w
+        .trace
+        .iter()
+        .filter(|l| l.contains("sends") && l.contains("certificate https"))
+        .count();
+    assert!(downloads <= 4, "{downloads} downloads in an hour");
+}
+
+/// Review 2, D3: a rateLimited answer to opening the account is a wait,
+/// like one to an order.
+#[test]
+fn a_rate_limited_account_waits() {
+    let mut sim = Sim::new(&[0], &[]);
+    let id = loop {
+        if let Some(id) = sim.sent(|c| matches!(c, Call::Open { .. })) {
+            break id;
+        }
+        sim.tick();
+    };
+    let retry_after = sim.w().now + 5_000;
+    sim.reply(
+        id,
+        Reply::Acme(AcmeError::Problem {
+            problem: problem("rateLimited", "too many accounts"),
+            retry_after: Some(retry_after),
+        }),
+    );
+    sim.run_until("the certificate", |w| w.stats.installs == 1);
+    sim.assert_clean();
+    let w = sim.w();
+    assert!(w.order_sends[0] >= retry_after, "{}", report(&w));
+}
+
+/// Review 2, D4: the deadline leaves room for the guarded write before a
+/// request: a slow write does not send it after the deadline (rule 9).
+#[test]
+fn no_request_after_the_deadline() {
+    let mut sim = Sim::new(&[0], &[]);
+    // Everything is answered, but nothing is validated.
+    let quiet = |sim: &mut Sim| {
+        if let Some(id) = sim.sent(|_| true) {
+            sim.answer(id);
+        } else {
+            {
+                let mut w = sim.w();
+                let at = w.earliest_sleep().unwrap_or(w.now + 60);
+                w.now = at;
+            }
+            sim.poll();
+        }
+    };
+    for _ in 0..1_000 {
+        if !sim.w().background_work().is_empty() {
+            break;
+        }
+        quiet(&mut sim);
+    }
+    let start = sim.w().nodes[0].step_order_start.expect("an attempt");
+    let deadline = start + ORDER_DEADLINE;
+    // The next authorization poll is due 2 s before the deadline, and its
+    // write takes 4 s.
+    loop {
+        let poll = sim.sent(|c| matches!(c, Call::Authz { .. }));
+        let now = sim.w().now;
+        if let Some(id) = poll {
+            if now + 10 > deadline - 1 && now <= deadline - 2 - POLL_INTERVAL {
+                {
+                    let mut w = sim.w();
+                    w.now = deadline - 2;
+                    w.slow_save = Some(WRITE_LIMIT - 1);
+                }
+                sim.answer(id);
+                let mut w = sim.w();
+                let at = w.earliest_sleep().unwrap_or(w.now + 60);
+                w.now = at;
+                drop(w);
+                sim.poll();
+                break;
+            }
+            sim.answer(id);
+        } else {
+            let mut w = sim.w();
+            let at = w.earliest_sleep().unwrap_or(w.now + 60);
+            w.now = at;
+            drop(w);
+            sim.poll();
+        }
+        assert!(sim.w().now < deadline);
+    }
+    sim.assert_clean();
+}
+
+/// Review 2, L3: a stored state this version cannot fully read (a newer
+/// version's value, after a rollback) keeps the fields it can read: the
+/// counters and the waits (rule 7).
+#[test]
+fn an_unreadable_field_keeps_the_counters() {
+    let mut sim = Sim::new(&[], &[]);
+    let now = sim.w().now;
+    let epoch = sim.w().epoch();
+    let json = format!(
+        "{{\"epoch\":{epoch},\"attempts\":[{},{},{}],\"rateLimitedUntil\":{},\"rateLimitedDirectory\":\"{}\",\"nextAttempt\":{},\"phase\":\"revoking\"}}",
+        now - 100,
+        now - 200,
+        now - 300,
+        now + 7_200,
+        DIRS[0],
+        now + 7_200
+    );
+    assert!(serde_json::from_str::<AcmeState>(&json).is_err());
+    let state = rp_acme::plan::parse_state(&json);
+    assert_eq!(state.attempts.len(), 3);
+    assert_eq!(state.rate_limited_until, Some(now + 7_200));
+    sim.w().state_json = Some(json);
+    sim.nodes[0] = Some(spawn(&sim.world, 0));
+    sim.poll();
+    while sim.w().now < now + 3_000 && sim.w().order_sends.is_empty() {
+        sim.tick();
+    }
+    assert!(sim.w().order_sends.is_empty());
+    // The console says why it waits.
+    let state = state_of(&sim.w());
+    assert!(state.next_attempt.is_some());
+}
+
+/// Review 2, L3: a wait for the counters records why (acme.limit).
+#[test]
+fn a_wait_for_the_counters_says_why() {
+    let mut sim = Sim::new(&[], &[]);
+    let now = sim.w().now;
+    let epoch = sim.w().epoch();
+    sim.w().state_json = Some(format!(
+        "{{\"epoch\":{epoch},\"attempts\":[{},{},{}]}}",
+        now - 100,
+        now - 200,
+        now - 300
+    ));
+    sim.nodes[0] = Some(spawn(&sim.world, 0));
+    sim.poll();
+    while let Some(id) = sim.sent(|c| matches!(c, Call::Resolve { .. })) {
+        sim.answer(id);
+    }
+    sim.assert_clean();
+    let state = state_of(&sim.w());
+    assert_eq!(
+        state.last_error.map(|e| e.code),
+        Some("acme.limit".to_string())
+    );
+}
+
+/// Review 2 (surviving mutant): an `orderNotReady` answer to `finalize`
+/// (the first one acted, its answer was lost) is not a failure: the
+/// controller looks at the order again.
+#[test]
+fn order_not_ready_after_a_lost_finalize_is_no_failure() {
+    let mut sim = Sim::new(&[0], &[]);
+    let id = loop {
+        if let Some(id) = sim.sent(|c| matches!(c, Call::Finalize { .. })) {
+            break id;
+        }
+        sim.tick();
+    };
+    {
+        // The authority acts, the answer is lost.
+        let mut w = sim.w();
+        w.act(id);
+        w.ops.get_mut(&id).unwrap().stage =
+            Stage::Ready(Reply::Acme(AcmeError::Transport("reset".into())));
+    }
+    sim.poll();
+    let finalized = sim.w().now;
+    sim.run_until("the certificate", |w| w.stats.installs == 1);
+    sim.assert_clean();
+    // No failure backoff (5 minutes) in between.
+    let w = sim.w();
+    assert!(w.now - finalized < limits::BACKOFF[0], "{}", report(&w));
+}
+
+/// Review 2, D1: an alreadyReplaced answer (another client, or a state
+/// that lost the mark) is followed at once by an order without `replaces`.
+#[test]
+fn already_replaced_orders_again_without_replaces() {
+    let mut sim = Sim::new(&[0], &[]);
+    for auth in sim.w().auth.values_mut() {
+        auth.info.ari = true;
+    }
+    sim.run_until("the first certificate", |w| w.stats.installs == 1);
+    for _ in 0..50 {
+        sim.tick();
+    }
+    {
+        let mut w = sim.w();
+        let now = w.now;
+        w.press(now);
+        w.nodes[0].wakes += 1;
+    }
+    sim.poll();
+    let with_replaces = |c: &Call| {
+        matches!(
+            c,
+            Call::NewOrder {
+                replaces: Some(_),
+                ..
+            }
+        )
+    };
+    let id = loop {
+        if let Some(id) = sim.sent(with_replaces) {
+            break id;
+        }
+        sim.tick();
+    };
+    sim.reply(
+        id,
+        Reply::Acme(AcmeError::Problem {
+            problem: problem("alreadyReplaced", "already replaced"),
+            retry_after: None,
+        }),
+    );
+    assert!(
+        sim.sent(|c| matches!(c, Call::NewOrder { replaces: None, .. }))
+            .is_some(),
+        "{}",
+        report(&sim.w())
+    );
+    sim.run_until("the renewal", |w| w.stats.installs == 2);
+    sim.assert_clean();
+}
+
+/// Found by the model (seed 458 of 40000): a failure before the gate (the
+/// preflight, the account, the ARI lookup) keeps a later wait another node
+/// already wrote (rule 7).
+#[test]
+fn a_failure_never_shortens_a_written_wait() {
+    let mut sim = Sim::new(&[], &[]);
+    let now = sim.w().now;
+    let epoch = sim.w().epoch();
+    let until = now + 10_000;
+    sim.w().state_json = Some(format!("{{\"epoch\":{epoch},\"nextAttempt\":{until}}}"));
+    sim.w().dns.insert(HOST.to_string(), Dns::Missing);
+    sim.nodes[0] = Some(spawn(&sim.world, 0));
+    sim.poll();
+    while let Some(id) = sim.sent(|c| matches!(c, Call::Resolve { .. })) {
+        sim.answer(id);
+    }
+    let state = state_of(&sim.w());
+    assert_eq!(state.failures, 1, "{}", report(&sim.w()));
+    assert!(state.next_attempt.is_some_and(|t| t >= until));
+}
+
+/// Found by the model (seed 21541 of 40000): a backoff this process holds
+/// only in memory (its writes failed) ends when another node installs a
+/// certificate, like the written backoff does (rule 7).
+#[test]
+fn an_install_ends_a_backoff_held_in_memory() {
+    let mut sim = Sim::new(&[], &[]);
+    let now = sim.w().now;
+    let epoch = sim.w().epoch();
+    sim.w().state_json = Some(format!("{{\"epoch\":{epoch},\"failures\":4}}"));
+    sim.w().dns.insert(HOST.to_string(), Dns::Missing);
+    // Both writes of the failure fail: a 12-hour wait held in memory.
+    sim.w().fail_saves = 2;
+    sim.nodes[0] = Some(spawn(&sim.world, 0));
+    sim.poll();
+    while let Some(id) = sim.sent(|c| matches!(c, Call::Resolve { .. })) {
+        sim.answer(id);
+    }
+    assert!(state_of(&sim.w()).next_attempt.is_none());
+    {
+        // Another node installs a certificate and writes the state.
+        let mut w = sim.w();
+        let key = w.current_key().cloned().unwrap();
+        let generation = w.next_generation;
+        w.next_generation += 1;
+        let pem = x509::self_signed(&key.pkcs8, &[HOST.to_string()], now, 90).unwrap();
+        w.certs.push(StoredCertificate {
+            generation,
+            source: CertSource::Acme,
+            key_id: key.id,
+            chain_pem: pem,
+            names: vec![HOST.to_string()],
+            not_before: now,
+            not_after: now + 90 * DAY,
+            installed_at: now,
+        });
+        w.state_json = Some(format!(
+            "{{\"epoch\":{epoch},\"certGeneration\":{generation},\"certDirectory\":\"{}\"}}",
+            DIRS[0]
+        ));
+        w.now += 600;
+        let at = w.now;
+        // "Renew now": the next attempt fails on the DNS again.
+        w.press(at);
+        w.nodes[0].wakes += 1;
+    }
+    sim.poll();
+    while let Some(id) = sim.sent(|c| matches!(c, Call::Resolve { .. })) {
+        sim.answer(id);
+    }
+    let w = sim.w();
+    let state = state_of(&w);
+    assert_eq!(state.failures, 1, "{}", report(&w));
+    let wait = state.next_attempt.unwrap() - w.now;
+    assert!(
+        wait <= limits::BACKOFF[0] * 11 / 10,
+        "waits {wait}s\n{}",
+        report(&w)
+    );
+}
+
+/// A failure whose writes all fail keeps its backoff in memory: a press
+/// of "Renew now" meanwhile does not order early (rule 7).
+#[test]
+fn a_backoff_whose_writes_failed_still_holds() {
+    let mut sim = Sim::new(&[], &[]);
+    let epoch = sim.w().epoch();
+    sim.w().state_json = Some(format!("{{\"epoch\":{epoch},\"failures\":4}}"));
+    sim.w().dns.insert(HOST.to_string(), Dns::Missing);
+    sim.w().fail_saves = 2;
+    sim.nodes[0] = Some(spawn(&sim.world, 0));
+    sim.poll();
+    while let Some(id) = sim.sent(|c| matches!(c, Call::Resolve { .. })) {
+        sim.answer(id);
+    }
+    assert!(state_of(&sim.w()).next_attempt.is_none());
+    {
+        let mut w = sim.w();
+        w.dns.insert(HOST.to_string(), Dns::Here);
+        w.now += 600;
+        let at = w.now;
+        w.press(at);
+        w.nodes[0].wakes += 1;
+    }
+    sim.poll();
+    let start = sim.w().now;
+    while sim.w().now < start + 3_600 {
+        sim.tick();
+    }
+    sim.assert_clean();
+    assert!(sim.w().order_sends.is_empty(), "{}", report(&sim.w()));
+}
+
+/// Store rule 5: when another node stored its account first, the
+/// controller orders with the stored account, not with the one it made.
+#[test]
+fn orders_use_the_stored_account() {
+    let mut sim = Sim::new(&[0], &[]);
+    {
+        // The other node's account exists at the authority.
+        let mut w = sim.w();
+        w.auth
+            .get_mut(DIRS[0])
+            .unwrap()
+            .accounts
+            .insert("acct-other".into());
+        w.account_race = Some("acct-other".into());
+    }
+    sim.run_until("the certificate", |w| w.stats.installs == 1);
+    sim.assert_clean();
+}
+
+/// The resend after alreadyReplaced is an order too: when the counters are
+/// used up, the attempt waits, and writes the time it waits for (rule 7).
+#[test]
+fn a_resend_beyond_the_counters_waits() {
+    let mut sim = Sim::new(&[0], &[]);
+    for auth in sim.w().auth.values_mut() {
+        auth.info.ari = true;
+    }
+    sim.run_until("the first certificate", |w| w.stats.installs == 1);
+    for _ in 0..50 {
+        sim.tick();
+    }
+    {
+        // Two more orders this hour (the state's counters).
+        let mut w = sim.w();
+        let now = w.now;
+        let mut state = state_of(&w);
+        state.attempts.push(now - 10);
+        state.attempts.push(now - 20);
+        w.state_json = Some(serde_json::to_string(&state).unwrap());
+        w.order_sends.push(now - 10);
+        w.order_sends.push(now - 20);
+        w.press(now);
+        w.nodes[0].wakes += 1;
+    }
+    sim.poll();
+    let id = loop {
+        if let Some(id) = sim.sent(|c| {
+            matches!(
+                c,
+                Call::NewOrder {
+                    replaces: Some(_),
+                    ..
+                }
+            )
+        }) {
+            break id;
+        }
+        sim.tick();
+    };
+    sim.reply(
+        id,
+        Reply::Acme(AcmeError::Problem {
+            problem: problem("alreadyReplaced", "already replaced"),
+            retry_after: None,
+        }),
+    );
+    let w = sim.w();
+    let state = state_of(&w);
+    assert!(
+        state.next_attempt.is_some_and(|t| t > w.now),
+        "{}",
+        report(&w)
+    );
+    assert_eq!(
+        state.last_error.map(|e| e.code),
+        Some("acme.limit".to_string())
+    );
+}
+
+/// An order attempt is stamped no earlier than its `newOrder` goes out,
+/// also when the guarded write before it takes a few seconds (rule 7).
+#[test]
+fn an_attempt_is_stamped_no_earlier_than_its_send() {
+    let mut sim = Sim::new(&[0], &[]);
+    let id = loop {
+        if let Some(id) = sim.sent(|c| matches!(c, Call::Open { .. })) {
+            break id;
+        }
+        sim.tick();
+    };
+    // The write before newOrder takes 3 s (under WRITE_LIMIT).
+    sim.w().slow_save = Some(3);
+    sim.answer(id);
+    let w = sim.w();
+    let sent = *w.order_sends.last().expect("newOrder sent");
+    let state = state_of(&w);
+    let stamp = *state.attempts.last().unwrap();
+    assert!(stamp >= sent, "stamped {}s before the send", sent - stamp);
+}
+
+/// A rateLimited wait holds for opening the account on the ARI path too: a
+/// new process (no account in memory) does not open one during the wait.
+#[test]
+fn no_account_opened_for_ari_during_a_rate_limited_wait() {
+    let mut sim = Sim::new(&[0], &[]);
+    for auth in sim.w().auth.values_mut() {
+        auth.info.ari = true;
+    }
+    sim.run_until("the first certificate", |w| w.stats.installs == 1);
+    for _ in 0..50 {
+        sim.tick();
+    }
+    let until = {
+        let mut w = sim.w();
+        let now = w.now;
+        let mut state = state_of(&w);
+        state.rate_limited_until = Some(now + 5_000);
+        state.rate_limited_directory = Some(DIRS[0].to_string());
+        state.ari_check_at = Some(now);
+        w.state_json = Some(serde_json::to_string(&state).unwrap());
+        now + 5_000
+    };
+    restart_node(&sim.world, &mut sim.nodes, 0);
+    sim.poll();
+    while sim.w().now < until - 1 {
+        assert!(
+            sim.sent(|c| matches!(c, Call::Open { .. })).is_none(),
+            "opened the account during the wait\n{}",
+            report(&sim.w())
+        );
+        sim.tick();
+    }
 }
