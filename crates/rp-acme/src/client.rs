@@ -5,9 +5,12 @@
 //! so that a restarted node can resume; `instant-acme` is order-centred.
 //! This adapter bridges the two:
 //!
-//! 1. Nothing is cached between calls but the account and which order an
-//!    authorization belongs to (and which authorization a challenge): every
-//!    call reads the order, the authorization or the challenge afresh.
+//! 1. Kept between calls: the account, which order an authorization
+//!    belongs to (and which authorization a challenge), and a handle per
+//!    order being worked on (at most 16, for at most two hours, dropped
+//!    once the order is final), so a look at one authorization does not
+//!    fetch every authorization before it again. What a call returns is
+//!    read afresh: the order, the authorization, the challenge.
 //! 2. Every request has a time limit ([`AcmeClient::with_timeout`]); one
 //!    that runs out is [`AcmeError::Timeout`].
 //! 3. A problem document from the authority is [`AcmeError::Problem`], with
@@ -42,7 +45,9 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+// tokio's clock, so the tests can move it (order handles expire).
+use tokio::time::Instant;
 
 /// The default time limit of one request.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);

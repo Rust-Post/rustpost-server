@@ -2,9 +2,10 @@
 """Proves that the ACME model test bites (docs/acme.md 10).
 
 Seeds one bug at a time into rp-acme: each removes or weakens one guard
-of the controller. Runs the model test against it and counts the bugs it
-finds. A guard that no run finds is either redundant (delete it) or
-untested (add the rule to the model).
+of the controller or the client. Runs the model test, the direct tests
+and the client's unit tests against it and counts the bugs they find.
+A guard that no run finds is either redundant (delete it) or untested
+(add the rule to the model, or a direct test).
 
 Usage: scripts/acme_seeded_bugs.py [--seeds N] [--only NAME ...]
 
@@ -22,6 +23,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 CONTROLLER = "crates/rp-acme/src/controller.rs"
 PLAN = "crates/rp-acme/src/plan.rs"
 LIMITS = "crates/rp-acme/src/limits.rs"
+CLIENT = "crates/rp-acme/src/client.rs"
 
 # (name, rule, file, text, replacement). The text must occur once.
 BUGS = [
@@ -746,6 +748,34 @@ BUGS = [
         "            Some(cap) => state.next_attempt.map(|t| t.min(now + cap)),",
         "            Some(_) => state.next_attempt,",
     ),
+    (
+        "hold-not-cut-near-expiry",
+        "7",
+        CONTROLLER,
+        "            if let Some((_, _, until)) = self.hold.as_mut()\n                && *until > now + cap\n            {\n                *until = now + cap;\n            }\n",
+        "",
+    ),
+    (
+        "final-order-handle-kept",
+        "9",
+        CLIENT,
+        "        if matches!(snapshot.status, OrderStatus::Valid | OrderStatus::Invalid)",
+        "        if false && matches!(snapshot.status, OrderStatus::Valid | OrderStatus::Invalid)",
+    ),
+    (
+        "order-handles-unbounded",
+        "9",
+        CLIENT,
+        "            if orders.len() >= MAX_ORDERS {",
+        "            if false && orders.len() >= MAX_ORDERS {",
+    ),
+    (
+        "order-handles-never-expire",
+        "9",
+        CLIENT,
+        "            orders.retain(|_, (_, at)| at.elapsed() < ORDER_KEPT);",
+        "            let _ = ORDER_KEPT;",
+    ),
 ]
 
 
@@ -754,7 +784,8 @@ def run_model(seeds, steps):
     env.pop("ACME_MODEL_SEED", None)
     try:
         result = subprocess.run(
-            ["cargo", "test", "--release", "-q", "-p", "rp-acme", "--test", "model"],
+            # The model and the direct tests, and the client's unit tests.
+            ["cargo", "test", "--release", "-q", "-p", "rp-acme", "--features", "client"],
             cwd=ROOT,
             env=env,
             capture_output=True,

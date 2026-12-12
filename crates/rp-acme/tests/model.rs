@@ -6085,3 +6085,54 @@ fn a_failure_near_expiry_cuts_a_longer_written_wait() {
     let wait = state.next_attempt.unwrap() - w.now;
     assert!(wait <= limits::URGENT_BACKOFF + limits::URGENT_BACKOFF / 10);
 }
+
+/// Near expiry, a backoff held only in memory (its writes failed), set
+/// when there was time, is cut to the cap too, not only the written one
+/// (rule 7, docs/acme.md 7).
+#[test]
+fn a_backoff_held_in_memory_is_cut_near_expiry() {
+    let mut sim = Sim::new(&[0], &[]);
+    sim.run_until("the first certificate", |w| w.stats.installs == 1);
+    for _ in 0..20 {
+        sim.tick();
+    }
+    {
+        // Three days and an hour left: not near expiry yet.
+        let mut w = sim.w();
+        let not_after = w.current_cert().unwrap().not_after;
+        w.now = not_after - limits::URGENT_WITHIN - 3_600;
+        let mut state = state_of(&w);
+        state.failures = 4;
+        w.state_json = Some(serde_json::to_string(&state).unwrap());
+        w.dns.insert(HOST.to_string(), Dns::Missing);
+        // Both writes of the failure fail: a 12-hour wait held in memory.
+        w.fail_saves = 2;
+        w.nodes[0].wakes += 1;
+    }
+    sim.poll();
+    while let Some(id) = sim.sent(|c| matches!(c, Call::Resolve { .. })) {
+        sim.answer(id);
+    }
+    assert_eq!(
+        state_of(&sim.w()).failures,
+        4,
+        "the failure was not written"
+    );
+    let urgent = {
+        // Two hours later: near expiry, the DNS fixed.
+        let mut w = sim.w();
+        w.dns.insert(HOST.to_string(), Dns::Here);
+        w.now += 2 * 3_600;
+        w.nodes[0].wakes += 1;
+        w.now
+    };
+    sim.poll();
+    let orders = sim.w().order_sends.len();
+    sim.run_until("a renewal order", |w| w.order_sends.len() > orders);
+    let sent = *sim.w().order_sends.last().unwrap();
+    assert!(
+        sent - urgent <= limits::URGENT_BACKOFF + limits::URGENT_BACKOFF / 10,
+        "ordered after {}s",
+        sent - urgent
+    );
+}

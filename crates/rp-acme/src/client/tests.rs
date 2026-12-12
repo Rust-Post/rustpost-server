@@ -196,14 +196,26 @@ async fn a_silent_directory_times_out() {
     held.abort();
 }
 
-/// An in-memory ACME server with one order of `names` names: answers
-/// what the client asks and counts the requests by path.
+/// An in-memory ACME server: each new order gets its own URL with `names`
+/// names; answers what the client asks and counts the requests by path.
 struct FakeAcme {
     names: usize,
     requests: Mutex<HashMap<String, usize>>,
+    orders: Mutex<usize>,
+    /// Orders the server reports valid.
+    valid: Mutex<Vec<usize>>,
 }
 
 impl FakeAcme {
+    fn new(names: usize) -> Arc<Self> {
+        Arc::new(Self {
+            names,
+            requests: Mutex::new(HashMap::new()),
+            orders: Mutex::new(0),
+            valid: Mutex::new(Vec::new()),
+        })
+    }
+
     fn count(&self, prefix: &str) -> usize {
         self.requests
             .lock()
@@ -214,15 +226,20 @@ impl FakeAcme {
             .sum()
     }
 
-    fn order_body(&self) -> String {
+    fn order_body(&self, order: usize) -> String {
         let identifiers: Vec<String> = (0..self.names)
             .map(|k| format!(r#"{{"type":"dns","value":"n{k}.example.org"}}"#))
             .collect();
         let authorizations: Vec<String> = (0..self.names)
-            .map(|k| format!(r#""https://acme.test/authz/{k}""#))
+            .map(|k| format!(r#""https://acme.test/authz/{order}/{k}""#))
             .collect();
+        let status = if self.valid.lock().unwrap().contains(&order) {
+            "valid"
+        } else {
+            "pending"
+        };
         format!(
-            r#"{{"status":"pending","expires":"2030-01-01T00:00:00Z","identifiers":[{}],"authorizations":[{}],"finalize":"https://acme.test/finalize/1"}}"#,
+            r#"{{"status":"{status}","expires":"2030-01-01T00:00:00Z","identifiers":[{}],"authorizations":[{}],"finalize":"https://acme.test/finalize/{order}"}}"#,
             identifiers.join(","),
             authorizations.join(",")
         )
@@ -252,27 +269,38 @@ impl HttpClient for FakeAcme {
         } else if path == "/account" {
             (
                 201,
-                Some("https://acme.test/acct/1"),
+                Some("https://acme.test/acct/1".to_owned()),
                 r#"{"status":"valid"}"#.to_owned(),
             )
         } else if path == "/order" {
-            (201, Some("https://acme.test/orders/1"), self.order_body())
-        } else if path == "/orders/1" {
-            (200, None, self.order_body())
-        } else if let Some(k) = path.strip_prefix("/authz/") {
+            let order = {
+                let mut orders = self.orders.lock().unwrap();
+                *orders += 1;
+                *orders
+            };
+            (
+                201,
+                Some(format!("https://acme.test/orders/{order}")),
+                self.order_body(order),
+            )
+        } else if let Some(order) = path.strip_prefix("/orders/") {
+            (200, None, self.order_body(order.parse().unwrap()))
+        } else if let Some(rest) = path.strip_prefix("/authz/") {
+            let (order, k) = rest.split_once('/').unwrap();
             (
                 200,
                 None,
                 format!(
-                    r#"{{"status":"pending","identifier":{{"type":"dns","value":"n{k}.example.org"}},"challenges":[{{"type":"tls-alpn-01","url":"https://acme.test/chall/{k}","token":"tok{k}","status":"pending"}}]}}"#
+                    r#"{{"status":"pending","identifier":{{"type":"dns","value":"n{k}.example.org"}},"challenges":[{{"type":"tls-alpn-01","url":"https://acme.test/chall/{order}/{k}","token":"tok{k}","status":"pending"}}]}}"#
                 ),
             )
-        } else if let Some(k) = path.strip_prefix("/chall/") {
+        } else if let Some(rest) = path.strip_prefix("/chall/") {
+            let (order, k) = rest.split_once('/').unwrap();
             (
                 200,
                 None,
                 format!(
-                    r#"{{"type":"tls-alpn-01","url":"https://acme.test/chall/{k}","token":"tok{k}","status":"processing"}}"#
+                    r#"{{"type":"tls-alpn-01","url":"https://acme.test/chall/{order}/{k}","token":"tok{k}","status":"processing"}}"#
                 ),
             )
         } else {
@@ -295,17 +323,9 @@ impl HttpClient for FakeAcme {
     }
 }
 
-/// With many names, each authorization is fetched once per look, not once
-/// per earlier authorization too (an order handle is kept between calls).
-#[tokio::test]
-async fn authorizations_are_fetched_once_per_look() {
-    let names = 100;
-    let fake = Arc::new(FakeAcme {
-        names,
-        requests: Mutex::new(HashMap::new()),
-    });
-    let client = AcmeClient::with_http(fake.clone());
-    let opened = client
+/// An account at the in-memory server.
+async fn fake_authority(fake: &Arc<FakeAcme>) -> Arc<dyn Authority> {
+    AcmeClient::with_http(fake.clone())
         .open(&AccountRequest {
             directory_url: "https://acme.test/directory".into(),
             contact: None,
@@ -313,10 +333,22 @@ async fn authorizations_are_fetched_once_per_look() {
             credentials: None,
         })
         .await
-        .unwrap();
-    let authority = opened.authority;
-    let order_names: Vec<String> = (0..names).map(|k| format!("n{k}.example.org")).collect();
-    let order = authority.new_order(&order_names, None).await.unwrap();
+        .unwrap()
+        .authority
+}
+
+fn fake_names(n: usize) -> Vec<String> {
+    (0..n).map(|k| format!("n{k}.example.org")).collect()
+}
+
+/// With many names, each authorization is fetched once per look, not once
+/// per earlier authorization too (an order handle is kept between calls).
+#[tokio::test]
+async fn authorizations_are_fetched_once_per_look() {
+    let names = 100;
+    let fake = FakeAcme::new(names);
+    let authority = fake_authority(&fake).await;
+    let order = authority.new_order(&fake_names(names), None).await.unwrap();
     assert_eq!(order.authorizations.len(), names);
     // A pass as the controller makes it: look, say ready, look again.
     for (k, url) in order.authorizations.iter().enumerate() {
@@ -333,4 +365,89 @@ async fn authorizations_are_fetched_once_per_look() {
     assert_eq!(fake.count("/authz/"), 2 * names);
     assert_eq!(fake.count("/chall/"), names);
     assert!(fake.count("/orders/") <= 1);
+}
+
+/// A handle is dropped once its order is final: the next look at one of
+/// its authorizations fetches the order again.
+#[tokio::test]
+async fn a_final_order_is_forgotten() {
+    let fake = FakeAcme::new(2);
+    let authority = fake_authority(&fake).await;
+    let order = authority.new_order(&fake_names(2), None).await.unwrap();
+    authority
+        .authorization(&order.authorizations[0])
+        .await
+        .unwrap();
+    let fetched = fake.count("/orders/");
+    authority
+        .authorization(&order.authorizations[1])
+        .await
+        .unwrap();
+    assert_eq!(fake.count("/orders/"), fetched, "the handle is kept");
+    fake.valid.lock().unwrap().push(1);
+    authority.order(&order.url).await.unwrap();
+    let fetched = fake.count("/orders/");
+    authority
+        .authorization(&order.authorizations[0])
+        .await
+        .unwrap();
+    assert_eq!(
+        fake.count("/orders/"),
+        fetched + 1,
+        "the handle was dropped"
+    );
+}
+
+/// At most 16 handles: the 17th order's evicts the oldest.
+#[tokio::test]
+async fn the_seventeenth_order_evicts_the_oldest() {
+    let fake = FakeAcme::new(1);
+    let authority = fake_authority(&fake).await;
+    let mut orders = Vec::new();
+    for _ in 0..17 {
+        let order = authority.new_order(&fake_names(1), None).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        authority
+            .authorization(&order.authorizations[0])
+            .await
+            .unwrap();
+        orders.push(order);
+    }
+    // The newest is kept, the oldest was evicted.
+    let fetched = fake.count("/orders/");
+    authority
+        .authorization(&orders[16].authorizations[0])
+        .await
+        .unwrap();
+    assert_eq!(fake.count("/orders/"), fetched);
+    authority
+        .authorization(&orders[0].authorizations[0])
+        .await
+        .unwrap();
+    assert_eq!(fake.count("/orders/"), fetched + 1);
+}
+
+/// A handle older than two hours is dropped.
+#[tokio::test(start_paused = true)]
+async fn an_old_order_handle_is_dropped() {
+    let fake = FakeAcme::new(1);
+    let authority = fake_authority(&fake).await;
+    let order = authority.new_order(&fake_names(1), None).await.unwrap();
+    authority
+        .authorization(&order.authorizations[0])
+        .await
+        .unwrap();
+    let fetched = fake.count("/orders/");
+    tokio::time::advance(Duration::from_secs(3_600)).await;
+    authority
+        .authorization(&order.authorizations[0])
+        .await
+        .unwrap();
+    assert_eq!(fake.count("/orders/"), fetched, "kept within two hours");
+    tokio::time::advance(Duration::from_secs(2 * 3_600 + 1)).await;
+    authority
+        .authorization(&order.authorizations[0])
+        .await
+        .unwrap();
+    assert_eq!(fake.count("/orders/"), fetched + 1);
 }

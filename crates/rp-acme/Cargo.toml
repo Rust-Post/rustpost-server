@@ -49,7 +49,8 @@ x509-cert.workspace = true
 
 [dev-dependencies]
 base64.workspace = true
-tokio.workspace = true
+# test-util: the client's tests pause and advance tokio's clock.
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true
