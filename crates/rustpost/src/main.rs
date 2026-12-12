@@ -419,6 +419,29 @@ enum Top {
     /// Check or move the message store (docs/storage.md)
     #[command(subcommand)]
     Blobs(BlobsCommand),
+    /// The server's certificate in the database (docs/acme.md)
+    #[command(subcommand)]
+    Tls(TlsCommand),
+}
+
+#[derive(Subcommand)]
+enum TlsCommand {
+    /// Store a certificate and its key (PEM files) in the database as the
+    /// uploaded certificate, its key the current one: what a server with
+    /// [tls] managed = true serves, and the key a later ACME order keeps.
+    /// The way from [tls] files to managed (docs/acme.md 1)
+    Import {
+        /// The certificate chain, server certificate first
+        #[arg(long)]
+        cert: PathBuf,
+        /// Its private key
+        #[arg(long)]
+        key: PathBuf,
+        /// Replace the key of a certificate already in the database even
+        /// though a TLSA record names it
+        #[arg(long)]
+        confirm_key_change: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -543,6 +566,36 @@ fn zone_line(record: &rp_admin_api::DnsRecord) -> String {
 }
 
 /// `rustpost dns`: the records to publish, or with `check` how they stand.
+/// `rustpost tls import` (docs/acme.md 1).
+async fn import_certificate(
+    config: &Config,
+    cert: &std::path::Path,
+    key: &std::path::Path,
+    confirm_key_change: bool,
+) -> anyhow::Result<()> {
+    let read = |path: &std::path::Path| {
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))
+    };
+    let (cert_pem, key_pem) = (read(cert)?, read(key)?);
+    let (mail, postgres, _) = open_stores(config).await?;
+    let admin = rp_admin_api::Admin::new(mail, &config.hostname).with_tls_store(postgres);
+    let generation = admin
+        .import_certificate(&cert_pem, &key_pem, confirm_key_change)
+        .await
+        .map_err(|why| anyhow::anyhow!("the certificate was not imported: {why}"))?;
+    println!(
+        "imported {} as certificate generation {generation}",
+        cert.display()
+    );
+    if !config.tls_managed {
+        println!(
+            "to serve it: replace cert and key in [tls] with managed = true and restart \
+             (docs/acme.md 1)"
+        );
+    }
+    Ok(())
+}
+
 async fn print_dns(config: &Config, domain: &str, check: bool) -> anyhow::Result<()> {
     let (mail, postgres, _) = open_stores(config).await?;
     let certificates = if config.tls_managed {
@@ -1189,6 +1242,11 @@ async fn main() -> anyhow::Result<()> {
             change_grant(&config, &address, domain.as_deref(), false).await
         }
         Top::Dns { domain, check } => print_dns(&config, &domain, check).await,
+        Top::Tls(TlsCommand::Import {
+            cert,
+            key,
+            confirm_key_change,
+        }) => import_certificate(&config, &cert, &key, confirm_key_change).await,
         Top::Blobs(BlobsCommand::Check { backend }) => {
             let backend = match backend {
                 Some(name) => config.blobs.named(&name)?,

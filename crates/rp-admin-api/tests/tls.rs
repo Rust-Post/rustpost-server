@@ -27,8 +27,15 @@ const HOST: &str = "mail.example.net";
 const NOW: i64 = 1_800_000_000;
 const DIRECTORY: &str = "https://acme.test/directory";
 
+/// Something to run while a TLSA lookup is under way, as another
+/// administrator's request would.
+type Hook = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
 #[derive(Default)]
-struct FakeDns(Mutex<HashMap<(String, RecordKind), Vec<String>>>);
+struct FakeDns(
+    Mutex<HashMap<(String, RecordKind), Vec<String>>>,
+    Mutex<Option<Hook>>,
+);
 
 impl FakeDns {
     fn set(&self, name: &str, kind: RecordKind, records: &[&str]) {
@@ -38,6 +45,11 @@ impl FakeDns {
             .unwrap()
             .insert((name.trim_end_matches('.').to_owned(), kind), records);
     }
+
+    /// Runs `hook` during the next TLSA lookup, after it read its answer.
+    fn during_next_tlsa_lookup(&self, hook: Hook) {
+        *self.1.lock().unwrap() = Some(hook);
+    }
 }
 
 #[async_trait]
@@ -45,6 +57,14 @@ impl DnsResolver for FakeDns {
     async fn lookup(&self, name: &str, kind: RecordKind) -> Result<Vec<String>, DnsError> {
         let key = (name.trim_end_matches('.').to_ascii_lowercase(), kind);
         let records = self.0.lock().unwrap().get(&key).cloned();
+        // The answer is the one from before the hook ran: the lookup was
+        // under way when the other request committed.
+        if kind == RecordKind::Tlsa {
+            let hook = self.1.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook.await;
+            }
+        }
         match records.as_deref() {
             Some([one]) if one == "FAIL" => Err(DnsError::Failed),
             _ => Ok(records.unwrap_or_default()),
@@ -132,6 +152,21 @@ struct Env {
     clock: Arc<AtomicI64>,
     root: Caller,
     dana: Caller,
+    /// What the listener serves, when the test gave one.
+    served: Option<Arc<rp_net::CertStore>>,
+    admin: Admin,
+}
+
+/// A listener's store in managed mode before the first reload: a
+/// certificate for the hostname that is not from the database, checking
+/// what it installs against the test's clock.
+fn served_managed() -> Arc<rp_net::CertStore> {
+    Arc::new(
+        rp_net::CertStore::self_signed(&[HOST.to_string()], NOW - 60, 30)
+            .unwrap()
+            .with_hostname(HOST)
+            .with_clock(Arc::new(|| NOW)),
+    )
 }
 
 /// What `[tls]` files would load: a certificate for the hostname.
@@ -183,7 +218,7 @@ async fn env_with(mode: TlsMode, served: Option<Arc<rp_net::CertStore>>) -> Env 
     let clock = Arc::new(AtomicI64::new(NOW));
     let admin = Admin::new(mail, HOST)
         .with_resolver(dns.clone())
-        .with_certificates(served, None)
+        .with_certificates(served.clone(), None)
         .with_tls_mode(mode)
         .with_tls_store(store.clone())
         .with_acme_open_limit(Duration::from_millis(300))
@@ -198,7 +233,7 @@ async fn env_with(mode: TlsMode, served: Option<Arc<rp_net::CertStore>>) -> Env 
             let clock = clock.clone();
             Arc::new(move || clock.load(Ordering::SeqCst))
         });
-    let router = rp_admin_api::router(admin);
+    let router = rp_admin_api::router(admin.clone());
     let dana = callers.pop().unwrap();
     let root = callers.pop().unwrap();
     Env {
@@ -211,6 +246,8 @@ async fn env_with(mode: TlsMode, served: Option<Arc<rp_net::CertStore>>) -> Env 
         clock,
         root,
         dana,
+        served,
+        admin,
     }
 }
 
@@ -288,6 +325,37 @@ impl Env {
 
     async fn root(&self, method: &str, path: &str, body: Option<Value>) -> Reply {
         self.send(method, path, body, Some(&self.root)).await
+    }
+
+    /// What the server does after a change: the listener loads the
+    /// database's newest certificate (rustpost's reload).
+    async fn reload(&self) {
+        let served = self.served.as_ref().expect("a listener");
+        let certificate = self.store.current_certificate().await.unwrap().unwrap();
+        let keys = self.store.tls_keys().await.unwrap();
+        let key = keys.iter().find(|k| k.id == certificate.key_id).unwrap();
+        served
+            .install_pem(certificate.generation, &certificate.chain_pem, &key.pkcs8)
+            .unwrap();
+    }
+
+    /// The staged key's TLSA record, as the console shows it.
+    async fn staged_tlsa(&self) -> String {
+        let tls = self.root("GET", "/tls", None).await;
+        tls.body["keys"]["next"]["tlsa"]
+            .as_str()
+            .expect("a staged key")
+            .to_owned()
+    }
+
+    async fn switch(&self, tlsa: &str) -> Reply {
+        self.root("POST", "/tls/key/switch", Some(json!({ "tlsa": tlsa })))
+            .await
+    }
+
+    async fn drop_staged(&self, tlsa: &str) -> Reply {
+        self.root("DELETE", "/tls/key/next", Some(json!({ "tlsa": tlsa })))
+            .await
     }
 
     fn changes(&self) -> usize {
@@ -408,6 +476,7 @@ async fn a_new_server_has_nothing_yet_and_offers_names() {
             "editable": true,
             "httpChallengeAvailable": false,
             "certificate": null,
+            "pendingGeneration": null,
             "acme": null,
             "keys": {"current": null, "next": null},
             "candidates": [
@@ -744,8 +813,9 @@ async fn the_preflight_says_where_each_name_points() {
 /// A next key straight in the store: the route that makes one needs the
 /// x509 helpers.
 async fn stage_directly(env: &Env) -> i64 {
+    let pkcs8 = rp_acme::x509::generate_key(KeyType::EcdsaP256).unwrap();
     env.store
-        .add_tls_key(KeyType::EcdsaP256, b"next key", KeyState::Next, NOW - 10)
+        .add_tls_key(KeyType::EcdsaP256, &pkcs8, KeyState::Next, NOW - 10)
         .await
         .unwrap()
         .id
@@ -755,8 +825,9 @@ async fn stage_directly(env: &Env) -> i64 {
 async fn without_dane_the_staged_key_is_switched_at_once() {
     let env = managed().await;
     env.put_acme().await;
-    let missing = env.root("POST", "/tls/key/switch", None).await;
-    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    let missing = env.switch("3 1 1 00").await;
+    assert_eq!(missing.status, StatusCode::CONFLICT);
+    assert_eq!(missing.code(), "tls.key_changed");
 
     let old = env
         .store
@@ -773,7 +844,17 @@ async fn without_dane_the_staged_key_is_switched_at_once() {
         "2027-01-15T08:00:00Z"
     );
     let changes = env.changes();
-    let switched = env.root("POST", "/tls/key/switch", None).await;
+    // The key is named by the record the administrator saw, which the
+    // request must carry.
+    let unnamed = env.root("POST", "/tls/key/switch", None).await;
+    assert_eq!(
+        unnamed.errors(),
+        [("tlsa".to_owned(), "value.required".to_owned())]
+    );
+    let tlsa = tls.body["keys"]["next"]["tlsa"].as_str().unwrap();
+    let switched = env
+        .switch(&tlsa.to_uppercase().replace("3 1 1 ", "3  1 1 "))
+        .await;
     assert_eq!(switched.status, StatusCode::OK, "{}", switched.body);
     assert_eq!(switched.body["keys"]["next"], Value::Null);
     assert_eq!(switched.body["acme"]["renewRequested"], true);
@@ -798,13 +879,17 @@ async fn with_dane_a_key_whose_record_is_not_seen_waits() {
     );
     let tls = env.root("GET", "/tls", None).await;
     assert_eq!(tls.body["keys"]["next"]["switchAllowedAt"], Value::Null);
-    let early = env.root("POST", "/tls/key/switch", None).await;
+    let tlsa = tls.body["keys"]["next"]["tlsa"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let early = env.switch(&tlsa).await;
     assert_eq!(early.status, StatusCode::CONFLICT);
     assert_eq!(early.code(), "tls.key_switch_early");
     // A lookup that fails is no sighting either.
     env.dns
         .set(&format!("_25._tcp.{HOST}"), RecordKind::Tlsa, &["FAIL"]);
-    let early = env.root("POST", "/tls/key/switch", None).await;
+    let early = env.switch(&tlsa).await;
     assert_eq!(early.code(), "tls.key_switch_early");
     let keys = env.store.tls_keys().await.unwrap();
     assert!(keys.iter().any(|k| k.state == KeyState::Next));
@@ -815,14 +900,23 @@ async fn with_dane_a_key_whose_record_is_not_seen_waits() {
 async fn a_staged_key_can_be_dropped() {
     let env = managed().await;
     stage_directly(&env).await;
-    let dropped = env.root("DELETE", "/tls/key/next", None).await;
+    let tlsa = env.staged_tlsa().await;
+    // The old body-less form names no key: refused.
+    let unnamed = env.root("DELETE", "/tls/key/next", None).await;
+    assert_eq!(
+        unnamed.errors(),
+        [("tlsa".to_owned(), "value.required".to_owned())]
+    );
+    let dropped = env.drop_staged(&tlsa).await;
     assert_eq!(dropped.status, StatusCode::OK, "{}", dropped.body);
     assert_eq!(dropped.body["keys"]["next"], Value::Null);
     assert!(env.store.tls_keys().await.unwrap().is_empty());
     assert_eq!(env.changes(), 1);
-    // Twice is fine.
-    let again = env.root("DELETE", "/tls/key/next", None).await;
-    assert_eq!(again.status, StatusCode::OK);
+    // Twice: the key it names is gone.
+    let again = env.drop_staged(&tlsa).await;
+    assert_eq!(again.status, StatusCode::CONFLICT);
+    assert_eq!(again.code(), "tls.key_changed");
+    assert_eq!(env.changes(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -859,7 +953,7 @@ fn certificate(names: &[&str]) -> (String, String) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_upload_is_checked_and_becomes_the_source() {
-    let env = managed().await;
+    let env = env_with(TlsMode::Managed, Some(served_managed())).await;
     env.put_acme().await;
     let (cert, key) = certificate(&[HOST, "autoconfig.example.test"]);
     let (_, other_key) = certificate(&[HOST]);
@@ -911,6 +1005,10 @@ async fn an_upload_is_checked_and_becomes_the_source() {
     assert_eq!(uploaded.status, StatusCode::OK, "{}", uploaded.body);
     assert_eq!(uploaded.body["source"], "uploaded");
     assert_eq!(uploaded.body["acme"], Value::Null);
+    assert_eq!(uploaded.body["pendingGeneration"], 1);
+    // The listener loads it (what the server does when told).
+    env.reload().await;
+    let uploaded = env.root("GET", "/tls", None).await;
     let served = &uploaded.body["certificate"];
     assert_eq!(served["generation"], 1);
     assert_eq!(served["keyType"], "ecdsa-p256");
@@ -930,7 +1028,7 @@ async fn an_upload_is_checked_and_becomes_the_source() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_upload_with_another_key_asks_first_under_dane() {
-    let env = managed().await;
+    let env = env_with(TlsMode::Managed, Some(served_managed())).await;
     let (cert, key) = certificate(&[HOST]);
     let first = env
         .root(
@@ -940,6 +1038,8 @@ async fn an_upload_with_another_key_asks_first_under_dane() {
         )
         .await;
     assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+    env.reload().await;
+    let first = env.root("GET", "/tls", None).await;
     let tlsa = first.body["certificate"]["tlsa"]
         .as_str()
         .unwrap()
@@ -964,7 +1064,7 @@ async fn an_upload_with_another_key_asks_first_under_dane() {
         )
         .await;
     assert_eq!(confirmed.status, StatusCode::OK);
-    assert_eq!(confirmed.body["certificate"]["generation"], 2);
+    assert_eq!(confirmed.body["pendingGeneration"], 2);
     let keys = env.store.tls_keys().await.unwrap();
     assert_eq!(
         keys.iter().filter(|k| k.state == KeyState::Current).count(),
@@ -992,46 +1092,46 @@ async fn with_dane_the_staged_key_waits_for_its_record_and_its_ttl() {
 
     let name = format!("_25._tcp.{HOST}");
     env.dns.set(&name, RecordKind::Tlsa, &["3 1 1 0f3a"]);
-    assert_eq!(
-        env.root("POST", "/tls/key/switch", None).await.code(),
-        "tls.key_switch_early"
-    );
+    assert_eq!(env.switch(&next).await.code(), "tls.key_switch_early");
     env.dns.set(&name, RecordKind::Tlsa, &["3 1 1 0f3a", &next]);
     let seen = env.root("GET", "/tls", None).await;
     assert_eq!(
         seen.body["keys"]["next"]["firstSeenInDns"],
         "2027-01-15T08:00:00Z"
     );
-    // A fake resolver tells no TTL: an hour. Until then the switch is not
-    // allowed, and switchAllowedAt is null (docs/acme.md 11).
+    // A fake resolver tells no TTL (an hour), and the wait is at least a
+    // day whatever the TTL (CodeRabbit 4894302489): a cache may still hold
+    // the RRset from before, under the longer TTL it had then. Until then
+    // the switch is not allowed, and switchAllowedAt is null
+    // (docs/acme.md 11).
     assert_eq!(seen.body["keys"]["next"]["switchAllowedAt"], Value::Null);
-    env.clock.store(NOW + 3599, Ordering::SeqCst);
-    assert_eq!(
-        env.root("POST", "/tls/key/switch", None).await.code(),
-        "tls.key_switch_early"
-    );
-    let early = env.root("GET", "/tls", None).await;
-    assert_eq!(early.body["keys"]["next"]["switchAllowedAt"], Value::Null);
-    env.clock.store(NOW + 3600, Ordering::SeqCst);
+    for early_at in [NOW + 3600, NOW + 86_399] {
+        env.clock.store(early_at, Ordering::SeqCst);
+        assert_eq!(env.switch(&next).await.code(), "tls.key_switch_early");
+        let early = env.root("GET", "/tls", None).await;
+        assert_eq!(early.body["keys"]["next"]["switchAllowedAt"], Value::Null);
+    }
+    env.clock.store(NOW + 86_400, Ordering::SeqCst);
     let allowed = env.root("GET", "/tls", None).await;
     assert_eq!(
         allowed.body["keys"]["next"]["switchAllowedAt"],
-        "2027-01-15T09:00:00Z"
+        "2027-01-16T08:00:00Z"
     );
-    let switched = env.root("POST", "/tls/key/switch", None).await;
+    let switched = env.switch(&next).await;
     assert_eq!(switched.status, StatusCode::OK, "{}", switched.body);
     assert_eq!(switched.body["keys"]["current"]["tlsa"], next.as_str());
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_served_certificate_is_described() {
-    let env = managed().await;
+    let env = env_with(TlsMode::Managed, Some(served_managed())).await;
+    let (cert, key) = certificate(&[HOST]);
+    let pkcs8 = rp_acme::x509::key_from_pem(&key).unwrap();
     let key = env
         .store
-        .add_tls_key(KeyType::EcdsaP256, b"k", KeyState::Current, NOW)
+        .add_tls_key(KeyType::EcdsaP256, &pkcs8, KeyState::Current, NOW)
         .await
         .unwrap();
-    let (cert, _) = certificate(&[HOST]);
     env.store
         .install_certificate(
             NewCertificate {
@@ -1046,6 +1146,7 @@ async fn the_served_certificate_is_described() {
         )
         .await
         .unwrap();
+    env.reload().await;
     let tls = env.root("GET", "/tls", None).await;
     let served = &tls.body["certificate"];
     assert_eq!(served["generation"], 1);
@@ -1212,7 +1313,7 @@ async fn after_the_switch_the_new_key_stays_on_the_dns_check() {
         .as_str()
         .unwrap()
         .to_owned();
-    let switched = env.root("POST", "/tls/key/switch", None).await;
+    let switched = env.switch(&next).await;
     assert_eq!(switched.status, StatusCode::OK, "{}", switched.body);
     assert_eq!(switched.body["keys"]["current"]["tlsa"], next.as_str());
     let after = env
@@ -1221,4 +1322,271 @@ async fn after_the_switch_the_new_key_stays_on_the_dns_check() {
     let mut found = Vec::new();
     objects_with(&after.body, "value", &next, &mut found);
     assert_eq!(found.len(), 1, "{}", after.body);
+
+    // A key staged before the switched one is served: both stay listed
+    // (CodeRabbit 4897628039), the switched one the next order uses and
+    // the staged one, next to the served one.
+    let restaged = env.root("POST", "/tls/key/next", None).await;
+    let later = restaged.body["keys"]["next"]["tlsa"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let check = env
+        .root("GET", "/domains/example.test/dns/check", None)
+        .await;
+    for wanted in [&next, &later] {
+        let mut found = Vec::new();
+        objects_with(&check.body, "value", wanted, &mut found);
+        assert_eq!(found.len(), 1, "{wanted}: {}", check.body);
+    }
+    let mut tlsa = Vec::new();
+    objects_with(&check.body, "purpose", "dane", &mut tlsa);
+    assert_eq!(tlsa.len(), 3, "the served key and the two to come");
+}
+
+// ---------------------------------------------------------------------------
+// A change commits only against the state it was checked on (CodeRabbit
+// round of PR 34).
+
+/// CodeRabbit 4897628049: the switch names the key the administrator
+/// checked. Another administrator dropped it and staged another meanwhile:
+/// the switch is refused and promotes nothing; so is a drop of the old one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_switch_or_drop_acts_only_on_the_key_it_names() {
+    let env = managed().await;
+    env.put_acme().await;
+    stage_directly(&env).await;
+    let checked = env.staged_tlsa().await;
+    // The other administrator.
+    assert_eq!(env.drop_staged(&checked).await.status, StatusCode::OK);
+    let other_id = stage_directly(&env).await;
+    let other = env.staged_tlsa().await;
+    assert_ne!(other, checked);
+    let epoch = env.store.tls_settings().await.unwrap().unwrap().epoch;
+    for reply in [env.switch(&checked).await, env.drop_staged(&checked).await] {
+        assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.body);
+        assert_eq!(reply.code(), "tls.key_changed");
+    }
+    let keys = env.store.tls_keys().await.unwrap();
+    let staged = keys.iter().find(|k| k.state == KeyState::Next).unwrap();
+    assert_eq!(staged.id, other_id);
+    assert!(keys.iter().all(|k| k.state != KeyState::Current));
+    assert_eq!(
+        env.store.tls_settings().await.unwrap().unwrap().epoch,
+        epoch
+    );
+    // The key that is staged goes through when named.
+    assert_eq!(env.switch(&other).await.status, StatusCode::OK);
+}
+
+/// CodeRabbit 4897628047: an upload checked against one certificate does
+/// not replace another that came in while it was checked. Here the first
+/// upload changes the key with no TLSA record published, and during its
+/// DNS lookup another upload commits and the record appears: checked again
+/// against the new certificate, the first is a DANE key change.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_is_checked_again_when_another_came_in_meanwhile() {
+    let env = env_with(TlsMode::Managed, Some(served_managed())).await;
+    let (first_cert, first_key) = certificate(&[HOST]);
+    let first = env
+        .root(
+            "PUT",
+            "/tls/upload",
+            Some(json!({"cert": first_cert, "key": first_key})),
+        )
+        .await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+    env.reload().await;
+
+    let (late_cert, late_key) = certificate(&[HOST]);
+    let (meanwhile_cert, meanwhile_key) = certificate(&[HOST]);
+    let meanwhile_tlsa = {
+        let info = rp_acme::x509::parse_chain(&meanwhile_cert).unwrap();
+        format!("3 1 1 {}", info.spki_sha256)
+    };
+    let expected_tlsa = meanwhile_tlsa.clone();
+    // While the late upload looks TLSA up: the other upload commits, with
+    // its record published.
+    let router = env.router.clone();
+    let root = env.root.clone();
+    let dns = env.dns.clone();
+    env.dns.during_next_tlsa_lookup(Box::pin(async move {
+        let mut request = Request::builder()
+            .method("PUT")
+            .uri("/tls/upload")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"cert": meanwhile_cert, "key": meanwhile_key, "confirmKeyChange": true})
+                    .to_string(),
+            ))
+            .unwrap();
+        request.extensions_mut().insert(root);
+        let response = router.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        dns.set(
+            &format!("_25._tcp.{HOST}"),
+            RecordKind::Tlsa,
+            &[&meanwhile_tlsa],
+        );
+    }));
+    let late = env
+        .root(
+            "PUT",
+            "/tls/upload",
+            Some(json!({"cert": late_cert, "key": late_key})),
+        )
+        .await;
+    assert_eq!(late.status, StatusCode::CONFLICT, "{}", late.body);
+    assert_eq!(late.code(), "tls.dane_key_change");
+    let stored = env.store.current_certificate().await.unwrap().unwrap();
+    assert_eq!(stored.generation, 2, "the late upload replaced nothing");
+    let served_now = rp_acme::x509::parse_chain(&stored.chain_pem).unwrap();
+    assert_eq!(
+        format!("3 1 1 {}", served_now.spki_sha256),
+        expected_tlsa,
+        "the certificate that came in meanwhile stays"
+    );
+}
+
+/// CodeRabbit 4897628044: every certificate of an uploaded chain must read
+/// as the listener reads it. An intermediate whose subjectAltName does not
+/// decode is refused before anything is stored.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_with_an_unreadable_intermediate_is_refused() {
+    let env = managed().await;
+    let (leaf, key) = certificate(&[HOST]);
+    let broken = {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.not_before = time::OffsetDateTime::from_unix_timestamp(NOW - 86_400).unwrap();
+        params.not_after = time::OffsetDateTime::from_unix_timestamp(NOW + 90 * 86_400).unwrap();
+        // subjectAltName (2.5.29.17) holding a BOOLEAN, not a sequence.
+        params
+            .custom_extensions
+            .push(rcgen::CustomExtension::from_oid_content(
+                &[2, 5, 29, 17],
+                vec![0x01, 0x01, 0xff],
+            ));
+        params.self_signed(&key).unwrap().pem()
+    };
+    // The chain parser reads the leaf only; the listener reads all.
+    assert!(rp_acme::x509::parse_chain(&format!("{leaf}{broken}")).is_ok());
+    let reply = env
+        .root(
+            "PUT",
+            "/tls/upload",
+            Some(json!({"cert": format!("{leaf}{broken}"), "key": key})),
+        )
+        .await;
+    assert_eq!(
+        reply.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        reply.body
+    );
+    assert_eq!(reply.code(), "tls.invalid");
+    assert!(
+        reply.body["detail"]
+            .as_str()
+            .unwrap()
+            .starts_with("certificate 2 of the chain"),
+        "{}",
+        reply.body
+    );
+    assert_eq!(env.store.current_certificate().await.unwrap(), None);
+    assert_eq!(env.changes(), 0);
+}
+
+/// CodeRabbit 4897628041: the status shows what the listener serves, and
+/// a newer certificate in the database that it does not serve yet as
+/// `pendingGeneration`.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_status_shows_the_served_certificate_and_the_pending_one() {
+    let env = env_with(TlsMode::Managed, Some(served_managed())).await;
+    let before = env.root("GET", "/tls", None).await;
+    // The listener's own certificate, not from the database yet.
+    assert_eq!(before.body["certificate"]["generation"], Value::Null);
+    assert_eq!(before.body["pendingGeneration"], Value::Null);
+    let placeholder = before.body["certificate"]["tlsa"].clone();
+
+    let (cert, key) = certificate(&[HOST, "autoconfig.example.test"]);
+    let uploaded = env
+        .root(
+            "PUT",
+            "/tls/upload",
+            Some(json!({"cert": cert, "key": key})),
+        )
+        .await;
+    assert_eq!(uploaded.status, StatusCode::OK, "{}", uploaded.body);
+    // Stored, not served yet: the listener still has the old one.
+    assert_eq!(uploaded.body["certificate"]["tlsa"], placeholder);
+    assert_eq!(uploaded.body["certificate"]["generation"], Value::Null);
+    assert_eq!(uploaded.body["pendingGeneration"], 1);
+
+    env.reload().await;
+    let after = env.root("GET", "/tls", None).await;
+    assert_eq!(after.body["certificate"]["generation"], 1);
+    assert_eq!(
+        after.body["certificate"]["names"],
+        json!([HOST, "autoconfig.example.test"])
+    );
+    assert_eq!(after.body["pendingGeneration"], Value::Null);
+    assert_eq!(
+        after.body["keys"]["current"]["tlsa"],
+        after.body["certificate"]["tlsa"]
+    );
+
+    // Managed without a listener's store (a command): nothing is served,
+    // and the database's newest is pending.
+    let unserved = managed().await;
+    let tls = unserved.root("GET", "/tls", None).await;
+    assert_eq!(tls.body["certificate"], Value::Null);
+    assert_eq!(tls.body["pendingGeneration"], Value::Null);
+}
+
+/// CodeRabbit 4894302477: `rustpost tls import` moves the certificate an
+/// installation serves from files into the database while `[tls]` still
+/// names the files, so managed mode starts with it (not a placeholder),
+/// and its key stays the current one when ACME is chosen afterwards.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_certificate_from_files_is_imported_with_its_key() {
+    let env = env_with(TlsMode::Files, Some(served_files())).await;
+    let (cert, key) = certificate(&[HOST]);
+    let generation = env
+        .admin
+        .import_certificate(&cert, &key, false)
+        .await
+        .unwrap();
+    assert_eq!(generation, 1);
+    let stored = env.store.current_certificate().await.unwrap().unwrap();
+    assert_eq!(stored.source, CertSource::Uploaded);
+    let keys = env.store.tls_keys().await.unwrap();
+    let current = keys.iter().find(|k| k.state == KeyState::Current).unwrap();
+    assert_eq!(current.pkcs8, rp_acme::x509::key_from_pem(&key).unwrap());
+    assert_eq!(stored.key_id, current.id);
+    // The same checks as an upload.
+    let (other, other_key) = certificate(&["mail.example.com"]);
+    let refused = env
+        .admin
+        .import_certificate(&other, &other_key, false)
+        .await;
+    assert!(refused.unwrap_err().starts_with("tls.invalid: "));
+
+    // Managed now: the imported certificate is the served one, and moving
+    // to ACME keeps its key for the next order.
+    let managed = env_with(TlsMode::Managed, Some(served_managed())).await;
+    let generation = managed
+        .admin
+        .import_certificate(&cert, &key, false)
+        .await
+        .unwrap();
+    managed.reload().await;
+    assert_eq!(managed.put_acme().await.status, StatusCode::OK);
+    let tls = managed.root("GET", "/tls", None).await;
+    assert_eq!(tls.body["certificate"]["generation"], generation);
+    assert_eq!(tls.body["source"], "acme");
+    assert_eq!(
+        tls.body["keys"]["current"]["tlsa"],
+        tls.body["certificate"]["tlsa"]
+    );
 }

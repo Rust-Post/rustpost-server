@@ -189,6 +189,7 @@ where
     tls::the_first_account_credentials_win(make().await).await;
     tls::one_current_key_and_one_next_key(make().await).await;
     tls::a_dropped_key_in_use_is_retired(make().await).await;
+    tls::admin_changes_commit_only_against_their_baseline(make().await).await;
     tls::challenge_answers_follow_epoch_and_expiry(make().await).await;
     tls::a_renewal_request_needs_settings(make().await).await;
     tls::the_placeholder_goes_only_into_an_empty_store(make().await).await;

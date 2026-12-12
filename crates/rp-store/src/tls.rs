@@ -22,6 +22,12 @@
 //!    caller's only if none were there.
 //! 6. [`TlsStore::upload_certificate`] is all or nothing: the key, the
 //!    source, the epoch and the certificate change together, or none does.
+//! 7. An administrator's change commits only against the state it was
+//!    decided on: [`TlsStore::switch_tls_key`] and
+//!    [`TlsStore::drop_next_tls_key`] name the staged key, and
+//!    [`TlsStore::upload_certificate`] the generation it replaces. Each
+//!    compares inside its own transaction, under the lock its write takes,
+//!    and changes nothing on a difference.
 
 use crate::Result;
 use async_trait::async_trait;
@@ -246,10 +252,14 @@ pub trait TlsStore: Send + Sync {
         now: i64,
     ) -> Result<TlsKey>;
     /// Makes the `Next` key `Current` and the old one `Retired`, and bumps
-    /// the epoch (rule 1). `NotFound` without a `Next` key.
-    async fn switch_tls_key(&self, now: i64) -> Result<TlsSettings>;
-    /// Deletes the `Next` key, if any.
-    async fn drop_next_tls_key(&self) -> Result<()>;
+    /// the epoch (rule 1), if the `Next` key is `expected_next` (rule 7).
+    /// `NotFound` without a `Next` key, `Conflict("tls_key")` when it is
+    /// another one.
+    async fn switch_tls_key(&self, expected_next: i64, now: i64) -> Result<TlsSettings>;
+    /// Deletes the `Next` key if it is `expected_next` (rule 7); retires it
+    /// instead when a certificate names it. `NotFound` without a `Next`
+    /// key, `Conflict("tls_key")` when it is another one.
+    async fn drop_next_tls_key(&self, expected_next: i64) -> Result<()>;
     async fn mark_tls_key_seen(&self, key_id: i64, at: i64) -> Result<()>;
 
     /// The certificate with the highest generation (rule 3).
@@ -285,14 +295,17 @@ pub trait TlsStore: Send + Sync {
     /// Rule 6: makes `key` the current key (a staged one is dropped), the
     /// source `Uploaded` with a new epoch, and installs `certificate` with
     /// that key (its `key_id` is ignored). `Conflict("tls_key")` when
-    /// `UploadKey::Current` names a key that is no longer current.
+    /// `UploadKey::Current` names a key that is no longer current;
+    /// `Conflict("tls_certificate")` when the highest generation is not
+    /// `expected_generation` (`None`: no certificate yet), rule 7.
     async fn upload_certificate(
         &self,
         key: UploadKey,
         certificate: NewCertificate,
+        expected_generation: Option<i64>,
         now: i64,
     ) -> Result<i64> {
-        let _ = (key, certificate, now);
+        let _ = (key, certificate, expected_generation, now);
         Err(crate::StoreError::Backend(
             "uploads are not supported".into(),
         ))

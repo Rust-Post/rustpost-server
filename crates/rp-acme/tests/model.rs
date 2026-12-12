@@ -2274,10 +2274,12 @@ impl TlsStore for Handle {
         Ok(key)
     }
 
-    async fn switch_tls_key(&self, _now: i64) -> rp_store::Result<TlsSettings> {
+    async fn switch_tls_key(&self, expected_next: i64, _now: i64) -> rp_store::Result<TlsSettings> {
         let mut world = self.lock();
-        if !world.keys.iter().any(|k| k.state == KeyState::Next) {
-            return Err(StoreError::NotFound("tls_key"));
+        match world.keys.iter().find(|k| k.state == KeyState::Next) {
+            None => return Err(StoreError::NotFound("tls_key")),
+            Some(next) if next.id != expected_next => return Err(StoreError::Conflict("tls_key")),
+            Some(_) => {}
         }
         for key in &mut world.keys {
             key.state = match key.state {
@@ -2293,8 +2295,13 @@ impl TlsStore for Handle {
         Ok(settings)
     }
 
-    async fn drop_next_tls_key(&self) -> rp_store::Result<()> {
+    async fn drop_next_tls_key(&self, expected_next: i64) -> rp_store::Result<()> {
         let mut world = self.lock();
+        match world.keys.iter().find(|k| k.state == KeyState::Next) {
+            None => return Err(StoreError::NotFound("tls_key")),
+            Some(next) if next.id != expected_next => return Err(StoreError::Conflict("tls_key")),
+            Some(_) => {}
+        }
         world.keys.retain(|k| k.state != KeyState::Next);
         Ok(())
     }

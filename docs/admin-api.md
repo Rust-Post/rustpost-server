@@ -638,21 +638,25 @@ section 11 has the full answer of `GET`). Every route answers like
 
 | Method and path | Does |
 |---|---|
-| `GET /api/admin/tls` | the source (`acme`, `uploaded`, `files`, `selfSigned` or `none`), the served certificate, the ACME settings and status, the current and the staged key, the optional names offered per hosted domain |
+| `GET /api/admin/tls` | the source (`acme`, `uploaded`, `files`, `selfSigned` or `none`), the certificate this node's listener serves, `pendingGeneration` (a newer generation in the database not served yet, or null), the ACME settings and status, the current and the staged key, the optional names offered per hosted domain |
 | `PUT /api/admin/tls/acme` | `{directory, contact, challenge, keyType, names, agreeTerms, eab}`: switch to ACME or change it |
 | `POST /api/admin/tls/acme/renew` | "Renew now", within the limits of docs/acme.md 7 |
 | `POST /api/admin/tls/preflight` | `{names}` → `{results: [{name, status, addresses}], hostnameAddresses}`; changes nothing |
 | `PUT /api/admin/tls/upload` | `{cert, key, confirmKeyChange}` (PEM) |
 | `POST /api/admin/tls/key/next` | stage the next key; one already staged stays |
-| `POST /api/admin/tls/key/switch` | make the staged key current; with ACME a renewal starts at once |
-| `DELETE /api/admin/tls/key/next` | drop the staged key |
+| `POST /api/admin/tls/key/switch` | `{"tlsa": "3 1 1 <hex>"}`: make the staged key with that record current; with ACME a renewal starts at once |
+| `DELETE /api/admin/tls/key/next` | `{"tlsa": "3 1 1 <hex>"}`: drop the staged key with that record |
 
 Problem codes: `tls.managed_by_file` (409: `[tls]` names files, so every
 change is refused and `editable` is false), `tls.not_acme` (409: "Renew
 now" without ACME), `tls.dane_key_change` (409), `tls.key_switch_early`
-(409), `tls.invalid` (422, `detail` says why), `acme.rate_limited` (429
-with `Retry-After`), `acme.terms` (422), `acme.unreachable` (502,
-`detail` says why). A switch without a staged key is 404 `not_found`.
+(409), `tls.key_changed` (409: no key is staged, or not the one `tlsa`
+names; nothing changed), `tls.changed` (409: other certificates kept
+coming in while an upload was checked), `tls.invalid` (422, `detail`
+says why), `acme.rate_limited` (429 with `Retry-After`), `acme.terms`
+(422), `acme.unreachable` (502, `detail` says why). The switch and the
+drop without `tlsa` (or without a body) are 422 `request.invalid` with
+`value.required` on `tlsa`.
 
 ## Static files
 
@@ -796,9 +800,26 @@ These follow from the rules above; the OpenAPI document states them too.
     be checked (a resolver without DNSSEC, a failed lookup).
   - Key switch: allowed when the hostname publishes no secure TLSA record,
     or once the staged key's `3 1 1` record has been seen for the TTL the
-    resolver reports (an hour when it reports none). The first sighting is
-    recorded by `GET` and by the switch. A lookup that fails is no
-    sighting.
+    resolver reports (an hour when it reports none) and for at least 24
+    hours. The first sighting is recorded by `GET` and by the switch. A
+    lookup that fails is no sighting. The switch and the drop compare
+    `tlsa` with the staged key in the same transaction as the change, so
+    a key staged by someone else meanwhile is never switched or dropped.
+  - Uploads are checked against the newest certificate in the database
+    (the DANE check and whether the key is the current one) and stored
+    only if it is still the newest; otherwise checked again, at most
+    three times (`tls.changed`). Every certificate of the chain is read
+    as the listener reads it.
+  - `certificate` is what the listener of the node that answers serves
+    (one snapshot); after a change it may still be the old one, with the
+    new generation in `pendingGeneration` until the node loads it (at
+    once when it is told, within a minute otherwise). A generation the
+    listener refused stays pending.
+  - DNS check: the served key's TLSA record has `detail` `dane.in_use`
+    while another key waits to be served, and every such key (the current
+    one after a switch, and a staged one) is listed with
+    `dane.next_key` until it is published. Remove the old record only
+    once the served certificate carries the new key.
   - `keys.current.tlsa` and `keys.next.tlsa` are null when the key cannot
     be read. A certificate in the database that no longer parses is shown
     from its stored names and dates, with empty `issuer` and `tlsa`.

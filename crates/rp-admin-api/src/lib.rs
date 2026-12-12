@@ -172,10 +172,11 @@ impl Admin {
             .as_ref()
             .map(|certificates| certificates.chain())
             .unwrap_or_default();
-        // Managed: the key the next certificate carries (docs/acme.md 6):
-        // the staged one, or after the switch the current one while the
-        // served certificate still has the old key. Shown through a
-        // throwaway certificate that carries it.
+        // Managed: every key a future certificate may carry that is not
+        // served yet (docs/acme.md 6): the current key after a switch, while
+        // the served certificate still has the old one, and the staged key.
+        // Both at once when a key is staged before the switched one is
+        // served. Shown through a throwaway certificate that carries it.
         if let (tls::TlsMode::Managed, Some(store)) = (self.tls.mode, &self.tls.store) {
             let keys = store.tls_keys().await.unwrap_or_else(|error| {
                 tracing::warn!(%error, "cannot read the certificate keys");
@@ -188,13 +189,16 @@ impl Admin {
                     .and_then(|pem| rp_crypto::x509::pem_chain(pem.as_bytes()).ok())
                     .filter(|chain| !chain.is_empty())
             };
-            let state = |wanted| keys.iter().find(move |key| key.state == wanted);
-            let next = state(rp_store::tls::KeyState::Next).and_then(|key| chain_of(&key.pkcs8));
-            // The same key as the served one adds nothing (tlsa_records).
-            let current =
-                state(rp_store::tls::KeyState::Current).and_then(|key| chain_of(&key.pkcs8));
-            let on_disk = next.or(current).unwrap_or_else(|| served.clone());
-            return Certificates { served, on_disk };
+            // The served key is left out by dns::tlsa_entries.
+            let upcoming = [
+                rp_store::tls::KeyState::Current,
+                rp_store::tls::KeyState::Next,
+            ]
+            .into_iter()
+            .filter_map(|wanted| keys.iter().find(|key| key.state == wanted))
+            .filter_map(|key| chain_of(&key.pkcs8))
+            .collect();
+            return Certificates { served, upcoming };
         }
         let on_disk = self
             .tls_cert_path
@@ -206,9 +210,28 @@ impl Admin {
                     None
                 }
             })
-            .filter(|chain| !chain.is_empty())
-            .unwrap_or_else(|| served.clone());
-        Certificates { served, on_disk }
+            .filter(|chain| !chain.is_empty());
+        Certificates {
+            served,
+            upcoming: on_disk.into_iter().collect(),
+        }
+    }
+
+    /// `rustpost tls import`: stores a certificate and its key (PEM) as an
+    /// uploaded certificate, with the checks of `PUT /api/admin/tls/upload`
+    /// (docs/acme.md 1). Unlike the route it also works while `[tls]` names
+    /// files, which is when an installation moves to managed certificates.
+    /// Needs [`Admin::with_tls_store`]. Returns the generation, or the
+    /// problem's code and detail.
+    pub async fn import_certificate(
+        &self,
+        cert_pem: &str,
+        key_pem: &str,
+        confirm_key_change: bool,
+    ) -> Result<i64, String> {
+        tls::import(self, cert_pem, key_pem, confirm_key_change)
+            .await
+            .map_err(|error| error.describe())
     }
 
     /// What `GET /api/admin/domains/{name}/dns` lists, for the command
@@ -224,7 +247,7 @@ impl Admin {
     /// The records about the server itself to publish: its TLSA records.
     pub async fn server_dns_records(&self) -> Vec<DnsRecord> {
         let certificates = self.certificates().await;
-        dns::tlsa_records(&self.hostname, &certificates.served, &certificates.on_disk)
+        dns::tlsa_records(&self.hostname, &certificates.served, &certificates.upcoming)
     }
 
     /// The live DNS check of a domain, for the command line; `Ok(None)`
@@ -530,6 +553,7 @@ impl Modify for Security {
         tls::Preflight,
         tls::PreflightResult,
         tls::UploadCertificate,
+        tls::StagedKeyChoice,
     )),
     modifiers(&Security),
     security(("session" = [])),
