@@ -483,6 +483,9 @@ async fn switch_window(
 /// stored backoff, three orders an hour and ten a day. `None` is now.
 fn next_allowed(state: &AcmeState, now: i64) -> Option<i64> {
     let mut at = state.next_attempt.filter(|t| *t > now);
+    if let Some(wait) = state.rate_limited_until.filter(|t| *t > now) {
+        at = Some(at.map_or(wait, |a| a.max(wait)));
+    }
     let mut recent: Vec<i64> = state.attempts.clone();
     recent.sort_unstable();
     for (window, limit) in [(3600, ORDERS_PER_HOUR), (86_400, ORDERS_PER_DAY)] {
@@ -499,22 +502,27 @@ fn next_allowed(state: &AcmeState, now: i64) -> Option<i64> {
     at
 }
 
-fn acme_state(raw: Option<String>) -> AcmeState {
-    raw.and_then(|raw| {
-        serde_json::from_str(&raw)
-            .inspect_err(|error| tracing::warn!(%error, "cannot read the stored ACME state"))
-            .ok()
-    })
-    .unwrap_or_default()
+/// The stored state as the controller reads it for `settings`: a state of
+/// an older epoch has its failure backoff, error and left-out names reset
+/// (docs/acme.md 7), as the controller's next step will do.
+fn acme_state(raw: Option<String>, settings: &TlsSettings, now: i64) -> AcmeState {
+    let mut state: AcmeState = raw
+        .and_then(|raw| {
+            serde_json::from_str(&raw)
+                .inspect_err(|error| tracing::warn!(%error, "cannot read the stored ACME state"))
+                .ok()
+        })
+        .unwrap_or_default();
+    if state.epoch != settings.epoch {
+        // Its order is dropped too.
+        state.phase = rp_acme::Phase::Idle;
+    }
+    rp_acme::plan::normalize(&mut state, settings.epoch, now);
+    state
 }
 
 fn acme_status(settings: &TlsSettings, state: &AcmeState, now: i64) -> AcmeStatus {
-    // A state of an older epoch belongs to an order that is dropped.
-    let phase = if state.epoch == settings.epoch {
-        state.phase
-    } else {
-        rp_acme::Phase::Idle
-    };
+    let phase = state.phase;
     AcmeStatus {
         directory: settings.directory_url.clone(),
         contact: settings.contact.clone(),
@@ -655,7 +663,11 @@ pub(crate) async fn status(admin: &Admin) -> Result<TlsStatus> {
         .as_ref()
         .and_then(|c| served_from_pem(&c.chain_pem, Some(c)));
     if let Some(settings) = settings.as_ref().filter(|s| s.source == CertSource::Acme) {
-        let state = acme_state(store.acme_state().await.map_err(store_error)?);
+        let state = acme_state(
+            store.acme_state().await.map_err(store_error)?,
+            settings,
+            now,
+        );
         status.acme = Some(acme_status(settings, &state, now));
     }
     if let Some(key) = keys.iter().find(|k| k.state == KeyState::Current) {
@@ -922,11 +934,15 @@ pub async fn renew(State(admin): State<Admin>, authz: Authz) -> Result<Json<TlsS
     authz.require_server_admin()?;
     let store = admin.tls_store_for_change()?.clone();
     let settings = store.tls_settings().await.map_err(store_error)?;
-    if settings.as_ref().map(|s| s.source) != Some(CertSource::Acme) {
+    let Some(settings) = settings.filter(|s| s.source == CertSource::Acme) else {
         return Err(ApiError::tls("tls.not_acme"));
-    }
+    };
     let now = admin.now();
-    let state = acme_state(store.acme_state().await.map_err(store_error)?);
+    let state = acme_state(
+        store.acme_state().await.map_err(store_error)?,
+        &settings,
+        now,
+    );
     if let Some(at) = next_allowed(&state, now) {
         return Err(ApiError::rate_limited(u64::try_from(at - now).unwrap_or(1)));
     }

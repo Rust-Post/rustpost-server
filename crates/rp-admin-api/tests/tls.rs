@@ -1075,3 +1075,52 @@ async fn an_authority_that_never_answers_ends_in_acme_unreachable() {
     assert_eq!(env.store.tls_settings().await.unwrap(), None);
     assert_eq!(env.changes(), 0);
 }
+
+/// A settings change starts the failure backoff over (docs/acme.md 7): the
+/// API shows and enforces the state as the controller will read it, not
+/// the older epoch's wait and error. The authority's rateLimited wait
+/// stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_settings_change_ends_the_old_backoff_but_not_the_authoritys_wait() {
+    let env = managed().await;
+    assert_eq!(env.put_acme().await.status, StatusCode::OK);
+    let guard = controller_guard(&env).await;
+    let failed = rp_acme::AcmeState {
+        epoch: guard.epoch,
+        failures: 3,
+        next_attempt: Some(NOW + 7200),
+        phase: rp_acme::Phase::Backoff,
+        last_error: Some(rp_acme::LastError {
+            at: NOW - 60,
+            code: "acme.validation".into(),
+            problem: None,
+            names: vec![HOST.into()],
+        }),
+        ..Default::default()
+    };
+    let json = serde_json::to_string(&failed).unwrap();
+    assert!(env.store.save_acme_state(&guard, &json).await.unwrap());
+    let waiting = env.root("POST", "/tls/acme/renew", None).await;
+    assert_eq!(waiting.status, StatusCode::TOO_MANY_REQUESTS);
+
+    let changed = env.root("PUT", "/tls/acme", Some(acme_body(&[]))).await;
+    assert_eq!(changed.status, StatusCode::OK, "{}", changed.body);
+    assert_eq!(changed.body["acme"]["nextAttempt"], Value::Null);
+    assert_eq!(changed.body["acme"]["lastError"], Value::Null);
+    let renewed = env.root("POST", "/tls/acme/renew", None).await;
+    assert_eq!(renewed.status, StatusCode::OK, "{}", renewed.body);
+
+    // The authority's own wait survives the change.
+    let guard = controller_guard(&env).await;
+    let limited = rp_acme::AcmeState {
+        epoch: guard.epoch,
+        rate_limited_until: Some(NOW + 1800),
+        ..Default::default()
+    };
+    let json = serde_json::to_string(&limited).unwrap();
+    assert!(env.store.save_acme_state(&guard, &json).await.unwrap());
+    env.put_acme().await;
+    let still = env.root("POST", "/tls/acme/renew", None).await;
+    assert_eq!(still.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(still.retry_after.as_deref(), Some("1800"));
+}
