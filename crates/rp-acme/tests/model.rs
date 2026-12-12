@@ -6050,3 +6050,38 @@ fn an_earlier_backoff_is_cut_near_expiry() {
         sent - start
     );
 }
+
+/// Near expiry, a failure before the gate (here the hostname's DNS) does
+/// not keep a longer wait written earlier: the step would sleep through
+/// it (rule 7, docs/acme.md 7).
+#[test]
+fn a_failure_near_expiry_cuts_a_longer_written_wait() {
+    let mut sim = Sim::new(&[0], &[]);
+    sim.run_until("the first certificate", |w| w.stats.installs == 1);
+    for _ in 0..20 {
+        sim.tick();
+    }
+    {
+        let mut w = sim.w();
+        let not_after = w.current_cert().unwrap().not_after;
+        w.now = not_after - 2 * DAY;
+        let now = w.now;
+        let mut state = state_of(&w);
+        state.next_attempt = Some(now + 12 * 3_600);
+        w.state_json = Some(serde_json::to_string(&state).unwrap());
+        w.dns.insert(HOST.to_string(), Dns::Missing);
+        w.nodes[0].wakes += 1;
+    }
+    sim.poll();
+    while let Some(id) = sim.sent(|c| matches!(c, Call::Resolve { .. })) {
+        sim.answer(id);
+    }
+    let w = sim.w();
+    let state = state_of(&w);
+    assert_eq!(
+        state.last_error.map(|e| e.code),
+        Some("dns.hostname".to_string())
+    );
+    let wait = state.next_attempt.unwrap() - w.now;
+    assert!(wait <= limits::URGENT_BACKOFF + limits::URGENT_BACKOFF / 10);
+}
