@@ -1124,3 +1124,48 @@ async fn a_settings_change_ends_the_old_backoff_but_not_the_authoritys_wait() {
     assert_eq!(still.status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(still.retry_after.as_deref(), Some("1800"));
 }
+
+/// Every JSON object under `value` whose `field` is `wanted`.
+fn objects_with<'a>(value: &'a Value, field: &str, wanted: &str, found: &mut Vec<&'a Value>) {
+    match value {
+        Value::Object(map) => {
+            if map.get(field).and_then(Value::as_str) == Some(wanted) {
+                found.push(value);
+            }
+            for inner in map.values() {
+                objects_with(inner, field, wanted, found);
+            }
+        }
+        Value::Array(items) => {
+            for inner in items {
+                objects_with(inner, field, wanted, found);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Managed: the staged key's TLSA record is on the DNS check as the next
+/// key (docs/acme.md 6, step 1), next to the served one.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_dns_check_shows_the_staged_key_as_next() {
+    let env = env_with(TlsMode::Managed, Some(served_files())).await;
+    env.put_acme().await;
+    let staged = env.root("POST", "/tls/key/next", None).await;
+    assert_eq!(staged.status, StatusCode::OK, "{}", staged.body);
+    let next = staged.body["keys"]["next"]["tlsa"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let check = env
+        .root("GET", "/domains/example.test/dns/check", None)
+        .await;
+    assert_eq!(check.status, StatusCode::OK, "{}", check.body);
+    let mut found = Vec::new();
+    objects_with(&check.body, "value", &next, &mut found);
+    assert_eq!(found.len(), 1, "{}", check.body);
+    // The fake resolver cannot validate, so its standing is not checked
+    // here (tests/admin.rs covers that); only that it is listed.
+    assert_eq!(found[0]["type"], "TLSA", "{}", found[0]);
+    assert_eq!(found[0]["purpose"], "dane", "{}", found[0]);
+}

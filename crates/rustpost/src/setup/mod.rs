@@ -1078,7 +1078,7 @@ pub async fn apply(
         .await
         .map_err(|code| server_error(&code))?
         .unwrap_or_default();
-    let server_records = admin.server_dns_records();
+    let server_records = admin.server_dns_records().await;
     let https_port = match target.layout {
         Layout::Standard => target
             .http_listen

@@ -166,12 +166,34 @@ impl Admin {
 
     /// The served chain, and what the certificate file holds now (the
     /// served chain again when it cannot be read).
-    fn certificates(&self) -> Certificates {
+    async fn certificates(&self) -> Certificates {
         let served = self
             .certificates
             .as_ref()
             .map(|certificates| certificates.chain())
             .unwrap_or_default();
+        // Managed: the staged key is the next one (docs/acme.md 6, step 1),
+        // shown through a throwaway certificate that carries it.
+        if let (tls::TlsMode::Managed, Some(store)) = (self.tls.mode, &self.tls.store) {
+            let next = match store.tls_keys().await {
+                Ok(keys) => keys
+                    .into_iter()
+                    .find(|key| key.state == rp_store::tls::KeyState::Next),
+                Err(error) => {
+                    tracing::warn!(%error, "cannot read the staged key");
+                    None
+                }
+            };
+            let on_disk = next
+                .and_then(|key| {
+                    let names = [self.hostname.to_string()];
+                    rp_acme::x509::self_signed(&key.pkcs8, &names, self.now(), 1).ok()
+                })
+                .and_then(|pem| rp_crypto::x509::pem_chain(pem.as_bytes()).ok())
+                .filter(|chain| !chain.is_empty())
+                .unwrap_or_else(|| served.clone());
+            return Certificates { served, on_disk };
+        }
         let on_disk = self
             .tls_cert_path
             .as_ref()
@@ -198,8 +220,8 @@ impl Admin {
     }
 
     /// The records about the server itself to publish: its TLSA records.
-    pub fn server_dns_records(&self) -> Vec<DnsRecord> {
-        let certificates = self.certificates();
+    pub async fn server_dns_records(&self) -> Vec<DnsRecord> {
+        let certificates = self.certificates().await;
         dns::tlsa_records(&self.hostname, &certificates.served, &certificates.on_disk)
     }
 

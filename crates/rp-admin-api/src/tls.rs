@@ -298,7 +298,7 @@ pub struct UploadCertificate {
 // Shared steps.
 
 impl Admin {
-    fn now(&self) -> i64 {
+    pub(crate) fn now(&self) -> i64 {
         (self.tls.clock)()
     }
 

@@ -248,7 +248,7 @@ pub(crate) async fn dns_records(admin: &Admin, name: &str) -> Result<Vec<DnsReco
 
 /// The check of `wanted` and of the server's own name.
 pub(crate) async fn run_check(admin: &Admin, wanted: Vec<DnsRecord>) -> DnsCheck {
-    let certificates = admin.certificates();
+    let certificates = admin.certificates().await;
     let (records, server) = check::run(
         &admin.resolver,
         &admin.hostname,

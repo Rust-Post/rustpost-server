@@ -563,6 +563,12 @@ async fn print_dns(config: &Config, domain: &str, check: bool) -> anyhow::Result
     });
     let mut admin = rp_admin_api::Admin::new(mail.clone(), &config.hostname)
         .with_certificates(certificates, tls_cert_path(config));
+    if config.tls_managed {
+        // The staged key's TLSA record comes from the database.
+        admin = admin
+            .with_tls_mode(rp_admin_api::TlsMode::Managed)
+            .with_tls_store(postgres.clone());
+    }
     if config.crypto.enabled {
         admin = admin.with_crypto(open_crypto(config, &mail, postgres, None).await?);
     }
@@ -576,7 +582,7 @@ async fn print_dns(config: &Config, domain: &str, check: bool) -> anyhow::Result
         for record in &records {
             println!("{}", zone_line(record));
         }
-        let server = admin.server_dns_records();
+        let server = admin.server_dns_records().await;
         if !server.is_empty() {
             println!("; this server ({}), for DANE", config.hostname);
             for record in &server {
