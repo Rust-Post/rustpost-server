@@ -216,8 +216,9 @@ Idle ──due──▶ Leasing ──lease──▶ Ordering ──▶ Authoriz
 - **A node that lost the lease** (a stopped process that wakes up)
   withdraws its answers from memory only: the next holder may have
   published the same token again for the same order. Its rows expire with
-  its attempt's deadline, and every step under the lease purges rows of
-  older epochs and expired ones.
+  its attempt's deadline; the store leaves rows of older epochs and
+  expired ones out of every answer, and purging them is the store's
+  housekeeping (`purge_challenges`), not the controller's.
 - **A lost write after an install** (the install committed, the write of
   the state did not) is repaired by the next step: the controller takes
   in an ACME certificate newer than the one its state knows, with the
@@ -227,7 +228,7 @@ Idle ──due──▶ Leasing ──lease──▶ Ordering ──▶ Authoriz
   `ready`).
 - **Authorizing** publishes the answer for each pending authorization
   (store first, then memory), tells the authority it is ready, and polls
-  with the authority's `Retry-After`, bounded.
+  with the authority's `Retry-After`, bounded by the attempt's deadline.
 - **Finalizing** sends a CSR made with the stored certificate key
   (`Order::finalize_csr`), never a fresh key (rule 10).
 - **Installing** writes the certificate, its chain and a new generation
@@ -242,11 +243,13 @@ nothing (the request is not sent, the step ends), and the counters are
 stamped 5 seconds ahead, so they are never earlier than the send. The lease lasts 5 minutes and is renewed when
 less than half of it is left; a lease found expired counts as lost even
 if a renewal would succeed, since another node may have held it in
-between. Each request has 30 seconds and an attempt 30 minutes; polls of
-one URL are at least 2 seconds apart (5 without `Retry-After`, at most
-60). Transient errors inside an attempt (transport, timeout, `badNonce`,
-`serverInternal`) are retried after 10, 20, 40, then 60 seconds until the
-attempt's deadline.
+between. Each request has 30 seconds and an attempt 30 minutes, and no
+request leaves later than 5 seconds (the guarded write) before the
+deadline. Polls of one URL are at least 3 seconds apart, or later when
+the last answer about it has a `Retry-After`. Transient errors inside an
+attempt (transport, timeout, `badNonce`, `serverInternal`) are retried
+after 10, 20, 40, ... seconds, or later when the answer has a
+`Retry-After`, until the attempt's deadline.
 
 ### 5.2 When to renew
 
@@ -264,7 +267,12 @@ random delays (here, in the ARI window and in the backoff) come from a
 hash of the hostname and the certificate, so a restart picks the same
 time again. A renewal order names the
 certificate it replaces (`replaces`, RFC 9773 section 5) when the
-directory supports it.
+directory supports it, once per certificate: an authority refuses
+`replaces` for a certificate another order already replaces
+(`alreadyReplaced`), also an order that was abandoned (a new epoch, a
+chain refused, an install that did not happen). The state records the
+generation `replaces` was sent for; an `alreadyReplaced` answer anyway
+is followed at once by the same order without `replaces`.
 
 ### 5.3 Serving a new certificate
 
@@ -347,24 +355,39 @@ well inside them:
 - At most 3 orders per hour and 10 per day, whatever the reason,
   "Renew now" included. The console says when the next one is allowed.
 - At most 4 certificates for the same set of names in 7 days.
-- A `rateLimited` problem from the authority sets the next attempt to its
-  `Retry-After` (or 1 hour without one), and does not count as a failure
-  of the names.
+- A `rateLimited` problem from the authority, to any request but the ARI
+  lookup (opening the account included), sets the next attempt to its
+  `Retry-After` (or 1 hour without one, and a week at most), and does not
+  count as a failure of the names. The wait belongs to the directory that
+  answered: another directory is not held back by it.
 - Every attempt that ends without a certificate backs off this way: an
   order the authority answered as invalid (an authorization or the
   order), a `finalize` it refused, a chain that fails the checks of rule
   1, an attempt that ran out of time (rule 9; its order URL is kept), but
   also an authority, an account or a DNS that could not be reached or
-  refused. Backing off is not a verdict on the order (rule 8): the order
-  URL is dropped only for the authority's answer. The authority's problem
-  is kept in `lastError`.
+  refused, and a store that failed in the middle of the work (the
+  authority may have acted: an account made, a certificate issued).
+  Backing off is not a verdict on the order (rule 8): the order URL is
+  dropped only for the authority's answer. The authority's problem is
+  kept in `lastError` (`store.failed` for the store, `acme.limit` when the
+  counters hold the next order back).
+- An account the authority made but the store could not keep stays in
+  memory and is stored again: the controller does not make another
+  account.
 - While the controller waits, `nextAttempt` holds the time it waits for
   (backoff, `rateLimited`, the counters), so the console shows it and a
   restart keeps it.
 - A new epoch (the administrator changed the settings) starts the failure
   backoff over and puts back the names that were left out; the counters
-  and a `rateLimited` wait stay. The controller also keeps the latest wait
-  in memory, so a failed write of the state does not shorten it.
+  and a `rateLimited` wait stay. The controller also keeps the latest
+  waits in memory (the backoff by epoch and served certificate, the
+  `rateLimited` wait by directory) and puts them in every state it
+  writes, so a failed write does not shorten them; an install, by any
+  node, ends the backoff. A new failure never moves a written wait
+  earlier.
+- A stored state the controller cannot fully read (a field of a newer
+  version, after a rollback) keeps every field it can read, the counters
+  among them; only the unreadable ones take their defaults.
 
 The counters and the next allowed time are in the database (rule 7).
 
@@ -486,8 +509,11 @@ against them. The fake authority:
 - answers in any order, late, or not at all; loses a request before or
   after it acted (an order created, a challenge accepted, a certificate
   issued, with the answer lost);
-- reports `rateLimited`, `badNonce`, `serverInternal`, an `invalid`
-  authorization for some names, an order that expires;
+- reports `rateLimited` (to any request), `badNonce`, `serverInternal`
+  (with and without `Retry-After`), `alreadyReplaced`, an `invalid`
+  authorization for some names, an order that expires, an order that
+  stays pending a while after its authorizations, and forgets orders a
+  day after they expired;
 - issues certificates whose lifetime is drawn (6, 45, 90 days), with and
   without ARI;
 - checks the TLS-ALPN answer at the moment it validates, against what
@@ -501,13 +527,17 @@ the system before the checks. A request carries the epoch of when it was
 sent; a side effect (a certificate issued, a challenge accepted) happens
 when the fake authority acts, not when the answer arrives.
 
-Store calls are transactions in the model; most complete at once, and
-some writes answer late (the clock moves on while they wait). Nodes are
-also paused (a stopped process), the authority has outages, and orders
-expire early. Each seed ends with a calm tail: no more problems, every
-name in the DNS, and within 40 days the nodes must serve a valid ACME
-certificate for the current key and the configured names, which the
-controller's state knows (liveness).
+Store calls are transactions in the model; most complete at once, some
+writes answer late (the clock moves on while they wait), and some fail
+before or after they commit. Nodes are also paused (a stopped process),
+the authority has outages, and orders expire early. A wait the
+controller could only keep in memory is expected while that process
+lives and holds the lease. Each seed ends with a calm tail: no more
+problems, every name in the DNS, and within 8 days the nodes must serve
+a valid ACME certificate for the current key and the configured names,
+which the controller's state knows; then, where the directory has ARI,
+the authority asks for an early renewal, and it must come within 8 days
+too (liveness).
 `ACME_MODEL_SEEDS` (300 by default), `ACME_MODEL_SEED` (one seed) and
 `ACME_MODEL_STEPS` (1500 by default) set the run. Next to the model, one
 direct test per case the model found drives a calm world through it.

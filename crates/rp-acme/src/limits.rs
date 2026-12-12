@@ -13,6 +13,9 @@ pub const URGENT_BACKOFF: i64 = 3_600;
 pub const URGENT_WITHIN: i64 = 3 * 86_400;
 /// Without a `Retry-After`, a `rateLimited` answer waits this long.
 pub const RATE_LIMITED_DEFAULT: i64 = 3_600;
+/// The longest a `rateLimited` answer makes the controller wait: Let's
+/// Encrypt's longest documented wait is a week.
+pub const RATE_LIMITED_MAX: i64 = 7 * 86_400;
 
 pub const ORDERS_PER_HOUR: usize = 3;
 pub const ORDERS_PER_DAY: usize = 10;
