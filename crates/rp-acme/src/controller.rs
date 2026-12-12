@@ -63,7 +63,7 @@ use rp_store::tls::{
     CertSource, ChallengeKind, KeyState, KeyType, LeaseGuard, NewCertificate, StoredCertificate,
     StoredChallenge, TlsKey, TlsSettings, TlsStore,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::{Future, poll_fn};
 use std::pin::pin;
 use std::sync::Arc;
@@ -321,7 +321,23 @@ fn problem_is(problem: &Problem, kind: &str) -> bool {
 
 /// Problems that say nothing about the order (rule 8).
 fn transient(problem: &Problem) -> bool {
-    problem_is(problem, "badNonce") || problem_is(problem, "serverInternal")
+    problem_is(problem, "badNonce")
+        || problem_is(problem, "serverInternal")
+        // No type (a 5xx with a JSON body): not an answer about the order.
+        || problem.kind.is_empty()
+        || problem.kind == "about:blank"
+}
+
+/// The identifiers a problem names (its subproblems, RFC 8555 6.7.1).
+fn named_identifiers(problem: &Problem) -> Vec<String> {
+    let mut names: Vec<String> = problem
+        .subproblems
+        .iter()
+        .filter_map(|(name, _)| name.as_ref().map(|n| n.to_ascii_lowercase()))
+        .collect();
+    names.sort();
+    names.dedup();
+    names
 }
 
 /// Runs `fut` with a time limit on `clock`; `None` when it ran out.
@@ -373,6 +389,8 @@ struct Run {
     deadline: i64,
     /// Answers this attempt published and has not withdrawn.
     published: Vec<Published>,
+    /// This step installed a certificate (its state may not be written).
+    installed: bool,
 }
 
 pub struct Controller {
@@ -384,9 +402,12 @@ pub struct Controller {
     /// failed, until the settings change or a certificate is installed.
     hold: Option<(i64, Option<i64>, i64)>,
     /// The latest `rateLimited` wait this process saw, by directory.
-    hold_rate: Option<(String, i64)>,
+    hold_rate: BTreeMap<String, i64>,
     /// When each polled URL was last asked, across steps.
     asked: HashMap<String, i64>,
+    /// The authority's Retry-After of its latest answer about an order or
+    /// an authorization, by URL.
+    retry_after: HashMap<String, i64>,
 }
 
 impl Controller {
@@ -396,8 +417,9 @@ impl Controller {
             lease_until: i64::MIN,
             account: None,
             hold: None,
-            hold_rate: None,
+            hold_rate: BTreeMap::new(),
             asked: HashMap::new(),
+            retry_after: HashMap::new(),
         }
     }
 
@@ -436,7 +458,8 @@ impl Controller {
             let _ = self.p.store.clear_renewal_request(at).await;
         }
         let plan = self.plan(&run, now);
-        if !plan.work() {
+        // Nothing due, and the console already shows that: no write.
+        if !plan.work() && run.state.phase == plan::idle_phase(&run.state, now) {
             return Step::at(plan.wake, Why::NotDue);
         }
         match self.acquire().await {
@@ -460,6 +483,12 @@ impl Controller {
             // account made, a certificate issued): back off like any
             // attempt without a certificate, held in memory if the write
             // of the wait fails too.
+            // An install went through: no failure, the next step writes it
+            // (or takes it in, see plan::adopt).
+            Err(Abort::Store) if run.installed => {
+                let _ = self.save(&run).await;
+                Step::at(self.now() + ERROR_RETRY, Why::Error)
+            }
             Err(Abort::Store) => {
                 let now = self.now();
                 self.failure(&mut run, now, "store.failed", None, Vec::new(), false);
@@ -494,14 +523,21 @@ impl Controller {
         );
         // The waits this process holds in memory (their write may have
         // failed) go into every state it writes from here (rule 7).
-        if let Some((directory, until)) = &self.hold_rate
-            && Some(directory) == settings.directory_url.as_ref()
-            && *until > now
-        {
-            state.rate_limited_until =
-                Some(state.rate_limited_until.map_or(*until, |t| t.max(*until)));
-            state.rate_limited_directory = Some(directory.clone());
-            state.next_attempt = Some(state.next_attempt.map_or(*until, |t| t.max(*until)));
+        self.hold_rate.retain(|_, until| *until > now);
+        for (directory, until) in &self.hold_rate {
+            let until = (*until).min(now + limits::RATE_LIMITED_MAX);
+            if Some(directory) == settings.directory_url.as_ref() {
+                state.rate_limited_until =
+                    Some(state.rate_limited_until.map_or(until, |t| t.max(until)));
+                state.rate_limited_directory = Some(directory.clone());
+                state.next_attempt = Some(state.next_attempt.map_or(until, |t| t.max(until)));
+            } else {
+                let kept = state
+                    .rate_limited_elsewhere
+                    .entry(directory.clone())
+                    .or_insert(until);
+                *kept = (*kept).max(until);
+            }
         }
         let cert = store.current_certificate().await?;
         if let Some((epoch, generation, until)) = self.hold
@@ -533,6 +569,7 @@ impl Controller {
             authority: None,
             deadline: i64::MAX,
             published: Vec::new(),
+            installed: false,
         }))
     }
 
@@ -636,8 +673,26 @@ impl Controller {
             }
             self.asked.insert(url.to_string(), self.now());
         }
-        let answer = timed(&*self.p.clock, REQUEST_TIMEOUT, send(&*authority, req)).await;
-        Ok(answer.unwrap_or(Err(AcmeError::Timeout)))
+        let answer = timed(&*self.p.clock, REQUEST_TIMEOUT, send(&*authority, req))
+            .await
+            .unwrap_or(Err(AcmeError::Timeout));
+        // The latest answer about an order or an authorization says when
+        // to ask about it again.
+        let told = match &answer {
+            Ok(Ans::Order(o)) => Some((o.url.clone(), o.retry_after)),
+            Ok(Ans::Authz(a)) => Some((a.url.clone(), a.retry_after)),
+            _ => None,
+        };
+        if let Some((url, retry_after)) = told {
+            if self.retry_after.len() > 1_000 {
+                self.retry_after.clear();
+            }
+            match retry_after {
+                Some(at) => self.retry_after.insert(url, at),
+                None => self.retry_after.remove(&url),
+            };
+        }
+        Ok(answer)
     }
 
     /// A request for the order, with transient errors retried until the
@@ -646,11 +701,12 @@ impl Controller {
         let mut retries = 0u32;
         loop {
             // Polls of one URL are spaced, also across steps (rule 7).
-            if let Some(url) = req.polled()
-                && let Some(last) = self.asked.get(url).copied()
-            {
-                let at = last + POLL_INTERVAL;
-                if self.now() < at {
+            if let Some(url) = req.polled() {
+                let spaced = self.asked.get(url).map(|last| last + POLL_INTERVAL);
+                let told = self.retry_after.get(url).copied();
+                if let Some(at) = spaced.max(told)
+                    && self.now() < at
+                {
                     self.nap(run, at).await;
                 }
             }
@@ -817,13 +873,12 @@ impl Controller {
         }
         if plan.reasons.requested && run.state.renew_request_seen != run.settings.renew_requested_at
         {
-            // "Renew now" is the administrator asking for the names that
-            // failed validation again (docs/acme.md 4): once per press, or
-            // a name that keeps failing would block every renewal.
+            // "Renew now" is the administrator asking for the names left
+            // out again (docs/acme.md 4), whatever the reason (the DNS may
+            // just have been fixed): once per press, or a name that keeps
+            // failing would block every renewal.
             run.state.renew_request_seen = run.settings.renew_requested_at;
-            run.state
-                .left_out
-                .retain(|_, left| left.reason != plan::VALIDATION_FAILED);
+            run.state.left_out.clear();
             plan = self.plan(run, self.now());
         }
 
@@ -889,8 +944,14 @@ impl Controller {
         if let Some(t) = state.rate_limited_until {
             at = at.max(t);
         }
-        at.max(limits::next_order_allowed(&state.attempts, now))
-            .max(limits::next_issue_allowed(&state.issued, names, now))
+        at = at.max(limits::next_order_allowed(&state.attempts, now));
+        // An order already finalized (its issuance counted) for these
+        // names costs no new issuance: resuming it waits for nothing more.
+        let finalized = state.order_finalized && plan::same_names(&state.order_names, names);
+        if !finalized {
+            at = at.max(limits::next_issue_allowed(&state.issued, names, now));
+        }
+        at
     }
 
     /// The ARI window of the served certificate (docs/acme.md 5.2). A
@@ -930,6 +991,9 @@ impl Controller {
             return Ok(None);
         };
         run.authority = Some(authority);
+        // Written with the request (before_request): a lookup whose answer
+        // is lost is not repeated at once.
+        run.state.ari_check_at = Some(now + plan::ARI_RETRY);
         let answer = self.call(run, Req::RenewalInfo(&der)).await?;
         let now = self.now();
         match answer {
@@ -1269,7 +1333,13 @@ impl Controller {
                     }));
                 }
                 Err(AcmeError::Problem { problem, .. }) if !transient(&problem) => {
-                    return Ok(Err(failed("acme.order", Some(problem), false)));
+                    return Ok(Err(self.refuse_names(
+                        run,
+                        "acme.order",
+                        problem,
+                        names,
+                        false,
+                    )));
                 }
                 Err(error) => {
                     return Ok(Err(retry("acme.unreachable", Some(error.to_string()))));
@@ -1283,11 +1353,7 @@ impl Controller {
         run: &mut Run,
         snap: &OrderSnapshot,
     ) -> Result<Result<OrderSnapshot, End>, Abort> {
-        // The authority's Retry-After; without one, the spacing of polls
-        // in ask.
-        if let Some(at) = snap.retry_after {
-            self.nap(run, at).await;
-        }
+        // Spaced in ask, by the authority's Retry-After when it gave one.
         match self.ask(run, Req::Order(&snap.url)).await? {
             Asked::Answer(Ans::Order(next)) => Ok(Ok(next)),
             Asked::Answer(_) => Ok(Err(failed("acme.answer", None, false))),
@@ -1383,6 +1449,44 @@ impl Controller {
         Ok(None)
     }
 
+    /// A problem about the order. The optional names its subproblems name
+    /// (`rejectedIdentifier`, `caa`, ...) stay out for a day, like names
+    /// that failed validation, so the hostname alone can still be issued;
+    /// the hostname named, or no name, is a failure of the order as a
+    /// whole.
+    fn refuse_names(
+        &self,
+        run: &mut Run,
+        code: &'static str,
+        problem: Problem,
+        ordered: &[String],
+        final_order: bool,
+    ) -> End {
+        let hostname = self.hostname();
+        let now = self.now();
+        let names: Vec<String> = named_identifiers(&problem)
+            .into_iter()
+            .filter(|n| ordered.iter().any(|o| o.eq_ignore_ascii_case(n)))
+            .collect();
+        for name in names.iter().filter(|n| **n != hostname) {
+            run.state.left_out.insert(
+                name.clone(),
+                LeftOut {
+                    reason: plan::IDENTIFIER_REFUSED.to_string(),
+                    detail: problem.detail.clone(),
+                    since: now,
+                    until: Some(now + plan::LEFT_OUT_FOR),
+                },
+            );
+        }
+        End::Failed {
+            code,
+            problem: Some(problem),
+            names,
+            final_order,
+        }
+    }
+
     /// The authority said a name's authorization is invalid: the order
     /// failed, and an optional name stays out for a day (docs/acme.md 4).
     fn invalid_name(
@@ -1457,7 +1561,16 @@ impl Controller {
             Asked::Problem(problem) if problem_is(&problem, "orderNotReady") => {
                 self.poll_order(run, snap).await
             }
-            Asked::Problem(problem) => Ok(Err(failed("acme.finalize", Some(problem), false))),
+            Asked::Problem(problem) => {
+                let names = snap.names.clone();
+                Ok(Err(self.refuse_names(
+                    run,
+                    "acme.finalize",
+                    problem,
+                    &names,
+                    false,
+                )))
+            }
             Asked::End(end) => Ok(Err(end)),
         }
     }
@@ -1520,6 +1633,7 @@ impl Controller {
             .await
         {
             Ok(Some(generation)) => {
+                run.installed = true;
                 self.p.installed.installed(generation);
                 Ok(End::Installed(generation, Box::new(info)))
             }
@@ -1556,7 +1670,6 @@ impl Controller {
                 ));
                 state.ari_check_at = ari.then_some(now);
                 self.hold = None;
-                self.hold_rate = None;
                 Step::at(now, Why::Installed)
             }
             End::Failed {
@@ -1591,7 +1704,10 @@ impl Controller {
                 });
                 state.phase = Phase::Backoff;
                 if let Some(directory) = &run.settings.directory_url {
-                    self.hold_rate = Some((directory.clone(), until));
+                    self.hold_rate.insert(directory.clone(), until);
+                    if self.hold_rate.len() > plan::RATE_LIMITED_DIRECTORIES {
+                        self.hold_rate.retain(|d, _| d == directory);
+                    }
                 }
                 Step::at(until, Why::Backoff)
             }

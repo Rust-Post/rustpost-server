@@ -20,6 +20,9 @@ pub const ARI_MIN_RECHECK: i64 = 600;
 pub const ARI_RETRY: i64 = 3_600;
 
 pub const VALIDATION_FAILED: &str = "validation.failed";
+/// The authority refused the identifier in an order (a subproblem of
+/// `rejectedIdentifier`, `caa`, `unsupportedIdentifier`, ...).
+pub const IDENTIFIER_REFUSED: &str = "identifier.refused";
 pub const DNS_ELSEWHERE: &str = "dns.elsewhere";
 pub const DNS_MISSING: &str = "dns.missing";
 pub const DNS_FAILED: &str = "dns.failed";
@@ -97,18 +100,50 @@ pub fn normalize(state: &mut AcmeState, epoch: i64, directory: Option<&str>, now
     state
         .left_out
         .retain(|_, left| left.until.is_none_or(|until| until > now));
-    // A wait of another authority does not hold here, and none is longer
-    // than the cap.
-    if state.rate_limited_until.is_some_and(|t| t <= now)
-        || state.rate_limited_directory.as_deref() != directory
-    {
+    // The rateLimited wait of each directory: the configured one's in
+    // `rate_limited_until`, the others' kept aside for when the settings
+    // name them again. None is longer than the cap.
+    if state.rate_limited_directory.as_deref() != directory {
+        if let (Some(other), Some(until)) = (
+            state.rate_limited_directory.take(),
+            state.rate_limited_until.take(),
+        ) {
+            let kept = state.rate_limited_elsewhere.entry(other).or_insert(until);
+            *kept = (*kept).max(until);
+        }
+        if let Some(directory) = directory
+            && let Some(until) = state.rate_limited_elsewhere.remove(directory)
+        {
+            state.rate_limited_until = Some(until);
+            state.rate_limited_directory = Some(directory.to_string());
+        }
+    }
+    if state.rate_limited_until.is_some_and(|t| t <= now) {
         state.rate_limited_until = None;
         state.rate_limited_directory = None;
     }
     if let Some(t) = state.rate_limited_until.as_mut() {
         *t = (*t).min(now + limits::RATE_LIMITED_MAX);
     }
+    state.rate_limited_elsewhere.retain(|_, t| *t > now);
+    for t in state.rate_limited_elsewhere.values_mut() {
+        *t = (*t).min(now + limits::RATE_LIMITED_MAX);
+    }
+    while state.rate_limited_elsewhere.len() > RATE_LIMITED_DIRECTORIES {
+        // The wait that ends first goes.
+        let first = state
+            .rate_limited_elsewhere
+            .iter()
+            .min_by_key(|(_, t)| **t)
+            .map(|(d, _)| d.clone());
+        if let Some(first) = first {
+            state.rate_limited_elsewhere.remove(&first);
+        }
+    }
 }
+
+/// How many other directories' rateLimited waits the state keeps.
+pub const RATE_LIMITED_DIRECTORIES: usize = 8;
 
 /// Reads the stored state leniently: a field this version cannot read (a
 /// newer version's value, after a rollback) takes its default, and the
@@ -205,10 +240,11 @@ impl Plan {
 /// generation (the controller stores it no later than the floor, rule 11),
 /// else the floor.
 pub fn renew_at(state: &AcmeState, cert: &StoredCertificate, seed: &str) -> i64 {
-    match (state.renew_for_generation, state.renew_at) {
-        (Some(generation), Some(at)) if generation == cert.generation => at,
-        _ => renewal_floor(cert.not_before, cert.not_after, seed),
-    }
+    // Every install writes the renewal time of its certificate (finish,
+    // adopt), so a stored one belongs to the served certificate.
+    state
+        .renew_at
+        .unwrap_or_else(|| renewal_floor(cert.not_before, cert.not_after, seed))
 }
 
 /// "Renew now" is pending: pressed, and no ACME certificate was installed
@@ -255,7 +291,15 @@ pub fn plan(
             renew = Some(at);
             wake = wake.min(at);
             names_changed = !same_names(&desired, &cert.names);
-            if let Some(check) = state.ari_check_at {
+            // ARI is asked of the directory that issued the certificate:
+            // another directory knows nothing of it (and a renewal from
+            // the configured one is due anyway).
+            if let Some(check) = state.ari_check_at
+                && state
+                    .cert_directory
+                    .as_ref()
+                    .is_none_or(|d| Some(d) == settings.directory_url.as_ref())
+            {
                 ari_due = now >= check;
                 wake = wake.min(check);
             }
@@ -333,7 +377,7 @@ mod tests {
     }
 
     #[test]
-    fn renew_at_is_the_stored_time_of_this_generation() {
+    fn renew_at_is_the_stored_time_else_the_floor() {
         let c = cert(&["mail.example.org"], 90);
         let floor = renewal_floor(c.not_before, c.not_after, "mail.example.org");
         let mut state = AcmeState {
@@ -342,7 +386,7 @@ mod tests {
             ..AcmeState::default()
         };
         assert_eq!(renew_at(&state, &c, "mail.example.org"), NOW + 5 * DAY);
-        state.renew_for_generation = Some(6);
+        state.renew_at = None;
         assert_eq!(renew_at(&state, &c, "mail.example.org"), floor);
     }
 

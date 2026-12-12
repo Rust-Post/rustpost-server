@@ -138,6 +138,8 @@ pub struct AuthzSnapshot {
     pub status: AuthzStatus,
     pub challenges: Vec<ChallengeSnapshot>,
     pub expires: Option<i64>,
+    /// `Retry-After` of this answer, Unix seconds.
+    pub retry_after: Option<i64>,
 }
 
 /// The ARI window (RFC 9773, section 4.2), Unix seconds.
@@ -303,6 +305,9 @@ pub struct AcmeState {
     /// The directory `rate_limited_until` belongs to: the wait of one
     /// authority does not hold at another.
     pub rate_limited_directory: Option<String>,
+    /// The `rateLimited` waits of the other directories, kept for when the
+    /// settings name them again (a few, pruned when they end).
+    pub rate_limited_elsewhere: BTreeMap<String, i64>,
     /// The generation a `newOrder` with `replaces` was sent for: an
     /// authority takes `replaces` for a certificate once (RFC 9773,
     /// section 5), even when that order was abandoned.

@@ -177,6 +177,14 @@ puts it back only when the administrator asks ("Renew now" or a change
 of the settings) or a day later. A failing hostname fails the order, and
 the backoff of section 7 applies.
 
+**A name the authority refuses.** A problem about the order whose
+subproblems name identifiers (`rejectedIdentifier`, `caa`,
+`unsupportedIdentifier`, ...), to `newOrder` or to `finalize`, leaves out
+the optional names it names, as `identifier.refused` with the
+authority's detail, for a day; the hostname alone is then still issued.
+A problem naming the hostname, or naming no identifier, fails the order
+as a whole.
+
 A name left out for its DNS (`dns.elsewhere`, `dns.missing`) is looked
 up again a day later. A lookup that fails (no answer, a time-out) is not
 a verdict (rule 8): the name stays when the served certificate already
@@ -210,9 +218,13 @@ Idle ──due──▶ Leasing ──lease──▶ Ordering ──▶ Authoriz
 - **"Renew now"** stays pending until an ACME certificate installed after
   the press answers it, also one an attempt already under way installs;
   the controller then clears it. A failed attempt does not drop it: the
-  next attempt comes after the backoff. It puts back the names that failed
-  validation once per press, so a name that keeps failing is left out
+  next attempt comes after the backoff. It puts back every name left out
+  (failed validation, refused, its DNS: the administrator may just have
+  fixed it) once per press, so a name that keeps failing is left out
   again and does not block the renewal.
+- **The phase** the console shows follows the controller: when nothing
+  is due and nothing waits any more, the stored phase is `idle`, not the
+  `backoff` of an earlier failure.
 - **A node that lost the lease** (a stopped process that wakes up)
   withdraws its answers from memory only: the next holder may have
   published the same token again for the same order. Its rows expire with
@@ -246,8 +258,10 @@ less than half of it is left; a lease found expired counts as lost even
 if a renewal would succeed, since another node may have held it in
 between. Each request has 30 seconds and an attempt 30 minutes, and no
 request leaves later than 5 seconds (the guarded write) before the
-deadline. Polls of one URL are at least 3 seconds apart, or later when
-the last answer about it has a `Retry-After`. Transient errors inside an
+deadline. Polls of one URL (an order or an authorization) are at least
+3 seconds apart, or later when the authority's latest answer about it
+has a `Retry-After`. A problem document without a type (`about:blank`,
+such as a 5xx with a JSON body) is a hint, not an answer (rule 8). Transient errors inside an
 attempt (transport, timeout, `badNonce`, `serverInternal`) are retried
 after 10, 20, 40, ... seconds, or later when the answer has a
 `Retry-After`, until the attempt's deadline.
@@ -273,7 +287,9 @@ directory supports it, once per certificate: an authority refuses
 (`alreadyReplaced`), also an order that was abandoned (a new epoch, a
 chain refused, an install that did not happen). The state records the
 generation `replaces` was sent for; an `alreadyReplaced` answer anyway
-is followed at once by the same order without `replaces`.
+is followed at once by the same order without `replaces`. (RFC 9773
+allows `replaces` again once the replacing order went invalid; the
+controller does not use that: the order without it is issued the same.)
 
 ### 5.3 Serving a new certificate
 
@@ -355,12 +371,16 @@ well inside them:
   capped at 1 hour.
 - At most 3 orders per hour and 10 per day, whatever the reason,
   "Renew now" included. The console says when the next one is allowed.
-- At most 4 certificates for the same set of names in 7 days.
+- At most 4 certificates for the same set of names in 7 days. An order
+  whose `finalize` was already counted (a download that ran out of time)
+  is resumed without waiting for this count: it costs no new issuance.
 - A `rateLimited` problem from the authority, to any request but the ARI
   lookup (opening the account included), sets the next attempt to its
   `Retry-After` (or 1 hour without one, and a week at most), and does not
   count as a failure of the names. The wait belongs to the directory that
-  answered: another directory is not held back by it.
+  answered: another directory is not held back by it, and the wait is
+  still there when the settings name that directory again (the state
+  keeps the waits of a few directories until they end).
 - Every attempt that ends without a certificate backs off this way: an
   order the authority answered as invalid (an authorization or the
   order), a `finalize` it refused, a chain that fails the checks of rule

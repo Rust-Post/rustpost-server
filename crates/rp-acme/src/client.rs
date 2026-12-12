@@ -363,7 +363,9 @@ impl Authority for Remote {
     }
 
     async fn authorization(&self, url: &str) -> Result<AuthzSnapshot, AcmeError> {
-        Ok(self.fetch_authz(url).await?.0)
+        let (mut authz, retry_after) = self.fetch_authz(url).await?;
+        authz.retry_after = retry_after;
+        Ok(authz)
     }
 
     async fn challenge_ready(&self, url: &str) -> Result<(), AcmeError> {
@@ -609,6 +611,7 @@ fn parse_authz(url: &str, body: &[u8]) -> Result<AuthzSnapshot, AcmeError> {
         status,
         challenges,
         expires: raw.expires.as_deref().and_then(rfc3339),
+        retry_after: None,
     })
 }
 
@@ -616,6 +619,13 @@ fn parse_authz(url: &str, body: &[u8]) -> Result<AuthzSnapshot, AcmeError> {
 fn acme_error(error: instant_acme::Error, retry_after: Option<i64>) -> AcmeError {
     use instant_acme::Error;
     match error {
+        // A problem without a type (a 5xx with a JSON body) is not an
+        // answer about the request: a hint (rule 8).
+        Error::Api(problem) if problem.r#type.is_none() => AcmeError::Transport(
+            problem
+                .detail
+                .unwrap_or_else(|| "a problem without a type".into()),
+        ),
         Error::Api(problem) => AcmeError::Problem {
             problem: problem_of(problem),
             retry_after,
