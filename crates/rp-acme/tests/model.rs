@@ -5777,3 +5777,31 @@ fn a_store_error_after_an_install_is_no_failure() {
     assert_eq!(state.failures, 0);
     assert!(state.last_error.is_none(), "{:?}", state.last_error);
 }
+
+/// An install whose writes were all lost ends the failure backoff when
+/// the next step takes it in (plan::adopt), like a written install does.
+#[test]
+fn taking_an_install_in_ends_the_backoff() {
+    let mut sim = Sim::new(&[], &[]);
+    let epoch = sim.w().epoch();
+    sim.w().state_json = Some(format!("{{\"epoch\":{epoch},\"failures\":2}}"));
+    sim.nodes[0] = Some(spawn(&sim.world, 0));
+    sim.poll();
+    let id = loop {
+        if let Some(id) = sim.sent(|c| matches!(c, Call::Certificate { .. })) {
+            break id;
+        }
+        sim.tick();
+    };
+    // Both writes after the install fail.
+    sim.w().fail_saves = 2;
+    sim.answer(id);
+    assert_eq!(sim.w().stats.installs, 1);
+    assert_eq!(state_of(&sim.w()).failures, 2);
+    sim.run_until("the install taken in", |w| {
+        state_of(w).cert_generation.is_some()
+    });
+    let state = state_of(&sim.w());
+    assert_eq!(state.failures, 0);
+    assert!(state.next_attempt.is_none() && state.last_error.is_none());
+}
