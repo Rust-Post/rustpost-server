@@ -42,6 +42,14 @@ no paths) to the file: that is the bootstrap value that tells the server
 to serve TLS at all, and everything else is in the database (plan,
 scaling contract 4).
 
+To move an existing install from files to ACME: replace `cert` and `key`
+with `managed = true`, restart, and choose the authority in the console.
+Until the first certificate arrives the server serves a self-signed one
+(section 5.3). `[tls] acme_roots = "<PEM file>"` trusts other roots for
+the authority's HTTPS than the web PKI (a private authority; Pebble in
+`interop/acme.py`). The preflight of section 4 asks the `[outbound]`
+name servers when they are set.
+
 ---
 
 ## 2. Rules
