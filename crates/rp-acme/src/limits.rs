@@ -40,6 +40,14 @@ pub fn backoff_floor(failures: u32, expires_in: Option<i64>) -> i64 {
     }
 }
 
+/// Near expiry, the longest any failure backoff lasts, jitter included:
+/// also one set before the certificate came near its end.
+pub fn urgent_cap(expires_in: Option<i64>) -> Option<i64> {
+    expires_in
+        .filter(|left| *left < URGENT_WITHIN)
+        .map(|_| URGENT_BACKOFF + URGENT_BACKOFF / BACKOFF_JITTER_DIVISOR)
+}
+
 /// The wait after `failures` consecutive failed orders, jitter included.
 /// `seed` spreads servers apart.
 pub fn backoff(failures: u32, expires_in: Option<i64>, seed: &str, mix: i64) -> i64 {

@@ -42,7 +42,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The default time limit of one request.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -98,10 +98,15 @@ impl AcmeClient {
             .enable_http2()
             .build();
         let client = HyperClient::builder(TokioExecutor::new()).build(connector);
-        Ok(Self {
-            http: Http(Arc::new(client)),
+        Ok(Self::with_http(Arc::new(Hyper(client))))
+    }
+
+    /// Sends the requests through `http` (tests).
+    fn with_http(http: Arc<dyn HttpClient>) -> Self {
+        Self {
+            http: Http(http),
             timeout: REQUEST_TIMEOUT,
-        })
+        }
     }
 
     /// The time limit of each request (rule 9).
@@ -210,6 +215,7 @@ impl Authorities for AcmeClient {
                 thumbprint,
                 timeout: self.timeout,
                 parents: Mutex::new(Parents::default()),
+                orders: Mutex::new(HashMap::new()),
             }),
             new_credentials,
         })
@@ -260,7 +266,17 @@ struct Remote {
     thumbprint: String,
     timeout: Duration,
     parents: Mutex<Parents>,
+    /// Order handles by URL, with when they were fetched: walking a kept
+    /// handle's authorizations fetches each one once, not once per call
+    /// (with 100 names, a fresh handle per call fetched 5050 to look at
+    /// each once).
+    orders: Mutex<HashMap<String, (instant_acme::Order, Instant)>>,
 }
+
+/// Order handles kept, and for how long (longer than an attempt's
+/// deadline).
+const MAX_ORDERS: usize = 16;
+const ORDER_KEPT: Duration = Duration::from_secs(2 * 3_600);
 
 impl Remote {
     fn learn_order(&self, order: &OrderSnapshot) {
@@ -287,42 +303,85 @@ impl Remote {
             .0)
     }
 
-    /// Reads `authz_url` through its order; the answer's body and
-    /// `Retry-After` come back with it.
+    /// The kept handle of the order at `url` (taken out while in use), or a
+    /// fresh one.
+    async fn take_order(&self, url: &str) -> Result<instant_acme::Order, AcmeError> {
+        let kept = self.orders.lock().ok().and_then(|mut orders| {
+            orders.retain(|_, (_, at)| at.elapsed() < ORDER_KEPT);
+            orders.remove(url)
+        });
+        match kept {
+            Some((order, _)) => Ok(order),
+            None => self.fetch_order(url).await,
+        }
+    }
+
+    fn keep_order(&self, url: &str, order: instant_acme::Order) {
+        if let Ok(mut orders) = self.orders.lock() {
+            if orders.len() >= MAX_ORDERS {
+                let oldest = orders
+                    .iter()
+                    .min_by_key(|(_, (_, at))| *at)
+                    .map(|(url, _)| url.clone());
+                if let Some(oldest) = oldest {
+                    orders.remove(&oldest);
+                }
+            }
+            orders.insert(url.to_owned(), (order, Instant::now()));
+        }
+    }
+
+    /// An order that is final needs no handle any more.
+    fn forget_order(&self, snapshot: &OrderSnapshot) {
+        if matches!(snapshot.status, OrderStatus::Valid | OrderStatus::Invalid)
+            && let Ok(mut orders) = self.orders.lock()
+        {
+            orders.remove(&snapshot.url);
+        }
+    }
+
+    /// Reads `authz_url` through its order's kept handle: the
+    /// authorizations before it come from the handle (each fetched once),
+    /// and the target is fetched now. The answer's body and `Retry-After`
+    /// come back with it.
     async fn fetch_authz(
         &self,
         authz_url: &str,
     ) -> Result<(AuthzSnapshot, Option<i64>), AcmeError> {
         let order_url = self.order_of(authz_url)?;
-        let mut order = self.fetch_order(&order_url).await?;
-        let mut authorizations = order.authorizations();
-        loop {
-            let (found, (body, retry_after)) = timed(self.timeout, async {
-                match authorizations.next().await {
-                    None => Ok(None),
-                    Some(Err(error)) => Err(error),
-                    Some(Ok(handle)) => Ok(Some(handle.url() == authz_url)),
-                }
-            })
-            .await
-            .map(|(found, last)| (found, (last.body, last.retry_after)))?;
-            match found {
-                None => {
-                    return Err(AcmeError::Unsupported(format!(
-                        "authorization {authz_url} is not in its order any more"
-                    )));
-                }
-                Some(false) => continue,
-                Some(true) => {
-                    let body = body.unwrap_or_default();
-                    let authz = parse_authz(authz_url, &body)?;
-                    if let Ok(mut parents) = self.parents.lock() {
-                        parents.learn_authz(&authz);
+        let mut order = self.take_order(&order_url).await?;
+        let cached = order
+            .state()
+            .authorizations
+            .iter()
+            .any(|a| a.url == authz_url && a.state.is_some());
+        let result = timed(self.timeout, async {
+            let mut authorizations = order.authorizations();
+            while let Some(handle) = authorizations.next().await {
+                let mut handle = handle?;
+                if handle.url() == authz_url {
+                    if cached {
+                        // Kept from an earlier call: ask afresh.
+                        handle.refresh().await?;
                     }
-                    return Ok((authz, retry_after));
+                    return Ok(true);
                 }
             }
+            Ok(false)
+        })
+        .await;
+        self.keep_order(&order_url, order);
+        let (found, last) = result?;
+        if !found {
+            return Err(AcmeError::Unsupported(format!(
+                "authorization {authz_url} is not in its order any more"
+            )));
         }
+        let authz = parse_authz(authz_url, &last.body.unwrap_or_default())?;
+        if let Ok(mut parents) = self.parents.lock() {
+            parents.learn_authz(&authz);
+        }
+        Ok((authz, last.retry_after))
     }
 }
 
@@ -359,6 +418,7 @@ impl Authority for Remote {
         let (_, last) = timed(self.timeout, self.account.order(url.to_owned())).await?;
         let snapshot = order_snapshot(url, last)?;
         self.learn_order(&snapshot);
+        self.forget_order(&snapshot);
         Ok(snapshot)
     }
 
@@ -380,41 +440,34 @@ impl Authority for Remote {
                 ))
             })?;
         let order_url = self.order_of(&authz_url)?;
-        let mut order = self.fetch_order(&order_url).await?;
-        let mut authorizations = order.authorizations();
-        loop {
-            let ready = timed(self.timeout, async {
-                let Some(handle) = authorizations.next().await else {
-                    return Ok(None);
-                };
+        let mut order = self.take_order(&order_url).await?;
+        let result = timed(self.timeout, async {
+            let mut authorizations = order.authorizations();
+            while let Some(handle) = authorizations.next().await {
                 let mut handle = handle?;
                 if handle.url() != authz_url {
-                    return Ok(Some(false));
+                    continue;
                 }
                 let kind = handle
                     .challenges
                     .iter()
                     .find(|c| c.url == url)
                     .map(|c| c.r#type.clone());
-                let Some(kind) = kind else {
-                    return Ok(None);
+                return match kind.and_then(|kind| handle.challenge(kind)) {
+                    Some(mut challenge) => challenge.set_ready().await.map(|()| true),
+                    None => Ok(false),
                 };
-                match handle.challenge(kind) {
-                    Some(mut challenge) => challenge.set_ready().await.map(|()| Some(true)),
-                    None => Ok(None),
-                }
-            })
-            .await?
-            .0;
-            match ready {
-                Some(true) => return Ok(()),
-                Some(false) => continue,
-                None => {
-                    return Err(AcmeError::Unsupported(format!(
-                        "challenge {url} is not in its authorization any more"
-                    )));
-                }
             }
+            Ok(false)
+        })
+        .await;
+        self.keep_order(&order_url, order);
+        if result?.0 {
+            Ok(())
+        } else {
+            Err(AcmeError::Unsupported(format!(
+                "challenge {url} is not in its authorization any more"
+            )))
         }
     }
 
@@ -670,8 +723,37 @@ async fn timed<T>(
 
 type Connector = hyper_rustls::HttpsConnector<HttpConnector>;
 
+/// The HTTP client of the account: records each answer for the call that
+/// runs (`LAST`), whatever sends the requests.
 #[derive(Clone)]
-struct Http(Arc<HyperClient<Connector, BodyWrapper<Bytes>>>);
+struct Http(Arc<dyn HttpClient>);
+
+/// HTTPS over hyper and rustls.
+struct Hyper(HyperClient<Connector, BodyWrapper<Bytes>>);
+
+impl HttpClient for Hyper {
+    fn request(
+        &self,
+        request: hyper::Request<BodyWrapper<Bytes>>,
+    ) -> Pin<Box<dyn Future<Output = Result<BytesResponse, instant_acme::Error>> + Send>> {
+        let response = self.0.request(request);
+        Box::pin(async move {
+            let response = response
+                .await
+                .map_err(|e| instant_acme::Error::Other(Box::new(e)))?;
+            let (parts, body) = response.into_parts();
+            let body = Limited::new(body, MAX_ANSWER)
+                .collect()
+                .await
+                .map_err(instant_acme::Error::Other)?
+                .to_bytes();
+            Ok(BytesResponse {
+                parts,
+                body: Box::new(body),
+            })
+        })
+    }
+}
 
 /// `Retry-After` (RFC 9110 10.2.3): seconds, or an HTTP date.
 fn retry_after_of(headers: &hyper::HeaderMap) -> Option<i64> {
@@ -698,15 +780,11 @@ impl HttpClient for Http {
     ) -> Pin<Box<dyn Future<Output = Result<BytesResponse, instant_acme::Error>> + Send>> {
         let response = self.0.request(request);
         Box::pin(async move {
-            let response = response
+            let BytesResponse { parts, mut body } = response.await?;
+            let body = body
+                .into_bytes()
                 .await
-                .map_err(|e| instant_acme::Error::Other(Box::new(e)))?;
-            let (parts, body) = response.into_parts();
-            let body = Limited::new(body, MAX_ANSWER)
-                .collect()
-                .await
-                .map_err(instant_acme::Error::Other)?
-                .to_bytes();
+                .map_err(instant_acme::Error::Other)?;
             let retry_after = retry_after_of(&parts.headers);
             let _ = LAST.try_with(|last| {
                 *last.borrow_mut() = Last {

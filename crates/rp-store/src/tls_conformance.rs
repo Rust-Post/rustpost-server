@@ -840,3 +840,88 @@ mod serde_like {
         Value(text.chars().filter(|c| !c.is_whitespace()).collect())
     }
 }
+
+/// The placeholder goes only into a store without a certificate, and does
+/// not stop later installs from numbering above it.
+pub(crate) async fn the_placeholder_goes_only_into_an_empty_store(store: Arc<dyn Store>) {
+    let tls = store.tls();
+    let key = current_key(&*store).await;
+    let first = tls
+        .install_placeholder(certificate(CertSource::SelfSigned, key, "p"), NOW)
+        .await
+        .unwrap()
+        .expect("an empty store takes the placeholder");
+    assert_eq!(
+        tls.install_placeholder(certificate(CertSource::SelfSigned, key, "q"), NOW)
+            .await
+            .unwrap(),
+        None
+    );
+    let upload = tls
+        .install_certificate(certificate(CertSource::Uploaded, key, "u"), NOW)
+        .await
+        .unwrap();
+    assert!(upload > first);
+    assert_eq!(
+        tls.install_placeholder(certificate(CertSource::SelfSigned, key, "r"), NOW)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        tls.current_certificate().await.unwrap().unwrap().generation,
+        upload
+    );
+}
+
+/// A guarded withdrawal needs the lease, not the epoch: a node that lost
+/// the lease cannot remove the next holder's answer.
+pub(crate) async fn guarded_withdrawals_need_the_lease(store: Arc<dyn Store>) {
+    let (guard, _) = leased(&*store).await;
+    let tls = store.tls();
+    let alpn = ChallengeKind::TlsAlpn01;
+    assert!(
+        tls.put_challenge(
+            &guard,
+            challenge("mail.example.test", "w", guard.epoch, NOW + 100)
+        )
+        .await
+        .unwrap()
+    );
+    // Another owner, or an expired lease: nothing is removed.
+    let other = LeaseGuard {
+        owner: "node-b".into(),
+        ..guard.clone()
+    };
+    assert!(
+        !tls.withdraw_challenge(&other, "mail.example.test", alpn, "w")
+            .await
+            .unwrap()
+    );
+    let late = LeaseGuard {
+        now: NOW + 600,
+        ..guard.clone()
+    };
+    assert!(
+        !tls.withdraw_challenge(&late, "mail.example.test", alpn, "w")
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        tls.challenges_for("mail.example.test", alpn, NOW)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    // The holder removes it, also after the epoch moved on.
+    tls.put_tls_settings(acme_update(&["autoconfig.example.test"]), NOW)
+        .await
+        .unwrap();
+    assert!(
+        tls.withdraw_challenge(&guard, "MAIL.example.test", alpn, "w")
+            .await
+            .unwrap()
+    );
+    assert_eq!(tls.purge_challenges(NOW).await.unwrap(), 0);
+}

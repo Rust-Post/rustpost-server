@@ -511,6 +511,33 @@ async fn upload_certificate(
     insert_certificate(conn, certificate, now).await
 }
 
+/// The placeholder, only into a store without a certificate: checked
+/// under the lock that numbers generations.
+pub(crate) async fn install_placeholder(
+    conn: &mut Conn,
+    certificate: NewCertificate,
+    now: i64,
+) -> Result<Option<i64>> {
+    if certificate.source != CertSource::SelfSigned {
+        return Err(StoreError::Backend(
+            "the placeholder is a self-signed certificate".into(),
+        ));
+    }
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(INSTALL_LOCK)
+        .execute(&mut *conn)
+        .await
+        .map_err(map_err)?;
+    let exists: Option<i64> = sqlx::query_scalar("SELECT generation FROM tls_certificate LIMIT 1")
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(map_err)?;
+    if exists.is_some() {
+        return Ok(None);
+    }
+    insert_certificate(conn, certificate, now).await.map(Some)
+}
+
 pub(crate) async fn install_certificate(
     conn: &mut Conn,
     certificate: NewCertificate,
@@ -595,6 +622,31 @@ pub(crate) async fn put_challenge(
     .execute(&mut *conn)
     .await
     .map_err(map_err)?;
+    Ok(true)
+}
+
+/// The lease part of a guard (owner and expiry), without the epoch.
+async fn lease_holds(conn: &mut Conn, guard: &LeaseGuard) -> Result<bool> {
+    let lease: Option<(String, i64)> =
+        sqlx::query_as("SELECT owner, expires_at FROM job_lease WHERE name = $1 FOR SHARE")
+            .bind(ACME_LEASE)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(map_err)?;
+    Ok(lease.is_some_and(|(owner, expires_at)| owner == guard.owner && expires_at > guard.now))
+}
+
+pub(crate) async fn withdraw_challenge(
+    conn: &mut Conn,
+    guard: LeaseGuard,
+    name: String,
+    kind: ChallengeKind,
+    token: String,
+) -> Result<bool> {
+    if !lease_holds(conn, &guard).await? {
+        return Ok(false);
+    }
+    remove_challenge(conn, name, kind, token).await?;
     Ok(true)
 }
 
@@ -754,6 +806,14 @@ impl TlsStore for PostgresStore {
         write!(self, |c| install_certificate(c, certificate, now))
     }
 
+    async fn install_placeholder(
+        &self,
+        certificate: NewCertificate,
+        now: i64,
+    ) -> Result<Option<i64>> {
+        write!(self, |c| install_placeholder(c, certificate, now))
+    }
+
     async fn upload_certificate(
         &self,
         key: UploadKey,
@@ -780,6 +840,17 @@ impl TlsStore for PostgresStore {
     async fn remove_challenge(&self, name: &str, kind: ChallengeKind, token: &str) -> Result<()> {
         let (name, token) = (name.to_owned(), token.to_owned());
         write!(self, |c| remove_challenge(c, name, kind, token))
+    }
+
+    async fn withdraw_challenge(
+        &self,
+        guard: &LeaseGuard,
+        name: &str,
+        kind: ChallengeKind,
+        token: &str,
+    ) -> Result<bool> {
+        let (guard, name, token) = (guard.clone(), name.to_owned(), token.to_owned());
+        write!(self, |c| withdraw_challenge(c, guard, name, kind, token))
     }
 
     async fn challenges_for(

@@ -191,6 +191,8 @@ where
     tls::a_dropped_key_in_use_is_retired(make().await).await;
     tls::challenge_answers_follow_epoch_and_expiry(make().await).await;
     tls::a_renewal_request_needs_settings(make().await).await;
+    tls::the_placeholder_goes_only_into_an_empty_store(make().await).await;
+    tls::guarded_withdrawals_need_the_lease(make().await).await;
 }
 
 async fn lookups_ignore_case(store: Arc<dyn Store>) {

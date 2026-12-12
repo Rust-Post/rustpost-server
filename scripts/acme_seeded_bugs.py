@@ -327,13 +327,6 @@ BUGS = [
         "",
     ),
     (
-        "stale-node-withdraws-from-store",
-        "6",
-        CONTROLLER,
-        "    async fn unstore(&self, answers: &[(ChallengeKind, String, String)]) {\n        if !self.holds_lease() {\n            return;\n        }",
-        "    async fn unstore(&self, answers: &[(ChallengeKind, String, String)]) {",
-    ),
-    (
         "attempt-stamped-at-call",
         "7",
         CONTROLLER,
@@ -610,8 +603,8 @@ BUGS = [
         "failure-shortens-written-wait",
         "7",
         CONTROLLER,
-        "state.next_attempt = Some(state.next_attempt.map_or(now + wait, |t| t.max(now + wait)));",
-        "state.next_attempt = Some(now + wait);",
+        "        state.next_attempt = Some(written.map_or(now + wait, |t| t.max(now + wait)));",
+        "        let _ = written;\n        state.next_attempt = Some(now + wait);",
     ),
     (
         "refused-name-not-left-out",
@@ -717,6 +710,41 @@ BUGS = [
         PLAN,
         "            if let Some(check) = state.ari_check_at\n                && state\n                    .cert_directory\n                    .as_ref()\n                    .is_none_or(|d| Some(d) == settings.directory_url.as_ref())\n",
         "            if let Some(check) = state.ari_check_at\n",
+    ),
+    (
+        "withdrawal-unguarded",
+        "6",
+        CONTROLLER,
+        "                .withdraw_challenge(&guard, name, *kind, token)\n",
+        "                .remove_challenge(name, *kind, token)\n",
+    ),
+    (
+        "resume-only-pending-or-ready",
+        "8",
+        CONTROLLER,
+        "                Asked::Answer(Ans::Order(snap)) => resumed = Some(snap),",
+        "                Asked::Answer(Ans::Order(snap)) => resumed = Some(snap).filter(|s| matches!(s.status, OrderStatus::Pending | OrderStatus::Ready)),",
+    ),
+    (
+        "placeholder-unconditional",
+        "2",
+        CONTROLLER,
+        "        .install_placeholder(\n            NewCertificate {\n                source: CertSource::SelfSigned,\n                key_id: key.id,\n                chain_pem,\n                names,\n                not_before: now,\n                not_after: now + PLACEHOLDER_DAYS * 86_400,\n            },\n            now,\n        )\n        .await?)",
+        "        .install_certificate(\n            NewCertificate {\n                source: CertSource::SelfSigned,\n                key_id: key.id,\n                chain_pem,\n                names,\n                not_before: now,\n                not_after: now + PLACEHOLDER_DAYS * 86_400,\n            },\n            now,\n        )\n        .await\n        .map(Some)?)",
+    ),
+    (
+        "earlier-backoff-not-cut",
+        "7",
+        CONTROLLER,
+        "            if run.state.next_attempt.is_some_and(|t| t > now + cap) {\n                run.state.next_attempt = Some(now + cap);\n            }\n",
+        "",
+    ),
+    (
+        "failure-keeps-a-long-wait-near-expiry",
+        "7",
+        CONTROLLER,
+        "            Some(cap) => state.next_attempt.map(|t| t.min(now + cap)),",
+        "            Some(_) => state.next_attempt,",
     ),
 ]
 

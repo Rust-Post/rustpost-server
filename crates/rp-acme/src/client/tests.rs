@@ -195,3 +195,142 @@ async fn a_silent_directory_times_out() {
     assert!(started.elapsed() < Duration::from_secs(5));
     held.abort();
 }
+
+/// An in-memory ACME server with one order of `names` names: answers
+/// what the client asks and counts the requests by path.
+struct FakeAcme {
+    names: usize,
+    requests: Mutex<HashMap<String, usize>>,
+}
+
+impl FakeAcme {
+    fn count(&self, prefix: &str) -> usize {
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(path, _)| path.starts_with(prefix))
+            .map(|(_, n)| n)
+            .sum()
+    }
+
+    fn order_body(&self) -> String {
+        let identifiers: Vec<String> = (0..self.names)
+            .map(|k| format!(r#"{{"type":"dns","value":"n{k}.example.org"}}"#))
+            .collect();
+        let authorizations: Vec<String> = (0..self.names)
+            .map(|k| format!(r#""https://acme.test/authz/{k}""#))
+            .collect();
+        format!(
+            r#"{{"status":"pending","expires":"2030-01-01T00:00:00Z","identifiers":[{}],"authorizations":[{}],"finalize":"https://acme.test/finalize/1"}}"#,
+            identifiers.join(","),
+            authorizations.join(",")
+        )
+    }
+}
+
+impl HttpClient for FakeAcme {
+    fn request(
+        &self,
+        request: hyper::Request<BodyWrapper<Bytes>>,
+    ) -> Pin<Box<dyn Future<Output = Result<BytesResponse, instant_acme::Error>> + Send>> {
+        let path = request.uri().path().to_owned();
+        *self
+            .requests
+            .lock()
+            .unwrap()
+            .entry(path.clone())
+            .or_default() += 1;
+        let (status, location, body) = if path == "/directory" {
+            (
+                200,
+                None,
+                r#"{"newNonce":"https://acme.test/nonce","newAccount":"https://acme.test/account","newOrder":"https://acme.test/order"}"#.to_owned(),
+            )
+        } else if path == "/nonce" {
+            (200, None, String::new())
+        } else if path == "/account" {
+            (
+                201,
+                Some("https://acme.test/acct/1"),
+                r#"{"status":"valid"}"#.to_owned(),
+            )
+        } else if path == "/order" {
+            (201, Some("https://acme.test/orders/1"), self.order_body())
+        } else if path == "/orders/1" {
+            (200, None, self.order_body())
+        } else if let Some(k) = path.strip_prefix("/authz/") {
+            (
+                200,
+                None,
+                format!(
+                    r#"{{"status":"pending","identifier":{{"type":"dns","value":"n{k}.example.org"}},"challenges":[{{"type":"tls-alpn-01","url":"https://acme.test/chall/{k}","token":"tok{k}","status":"pending"}}]}}"#
+                ),
+            )
+        } else if let Some(k) = path.strip_prefix("/chall/") {
+            (
+                200,
+                None,
+                format!(
+                    r#"{{"type":"tls-alpn-01","url":"https://acme.test/chall/{k}","token":"tok{k}","status":"processing"}}"#
+                ),
+            )
+        } else {
+            (404, None, String::new())
+        };
+        let mut response = hyper::Response::builder()
+            .status(status)
+            .header("Replay-Nonce", "nonce")
+            .header("Content-Type", "application/json");
+        if let Some(location) = location {
+            response = response.header("Location", location);
+        }
+        let (parts, ()) = response.body(()).unwrap().into_parts();
+        Box::pin(async move {
+            Ok(BytesResponse {
+                parts,
+                body: Box::new(Bytes::from(body)),
+            })
+        })
+    }
+}
+
+/// With many names, each authorization is fetched once per look, not once
+/// per earlier authorization too (an order handle is kept between calls).
+#[tokio::test]
+async fn authorizations_are_fetched_once_per_look() {
+    let names = 100;
+    let fake = Arc::new(FakeAcme {
+        names,
+        requests: Mutex::new(HashMap::new()),
+    });
+    let client = AcmeClient::with_http(fake.clone());
+    let opened = client
+        .open(&AccountRequest {
+            directory_url: "https://acme.test/directory".into(),
+            contact: None,
+            eab: None,
+            credentials: None,
+        })
+        .await
+        .unwrap();
+    let authority = opened.authority;
+    let order_names: Vec<String> = (0..names).map(|k| format!("n{k}.example.org")).collect();
+    let order = authority.new_order(&order_names, None).await.unwrap();
+    assert_eq!(order.authorizations.len(), names);
+    // A pass as the controller makes it: look, say ready, look again.
+    for (k, url) in order.authorizations.iter().enumerate() {
+        let authz = authority.authorization(url).await.unwrap();
+        assert_eq!(authz.name, format!("n{k}.example.org"));
+        authority
+            .challenge_ready(&authz.challenges[0].url)
+            .await
+            .unwrap();
+    }
+    for url in &order.authorizations {
+        authority.authorization(url).await.unwrap();
+    }
+    assert_eq!(fake.count("/authz/"), 2 * names);
+    assert_eq!(fake.count("/chall/"), names);
+    assert!(fake.count("/orders/") <= 1);
+}

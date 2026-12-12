@@ -448,3 +448,82 @@ async fn an_upload_is_all_or_nothing() {
     assert!(again > generation);
     assert_eq!(tls.tls_keys().await.unwrap().len(), keys.len());
 }
+
+/// The placeholder checks for a certificate under the install lock: it
+/// waits for an upload under way, then sees its certificate and installs
+/// nothing, so the upload is not numbered below a placeholder.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_placeholder_waits_for_an_install_under_way() {
+    let (store, _, key) = leased().await;
+    let mut upload = store.begin_alone().await;
+    let uploaded =
+        tls::install_certificate(&mut upload, certificate(CertSource::Uploaded, key), NOW)
+            .await
+            .unwrap();
+    let placeholder = tokio::spawn({
+        let store = store.clone();
+        async move {
+            store
+                .install_placeholder(certificate(CertSource::SelfSigned, key), NOW)
+                .await
+        }
+    });
+    wait_for_waiter(&mut upload, "the placeholder did not wait").await;
+    commit(upload).await;
+    assert_eq!(placeholder.await.unwrap().unwrap(), None);
+    assert_eq!(
+        store
+            .current_certificate()
+            .await
+            .unwrap()
+            .unwrap()
+            .generation,
+        uploaded
+    );
+}
+
+/// A controller that lost the lease cannot withdraw the next holder's
+/// answer: the lease is checked in the delete's transaction.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_withdrawal_without_the_lease_removes_nothing() {
+    let (store, guard, _) = leased().await;
+    assert!(
+        store
+            .put_challenge(&guard, challenge(guard.epoch))
+            .await
+            .unwrap()
+    );
+    let stored = challenge(guard.epoch);
+    // The lease passes to node-b, which publishes the same token again.
+    assert!(
+        store
+            .claim_job(ACME_LEASE, "node-b", NOW + 700, NOW + 1300)
+            .await
+            .unwrap()
+    );
+    let b = LeaseGuard {
+        owner: "node-b".into(),
+        now: NOW + 701,
+        ..guard.clone()
+    };
+    assert!(store.put_challenge(&b, stored.clone()).await.unwrap());
+    // node-a's late withdrawal removes nothing.
+    let late = LeaseGuard {
+        now: NOW + 702,
+        ..guard.clone()
+    };
+    assert!(
+        !store
+            .withdraw_challenge(&late, &stored.name, stored.kind, &stored.token)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store
+            .challenges_for(&stored.name, stored.kind, NOW + 702)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}

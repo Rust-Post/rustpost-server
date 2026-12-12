@@ -548,6 +548,11 @@ struct World {
     fail_install: bool,
     /// The credentials another node stores first.
     account_race: Option<String>,
+    /// The lease passes to node1 (which publishes the same token again)
+    /// right before the next guarded withdrawal.
+    steal_before_withdraw: bool,
+    /// An upload that commits right before the next placeholder install.
+    upload_before_placeholder: Option<StoredCertificate>,
     now: i64,
     trace: Vec<String>,
     violations: Vec<String>,
@@ -585,6 +590,8 @@ struct World {
     failed_orders: BTreeSet<String>,
     failures_in_row: u32,
     backoff_until: i64,
+    /// When the last counted failure was answered.
+    last_failure_at: i64,
     /// The `rateLimited` wait the controller must keep: (directory, until).
     rate_limited: BTreeMap<String, i64>,
     ari_earliest: BTreeMap<Vec<u8>, i64>,
@@ -661,6 +668,8 @@ impl World {
             fail_saves: 0,
             fail_put_account: false,
             account_race: None,
+            steal_before_withdraw: false,
+            upload_before_placeholder: None,
             fail_install: false,
             now: T0,
             trace: Vec::new(),
@@ -692,6 +701,7 @@ impl World {
             failed_orders: BTreeSet::new(),
             failures_in_row: 0,
             backoff_until: i64::MIN,
+            last_failure_at: i64::MIN,
             rate_limited: BTreeMap::new(),
             ari_earliest: BTreeMap::new(),
             ari_latest: BTreeMap::new(),
@@ -1095,7 +1105,19 @@ impl World {
         if hour > ORDERS_PER_HOUR || day > ORDERS_PER_DAY {
             self.violate("7", format!("{hour} orders in an hour, {day} in a day"));
         }
-        if now < self.backoff_until {
+        // Near expiry a backoff (an earlier, longer one too) is cut to the
+        // cap, counted from the last failure at the earliest.
+        let backoff_until = match self
+            .current_cert()
+            .filter(|c| c.not_after - now < limits::URGENT_WITHIN)
+        {
+            Some(_) => self.backoff_until.min(
+                self.last_failure_at
+                    .saturating_add(limits::backoff_floor(self.failures_in_row, Some(0))),
+            ),
+            None => self.backoff_until,
+        };
+        if now < backoff_until {
             self.violate(
                 "7",
                 format!(
@@ -1895,6 +1917,7 @@ impl World {
             let expires_in = self.current_cert().map(|c| c.not_after - now);
             let wait = limits::backoff_floor(self.failures_in_row, expires_in);
             self.backoff_until = self.backoff_until.max(now + wait);
+            self.last_failure_at = now;
         }
         if let (
             Call::NewOrder { .. },
@@ -2435,6 +2458,30 @@ impl TlsStore for Handle {
         Ok(Some(generation))
     }
 
+    async fn install_placeholder(
+        &self,
+        certificate: NewCertificate,
+        now: i64,
+    ) -> rp_store::Result<Option<i64>> {
+        {
+            let mut world = self.lock();
+            // The direct tests: an upload commits just before.
+            if let Some(upload) = world.upload_before_placeholder.take() {
+                let generation = world.next_generation;
+                world.next_generation += 1;
+                world.certs.push(StoredCertificate {
+                    generation,
+                    ..upload
+                });
+            }
+            // Checked and installed in one step, as under the store's lock.
+            if world.current_cert().is_some() {
+                return Ok(None);
+            }
+        }
+        self.install_certificate(certificate, now).await.map(Some)
+    }
+
     async fn install_certificate(
         &self,
         certificate: NewCertificate,
@@ -2579,6 +2626,53 @@ impl TlsStore for Handle {
         if Handle::flaky(&mut world, 0.01) {
             return Err(backend());
         }
+        Ok(true)
+    }
+
+    async fn withdraw_challenge(
+        &self,
+        guard: &LeaseGuard,
+        name: &str,
+        kind: ChallengeKind,
+        token: &str,
+    ) -> rp_store::Result<bool> {
+        let mut world = self.lock();
+        if guard.now != world.now {
+            let node = self.node;
+            world.violate(
+                "3",
+                format!("node{node} withdrew with a guard of another time"),
+            );
+        }
+        // The direct tests: the lease passed to another node, which
+        // published the same token again, just before this delete runs.
+        if world.steal_before_withdraw {
+            world.steal_before_withdraw = false;
+            let until = world.now + 600;
+            world.lease = Some(("node1".into(), until));
+            if let Some(row) =
+                world
+                    .rows
+                    .get_mut(&(name.to_string(), kind.as_str(), token.to_string()))
+            {
+                row.publisher = (1, 0);
+            }
+        }
+        if Handle::flaky(&mut world, 0.01) {
+            world.remove_failed.insert(token.to_string());
+            return Err(backend());
+        }
+        // The lease, in the delete's transaction; not the epoch.
+        let holds = world
+            .lease
+            .as_ref()
+            .is_some_and(|(owner, until)| *owner == guard.owner && *until > guard.now);
+        if !holds {
+            return Ok(false);
+        }
+        world
+            .rows
+            .remove(&(name.to_string(), kind.as_str(), token.to_string()));
         Ok(true)
     }
 
@@ -5807,4 +5901,145 @@ fn taking_an_install_in_ends_the_backoff() {
     let state = state_of(&sim.w());
     assert_eq!(state.failures, 0);
     assert!(state.next_attempt.is_none() && state.last_error.is_none());
+}
+
+/// CodeRabbit 4897628052: the placeholder goes in only if no certificate
+/// exists when the store installs it, so an upload that commits between
+/// the check and the install stays the served certificate.
+#[test]
+fn the_placeholder_never_covers_an_upload() {
+    let world: W = Arc::new(Mutex::new(World::new(1)));
+    let admin = Handle {
+        world: world.clone(),
+        node: NODES,
+        inc: 0,
+    };
+    block_on(admin.put_tls_settings(
+        TlsSettingsUpdate {
+            source: CertSource::Acme,
+            directory_url: Some(DIRS[0].to_string()),
+            contact: None,
+            eab: None,
+            challenge: ChallengeKind::TlsAlpn01,
+            key_type: KeyType::EcdsaP256,
+            names: Vec::new(),
+        },
+        T0,
+    ))
+    .unwrap();
+    lock(&world).upload_before_placeholder = Some(StoredCertificate {
+        generation: 0,
+        source: CertSource::Uploaded,
+        key_id: 0,
+        chain_pem: String::new(),
+        names: vec![HOST.to_string()],
+        not_before: T0,
+        not_after: T0 + 90 * DAY,
+        installed_at: T0,
+    });
+    let installed = block_on(rp_acme::ensure_placeholder(&admin, HOST, T0)).unwrap();
+    assert_eq!(installed, None);
+    let w = lock(&world);
+    assert_eq!(w.certs.len(), 1);
+    assert_eq!(w.current_cert().unwrap().source, CertSource::Uploaded);
+}
+
+/// CodeRabbit 4897628054: a node whose lease passed to another node (which
+/// published the same token again) between its own check and the delete
+/// does not remove the new holder's answer: the store checks the lease in
+/// the delete's transaction.
+#[test]
+fn a_late_withdrawal_leaves_the_new_holders_answer() {
+    let mut sim = Sim::new(&[0], &[]);
+    sim.run_until("the challenge is ready", |w| {
+        !w.background_work().is_empty()
+    });
+    let token = {
+        let w = sim.w();
+        let row = w.rows.values().next().expect("a stored answer");
+        row.challenge.token.clone()
+    };
+    sim.w().steal_before_withdraw = true;
+    // The authority validates; the node sees it and withdraws.
+    sim.run_until("the withdrawal", |w| !w.steal_before_withdraw);
+    sim.assert_clean();
+    let w = sim.w();
+    assert!(
+        w.rows.values().any(|r| r.challenge.token == token),
+        "the new holder's answer was removed"
+    );
+}
+
+/// CodeRabbit 4894302435: a stored order the authority reports valid (its
+/// certificate issued, the download lost with the process) is resumed
+/// and its certificate downloaded, not ordered again.
+#[test]
+fn a_stored_valid_order_is_downloaded_not_reordered() {
+    let mut sim = Sim::new(&[0], &[]);
+    sim.run_until("the download", |w| {
+        w.ops.values().any(|op| {
+            matches!(op.call, Call::Certificate { .. }) && matches!(op.stage, Stage::Sent)
+        })
+    });
+    // The process ends with the download in flight.
+    restart_node(&sim.world, &mut sim.nodes, 0);
+    sim.poll();
+    sim.run_until("the certificate", |w| w.stats.installs == 1);
+    sim.assert_clean();
+    assert_eq!(sim.w().order_sends.len(), 1);
+}
+
+/// CodeRabbit 4894302435: a stored order the authority reports processing
+/// is resumed and polled until valid, not ordered again.
+#[test]
+fn a_stored_processing_order_is_polled_not_reordered() {
+    let mut sim = Sim::new(&[0], &[]);
+    let id = loop {
+        if let Some(id) = sim.sent(|c| matches!(c, Call::Finalize { .. })) {
+            break id;
+        }
+        sim.tick();
+    };
+    // The authority takes the CSR (processing); the answer is lost with
+    // the process.
+    sim.w().act(id);
+    restart_node(&sim.world, &mut sim.nodes, 0);
+    sim.poll();
+    sim.run_until("the certificate", |w| w.stats.installs == 1);
+    sim.assert_clean();
+    assert_eq!(sim.w().order_sends.len(), 1);
+}
+
+/// Found by the model (seed 28418 of 40000): near expiry, a backoff set
+/// earlier, when there was time (12 hours), is cut to the 1-hour cap
+/// (rule 7, docs/acme.md 7), so the certificate does not run out behind
+/// it.
+#[test]
+fn an_earlier_backoff_is_cut_near_expiry() {
+    let mut sim = Sim::new(&[0], &[]);
+    sim.run_until("the first certificate", |w| w.stats.installs == 1);
+    for _ in 0..20 {
+        sim.tick();
+    }
+    let start = {
+        let mut w = sim.w();
+        let not_after = w.current_cert().unwrap().not_after;
+        w.now = not_after - 2 * DAY;
+        let now = w.now;
+        let mut state = state_of(&w);
+        state.failures = 5;
+        state.next_attempt = Some(now + 12 * 3_600);
+        w.state_json = Some(serde_json::to_string(&state).unwrap());
+        w.nodes[0].wakes += 1;
+        now
+    };
+    sim.poll();
+    let orders = sim.w().order_sends.len();
+    sim.run_until("a renewal order", |w| w.order_sends.len() > orders);
+    let sent = *sim.w().order_sends.last().unwrap();
+    assert!(
+        sent - start <= limits::URGENT_BACKOFF + limits::URGENT_BACKOFF / 10,
+        "ordered after {}s",
+        sent - start
+    );
 }

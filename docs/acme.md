@@ -227,7 +227,10 @@ Idle ──due──▶ Leasing ──lease──▶ Ordering ──▶ Authoriz
   `backoff` of an earlier failure.
 - **A node that lost the lease** (a stopped process that wakes up)
   withdraws its answers from memory only: the next holder may have
-  published the same token again for the same order. Its rows expire with
+  published the same token again for the same order. The controller
+  removes a stored answer with `withdraw_challenge`, which checks the
+  lease in the delete's transaction, so a lease lost between the
+  controller's last look and the delete removes nothing. Its rows expire with
   its attempt's deadline (so do those of a process that crashed, when
   the next one resumes its order); the store leaves rows of older epochs and
   expired ones out of every answer, and purging them is the store's
@@ -236,9 +239,12 @@ Idle ──due──▶ Leasing ──lease──▶ Ordering ──▶ Authoriz
   the state did not) is repaired by the next step: the controller takes
   in an ACME certificate newer than the one its state knows, with the
   directory it wrote before the install.
-- **Ordering** creates the order, or resumes the stored order URL when
-  its epoch is current and the authority still has it (`pending` or
-  `ready`).
+- **Ordering** resumes the stored order URL when its epoch is current
+  and its names are the ones wanted, in whatever state the authority
+  reports: `pending` and `ready` go on, `processing` is polled, `valid`
+  has its certificate downloaded (a finalize or a download whose answer
+  was lost). A new order is created only when the stored one is
+  `invalid` (expired included) or unknown to the authority.
 - **Authorizing** publishes the answer for each pending authorization
   (store first, then memory), tells the authority it is ready, and polls
   with the authority's `Retry-After`, bounded by the attempt's deadline.
@@ -325,8 +331,11 @@ certificate for the hostname, made once and kept in the database, so the
 server starts and the console works. The overview shows "Waiting for
 the first certificate". `rp_acme::ensure_placeholder` makes it (and the
 current key, if there is none) when no certificate exists at all; it
-installs with `install_certificate` and source `selfSigned`, which does
-not change the settings' source or epoch.
+installs with `install_placeholder` (source `selfSigned`), which checks
+again under the lock that numbers generations and installs nothing when
+a certificate exists, so an upload of another node at the same moment
+is never numbered below the placeholder. It does not change the
+settings' source or epoch.
 
 ---
 

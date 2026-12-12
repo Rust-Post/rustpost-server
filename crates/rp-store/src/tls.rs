@@ -267,6 +267,21 @@ pub trait TlsStore: Send + Sync {
     /// upload also writes `source` in the settings and bumps the epoch, so
     /// a running order of the old source is dropped (docs/acme.md, rule 4).
     async fn install_certificate(&self, certificate: NewCertificate, now: i64) -> Result<i64>;
+    /// Installs the self-signed placeholder (docs/acme.md 5.3) only if no
+    /// certificate exists, checked under the lock that numbers
+    /// generations, so a concurrent upload or install is never numbered
+    /// below it. `None` when a certificate exists. The default is not
+    /// atomic: stores override it.
+    async fn install_placeholder(
+        &self,
+        certificate: NewCertificate,
+        now: i64,
+    ) -> Result<Option<i64>> {
+        if self.current_certificate().await?.is_some() {
+            return Ok(None);
+        }
+        self.install_certificate(certificate, now).await.map(Some)
+    }
     /// Rule 6: makes `key` the current key (a staged one is dropped), the
     /// source `Uploaded` with a new epoch, and installs `certificate` with
     /// that key (its `key_id` is ignored). `Conflict("tls_key")` when
@@ -292,6 +307,24 @@ pub trait TlsStore: Send + Sync {
     async fn put_challenge(&self, guard: &LeaseGuard, challenge: StoredChallenge) -> Result<bool>;
     /// Unguarded: withdrawing is always allowed.
     async fn remove_challenge(&self, name: &str, kind: ChallengeKind, token: &str) -> Result<()>;
+    /// The controller's withdrawal: removes the answer only if, in the same
+    /// transaction, the `acme` lease is held by the guard's owner and
+    /// expires after the guard's `now` (the epoch is not checked: an
+    /// answer of an older epoch is withdrawn too). A node that lost the
+    /// lease cannot remove the answer the next holder published again for
+    /// the same token. `false` when the lease did not hold.
+    async fn withdraw_challenge(
+        &self,
+        guard: &LeaseGuard,
+        name: &str,
+        kind: ChallengeKind,
+        token: &str,
+    ) -> Result<bool> {
+        let _ = (guard, name, kind, token);
+        Err(crate::StoreError::Backend(
+            "guarded withdrawals are not supported".into(),
+        ))
+    }
     /// The answers for a name, those of older epochs and expired ones left
     /// out (`now` against `expires_at`, the epoch against the settings').
     async fn challenges_for(

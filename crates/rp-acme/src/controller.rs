@@ -119,6 +119,8 @@ pub async fn ensure_placeholder(
     hostname: &str,
     now: i64,
 ) -> Result<Option<i64>, ControllerError> {
+    // Most starts have a certificate: no key work for them. The install
+    // below checks again, under the store's install lock.
     if store.current_certificate().await?.is_some() {
         return Ok(None);
     }
@@ -129,8 +131,10 @@ pub async fn ensure_placeholder(
     let key = current_key(store, key_type, now).await?;
     let names = vec![hostname.to_ascii_lowercase()];
     let chain_pem = x509::self_signed(&key.pkcs8, &names, now, PLACEHOLDER_DAYS)?;
-    let generation = store
-        .install_certificate(
+    // Only into a store still without a certificate: an upload or an
+    // install of another node meanwhile stays above it.
+    Ok(store
+        .install_placeholder(
             NewCertificate {
                 source: CertSource::SelfSigned,
                 key_id: key.id,
@@ -141,8 +145,7 @@ pub async fn ensure_placeholder(
             },
             now,
         )
-        .await?;
-    Ok(Some(generation))
+        .await?)
 }
 
 /// The `Current` key, made when there is none (rule 10).
@@ -806,19 +809,23 @@ impl Controller {
     async fn withdraw(&self, run: &mut Run, kind: ChallengeKind, name: &str, token: &str) {
         run.published.retain(|p| p.token != token);
         self.p.responder.withdraw(kind, name, token);
-        self.unstore(&[(kind, name.to_string(), token.to_string())])
+        self.unstore(run.epoch, &[(kind, name.to_string(), token.to_string())])
             .await;
     }
 
-    /// Removes stored answers, only while the lease is surely this node's.
-    /// Withdrawing is always allowed; a failure leaves a row to its expiry,
-    /// the attempt's deadline.
-    async fn unstore(&self, answers: &[(ChallengeKind, String, String)]) {
-        if !self.holds_lease() {
-            return;
-        }
+    /// Removes stored answers, only while the lease is this node's, checked
+    /// in the delete's transaction (`withdraw_challenge`): a node that lost
+    /// the lease leaves them to their expiry or to the next holder, which
+    /// may have published the same token again for the same order. A
+    /// failure leaves a row to its expiry, the attempt's deadline.
+    async fn unstore(&self, epoch: i64, answers: &[(ChallengeKind, String, String)]) {
+        let guard = self.guard(epoch);
         for (kind, name, token) in answers {
-            let _ = self.p.store.remove_challenge(name, *kind, token).await;
+            let _ = self
+                .p
+                .store
+                .withdraw_challenge(&guard, name, *kind, token)
+                .await;
         }
     }
 
@@ -831,13 +838,6 @@ impl Controller {
         }
     }
 
-    /// Whether the lease is surely still this node's. A node that lost it
-    /// leaves its stored answers to their expiry or to the next holder,
-    /// which may have published the same token again for the same order.
-    fn holds_lease(&self) -> bool {
-        self.now() < self.lease_until
-    }
-
     async fn withdraw_all(&self, run: &mut Run) {
         let published = std::mem::take(&mut run.published);
         for p in &published {
@@ -847,7 +847,7 @@ impl Controller {
             .into_iter()
             .map(|p| (p.kind, p.name, p.token))
             .collect();
-        self.unstore(&answers).await;
+        self.unstore(run.epoch, &answers).await;
     }
 
     // -- The work of a step ------------------------------------------------
@@ -901,6 +901,19 @@ impl Controller {
         }
 
         let now = self.now();
+        // Near expiry, a backoff set earlier, when there was time, is cut
+        // to the cap once (written below): the certificate must not run
+        // out behind a 12-hour wait.
+        if let Some(cap) = limits::urgent_cap(run.cert.as_ref().map(|c| c.not_after - now)) {
+            if run.state.next_attempt.is_some_and(|t| t > now + cap) {
+                run.state.next_attempt = Some(now + cap);
+            }
+            if let Some((_, _, until)) = self.hold.as_mut()
+                && *until > now + cap
+            {
+                *until = now + cap;
+            }
+        }
         let allowed = self.allowed_at(run, &names, now);
         if allowed > now {
             // Written, so a wait held only in memory (a write that failed)
@@ -1753,8 +1766,14 @@ impl Controller {
         state.failures += 1;
         let wait = limits::backoff(state.failures, expires_in, &self.p.hostname, now);
         // Never earlier than a wait already written (another node's
-        // backoff, a rateLimited wait, the counters).
-        state.next_attempt = Some(state.next_attempt.map_or(now + wait, |t| t.max(now + wait)));
+        // backoff, a rateLimited wait, the counters), but near expiry no
+        // backoff, an earlier one included, is longer than the cap (the
+        // rateLimited wait and the counters hold by themselves).
+        let written = match limits::urgent_cap(expires_in) {
+            Some(cap) => state.next_attempt.map(|t| t.min(now + cap)),
+            None => state.next_attempt,
+        };
+        state.next_attempt = Some(written.map_or(now + wait, |t| t.max(now + wait)));
         state.last_error = Some(LastError {
             at: now,
             code: code.into(),
