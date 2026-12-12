@@ -29,13 +29,13 @@ pub const DNS_FAILED: &str = "dns.failed";
 
 /// A number in `0..=max` that depends only on its inputs, so servers
 /// spread apart and a restart picks the same time again.
-pub fn jitter(seed: &str, salt: i64, max: i64) -> i64 {
+pub fn jitter(seed: &str, mix: i64, max: i64) -> i64 {
     if max <= 0 {
         return 0;
     }
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     seed.hash(&mut hasher);
-    salt.hash(&mut hasher);
+    mix.hash(&mut hasher);
     (hasher.finish() % (max as u64 + 1)) as i64
 }
 

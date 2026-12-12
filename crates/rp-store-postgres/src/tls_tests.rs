@@ -276,7 +276,7 @@ async fn installs_number_in_commit_order() {
         let generation = task.await.unwrap().unwrap();
         assert!(
             generation > held_generation,
-            "{generation} after {held_generation}"
+            "the second install numbers its certificate above the first"
         );
         assert_eq!(
             store
@@ -403,7 +403,7 @@ async fn an_upload_is_all_or_nothing() {
         .await;
     assert!(
         matches!(refused, Err(StoreError::Conflict(_))),
-        "{refused:?}"
+        "an upload naming a key that is no longer current is a conflict"
     );
     let settings = tls.tls_settings().await.unwrap().unwrap();
     assert_eq!((settings.epoch, settings.source), (1, CertSource::Acme));

@@ -161,7 +161,8 @@ async fn env_with(mode: TlsMode, served: Option<Arc<rp_net::CertStore>>) -> Env 
             .add_user(NewUser {
                 address: address.into(),
                 display_name: address.into(),
-                password: "a long enough password".into(),
+                // Never used to sign in: generated, not written here.
+                password: rp_core::AccountId::generate().to_string(),
                 quota_bytes: None,
                 grants,
                 directory: Default::default(),

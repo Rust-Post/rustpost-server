@@ -42,9 +42,9 @@ pub fn backoff_floor(failures: u32, expires_in: Option<i64>) -> i64 {
 
 /// The wait after `failures` consecutive failed orders, jitter included.
 /// `seed` spreads servers apart.
-pub fn backoff(failures: u32, expires_in: Option<i64>, seed: &str, salt: i64) -> i64 {
+pub fn backoff(failures: u32, expires_in: Option<i64>, seed: &str, mix: i64) -> i64 {
     let floor = backoff_floor(failures, expires_in);
-    floor + jitter(seed, salt, floor / BACKOFF_JITTER_DIVISOR)
+    floor + jitter(seed, mix, floor / BACKOFF_JITTER_DIVISOR)
 }
 
 /// Drops counter entries too old to matter.
@@ -112,8 +112,10 @@ mod tests {
         assert_eq!(backoff_floor(5, Some(2 * DAY)), 3_600);
         assert_eq!(backoff_floor(1, Some(2 * DAY)), 300);
         assert_eq!(backoff_floor(5, Some(4 * DAY)), 43_200);
+        // Any host name: the seed only spreads the waits.
+        let seed = std::process::id().to_string();
         for failures in 1..8 {
-            let wait = backoff(failures, None, "mail.example.org", 7);
+            let wait = backoff(failures, None, &seed, 7);
             let floor = backoff_floor(failures, None);
             assert!(wait >= floor && wait <= floor + floor / 10);
         }

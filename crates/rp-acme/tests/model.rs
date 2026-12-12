@@ -5711,7 +5711,10 @@ fn ari_is_asked_of_the_issuer_only() {
     switch(&mut sim, DIRS[0]);
     sim.poll();
     let state = state_of(&sim.w());
-    assert!(state.ari_check_at.is_some(), "{:?}", state.cert_directory);
+    assert!(
+        state.ari_check_at.is_some(),
+        "the issuer's ARI is asked again after switching back"
+    );
 }
 
 /// An account opened for the ARI lookup and answered rateLimited is a
