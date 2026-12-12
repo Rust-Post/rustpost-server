@@ -16,6 +16,7 @@ http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 percent-encoding.workspace = true
+rp-acme.workspace = true
 rp-admin-api.workspace = true
 rp-calendar.workspace = true
 rp-contacts.workspace = true
@@ -26,6 +27,7 @@ rp-jmap.workspace = true
 rp-mail.workspace = true
 rp-mcp.workspace = true
 rp-net.workspace = true
+rp-store.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -38,13 +40,11 @@ tracing.workspace = true
 workspace = true
 
 [dev-dependencies]
-rp-acme.workspace = true
 rp-bus.workspace = true
 rp-vcard.workspace = true
 rcgen.workspace = true
 rp-blob.workspace = true
 rp-identity.workspace = true
-rp-store.workspace = true
 rp-store-postgres = { workspace = true, features = ["test-support"] }
 rustls.workspace = true
 rustls-pki-types.workspace = true

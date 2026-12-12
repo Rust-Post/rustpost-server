@@ -1,5 +1,6 @@
 //! The `rustpost` binary. Every role runs in this one process.
 
+mod acme;
 mod blobs;
 mod config;
 mod directory;
@@ -544,10 +545,18 @@ fn zone_line(record: &rp_admin_api::DnsRecord) -> String {
 /// `rustpost dns`: the records to publish, or with `check` how they stand.
 async fn print_dns(config: &Config, domain: &str, check: bool) -> anyhow::Result<()> {
     let (mail, postgres, _) = open_stores(config).await?;
-    let certificates = cert_store(config).unwrap_or_else(|error| {
-        // The same files the server loads, the key included.
+    let certificates = if config.tls_managed {
+        // What the database serves; a command that prints writes nothing.
+        acme::served(&postgres, &config.hostname)
+            .await
+            .map(|served| served.map(Arc::new))
+    } else {
+        cert_store(config)
+    };
+    let certificates = certificates.unwrap_or_else(|error| {
+        // The same certificate the server loads, the key included.
         eprintln!(
-            "warning: the [tls] certificate cannot be loaded ({error:#}): the TLSA records \
+            "warning: the TLS certificate cannot be loaded ({error:#}): the TLSA records \
              and the certificate's names are left out"
         );
         None
@@ -852,23 +861,37 @@ async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<
         tracing::warn!("[calendar] is disabled: CalDAV answers 404");
         None
     };
-    let certificates = cert_store(&config)?;
+    let mut tasks = JoinSet::new();
+    // Managed: the database's certificate, kept current by the ACME
+    // controller (docs/acme.md 5). Files: read once, as before.
+    let (certificates, challenges, managed_tls) = if config.tls_managed {
+        let managed = acme::start(
+            postgres.clone(),
+            &config.hostname,
+            config.tls_acme_roots.as_deref(),
+            &config.outbound.dns_settings()?.nameservers,
+            &mut tasks,
+        )
+        .await?;
+        (
+            Some(managed.certificates),
+            managed.challenges,
+            Some(managed.admin),
+        )
+    } else {
+        // Answers nothing: only the controller publishes challenges.
+        (cert_store(&config)?, rp_net::Challenges::new(), None)
+    };
     // Every mail listener shares this acceptor; the HTTP listener has one
     // of its own (ALPN), on the same store.
     let tls = certificates
         .as_ref()
         .map(|store| store.acceptor())
         .transpose()?;
-    // This node's ACME challenge answers: the HTTP listeners serve them.
-    // The managed mode hands the same value to the ACME controller as its
-    // `rp_acme::Responder`, with `rp_net::StoreChallenges` as the fallback
-    // lookup (`Challenges::with_lookup`).
-    let challenges = rp_net::Challenges::new();
     if tls.is_none() {
         tracing::warn!("no [tls] configured: IMAP logins will be refused");
     }
 
-    let mut tasks = JoinSet::new();
     if config.tracking.enabled {
         tasks.spawn(expire_traces(
             mail.clone(),
@@ -988,6 +1011,8 @@ async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<
         web.crypto = crypto.clone();
         web.certificates = certificates.clone();
         web.tls_cert_path = tls_cert_path(&config);
+        web.managed_tls = managed_tls.clone();
+        web.acme_http = http.acme_listen.is_some();
         web.contacts = contacts.clone();
         web.autoconfig = config.autoconfig();
         web.mcp = mcp;

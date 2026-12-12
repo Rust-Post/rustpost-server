@@ -22,6 +22,11 @@ pub struct Config {
     /// server gets it itself (docs/acme.md 1). Set by [`Config::parse`].
     #[serde(skip)]
     pub tls_managed: bool,
+    /// `[tls] acme_roots`: a PEM file of the roots trusted for the ACME
+    /// directory's HTTPS, in place of the web PKI (a private authority, or
+    /// Pebble in tests). Managed mode only. Set by [`Config::parse`].
+    #[serde(skip)]
+    pub tls_acme_roots: Option<PathBuf>,
     pub smtp: SmtpConfig,
     /// Authenticated submission for mail clients. Absent: no listeners.
     #[serde(default)]
@@ -331,11 +336,15 @@ struct TlsSection {
     key: Option<PathBuf>,
     #[serde(default)]
     managed: bool,
+    acme_roots: Option<PathBuf>,
 }
 
 impl TlsSection {
     /// The files, or `None` when managed.
     fn files(self) -> Result<Option<TlsConfig>, &'static str> {
+        if self.acme_roots.is_some() && !self.managed {
+            return Err("[tls] acme_roots needs managed = true");
+        }
         match (self.managed, self.cert, self.key) {
             (true, None, None) => Ok(None),
             (true, _, _) => Err("[tls] takes either managed = true or cert and key, not both"),
@@ -809,6 +818,11 @@ impl Config {
             .and_then(|tls| tls.get("managed"))
             .and_then(toml::Value::as_bool)
             .unwrap_or(false);
+        config.tls_acme_roots = table
+            .get("tls")
+            .and_then(|tls| tls.get("acme_roots"))
+            .and_then(toml::Value::as_str)
+            .map(PathBuf::from);
         Ok(config)
     }
 

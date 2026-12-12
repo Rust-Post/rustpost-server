@@ -63,6 +63,15 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 const CSRF_HEADER: &str = "x-rustpost-request";
 
+/// What the admin API needs to manage the certificate (docs/acme.md 11).
+#[derive(Clone)]
+pub struct ManagedTls {
+    pub store: Arc<dyn rp_store::TlsStore>,
+    pub authorities: Arc<dyn rp_acme::Authorities>,
+    /// Called after every change: wakes the controller and the reload.
+    pub on_change: Arc<dyn Fn() + Send + Sync>,
+}
+
 #[derive(Clone)]
 pub struct Config {
     pub tls: Option<TlsAcceptor>,
@@ -108,6 +117,11 @@ pub struct Config {
     /// This node's ACME challenge answers (docs/acme.md 3). With `tls`,
     /// the listener answers TLS-ALPN-01 from them; `None`: it never does.
     pub acme: Option<rp_net::Challenges>,
+    /// `[tls] managed = true`: the console manages the certificate through
+    /// these (docs/acme.md 11). `None`: `[tls]` names files, read only.
+    pub managed_tls: Option<ManagedTls>,
+    /// `[http] acme_listen` is set, so HTTP-01 can be chosen.
+    pub acme_http: bool,
     /// WKD requests per minute per client network (docs/crypto.md 2.4).
     pub wkd_per_minute: u32,
     /// Contacts. `None` (contacts disabled): CardDAV paths answer 404.
@@ -189,6 +203,8 @@ impl Config {
             certificates: None,
             tls_cert_path: None,
             acme: None,
+            managed_tls: None,
+            acme_http: false,
             wkd_per_minute: 120,
             contacts: None,
             managesieve_listen: None,
@@ -395,6 +411,14 @@ pub fn router(mail: Mail, config: &Config) -> anyhow::Result<Router> {
         admin = admin.with_crypto(crypto.clone());
     }
     admin = admin.with_certificates(config.certificates.clone(), config.tls_cert_path.clone());
+    if let Some(managed) = &config.managed_tls {
+        admin = admin
+            .with_tls_mode(rp_admin_api::TlsMode::Managed)
+            .with_tls_store(managed.store.clone())
+            .with_acme(managed.authorities.clone())
+            .on_tls_change(managed.on_change.clone());
+    }
+    admin = admin.with_http_challenge(config.acme_http);
     let admin = rp_admin_api::router(admin)
         .layer(middleware::from_fn_with_state(app.clone(), admin_session));
     // CalDAV and WKD are merged after the CSRF layer: DAV clients send no
