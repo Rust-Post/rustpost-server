@@ -133,6 +133,20 @@ async fn reload_loop(
     }
 }
 
+/// Deletes expired challenge answers and those of older epochs. The store
+/// already leaves them out of every answer, so this only keeps the table
+/// small; any node may run it.
+async fn purge_loop(tls: Arc<dyn TlsStore>) -> anyhow::Result<()> {
+    loop {
+        tokio::time::sleep(RELOAD_EVERY).await;
+        match tls.purge_challenges(now()).await {
+            Ok(0) => {}
+            Ok(removed) => tracing::debug!(removed, "old challenge answers deleted"),
+            Err(error) => tracing::warn!(%error, "deleting old challenge answers failed"),
+        }
+    }
+}
+
 /// The wall clock, woken early by the console (`rp_acme::Clock`).
 struct WallClock(Notify);
 
@@ -279,6 +293,7 @@ pub async fn start(
         certificates.clone(),
         reload_wake.clone(),
     ));
+    tasks.spawn(purge_loop(tls.clone()));
     match tls.tls_settings().await? {
         Some(settings) if settings.source == CertSource::Acme => tracing::info!(
             generation = certificates.generation(),

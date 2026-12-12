@@ -1135,6 +1135,7 @@ async fn a_settings_change_ends_the_old_backoff_but_not_the_authoritys_wait() {
     let limited = rp_acme::AcmeState {
         epoch: guard.epoch,
         rate_limited_until: Some(NOW + 1800),
+        rate_limited_directory: Some(DIRECTORY.into()),
         ..Default::default()
     };
     let json = serde_json::to_string(&limited).unwrap();

@@ -513,18 +513,22 @@ fn next_allowed(state: &AcmeState, now: i64) -> Option<i64> {
 /// an older epoch has its failure backoff, error and left-out names reset
 /// (docs/acme.md 7), as the controller's next step will do.
 fn acme_state(raw: Option<String>, settings: &TlsSettings, now: i64) -> AcmeState {
-    let mut state: AcmeState = raw
-        .and_then(|raw| {
-            serde_json::from_str(&raw)
-                .inspect_err(|error| tracing::warn!(%error, "cannot read the stored ACME state"))
-                .ok()
-        })
+    // Read as the controller reads it: a field it cannot read keeps the
+    // others, the counters among them.
+    let mut state = raw
+        .as_deref()
+        .map(rp_acme::plan::parse_state)
         .unwrap_or_default();
     if state.epoch != settings.epoch {
         // Its order is dropped too.
         state.phase = rp_acme::Phase::Idle;
     }
-    rp_acme::plan::normalize(&mut state, settings.epoch, now);
+    rp_acme::plan::normalize(
+        &mut state,
+        settings.epoch,
+        settings.directory_url.as_deref(),
+        now,
+    );
     state
 }
 
