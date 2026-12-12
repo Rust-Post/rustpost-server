@@ -7,12 +7,21 @@
 //! challenge lookup, which has a time limit of its own
 //! (`rp_net::LOOKUP_TIMEOUT`).
 
+use crate::Peer;
+use anyhow::Context;
 use axum::Router;
 use axum::extract::Request;
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use rp_net::Challenges;
+use std::sync::Arc;
+use std::time::Duration;
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
+use tower::ServiceExt;
 
 const PREFIX: &str = "/.well-known/acme-challenge/";
 
@@ -66,8 +75,16 @@ fn moved(location: &str) -> Response {
     response
 }
 
-/// Serves [`acme_http_router`] on `listener`, plain HTTP, until the
-/// listener fails.
+/// How long an HTTP-01 client may take to send its request headers.
+pub const ACME_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long one HTTP-01 connection may last, whatever it does: an
+/// authority asks once and goes, so an idle client cannot keep a slot.
+pub const ACME_CONNECTION_LIFETIME: Duration = Duration::from_secs(30);
+
+/// Serves [`acme_http_router`] on `listener`, plain HTTP/1.1 only (no h2c,
+/// whose idle connections have no header timeout), until the listener
+/// fails. At most `max_connections` at once, each for at most
+/// [`ACME_CONNECTION_LIFETIME`].
 pub async fn serve_acme_http(
     listener: TcpListener,
     hostname: String,
@@ -75,5 +92,53 @@ pub async fn serve_acme_http(
     max_connections: usize,
 ) -> anyhow::Result<()> {
     let router = acme_http_router(&hostname, challenges);
-    crate::serve_router(listener, router, None, max_connections).await
+    serve_http1(
+        listener,
+        router,
+        max_connections,
+        ACME_HEADER_TIMEOUT,
+        ACME_CONNECTION_LIFETIME,
+    )
+    .await
+}
+
+/// The accept loop of [`serve_acme_http`], with its limits as arguments
+/// (tests).
+pub(crate) async fn serve_http1(
+    listener: TcpListener,
+    router: Router,
+    max_connections: usize,
+    header_timeout: Duration,
+    lifetime: Duration,
+) -> anyhow::Result<()> {
+    let slots = Arc::new(Semaphore::new(max_connections));
+    let mut connections = tokio::task::JoinSet::new();
+    loop {
+        let (tcp, peer) = listener.accept().await.context("accepting HTTP")?;
+        while connections.try_join_next().is_some() {}
+        let Ok(permit) = slots.clone().try_acquire_owned() else {
+            drop(tcp);
+            continue;
+        };
+        let router = router.clone();
+        connections.spawn(async move {
+            let _permit = permit;
+            let service = hyper::service::service_fn(move |mut request: Request<Incoming>| {
+                request.extensions_mut().insert(Peer(peer));
+                router.clone().oneshot(request)
+            });
+            let mut builder = http1::Builder::new();
+            builder
+                .timer(TokioTimer::new())
+                .header_read_timeout(header_timeout);
+            let connection = builder.serve_connection(TokioIo::new(tcp), service);
+            match tokio::time::timeout(lifetime, connection).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    tracing::debug!(%peer, %error, "acme http connection ended with error");
+                }
+                Err(_) => tracing::debug!(%peer, "acme http connection reached its lifetime"),
+            }
+        });
+    }
 }

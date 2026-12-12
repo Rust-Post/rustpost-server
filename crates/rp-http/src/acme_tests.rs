@@ -267,3 +267,65 @@ async fn serve_answers_tls_alpn_01_from_the_configuration() {
     assert!(leaf.windows(digest.len()).any(|w| w == &digest[..]));
     server.abort();
 }
+
+/// The HTTP-01 listener on a port of its own, with short limits.
+async fn http1_listener(max: usize) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = acme_http_router(HOST, Challenges::new());
+    let task = tokio::spawn(async move {
+        let _ = crate::acme::serve_http1(
+            listener,
+            router,
+            max,
+            Duration::from_millis(200),
+            Duration::from_millis(600),
+        )
+        .await;
+    });
+    (address, task)
+}
+
+/// Reads until the server closes, for at most five seconds.
+async fn read_to_close(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
+    let mut read = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut read))
+        .await
+        .expect("the server closed the connection")
+        .ok();
+    read
+}
+
+/// A client that connects and sends nothing loses its connection, and the
+/// slot it held serves the next client (CodeRabbit 4897628057).
+#[tokio::test]
+async fn an_idle_http_01_connection_is_closed() {
+    let (address, server) = http1_listener(1).await;
+    let mut idle = tokio::net::TcpStream::connect(address).await.unwrap();
+    assert!(read_to_close(&mut idle).await.is_empty());
+    let mut next = tokio::net::TcpStream::connect(address).await.unwrap();
+    next.write_all(b"GET / HTTP/1.1\r\nHost: mail.example.org\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let answer = String::from_utf8(read_to_close(&mut next).await).unwrap();
+    assert!(answer.starts_with("HTTP/1.1 301"), "{answer}");
+    server.abort();
+}
+
+/// HTTP/2 with prior knowledge (h2c) is not spoken: no SETTINGS frame
+/// comes back, at most an HTTP/1.1 error, and the connection closes.
+#[tokio::test]
+async fn the_http_01_listener_refuses_h2c() {
+    let (address, server) = http1_listener(4).await;
+    let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+    client
+        .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+        .await
+        .unwrap();
+    let answer = read_to_close(&mut client).await;
+    assert!(
+        answer.is_empty() || answer.starts_with(b"HTTP/1.1 "),
+        "{answer:?}"
+    );
+    server.abort();
+}
