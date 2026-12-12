@@ -17,10 +17,11 @@
 //!   own guarded writes need not wait for each other.
 //! - Rule 3: every install takes [`INSTALL_LOCK`] (a transaction-level
 //!   advisory lock) and then numbers its certificate one above the highest,
-//!   so generations follow commit order. A guarded install also holds the
-//!   settings row `FOR UPDATE`, taken before the lease and the advisory
-//!   lock; every path takes these in the order settings, lease, install
-//!   lock, keys, so none waits for another in a circle.
+//!   so generations follow commit order. A guarded install checks its
+//!   guard as every guarded write does (`FOR SHARE`); the advisory lock
+//!   alone orders installs. Every path takes its locks in the order
+//!   settings, lease, install lock, keys, so none waits for another in a
+//!   circle.
 //! - Rule 4: a partial unique index on `tls_key (state)`; a concurrent
 //!   second key in the same state fails at its insert.
 //! - Rule 5: `INSERT .. ON CONFLICT DO NOTHING`, then a read of what is
@@ -413,16 +414,13 @@ async fn certificate_generation(conn: &mut Conn) -> Result<Option<i64>> {
         .map_err(map_err)
 }
 
-/// Rule 2's check, in the caller's transaction. `settings_lock` is
-/// `FOR SHARE`, or `FOR UPDATE` for an install, which also orders
-/// generations.
-async fn guard_holds(conn: &mut Conn, guard: &LeaseGuard, settings_lock: &str) -> Result<bool> {
-    let epoch: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT epoch FROM tls_settings WHERE id = 1 {settings_lock}"
-    )))
-    .fetch_optional(&mut *conn)
-    .await
-    .map_err(map_err)?;
+/// Rule 2's check, in the caller's transaction.
+async fn guard_holds(conn: &mut Conn, guard: &LeaseGuard) -> Result<bool> {
+    let epoch: Option<i64> =
+        sqlx::query_scalar("SELECT epoch FROM tls_settings WHERE id = 1 FOR SHARE")
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(map_err)?;
     if epoch != Some(guard.epoch) {
         return Ok(false);
     }
@@ -470,7 +468,7 @@ pub(crate) async fn install_acme_certificate(
             "a guarded install is for ACME certificates".into(),
         ));
     }
-    if !guard_holds(conn, &guard, "FOR UPDATE").await? {
+    if !guard_holds(conn, &guard).await? {
         return Ok(None);
     }
     insert_certificate(conn, certificate, guard.now)
@@ -557,7 +555,7 @@ pub(crate) async fn save_acme_state(
     guard: LeaseGuard,
     state: String,
 ) -> Result<bool> {
-    if !guard_holds(conn, &guard, "FOR SHARE").await? {
+    if !guard_holds(conn, &guard).await? {
         return Ok(false);
     }
     sqlx::query(
@@ -579,7 +577,7 @@ pub(crate) async fn put_challenge(
     guard: LeaseGuard,
     challenge: StoredChallenge,
 ) -> Result<bool> {
-    if !guard_holds(conn, &guard, "FOR SHARE").await? {
+    if !guard_holds(conn, &guard).await? {
         return Ok(false);
     }
     sqlx::query(

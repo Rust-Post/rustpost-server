@@ -1139,3 +1139,17 @@ async fn the_store_lookup_prefers_the_newest_epoch() {
     assert_eq!(failing.tls_alpn(HOST).await, None);
     assert_eq!(failing.http("web").await, None);
 }
+
+/// HTTP-01 serves only HTTP-01 answers: a TLS-ALPN-01 token is never
+/// answered over plain HTTP (the kinds of answer do not mix).
+#[tokio::test]
+async fn http_answers_only_http_challenges() {
+    let challenges = Challenges::new();
+    challenges.publish(ChallengeKind::TlsAlpn01, HOST, "alpn-token", KEY_AUTH);
+    assert_eq!(challenges.http_answer("alpn-token").await, None);
+    challenges.publish(ChallengeKind::Http01, HOST, "http-token", "http.key");
+    assert_eq!(
+        challenges.http_answer("http-token").await.as_deref(),
+        Some("http.key")
+    );
+}

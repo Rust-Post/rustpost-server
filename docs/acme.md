@@ -609,7 +609,8 @@ and `confirmKeyChange` is false. The other `POST` and `DELETE` routes
 answer like `GET`.
 
 Server administrators only. Problem codes: `tls.managed_by_file` (409), `tls.dane_key_change`
-(409), `tls.key_switch_early` (409),
+(409), `tls.key_switch_early` (409), `tls.not_acme` (409, "Renew now"
+when the source is not ACME),
 `tls.invalid` (422, with the reason), `acme.rate_limited` (429 with
 `Retry-After`), `acme.terms` (422), `acme.unreachable` (502, the
 directory could not be read).
@@ -623,11 +624,14 @@ rotation steps. The overview shows a warning from 21 days before expiry
 and an error from 7 days.
 
 **Setup wizard.** The TLS step gets a third choice, "Get a certificate
-from Let's Encrypt", with the contact address and the terms. The wizard
-already listens on the HTTP port, so it can answer TLS-ALPN-01: "Check"
-runs the DNS preflight, and finishing writes the settings; the server
-then orders the first certificate as it starts, serving the
-self-signed one meanwhile (section 5.3).
+from Let's Encrypt", with the contact address and the terms. "Check"
+looks the host name up and reads the authority's directory (it does not
+tell whether the address is this server's); a host name without an
+address is a warning, not an error. Finishing writes the settings; the
+server then orders the first certificate as it starts, serving the
+self-signed one meanwhile (section 5.3). The wizard itself answers no
+challenge, and trusts only the web PKI: a private authority is chosen
+in the console after setup.
 
 ---
 

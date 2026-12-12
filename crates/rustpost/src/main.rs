@@ -871,6 +871,12 @@ async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<
     // Managed: the database's certificate, kept current by the ACME
     // controller (docs/acme.md 5). Files: read once, as before.
     let (certificates, challenges, managed_tls) = if config.tls_managed {
+        if config.http.is_none() {
+            tracing::warn!(
+                "[tls] managed = true without [http]: nothing answers the authority's \
+                 challenges, so no certificate can be ordered"
+            );
+        }
         let managed = acme::start(
             postgres.clone(),
             &config.hostname,
