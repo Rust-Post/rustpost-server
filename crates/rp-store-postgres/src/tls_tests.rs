@@ -401,7 +401,10 @@ async fn an_upload_is_all_or_nothing() {
             NOW + 1,
         )
         .await;
-    assert!(matches!(refused, Err(StoreError::Conflict(_))), "{refused:?}");
+    assert!(
+        matches!(refused, Err(StoreError::Conflict(_))),
+        "{refused:?}"
+    );
     let settings = tls.tls_settings().await.unwrap().unwrap();
     assert_eq!((settings.epoch, settings.source), (1, CertSource::Acme));
     assert_eq!(tls.current_certificate().await.unwrap(), None);
