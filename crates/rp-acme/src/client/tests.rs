@@ -115,6 +115,17 @@ fn problems_are_answers_and_the_rest_hints() {
         acme_error(instant_acme::Error::Unsupported("ARI"), None),
         AcmeError::Unsupported(_)
     ));
+    // A problem without a type (a 5xx with a JSON body) is a hint.
+    let untyped = instant_acme::Problem {
+        r#type: None,
+        detail: Some("Service Unavailable".into()),
+        status: Some(503),
+        subproblems: Vec::new(),
+    };
+    assert!(matches!(
+        acme_error(instant_acme::Error::Api(untyped), None),
+        AcmeError::Transport(_)
+    ));
 }
 
 #[test]
