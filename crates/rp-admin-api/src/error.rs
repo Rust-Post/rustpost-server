@@ -28,7 +28,7 @@ pub struct Problem {
     /// certificates `tls.managed_by_file`, `tls.not_acme`,
     /// `tls.dane_key_change`, `tls.key_switch_early`, `tls.key_changed`,
     /// `tls.changed`, `tls.settings_changed`, `tls.invalid`,
-    /// `acme.rate_limited`, `acme.terms` or `acme.unreachable`.
+    /// `tls.dns_failed`, `acme.rate_limited`, `acme.terms` or `acme.unreachable`.
     pub code: &'static str,
     /// Why, in English, where the code alone does not say: `tls.invalid`
     /// and `acme.unreachable`.
@@ -114,7 +114,7 @@ impl ApiError {
             ),
             "tls.dane_key_change" => (
                 StatusCode::CONFLICT,
-                "The new key does not match the published TLSA record",
+                "No published TLSA record accepts the new certificate",
             ),
             "tls.key_switch_early" => (
                 StatusCode::CONFLICT,
@@ -141,6 +141,10 @@ impl ApiError {
                 "The authority's terms must be agreed to",
             ),
             "acme.unreachable" => (StatusCode::BAD_GATEWAY, "The ACME directory cannot be read"),
+            "tls.dns_failed" => (
+                StatusCode::BAD_GATEWAY,
+                "The TLSA records cannot be looked up now; try again",
+            ),
             _ => (StatusCode::CONFLICT, "Conflict"),
         };
         Self::new(status, code, title)

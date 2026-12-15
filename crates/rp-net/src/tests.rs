@@ -1013,6 +1013,15 @@ impl rp_store::TlsStore for ChallengeStore {
     ) -> rp_store::Result<rp_store::tls::TlsKey> {
         unimplemented!()
     }
+    async fn stage_tls_key(
+        &self,
+        _: rp_store::tls::KeyType,
+        _: &[u8],
+        _: Option<i64>,
+        _: i64,
+    ) -> rp_store::Result<rp_store::tls::TlsKey> {
+        unimplemented!()
+    }
     async fn switch_tls_key(
         &self,
         _: i64,
@@ -1025,9 +1034,6 @@ impl rp_store::TlsStore for ChallengeStore {
         unimplemented!()
     }
     async fn forget_tls_key_seen(&self, _: i64, _: i64) -> rp_store::Result<()> {
-        unimplemented!()
-    }
-    async fn note_tls_key_rrset_ttl(&self, _: i64, _: i64) -> rp_store::Result<()> {
         unimplemented!()
     }
     async fn mark_tls_key_seen(&self, _: i64, _: i64) -> rp_store::Result<Option<i64>> {

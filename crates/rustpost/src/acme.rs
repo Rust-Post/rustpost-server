@@ -361,7 +361,7 @@ mod tests {
                 not_after: info.not_after,
             },
             replaced,
-            now(),
+            &now,
         )
         .await
         .unwrap()

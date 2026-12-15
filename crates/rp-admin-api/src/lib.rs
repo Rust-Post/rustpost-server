@@ -164,13 +164,22 @@ impl Admin {
             .unwrap_or_default()
     }
 
-    /// The served chain, and what the certificate file holds now (the
-    /// served chain again when it cannot be read).
+    /// The served chain, and what is to be served: in managed mode a
+    /// stored certificate the listener has not loaded yet and the keys a
+    /// future certificate may carry, otherwise what the certificate file
+    /// holds now.
     async fn certificates(&self) -> Certificates {
-        let served = self
+        let now = self.now();
+        // The chain and its generation from one snapshot: read apart, a
+        // reload in between could pair one certificate's chain with the
+        // next one's generation.
+        let (served, serving) = self
             .certificates
             .as_ref()
-            .map(|certificates| certificates.chain())
+            .map(|certificates| {
+                let current = certificates.current();
+                (current.chain.clone(), current.generation)
+            })
             .unwrap_or_default();
         // Managed: every key a future certificate may carry that is not
         // served yet (docs/acme.md 6): the current key after a switch, while
@@ -185,12 +194,9 @@ impl Admin {
                 Vec::new()
             });
             // A newer certificate stored but not served yet: its real chain,
-            // so that a DANE-TA record of its issuer (`2 1 1`) is judged as
-            // it will be once it is served.
-            let serving = self
-                .certificates
-                .as_ref()
-                .map_or(0, |certificates| certificates.generation());
+            // so that a DANE-TA record of its issuer (`2 1 1`), or one for
+            // the served certificate only (`3 0 1`), is judged as it will
+            // be once it is served, also when it keeps the served key.
             let pending = match store.current_certificate().await {
                 Ok(stored) => stored.filter(|c| c.generation > serving),
                 Err(error) => {
@@ -206,7 +212,7 @@ impl Admin {
             });
             let chain_of = |pkcs8: &[u8]| {
                 let names = [self.hostname.to_string()];
-                rp_acme::x509::self_signed(pkcs8, &names, self.now(), 1)
+                rp_acme::x509::self_signed(pkcs8, &names, now, 1)
                     .ok()
                     .and_then(|pem| rp_crypto::x509::pem_chain(pem.as_bytes()).ok())
                     .filter(|chain| !chain.is_empty())
@@ -217,22 +223,20 @@ impl Admin {
                 .as_ref()
                 .filter(|_| pending_chain.is_some())
                 .map(|c| c.key_id);
-            let upcoming = pending_chain
-                .into_iter()
-                .chain(
-                    [
-                        rp_store::tls::KeyState::Current,
-                        rp_store::tls::KeyState::Next,
-                    ]
-                    .into_iter()
-                    .filter_map(|wanted| keys.iter().find(|key| key.state == wanted))
-                    .filter(|key| Some(key.id) != pending_key)
-                    .filter_map(|key| chain_of(&key.pkcs8)),
-                )
-                .collect();
+            let upcoming = [
+                rp_store::tls::KeyState::Current,
+                rp_store::tls::KeyState::Next,
+            ]
+            .into_iter()
+            .filter_map(|wanted| keys.iter().find(|key| key.state == wanted))
+            .filter(|key| Some(key.id) != pending_key)
+            .filter_map(|key| chain_of(&key.pkcs8))
+            .collect();
             return Certificates {
                 served,
+                pending: pending_chain,
                 upcoming,
+                now,
                 incomplete,
             };
         }
@@ -249,7 +253,9 @@ impl Admin {
             .filter(|chain| !chain.is_empty());
         Certificates {
             served,
-            upcoming: on_disk.into_iter().collect(),
+            pending: on_disk,
+            upcoming: Vec::new(),
+            now,
             incomplete: false,
         }
     }
@@ -294,6 +300,7 @@ impl Admin {
         Ok(dns::tlsa_records(
             &self.hostname,
             &certificates.served,
+            certificates.pending.as_deref(),
             &certificates.upcoming,
         ))
     }
@@ -690,10 +697,13 @@ mod tests {
             .with_tls_store(store);
         let certificates = admin.certificates().await;
         assert!(!certificates.incomplete);
-        assert_eq!(certificates.upcoming.len(), 1, "the key once, by its chain");
+        assert!(
+            certificates.upcoming.is_empty(),
+            "the key once, by its chain"
+        );
         assert_eq!(
-            certificates.upcoming[0],
-            [leaf.der().to_vec(), ca_cert.der().to_vec()]
+            certificates.pending.as_deref(),
+            Some(&[leaf.der().to_vec(), ca_cert.der().to_vec()][..])
         );
     }
 }

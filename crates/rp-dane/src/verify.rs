@@ -126,6 +126,32 @@ impl DaneVerifier {
     }
 }
 
+/// Whether a DANE sender accepts `chain` (DER, server certificate first)
+/// under `records` at `now` (Unix seconds), with `names` as the reference
+/// identifiers: [`DaneVerifier::check`], for a server that wants to know
+/// before it serves the chain. A DANE-TA record counts only when the
+/// server certificate chains to the certificate it matched, as senders
+/// check it.
+pub fn accepts(records: &[Tlsa], names: &[String], chain: &[Vec<u8>], now: i64) -> bool {
+    static PROVIDER: std::sync::OnceLock<Arc<CryptoProvider>> = std::sync::OnceLock::new();
+    let Some((end_entity, rest)) = chain.split_first() else {
+        return false;
+    };
+    let provider = PROVIDER
+        .get_or_init(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        .clone();
+    let verifier = DaneVerifier::new(records, names.to_vec(), provider);
+    let end_entity = CertificateDer::from(end_entity.as_slice());
+    let rest: Vec<CertificateDer<'_>> = rest
+        .iter()
+        .map(|der| CertificateDer::from(der.as_slice()))
+        .collect();
+    let now = UnixTime::since_unix_epoch(std::time::Duration::from_secs(
+        u64::try_from(now).unwrap_or(0),
+    ));
+    verifier.check(&end_entity, &rest, now).is_ok()
+}
+
 impl ServerCertVerifier for DaneVerifier {
     fn verify_server_cert(
         &self,
@@ -350,6 +376,26 @@ mod tests {
                 .check(&pki.expired, &chain, now())
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn accepts_needs_the_server_certificate_to_chain_to_a_dane_ta_match() {
+        let other = pki(&["mx.example.test"]);
+        let pki = pki(&["mx.example.test"]);
+        let names = ["mx.example.test".to_owned()];
+        let at = i64::try_from(now().as_secs()).unwrap();
+        let ta = record(DANE_TA, SPKI, &pki.intermediate);
+        let good = [pki.leaf.to_vec(), pki.intermediate.to_vec()];
+        assert!(accepts(std::slice::from_ref(&ta), &names, &good, at));
+        // The matching certificate is there, but the server certificate
+        // was issued by another CA: a sender refuses it.
+        let mixed = [other.leaf.to_vec(), pki.intermediate.to_vec()];
+        assert!(ta.matches_chain(&mixed));
+        assert!(!accepts(std::slice::from_ref(&ta), &names, &mixed, at));
+        // DANE-EE matches the server certificate alone.
+        let ee = record(DANE_EE, CERT, &other.leaf);
+        assert!(accepts(&[ee], &names, &mixed, at));
+        assert!(!accepts(&[ta], &names, &[], at));
     }
 
     #[test]

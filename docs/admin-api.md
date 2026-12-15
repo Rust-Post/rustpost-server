@@ -654,7 +654,8 @@ now" without ACME), `tls.dane_key_change` (409), `tls.key_switch_early`
 names; nothing changed), `tls.changed` (409: other certificates kept
 coming in while an upload was checked), `tls.settings_changed` (409:
 `expectedEpoch` is not the stored settings' epoch; nothing written), `tls.invalid` (422, `detail`
-says why), `acme.rate_limited` (429 with `Retry-After`), `acme.terms`
+says why), `tls.dns_failed` (502: staging could not look up the TLSA
+records; nothing staged), `acme.rate_limited` (429 with `Retry-After`), `acme.terms`
 (422), `acme.unreachable` (502, `detail` says why). The switch and the
 drop without `tlsa` (or without a body) are 422 `request.invalid` with
 `value.required` on `tlsa`.
@@ -808,11 +809,14 @@ These follow from the rules above; the OpenAPI document states them too.
     becomes `uploaded`. `tls.dane_key_change` is answered when the
     hostname has TLSA records that are secure, or that cannot be checked
     (a resolver without DNSSEC, a failed lookup), and none of them
-    matches the new chain (any usable association, `3 1 2` included);
-    never when one matches, nor when the key is that of the certificate
-    the upload replaces (a renewal with the same key). The certificate
-    must still be valid when it is written (`tls.invalid` otherwise, with
-    nothing changed).
+    accepts the new chain as a DANE sender checks it (any usable
+    association, `3 1 2` included; a `2 x x` record only when the
+    certificate chains to the certificate it names); never when one
+    accepts it. A renewal with the same key is no exception: a `3 1 1`
+    record for the key accepts it, a `3 0 1` record for the old
+    certificate does not. The certificate must still be valid when it is
+    written, after any wait for another change (`tls.invalid` otherwise,
+    with nothing changed).
   - Key switch: allowed when the hostname publishes no secure TLSA record,
     or once a record matching the staged key has been seen for the
     longest of the TTL the resolver reports now (an hour when it reports
@@ -820,7 +824,11 @@ These follow from the rules above; the OpenAPI document states them too.
     first sighting is recorded by `GET` and by the switch, dated when the
     lookup answered; of two at once the first stored is the one shown. A
     lookup that finds the record gone forgets every sighting made before
-    it, so a record that comes back waits again. A lookup that fails is no sighting. The switch
+    it, and a sighting dated at or before the latest such lookup is
+    refused however late it is written, so a record that comes back waits
+    again. A lookup that fails is no sighting. Staging looks up the TLSA
+    RRset first and stores its TTL with the key; when the lookup fails,
+    nothing is staged (`tls.dns_failed`). The switch
     commits only with the sighting the wait was decided on
     (`tls.key_switch_early` when it was renewed meanwhile), and sets
     "Renew now" in the same transaction. Staging and

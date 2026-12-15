@@ -35,17 +35,23 @@
 //!    while the source is `Acme`; [`EabUpdate::Keep`] keeps the binding
 //!    stored at the moment of the write; whether settings changed at all
 //!    is decided by the write; DNS sightings are ordered by time: an
-//!    absence observed at `t` ([`TlsStore::forget_tls_key_seen`]) clears a
-//!    sighting made at or before `t`, never a later one, and a competing
-//!    sighting ([`TlsStore::mark_tls_key_seen`]) gets the persisted one; a
-//!    switch commits only with the sighting its wait was decided on; new
-//!    account credentials are stored with the settings write that checked
-//!    the epoch, or not at all; an upload checks its certificate is valid
-//!    at the time of its write; every writer that can make or change the settings row (saves,
-//!    epoch bumps) is ordered with the others even while there is no row
-//!    yet; a settings save with [`ExpectedEpoch::NoSettings`] or
-//!    [`ExpectedEpoch::Epoch`] commits only if the settings are still those
-//!    the caller read (compare and set).
+//!    absence observed at `t` ([`TlsStore::forget_tls_key_seen`]) is kept
+//!    as the key's latest absence and clears a sighting made at or before
+//!    `t`, never a later one; a sighting
+//!    ([`TlsStore::mark_tls_key_seen`]) made at or before the latest
+//!    absence is refused, however late it arrives, and a competing one gets
+//!    the persisted sighting; a switch commits only with the sighting its
+//!    wait was decided on; a staged key is written together with the TLSA
+//!    RRset TTL measured before it ([`TlsStore::stage_tls_key`]), so no
+//!    staged key is ever visible without it; new account credentials are
+//!    stored with the settings write that checked the epoch, or not at
+//!    all; an upload checks its certificate is valid at a time read from
+//!    the caller's clock once the write holds its locks; every writer that
+//!    can make or change the settings row (saves, epoch bumps) is ordered
+//!    with the others even while there is no row yet; a settings save with
+//!    [`ExpectedEpoch::NoSettings`] or [`ExpectedEpoch::Epoch`] commits
+//!    only if the settings are still those the caller read (compare and
+//!    set).
 
 use crate::Result;
 use async_trait::async_trait;
@@ -240,8 +246,12 @@ pub struct TlsKey {
     pub first_seen_in_dns: Option<i64>,
     /// The TTL of the hostname's TLSA RRset when the key was staged, before
     /// the administrator added its record: how long caches may still hold
-    /// the RRset without it (docs/acme.md 6, step 2).
+    /// the RRset without it (docs/acme.md 6, step 2). `None`: no secure
+    /// RRset then.
     pub rrset_ttl_at_staging: Option<i64>,
+    /// When a secure lookup last found this key's TLSA record gone: a
+    /// sighting made at or before it is refused (rule 8).
+    pub last_absent_at: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -323,10 +333,9 @@ pub trait TlsStore: Send + Sync {
     ) -> Result<String>;
 
     async fn tls_keys(&self) -> Result<Vec<TlsKey>>;
-    /// Adds a key in `state` (`Current` or `Next`). Fails with
-    /// `Conflict("tls_key")` if a key already holds that state (rule 4); a
-    /// `Next` key with `Conflict("tls_source")` unless the source is
-    /// `Acme` when it commits (rule 8).
+    /// Adds the `Current` key; fails with `Conflict("tls_key")` if there is
+    /// one (rule 4). A `Next` key is staged with
+    /// [`TlsStore::stage_tls_key`] only: any other state is an error.
     async fn add_tls_key(
         &self,
         key_type: KeyType,
@@ -342,6 +351,19 @@ pub trait TlsStore: Send + Sync {
     /// when it is another one, `Conflict("tls_key_seen")` when its sighting
     /// is another one, `Conflict("tls_source")` unless the source is
     /// `Acme` (rule 8).
+    /// Stages the `Next` key with `rrset_ttl`, the TTL of the hostname's
+    /// TLSA RRset looked up before the key was made (`None`: no secure
+    /// RRset), in one write: the key is never visible without it (rule 8).
+    /// `Conflict("tls_key")` if a key is staged (rule 4),
+    /// `Conflict("tls_source")` unless the source is `Acme` when it commits
+    /// (rule 8).
+    async fn stage_tls_key(
+        &self,
+        key_type: KeyType,
+        pkcs8: &[u8],
+        rrset_ttl: Option<i64>,
+        now: i64,
+    ) -> Result<TlsKey>;
     async fn switch_tls_key(
         &self,
         expected_next: i64,
@@ -353,16 +375,15 @@ pub trait TlsStore: Send + Sync {
     /// key, `Conflict("tls_key")` when it is another one.
     async fn drop_next_tls_key(&self, expected_next: i64) -> Result<()>;
     /// Records the first sighting of `key_id`'s TLSA record at `at`, unless
-    /// one is stored; returns the sighting stored now (rule 8), `None` when
-    /// the key is gone.
+    /// one is stored or `at` is not after the key's latest absence; returns
+    /// the sighting stored now (rule 8), `None` when there is none or the
+    /// key is gone.
     async fn mark_tls_key_seen(&self, key_id: i64, at: i64) -> Result<Option<i64>>;
-    /// The record of `key_id` was observed gone at `absent_at`: clears a
-    /// sighting made at or before it, so a later sighting starts the wait
-    /// again; a sighting made after it stays (docs/acme.md 6, rule 8).
+    /// The record of `key_id` was observed gone at `absent_at`: keeps the
+    /// latest such time, and clears a sighting made at or before it, so a
+    /// later sighting starts the wait again; a sighting made after it stays
+    /// (docs/acme.md 6, rule 8).
     async fn forget_tls_key_seen(&self, key_id: i64, absent_at: i64) -> Result<()>;
-    /// Records the TLSA RRset's TTL when `key_id` was staged, unless one is
-    /// recorded.
-    async fn note_tls_key_rrset_ttl(&self, key_id: i64, ttl: i64) -> Result<()>;
 
     /// The certificate with the highest generation (rule 3).
     async fn current_certificate(&self) -> Result<Option<StoredCertificate>>;
@@ -400,17 +421,18 @@ pub trait TlsStore: Send + Sync {
     /// `UploadKey::Current` names a key that is no longer current;
     /// `Conflict("tls_certificate")` when the highest generation is not
     /// `expected_generation` (`None`: no certificate yet), rule 7;
-    /// `Conflict("tls_validity")` when `certificate` is not valid at `now`,
-    /// checked under the write's locks (rule 8). A staged key is dropped in
-    /// every case that writes.
+    /// `Conflict("tls_validity")` when `certificate` is not valid at the
+    /// time `clock` gives once the write holds its locks (rule 8): a wait
+    /// for another writer's locks counts. A staged key is dropped in every
+    /// case that writes.
     async fn upload_certificate(
         &self,
         key: UploadKey,
         certificate: NewCertificate,
         expected_generation: Option<i64>,
-        now: i64,
+        clock: &(dyn Fn() -> i64 + Send + Sync),
     ) -> Result<i64> {
-        let _ = (key, certificate, expected_generation, now);
+        let _ = (key, certificate, expected_generation, clock);
         Err(crate::StoreError::Backend(
             "uploads are not supported".into(),
         ))

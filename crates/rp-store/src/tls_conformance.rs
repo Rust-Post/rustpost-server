@@ -162,7 +162,7 @@ pub(crate) async fn settings_changes_bump_the_epoch(store: Arc<dyn Store>) {
     // A key switch is a change.
     let key = current_key(&*store).await;
     let next = tls
-        .add_tls_key(KeyType::EcdsaP256, b"next", KeyState::Next, NOW)
+        .stage_tls_key(KeyType::EcdsaP256, b"next", None, NOW)
         .await
         .unwrap();
     let switched = tls.switch_tls_key(next.id, None, NOW + 3).await.unwrap();
@@ -656,7 +656,7 @@ pub(crate) async fn one_current_key_and_one_next_key(store: Arc<dyn Store>) {
         tasks.push(tokio::spawn(async move {
             store
                 .tls()
-                .add_tls_key(KeyType::Rsa2048, &[i], KeyState::Next, NOW + 1)
+                .stage_tls_key(KeyType::Rsa2048, &[i], None, NOW + 1)
                 .await
         }));
     }
@@ -696,7 +696,7 @@ pub(crate) async fn one_current_key_and_one_next_key(store: Arc<dyn Store>) {
         tokio::spawn(async move {
             store
                 .tls()
-                .add_tls_key(KeyType::EcdsaP256, b"three", KeyState::Next, NOW + 6)
+                .stage_tls_key(KeyType::EcdsaP256, b"three", None, NOW + 6)
                 .await
         })
     };
@@ -726,7 +726,7 @@ pub(crate) async fn one_current_key_and_one_next_key(store: Arc<dyn Store>) {
     ));
     let keys = tls.tls_keys().await.unwrap();
     assert!(keys.iter().all(|k| k.state != KeyState::Next));
-    tls.add_tls_key(KeyType::EcdsaP256, b"four", KeyState::Next, NOW + 7)
+    tls.stage_tls_key(KeyType::EcdsaP256, b"four", None, NOW + 7)
         .await
         .unwrap();
 }
@@ -737,7 +737,7 @@ pub(crate) async fn a_dropped_key_in_use_is_retired(store: Arc<dyn Store>) {
     tls.put_tls_settings(acme_update(&[]), NOW).await.unwrap();
     current_key(&*store).await;
     let next = tls
-        .add_tls_key(KeyType::EcdsaP256, b"next", KeyState::Next, NOW)
+        .stage_tls_key(KeyType::EcdsaP256, b"next", None, NOW)
         .await
         .unwrap();
     tls.install_certificate(certificate(CertSource::SelfSigned, next.id, "n"), NOW)
@@ -762,13 +762,13 @@ pub(crate) async fn admin_changes_commit_only_against_their_baseline(store: Arc<
         .settings;
     let current = current_key(&*store).await;
     let checked = tls
-        .add_tls_key(KeyType::EcdsaP256, b"checked", KeyState::Next, NOW)
+        .stage_tls_key(KeyType::EcdsaP256, b"checked", None, NOW)
         .await
         .unwrap();
     // Another administrator drops it and stages another.
     tls.drop_next_tls_key(checked.id).await.unwrap();
     let other = tls
-        .add_tls_key(KeyType::EcdsaP256, b"other", KeyState::Next, NOW)
+        .stage_tls_key(KeyType::EcdsaP256, b"other", None, NOW)
         .await
         .unwrap();
     assert!(matches!(
@@ -806,7 +806,7 @@ pub(crate) async fn admin_changes_commit_only_against_their_baseline(store: Arc<
             key(b"a"),
             certificate(CertSource::Uploaded, 0, "a"),
             None,
-            NOW
+            &|| NOW
         )
         .await,
         Err(StoreError::Conflict("tls_certificate"))
@@ -819,7 +819,7 @@ pub(crate) async fn admin_changes_commit_only_against_their_baseline(store: Arc<
             key(b"b"),
             certificate(CertSource::Uploaded, 0, "b"),
             Some(first),
-            NOW,
+            &|| NOW,
         )
         .await
         .unwrap();
@@ -829,7 +829,7 @@ pub(crate) async fn admin_changes_commit_only_against_their_baseline(store: Arc<
             key(b"c"),
             certificate(CertSource::Uploaded, 0, "c"),
             Some(first),
-            NOW
+            &|| NOW
         )
         .await,
         Err(StoreError::Conflict("tls_certificate"))
@@ -882,7 +882,7 @@ pub(crate) async fn a_switch_needs_its_sighting_and_asks_for_renewal(store: Arc<
     tls.put_tls_settings(acme_update(&[]), NOW).await.unwrap();
     current_key(&*store).await;
     let next = tls
-        .add_tls_key(KeyType::EcdsaP256, b"n", KeyState::Next, NOW)
+        .stage_tls_key(KeyType::EcdsaP256, b"n", None, NOW)
         .await
         .unwrap();
     tls.mark_tls_key_seen(next.id, NOW + 1).await.unwrap();
@@ -952,13 +952,12 @@ pub(crate) async fn keys_are_staged_and_switched_only_under_acme(store: Arc<dyn 
     let current = current_key(&*store).await;
     // No settings at all: not ACME.
     assert!(matches!(
-        tls.add_tls_key(KeyType::EcdsaP256, b"n", KeyState::Next, NOW)
-            .await,
+        tls.stage_tls_key(KeyType::EcdsaP256, b"n", None, NOW).await,
         Err(StoreError::Conflict("tls_source"))
     ));
     tls.put_tls_settings(acme_update(&[]), NOW).await.unwrap();
     let staged = tls
-        .add_tls_key(KeyType::EcdsaP256, b"n", KeyState::Next, NOW)
+        .stage_tls_key(KeyType::EcdsaP256, b"n", None, NOW)
         .await
         .unwrap();
     // An upload commits: the source is `uploaded`, and the staged key is
@@ -972,8 +971,7 @@ pub(crate) async fn keys_are_staged_and_switched_only_under_acme(store: Arc<dyn 
         Err(StoreError::Conflict("tls_source"))
     ));
     assert!(matches!(
-        tls.add_tls_key(KeyType::EcdsaP256, b"m", KeyState::Next, NOW)
-            .await,
+        tls.stage_tls_key(KeyType::EcdsaP256, b"m", None, NOW).await,
         Err(StoreError::Conflict("tls_source"))
     ));
     let keys = tls.tls_keys().await.unwrap();
@@ -984,20 +982,30 @@ pub(crate) async fn keys_are_staged_and_switched_only_under_acme(store: Arc<dyn 
     assert_eq!(tls.tls_settings().await.unwrap().unwrap().epoch, epoch);
 }
 
-/// Rule 8: a key's first sighting in DNS is cleared only if it is the one
-/// the caller saw; a later sighting is a new one.
+/// Rule 8: sightings are ordered by when they were observed. An absence
+/// clears a sighting made at or before it and is kept; a sighting made at
+/// or before the latest absence is refused however late it is written; a
+/// later one starts the wait again. A key is staged with its RRset TTL in
+/// one write, and only through staging.
 pub(crate) async fn a_forgotten_sighting_starts_again(store: Arc<dyn Store>) {
     let tls = store.tls();
     tls.put_tls_settings(acme_update(&[]), NOW).await.unwrap();
+    assert!(matches!(
+        tls.add_tls_key(KeyType::EcdsaP256, b"n", KeyState::Next, NOW)
+            .await,
+        Err(StoreError::Backend(_))
+    ));
     let next = tls
-        .add_tls_key(KeyType::EcdsaP256, b"n", KeyState::Next, NOW)
+        .stage_tls_key(KeyType::EcdsaP256, b"n", Some(200_000), NOW)
         .await
         .unwrap();
-    let seen = |keys: Vec<crate::tls::TlsKey>| {
-        keys.into_iter()
-            .find(|k| k.id == next.id)
-            .and_then(|k| k.first_seen_in_dns)
-    };
+    assert_eq!(next.rrset_ttl_at_staging, Some(200_000));
+    let key = |keys: Vec<crate::tls::TlsKey>| keys.into_iter().find(|k| k.id == next.id).unwrap();
+    assert_eq!(
+        key(tls.tls_keys().await.unwrap()).rrset_ttl_at_staging,
+        Some(200_000)
+    );
+    let seen = |keys: Vec<crate::tls::TlsKey>| key(keys).first_seen_in_dns;
     assert_eq!(
         tls.mark_tls_key_seen(next.id, NOW + 5).await.unwrap(),
         Some(NOW + 5)
@@ -1014,21 +1022,37 @@ pub(crate) async fn a_forgotten_sighting_starts_again(store: Arc<dyn Store>) {
     // An absence observed before the sighting does not clear it.
     tls.forget_tls_key_seen(next.id, NOW + 4).await.unwrap();
     assert_eq!(seen(tls.tls_keys().await.unwrap()), Some(NOW + 5));
-    // One observed at or after it does.
-    tls.forget_tls_key_seen(next.id, NOW + 5).await.unwrap();
+    // One observed at or after it does, and is kept.
+    tls.forget_tls_key_seen(next.id, NOW + 10).await.unwrap();
     assert_eq!(seen(tls.tls_keys().await.unwrap()), None);
     assert_eq!(
-        tls.mark_tls_key_seen(next.id, NOW + 9).await.unwrap(),
-        Some(NOW + 9)
+        key(tls.tls_keys().await.unwrap()).last_absent_at,
+        Some(NOW + 10)
     );
+    // An older absence written late leaves the latest one.
+    tls.forget_tls_key_seen(next.id, NOW + 6).await.unwrap();
+    assert_eq!(
+        key(tls.tls_keys().await.unwrap()).last_absent_at,
+        Some(NOW + 10)
+    );
+    // A sighting observed before that absence, written after it, is
+    // refused: the record was gone since.
+    assert_eq!(tls.mark_tls_key_seen(next.id, NOW + 5).await.unwrap(), None);
+    assert_eq!(
+        tls.mark_tls_key_seen(next.id, NOW + 10).await.unwrap(),
+        None
+    );
+    assert_eq!(seen(tls.tls_keys().await.unwrap()), None);
+    // A later one starts the wait again.
+    assert_eq!(
+        tls.mark_tls_key_seen(next.id, NOW + 11).await.unwrap(),
+        Some(NOW + 11)
+    );
+    // An absence older than the latest one does not clear it either.
+    tls.forget_tls_key_seen(next.id, NOW + 8).await.unwrap();
+    assert_eq!(seen(tls.tls_keys().await.unwrap()), Some(NOW + 11));
     tls.forget_tls_key_seen(next.id, NOW + 20).await.unwrap();
     assert_eq!(seen(tls.tls_keys().await.unwrap()), None);
-    // The RRset's TTL at staging is kept as first noted.
-    tls.note_tls_key_rrset_ttl(next.id, 200_000).await.unwrap();
-    tls.note_tls_key_rrset_ttl(next.id, 300).await.unwrap();
-    let keys = tls.tls_keys().await.unwrap();
-    let key = keys.iter().find(|k| k.id == next.id).unwrap();
-    assert_eq!(key.rrset_ttl_at_staging, Some(200_000));
 }
 
 /// An upload drops a staged key in either key branch, writes the account
@@ -1042,14 +1066,14 @@ pub(crate) async fn uploads_and_saves_write_all_or_nothing(store: Arc<dyn Store>
         .unwrap()
         .settings;
     let current = current_key(&*store).await;
-    tls.add_tls_key(KeyType::EcdsaP256, b"staged", KeyState::Next, NOW)
+    tls.stage_tls_key(KeyType::EcdsaP256, b"staged", None, NOW)
         .await
         .unwrap();
     // Not valid at the write: nothing changes.
     let mut expired = certificate(CertSource::Uploaded, 0, "x");
     expired.not_after = NOW;
     assert!(matches!(
-        tls.upload_certificate(UploadKey::Current(current), expired, None, NOW)
+        tls.upload_certificate(UploadKey::Current(current), expired, None, &|| NOW)
             .await,
         Err(StoreError::Conflict("tls_validity"))
     ));
@@ -1061,7 +1085,7 @@ pub(crate) async fn uploads_and_saves_write_all_or_nothing(store: Arc<dyn Store>
         UploadKey::Current(current),
         certificate(CertSource::Uploaded, 0, "same"),
         None,
-        NOW,
+        &|| NOW,
     )
     .await
     .unwrap();

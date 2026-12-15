@@ -546,7 +546,7 @@ async fn switch_window(
         Tlsa::Unknown => Ok((seen, None)),
         Tlsa::Published { values, ttl } => {
             let covered = key_chain(&admin.host(), &key.pkcs8, now)
-                .is_some_and(|chain| records_cover(&values, &chain));
+                .is_some_and(|chain| crate::dns::dane_accepts(&values, &admin.host(), &chain, now));
             if !covered {
                 forget().await?;
                 return Ok((None, None));
@@ -579,16 +579,6 @@ fn key_chain(hostname: &str, pkcs8: &[u8], now: i64) -> Option<Vec<Vec<u8>>> {
     rp_crypto::x509::pem_chain(pem.as_bytes())
         .ok()
         .filter(|chain| !chain.is_empty())
-}
-
-/// Whether a usable one of the published `values` matches `chain`, as a
-/// DANE sender judges it (any usage, selector and matching type
-/// rp_dane supports, not only the `3 1 1` this server recommends).
-fn records_cover(values: &[String], chain: &[Vec<u8>]) -> bool {
-    values
-        .iter()
-        .filter_map(|value| rp_dane::Tlsa::parse(value).ok())
-        .any(|tlsa| tlsa.usable() && tlsa.matches_chain(chain))
 }
 
 /// The earliest time the next order may start (docs/acme.md 7): the
@@ -1190,9 +1180,10 @@ pub async fn preflight(
         (status = 200, body = TlsStatus),
         (status = 403, description = "`admin.forbidden`", body = Problem,
          content_type = "application/problem+json"),
-        (status = 409, description = "`tls.managed_by_file`; `tls.dane_key_change`: the key \
-                                      differs from the served one, a secure TLSA record is \
-                                      published, and `confirmKeyChange` is not true; \
+        (status = 409, description = "`tls.managed_by_file`; `tls.dane_key_change`: secure \
+                                      TLSA records are published (or cannot be checked), none \
+                                      accepts the new chain, and `confirmKeyChange` is not \
+                                      true; \
                                       `tls.changed`: other certificates kept coming in \
                                       while it was checked",
          body = Problem, content_type = "application/problem+json"),
@@ -1298,25 +1289,20 @@ async fn upload_checked(
         not_before: info.not_before,
         not_after: info.not_after,
     };
-    let uploaded_key = info.spki_sha256.to_ascii_lowercase();
     for _ in 0..UPLOAD_ATTEMPTS {
         let baseline = store.current_certificate().await.map_err(store_error)?;
-        // The key of the certificate this upload replaces, pinned by the
-        // generation check of the write: the same key again (certbot
-        // --reuse-key) changes nothing DANE sees, so it is never asked,
-        // even when DNS does not answer. The `Current` key row is not that:
-        // after a switch it is the next order's key.
-        let same_key = baseline
-            .as_ref()
-            .and_then(|c| rp_acme::x509::parse_chain(&c.chain_pem).ok())
-            .is_some_and(|replaced| replaced.spki_sha256.to_ascii_lowercase() == uploaded_key);
-        // Otherwise DANE senders check the new chain against what is
-        // published: asked when secure records are published and none
-        // matches it (any usable association), or when that cannot be told.
-        if !confirm_key_change && !same_key {
+        // DANE senders check the new chain against what is published, as
+        // they will once it is served: asked when secure records are
+        // published and none accepts it, or when that cannot be told. The
+        // same key again (certbot --reuse-key) is no exception: a `3 0 1`
+        // or a `2 x x` record names a certificate, not the key; a `3 1 1`
+        // for the key accepts it without asking.
+        if !confirm_key_change {
             let covered = match tlsa_records(admin).await {
                 Tlsa::Unpublished => true,
-                Tlsa::Published { values, .. } => records_cover(&values, &info.chain),
+                Tlsa::Published { values, .. } => {
+                    crate::dns::dane_accepts(&values, &admin.host(), &info.chain, admin.now())
+                }
                 Tlsa::Unknown => false,
             };
             if !covered {
@@ -1339,10 +1325,11 @@ async fn upload_checked(
             },
         };
         let expected = baseline.as_ref().map(|c| c.generation);
-        // The time of the write, not of the request: the store checks the
-        // certificate is still valid then, under its locks (rule 6).
+        // The time of the write, not of the request: the store reads the
+        // clock once it holds its locks, and checks the certificate is
+        // still valid then (rule 8).
         match store
-            .upload_certificate(key, certificate.clone(), expected, admin.now())
+            .upload_certificate(key, certificate.clone(), expected, &*admin.tls.clock)
             .await
         {
             Ok(generation) => return Ok(generation),
@@ -1368,7 +1355,10 @@ async fn upload_checked(
         (status = 200, body = TlsStatus),
         (status = 403, description = "`admin.forbidden`", body = Problem,
          content_type = "application/problem+json"),
-        (status = 409, description = "`tls.managed_by_file`", body = Problem,
+        (status = 409, description = "`tls.managed_by_file`; `tls.not_acme`", body = Problem,
+         content_type = "application/problem+json"),
+        (status = 502, description = "`tls.dns_failed`: the TLSA records could not be looked \
+                                      up, so nothing was staged", body = Problem,
          content_type = "application/problem+json"),
     )
 )]
@@ -1380,6 +1370,16 @@ pub async fn stage_key(State(admin): State<Admin>, authz: Authz) -> Result<Json<
     require_acme(&*store).await?;
     let keys = store.tls_keys().await.map_err(store_error)?;
     if !keys.iter().any(|k| k.state == KeyState::Next) {
+        // The TTL of the TLSA RRset as it is now, before the new key, and
+        // so its record, can be seen: caches may hold this RRset, without
+        // the new record, that long (docs/acme.md 6, step 1). Stored with
+        // the key in one write (rule 8); without an answer nothing is
+        // staged, as the wait could not be told.
+        let rrset_ttl = match tlsa_records(&admin).await {
+            Tlsa::Published { ttl, .. } => Some(ttl),
+            Tlsa::Unpublished => None,
+            Tlsa::Unknown => return Err(ApiError::tls("tls.dns_failed")),
+        };
         let settings = store.tls_settings().await.map_err(store_error)?;
         let key_type = settings
             .map(|s| s.key_type)
@@ -1394,23 +1394,14 @@ pub async fn stage_key(State(admin): State<Admin>, authz: Authz) -> Result<Json<
             .map_err(ApiError::server)?
             .map_err(ApiError::server)?;
         match store
-            .add_tls_key(key_type, &pkcs8, KeyState::Next, admin.now())
+            .stage_tls_key(key_type, &pkcs8, rrset_ttl, admin.now())
             .await
         {
             // The store found the source is no longer ACME (rule 6).
             Err(StoreError::Conflict("tls_source")) => return Err(ApiError::tls("tls.not_acme")),
-            Ok(key) => {
-                // The TTL of the TLSA RRset as it is now, before the new
-                // record is added: caches may hold this RRset, without the
-                // new record, that long (docs/acme.md 6, step 2).
-                if let Tlsa::Published { ttl, .. } = tlsa_records(&admin).await {
-                    store
-                        .note_tls_key_rrset_ttl(key.id, ttl)
-                        .await
-                        .map_err(store_error)?;
-                }
-            }
-            // Another request staged one at the same time: that one stays.
+            Ok(_) => {}
+            // Another request staged one at the same time: that one stays,
+            // with the TTL measured for it.
             Err(StoreError::Conflict(_)) => {}
             Err(error) => return Err(store_error(error)),
         }

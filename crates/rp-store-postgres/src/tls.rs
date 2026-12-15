@@ -50,8 +50,8 @@ pub(crate) const SETTINGS_LOCK: i64 = 0x7470_6c73_7365_7474;
 
 const SETTINGS_COLUMNS: &str = "source, epoch, directory_url, contact, eab_key_id, \
      eab_hmac_key, challenge, key_type, names, renew_requested_at, updated_at";
-const KEY_COLUMNS: &str =
-    "id, key_type, private_key, state, created_at, first_seen_in_dns, rrset_ttl_at_staging";
+const KEY_COLUMNS: &str = "id, key_type, private_key, state, created_at, first_seen_in_dns, \
+     rrset_ttl_at_staging, last_absent_at";
 const CERTIFICATE_COLUMNS: &str =
     "generation, source, key_id, chain_pem, names, not_before, not_after, installed_at";
 const CHALLENGE_COLUMNS: &str = "c.name, c.kind, c.token, c.key_auth, c.epoch, c.expires_at";
@@ -121,6 +121,7 @@ fn key_from(row: &PgRow) -> Result<TlsKey> {
         created_at: row.try_get("created_at").map_err(map_err)?,
         first_seen_in_dns: row.try_get("first_seen_in_dns").map_err(map_err)?,
         rrset_ttl_at_staging: row.try_get("rrset_ttl_at_staging").map_err(map_err)?,
+        last_absent_at: row.try_get("last_absent_at").map_err(map_err)?,
     })
 }
 
@@ -366,24 +367,47 @@ async fn add_tls_key(
     state: KeyState,
     now: i64,
 ) -> Result<TlsKey> {
-    if state == KeyState::Retired {
+    if state != KeyState::Current {
         return Err(StoreError::Backend(
-            "a key is added as the current or the next one".into(),
+            "a key is added as the current one; the next one is staged".into(),
         ));
     }
+    insert_key(conn, key_type, pkcs8, state, None, now).await
+}
+
+async fn stage_tls_key(
+    conn: &mut Conn,
+    key_type: KeyType,
+    pkcs8: Vec<u8>,
+    rrset_ttl: Option<i64>,
+    now: i64,
+) -> Result<TlsKey> {
     // Rule 8: a key is staged only for ACME. The settings row is read under
     // a lock that an upload (which makes the source `uploaded`) waits for.
-    if state == KeyState::Next && !source_is_acme(conn, "FOR SHARE").await? {
+    if !source_is_acme(conn, "FOR SHARE").await? {
         return Err(StoreError::Conflict("tls_source"));
     }
+    // Rule 8: the key and the TTL measured before it, in one statement.
+    insert_key(conn, key_type, pkcs8, KeyState::Next, rrset_ttl, now).await
+}
+
+async fn insert_key(
+    conn: &mut Conn,
+    key_type: KeyType,
+    pkcs8: Vec<u8>,
+    state: KeyState,
+    rrset_ttl: Option<i64>,
+    now: i64,
+) -> Result<TlsKey> {
     let row = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "INSERT INTO tls_key (key_type, private_key, state, created_at) \
-         VALUES ($1, $2, $3, $4) RETURNING {KEY_COLUMNS}"
+        "INSERT INTO tls_key (key_type, private_key, state, created_at, rrset_ttl_at_staging) \
+         VALUES ($1, $2, $3, $4, $5) RETURNING {KEY_COLUMNS}"
     )))
     .bind(key_type.as_str())
     .bind(pkcs8)
     .bind(key_state_str(state))
     .bind(now)
+    .bind(rrset_ttl)
     .fetch_one(&mut *conn)
     .await
     .map_err(|error| match map_err(error) {
@@ -518,11 +542,13 @@ async fn source_is_acme(conn: &mut Conn, lock: &str) -> Result<bool> {
 }
 
 async fn forget_tls_key_seen(conn: &mut Conn, key_id: i64, absent_at: i64) -> Result<()> {
-    // Rule 8: an absence clears what was seen before it, not a sighting
-    // another request made after it.
+    // Rule 8: an absence is kept, as the latest one, and clears what was
+    // seen before it, not a sighting another request made after it.
     sqlx::query(
-        "UPDATE tls_key SET first_seen_in_dns = NULL \
-         WHERE id = $1 AND first_seen_in_dns <= $2",
+        "UPDATE tls_key SET last_absent_at = GREATEST(last_absent_at, $2), \
+         first_seen_in_dns = CASE WHEN first_seen_in_dns <= $2 THEN NULL \
+         ELSE first_seen_in_dns END \
+         WHERE id = $1",
     )
     .bind(key_id)
     .bind(absent_at)
@@ -534,9 +560,13 @@ async fn forget_tls_key_seen(conn: &mut Conn, key_id: i64, absent_at: i64) -> Re
 
 async fn mark_tls_key_seen(conn: &mut Conn, key_id: i64, at: i64) -> Result<Option<i64>> {
     // One statement: a competing mark waits for the row and then keeps,
-    // and returns, the sighting stored first (rule 8).
+    // and returns, the sighting stored first; one observed at or before
+    // the latest absence stores nothing, however late it comes (rule 8).
     let seen: Option<Option<i64>> = sqlx::query_scalar(
-        "UPDATE tls_key SET first_seen_in_dns = COALESCE(first_seen_in_dns, $2) \
+        "UPDATE tls_key SET first_seen_in_dns = CASE \
+         WHEN first_seen_in_dns IS NOT NULL THEN first_seen_in_dns \
+         WHEN $2 <= last_absent_at THEN NULL \
+         ELSE $2 END \
          WHERE id = $1 RETURNING first_seen_in_dns",
     )
     .bind(key_id)
@@ -545,19 +575,6 @@ async fn mark_tls_key_seen(conn: &mut Conn, key_id: i64, at: i64) -> Result<Opti
     .await
     .map_err(map_err)?;
     Ok(seen.flatten())
-}
-
-async fn note_tls_key_rrset_ttl(conn: &mut Conn, key_id: i64, ttl: i64) -> Result<()> {
-    sqlx::query(
-        "UPDATE tls_key SET rrset_ttl_at_staging = $2 \
-         WHERE id = $1 AND rrset_ttl_at_staging IS NULL",
-    )
-    .bind(key_id)
-    .bind(ttl)
-    .execute(&mut *conn)
-    .await
-    .map_err(map_err)?;
-    Ok(())
 }
 
 async fn current_certificate(conn: &mut Conn) -> Result<Option<StoredCertificate>> {
@@ -663,8 +680,9 @@ async fn upload_certificate(
     key: UploadKey,
     mut certificate: NewCertificate,
     expected_generation: Option<i64>,
-    now: i64,
+    clock: &(dyn Fn() -> i64 + Send + Sync),
 ) -> Result<i64> {
+    let now = clock();
     // The settings row first, as every other path takes it.
     let key_type = match &key {
         UploadKey::New { key_type, .. } => *key_type,
@@ -678,7 +696,9 @@ async fn upload_certificate(
     if certificate_generation(conn).await? != expected_generation {
         return Err(StoreError::Conflict("tls_certificate"));
     }
-    // Rule 8: still valid now that the locks are held.
+    // Rule 8: still valid now that the locks are held, at a time read
+    // after waiting for them.
+    let now = clock();
     if now < certificate.not_before || now >= certificate.not_after {
         return Err(StoreError::Conflict("tls_validity"));
     }
@@ -700,7 +720,7 @@ async fn upload_certificate(
                 .execute(&mut *conn)
                 .await
                 .map_err(map_err)?;
-            add_tls_key(conn, key_type, pkcs8, KeyState::Current, now)
+            insert_key(conn, key_type, pkcs8, KeyState::Current, None, now)
                 .await?
                 .id
         }
@@ -971,6 +991,17 @@ impl TlsStore for PostgresStore {
         write!(self, |c| add_tls_key(c, key_type, pkcs8, state, now))
     }
 
+    async fn stage_tls_key(
+        &self,
+        key_type: KeyType,
+        pkcs8: &[u8],
+        rrset_ttl: Option<i64>,
+        now: i64,
+    ) -> Result<TlsKey> {
+        let pkcs8 = pkcs8.to_vec();
+        write!(self, |c| stage_tls_key(c, key_type, pkcs8, rrset_ttl, now))
+    }
+
     async fn switch_tls_key(
         &self,
         expected_next: i64,
@@ -991,10 +1022,6 @@ impl TlsStore for PostgresStore {
 
     async fn forget_tls_key_seen(&self, key_id: i64, absent_at: i64) -> Result<()> {
         write!(self, |c| forget_tls_key_seen(c, key_id, absent_at))
-    }
-
-    async fn note_tls_key_rrset_ttl(&self, key_id: i64, ttl: i64) -> Result<()> {
-        write!(self, |c| note_tls_key_rrset_ttl(c, key_id, ttl))
     }
 
     async fn mark_tls_key_seen(&self, key_id: i64, at: i64) -> Result<Option<i64>> {
@@ -1035,14 +1062,14 @@ impl TlsStore for PostgresStore {
         key: UploadKey,
         certificate: NewCertificate,
         expected_generation: Option<i64>,
-        now: i64,
+        clock: &(dyn Fn() -> i64 + Send + Sync),
     ) -> Result<i64> {
         write!(self, |c| upload_certificate(
             c,
             key,
             certificate,
             expected_generation,
-            now
+            clock
         ))
     }
 

@@ -2302,12 +2302,29 @@ impl TlsStore for Handle {
             created_at: now,
             first_seen_in_dns: None,
             rrset_ttl_at_staging: None,
+            last_absent_at: None,
         };
         world.next_key += 1;
         world.keys.push(key.clone());
         let line = format!("key {} added as {state:?} by node{}", key.id, self.node);
         world.log(line);
         Ok(key)
+    }
+
+    async fn stage_tls_key(
+        &self,
+        key_type: KeyType,
+        pkcs8: &[u8],
+        rrset_ttl: Option<i64>,
+        now: i64,
+    ) -> rp_store::Result<TlsKey> {
+        let key = self
+            .add_tls_key(key_type, pkcs8, KeyState::Next, now)
+            .await?;
+        let mut world = self.lock();
+        let stored = world.keys.iter_mut().find(|k| k.id == key.id).expect("key");
+        stored.rrset_ttl_at_staging = rrset_ttl;
+        Ok(stored.clone())
     }
 
     async fn switch_tls_key(
@@ -2355,18 +2372,11 @@ impl TlsStore for Handle {
     async fn forget_tls_key_seen(&self, key_id: i64, absent_at: i64) -> rp_store::Result<()> {
         let mut world = self.lock();
         for key in &mut world.keys {
-            if key.id == key_id && key.first_seen_in_dns.is_some_and(|seen| seen <= absent_at) {
-                key.first_seen_in_dns = None;
-            }
-        }
-        Ok(())
-    }
-
-    async fn note_tls_key_rrset_ttl(&self, key_id: i64, ttl: i64) -> rp_store::Result<()> {
-        let mut world = self.lock();
-        for key in &mut world.keys {
-            if key.id == key_id && key.rrset_ttl_at_staging.is_none() {
-                key.rrset_ttl_at_staging = Some(ttl);
+            if key.id == key_id {
+                key.last_absent_at = key.last_absent_at.max(Some(absent_at));
+                if key.first_seen_in_dns.is_some_and(|seen| seen <= absent_at) {
+                    key.first_seen_in_dns = None;
+                }
             }
         }
         Ok(())
@@ -2377,7 +2387,13 @@ impl TlsStore for Handle {
         let mut stored = None;
         for key in &mut world.keys {
             if key.id == key_id {
-                stored = Some(*key.first_seen_in_dns.get_or_insert(at));
+                // Refused at or before the latest absence (rule 8).
+                if key.first_seen_in_dns.is_none()
+                    && !key.last_absent_at.is_some_and(|absent| at <= absent)
+                {
+                    key.first_seen_in_dns = Some(at);
+                }
+                stored = key.first_seen_in_dns;
             }
         }
         Ok(stored)
@@ -3975,6 +3991,7 @@ impl World {
                 created_at: self.now,
                 first_seen_in_dns: None,
                 rrset_ttl_at_staging: None,
+                last_absent_at: None,
             });
             self.log(format!("key {id} staged"));
         } else if self.rng.chance(0.2) {

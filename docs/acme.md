@@ -387,9 +387,11 @@ section 5).
 Changing the key is a staged action in the console, the same procedure
 as docs/dane.md section 5, done by the server:
 
-1. **Stage.** The server makes the next key and stores it unused, with
-   the TTL the hostname's TLSA RRset has at that moment, before its
-   record is added. The DNS page shows its TLSA record as
+1. **Stage.** The server looks up the hostname's TLSA RRset, then makes
+   the next key and stores it unused together with that RRset's TTL, in
+   one write: the key, and so its record, cannot be seen before the TTL
+   is known. When the lookup fails, nothing is staged
+   (`tls.dns_failed`). The DNS page shows its TLSA record as
    `dane.next_key`.
 2. **Wait.** Once a secure lookup finds the new record, the console
    offers the switch after the longest of these has passed since it was
@@ -398,10 +400,12 @@ as docs/dane.md section 5, done by the server:
    the new record was added, under the TTL it had then, which a TTL
    lowered for the change does not show; the 24 hours also cover a key
    staged before its RRset existed. Sightings are ordered by when their
-   lookups answered: a lookup that finds the record gone forgets every
-   sighting made before it (when the record comes back, the wait starts
-   again), never one made after it, and of two sightings at once the
-   first stored counts. The switch commits only with the sighting its
+   lookups answered: a lookup that finds the record gone is kept as the
+   key's latest absence and forgets every sighting made before it (when
+   the record comes back, the wait starts again), never one made after
+   it; a sighting dated at or before the latest absence is refused,
+   however late it is written; and of two sightings at once the first
+   stored counts. The switch commits only with the sighting its
    wait was decided on, so a sighting renewed while it ran makes it too
    early.
 3. **Switch.** The next renewal (requested in the same transaction as the
@@ -433,15 +437,16 @@ An uploaded (or imported) certificate brings its own key, which may be
 ECDSA P-256 or P-384, or RSA 2048, 3072 or 4096 (counted in the
 modulus's significant bits: a 3071-bit key is none of them). The published records
 decide whether to ask: when secure TLSA records are published and none
-matches the new chain (any association a DANE sender accepts, `3 1 2`
-and `2 1 1` included), or that cannot be told, the console asks before
-the upload replaces the certificate; when one matches, it does not,
-whatever was stored before. A certificate with the key of the
-certificate it replaces (certbot `--reuse-key`) never asks: it changes
-nothing DANE sees, even when the lookup fails. (The current key row is
-not that key after a switch: it is the next order's.) The upload is
-stored only if the certificate is still valid when it is written, and
-it drops a staged key whichever key it brings.
+accepts the new chain as a DANE sender checks it (`rp_dane`'s own
+check: any usable association, `3 1 2` included, and a `2 x x` record
+only when the certificate chains to the one it names), or that cannot
+be told, the console asks before the upload replaces the certificate;
+when one accepts it, it does not, whatever was stored before. A
+certificate with the key of the one it replaces (certbot `--reuse-key`)
+is checked the same way: a `3 1 1` record accepts it, but a `3 0 1` or
+`2 x x` record names a certificate, not the key. The upload is stored
+only if the certificate is still valid at a time read once its write
+holds its locks, and it drops a staged key whichever key it brings.
 
 ---
 

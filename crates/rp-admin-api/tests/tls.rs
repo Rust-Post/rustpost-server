@@ -78,6 +78,15 @@ impl DnsResolver for FakeDns {
         }
     }
 
+    async fn lookup_validated(
+        &self,
+        name: &str,
+        kind: RecordKind,
+    ) -> Result<(Vec<String>, rp_admin_api::Status), DnsError> {
+        let (records, status, _) = self.lookup_validated_ttl(name, kind).await?;
+        Ok((records, status))
+    }
+
     async fn lookup_validated_ttl(
         &self,
         name: &str,
@@ -367,13 +376,18 @@ impl Env {
             .unwrap();
     }
 
-    /// The staged key's TLSA record, as the console shows it.
+    /// The staged key's `3 1 1` record, from the store: a `GET` would
+    /// look the records up, and an absence it observes refuses a sighting
+    /// dated the same second (rule 8).
     async fn staged_tlsa(&self) -> String {
-        let tls = self.root("GET", "/tls", None).await;
-        tls.body["keys"]["next"]["tlsa"]
-            .as_str()
-            .expect("a staged key")
-            .to_owned()
+        let keys = self.store.tls_keys().await.unwrap();
+        let next = keys
+            .iter()
+            .find(|k| k.state == KeyState::Next)
+            .expect("a staged key");
+        let pem = rp_acme::x509::self_signed(&next.pkcs8, &[HOST.to_owned()], NOW, 1).unwrap();
+        let spki = rp_acme::x509::parse_chain(&pem).unwrap().spki_sha256;
+        format!("3 1 1 {}", spki.to_ascii_lowercase())
     }
 
     async fn switch(&self, tlsa: &str) -> Reply {
@@ -844,7 +858,7 @@ async fn the_preflight_says_where_each_name_points() {
 async fn stage_directly(env: &Env) -> i64 {
     let pkcs8 = rp_acme::x509::generate_key(KeyType::EcdsaP256).unwrap();
     env.store
-        .add_tls_key(KeyType::EcdsaP256, &pkcs8, KeyState::Next, NOW - 10)
+        .stage_tls_key(KeyType::EcdsaP256, &pkcs8, None, NOW - 10)
         .await
         .unwrap()
         .id
@@ -1111,6 +1125,9 @@ async fn an_upload_with_another_key_asks_first_under_dane() {
 async fn with_dane_the_staged_key_waits_for_its_record_and_its_ttl() {
     let env = managed().await;
     env.put_acme().await;
+    // A second before the sighting: an absence observed in the same
+    // second refuses it (rule 8).
+    env.clock.store(NOW - 1, Ordering::SeqCst);
     let staged = env.root("POST", "/tls/key/next", None).await;
     assert_eq!(staged.status, StatusCode::OK, "{}", staged.body);
     let next = staged.body["keys"]["next"]["tlsa"]
@@ -1124,6 +1141,7 @@ async fn with_dane_the_staged_key_waits_for_its_record_and_its_ttl() {
     let name = format!("_25._tcp.{HOST}");
     env.dns.set(&name, RecordKind::Tlsa, &["3 1 1 0f3a"]);
     assert_eq!(env.switch(&next).await.code(), "tls.key_switch_early");
+    env.clock.store(NOW, Ordering::SeqCst);
     env.dns.set(&name, RecordKind::Tlsa, &["3 1 1 0f3a", &next]);
     let seen = env.root("GET", "/tls", None).await;
     assert_eq!(
@@ -2033,10 +2051,11 @@ async fn two_saves_of_one_epoch_have_one_winner() {
     assert_eq!(settings.names, ["openpgpkey.example.test"]);
 }
 
-/// An upload of another key asks when the TLSA lookup fails: what DANE
-/// sees cannot be told. The current key again never asks.
+/// An upload asks when the TLSA lookup fails: what DANE sees cannot be
+/// told. The same key again asks too (4936214013): a record may name the
+/// old certificate rather than its key.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_failed_tlsa_lookup_asks_for_another_key_only() {
+async fn a_failed_tlsa_lookup_asks_for_every_upload() {
     let env = managed().await;
     let key = rcgen::KeyPair::generate().unwrap();
     let cert = certificate_with(&key);
@@ -2060,7 +2079,11 @@ async fn a_failed_tlsa_lookup_asks_for_another_key_only() {
     assert_eq!(asked.status, StatusCode::CONFLICT, "{}", asked.body);
     assert_eq!(asked.code(), "tls.dane_key_change");
     // certbot --reuse-key: the same key, renewed, on a DNS hiccup.
-    let renewed = env.root("PUT", "/tls/upload", Some(first)).await;
+    let renewed = env.root("PUT", "/tls/upload", Some(first.clone())).await;
+    assert_eq!(renewed.code(), "tls.dane_key_change", "{}", renewed.body);
+    let mut confirmed = first;
+    confirmed["confirmKeyChange"] = json!(true);
+    let renewed = env.root("PUT", "/tls/upload", Some(confirmed)).await;
     assert_eq!(renewed.status, StatusCode::OK, "{}", renewed.body);
 }
 
@@ -2309,12 +2332,7 @@ async fn an_upload_with_the_switched_key_asks_under_dane() {
     let switched_key = rcgen::KeyPair::generate().unwrap();
     let next = env
         .store
-        .add_tls_key(
-            KeyType::EcdsaP256,
-            &switched_key.serialize_der(),
-            KeyState::Next,
-            NOW,
-        )
+        .stage_tls_key(KeyType::EcdsaP256, &switched_key.serialize_der(), None, NOW)
         .await
         .unwrap();
     env.store.switch_tls_key(next.id, None, NOW).await.unwrap();
@@ -2457,8 +2475,11 @@ async fn the_wait_covers_the_rrset_ttl_at_staging() {
     let old = "3 1 1 0f3a0f3a0f3a0f3a0f3a0f3a0f3a0f3a0f3a0f3a0f3a0f3a0f3a0f3a0f3a0f3a";
     env.dns.set(&name, RecordKind::Tlsa, &[old]);
     env.dns.secure_with_ttl(200_000);
+    // Staged a second before the sighting (rule 8).
+    env.clock.store(NOW - 1, Ordering::SeqCst);
     let staged = env.root("POST", "/tls/key/next", None).await;
     assert_eq!(staged.status, StatusCode::OK, "{}", staged.body);
+    env.clock.store(NOW, Ordering::SeqCst);
     let next = env.staged_tlsa().await;
     // The administrator lowers the TTL and adds the record.
     env.dns.secure_with_ttl(300);
@@ -2493,4 +2514,303 @@ async fn unreadable_keys_make_the_tlsa_list_incomplete() {
     let mut found = Vec::new();
     objects_with(&check.body, "detail", "dane.keys_unreadable", &mut found);
     assert_eq!(found.len(), 1, "{}", check.body);
+}
+
+// ---------------------------------------------------------------------------
+// CodeRabbit's review of 49d5872 (PR 34).
+
+/// The SHA-256 of `der`, hex.
+fn sha256_hex(der: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(der)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// A certificate for the hostname with `key`, valid around [`NOW`], with
+/// its own serial: a reissue with the same key differs from the first.
+fn reissued_with(key: &rcgen::KeyPair, serial: u64) -> String {
+    let mut params = rcgen::CertificateParams::new(vec![HOST.to_owned()]).unwrap();
+    params.not_before = time::OffsetDateTime::from_unix_timestamp(NOW - 86_400).unwrap();
+    params.not_after = time::OffsetDateTime::from_unix_timestamp(NOW + 90 * 86_400).unwrap();
+    params.serial_number = Some(rcgen::SerialNumber::from(serial));
+    params.self_signed(key).unwrap().pem()
+}
+
+/// The DER of the first certificate of `pem`.
+fn first_der(pem: &str) -> Vec<u8> {
+    rp_crypto::x509::pem_chain(pem.as_bytes()).unwrap()[0].clone()
+}
+
+/// A CA and a leaf for the hostname it signed: `(leaf PEM, leaf key PEM,
+/// CA PEM)`.
+fn ca_signed() -> (String, String, String) {
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let mut ca = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca.distinguished_name
+        .push(rcgen::DnType::CommonName, "Test CA");
+    ca.not_before = time::OffsetDateTime::from_unix_timestamp(NOW - 86_400).unwrap();
+    ca.not_after = time::OffsetDateTime::from_unix_timestamp(NOW + 365 * 86_400).unwrap();
+    let ca_cert = ca.self_signed(&ca_key).unwrap();
+    let issuer = rcgen::Issuer::new(ca, ca_key);
+    let leaf_key = rcgen::KeyPair::generate().unwrap();
+    let mut leaf = rcgen::CertificateParams::new(vec![HOST.to_owned()]).unwrap();
+    leaf.not_before = time::OffsetDateTime::from_unix_timestamp(NOW - 86_400).unwrap();
+    leaf.not_after = time::OffsetDateTime::from_unix_timestamp(NOW + 90 * 86_400).unwrap();
+    let leaf = leaf.signed_by(&leaf_key, &issuer).unwrap();
+    (leaf.pem(), leaf_key.serialize_pem(), ca_cert.pem())
+}
+
+/// 4936214013: a reissue with the same key is checked against the
+/// published records too. A secure `3 0 1` names the old certificate, not
+/// the key: asked; a `3 1 1` for the key accepts it without asking.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reissue_with_the_same_key_is_asked_under_a_certificate_record() {
+    let env = managed().await;
+    let key = rcgen::KeyPair::generate().unwrap();
+    let first = reissued_with(&key, 1);
+    let stored = env
+        .root(
+            "PUT",
+            "/tls/upload",
+            Some(json!({"cert": first, "key": key.serialize_pem()})),
+        )
+        .await;
+    assert_eq!(stored.status, StatusCode::OK, "{}", stored.body);
+    let name = format!("_25._tcp.{HOST}");
+    env.dns.secure_with_ttl(3600);
+    env.dns.set(
+        &name,
+        RecordKind::Tlsa,
+        &[&format!("3 0 1 {}", sha256_hex(&first_der(&first)))],
+    );
+    let second = reissued_with(&key, 2);
+    let body = json!({"cert": second, "key": key.serialize_pem()});
+    let asked = env.root("PUT", "/tls/upload", Some(body.clone())).await;
+    assert_eq!(asked.status, StatusCode::CONFLICT, "{}", asked.body);
+    assert_eq!(asked.code(), "tls.dane_key_change");
+    let refused = env
+        .admin
+        .import_certificate(&second, &key.serialize_pem(), false)
+        .await;
+    assert_eq!(refused.unwrap_err(), "tls.dane_key_change");
+    assert_eq!(
+        env.store
+            .current_certificate()
+            .await
+            .unwrap()
+            .unwrap()
+            .generation,
+        1
+    );
+    // A `3 1 1` for the key accepts the reissue.
+    let spki = rp_acme::x509::parse_chain(&second).unwrap().spki_sha256;
+    env.dns.set(
+        &name,
+        RecordKind::Tlsa,
+        &[&format!("3 1 1 {}", spki.to_ascii_lowercase())],
+    );
+    let accepted = env.root("PUT", "/tls/upload", Some(body)).await;
+    assert_eq!(accepted.status, StatusCode::OK, "{}", accepted.body);
+}
+
+/// 4936214024: staging measures the TLSA RRset's TTL before the key can
+/// be seen, and stores both in one write; a failed lookup stages nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn staging_measures_the_ttl_before_the_key_is_seen() {
+    let env = managed().await;
+    env.put_acme().await;
+    let name = format!("_25._tcp.{HOST}");
+    let changes = env.changes();
+    env.dns.set(&name, RecordKind::Tlsa, &["FAIL"]);
+    let failed = env.root("POST", "/tls/key/next", None).await;
+    assert_eq!(failed.status, StatusCode::BAD_GATEWAY, "{}", failed.body);
+    assert_eq!(failed.code(), "tls.dns_failed");
+    let keys = env.store.tls_keys().await.unwrap();
+    assert!(keys.iter().all(|k| k.state != KeyState::Next), "{keys:?}");
+    assert_eq!(env.changes(), changes);
+
+    let old = "3 1 1 0f3a0f3a0f3a0f3a0f3a0f3a0f3a0f3a0f3a0f3a0f3a0f3a0f3a0f3a0f3a0f3a";
+    env.dns.set(&name, RecordKind::Tlsa, &[old]);
+    env.dns.secure_with_ttl(200_000);
+    // What the store held while the staging's own lookup ran.
+    let staged_during = Arc::new(Mutex::new(None));
+    let (store, seen) = (env.store.clone(), staged_during.clone());
+    env.dns.during_next_tlsa_lookup(Box::pin(async move {
+        let keys = store.tls_keys().await.unwrap();
+        *seen.lock().unwrap() = Some(keys.iter().any(|k| k.state == KeyState::Next));
+    }));
+    let staged = env.root("POST", "/tls/key/next", None).await;
+    assert_eq!(staged.status, StatusCode::OK, "{}", staged.body);
+    assert_eq!(*staged_during.lock().unwrap(), Some(false));
+    let keys = env.store.tls_keys().await.unwrap();
+    let next = keys.iter().find(|k| k.state == KeyState::Next).unwrap();
+    assert_eq!(next.rrset_ttl_at_staging, Some(200_000));
+}
+
+/// 4936214034: a sighting whose write comes after a later absence is
+/// refused: the record was gone since, so its return waits again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_sighting_older_than_an_absence_is_refused() {
+    let env = managed().await;
+    env.put_acme().await;
+    let staged = stage_directly(&env).await;
+    let next = env.staged_tlsa().await;
+    let name = format!("_25._tcp.{HOST}");
+    env.dns.set(&name, RecordKind::Tlsa, &[&next]);
+    // This request's lookup answers at NOW + 5; before it writes, another
+    // one found the record gone at NOW + 10 and wrote that.
+    env.clock.store(NOW + 5, Ordering::SeqCst);
+    let store = env.store.clone();
+    env.dns.during_next_tlsa_lookup(Box::pin(async move {
+        store.forget_tls_key_seen(staged, NOW + 10).await.unwrap();
+    }));
+    let late = env.root("GET", "/tls", None).await;
+    assert_eq!(late.status, StatusCode::OK, "{}", late.body);
+    assert_eq!(late.body["keys"]["next"]["firstSeenInDns"], Value::Null);
+    let keys = env.store.tls_keys().await.unwrap();
+    let key = keys.iter().find(|k| k.id == staged).unwrap();
+    assert_eq!(key.first_seen_in_dns, None);
+    // The record back, a day later: the wait starts then.
+    env.clock.store(NOW + 86_400, Ordering::SeqCst);
+    let back = env.root("GET", "/tls", None).await;
+    assert_eq!(
+        back.body["keys"]["next"]["firstSeenInDns"],
+        "2027-01-16T08:00:00Z"
+    );
+    assert_eq!(env.switch(&next).await.code(), "tls.key_switch_early");
+}
+
+/// The DANE entries of the server's own name in the DNS check.
+fn dane_checks(check: &Value) -> Vec<&Value> {
+    check["server"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["purpose"] == "dane")
+        .collect()
+}
+
+/// 4936213983: a stored renewal that keeps the served key is checked by
+/// its own chain: a `3 0 1` record for the served certificate does not
+/// cover it, a `3 1 1` for the key covers both.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pending_renewal_with_the_served_key_is_checked_by_its_chain() {
+    let env = env_with(TlsMode::Managed, Some(served_managed())).await;
+    let key = rcgen::KeyPair::generate().unwrap();
+    let first = reissued_with(&key, 1);
+    for cert in [&first, &reissued_with(&key, 2)] {
+        let stored = env
+            .root(
+                "PUT",
+                "/tls/upload",
+                Some(json!({"cert": cert, "key": key.serialize_pem()})),
+            )
+            .await;
+        assert_eq!(stored.status, StatusCode::OK, "{}", stored.body);
+        if cert == &first {
+            env.reload().await;
+        }
+    }
+    let name = format!("_25._tcp.{HOST}");
+    env.dns.secure_with_ttl(3600);
+    env.dns.set(
+        &name,
+        RecordKind::Tlsa,
+        &[&format!("3 0 1 {}", sha256_hex(&first_der(&first)))],
+    );
+    let check = env
+        .root("GET", "/domains/example.test/dns/check", None)
+        .await;
+    assert_eq!(check.status, StatusCode::OK, "{}", check.body);
+    let dane = dane_checks(&check.body);
+    assert_eq!(dane.len(), 1, "{}", check.body);
+    assert_eq!(dane[0]["status"], "warning", "{}", check.body);
+    assert_eq!(dane[0]["detail"], "dane.next_key");
+
+    let spki = rp_acme::x509::parse_chain(&first).unwrap().spki_sha256;
+    env.dns.set(
+        &name,
+        RecordKind::Tlsa,
+        &[&format!("3 1 1 {}", spki.to_ascii_lowercase())],
+    );
+    let check = env
+        .root("GET", "/domains/example.test/dns/check", None)
+        .await;
+    let dane = dane_checks(&check.body);
+    assert_eq!(dane[0]["status"], "ok", "{}", check.body);
+}
+
+/// 4936214004: a `2 x x` record accepts an upload only when the server
+/// certificate chains to the certificate it matched, as DANE senders
+/// check it; a matching CA certificate next to another CA's leaf does
+/// not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dane_ta_record_needs_the_leaf_to_chain_to_it() {
+    let env = env_with(TlsMode::Managed, Some(served_managed())).await;
+    let (leaf, leaf_key, ca) = ca_signed();
+    let (other_leaf, other_key, _) = ca_signed();
+    env.dns.secure_with_ttl(3600);
+    env.dns.set(
+        &format!("_25._tcp.{HOST}"),
+        RecordKind::Tlsa,
+        &[&format!("2 0 1 {}", sha256_hex(&first_der(&ca)))],
+    );
+    let mixed = env
+        .root(
+            "PUT",
+            "/tls/upload",
+            Some(json!({"cert": format!("{other_leaf}{ca}"), "key": other_key})),
+        )
+        .await;
+    assert_eq!(mixed.status, StatusCode::CONFLICT, "{}", mixed.body);
+    assert_eq!(mixed.code(), "tls.dane_key_change");
+    let chained = env
+        .root(
+            "PUT",
+            "/tls/upload",
+            Some(json!({"cert": format!("{leaf}{ca}"), "key": leaf_key})),
+        )
+        .await;
+    assert_eq!(chained.status, StatusCode::OK, "{}", chained.body);
+}
+
+/// 4936214047: the upload's validity is judged at a time read once the
+/// write holds its locks: a certificate that expires while the upload
+/// waits for another change's locks is refused, and nothing is stored.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_certificate_that_expires_while_the_upload_waits_is_not_stored() {
+    let env = managed().await;
+    let key = rcgen::KeyPair::generate().unwrap();
+    let mut params = rcgen::CertificateParams::new(vec![HOST.to_owned()]).unwrap();
+    params.not_before = time::OffsetDateTime::from_unix_timestamp(NOW - 86_400).unwrap();
+    params.not_after = time::OffsetDateTime::from_unix_timestamp(NOW + 10).unwrap();
+    let cert = params.self_signed(&key).unwrap().pem();
+    let mut held = env.store.hold_upload().await;
+    let upload = tokio::spawn({
+        let (router, root) = (env.router.clone(), env.root.clone());
+        let body = json!({"cert": cert, "key": key.serialize_pem()});
+        async move {
+            let mut request = Request::builder()
+                .method("PUT")
+                .uri("/tls/upload")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            request.extensions_mut().insert(root);
+            let response = router.oneshot(request).await.unwrap();
+            let status = response.status();
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+        }
+    });
+    held.wait_for_waiter().await;
+    env.clock.store(NOW + 11, Ordering::SeqCst);
+    held.commit().await;
+    let (status, body) = upload.await.unwrap();
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["code"], "tls.invalid");
+    assert_eq!(env.store.current_certificate().await.unwrap(), None);
 }

@@ -331,7 +331,7 @@ async fn a_staged_key_and_an_install_naming_it_do_not_both_go_through() {
     let store = Arc::new(testing::store().await);
     store.put_tls_settings(update(), NOW).await.unwrap();
     let next = store
-        .add_tls_key(KeyType::EcdsaP256, b"n", KeyState::Next, NOW)
+        .stage_tls_key(KeyType::EcdsaP256, b"n", None, NOW)
         .await
         .unwrap();
     let mut install = store.begin_alone().await;
@@ -356,7 +356,7 @@ async fn a_staged_key_and_an_install_naming_it_do_not_both_go_through() {
 
     // The other way round.
     let next = store
-        .add_tls_key(KeyType::EcdsaP256, b"m", KeyState::Next, NOW)
+        .stage_tls_key(KeyType::EcdsaP256, b"m", None, NOW)
         .await
         .unwrap();
     let mut dropping = store.begin_alone().await;
@@ -407,7 +407,7 @@ async fn an_upload_is_all_or_nothing() {
         .add_tls_key(KeyType::EcdsaP256, b"old", KeyState::Current, NOW)
         .await
         .unwrap();
-    tls.add_tls_key(KeyType::EcdsaP256, b"staged", KeyState::Next, NOW)
+    tls.stage_tls_key(KeyType::EcdsaP256, b"staged", None, NOW)
         .await
         .unwrap();
 
@@ -417,7 +417,7 @@ async fn an_upload_is_all_or_nothing() {
             UploadKey::Current(old.id + 100),
             certificate(CertSource::Uploaded, 0),
             None,
-            NOW + 1,
+            &|| NOW + 1,
         )
         .await;
     assert!(
@@ -438,7 +438,7 @@ async fn an_upload_is_all_or_nothing() {
             },
             certificate(CertSource::Uploaded, 0),
             None,
-            NOW + 2,
+            &|| NOW + 2,
         )
         .await
         .unwrap();
@@ -462,7 +462,7 @@ async fn an_upload_is_all_or_nothing() {
             UploadKey::Current(current.id),
             certificate(CertSource::Uploaded, 0),
             Some(generation),
-            NOW + 3,
+            &|| NOW + 3,
         )
         .await
         .unwrap();
@@ -582,7 +582,7 @@ async fn an_upload_waits_for_an_install_under_way_and_then_fails() {
                     },
                     certificate(CertSource::Uploaded, 0),
                     decided_against,
-                    NOW,
+                    &|| NOW,
                 )
                 .await
         }
@@ -618,7 +618,7 @@ async fn a_staging_waits_for_an_upload_under_way_and_then_fails() {
         let store = store.clone();
         async move {
             store
-                .add_tls_key(KeyType::EcdsaP256, b"n", KeyState::Next, NOW)
+                .stage_tls_key(KeyType::EcdsaP256, b"n", None, NOW)
                 .await
         }
     });
@@ -648,7 +648,7 @@ async fn a_switch_waits_for_a_drop_under_way_and_changes_nothing() {
         .await
         .unwrap();
     let next = store
-        .add_tls_key(KeyType::EcdsaP256, b"n", KeyState::Next, NOW)
+        .stage_tls_key(KeyType::EcdsaP256, b"n", None, NOW)
         .await
         .unwrap();
     let mut dropping = store.begin_alone().await;
