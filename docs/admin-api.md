@@ -630,6 +630,36 @@ Logs (server admins only; 403 `admin.forbidden` for anyone else):
   `secret`, `token`, `cookie` or `authorization` is recorded as
   `[redacted]`. Lines and field values are cut at 2000 characters.
 
+### Certificates (server_admin)
+
+The server's TLS certificate and built-in ACME (docs/acme.md, whose
+section 11 has the full answer of `GET`). Every route answers like
+`GET /api/admin/tls` unless said otherwise.
+
+| Method and path | Does |
+|---|---|
+| `GET /api/admin/tls` | the source (`acme`, `uploaded`, `files`, `selfSigned` or `none`), the certificate this node's listener serves, `pendingGeneration` (a newer generation in the database not served yet, or null), `settingsEpoch` (the stored settings' epoch, or null), the ACME settings and status, the current and the staged key, the optional names offered per hosted domain |
+| `PUT /api/admin/tls/acme` | `{directory, contact, challenge, keyType, names, agreeTerms, eab, expectedEpoch?}`: switch to ACME or change it |
+| `POST /api/admin/tls/acme/renew` | "Renew now", within the limits of docs/acme.md 7 |
+| `POST /api/admin/tls/preflight` | `{names}` → `{results: [{name, status, addresses}], hostnameAddresses}`; changes nothing |
+| `PUT /api/admin/tls/upload` | `{cert, key, confirmKeyChange}` (PEM) |
+| `POST /api/admin/tls/key/next` | stage the next key; one already staged stays |
+| `POST /api/admin/tls/key/switch` | `{"tlsa": "3 1 1 <hex>"}`: make the staged key with that record current; with ACME a renewal starts at once |
+| `DELETE /api/admin/tls/key/next` | `{"tlsa": "3 1 1 <hex>"}`: drop the staged key with that record |
+
+Problem codes: `tls.managed_by_file` (409: `[tls]` names files, so every
+change is refused and `editable` is false), `tls.not_acme` (409: "Renew
+now" without ACME), `tls.dane_key_change` (409), `tls.key_switch_early`
+(409), `tls.key_changed` (409: no key is staged, or not the one `tlsa`
+names; nothing changed), `tls.changed` (409: other certificates kept
+coming in while an upload was checked), `tls.settings_changed` (409:
+`expectedEpoch` is not the stored settings' epoch; nothing written), `tls.invalid` (422, `detail`
+says why), `tls.dns_failed` (502: staging could not look up the TLSA
+records; nothing staged), `acme.rate_limited` (429 with `Retry-After`), `acme.terms`
+(422), `acme.unreachable` (502, `detail` says why). The switch and the
+drop without `tlsa` (or without a body) are 422 `request.invalid` with
+`value.required` on `tlsa`.
+
 ## Static files
 
 The console is a separate single-page app served under `/admin/` from the
@@ -728,6 +758,108 @@ These follow from the rules above; the OpenAPI document states them too.
     same name gets new ones.
   - An active Ed25519 key only signs when `dkim_ed25519` is on in the
     configuration, as before.
+- Certificates:
+  - `PUT /tls/acme` validates first (422 `request.invalid` with
+    `url.invalid` on `directory`, which must be `https`;
+    `address.invalid` on `contact`, an address or a `mailto:` URL;
+    `value.invalid` on `challenge` and `keyType`, and
+    `challenge.unavailable` for `http-01` without `[http] acme_listen`;
+    `name.invalid` or `name.unknown` on `names[i]`, and `names.too_many`
+    over 99; `value.required` on `eab.keyId` and `eab.hmacKey`, `value.invalid` on
+    an `eab.hmacKey` that is not base64url), then
+    `agreeTerms` (`acme.terms`), then opens the account at the directory:
+    one is made when none is stored for that directory, and its
+    credentials are kept. The authority's answers map to `eab`
+    `value.required` (EAB needed), `eab` `value.invalid` (refused with
+    EAB given), `contact` `address.invalid`, `acme.terms`,
+    `acme.rate_limited`, and `tls.invalid` with the authority's detail for
+    anything else; no answer is `acme.unreachable`. Nothing is stored
+    before the directory answered. `eab: null` keeps the binding stored for the
+    same directory when the settings are written (one another
+    administrator stored meanwhile included); a new directory starts
+    without one. The authority gets 25 s in all (the
+    directory, then the account); after that the answer is
+    `acme.unreachable`.
+  - Names: lowercase, without a trailing dot, each once, sorted; the
+    hostname is left out (it is always on the certificate). A name must be
+    one of `candidates` or below a hosted domain. `challenge` and
+    `keyType` default to `tls-alpn-01` and `ecdsa-p256`.
+  - `expectedEpoch` (optional, a number or `null`) is the
+    `settingsEpoch` the console read: given, the save is compared with
+    the stored settings in the transaction that writes (`null` expects
+    none) and answers `tls.settings_changed` with nothing written when
+    they changed; it is also checked before the account is opened.
+    Without it the save replaces whatever is stored.
+  - Sending the settings that are stored already changes nothing: a
+    running order is not dropped. The store decides that when it writes,
+    against what it holds then. `keyType` is `ecdsa-p256` or `rsa-2048`.
+  - `nextAttempt` is the later of the stored backoff and the order limits
+    (3 an hour, 10 a day), or null when an order may start now; "Renew
+    now" before it is 429 with `Retry-After` in seconds.
+  - `acme.phase` is `idle` while the stored status belongs to settings
+    that have changed since.
+  - The preflight's `status`: `ok` when every address of the name is an
+    address of the hostname, `dns.elsewhere` when not, `dns.missing`
+    without any address, `dns.failed` when a lookup failed (also the
+    hostname's).
+  - Uploads: the chain must parse, the key must be the certificate's, the
+    certificate must name the hostname and be valid now, and the key must
+    be ECDSA P-256 or P-384, or RSA 2048, 3072 or 4096. The uploaded key
+    becomes the current key (a staged key is dropped), and `source`
+    becomes `uploaded`. `tls.dane_key_change` is answered when the
+    hostname has TLSA records that are secure, or that cannot be checked
+    (a resolver without DNSSEC, a failed lookup), and none of them
+    accepts the new chain as a DANE sender checks it (any usable
+    association, `3 1 2` included; a `2 x x` record only when the
+    certificate chains to the certificate it names); never when one
+    accepts it. A renewal with the same key is no exception: a `3 1 1`
+    record for the key accepts it, a `3 0 1` record for the old
+    certificate does not. The certificate must still be valid when it is
+    written, after any wait for another change (`tls.invalid` otherwise,
+    with nothing changed).
+  - Key switch: allowed when the hostname publishes no secure TLSA record,
+    or once a record matching the staged key has been seen for the
+    longest of the TTL the resolver reports now (an hour when it reports
+    none), the RRset's TTL when the key was staged, and 24 hours. The
+    first sighting is recorded by `GET` and by the switch, dated when the
+    lookup answered; of two at once the first stored is the one shown. A
+    lookup that finds the record gone forgets every sighting made before
+    it, and a sighting dated at or before the latest such lookup is
+    refused however late it is written, so a record that comes back waits
+    again. A lookup that fails is no sighting. Staging looks up the TLSA
+    RRset first and stores its TTL with the key; when the lookup fails,
+    nothing is staged (`tls.dns_failed`). The switch
+    commits only with the sighting the wait was decided on
+    (`tls.key_switch_early` when it was renewed meanwhile), and sets
+    "Renew now" in the same transaction. Staging and
+    switching answer `tls.not_acme` when the source is not ACME as the
+    change is written (an upload meanwhile). The switch and the drop compare
+    `tlsa` with the staged key in the same transaction as the change, so
+    a key staged by someone else meanwhile is never switched or dropped.
+  - Uploads are checked against the newest certificate in the database
+    (the DANE check and whether the key is the current one) and stored
+    only if it is still the newest; otherwise checked again, at most
+    three times (`tls.changed`). Every certificate of the chain is read
+    as the listener reads it.
+  - `certificate` and `pendingGeneration` are about the listener of the
+    node that answers only (one snapshot); after a change it may still be the old one, with the
+    new generation in `pendingGeneration` until the node loads it (at
+    once when it is told, within a minute otherwise). A generation the
+    listener refused stays pending.
+  - DNS check: a certificate stored but not served yet is judged by its
+    real chain (an issuer's `2 1 1` record covers it); keys without one
+    through a certificate made for the check. When the keys cannot be
+    read, an `error` entry with `detail` `dane.keys_unreadable` says the
+    TLSA list is incomplete (and `rustpost dns` fails).
+  - DNS check: the served key's TLSA record has `detail` `dane.in_use`
+    while another key waits to be served, and every such key (the current
+    one after a switch, and a staged one) is listed with
+    `dane.next_key` until it is published. Like `pendingGeneration`,
+    `dane.in_use` is about the node that answers; with several nodes,
+    remove the old record only once each serves the new key.
+  - `keys.current.tlsa` and `keys.next.tlsa` are null when the key cannot
+    be read. A certificate in the database that no longer parses is shown
+    from its stored names and dates, with empty `issuer` and `tlsa`.
 - Antispam:
   - The lists of blocklists and of senders are not paginated: `limit` and
     `cursor` are not read, `nextCursor` is always null and `total` is the

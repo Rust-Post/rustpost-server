@@ -101,6 +101,9 @@ jobs:
         run: python3 -I interop/managesieve.py target/debug/rustpost
       - name: Autoconfiguration clients
         run: python3 -I interop/autoconfig.py target/debug/rustpost
+      # Built-in certificates against Pebble (docs/acme.md 10).
+      - name: ACME against Pebble
+        run: python3 -I interop/acme.py target/debug/rustpost
       - name: imaptest stress (CONDSTORE and QRESYNC)
         run: python3 -I interop/imaptest.py target/debug/rustpost
       # imaptest's own test scripts, which are not in its Docker image.

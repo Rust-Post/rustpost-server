@@ -78,37 +78,92 @@ pub fn host_dnssec_record(hostname: &str) -> DnsRecord {
     }
 }
 
+/// One TLSA record to publish for the server, with the chain whose key it
+/// names, and whether that key is not served yet.
+pub struct TlsaEntry {
+    pub record: DnsRecord,
+    pub chain: Vec<Vec<u8>>,
+    pub next: bool,
+    /// Other real chains with the same key that are to be served (a
+    /// pending certificate that keeps the served key): the record is the
+    /// same, but a record that names a certificate (`3 0 1`, `2 x x`) may
+    /// accept one and not the other, so each is checked.
+    pub also: Vec<Vec<Vec<u8>>>,
+}
+
+/// Whether a DANE sender accepts `chain` (server certificate first) at
+/// `now` under the published TLSA `values`: rp_dane's own check, with the
+/// hostname as the reference identifier, so a `2 x x` record counts only
+/// when the server certificate chains to the certificate it matched.
+pub(crate) fn dane_accepts(values: &[String], hostname: &str, chain: &[Vec<u8>], now: i64) -> bool {
+    let records: Vec<rp_dane::Tlsa> = values
+        .iter()
+        .filter_map(|value| rp_dane::Tlsa::parse(value).ok())
+        .collect();
+    let names = [hostname.trim_end_matches('.').to_ascii_lowercase()];
+    rp_dane::verify::accepts(&records, &names, chain, now)
+}
+
 /// The TLSA records to publish for the server (RFC 7672, section 3.1):
-/// `3 1 1` with the key of the certificate it serves, and, when the
-/// certificate file now holds a different key, one for that key too, to
-/// publish before the server loads it. Empty without a certificate.
-pub fn tlsa_records(hostname: &str, served: &[Vec<u8>], on_disk: &[Vec<u8>]) -> Vec<DnsRecord> {
+/// `3 1 1` with the key of the certificate it serves, and one for every
+/// other key a future certificate may carry, to publish before the server
+/// serves it: `pending`, a real certificate stored or on disk that is not
+/// served yet, and `upcoming`, keys shown through throwaway certificates.
+/// Each key once, the served one first; a pending chain whose key has an
+/// entry already goes into its `also`. Empty without a certificate.
+pub fn tlsa_entries(
+    hostname: &str,
+    served: &[Vec<u8>],
+    pending: Option<&[Vec<u8>]>,
+    upcoming: &[Vec<Vec<u8>>],
+) -> Vec<TlsaEntry> {
     let name = format!("_25._tcp.{}.", hostname.trim_end_matches('.'));
     let recommended =
         |chain: &[Vec<u8>]| chain.first().and_then(|cert| rp_dane::Tlsa::dane_ee(cert));
-    let mut records = Vec::new();
-    let served = recommended(served);
-    if let Some(tlsa) = &served {
-        records.push(DnsRecord {
-            kind: "TLSA",
-            name: name.clone(),
-            value: tlsa.to_string(),
-            purpose: "dane",
-            required: false,
+    let mut seen = Vec::new();
+    let mut entries: Vec<TlsaEntry> = Vec::new();
+    let served_chain = std::iter::once((served, false, true));
+    let pending_chain = pending.map(|chain| (chain, true, true));
+    let upcoming_chains = upcoming.iter().map(|chain| (chain.as_slice(), true, false));
+    for (chain, next, real) in served_chain.chain(pending_chain).chain(upcoming_chains) {
+        let Some(tlsa) = recommended(chain) else {
+            continue;
+        };
+        if let Some(at) = seen.iter().position(|known| *known == tlsa) {
+            let entry = &mut entries[at];
+            if real && entry.chain != chain {
+                entry.also.push(chain.to_vec());
+            }
+            continue;
+        }
+        entries.push(TlsaEntry {
+            record: DnsRecord {
+                kind: "TLSA",
+                name: name.clone(),
+                value: tlsa.to_string(),
+                purpose: "dane",
+                required: false,
+            },
+            chain: chain.to_vec(),
+            next,
+            also: Vec::new(),
         });
+        seen.push(tlsa);
     }
-    if let Some(next) = recommended(on_disk)
-        && Some(&next) != served.as_ref()
-    {
-        records.push(DnsRecord {
-            kind: "TLSA",
-            name,
-            value: next.to_string(),
-            purpose: "dane",
-            required: false,
-        });
-    }
-    records
+    entries
+}
+
+/// The records of [`tlsa_entries`].
+pub fn tlsa_records(
+    hostname: &str,
+    served: &[Vec<u8>],
+    pending: Option<&[Vec<u8>]>,
+    upcoming: &[Vec<Vec<u8>>],
+) -> Vec<DnsRecord> {
+    tlsa_entries(hostname, served, pending, upcoming)
+        .into_iter()
+        .map(|entry| entry.record)
+        .collect()
 }
 
 /// The record WKD's advanced method needs (docs/crypto.md 4.2 and 6.2):

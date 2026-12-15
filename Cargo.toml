@@ -10,6 +10,7 @@ license = "AGPL-3.0-or-later"
 publish = false
 
 [workspace.dependencies]
+rp-acme = { path = "crates/rp-acme" }
 rp-admin-api = { path = "crates/rp-admin-api" }
 rp-antispam = { path = "crates/rp-antispam" }
 rp-blob = { path = "crates/rp-blob" }
@@ -54,6 +55,11 @@ hickory-resolver = { version = "0.26", default-features = false, features = ["sy
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
 hyper-util = { version = "0.1", features = ["server-auto", "service", "tokio"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "http2", "tls12"] }
+# The ACME client (docs/acme.md), behind rp-acme's `client` feature and only
+# there: aws-lc-rs as everywhere, our own HTTPS client (hyper-rustls with
+# webpki-roots), ARI's certificate identifiers from x509-parser.
+instant-acme = { version = "0.8", default-features = false, features = ["aws-lc-rs", "time", "x509-parser"] }
 percent-encoding = "2"
 # Markdown of an assistant's notes to HTML (docs/virtual-folders.md 5).
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }

@@ -100,6 +100,9 @@ mod note;
 mod note_tests;
 mod oauth;
 mod sched_queue;
+mod tls;
+#[cfg(test)]
+mod tls_tests;
 
 #[async_trait]
 impl Store for PostgresStore {
@@ -112,6 +115,10 @@ impl Store for PostgresStore {
     }
 
     fn notes(&self) -> &dyn rp_store::NoteStore {
+        self
+    }
+
+    fn tls(&self) -> &dyn rp_store::TlsStore {
         self
     }
 

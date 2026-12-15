@@ -76,27 +76,31 @@ errors are RFC 9457 problem documents shaped like the admin API's
 
 | Step | Request | What the server does |
 |---|---|---|
-| — | `GET /api/setup/state` | the configuration path and whether it can be written, the layout, defaults, whether `PGPASSWORD` and S3 keys are in the environment, `acme: false`, the minimum password length |
+| — | `GET /api/setup/state` | the configuration path and whether it can be written, the layout, defaults, whether `PGPASSWORD` and S3 keys are in the environment, `acme: true` (the TLS step offers ACME), the minimum password length |
 | 1. Database | `POST /database {url}` | connects, applies the migrations, counts domains and users already there |
 | 2. Server | `POST /server {hostname, domain}` | validates and normalizes both names |
 | 3. Storage | `POST /storage {backend: "fs", path}` or `{backend: "s3", bucket, region?, endpoint?, prefix?, forcePathStyle?, accessKeyId?, secretAccessKey?}` | builds the backend and runs the probe of docs/storage.md 3.2: write, read back, compare the hash, delete |
-| 4. TLS | `POST /tls {hostname, tls: {mode: "files", cert, key} \| {mode: "selfSigned"}}` | loads the pair as the server will; reports the certificate's names, whether they cover the host name, and its expiry |
+| 4. TLS | `POST /tls {hostname, tls: {mode: "files", cert, key} \| {mode: "selfSigned"} \| {mode: "acme", contact, agreeTerms, directory?}}` | files: loads the pair as the server will; reports the certificate's names, whether they cover the host name, and its expiry. ACME: checks that the host name resolves and that the directory (Let's Encrypt unless `directory` names another) can be read; reports the addresses (`addresses`, empty while the host name has none: setup may still finish, and the server keeps trying) and the authority's `termsOfService` |
 | 5. Administrator | `POST /admin {domain, admin: {email, password, name?}}` | an address in the mail domain, a password of 10 to 1024 characters (the console's rule) |
 | 6. Finish | `POST /finish {database, server, storage, tls, admin}` | section 4 |
 
 The steps only check; nothing is kept between them, so finish receives
 every answer again and checks them all once more (the same functions the
-command line uses). ACME is not built yet (plan milestone M5): the TLS
-step says so and offers a certificate the operator already has, or a
-self-signed one to replace later.
+command line uses). The TLS step offers a certificate from an ACME
+authority (docs/acme.md: Let's Encrypt by default, its staging directory
+or any other `https` directory URL), a certificate the operator already
+has, or a self-signed one to replace later. ACME needs `agreeTerms: true`
+and takes an optional contact address; an authority that requires external
+account binding is set up from the admin console after setup instead.
 
 | Problem code | When |
 |---|---|
 | `setup.token` (401) | no token, or a wrong one |
 | `setup.rate_limited` (429, `Retry-After`) | ten wrong tokens from one address within five minutes, or 200 from all addresses |
 | `setup.done` (409) | setup finished, or the configuration file appeared |
-| `request.invalid` (422) | field errors: `value.required`, `url.invalid`, `hostname.invalid`, `domain.invalid`, `path.relative`, `address.invalid`, `address.domain`, `address.taken`, `password.weak`, `password.long` |
-| `database.failed`, `storage.failed`, `storage.invalid`, `tls.failed` (422) | a live check failed; `detail` says why |
+| `request.invalid` (422) | field errors: `value.required`, `url.invalid`, `hostname.invalid`, `domain.invalid`, `path.relative`, `address.invalid`, `address.domain`, `address.taken`, `password.weak`, `password.long`, `acme.terms` (on `tls.agreeTerms`) |
+| `database.failed`, `storage.failed`, `storage.invalid`, `tls.failed`, `dns.failed`, `acme.eab_required` (422) | a live check failed; `detail` says why |
+| `acme.unreachable` (502) | the ACME directory could not be read |
 | `config.unwritable` (500) | the configuration directory cannot be written |
 
 ## 4. Finishing
@@ -105,7 +109,9 @@ In this order, so that the file appears last and any failure before it
 leaves setup to be run again:
 
 1. Refuse if the configuration file now exists (`setup.done`).
-2. Check the database, the storage and the TLS files again.
+2. Check the database, the storage and the TLS files again. (With ACME
+   the DNS and the directory are not asked again: a server whose DNS is
+   not ready yet orders once it is.)
 3. With a self-signed certificate: make it for the host name (valid one
    year) and write `selfsigned.pem` and `selfsigned-key.pem` beside the
    configuration. With an S3 secret typed into the wizard: write it to
@@ -115,7 +121,10 @@ leaves setup to be run again:
 4. Through `rp-mail`, as the admin console does: create the domain (an
    existing one is reused, for a database being set up again), make its
    DKIM keys, and create the administrator with `server_admin`.
-5. Write the configuration file.
+5. With ACME: store the ACME settings in the database (source `acme`, the
+   directory and contact, TLS-ALPN-01, an ECDSA P-256 key, no optional
+   names yet). Then write the configuration file; its `[tls]` section is
+   `managed = true` and names no files.
 6. Answer with the file's path, the admin console's URL and the DNS records
    for the domain and the server, from the same code as `rustpost dns`.
 
@@ -191,7 +200,9 @@ lists them). For S3: `--blobs s3 --s3-bucket … [--s3-endpoint …]
 [--s3-region …] [--s3-prefix …] [--s3-access-key-id …]`, with the secret
 in `RUSTPOST_S3_SECRET_ACCESS_KEY` (read at every start, so it must stay in
 the server's environment) or in a file named by `--s3-secret-file`.
-`--tls-self-signed` replaces the two TLS flags. The administrator's
+`--tls-self-signed` replaces the two TLS flags, and so does `--tls-acme
+--acme-agree-terms [--acme-contact postmaster@example.org]
+[--acme-staging | --acme-directory <url>]`. The administrator's
 password is only read from `RUSTPOST_SETUP_ADMIN_PASSWORD`: a flag would
 show in the process list. The command runs the same checks as the wizard,
 prints what each found, writes the same file and prints the DNS records in

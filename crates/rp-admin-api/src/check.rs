@@ -19,12 +19,22 @@ type Answer = Result<Vec<String>, DnsError>;
 type Validated = Result<(Vec<String>, Status), DnsError>;
 
 /// The server's certificate chains, server certificate first, for the
-/// DANE entries: the one it serves (loaded at startup) and the one in the
-/// certificate file now. Both empty without `[tls]`.
+/// DANE entries: the one the listener serves, a real one to be served
+/// (the certificate file now; in managed mode a stored certificate the
+/// listener has not loaded yet), and throwaway ones carrying a key a
+/// future certificate may have (in managed mode the current key after a
+/// switch and the staged one). Empty without `[tls]`.
 #[derive(Clone, Debug, Default)]
 pub struct Certificates {
     pub served: Vec<Vec<u8>>,
-    pub on_disk: Vec<Vec<u8>>,
+    pub pending: Option<Vec<Vec<u8>>>,
+    pub upcoming: Vec<Vec<Vec<u8>>>,
+    /// When the chains were read, Unix seconds: what a DANE-TA check
+    /// judges dates at.
+    pub now: i64,
+    /// False when the upcoming keys could not be read: the TLSA list is
+    /// incomplete, and the check says so (`dane.keys_unreadable`).
+    pub incomplete: bool,
 }
 
 /// How one record stands.
@@ -141,16 +151,25 @@ fn dnssec(record: DnsRecord, answer: Validated) -> DnsRecordCheck {
     }
 }
 
-/// A `dane` entry: does the published TLSA RRset cover `chain`? `next`
-/// marks the entry for a key the server has not loaded yet.
-fn dane(record: DnsRecord, answer: Validated, chain: &[Vec<u8>], next: bool) -> DnsRecordCheck {
+/// A `dane` entry: does the published TLSA RRset cover the entry's chain,
+/// as a DANE sender checks it, and every other real chain with its key
+/// (`also`)? `next` marks the entry for a key the server has not loaded
+/// yet; an `also` chain not covered is one too.
+fn dane(
+    tlsa: &crate::dns::TlsaEntry,
+    answer: Validated,
+    hostname: &str,
+    now: i64,
+) -> DnsRecordCheck {
+    let (record, chain, next) = (tlsa.record.clone(), &tlsa.chain, tlsa.next);
     let (found, status) = match answer {
         Ok(found) => found,
         Err(DnsError::Bogus) => return entry(record, "mismatch", Some("dnssec.bogus"), Vec::new()),
         Err(error) => return entry(record, "error", Some(error.code()), Vec::new()),
     };
     let published: Vec<Tlsa> = found.iter().filter_map(|t| Tlsa::parse(t).ok()).collect();
-    let covered = published.iter().any(|tlsa| tlsa.matches_chain(chain));
+    let accepts = |chain: &[Vec<u8>]| crate::dns::dane_accepts(&found, hostname, chain, now);
+    let covered = accepts(chain);
     let (status, detail) = if found.is_empty() && !next {
         ("missing", None)
     } else if found.is_empty() || (next && (!covered || status != Status::Secure)) {
@@ -163,6 +182,13 @@ fn dane(record: DnsRecord, answer: Validated, chain: &[Vec<u8>], next: bool) -> 
         ("mismatch", Some("dane.unusable"))
     } else {
         ("mismatch", Some("dane.other_key"))
+    };
+    // A certificate to be served with the same key: a record that names
+    // the served certificate (`3 0 1`) does not cover it.
+    let (status, detail) = if status == "ok" && !tlsa.also.iter().all(|other| accepts(other)) {
+        ("warning", Some("dane.next_key"))
+    } else {
+        (status, detail)
     };
     entry(record, status, detail, found)
 }
@@ -233,9 +259,14 @@ pub async fn run(
         .collect();
     let host_dnssec = crate::dns::host_dnssec_record(hostname);
     let host_secure = spawn_validated(resolver, host_dnssec.name.clone(), RecordKind::A);
-    let tlsa = crate::dns::tlsa_records(hostname, &certificates.served, &certificates.on_disk);
+    let tlsa = crate::dns::tlsa_entries(
+        hostname,
+        &certificates.served,
+        certificates.pending.as_deref(),
+        &certificates.upcoming,
+    );
     let tlsa_lookup = (!tlsa.is_empty())
-        .then(|| spawn_validated(resolver, tlsa[0].name.clone(), RecordKind::Tlsa));
+        .then(|| spawn_validated(resolver, tlsa[0].record.name.clone(), RecordKind::Tlsa));
     // WKD's name may hold the server's addresses instead of a CNAME.
     let wkd_addresses: Vec<_> = records
         .iter()
@@ -309,17 +340,33 @@ pub async fn run(
         }));
     }
     about_server.push(dnssec(host_dnssec, finish_validated(host_secure).await));
+    if certificates.incomplete {
+        // Which keys are to come could not be read: say so, rather than
+        // judge an incomplete list as complete.
+        about_server.push(entry(
+            DnsRecord {
+                kind: "TLSA",
+                name: format!("_25._tcp.{}.", hostname.trim_end_matches('.')),
+                value: String::new(),
+                purpose: "dane",
+                required: false,
+            },
+            "error",
+            Some("dane.keys_unreadable"),
+            Vec::new(),
+        ));
+    }
     if let Some(lookup) = tlsa_lookup {
         let answer = finish_validated(lookup).await;
-        let served = !certificates.served.is_empty();
-        for (at, record) in tlsa.into_iter().enumerate() {
-            let next = !served || at > 0;
-            let chain = if next {
-                &certificates.on_disk
-            } else {
-                &certificates.served
-            };
-            about_server.push(dane(record, answer.clone(), chain, next));
+        let upcoming = tlsa.iter().any(|entry| entry.next) || certificates.incomplete;
+        for entry in &tlsa {
+            let mut check = dane(entry, answer.clone(), hostname, certificates.now);
+            // The served key's record stays until the served certificate
+            // carries the new key (docs/acme.md 6): say so while one waits.
+            if upcoming && !entry.next && check.status == "ok" {
+                check.detail = Some("dane.in_use");
+            }
+            about_server.push(check);
         }
     }
     (checks, about_server)

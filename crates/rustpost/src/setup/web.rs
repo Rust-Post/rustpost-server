@@ -276,7 +276,7 @@ struct StateBody<'a> {
     config_writable: bool,
     layout: Layout,
     defaults: &'a Defaults,
-    /// Certificates from ACME are not built yet (plan milestone M5).
+    /// The TLS step offers a certificate from ACME (docs/acme.md 11).
     acme: bool,
     /// The database URL may leave the password out.
     pg_password_from_env: bool,
@@ -292,7 +292,7 @@ async fn state(State(wizard): State<Arc<Wizard>>) -> Response {
         config_writable: super::config_writable(&wizard.target),
         layout: wizard.target.layout,
         defaults: &wizard.defaults,
-        acme: false,
+        acme: true,
         pg_password_from_env: env("PGPASSWORD"),
         s3_credentials_from_env: env("RUSTPOST_S3_SECRET_ACCESS_KEY")
             || env("AWS_SECRET_ACCESS_KEY"),
@@ -332,7 +332,8 @@ async fn tls(body: Bytes) -> Result<Response, Failure> {
     let step: TlsStep = parse(&body)?;
     let plan = super::check_tls(&step.tls)?;
     let hostname = rp_mail::admin::normalize_domain(&step.hostname).unwrap_or(step.hostname);
-    Ok(json(&super::test_tls(&plan, &hostname)?))
+    let resolver = rp_admin_api::SystemResolver::new();
+    Ok(json(&super::test_acme(&plan, &hostname, &resolver).await?))
 }
 
 #[derive(serde::Deserialize)]
@@ -481,7 +482,7 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
     let mut server = tokio::spawn(rp_http::serve_router(
         listener,
         router,
-        Some(acceptor),
+        Some(acceptor.into()),
         MAX_CONNECTIONS,
     ));
     tokio::select! {

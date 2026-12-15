@@ -24,8 +24,16 @@ pub struct Problem {
     /// `domain.not_empty`, `alias.primary`, `admin.last_server_admin`,
     /// `dkim.pending_exists`, `dkim.not_published`, `dkim.not_pending`,
     /// `dkim.active`, `sender.limit`, `antispam.unavailable`,
-    /// `csrf.missing_header`, `csrf.bad_origin` or `server.error`.
+    /// `csrf.missing_header`, `csrf.bad_origin` or `server.error`; for
+    /// certificates `tls.managed_by_file`, `tls.not_acme`,
+    /// `tls.dane_key_change`, `tls.key_switch_early`, `tls.key_changed`,
+    /// `tls.changed`, `tls.settings_changed`, `tls.invalid`,
+    /// `tls.dns_failed`, `acme.rate_limited`, `acme.terms` or `acme.unreachable`.
     pub code: &'static str,
+    /// Why, in English, where the code alone does not say: `tls.invalid`
+    /// and `acme.unreachable`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
     /// Only on 422 `request.invalid`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub errors: Option<Vec<FieldError>>,
@@ -55,8 +63,9 @@ impl FieldError {
     }
 }
 
+/// A problem, and the `Retry-After` seconds of a 429.
 #[derive(Debug)]
-pub struct ApiError(Problem);
+pub struct ApiError(Problem, Option<u64>);
 
 impl ApiError {
     /// The stable code, as the answer carries it.
@@ -64,14 +73,92 @@ impl ApiError {
         self.0.code
     }
 
+    /// The code, with the detail when there is one: for the command line.
+    pub fn describe(&self) -> String {
+        match &self.0.detail {
+            Some(detail) => format!("{}: {detail}", self.0.code),
+            None => self.0.code.to_owned(),
+        }
+    }
+
     pub fn new(status: StatusCode, code: &'static str, title: &'static str) -> Self {
-        Self(Problem {
-            kind: "about:blank",
-            title,
-            status: status.as_u16(),
-            code,
-            errors: None,
-        })
+        Self(
+            Problem {
+                kind: "about:blank",
+                title,
+                status: status.as_u16(),
+                code,
+                detail: None,
+                errors: None,
+            },
+            None,
+        )
+    }
+
+    /// Adds `detail`.
+    pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
+        self.0.detail = Some(detail.into());
+        self
+    }
+
+    /// The certificate and ACME codes (docs/acme.md 11).
+    pub fn tls(code: &'static str) -> Self {
+        let (status, title) = match code {
+            "tls.managed_by_file" => (
+                StatusCode::CONFLICT,
+                "The configuration file manages the certificate",
+            ),
+            "tls.not_acme" => (
+                StatusCode::CONFLICT,
+                "The certificate does not come from ACME",
+            ),
+            "tls.dane_key_change" => (
+                StatusCode::CONFLICT,
+                "No published TLSA record accepts the new certificate",
+            ),
+            "tls.key_switch_early" => (
+                StatusCode::CONFLICT,
+                "The staged key's TLSA record is not in DNS long enough yet",
+            ),
+            "tls.key_changed" => (
+                StatusCode::CONFLICT,
+                "The staged key is not the one the request names",
+            ),
+            "tls.settings_changed" => (
+                StatusCode::CONFLICT,
+                "The settings changed since they were read; read them again",
+            ),
+            "tls.changed" => (
+                StatusCode::CONFLICT,
+                "The served certificate kept changing; try again",
+            ),
+            "tls.invalid" => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "The certificate cannot be used",
+            ),
+            "acme.terms" => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "The authority's terms must be agreed to",
+            ),
+            "acme.unreachable" => (StatusCode::BAD_GATEWAY, "The ACME directory cannot be read"),
+            "tls.dns_failed" => (
+                StatusCode::BAD_GATEWAY,
+                "The TLSA records cannot be looked up now; try again",
+            ),
+            _ => (StatusCode::CONFLICT, "Conflict"),
+        };
+        Self::new(status, code, title)
+    }
+
+    /// `acme.rate_limited`, to be tried again in `retry_after` seconds.
+    pub fn rate_limited(retry_after: u64) -> Self {
+        let mut error = Self::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "acme.rate_limited",
+            "Too many certificate orders; try again later",
+        );
+        error.1 = Some(retry_after.max(1));
+        error
     }
 
     pub fn auth_required() -> Self {
@@ -191,6 +278,11 @@ impl IntoResponse for ApiError {
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/problem+json"),
         );
+        if let Some(seconds) = self.1 {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
+        }
         response
     }
 }
