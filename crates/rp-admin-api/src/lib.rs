@@ -19,6 +19,7 @@ mod model;
 mod resolve;
 mod routes;
 mod sieve;
+mod spam_rspamd;
 mod tracking;
 
 pub use auth::Caller;
@@ -29,6 +30,7 @@ pub use model::{DnsCheck, DnsRecord, DnsRecordCheck};
 pub use resolve::{DnsError, DnsResolver, RecordKind, Status, SystemResolver, reverse_name};
 /// The inbound filter, as the antispam endpoints use it.
 pub use rp_antispam::Filter as AntispamFilter;
+pub use spam_rspamd::SpamSettingsSource;
 
 use axum::Router;
 use axum::routing::{delete, get, patch, post, put};
@@ -64,6 +66,9 @@ pub struct Admin {
     tls_cert_path: Option<PathBuf>,
     /// This node's `[managesieve] listen`, shown on the filter settings.
     sieve_listener: Option<String>,
+    /// The content filter's saved settings. `None`: its endpoints answer
+    /// 409.
+    spam_settings: Option<Arc<dyn SpamSettingsSource>>,
 }
 
 impl Admin {
@@ -81,6 +86,7 @@ impl Admin {
             tls_chain: Arc::new([]),
             tls_cert_path: None,
             sieve_listener: None,
+            spam_settings: None,
         }
     }
 
@@ -161,6 +167,12 @@ impl Admin {
         self
     }
 
+    /// Where the content filter's saved settings are read from.
+    pub fn with_spam_settings(mut self, source: Arc<dyn SpamSettingsSource>) -> Self {
+        self.spam_settings = Some(source);
+        self
+    }
+
     /// The buffer the process's log layer fills. Without this the log
     /// page is empty.
     pub fn with_logs(mut self, logs: LogBuffer) -> Self {
@@ -231,6 +243,10 @@ pub fn router<S: Clone + Send + Sync + 'static>(admin: Admin) -> Router<S> {
             get(antispam::list_senders).post(antispam::create_sender),
         )
         .route("/antispam/senders/{id}", delete(antispam::delete_sender))
+        .route(
+            "/antispam/engine/rspamd/test",
+            post(spam_rspamd::test_rspamd),
+        )
         .route(
             "/sieve/settings",
             get(sieve::get_settings).patch(sieve::update_settings),
@@ -325,6 +341,7 @@ impl Modify for Security {
         antispam::list_senders,
         antispam::create_sender,
         antispam::delete_sender,
+        spam_rspamd::test_rspamd,
         sieve::get_settings,
         sieve::update_settings,
         sieve::get_domain,
@@ -381,6 +398,9 @@ impl Modify for Security {
         antispam::SenderEntry,
         antispam::SenderEntryList,
         antispam::CreateSenderEntry,
+        spam_rspamd::RspamdTestRequest,
+        spam_rspamd::RspamdTest,
+        spam_rspamd::RspamdControllerTest,
         sieve::SieveSettings,
         sieve::UpdateSieveSettings,
         sieve::DomainSieveSettings,
