@@ -447,8 +447,13 @@ struct NodeView {
     name: String,
     inc: u64,
     wakes: u64,
-    /// Steps this node finished.
+    /// Steps this node finished, and when the last one did.
     steps_ended: u64,
+    last_step_end: i64,
+    /// The end of the lease as this process was told it (a claim's
+    /// answer), and the deadline of its attempt (its answers' expiry).
+    lease_until: i64,
+    attempt_deadline: Option<i64>,
     /// The responder: (kind, name, token) to key authorization.
     memory: BTreeMap<(String, String, String), String>,
     /// Tokens whose authorization this incarnation saw final.
@@ -558,6 +563,8 @@ struct World {
     slow_withdraw: Option<i64>,
     /// Guarded withdrawals get no answer (a lock wait on the lease row).
     hang_withdraws: bool,
+    /// The first that hung: the node's lease end and attempt deadline then.
+    hung: Option<(i64, Option<i64>)>,
     /// An upload that commits right before the next placeholder install.
     upload_before_placeholder: Option<StoredCertificate>,
     now: i64,
@@ -678,6 +685,7 @@ impl World {
             steal_before_withdraw: false,
             slow_withdraw: None,
             hang_withdraws: false,
+            hung: None,
             upload_before_placeholder: None,
             fail_install: false,
             now: T0,
@@ -2684,6 +2692,9 @@ impl TlsStore for Handle {
             return Ok(false);
         }
         world.check_publish(self.node, &challenge);
+        if world.alive(self.node, self.inc) {
+            world.nodes[self.node].attempt_deadline = Some(challenge.expires_at);
+        }
         world.remove_failed.remove(&challenge.token);
         let key = (
             challenge.name.clone(),
@@ -2710,12 +2721,40 @@ impl TlsStore for Handle {
         kind: ChallengeKind,
         token: &str,
     ) -> rp_store::Result<bool> {
+        let node = self.node;
         let hang = {
             let mut world = self.lock();
+            if guard.now != world.now {
+                world.violate(
+                    "3",
+                    format!("node{node} withdrew with a guard of another time"),
+                );
+            }
+            // Rule 9: no delete is started past the node's own lease or its
+            // attempt's deadline (docs/acme.md 6).
+            if world.alive(node, self.inc) {
+                let view = &world.nodes[node];
+                let budget = view
+                    .attempt_deadline
+                    .map_or(view.lease_until, |d| d.min(view.lease_until));
+                if guard.now >= budget {
+                    let late = guard.now - budget;
+                    world.violate(
+                        "9",
+                        format!(
+                            "node{node} started a withdrawal {late}s past its lease or deadline"
+                        ),
+                    );
+                }
+            }
             if world.hang_withdraws {
                 // Unanswered, and cancelled by the controller: like a
                 // failed withdrawal, the row is left to its expiry.
                 world.remove_failed.insert(token.to_string());
+                if world.hung.is_none() {
+                    let view = &world.nodes[node];
+                    world.hung = Some((view.lease_until, view.attempt_deadline));
+                }
             }
             world.hang_withdraws
         };
@@ -2723,13 +2762,6 @@ impl TlsStore for Handle {
             std::future::pending::<()>().await;
         }
         let mut world = self.lock();
-        if guard.now != world.now {
-            let node = self.node;
-            world.violate(
-                "3",
-                format!("node{node} withdrew with a guard of another time"),
-            );
-        }
         // The answer may take long (a lock wait, a stalled connection):
         // the lease can run out meanwhile.
         let slow = match world.slow_withdraw.take() {
@@ -3142,6 +3174,9 @@ impl Leases for Handle {
                 world.relax();
             }
             world.lease = Some((owner.to_string(), until));
+            if world.alive(self.node, self.inc) {
+                world.nodes[self.node].lease_until = until;
+            }
         }
         Ok(free)
     }
@@ -3459,6 +3494,7 @@ fn spawn(world: &W, node: usize) -> NodeFuture {
             {
                 let mut w = lock(&world);
                 w.nodes[node].step_order_start = None;
+                w.nodes[node].attempt_deadline = None;
                 w.nodes[node].steps_this_poll += 1;
                 w.nodes[node].poll_not_before.clear();
                 w.nodes[node].retry_not_before.clear();
@@ -3489,6 +3525,7 @@ impl World {
             return;
         }
         self.nodes[node].steps_ended += 1;
+        self.nodes[node].last_step_end = self.now;
         self.log(format!(
             "node{node} step: {:?} until {}",
             step.why,
@@ -4057,6 +4094,8 @@ fn restart_node(world: &W, nodes: &mut [Option<NodeFuture>], node: usize) {
         view.retry_not_before.clear();
         view.observed_epoch = 0;
         view.step_order_start = None;
+        view.lease_until = i64::MIN;
+        view.attempt_deadline = None;
     }
     nodes[node] = Some(spawn(world, node));
 }
@@ -6328,11 +6367,12 @@ fn each_withdrawal_has_a_guard_of_its_time() {
     sim.assert_clean();
 }
 
-/// CodeRabbit 4934783067: a withdrawal that gets no answer (a lock wait
-/// on the lease row) holds the controller no longer than its lease and
-/// the attempt's deadline.
+/// CodeRabbit 4934783067 and 4936213970: a withdrawal that gets no answer
+/// (a lock wait on the lease row) holds the controller until its lease
+/// ends, when that comes before the attempt's deadline, and not a second
+/// longer.
 #[test]
-fn a_hanging_withdrawal_does_not_hold_the_controller() {
+fn a_hanging_withdrawal_holds_the_controller_until_its_lease_ends() {
     let mut sim = Sim::new(&[0], &[]);
     sim.run_until("a stored answer", |w| !w.rows.is_empty());
     let steps = {
@@ -6341,7 +6381,111 @@ fn a_hanging_withdrawal_does_not_hold_the_controller() {
         w.nodes[0].steps_ended
     };
     sim.run_until("the step ends", |w| w.nodes[0].steps_ended > steps);
+    {
+        let w = sim.w();
+        let (lease, deadline) = w.hung.expect("a withdrawal hung");
+        assert!(
+            lease < deadline.expect("an attempt"),
+            "the lease ends first"
+        );
+        assert_eq!(w.nodes[0].last_step_end, lease);
+    }
     sim.w().hang_withdraws = false;
     sim.run_until("the certificate", |w| w.stats.installs == 1);
     sim.assert_clean();
+}
+
+/// CodeRabbit 4936213970: the same when the attempt's deadline comes
+/// first: the controller is held until the deadline, and sends no other
+/// withdrawal after it.
+#[test]
+fn a_hanging_withdrawal_holds_the_controller_until_the_deadline() {
+    let mut sim = Sim::new(&[0], &[]);
+    // Everything is answered, nothing validated, until 100 s before the
+    // attempt's deadline (the lease, renewed with 150 s left, outlives it).
+    let quiet = |sim: &mut Sim| {
+        if let Some(id) = sim.sent(|_| true) {
+            sim.answer(id);
+        } else {
+            {
+                let mut w = sim.w();
+                let at = w.earliest_sleep().unwrap_or(w.now + 60);
+                w.now = at;
+            }
+            sim.poll();
+        }
+    };
+    for _ in 0..10_000 {
+        let w = sim.w();
+        if w.nodes[0]
+            .attempt_deadline
+            .is_some_and(|d| w.now >= d - 100)
+        {
+            break;
+        }
+        drop(w);
+        quiet(&mut sim);
+    }
+    let steps = {
+        let mut w = sim.w();
+        let (d, now) = (w.nodes[0].attempt_deadline, w.now);
+        assert!(d.is_some_and(|d| now >= d - 100), "{d:?} {now}");
+        w.hang_withdraws = true;
+        w.nodes[0].steps_ended
+    };
+    // The authority validates; the node sees it and withdraws.
+    sim.run_until("the step ends", |w| w.nodes[0].steps_ended > steps);
+    {
+        let w = sim.w();
+        let (lease, deadline) = w.hung.expect("a withdrawal hung");
+        let deadline = deadline.expect("an attempt");
+        assert!(deadline < lease, "the deadline comes first");
+        assert_eq!(w.nodes[0].last_step_end, deadline);
+    }
+    sim.assert_clean();
+}
+
+/// CodeRabbit 4936213946: a 12-hour backoff decided one second before the
+/// urgent window, whose write takes 3 s (the window opens meanwhile), is
+/// still cut: the step looks again at once, not 12 hours later.
+#[test]
+fn a_slow_write_into_the_urgent_window_still_looks_again() {
+    let mut sim = Sim::new(&[0], &[]);
+    sim.run_until("the first certificate", |w| w.stats.installs == 1);
+    for _ in 0..20 {
+        sim.tick();
+    }
+    let urgent = {
+        let mut w = sim.w();
+        let not_after = w.current_cert().unwrap().not_after;
+        // Exactly 3 days left: not near expiry yet, by one second.
+        w.now = not_after - limits::URGENT_WITHIN;
+        let mut state = state_of(&w);
+        state.failures = 4;
+        w.state_json = Some(serde_json::to_string(&state).unwrap());
+        w.dns.insert(HOST.to_string(), Dns::Missing);
+        w.slow_save = Some(3);
+        w.nodes[0].wakes += 1;
+        w.now
+    };
+    sim.poll();
+    while let Some(id) = sim.sent(|c| matches!(c, Call::Resolve { .. })) {
+        sim.answer(id);
+    }
+    {
+        let mut w = sim.w();
+        // The first failure (a 12-hour wait), and the look again at once
+        // (the DNS still failing: a capped one).
+        assert!(state_of(&w).failures >= 5);
+        assert!(w.now > urgent + 1, "the write ran into the window");
+        w.dns.insert(HOST.to_string(), Dns::Here);
+    }
+    let orders = sim.w().order_sends.len();
+    sim.run_until("a renewal order", |w| w.order_sends.len() > orders);
+    let sent = *sim.w().order_sends.last().unwrap();
+    assert!(
+        sent - urgent <= 3 + limits::URGENT_BACKOFF + limits::URGENT_BACKOFF / 10,
+        "ordered {}s after the failure",
+        sent - urgent
+    );
 }

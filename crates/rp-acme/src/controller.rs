@@ -345,7 +345,16 @@ fn named_identifiers(problem: &Problem) -> Vec<String> {
 
 /// Runs `fut` with a time limit on `clock`; `None` when it ran out.
 async fn timed<T>(clock: &dyn Clock, limit: i64, fut: impl Future<Output = T>) -> Option<T> {
-    let deadline = clock.now().saturating_add(limit);
+    timed_until(clock, clock.now().saturating_add(limit), fut).await
+}
+
+/// Runs `fut` until `deadline` on `clock`; `None` when it passed. `fut` is
+/// polled once even then: a caller that must not start it checks first.
+async fn timed_until<T>(
+    clock: &dyn Clock,
+    deadline: i64,
+    fut: impl Future<Output = T>,
+) -> Option<T> {
     let mut fut = pin!(fut);
     loop {
         let mut sleep = clock.sleep_until(deadline);
@@ -369,16 +378,18 @@ async fn timed<T>(clock: &dyn Clock, limit: i64, fut: impl Future<Output = T>) -
 }
 
 /// The cap on backoff near expiry ([`Controller::cut_near_expiry`]) is
-/// applied when a step looks: a step that would sleep past the first
-/// second of that window looks again then, so a 12-hour backoff set just
-/// before it is cut without waiting for a wake.
-fn urgent_look(run: &Run, now: i64, step: Step) -> Step {
+/// applied when a step looks: a step that started before the first second
+/// of that window, and would sleep past it, looks again then (at once if
+/// the window opened while the step ran, a slow write say), so a 12-hour
+/// backoff set just before it is cut without waiting for a wake. A step
+/// that started inside the window applied the cap itself.
+fn urgent_look(run: &Run, started: i64, step: Step) -> Step {
     let first = run
         .cert
         .as_ref()
         .map(|c| c.not_after - limits::URGENT_WITHIN + 1);
     match first {
-        Some(first) if first > now && step.until > first => Step::at(first, step.why),
+        Some(first) if first > started && step.until > first => Step::at(first, step.why),
         _ => step,
     }
 }
@@ -517,7 +528,7 @@ impl Controller {
                 )
             }
         };
-        urgent_look(&run, self.now(), step)
+        urgent_look(&run, now, step)
     }
 
     async fn load(&mut self) -> Result<Option<Run>, StoreError> {
@@ -833,18 +844,21 @@ impl Controller {
     /// in each delete's transaction (`withdraw_challenge`) with a guard of
     /// the moment it is sent: a node that lost the lease leaves them to
     /// their expiry or to the next holder, which may have published the
-    /// same token again for the same order. No delete is awaited past
-    /// this node's lease (the store would refuse it) or the attempt's
-    /// deadline (the rows expire then): a delete that waits on the lease
-    /// row must not hold the controller. A failure leaves a row to its
-    /// expiry, the attempt's deadline.
+    /// same token again for the same order. No delete is sent or awaited
+    /// past this node's lease (the store would refuse it) or the
+    /// attempt's deadline (the rows expire then): a delete that waits on
+    /// the lease row must not hold the controller. A failure leaves a row
+    /// to its expiry, the attempt's deadline.
     async fn unstore(&self, run: &Run, answers: &[(ChallengeKind, String, String)]) {
         let end = self.lease_until.min(run.deadline);
         for (kind, name, token) in answers {
+            // One reading of the clock: the guard's time, and the check.
             let guard = self.guard(run.epoch);
-            let left = end.saturating_sub(guard.now).max(0);
+            if guard.now >= end {
+                return;
+            }
             let delete = self.p.store.withdraw_challenge(&guard, name, *kind, token);
-            let _ = timed(&*self.p.clock, left, delete).await;
+            let _ = timed_until(&*self.p.clock, end, delete).await;
         }
     }
 
