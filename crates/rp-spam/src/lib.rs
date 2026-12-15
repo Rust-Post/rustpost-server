@@ -11,6 +11,7 @@
 pub mod catalog;
 pub mod decide;
 pub mod engine;
+pub mod feedback;
 pub mod headers;
 pub mod html;
 pub mod lexicon;
@@ -26,6 +27,7 @@ pub use engine::{
     Analysis, Engine, Envelope, Failure, Hit, Input, Kind, Output, Purpose, Recipient, Report,
     Request, SpamAnalyzer, Status,
 };
+pub use feedback::{Label, Source, Trained, TrainingListener};
 pub use message::MessageView;
 pub use metrics::Metrics;
 pub use score::{ContentScore, Plan, Side, Signal};
