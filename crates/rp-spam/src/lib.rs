@@ -18,6 +18,7 @@ pub mod html;
 pub mod lexicon;
 pub mod message;
 pub mod metrics;
+pub mod rspamd;
 pub mod score;
 pub mod settings;
 pub mod url;

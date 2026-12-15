@@ -9,6 +9,7 @@ description = "Content analysis for inbound mail: analyzers, scoring, classifier
 
 [dependencies]
 aho-corasick.workspace = true
+bytes.workspace = true
 psl.workspace = true
 reqwest.workspace = true
 rp-antispam.workspace = true
@@ -22,6 +23,10 @@ tracing.workspace = true
 unicode-normalization.workspace = true
 unicode-security.workspace = true
 url.workspace = true
+
+[features]
+# The scripted Rspamd of `rspamd::fake`, for other crates' tests.
+test-support = []
 
 [dev-dependencies]
 base64.workspace = true
