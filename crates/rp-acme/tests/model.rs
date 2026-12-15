@@ -2986,11 +2986,18 @@ impl World {
         if new.cert_generation != old.cert_generation
             && let Some(generation) = new.cert_generation
         {
-            // (A store error after it, in the same step, is a new failure.)
-            let after = new
-                .last_error
-                .as_ref()
-                .is_some_and(|e| e.code == "store.failed");
+            // (A failure after it, in the same step, starts the count
+            // again: a store error, or the DNS look of settings that
+            // changed once a lost install was taken in.)
+            let installed_at = self
+                .certs
+                .iter()
+                .find(|c| c.generation == generation)
+                .map(|c| c.installed_at);
+            let after = new.last_error.as_ref().is_some_and(|e| {
+                e.code == "store.failed"
+                    || (new.failures == 1 && installed_at.is_some_and(|t| e.at >= t))
+            });
             if (new.failures != 0 || new.last_error.is_some()) && !after {
                 self.violate(
                     "7",
