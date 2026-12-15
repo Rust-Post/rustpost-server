@@ -1048,6 +1048,7 @@ pub async fn apply(
             key_type: rp_store::tls::KeyType::EcdsaP256,
             names: Vec::new(),
             expected_epoch: rp_store::tls::ExpectedEpoch::Any,
+            account_credentials: None,
         };
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
         tls_store
@@ -1079,7 +1080,10 @@ pub async fn apply(
         .await
         .map_err(|code| server_error(&code))?
         .unwrap_or_default();
-    let server_records = admin.server_dns_records().await;
+    let server_records = admin
+        .server_dns_records()
+        .await
+        .map_err(|why| server_error(&why))?;
     let https_port = match target.layout {
         Layout::Standard => target
             .http_listen

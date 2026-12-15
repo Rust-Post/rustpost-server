@@ -2293,6 +2293,7 @@ impl TlsStore for Handle {
             state,
             created_at: now,
             first_seen_in_dns: None,
+            rrset_ttl_at_staging: None,
         };
         world.next_key += 1;
         world.keys.push(key.clone());
@@ -2343,24 +2344,35 @@ impl TlsStore for Handle {
         Ok(())
     }
 
-    async fn forget_tls_key_seen(&self, key_id: i64, seen_at: i64) -> rp_store::Result<()> {
+    async fn forget_tls_key_seen(&self, key_id: i64, absent_at: i64) -> rp_store::Result<()> {
         let mut world = self.lock();
         for key in &mut world.keys {
-            if key.id == key_id && key.first_seen_in_dns == Some(seen_at) {
+            if key.id == key_id && key.first_seen_in_dns.is_some_and(|seen| seen <= absent_at) {
                 key.first_seen_in_dns = None;
             }
         }
         Ok(())
     }
 
-    async fn mark_tls_key_seen(&self, key_id: i64, at: i64) -> rp_store::Result<()> {
+    async fn note_tls_key_rrset_ttl(&self, key_id: i64, ttl: i64) -> rp_store::Result<()> {
         let mut world = self.lock();
         for key in &mut world.keys {
-            if key.id == key_id {
-                key.first_seen_in_dns = Some(at);
+            if key.id == key_id && key.rrset_ttl_at_staging.is_none() {
+                key.rrset_ttl_at_staging = Some(ttl);
             }
         }
         Ok(())
+    }
+
+    async fn mark_tls_key_seen(&self, key_id: i64, at: i64) -> rp_store::Result<Option<i64>> {
+        let mut world = self.lock();
+        let mut stored = None;
+        for key in &mut world.keys {
+            if key.id == key_id {
+                stored = Some(*key.first_seen_in_dns.get_or_insert(at));
+            }
+        }
+        Ok(stored)
     }
 
     async fn current_certificate(&self) -> rp_store::Result<Option<StoredCertificate>> {
@@ -3920,6 +3932,7 @@ impl World {
                 state: KeyState::Next,
                 created_at: self.now,
                 first_seen_in_dns: None,
+                rrset_ttl_at_staging: None,
             });
             self.log(format!("key {id} staged"));
         } else if self.rng.chance(0.2) {
@@ -4078,6 +4091,7 @@ fn setup(world: &W) {
             key_type,
             names,
             expected_epoch: rp_store::tls::ExpectedEpoch::Any,
+            account_credentials: None,
         },
         T0,
     ))
@@ -4433,6 +4447,7 @@ impl Sim {
                 key_type: KeyType::EcdsaP256,
                 names: names.iter().map(|n| n.to_string()).collect(),
                 expected_epoch: rp_store::tls::ExpectedEpoch::Any,
+                account_credentials: None,
             },
             T0,
         ))
@@ -5982,6 +5997,7 @@ fn the_placeholder_never_covers_an_upload() {
             key_type: KeyType::EcdsaP256,
             names: Vec::new(),
             expected_epoch: rp_store::tls::ExpectedEpoch::Any,
+            account_credentials: None,
         },
         T0,
     ))

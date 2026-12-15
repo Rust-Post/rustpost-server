@@ -195,6 +195,7 @@ where
     tls::a_settings_save_is_compare_and_set(make().await).await;
     tls::a_switch_needs_its_sighting_and_asks_for_renewal(make().await).await;
     tls::a_forgotten_sighting_starts_again(make().await).await;
+    tls::uploads_and_saves_write_all_or_nothing(make().await).await;
     tls::challenge_answers_follow_epoch_and_expiry(make().await).await;
     tls::a_renewal_request_needs_settings(make().await).await;
     tls::the_placeholder_goes_only_into_an_empty_store(make().await).await;

@@ -384,15 +384,21 @@ section 5).
 Changing the key is a staged action in the console, the same procedure
 as docs/dane.md section 5, done by the server:
 
-1. **Stage.** The server makes the next key and stores it unused. The
-   DNS page shows its TLSA record as `dane.next_key`.
+1. **Stage.** The server makes the next key and stores it unused, with
+   the TTL the hostname's TLSA RRset has at that moment, before its
+   record is added. The DNS page shows its TLSA record as
+   `dane.next_key`.
 2. **Wait.** Once a secure lookup finds the new record, the console
-   offers the switch after the record's TTL, and at least 24 hours, have
-   passed since it was first seen. The 24 hours cover a cache that still
-   holds the RRset from before the new record was added, under the TTL it
-   had then: a TTL lowered for the change does not show it. A lookup that
-   finds the record gone again forgets the sighting: when it comes back,
-   the wait starts again. The switch commits only with the sighting its
+   offers the switch after the longest of these has passed since it was
+   first seen: the record's TTL now, the RRset's TTL when the key was
+   staged, and 24 hours. A cache may still hold the RRset from before
+   the new record was added, under the TTL it had then, which a TTL
+   lowered for the change does not show; the 24 hours also cover a key
+   staged before its RRset existed. Sightings are ordered by when their
+   lookups answered: a lookup that finds the record gone forgets every
+   sighting made before it (when the record comes back, the wait starts
+   again), never one made after it, and of two sightings at once the
+   first stored counts. The switch commits only with the sighting its
    wait was decided on, so a sighting renewed while it ran makes it too
    early.
 3. **Switch.** The next renewal (requested in the same transaction as the
@@ -403,9 +409,10 @@ as docs/dane.md section 5, done by the server:
    DNS page lists the old record as `dane.in_use` and the status shows a
    newer certificate it does not serve yet as `pendingGeneration`, both
    about that node's listener only. Every node loads a new certificate
-   when it is told, and by itself within a minute; with several nodes,
-   check each (or wait a few minutes after the new certificate shows on
-   one) before removing the old record, and only after its TTL. Every
+   when it is told, and by itself within a minute, unless it refuses it.
+   Before removing the old record, check that every node serves the new
+   certificate (each node's status, or a TLS client against each), and
+   then wait for the old record's TTL. Every
    key a future certificate may carry that is not served yet (the
    switched key, and a key staged after it) is listed as
    `dane.next_key`.
@@ -422,11 +429,15 @@ upload that comes in meanwhile makes the switch answer `tls.not_acme`.
 An uploaded (or imported) certificate brings its own key, which may be
 ECDSA P-256 or P-384, or RSA 2048, 3072 or 4096. The published records
 decide whether to ask: when secure TLSA records are published and none
-names the new key (or that cannot be told), the console asks before the
-upload replaces the certificate; when one names it, it does not, whatever
-was stored before. A certificate with the current key (certbot
-`--reuse-key`) never asks: it changes nothing DANE sees, even when the
-lookup fails.
+matches the new chain (any association a DANE sender accepts, `3 1 2`
+and `2 1 1` included), or that cannot be told, the console asks before
+the upload replaces the certificate; when one matches, it does not,
+whatever was stored before. A certificate with the key of the
+certificate it replaces (certbot `--reuse-key`) never asks: it changes
+nothing DANE sees, even when the lookup fails. (The current key row is
+not that key after a switch: it is the next order's.) The upload is
+stored only if the certificate is still valid when it is written, and
+it drops a staged key whichever key it brings.
 
 ---
 
@@ -737,6 +748,8 @@ the new key, and `confirmKeyChange` is false. `"eab": null` in `PUT
 /api/admin/tls/acme` keeps the binding stored for the same directory at
 the moment the settings are written, and settings already stored are no
 change (no new epoch); `keyType` there is `ecdsa-p256` or `rsa-2048`.
+A new ACME account's credentials are stored with the settings, in the
+same transaction after the compare and set: a refused save stores none.
 It also takes `"expectedEpoch": <n> | null`, the `settingsEpoch` the
 console read (`null`: no settings): given, the settings are written only
 if they are still those, compared in the transaction that writes, and
