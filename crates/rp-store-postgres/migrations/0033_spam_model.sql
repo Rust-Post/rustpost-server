@@ -1,0 +1,41 @@
+-- The content filter's statistical model (docs/spam-engine.md 5 "ml", 9):
+-- its trained versions and the corpus they are trained from. Activating a
+-- version bumps antispam_settings.revision, so every node reloads it.
+
+CREATE SEQUENCE spam_model_version;
+
+-- One trained model. `weights` is its binary form (rp_spam::ml), checked
+-- by a SHA-256 of its own; `metrics` its validation metrics and the
+-- training's decision, as JSON. At most one version is active.
+CREATE TABLE spam_model (
+    id TEXT PRIMARY KEY,
+    version BIGINT NOT NULL UNIQUE DEFAULT nextval('spam_model_version'),
+    created_at BIGINT NOT NULL,
+    dimension_bits SMALLINT NOT NULL,
+    extractor_version INTEGER NOT NULL,
+    weights BYTEA NOT NULL,
+    metrics TEXT NOT NULL,
+    samples BIGINT NOT NULL,
+    active BOOLEAN NOT NULL DEFAULT FALSE,
+    activated_at BIGINT,
+    -- The administrator who asked for it, or `scheduler`.
+    created_by TEXT NOT NULL
+);
+CREATE UNIQUE INDEX spam_model_one_active ON spam_model ((TRUE)) WHERE active;
+
+-- Labelled messages, as features (u32 hash and f32 value pairs, little
+-- endian), never as text. One row per message digest (SHA-256 of
+-- Message-ID and body): labelling it again replaces the row, so a
+-- correction flips the label. Bounded per label by deleting the oldest.
+CREATE TABLE spam_corpus (
+    digest BYTEA PRIMARY KEY,
+    label TEXT NOT NULL CHECK (label IN ('spam', 'ham')),
+    -- user, admin or import.
+    source TEXT NOT NULL,
+    extractor_version INTEGER NOT NULL,
+    features BYTEA NOT NULL,
+    -- The organization whose user or administrator labelled it.
+    org_id TEXT,
+    created_at BIGINT NOT NULL
+);
+CREATE INDEX spam_corpus_label_time ON spam_corpus (label, extractor_version, created_at DESC, digest DESC);
