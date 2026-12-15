@@ -49,7 +49,11 @@ CREATE TABLE spam_quarantine (
     blob_hash TEXT NOT NULL,
     size BIGINT NOT NULL,
     created_at BIGINT NOT NULL,
-    expires_at BIGINT NOT NULL
+    expires_at BIGINT NOT NULL,
+    -- held, or releasing since released_at: a release claims the entry,
+    -- delivers, then deletes it, so two releases never deliver twice.
+    state TEXT NOT NULL DEFAULT 'held',
+    released_at BIGINT
 );
 CREATE INDEX spam_quarantine_time ON spam_quarantine (created_at, id);
 CREATE INDEX spam_quarantine_domain ON spam_quarantine (rcpt_domain, created_at, id);

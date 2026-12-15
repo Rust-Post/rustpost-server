@@ -11,6 +11,7 @@
 pub mod catalog;
 pub mod decide;
 pub mod engine;
+pub mod evaluate;
 pub mod feedback;
 pub mod headers;
 pub mod html;
@@ -24,9 +25,10 @@ pub mod url;
 pub use catalog::{Category, RULES, RuleDef};
 pub use decide::{Decision, Disposition, DomainPolicy, Policy, Sensitivity, UserPreference};
 pub use engine::{
-    Analysis, Engine, Envelope, Failure, Hit, Input, Kind, Output, Purpose, Recipient, Report,
-    Request, SpamAnalyzer, Status,
+    Analysis, BoxFuture, Engine, Envelope, Failure, Hit, Input, Kind, Output, Purpose, Recipient,
+    Report, Request, SpamAnalyzer, Status,
 };
+pub use evaluate::{Evaluation, RecipientResult, evaluate};
 pub use feedback::{Label, Source, Trained, TrainingListener};
 pub use message::MessageView;
 pub use metrics::Metrics;

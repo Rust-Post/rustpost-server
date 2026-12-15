@@ -331,12 +331,15 @@ impl Engine {
                 elapsed: started.elapsed(),
             };
         };
+        let authenticated_domain = request
+            .authenticated_domain
+            .or_else(|| authenticated_domain(&request.auth, &view));
         let input = Arc::new(Input {
             view: Arc::new(view),
             raw: request.raw,
             envelope: request.envelope,
             auth: request.auth,
-            authenticated_domain: request.authenticated_domain,
+            authenticated_domain,
             settings: settings.clone(),
             revision,
             local_domains: request.local_domains,
@@ -477,6 +480,30 @@ impl Engine {
             .ok()
             .flatten()
     }
+}
+
+/// The From domain when the message is authenticated for it: DMARC passed
+/// for it, or SPF or DKIM passed for a domain with the same registrable
+/// domain (relaxed alignment, RFC 7489 3.1). `None` without a single
+/// author.
+pub fn authenticated_domain(auth: &AuthResults, view: &MessageView) -> Option<String> {
+    use rp_antispam::Outcome;
+    let from = view.author()?.domain()?.to_ascii_lowercase();
+    let same = |domain: &str| domain.trim_end_matches('.').eq_ignore_ascii_case(&from);
+    if auth.dmarc.result == Outcome::Pass && same(&auth.dmarc.domain) {
+        return Some(from);
+    }
+    let org = |domain: &str| {
+        crate::url::registrable_domain(&domain.trim_end_matches('.').to_ascii_lowercase())
+    };
+    let from_org = org(&from)?;
+    let aligned = |domain: &str| org(domain).is_some_and(|o| o == from_org);
+    let spf = auth.spf.result == Outcome::Pass && aligned(&auth.spf.domain);
+    let dkim = auth
+        .dkim
+        .iter()
+        .any(|d| d.result == Outcome::Pass && aligned(&d.domain));
+    (spf || dkim).then_some(from)
 }
 
 fn skipped(name: &'static str, why: &str) -> Report {

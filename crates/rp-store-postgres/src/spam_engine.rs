@@ -44,11 +44,12 @@ fn quarantine_row(row: &PgRow) -> Result<QuarantineRecord> {
         size: row.try_get("size").map_err(map_err)?,
         created_at: row.try_get("created_at").map_err(map_err)?,
         expires_at: row.try_get("expires_at").map_err(map_err)?,
+        state: get_s("state")?,
     })
 }
 
 const QUARANTINE_COLUMNS: &str = "id, org_id, account_id, rcpt, rcpt_domain, sender, subject, \
-     score, reason, trace_id, blob_hash, size, created_at, expires_at";
+     score, reason, trace_id, blob_hash, size, created_at, expires_at, state";
 
 fn disagreement_row(row: &PgRow) -> Result<DisagreementRecord> {
     Ok(DisagreementRecord {
@@ -256,8 +257,8 @@ impl SpamEngineStore for PostgresStore {
             .map_err(map_err)?;
             sqlx::query(
                 "INSERT INTO spam_quarantine (id, org_id, account_id, rcpt, rcpt_domain, sender, \
-                 subject, score, reason, trace_id, blob_hash, size, created_at, expires_at) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+                 subject, score, reason, trace_id, blob_hash, size, created_at, expires_at, state) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
             )
             .bind(&entry.id)
             .bind(entry.org.to_string())
@@ -273,6 +274,7 @@ impl SpamEngineStore for PostgresStore {
             .bind(entry.size)
             .bind(entry.created_at)
             .bind(entry.expires_at)
+            .bind(&entry.state)
             .execute(&mut *c)
             .await
             .map_err(map_err)?;
@@ -307,6 +309,28 @@ impl SpamEngineStore for PostgresStore {
         let sql = format!("SELECT {QUARANTINE_COLUMNS} FROM spam_quarantine WHERE id = $1");
         sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(map_err)?
+            .map(|row| quarantine_row(&row))
+            .transpose()
+    }
+
+    async fn claim_quarantine_release(
+        &self,
+        id: &str,
+        now: i64,
+        stale_before: i64,
+    ) -> Result<Option<QuarantineRecord>> {
+        let sql = format!(
+            "UPDATE spam_quarantine SET state = 'releasing', released_at = $2 \
+             WHERE id = $1 AND (state = 'held' OR (state = 'releasing' AND released_at < $3)) \
+             RETURNING {QUARANTINE_COLUMNS}"
+        );
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(id)
+            .bind(now)
+            .bind(stale_before)
             .fetch_optional(&self.pool)
             .await
             .map_err(map_err)?

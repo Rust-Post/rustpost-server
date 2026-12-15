@@ -140,6 +140,7 @@ fn entry(org: rp_core::OrgId, account: rp_core::AccountId, id: &str, at: i64) ->
         size: 42,
         created_at: at,
         expires_at: at + 100,
+        state: "held".into(),
     }
 }
 
@@ -198,6 +199,40 @@ async fn quarantine_holds_a_blob_reference_until_taken() {
     assert!(other.is_empty());
     assert_eq!(spam.expired_quarantine(115, 10).await.unwrap(), ["q1"]);
 
+    // Two releases race: one claims; a stale claim can be taken over.
+    let (a, b) = tokio::join!(
+        {
+            let s = store.clone();
+            async move {
+                s.spam()
+                    .claim_quarantine_release("q2", 60, 0)
+                    .await
+                    .unwrap()
+            }
+        },
+        {
+            let s = store.clone();
+            async move {
+                s.spam()
+                    .claim_quarantine_release("q2", 60, 0)
+                    .await
+                    .unwrap()
+            }
+        }
+    );
+    assert_eq!(a.is_some() as u8 + b.is_some() as u8, 1);
+    assert!(
+        spam.claim_quarantine_release("q2", 61, 59)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let again = spam
+        .claim_quarantine_release("q2", 400, 100)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(again.state, "releasing");
     // Two takers race for one entry: exactly one gets it.
     let (a, b) = tokio::join!(
         {

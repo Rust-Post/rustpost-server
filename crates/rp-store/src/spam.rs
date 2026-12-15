@@ -45,7 +45,12 @@ pub struct QuarantineRecord {
     pub size: i64,
     pub created_at: i64,
     pub expires_at: i64,
+    /// `held`, or `releasing` while a release is delivering it.
+    pub state: String,
 }
+
+pub const QUARANTINE_HELD: &str = "held";
+pub const QUARANTINE_RELEASING: &str = "releasing";
 
 /// Which quarantined messages to list, newest first.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -133,6 +138,15 @@ pub trait SpamEngineStore: Send + Sync + 'static {
     async fn add_quarantine(&self, entry: QuarantineRecord) -> Result<()>;
     async fn quarantine(&self, query: QuarantineQuery) -> Result<Vec<QuarantineRecord>>;
     async fn quarantine_entry(&self, id: &str) -> Result<Option<QuarantineRecord>>;
+    /// Marks a held entry as being released, or one whose release started
+    /// before `stale_before` and never finished; returns it then. Of two
+    /// concurrent claims at most one gets it.
+    async fn claim_quarantine_release(
+        &self,
+        id: &str,
+        now: i64,
+        stale_before: i64,
+    ) -> Result<Option<QuarantineRecord>>;
     /// Removes the entry and its blob reference; returns it if it was
     /// there. Exactly one of two concurrent removals gets it.
     async fn take_quarantine(&self, id: &str, now: i64) -> Result<Option<QuarantineRecord>>;
