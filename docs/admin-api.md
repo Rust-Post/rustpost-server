@@ -409,6 +409,62 @@ parallel with a 5 s limit each.
 - `GET` takes `?list=allow|block` and `?q=` (substring of `value` or
   `note`).
 
+#### Content filter: reputation and campaigns
+
+What the content filter learned about senders and repeated messages
+(docs/spam-engine.md 5, "reputation" and "campaign"). `server_admin` only;
+anybody else gets 403 `admin.forbidden`. Nothing here shows message
+content: the server stores counters, keyed hashes of senders and 64-bit
+fingerprints, never addresses in clear, text or subjects.
+
+| Request | Result |
+|---|---|
+| `GET /api/admin/antispam/engine/reputation?kind=&key=` | `SenderReputation`; 422 `kind` `value.invalid`, `key` `value.required` or `value.invalid` |
+| `DELETE /api/admin/antispam/engine/reputation` `{ "kind", "key" }` | `{ "removed": n }`; the same 422 codes |
+| `GET /api/admin/antispam/engine/campaigns?limit=&order=` | `{ "items": [SpamCampaign] }`; 422 `limit` or `order` `value.invalid` |
+
+```json
+// SenderReputation
+{ "kind": "address",                 // address, domain or ip
+  "key": "bo@partner.test",          // as the engine normalises it
+  "items": [                         // one per organization with counters
+    { "org": "0193…",                // null: global (administrator training)
+      "messages": 10.0,              // delivered, decayed (halfLifeDays)
+      "spamReports": 4.0, "hamReports": 0.0,
+      "recentMessages": 1.2,         // decayed with a one-day half-life
+      "spamRatio": 0.4,              // spam reports per message seen
+      "bad": true,                   // REP_BAD / REP_IP_BAD
+      "good": false,                 // REP_GOOD (never for free mail domains)
+      "firstSeen": "2026-12-01T10:00:00Z",
+      "updatedAt": "2026-12-15T09:30:00Z" } ] }
+
+// SpamCampaign
+{ "fingerprint": "3f1c0a77d2e45b10", // 64-bit SimHash, hex
+  "firstSeen": "…", "lastSeen": "…",
+  "sightings": 1250,
+  "senders": 830,                    // estimated distinct senders
+  "burstSenders": 412,               // estimated distinct unauthenticated senders on burstDay
+  "burstDay": "2026-12-15",          // null without unauthenticated sightings
+  "spamReports": 37, "hamReports": 0 }  // every organization's
+```
+
+- `kind` is `address`, `domain` or `ip`. `key` is an address, a domain
+  (Unicode names are looked up in ASCII), or an IP address or network: the
+  engine judges a client by its `/24` (IPv4) or `/64` (IPv6), so
+  `198.51.100.7` and `198.51.100.0/24` name the same key.
+- Reputation belongs to an organization: one organization's spam reports
+  never change another's verdicts. The global counters (`org: null`) hold
+  only administrator training, which counts for every organization.
+- Values are decayed to the moment of the request; `spamRatio` divides spam
+  reports by the larger of messages and reports, so a sender known only from
+  training files has one.
+- A reset removes the key's counters in every organization; its next message
+  is a first-time sender's. Correspondents and address books are not
+  affected.
+- `limit` is 1 to 500 (default 50). `order` is `sightings` (default) or
+  `reports` (spam plus ham reports). Fingerprints not seen for
+  `campaign.ttlDays` are deleted by the daily cleanup.
+
 ### Mail filters
 
 Server defaults and per-domain overrides for Sieve filters, ManageSieve

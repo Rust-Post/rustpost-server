@@ -22,9 +22,8 @@ use rp_spam::engine::BoxFuture;
 use rp_spam::feedback::{Trained, TrainingListener};
 use rp_spam::{Engine, simhash};
 use rp_store::Store;
-use rp_store::spam::{
-    CampaignOrder, FingerprintDelta, FingerprintRecord, ReportChange, SpamReport,
-};
+pub use rp_store::spam::CampaignOrder;
+use rp_store::spam::{FingerprintDelta, FingerprintRecord, ReportChange, SpamReport};
 use std::sync::Arc;
 
 /// Candidates read per message: fingerprints sharing a band, most

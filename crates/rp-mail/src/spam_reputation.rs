@@ -32,9 +32,9 @@ use rp_spam::buffer::Config;
 use rp_spam::engine::BoxFuture;
 use rp_spam::feedback::{Source, Trained, TrainingListener};
 use rp_spam::reputation::{
-    self, Counters, Delta, Found, Key, KeyKind, Lookup, ReputationData, SHORT_HALF_LIFE_DAYS,
-    Sighting,
+    self, Counters, Delta, Found, Lookup, ReputationData, SHORT_HALF_LIFE_DAYS, Sighting,
 };
+pub use rp_spam::reputation::{Key, KeyKind};
 use rp_spam::{Engine, Settings};
 use rp_store::Store;
 use rp_store::spam::{HalfLives, ReportChange, ReputationDelta, ReputationRecord, SpamReport};

@@ -3270,6 +3270,8 @@ dependencies = [
  "rp-dane",
  "rp-http",
  "rp-mail",
+ "rp-spam",
+ "rp-store",
  "rp-store-postgres",
  "serde",
  "serde_json",

@@ -19,6 +19,7 @@ mod model;
 mod resolve;
 mod routes;
 mod sieve;
+mod spam_reputation;
 mod tracking;
 
 pub use auth::Caller;
@@ -232,6 +233,14 @@ pub fn router<S: Clone + Send + Sync + 'static>(admin: Admin) -> Router<S> {
         )
         .route("/antispam/senders/{id}", delete(antispam::delete_sender))
         .route(
+            "/antispam/engine/reputation",
+            get(spam_reputation::get_reputation).delete(spam_reputation::reset_reputation),
+        )
+        .route(
+            "/antispam/engine/campaigns",
+            get(spam_reputation::list_campaigns),
+        )
+        .route(
             "/sieve/settings",
             get(sieve::get_settings).patch(sieve::update_settings),
         )
@@ -325,6 +334,9 @@ impl Modify for Security {
         antispam::list_senders,
         antispam::create_sender,
         antispam::delete_sender,
+        spam_reputation::get_reputation,
+        spam_reputation::reset_reputation,
+        spam_reputation::list_campaigns,
         sieve::get_settings,
         sieve::update_settings,
         sieve::get_domain,
@@ -381,6 +393,12 @@ impl Modify for Security {
         antispam::SenderEntry,
         antispam::SenderEntryList,
         antispam::CreateSenderEntry,
+        spam_reputation::SenderReputation,
+        spam_reputation::SenderReputationCounters,
+        spam_reputation::ResetSenderReputation,
+        spam_reputation::SenderReputationReset,
+        spam_reputation::SpamCampaign,
+        spam_reputation::SpamCampaignList,
         sieve::SieveSettings,
         sieve::UpdateSieveSettings,
         sieve::DomainSieveSettings,
