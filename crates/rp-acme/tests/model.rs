@@ -6248,8 +6248,7 @@ fn a_backoff_into_the_urgent_window_is_cut_without_a_wake() {
     let sent = *sim.w().order_sends.last().unwrap();
     assert!(
         sent - urgent <= 1 + limits::URGENT_BACKOFF + limits::URGENT_BACKOFF / 10,
-        "ordered {}s into the urgent window",
-        sent - urgent
+        "the renewal is ordered within one capped wait of the urgent window"
     );
 }
 
