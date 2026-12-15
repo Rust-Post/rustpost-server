@@ -90,11 +90,9 @@ pub fn key_type(pkcs8: &[u8]) -> Option<KeyType> {
     } else if key.algorithm() == &PKCS_ECDSA_P384_SHA384 {
         Some(KeyType::EcdsaP384)
     } else {
-        let bits = aws_lc_rs::rsa::KeyPair::from_pkcs8(pkcs8)
-            .ok()?
-            .public_modulus_len()
-            * 8;
-        rsa_type(bits)
+        use aws_lc_rs::signature::KeyPair as _;
+        let rsa = aws_lc_rs::rsa::KeyPair::from_pkcs8(pkcs8).ok()?;
+        rsa_modulus_bits(rsa.public_key().as_ref()).and_then(rsa_type)
     }
 }
 
@@ -243,19 +241,26 @@ pub fn parse_chain(pem: &str) -> Result<ChainInfo, X509Error> {
     })
 }
 
-/// The size of an RSAPublicKey's modulus, in bits.
+/// The size of an RSAPublicKey's modulus (DER), in significant bits: a
+/// 3071-bit modulus takes 384 bytes, as a 3072-bit one does. Both the key
+/// and the certificate are typed through it.
 fn rsa_modulus_bits(der: &[u8]) -> Option<usize> {
     use x509_cert::der::asn1::UintRef;
     use x509_cert::der::{Reader, SliceReader};
     let mut reader = SliceReader::new(der).ok()?;
-    let modulus = reader
+    let bits = reader
         .sequence(|seq: &mut SliceReader<'_>| {
             let n: UintRef<'_> = seq.decode()?;
             let _e: UintRef<'_> = seq.decode()?;
-            Ok::<_, x509_cert::der::Error>(n.as_bytes().len())
+            // Without its leading zero bytes.
+            let bytes = n.as_bytes();
+            let first = bytes.first().copied().unwrap_or(0);
+            Ok::<_, x509_cert::der::Error>(
+                (bytes.len() * 8).saturating_sub(first.leading_zeros() as usize),
+            )
         })
         .ok()?;
-    Some(modulus * 8)
+    Some(bits)
 }
 
 /// The SubjectPublicKeyInfo of a chain's server certificate, as algorithm
@@ -548,6 +553,48 @@ mod tests {
             assert_eq!(info.key_type, Some(key_type_wanted));
             assert!(key_matches(&info, &rsa));
         }
+    }
+
+    /// An RSAPublicKey (DER) whose modulus has exactly `bits` bits: a test
+    /// value, not a key.
+    fn public_key_of_bits(bits: usize) -> Vec<u8> {
+        use x509_cert::der::Encode;
+        use x509_cert::der::asn1::UintRef;
+        let mut modulus = vec![0xff_u8; bits.div_ceil(8)];
+        modulus[0] = 0xff >> ((8 - bits % 8) % 8);
+        let n = UintRef::new(&modulus).unwrap();
+        let e = UintRef::new(&[1, 0, 1]).unwrap();
+        let mut body = n.to_der().unwrap();
+        body.extend(e.to_der().unwrap());
+        let mut der = vec![0x30, 0x82, (body.len() >> 8) as u8, body.len() as u8];
+        der.extend(body);
+        der
+    }
+
+    /// CodeRabbit 4934783099: RSA sizes count the modulus's significant
+    /// bits, not its bytes: one bit short of a known size is no known
+    /// size.
+    #[test]
+    fn rsa_sizes_count_significant_bits() {
+        for (bits, wanted) in [
+            (2047, None),
+            (2048, Some(KeyType::Rsa2048)),
+            (3071, None),
+            (3072, Some(KeyType::Rsa3072)),
+            (4095, None),
+            (4096, Some(KeyType::Rsa4096)),
+        ] {
+            let der = public_key_of_bits(bits);
+            assert_eq!(rsa_modulus_bits(&der), Some(bits));
+            assert_eq!(
+                rsa_modulus_bits(&der).and_then(rsa_type),
+                wanted,
+                "{bits} bits"
+            );
+        }
+        // A generated key, typed through its public key.
+        let rsa = generate_key(KeyType::Rsa2048).unwrap();
+        assert_eq!(key_type(&rsa), Some(KeyType::Rsa2048));
     }
 
     /// The privateKey OCTET STRING of a PKCS #8 PrivateKeyInfo.
