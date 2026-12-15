@@ -107,6 +107,8 @@ mod spam_engine;
 mod spam_engine_tests;
 mod spam_model;
 mod spam_reputation;
+#[cfg(test)]
+mod spam_reputation_tests;
 
 #[async_trait]
 impl Store for PostgresStore {

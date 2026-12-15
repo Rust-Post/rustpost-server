@@ -190,14 +190,217 @@ pub trait SpamEngineStore: Send + Sync + 'static {
 #[async_trait]
 pub trait BayesStore: Send + Sync + 'static {}
 
+/// One reputation key's counters in one organization
+/// (docs/spam-engine.md 5 reputation). Values are as of `updated_at`; the
+/// key is a keyed hash, never the address itself.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReputationRecord {
+    /// The organization, or "" for the global counters.
+    pub org: String,
+    /// address, domain or ip.
+    pub kind: String,
+    pub key: Vec<u8>,
+    pub messages: f64,
+    pub spam: f64,
+    pub ham: f64,
+    pub short: f64,
+    pub first_seen: i64,
+    pub updated_at: i64,
+}
+
+/// Sightings to add to one key's counters: `messages` and `short` are as
+/// of `at`. A batch holds each `(org, kind, key)` once.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReputationDelta {
+    pub org: String,
+    pub kind: String,
+    pub key: Vec<u8>,
+    pub messages: f64,
+    pub short: f64,
+    pub first_seen: i64,
+    pub at: i64,
+}
+
+/// The half-lives counters decay with, in seconds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HalfLives {
+    pub long: f64,
+    pub short: f64,
+}
+
+/// A spam or ham report of one message (docs/spam-engine.md 8), applied
+/// once per reporter and message: the same label again changes nothing, the
+/// other label moves the count from one to the other.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpamReport {
+    /// The reporting account, or `admin`.
+    pub reporter: String,
+    /// The message's digest (SHA-256 of its Message-ID and body).
+    pub digest: Vec<u8>,
+    /// The organization the report counts for, "" for everyone.
+    pub org: String,
+    /// spam or ham.
+    pub label: String,
+    pub at: i64,
+}
+
+/// What a report changed: `None` when it was a repeat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReportChange {
+    /// First report of this message by this reporter.
+    Added,
+    /// The reporter changed their mind: one of the other label less.
+    Corrected,
+}
+
 /// Sender reputation and correspondents (docs/spam-engine.md 5
 /// reputation). Lane C.
 #[async_trait]
-pub trait ReputationStore: Send + Sync + 'static {}
+pub trait ReputationStore: Send + Sync + 'static {
+    /// Adds sightings to the counters, decayed (docs/spam-engine.md 5): an
+    /// update made at `at` and a row as of `updated_at` combine as of the
+    /// later of the two, in any order. A `batch` id applied before changes
+    /// nothing; returns whether it was applied now.
+    async fn apply_reputation_batch(
+        &self,
+        batch: &str,
+        rows: &[ReputationDelta],
+        half_lives: HalfLives,
+        now: i64,
+    ) -> Result<bool>;
+    /// The counters of these keys in these organizations.
+    async fn reputation(
+        &self,
+        orgs: &[String],
+        keys: &[(String, Vec<u8>)],
+    ) -> Result<Vec<ReputationRecord>>;
+    /// Applies a report to the counters of `keys` (kind, key hash) in the
+    /// report's organization, once per reporter and message.
+    async fn report_reputation(
+        &self,
+        report: &SpamReport,
+        keys: &[(String, Vec<u8>)],
+        half_lives: HalfLives,
+    ) -> Result<Option<ReportChange>>;
+    /// Of `accounts`, those with `address` (lower case) in one of their
+    /// own address books, and those that sent mail to the address whose
+    /// keyed hash is `address_hash`.
+    async fn spam_relations(
+        &self,
+        accounts: &[AccountId],
+        address: &str,
+        address_hash: &[u8],
+        contacts: bool,
+        correspondents: bool,
+    ) -> Result<(Vec<AccountId>, Vec<AccountId>)>;
+    /// Records that `account` sent mail to the addresses with these keyed
+    /// hashes.
+    async fn record_correspondents(
+        &self,
+        account: AccountId,
+        hashes: &[Vec<u8>],
+        now: i64,
+    ) -> Result<()>;
+    /// Every organization's counters of one key (the console's lookup).
+    async fn reputation_entries(&self, kind: &str, key: &[u8]) -> Result<Vec<ReputationRecord>>;
+    /// Deletes every organization's counters of one key; returns how many.
+    async fn reset_reputation(&self, kind: &str, key: &[u8]) -> Result<u64>;
+    /// Deletes counters not updated since `before` whose values decayed
+    /// below `negligible` at `now`, report and batch records older than
+    /// `before`, and correspondents not written to since `before`. At most
+    /// `limit` rows of each; returns how many went.
+    async fn purge_reputation(
+        &self,
+        before: i64,
+        now: i64,
+        half_lives: HalfLives,
+        negligible: f64,
+        limit: i64,
+    ) -> Result<u64>;
+}
+
+/// One stored campaign fingerprint (docs/spam-engine.md 5 campaign). The
+/// 64-bit hash is stored as a signed BIGINT, bit for bit.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FingerprintRecord {
+    pub hash: i64,
+    pub first_seen: i64,
+    pub last_seen: i64,
+    pub sightings: i64,
+    /// Bottom-k sketch of the senders' keyed 32-bit hashes, ascending.
+    pub senders: Vec<i64>,
+    /// The latest day with unauthenticated sightings (Unix days, 0: none),
+    /// and the sketch of their senders.
+    pub burst_day: i64,
+    pub burst: Vec<i64>,
+    /// `(organization, spam, ham)` for the organizations asked about.
+    pub reports: Vec<(String, i64, i64)>,
+    /// Reports of every organization.
+    pub all_spam: i64,
+    pub all_ham: i64,
+}
+
+/// Sightings to add to one fingerprint. A batch holds each hash once.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FingerprintDelta {
+    pub hash: i64,
+    pub sightings: i64,
+    pub first_seen: i64,
+    pub last_seen: i64,
+    pub senders: Vec<i64>,
+    pub burst_day: i64,
+    pub burst: Vec<i64>,
+}
+
+/// Which fingerprints the console lists first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CampaignOrder {
+    Sightings,
+    Reports,
+}
 
 /// Campaign fingerprints (docs/spam-engine.md 5 campaign). Lane C.
 #[async_trait]
-pub trait CampaignStore: Send + Sync + 'static {}
+pub trait CampaignStore: Send + Sync + 'static {
+    /// Fingerprints with one of these four 16-bit bands, most recently seen
+    /// first, at most `limit`, with the reports of `orgs`.
+    async fn fingerprint_candidates(
+        &self,
+        bands: [i32; 4],
+        orgs: &[String],
+        limit: i64,
+    ) -> Result<Vec<FingerprintRecord>>;
+    /// Adds sightings: counts add up, sketches keep the `sketch` smallest
+    /// distinct hashes, the burst sketch is the latest day's. A `batch` id
+    /// applied before changes nothing; returns whether it was applied now.
+    async fn apply_fingerprint_batch(
+        &self,
+        batch: &str,
+        rows: &[FingerprintDelta],
+        sketch: i64,
+        now: i64,
+    ) -> Result<bool>;
+    /// Applies a report to the fingerprint nearest `hash` within
+    /// `max_distance` among those sharing a band (or to a new one), once
+    /// per reporter and message; a correction goes to the fingerprint the
+    /// first report went to.
+    async fn report_fingerprint(
+        &self,
+        report: &SpamReport,
+        hash: i64,
+        max_distance: u32,
+    ) -> Result<Option<ReportChange>>;
+    /// The fingerprints with the most sightings or reports, with the
+    /// reports of every organization summed.
+    async fn top_fingerprints(
+        &self,
+        order: CampaignOrder,
+        limit: i64,
+    ) -> Result<Vec<FingerprintRecord>>;
+    /// Deletes fingerprints last seen before `before` (with their
+    /// reports); at most `limit`; returns how many.
+    async fn purge_fingerprints(&self, before: i64, limit: i64) -> Result<u64>;
+}
 
 /// Statistical models and their corpus (docs/spam-engine.md 5 ml). Lane E.
 #[async_trait]
