@@ -1,0 +1,473 @@
+# Content filter engine
+
+Status: in progress on branch `feature/spam-engine`. The checklist that lets
+work resume across sessions is [spam-engine-progress.md](spam-engine-progress.md).
+
+This document extends the inbound filter of `rp-antispam` (sender
+verification, DNS blocklists, allowed and blocked senders) with content
+analysis: heuristics, URL and phishing checks, a Bayesian classifier, a
+logistic regression model, campaign fingerprints, sender reputation and an
+optional Rspamd. Everything runs inside the server process, on the CPU, with
+the PostgreSQL store it already has. Nothing here needs Redis, Python, a GPU
+or a paid service, and nothing sends message content anywhere unless an
+administrator turns Rspamd on.
+
+## 1. Where it sits
+
+```
+SMTP DATA ──► rp_antispam::Filter::check      (SPF, DKIM, DMARC, ARC, DNSBL,
+     │          unchanged)                     sender rules: the "auth" verdict)
+     │
+     ├──► rp_spam::Engine::analyze             (this document)
+     │      MessageView::parse  (once, bounded, on the blocking pool)
+     │      analyzers in parallel, each with a time limit
+     │      Rspamd (optional, mode-dependent)
+     │      score = auth score + capped content score, per recipient
+     │
+     └──► per recipient: policy (domain policy, user preference)
+            inbox │ junk │ quarantine │ reject (only if every recipient rejects)
+```
+
+- `rp-spam` (new crate) holds everything that decides: the analyzer
+  interface, the message view, the analyzers, scoring, the classifiers'
+  mathematics and the Rspamd client. It does no database I/O itself: the
+  analyzers that need stored statistics get them through small traits
+  (`TokenSource`, `ReputationSource`, `CampaignSource`, `ModelSource`) that
+  `rp-mail` implements over `rp-store`.
+- `rp-store` gains `SpamStore` (`Store::spam()`), split into one trait per
+  area so each area's code stays in its own files.
+- `rp-mail` holds settings validation and persistence, the feedback queue
+  and its worker, training jobs, the stores' adapters and the metrics.
+- `rp-smtp` calls the engine after `Filter::check` and before delivery.
+- `rp-imap` and `rp-jmap` report explicit user moves into and out of Junk.
+- `rp-admin-api` exposes settings, statistics, training and diagnostics.
+
+The existing `Filter`, its 11 signals, its settings and its admin endpoints
+keep working exactly as before. With the engine at its defaults the only
+visible differences on a fresh install are extra header fields and, once
+the classifiers have learned enough, extra score.
+
+## 2. Rules the engine keeps
+
+1. A message is never refused because of content unless the administrator
+   turned `contentReject` on. Without it, a content score at or above the
+   reject threshold delivers to Junk (or quarantine, when configured).
+2. A message is refused at DATA only when every recipient's decision is
+   "reject". A stricter policy of one recipient never refuses the
+   transaction for the others: that recipient gets Junk or quarantine.
+3. The authentication policy rules of `rp_antispam::decide` (DMARC reject
+   and quarantine, SPF fail without DMARC, blocked and allowed senders,
+   blocklist actions) apply in every mode, Rspamd included.
+4. An analyzer that fails, times out or is switched off contributes nothing
+   and never delays delivery past `limits.totalTimeoutMs`. Its failure is
+   counted and traced.
+5. The classifiers never learn from the engine's own decisions, from Sieve,
+   from delivery, from synchronisation or from MCP. They learn only from an
+   explicit user move into or out of Junk (IMAP MOVE/COPY+EXPUNGE, JMAP
+   `Email/set` mailbox changes, the webmail's buttons), from an
+   administrator's training action, and from imported files.
+6. Training is idempotent: the same message with the same label in the same
+   scope counts once. A different label later reverses the first training
+   and applies the new one (a correction). The last explicit action wins.
+7. One tenant's feedback never changes another tenant's verdicts. User
+   feedback trains that user's and that domain's scopes. The global scope
+   and the shared model learn from administrator training only, unless the
+   administrator opts in (`bayes.globalFromFeedback`, `ml.learnFromFeedback`,
+   `campaign.shareReports`).
+8. Cold start is neutral: a classifier below its minimum samples
+   contributes exactly 0.
+9. A sender's address or domain reputation is used only when the message is
+   authenticated for it (DMARC pass, or SPF/DKIM pass aligned with the From
+   domain). An unauthenticated message gets only its IP's reputation.
+10. Repetition alone is not spam: campaign detection adds score only from
+    feedback-based reputation of the fingerprint.
+11. Nothing visits a URL from a message. DNS reputation lookups send the
+    registrable domain or IP only, never the path or query.
+12. Header fields from outside named `X-Spam-*` or `X-Rspamd-*` are removed
+    (after DKIM verification) before ours are added. The body is never
+    changed.
+13. Logs and traces never contain body text, credentials or full URLs: URLs
+    appear as `scheme://host/…` with path and query removed.
+
+## 3. Analyzer interface
+
+```rust
+pub trait SpamAnalyzer: Send + Sync + 'static {
+    fn name(&self) -> &'static str;
+    fn rules(&self) -> &'static [RuleDef];
+    /// Where `analyze` runs: `Cpu` on the blocking pool, `Io` on the runtime.
+    fn kind(&self) -> Kind;
+    fn analyze<'a>(&'a self, input: &'a Input) -> BoxFuture<'a, Result<Output, Failure>>;
+}
+```
+
+- `RuleDef { id, analyzer, category, default_weight, group, description }`.
+  `id` is a stable upper-case symbol (`HTML_HIDDEN_TEXT`). Ids are unique
+  across analyzers; the catalog test checks it.
+- An analyzer returns `Output { hits, facts }`. A `Hit` is
+  `{ rule, strength (0..=1, default 1), explanation, evidence }`. The
+  engine turns it into a `Signal` with `score = weight × strength ×
+  analyzer multiplier`, the analyzer name and its duration.
+- `facts` carries structured results for the trace (Bayes probability, ML
+  probability, reputation, campaign, Rspamd).
+- `Cpu` analyzers of one message run together in one `spawn_blocking`
+  task, gated by a semaphore of `limits.maxConcurrent` messages; `Io`
+  analyzers run concurrently on the runtime. Each analyzer has
+  `limits.analyzerTimeoutMs`; the whole analysis `limits.totalTimeoutMs`.
+- Scoped analyzers (Bayes, reputation, campaign) return hits per recipient
+  scope: `Output::scoped` maps a `ScopeKey` to hits. Unscoped hits apply to
+  every recipient.
+
+### Scoring
+
+1. `signal.score = weight(rule) × strength × multiplier(analyzer)`; a
+   disabled rule or analyzer produces no signal (recorded as skipped).
+2. Correlation groups: among signals with the same `group`, only the one
+   with the largest absolute score counts; the others are kept in the trace
+   with `suppressed: true`.
+3. Category caps: the positive sum of a category is capped at
+   `categories.<c>.maxPositive`, the negative sum at `maxNegative`.
+4. `content score = Σ capped categories`; `total = auth score + content
+   score` (the auth score is `rp_antispam::Verdict::score`).
+5. Confidence: classifiers report `strength` from their confidence, so a
+   0.55 Bayes probability scores almost nothing.
+6. In `observe` mode (global or per analyzer) signals are computed and
+   traced but their score does not enter `total`.
+
+Default weights are conservative: no single content rule reaches the Junk
+threshold (5.0) alone, except the phishing combinations, Bayes at 99%+
+confidence and Rspamd's own verdict.
+
+### Categories (default caps)
+
+| Category | Max + | Max − |
+|---|---|---|
+| structure (MIME, HTML) | 4 | 0 |
+| content (text, Unicode, language) | 4 | 0 |
+| url | 5 | 0 |
+| phishing | 8 | 0 |
+| attachment | 6 | 0 |
+| bayes | 5 | −3 |
+| ml | 4 | −2 |
+| campaign | 4 | −1 |
+| reputation | 4 | −4 |
+| rspamd | 15 | −10 |
+
+## 4. Message view
+
+`MessageView::parse(raw, &Limits)` runs once per message on the blocking
+pool and is shared (`Arc`) by every analyzer, Bayes tokenisation, ML
+features and fingerprints. It is built on `rp_mime::parse` and keeps:
+
+- header fields (name, raw value, decoded value), From/Reply-To/Sender with
+  display names, Subject, Message-ID, Date, List-Id and friends;
+- text parts decoded to UTF-8 (bounded to `limits.maxTextBytes` in all);
+- HTML parts tokenised by a linear-time tokenizer (`html.rs`) into visible
+  text, hidden text, links (`href`, visible text), images, forms and
+  inputs, style facts; bounded to `limits.maxHtmlBytes`;
+- URLs from text and HTML, normalised, at most `limits.maxUrls`;
+- attachments: filename, declared type, size, sniffed type from magic
+  bytes, ZIP entry names read from the central directory (never
+  decompressed);
+- structure facts: part count, depth, malformed boundaries, missing parts.
+
+Bounds: `maxMessageBytes` (analysis looks at the first bytes only and
+records `TRUNCATED`), `maxMimeParts`, `maxMimeDepth`, `maxUrls`,
+`maxTextBytes`, `maxHtmlBytes`. Decoding never expands past these limits.
+Pattern matching uses hand-written scanners and `aho-corasick` (linear
+time); no regular expression is built from configuration.
+
+## 5. Analyzers and their rules
+
+The catalog in code (`rp_spam::catalog()`) is the reference; weights below
+are the defaults.
+
+### heuristics (Cpu, Phase 2)
+
+Structure: `HTML_ONLY` 0.5, `IMAGE_ONLY` 1.5, `HTML_IMAGE_RATIO` 1.0,
+`HTML_HIDDEN_TEXT` 1.5, `HTML_TINY_FONT` 1.0, `HTML_COLOR_MATCH` 1.5,
+`HTML_OBFUSCATED` 1.0, `HTML_FORM` 1.5, `HTML_PASSWORD_FIELD` 3.0,
+`MIME_MALFORMED` 1.0, `MIME_TOO_DEEP` 1.0, `MIME_MISSING_TEXT` 0.5.
+Content: `UNICODE_ZERO_WIDTH` 1.0, `UNICODE_MIXED_SCRIPT` 1.0,
+`UNICODE_BIDI` 1.5, `SUBJECT_CAPS` 0.5, `SUBJECT_PUNCT` 0.5, `BODY_CAPS`
+0.5, `BODY_PUNCT` 0.3, `OBFUSCATED_WORDS` 1.0, `FINANCIAL_OFFER` 1.0,
+`CREDENTIAL_REQUEST` 1.5, `URGENCY` 0.8, `ACCOUNT_THREAT` 1.2.
+Phishing (from headers): `REPLYTO_MISMATCH` 1.0, `DISPLAY_NAME_SPOOF` 2.5,
+`DISPLAY_NAME_BRAND` 2.0. Attachments: `ATTACH_EXECUTABLE` 4.0,
+`ATTACH_DOUBLE_EXT` 3.0, `ATTACH_TYPE_MISMATCH` 1.5, `ATTACH_ARCHIVE_EXEC`
+3.0, `ATTACH_HTML` 1.5, `ATTACH_MACRO` 2.0.
+
+Language lists cover English and Spanish first (`lexicon.rs`), matched on
+text that was lower-cased, de-accented, de-leeted and stripped of
+zero-width characters, by whole words, with Aho–Corasick. A phrase list
+match is a weak signal; the credential/urgency/threat rules need two
+independent phrases or one phrase plus a link.
+
+### urls (Cpu + Io, Phase 2)
+
+`URL_HREF_MISMATCH` 2.0, `URL_IP` 1.5, `URL_ENCODED_HOST` 1.0,
+`URL_CREDENTIALS` 2.0, `URL_DEEP_SUBDOMAIN` 0.5, `URL_PUNYCODE` 1.0,
+`URL_LOOKALIKE` 3.0, `URL_BRAND_SPOOF` 3.0, `URL_SHORTENER` 0.5,
+`URL_REDIRECT_PARAM` 0.5, `URL_LOGIN_PAGE` 1.0, `URL_SENDER_MISMATCH` 0.3,
+`URL_BLOCKLISTED` 4.5, `URL_DNSBL` 4.0, `URL_ALLOWLISTED` −0.5.
+
+- Registrable domains come from the Public Suffix List (`psl` crate,
+  compiled in).
+- Lookalikes: a domain whose skeleton (Unicode TR39 confusables via
+  `unicode-security`, then NFKC, lower case, `rn→m`, `0→o`, `1→l`) equals a
+  protected domain's, or whose label is within edit distance 1 (2 for
+  labels of 9+ characters) of one, and is not itself protected.
+- Protected domains: the configured list, the configured brands' domains
+  and, when `phishing.includeLocalDomains`, every domain this server hosts.
+- URL DNS lists (`urls.dnsbl`, e.g. `dbl.spamhaus.org`, `multi.uribl.com`)
+  are asked about registrable domains and IPs only, with the blocklist
+  cache and cooldown logic of `rp_antispam`, bounded by `urls.maxLookups`.
+- Results are cached in a bounded LRU with TTL (`urls.cacheSize`,
+  `urls.cacheTtlSeconds`).
+
+### bayes (Io, Phase 3)
+
+`BAYES_SPAM` 4.0 and `BAYES_HAM` −2.0, scaled by confidence.
+
+- Tokens: words (Unicode word boundaries, NFKC, lower case, 2–40 chars,
+  numbers collapsed), word bigrams, subject tokens prefixed `s:`, URL hosts
+  `u:`, selected header tokens (`h:from-domain`, `h:list-id`, `h:mailer`,
+  `h:content-type`). Each token is hashed to 64 bits with SipHash-2-4 under
+  a per-installation secret key (`spam_engine_settings.token_key`), so the
+  database holds no words.
+- At most `bayes.maxTokens` distinct tokens per message (1000).
+- Probability per token: Robinson's `f(w) = (s·x + n·p(w)) / (s + n)` with
+  `s = 1`, `x = 0.5`; combination by Fisher's χ² (SpamBayes), computed in
+  log space. Only tokens with `|f − 0.5| ≥ 0.1`, the 150 strongest.
+- Confidence = `|P − 0.5| × 2`; strength above `bayes.spamThreshold`
+  (default 0.9) for spam, below `bayes.hamThreshold` (0.1) for ham.
+- Scopes: user (account id), domain (domain name), global. The engine uses
+  the most specific scope whose samples reach `minSpam` and `minHam`
+  (default 200 each). Below every minimum: neutral (rule 8).
+- Expiry: token rows not seen for `tokenTtlDays` (180) are deleted by the
+  daily cleanup (one node, `job_lease`).
+
+### ml (Cpu, Phase 5)
+
+`ML_SPAM` 3.0, `ML_HAM` −1.5, scaled by confidence.
+
+Logistic regression over hashed features (`dimensions`, default 2^18 =
+1 MiB of f32): word unigrams and bigrams, character 3–5-grams of the
+subject and the first 2 KiB of text, URL hosts and TLDs, structural
+features (HTML only, image ratio, link count buckets, attachment kinds,
+authentication results). Trained in the background by SGD with L2 and a
+held-out 20% validation split; each trained model is a version with its
+metrics; the active version is used by every node and can be rolled back.
+Below `ml.minSamples` per class (default 500) no model is trained. The
+`Model` trait allows a later ONNX model without changing the engine.
+
+### campaign (Io, Phase 4)
+
+`CAMPAIGN_SPAM` 3.0, `CAMPAIGN_HAM` −1.0, `CAMPAIGN_BURST` 0.5.
+
+64-bit SimHash over word 3-shingles of the normalised text (HTML reduced to
+visible text, URLs reduced to their host, numbers collapsed). Lookup by LSH:
+four 16-bit bands indexed separately; candidates within Hamming distance
+`campaign.maxDistance` (3) match. Each fingerprint counts sightings,
+distinct senders and spam/ham reports (per organisation). Score comes only
+from reports (rule 10); `CAMPAIGN_BURST` needs many distinct unauthenticated
+senders in a short time. Fingerprints expire after `ttlDays` (30) without a
+sighting.
+
+### reputation (Io, Phase 4)
+
+`REP_GOOD` −2.0, `REP_BAD` 3.0, `REP_IP_BAD` 2.0, `KNOWN_CONTACT` −1.5,
+`CORRESPONDENT` −2.0, `FIRST_TIME_SENDER` 0.3, `REP_SPIKE` 1.0.
+
+Keys: authenticated address, authenticated domain, IP (/24 for IPv4, /64
+for IPv6). Counters are exponentially decayed (`halfLifeDays`, 30) and
+updated in batches by a buffered writer. Known contacts come from the
+recipient's address books; correspondents from addresses the recipient has
+sent mail to (recorded at submission, hashed). Rule 9 applies.
+
+### rspamd (Io, Phase 1)
+
+`RSPAMD_SCORE` (weight 1.0 × Rspamd's score) plus, in hybrid mode, one
+signal per Rspamd symbol not suppressed. See section 7.
+
+## 6. Decisions per recipient
+
+`decide(auth verdict, content signals, recipient policy)`:
+
+1. Allowed sender (rule of `rp_antispam`): accept, score 0.
+2. An auth policy action (reject/junk with its reason) stands.
+3. `total ≥ policy.rejectThreshold` and `contentReject`: reject;
+   without `contentReject`: as step 5 with reason `content-reject-disabled`.
+4. `total ≥ policy.quarantineThreshold` (if set): quarantine.
+5. `total ≥ policy.junkThreshold`: junk.
+6. Otherwise inbox.
+
+Policy is the global settings, overridden by the recipient domain's policy
+(`spam_domain_policy`), adjusted by the user's preference
+(`spam_user_pref`: `sensitivity` low/normal/high shifts the junk threshold
+by +2/0/−1.5 within the domain's bounds; `quarantine` opt-out). A user
+preference can only make that user's mail go to Junk or quarantine, never
+refuse it (rule 2).
+
+The transaction is refused (550) only when every recipient decided
+"reject"; otherwise each recipient gets its own disposition.
+
+### Header fields
+
+Added per recipient group (recipients with the same disposition share one
+copy of the message): `X-Spam-Status` (existing format, extended with
+`tests=` of content rules), `X-Spam-Score`, `X-Spam-Flag: YES` when junk or
+quarantine, `X-Spam-Report` (off by default: rule ids and scores only, no
+evidence). Each one can be switched off. Incoming `X-Spam-*` and
+`X-Rspamd-*` fields are removed first (rule 12).
+
+## 7. Rspamd
+
+Optional; off by default. `rspamd.url` (e.g. `http://127.0.0.1:11333`) is
+asked `POST /checkv2` with the raw message and the headers `IP`, `Helo`,
+`From`, `Rcpt` (one per recipient), `Queue-Id`, `Hostname`, `Pass: all`,
+and `Password` when set. Learning uses the controller
+(`rspamd.controllerUrl`, `POST /learnspam`, `/learnham`) when
+`rspamd.learn` is on. The client uses `reqwest` with a connection pool,
+`rspamd.timeoutMs`, optional TLS and basic or `Password` authentication.
+
+Modes (`mode`):
+
+- `native`: the built-in engine only. Rspamd is never contacted.
+- `rspamd`: Rspamd's content verdict replaces the native content score;
+  rules 1–3 still apply, as do allowed/blocked senders.
+- `hybrid`: both; Rspamd symbols in `rspamd.suppress` (default: its SPF,
+  DKIM, DMARC, ARC, RBL and Bayes symbols, which duplicate native ones) are
+  dropped; the rest become signals in category `rspamd` with weight
+  `rspamd.weight × symbol score`.
+- `shadow`: both run independently; only `primary` (native or rspamd)
+  affects delivery; the other's result is traced, and a disagreement
+  (different disposition) is recorded in `spam_disagreement`.
+
+Failure policy (`rspamd.failurePolicy`) when Rspamd fails, times out or the
+breaker is open: `native` (use the native score; default), `accept`
+(no content score), `tempfail` (451 at DATA).
+
+### Circuit breaker rules
+
+1. Closed: requests go out; `breaker.failures` consecutive failures open
+   it.
+2. Open: no request goes out for `breaker.openSeconds`; each message gets
+   the failure policy.
+3. Half-open after that: exactly one probe request goes out; other
+   messages get the failure policy until it answers.
+4. The probe's success closes the breaker; its failure (or its timeout)
+   opens it again for another `openSeconds`.
+5. An answer that belongs to an earlier state (a request sent before the
+   breaker opened or before the probe) never closes or opens it: every
+   request carries the generation it was sent in.
+
+## 8. Feedback and training
+
+`rp-imap` and `rp-jmap` call `Mail::spam_feedback(account, emails, label,
+source)` after a user moves messages:
+
+- into the mailbox with role `junk` (from any mailbox but Trash): `spam`;
+- out of the `junk` mailbox into any mailbox but Trash: `ham`.
+
+Keyword changes alone do not train (clients' local filters set `$Junk`
+themselves), except through JMAP when the webmail sets `$junk`/`$notjunk`
+together with the move (that is the same move). Sieve, delivery, MCP and
+server-side rule runs call `rp-mail` functions without this hook.
+
+The call inserts rows into `spam_feedback` and returns; a worker (one node
+at a time through `job_lease`) processes the queue in batches:
+
+1. read the message (skip if gone), compute its digest
+   (SHA-256 of Message-ID and body) and its tokens and features;
+2. for each scope the label applies to (rule 7) look up
+   `spam_training (scope, digest)`: same label → done; other label →
+   subtract the stored token hashes from the old class and add to the new
+   (correction); none → add;
+3. store the training row with its token hashes (so it can be reversed
+   after the message is gone);
+4. report to campaign and reputation; add the sample to the ML corpus when
+   allowed;
+5. count a false positive (ham out of Junk) or false negative (spam out of
+   a non-Junk mailbox) for the metrics.
+
+Rules of the queue:
+
+1. Every row is processed at least once; processing is idempotent (rule 6),
+   so a crash between steps repeats safely.
+2. Rows of one (account, email) are processed in insertion order; a later
+   row supersedes an earlier unprocessed one.
+3. A user has at most `bayes.dailyUserLimit` (500) trainings a day; more
+   are recorded and skipped (poisoning bound).
+4. Each training adds at most one count per distinct token per class.
+
+Administrator training: from uploaded EML or MBOX files, or from a mailbox
+of an account ("train from Junk as spam, from Inbox as ham"), as background
+jobs (`spam_job`) with progress. `rustpost antispam train` and `rustpost
+antispam evaluate` do the same from the command line.
+
+## 9. Storage (migrations 0030–0033)
+
+- 0030 `spam_engine_settings` (one row: JSON document, revision, token key),
+  `spam_domain_policy`, `spam_user_pref`, `spam_quarantine`,
+  `spam_disagreement`, `spam_job`.
+- 0031 `spam_bayes_scope`, `spam_token`, `spam_training`, `spam_feedback`.
+- 0032 `spam_reputation`, `spam_correspondent`, `spam_fingerprint`,
+  `spam_fingerprint_report`.
+- 0033 `spam_model`, `spam_corpus`.
+
+Every change to the settings, domain policies or models bumps
+`antispam_settings.revision`, so nodes follow the existing 30-second poll
+and bus notice and reload without restart.
+
+## 10. Admin API
+
+All under `/api/admin/antispam/engine`, `server_admin` only, except domain
+policies, which a domain admin may read and change for their domains.
+
+| Request | Result |
+|---|---|
+| `GET /settings` | `EngineSettings` |
+| `PUT /settings` `{ "settings", "expectedRevision" }` | `EngineSettings`; 409 `engine.settings_changed`; 422 field errors |
+| `POST /settings/reset-weights` `{ "expectedRevision" }` | `EngineSettings` |
+| `GET /rules` | `{ "items": [Rule] }` (catalog with effective weight) |
+| `GET /export` | settings, domain policies, sender lists as one JSON document |
+| `POST /import` `{ "document", "replace" }` | summary; 422 field errors |
+| `POST /analyze` `{ "raw", "envelope"?, "compare"? }` | `Analysis` (nothing delivered, nothing learned) |
+| `GET /stats` | `EngineStats` |
+| `GET /metrics` | Prometheus text (also `GET /metrics` on the admin listener with `metrics_token`) |
+| `GET /bayes` | per scope: spam, ham, tokens, last training |
+| `POST /bayes/reset` `{ "scope", "confirm": "RESET" }` | 204 |
+| `POST /train` multipart (`file`, `label`, `format`: eml/mbox) | 202 `Job` |
+| `POST /train/mailbox` `{ "account", "mailbox", "label" }` | 202 `Job` |
+| `GET /jobs`, `GET /jobs/{id}`, `POST /jobs/{id}/cancel` | `Job` |
+| `GET /models`, `POST /models/train`, `POST /models/{id}/activate` | `Model` |
+| `GET /campaigns?q=` | top fingerprints |
+| `GET /reputation?key=`, `DELETE /reputation` `{ "kind", "key" }` | entries |
+| `POST /rspamd/test` | `{ "ok", "latencyMs", "version"?, "error"? }` |
+| `GET /disagreements` | shadow disagreements, newest first |
+| `GET /quarantine`, `POST /quarantine/{id}/release`, `DELETE /quarantine/{id}` | entries |
+| `GET/PUT/DELETE /domains/{domain}` | `DomainPolicy` |
+
+User preferences for the webmail: `GET/PUT /api/web/spam-preferences`.
+
+## 11. Metrics
+
+Counters and histograms per node, exposed in Prometheus text format:
+`rustpost_spam_messages_total{disposition}`,
+`rustpost_spam_analyzer_seconds{analyzer}` (histogram),
+`rustpost_spam_analyzer_failures_total{analyzer,kind="error|timeout"}`,
+`rustpost_spam_feedback_total{label,kind="fp|fn|other"}`,
+`rustpost_spam_training_total{classifier}`,
+`rustpost_spam_disagreements_total`,
+`rustpost_spam_rspamd_breaker_state`,
+`rustpost_spam_cache_entries{cache}`, `rustpost_spam_cache_hits_total{cache}`,
+`rustpost_spam_model_version`. The console reads the same numbers as JSON
+(`/stats`) with p50/p95/p99 computed from the histograms.
+
+## 12. Limitations
+
+- QR codes in images are not decoded (that needs image decoders); an image
+  that is nearly the whole message still scores `IMAGE_ONLY`.
+- Archives are inspected by entry name only, never decompressed.
+- Character sets that `rp-mime` cannot decode are analysed as Latin-1.

@@ -36,11 +36,14 @@ rp-queue = { path = "crates/rp-queue" }
 rp-sieve = { path = "crates/rp-sieve" }
 rp-smtp = { path = "crates/rp-smtp" }
 rp-smtp-wire = { path = "crates/rp-smtp-wire" }
+rp-spam = { path = "crates/rp-spam" }
 rp-store = { path = "crates/rp-store" }
 rp-store-postgres = { path = "crates/rp-store-postgres" }
 rp-vcard = { path = "crates/rp-vcard" }
 
 anyhow = "1"
+# Content filter (docs/spam-engine.md): linear-time phrase matching.
+aho-corasick = "1"
 argon2 = "0.6"
 async-trait = "0.1"
 aws-lc-rs = "1"
@@ -55,10 +58,15 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
 hyper-util = { version = "0.1", features = ["server-auto", "service", "tokio"] }
 percent-encoding = "2"
+# Registrable domains for URL analysis (docs/spam-engine.md 5), compiled in.
+psl = "2"
 # Markdown of an assistant's notes to HTML (docs/virtual-folders.md 5).
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 # Keys hold no compressed data: bzip2 (and its non-SPDX licence) stays out.
 pgp = { version = "0.21", default-features = false }
+# The Rspamd client (docs/spam-engine.md 7); already in the tree through
+# object_store, with the same rustls on aws-lc-rs.
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 imap-codec = { version = "=2.0.0-alpha.10", features = ["starttls", "ext_condstore_qresync", "ext_id", "ext_namespace", "ext_status_size", "ext_utf8"] }
 mail-auth = { version = "0.16", default-features = false, features = ["arc", "aws-lc-rs"] }
@@ -75,6 +83,8 @@ serde_json = "1"
 serde_path_to_error = "0.1"
 sha1 = "0.11"
 sha2 = "0.10"
+# Keyed hashing of classifier tokens (docs/spam-engine.md 5, bayes).
+siphasher = "1"
 smtp-proto = "=0.2.5"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "macros", "migrate"] }
 tempfile = "3"
@@ -87,6 +97,9 @@ tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 unicode-normalization = "0.1"
+# TR39 confusable skeletons for lookalike domains (docs/spam-engine.md 5).
+unicode-security = "0.1"
+url = "2"
 utoipa = { version = "5", features = ["preserve_order", "preserve_path_order"] }
 uuid = { version = "1", features = ["v7", "serde"] }
 webpki-roots = "1"

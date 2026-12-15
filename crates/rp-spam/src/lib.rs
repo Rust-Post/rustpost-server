@@ -1,0 +1,32 @@
+//! Content analysis for inbound mail (docs/spam-engine.md).
+//!
+//! The inbound filter of `rp-antispam` verifies who sent a message; this
+//! crate looks at what the message says and how it is built. It runs
+//! independent [`SpamAnalyzer`]s over one shared, bounded
+//! [`MessageView`], weighs what they find into a content score
+//! ([`score`]), and decides per recipient ([`decide`]). It does no
+//! database I/O itself: analyzers that need stored statistics reach them
+//! through traits implemented in `rp-mail`.
+
+pub mod catalog;
+pub mod decide;
+pub mod engine;
+pub mod headers;
+pub mod html;
+pub mod lexicon;
+pub mod message;
+pub mod metrics;
+pub mod score;
+pub mod settings;
+pub mod url;
+
+pub use catalog::{Category, RULES, RuleDef};
+pub use decide::{Decision, Disposition, DomainPolicy, Policy, Sensitivity, UserPreference};
+pub use engine::{
+    Analysis, Engine, Envelope, Failure, Hit, Input, Kind, Output, Purpose, Recipient, Report,
+    Request, SpamAnalyzer, Status,
+};
+pub use message::MessageView;
+pub use metrics::Metrics;
+pub use score::{ContentScore, Plan, Side, Signal};
+pub use settings::{Mode, Settings};
