@@ -8,6 +8,7 @@
 //! database I/O itself: analyzers that need stored statistics reach them
 //! through traits implemented in `rp-mail`.
 
+pub mod bayes;
 pub mod catalog;
 pub mod decide;
 pub mod engine;
@@ -19,6 +20,7 @@ pub mod message;
 pub mod metrics;
 pub mod score;
 pub mod settings;
+pub mod tokenize;
 pub mod url;
 
 pub use catalog::{Category, RULES, RuleDef};
