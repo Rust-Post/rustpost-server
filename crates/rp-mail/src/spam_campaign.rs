@@ -1,0 +1,245 @@
+//! Campaign fingerprints over the store (docs/spam-engine.md 5
+//! "campaign", 8, 9): the data source the analyzer reads and buffers
+//! sightings through, the training listener that applies spam and ham
+//! reports to a message's fingerprint, and the console's list.
+//!
+//! Wiring (the server's start):
+//!
+//! ```ignore
+//! let campaigns = CampaignSource::new(store.clone()).await?;
+//! tokio::spawn(campaigns.writer().run());
+//! analyzers.push(Arc::new(CampaignAnalyzer::new(campaigns.clone())));
+//! listeners.push(Arc::new(CampaignTrainer::new(store.clone(), engine.clone())));
+//! // on shutdown: campaigns.writer().shutdown(Duration::from_secs(2)).await
+//! ```
+
+use crate::spam_reputation::{SpamHasher, reporter};
+use crate::spam_writer::{Writer, node_nonce};
+use crate::{Mail, Result, unix_now};
+use rp_spam::buffer::Config;
+use rp_spam::campaign::{CampaignData, Candidate, Delta, Query, SKETCH, Sighting, sketch_estimate};
+use rp_spam::engine::BoxFuture;
+use rp_spam::feedback::{Trained, TrainingListener};
+use rp_spam::{Engine, simhash};
+use rp_store::Store;
+use rp_store::spam::{
+    CampaignOrder, FingerprintDelta, FingerprintRecord, ReportChange, SpamReport,
+};
+use std::sync::Arc;
+
+/// Candidates read per message: fingerprints sharing a band, most
+/// recently seen first.
+const CANDIDATES: i64 = 256;
+
+fn to_u32s(values: &[i64]) -> Vec<u32> {
+    values
+        .iter()
+        .filter_map(|v| u32::try_from(*v).ok())
+        .collect()
+}
+
+fn to_i64s(values: &[u32]) -> Vec<i64> {
+    values.iter().map(|v| i64::from(*v)).collect()
+}
+
+fn candidate(record: &FingerprintRecord) -> Candidate {
+    let count = |v: i64| u64::try_from(v).unwrap_or(0);
+    Candidate {
+        hash: record.hash as u64,
+        first_seen: record.first_seen,
+        last_seen: record.last_seen,
+        sightings: count(record.sightings),
+        senders: to_u32s(&record.senders),
+        burst_day: record.burst_day,
+        burst: to_u32s(&record.burst),
+        reports: record
+            .reports
+            .iter()
+            .map(|(org, spam, ham)| (org.clone(), count(*spam), count(*ham)))
+            .collect(),
+        all_spam: count(record.all_spam),
+        all_ham: count(record.all_ham),
+    }
+}
+
+/// What the campaign analyzer reads and records through.
+pub struct CampaignSource {
+    store: Arc<dyn Store>,
+    hasher: Arc<SpamHasher>,
+    writer: Arc<Writer<u64, Delta>>,
+}
+
+impl CampaignSource {
+    pub async fn new(store: Arc<dyn Store>) -> Result<Arc<Self>> {
+        let hasher = Arc::new(SpamHasher::load(&*store).await?);
+        Ok(Self::with_hasher(store, hasher, Config::default()))
+    }
+
+    pub fn with_hasher(
+        store: Arc<dyn Store>,
+        hasher: Arc<SpamHasher>,
+        config: Config,
+    ) -> Arc<Self> {
+        let sink_store = store.clone();
+        let writer = Writer::new(
+            "campaign",
+            config,
+            node_nonce(),
+            Box::new(move |id, entries: Arc<Vec<(u64, Delta)>>| {
+                let store = sink_store.clone();
+                Box::pin(async move {
+                    let rows: Vec<FingerprintDelta> = entries
+                        .iter()
+                        .map(|(hash, d)| FingerprintDelta {
+                            hash: *hash as i64,
+                            sightings: i64::try_from(d.sightings).unwrap_or(i64::MAX),
+                            first_seen: d.first_seen,
+                            last_seen: d.last_seen,
+                            senders: to_i64s(&d.senders),
+                            burst_day: d.burst_day,
+                            burst: to_i64s(&d.burst),
+                        })
+                        .collect();
+                    store
+                        .spam()
+                        .apply_fingerprint_batch(&id, &rows, SKETCH as i64, unix_now())
+                        .await
+                        .map_err(|e| e.to_string())
+                })
+            }),
+        );
+        Arc::new(Self {
+            store,
+            hasher,
+            writer: Arc::new(writer),
+        })
+    }
+
+    /// The buffered writer: spawn its `run`, call its `shutdown` on stop.
+    pub fn writer(&self) -> Arc<Writer<u64, Delta>> {
+        self.writer.clone()
+    }
+}
+
+impl CampaignData for CampaignSource {
+    fn candidates<'a>(
+        &'a self,
+        query: &'a Query,
+    ) -> BoxFuture<'a, std::result::Result<Vec<Candidate>, String>> {
+        Box::pin(async move {
+            let bands = query.bands.map(i32::from);
+            let records = self
+                .store
+                .spam()
+                .fingerprint_candidates(bands, &query.orgs, CANDIDATES)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(records.iter().map(candidate).collect())
+        })
+    }
+
+    fn sighting(&self, sighting: Sighting) {
+        let sender = self.hasher.sender(&sighting.sender);
+        self.writer.record(
+            sighting.target,
+            Delta::one(sender, sighting.authenticated, sighting.at),
+        );
+    }
+}
+
+/// Applies spam and ham reports to the reported message's fingerprint.
+pub struct CampaignTrainer {
+    store: Arc<dyn Store>,
+    engine: Arc<Engine>,
+}
+
+impl CampaignTrainer {
+    pub fn new(store: Arc<dyn Store>, engine: Arc<Engine>) -> Self {
+        Self { store, engine }
+    }
+
+    pub async fn train(&self, event: &Trained<'_>) -> Result<Option<ReportChange>> {
+        let Some(fingerprint) = simhash::fingerprint(event.view) else {
+            return Ok(None);
+        };
+        let (reporter, org) = reporter(event);
+        let report = SpamReport {
+            reporter,
+            digest: event.view.digest.to_vec(),
+            org,
+            label: event.label.as_str().to_owned(),
+            at: unix_now(),
+        };
+        let max_distance = self.engine.settings().0.campaign.max_distance;
+        Ok(self
+            .store
+            .spam()
+            .report_fingerprint(&report, fingerprint.hash as i64, max_distance)
+            .await?)
+    }
+}
+
+impl TrainingListener for CampaignTrainer {
+    fn name(&self) -> &'static str {
+        rp_spam::catalog::CAMPAIGN
+    }
+
+    fn trained<'a>(
+        &'a self,
+        event: &'a Trained<'a>,
+    ) -> BoxFuture<'a, std::result::Result<(), String>> {
+        Box::pin(async move {
+            self.train(event)
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        })
+    }
+}
+
+/// One fingerprint as the console lists it: counts only, nothing of the
+/// messages.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CampaignSummary {
+    /// 16 hexadecimal digits.
+    pub fingerprint: String,
+    pub first_seen: i64,
+    pub last_seen: i64,
+    pub sightings: u64,
+    /// Estimated distinct senders.
+    pub senders: u64,
+    /// Estimated distinct unauthenticated senders on `burst_day`.
+    pub burst_senders: u64,
+    /// Unix days, `None` without unauthenticated sightings.
+    pub burst_day: Option<i64>,
+    pub spam_reports: u64,
+    pub ham_reports: u64,
+}
+
+impl Mail {
+    /// The fingerprints with the most sightings or reports.
+    pub async fn spam_campaigns(
+        &self,
+        order: CampaignOrder,
+        limit: i64,
+    ) -> Result<Vec<CampaignSummary>> {
+        let records = self.store.spam().top_fingerprints(order, limit).await?;
+        Ok(records
+            .iter()
+            .map(|record| {
+                let c = candidate(record);
+                CampaignSummary {
+                    fingerprint: simhash::hex(c.hash),
+                    first_seen: c.first_seen,
+                    last_seen: c.last_seen,
+                    sightings: c.sightings,
+                    senders: sketch_estimate(&c.senders),
+                    burst_senders: sketch_estimate(&c.burst),
+                    burst_day: (c.burst_day > 0).then_some(c.burst_day),
+                    spam_reports: c.all_spam,
+                    ham_reports: c.all_ham,
+                }
+            })
+            .collect())
+    }
+}

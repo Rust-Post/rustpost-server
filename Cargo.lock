@@ -3589,6 +3589,7 @@ dependencies = [
  "rp-mailauth",
  "rp-mime",
  "rp-sieve",
+ "rp-spam",
  "rp-store",
  "rp-store-postgres",
  "serde",
@@ -3785,6 +3786,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "rp-core",
+ "rp-spam",
  "rp-store",
  "serde_json",
  "sqlx",

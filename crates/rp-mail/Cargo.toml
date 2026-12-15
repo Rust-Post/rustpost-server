@@ -20,6 +20,7 @@ rp-identity.workspace = true
 rp-mailauth.workspace = true
 rp-mime.workspace = true
 rp-sieve.workspace = true
+rp-spam.workspace = true
 rp-store.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -37,3 +38,4 @@ workspace = true
 [dev-dependencies]
 rp-store-postgres = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
