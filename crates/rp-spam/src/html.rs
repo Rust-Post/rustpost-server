@@ -236,7 +236,10 @@ impl Reader {
             }
             self.text(&html[text_start..i]);
             if rest.starts_with("<!--") {
-                let end = rest[4..].find("-->").map_or(rest.len(), |e| e + 7);
+                let end = rest
+                    .get(4..)
+                    .and_then(|r| r.find("-->"))
+                    .map_or(rest.len(), |e| e + 7);
                 self.facts.comments += 1;
                 self.markup();
                 i += end;

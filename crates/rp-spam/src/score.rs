@@ -130,7 +130,7 @@ pub fn plan(settings: &Settings, analysis: &Analysis) -> Plan {
         Mode::Shadow => match settings.primary {
             Primary::Native => Plan {
                 primary: Side::Native,
-                shadow: Some(Side::Rspamd).filter(|_| rspamd_ok),
+                shadow: rspamd_ok.then_some(Side::Rspamd),
                 tempfail: false,
                 rspamd_failed,
             },

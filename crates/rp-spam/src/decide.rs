@@ -321,8 +321,10 @@ mod tests {
 
     #[test]
     fn quarantine_sits_between_junk_and_reject() {
-        let mut settings = Settings::default();
-        settings.quarantine_threshold = Some(9.0);
+        let settings = Settings {
+            quarantine_threshold: Some(9.0),
+            ..Settings::default()
+        };
         let policy = policy(5.0, 12.0, &settings, None, None);
         let auth = auth();
         assert_eq!(
@@ -409,8 +411,10 @@ mod tests {
             quarantine_threshold: Some(None),
             ..DomainPolicy::default()
         };
-        let mut settings = Settings::default();
-        settings.quarantine_threshold = Some(9.0);
+        let settings = Settings {
+            quarantine_threshold: Some(9.0),
+            ..Settings::default()
+        };
         assert_eq!(
             policy(5.0, 12.0, &settings, Some(&off), None).quarantine_threshold,
             None

@@ -4,7 +4,7 @@
 use crate::html::{self, HtmlFacts};
 use crate::settings::Limits;
 use crate::url::{Link, extract_from_text};
-use rp_mime::{BodyNode, MessageMeta};
+use rp_mime::BodyNode;
 use sha2::{Digest, Sha256};
 
 /// One header field, unfolded, its value as text.
@@ -263,7 +263,7 @@ impl MessageView {
             html_bytes: 0,
             view: &mut view,
         };
-        walk.node(&meta.body, &meta, 1);
+        walk.node(&meta.body, 1);
         let html_parts = std::mem::take(&mut walk.html);
         if !html_parts.is_empty() {
             let mut facts = html::analyze_parts(
@@ -308,7 +308,7 @@ struct Walk<'a, 'v> {
 }
 
 impl Walk<'_, '_> {
-    fn node(&mut self, node: &BodyNode, meta: &MessageMeta, depth: usize) {
+    fn node(&mut self, node: &BodyNode, depth: usize) {
         let s = &mut self.view.structure;
         if s.parts >= self.limits.max_mime_parts || depth > self.limits.max_mime_depth {
             s.over_limit = true;
@@ -331,7 +331,7 @@ impl Walk<'_, '_> {
                 self.alternative(node);
             }
             for child in &node.children {
-                self.node(child, meta, depth + 1);
+                self.node(child, depth + 1);
             }
             return;
         }
@@ -347,7 +347,7 @@ impl Walk<'_, '_> {
                     html_bytes: self.html_bytes,
                     view: self.view,
                 };
-                inner.node(&nested.body, nested, depth + 1);
+                inner.node(&nested.body, depth + 1);
                 self.html_bytes = inner.html_bytes;
                 let html = std::mem::take(&mut inner.html);
                 self.html.extend(html);

@@ -793,10 +793,8 @@ impl Settings {
             bad("reputation.spikeFactor".into(), "value.range");
         }
         let s = &self.rspamd;
-        if self.mode.uses_rspamd() || !s.url.is_empty() {
-            if !valid_http_url(&s.url) {
-                bad("rspamd.url".into(), "url.invalid");
-            }
+        if (self.mode.uses_rspamd() || !s.url.is_empty()) && !valid_http_url(&s.url) {
+            bad("rspamd.url".into(), "url.invalid");
         }
         if !s.controller_url.is_empty() && !valid_http_url(&s.controller_url) {
             bad("rspamd.controllerUrl".into(), "url.invalid");

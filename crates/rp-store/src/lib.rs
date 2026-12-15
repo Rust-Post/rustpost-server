@@ -15,6 +15,7 @@ pub mod crypto;
 pub mod note;
 mod oauth;
 pub mod sieve;
+pub mod spam;
 mod trace;
 
 pub use antispam::{
@@ -33,6 +34,11 @@ pub use oauth::{
     OauthRedeemed, OauthRotated, OauthStore, OauthToken, RedeemOauthCode, RotateOauthToken,
 };
 pub use sieve::SieveStore;
+pub use spam::{
+    BayesStore, CampaignStore, DisagreementRecord, ModelStore, QuarantineQuery, QuarantineRecord,
+    ReputationStore, SpamEngineStore, SpamJobRecord, SpamPolicyRecord, SpamSettingsRecord,
+    SpamStore,
+};
 pub use trace::{
     NewTrace, TRACE_BOUNCED, TRACE_DEFERRED, TRACE_DELIVERED, TRACE_DISCARDED, TRACE_INBOUND,
     TRACE_JUNK, TRACE_OUTBOUND, TRACE_QUEUED, TRACE_REJECTED, Trace, TraceEvent, TracePage,
@@ -661,6 +667,9 @@ pub trait Store: Send + Sync + 'static {
     /// The notes half (docs/virtual-folders.md), which only `rp-mail`'s
     /// note code calls.
     fn notes(&self) -> &dyn NoteStore;
+    /// The content filter engine's half (docs/spam-engine.md 9), which only
+    /// `rp-mail`'s spam code calls.
+    fn spam(&self) -> &dyn SpamStore;
 
     async fn create_org(&self, name: &str) -> Result<OrgId>;
     async fn add_domain(&self, org: OrgId, domain: &str) -> Result<()>;

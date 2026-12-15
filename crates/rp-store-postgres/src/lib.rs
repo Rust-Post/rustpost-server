@@ -100,6 +100,13 @@ mod note;
 mod note_tests;
 mod oauth;
 mod sched_queue;
+mod spam_bayes;
+mod spam_campaign;
+mod spam_engine;
+#[cfg(test)]
+mod spam_engine_tests;
+mod spam_model;
+mod spam_reputation;
 
 #[async_trait]
 impl Store for PostgresStore {
@@ -112,6 +119,10 @@ impl Store for PostgresStore {
     }
 
     fn notes(&self) -> &dyn rp_store::NoteStore {
+        self
+    }
+
+    fn spam(&self) -> &dyn rp_store::SpamStore {
         self
     }
 
