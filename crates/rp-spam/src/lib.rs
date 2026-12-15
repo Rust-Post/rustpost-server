@@ -8,6 +8,7 @@
 //! database I/O itself: analyzers that need stored statistics reach them
 //! through traits implemented in `rp-mail`.
 
+pub mod breaker;
 pub mod catalog;
 pub mod decide;
 pub mod engine;
