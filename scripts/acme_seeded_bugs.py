@@ -24,6 +24,7 @@ CONTROLLER = "crates/rp-acme/src/controller.rs"
 PLAN = "crates/rp-acme/src/plan.rs"
 LIMITS = "crates/rp-acme/src/limits.rs"
 CLIENT = "crates/rp-acme/src/client.rs"
+X509 = "crates/rp-acme/src/x509.rs"
 
 # (name, rule, file, text, replacement). The text must occur once.
 BUGS = [
@@ -605,8 +606,8 @@ BUGS = [
         "failure-shortens-written-wait",
         "7",
         CONTROLLER,
-        "        state.next_attempt = Some(written.map_or(now + wait, |t| t.max(now + wait)));",
-        "        let _ = written;\n        state.next_attempt = Some(now + wait);",
+        "        state.next_attempt = Some(state.next_attempt.map_or(now + wait, |t| t.max(now + wait)));",
+        "        state.next_attempt = Some(now + wait);",
     ),
     (
         "refused-name-not-left-out",
@@ -717,8 +718,8 @@ BUGS = [
         "withdrawal-unguarded",
         "6",
         CONTROLLER,
-        "                .withdraw_challenge(&guard, name, *kind, token)\n",
-        "                .remove_challenge(name, *kind, token)\n",
+        "            let delete = self.p.store.withdraw_challenge(&guard, name, *kind, token);\n",
+        "            let delete = self.p.store.remove_challenge(name, *kind, token);\n",
     ),
     (
         "resume-only-pending-or-ready",
@@ -738,21 +739,21 @@ BUGS = [
         "earlier-backoff-not-cut",
         "7",
         CONTROLLER,
-        "            if run.state.next_attempt.is_some_and(|t| t > now + cap) {\n                run.state.next_attempt = Some(now + cap);\n            }\n",
+        "        if run.state.next_attempt.is_some_and(|t| t > now + cap) {\n            run.state.next_attempt = Some(now + cap);\n        }\n",
         "",
     ),
     (
         "failure-keeps-a-long-wait-near-expiry",
         "7",
         CONTROLLER,
-        "            Some(cap) => state.next_attempt.map(|t| t.min(now + cap)),",
-        "            Some(_) => state.next_attempt,",
+        "        self.cut_near_expiry(run, now);\n        let state = &mut run.state;\n",
+        "        let state = &mut run.state;\n",
     ),
     (
         "hold-not-cut-near-expiry",
         "7",
         CONTROLLER,
-        "            if let Some((_, _, until)) = self.hold.as_mut()\n                && *until > now + cap\n            {\n                *until = now + cap;\n            }\n",
+        "        if let Some((_, _, until)) = self.hold.as_mut()\n            && *until > now + cap\n        {\n            *until = now + cap;\n        }\n",
         "",
     ),
     (
@@ -775,6 +776,48 @@ BUGS = [
         CLIENT,
         "            orders.retain(|_, (_, at)| at.elapsed() < ORDER_KEPT);",
         "            let _ = ORDER_KEPT;",
+    ),
+    (
+        "no-cut-before-the-gate",
+        "7",
+        CONTROLLER,
+        "        let now = self.now();\n        self.cut_near_expiry(run, now);\n",
+        "        let now = self.now();\n",
+    ),
+    (
+        "no-look-at-the-urgent-window",
+        "7",
+        CONTROLLER,
+        "        Some(first) if first > now && step.until > first => Step::at(first, step.why),",
+        "        Some(first) if false && first > now && step.until > first => Step::at(first, step.why),",
+    ),
+    (
+        "withdrawal-guard-reused",
+        "3",
+        CONTROLLER,
+        "        let end = self.lease_until.min(run.deadline);\n        for (kind, name, token) in answers {\n            let guard = self.guard(run.epoch);\n",
+        "        let end = self.lease_until.min(run.deadline);\n        let guard = self.guard(run.epoch);\n        for (kind, name, token) in answers {\n",
+    ),
+    (
+        "withdrawal-unbounded",
+        "9",
+        CONTROLLER,
+        "            let _ = timed(&*self.p.clock, left, delete).await;",
+        "            let _ = (left, delete.await);",
+    ),
+    (
+        "cancelled-order-handle-lost",
+        "9",
+        CLIENT,
+        "        if let Some(order) = self.order.take() {\n            self.remote.keep_order(&self.url, order);\n        }\n",
+        "        let _ = (&self.remote, &self.url);\n",
+    ),
+    (
+        "rsa-size-in-bytes",
+        "2",
+        X509,
+        "                (bytes.len() * 8).saturating_sub(first.leading_zeros() as usize),",
+        "                (bytes.len() * 8).saturating_sub(0 * first.leading_zeros() as usize),",
     ),
 ]
 

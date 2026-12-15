@@ -447,6 +447,8 @@ struct NodeView {
     name: String,
     inc: u64,
     wakes: u64,
+    /// Steps this node finished.
+    steps_ended: u64,
     /// The responder: (kind, name, token) to key authorization.
     memory: BTreeMap<(String, String, String), String>,
     /// Tokens whose authorization this incarnation saw final.
@@ -552,6 +554,10 @@ struct World {
     /// The lease passes to node1 (which publishes the same token again)
     /// right before the next guarded withdrawal.
     steal_before_withdraw: bool,
+    /// The answer of the next guarded withdrawal takes this long.
+    slow_withdraw: Option<i64>,
+    /// Guarded withdrawals get no answer (a lock wait on the lease row).
+    hang_withdraws: bool,
     /// An upload that commits right before the next placeholder install.
     upload_before_placeholder: Option<StoredCertificate>,
     now: i64,
@@ -670,6 +676,8 @@ impl World {
             fail_put_account: false,
             account_race: None,
             steal_before_withdraw: false,
+            slow_withdraw: None,
+            hang_withdraws: false,
             upload_before_placeholder: None,
             fail_install: false,
             now: T0,
@@ -2690,6 +2698,18 @@ impl TlsStore for Handle {
         kind: ChallengeKind,
         token: &str,
     ) -> rp_store::Result<bool> {
+        let hang = {
+            let mut world = self.lock();
+            if world.hang_withdraws {
+                // Unanswered, and cancelled by the controller: like a
+                // failed withdrawal, the row is left to its expiry.
+                world.remove_failed.insert(token.to_string());
+            }
+            world.hang_withdraws
+        };
+        if hang {
+            std::future::pending::<()>().await;
+        }
         let mut world = self.lock();
         if guard.now != world.now {
             let node = self.node;
@@ -2698,6 +2718,13 @@ impl TlsStore for Handle {
                 format!("node{node} withdrew with a guard of another time"),
             );
         }
+        // The answer may take long (a lock wait, a stalled connection):
+        // the lease can run out meanwhile.
+        let slow = match world.slow_withdraw.take() {
+            Some(d) => Some(d),
+            None if !world.calm && world.rng.chance(0.01) => Some(world.rng.range(1, 400)),
+            None => None,
+        };
         // The direct tests: the lease passed to another node, which
         // published the same token again, just before this delete runs.
         if world.steal_before_withdraw {
@@ -2721,13 +2748,17 @@ impl TlsStore for Handle {
             .lease
             .as_ref()
             .is_some_and(|(owner, until)| *owner == guard.owner && *until > guard.now);
-        if !holds {
-            return Ok(false);
+        if holds {
+            world
+                .rows
+                .remove(&(name.to_string(), kind.as_str(), token.to_string()));
         }
-        world
-            .rows
-            .remove(&(name.to_string(), kind.as_str(), token.to_string()));
-        Ok(true)
+        if let Some(d) = slow {
+            world.now += d;
+            let node = self.node;
+            world.log(format!("node{node}: the withdrawal's answer takes {d}s"));
+        }
+        Ok(holds)
     }
 
     async fn remove_challenge(
@@ -3438,6 +3469,7 @@ impl World {
         if !self.alive(node, inc) {
             return;
         }
+        self.nodes[node].steps_ended += 1;
         self.log(format!(
             "node{node} step: {:?} until {}",
             step.why,
@@ -3453,6 +3485,8 @@ impl World {
                 format!("node{node} ended a step with answers in memory"),
             );
         }
+        // An expired row (past the attempt's deadline) is no answer: no
+        // lookup returns it, and the node leaves it to the purge.
         let holds = self.lease_held_by(node, self.now);
         let leftover: Vec<String> = self
             .rows
@@ -3460,6 +3494,7 @@ impl World {
             .filter(|r| {
                 holds
                     && r.publisher == (node, inc)
+                    && r.challenge.expires_at > self.now
                     && !self.remove_failed.contains(&r.challenge.token)
             })
             .map(|r| r.challenge.token.clone())
@@ -4502,6 +4537,18 @@ impl Sim {
         self.poll();
     }
 
+    /// The first request in flight that `f` picks, once one is sent;
+    /// bounded like [`Self::run_until`].
+    fn wait_sent(&mut self, f: impl Fn(&Call) -> bool) -> u64 {
+        for _ in 0..5_000 {
+            if let Some(id) = self.sent(&f) {
+                return id;
+            }
+            self.tick();
+        }
+        panic!("never sent\n{}", report(&self.w()));
+    }
+
     fn run_until(&mut self, what: &str, done: impl Fn(&World) -> bool) {
         for _ in 0..5_000 {
             if done(&self.w()) {
@@ -5123,12 +5170,7 @@ fn a_failing_install_backs_off() {
 #[test]
 fn a_rate_limited_account_waits() {
     let mut sim = Sim::new(&[0], &[]);
-    let id = loop {
-        if let Some(id) = sim.sent(|c| matches!(c, Call::Open { .. })) {
-            break id;
-        }
-        sim.tick();
-    };
+    let id = sim.wait_sent(|c| matches!(c, Call::Open { .. }));
     let retry_after = sim.w().now + 5_000;
     sim.reply(
         id,
@@ -5266,12 +5308,7 @@ fn a_wait_for_the_counters_says_why() {
 #[test]
 fn order_not_ready_after_a_lost_finalize_is_no_failure() {
     let mut sim = Sim::new(&[0], &[]);
-    let id = loop {
-        if let Some(id) = sim.sent(|c| matches!(c, Call::Finalize { .. })) {
-            break id;
-        }
-        sim.tick();
-    };
+    let id = sim.wait_sent(|c| matches!(c, Call::Finalize { .. }));
     {
         // The authority acts, the answer is lost.
         let mut w = sim.w();
@@ -5316,12 +5353,7 @@ fn already_replaced_orders_again_without_replaces() {
             }
         )
     };
-    let id = loop {
-        if let Some(id) = sim.sent(with_replaces) {
-            break id;
-        }
-        sim.tick();
-    };
+    let id = sim.wait_sent(with_replaces);
     sim.reply(
         id,
         Reply::Acme(AcmeError::Problem {
@@ -5497,20 +5529,15 @@ fn a_resend_beyond_the_counters_waits() {
         w.nodes[0].wakes += 1;
     }
     sim.poll();
-    let id = loop {
-        if let Some(id) = sim.sent(|c| {
-            matches!(
-                c,
-                Call::NewOrder {
-                    replaces: Some(_),
-                    ..
-                }
-            )
-        }) {
-            break id;
-        }
-        sim.tick();
-    };
+    let id = sim.wait_sent(|c| {
+        matches!(
+            c,
+            Call::NewOrder {
+                replaces: Some(_),
+                ..
+            }
+        )
+    });
     sim.reply(
         id,
         Reply::Acme(AcmeError::Problem {
@@ -5536,12 +5563,7 @@ fn a_resend_beyond_the_counters_waits() {
 #[test]
 fn an_attempt_is_stamped_no_earlier_than_its_send() {
     let mut sim = Sim::new(&[0], &[]);
-    let id = loop {
-        if let Some(id) = sim.sent(|c| matches!(c, Call::Open { .. })) {
-            break id;
-        }
-        sim.tick();
-    };
+    let id = sim.wait_sent(|c| matches!(c, Call::Open { .. }));
     // The write before newOrder takes 3 s (under WRITE_LIMIT).
     sim.w().slow_save = Some(3);
     sim.answer(id);
@@ -5771,12 +5793,7 @@ fn a_problem_without_a_type_keeps_the_order() {
     // problem without a type.
     restart_node(&sim.world, &mut sim.nodes, 0);
     sim.poll();
-    let id = loop {
-        if let Some(id) = sim.sent(|c| matches!(c, Call::Order { .. })) {
-            break id;
-        }
-        sim.tick();
-    };
+    let id = sim.wait_sent(|c| matches!(c, Call::Order { .. }));
     sim.reply(
         id,
         Reply::Acme(AcmeError::Problem {
@@ -5888,12 +5905,7 @@ fn a_rate_limited_account_on_the_ari_path_waits() {
     }
     restart_node(&sim.world, &mut sim.nodes, 0);
     sim.poll();
-    let id = loop {
-        if let Some(id) = sim.sent(|c| matches!(c, Call::Open { .. })) {
-            break id;
-        }
-        sim.tick();
-    };
+    let id = sim.wait_sent(|c| matches!(c, Call::Open { .. }));
     let until = sim.w().now + 5_000;
     sim.reply(
         id,
@@ -5917,12 +5929,7 @@ fn a_rate_limited_account_on_the_ari_path_waits() {
 #[test]
 fn a_store_error_after_an_install_is_no_failure() {
     let mut sim = Sim::new(&[0], &[]);
-    let id = loop {
-        if let Some(id) = sim.sent(|c| matches!(c, Call::Certificate { .. })) {
-            break id;
-        }
-        sim.tick();
-    };
+    let id = sim.wait_sent(|c| matches!(c, Call::Certificate { .. }));
     // The write after the install fails; the one after the store error
     // goes through.
     sim.w().fail_saves = 1;
@@ -5942,12 +5949,7 @@ fn taking_an_install_in_ends_the_backoff() {
     sim.w().state_json = Some(format!("{{\"epoch\":{epoch},\"failures\":2}}"));
     sim.nodes[0] = Some(spawn(&sim.world, 0));
     sim.poll();
-    let id = loop {
-        if let Some(id) = sim.sent(|c| matches!(c, Call::Certificate { .. })) {
-            break id;
-        }
-        sim.tick();
-    };
+    let id = sim.wait_sent(|c| matches!(c, Call::Certificate { .. }));
     // Both writes after the install fail.
     sim.w().fail_saves = 2;
     sim.answer(id);
@@ -6053,12 +6055,7 @@ fn a_stored_valid_order_is_downloaded_not_reordered() {
 #[test]
 fn a_stored_processing_order_is_polled_not_reordered() {
     let mut sim = Sim::new(&[0], &[]);
-    let id = loop {
-        if let Some(id) = sim.sent(|c| matches!(c, Call::Finalize { .. })) {
-            break id;
-        }
-        sim.tick();
-    };
+    let id = sim.wait_sent(|c| matches!(c, Call::Finalize { .. }));
     // The authority takes the CSR (processing); the answer is lost with
     // the process.
     sim.w().act(id);
@@ -6187,4 +6184,142 @@ fn a_backoff_held_in_memory_is_cut_near_expiry() {
         "ordered after {}s",
         sent - urgent
     );
+}
+
+/// CodeRabbit 4934783048: a backoff set just before the certificate comes
+/// near its end (12 hours) is cut to the cap at the first urgent second,
+/// without a wake: the step sleeps no further than that second.
+#[test]
+fn a_backoff_into_the_urgent_window_is_cut_without_a_wake() {
+    let mut sim = Sim::new(&[0], &[]);
+    sim.run_until("the first certificate", |w| w.stats.installs == 1);
+    for _ in 0..20 {
+        sim.tick();
+    }
+    let urgent = {
+        // An hour before the urgent window; the next failure waits 12
+        // hours.
+        let mut w = sim.w();
+        let not_after = w.current_cert().unwrap().not_after;
+        w.now = not_after - limits::URGENT_WITHIN - 3_600;
+        let mut state = state_of(&w);
+        state.failures = 4;
+        w.state_json = Some(serde_json::to_string(&state).unwrap());
+        w.dns.insert(HOST.to_string(), Dns::Missing);
+        w.nodes[0].wakes += 1;
+        not_after - limits::URGENT_WITHIN
+    };
+    sim.poll();
+    while let Some(id) = sim.sent(|c| matches!(c, Call::Resolve { .. })) {
+        sim.answer(id);
+    }
+    {
+        let mut w = sim.w();
+        let state = state_of(&w);
+        assert_eq!(state.failures, 5);
+        assert!(state.next_attempt.unwrap() > urgent + 6 * 3_600);
+        w.dns.insert(HOST.to_string(), Dns::Here);
+    }
+    let orders = sim.w().order_sends.len();
+    sim.run_until("a renewal order", |w| w.order_sends.len() > orders);
+    let sent = *sim.w().order_sends.last().unwrap();
+    assert!(
+        sent - urgent <= 1 + limits::URGENT_BACKOFF + limits::URGENT_BACKOFF / 10,
+        "ordered {}s into the urgent window",
+        sent - urgent
+    );
+}
+
+/// CodeRabbit 4934783082: near expiry, a failure caps the backoff this
+/// process holds in memory too, not only the written one: the next look
+/// does not find the longer wait again.
+#[test]
+fn a_failure_near_expiry_cuts_the_backoff_held_in_memory() {
+    let mut sim = Sim::new(&[0], &[]);
+    sim.run_until("the first certificate", |w| w.stats.installs == 1);
+    for _ in 0..20 {
+        sim.tick();
+    }
+    {
+        // Not near expiry yet: a 12-hour wait, held only in memory.
+        let mut w = sim.w();
+        let not_after = w.current_cert().unwrap().not_after;
+        w.now = not_after - limits::URGENT_WITHIN - 3_600;
+        let mut state = state_of(&w);
+        state.failures = 4;
+        w.state_json = Some(serde_json::to_string(&state).unwrap());
+        w.dns.insert(HOST.to_string(), Dns::Missing);
+        w.fail_saves = 2;
+        w.nodes[0].wakes += 1;
+    }
+    sim.poll();
+    while let Some(id) = sim.sent(|c| matches!(c, Call::Resolve { .. })) {
+        sim.answer(id);
+    }
+    assert_eq!(state_of(&sim.w()).failures, 4, "the wait is in memory");
+    let urgent = {
+        // Near expiry: the DNS still fails, and this failure is written.
+        let mut w = sim.w();
+        w.now += 2 * 3_600;
+        w.nodes[0].wakes += 1;
+        w.now
+    };
+    sim.poll();
+    while let Some(id) = sim.sent(|c| matches!(c, Call::Resolve { .. })) {
+        sim.answer(id);
+    }
+    {
+        let mut w = sim.w();
+        assert_eq!(state_of(&w).failures, 5);
+        w.dns.insert(HOST.to_string(), Dns::Here);
+    }
+    let orders = sim.w().order_sends.len();
+    sim.run_until("a renewal order", |w| w.order_sends.len() > orders);
+    let sent = *sim.w().order_sends.last().unwrap();
+    assert!(
+        sent - urgent <= limits::URGENT_BACKOFF + limits::URGENT_BACKOFF / 10,
+        "ordered after {}s",
+        sent - urgent
+    );
+}
+
+/// CodeRabbit 4934783057: each withdrawal carries a guard of its own
+/// time: a slow first one does not leave the next with a stale one.
+#[test]
+fn each_withdrawal_has_a_guard_of_its_time() {
+    let mut sim = Sim::new(&[0], &[OPTIONAL[0]]);
+    sim.run_until("two stored answers", |w| w.rows.len() >= 2);
+    {
+        // The settings change: the attempt ends, withdrawing both, and the
+        // first withdrawal's answer is slow.
+        let mut w = sim.w();
+        w.slow_withdraw = Some(10);
+        let settings = w.settings.as_mut().unwrap();
+        settings.epoch += 1;
+        w.epoch_bumped();
+        w.nodes[0].wakes += 1;
+    }
+    sim.poll();
+    sim.run_until("the withdrawals", |w| {
+        w.slow_withdraw.is_none() && w.rows.is_empty()
+    });
+    sim.assert_clean();
+}
+
+/// CodeRabbit 4934783067: a withdrawal that gets no answer (a lock wait
+/// on the lease row) holds the controller no longer than its lease and
+/// the attempt's deadline.
+#[test]
+fn a_hanging_withdrawal_does_not_hold_the_controller() {
+    let mut sim = Sim::new(&[0], &[]);
+    sim.run_until("a stored answer", |w| !w.rows.is_empty());
+    let steps = {
+        let mut w = sim.w();
+        w.hang_withdraws = true;
+        w.nodes[0].steps_ended
+    };
+    sim.run_until("the step ends", |w| w.nodes[0].steps_ended > steps);
+    sim.w().hang_withdraws = false;
+    sim.run_until("the certificate", |w| w.stats.installs == 1);
+    sim.assert_clean();
 }

@@ -264,8 +264,11 @@ Idle ──due──▶ Leasing ──lease──▶ Ordering ──▶ Authoriz
   withdraws its answers from memory only: the next holder may have
   published the same token again for the same order. The controller
   removes a stored answer with `withdraw_challenge`, which checks the
-  lease in the delete's transaction, so a lease lost between the
-  controller's last look and the delete removes nothing. Its rows expire with
+  lease in the delete's transaction with a guard of the moment each
+  delete is sent, so a lease lost between the controller's last look and
+  the delete removes nothing. It waits on no delete past its lease (the
+  store would refuse it then) or the attempt's deadline (the rows expire
+  then): a delete can wait on the lease row. Its rows expire with
   its attempt's deadline (so do those of a process that crashed, when
   the next one resumes its order); the store leaves rows of older epochs and
   expired ones out of every answer, and purging them is the store's
@@ -420,7 +423,8 @@ source is ACME, as the database says when the change is written: an
 upload that comes in meanwhile makes the switch answer `tls.not_acme`.
 
 An uploaded (or imported) certificate brings its own key, which may be
-ECDSA P-256 or P-384, or RSA 2048, 3072 or 4096. The published records
+ECDSA P-256 or P-384, or RSA 2048, 3072 or 4096 (counted in the
+modulus's significant bits: a 3071-bit key is none of them). The published records
 decide whether to ask: when secure TLSA records are published and none
 names the new key (or that cannot be told), the console asks before the
 upload replaces the certificate; when one names it, it does not, whatever
@@ -441,7 +445,10 @@ well inside them:
 - After a failed order: wait 5 minutes, then 30 minutes, 2 hours, 6
   hours, and 12 hours from then on, each with up to 10 % random jitter.
   When the served certificate expires in less than 3 days, the wait is
-  capped at 1 hour.
+  capped at 1 hour: also a wait set earlier, written or held in memory,
+  and the controller looks again at the first second of those 3 days
+  rather than sleep through it. A `rateLimited` wait and the counts
+  below are not cut.
 - At most 3 orders per hour and 10 per day, whatever the reason,
   "Renew now" included. The console says when the next one is allowed.
 - At most 4 certificates for the same set of names in 7 days. An order

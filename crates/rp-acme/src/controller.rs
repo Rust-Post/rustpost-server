@@ -368,6 +368,21 @@ async fn timed<T>(clock: &dyn Clock, limit: i64, fut: impl Future<Output = T>) -
     }
 }
 
+/// The cap on backoff near expiry ([`Controller::cut_near_expiry`]) is
+/// applied when a step looks: a step that would sleep past the first
+/// second of that window looks again then, so a 12-hour backoff set just
+/// before it is cut without waiting for a wake.
+fn urgent_look(run: &Run, now: i64, step: Step) -> Step {
+    let first = run
+        .cert
+        .as_ref()
+        .map(|c| c.not_after - limits::URGENT_WITHIN + 1);
+    match first {
+        Some(first) if first > now && step.until > first => Step::at(first, step.why),
+        _ => step,
+    }
+}
+
 struct Account {
     directory: String,
     credentials: String,
@@ -478,7 +493,7 @@ impl Controller {
         };
         let result = self.work(&mut run).await;
         self.withdraw_all(&mut run).await;
-        match result {
+        let step = match result {
             Ok(step) => step,
             Err(Abort::Stale) => Step::at(self.now(), Why::Stale),
             Err(Abort::LostLease) => Step::at(self.now() + LEASE_RETRY, Why::Lease),
@@ -501,7 +516,8 @@ impl Controller {
                     Why::Error,
                 )
             }
-        }
+        };
+        urgent_look(&run, self.now(), step)
     }
 
     async fn load(&mut self) -> Result<Option<Run>, StoreError> {
@@ -809,23 +825,26 @@ impl Controller {
     async fn withdraw(&self, run: &mut Run, kind: ChallengeKind, name: &str, token: &str) {
         run.published.retain(|p| p.token != token);
         self.p.responder.withdraw(kind, name, token);
-        self.unstore(run.epoch, &[(kind, name.to_string(), token.to_string())])
+        self.unstore(run, &[(kind, name.to_string(), token.to_string())])
             .await;
     }
 
     /// Removes stored answers, only while the lease is this node's, checked
-    /// in the delete's transaction (`withdraw_challenge`): a node that lost
-    /// the lease leaves them to their expiry or to the next holder, which
-    /// may have published the same token again for the same order. A
-    /// failure leaves a row to its expiry, the attempt's deadline.
-    async fn unstore(&self, epoch: i64, answers: &[(ChallengeKind, String, String)]) {
-        let guard = self.guard(epoch);
+    /// in each delete's transaction (`withdraw_challenge`) with a guard of
+    /// the moment it is sent: a node that lost the lease leaves them to
+    /// their expiry or to the next holder, which may have published the
+    /// same token again for the same order. No delete is awaited past
+    /// this node's lease (the store would refuse it) or the attempt's
+    /// deadline (the rows expire then): a delete that waits on the lease
+    /// row must not hold the controller. A failure leaves a row to its
+    /// expiry, the attempt's deadline.
+    async fn unstore(&self, run: &Run, answers: &[(ChallengeKind, String, String)]) {
+        let end = self.lease_until.min(run.deadline);
         for (kind, name, token) in answers {
-            let _ = self
-                .p
-                .store
-                .withdraw_challenge(&guard, name, *kind, token)
-                .await;
+            let guard = self.guard(run.epoch);
+            let left = end.saturating_sub(guard.now).max(0);
+            let delete = self.p.store.withdraw_challenge(&guard, name, *kind, token);
+            let _ = timed(&*self.p.clock, left, delete).await;
         }
     }
 
@@ -847,7 +866,7 @@ impl Controller {
             .into_iter()
             .map(|p| (p.kind, p.name, p.token))
             .collect();
-        self.unstore(run.epoch, &answers).await;
+        self.unstore(run, &answers).await;
     }
 
     // -- The work of a step ------------------------------------------------
@@ -901,19 +920,7 @@ impl Controller {
         }
 
         let now = self.now();
-        // Near expiry, a backoff set earlier, when there was time, is cut
-        // to the cap once (written below): the certificate must not run
-        // out behind a 12-hour wait.
-        if let Some(cap) = limits::urgent_cap(run.cert.as_ref().map(|c| c.not_after - now)) {
-            if run.state.next_attempt.is_some_and(|t| t > now + cap) {
-                run.state.next_attempt = Some(now + cap);
-            }
-            if let Some((_, _, until)) = self.hold.as_mut()
-                && *until > now + cap
-            {
-                *until = now + cap;
-            }
-        }
+        self.cut_near_expiry(run, now);
         let allowed = self.allowed_at(run, &names, now);
         if allowed > now {
             // Written, so a wait held only in memory (a write that failed)
@@ -1744,6 +1751,25 @@ impl Controller {
         Ok(step)
     }
 
+    /// Near expiry, a backoff set earlier, when there was time, is cut to
+    /// the cap (rule 7): the one written and the one this process holds
+    /// in memory alike, or the certificate could run out behind a 12-hour
+    /// wait. A `rateLimited` wait and the counters are not backoff: they
+    /// hold by themselves ([`Self::allowed_at`]).
+    fn cut_near_expiry(&mut self, run: &mut Run, now: i64) {
+        let Some(cap) = limits::urgent_cap(run.cert.as_ref().map(|c| c.not_after - now)) else {
+            return;
+        };
+        if run.state.next_attempt.is_some_and(|t| t > now + cap) {
+            run.state.next_attempt = Some(now + cap);
+        }
+        if let Some((_, _, until)) = self.hold.as_mut()
+            && *until > now + cap
+        {
+            *until = now + cap;
+        }
+    }
+
     fn hold_until(&mut self, epoch: i64, generation: Option<i64>, until: i64) {
         let until = match self.hold {
             Some((e, g, held)) if e == epoch && g == generation => held.max(until),
@@ -1762,18 +1788,14 @@ impl Controller {
         final_order: bool,
     ) {
         let expires_in = run.cert.as_ref().map(|c| c.not_after - now);
+        // Never earlier than a wait already written (another node's
+        // backoff, a rateLimited wait, the counters), but near expiry no
+        // backoff, an earlier one included, is longer than the cap.
+        self.cut_near_expiry(run, now);
         let state = &mut run.state;
         state.failures += 1;
         let wait = limits::backoff(state.failures, expires_in, &self.p.hostname, now);
-        // Never earlier than a wait already written (another node's
-        // backoff, a rateLimited wait, the counters), but near expiry no
-        // backoff, an earlier one included, is longer than the cap (the
-        // rateLimited wait and the counters hold by themselves).
-        let written = match limits::urgent_cap(expires_in) {
-            Some(cap) => state.next_attempt.map(|t| t.min(now + cap)),
-            None => state.next_attempt,
-        };
-        state.next_attempt = Some(written.map_or(now + wait, |t| t.max(now + wait)));
+        state.next_attempt = Some(state.next_attempt.map_or(now + wait, |t| t.max(now + wait)));
         state.last_error = Some(LastError {
             at: now,
             code: code.into(),
