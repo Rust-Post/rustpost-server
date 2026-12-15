@@ -8,6 +8,10 @@ A guard that no run finds is either redundant (delete it) or untested
 (add the rule to the model, or a direct test).
 
 Usage: scripts/acme_seeded_bugs.py [--seeds N] [--only NAME ...]
+       scripts/acme_seeded_bugs.py --self-test
+
+A bug counts as detected only when a test failed; any other failure of
+the run (Cargo could not lock its build directory, say) is an error.
 
 Edits the sources in place and puts them back after each run, also on
 failure or Ctrl-C. Run it on a clean tree.
@@ -788,22 +792,22 @@ BUGS = [
         "no-look-at-the-urgent-window",
         "7",
         CONTROLLER,
-        "        Some(first) if first > now && step.until > first => Step::at(first, step.why),",
-        "        Some(first) if false && first > now && step.until > first => Step::at(first, step.why),",
+        "        Some(first) if first > started && step.until > first => Step::at(first, step.why),",
+        "        Some(first) if false && first > started && step.until > first => Step::at(first, step.why),",
     ),
     (
         "withdrawal-guard-reused",
         "3",
         CONTROLLER,
-        "        let end = self.lease_until.min(run.deadline);\n        for (kind, name, token) in answers {\n            let guard = self.guard(run.epoch);\n",
-        "        let end = self.lease_until.min(run.deadline);\n        let guard = self.guard(run.epoch);\n        for (kind, name, token) in answers {\n",
+        "        for (kind, name, token) in answers {\n            // One reading of the clock: the guard's time, and the check.\n            let guard = self.guard(run.epoch);\n",
+        "        let guard = self.guard(run.epoch);\n        for (kind, name, token) in answers {\n",
     ),
     (
         "withdrawal-unbounded",
         "9",
         CONTROLLER,
-        "            let _ = timed(&*self.p.clock, left, delete).await;",
-        "            let _ = (left, delete.await);",
+        "            let _ = timed_until(&*self.p.clock, end, delete).await;",
+        "            let _ = delete.await;",
     ),
     (
         "cancelled-order-handle-lost",
@@ -818,6 +822,34 @@ BUGS = [
         X509,
         "                (bytes.len() * 8).saturating_sub(first.leading_zeros() as usize),",
         "                (bytes.len() * 8).saturating_sub(0 * first.leading_zeros() as usize),",
+    ),
+    (
+        "urgent-look-after-the-write",
+        "7",
+        CONTROLLER,
+        "        urgent_look(&run, now, step)",
+        "        urgent_look(&run, self.now(), step)",
+    ),
+    (
+        "withdrawal-past-the-budget",
+        "9",
+        CONTROLLER,
+        "            if guard.now >= end {\n                return;\n            }\n",
+        "",
+    ),
+    (
+        "withdrawal-bound-by-the-lease-only",
+        "9",
+        CONTROLLER,
+        "        let end = self.lease_until.min(run.deadline);",
+        "        let end = self.lease_until;",
+    ),
+    (
+        "withdrawal-bound-by-the-deadline-only",
+        "9",
+        CONTROLLER,
+        "        let end = self.lease_until.min(run.deadline);",
+        "        let end = run.deadline;",
     ),
 ]
 
@@ -837,16 +869,56 @@ def run_model(seeds, steps):
         )
     except subprocess.TimeoutExpired:
         return "timed out", ""
-    output = result.stdout + result.stderr
-    if result.returncode == 0:
+    return classify(result.returncode, result.stdout + result.stderr)
+
+
+def classify(returncode, output):
+    """The verdict on one run of the tests, and a line that says why."""
+    if returncode == 0:
         return "missed", ""
     if "error[" in output or "could not compile" in output:
         return "does not build", output[-2000:]
-    found = [line.strip() for line in output.splitlines() if line.strip().startswith("rule ")]
-    return "detected", (found[0] if found else output.strip().splitlines()[-1])
+    # Detected only when a test failed: any other failure (Cargo could not
+    # lock its build directory, the runner was killed) proves nothing.
+    lines = [line.strip() for line in output.splitlines()]
+    failed = [line for line in lines if line.endswith("--- FAILED")]
+    if not failed or not any(line.startswith("test result: FAILED") for line in lines):
+        return "error", (lines[-1] if lines else f"exit {result.returncode}")
+    rules = [line for line in lines if line.startswith("rule ")]
+    return "detected", (rules[0] if rules else failed[0])
+
+
+def self_test():
+    """Checks `classify` on the outputs it must tell apart."""
+    failed_rule = (
+        "test model ... FAILED\nmodel --- FAILED\n  rule 6: node0 left an answer\n"
+        "test result: FAILED. 54 passed; 1 failed\n"
+    )
+    failed_direct = (
+        "x509::tests::rsa_sizes --- FAILED\nthread 'x' panicked at src/x509.rs:1:1:\n"
+        "test result: FAILED. 7 passed; 1 failed\n"
+    )
+    lock = "Blocking waiting for file lock on build directory\nerror: failed to acquire lock\n"
+    killed = "test result: ok. 32 passed; 0 failed\n"
+    cases = [
+        (0, "test result: ok. 55 passed\n", "missed"),
+        (101, failed_rule, "detected"),
+        (101, failed_direct, "detected"),
+        (101, "error[E0308]: mismatched types\nerror: could not compile `rp-acme`\n", "does not build"),
+        (101, lock, "error"),
+        (-9, killed, "error"),
+    ]
+    for returncode, output, wanted in cases:
+        verdict, detail = classify(returncode, output)
+        assert verdict == wanted, (returncode, output, verdict, detail)
+    assert classify(101, failed_rule)[1].startswith("rule 6")
+    print(f"self-test: {len(cases)} cases pass")
 
 
 def main():
+    if sys.argv[1:] == ["--self-test"]:
+        self_test()
+        return
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--seeds", type=int, default=1000)
     parser.add_argument("--steps", type=int, default=1500)

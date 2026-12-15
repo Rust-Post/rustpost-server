@@ -266,9 +266,9 @@ Idle ──due──▶ Leasing ──lease──▶ Ordering ──▶ Authoriz
   removes a stored answer with `withdraw_challenge`, which checks the
   lease in the delete's transaction with a guard of the moment each
   delete is sent, so a lease lost between the controller's last look and
-  the delete removes nothing. It waits on no delete past its lease (the
-  store would refuse it then) or the attempt's deadline (the rows expire
-  then): a delete can wait on the lease row. Its rows expire with
+  the delete removes nothing. It sends and waits on no delete past its
+  lease (the store would refuse it then) or the attempt's deadline (the
+  rows expire then): a delete can wait on the lease row. Its rows expire with
   its attempt's deadline (so do those of a process that crashed, when
   the next one resumes its order); the store leaves rows of older epochs and
   expired ones out of every answer, and purging them is the store's
@@ -463,7 +463,8 @@ well inside them:
   When the served certificate expires in less than 3 days, the wait is
   capped at 1 hour: also a wait set earlier, written or held in memory,
   and the controller looks again at the first second of those 3 days
-  rather than sleep through it. A `rateLimited` wait and the counts
+  rather than sleep through it (at once, when they began while it was
+  writing the wait). A `rateLimited` wait and the counts
   below are not cut.
 - At most 3 orders per hour and 10 per day, whatever the reason,
   "Renew now" included. The console says when the next one is allowed.
