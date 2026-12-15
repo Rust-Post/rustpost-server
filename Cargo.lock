@@ -3589,6 +3589,7 @@ dependencies = [
  "rp-mailauth",
  "rp-mime",
  "rp-sieve",
+ "rp-spam",
  "rp-store",
  "rp-store-postgres",
  "serde",
