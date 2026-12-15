@@ -36,7 +36,10 @@
 //!    stored at the moment of the write; whether settings changed at all
 //!    is decided by the write; a key's first sighting in DNS is cleared by
 //!    [`TlsStore::forget_tls_key_seen`] only if it is the one the caller
-//!    saw.
+//!    saw; a switch commits only with the sighting its wait was decided
+//!    on; a settings save with [`ExpectedEpoch::NoSettings`] or
+//!    [`ExpectedEpoch::Epoch`] commits only if the settings are still those
+//!    the caller read (compare and set).
 
 use crate::Result;
 use async_trait::async_trait;
@@ -186,6 +189,18 @@ pub struct SettingsWritten {
     pub changed: bool,
 }
 
+/// What a settings save expects to replace (rule 8).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ExpectedEpoch {
+    /// Whatever is stored (the command line, setup).
+    #[default]
+    Any,
+    /// No settings stored yet.
+    NoSettings,
+    /// The settings of this epoch.
+    Epoch(i64),
+}
+
 /// What [`TlsStore::put_tls_settings`] writes; the epoch is the store's.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TlsSettingsUpdate {
@@ -196,6 +211,10 @@ pub struct TlsSettingsUpdate {
     pub challenge: ChallengeKind,
     pub key_type: KeyType,
     pub names: Vec<String>,
+    /// Compare and set: anything but `Any` fails with
+    /// `Conflict("tls_settings")`, writing nothing, when the stored
+    /// settings are not the expected ones.
+    pub expected_epoch: ExpectedEpoch,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -301,12 +320,20 @@ pub trait TlsStore: Send + Sync {
         state: KeyState,
         now: i64,
     ) -> Result<TlsKey>;
-    /// Makes the `Next` key `Current` and the old one `Retired`, and bumps
-    /// the epoch (rule 1), if the `Next` key is `expected_next` (rule 7).
-    /// `NotFound` without a `Next` key, `Conflict("tls_key")` when it is
-    /// another one, `Conflict("tls_source")` unless the source is `Acme`
-    /// (rule 8).
-    async fn switch_tls_key(&self, expected_next: i64, now: i64) -> Result<TlsSettings>;
+    /// Makes the `Next` key `Current` and the old one `Retired`, bumps the
+    /// epoch (rule 1) and sets "Renew now" to `now`, all in one
+    /// transaction, if the `Next` key is `expected_next` (rule 7) with the
+    /// first sighting `expected_seen` the caller's wait was decided on
+    /// (rule 8). `NotFound` without a `Next` key, `Conflict("tls_key")`
+    /// when it is another one, `Conflict("tls_key_seen")` when its sighting
+    /// is another one, `Conflict("tls_source")` unless the source is
+    /// `Acme` (rule 8).
+    async fn switch_tls_key(
+        &self,
+        expected_next: i64,
+        expected_seen: Option<i64>,
+        now: i64,
+    ) -> Result<TlsSettings>;
     /// Deletes the `Next` key if it is `expected_next` (rule 7); retires it
     /// instead when a certificate names it. `NotFound` without a `Next`
     /// key, `Conflict("tls_key")` when it is another one.
@@ -315,11 +342,10 @@ pub trait TlsStore: Send + Sync {
     /// Clears the first sighting of `key_id`, if it is still `seen_at`: its
     /// record is gone from DNS, and a later sighting starts the wait again
     /// (docs/acme.md 6, rule 8).
+    /// A store that keeps no sightings has none to forget.
     async fn forget_tls_key_seen(&self, key_id: i64, seen_at: i64) -> Result<()> {
         let _ = (key_id, seen_at);
-        Err(crate::StoreError::Backend(
-            "forgetting a sighting is not supported".into(),
-        ))
+        Ok(())
     }
 
     /// The certificate with the highest generation (rule 3).

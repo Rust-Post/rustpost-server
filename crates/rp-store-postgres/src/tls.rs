@@ -20,8 +20,8 @@
 //!   so generations follow commit order. A guarded install checks its
 //!   guard as every guarded write does (`FOR SHARE`); the advisory lock
 //!   alone orders installs. Every path takes its locks in the order
-//!   settings, lease, install lock, keys, so none waits for another in a
-//!   circle.
+//!   settings save lock ([`SETTINGS_LOCK`], saves only), settings, lease,
+//!   install lock, keys, so none waits for another in a circle.
 //! - Rule 4: a partial unique index on `tls_key (state)`; a concurrent
 //!   second key in the same state fails at its insert.
 //! - Rule 5: `INSERT .. ON CONFLICT DO NOTHING`, then a read of what is
@@ -30,9 +30,9 @@
 use crate::{PostgresStore, map_err};
 use async_trait::async_trait;
 use rp_store::tls::{
-    ACME_LEASE, CertSource, ChallengeKind, Eab, EabUpdate, KeyState, KeyType, LeaseGuard,
-    NewCertificate, SettingsWritten, StoredCertificate, StoredChallenge, TlsKey, TlsSettings,
-    TlsSettingsUpdate, TlsStore, UploadKey,
+    ACME_LEASE, CertSource, ChallengeKind, Eab, EabUpdate, ExpectedEpoch, KeyState, KeyType,
+    LeaseGuard, NewCertificate, SettingsWritten, StoredCertificate, StoredChallenge, TlsKey,
+    TlsSettings, TlsSettingsUpdate, TlsStore, UploadKey,
 };
 use rp_store::{Result, StoreError};
 use sqlx::Row;
@@ -40,9 +40,12 @@ use sqlx::postgres::PgRow;
 
 type Conn = sqlx::PgConnection;
 
-/// The advisory lock every certificate install holds (rule 3). A constant
-/// of its own: no other code takes advisory locks.
+/// The advisory lock every certificate install holds (rule 3). Constants
+/// of their own: no other code takes advisory locks.
 pub(crate) const INSTALL_LOCK: i64 = 0x7470_6c73_6365_7274;
+/// The advisory lock every settings save takes first (rule 8): the row
+/// lock cannot order two first saves, when there is no row yet.
+pub(crate) const SETTINGS_LOCK: i64 = 0x7470_6c73_7365_7474;
 
 const SETTINGS_COLUMNS: &str = "source, epoch, directory_url, contact, eab_key_id, \
      eab_hmac_key, challenge, key_type, names, renew_requested_at, updated_at";
@@ -161,7 +164,14 @@ pub(crate) async fn put_tls_settings(
     now: i64,
 ) -> Result<SettingsWritten> {
     // Rule 8: the binding to keep and whether anything changes are decided
-    // against the row as it is now, locked until the commit.
+    // against the row as it is now, locked until the commit. Two saves are
+    // ordered by SETTINGS_LOCK first, which also holds when there is no
+    // row yet for FOR UPDATE to lock.
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(SETTINGS_LOCK)
+        .execute(&mut *conn)
+        .await
+        .map_err(map_err)?;
     let stored = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {SETTINGS_COLUMNS} FROM tls_settings WHERE id = 1 FOR UPDATE"
     )))
@@ -170,6 +180,17 @@ pub(crate) async fn put_tls_settings(
     .map_err(map_err)?
     .map(|row| settings_from(&row))
     .transpose()?;
+    // Rule 8, compare and set: the settings the caller read are still
+    // the stored ones.
+    let found = stored.as_ref().map(|s| s.epoch);
+    let expected = match update.expected_epoch {
+        ExpectedEpoch::Any => found,
+        ExpectedEpoch::NoSettings => None,
+        ExpectedEpoch::Epoch(epoch) => Some(epoch),
+    };
+    if found != expected {
+        return Err(StoreError::Conflict("tls_settings"));
+    }
     let eab = match update.eab {
         EabUpdate::Set(eab) => Some(eab),
         EabUpdate::Clear => None,
@@ -356,7 +377,12 @@ async fn add_tls_key(
     key_from(&row)
 }
 
-async fn switch_tls_key(conn: &mut Conn, expected_next: i64, now: i64) -> Result<TlsSettings> {
+async fn switch_tls_key(
+    conn: &mut Conn,
+    expected_next: i64,
+    expected_seen: Option<i64>,
+    now: i64,
+) -> Result<TlsSettings> {
     // The settings row first, as every other path takes it.
     let next: Option<(i64, String)> =
         sqlx::query_as("SELECT id, key_type FROM tls_key WHERE state = 'next'")
@@ -374,18 +400,23 @@ async fn switch_tls_key(conn: &mut Conn, expected_next: i64, now: i64) -> Result
     }
     // Read again under the lock: a concurrent switch or drop that came
     // first is visible now.
-    let next: Option<i64> =
-        sqlx::query_scalar("SELECT id FROM tls_key WHERE state = 'next' FOR UPDATE")
+    let next: Option<(i64, Option<i64>)> =
+        sqlx::query_as("SELECT id, first_seen_in_dns FROM tls_key WHERE state = 'next' FOR UPDATE")
             .fetch_optional(&mut *conn)
             .await
             .map_err(map_err)?;
-    let Some(next) = next else {
+    let Some((next, seen)) = next else {
         // The caller's transaction is rolled back, and the epoch with it.
         return Err(StoreError::NotFound("tls_key"));
     };
     // Rule 7: the key the administrator's checks were made for.
     if next != expected_next {
         return Err(StoreError::Conflict("tls_key"));
+    }
+    // Rule 8: the sighting the wait was decided on; a record forgotten and
+    // seen again meanwhile starts the wait again.
+    if seen != expected_seen {
+        return Err(StoreError::Conflict("tls_key_seen"));
     }
     // Retire first: the index allows one current key at any moment.
     sqlx::query("UPDATE tls_key SET state = 'retired' WHERE state = 'current'")
@@ -397,7 +428,18 @@ async fn switch_tls_key(conn: &mut Conn, expected_next: i64, now: i64) -> Result
         .execute(&mut *conn)
         .await
         .map_err(map_err)?;
-    Ok(settings)
+    // The next renewal uses the new key at once (docs/acme.md 6), in the
+    // same transaction as the switch.
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE tls_settings SET renew_requested_at = $1 WHERE id = 1 \
+         RETURNING {SETTINGS_COLUMNS}"
+    )))
+    .bind(now)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(map_err)?;
+    let _ = settings;
+    settings_from(&row)
 }
 
 /// Drops the staged key `expected_next` (rule 7).
@@ -877,8 +919,18 @@ impl TlsStore for PostgresStore {
         write!(self, |c| add_tls_key(c, key_type, pkcs8, state, now))
     }
 
-    async fn switch_tls_key(&self, expected_next: i64, now: i64) -> Result<TlsSettings> {
-        write!(self, |c| switch_tls_key(c, expected_next, now))
+    async fn switch_tls_key(
+        &self,
+        expected_next: i64,
+        expected_seen: Option<i64>,
+        now: i64,
+    ) -> Result<TlsSettings> {
+        write!(self, |c| switch_tls_key(
+            c,
+            expected_next,
+            expected_seen,
+            now
+        ))
     }
 
     async fn drop_next_tls_key(&self, expected_next: i64) -> Result<()> {

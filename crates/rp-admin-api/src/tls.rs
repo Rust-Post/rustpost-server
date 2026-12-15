@@ -27,8 +27,9 @@
 //! 6. Every decision that depends on stored state is made inside the
 //!    store transaction that writes (`rp_store::tls` rules 7 and 8): staging
 //!    and switching a key need ACME as the source then, a `null` binding
-//!    keeps the one stored then, and only a write that changes something
-//!    starts an epoch and wakes the controller. A change commits only
+//!    keeps the one stored then, an `expectedEpoch` is compared then
+//!    (compare and set), and only a write that changes something starts an
+//!    epoch and wakes the controller. A change commits only
 //!    against the state it was checked on: a key switch
 //!    or drop names the staged key by the TLSA record the administrator
 //!    saw, and an upload the generation its checks (the DANE one
@@ -51,8 +52,8 @@ use rp_acme::{AccountRequest, AcmeError, AcmeState, Authorities};
 use rp_mail::admin::ListQuery;
 use rp_store::StoreError;
 use rp_store::tls::{
-    CertSource, ChallengeKind, Eab, EabUpdate, KeyState, KeyType, NewCertificate, TlsKey,
-    TlsSettings, TlsSettingsUpdate, TlsStore, UploadKey,
+    CertSource, ChallengeKind, Eab, EabUpdate, ExpectedEpoch, KeyState, KeyType, NewCertificate,
+    TlsKey, TlsSettings, TlsSettingsUpdate, TlsStore, UploadKey,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -145,7 +146,8 @@ pub struct ServedCertificate {
     pub issuer: String,
     pub not_before: String,
     pub not_after: String,
-    /// `ecdsa-p256`, `rsa-2048`, or `null` for another key.
+    /// `ecdsa-p256`, `ecdsa-p384`, `rsa-2048`, `rsa-3072`, `rsa-4096`, or
+    /// `null` for another key.
     pub key_type: Option<String>,
     /// The `3 1 1` TLSA value of its key.
     pub tlsa: String,
@@ -247,6 +249,9 @@ pub struct TlsStatus {
     /// serve yet (it loads it within a minute, or refused it); `null`
     /// otherwise.
     pub pending_generation: Option<i64>,
+    /// The epoch of the stored settings, `null` without any: what `PUT
+    /// /api/admin/tls/acme` takes back as `expectedEpoch`.
+    pub settings_epoch: Option<i64>,
     /// `null` unless the source is `acme`.
     pub acme: Option<AcmeStatus>,
     pub keys: TlsKeys,
@@ -286,6 +291,21 @@ pub struct PutAcme {
     pub agree_terms: bool,
     #[serde(default)]
     pub eab: Option<EabInput>,
+    /// Compare and set: the `settingsEpoch` the console read, or `null`
+    /// when it read no settings. Given, the change is written only if the
+    /// settings are still those (`tls.settings_changed` otherwise).
+    /// Absent, whatever is stored is replaced.
+    #[serde(default, deserialize_with = "present")]
+    #[schema(value_type = Option<i64>)]
+    pub expected_epoch: Option<Option<i64>>,
+}
+
+/// A field that may be `null`: present (`Some`, `null` included) or
+/// absent (`None`, through `#[serde(default)]`).
+fn present<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<Option<i64>>, D::Error> {
+    Option::<i64>::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -706,6 +726,7 @@ pub(crate) async fn status(admin: &Admin) -> Result<TlsStatus> {
         http_challenge_available: admin.tls.http_challenge,
         certificate: None,
         pending_generation: None,
+        settings_epoch: None,
         acme: None,
         keys: TlsKeys {
             current: None,
@@ -727,6 +748,7 @@ pub(crate) async fn status(admin: &Admin) -> Result<TlsStatus> {
     }
     let store = admin.tls.store.as_ref().ok_or_else(ApiError::not_found)?;
     let settings = store.tls_settings().await.map_err(store_error)?;
+    status.settings_epoch = settings.as_ref().map(|s| s.epoch);
     let certificate = store.current_certificate().await.map_err(store_error)?;
     let keys = store.tls_keys().await.map_err(store_error)?;
     let source = settings
@@ -833,7 +855,8 @@ pub async fn get_tls(State(admin): State<Admin>, authz: Authz) -> Result<Json<Tl
         (status = 200, body = TlsStatus),
         (status = 403, description = "`admin.forbidden`", body = Problem,
          content_type = "application/problem+json"),
-        (status = 409, description = "`tls.managed_by_file`", body = Problem,
+        (status = 409, description = "`tls.managed_by_file`; `tls.settings_changed`: `expectedEpoch` \
+                                      is not the stored settings' epoch", body = Problem,
          content_type = "application/problem+json"),
         (status = 422, description = "`acme.terms`; `tls.invalid` (the authority refused, \
                                       `detail` says why); `request.invalid` with \
@@ -951,6 +974,21 @@ pub async fn put_acme(
         return Err(ApiError::invalid(Vec::new()));
     };
 
+    // Compare and set (rule 6). Checked here too, so that a stale form
+    // opens no account; the store's check when it writes is the one that
+    // counts.
+    let expected_epoch = match body.expected_epoch {
+        None => ExpectedEpoch::Any,
+        Some(None) => ExpectedEpoch::NoSettings,
+        Some(Some(epoch)) => ExpectedEpoch::Epoch(epoch),
+    };
+    if expected_epoch != ExpectedEpoch::Any {
+        let read = store.tls_settings().await.map_err(store_error)?;
+        if read.map(|s| s.epoch) != body.expected_epoch.flatten() {
+            return Err(ApiError::tls("tls.settings_changed"));
+        }
+    }
+
     // Rule 3: the directory answers before anything is stored.
     let now = admin.now();
     if let Some(authorities) = &admin.tls.authorities {
@@ -984,13 +1022,18 @@ pub async fn put_acme(
         challenge,
         key_type,
         names,
+        expected_epoch,
     };
-    // Saving the same settings again drops no running order: the store
-    // decides that against what it holds when it writes.
+    // Saving the same settings again drops no running order, and an
+    // expected epoch is compared: the store decides both against what it
+    // holds when it writes (rule 6).
     let written = store
         .put_tls_settings(update, now)
         .await
-        .map_err(store_error)?;
+        .map_err(|error| match error {
+            StoreError::Conflict("tls_settings") => ApiError::tls("tls.settings_changed"),
+            other => store_error(other),
+        })?;
     if written.changed {
         admin.tls_changed();
     }
@@ -1241,8 +1284,14 @@ async fn upload_checked(
         // DANE senders check the new key against what is published, not
         // against what was served before (an empty database, a
         // placeholder): asked when secure records are published and none
-        // names the key, or when that cannot be told.
-        if !confirm_key_change {
+        // names the key, or when that cannot be told. The current key
+        // again (certbot --reuse-key) changes nothing DANE sees: never
+        // asked, even when DNS does not answer.
+        let keys = store.tls_keys().await.map_err(store_error)?;
+        let current = keys
+            .iter()
+            .find(|k| k.state == KeyState::Current && rp_acme::x509::key_matches(info, &k.pkcs8));
+        if !confirm_key_change && current.is_none() {
             let covered = match tlsa_records(admin).await {
                 Tlsa::Unpublished => true,
                 Tlsa::Published { values, .. } => values.contains(&uploaded_tlsa),
@@ -1254,12 +1303,9 @@ async fn upload_checked(
         }
         // The uploaded key becomes the current one, unless it is already;
         // the key, the source and the certificate change in one
-        // transaction (TlsStore rule 6).
-        let keys = store.tls_keys().await.map_err(store_error)?;
-        let key = match keys
-            .iter()
-            .find(|k| k.state == KeyState::Current && rp_acme::x509::key_matches(info, &k.pkcs8))
-        {
+        // transaction (TlsStore rule 6), which also checks that the
+        // current key is still the one read here.
+        let key = match current {
             Some(current) => UploadKey::Current(current.id),
             None => UploadKey::New {
                 key_type,
@@ -1296,7 +1342,8 @@ async fn upload_checked(
 pub async fn stage_key(State(admin): State<Admin>, authz: Authz) -> Result<Json<TlsStatus>> {
     authz.require_server_admin()?;
     let store = admin.tls_store_for_change()?.clone();
-    require_acme(&*store).await?;
+    // Whether the source is ACME is the store's to decide, when it adds
+    // the key (rule 6): an earlier read here would only race an upload.
     let keys = store.tls_keys().await.map_err(store_error)?;
     if !keys.iter().any(|k| k.state == KeyState::Next) {
         let settings = store.tls_settings().await.map_err(store_error)?;
@@ -1364,8 +1411,10 @@ fn named_staged_key<'a>(
 /// write (`rp_store::tls` rule 7).
 fn key_change_error(error: StoreError) -> ApiError {
     match error {
-        // Rule 6: the store found the source is no longer ACME.
+        // Rule 6: the store found the source is no longer ACME, or the
+        // sighting the wait was decided on was forgotten and made again.
         StoreError::Conflict("tls_source") => ApiError::tls("tls.not_acme"),
+        StoreError::Conflict("tls_key_seen") => ApiError::tls("tls.key_switch_early"),
         StoreError::NotFound(_) | StoreError::Conflict(_) => ApiError::tls("tls.key_changed"),
         other => store_error(other),
     }
@@ -1403,23 +1452,18 @@ pub async fn switch_key(
     let now = admin.now();
     let keys = store.tls_keys().await.map_err(store_error)?;
     let (next, tlsa) = named_staged_key(&admin, &keys, &choice, now)?;
-    let (_, allowed) = switch_window(&admin, &*store, next, Some(&tlsa), now).await?;
+    let (seen, allowed) = switch_window(&admin, &*store, next, Some(&tlsa), now).await?;
     if !allowed.is_some_and(|at| at <= now) {
         return Err(ApiError::tls("tls.key_switch_early"));
     }
-    // The store switches only the key checked above (rule 6).
-    let settings = store
-        .switch_tls_key(next.id, now)
+    // The store switches only the key checked above, with the sighting
+    // the wait was decided on, and asks for the renewal in the same
+    // transaction (rule 6).
+    store
+        .switch_tls_key(next.id, seen, now)
         .await
         .map_err(key_change_error)?;
-    let renewal = if settings.source == CertSource::Acme {
-        store.request_renewal(now).await
-    } else {
-        Ok(())
-    };
-    // The switch committed: wake the controller whatever the request did.
     admin.tls_changed();
-    renewal.map_err(store_error)?;
     Ok(Json(status(&admin).await?))
 }
 

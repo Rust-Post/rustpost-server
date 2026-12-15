@@ -638,8 +638,8 @@ section 11 has the full answer of `GET`). Every route answers like
 
 | Method and path | Does |
 |---|---|
-| `GET /api/admin/tls` | the source (`acme`, `uploaded`, `files`, `selfSigned` or `none`), the certificate this node's listener serves, `pendingGeneration` (a newer generation in the database not served yet, or null), the ACME settings and status, the current and the staged key, the optional names offered per hosted domain |
-| `PUT /api/admin/tls/acme` | `{directory, contact, challenge, keyType, names, agreeTerms, eab}`: switch to ACME or change it |
+| `GET /api/admin/tls` | the source (`acme`, `uploaded`, `files`, `selfSigned` or `none`), the certificate this node's listener serves, `pendingGeneration` (a newer generation in the database not served yet, or null), `settingsEpoch` (the stored settings' epoch, or null), the ACME settings and status, the current and the staged key, the optional names offered per hosted domain |
+| `PUT /api/admin/tls/acme` | `{directory, contact, challenge, keyType, names, agreeTerms, eab, expectedEpoch?}`: switch to ACME or change it |
 | `POST /api/admin/tls/acme/renew` | "Renew now", within the limits of docs/acme.md 7 |
 | `POST /api/admin/tls/preflight` | `{names}` → `{results: [{name, status, addresses}], hostnameAddresses}`; changes nothing |
 | `PUT /api/admin/tls/upload` | `{cert, key, confirmKeyChange}` (PEM) |
@@ -652,7 +652,8 @@ change is refused and `editable` is false), `tls.not_acme` (409: "Renew
 now" without ACME), `tls.dane_key_change` (409), `tls.key_switch_early`
 (409), `tls.key_changed` (409: no key is staged, or not the one `tlsa`
 names; nothing changed), `tls.changed` (409: other certificates kept
-coming in while an upload was checked), `tls.invalid` (422, `detail`
+coming in while an upload was checked), `tls.settings_changed` (409:
+`expectedEpoch` is not the stored settings' epoch; nothing written), `tls.invalid` (422, `detail`
 says why), `acme.rate_limited` (429 with `Retry-After`), `acme.terms`
 (422), `acme.unreachable` (502, `detail` says why). The switch and the
 drop without `tlsa` (or without a body) are 422 `request.invalid` with
@@ -782,6 +783,12 @@ These follow from the rules above; the OpenAPI document states them too.
     hostname is left out (it is always on the certificate). A name must be
     one of `candidates` or below a hosted domain. `challenge` and
     `keyType` default to `tls-alpn-01` and `ecdsa-p256`.
+  - `expectedEpoch` (optional, a number or `null`) is the
+    `settingsEpoch` the console read: given, the save is compared with
+    the stored settings in the transaction that writes (`null` expects
+    none) and answers `tls.settings_changed` with nothing written when
+    they changed; it is also checked before the account is opened.
+    Without it the save replaces whatever is stored.
   - Sending the settings that are stored already changes nothing: a
     running order is not dropped. The store decides that when it writes,
     against what it holds then. `keyType` is `ecdsa-p256` or `rsa-2048`.
@@ -801,13 +808,17 @@ These follow from the rules above; the OpenAPI document states them too.
     becomes `uploaded`. `tls.dane_key_change` is answered when the
     hostname has TLSA records that are secure, or that cannot be checked
     (a resolver without DNSSEC, a failed lookup), and none of them names
-    the new key; never when one names it.
+    the new key; never when one names it, nor when the key is the current
+    one (a renewal with the same key).
   - Key switch: allowed when the hostname publishes no secure TLSA record,
     or once the staged key's `3 1 1` record has been seen for the TTL the
     resolver reports (an hour when it reports none) and for at least 24
     hours. The first sighting is recorded by `GET` and by the switch; a
     lookup that finds the record gone forgets it, so a record that comes
-    back waits again. A lookup that fails is no sighting. Staging and
+    back waits again. A lookup that fails is no sighting. The switch
+    commits only with the sighting the wait was decided on
+    (`tls.key_switch_early` when it was renewed meanwhile), and sets
+    "Renew now" in the same transaction. Staging and
     switching answer `tls.not_acme` when the source is not ACME as the
     change is written (an upload meanwhile). The switch and the drop compare
     `tlsa` with the staged key in the same transaction as the change, so

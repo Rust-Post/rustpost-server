@@ -517,6 +517,39 @@ mod tests {
         assert!(key_from_pem(&pem("PRIVATE KEY", b"junk")).is_err());
     }
 
+    /// P-384 and RSA 3072/4096 keys, as certbot makes them, read from PEM
+    /// (PKCS #8 and, for P-384, SEC1), typed, and matched with their
+    /// certificates.
+    #[test]
+    fn p384_and_larger_rsa_keys_are_read() {
+        let p384 = generate_key(KeyType::EcdsaP384).unwrap();
+        assert_eq!(key_type(&p384), Some(KeyType::EcdsaP384));
+        let info = parse_chain(&self_signed(&p384, &names(), NOW, 1).unwrap()).unwrap();
+        assert_eq!(info.key_type, Some(KeyType::EcdsaP384));
+        assert!(key_matches(&info, &p384));
+        let sec1 = {
+            use aws_lc_rs::encoding::AsDer;
+            let pair = aws_lc_rs::signature::EcdsaKeyPair::from_pkcs8(
+                &aws_lc_rs::signature::ECDSA_P384_SHA384_ASN1_SIGNING,
+                &p384,
+            )
+            .unwrap();
+            let der: aws_lc_rs::encoding::EcPrivateKeyRfc5915Der<'_> =
+                pair.private_key().as_der().unwrap();
+            der.as_ref().to_vec()
+        };
+        let from_sec1 = key_from_pem(&pem("EC PRIVATE KEY", &sec1)).unwrap();
+        assert_eq!(key_type(&from_sec1), Some(KeyType::EcdsaP384));
+        assert!(key_matches(&info, &from_sec1));
+        for (key_type_wanted, _bits) in [(KeyType::Rsa3072, 3072), (KeyType::Rsa4096, 4096)] {
+            let rsa = generate_key(key_type_wanted).unwrap();
+            assert_eq!(key_type(&rsa), Some(key_type_wanted));
+            let info = parse_chain(&self_signed(&rsa, &names(), NOW, 1).unwrap()).unwrap();
+            assert_eq!(info.key_type, Some(key_type_wanted));
+            assert!(key_matches(&info, &rsa));
+        }
+    }
+
     /// The privateKey OCTET STRING of a PKCS #8 PrivateKeyInfo.
     fn pkcs8_inner(der: &[u8]) -> Vec<u8> {
         use x509_cert::der::asn1::{AnyRef, OctetStringRef};

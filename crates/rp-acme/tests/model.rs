@@ -2301,13 +2301,23 @@ impl TlsStore for Handle {
         Ok(key)
     }
 
-    async fn switch_tls_key(&self, expected_next: i64, _now: i64) -> rp_store::Result<TlsSettings> {
+    async fn switch_tls_key(
+        &self,
+        expected_next: i64,
+        expected_seen: Option<i64>,
+        now: i64,
+    ) -> rp_store::Result<TlsSettings> {
         let mut world = self.lock();
         match world.keys.iter().find(|k| k.state == KeyState::Next) {
             None => return Err(StoreError::NotFound("tls_key")),
             Some(next) if next.id != expected_next => return Err(StoreError::Conflict("tls_key")),
+            Some(next) if next.first_seen_in_dns != expected_seen => {
+                return Err(StoreError::Conflict("tls_key_seen"));
+            }
             Some(_) => {}
         }
+        // "Renew now" with the switch, as the store does.
+        world.press(now);
         for key in &mut world.keys {
             key.state = match key.state {
                 KeyState::Current => KeyState::Retired,
@@ -4057,6 +4067,7 @@ fn setup(world: &W) {
             challenge: ChallengeKind::TlsAlpn01,
             key_type,
             names,
+            expected_epoch: rp_store::tls::ExpectedEpoch::Any,
         },
         T0,
     ))
@@ -4411,6 +4422,7 @@ impl Sim {
                 challenge: ChallengeKind::TlsAlpn01,
                 key_type: KeyType::EcdsaP256,
                 names: names.iter().map(|n| n.to_string()).collect(),
+                expected_epoch: rp_store::tls::ExpectedEpoch::Any,
             },
             T0,
         ))
@@ -5959,6 +5971,7 @@ fn the_placeholder_never_covers_an_upload() {
             challenge: ChallengeKind::TlsAlpn01,
             key_type: KeyType::EcdsaP256,
             names: Vec::new(),
+            expected_epoch: rp_store::tls::ExpectedEpoch::Any,
         },
         T0,
     ))

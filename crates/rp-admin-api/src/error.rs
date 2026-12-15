@@ -27,7 +27,7 @@ pub struct Problem {
     /// `csrf.missing_header`, `csrf.bad_origin` or `server.error`; for
     /// certificates `tls.managed_by_file`, `tls.not_acme`,
     /// `tls.dane_key_change`, `tls.key_switch_early`, `tls.key_changed`,
-    /// `tls.changed`, `tls.invalid`,
+    /// `tls.changed`, `tls.settings_changed`, `tls.invalid`,
     /// `acme.rate_limited`, `acme.terms` or `acme.unreachable`.
     pub code: &'static str,
     /// Why, in English, where the code alone does not say: `tls.invalid`
@@ -123,6 +123,10 @@ impl ApiError {
             "tls.key_changed" => (
                 StatusCode::CONFLICT,
                 "The staged key is not the one the request names",
+            ),
+            "tls.settings_changed" => (
+                StatusCode::CONFLICT,
+                "The settings changed since they were read; read them again",
             ),
             "tls.changed" => (
                 StatusCode::CONFLICT,

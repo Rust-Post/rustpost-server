@@ -1013,7 +1013,12 @@ impl rp_store::TlsStore for ChallengeStore {
     ) -> rp_store::Result<rp_store::tls::TlsKey> {
         unimplemented!()
     }
-    async fn switch_tls_key(&self, _: i64, _: i64) -> rp_store::Result<rp_store::tls::TlsSettings> {
+    async fn switch_tls_key(
+        &self,
+        _: i64,
+        _: Option<i64>,
+        _: i64,
+    ) -> rp_store::Result<rp_store::tls::TlsSettings> {
         unimplemented!()
     }
     async fn drop_next_tls_key(&self, _: i64) -> rp_store::Result<()> {

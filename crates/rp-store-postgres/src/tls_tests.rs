@@ -31,6 +31,7 @@ fn update() -> TlsSettingsUpdate {
         challenge: ChallengeKind::TlsAlpn01,
         key_type: KeyType::EcdsaP256,
         names: Vec::new(),
+        expected_epoch: rp_store::tls::ExpectedEpoch::Any,
     }
 }
 
@@ -661,7 +662,7 @@ async fn a_switch_waits_for_a_drop_under_way_and_changes_nothing() {
         .unwrap();
     let switch = tokio::spawn({
         let store = store.clone();
-        async move { store.switch_tls_key(next.id, NOW).await }
+        async move { store.switch_tls_key(next.id, None, NOW).await }
     });
     wait_for_waiter(&mut dropping, "the switch did not wait for the drop").await;
     commit(dropping).await;
@@ -674,4 +675,85 @@ async fn a_switch_waits_for_a_drop_under_way_and_changes_nothing() {
         store.tls_settings().await.unwrap().unwrap().epoch,
         settings.epoch
     );
+}
+
+/// Rule 8: a save that keeps the binding waits for a save under way and
+/// keeps the binding that one stores: with no settings row yet (ordered
+/// by the settings save lock) and with one (its row lock).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_keeping_save_waits_for_a_save_under_way() {
+    for with_row in [false, true] {
+        let store = Arc::new(testing::store().await);
+        if with_row {
+            store.put_tls_settings(update(), NOW).await.unwrap();
+        }
+        let binding = rp_store::tls::Eab {
+            key_id: "other".into(),
+            hmac_key: uuid::Uuid::now_v7().simple().to_string(),
+        };
+        let mut held = store.begin_alone().await;
+        let setting = TlsSettingsUpdate {
+            eab: EabUpdate::Set(binding.clone()),
+            ..update()
+        };
+        tls::put_tls_settings(&mut held, setting, NOW)
+            .await
+            .unwrap();
+        let keeping = tokio::spawn({
+            let store = store.clone();
+            async move {
+                let keep = TlsSettingsUpdate {
+                    eab: EabUpdate::Keep,
+                    ..update()
+                };
+                store.put_tls_settings(keep, NOW).await.unwrap()
+            }
+        });
+        wait_for_waiter(&mut held, "the keeping save did not wait").await;
+        commit(held).await;
+        let kept = keeping.await.unwrap();
+        assert!(kept.changed, "with_row {with_row}");
+        assert_eq!(kept.settings.eab, Some(binding), "with_row {with_row}");
+    }
+}
+
+/// Rule 8 against the other writers of the settings row: an upload under
+/// way (a new epoch, the source `uploaded`) when a compare-and-set save of
+/// the epoch before it runs. The save reads the row under its lock, so it
+/// waits, sees the new epoch and writes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_compare_and_set_save_waits_for_an_upload_under_way() {
+    let store = Arc::new(testing::store().await);
+    let read = store
+        .put_tls_settings(update(), NOW)
+        .await
+        .unwrap()
+        .settings;
+    let key = store
+        .add_tls_key(KeyType::EcdsaP256, b"k", KeyState::Current, NOW)
+        .await
+        .unwrap();
+    let mut upload = store.begin_alone().await;
+    tls::install_certificate(&mut upload, certificate(CertSource::Uploaded, key.id), NOW)
+        .await
+        .unwrap();
+    let save = tokio::spawn({
+        let store = store.clone();
+        async move {
+            let save = TlsSettingsUpdate {
+                expected_epoch: rp_store::tls::ExpectedEpoch::Epoch(read.epoch),
+                ..update()
+            };
+            store.put_tls_settings(save, NOW).await
+        }
+    });
+    wait_for_waiter(&mut upload, "the save did not wait for the upload").await;
+    commit(upload).await;
+    assert!(matches!(
+        save.await.unwrap(),
+        Err(StoreError::Conflict("tls_settings"))
+    ));
+    let settings = store.tls_settings().await.unwrap().unwrap();
+    assert_eq!(settings.source, CertSource::Uploaded);
+    assert_eq!(settings.epoch, read.epoch + 1);
 }

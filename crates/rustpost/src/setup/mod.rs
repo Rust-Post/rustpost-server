@@ -1047,6 +1047,7 @@ pub async fn apply(
             challenge: rp_store::tls::ChallengeKind::TlsAlpn01,
             key_type: rp_store::tls::KeyType::EcdsaP256,
             names: Vec::new(),
+            expected_epoch: rp_store::tls::ExpectedEpoch::Any,
         };
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
         tls_store

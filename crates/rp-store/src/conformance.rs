@@ -192,6 +192,7 @@ where
     tls::admin_changes_commit_only_against_their_baseline(make().await).await;
     tls::a_kept_binding_is_the_stored_one(make().await).await;
     tls::keys_are_staged_and_switched_only_under_acme(make().await).await;
+    tls::a_settings_save_is_compare_and_set(make().await).await;
     tls::a_forgotten_sighting_starts_again(make().await).await;
     tls::challenge_answers_follow_epoch_and_expiry(make().await).await;
     tls::a_renewal_request_needs_settings(make().await).await;

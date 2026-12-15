@@ -6,8 +6,8 @@
 //! tests, which hold a lock open at the step that matters.
 
 use crate::tls::{
-    ACME_LEASE, CertSource, ChallengeKind, Eab, EabUpdate, KeyState, KeyType, LeaseGuard,
-    NewCertificate, StoredChallenge, TlsSettingsUpdate, UploadKey,
+    ACME_LEASE, CertSource, ChallengeKind, Eab, EabUpdate, ExpectedEpoch, KeyState, KeyType,
+    LeaseGuard, NewCertificate, StoredChallenge, TlsSettingsUpdate, UploadKey,
 };
 use crate::{Store, StoreError};
 use std::sync::Arc;
@@ -27,6 +27,7 @@ fn acme_update(names: &[&str]) -> TlsSettingsUpdate {
         challenge: ChallengeKind::TlsAlpn01,
         key_type: KeyType::EcdsaP256,
         names: names.iter().map(|n| (*n).to_owned()).collect(),
+        expected_epoch: crate::tls::ExpectedEpoch::Any,
     }
 }
 
@@ -163,7 +164,7 @@ pub(crate) async fn settings_changes_bump_the_epoch(store: Arc<dyn Store>) {
         .add_tls_key(KeyType::EcdsaP256, b"next", KeyState::Next, NOW)
         .await
         .unwrap();
-    let switched = tls.switch_tls_key(next.id, NOW + 3).await.unwrap();
+    let switched = tls.switch_tls_key(next.id, None, NOW + 3).await.unwrap();
     assert_eq!(switched.epoch, 3);
     assert_eq!(switched.source, CertSource::Acme);
 
@@ -192,7 +193,7 @@ pub(crate) async fn a_key_switch_needs_a_staged_key(store: Arc<dyn Store>) {
         .settings;
     current_key(&*store).await;
     assert!(matches!(
-        tls.switch_tls_key(1, NOW).await,
+        tls.switch_tls_key(1, None, NOW).await,
         Err(StoreError::NotFound(_))
     ));
     assert_eq!(tls.tls_settings().await.unwrap(), Some(before));
@@ -687,7 +688,7 @@ pub(crate) async fn one_current_key_and_one_next_key(store: Arc<dyn Store>) {
     let switch = {
         let store = store.clone();
         let id = next.id;
-        tokio::spawn(async move { store.tls().switch_tls_key(id, NOW + 6).await })
+        tokio::spawn(async move { store.tls().switch_tls_key(id, Some(NOW + 5), NOW + 6).await })
     };
     let stage = {
         let store = store.clone();
@@ -770,7 +771,7 @@ pub(crate) async fn admin_changes_commit_only_against_their_baseline(store: Arc<
         .await
         .unwrap();
     assert!(matches!(
-        tls.switch_tls_key(checked.id, NOW).await,
+        tls.switch_tls_key(checked.id, None, NOW).await,
         Err(StoreError::Conflict("tls_key"))
     ));
     assert!(matches!(
@@ -786,7 +787,7 @@ pub(crate) async fn admin_changes_commit_only_against_their_baseline(store: Arc<
         settings.epoch
     );
     // The one that is staged goes through.
-    tls.switch_tls_key(other.id, NOW).await.unwrap();
+    tls.switch_tls_key(other.id, None, NOW).await.unwrap();
 
     // Uploads: decided against "no certificate", then against generation 1.
     let key = |name: &[u8]| UploadKey::New {
@@ -873,6 +874,43 @@ pub(crate) async fn a_kept_binding_is_the_stored_one(store: Arc<dyn Store>) {
     assert_eq!(cleared.settings.eab, None);
 }
 
+/// Rule 8, compare and set: a save that names the settings it read
+/// writes only over those.
+pub(crate) async fn a_settings_save_is_compare_and_set(store: Arc<dyn Store>) {
+    let tls = store.tls();
+    let expecting = |expected_epoch| TlsSettingsUpdate {
+        expected_epoch,
+        ..acme_update(&[])
+    };
+    assert!(matches!(
+        tls.put_tls_settings(expecting(ExpectedEpoch::Epoch(1)), NOW)
+            .await,
+        Err(StoreError::Conflict("tls_settings"))
+    ));
+    assert_eq!(tls.tls_settings().await.unwrap(), None);
+    let first = tls
+        .put_tls_settings(expecting(ExpectedEpoch::NoSettings), NOW)
+        .await
+        .unwrap()
+        .settings;
+    for stale in [
+        ExpectedEpoch::NoSettings,
+        ExpectedEpoch::Epoch(first.epoch + 1),
+    ] {
+        assert!(matches!(
+            tls.put_tls_settings(expecting(stale), NOW).await,
+            Err(StoreError::Conflict("tls_settings"))
+        ));
+    }
+    assert_eq!(tls.tls_settings().await.unwrap(), Some(first.clone()));
+    let second = tls
+        .put_tls_settings(expecting(ExpectedEpoch::Epoch(first.epoch)), NOW)
+        .await
+        .unwrap();
+    assert!(second.changed);
+    assert_eq!(second.settings.epoch, first.epoch + 1);
+}
+
 /// Rule 8: a key is staged and switched only while the source is ACME, as
 /// the store sees it when it writes.
 pub(crate) async fn keys_are_staged_and_switched_only_under_acme(store: Arc<dyn Store>) {
@@ -896,7 +934,7 @@ pub(crate) async fn keys_are_staged_and_switched_only_under_acme(store: Arc<dyn 
         .unwrap();
     let epoch = tls.tls_settings().await.unwrap().unwrap().epoch;
     assert!(matches!(
-        tls.switch_tls_key(staged.id, NOW).await,
+        tls.switch_tls_key(staged.id, None, NOW).await,
         Err(StoreError::Conflict("tls_source"))
     ));
     assert!(matches!(

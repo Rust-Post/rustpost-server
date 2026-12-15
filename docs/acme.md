@@ -160,9 +160,12 @@ port 80 through. Off by default: no new port is opened by an upgrade.
 The listener speaks HTTP/1.1 only (no h2c), gives a client 10 seconds
 for its request headers and closes every connection after 30 seconds
 whatever it does, so idle clients cannot hold its connection slots (an
-authority asks once and goes). One client address holds at most 4
-connections at once, so a single peer that keeps reconnecting cannot
-take every slot.
+authority asks once and goes). When every connection slot is taken, the
+oldest connection is closed to admit the new one: a client that keeps
+reconnecting only pushes out its own older connections, and an
+authority's validator gets through. Connections are not counted per
+address, so validators behind the same proxy, NAT or Docker port
+mapping as a busy client (section 9) are not refused.
 
 ### 3.3 DNS-01, later
 
@@ -386,8 +389,11 @@ as docs/dane.md section 5, done by the server:
    holds the RRset from before the new record was added, under the TTL it
    had then: a TTL lowered for the change does not show it. A lookup that
    finds the record gone again forgets the sighting: when it comes back,
-   the wait starts again.
-3. **Switch.** The next renewal (started at once) uses the staged key.
+   the wait starts again. The switch commits only with the sighting its
+   wait was decided on, so a sighting renewed while it ran makes it too
+   early.
+3. **Switch.** The next renewal (requested in the same transaction as the
+   switch) uses the staged key.
    The old record stays in use until the served certificate carries the
    new key: a renewal can fail or wait in backoff for longer than any
    TTL. What the API can tell is what the node that answers serves: its
@@ -415,7 +421,9 @@ ECDSA P-256 or P-384, or RSA 2048, 3072 or 4096. The published records
 decide whether to ask: when secure TLSA records are published and none
 names the new key (or that cannot be told), the console asks before the
 upload replaces the certificate; when one names it, it does not, whatever
-was stored before.
+was stored before. A certificate with the current key (certbot
+`--reuse-key`) never asks: it changes nothing DANE sees, even when the
+lookup fails.
 
 ---
 
@@ -676,6 +684,8 @@ API):
   },
   "pendingGeneration": null,        // a newer generation in the database the listener does
                                     // not serve yet (loaded within a minute, or refused); or null
+  "settingsEpoch": 3,               // the stored settings' epoch, null without any: what
+                                    // PUT .../acme takes back as expectedEpoch
   "acme": {                         // null unless source is acme
     "directory": "https://acme-v02.api.letsencrypt.org/directory",
     "contact": "mailto:postmaster@example.org",   // or null
@@ -724,6 +734,12 @@ the new key, and `confirmKeyChange` is false. `"eab": null` in `PUT
 /api/admin/tls/acme` keeps the binding stored for the same directory at
 the moment the settings are written, and settings already stored are no
 change (no new epoch); `keyType` there is `ecdsa-p256` or `rsa-2048`.
+It also takes `"expectedEpoch": <n> | null`, the `settingsEpoch` the
+console read (`null`: no settings): given, the settings are written only
+if they are still those, compared in the transaction that writes, and
+otherwise nothing is written and the answer is 409
+`tls.settings_changed` (read them again). Without it, whatever is stored
+is replaced (the command line, setup).
 Staging a key and switching to it answer `tls.not_acme` when the source
 is not ACME as the change is written. An upload is checked against the newest
 certificate in the database and stored only if that is still the newest;
@@ -744,7 +760,8 @@ loads it.
 Server administrators only. Problem codes: `tls.managed_by_file` (409), `tls.dane_key_change`
 (409), `tls.key_switch_early` (409), `tls.key_changed` (409, the staged
 key is not the one named), `tls.changed` (409, other certificates kept
-coming in during an upload), `tls.not_acme` (409, "Renew now"
+coming in during an upload), `tls.settings_changed` (409, `expectedEpoch`
+is not the stored settings' epoch), `tls.not_acme` (409, "Renew now"
 or a staged key when the source is not ACME),
 `tls.invalid` (422, with the reason), `acme.rate_limited` (429 with
 `Retry-After`), `acme.terms` (422), `acme.unreachable` (502, the

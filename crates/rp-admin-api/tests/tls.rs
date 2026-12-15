@@ -485,6 +485,7 @@ async fn a_new_server_has_nothing_yet_and_offers_names() {
             "httpChallengeAvailable": false,
             "certificate": null,
             "pendingGeneration": null,
+            "settingsEpoch": null,
             "acme": null,
             "keys": {"current": null, "next": null},
             "candidates": [
@@ -1693,6 +1694,7 @@ async fn a_null_eab_keeps_a_binding_stored_while_the_account_opened() {
             challenge: stored.challenge,
             key_type: stored.key_type,
             names: stored.names,
+            expected_epoch: rp_store::tls::ExpectedEpoch::Any,
         };
         store.put_tls_settings(other, NOW).await.unwrap();
     }));
@@ -1896,4 +1898,215 @@ async fn uploads_take_p384_and_larger_rsa_keys() {
 /// An EAB HMAC key made for the run (base64url): no key in the source.
 fn generated_hmac() -> String {
     uuid::Uuid::now_v7().simple().to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Review 4 of feature/acme.
+
+/// D1: the switch commits with the sighting its 24 h wait was decided on.
+/// The record is forgotten and seen again by other requests during the
+/// switch's own lookup: the sighting is new, so it is too early.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_switch_whose_sighting_was_renewed_meanwhile_is_early() {
+    let env = managed().await;
+    env.put_acme().await;
+    let staged = stage_directly(&env).await;
+    let next = env.staged_tlsa().await;
+    let name = format!("_25._tcp.{HOST}");
+    env.dns.set(&name, RecordKind::Tlsa, &[&next]);
+    let seen = env.root("GET", "/tls", None).await;
+    assert_eq!(
+        seen.body["keys"]["next"]["firstSeenInDns"],
+        "2027-01-15T08:00:00Z"
+    );
+    env.clock.store(NOW + 86_400, Ordering::SeqCst);
+    // Other requests: the record was gone (forgotten), and is back now.
+    let store = env.store.clone();
+    env.dns.during_next_tlsa_lookup(Box::pin(async move {
+        store.forget_tls_key_seen(staged, NOW).await.unwrap();
+        store.mark_tls_key_seen(staged, NOW + 86_400).await.unwrap();
+    }));
+    let early = env.switch(&next).await;
+    assert_eq!(early.status, StatusCode::CONFLICT, "{}", early.body);
+    assert_eq!(early.code(), "tls.key_switch_early");
+    let keys = env.store.tls_keys().await.unwrap();
+    let key = keys.iter().find(|k| k.id == staged).unwrap();
+    assert_eq!(key.state, KeyState::Next);
+}
+
+/// The switch asks for the renewal in its own transaction: "Renew now" is
+/// set with the switch, never one without the other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_switch_asks_for_the_renewal_with_it() {
+    let env = managed().await;
+    env.put_acme().await;
+    stage_directly(&env).await;
+    let next = env.staged_tlsa().await;
+    let switched = env.switch(&next).await;
+    assert_eq!(switched.status, StatusCode::OK, "{}", switched.body);
+    let settings = env.store.tls_settings().await.unwrap().unwrap();
+    assert_eq!(settings.renew_requested_at, Some(NOW));
+}
+
+/// The console's compare and set: `settingsEpoch` comes back as
+/// `expectedEpoch`; a stale one writes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn acme_settings_are_saved_only_over_what_was_read() {
+    let env = managed().await;
+    let empty = env.root("GET", "/tls", None).await;
+    assert_eq!(empty.body["settingsEpoch"], Value::Null);
+    // `null`: no settings expected.
+    let mut first = acme_body(&[]);
+    first["expectedEpoch"] = Value::Null;
+    let saved = env.root("PUT", "/tls/acme", Some(first.clone())).await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    assert_eq!(saved.body["settingsEpoch"], 1);
+    // The same form again: there are settings now.
+    let stale = env.root("PUT", "/tls/acme", Some(first)).await;
+    assert_eq!(stale.status, StatusCode::CONFLICT, "{}", stale.body);
+    assert_eq!(stale.code(), "tls.settings_changed");
+    let mut other = acme_body(&["autoconfig.example.test"]);
+    other["expectedEpoch"] = json!(7);
+    let stale = env.root("PUT", "/tls/acme", Some(other.clone())).await;
+    assert_eq!(stale.code(), "tls.settings_changed");
+    let settings = env.store.tls_settings().await.unwrap().unwrap();
+    assert_eq!(settings.epoch, 1);
+    assert!(settings.names.is_empty());
+    assert_eq!(env.changes(), 1);
+    // The epoch read: written.
+    other["expectedEpoch"] = json!(1);
+    let saved = env.root("PUT", "/tls/acme", Some(other)).await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    assert_eq!(saved.body["settingsEpoch"], 2);
+    // Without expectedEpoch (the command line), whatever is stored.
+    assert_eq!(env.put_acme().await.status, StatusCode::OK);
+}
+
+/// Two saves of the same epoch at once: one wins. The second one's
+/// account is opened while the first is written, so both pass the early
+/// check and the store decides.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_saves_of_one_epoch_have_one_winner() {
+    let env = managed().await;
+    assert_eq!(env.put_acme().await.status, StatusCode::OK);
+    let epoch = env.store.tls_settings().await.unwrap().unwrap().epoch;
+    let (router, root) = (env.router.clone(), env.root.clone());
+    let mut winner = acme_body(&["openpgpkey.example.test"]);
+    winner["expectedEpoch"] = json!(epoch);
+    *env.acme.during_open.lock().unwrap() = Some(Box::pin(async move {
+        let response = router
+            .oneshot(request_as(&root, "PUT", "/tls/acme", winner))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }));
+    let mut loser = acme_body(&["www.other.org"]);
+    loser["expectedEpoch"] = json!(epoch);
+    let reply = env.root("PUT", "/tls/acme", Some(loser)).await;
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.body);
+    assert_eq!(reply.code(), "tls.settings_changed");
+    let settings = env.store.tls_settings().await.unwrap().unwrap();
+    assert_eq!(settings.epoch, epoch + 1);
+    assert_eq!(settings.names, ["openpgpkey.example.test"]);
+}
+
+/// An upload of another key asks when the TLSA lookup fails: what DANE
+/// sees cannot be told. The current key again never asks.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_tlsa_lookup_asks_for_another_key_only() {
+    let env = managed().await;
+    let key = rcgen::KeyPair::generate().unwrap();
+    let cert = certificate_with(&key);
+    let first = json!({"cert": cert, "key": key.serialize_pem()});
+    assert_eq!(
+        env.root("PUT", "/tls/upload", Some(first.clone()))
+            .await
+            .status,
+        StatusCode::OK
+    );
+    env.dns
+        .set(&format!("_25._tcp.{HOST}"), RecordKind::Tlsa, &["FAIL"]);
+    let (other, other_key) = certificate(&[HOST]);
+    let asked = env
+        .root(
+            "PUT",
+            "/tls/upload",
+            Some(json!({"cert": other, "key": other_key})),
+        )
+        .await;
+    assert_eq!(asked.status, StatusCode::CONFLICT, "{}", asked.body);
+    assert_eq!(asked.code(), "tls.dane_key_change");
+    // certbot --reuse-key: the same key, renewed, on a DNS hiccup.
+    let renewed = env.root("PUT", "/tls/upload", Some(first)).await;
+    assert_eq!(renewed.status, StatusCode::OK, "{}", renewed.body);
+}
+
+/// A sighting is forgotten when the TLSA RRset disappears entirely, not
+/// only when it loses the key's record.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sighting_is_forgotten_when_every_record_is_gone() {
+    let env = managed().await;
+    env.put_acme().await;
+    stage_directly(&env).await;
+    let next = env.staged_tlsa().await;
+    let name = format!("_25._tcp.{HOST}");
+    env.dns.set(&name, RecordKind::Tlsa, &[&next]);
+    let seen = env.root("GET", "/tls", None).await;
+    assert_eq!(
+        seen.body["keys"]["next"]["firstSeenInDns"],
+        "2027-01-15T08:00:00Z"
+    );
+    env.dns.set(&name, RecordKind::Tlsa, &[]);
+    env.root("GET", "/tls", None).await;
+    env.dns.set(&name, RecordKind::Tlsa, &[&next]);
+    env.clock.store(NOW + 86_400, Ordering::SeqCst);
+    let back = env.root("GET", "/tls", None).await;
+    assert_eq!(
+        back.body["keys"]["next"]["firstSeenInDns"],
+        "2027-01-16T08:00:00Z"
+    );
+}
+
+/// Staging is refused by the store when the source is not ACME: the
+/// answer says so, nothing is staged and nothing is woken.
+#[tokio::test(flavor = "multi_thread")]
+async fn staging_under_an_upload_answers_not_acme() {
+    let env = managed().await;
+    env.put_acme().await;
+    let (cert, key) = certificate(&[HOST]);
+    let uploaded = env
+        .root(
+            "PUT",
+            "/tls/upload",
+            Some(json!({"cert": cert, "key": key})),
+        )
+        .await;
+    assert_eq!(uploaded.status, StatusCode::OK, "{}", uploaded.body);
+    let changes = env.changes();
+    let refused = env.root("POST", "/tls/key/next", None).await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+    assert_eq!(refused.code(), "tls.not_acme");
+    let keys = env.store.tls_keys().await.unwrap();
+    assert!(keys.iter().all(|k| k.state != KeyState::Next));
+    assert_eq!(env.changes(), changes);
+}
+
+/// An RSA 4096 certificate (certbot's --rsa-key-size 4096) uploads.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_rsa_4096_upload_is_taken() {
+    let env = env_with(TlsMode::Managed, Some(served_managed())).await;
+    let key = rcgen::KeyPair::generate_rsa_for(&rcgen::PKCS_RSA_SHA256, rcgen::RsaKeySize::_4096)
+        .unwrap();
+    let uploaded = env
+        .root(
+            "PUT",
+            "/tls/upload",
+            Some(json!({"cert": certificate_with(&key), "key": key.serialize_pem()})),
+        )
+        .await;
+    assert_eq!(uploaded.status, StatusCode::OK, "{}", uploaded.body);
+    env.reload().await;
+    let tls = env.root("GET", "/tls", None).await;
+    assert_eq!(tls.body["certificate"]["keyType"], "rsa-4096");
+    assert_eq!(tls.body["keys"]["current"]["keyType"], "rsa-4096");
 }
