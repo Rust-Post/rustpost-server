@@ -19,6 +19,7 @@ mod model;
 mod resolve;
 mod routes;
 mod sieve;
+mod spam_models;
 mod tracking;
 
 pub use auth::Caller;
@@ -64,6 +65,9 @@ pub struct Admin {
     tls_cert_path: Option<PathBuf>,
     /// This node's `[managesieve] listen`, shown on the filter settings.
     sieve_listener: Option<String>,
+    /// The content filter's statistical model. `None`: its endpoints
+    /// answer 409.
+    spam_models: Option<rp_mail::spam_model::Models>,
 }
 
 impl Admin {
@@ -81,7 +85,14 @@ impl Admin {
             tls_chain: Arc::new([]),
             tls_cert_path: None,
             sieve_listener: None,
+            spam_models: None,
         }
+    }
+
+    /// The content filter's model service of this node.
+    pub fn with_spam_models(mut self, models: rp_mail::spam_model::Models) -> Self {
+        self.spam_models = Some(models);
+        self
     }
 
     /// The crypto domain (docs/crypto.md 6).
@@ -231,6 +242,15 @@ pub fn router<S: Clone + Send + Sync + 'static>(admin: Admin) -> Router<S> {
             get(antispam::list_senders).post(antispam::create_sender),
         )
         .route("/antispam/senders/{id}", delete(antispam::delete_sender))
+        .route("/antispam/engine/models", get(spam_models::list_models))
+        .route(
+            "/antispam/engine/models/train",
+            post(spam_models::train_model),
+        )
+        .route(
+            "/antispam/engine/models/{id}/activate",
+            post(spam_models::activate_model),
+        )
         .route(
             "/sieve/settings",
             get(sieve::get_settings).patch(sieve::update_settings),
@@ -325,6 +345,9 @@ impl Modify for Security {
         antispam::list_senders,
         antispam::create_sender,
         antispam::delete_sender,
+        spam_models::list_models,
+        spam_models::train_model,
+        spam_models::activate_model,
         sieve::get_settings,
         sieve::update_settings,
         sieve::get_domain,
@@ -381,6 +404,10 @@ impl Modify for Security {
         antispam::SenderEntry,
         antispam::SenderEntryList,
         antispam::CreateSenderEntry,
+        spam_models::ModelVersion,
+        spam_models::ModelList,
+        spam_models::Corpus,
+        spam_models::ModelJob,
         sieve::SieveSettings,
         sieve::UpdateSieveSettings,
         sieve::DomainSieveSettings,

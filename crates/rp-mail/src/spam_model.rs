@@ -21,7 +21,7 @@ mod tests;
 
 use crate::{Mail, unix_now};
 use control::{
-    Fit, FitRequest, Head, Lease, NewVersion, Node, Port, PortError, PortResult, Refusal, Reloaded,
+    Fit, FitRequest, Head, Lease, NewVersion, Node, Port, PortError, PortResult, Refusal,
     TrainFailure, TrainOptions, TrainReport,
 };
 use rp_core::OrgId;
@@ -31,10 +31,13 @@ use rp_spam::ml::{MlAnalyzer, TrainConfig, TrainError, evaluate, train};
 use rp_spam::{Engine, Label, Source, Trained, TrainingListener};
 use rp_store::spam::{
     Activation, ActiveGuard, CorpusCounts, CorpusSample, JOB_DONE, JOB_FAILED, JOB_QUEUED,
-    JOB_TRAIN_MODEL, ModelRecord, NewModel,
+    JOB_TRAIN_MODEL, NewModel,
 };
 use rp_store::{SpamJobRecord, Store};
 use std::future::Future;
+
+pub use control::Reloaded;
+pub use rp_store::spam::ModelRecord;
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;

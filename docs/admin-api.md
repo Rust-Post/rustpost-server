@@ -409,6 +409,78 @@ parallel with a 5 s limit each.
 - `GET` takes `?list=allow|block` and `?q=` (substring of `value` or
   `note`).
 
+### Content filter: statistical model
+
+The content filter's logistic regression model (docs/spam-engine.md 5,
+"ml"): its trained versions, the corpus they learn from, training on
+request and activation of any version. `server_admin` only (403
+`admin.forbidden` otherwise). A server that runs without the content filter
+engine answers 409 `antispam.engine_unavailable`.
+
+| Request | Result |
+|---|---|
+| `GET /api/admin/antispam/engine/models` | `ModelList` |
+| `POST /api/admin/antispam/engine/models/train` | 202 `ModelJob` |
+| `POST /api/admin/antispam/engine/models/{id}/activate` | `ModelVersion`; 404 `not_found`; 409 `model.dimension_bits`, `model.unusable` |
+
+```json
+// ModelList
+{ "items": [ModelVersion],             // newest first
+  "corpus": { "spam": 812, "ham": 1430, "newest": "2026-12-15T10:00:00Z" },
+  "minSamples": 500,                   // of each class, to train at all
+  "dimensionBits": 18,                 // what a version needs to be activated
+  "installedVersion": 7 }              // what the answering node uses; null: none
+
+// ModelVersion
+{ "id": "0193…", "version": 7, "createdAt": "…", "createdBy": "root@example.org",
+  "dimensionBits": 18, "extractorVersion": 1, "samples": 2242,
+  "active": true, "activatedAt": "…",
+  "metrics": {
+    "validation": { "samples": 448, "spam": 160, "ham": 288,
+      "truePositives": 151, "falsePositives": 2, "trueNegatives": 286, "falseNegatives": 9,
+      "accuracy": 0.975, "precision": 0.987, "recall": 0.944, "f1": 0.965,
+      "falsePositiveRate": 0.007, "falseNegativeRate": 0.056,
+      "logLoss": 0.081, "rocAuc": 0.995 },
+    "activeValidation": { … },         // the version it was compared with, same split; null if none
+    "comparedWith": 6,
+    "trainingSamples": 1794, "validationSamples": 448,
+    "epochs": 5, "bestEpoch": 3,
+    "truncated": false,                // the corpus was larger than the memory bound
+    "judgement": { "activate": true,
+      "reason": "it is not worse than the active version on the same validation split" } } }
+
+// ModelJob
+{ "id": "0193…", "kind": "train-model", "state": "queued",
+  "createdBy": "root@example.org", "createdAt": "…" }
+```
+
+- **Training** runs as a background job on one node. It refuses to start
+  below `ml.minSamples` samples of either class (the job fails with "not
+  enough samples"). It loads the newest samples of each class (at most
+  `ml.maxCorpus`, and at most 256 MiB of features), holds out one sample in
+  five for validation (always the same ones, by message digest), and stores
+  the result as a new version with its metrics, whether it is activated or
+  not.
+- **Automatic activation.** A new version is activated when no version is
+  active, or when it is not worse than the active one on the same
+  validation split: its log loss at most 2% higher and its false positive
+  rate at most 0.5 points higher. It is not activated when another version
+  was activated while it trained (an administrator's choice wins). The
+  job's progress and `metrics.judgement` say what happened.
+- **Rollback and roll forward.** `activate` makes any stored version the
+  active one, older or newer. The answering node uses it at once; the
+  others within the antispam poll (30 seconds). A version whose
+  `dimensionBits` differ from the settings' is 409 `model.dimension_bits`;
+  one that does not load (corrupt, or trained by another feature extractor)
+  is 409 `model.unusable`.
+- The 10 newest versions and the active one are kept; other versions are
+  deleted after each training.
+- With `ml.retrainHours` above 0, a new version is trained that often when
+  samples arrived since the last one (`createdBy: "scheduler"`).
+- The corpus holds features of messages, never their text: what
+  administrators trained and imported, and what users moved into or out of
+  Junk only with `ml.learnFromFeedback`.
+
 ### Mail filters
 
 Server defaults and per-domain overrides for Sieve filters, ManageSieve

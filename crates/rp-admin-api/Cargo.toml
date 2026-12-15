@@ -34,6 +34,7 @@ http-body-util.workspace = true
 rcgen.workspace = true
 rp-blob.workspace = true
 rp-http.workspace = true
+rp-spam.workspace = true
 rp-store-postgres = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 tower.workspace = true
