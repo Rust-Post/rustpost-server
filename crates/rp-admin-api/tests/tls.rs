@@ -2186,3 +2186,25 @@ async fn a_staging_overtaken_by_an_upload_answers_not_acme() {
     assert!(keys.iter().all(|k| k.state != KeyState::Next));
     assert_eq!(env.changes(), changes);
 }
+
+/// An order holds at most 100 names: the hostname and 99 more
+/// (docs/acme.md 4). The 100th optional name is refused before anything
+/// is stored or opened.
+#[tokio::test(flavor = "multi_thread")]
+async fn more_than_ninety_nine_optional_names_are_refused() {
+    let env = managed().await;
+    let names: Vec<String> = (0..100).map(|i| format!("n{i}.example.test")).collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let refused = env.root("PUT", "/tls/acme", Some(acme_body(&refs))).await;
+    assert_eq!(
+        refused.errors(),
+        [("names".into(), "names.too_many".into())]
+    );
+    assert!(env.acme.requests.lock().unwrap().is_empty());
+    assert_eq!(env.store.tls_settings().await.unwrap(), None);
+
+    let allowed = env
+        .root("PUT", "/tls/acme", Some(acme_body(&refs[..99])))
+        .await;
+    assert_eq!(allowed.status, StatusCode::OK, "{}", allowed.body);
+}
