@@ -11,12 +11,14 @@
 pub mod catalog;
 pub mod decide;
 pub mod engine;
+pub mod features;
 pub mod feedback;
 pub mod headers;
 pub mod html;
 pub mod lexicon;
 pub mod message;
 pub mod metrics;
+pub mod ml;
 pub mod score;
 pub mod settings;
 pub mod url;
