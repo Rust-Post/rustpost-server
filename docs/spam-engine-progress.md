@@ -33,9 +33,11 @@ D Rspamd, E logistic regression, W web console.
 - [ ] Administrator training from mailboxes, EML and MBOX; CLI
 
 ## Phase 4: reputation and campaigns (lane C)
-- [ ] Migration 0032, decayed counters, buffered writer
-- [ ] Contacts and correspondents
-- [ ] SimHash, LSH bands, reports per organization
+- [x] Migration 0032, decayed counters, buffered writer (model test: detects 22 of 22 seeded bugs)
+- [x] Contacts and correspondents
+- [x] SimHash, LSH bands, reports per organization
+- [x] Admin API: reputation lookup and reset, campaign list
+- [ ] Wiring in `rustpost` (sources, writers' run and shutdown, listeners, submit observer, daily purge)
 
 ## Phase 5: logistic regression (lane E)
 - [ ] Features, SGD training, validation metrics, model versions, rollback, reload
