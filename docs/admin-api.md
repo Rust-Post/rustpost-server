@@ -807,15 +807,20 @@ These follow from the rules above; the OpenAPI document states them too.
     becomes the current key (a staged key is dropped), and `source`
     becomes `uploaded`. `tls.dane_key_change` is answered when the
     hostname has TLSA records that are secure, or that cannot be checked
-    (a resolver without DNSSEC, a failed lookup), and none of them names
-    the new key; never when one names it, nor when the key is the current
-    one (a renewal with the same key).
+    (a resolver without DNSSEC, a failed lookup), and none of them
+    matches the new chain (any usable association, `3 1 2` included);
+    never when one matches, nor when the key is that of the certificate
+    the upload replaces (a renewal with the same key). The certificate
+    must still be valid when it is written (`tls.invalid` otherwise, with
+    nothing changed).
   - Key switch: allowed when the hostname publishes no secure TLSA record,
-    or once the staged key's `3 1 1` record has been seen for the TTL the
-    resolver reports (an hour when it reports none) and for at least 24
-    hours. The first sighting is recorded by `GET` and by the switch; a
-    lookup that finds the record gone forgets it, so a record that comes
-    back waits again. A lookup that fails is no sighting. The switch
+    or once a record matching the staged key has been seen for the
+    longest of the TTL the resolver reports now (an hour when it reports
+    none), the RRset's TTL when the key was staged, and 24 hours. The
+    first sighting is recorded by `GET` and by the switch, dated when the
+    lookup answered; of two at once the first stored is the one shown. A
+    lookup that finds the record gone forgets every sighting made before
+    it, so a record that comes back waits again. A lookup that fails is no sighting. The switch
     commits only with the sighting the wait was decided on
     (`tls.key_switch_early` when it was renewed meanwhile), and sets
     "Renew now" in the same transaction. Staging and
@@ -833,6 +838,11 @@ These follow from the rules above; the OpenAPI document states them too.
     new generation in `pendingGeneration` until the node loads it (at
     once when it is told, within a minute otherwise). A generation the
     listener refused stays pending.
+  - DNS check: a certificate stored but not served yet is judged by its
+    real chain (an issuer's `2 1 1` record covers it); keys without one
+    through a certificate made for the check. When the keys cannot be
+    read, an `error` entry with `detail` `dane.keys_unreadable` says the
+    TLSA list is incomplete (and `rustpost dns` fails).
   - DNS check: the served key's TLSA record has `detail` `dane.in_use`
     while another key waits to be served, and every such key (the current
     one after a switch, and a staged one) is listed with

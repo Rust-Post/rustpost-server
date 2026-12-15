@@ -178,9 +178,31 @@ impl Admin {
         // Both at once when a key is staged before the switched one is
         // served. Shown through a throwaway certificate that carries it.
         if let (tls::TlsMode::Managed, Some(store)) = (self.tls.mode, &self.tls.store) {
+            let mut incomplete = false;
             let keys = store.tls_keys().await.unwrap_or_else(|error| {
                 tracing::warn!(%error, "cannot read the certificate keys");
+                incomplete = true;
                 Vec::new()
+            });
+            // A newer certificate stored but not served yet: its real chain,
+            // so that a DANE-TA record of its issuer (`2 1 1`) is judged as
+            // it will be once it is served.
+            let serving = self
+                .certificates
+                .as_ref()
+                .map_or(0, |certificates| certificates.generation());
+            let pending = match store.current_certificate().await {
+                Ok(stored) => stored.filter(|c| c.generation > serving),
+                Err(error) => {
+                    tracing::warn!(%error, "cannot read the stored certificate");
+                    incomplete = true;
+                    None
+                }
+            };
+            let pending_chain = pending.as_ref().and_then(|c| {
+                rp_crypto::x509::pem_chain(c.chain_pem.as_bytes())
+                    .ok()
+                    .filter(|chain| !chain.is_empty())
             });
             let chain_of = |pkcs8: &[u8]| {
                 let names = [self.hostname.to_string()];
@@ -189,16 +211,30 @@ impl Admin {
                     .and_then(|pem| rp_crypto::x509::pem_chain(pem.as_bytes()).ok())
                     .filter(|chain| !chain.is_empty())
             };
-            // The served key is left out by dns::tlsa_entries.
-            let upcoming = [
-                rp_store::tls::KeyState::Current,
-                rp_store::tls::KeyState::Next,
-            ]
-            .into_iter()
-            .filter_map(|wanted| keys.iter().find(|key| key.state == wanted))
-            .filter_map(|key| chain_of(&key.pkcs8))
-            .collect();
-            return Certificates { served, upcoming };
+            // The served key is left out by dns::tlsa_entries; a key with
+            // the pending certificate is shown through that one.
+            let pending_key = pending
+                .as_ref()
+                .filter(|_| pending_chain.is_some())
+                .map(|c| c.key_id);
+            let upcoming = pending_chain
+                .into_iter()
+                .chain(
+                    [
+                        rp_store::tls::KeyState::Current,
+                        rp_store::tls::KeyState::Next,
+                    ]
+                    .into_iter()
+                    .filter_map(|wanted| keys.iter().find(|key| key.state == wanted))
+                    .filter(|key| Some(key.id) != pending_key)
+                    .filter_map(|key| chain_of(&key.pkcs8)),
+                )
+                .collect();
+            return Certificates {
+                served,
+                upcoming,
+                incomplete,
+            };
         }
         let on_disk = self
             .tls_cert_path
@@ -214,6 +250,7 @@ impl Admin {
         Certificates {
             served,
             upcoming: on_disk.into_iter().collect(),
+            incomplete: false,
         }
     }
 
@@ -245,9 +282,20 @@ impl Admin {
     }
 
     /// The records about the server itself to publish: its TLSA records.
-    pub async fn server_dns_records(&self) -> Vec<DnsRecord> {
+    /// An error when the keys to come could not be read, so that a partial
+    /// list is never taken for the whole one.
+    pub async fn server_dns_records(&self) -> Result<Vec<DnsRecord>, String> {
         let certificates = self.certificates().await;
-        dns::tlsa_records(&self.hostname, &certificates.served, &certificates.upcoming)
+        if certificates.incomplete {
+            return Err("the certificate keys could not be read: the TLSA records \
+                        are incomplete"
+                .into());
+        }
+        Ok(dns::tlsa_records(
+            &self.hostname,
+            &certificates.served,
+            &certificates.upcoming,
+        ))
     }
 
     /// The live DNS check of a domain, for the command line; `Ok(None)`
@@ -577,4 +625,75 @@ struct ApiDoc;
 /// The OpenAPI 3.1 description, also served at `/api/admin/openapi.json`.
 pub fn openapi() -> utoipa::openapi::OpenApi {
     ApiDoc::openapi()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rp_store::TlsStore;
+    use rp_store::tls::{CertSource, KeyState, KeyType, NewCertificate};
+
+    const HOST: &str = "mail.example.test";
+
+    /// CodeRabbit 4934783134: a stored certificate the listener does not
+    /// serve yet is checked with its real chain (an issuer's `2 1 1`
+    /// record covers it through the intermediate), not with a throwaway
+    /// certificate of its key.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pending_certificate_is_checked_with_its_real_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(rp_store_postgres::testing::store().await);
+        let mail = Mail::new(
+            store.clone(),
+            Arc::new(rp_blob::FsBlobStore::new(dir.path().join("b"))),
+        );
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let served =
+            Arc::new(rp_net::CertStore::self_signed(&[HOST.to_owned()], now - 60, 30).unwrap());
+        // An issuer, and a leaf it signed.
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let mut ca = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_cert = ca.self_signed(&ca_key).unwrap();
+        let issuer = rcgen::Issuer::new(ca, ca_key);
+        let leaf_key = rcgen::KeyPair::generate().unwrap();
+        let leaf = rcgen::CertificateParams::new(vec![HOST.to_owned()])
+            .unwrap()
+            .signed_by(&leaf_key, &issuer)
+            .unwrap();
+        let key = store
+            .add_tls_key(
+                KeyType::EcdsaP256,
+                &leaf_key.serialize_der(),
+                KeyState::Current,
+                now,
+            )
+            .await
+            .unwrap();
+        store
+            .install_certificate(
+                NewCertificate {
+                    source: CertSource::Uploaded,
+                    key_id: key.id,
+                    chain_pem: format!("{}{}", leaf.pem(), ca_cert.pem()),
+                    names: vec![HOST.to_owned()],
+                    not_before: now - 60,
+                    not_after: now + 86_400,
+                },
+                now,
+            )
+            .await
+            .unwrap();
+        let admin = Admin::new(mail, HOST)
+            .with_certificates(Some(served), None)
+            .with_tls_mode(TlsMode::Managed)
+            .with_tls_store(store);
+        let certificates = admin.certificates().await;
+        assert!(!certificates.incomplete);
+        assert_eq!(certificates.upcoming.len(), 1, "the key once, by its chain");
+        assert_eq!(
+            certificates.upcoming[0],
+            [leaf.der().to_vec(), ca_cert.der().to_vec()]
+        );
+    }
 }

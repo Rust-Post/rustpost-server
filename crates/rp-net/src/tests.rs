@@ -1027,7 +1027,10 @@ impl rp_store::TlsStore for ChallengeStore {
     async fn forget_tls_key_seen(&self, _: i64, _: i64) -> rp_store::Result<()> {
         unimplemented!()
     }
-    async fn mark_tls_key_seen(&self, _: i64, _: i64) -> rp_store::Result<()> {
+    async fn note_tls_key_rrset_ttl(&self, _: i64, _: i64) -> rp_store::Result<()> {
+        unimplemented!()
+    }
+    async fn mark_tls_key_seen(&self, _: i64, _: i64) -> rp_store::Result<Option<i64>> {
         unimplemented!()
     }
     async fn current_certificate(

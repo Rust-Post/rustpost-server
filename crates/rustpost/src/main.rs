@@ -632,7 +632,10 @@ async fn print_dns(config: &Config, domain: &str, check: bool) -> anyhow::Result
         for record in &records {
             println!("{}", zone_line(record));
         }
-        let server = admin.server_dns_records().await;
+        let server = admin
+            .server_dns_records()
+            .await
+            .map_err(|why| anyhow::anyhow!("{why}"))?;
         if !server.is_empty() {
             println!("; this server ({}), for DANE", config.hostname);
             for record in &server {

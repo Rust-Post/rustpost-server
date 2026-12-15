@@ -28,6 +28,7 @@ fn acme_update(names: &[&str]) -> TlsSettingsUpdate {
         key_type: KeyType::EcdsaP256,
         names: names.iter().map(|n| (*n).to_owned()).collect(),
         expected_epoch: crate::tls::ExpectedEpoch::Any,
+        account_credentials: None,
     }
 }
 
@@ -997,14 +998,105 @@ pub(crate) async fn a_forgotten_sighting_starts_again(store: Arc<dyn Store>) {
             .find(|k| k.id == next.id)
             .and_then(|k| k.first_seen_in_dns)
     };
-    tls.mark_tls_key_seen(next.id, NOW + 1).await.unwrap();
-    // Another sighting time is not the one stored: nothing is cleared.
-    tls.forget_tls_key_seen(next.id, NOW + 2).await.unwrap();
-    assert_eq!(seen(tls.tls_keys().await.unwrap()), Some(NOW + 1));
-    tls.forget_tls_key_seen(next.id, NOW + 1).await.unwrap();
+    assert_eq!(
+        tls.mark_tls_key_seen(next.id, NOW + 5).await.unwrap(),
+        Some(NOW + 5)
+    );
+    // A competing sighting gets the stored one.
+    assert_eq!(
+        tls.mark_tls_key_seen(next.id, NOW + 7).await.unwrap(),
+        Some(NOW + 5)
+    );
+    assert_eq!(
+        tls.mark_tls_key_seen(next.id + 100, NOW).await.unwrap(),
+        None
+    );
+    // An absence observed before the sighting does not clear it.
+    tls.forget_tls_key_seen(next.id, NOW + 4).await.unwrap();
+    assert_eq!(seen(tls.tls_keys().await.unwrap()), Some(NOW + 5));
+    // One observed at or after it does.
+    tls.forget_tls_key_seen(next.id, NOW + 5).await.unwrap();
     assert_eq!(seen(tls.tls_keys().await.unwrap()), None);
-    tls.mark_tls_key_seen(next.id, NOW + 9).await.unwrap();
-    assert_eq!(seen(tls.tls_keys().await.unwrap()), Some(NOW + 9));
+    assert_eq!(
+        tls.mark_tls_key_seen(next.id, NOW + 9).await.unwrap(),
+        Some(NOW + 9)
+    );
+    tls.forget_tls_key_seen(next.id, NOW + 20).await.unwrap();
+    assert_eq!(seen(tls.tls_keys().await.unwrap()), None);
+    // The RRset's TTL at staging is kept as first noted.
+    tls.note_tls_key_rrset_ttl(next.id, 200_000).await.unwrap();
+    tls.note_tls_key_rrset_ttl(next.id, 300).await.unwrap();
+    let keys = tls.tls_keys().await.unwrap();
+    let key = keys.iter().find(|k| k.id == next.id).unwrap();
+    assert_eq!(key.rrset_ttl_at_staging, Some(200_000));
+}
+
+/// An upload drops a staged key in either key branch, writes the account
+/// credentials only with accepted settings, and checks validity at its
+/// write (rule 8).
+pub(crate) async fn uploads_and_saves_write_all_or_nothing(store: Arc<dyn Store>) {
+    let tls = store.tls();
+    let settings = tls
+        .put_tls_settings(acme_update(&[]), NOW)
+        .await
+        .unwrap()
+        .settings;
+    let current = current_key(&*store).await;
+    tls.add_tls_key(KeyType::EcdsaP256, b"staged", KeyState::Next, NOW)
+        .await
+        .unwrap();
+    // Not valid at the write: nothing changes.
+    let mut expired = certificate(CertSource::Uploaded, 0, "x");
+    expired.not_after = NOW;
+    assert!(matches!(
+        tls.upload_certificate(UploadKey::Current(current), expired, None, NOW)
+            .await,
+        Err(StoreError::Conflict("tls_validity"))
+    ));
+    assert_eq!(tls.current_certificate().await.unwrap(), None);
+    assert_eq!(tls.tls_settings().await.unwrap(), Some(settings));
+    assert_eq!(tls.tls_keys().await.unwrap().len(), 2);
+    // The current key again: the staged key goes too.
+    tls.upload_certificate(
+        UploadKey::Current(current),
+        certificate(CertSource::Uploaded, 0, "same"),
+        None,
+        NOW,
+    )
+    .await
+    .unwrap();
+    let keys = tls.tls_keys().await.unwrap();
+    assert!(keys.iter().all(|k| k.state != KeyState::Next), "{keys:?}");
+
+    // Credentials go in with the settings, after their compare and set.
+    let refused = TlsSettingsUpdate {
+        directory_url: Some("https://new.test/directory".into()),
+        expected_epoch: ExpectedEpoch::Epoch(1),
+        account_credentials: Some("new account".into()),
+        ..acme_update(&[])
+    };
+    assert!(matches!(
+        tls.put_tls_settings(refused.clone(), NOW).await,
+        Err(StoreError::Conflict("tls_settings"))
+    ));
+    assert_eq!(
+        tls.acme_account("https://new.test/directory")
+            .await
+            .unwrap(),
+        None
+    );
+    let accepted = TlsSettingsUpdate {
+        expected_epoch: ExpectedEpoch::Any,
+        ..refused
+    };
+    tls.put_tls_settings(accepted, NOW).await.unwrap();
+    assert_eq!(
+        tls.acme_account("https://new.test/directory")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("new account")
+    );
 }
 
 /// The challenge answers: those of older epochs and expired ones are left

@@ -32,6 +32,7 @@ fn update() -> TlsSettingsUpdate {
         key_type: KeyType::EcdsaP256,
         names: Vec::new(),
         expected_epoch: rp_store::tls::ExpectedEpoch::Any,
+        account_credentials: None,
     }
 }
 
@@ -742,6 +743,7 @@ async fn a_compare_and_set_save_waits_for_an_upload_under_way() {
         async move {
             let save = TlsSettingsUpdate {
                 expected_epoch: rp_store::tls::ExpectedEpoch::Epoch(read.epoch),
+                account_credentials: None,
                 ..update()
             };
             store.put_tls_settings(save, NOW).await
@@ -778,6 +780,7 @@ async fn a_first_save_waits_for_an_upload_making_the_row() {
         async move {
             let save = TlsSettingsUpdate {
                 expected_epoch: rp_store::tls::ExpectedEpoch::NoSettings,
+                account_credentials: None,
                 ..update()
             };
             store.put_tls_settings(save, NOW).await
@@ -807,26 +810,34 @@ async fn only_this_stores_waiters_count() {
         .execute(&mut held)
         .await
         .unwrap();
-    let mut other = theirs.begin_alone().await;
-    let other_waits = tokio::spawn(async move {
+    // Each waiter commits as soon as it has the lock, so the order in
+    // which they get it does not matter for the cleanup.
+    let take_and_commit = |mut conn: sqlx::PgConnection| async move {
         sqlx::query("SELECT pg_advisory_xact_lock($1)")
             .bind(tls::INSTALL_LOCK)
-            .execute(&mut other)
+            .execute(&mut conn)
             .await
             .unwrap();
-        other
-    });
-    // The other store's backend is waiting (for a while), and is not ours.
+        commit(conn).await;
+    };
+    let mut other = theirs.begin_alone().await;
+    let other_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut other)
+        .await
+        .unwrap();
+    let other_waits = tokio::spawn(take_and_commit(other));
+    // That backend, and no other test's, is waiting before ours starts.
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let all: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM pg_locks WHERE NOT granted \
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pg_locks WHERE NOT granted AND pid = $1 \
              AND pg_backend_pid() = ANY(pg_blocking_pids(pid))",
         )
+        .bind(other_pid)
         .fetch_one(&mut held)
         .await
         .unwrap();
-        if all > 0 {
+        if waiting > 0 {
             break;
         }
         assert!(
@@ -837,18 +848,11 @@ async fn only_this_stores_waiters_count() {
     }
     assert_eq!(testing::waiters_of_this_store(&mut held).await, 0);
     // One of ours: counted.
-    let mut mine = ours.begin_alone().await;
-    let mine_waits = tokio::spawn(async move {
-        sqlx::query("SELECT pg_advisory_xact_lock($1)")
-            .bind(tls::INSTALL_LOCK)
-            .execute(&mut mine)
-            .await
-            .unwrap();
-        mine
-    });
+    let mine = ours.begin_alone().await;
+    let mine_waits = tokio::spawn(take_and_commit(mine));
     wait_for_waiter(&mut held, "our own backend did not wait").await;
     assert_eq!(testing::waiters_of_this_store(&mut held).await, 1);
     commit(held).await;
-    commit(other_waits.await.unwrap()).await;
-    commit(mine_waits.await.unwrap()).await;
+    other_waits.await.unwrap();
+    mine_waits.await.unwrap();
 }

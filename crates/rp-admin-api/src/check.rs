@@ -27,6 +27,9 @@ type Validated = Result<(Vec<String>, Status), DnsError>;
 pub struct Certificates {
     pub served: Vec<Vec<u8>>,
     pub upcoming: Vec<Vec<Vec<u8>>>,
+    /// False when the upcoming keys could not be read: the TLSA list is
+    /// incomplete, and the check says so (`dane.keys_unreadable`).
+    pub incomplete: bool,
 }
 
 /// How one record stands.
@@ -311,9 +314,25 @@ pub async fn run(
         }));
     }
     about_server.push(dnssec(host_dnssec, finish_validated(host_secure).await));
+    if certificates.incomplete {
+        // Which keys are to come could not be read: say so, rather than
+        // judge an incomplete list as complete.
+        about_server.push(entry(
+            DnsRecord {
+                kind: "TLSA",
+                name: format!("_25._tcp.{}.", hostname.trim_end_matches('.')),
+                value: String::new(),
+                purpose: "dane",
+                required: false,
+            },
+            "error",
+            Some("dane.keys_unreadable"),
+            Vec::new(),
+        ));
+    }
     if let Some(lookup) = tlsa_lookup {
         let answer = finish_validated(lookup).await;
-        let upcoming = tlsa.iter().any(|entry| entry.next);
+        let upcoming = tlsa.iter().any(|entry| entry.next) || certificates.incomplete;
         for entry in tlsa {
             let mut check = dane(entry.record, answer.clone(), &entry.chain, entry.next);
             // The served key's record stays until the served certificate
