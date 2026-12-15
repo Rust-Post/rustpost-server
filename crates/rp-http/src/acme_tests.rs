@@ -272,7 +272,6 @@ async fn serve_answers_tls_alpn_01_from_the_configuration() {
 async fn http1_listener(max: usize) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
     http1_listener_with(crate::acme::Limits {
         max_connections: max,
-        per_peer: max,
         header_timeout: Duration::from_millis(200),
         lifetime: Duration::from_millis(600),
     })
@@ -284,7 +283,14 @@ async fn http1_listener_with(
 ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let router = acme_http_router(HOST, Challenges::new());
+    let challenges = Challenges::new();
+    challenges.publish(
+        ChallengeKind::Http01,
+        HOST,
+        TOKEN,
+        &format!("{TOKEN}.thumbprint"),
+    );
+    let router = acme_http_router(HOST, challenges);
     let task = tokio::spawn(async move {
         let _ = crate::acme::serve_http1(listener, router, limits).await;
     });
@@ -337,70 +343,12 @@ async fn the_http_01_listener_refuses_h2c() {
 
 const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: mail.example.org\r\n\r\n";
 
-/// One peer address holds at most its share of the slots: its connection
-/// over the share is closed at once, not after a timeout, and the slots
-/// it frees serve it again.
-#[tokio::test]
-async fn one_peer_cannot_take_every_http_01_slot() {
-    let (address, server) = http1_listener_with(crate::acme::Limits {
-        max_connections: 8,
-        per_peer: 2,
-        header_timeout: Duration::from_secs(5),
-        lifetime: Duration::from_secs(5),
-    })
-    .await;
-    let first = tokio::net::TcpStream::connect(address).await.unwrap();
-    let _second = tokio::net::TcpStream::connect(address).await.unwrap();
-    let mut third = tokio::net::TcpStream::connect(address).await.unwrap();
-    let started = std::time::Instant::now();
-    assert!(read_to_close(&mut third).await.is_empty());
-    assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "the third connection waited for a timeout"
-    );
-    drop(first);
-    // Freed when the server sees the first one go.
-    let mut again = None;
-    for _ in 0..50 {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
-        client.write_all(REQUEST).await.unwrap();
-        let mut answer = [0u8; 12];
-        if tokio::time::timeout(Duration::from_millis(500), client.read_exact(&mut answer))
-            .await
-            .is_ok_and(|read| read.is_ok())
-        {
-            again = Some(answer);
-            break;
-        }
-    }
-    assert_eq!(
-        &again.expect("the freed slot serves the peer"),
-        b"HTTP/1.1 301"
-    );
-    server.abort();
-}
-
-#[test]
-fn peer_slots_count_per_address() {
-    let slots = crate::acme::PeerSlots::new(2);
-    let a: std::net::IpAddr = "192.0.2.1".parse().unwrap();
-    let b: std::net::IpAddr = "192.0.2.2".parse().unwrap();
-    let one = slots.take(a).unwrap();
-    let _two = slots.take(a).unwrap();
-    assert!(slots.take(a).is_none());
-    assert!(slots.take(b).is_some(), "another peer is not limited by it");
-    drop(one);
-    assert!(slots.take(a).is_some());
-}
-
 /// A client that sends half its request headers is closed at the header
 /// timeout, well before the connection's lifetime.
 #[tokio::test]
 async fn half_sent_headers_end_at_the_header_timeout() {
     let (address, server) = http1_listener_with(crate::acme::Limits {
         max_connections: 4,
-        per_peer: 4,
         header_timeout: Duration::from_millis(300),
         lifetime: Duration::from_secs(20),
     })
@@ -430,7 +378,6 @@ async fn half_sent_headers_end_at_the_header_timeout() {
 async fn a_busy_http_01_connection_ends_at_its_lifetime() {
     let (address, server) = http1_listener_with(crate::acme::Limits {
         max_connections: 4,
-        per_peer: 4,
         header_timeout: Duration::from_secs(5),
         lifetime: Duration::from_millis(800),
     })
@@ -456,5 +403,72 @@ async fn a_busy_http_01_connection_ends_at_its_lifetime() {
     }
     assert!(answered >= 2, "it was served while it lasted");
     assert!(started.elapsed() >= Duration::from_millis(700));
+    server.abort();
+}
+
+/// What an authority's validator does: one request for the token.
+async fn validate(address: std::net::SocketAddr) -> String {
+    let mut validator = tokio::net::TcpStream::connect(address).await.unwrap();
+    validator
+        .write_all(
+            format!(
+                "GET /.well-known/acme-challenge/{TOKEN} HTTP/1.1\r\n\
+                 Host: mail.example.org\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    String::from_utf8_lossy(&read_to_close(&mut validator).await).into_owned()
+}
+
+/// A peer that holds every slot and keeps reconnecting does not keep a
+/// validator out: the newcomer pushes out the oldest connection.
+#[tokio::test]
+async fn a_validator_gets_through_a_peer_that_holds_every_slot() {
+    let (address, server) = http1_listener_with(crate::acme::Limits {
+        max_connections: 4,
+        header_timeout: Duration::from_secs(10),
+        lifetime: Duration::from_secs(20),
+    })
+    .await;
+    let hog = tokio::spawn(async move {
+        let mut held = Vec::new();
+        loop {
+            if let Ok(stream) = tokio::net::TcpStream::connect(address).await {
+                held.push(stream);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let answer = validate(address).await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer:?}");
+    hog.abort();
+    server.abort();
+}
+
+/// Connections are not counted per address: a validator behind the same
+/// address (a proxy, a NAT) as four kept-alive connections gets its
+/// answer.
+#[tokio::test]
+async fn a_validator_behind_a_busy_address_gets_its_answer() {
+    let (address, server) = http1_listener_with(crate::acme::Limits {
+        max_connections: 4,
+        header_timeout: Duration::from_secs(10),
+        lifetime: Duration::from_secs(20),
+    })
+    .await;
+    let mut kept = Vec::new();
+    for _ in 0..4 {
+        let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+        client.write_all(REQUEST).await.unwrap();
+        let mut answer = [0u8; 12];
+        client.read_exact(&mut answer).await.unwrap();
+        assert_eq!(&answer, b"HTTP/1.1 301");
+        kept.push(client);
+    }
+    let answer = validate(address).await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer:?}");
     server.abort();
 }

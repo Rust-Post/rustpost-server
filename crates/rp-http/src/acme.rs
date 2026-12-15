@@ -17,12 +17,12 @@ use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use rp_net::Challenges;
-use std::collections::HashMap;
-use std::net::IpAddr;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::collections::VecDeque;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
+use tokio::task::AbortHandle;
 use tower::ServiceExt;
 
 const PREFIX: &str = "/.well-known/acme-challenge/";
@@ -83,24 +83,19 @@ pub const ACME_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 /// authority asks once and goes, so an idle client cannot keep a slot.
 pub const ACME_CONNECTION_LIFETIME: Duration = Duration::from_secs(30);
 
-/// Connections one client address may hold at once on the HTTP-01
-/// listener, so that one peer reconnecting cannot take every slot.
-pub const ACME_CONNECTIONS_PER_PEER: usize = 4;
-
 /// The limits of the HTTP-01 listener.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Limits {
     pub max_connections: usize,
-    pub per_peer: usize,
     pub header_timeout: Duration,
     pub lifetime: Duration,
 }
 
 /// Serves [`acme_http_router`] on `listener`, plain HTTP/1.1 only (no h2c,
 /// whose idle connections have no header timeout), until the listener
-/// fails. At most `max_connections` at once, [`ACME_CONNECTIONS_PER_PEER`]
-/// of them from one address, each for at most
-/// [`ACME_CONNECTION_LIFETIME`].
+/// fails. At most `max_connections` at once, each for at most
+/// [`ACME_CONNECTION_LIFETIME`]; when they are all taken, the oldest is
+/// closed for the newcomer (see [`serve_http1`]).
 pub async fn serve_acme_http(
     listener: TcpListener,
     hostname: String,
@@ -110,89 +105,54 @@ pub async fn serve_acme_http(
     let router = acme_http_router(&hostname, challenges);
     let limits = Limits {
         max_connections,
-        per_peer: ACME_CONNECTIONS_PER_PEER,
         header_timeout: ACME_HEADER_TIMEOUT,
         lifetime: ACME_CONNECTION_LIFETIME,
     };
     serve_http1(listener, router, limits).await
 }
 
-/// How many connections each client address holds.
-pub(crate) struct PeerSlots {
-    limit: usize,
-    held: Mutex<HashMap<IpAddr, usize>>,
-}
-
-/// One connection's share of [`PeerSlots`], given back when dropped.
-pub(crate) struct PeerSlot {
-    slots: Arc<PeerSlots>,
-    ip: IpAddr,
-}
-
-impl PeerSlots {
-    pub(crate) fn new(limit: usize) -> Arc<Self> {
-        Arc::new(Self {
-            limit,
-            held: Mutex::new(HashMap::new()),
-        })
-    }
-
-    /// A slot for `ip`, unless it holds `limit` already.
-    pub(crate) fn take(self: &Arc<Self>, ip: IpAddr) -> Option<PeerSlot> {
-        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
-        let count = held.entry(ip).or_insert(0);
-        if *count >= self.limit {
-            return None;
-        }
-        *count += 1;
-        Some(PeerSlot {
-            slots: self.clone(),
-            ip,
-        })
-    }
-}
-
-impl Drop for PeerSlot {
-    fn drop(&mut self) {
-        let mut held = self
-            .slots
-            .held
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(count) = held.get_mut(&self.ip) {
-            *count -= 1;
-            if *count == 0 {
-                held.remove(&self.ip);
-            }
-        }
-    }
-}
+/// How long a newcomer waits for the slot of the connection closed for it.
+const EVICTION_WAIT: Duration = Duration::from_secs(1);
 
 /// The accept loop of [`serve_acme_http`], with its limits as arguments
 /// (tests).
+///
+/// When every slot is taken, the oldest connection is closed to admit the
+/// new one. A peer that keeps reconnecting then only pushes out its own
+/// older connections, and an authority's validator, which asks at once
+/// and goes, gets through; no address is singled out, so validators behind
+/// the same proxy or NAT as a busy client are not refused either.
 pub(crate) async fn serve_http1(
     listener: TcpListener,
     router: Router,
     limits: Limits,
 ) -> anyhow::Result<()> {
     let slots = Arc::new(Semaphore::new(limits.max_connections));
-    let peers = PeerSlots::new(limits.per_peer);
     let mut connections = tokio::task::JoinSet::new();
+    // Oldest first: what a newcomer evicts when the slots are all taken.
+    let mut by_age: VecDeque<AbortHandle> = VecDeque::new();
     loop {
         let (tcp, peer) = listener.accept().await.context("accepting HTTP")?;
         while connections.try_join_next().is_some() {}
-        // The peer's share first: a peer over it takes no global slot.
-        let Some(peer_slot) = peers.take(peer.ip()) else {
-            drop(tcp);
-            continue;
-        };
-        let Ok(permit) = slots.clone().try_acquire_owned() else {
-            drop(tcp);
-            continue;
+        by_age.retain(|handle| !handle.is_finished());
+        let permit = match slots.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                if let Some(oldest) = by_age.pop_front() {
+                    oldest.abort();
+                }
+                match tokio::time::timeout(EVICTION_WAIT, slots.clone().acquire_owned()).await {
+                    Ok(Ok(permit)) => permit,
+                    _ => {
+                        drop(tcp);
+                        continue;
+                    }
+                }
+            }
         };
         let router = router.clone();
-        connections.spawn(async move {
-            let _slots = (permit, peer_slot);
+        let handle = connections.spawn(async move {
+            let _permit = permit;
             let service = hyper::service::service_fn(move |mut request: Request<Incoming>| {
                 request.extensions_mut().insert(Peer(peer));
                 router.clone().oneshot(request)
@@ -210,5 +170,6 @@ pub(crate) async fn serve_http1(
                 Err(_) => tracing::debug!(%peer, "acme http connection reached its lifetime"),
             }
         });
+        by_age.push_back(handle);
     }
 }
