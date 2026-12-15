@@ -1,0 +1,670 @@
+//! The feedback worker, training jobs, resets and the analyzer's adapter
+//! against PostgreSQL and a blob store on disk.
+
+use super::*;
+use crate::Mail;
+use rp_blob::FsBlobStore;
+use rp_spam::bayes::BayesAnalyzer;
+use rp_spam::engine::{Envelope, Input, Purpose, Recipient, SpamAnalyzer};
+use rp_spam::metrics::Metrics;
+use rp_spam::settings::Settings;
+use rp_store::Account;
+use rp_store::spam::{
+    FEEDBACK_DONE, FEEDBACK_GONE, FEEDBACK_LIMITED, FEEDBACK_SUPERSEDED, JOB_CANCELLED, JOB_DONE,
+    JOB_FAILED,
+};
+use std::sync::Mutex as StdMutex;
+
+/// Account, label, previous label, source, domain.
+type Event = (Option<String>, Label, Option<Label>, Source, Option<String>);
+
+/// Remembers every event.
+#[derive(Default)]
+struct Recorder(StdMutex<Vec<Event>>);
+
+impl TrainingListener for Recorder {
+    fn name(&self) -> &'static str {
+        "recorder"
+    }
+    fn trained<'a>(
+        &'a self,
+        event: &'a Trained<'a>,
+    ) -> BoxFuture<'a, std::result::Result<(), String>> {
+        self.0.lock().unwrap().push((
+            event.account.map(str::to_owned),
+            event.label,
+            event.previous,
+            event.source,
+            event.domain.map(str::to_owned),
+        ));
+        Box::pin(async { Ok(()) })
+    }
+}
+
+struct World {
+    _dir: tempfile::TempDir,
+    mail: Mail,
+    bayes: Arc<SpamBayes>,
+    engine: Arc<Engine>,
+    recorder: Arc<Recorder>,
+    ana: Account,
+    ben: Account,
+}
+
+async fn world(settings: Settings) -> World {
+    let dir = tempfile::tempdir().unwrap();
+    let store = rp_store_postgres::testing::store().await;
+    let blobs = FsBlobStore::new(dir.path().join("blobs"));
+    let mail = Mail::new(Arc::new(store), Arc::new(blobs));
+    let org = mail.create_org("o").await.unwrap();
+    mail.add_domain(org, "example.org").await.unwrap();
+    let other = mail.create_org("p").await.unwrap();
+    mail.add_domain(other, "other.org").await.unwrap();
+    let ana = mail
+        .create_user(org, "ana@example.org", "Ana", "pw-ana-123456".into())
+        .await
+        .unwrap();
+    let ben = mail
+        .create_user(other, "ben@other.org", "Ben", "pw-ben-123456".into())
+        .await
+        .unwrap();
+    let engine = Arc::new(Engine::new(
+        settings,
+        1,
+        vec![],
+        Arc::new(Metrics::default()),
+    ));
+    let recorder = Arc::new(Recorder::default());
+    let listeners: Vec<Arc<dyn TrainingListener>> = vec![recorder.clone()];
+    let bayes = SpamBayes::new(mail.clone(), engine.clone(), listeners, "node-a");
+    World {
+        _dir: dir,
+        mail,
+        bayes,
+        engine,
+        recorder,
+        ana,
+        ben,
+    }
+}
+
+fn message(n: usize, spammy: bool) -> Arc<Vec<u8>> {
+    let body = if spammy {
+        "cheap pills casino winner claim your prize now viagra lottery"
+    } else {
+        "meeting agenda quarterly report lunch tomorrow project review"
+    };
+    Arc::new(
+        format!(
+            "Message-ID: <{n}-{spammy}@sender.test>\r\nFrom: someone@sender.test\r\n\
+             Subject: note {n}\r\n\r\n{body} {n}\r\n"
+        )
+        .into_bytes(),
+    )
+}
+
+fn user_scope(account: &Account) -> BayesScopeKey {
+    key_of(&Scope::User(account.id.to_string()))
+}
+
+fn domain_scope(domain: &str) -> BayesScopeKey {
+    key_of(&Scope::Domain(domain.into()))
+}
+
+async fn totals(w: &World, scope: &BayesScopeKey) -> (u64, u64) {
+    w.mail
+        .store
+        .spam()
+        .bayes_totals(std::slice::from_ref(scope))
+        .await
+        .unwrap()[0]
+}
+
+async fn rows(w: &World) -> Vec<SpamFeedbackRecord> {
+    let store = &w.mail.store;
+    let mut all = Vec::new();
+    for row in store.spam().open_spam_feedback(1000).await.unwrap() {
+        all.push(row);
+    }
+    all
+}
+
+async fn state(w: &World, id: &str) -> String {
+    w.mail
+        .store
+        .spam()
+        .spam_feedback_row(id)
+        .await
+        .unwrap()
+        .unwrap()
+        .state
+}
+
+#[test]
+fn moves_teach_only_into_and_out_of_junk() {
+    use Label::*;
+    let cases = [
+        (Some("inbox"), Some("junk"), Some(Spam)),
+        (None, Some("junk"), Some(Spam)),
+        (Some("trash"), Some("junk"), None),
+        (Some("junk"), Some("inbox"), Some(Ham)),
+        (Some("junk"), None, Some(Ham)),
+        (Some("junk"), Some("trash"), None),
+        (Some("junk"), Some("junk"), None),
+        (Some("inbox"), Some("archive"), None),
+    ];
+    for (from, to, want) in cases {
+        assert_eq!(label_for_move(from, to), want, "{from:?} -> {to:?}");
+    }
+}
+
+#[test]
+fn mailbox_changes_teach_like_moves() {
+    use Label::*;
+    let inbox = (1, Some("inbox"));
+    let junk = (2, Some("junk"));
+    let trash = (3, Some("trash"));
+    let work = (4, None);
+    type Case<'a> = (
+        Vec<(i64, Option<&'a str>)>,
+        Vec<(i64, Option<&'a str>)>,
+        Option<Label>,
+    );
+    let cases: Vec<Case> = vec![
+        (vec![inbox], vec![junk], Some(Spam)),
+        (vec![inbox], vec![inbox, junk], Some(Spam)),
+        (vec![trash], vec![junk], None),
+        (vec![junk], vec![inbox], Some(Ham)),
+        (vec![junk], vec![work], Some(Ham)),
+        (vec![junk], vec![trash], None),
+        (vec![junk, work], vec![work], None),
+        (vec![inbox], vec![work], None),
+        (vec![junk], vec![junk, work], None),
+    ];
+    for (before, after, want) in cases {
+        assert_eq!(
+            label_for_change(&before, &after).map(|(l, _)| l),
+            want,
+            "{before:?} -> {after:?}"
+        );
+    }
+    assert_eq!(
+        label_for_change(&[inbox], &[junk]).unwrap().1.as_deref(),
+        Some("inbox")
+    );
+}
+
+#[test]
+fn reset_targets_parse() {
+    assert_eq!(ResetTarget::parse("all"), Some(ResetTarget::All));
+    assert_eq!(ResetTarget::parse("global"), Some(ResetTarget::Global));
+    assert_eq!(
+        ResetTarget::parse("domain:Example.org"),
+        Some(ResetTarget::Domain("example.org".into()))
+    );
+    assert_eq!(
+        ResetTarget::parse("user:Ana@example.org"),
+        Some(ResetTarget::User("ana@example.org".into()))
+    );
+    for bad in ["", "user:ana", "domain:", "users:a@b", "everything"] {
+        assert_eq!(ResetTarget::parse(bad), None, "{bad}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn user_feedback_trains_the_users_and_domains_scopes_only() {
+    let w = world(Settings::default()).await;
+    let spam = w.mail.deliver(&w.ana, message(1, true)).await.unwrap();
+    let ham = w.mail.deliver(&w.ana, message(2, false)).await.unwrap();
+    w.mail
+        .spam_feedback(w.ana.id, &[spam.email_id], Label::Spam, Some("inbox"))
+        .await;
+    w.mail
+        .spam_feedback(w.ana.id, &[ham.email_id], Label::Ham, Some("junk"))
+        .await;
+    let run = w.bayes.run_feedback().await.unwrap();
+    assert_eq!((run.rows, run.trained), (2, 2));
+    assert_eq!(totals(&w, &user_scope(&w.ana)).await, (1, 1));
+    assert_eq!(totals(&w, &domain_scope("example.org")).await, (1, 1));
+    assert_eq!(totals(&w, &key_of(&Scope::Global)).await, (0, 0));
+    assert_eq!(totals(&w, &domain_scope("other.org")).await, (0, 0));
+    assert_eq!(totals(&w, &user_scope(&w.ben)).await, (0, 0));
+    assert!(rows(&w).await.is_empty());
+    let snapshot = w.engine.metrics().snapshot();
+    assert_eq!(snapshot.feedback.get("fn"), Some(&1));
+    assert_eq!(snapshot.feedback.get("fp"), Some(&1));
+    assert_eq!(snapshot.training.get("bayes"), Some(&4));
+    let events = w.recorder.0.lock().unwrap().clone();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].0.as_deref(), Some(w.ana.id.to_string().as_str()));
+    assert_eq!(
+        (events[0].1, events[0].2, events[0].3),
+        (Label::Spam, None, Source::User)
+    );
+    assert_eq!(events[0].4.as_deref(), Some("example.org"));
+
+    // The user changes their mind: a correction, the listeners hear it.
+    w.mail
+        .spam_feedback(w.ana.id, &[spam.email_id], Label::Ham, Some("junk"))
+        .await;
+    w.bayes.run_feedback().await.unwrap();
+    assert_eq!(totals(&w, &user_scope(&w.ana)).await, (0, 2));
+    let events = w.recorder.0.lock().unwrap().clone();
+    assert_eq!((events[2].1, events[2].2), (Label::Ham, Some(Label::Spam)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn global_learns_from_feedback_only_when_allowed() {
+    let mut settings = Settings::default();
+    settings.bayes.global_from_feedback = true;
+    let w = world(settings).await;
+    let spam = w.mail.deliver(&w.ben, message(1, true)).await.unwrap();
+    w.mail
+        .spam_feedback(w.ben.id, &[spam.email_id], Label::Spam, None)
+        .await;
+    w.bayes.run_feedback().await.unwrap();
+    assert_eq!(totals(&w, &key_of(&Scope::Global)).await, (1, 0));
+    assert_eq!(totals(&w, &domain_scope("other.org")).await, (1, 0));
+    assert_eq!(totals(&w, &domain_scope("example.org")).await, (0, 0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn later_actions_win_gone_messages_and_the_daily_limit_are_recorded() {
+    let mut settings = Settings::default();
+    settings.bayes.daily_user_limit = 2;
+    let w = world(settings).await;
+    let a = w.mail.deliver(&w.ana, message(1, true)).await.unwrap();
+    let b = w.mail.deliver(&w.ana, message(2, true)).await.unwrap();
+    let c = w.mail.deliver(&w.ana, message(3, true)).await.unwrap();
+    let d = w.mail.deliver(&w.ana, message(4, true)).await.unwrap();
+    // Spam, then ham for the same email before the worker ran: only the
+    // later action is learned.
+    w.mail
+        .spam_feedback(w.ana.id, &[a.email_id], Label::Spam, None)
+        .await;
+    w.mail
+        .spam_feedback(w.ana.id, &[a.email_id], Label::Ham, Some("junk"))
+        .await;
+    // A message deleted before the worker read it.
+    w.mail
+        .spam_feedback(w.ana.id, &[b.email_id], Label::Spam, None)
+        .await;
+    w.mail
+        .destroy_emails(w.ana.id, vec![b.email_id])
+        .await
+        .unwrap();
+    w.mail
+        .spam_feedback(w.ana.id, &[c.email_id, d.email_id], Label::Spam, None)
+        .await;
+    let ids: Vec<String> = rows(&w).await.into_iter().map(|r| r.id).collect();
+    w.bayes.run_feedback().await.unwrap();
+    assert_eq!(state(&w, &ids[0]).await, FEEDBACK_SUPERSEDED);
+    assert_eq!(state(&w, &ids[1]).await, FEEDBACK_DONE);
+    assert_eq!(state(&w, &ids[2]).await, FEEDBACK_GONE);
+    assert_eq!(state(&w, &ids[3]).await, FEEDBACK_DONE);
+    // Two learned today: the fifth row is over the limit.
+    assert_eq!(state(&w, &ids[4]).await, FEEDBACK_LIMITED);
+    assert_eq!(totals(&w, &user_scope(&w.ana)).await, (1, 1));
+    assert_eq!(w.recorder.0.lock().unwrap().len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_lease_holder_works_the_queue() {
+    let w = world(Settings::default()).await;
+    let other = SpamBayes::new(w.mail.clone(), w.engine.clone(), vec![], "node-b");
+    let m = w.mail.deliver(&w.ana, message(1, true)).await.unwrap();
+    w.mail
+        .spam_feedback(w.ana.id, &[m.email_id], Label::Spam, None)
+        .await;
+    assert_eq!(w.bayes.run_feedback().await.unwrap().trained, 1);
+    let m = w.mail.deliver(&w.ana, message(2, true)).await.unwrap();
+    w.mail
+        .spam_feedback(w.ana.id, &[m.email_id], Label::Spam, None)
+        .await;
+    let run = other.run_feedback().await.unwrap();
+    assert!(run.not_leader);
+    assert_eq!(run.rows, 0);
+    assert_eq!(rows(&w).await.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_left_trained_by_a_crash_is_told_again() {
+    let w = world(Settings::default()).await;
+    let m = w.mail.deliver(&w.ana, message(1, true)).await.unwrap();
+    w.mail
+        .spam_feedback(w.ana.id, &[m.email_id], Label::Spam, None)
+        .await;
+    let row = rows(&w).await.remove(0);
+    // The training committed, then the node died before telling anyone.
+    let raw = message(1, true);
+    let view = MessageView::parse(&raw, &rp_spam::settings::Limits::default());
+    let outcome = w
+        .mail
+        .store
+        .spam()
+        .bayes_train(BayesTraining {
+            scopes: vec![user_scope(&w.ana)],
+            digest: view.digest.to_vec(),
+            label: "spam".into(),
+            source: "user".into(),
+            hashes: vec![1, 2, 3],
+            now: unix_now(),
+            feedback: Some(row.id.clone()),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(outcome, BayesTrainOutcome::Trained(_)));
+    w.bayes.run_feedback().await.unwrap();
+    assert_eq!(state(&w, &row.id).await, FEEDBACK_DONE);
+    let events = w.recorder.0.lock().unwrap().clone();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].1, Label::Spam);
+    // Learned once, not twice.
+    assert_eq!(totals(&w, &user_scope(&w.ana)).await, (1, 0));
+}
+
+fn input(account: &Account, settings: Settings, raw: Arc<Vec<u8>>) -> Input {
+    Input {
+        view: Arc::new(MessageView::parse(&raw, &settings.limits)),
+        raw,
+        envelope: Envelope {
+            recipients: vec![Recipient {
+                address: account.login.clone(),
+                domain: "example.org".into(),
+                account: Some(account.id.to_string()),
+                org: Some(account.org_id.to_string()),
+            }],
+            ..Envelope::default()
+        },
+        auth: rp_antispam::AuthResults::temp_error(),
+        authenticated_domain: None,
+        settings: Arc::new(settings),
+        revision: 1,
+        local_domains: Arc::new(vec![]),
+        purpose: Purpose::Test,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_analyzer_reads_what_feedback_taught() {
+    let mut settings = Settings::default();
+    settings.bayes.min_spam = 5;
+    settings.bayes.min_ham = 5;
+    let w = world(settings.clone()).await;
+    let analyzer = BayesAnalyzer::new(analyzer_data(&w.mail));
+    // Nothing learned: neutral, and the test analysis made no key.
+    let output = analyzer
+        .analyze(&input(&w.ana, settings.clone(), message(99, true)))
+        .await
+        .unwrap();
+    assert!(output.scoped.is_empty());
+    assert_eq!(w.mail.store.spam().bayes_token_key().await.unwrap(), None);
+
+    for n in 0..6 {
+        for spammy in [true, false] {
+            let m = w.mail.deliver(&w.ana, message(n, spammy)).await.unwrap();
+            let label = if spammy { Label::Spam } else { Label::Ham };
+            w.mail
+                .spam_feedback(w.ana.id, &[m.email_id], label, None)
+                .await;
+        }
+    }
+    w.bayes.run_feedback().await.unwrap();
+    let output = analyzer
+        .analyze(&input(&w.ana, settings.clone(), message(99, true)))
+        .await
+        .unwrap();
+    assert_eq!(output.scoped.len(), 1, "{:?}", output.facts);
+    assert_eq!(output.scoped[0].1.rule, "BAYES_SPAM");
+    assert_eq!(
+        output.facts.as_ref().unwrap()["recipients"][0]["scope"],
+        "user"
+    );
+    let output = analyzer
+        .analyze(&input(&w.ana, settings, message(98, false)))
+        .await
+        .unwrap();
+    assert_eq!(output.scoped[0].1.rule, "BAYES_HAM");
+}
+
+async fn wait_job(w: &World, id: &str) -> SpamJobRecord {
+    for _ in 0..200 {
+        let job = w.bayes.job(id).await.unwrap().unwrap();
+        if job.state != rp_store::spam::JOB_RUNNING && job.state != rp_store::spam::JOB_QUEUED {
+            return job;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("job {id} never ended");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mailbox_trains_global_and_the_accounts_domain() {
+    let w = world(Settings::default()).await;
+    let junk = w.mail.mailboxes(w.ana.id).await.unwrap();
+    let junk = junk
+        .iter()
+        .find(|m| m.role.as_deref() == Some("junk"))
+        .unwrap();
+    for n in 0..120 {
+        w.mail
+            .append(&w.ana, junk.id, message(n, true), 0, None)
+            .await
+            .unwrap();
+    }
+    let job = w
+        .bayes
+        .start_mailbox_training(
+            "Ana@example.org",
+            &junk.name,
+            Label::Spam,
+            "admin@example.org",
+        )
+        .await
+        .unwrap();
+    assert_eq!(job.kind, JOB_TRAIN_MAILBOX);
+    assert_eq!(w.bayes.run_jobs().await.unwrap(), 1);
+    let job = w.bayes.job(&job.id).await.unwrap().unwrap();
+    assert_eq!(job.state, JOB_DONE);
+    let progress: serde_json::Value = serde_json::from_str(&job.progress).unwrap();
+    assert_eq!(progress["processed"], 120);
+    assert_eq!(progress["trained"], 120);
+    assert_eq!(totals(&w, &key_of(&Scope::Global)).await, (120, 0));
+    assert_eq!(totals(&w, &domain_scope("example.org")).await, (120, 0));
+    assert_eq!(totals(&w, &user_scope(&w.ana)).await, (0, 0));
+    let events = w.recorder.0.lock().unwrap().clone();
+    assert!(events.iter().all(|e| e.3 == Source::Admin));
+    // Again: nothing changes.
+    let again = w
+        .bayes
+        .start_mailbox_training("ana@example.org", &junk.name, Label::Spam, "admin")
+        .await
+        .unwrap();
+    w.bayes.run_jobs().await.unwrap();
+    let again = w.bayes.job(&again.id).await.unwrap().unwrap();
+    let progress: serde_json::Value = serde_json::from_str(&again.progress).unwrap();
+    assert_eq!(progress["unchanged"], 120);
+    assert_eq!(totals(&w, &key_of(&Scope::Global)).await, (120, 0));
+
+    assert!(matches!(
+        w.bayes
+            .start_mailbox_training("nobody@example.org", "Junk", Label::Spam, "admin")
+            .await,
+        Err(BayesError::NotFound("account"))
+    ));
+    assert!(matches!(
+        w.bayes
+            .start_mailbox_training("ana@example.org", "Nope", Label::Spam, "admin")
+            .await,
+        Err(BayesError::NotFound("mailbox"))
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_mailbox_job_does_not_run() {
+    let w = world(Settings::default()).await;
+    let job = w
+        .bayes
+        .start_mailbox_training("ana@example.org", "INBOX", Label::Ham, "admin")
+        .await
+        .unwrap();
+    assert!(w.bayes.cancel_job(&job.id).await.unwrap());
+    assert!(!w.bayes.cancel_job(&job.id).await.unwrap());
+    assert_eq!(w.bayes.run_jobs().await.unwrap(), 0);
+    assert_eq!(
+        w.bayes.job(&job.id).await.unwrap().unwrap().state,
+        JOB_CANCELLED
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_trains_global_on_the_node_that_has_it() {
+    let w = world(Settings::default()).await;
+    let mut mbox = Vec::new();
+    for n in 0..70 {
+        mbox.extend_from_slice(b"From sender@test Mon Jan  1 00:00:00 2024\n");
+        mbox.extend_from_slice(&message(n, false));
+        mbox.extend_from_slice(b"\n");
+    }
+    let job = w
+        .bayes
+        .start_file_training(mbox, FileFormat::Mbox, Label::Ham, "admin")
+        .await
+        .unwrap();
+    assert_eq!(job.kind, JOB_TRAIN_FILE);
+    assert_eq!(job.owner.as_deref(), Some("node-a"));
+    let job = wait_job(&w, &job.id).await;
+    assert_eq!(job.state, JOB_DONE, "{:?}", job.error);
+    let progress: serde_json::Value = serde_json::from_str(&job.progress).unwrap();
+    assert_eq!(
+        (progress["processed"].clone(), progress["total"].clone()),
+        (70.into(), 70.into())
+    );
+    assert_eq!(totals(&w, &key_of(&Scope::Global)).await, (0, 70));
+    assert_eq!(totals(&w, &domain_scope("example.org")).await, (0, 0));
+    assert_eq!(w.bayes.held.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let events = w.recorder.0.lock().unwrap().clone();
+    assert!(
+        events
+            .iter()
+            .all(|e| e.3 == Source::Import && e.0.is_none())
+    );
+
+    let eml = message(500, true).to_vec();
+    let job = w
+        .bayes
+        .start_file_training(eml, FileFormat::Eml, Label::Spam, "admin")
+        .await
+        .unwrap();
+    assert_eq!(wait_job(&w, &job.id).await.state, JOB_DONE);
+    assert_eq!(totals(&w, &key_of(&Scope::Global)).await, (1, 70));
+    assert!(matches!(
+        w.bayes
+            .start_file_training(Vec::new(), FileFormat::Eml, Label::Spam, "admin")
+            .await,
+        Err(BayesError::Invalid { .. })
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn file_bytes_held_on_a_node_are_bounded_and_lost_files_fail() {
+    let w = world(Settings::default()).await;
+    w.bayes
+        .held
+        .store(MAX_HELD_BYTES - 10, std::sync::atomic::Ordering::SeqCst);
+    assert!(matches!(
+        w.bayes
+            .start_file_training(vec![b'x'; 11], FileFormat::Eml, Label::Spam, "admin")
+            .await,
+        Err(BayesError::Busy)
+    ));
+    w.bayes.held.store(0, std::sync::atomic::Ordering::SeqCst);
+    // A file job whose node died: once its lease ran out, any node fails it.
+    let now = unix_now();
+    w.mail
+        .store
+        .spam()
+        .create_spam_job(SpamJobRecord {
+            id: "lost".into(),
+            kind: JOB_TRAIN_FILE.into(),
+            state: rp_store::spam::JOB_RUNNING.into(),
+            params: "{}".into(),
+            progress: "{}".into(),
+            error: None,
+            created_by: "admin".into(),
+            created_at: now - 1000,
+            updated_at: now - 1000,
+            owner: Some("dead-node".into()),
+            lease_until: Some(now - 1),
+        })
+        .await
+        .unwrap();
+    w.bayes.run_jobs().await.unwrap();
+    let job = w.bayes.job("lost").await.unwrap().unwrap();
+    assert_eq!(job.state, JOB_FAILED);
+    assert!(job.error.unwrap().contains("send the file again"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resets_forget_one_scope_or_all() {
+    let w = world(Settings::default()).await;
+    for (account, n) in [(&w.ana, 1), (&w.ben, 2)] {
+        let m = w.mail.deliver(account, message(n, true)).await.unwrap();
+        w.mail
+            .spam_feedback(account.id, &[m.email_id], Label::Spam, None)
+            .await;
+    }
+    w.bayes.run_feedback().await.unwrap();
+    w.bayes
+        .train_messages(vec![message(3, true).to_vec()], Label::Spam)
+        .await
+        .unwrap();
+    let stats = w.bayes.stats(10).await.unwrap();
+    assert_eq!(stats.top.len(), 5);
+    assert_eq!(
+        w.bayes
+            .reset(&ResetTarget::User("ana@example.org".into()))
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(totals(&w, &user_scope(&w.ana)).await, (0, 0));
+    assert_eq!(totals(&w, &user_scope(&w.ben)).await, (1, 0));
+    assert!(matches!(
+        w.bayes
+            .reset(&ResetTarget::User("nobody@example.org".into()))
+            .await,
+        Err(BayesError::NotFound("user"))
+    ));
+    assert_eq!(
+        w.bayes
+            .reset(&ResetTarget::Domain("other.org".into()))
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(w.bayes.reset(&ResetTarget::Global).await.unwrap(), 1);
+    assert_eq!(w.bayes.reset(&ResetTarget::All).await.unwrap(), 2);
+    assert!(w.bayes.stats(10).await.unwrap().top.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delivery_never_queues_feedback() {
+    let w = world(Settings::default()).await;
+    w.mail.deliver(&w.ana, message(1, true)).await.unwrap();
+    w.mail.deliver_junk(&w.ana, message(2, true)).await.unwrap();
+    assert!(rows(&w).await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cleanup_runs_once_a_day_per_node() {
+    let w = world(Settings::default()).await;
+    w.bayes
+        .train_messages(vec![message(1, true).to_vec()], Label::Spam)
+        .await
+        .unwrap();
+    // Nothing is old enough to go.
+    assert_eq!(w.bayes.cleanup().await.unwrap(), 0);
+    assert_eq!(totals(&w, &key_of(&Scope::Global)).await, (1, 0));
+    assert_eq!(w.bayes.cleanup().await.unwrap(), 0);
+}

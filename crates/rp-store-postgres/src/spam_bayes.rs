@@ -730,7 +730,7 @@ impl rp_store::BayesStore for PostgresStore {
             "UPDATE spam_feedback SET attempts = attempts + 1, error = $2, \
              state = CASE WHEN attempts + 1 >= $3 THEN $4 ELSE state END, \
              processed_at = CASE WHEN attempts + 1 >= $3 THEN $5 ELSE processed_at END \
-             WHERE id = $1 AND state = $6",
+             WHERE id = $1 AND state IN ($6, $7)",
         )
         .bind(id)
         .bind(error)
@@ -738,6 +738,7 @@ impl rp_store::BayesStore for PostgresStore {
         .bind(FEEDBACK_FAILED)
         .bind(now)
         .bind(FEEDBACK_PENDING)
+        .bind(FEEDBACK_TRAINED)
         .execute(&self.pool)
         .await
         .map_err(map_err)?

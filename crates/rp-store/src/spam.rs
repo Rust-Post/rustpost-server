@@ -367,8 +367,9 @@ pub trait BayesStore: Send + Sync + 'static {
         error: Option<&str>,
         now: i64,
     ) -> Result<bool>;
-    /// Counts a failed attempt of a pending row; at `max_attempts` the row
-    /// becomes `failed`. `false` if it was not pending.
+    /// Counts a failed attempt of a `pending` or `trained` row; at
+    /// `max_attempts` the row becomes `failed`. `false` if it was in
+    /// neither state.
     async fn spam_feedback_failed(
         &self,
         id: &str,

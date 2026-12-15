@@ -13,6 +13,7 @@ pub mod oauth;
 mod organize;
 mod queue;
 pub mod sieve;
+pub mod spam_bayes;
 mod submit;
 pub mod trace;
 
