@@ -9,8 +9,9 @@
 //!    belongs to (and which authorization a challenge), and a handle per
 //!    order being worked on (at most 16, for at most two hours, dropped
 //!    once the order is final), so a look at one authorization does not
-//!    fetch every authorization before it again. What a call returns is
-//!    read afresh: the order, the authorization, the challenge.
+//!    fetch every authorization before it again, also after a call that
+//!    was cancelled halfway. What a call returns is read afresh: the
+//!    order, the authorization, the challenge.
 //! 2. Every request has a time limit ([`AcmeClient::with_timeout`]); one
 //!    that runs out is [`AcmeError::Timeout`].
 //! 3. A problem document from the authority is [`AcmeError::Problem`], with
@@ -308,17 +309,22 @@ impl Remote {
             .0)
     }
 
-    /// The kept handle of the order at `url` (taken out while in use), or a
-    /// fresh one.
-    async fn take_order(&self, url: &str) -> Result<instant_acme::Order, AcmeError> {
+    /// The kept handle of the order at `url`, or a fresh one: taken out
+    /// while in use, and put back when the [`Taken`] is dropped.
+    async fn take_order(&self, url: &str) -> Result<Taken<'_>, AcmeError> {
         let kept = self.orders.lock().ok().and_then(|mut orders| {
             orders.retain(|_, (_, at)| at.elapsed() < ORDER_KEPT);
             orders.remove(url)
         });
-        match kept {
-            Some((order, _)) => Ok(order),
-            None => self.fetch_order(url).await,
-        }
+        let order = match kept {
+            Some((order, _)) => order,
+            None => self.fetch_order(url).await?,
+        };
+        Ok(Taken {
+            remote: self,
+            url: url.to_owned(),
+            order: Some(order),
+        })
     }
 
     fn keep_order(&self, url: &str, order: instant_acme::Order) {
@@ -354,14 +360,15 @@ impl Remote {
         authz_url: &str,
     ) -> Result<(AuthzSnapshot, Option<i64>), AcmeError> {
         let order_url = self.order_of(authz_url)?;
-        let mut order = self.take_order(&order_url).await?;
-        let cached = order
+        let mut taken = self.take_order(&order_url).await?;
+        let cached = taken
+            .order()
             .state()
             .authorizations
             .iter()
             .any(|a| a.url == authz_url && a.state.is_some());
         let result = timed(self.timeout, async {
-            let mut authorizations = order.authorizations();
+            let mut authorizations = taken.order().authorizations();
             while let Some(handle) = authorizations.next().await {
                 let mut handle = handle?;
                 if handle.url() == authz_url {
@@ -375,7 +382,7 @@ impl Remote {
             Ok(false)
         })
         .await;
-        self.keep_order(&order_url, order);
+        drop(taken);
         let (found, last) = result?;
         if !found {
             return Err(AcmeError::Unsupported(format!(
@@ -387,6 +394,30 @@ impl Remote {
             parents.learn_authz(&authz);
         }
         Ok((authz, last.retry_after))
+    }
+}
+
+/// An order handle in use. Dropping it puts the handle back, also when
+/// the call is cancelled halfway (the controller's time limit): the
+/// authorizations it read stay read, and a retry does not fetch them
+/// again.
+struct Taken<'a> {
+    remote: &'a Remote,
+    url: String,
+    order: Option<instant_acme::Order>,
+}
+
+impl Taken<'_> {
+    fn order(&mut self) -> &mut instant_acme::Order {
+        self.order.as_mut().expect("held until dropped")
+    }
+}
+
+impl Drop for Taken<'_> {
+    fn drop(&mut self) {
+        if let Some(order) = self.order.take() {
+            self.remote.keep_order(&self.url, order);
+        }
     }
 }
 
@@ -445,9 +476,9 @@ impl Authority for Remote {
                 ))
             })?;
         let order_url = self.order_of(&authz_url)?;
-        let mut order = self.take_order(&order_url).await?;
+        let mut taken = self.take_order(&order_url).await?;
         let result = timed(self.timeout, async {
-            let mut authorizations = order.authorizations();
+            let mut authorizations = taken.order().authorizations();
             while let Some(handle) = authorizations.next().await {
                 let mut handle = handle?;
                 if handle.url() != authz_url {
@@ -466,7 +497,7 @@ impl Authority for Remote {
             Ok(false)
         })
         .await;
-        self.keep_order(&order_url, order);
+        drop(taken);
         if result?.0 {
             Ok(())
         } else {

@@ -204,6 +204,8 @@ struct FakeAcme {
     orders: Mutex<usize>,
     /// Orders the server reports valid.
     valid: Mutex<Vec<usize>>,
+    /// A path whose requests never get an answer.
+    stalled: Mutex<Option<String>>,
 }
 
 impl FakeAcme {
@@ -213,6 +215,7 @@ impl FakeAcme {
             requests: Mutex::new(HashMap::new()),
             orders: Mutex::new(0),
             valid: Mutex::new(Vec::new()),
+            stalled: Mutex::new(None),
         })
     }
 
@@ -314,7 +317,11 @@ impl HttpClient for FakeAcme {
             response = response.header("Location", location);
         }
         let (parts, ()) = response.body(()).unwrap().into_parts();
+        let stalled = self.stalled.lock().unwrap().as_deref() == Some(path.as_str());
         Box::pin(async move {
+            if stalled {
+                std::future::pending::<()>().await;
+            }
             Ok(BytesResponse {
                 parts,
                 body: Box::new(Bytes::from(body)),
@@ -450,4 +457,55 @@ async fn an_old_order_handle_is_dropped() {
         .await
         .unwrap();
     assert_eq!(fake.count("/orders/"), fetched + 1);
+}
+
+/// CodeRabbit 4934783039: a look at an authorization cancelled halfway (the
+/// controller's time limit) keeps what it read: the retry fetches only
+/// the authorization it is after, not every one before it again.
+#[tokio::test]
+async fn a_cancelled_look_keeps_the_authorizations_read() {
+    let names = 10;
+    let fake = FakeAcme::new(names);
+    let authority = fake_authority(&fake).await;
+    let order = authority.new_order(&fake_names(names), None).await.unwrap();
+    let last = &order.authorizations[names - 1];
+    *fake.stalled.lock().unwrap() = Some(format!("/authz/1/{}", names - 1));
+    let cancelled =
+        tokio::time::timeout(Duration::from_millis(50), authority.authorization(last)).await;
+    assert!(cancelled.is_err(), "the stalled look was cancelled");
+    assert_eq!(fake.count("/authz/"), names);
+    let fetched = fake.count("/orders/");
+    *fake.stalled.lock().unwrap() = None;
+    authority.authorization(last).await.unwrap();
+    assert_eq!(fake.count("/authz/"), names + 1);
+    assert_eq!(fake.count("/orders/"), fetched);
+}
+
+/// CodeRabbit 4934783039: the same for a challenge whose "ready" was
+/// cancelled halfway.
+#[tokio::test]
+async fn a_cancelled_ready_keeps_the_authorizations_read() {
+    let names = 10;
+    let fake = FakeAcme::new(names);
+    let authority = fake_authority(&fake).await;
+    let order = authority.new_order(&fake_names(names), None).await.unwrap();
+    let mut challenges = Vec::new();
+    for url in &order.authorizations {
+        challenges.push(
+            authority.authorization(url).await.unwrap().challenges[0]
+                .url
+                .clone(),
+        );
+    }
+    assert_eq!(fake.count("/authz/"), names);
+    let last = &challenges[names - 1];
+    *fake.stalled.lock().unwrap() = Some(format!("/chall/1/{}", names - 1));
+    let cancelled =
+        tokio::time::timeout(Duration::from_millis(50), authority.challenge_ready(last)).await;
+    assert!(cancelled.is_err(), "the stalled ready was cancelled");
+    let fetched = fake.count("/orders/");
+    *fake.stalled.lock().unwrap() = None;
+    authority.challenge_ready(last).await.unwrap();
+    assert_eq!(fake.count("/authz/"), names);
+    assert_eq!(fake.count("/orders/"), fetched);
 }
