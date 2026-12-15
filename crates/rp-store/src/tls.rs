@@ -37,7 +37,9 @@
 //!    is decided by the write; a key's first sighting in DNS is cleared by
 //!    [`TlsStore::forget_tls_key_seen`] only if it is the one the caller
 //!    saw; a switch commits only with the sighting its wait was decided
-//!    on; a settings save with [`ExpectedEpoch::NoSettings`] or
+//!    on; every writer that can make or change the settings row (saves,
+//!    epoch bumps) is ordered with the others even while there is no row
+//!    yet; a settings save with [`ExpectedEpoch::NoSettings`] or
 //!    [`ExpectedEpoch::Epoch`] commits only if the settings are still those
 //!    the caller read (compare and set).
 
@@ -342,11 +344,7 @@ pub trait TlsStore: Send + Sync {
     /// Clears the first sighting of `key_id`, if it is still `seen_at`: its
     /// record is gone from DNS, and a later sighting starts the wait again
     /// (docs/acme.md 6, rule 8).
-    /// A store that keeps no sightings has none to forget.
-    async fn forget_tls_key_seen(&self, key_id: i64, seen_at: i64) -> Result<()> {
-        let _ = (key_id, seen_at);
-        Ok(())
-    }
+    async fn forget_tls_key_seen(&self, key_id: i64, seen_at: i64) -> Result<()>;
 
     /// The certificate with the highest generation (rule 3).
     async fn current_certificate(&self) -> Result<Option<StoredCertificate>>;

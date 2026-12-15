@@ -2110,3 +2110,79 @@ async fn an_rsa_4096_upload_is_taken() {
     assert_eq!(tls.body["certificate"]["keyType"], "rsa-4096");
     assert_eq!(tls.body["keys"]["current"]["keyType"], "rsa-4096");
 }
+
+// ---------------------------------------------------------------------------
+// Review 5 of feature/acme.
+
+/// A stale `expectedEpoch` is refused before any account is opened, with
+/// settings stored and without.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stale_save_opens_no_account() {
+    let env = managed().await;
+    let opened = || env.acme.requests.lock().unwrap().len();
+    let mut body = acme_body(&[]);
+    body["expectedEpoch"] = json!(5);
+    let refused = env.root("PUT", "/tls/acme", Some(body.clone())).await;
+    assert_eq!(refused.code(), "tls.settings_changed");
+    assert_eq!(opened(), 0, "no settings: no account opened");
+    assert_eq!(env.put_acme().await.status, StatusCode::OK);
+    let before = opened();
+    for expected in [json!(null), json!(9)] {
+        body["expectedEpoch"] = expected;
+        let refused = env.root("PUT", "/tls/acme", Some(body.clone())).await;
+        assert_eq!(refused.code(), "tls.settings_changed");
+    }
+    assert_eq!(opened(), before, "settings stored: no account opened");
+}
+
+/// With no TLSA record published any more and a stale sighting stored,
+/// the switch goes by the sighting its lookup left (none), and succeeds.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_switch_after_the_records_went_uses_the_cleared_sighting() {
+    let env = managed().await;
+    env.put_acme().await;
+    stage_directly(&env).await;
+    let next = env.staged_tlsa().await;
+    let name = format!("_25._tcp.{HOST}");
+    env.dns.set(&name, RecordKind::Tlsa, &[&next]);
+    let seen = env.root("GET", "/tls", None).await;
+    assert!(seen.body["keys"]["next"]["firstSeenInDns"].is_string());
+    // Every record gone: no DANE, the switch is allowed at once.
+    env.dns.set(&name, RecordKind::Tlsa, &[]);
+    let switched = env.switch(&next).await;
+    assert_eq!(switched.status, StatusCode::OK, "{}", switched.body);
+}
+
+/// Staging decided by the store: an upload under way passes the early
+/// source check, then commits before the key is added; the staging
+/// answers tls.not_acme, stages nothing and wakes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_staging_overtaken_by_an_upload_answers_not_acme() {
+    let env = managed().await;
+    env.put_acme().await;
+    let changes = env.changes();
+    let mut upload = env.store.hold_upload().await;
+    let stage = tokio::spawn({
+        let (router, root) = (env.router.clone(), env.root.clone());
+        async move {
+            let mut request = Request::builder()
+                .method("POST")
+                .uri("/tls/key/next")
+                .body(Body::empty())
+                .unwrap();
+            request.extensions_mut().insert(root);
+            let response = router.oneshot(request).await.unwrap();
+            let status = response.status();
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+        }
+    });
+    upload.wait_for_waiter().await;
+    upload.commit().await;
+    let (status, body) = stage.await.unwrap();
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "tls.not_acme");
+    let keys = env.store.tls_keys().await.unwrap();
+    assert!(keys.iter().all(|k| k.state != KeyState::Next));
+    assert_eq!(env.changes(), changes);
+}

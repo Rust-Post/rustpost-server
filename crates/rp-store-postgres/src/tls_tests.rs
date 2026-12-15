@@ -757,3 +757,98 @@ async fn a_compare_and_set_save_waits_for_an_upload_under_way() {
     assert_eq!(settings.source, CertSource::Uploaded);
     assert_eq!(settings.epoch, read.epoch + 1);
 }
+
+/// Rule 8 with no settings row yet: an upload under way makes the row,
+/// and a save that expects no settings waits for it (the settings lock is
+/// taken by every writer that can make the row), then finds the row and
+/// writes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_save_waits_for_an_upload_making_the_row() {
+    let store = Arc::new(testing::store().await);
+    let key = store
+        .add_tls_key(KeyType::EcdsaP256, b"k", KeyState::Current, NOW)
+        .await
+        .unwrap();
+    let mut upload = store.begin_alone().await;
+    tls::install_certificate(&mut upload, certificate(CertSource::Uploaded, key.id), NOW)
+        .await
+        .unwrap();
+    let save = tokio::spawn({
+        let store = store.clone();
+        async move {
+            let save = TlsSettingsUpdate {
+                expected_epoch: rp_store::tls::ExpectedEpoch::NoSettings,
+                ..update()
+            };
+            store.put_tls_settings(save, NOW).await
+        }
+    });
+    wait_for_waiter(&mut upload, "the save did not wait for the upload").await;
+    commit(upload).await;
+    assert!(matches!(
+        save.await.unwrap(),
+        Err(StoreError::Conflict("tls_settings"))
+    ));
+    let settings = store.tls_settings().await.unwrap().unwrap();
+    assert_eq!(settings.source, CertSource::Uploaded);
+    assert_eq!(settings.epoch, 1);
+}
+
+/// The race tests' wait counts only this store's backends: advisory locks
+/// are database-wide, and a backend of another test waiting for one this
+/// test holds is no sign that this test's own call is waiting.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_this_stores_waiters_count() {
+    let ours = Arc::new(testing::store().await);
+    let theirs = Arc::new(testing::store().await);
+    let mut held = ours.begin_alone().await;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(tls::INSTALL_LOCK)
+        .execute(&mut held)
+        .await
+        .unwrap();
+    let mut other = theirs.begin_alone().await;
+    let other_waits = tokio::spawn(async move {
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(tls::INSTALL_LOCK)
+            .execute(&mut other)
+            .await
+            .unwrap();
+        other
+    });
+    // The other store's backend is waiting (for a while), and is not ours.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let all: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pg_locks WHERE NOT granted \
+             AND pg_backend_pid() = ANY(pg_blocking_pids(pid))",
+        )
+        .fetch_one(&mut held)
+        .await
+        .unwrap();
+        if all > 0 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the other store never waited"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(testing::waiters_of_this_store(&mut held).await, 0);
+    // One of ours: counted.
+    let mut mine = ours.begin_alone().await;
+    let mine_waits = tokio::spawn(async move {
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(tls::INSTALL_LOCK)
+            .execute(&mut mine)
+            .await
+            .unwrap();
+        mine
+    });
+    wait_for_waiter(&mut held, "our own backend did not wait").await;
+    assert_eq!(testing::waiters_of_this_store(&mut held).await, 1);
+    commit(held).await;
+    commit(other_waits.await.unwrap()).await;
+    commit(mine_waits.await.unwrap()).await;
+}

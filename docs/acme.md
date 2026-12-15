@@ -160,12 +160,15 @@ port 80 through. Off by default: no new port is opened by an upgrade.
 The listener speaks HTTP/1.1 only (no h2c), gives a client 10 seconds
 for its request headers and closes every connection after 30 seconds
 whatever it does, so idle clients cannot hold its connection slots (an
-authority asks once and goes). When every connection slot is taken, the
-oldest connection is closed to admit the new one: a client that keeps
-reconnecting only pushes out its own older connections, and an
-authority's validator gets through. Connections are not counted per
-address, so validators behind the same proxy, NAT or Docker port
-mapping as a busy client (section 9) are not refused.
+authority asks once and goes). When every connection slot is taken, one
+connection is closed to admit the new one: the oldest of the address
+(an IPv4 address, or the /64 of an IPv6 one) that holds the most
+connections, the oldest overall on a tie. A client that floods the
+listener only pushes out its own connections, so an authority's
+validator from another address is not closed while the flooder holds
+more; and nothing is refused by address, so validators behind the same
+proxy, NAT or Docker port mapping as a busy client (section 9) get in
+too.
 
 ### 3.3 DNS-01, later
 

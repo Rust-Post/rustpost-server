@@ -20,7 +20,7 @@
 //!   so generations follow commit order. A guarded install checks its
 //!   guard as every guarded write does (`FOR SHARE`); the advisory lock
 //!   alone orders installs. Every path takes its locks in the order
-//!   settings save lock ([`SETTINGS_LOCK`], saves only), settings, lease,
+//!   settings lock ([`SETTINGS_LOCK`], saves and epoch bumps), settings, lease,
 //!   install lock, keys, so none waits for another in a circle.
 //! - Rule 4: a partial unique index on `tls_key (state)`; a concurrent
 //!   second key in the same state fails at its insert.
@@ -43,8 +43,9 @@ type Conn = sqlx::PgConnection;
 /// The advisory lock every certificate install holds (rule 3). Constants
 /// of their own: no other code takes advisory locks.
 pub(crate) const INSTALL_LOCK: i64 = 0x7470_6c73_6365_7274;
-/// The advisory lock every settings save takes first (rule 8): the row
-/// lock cannot order two first saves, when there is no row yet.
+/// The advisory lock every writer that can make or change the settings row
+/// takes first (rule 8: saves, epoch bumps): the row lock cannot order
+/// them while there is no row yet.
 pub(crate) const SETTINGS_LOCK: i64 = 0x7470_6c73_7365_7474;
 
 const SETTINGS_COLUMNS: &str = "source, epoch, directory_url, contact, eab_key_id, \
@@ -164,14 +165,10 @@ pub(crate) async fn put_tls_settings(
     now: i64,
 ) -> Result<SettingsWritten> {
     // Rule 8: the binding to keep and whether anything changes are decided
-    // against the row as it is now, locked until the commit. Two saves are
-    // ordered by SETTINGS_LOCK first, which also holds when there is no
-    // row yet for FOR UPDATE to lock.
-    sqlx::query("SELECT pg_advisory_xact_lock($1)")
-        .bind(SETTINGS_LOCK)
-        .execute(&mut *conn)
-        .await
-        .map_err(map_err)?;
+    // against the row as it is now, locked until the commit. Saves and
+    // epoch bumps are ordered by SETTINGS_LOCK first, which also holds when
+    // there is no row yet for FOR UPDATE to lock.
+    lock_settings(conn).await?;
     let stored = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {SETTINGS_COLUMNS} FROM tls_settings WHERE id = 1 FOR UPDATE"
     )))
@@ -255,6 +252,10 @@ async fn bump_epoch(
     default_key_type: KeyType,
     now: i64,
 ) -> Result<TlsSettings> {
+    // Every writer that can make the row takes the settings save lock
+    // first, as put_tls_settings does: a save that found no row waits for
+    // an insert under way here instead of writing over it (rule 8).
+    lock_settings(conn).await?;
     let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO tls_settings (id, source, epoch, challenge, key_type, names, updated_at) \
          VALUES (1, COALESCE($1, $2), 1, $3, $4, '{{}}', $5) \
@@ -271,6 +272,13 @@ async fn bump_epoch(
     .await
     .map_err(map_err)?;
     settings_from(&row)
+}
+
+/// The settings change of an upload, without its certificate: for tests
+/// that hold it open ([`crate::testing`]).
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) async fn hold_upload(conn: &mut Conn) -> Result<TlsSettings> {
+    bump_epoch(conn, Some(CertSource::Uploaded), KeyType::EcdsaP256, 0).await
 }
 
 async fn request_renewal(conn: &mut Conn, now: i64) -> Result<()> {
@@ -393,9 +401,9 @@ async fn switch_tls_key(
         .as_ref()
         .and_then(|(_, kind)| KeyType::parse(kind))
         .unwrap_or(KeyType::EcdsaP256);
-    let settings = bump_epoch(conn, None, default_type, now).await?;
+    let bumped = bump_epoch(conn, None, default_type, now).await?;
     // Rule 8, under the row lock the bump took.
-    if settings.source != CertSource::Acme {
+    if bumped.source != CertSource::Acme {
         return Err(StoreError::Conflict("tls_source"));
     }
     // Read again under the lock: a concurrent switch or drop that came
@@ -438,7 +446,6 @@ async fn switch_tls_key(
     .fetch_one(&mut *conn)
     .await
     .map_err(map_err)?;
-    let _ = settings;
     settings_from(&row)
 }
 
@@ -562,6 +569,17 @@ async fn guard_holds(conn: &mut Conn, guard: &LeaseGuard) -> Result<bool> {
             .await
             .map_err(map_err)?;
     Ok(lease.is_some_and(|(owner, expires_at)| owner == guard.owner && expires_at > guard.now))
+}
+
+/// Takes [`SETTINGS_LOCK`] until the transaction ends; first in the lock
+/// order, so only at the start of a transaction (or after reads alone).
+async fn lock_settings(conn: &mut Conn) -> Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(SETTINGS_LOCK)
+        .execute(&mut *conn)
+        .await
+        .map_err(map_err)?;
+    Ok(())
 }
 
 /// Takes [`INSTALL_LOCK`] until the transaction ends; taking it again in

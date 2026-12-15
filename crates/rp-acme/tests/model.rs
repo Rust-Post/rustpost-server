@@ -2343,6 +2343,16 @@ impl TlsStore for Handle {
         Ok(())
     }
 
+    async fn forget_tls_key_seen(&self, key_id: i64, seen_at: i64) -> rp_store::Result<()> {
+        let mut world = self.lock();
+        for key in &mut world.keys {
+            if key.id == key_id && key.first_seen_in_dns == Some(seen_at) {
+                key.first_seen_in_dns = None;
+            }
+        }
+        Ok(())
+    }
+
     async fn mark_tls_key_seen(&self, key_id: i64, at: i64) -> rp_store::Result<()> {
         let mut world = self.lock();
         for key in &mut world.keys {

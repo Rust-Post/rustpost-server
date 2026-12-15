@@ -874,6 +874,39 @@ pub(crate) async fn a_kept_binding_is_the_stored_one(store: Arc<dyn Store>) {
     assert_eq!(cleared.settings.eab, None);
 }
 
+/// Rule 8 for a switch: it commits only with the sighting its wait was
+/// decided on, and sets "Renew now" with the switch.
+pub(crate) async fn a_switch_needs_its_sighting_and_asks_for_renewal(store: Arc<dyn Store>) {
+    let tls = store.tls();
+    tls.put_tls_settings(acme_update(&[]), NOW).await.unwrap();
+    current_key(&*store).await;
+    let next = tls
+        .add_tls_key(KeyType::EcdsaP256, b"n", KeyState::Next, NOW)
+        .await
+        .unwrap();
+    tls.mark_tls_key_seen(next.id, NOW + 1).await.unwrap();
+    let epoch = tls.tls_settings().await.unwrap().unwrap().epoch;
+    for stale in [None, Some(NOW), Some(NOW + 2)] {
+        assert!(
+            matches!(
+                tls.switch_tls_key(next.id, stale, NOW + 9).await,
+                Err(StoreError::Conflict("tls_key_seen"))
+            ),
+            "{stale:?}"
+        );
+    }
+    let unchanged = tls.tls_settings().await.unwrap().unwrap();
+    assert_eq!(unchanged.epoch, epoch);
+    assert_eq!(unchanged.renew_requested_at, None);
+    let switched = tls
+        .switch_tls_key(next.id, Some(NOW + 1), NOW + 9)
+        .await
+        .unwrap();
+    assert_eq!(switched.renew_requested_at, Some(NOW + 9));
+    assert_eq!(switched.epoch, epoch + 1);
+    assert_eq!(tls.tls_settings().await.unwrap(), Some(switched));
+}
+
 /// Rule 8, compare and set: a save that names the settings it read
 /// writes only over those.
 pub(crate) async fn a_settings_save_is_compare_and_set(store: Arc<dyn Store>) {

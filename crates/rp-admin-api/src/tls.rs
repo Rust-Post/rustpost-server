@@ -1342,8 +1342,9 @@ async fn upload_checked(
 pub async fn stage_key(State(admin): State<Admin>, authz: Authz) -> Result<Json<TlsStatus>> {
     authz.require_server_admin()?;
     let store = admin.tls_store_for_change()?.clone();
-    // Whether the source is ACME is the store's to decide, when it adds
-    // the key (rule 6): an earlier read here would only race an upload.
+    // A cheap early answer before a key is made; whether the source is
+    // ACME is still the store's to decide, when it adds the key (rule 6).
+    require_acme(&*store).await?;
     let keys = store.tls_keys().await.map_err(store_error)?;
     if !keys.iter().any(|k| k.state == KeyState::Next) {
         let settings = store.tls_settings().await.map_err(store_error)?;
