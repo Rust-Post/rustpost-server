@@ -17,11 +17,10 @@ use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use rp_net::Challenges;
-use std::collections::VecDeque;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 use tokio::net::TcpListener;
-use tokio::sync::Semaphore;
 use tokio::task::AbortHandle;
 use tower::ServiceExt;
 
@@ -89,13 +88,32 @@ pub(crate) struct Limits {
     pub max_connections: usize,
     pub header_timeout: Duration,
     pub lifetime: Duration,
+    /// The address group a peer counts in ([`peer_group`]; tests group
+    /// otherwise).
+    pub group: fn(SocketAddr) -> PeerGroup,
+}
+
+/// The address a connection counts against when one must be closed: the
+/// IPv4 address, or the /64 of an IPv6 one (an IPv4-mapped IPv6 address is
+/// its IPv4 address).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum PeerGroup {
+    V4(u32),
+    V6(u64),
+}
+
+pub(crate) fn peer_group(peer: SocketAddr) -> PeerGroup {
+    match peer.ip().to_canonical() {
+        IpAddr::V4(v4) => PeerGroup::V4(u32::from(v4)),
+        IpAddr::V6(v6) => PeerGroup::V6((u128::from(v6) >> 64) as u64),
+    }
 }
 
 /// Serves [`acme_http_router`] on `listener`, plain HTTP/1.1 only (no h2c,
 /// whose idle connections have no header timeout), until the listener
 /// fails. At most `max_connections` at once, each for at most
-/// [`ACME_CONNECTION_LIFETIME`]; when they are all taken, the oldest is
-/// closed for the newcomer (see [`serve_http1`]).
+/// [`ACME_CONNECTION_LIFETIME`]; when they are all taken, one is closed
+/// for the newcomer (see [`serve_http1`]).
 pub async fn serve_acme_http(
     listener: TcpListener,
     hostname: String,
@@ -107,52 +125,71 @@ pub async fn serve_acme_http(
         max_connections,
         header_timeout: ACME_HEADER_TIMEOUT,
         lifetime: ACME_CONNECTION_LIFETIME,
+        group: peer_group,
     };
     serve_http1(listener, router, limits).await
 }
 
-/// How long a newcomer waits for the slot of the connection closed for it.
-const EVICTION_WAIT: Duration = Duration::from_secs(1);
+/// One open connection, oldest first in the list.
+pub(crate) struct Open {
+    pub group: PeerGroup,
+    pub handle: AbortHandle,
+}
+
+/// Which open connection makes room for a newcomer: the oldest one of the
+/// address group that holds the most connections, the oldest overall on a
+/// tie. Finished connections do not count and are not chosen.
+pub(crate) fn victim(open: &[(PeerGroup, bool)]) -> Option<usize> {
+    let mut counts: HashMap<PeerGroup, usize> = HashMap::new();
+    for (group, finished) in open {
+        if !finished {
+            *counts.entry(*group).or_insert(0) += 1;
+        }
+    }
+    let most = counts.values().copied().max()?;
+    open.iter()
+        .position(|(group, finished)| !finished && counts.get(group) == Some(&most))
+}
 
 /// The accept loop of [`serve_acme_http`], with its limits as arguments
 /// (tests).
 ///
-/// When every slot is taken, the oldest connection is closed to admit the
-/// new one. A peer that keeps reconnecting then only pushes out its own
-/// older connections, and an authority's validator, which asks at once
-/// and goes, gets through; no address is singled out, so validators behind
-/// the same proxy or NAT as a busy client are not refused either.
+/// When every slot is taken, a connection is closed to admit the new one:
+/// the oldest of the address group (an IPv4 address, an IPv6 /64) that
+/// holds the most connections. A peer that floods the listener only
+/// pushes out its own connections, and an authority's validator from
+/// another address is never the one closed while the flooder holds more;
+/// nothing is refused, so validators behind the same proxy or NAT as a
+/// busy client get in too. The slot is taken over at once: the listener
+/// counts its own open connections, so it does not wait for the closed
+/// one's task to end.
 pub(crate) async fn serve_http1(
     listener: TcpListener,
     router: Router,
     limits: Limits,
 ) -> anyhow::Result<()> {
-    let slots = Arc::new(Semaphore::new(limits.max_connections));
     let mut connections = tokio::task::JoinSet::new();
-    // Oldest first: what a newcomer evicts when the slots are all taken.
-    let mut by_age: VecDeque<AbortHandle> = VecDeque::new();
+    // Oldest first.
+    let mut open: Vec<Open> = Vec::new();
     loop {
         let (tcp, peer) = listener.accept().await.context("accepting HTTP")?;
         while connections.try_join_next().is_some() {}
-        by_age.retain(|handle| !handle.is_finished());
-        let permit = match slots.clone().try_acquire_owned() {
-            Ok(permit) => permit,
-            Err(_) => {
-                if let Some(oldest) = by_age.pop_front() {
-                    oldest.abort();
-                }
-                match tokio::time::timeout(EVICTION_WAIT, slots.clone().acquire_owned()).await {
-                    Ok(Ok(permit)) => permit,
-                    _ => {
-                        drop(tcp);
-                        continue;
-                    }
+        open.retain(|connection| !connection.handle.is_finished());
+        if open.len() >= limits.max_connections {
+            let groups: Vec<(PeerGroup, bool)> = open
+                .iter()
+                .map(|c| (c.group, c.handle.is_finished()))
+                .collect();
+            match victim(&groups) {
+                Some(index) => open.remove(index).handle.abort(),
+                None => {
+                    drop(tcp);
+                    continue;
                 }
             }
-        };
+        }
         let router = router.clone();
         let handle = connections.spawn(async move {
-            let _permit = permit;
             let service = hyper::service::service_fn(move |mut request: Request<Incoming>| {
                 request.extensions_mut().insert(Peer(peer));
                 router.clone().oneshot(request)
@@ -170,6 +207,9 @@ pub(crate) async fn serve_http1(
                 Err(_) => tracing::debug!(%peer, "acme http connection reached its lifetime"),
             }
         });
-        by_age.push_back(handle);
+        open.push(Open {
+            group: (limits.group)(peer),
+            handle,
+        });
     }
 }

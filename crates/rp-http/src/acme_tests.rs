@@ -274,6 +274,7 @@ async fn http1_listener(max: usize) -> (std::net::SocketAddr, tokio::task::JoinH
         max_connections: max,
         header_timeout: Duration::from_millis(200),
         lifetime: Duration::from_millis(600),
+        group: crate::acme::peer_group,
     })
     .await
 }
@@ -351,6 +352,7 @@ async fn half_sent_headers_end_at_the_header_timeout() {
         max_connections: 4,
         header_timeout: Duration::from_millis(300),
         lifetime: Duration::from_secs(20),
+        group: crate::acme::peer_group,
     })
     .await;
     let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
@@ -380,6 +382,7 @@ async fn a_busy_http_01_connection_ends_at_its_lifetime() {
         max_connections: 4,
         header_timeout: Duration::from_secs(5),
         lifetime: Duration::from_millis(800),
+        group: crate::acme::peer_group,
     })
     .await;
     let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
@@ -430,6 +433,7 @@ async fn a_validator_gets_through_a_peer_that_holds_every_slot() {
         max_connections: 4,
         header_timeout: Duration::from_secs(10),
         lifetime: Duration::from_secs(20),
+        group: crate::acme::peer_group,
     })
     .await;
     let hog = tokio::spawn(async move {
@@ -457,6 +461,7 @@ async fn a_validator_behind_a_busy_address_gets_its_answer() {
         max_connections: 4,
         header_timeout: Duration::from_secs(10),
         lifetime: Duration::from_secs(20),
+        group: crate::acme::peer_group,
     })
     .await;
     let mut kept = Vec::new();
@@ -470,5 +475,94 @@ async fn a_validator_behind_a_busy_address_gets_its_answer() {
     }
     let answer = validate(address).await;
     assert!(answer.starts_with("HTTP/1.1 200"), "{answer:?}");
+    server.abort();
+}
+
+#[test]
+fn the_busiest_address_makes_room() {
+    use crate::acme::{PeerGroup, victim};
+    let (a, b) = (PeerGroup::V4(1), PeerGroup::V4(2));
+    // The group with the most connections, its oldest one.
+    assert_eq!(victim(&[(b, false), (a, false), (a, false)]), Some(1));
+    assert_eq!(victim(&[(a, false), (b, false), (a, false)]), Some(0));
+    // A tie: the oldest overall.
+    assert_eq!(victim(&[(b, false), (a, false)]), Some(0));
+    // Finished connections neither count nor are chosen.
+    assert_eq!(
+        victim(&[(a, true), (a, true), (b, false), (a, false)]),
+        Some(2)
+    );
+    assert_eq!(victim(&[(a, true)]), None);
+    assert_eq!(victim(&[]), None);
+}
+
+#[test]
+fn peers_are_grouped_by_address_and_ipv6_prefix() {
+    use crate::acme::peer_group;
+    let group = |text: &str| peer_group(text.parse().unwrap());
+    assert_eq!(group("192.0.2.1:1"), group("192.0.2.1:2"));
+    assert_ne!(group("192.0.2.1:1"), group("192.0.2.2:1"));
+    assert_eq!(group("[::ffff:192.0.2.1]:1"), group("192.0.2.1:1"));
+    assert_eq!(
+        group("[2001:db8:0:1::1]:1"),
+        group("[2001:db8:0:1:ffff::9]:1")
+    );
+    assert_ne!(group("[2001:db8:0:1::1]:1"), group("[2001:db8:0:2::1]:1"));
+}
+
+/// The client port of the validator in the flood test: its address group
+/// apart from everyone else's (all tests connect from one address).
+static VALIDATOR_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+
+fn validator_apart(peer: std::net::SocketAddr) -> crate::acme::PeerGroup {
+    let validator = VALIDATOR_PORT.load(std::sync::atomic::Ordering::SeqCst);
+    crate::acme::PeerGroup::V4(u32::from(peer.port() == validator))
+}
+
+/// One address flooding the listener at a high rate never closes the
+/// connection of a validator from another address: the validator asks
+/// 100 ms after it connected and gets its answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flood_from_one_address_never_closes_another_addresss_validator() {
+    let (address, server) = http1_listener_with(crate::acme::Limits {
+        max_connections: 4,
+        header_timeout: Duration::from_secs(10),
+        lifetime: Duration::from_secs(20),
+        group: validator_apart,
+    })
+    .await;
+    let hog = tokio::spawn(async move {
+        let mut held = Vec::new();
+        loop {
+            if let Ok(stream) = tokio::net::TcpStream::connect(address).await {
+                held.push(stream);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    for _ in 0..3 {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        VALIDATOR_PORT.store(
+            socket.local_addr().unwrap().port(),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        let mut validator = socket.connect(address).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        validator
+            .write_all(
+                format!(
+                    "GET /.well-known/acme-challenge/{TOKEN} HTTP/1.1\r\n\
+                     Host: mail.example.org\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let answer = String::from_utf8_lossy(&read_to_close(&mut validator).await).into_owned();
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer:?}");
+    }
+    hog.abort();
     server.abort();
 }
