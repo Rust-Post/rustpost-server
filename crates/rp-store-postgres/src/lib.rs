@@ -101,6 +101,8 @@ mod note_tests;
 mod oauth;
 mod sched_queue;
 mod spam_bayes;
+#[cfg(test)]
+mod spam_bayes_tests;
 mod spam_campaign;
 mod spam_engine;
 #[cfg(test)]
