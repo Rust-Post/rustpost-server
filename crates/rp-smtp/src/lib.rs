@@ -154,9 +154,6 @@ struct Session {
     /// Inbound: what the filter knows about the client address, once
     /// looked up.
     screening: Option<Arc<Screening>>,
-    /// The content filter's decision of the message being delivered, to
-    /// count once it is accepted.
-    decided: Option<(Arc<rp_spam::Metrics>, &'static str, std::time::Instant)>,
 }
 
 enum Flow {
@@ -177,7 +174,6 @@ impl Session {
             account: None,
             auth_failures: 0,
             screening: None,
-            decided: None,
         }
     }
 
@@ -524,8 +520,6 @@ impl Session {
         if self.submission() {
             return self.finish_submission(envelope, body).await;
         }
-        // A decision left by a message that got a 4xx is not this one's.
-        self.decided = None;
         let trace_id = rp_mail::trace::new_trace_id();
         let Some(filter) = self.filter() else {
             let raw = Arc::new(self.with_trace_headers(&envelope.from, "", &body)?);
@@ -535,7 +529,7 @@ impl Session {
                 .map(|_| Delivery::stored(raw.clone(), None, false))
                 .collect();
             return self
-                .deliver_all(&envelope, &body, &trace_id, None, deliveries, false)
+                .deliver_all(&envelope, &body, &trace_id, None, deliveries, None)
                 .await;
         };
         let checked = self.filtered(&filter, &envelope.from, &body).await;
@@ -601,15 +595,8 @@ impl Session {
                     .iter()
                     .map(|_| Delivery::stored(raw.clone(), Some(spam.clone()), junk))
                     .collect();
-                self.deliver_all(
-                    &envelope,
-                    &body,
-                    &trace_id,
-                    Some(verdict),
-                    deliveries,
-                    false,
-                )
-                .await
+                self.deliver_all(&envelope, &body, &trace_id, Some(verdict), deliveries, None)
+                    .await
             }
         }
     }
@@ -864,9 +851,20 @@ impl Session {
                 }
             });
         }
-        self.decided = Some((metrics.clone(), worst.as_str(), started));
-        self.deliver_all(&envelope, &body, &trace_id, Some(verdict), deliveries, true)
-            .await
+        let decided = Decided {
+            metrics: metrics.clone(),
+            disposition: worst.as_str(),
+            started,
+        };
+        self.deliver_all(
+            &envelope,
+            &body,
+            &trace_id,
+            Some(verdict),
+            deliveries,
+            Some(decided),
+        )
+        .await
     }
 
     /// The trace of an inbound message.
@@ -902,8 +900,11 @@ impl Session {
         trace_id: &str,
         verdict: Option<TraceVerdict>,
         deliveries: Vec<Delivery>,
-        per_rcpt: bool,
+        decided: Option<Decided>,
     ) -> anyhow::Result<()> {
+        // The content filter decided per recipient: the trace records each
+        // recipient's own fate.
+        let per_rcpt = decided.is_some();
         let message_junk = deliveries.iter().any(|d| d.junk);
         let stored = |delivered, reply: &str, fates: Vec<RcptFate>| InboundOutcome::Stored {
             junk: message_junk,
@@ -1089,8 +1090,10 @@ impl Session {
         let text = "250 2.0.0 message accepted";
         // Counted only once the message is the server's: a 4xx is retried
         // and would count again.
-        if let Some((metrics, disposition, started)) = self.decided.take() {
-            metrics.message(disposition, started.elapsed());
+        if let Some(decided) = decided {
+            decided
+                .metrics
+                .message(decided.disposition, decided.started.elapsed());
         }
         self.mail.trace_inbound(self.inbound_trace(
             envelope,
@@ -1446,6 +1449,16 @@ fn choose_copy(
         return None;
     }
     copies.iter().position(|(_, d)| *d == disposition)
+}
+
+/// The content filter's decision of a message, counted in the metrics once
+/// the message is accepted (a 4xx is retried and would count again). It
+/// travels with the delivery, never in the session, so no other message
+/// can count it.
+struct Decided {
+    metrics: Arc<rp_spam::Metrics>,
+    disposition: &'static str,
+    started: std::time::Instant,
 }
 
 /// What happens to a message for one recipient.

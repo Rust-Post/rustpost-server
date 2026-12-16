@@ -742,7 +742,11 @@ impl Mail {
         }
         let mut removed = 0;
         loop {
-            let ids = self.store.spam().expired_quarantine(now, 500).await?;
+            let ids = self
+                .store
+                .spam()
+                .expired_quarantine(now, now - RELEASE_STALE, 500)
+                .await?;
             if ids.is_empty() {
                 break;
             }

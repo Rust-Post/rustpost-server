@@ -251,3 +251,87 @@ async fn bayes_learns_whichever_learner_made_the_secret() {
         rp_spam::tokenize::derive_key(&secret, "bayes")
     );
 }
+
+/// A deleted domain's policy leaves every node's
+/// runtime, so the name's next owner does not inherit it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deleted_domains_policy_leaves_every_nodes_runtime() {
+    let dir = tempfile::tempdir().unwrap();
+    let mail = Mail::new(
+        Arc::new(rp_store_postgres::testing::store().await),
+        Arc::new(FsBlobStore::new(dir.path().join("b"))),
+    );
+    let one = mail.create_org("one").await.unwrap();
+    mail.add_domain(one, "example.org").await.unwrap();
+    mail.put_spam_domain_policy("example.org", json!({"junkThreshold": 1.0}))
+        .await
+        .unwrap();
+    let runtime = Arc::new(SpamRuntime::new(vec![]));
+    let loaded = mail.load_spam(&runtime).await.unwrap();
+    assert!(runtime.domain_policy("example.org").is_some());
+    // 1. The domain is deleted (its policy row goes with it).
+    mail.delete_domain("example.org").await.unwrap();
+    // 2. Another organization adds the name.
+    let two = mail.create_org("two").await.unwrap();
+    mail.add_domain(two, "example.org").await.unwrap();
+    // 3. The node's sync loop polls (as sync_spam does).
+    let revision = mail.store.antispam_revision().await.unwrap();
+    if revision != loaded {
+        mail.load_spam(&runtime).await.unwrap();
+    }
+    assert!(
+        runtime.domain_policy("example.org").is_none(),
+        "org two's mail is judged with org one's policy (revision {loaded} -> {revision})"
+    );
+}
+
+/// Housekeeping ends even when a page of expired
+/// entries is all releases in progress.
+#[tokio::test(flavor = "multi_thread")]
+async fn housekeeping_ends_past_a_page_of_releases_in_progress() {
+    let (_dir, a, _b, org) = two_nodes().await;
+    let ana = a
+        .store
+        .create_account(org, "ana@example.org", "Ana")
+        .await
+        .unwrap();
+    let id = a
+        .quarantine_message(
+            &rp_spam::Settings::default(),
+            crate::spam::QuarantineNew {
+                org,
+                account: ana.id,
+                rcpt: "ana@example.org",
+                sender: "x@bad.test",
+                subject: None,
+                score: 9.0,
+                reason: "score",
+                trace_id: None,
+                raw: Arc::new(b"Subject: Win\r\n\r\nx\r\n".to_vec()),
+            },
+        )
+        .await
+        .unwrap();
+    let (entry, _) = a.quarantined_message(&id).await.unwrap();
+    let now = crate::unix_now();
+    // 1. 500 entries expired a while ago; 2. each is being released now
+    // (an administrator released them; their deliveries are slow or failed).
+    for i in 0..500 {
+        let mut old = entry.clone();
+        old.id = format!("e{i:04}");
+        old.expires_at = now - 10;
+        a.store.spam().add_quarantine(old).await.unwrap();
+        a.store
+            .spam()
+            .claim_quarantine_release(&format!("e{i:04}"), now, now - 3600)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    // 3. The hourly housekeeping runs.
+    let ran = tokio::time::timeout(Duration::from_secs(20), a.spam_housekeeping("n")).await;
+    assert!(
+        ran.is_ok(),
+        "housekeeping never ends: it re-reads the same 500 ids forever"
+    );
+}

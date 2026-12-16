@@ -197,7 +197,7 @@ async fn quarantine_holds_a_blob_reference_until_taken() {
         .await
         .unwrap();
     assert!(other.is_empty());
-    assert_eq!(spam.expired_quarantine(115, 10).await.unwrap(), ["q1"]);
+    assert_eq!(spam.expired_quarantine(115, 0, 10).await.unwrap(), ["q1"]);
 
     // Two releases race: one claims; a stale claim can be taken over.
     let (a, b) = tokio::join!(

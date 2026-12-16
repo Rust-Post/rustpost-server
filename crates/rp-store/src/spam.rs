@@ -162,7 +162,15 @@ pub trait SpamEngineStore: Send + Sync + 'static {
         now: i64,
     ) -> Result<Option<QuarantineRecord>>;
     /// Ids of entries that expired at `now`, oldest first.
-    async fn expired_quarantine(&self, now: i64, limit: i64) -> Result<Vec<String>>;
+    /// Leaves out entries whose release started at or after
+    /// `stale_before`: they are not to be removed, and listing them would
+    /// make a caller page over them forever.
+    async fn expired_quarantine(
+        &self,
+        now: i64,
+        stale_before: i64,
+        limit: i64,
+    ) -> Result<Vec<String>>;
 
     async fn add_disagreement(&self, record: DisagreementRecord) -> Result<()>;
     /// Newest first, before `(occurred_at, id)` when given.

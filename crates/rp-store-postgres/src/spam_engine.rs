@@ -380,11 +380,18 @@ impl SpamEngineStore for PostgresStore {
         })
     }
 
-    async fn expired_quarantine(&self, now: i64, limit: i64) -> Result<Vec<String>> {
+    async fn expired_quarantine(
+        &self,
+        now: i64,
+        stale_before: i64,
+        limit: i64,
+    ) -> Result<Vec<String>> {
         sqlx::query_scalar(
-            "SELECT id FROM spam_quarantine WHERE expires_at <= $1 ORDER BY expires_at LIMIT $2",
+            "SELECT id FROM spam_quarantine WHERE expires_at <= $1 \
+             AND (state = 'held' OR released_at < $2) ORDER BY expires_at LIMIT $3",
         )
         .bind(now)
+        .bind(stale_before)
         .bind(limit)
         .fetch_all(&self.pool)
         .await

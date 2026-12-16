@@ -218,6 +218,17 @@ pub async fn add_domain(conn: &mut Conn, org: OrgId, domain: String) -> Result<(
         .execute(&mut *conn)
         .await
         .map_err(map_err)?;
+    bump_antispam_revision(conn).await
+}
+
+/// The hosted domains and their policies are part of what the content
+/// filter loads on every node (docs/spam-engine.md 9): a domain added or
+/// deleted makes the nodes reload.
+async fn bump_antispam_revision(conn: &mut Conn) -> Result<()> {
+    sqlx::query("UPDATE antispam_settings SET revision = revision + 1 WHERE id = 1")
+        .execute(&mut *conn)
+        .await
+        .map_err(map_err)?;
     Ok(())
 }
 
@@ -467,7 +478,7 @@ pub async fn delete_domain(conn: &mut Conn, domain: String) -> Result<()> {
         .execute(&mut *conn)
         .await
         .map_err(map_err)?;
-    Ok(())
+    bump_antispam_revision(conn).await
 }
 
 async fn insert_grants(
