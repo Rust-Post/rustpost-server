@@ -448,6 +448,14 @@ pub async fn delete_domain(conn: &mut Conn, domain: String) -> Result<()> {
             .await
             .map_err(map_err)?;
     }
+    // What the classifier learned for the domain goes too, tokens and
+    // trainings with it (ON DELETE CASCADE): the name's next owner must
+    // not inherit it (docs/spam-engine.md rule 7).
+    sqlx::query("DELETE FROM spam_bayes_scope WHERE kind = 'domain' AND scope_id = $1")
+        .bind(&info.name)
+        .execute(&mut *conn)
+        .await
+        .map_err(map_err)?;
     sqlx::query("DELETE FROM domain WHERE name = $1")
         .bind(&info.name)
         .execute(&mut *conn)

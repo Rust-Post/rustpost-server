@@ -362,7 +362,8 @@ pub trait BayesStore: Send + Sync + 'static {
     /// Deletes token rows not trained since `before`, and trainings not
     /// changed since then, a scope at a time. Returns token rows deleted.
     async fn bayes_expire(&self, before: i64) -> Result<u64>;
-    /// Deletes user scopes whose account is gone. Returns how many.
+    /// Deletes user scopes whose account is gone and domain scopes whose
+    /// domain is gone. Returns how many.
     async fn bayes_drop_orphans(&self) -> Result<u64>;
     /// Forgets one scope, or every scope with `None`. Returns the scopes
     /// deleted.

@@ -767,3 +767,51 @@ async fn one_row_trained_by_two_workers_at_once_trains_once() {
         );
     }
 }
+
+/// Review finding: a deleted domain's scope went to the next owner of the
+/// name (docs/spam-engine.md rule 7).
+#[tokio::test]
+async fn a_deleted_domains_scope_goes_with_it() {
+    let store = testing::store().await;
+    let spam = store.spam();
+    store.create_domain("example.org").await.unwrap();
+    let mut t = training(1, "spam", &[1, 2], 10);
+    t.scopes = vec![domain(), global()];
+    spam.bayes_train(t).await.unwrap();
+    assert_eq!(totals(&store, &domain()).await, (1, 0));
+    store.delete_domain("example.org").await.unwrap();
+    // Another organization takes the name.
+    let other = store.create_domain("example.org").await.unwrap();
+    assert_ne!(other.name, "");
+    assert_eq!(totals(&store, &domain()).await, (0, 0));
+    assert_eq!(counts(&store, &domain(), &[1, 2]).await, [(0, 0); 2]);
+    // Learning it again counts from nothing.
+    let mut t = training(1, "spam", &[1], 20);
+    t.scopes = vec![domain()];
+    assert_eq!(
+        spam.bayes_train(t).await.unwrap(),
+        BayesTrainOutcome::Trained(vec![O::Added])
+    );
+    assert_eq!(totals(&store, &global()).await, (1, 0));
+}
+
+#[tokio::test]
+async fn domain_scopes_of_deleted_domains_are_orphans() {
+    let store = testing::store().await;
+    let spam = store.spam();
+    store.create_domain("example.org").await.unwrap();
+    let mut t = training(1, "spam", &[1], 10);
+    t.scopes = vec![domain(), BayesScopeKey::new("domain", "gone.org"), global()];
+    spam.bayes_train(t).await.unwrap();
+    assert_eq!(spam.bayes_drop_orphans().await.unwrap(), 1);
+    let left: Vec<String> = spam
+        .bayes_stats(10)
+        .await
+        .unwrap()
+        .top
+        .into_iter()
+        .map(|s| format!("{}:{}", s.scope.kind, s.scope.id))
+        .collect();
+    assert_eq!(left.len(), 2);
+    assert!(left.contains(&"domain:example.org".to_owned()), "{left:?}");
+}

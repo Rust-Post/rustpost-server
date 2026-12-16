@@ -534,8 +534,10 @@ impl rp_store::BayesStore for PostgresStore {
 
     async fn bayes_drop_orphans(&self) -> Result<u64> {
         Ok(sqlx::query(
-            "DELETE FROM spam_bayes_scope s WHERE s.kind = 'user' \
-             AND NOT EXISTS (SELECT 1 FROM account a WHERE a.id = s.scope_id)",
+            "DELETE FROM spam_bayes_scope s WHERE \
+             (s.kind = 'user' AND NOT EXISTS (SELECT 1 FROM account a WHERE a.id = s.scope_id)) \
+             OR (s.kind = 'domain' \
+                 AND NOT EXISTS (SELECT 1 FROM domain d WHERE d.name = s.scope_id))",
         )
         .execute(&self.pool)
         .await
