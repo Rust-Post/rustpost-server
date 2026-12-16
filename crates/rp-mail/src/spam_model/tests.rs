@@ -120,6 +120,7 @@ async fn learn(listener: &dyn TrainingListener, raw: &str, label: Label, source:
         account: None,
         org: None,
         domain: None,
+        given_at: crate::unix_now(),
     };
     listener.trained(&event).await.unwrap();
 }
@@ -1158,6 +1159,7 @@ async fn corpus_rows_go_with_the_account_and_expire_after_corpus_days() {
             account: Some(&account),
             org: Some(&org),
             domain: Some("example.org"),
+            given_at: crate::unix_now(),
         })
         .await
         .unwrap();
@@ -1207,6 +1209,7 @@ async fn learn_for(
             account: None,
             org: Some(org),
             domain: None,
+            given_at: crate::unix_now(),
         })
         .await
         .unwrap();

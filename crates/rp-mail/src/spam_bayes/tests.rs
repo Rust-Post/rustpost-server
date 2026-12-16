@@ -1125,3 +1125,310 @@ async fn a_learner_that_is_down_does_not_stall_the_queue() {
         feedback::MAX_ATTEMPTS
     );
 }
+
+/// Makes every record due without ending the learners' back-off in
+/// memory (the database's clock moved, this worker's did not).
+async fn records_due(w: &World) -> Vec<(String, i32, i64)> {
+    let spam = w.mail.store.spam();
+    let due = spam.due_spam_tells(i64::MAX, 100).await.unwrap();
+    for d in &due {
+        spam.settle_spam_tell(&d.feedback.id, &d.listener, Some((d.attempts, 0, "")))
+            .await
+            .unwrap();
+    }
+    due.into_iter()
+        .map(|d| (d.listener, d.attempts, d.next_try))
+        .collect()
+}
+
+async fn records(w: &World) -> Vec<(String, i32, i64)> {
+    w.mail
+        .store
+        .spam()
+        .due_spam_tells(i64::MAX, 100)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|d| (d.feedback.id, d.attempts, d.next_try))
+        .collect()
+}
+
+/// Overwrites the stored copy of `raw`: reading it fails from now on.
+fn damage(w: &World, raw: &[u8]) {
+    let mut stack = vec![w._dir.path().join("blobs")];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if std::fs::read(&path).unwrap() == raw {
+                std::fs::write(path, b"damaged").unwrap();
+            }
+        }
+    }
+}
+
+fn unruly(failures: usize) -> Arc<Unruly> {
+    Arc::new(Unruly {
+        panics: false,
+        failures: failures.into(),
+        told: 0.into(),
+    })
+}
+
+/// Review finding D3: Ana and Cid, of one organization, mark the same
+/// newsletter. Ana's lesson is told again after Cid's, which came later:
+/// the event carries when Ana gave her label, so a learner that keeps the
+/// last label (the corpus) keeps Cid's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retold_label_carries_when_it_was_given() {
+    use std::sync::Mutex as Lock;
+    /// Fails its first event; keeps (label, given_at) per digest as the
+    /// corpus does, and everything it heard.
+    struct Corpus {
+        failed: std::sync::atomic::AtomicBool,
+        kept: Lock<HashMap<[u8; 32], (Label, i64)>>,
+        heard: Lock<Vec<(Label, i64)>>,
+    }
+    impl TrainingListener for Corpus {
+        fn name(&self) -> &'static str {
+            "corpus"
+        }
+        fn trained<'a>(
+            &'a self,
+            event: &'a Trained<'a>,
+        ) -> BoxFuture<'a, std::result::Result<(), String>> {
+            Box::pin(async move {
+                if !self.failed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    return Err("blip".into());
+                }
+                self.heard
+                    .lock()
+                    .unwrap()
+                    .push((event.label, event.given_at));
+                let mut kept = self.kept.lock().unwrap();
+                let entry = kept
+                    .entry(event.view.digest)
+                    .or_insert((event.label, event.given_at));
+                if entry.1 <= event.given_at {
+                    *entry = (event.label, event.given_at);
+                }
+                Ok(())
+            })
+        }
+    }
+    let w = world(Settings::default()).await;
+    let corpus = Arc::new(Corpus {
+        failed: false.into(),
+        kept: Lock::new(HashMap::new()),
+        heard: Lock::new(Vec::new()),
+    });
+    let bayes = SpamBayes::new(
+        w.mail.clone(),
+        w.engine.clone(),
+        vec![corpus.clone()],
+        "node-c",
+    );
+    let cid = w
+        .mail
+        .create_user(
+            w.ana.org_id,
+            "cid@example.org",
+            "Cid",
+            "pw-cid-123456".into(),
+        )
+        .await
+        .unwrap();
+    let newsletter = message(7, true);
+    let a = w.mail.deliver(&w.ana, newsletter.clone()).await.unwrap();
+    let c = w.mail.deliver(&cid, newsletter.clone()).await.unwrap();
+    let row = |id: &str, account: &Account, email, label: &str, at| SpamFeedbackRecord {
+        id: id.into(),
+        account: account.id,
+        email,
+        label: label.into(),
+        source: "user".into(),
+        mailbox_role: None,
+        created_at: at,
+        state: "pending".into(),
+        attempts: 0,
+        error: None,
+        previous: None,
+        processed_at: None,
+    };
+    let now = unix_now();
+    // 1. Ana marks it spam; the corpus blips.
+    w.mail
+        .store
+        .spam()
+        .add_spam_feedback(vec![row("01", &w.ana, a.email_id, "spam", now - 120)])
+        .await
+        .unwrap();
+    bayes.run_feedback().await.unwrap();
+    // 2. Her back-off ends; Cid marks it ham, later.
+    time_passes(&w, &bayes).await;
+    w.mail
+        .store
+        .spam()
+        .add_spam_feedback(vec![row("02", &cid, c.email_id, "ham", now - 10)])
+        .await
+        .unwrap();
+    // 3. Cid's row is told first, then Ana's again.
+    bayes.run_feedback().await.unwrap();
+    let heard = corpus.heard.lock().unwrap().clone();
+    assert_eq!(heard, [(Label::Ham, now - 10), (Label::Spam, now - 120)]);
+    let view = MessageView::parse(&newsletter, &rp_spam::settings::Limits::default());
+    assert_eq!(
+        corpus.kept.lock().unwrap()[&view.digest],
+        (Label::Ham, now - 10),
+        "the organization's last label is Cid's"
+    );
+}
+
+/// Review finding (a): an error reading the message to tell again is no
+/// fact about the learner: no try is spent, and the learner is not backed
+/// off for the rows that follow.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_that_cannot_be_read_spends_no_learners_try() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let listener = unruly(1);
+    let (w, bayes) = with_listener(listener.clone()).await;
+    let first = message(1, true);
+    let m = w.mail.deliver(&w.ana, first.clone()).await.unwrap();
+    w.mail
+        .spam_feedback(w.ana.id, &[m.email_id], Label::Spam, None)
+        .await;
+    bayes.run_feedback().await.unwrap();
+    assert_eq!(listener.told.load(SeqCst), 1);
+    // The blobs fail for that message when it is due again.
+    damage(&w, &first);
+    time_passes(&w, &bayes).await;
+    bayes.run_feedback().await.unwrap();
+    let left = records(&w).await;
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].1, 1, "no try spent: {left:?}");
+    assert!(left[0].2 > 0, "tried again later: {left:?}");
+    // The learner was not backed off: the next row tells it at once.
+    let m = w.mail.deliver(&w.ana, message(2, true)).await.unwrap();
+    w.mail
+        .spam_feedback(w.ana.id, &[m.email_id], Label::Spam, None)
+        .await;
+    bayes.run_feedback().await.unwrap();
+    assert_eq!(listener.told.load(SeqCst), 2);
+}
+
+/// Review finding (b): a row that keeps failing does not starve the
+/// learners due to be told again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failing_row_does_not_starve_learners_told_again() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let listener = unruly(1);
+    let (w, bayes) = with_listener(listener.clone()).await;
+    let m = w.mail.deliver(&w.ana, message(1, true)).await.unwrap();
+    w.mail
+        .spam_feedback(w.ana.id, &[m.email_id], Label::Spam, None)
+        .await;
+    bayes.run_feedback().await.unwrap();
+    // A poison row: its message cannot be read.
+    let poison = message(2, true);
+    let p = w.mail.deliver(&w.ana, poison.clone()).await.unwrap();
+    damage(&w, &poison);
+    w.mail
+        .spam_feedback(w.ana.id, &[p.email_id], Label::Spam, None)
+        .await;
+    time_passes(&w, &bayes).await;
+    let run = bayes.run_feedback().await.unwrap();
+    assert!(run.failed);
+    assert_eq!(run.told_again, 1);
+    assert_eq!(listener.told.load(SeqCst), 2);
+    assert!(records(&w).await.is_empty());
+}
+
+/// A learner backing off in this worker's memory is not called by the
+/// retelling either, even when its record is due by the store's clock;
+/// no try is spent.
+#[tokio::test(flavor = "multi_thread")]
+async fn telling_again_waits_for_the_learners_back_off() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let listener = unruly(usize::MAX);
+    let (w, bayes) = with_listener(listener.clone()).await;
+    let m = w.mail.deliver(&w.ana, message(1, true)).await.unwrap();
+    w.mail
+        .spam_feedback(w.ana.id, &[m.email_id], Label::Spam, None)
+        .await;
+    bayes.run_feedback().await.unwrap();
+    assert_eq!(listener.told.load(SeqCst), 1);
+    records_due(&w).await;
+    bayes.run_feedback().await.unwrap();
+    assert_eq!(
+        listener.told.load(SeqCst),
+        1,
+        "not called while backing off"
+    );
+    let left = records(&w).await;
+    assert_eq!(left[0].1, 1, "no try spent: {left:?}");
+    assert!(
+        left[0].2 > unix_now(),
+        "put off to the back-off's end: {left:?}"
+    );
+}
+
+/// A learner that failed a retelling backs off for the rows that follow,
+/// as one that failed a first telling does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_retelling_backs_the_learner_off() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let listener = unruly(usize::MAX);
+    let (w, bayes) = with_listener(listener.clone()).await;
+    let m = w.mail.deliver(&w.ana, message(1, true)).await.unwrap();
+    w.mail
+        .spam_feedback(w.ana.id, &[m.email_id], Label::Spam, None)
+        .await;
+    bayes.run_feedback().await.unwrap();
+    time_passes(&w, &bayes).await;
+    // Told again, and failing again.
+    bayes.run_feedback().await.unwrap();
+    assert_eq!(listener.told.load(SeqCst), 2);
+    // The next row does not wait for it.
+    let m = w.mail.deliver(&w.ana, message(2, true)).await.unwrap();
+    w.mail
+        .spam_feedback(w.ana.id, &[m.email_id], Label::Spam, None)
+        .await;
+    bayes.run_feedback().await.unwrap();
+    assert_eq!(listener.told.load(SeqCst), 2);
+    assert_eq!(records(&w).await.len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn learners_told_again_and_given_up_are_counted() {
+    let listener = unruly(1);
+    let (w, bayes) = with_listener(listener).await;
+    let m = w.mail.deliver(&w.ana, message(1, true)).await.unwrap();
+    w.mail
+        .spam_feedback(w.ana.id, &[m.email_id], Label::Spam, None)
+        .await;
+    bayes.run_feedback().await.unwrap();
+    time_passes(&w, &bayes).await;
+    bayes.run_feedback().await.unwrap();
+    let snapshot = w.engine.metrics().snapshot();
+    assert_eq!(snapshot.learner_retold.get("unruly"), Some(&1));
+    assert!(
+        w.engine
+            .metrics()
+            .prometheus()
+            .contains("rustpost_spam_learner_retold_total{learner=\"unruly\"} 1")
+    );
+    // One that never takes it is given up, and counted.
+    let (w, bayes) = with_listener(unruly(usize::MAX)).await;
+    let m = w.mail.deliver(&w.ana, message(1, true)).await.unwrap();
+    w.mail
+        .spam_feedback(w.ana.id, &[m.email_id], Label::Spam, None)
+        .await;
+    bayes.run_feedback().await.unwrap();
+    for _ in 1..feedback::MAX_TELLS {
+        time_passes(&w, &bayes).await;
+        bayes.run_feedback().await.unwrap();
+    }
+    let snapshot = w.engine.metrics().snapshot();
+    assert_eq!(snapshot.learner_given_up.get("unruly"), Some(&1));
+}

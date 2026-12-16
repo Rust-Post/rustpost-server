@@ -628,7 +628,8 @@ impl Models {
 /// Adds every trained message to the corpus: administrator training and
 /// imports always, user feedback only with `ml.learnFromFeedback`
 /// (docs/spam-engine.md rule 7). Idempotent: the digest is the key, and a
-/// correction replaces the label.
+/// correction replaces the label, unless the stored label was given later
+/// (an older event told again late never undoes a newer one).
 struct CorpusListener {
     store: Arc<dyn Store>,
     engine: Arc<Engine>,
@@ -659,7 +660,9 @@ impl TrainingListener for CorpusListener {
                 features: features.to_bytes(),
                 org: event.org.and_then(|o| o.parse::<OrgId>().ok()),
                 account: event.account.and_then(|a| a.parse::<AccountId>().ok()),
-                created_at: unix_now(),
+                // When the label was given: a retelling never replaces a
+                // newer label of the organization (queue rule 6).
+                created_at: event.given_at,
             };
             timed(CALL_TIMEOUT, self.store.spam().put_corpus_sample(sample))
                 .await

@@ -16,7 +16,7 @@
 
 use crate::spam_reputation::{SpamHasher, reporter};
 use crate::spam_writer::{Writer, node_nonce};
-use crate::{Mail, Result, unix_now};
+use crate::{Mail, Result};
 use rp_spam::buffer::{Config, First};
 use rp_spam::campaign::{CampaignData, Candidate, Query, SKETCH, Sighting, sketch_estimate};
 use rp_spam::engine::BoxFuture;
@@ -188,7 +188,8 @@ impl CampaignTrainer {
             digest: event.view.digest.to_vec(),
             org,
             label: event.label.as_str().to_owned(),
-            at: unix_now(),
+            // When the label was given (queue rule 6).
+            at: event.given_at,
         };
         let max_distance = self.engine.settings().0.campaign.max_distance;
         Ok(self

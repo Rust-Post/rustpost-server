@@ -22,26 +22,43 @@
 //!    limit. The row then becomes `done` whatever they answered: a
 //!    listener that failed, timed out or panicked is told again later from
 //!    a record of its own (row, listener), with a back-off, at most
-//!    [`MAX_TELLS`] times; a later row of the same email, once done,
-//!    removes the earlier rows' records, as what it tells supersedes them.
-//!    A listener that failed is not called again until its back-off ends:
-//!    rows meanwhile get a record at once. So a listener's trouble never
-//!    holds up Bayes learning or other rows: every row a round reads is
-//!    learned (or found superseded, limited, gone) in that round unless
-//!    the store or the blobs failed, and a listener that is down costs at
-//!    most one time limit per back-off. Delivery is at least once (a crash
-//!    after telling tells again), so listeners must accept an event twice.
+//!    [`MAX_TELLS`] times, then given up (both counted in the metrics); a
+//!    later row of the same email, once done, removes the earlier rows'
+//!    records, as what it tells supersedes them (never a later row's).
+//!    A listener that failed, first or when told again, is not called
+//!    again until its back-off ends: rows meanwhile get a record at once,
+//!    and due records wait. So a listener's trouble never holds up Bayes
+//!    learning or other rows: every row a round reads is learned (or found
+//!    superseded, limited, gone) in that round unless the store or the
+//!    blobs failed, and a listener that is down costs at most one time
+//!    limit per back-off. A failure to read the message to tell again is
+//!    no fact about the listener: it spends no try and backs nobody off.
+//!    Delivery is at least once (a crash after telling tells again), so
+//!    listeners must accept an event twice.
 //! 7. Only the node that holds the queue's lease works; it checks the
 //!    lease before every row and before telling the listeners, and stops
 //!    at once when it lost it.
 //! 8. A row that keeps failing is given up (`failed`) after
 //!    [`MAX_ATTEMPTS`] tries, so it cannot block the queue; a round stops
-//!    at its first failure, so an outage costs one row one try per round.
+//!    learning at its first failure, so an outage costs one row one try
+//!    per round, and still tells listeners again (rule 6).
 //!    A row with a label that is neither spam nor ham fails at once.
 //! 9. A panic in a listener is that listener's failure (rule 6); any
 //!    other panic while processing a row is a failed try of that row. It
 //!    never leaves the worker, and the row ends `failed` after the limit
 //!    instead of panicking every round.
+//! 10. Every event carries when its label was given (`given_at`: the
+//!     row's `created_at`, kept when it is told again), because retelling
+//!     reorders events: Ana's spam, told again, can arrive after Cid's ham
+//!     for the same message. Where a listener keeps one label per message,
+//!     the label given last wins whatever the order of arrival: the corpus
+//!     (per organization and digest) and the reputation and campaign
+//!     reports (per reporter and digest) replace a label only with one
+//!     given at the same second or later. Counts of different reporters
+//!     are order-independent. Rspamd's own learning is not: it keeps
+//!     whatever it was told last, so a late retelling can undo a newer
+//!     label there. The Bayes scopes are not listeners: they learn in the
+//!     queue's order (rule 2) and are never told again.
 
 use super::{BLOB_TIMEOUT, Owner, STORE_TIMEOUT, SpamBayes, key_of, timed, unix_now};
 use crate::{MailError, Result};
@@ -271,15 +288,17 @@ pub(crate) async fn round(
             Err(error) => {
                 // One failure per round: an outage of the store or the
                 // blobs costs the first open row one try, not every row.
+                // The listeners are still told again (rule 6): a row that
+                // keeps failing does not starve them.
                 tracing::warn!(row = %row.id, %error, "spam feedback row failed");
                 io.failed(&row.id, &error.to_string()).await?;
                 run.failed = true;
-                return Ok(run);
+                break;
             }
         }
     }
     // Rule 6: listeners told again after the rows, a few at a time.
-    match tell_again(io, learners).await {
+    match tell_again(io, learners, metrics).await {
         Ok((told, lost)) => {
             run.told_again = told;
             run.not_leader = lost;
@@ -291,7 +310,11 @@ pub(crate) async fn round(
 
 /// Tells again the listeners whose record is due (rule 6). Returns how
 /// many were told, and whether the lease was lost.
-async fn tell_again(io: &dyn FeedbackIo, learners: &mut Learners) -> Result<(usize, bool)> {
+async fn tell_again(
+    io: &dyn FeedbackIo,
+    learners: &mut Learners,
+    metrics: &Metrics,
+) -> Result<(usize, bool)> {
     let mut told = 0;
     for due in io.due_tells(TELL_BATCH).await? {
         if !io.holds_lease().await? {
@@ -312,10 +335,26 @@ async fn tell_again(io: &dyn FeedbackIo, learners: &mut Learners) -> Result<(usi
         let shared = &mut *learners;
         let work: BoxFuture<'_, Result<Option<std::result::Result<(), String>>>> =
             Box::pin(retell(io, &due));
+        // A listener's own failure (and its panic) comes back as its
+        // answer; anything else that went wrong (reading the message, the
+        // store) is no fact about the listener: no try is spent and it is
+        // not backed off (rule 6).
         let result = match CatchPanic(work).await {
             Ok(Ok(result)) => result,
-            Ok(Err(error)) => Some(Err(error.to_string())),
-            Err(panic) => Some(Err(format!("panicked: {panic}"))),
+            Ok(Err(error)) => {
+                tracing::warn!(row = id, listener = name, %error,
+                    "telling a learner again failed before it was asked");
+                let again = (due.attempts, now + TELL_BACKOFF, error.to_string());
+                io.settle_tell(id, name, Some(again)).await?;
+                continue;
+            }
+            Err(panic) => {
+                tracing::warn!(row = id, listener = name, %panic,
+                    "telling a learner again panicked before it was asked");
+                let again = (due.attempts, now + TELL_BACKOFF, panic);
+                io.settle_tell(id, name, Some(again)).await?;
+                continue;
+            }
         };
         match result {
             // Nothing left to tell (the message or the label is gone).
@@ -323,6 +362,7 @@ async fn tell_again(io: &dyn FeedbackIo, learners: &mut Learners) -> Result<(usi
             Some(Ok(())) => {
                 shared.told(name);
                 told += 1;
+                metrics.learner_retold(name);
                 io.settle_tell(id, name, None).await?;
             }
             Some(Err(error)) => {
@@ -331,6 +371,7 @@ async fn tell_again(io: &dyn FeedbackIo, learners: &mut Learners) -> Result<(usi
                 if attempts >= MAX_TELLS {
                     tracing::warn!(row = id, listener = name, %error,
                         "a learner was given up for a feedback row");
+                    metrics.learner_given_up(name);
                     io.settle_tell(id, name, None).await?;
                 } else {
                     io.settle_tell(id, name, Some((attempts, until, error)))
@@ -365,6 +406,8 @@ async fn retell(
         account: loaded.owner.account.as_deref(),
         org: loaded.owner.org.as_deref(),
         domain: loaded.owner.domain.as_deref(),
+        // Rule 6: a retelling carries the time of the user's action.
+        given_at: row.created_at,
     };
     let only = [due.listener.clone()];
     let answer = io.tell(row, &event, &only).await.pop().map(|(_, r)| r);
@@ -483,6 +526,7 @@ async fn finish(
         account: loaded.owner.account.as_deref(),
         org: loaded.owner.org.as_deref(),
         domain: loaded.owner.domain.as_deref(),
+        given_at: row.created_at,
     };
     let now = io.now();
     let (ready, waiting): (Vec<String>, Vec<String>) = io

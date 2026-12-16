@@ -219,7 +219,10 @@ pub(crate) async fn claim_report(
     let label: String = row.try_get("label").map_err(map_err)?;
     let old_target: Option<i64> = row.try_get("target").map_err(map_err)?;
     let old_at: i64 = row.try_get("at").map_err(map_err)?;
-    if label == report.label {
+    // The same label, or an older one told late: nothing changes. A
+    // reporter's last label is the one given last (docs/spam-engine.md 8,
+    // queue rule 6), whatever order the events arrive in.
+    if label == report.label || report.at < old_at {
         return Ok(None);
     }
     sqlx::query(

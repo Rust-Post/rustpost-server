@@ -81,12 +81,22 @@ pub struct Trained<'a> {
     /// That account's organization and domain.
     pub org: Option<&'a str>,
     pub domain: Option<&'a str>,
+    /// When the label was given, Unix seconds: the user's action for
+    /// feedback (an event told again later still carries it), the
+    /// training's time for administrators and imports. A learner that
+    /// keeps one label per message replaces it only with one given at the
+    /// same time or later, so a late retelling never undoes a newer
+    /// action (docs/spam-engine.md 8, queue rule 6).
+    pub given_at: i64,
 }
 
 /// Something that learns from training events.
 pub trait TrainingListener: Send + Sync + 'static {
     fn name(&self) -> &'static str;
     /// Learns one message. Must be idempotent for the same message and
-    /// label: the worker may repeat an event after a crash.
+    /// label: the worker may repeat an event after a crash or a failure.
+    /// Events may also arrive out of order (one told again late): a
+    /// learner that keeps one label per message keeps the one with the
+    /// latest `given_at`.
     fn trained<'a>(&'a self, event: &'a Trained<'a>) -> BoxFuture<'a, Result<(), String>>;
 }
