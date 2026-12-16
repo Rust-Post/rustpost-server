@@ -39,9 +39,32 @@ pub const MAX_RUN: usize = 160;
 /// Header values are cut to this many bytes before they become tokens.
 const MAX_HEADER_TOKEN: usize = 100;
 
-/// The 16-byte hashing key; `None` if `bytes` is not 16 bytes long.
-pub fn key(bytes: &[u8]) -> Option<[u8; 16]> {
-    bytes.try_into().ok()
+/// The length of the installation secret every learner derives its key
+/// from (`SpamEngineStore::spam_token_key`).
+pub const SECRET_LEN: usize = 32;
+
+/// A key for one purpose ("bayes", "reputation", "ml-features"…) derived
+/// from the installation secret: SHA-256 of a label, the purpose and the
+/// secret. Learners never share a key, and never depend on the secret's
+/// length.
+pub fn derive_key(secret: &[u8], purpose: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(b"rustpost-spam-key\0");
+    hash.update(purpose.as_bytes());
+    hash.update([0]);
+    hash.update(secret);
+    hash.finalize().into()
+}
+
+/// The Bayes classifier's 16-byte SipHash key, derived from the
+/// installation secret; `None` for a secret too short to be one.
+pub fn key(secret: &[u8]) -> Option<[u8; 16]> {
+    if secret.len() < 16 {
+        return None;
+    }
+    let derived = derive_key(secret, "bayes");
+    derived[..16].try_into().ok()
 }
 
 /// One token's hash under `key`.

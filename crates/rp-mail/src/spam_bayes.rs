@@ -429,7 +429,7 @@ impl SpamBayes {
         {
             return Ok(key);
         }
-        let mut candidate = [0u8; 16];
+        let mut candidate = [0u8; rp_spam::tokenize::SECRET_LEN];
         getrandom::fill(&mut candidate).map_err(|e| MailError::Random(e.to_string()))?;
         let store = self.store().clone();
         let stored = timed(STORE_TIMEOUT, "reading the token key", async move {

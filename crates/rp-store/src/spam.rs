@@ -114,8 +114,10 @@ pub trait SpamEngineStore: Send + Sync + 'static {
         expected_version: i64,
         now: i64,
     ) -> Result<Option<i64>>;
-    /// The classifiers' hashing key: the stored one, or `candidate` stored
-    /// now if there was none. Every caller gets the same key.
+    /// The installation secret the learners derive their hashing keys
+    /// from (`rp_spam::tokenize::derive_key`): the stored one, or
+    /// `candidate` stored now if there was none. Every caller gets the
+    /// same secret.
     async fn spam_token_key(&self, candidate: &[u8]) -> Result<Vec<u8>>;
 
     async fn spam_domain_policies(&self) -> Result<Vec<SpamPolicyRecord>>;

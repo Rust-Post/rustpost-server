@@ -83,9 +83,12 @@ pub struct SpamHasher {
 impl SpamHasher {
     /// With the installation's classifier key, made now if there is none.
     pub async fn load(store: &dyn Store) -> Result<Self> {
-        let mut candidate = [0u8; 32];
+        let mut candidate = [0u8; rp_spam::tokenize::SECRET_LEN];
         getrandom::fill(&mut candidate).map_err(|e| MailError::Random(e.to_string()))?;
-        let key = store.spam().spam_token_key(&candidate).await?;
+        let secret = store.spam().spam_token_key(&candidate).await?;
+        // A key of its own, derived from the installation secret that the
+        // other learners derive theirs from.
+        let key = rp_spam::tokenize::derive_key(&secret, "reputation").to_vec();
         Ok(Self { key })
     }
 

@@ -218,3 +218,36 @@ async fn quarantine_expires_and_housekeeping_runs_once() {
     assert!(a.quarantined_message(&id).await.is_ok());
     assert!(a.disagreements(None, 10).await.unwrap().is_empty());
 }
+
+/// Every learner derives its own key from one installation secret, so the
+/// order in which they start does not matter (a review found Bayes unable
+/// to train once reputation had stored a 32-byte secret first).
+#[tokio::test(flavor = "multi_thread")]
+async fn bayes_learns_whichever_learner_made_the_secret() {
+    let (_dir, a, _, _) = two_nodes().await;
+    let reputation = crate::spam_reputation::SpamHasher::load(&*a.store)
+        .await
+        .unwrap();
+    drop(reputation);
+    let runtime = SpamRuntime::new(vec![]);
+    let bayes = crate::spam_bayes::SpamBayes::new(a.clone(), runtime.engine.clone(), vec![], "n");
+    let spam = b"From: x@bad.test\r\nSubject: cheap pills\r\nMessage-ID: <1@bad.test>\r\n\r\nbuy cheap pills now\r\n";
+    bayes
+        .train_messages(vec![spam.to_vec()], rp_spam::Label::Spam)
+        .await
+        .unwrap();
+    let data = crate::spam_bayes::analyzer_data(&a);
+    let key = data.token_key().await.unwrap();
+    assert!(
+        key.is_some(),
+        "the analyzer has no key, so Bayes stays neutral"
+    );
+    // The secret is 32 bytes; the keys derived from it differ by purpose.
+    let secret = a.store.spam().spam_token_key(&[0; 32]).await.unwrap();
+    assert_eq!(secret.len(), rp_spam::tokenize::SECRET_LEN);
+    assert_eq!(key, rp_spam::tokenize::key(&secret));
+    assert_ne!(
+        rp_spam::tokenize::derive_key(&secret, "reputation"),
+        rp_spam::tokenize::derive_key(&secret, "bayes")
+    );
+}
