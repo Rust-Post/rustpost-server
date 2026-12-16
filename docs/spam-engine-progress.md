@@ -38,8 +38,10 @@ D Rspamd, E logistic regression, W web console.
 - [ ] SimHash, LSH bands, reports per organization
 
 ## Phase 5: logistic regression (lane E)
-- [ ] Features, SGD training, validation metrics, model versions, rollback, reload
-- [ ] Migration 0033, corpus
+- [x] Features, SGD training, validation metrics, model versions, rollback, reload
+- [x] Migration 0033, corpus
+- [x] Admin API: model versions, training, activation (docs/admin-api.md)
+- [ ] Wiring (integrator): `Models` per node, corpus listener in the feedback worker, `run_jobs` and `run_scheduler` spawned, `reload_model` on every antispam sync tick, `Admin::with_spam_models`
 
 ## Phase 6: console, diagnostics, metrics, benchmarks, docs
 - [ ] Web console sections (lane W)

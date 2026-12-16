@@ -251,15 +251,63 @@ independent phrases or one phrase plus a link.
 
 `ML_SPAM` 3.0, `ML_HAM` −1.5, scaled by confidence.
 
-Logistic regression over hashed features (`dimensions`, default 2^18 =
-1 MiB of f32): word unigrams and bigrams, character 3–5-grams of the
-subject and the first 2 KiB of text, URL hosts and TLDs, structural
-features (HTML only, image ratio, link count buckets, attachment kinds,
-authentication results). Trained in the background by SGD with L2 and a
-held-out 20% validation split; each trained model is a version with its
-metrics; the active version is used by every node and can be rolled back.
-Below `ml.minSamples` per class (default 500) no model is trained. The
-`Model` trait allows a later ONNX model without changing the engine.
+Logistic regression over hashed features (`ml.dimensionBits`, default
+18: 2^18 weights = 1 MiB of f32). The code is `rp_spam::features`,
+`rp_spam::ml` and `rp_mail::spam_model`.
+
+- Features: word unigrams and bigrams of the subject and of the first
+  64 KiB of the body text (separate namespaces), character 3–5-grams of
+  the subject and of the first 2 KiB of the body text, URL hosts,
+  registrable domains and TLDs, structural features (HTML only, image
+  count and share of the text, link and host count buckets, attachment
+  kinds from sniffed types, forms and password fields, hidden, tiny and
+  same-colour text, bulk and automation header fields, subject shape, MIME
+  problems) and authentication outcomes (SPF, DKIM, DMARC: from the
+  verification at delivery, from the topmost `Authentication-Results`
+  field for a stored message). Each feature is hashed to 64 bits (FNV-1a
+  with a SplitMix64 finaliser); the top bit signs it and the low 32 bits
+  are kept, so a sample does not depend on the model's size. Values are
+  `weight × (1 + ln count)`, the vector is L2-normalised, at most 4000
+  features per message. `EXTRACTOR_VERSION` (1) changes with anything that
+  would give a stored message other features; samples and models of
+  another version are not used.
+- Model: `p = sigmoid(bias + w · x)` over the features folded onto
+  `2^bits` weights. The stored form is `RPLR`, a format version, the
+  dimension bits, the extractor version, the bias and the weights (f32
+  little-endian), then a SHA-256 of all that; loading refuses any other
+  size, checksum, format, bits outside 10–24, extractor or a weight that is
+  not finite. The `Model` trait lets a later ONNX model replace it.
+- Training (a `train-model` job, on the blocking pool): AdaGrad with L2,
+  each class weighing as much as the other, a seeded shuffle, at most
+  `ml.epochs` epochs with early stopping on the validation log loss
+  (patience 2). One sample in five is held out for validation, chosen by
+  its digest, so every training validates on the same messages. Metrics:
+  accuracy, precision, recall, F1, false positive and false negative rates,
+  log loss, ROC AUC and the counts. It loads the newest samples of each
+  class, at most `ml.maxCorpus` and 256 MiB of features, and refuses below
+  `ml.minSamples` per class (default 500) in the corpus or in what it
+  could load.
+- Versions: every training stores a version with its metrics. It becomes
+  the active version when none is active or when it is not worse than the
+  active one on the same validation split (log loss at most 2% higher,
+  false positive rate at most 0.5 points higher), and only if the
+  activation it compared against is still the current one: an
+  administrator's activation in between wins, even one that went away and
+  back to the same version. The store refuses a training's writes once its
+  job is cancelled or taken over. An administrator can activate any
+  version (rollback or roll forward) whose dimension bits are the
+  settings' and that loads. The 10 newest versions and the active one are
+  kept.
+- Nodes load the active version when the antispam revision changes (each
+  activation bumps it); a version that does not load leaves the node
+  without a model (neutral), never with an older one.
+- Scheduling: with `ml.retrainHours` above 0, one node at a time (a
+  `job_lease`) queues a training when the last version or the last ended
+  training is that old and samples arrived since.
+- Corpus (`spam_corpus`): features only, one row per message digest, the
+  last label wins; administrator training and imports always, user
+  feedback only with `ml.learnFromFeedback`; trimmed to `ml.maxCorpus` per
+  class, oldest first.
 
 ### campaign (Io, Phase 4)
 
