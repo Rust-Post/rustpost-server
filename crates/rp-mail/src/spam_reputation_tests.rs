@@ -34,6 +34,9 @@ struct Env {
     hasher: Arc<SpamHasher>,
     ana: crate::Account,
     cy: crate::Account,
+    /// What Cy's mailbox holds of each message delivered through
+    /// [`Env::analyze`], by id: as inbound SMTP stores it.
+    mailbox: std::sync::Mutex<std::collections::HashMap<String, String>>,
 }
 
 async fn env() -> Env {
@@ -84,6 +87,7 @@ fn node(
         hasher,
         ana,
         cy,
+        mailbox: Default::default(),
     }
 }
 
@@ -124,6 +128,19 @@ impl Env {
     }
 
     async fn analyze(&self, id: &str, authenticated: bool, purpose: Purpose) -> Analysis {
+        let analysis = self.analyze_only(id, authenticated, purpose).await;
+        let raw = stored(
+            &message(id, authenticated),
+            "bo@partner.test",
+            "198.51.100.7",
+            &analysis,
+            1,
+        );
+        self.mailbox.lock().unwrap().insert(id.to_owned(), raw);
+        analysis
+    }
+
+    async fn analyze_only(&self, id: &str, authenticated: bool, purpose: Purpose) -> Analysis {
         self.engine
             .analyze(Request {
                 raw: Arc::new(message(id, authenticated).into_bytes()),
@@ -148,21 +165,23 @@ impl Env {
         self.campaigns.shutdown(Duration::from_secs(30)).await;
     }
 
-    /// Cy reports a message as spam, as stored after Bo delivered it.
+    /// Cy reports a message as spam, as her mailbox holds it.
     async fn report(&self, id: &str, label: Label) {
-        let raw = stored(&message(id, true), "bo@partner.test", "198.51.100.7");
+        let raw = self.mailbox.lock().unwrap()[id].clone();
         self.report_raw(&raw, label, Source::User).await;
     }
 
-    /// Analyses `raw` as `mail_from` sent it from `ip`, for Cy.
+    /// Analyses `raw` as `mail_from` sent it from `ip`, for Cy; returns
+    /// her stored copy.
     async fn analyze_copy(
         &self,
         raw: &str,
         mail_from: &str,
         ip: &str,
         authenticated: Option<&str>,
-    ) {
-        self.engine
+    ) -> String {
+        let analysis = self
+            .engine
             .analyze(Request {
                 raw: Arc::new(raw.as_bytes().to_vec()),
                 envelope: Envelope {
@@ -179,6 +198,33 @@ impl Env {
                 purpose: Purpose::Delivery,
             })
             .await;
+        stored(raw, mail_from, ip, &analysis, 0)
+    }
+
+    /// `account` reports `raw` from its mailbox (reputation only).
+    async fn report_as(&self, account: &crate::Account, raw: &str) {
+        let view = rp_spam::MessageView::parse(raw.as_bytes(), &Limits::default());
+        let org = account.org_id.to_string();
+        let id = account.id.to_string();
+        let event = Trained {
+            view: &view,
+            raw: raw.as_bytes(),
+            label: Label::Spam,
+            previous: None,
+            source: Source::User,
+            account: Some(&id),
+            org: Some(&org),
+            domain: None,
+        };
+        ReputationTrainer::with_hasher(
+            self.store.clone(),
+            self.engine.clone(),
+            self.hasher.clone(),
+            HOST,
+        )
+        .trained(&event)
+        .await
+        .unwrap();
     }
 
     /// Cy, or an administrator training from her mailbox, reports `raw`.
@@ -211,12 +257,13 @@ impl Env {
     }
 }
 
-/// `raw` as inbound SMTP stores it: our `Return-Path` and `Received`
-/// fields first.
-fn stored(raw: &str, mail_from: &str, ip: &str) -> String {
+/// `raw` as inbound SMTP stores it for recipient `at` of `analysis`: our
+/// `Return-Path` and `Received` fields, then the `X-Spam-Copy` field.
+fn stored(raw: &str, mail_from: &str, ip: &str, analysis: &Analysis, at: usize) -> String {
+    let field = reputation::copy_field(analysis, at).unwrap_or_default();
     format!(
         "Return-Path: <{mail_from}>\r\nReceived: from bot.test ([{ip}])\r\n\tby {HOST} with ESMTP; \
-         Tue, 15 Dec 2026 10:00:00 +0000\r\n{raw}"
+         Tue, 15 Dec 2026 10:00:00 +0000\r\n{field}{raw}"
     )
 }
 
@@ -564,63 +611,192 @@ async fn a_report_reaches_the_sender_of_the_copy_reported() {
             "From: Bot <bot{i}@spam{i}.test>\r\nTo: cy@two.test\r\nSubject: proposal\r\n\r\n{BODY}\r\n"
         )
     };
+    let mut mailbox = Vec::new();
     for i in 1..=7 {
         let ip = format!("203.0.{i}.7");
-        env.analyze_copy(&copy(i), &format!("bot{i}@spam{i}.test"), &ip, None)
-            .await;
+        mailbox.push(
+            env.analyze_copy(&copy(i), &format!("bot{i}@spam{i}.test"), &ip, None)
+                .await,
+        );
     }
     env.flush().await;
-    // Cy reports sender 7's copy as stored.
-    let raw = stored(&copy(7), "bot7@spam7.test", "203.0.7.7");
-    let view = rp_spam::MessageView::parse(raw.as_bytes(), &Limits::default());
-    assert!(stored_copy(&view).is_some());
-    env.report_raw(&raw, Label::Spam, Source::User).await;
-    let mail = Mail::new(
-        env.store.clone(),
-        Arc::new(rp_blob::FsBlobStore::new(std::env::temp_dir())),
-    );
-    let spam_of = |i: usize| {
-        let mail = &mail;
-        async move {
-            mail.spam_reputation(&parse_key("ip", &format!("203.0.{i}.7")).unwrap())
-                .await
-                .unwrap()[0]
-                .counters
-                .spam
-        }
-    };
-    assert!((spam_of(7).await - 1.0).abs() < 0.01);
+    env.report_raw(&mailbox[6], Label::Spam, Source::User).await;
+    assert!((spam_of(&env, "203.0.7.7").await - 1.0).abs() < 0.01);
     assert_eq!(
-        spam_of(1).await,
+        spam_of(&env, "203.0.1.7").await,
         0.0,
         "the first sender of the text is not reported"
     );
 }
 
-/// The copy read from a stored message is the copy its analysis recorded.
-#[test]
-fn a_stored_copy_is_the_analysed_copy() {
-    let raw = format!("From: Bo <Bo@Partner.test>\r\nSubject: x\r\n\r\n{BODY}\r\n");
-    let view = rp_spam::MessageView::parse(raw.as_bytes(), &Limits::default());
-    let analysed = reputation::copy_id(
-        &view.digest,
-        "Bo@Partner.test",
-        Some("2001:db8::5".parse().unwrap()),
-        Some("bo@partner.test"),
+/// Spam reports on the network of `ip` (0 when it has no counters).
+async fn spam_of(env: &Env, ip: &str) -> f64 {
+    let mail = Mail::new(
+        env.store.clone(),
+        Arc::new(rp_blob::FsBlobStore::new(std::env::temp_dir())),
     );
-    let raw = stored(&raw, "Bo@Partner.test", "2001:db8::9");
-    let view = rp_spam::MessageView::parse(raw.as_bytes(), &Limits::default());
-    assert_eq!(stored_copy(&view), Some(analysed));
-    // Another sender's copy of the same text is another copy.
-    let other = reputation::copy_id(
-        &view.digest,
-        "eve@elsewhere.test",
-        Some("2001:db8::5".parse().unwrap()),
-        Some("bo@partner.test"),
+    mail.spam_reputation(&parse_key("ip", ip).unwrap())
+        .await
+        .unwrap()
+        .first()
+        .map_or(0.0, |e| e.counters.spam)
+}
+
+/// Review D1: Mallory sends Bo's text with Bo's envelope sender and From,
+/// and a HELO that puts Bo's address in our `Received` field. Cy's report
+/// of Mallory's copy reaches Mallory's network, never Bo's: the copy is
+/// the one our `X-Spam-Copy` field names, not one read from fields the
+/// client wrote.
+#[tokio::test]
+async fn a_forged_helo_does_not_turn_a_report_onto_another_sender() {
+    let env = env().await;
+    let text = format!("From: Bo <bo@partner.test>\r\nSubject: hi\r\n\r\n{BODY}\r\n");
+    env.analyze_copy(&text, "bo@partner.test", "198.51.100.7", None)
+        .await;
+    let mallory = env
+        .analyze_copy(&text, "bo@partner.test", "203.0.113.9", None)
+        .await;
+    env.flush().await;
+    // As stored for Mallory's copy, with the HELO `x([198.51.100.7])`.
+    let forged = mallory.replace(
+        "Received: from bot.test ([203.0.113.9])",
+        "Received: from x([198.51.100.7]) ([203.0.113.9])",
     );
-    assert_ne!(other, analysed);
-    // Without our Return-Path the copy is unknown.
-    let raw = format!("From: bo@partner.test\r\n\r\n{BODY}\r\n");
-    let view = rp_spam::MessageView::parse(raw.as_bytes(), &Limits::default());
-    assert_eq!(stored_copy(&view), None);
+    assert_ne!(forged, mallory);
+    env.report_raw(&forged, Label::Spam, Source::User).await;
+    assert!((spam_of(&env, "203.0.113.9").await - 1.0).abs() < 0.01);
+    assert_eq!(spam_of(&env, "198.51.100.7").await, 0.0);
+}
+
+/// A copy field missing, tampered with, or made for another organization
+/// names no copy: the report changes no sender's reputation. A field made
+/// for the organization names its copy whichever of its accounts holds it.
+#[tokio::test]
+async fn a_copy_field_names_a_copy_only_for_its_own_organization() {
+    let env = env().await;
+    // Bo's unauthenticated message to Ana (organization one) and Cy (two).
+    let analysis = env.analyze("c1", false, Purpose::Delivery).await;
+    env.flush().await;
+    let cys = env.mailbox.lock().unwrap()["c1"].clone();
+    let anas = stored(
+        &message("c1", false),
+        "bo@partner.test",
+        "198.51.100.7",
+        &analysis,
+        0,
+    );
+    let token = |raw: &str| {
+        raw.lines()
+            .find_map(|l| l.strip_prefix("X-Spam-Copy: "))
+            .unwrap()
+            .to_owned()
+    };
+    let (one, two) = (env.ana.org_id.to_string(), env.cy.org_id.to_string());
+    assert_ne!(token(&cys), token(&anas));
+    assert!(env.hasher.verify(&token(&cys), &two).is_some());
+    assert!(env.hasher.verify(&token(&cys), &one).is_none());
+    // Ana's mailbox holding Cy's field, copied from another
+    // organization's message: no copy.
+    let swapped = anas.replace(&token(&anas), &token(&cys));
+    env.report_as(&env.ana, &swapped).await;
+    // Cy's mailbox without the field, or with a tampered one: no copy.
+    let field = format!("X-Spam-Copy: {}\r\n", token(&cys));
+    let (id, tag) = token(&cys)
+        .split_once('.')
+        .map(|(a, b)| (a.to_owned(), b.to_owned()))
+        .unwrap();
+    let tampered = format!(
+        "X-Spam-Copy: {id}.{}\r\n",
+        tag.chars().rev().collect::<String>()
+    );
+    for bad in [String::new(), tampered] {
+        env.report_as(&env.cy, &cys.replace(&field, &bad)).await;
+    }
+    assert_eq!(spam_in(&env, &one).await, 0.0);
+    assert_eq!(spam_in(&env, &two).await, 0.0);
+    // Another account of Cy's organization holding her field names that
+    // organization's copy, the scope the report counts in.
+    let dee = env
+        .store
+        .create_account(env.cy.org_id, "dee@two.test", "Dee")
+        .await
+        .unwrap();
+    env.report_as(&dee, &cys).await;
+    assert!((spam_in(&env, &two).await - 1.0).abs() < 0.01);
+    assert_eq!(spam_in(&env, &one).await, 0.0);
+}
+
+/// Spam reports on Bo's network in organization `org`.
+async fn spam_in(env: &Env, org: &str) -> f64 {
+    let mail = Mail::new(
+        env.store.clone(),
+        Arc::new(rp_blob::FsBlobStore::new(std::env::temp_dir())),
+    );
+    mail.spam_reputation(&parse_key("ip", "198.51.100.7").unwrap())
+        .await
+        .unwrap()
+        .iter()
+        .find(|e| e.org == org)
+        .map_or(0.0, |e| e.counters.spam)
+}
+
+/// Review D2: an authenticated sender retrying after a 451 from another
+/// network presents the same copy: it counts once.
+#[tokio::test]
+async fn an_authenticated_retry_from_another_network_counts_once() {
+    let env = env().await;
+    let text = format!("From: Bo <bo@partner.test>\r\nSubject: hi\r\n\r\n{BODY}\r\n");
+    env.analyze_copy(
+        &text,
+        "bo@partner.test",
+        "198.51.100.7",
+        Some("partner.test"),
+    )
+    .await;
+    env.analyze_copy(&text, "bo@partner.test", "192.0.2.7", Some("partner.test"))
+        .await;
+    env.flush().await;
+    let mail = Mail::new(
+        env.store.clone(),
+        Arc::new(rp_blob::FsBlobStore::new(std::env::temp_dir())),
+    );
+    let domain = mail
+        .spam_reputation(&parse_key("domain", "partner.test").unwrap())
+        .await
+        .unwrap();
+    assert!(
+        (domain[0].counters.messages - 1.0).abs() < 0.01,
+        "{domain:?}"
+    );
+    // Unauthenticated, the network is part of the copy: a spoofer from
+    // elsewhere is another copy.
+    env.analyze_copy(&text, "bo@partner.test", "198.51.100.7", None)
+        .await;
+    env.analyze_copy(&text, "bo@partner.test", "192.0.2.7", None)
+        .await;
+    env.flush().await;
+    let campaigns = mail
+        .spam_campaigns(rp_store::spam::CampaignOrder::Sightings, 10)
+        .await
+        .unwrap();
+    assert_eq!(campaigns[0].sightings, 3);
+}
+
+/// Review D4: a message near the analysis limit (2 MiB) digests the same
+/// once our fields are prepended, and its report reaches its copy.
+#[tokio::test]
+async fn a_report_of_a_large_message_reaches_its_copy() {
+    let env = env().await;
+    let filler = "All work and no play makes Jack a dull boy. ".repeat(48_000);
+    let text = format!("From: Bo <bo@partner.test>\r\nSubject: big\r\n\r\n{BODY}\r\n{filler}\r\n");
+    assert!(text.len() > Limits::default().max_message_bytes);
+    let stored_copy = env
+        .analyze_copy(&text, "bo@partner.test", "198.51.100.7", None)
+        .await;
+    env.flush().await;
+    let view = |raw: &str| rp_spam::MessageView::parse(raw.as_bytes(), &Limits::default());
+    assert_eq!(view(&text).digest, view(&stored_copy).digest);
+    env.report_raw(&stored_copy, Label::Spam, Source::User)
+        .await;
+    assert!((spam_of(&env, "198.51.100.7").await - 1.0).abs() < 0.01);
 }

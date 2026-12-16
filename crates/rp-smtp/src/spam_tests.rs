@@ -86,6 +86,14 @@ async fn server(settings: Value) -> Server {
 
 /// `broken_blobs`: every blob write fails (a full or unwritable disk).
 async fn server_with(settings: Value, broken_blobs: bool) -> Server {
+    server_with_analyzers(settings, broken_blobs, vec![Arc::new(Fake), Arc::new(Down)]).await
+}
+
+async fn server_with_analyzers(
+    settings: Value,
+    broken_blobs: bool,
+    analyzers: Vec<Arc<dyn SpamAnalyzer>>,
+) -> Server {
     let dir = tempfile::tempdir().unwrap();
     let store = rp_store_postgres::testing::store().await;
     if broken_blobs {
@@ -110,7 +118,7 @@ async fn server_with(settings: Value, broken_blobs: bool) -> Server {
         base.extend(extra.clone());
     }
     mail.save_spam_settings(document, 0).await.unwrap();
-    let runtime = Arc::new(SpamRuntime::new(vec![Arc::new(Fake), Arc::new(Down)]));
+    let runtime = Arc::new(SpamRuntime::new(analyzers));
     mail.load_spam(&runtime).await.unwrap();
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -446,4 +454,83 @@ async fn only_mail_kept_out_of_junk_is_queued_for_categories() {
         .await
         .unwrap();
     assert_eq!(status.pending, 1);
+}
+
+/// A reputation analyzer that hands out a copy token per recipient's
+/// organization, as the real one does on delivery: `org.<organization>`.
+struct Copies;
+
+impl SpamAnalyzer for Copies {
+    fn name(&self) -> &'static str {
+        rp_spam::catalog::REPUTATION
+    }
+    fn kind(&self) -> Kind {
+        Kind::Io
+    }
+    fn analyze<'a>(&'a self, input: &'a Input) -> BoxFuture<'a, Result<Output, Failure>> {
+        Box::pin(async move {
+            let fields: Vec<String> = input
+                .envelope
+                .recipients
+                .iter()
+                .map(|r| format!("org.{}", r.org.clone().unwrap_or_default()))
+                .collect();
+            Ok(Output {
+                facts: Some(json!({ "copyFields": fields })),
+                ..Output::default()
+            })
+        })
+    }
+}
+
+/// Each recipient's stored copy names the copy its organization received,
+/// and an incoming `X-Spam-Copy` field never reaches a mailbox
+/// (docs/spam-engine.md 5, "reputation"). Recipients of one organization
+/// with the same disposition share one stored copy; a recipient of
+/// another organization gets its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_copy_field_per_organization_and_shared_copies() {
+    let server = server_with_analyzers(json!({}), false, vec![Arc::new(Copies)]).await;
+    let other = server.mail.create_org("p").await.unwrap();
+    server.mail.add_domain(other, "other.test").await.unwrap();
+    let cid = server
+        .mail
+        .create_user(
+            other,
+            "cid@other.test",
+            "Cid",
+            rp_core::AccountId::generate().to_string(),
+        )
+        .await
+        .unwrap();
+    let mut c = Smtp::connect(&server).await;
+    let reply = c
+        .message(
+            &["ana@example.org", "ben@example.org", "cid@other.test"],
+            "Hello",
+            "X-Spam-Copy: forged.token\r\n",
+        )
+        .await;
+    assert!(reply.starts_with("250"), "{reply}");
+    let mut blobs = Vec::new();
+    for account in [&server.ana, &server.ben, &cid] {
+        let mailbox = server
+            .mail
+            .mailbox(account.id, "INBOX")
+            .await
+            .unwrap()
+            .unwrap();
+        let rows = server.mail.messages(account.id, mailbox.id).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        let raw = server.mail.raw(account.org_id, &rows[0]).await.unwrap();
+        let raw = String::from_utf8(raw).unwrap();
+        let fields: Vec<&str> = raw
+            .lines()
+            .filter(|l| l.starts_with("X-Spam-Copy:"))
+            .collect();
+        assert_eq!(fields, [format!("X-Spam-Copy: org.{}", account.org_id)]);
+        blobs.push(rows[0].blob_hash.clone());
+    }
+    assert_eq!(blobs[0], blobs[1], "one organization shares one copy");
+    assert_ne!(blobs[0], blobs[2], "another organization has its own");
 }

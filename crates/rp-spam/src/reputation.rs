@@ -35,6 +35,16 @@
 //!    never for authenticated mail that says it is bulk or automated
 //!    (rule 10).
 //! 6. Analysing a message for a test records nothing.
+//! 7. A delivered message counts per copy: one sender's presentation of
+//!    one text ([`copy_id`]: digest, envelope sender, From, and the
+//!    authenticated domain or, unauthenticated, the client network), once
+//!    however often it is presented. Each recipient's stored copy names
+//!    the copy it received in an [`COPY_FIELD`] field whose token only
+//!    verifies for that recipient's organization (the scope the delivery
+//!    is recorded and counted in, so recipients of one organization share
+//!    a stored copy); a report finds its copy through that token alone,
+//!    never by deriving it again from other header fields (which the
+//!    client writes, or which change once stored).
 
 use crate::catalog;
 use crate::engine::{BoxFuture, Failure, Hit, Input, Kind, Output, Purpose, SpamAnalyzer};
@@ -285,41 +295,37 @@ impl Counters {
 }
 
 /// Which sender's copy of which message a presentation is: the message's
-/// digest (SHA-256 of its Message-ID and body) with the envelope sender,
-/// the client's network ([`ip_prefix`]) and the From author. A sending
-/// server retrying after a temporary failure presents the same copy (it
-/// keeps all four); other senders sending the same text, with or without
-/// the same Message-ID, present other copies, each counted for its own
-/// sender (docs/spam-engine.md rules 9, 10). The trainer finds the copy of
-/// a stored message from the same four: its digest, our `Return-Path` and
-/// `Received` fields, its From.
+/// digest (SHA-256 of its Message-ID and whole body) with the envelope
+/// sender, the From author and either the authenticated domain or, for an
+/// unauthenticated copy, the client's network ([`ip_prefix`]). A sending
+/// server retrying after a temporary failure presents the same copy: it
+/// keeps all of them, and an authenticated sender may retry from another
+/// network (a spoofer cannot authenticate as it, so the network adds
+/// nothing). Other senders sending the same text, with or without the same
+/// Message-ID, present other copies, each counted for its own sender
+/// (docs/spam-engine.md rules 9, 10).
 pub fn copy_id(
     digest: &[u8; 32],
     mail_from: &str,
     client_ip: Option<IpAddr>,
     author: Option<&str>,
+    authenticated_domain: Option<&str>,
 ) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
     hash.update(b"rp-spam copy\0");
     hash.update(digest);
-    // As our `Return-Path` field writes it: anything but printable ASCII
-    // becomes `?`.
-    let envelope: String = mail_from
-        .trim()
-        .chars()
-        .map(|c| {
-            if c.is_ascii_graphic() {
-                c.to_ascii_lowercase()
-            } else {
-                '?'
-            }
-        })
-        .collect();
+    let origin = match authenticated_domain {
+        Some(domain) => format!(
+            "auth:{}",
+            domain.trim().trim_end_matches('.').to_lowercase()
+        ),
+        None => format!("net:{}", client_ip.map(ip_prefix).unwrap_or_default()),
+    };
     for part in [
-        envelope,
-        client_ip.map(ip_prefix).unwrap_or_default(),
+        mail_from.trim().to_lowercase(),
         author.unwrap_or_default().trim().to_lowercase(),
+        origin,
     ] {
         hash.update((part.len() as u64).to_be_bytes());
         hash.update(part.as_bytes());
@@ -334,7 +340,33 @@ pub fn copy_of(input: &Input) -> [u8; 32] {
         &input.envelope.mail_from,
         input.envelope.client_ip,
         input.view.author().and_then(|a| a.address.as_deref()),
+        input
+            .authenticated_domain
+            .as_deref()
+            .filter(|d| !d.trim().is_empty()),
     )
+}
+
+/// The header field that names, for one recipient, the copy it received
+/// (rule 7): `X-Spam-Copy: <token>`. Incoming fields of that name are
+/// removed with the other `X-Spam-*` fields, and a token only verifies
+/// for the organization it was made for.
+pub const COPY_FIELD: &str = "X-Spam-Copy";
+
+/// The `X-Spam-Copy` field (with CRLF) to store with recipient `at`'s
+/// copy, when the reputation analyzer recorded the delivery.
+pub fn copy_field(analysis: &crate::engine::Analysis, at: usize) -> Option<String> {
+    let facts = analysis
+        .report(catalog::REPUTATION)?
+        .output
+        .facts
+        .as_ref()?;
+    let token = facts.get("copyFields")?.get(at)?.as_str()?;
+    // Tokens are base64url and dots; anything else is no token of ours.
+    token
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .then(|| format!("{COPY_FIELD}: {token}\r\n"))
 }
 
 /// A decayed count in whole messages, for thresholds (rule 4).
@@ -398,6 +430,14 @@ pub trait ReputationData: Send + Sync + 'static {
     fn lookup<'a>(&'a self, lookup: &'a Lookup) -> BoxFuture<'a, Result<Found, String>>;
     /// Counts a delivered message; buffered, never waits.
     fn sighting(&self, sighting: Sighting);
+    /// The token naming `copy` for the organization `org` in its stored
+    /// copies' [`COPY_FIELD`]: unforgeable, and verifiable only for that
+    /// organization
+    /// (rule 7). `None`: reports of the copy reach no sender.
+    fn stamp(&self, copy: &[u8; 32], org: &str) -> Option<String> {
+        let _ = (copy, org);
+        None
+    }
 }
 
 /// The time, Unix seconds; injectable for tests.
@@ -762,11 +802,29 @@ impl SpamAnalyzer for ReputationAnalyzer {
             } else {
                 self.data.lookup(&question).await.map_err(Failure::Error)?
             };
-            let output = judge(input, &sender, &found, now);
+            let mut output = judge(input, &sender, &found, now);
             if input.purpose == Purpose::Delivery
                 && let Some(sighting) = sighting(input, &sender, now)
             {
+                // Rule 7: each recipient of an organization the delivery is
+                // recorded for gets the token of its copy.
+                let fields: Vec<Option<String>> = input
+                    .envelope
+                    .recipients
+                    .iter()
+                    .map(|r| {
+                        let org = org_of(r)?;
+                        sighting
+                            .orgs
+                            .contains(&org)
+                            .then(|| self.data.stamp(&sighting.copy, &org))
+                            .flatten()
+                    })
+                    .collect();
                 self.data.sighting(sighting);
+                if let Some(facts) = output.facts.as_mut() {
+                    facts["copyFields"] = json!(fields);
+                }
             }
             Ok(output)
         })

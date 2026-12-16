@@ -823,6 +823,11 @@ impl Session {
                 allowed,
                 &settings.headers,
             ));
+            // The copy this recipient received, for its reports
+            // (docs/spam-engine.md 5, "reputation").
+            if let Some(field) = rp_spam::reputation::copy_field(&analysis, at) {
+                added.push_str(&field);
+            }
             let keys: Vec<(&str, rp_spam::Disposition)> =
                 copies.iter().map(|(h, d, _)| (h.as_str(), *d)).collect();
             let raw = match choose_copy(&keys, &added, decision.disposition, message.len()) {

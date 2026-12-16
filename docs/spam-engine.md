@@ -461,10 +461,12 @@ as of `T` gives the counter as of `max(t, T)` whatever the order, so nodes
 may write in any order.
 
 Copies: a delivered copy is one sender's presentation of one message,
-identified by the message digest (SHA-256 of Message-ID and body), the
-envelope sender, the client network (/24, /64) and the From author. A
-sending server retrying after a temporary failure (a 451) keeps all four
-and presents the same copy; other senders sending the same text, with or
+identified by the message digest (SHA-256 of Message-ID and the whole
+body), the envelope sender, the From author and, for an authenticated
+copy, the authenticated domain, for an unauthenticated one the client
+network (/24, /64). A sending server retrying after a temporary failure (a
+451) presents the same copy; an authenticated sender may retry from
+another network, and a spoofer cannot authenticate as it. Other senders sending the same text, with or
 without the same Message-ID, present copies of their own, each counted for
 its own sender and as a sighting of its own (so `CAMPAIGN_BURST` counts
 exact copies from many senders). A copy counts once per organization and
@@ -503,14 +505,23 @@ drop below a threshold seconds after reaching it.
 Feedback reports reach exactly the keys the analyzer authenticated when
 the reported copy was delivered to the reporter's organization: each
 delivery records them per organization and keyed copy id (kept 30 days).
-The copy of a stored message is read from it: its digest, the envelope
-sender of our leading `Return-Path` field, the client address of our first
-`Received` field, its From. A report of one sender's copy therefore reaches
-that sender and not another who sent the same text. A message that was not
-delivered there (appended, imported, written by the user, or older)
-changes no sender's reputation, whatever its header fields claim: a forged
-field can only name a copy really delivered, with the same text from the
-same sender. Administrator training of a message without such a record falls
+Which copy a stored message is comes from the `X-Spam-Copy` field inbound
+SMTP writes for each recipient: the keyed copy id with a MAC
+(HMAC-SHA-256, a key derived from the installation secret for this alone)
+over the copy and the recipient's organization, the scope a delivery is
+recorded and counted in. It is never derived again from
+other header fields, which the client writes (a HELO can put any address
+in our `Received` field) or which change once stored. A missing, forged or
+tampered field names no copy; a field copied from another message names
+only a copy delivered to the reporting mailbox's own organization. A report of one
+sender's copy therefore reaches that sender and not another who sent the
+same text, and a message that was not delivered there (appended,
+imported, written by the user, or older) changes no sender's reputation.
+Recipients of one organization with the same fields share one stored
+copy. Past the copy budget of inbound SMTP, when recipients of several
+organizations share one, a recipient whose copy names another organization
+reports nothing.
+Administrator training of a message without such a record falls
 back to this server's own `Authentication-Results` field (the address and
 domain only when it says the From domain authenticated, the network from
 its `policy.iprev`).
@@ -558,8 +569,10 @@ Added per recipient group (recipients with the same disposition share one
 copy of the message): `X-Spam-Status` (existing format, extended with
 `tests=` of content rules), `X-Spam-Score`, `X-Spam-Flag: YES` when junk or
 quarantine, `X-Spam-Report` (off by default: rule ids and scores only, no
-evidence). Each one can be switched off. Incoming `X-Spam-*` and
-`X-Rspamd-*` fields are removed first (rule 12).
+evidence). Each one can be switched off. `X-Spam-Copy` (an opaque token per
+recipient organization, see "reputation") is always added when the
+reputation analyzer recorded the delivery. Incoming `X-Spam-*` and `X-Rspamd-*` fields are removed first
+(rule 12).
 
 ## 7. Rspamd
 
