@@ -715,17 +715,28 @@ seeded model test):
    the scopes' rows in a fixed order, so trainings of one scope are serial
    and never deadlock.
 6. The listeners hear of a row after its training committed (the row is
-   then `trained`) and before it is `done`; a row left `trained` by a
-   crash, or because a listener failed or timed out, is told again to
-   every listener in a later round, within the row's tries: delivery is
-   at least once, so listeners must accept an event twice. A panic while
-   processing a row (in a listener, say) counts as a failed try of that
-   row and never leaves the worker; a panic in a training job fails the
-   job. A training job tells its listeners once: one that failed is
-   logged, and running the job again tells them again. The
-   worker checks its lease before every row and before telling the
-   listeners; a node paused past its lease may still tell one stale event
-   (the Bayes counts stay right: rule 2).
+   then `trained`), all at once, each within its own time limit (30 s).
+   The row then becomes `done` whatever they answered: a listener that
+   failed, timed out or panicked is told again later from a record of
+   its own (`spam_feedback_tell`: row, listener, tries, next try), with
+   a back-off from 60 s doubling to 1 hour, at most 12 tries (about 7
+   hours), then given up and logged. A later row of the same email, once
+   done, removes the earlier rows' records: what it tells supersedes
+   them. A listener that failed is not called again until its back-off
+   ends; rows meanwhile get a record at once. So a listener's trouble
+   never holds up Bayes learning or other rows: every row a round reads
+   is learned, or found superseded, limited or gone, in that round unless
+   the store or the blobs failed, and a listener that is down costs the
+   queue at most one time limit per back-off. Delivery is at least once
+   (a crash after telling tells again), so listeners must accept an
+   event twice. A panic in a listener is that listener's failure; any
+   other panic while processing a row counts as a failed try of that row
+   and never leaves the worker; a panic in a training job fails the job.
+   A training job tells its listeners once: one that failed is logged,
+   and running the job again tells them again. The worker checks its
+   lease before every row, before telling the listeners and before each
+   listener it tells again; a node paused past its lease may still tell
+   one stale event (the Bayes counts stay right: rule 2).
 7. A message gone before the worker read it is `gone`; a row that fails
    20 times is `failed` (a round stops at its first failure, so an outage
    costs one row one try per round); a row whose label is neither spam
@@ -753,7 +764,7 @@ of an account ("train from Junk as spam, from Inbox as ham"), as background
 jobs (`spam_job`) with progress. `rustpost antispam train` does the same from the command line, and
 `rustpost-spam-eval` measures a labeled set (section 13).
 
-## 9. Storage (migrations 0030–0033)
+## 9. Storage (migrations 0030–0035)
 
 - 0030 `spam_engine_settings` (one row: JSON document, revision, token key),
   `spam_domain_policy`, `spam_user_pref`, `spam_quarantine`,
@@ -770,6 +781,8 @@ jobs (`spam_job`) with progress. `rustpost antispam train` does the same from th
   functions `spam_decay`, `spam_sketch` and `spam_band`.
 - 0033 `spam_model`, `spam_corpus`.
 - 0034 `spam_classify_queue` (lane F, [classify.md](classify.md)).
+- 0035 `spam_feedback_tell` (listeners still to be told of a learned
+  feedback row, queue rule 6).
 
 Every change to the settings, domain policies or models bumps
 `antispam_settings.revision`, so nodes follow the existing 30-second poll

@@ -402,6 +402,10 @@ pub struct SpamBayes {
     held: Arc<AtomicUsize>,
     /// When this node last ran the cleanup.
     last_cleanup: Mutex<i64>,
+    /// The listeners that failed lately (queue rule 6).
+    learners: Mutex<feedback::Learners>,
+    /// How long one listener may take to learn one message.
+    listener_timeout: Duration,
 }
 
 impl SpamBayes {
@@ -421,6 +425,8 @@ impl SpamBayes {
             key: Mutex::new(None),
             held: Arc::new(AtomicUsize::new(0)),
             last_cleanup: Mutex::new(0),
+            learners: Mutex::new(feedback::Learners::default()),
+            listener_timeout: LISTENER_TIMEOUT,
         })
     }
 
@@ -495,7 +501,7 @@ impl SpamBayes {
     pub(crate) async fn announce(&self, event: &Trained<'_>) -> Result<()> {
         let mut failed = Vec::new();
         for listener in &self.listeners {
-            match tokio::time::timeout(LISTENER_TIMEOUT, listener.trained(event)).await {
+            match tokio::time::timeout(self.listener_timeout, listener.trained(event)).await {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => {
                     tracing::warn!(listener = listener.name(), %error, "a learner failed");

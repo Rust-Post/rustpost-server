@@ -9,14 +9,19 @@
 //! requests that fail before or after they took effect. Every request is a
 //! future that takes effect at a random poll and answers at a later one;
 //! a crash drops it in between. Listeners fail, lose their answer and
-//! panic like any request. The store's training applies rule 2 of the
+//! panic like any request, and so does reading a message. The store's training applies rule 2 of the
 //! queue exactly as the SQL does (pending, and no later row).
+//!
+//! The learner also goes down for hours at a time: rows behind it must
+//! still be learned in the round that reads them (queue rule 6).
 //!
 //! Every rule is checked after every step. On a failure the test prints
 //! the seed and the trace; `RUSTPOST_MODEL_SEED=<n>` replays one seed and
 //! `RUSTPOST_MODEL_SEEDS=<n>` sets how many run.
 
-use super::feedback::{DAY, FeedbackIo, Loaded, MAX_ATTEMPTS, Policy, Prepared, round};
+use super::feedback::{
+    CatchPanic, DAY, FeedbackIo, Learners, Loaded, MAX_ATTEMPTS, MAX_TELLS, Policy, Prepared, round,
+};
 use super::{Owner, key_of};
 use crate::{MailError, Result};
 use rp_core::{AccountId, EmailId};
@@ -29,7 +34,7 @@ use rp_store::StoreError;
 use rp_store::spam::{
     BayesScopeKey, BayesScopeOutcome, BayesTrainOutcome, BayesTraining, FEEDBACK_DONE,
     FEEDBACK_FAILED, FEEDBACK_GONE, FEEDBACK_LIMITED, FEEDBACK_PENDING, FEEDBACK_SUPERSEDED,
-    FEEDBACK_TRAINED, SpamFeedbackRecord,
+    FEEDBACK_TRAINED, SpamFeedbackRecord, SpamTellDue, SpamTellRetry,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
@@ -108,6 +113,16 @@ struct World {
     last_train: HashMap<usize, u64>,
     /// Rules broken inside an effect, reported by the next check.
     violations: Vec<String>,
+    /// Listeners to tell again: (row, listener) -> (attempts, next try).
+    tells: BTreeMap<(String, String), (i32, i64)>,
+    /// The learner fails every call until then (it is down).
+    learner_down_until: i64,
+    /// Rows whose learner was given up, or whose telling a later row
+    /// superseded.
+    gave_up: BTreeSet<String>,
+    superseded_tells: BTreeSet<String>,
+    /// The ids each worker read in its current round.
+    reads: HashMap<usize, Vec<String>>,
 }
 
 fn raw_of(account: usize, email: EmailId) -> Vec<u8> {
@@ -184,6 +199,11 @@ impl World {
             lease_ok: HashMap::new(),
             last_train: HashMap::new(),
             violations: Vec::new(),
+            tells: BTreeMap::new(),
+            learner_down_until: 0,
+            gave_up: BTreeSet::new(),
+            superseded_tells: BTreeSet::new(),
+            reads: HashMap::new(),
         }
     }
 
@@ -383,6 +403,12 @@ impl World {
                 return Err(format!("row {id} learned and was also {states:?}"));
             }
         }
+        // A learner is told again a bounded number of times (rule 6).
+        if let Some(((id, _), (attempts, _))) =
+            self.tells.iter().find(|(_, (a, _))| *a >= MAX_TELLS)
+        {
+            return Err(format!("{id} was tried {attempts} times, over {MAX_TELLS}"));
+        }
         // Indexes, so each check stays linear.
         let told: BTreeSet<&str> = self.events.iter().map(|e| e.0.as_str()).collect();
         let mut heard_last: HashMap<(AccountId, EmailId), &str> = HashMap::new();
@@ -423,12 +449,19 @@ impl World {
                 // The listeners heard of every learned row (rule 6).
                 let exists = matches!(self.messages.get(&(account_index, email)), Some(Some(_)));
                 for row in rows {
+                    let accounted = told.contains(row.id.as_str())
+                        || self.tells.keys().any(|(r, _)| *r == row.id)
+                        || self.gave_up.contains(&row.id)
+                        || self.superseded_tells.contains(&row.id);
                     if row.state == FEEDBACK_DONE
                         && self.ever_trained.contains(&row.id)
                         && exists
-                        && !told.contains(row.id.as_str())
+                        && !accounted
                     {
-                        return Err(format!("row {} is done but was never told", row.id));
+                        return Err(format!(
+                            "row {} is done, was never told and nothing is left to tell it",
+                            row.id
+                        ));
                     }
                 }
                 // With one worker, the listeners end where the store does.
@@ -439,11 +472,16 @@ impl World {
                     .iter()
                     .rev()
                     .find(|r| self.ever_trained.contains(&r.id));
+                let telling = rows
+                    .iter()
+                    .any(|r| self.tells.keys().any(|(t, _)| *t == r.id));
                 if strict
                     && exists
                     && !open
+                    && !telling
                     && let Some(row) = learned_last
                     && row.state == FEEDBACK_DONE
+                    && !self.gave_up.contains(&row.id)
                 {
                     let heard = heard_last.get(&(*account, email)).copied();
                     if heard != Some(row.label.as_str()) {
@@ -616,6 +654,7 @@ impl FeedbackIo for FakeIo {
     }
 
     fn open_rows(&self, limit: i64) -> BoxFuture<'_, Result<Vec<SpamFeedbackRecord>>> {
+        let me = self.worker;
         Box::pin(op(&self.world, &self.who(), "open rows", true, move |w| {
             let rows: Vec<_> = w
                 .rows
@@ -624,9 +663,9 @@ impl FeedbackIo for FakeIo {
                 .take(limit as usize)
                 .cloned()
                 .collect();
-            let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
-            let line = format!("  -> {ids:?}");
-            w.log(line);
+            let ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
+            w.log(format!("  -> {ids:?}"));
+            w.reads.insert(me, ids);
             Ok(rows)
         }))
     }
@@ -651,7 +690,7 @@ impl FeedbackIo for FakeIo {
     }
 
     fn load(&self, account: AccountId, email: EmailId) -> BoxFuture<'_, Result<Option<Loaded>>> {
-        Box::pin(op(&self.world, &self.who(), "load", true, move |w| {
+        let mut load = op(&self.world, &self.who(), "load", true, move |w| {
             let index = w.account_index(account);
             if email == POISON {
                 return Err(backend("this message can never be read"));
@@ -669,7 +708,14 @@ impl FeedbackIo for FakeIo {
                         domain: Some(domain),
                     },
                 }))
-        }))
+        });
+        // Any code may panic, not only a learner (queue rule 9).
+        {
+            let mut w = self.world.lock().unwrap();
+            let panics = w.panics;
+            load.panics = w.rng.chance(panics);
+        }
+        Box::pin(load)
     }
 
     fn prepare(&self, raw: Arc<Vec<u8>>) -> BoxFuture<'_, Result<Prepared>> {
@@ -741,11 +787,19 @@ impl FeedbackIo for FakeIo {
         }))
     }
 
-    fn emit<'a>(
+    fn learners(&self) -> Vec<String> {
+        vec![LEARNER.to_owned()]
+    }
+
+    fn tell<'a>(
         &'a self,
         row: &'a SpamFeedbackRecord,
         event: &'a Trained<'a>,
-    ) -> BoxFuture<'a, Result<()>> {
+        only: &'a [String],
+    ) -> BoxFuture<'a, Vec<(String, std::result::Result<(), String>)>> {
+        if !only.iter().any(|name| name == LEARNER) {
+            return Box::pin(async { Vec::new() });
+        }
         let (id, account, email, label) = (
             row.id.clone(),
             row.account,
@@ -753,8 +807,9 @@ impl FeedbackIo for FakeIo {
             event.label.as_str().to_owned(),
         );
         let me = self.worker;
-        // Listeners fail, lose their answer and panic like any request.
-        let op = op(&self.world, &self.who(), "emit", true, move |w| {
+        // The learner fails, loses its answer and panics like any
+        // request, and is down for hours at a time.
+        let mut call = op(&self.world, &self.who(), "tell", true, move |w| {
             // Rule 7: a worker that lost the lease tells only what it
             // checked the lease for after learning it.
             let checked = w.lease_ok.get(&me).copied().unwrap_or(0);
@@ -763,18 +818,135 @@ impl FeedbackIo for FakeIo {
                 let why = format!("worker {me} told {id} after losing the lease, unchecked");
                 w.violations.push(why);
             }
+            if w.now < w.learner_down_until {
+                w.log(format!("  -> the learner is down: {id} not told"));
+                return Err(backend("the learner is down"));
+            }
             w.log(format!("  -> told {id} {label}"));
             w.events.push((id, account, email, label));
             Ok(())
         });
-        let mut op = op;
-        let mut w = self.world.lock().unwrap();
-        let panics = w.panics;
-        op.panics = w.rng.chance(panics);
-        drop(w);
-        Box::pin(op)
+        {
+            let mut w = self.world.lock().unwrap();
+            let panics = w.panics;
+            call.panics = w.rng.chance(panics);
+        }
+        Box::pin(async move {
+            // As the real `tell`: a learner's panic is its failure.
+            let answer = match CatchPanic(Box::pin(call)).await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(error)) => Err(error.to_string()),
+                Err(panic) => Err(format!("panicked: {panic}")),
+            };
+            vec![(LEARNER.to_owned(), answer)]
+        })
+    }
+
+    fn finish_row<'a>(
+        &'a self,
+        id: &'a str,
+        retries: Vec<SpamTellRetry>,
+    ) -> BoxFuture<'a, Result<bool>> {
+        let id = id.to_owned();
+        Box::pin(op(&self.world, &self.who(), "finish row", true, move |w| {
+            // As `finish_spam_feedback` does it, in one transaction.
+            let Some(row) = w.rows.get(&id).cloned() else {
+                return Ok(false);
+            };
+            if row.state != FEEDBACK_TRAINED {
+                w.log(format!("  -> {id} not trained: not finished"));
+                return Ok(false);
+            }
+            w.set(&id, FEEDBACK_DONE);
+            let earlier: Vec<String> = w
+                .rows
+                .values()
+                .filter(|r| r.account == row.account && r.email == row.email && r.id < id)
+                .map(|r| r.id.clone())
+                .collect();
+            for earlier in earlier {
+                let gone: Vec<(String, String)> = w
+                    .tells
+                    .keys()
+                    .filter(|(r, _)| *r == earlier)
+                    .cloned()
+                    .collect();
+                for key in gone {
+                    w.tells.remove(&key);
+                    w.superseded_tells.insert(key.0);
+                }
+            }
+            for retry in retries {
+                let entry = w
+                    .tells
+                    .entry((id.clone(), retry.listener))
+                    .or_insert((0, 0));
+                *entry = (entry.0 + 1, retry.next_try);
+            }
+            w.log(format!("  -> {id} done"));
+            Ok(true)
+        }))
+    }
+
+    fn due_tells(&self, limit: i64) -> BoxFuture<'_, Result<Vec<SpamTellDue>>> {
+        Box::pin(op(&self.world, &self.who(), "due tells", true, move |w| {
+            let mut due: Vec<SpamTellDue> = w
+                .tells
+                .iter()
+                .filter(|(_, (_, next))| *next <= w.now)
+                .filter_map(|((id, listener), (attempts, next))| {
+                    Some(SpamTellDue {
+                        feedback: w.rows.get(id)?.clone(),
+                        listener: listener.clone(),
+                        attempts: *attempts,
+                        next_try: *next,
+                    })
+                })
+                .collect();
+            due.sort_by(|a, b| (a.next_try, &a.feedback.id).cmp(&(b.next_try, &b.feedback.id)));
+            due.truncate(limit as usize);
+            Ok(due)
+        }))
+    }
+
+    fn settle_tell<'a>(
+        &'a self,
+        id: &'a str,
+        listener: &'a str,
+        again: Option<(i32, i64, String)>,
+    ) -> BoxFuture<'a, Result<()>> {
+        let key = (id.to_owned(), listener.to_owned());
+        Box::pin(op(
+            &self.world,
+            &self.who(),
+            "settle tell",
+            true,
+            move |w| {
+                match again {
+                    None => {
+                        if w.tells.remove(&key).is_some() {
+                            let told = w.events.iter().any(|e| e.0 == key.0);
+                            if !told {
+                                w.gave_up.insert(key.0.clone());
+                            }
+                            w.log(format!("  -> {} settled (told: {told})", key.0));
+                        }
+                    }
+                    Some((attempts, next, _)) => {
+                        if let Some(entry) = w.tells.get_mut(&key) {
+                            *entry = (attempts, next);
+                        }
+                        w.log(format!("  -> {} again at {next}, try {attempts}", key.0));
+                    }
+                }
+                Ok(())
+            },
+        ))
     }
 }
+
+/// The model's one learner.
+const LEARNER: &str = "learner";
 
 type Actor = Pin<Box<dyn Future<Output = ()> + Send>>;
 
@@ -786,8 +958,34 @@ fn worker(world: &Shared, index: usize) -> Actor {
     let policy = world.lock().unwrap().policy;
     Box::pin(async move {
         let metrics = Metrics::default();
+        // Back-offs live in the worker, and go with it when it crashes.
+        let mut learners = Learners::default();
         loop {
-            let _ = round(&io, policy, &metrics).await;
+            let run = round(&io, policy, &metrics, &mut learners).await;
+            // Rule 6: a learner's trouble never holds a row up. A round
+            // that kept its lease and met no failure of the store leaves
+            // none of the rows it read open (one worker at a time).
+            if let Ok(run) = run
+                && !run.not_leader
+                && !run.failed
+            {
+                let mut w = io.world.lock().unwrap();
+                let read = w.reads.remove(&index).unwrap_or_default();
+                if !w.shared {
+                    let open: Vec<String> = read
+                        .into_iter()
+                        .filter(|id| {
+                            w.rows.get(id).is_some_and(|r| {
+                                r.state == FEEDBACK_PENDING || r.state == FEEDBACK_TRAINED
+                            })
+                        })
+                        .collect();
+                    if !open.is_empty() {
+                        let why = format!("worker {index} ended a round with {open:?} still open");
+                        w.violations.push(why);
+                    }
+                }
+            }
             // A pause between rounds.
             let _ = op(&io.world, "idle", "sleep", false, |_| Ok(())).await;
         }
@@ -921,6 +1119,12 @@ fn run(seed: u64) {
                 let mut w = world.lock().unwrap();
                 let jump = w.rng.below(3 * 3600) as i64;
                 w.now += jump;
+                // Now and then the learner goes down for hours.
+                if w.rng.chance(15) {
+                    let until = w.now + 3600 * (1 + w.rng.below(30) as i64);
+                    w.learner_down_until = until;
+                    w.log(format!("step {step}: the learner is down until {until}"));
+                }
                 w.log(format!("step {step}: clock +{jump}s"));
             }
             _ => {
@@ -938,22 +1142,28 @@ fn run(seed: u64) {
         let mut w = world.lock().unwrap();
         w.failures = 0;
         w.panics = 0;
+        w.learner_down_until = 0;
         w.lease = None;
         w.theft = false;
         w.log("liveness: one worker, no failures".into());
     }
     let mut polls = 0;
     loop {
-        let open = world
-            .lock()
-            .unwrap()
-            .rows
-            .values()
-            .any(|r| r.state == FEEDBACK_PENDING || r.state == FEEDBACK_TRAINED);
+        let open = {
+            let w = world.lock().unwrap();
+            w.rows
+                .values()
+                .any(|r| r.state == FEEDBACK_PENDING || r.state == FEEDBACK_TRAINED)
+                || !w.tells.is_empty()
+        };
         if !open {
             break;
         }
         polls += 1;
+        // Time passes, so the learners' back-offs end.
+        if polls % 100 == 0 {
+            world.lock().unwrap().now += 600;
+        }
         if polls > 200_000 {
             fail(
                 &world,

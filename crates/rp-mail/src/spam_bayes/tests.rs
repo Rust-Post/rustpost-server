@@ -893,11 +893,26 @@ async fn with_listener(listener: Arc<Unruly>) -> (World, Arc<SpamBayes>) {
     (w, bayes)
 }
 
+/// Makes every learner to tell again due now, its back-off over: time
+/// passes.
+async fn time_passes(w: &World, bayes: &SpamBayes) -> Vec<(String, i32)> {
+    let spam = w.mail.store.spam();
+    let due = spam.due_spam_tells(i64::MAX, 100).await.unwrap();
+    for d in &due {
+        spam.settle_spam_tell(&d.feedback.id, &d.listener, Some((d.attempts, 0, "")))
+            .await
+            .unwrap();
+        bayes.learners.lock().unwrap().told(&d.listener);
+    }
+    due.into_iter().map(|d| (d.listener, d.attempts)).collect()
+}
+
 /// Review finding: a panicking learner left its row `trained` and
-/// panicked the worker in every round. Now each panic is a failed try of
-/// that row, which ends `failed`, and the worker goes on.
+/// panicked the worker in every round. Now a learner's panic is its own
+/// failure: the row is learned and done, the learner is told again later
+/// a bounded number of times, and the worker goes on.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_panicking_learner_fails_its_row_not_the_worker() {
+async fn a_panicking_learner_fails_only_itself() {
     let (w, bayes) = with_listener(Arc::new(Unruly {
         panics: true,
         failures: 0.into(),
@@ -910,26 +925,29 @@ async fn a_panicking_learner_fails_its_row_not_the_worker() {
         .await;
     let id = rows(&w).await[0].id.clone();
     bayes.run_feedback().await.unwrap();
-    let row = w
+    assert_eq!(state(&w, &id).await, "done");
+    assert_eq!(totals(&w, &user_scope(&w.ana)).await, (1, 0));
+    let due = w
         .mail
         .store
         .spam()
-        .spam_feedback_row(&id)
+        .due_spam_tells(i64::MAX, 10)
         .await
-        .unwrap()
         .unwrap();
-    assert_eq!((row.state.as_str(), row.attempts), ("trained", 1));
-    assert!(row.error.unwrap().contains("always panics"));
-    for _ in 1..feedback::MAX_ATTEMPTS {
+    assert_eq!((due.len(), due[0].attempts), (1, 1));
+    // Told again until it is given up.
+    for attempt in 1..feedback::MAX_TELLS {
+        assert_eq!(
+            time_passes(&w, &bayes).await,
+            [("unruly".to_owned(), attempt)]
+        );
         bayes.run_feedback().await.unwrap();
     }
-    assert_eq!(state(&w, &id).await, rp_store::spam::FEEDBACK_FAILED);
-    // Learned all the same: the learner's trouble is not the store's.
-    assert_eq!(totals(&w, &user_scope(&w.ana)).await, (1, 0));
+    assert!(time_passes(&w, &bayes).await.is_empty());
 }
 
 /// Review finding: a learner that failed or timed out lost its event.
-/// Now the row stays `trained` and every learner is told again.
+/// Now it is told again, from a record of its own, until it takes it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failing_learner_is_told_again_until_it_takes_the_event() {
     use std::sync::atomic::Ordering::SeqCst;
@@ -944,13 +962,73 @@ async fn a_failing_learner_is_told_again_until_it_takes_the_event() {
         .spam_feedback(w.ana.id, &[m.email_id], Label::Spam, None)
         .await;
     let id = rows(&w).await[0].id.clone();
-    for (round, want) in [(1, "trained"), (2, "trained"), (3, "done")] {
+    bayes.run_feedback().await.unwrap();
+    assert_eq!(state(&w, &id).await, "done");
+    // Backing off: another round does not call it.
+    bayes.run_feedback().await.unwrap();
+    assert_eq!(listener.told.load(SeqCst), 1);
+    for want in [
+        vec![("unruly".to_owned(), 1)],
+        vec![("unruly".to_owned(), 2)],
+        vec![],
+    ] {
+        assert_eq!(time_passes(&w, &bayes).await, want);
         bayes.run_feedback().await.unwrap();
-        assert_eq!(state(&w, &id).await, want, "round {round}");
     }
     assert_eq!(listener.told.load(SeqCst), 3);
     // Learned once, however often it was told.
     assert_eq!(totals(&w, &user_scope(&w.ana)).await, (1, 0));
+}
+
+/// A learner that does not answer is waited for once, not for every row.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_learner_that_hangs_is_waited_for_once_per_back_off() {
+    let w = world(Settings::default()).await;
+    struct Hangs(std::sync::atomic::AtomicUsize);
+    impl TrainingListener for Hangs {
+        fn name(&self) -> &'static str {
+            "hangs"
+        }
+        fn trained<'a>(
+            &'a self,
+            _: &'a Trained<'a>,
+        ) -> BoxFuture<'a, std::result::Result<(), String>> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(std::future::pending())
+        }
+    }
+    let hangs = Arc::new(Hangs(0.into()));
+    let mut bayes = SpamBayes::new(
+        w.mail.clone(),
+        w.engine.clone(),
+        vec![hangs.clone()],
+        "node-h",
+    );
+    Arc::get_mut(&mut bayes).unwrap().listener_timeout = Duration::from_millis(300);
+    let started = std::time::Instant::now();
+    for n in 0..5 {
+        let m = w.mail.deliver(&w.ana, message(n, true)).await.unwrap();
+        w.mail
+            .spam_feedback(w.ana.id, &[m.email_id], Label::Spam, None)
+            .await;
+    }
+    bayes.run_feedback().await.unwrap();
+    assert!(rows(&w).await.is_empty(), "every row learned and done");
+    assert_eq!(totals(&w, &user_scope(&w.ana)).await, (5, 0));
+    assert_eq!(hangs.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    let due = w
+        .mail
+        .store
+        .spam()
+        .due_spam_tells(i64::MAX, 10)
+        .await
+        .unwrap();
+    assert_eq!(due.len(), 5);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1014,4 +1092,36 @@ async fn other_kinds_of_jobs_are_left_alone() {
         assert!(!w.bayes.cancel_job(id).await.unwrap());
     }
     assert!(w.bayes.jobs(10).await.unwrap().is_empty());
+}
+
+/// Review finding D4: one learner that is down (Rspamd with rspamd.learn
+/// on, say) must not stop Bayes learning other users' rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_learner_that_is_down_does_not_stall_the_queue() {
+    let (w, bayes) = with_listener(Arc::new(Unruly {
+        panics: false,
+        failures: usize::MAX.into(),
+        told: 0.into(),
+    }))
+    .await;
+    // 1. Ana and then Ben move a message into Junk.
+    let a = w.mail.deliver(&w.ana, message(1, true)).await.unwrap();
+    w.mail
+        .spam_feedback(w.ana.id, &[a.email_id], Label::Spam, None)
+        .await;
+    let b = w.mail.deliver(&w.ben, message(2, true)).await.unwrap();
+    w.mail
+        .spam_feedback(w.ben.id, &[b.email_id], Label::Spam, None)
+        .await;
+    // 2. Ten worker rounds (50 s at WORK_EVERY) while the learner is down.
+    for _ in 0..10 {
+        bayes.run_feedback().await.unwrap();
+    }
+    // 3. Ben's lesson should have reached Bayes by now.
+    assert_eq!(
+        totals(&w, &user_scope(&w.ben)).await,
+        (1, 0),
+        "Ben's row waits behind Ana's for {} rounds",
+        feedback::MAX_ATTEMPTS
+    );
 }

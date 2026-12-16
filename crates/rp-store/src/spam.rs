@@ -307,6 +307,25 @@ pub const FEEDBACK_GONE: &str = "gone";
 pub const FEEDBACK_LIMITED: &str = "limited";
 pub const FEEDBACK_FAILED: &str = "failed";
 
+/// A learner to tell again about a learned feedback row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpamTellRetry {
+    pub listener: String,
+    pub error: String,
+    /// Not before this time.
+    pub next_try: i64,
+}
+
+/// A learner due to be told again, with the row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpamTellDue {
+    pub feedback: SpamFeedbackRecord,
+    pub listener: String,
+    /// Failed tries so far.
+    pub attempts: i32,
+    pub next_try: i64,
+}
+
 /// A scope's numbers for the console.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BayesScopeStats {
@@ -405,6 +424,26 @@ pub trait BayesStore: Send + Sync + 'static {
         max_attempts: i32,
         now: i64,
     ) -> Result<bool>;
+    /// Ends a `trained` row: it becomes `done`, the learners in `retries`
+    /// are to be told again (one failed try each), and the earlier rows of
+    /// the same email have no learner left to tell (this row supersedes
+    /// them). One transaction; `false` if the row was not `trained`.
+    async fn finish_spam_feedback(
+        &self,
+        id: &str,
+        retries: Vec<SpamTellRetry>,
+        now: i64,
+    ) -> Result<bool>;
+    /// Learners due to be told again at `now`, soonest first.
+    async fn due_spam_tells(&self, now: i64, limit: i64) -> Result<Vec<SpamTellDue>>;
+    /// `None`: the learner was told, or is given up; its record goes.
+    /// `Some((attempts, next_try, error))`: tell it again then.
+    async fn settle_spam_tell(
+        &self,
+        id: &str,
+        listener: &str,
+        again: Option<(i32, i64, &str)>,
+    ) -> Result<()>;
     /// Rows of `account` learned (`trained` or `done`) since `since`.
     async fn spam_feedback_learned_since(&self, account: AccountId, since: i64) -> Result<u64>;
     /// Deletes finished rows created before `before`.

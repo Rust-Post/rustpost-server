@@ -815,3 +815,79 @@ async fn domain_scopes_of_deleted_domains_are_orphans() {
     assert_eq!(left.len(), 2);
     assert!(left.contains(&"domain:example.org".to_owned()), "{left:?}");
 }
+
+/// Queue rule 6: a learned row ends `done` whatever its learners did; the
+/// learners that failed are told again from records of their own, which a
+/// later row of the same email supersedes.
+#[tokio::test]
+async fn learners_to_tell_again_are_kept_per_row_and_superseded() {
+    use rp_store::spam::SpamTellRetry;
+    let store = testing::store().await;
+    let spam = store.spam();
+    let ana = account(&store, "ana").await;
+    spam.add_spam_feedback(vec![
+        feedback("01", ana.id, 7, "spam"),
+        feedback("02", ana.id, 8, "spam"),
+        feedback("03", ana.id, 7, "ham"),
+    ])
+    .await
+    .unwrap();
+    let retry = |listener: &str, next_try: i64| SpamTellRetry {
+        listener: listener.into(),
+        error: "down".into(),
+        next_try,
+    };
+    // Only a trained row is finished.
+    assert!(!spam.finish_spam_feedback("01", vec![], 10).await.unwrap());
+    // "01" has a later row ("03") of its email: it is superseded. "02"
+    // learns.
+    for id in ["01", "02"] {
+        let mut t = training(id.as_bytes()[1], "spam", &[1], 10);
+        t.feedback = Some(id.into());
+        t.scopes = vec![BayesScopeKey::new("user", &ana.id.to_string())];
+        let _ = spam.bayes_train(t).await.unwrap();
+    }
+    assert_eq!(
+        spam.spam_feedback_row("01").await.unwrap().unwrap().state,
+        FEEDBACK_SUPERSEDED
+    );
+    assert!(
+        spam.finish_spam_feedback("02", vec![retry("rspamd", 100), retry("model", 50)], 10)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        spam.spam_feedback_row("02").await.unwrap().unwrap().state,
+        FEEDBACK_DONE
+    );
+    // Due by time, soonest first; the row comes along.
+    assert!(spam.due_spam_tells(49, 10).await.unwrap().is_empty());
+    let due = spam.due_spam_tells(100, 10).await.unwrap();
+    let names: Vec<(&str, i32)> = due
+        .iter()
+        .map(|d| (d.listener.as_str(), d.attempts))
+        .collect();
+    assert_eq!(names, [("model", 1), ("rspamd", 1)]);
+    assert_eq!(
+        (due[0].feedback.id.as_str(), due[0].feedback.email),
+        ("02", 8)
+    );
+    // Told again later, or settled.
+    spam.settle_spam_tell("02", "model", Some((2, 500, "still down")))
+        .await
+        .unwrap();
+    spam.settle_spam_tell("02", "rspamd", None).await.unwrap();
+    let due = spam.due_spam_tells(1000, 10).await.unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!((due[0].attempts, due[0].next_try), (2, 500));
+    // A later row of the same email, once done, supersedes what was left.
+    spam.add_spam_feedback(vec![feedback("04", ana.id, 8, "ham")])
+        .await
+        .unwrap();
+    let mut t = training(b'2', "ham", &[1], 20);
+    t.feedback = Some("04".into());
+    t.scopes = vec![BayesScopeKey::new("user", &ana.id.to_string())];
+    spam.bayes_train(t).await.unwrap();
+    assert!(spam.finish_spam_feedback("04", vec![], 20).await.unwrap());
+    assert!(spam.due_spam_tells(i64::MAX, 10).await.unwrap().is_empty());
+}
