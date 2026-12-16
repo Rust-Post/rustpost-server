@@ -20,7 +20,7 @@ use rp_spam::features::FeatureKey;
 use rp_spam::metrics::Metrics;
 use rp_spam::ml::train::XorShift;
 use rp_spam::ml::{Evaluation, LogisticModel, MlAnalyzer, Model, TrainConfig, TrainError};
-use rp_store::spam::{Activation, ActiveGuard, CorpusCounts, CorpusSample, JobFence};
+use rp_store::spam::{Activation, ActiveGuard, CorpusCounts, CorpusCursor, CorpusSample, JobFence};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -520,7 +520,7 @@ impl Port for FakePort {
     fn page(
         &self,
         _: Label,
-        after: Option<(i64, Vec<u8>)>,
+        after: Option<CorpusCursor>,
         _: i64,
     ) -> BoxFuture<'_, PortResult<Vec<CorpusSample>>> {
         let call = self.send(CallKind::Page(after.is_none()));

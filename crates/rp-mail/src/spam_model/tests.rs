@@ -539,7 +539,7 @@ impl Port for ScriptPort {
     fn page(
         &self,
         label: Label,
-        after: Option<(i64, Vec<u8>)>,
+        after: Option<CorpusCursor>,
         limit: i64,
     ) -> BoxFuture<'_, PortResult<Vec<CorpusSample>>> {
         let mut s = self.with();
@@ -556,7 +556,7 @@ impl Port for ScriptPort {
             .filter(|r| {
                 after
                     .as_ref()
-                    .is_none_or(|(t, d)| (r.0, vec![r.1; 32]) < (*t, d.clone()))
+                    .is_none_or(|(t, d, _)| (r.0, vec![r.1; 32]) < (*t, d.clone()))
             })
             .take(limit as usize)
             .map(|(at, digest, n)| CorpusSample {
@@ -881,7 +881,7 @@ async fn a_broken_active_version_is_refused_once_and_not_loaded_again() {
         fn page(
             &self,
             _: Label,
-            _: Option<(i64, Vec<u8>)>,
+            _: Option<CorpusCursor>,
             _: i64,
         ) -> BoxFuture<'_, PortResult<Vec<CorpusSample>>> {
             unreachable!()
@@ -1096,6 +1096,14 @@ async fn the_corpus_holds_features_hashed_with_the_installation_key() {
         stored.features,
         features::extract(&view, Some(&auth), &FeatureKey::from_secret(&[1; 32])).to_bytes()
     );
+    // The row names the message by a keyed digest, not by its own.
+    assert_ne!(stored.digest, view.digest.to_vec());
+    assert_eq!(
+        stored.digest,
+        rp_spam::features::CorpusKey::from_secret(&secret)
+            .digest(&view.digest)
+            .to_vec()
+    );
     // A version trained under another key is not activated or loaded.
     let other = store_version(
         &env,
@@ -1179,4 +1187,74 @@ async fn corpus_rows_go_with_the_account_and_expire_after_corpus_days() {
     assert_eq!(counts(&env).await, (2, 0));
     env.models.schedule_once(now).await.unwrap();
     assert_eq!(counts(&env).await, (1, 0));
+}
+
+async fn learn_for(
+    listener: &dyn TrainingListener,
+    raw: &str,
+    label: Label,
+    org: &str,
+    previous: Option<Label>,
+) {
+    let view = view(raw);
+    listener
+        .trained(&Trained {
+            view: &view,
+            raw: raw.as_bytes(),
+            label,
+            previous,
+            source: Source::Admin,
+            account: None,
+            org: Some(org),
+            domain: None,
+        })
+        .await
+        .unwrap();
+}
+
+/// Rule 7 (docs/spam-engine.md): a newsletter both organizations receive
+/// is spam to one and ham to the other, and each keeps its own label.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_organizations_label_one_message_each_in_its_own_row() {
+    let env = env(10).await;
+    let a = env.mail.create_org("a").await.unwrap().to_string();
+    let b = env.mail.create_org("b").await.unwrap().to_string();
+    let listener = env.models.corpus_listener();
+    let newsletter = raw(3, true);
+    learn_for(&*listener, &newsletter, Label::Spam, &a, None).await;
+    learn_for(&*listener, &newsletter, Label::Ham, &b, None).await;
+    assert_eq!(counts(&env).await, (1, 1));
+    let owner = |rows: Vec<CorpusSample>| rows.into_iter().map(|r| r.org_key()).collect::<Vec<_>>();
+    let space = env.space().await;
+    assert_eq!(
+        owner(
+            env.spam()
+                .corpus_page("spam", space, None, 10)
+                .await
+                .unwrap()
+        ),
+        std::slice::from_ref(&a)
+    );
+    assert_eq!(
+        owner(
+            env.spam()
+                .corpus_page("ham", space, None, 10)
+                .await
+                .unwrap()
+        ),
+        std::slice::from_ref(&b)
+    );
+    // A correction in A flips A's row and leaves B's.
+    learn_for(&*listener, &newsletter, Label::Ham, &a, Some(Label::Spam)).await;
+    assert_eq!(counts(&env).await, (0, 2));
+    let mut ham = owner(
+        env.spam()
+            .corpus_page("ham", space, None, 10)
+            .await
+            .unwrap(),
+    );
+    ham.sort();
+    let mut both = vec![a, b];
+    both.sort();
+    assert_eq!(ham, both);
 }

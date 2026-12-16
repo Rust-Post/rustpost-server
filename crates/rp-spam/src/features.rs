@@ -100,6 +100,39 @@ impl FeatureKey {
     }
 }
 
+/// What the corpus key is derived for.
+pub const CORPUS_KEY_PURPOSE: &str = "ml-corpus";
+
+/// The secret the corpus names messages with: a stored row says which
+/// message it is only to whoever has the key, so a dump cannot confirm
+/// that a known message was learned.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CorpusKey([u8; 32]);
+
+impl std::fmt::Debug for CorpusKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CorpusKey(..)")
+    }
+}
+
+impl CorpusKey {
+    /// From the installation secret ([`crate::tokenize::derive_key`] with
+    /// [`CORPUS_KEY_PURPOSE`]).
+    pub fn from_secret(secret: &[u8]) -> Self {
+        Self(crate::tokenize::derive_key(secret, CORPUS_KEY_PURPOSE))
+    }
+
+    /// The corpus's name for a message: SHA-256 of a label, the key and
+    /// the message digest (`MessageView::digest`).
+    pub fn digest(&self, message_digest: &[u8]) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(b"rustpost ml corpus digest\0");
+        hasher.update(self.0);
+        hasher.update(message_digest);
+        hasher.finalize().into()
+    }
+}
+
 /// The extractor version of a feature space.
 pub fn space_extractor(space: i64) -> i64 {
     space >> 32
@@ -660,6 +693,22 @@ mod tests {
 
     fn key() -> FeatureKey {
         FeatureKey::from_secret(&[3; 32])
+    }
+
+    #[test]
+    fn corpus_digests_are_keyed() {
+        let digest = view(PLAIN).digest;
+        let a = CorpusKey::from_secret(&[3; 32]);
+        assert_eq!(
+            a.digest(&digest),
+            CorpusKey::from_secret(&[3; 32]).digest(&digest)
+        );
+        assert_ne!(
+            a.digest(&digest),
+            CorpusKey::from_secret(&[4; 32]).digest(&digest)
+        );
+        assert_ne!(a.digest(&digest), digest);
+        assert_eq!(format!("{a:?}"), "CorpusKey(..)");
     }
 
     #[test]

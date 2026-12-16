@@ -373,11 +373,17 @@ Logistic regression over hashed features (`ml.dimensionBits`, default
 - Scheduling: with `ml.retrainHours` above 0, one node at a time (a
   `job_lease`) queues a training when the last version or the last ended
   training is that old and samples arrived since.
-- Corpus (`spam_corpus`), one row per message digest, the last label
-  wins. What a row holds:
-  - the digest (SHA-256 of Message-ID and body), the label, the source
-    (`user`, `admin`, `import`), the feature space and when it was
-    labelled;
+- Corpus (`spam_corpus`), one row per organization and message (imports
+  form an organization of their own): each organization's label is its
+  own sample, so a newsletter that is spam to one organization and ham to
+  another trains as both (rule 7), and within an organization the last
+  label wins (a correction flips that organization's row only). What a
+  row holds:
+  - the message's name in the corpus: the digest (SHA-256 of Message-ID
+    and body) hashed again under a key derived from the installation
+    secret (purpose `ml-corpus`), so a dump cannot confirm that a known
+    message was learned; the label, the source (`user`, `admin`,
+    `import`), the feature space and when it was labelled;
   - the features as keyed hashes and their weights. There is no text,
     and without the key a dictionary of words or n-grams cannot be
     matched against the hashes. The key is in the same database

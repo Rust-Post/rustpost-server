@@ -26,12 +26,12 @@ use control::{
 };
 use rp_core::{AccountId, OrgId};
 use rp_spam::engine::BoxFuture;
-use rp_spam::features::{self, AuthFacts, FeatureKey};
+use rp_spam::features::{self, AuthFacts, CorpusKey, FeatureKey};
 use rp_spam::ml::{MlAnalyzer, TrainConfig, TrainError, evaluate, train};
 use rp_spam::{Engine, Label, Source, Trained, TrainingListener};
 use rp_store::spam::{
-    Activation, ActiveGuard, CorpusCounts, CorpusSample, JOB_DONE, JOB_FAILED, JOB_QUEUED,
-    JOB_TRAIN_MODEL, JobFence, NewModel,
+    Activation, ActiveGuard, CorpusCounts, CorpusCursor, CorpusSample, JOB_DONE, JOB_FAILED,
+    JOB_QUEUED, JOB_TRAIN_MODEL, JobFence, NewModel,
 };
 use rp_store::{SpamJobRecord, Store};
 use std::future::Future;
@@ -112,13 +112,19 @@ struct StorePort {
 /// hashes only).
 struct KeySource {
     store: Arc<dyn Store>,
-    key: tokio::sync::OnceCell<FeatureKey>,
+    keys: tokio::sync::OnceCell<(FeatureKey, CorpusKey)>,
 }
 
 impl KeySource {
+    /// The feature key.
     async fn get(&self) -> PortResult<FeatureKey> {
-        let key = self
-            .key
+        Ok(self.keys().await?.0)
+    }
+
+    /// The feature key and the corpus key.
+    async fn keys(&self) -> PortResult<(FeatureKey, CorpusKey)> {
+        let keys = self
+            .keys
             .get_or_try_init(|| async {
                 // Stored by whoever asks first; every node gets the same.
                 let mut candidate = [0u8; rp_spam::tokenize::SECRET_LEN];
@@ -126,10 +132,13 @@ impl KeySource {
                     .map_err(|e| PortError(format!("no random numbers: {e}")))?;
                 let secret =
                     timed(CALL_TIMEOUT, self.store.spam().spam_token_key(&candidate)).await?;
-                Ok::<_, PortError>(FeatureKey::from_secret(&secret))
+                Ok::<_, PortError>((
+                    FeatureKey::from_secret(&secret),
+                    CorpusKey::from_secret(&secret),
+                ))
             })
             .await?;
-        Ok(key.clone())
+        Ok(keys.clone())
     }
 }
 
@@ -177,7 +186,7 @@ impl Port for StorePort {
     fn page(
         &self,
         label: Label,
-        after: Option<(i64, Vec<u8>)>,
+        after: Option<CorpusCursor>,
         limit: i64,
     ) -> BoxFuture<'_, PortResult<Vec<CorpusSample>>> {
         Box::pin(async move {
@@ -337,7 +346,7 @@ impl Models {
                     store: mail.store.clone(),
                     key: Arc::new(KeySource {
                         store: mail.store.clone(),
-                        key: tokio::sync::OnceCell::new(),
+                        keys: tokio::sync::OnceCell::new(),
                     }),
                 },
                 engine,
@@ -638,10 +647,12 @@ impl TrainingListener for CorpusListener {
                 return Ok(());
             }
             let auth = AuthFacts::from_view(event.view);
-            let key = self.key.get().await.map_err(|e| e.to_string())?;
+            let (key, corpus) = self.key.keys().await.map_err(|e| e.to_string())?;
             let features = features::extract(event.view, Some(&auth), &key);
             let sample = CorpusSample {
-                digest: event.view.digest.to_vec(),
+                // Each organization's label is its own row (rule 7), named by
+                // a keyed digest.
+                digest: corpus.digest(&event.view.digest).to_vec(),
                 label: event.label.as_str().into(),
                 source: event.source.as_str().into(),
                 feature_space: key.space(),

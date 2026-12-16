@@ -9,8 +9,8 @@
 use crate::{PostgresStore, map_err};
 use async_trait::async_trait;
 use rp_store::spam::{
-    Activation, ActiveGuard, CorpusCounts, CorpusSample, JOB_DONE, JOB_FAILED, JOB_QUEUED,
-    JOB_RUNNING, JOB_TRAIN_MODEL, JobFence, ModelRecord, NewModel,
+    Activation, ActiveGuard, CorpusCounts, CorpusCursor, CorpusSample, JOB_DONE, JOB_FAILED,
+    JOB_QUEUED, JOB_RUNNING, JOB_TRAIN_MODEL, JobFence, ModelRecord, NewModel,
 };
 use rp_store::{Result, SpamJobRecord, StoreError};
 use sqlx::Row;
@@ -208,11 +208,10 @@ pub(crate) async fn activate_for_test(
 impl rp_store::ModelStore for PostgresStore {
     async fn put_corpus_sample(&self, sample: CorpusSample) -> Result<()> {
         sqlx::query(
-            "INSERT INTO spam_corpus (digest, label, source, feature_space, features, \
-             org_id, account_id, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
-             ON CONFLICT (digest) DO UPDATE SET label = $2, source = $3, \
-             feature_space = $4, features = $5, org_id = $6, account_id = $7, \
-             created_at = $8",
+            "INSERT INTO spam_corpus (org_key, digest, label, source, feature_space, features, \
+             org_id, account_id, created_at) VALUES ($9, $1, $2, $3, $4, $5, $6, $7, $8) \
+             ON CONFLICT (org_key, digest) DO UPDATE SET label = $2, source = $3, \
+             feature_space = $4, features = $5, account_id = $7, created_at = $8",
         )
         .bind(&sample.digest)
         .bind(&sample.label)
@@ -222,6 +221,7 @@ impl rp_store::ModelStore for PostgresStore {
         .bind(sample.org.map(|o| o.to_string()))
         .bind(sample.account.map(|a| a.to_string()))
         .bind(sample.created_at)
+        .bind(sample.org_key())
         .execute(&self.pool)
         .await
         .map_err(map_err)?;
@@ -249,24 +249,25 @@ impl rp_store::ModelStore for PostgresStore {
         &self,
         label: &str,
         feature_space: i64,
-        after: Option<(i64, Vec<u8>)>,
+        after: Option<CorpusCursor>,
         limit: i64,
     ) -> Result<Vec<CorpusSample>> {
-        let (time, digest) = match after {
-            Some((time, digest)) => (Some(time), Some(digest)),
-            None => (None, None),
+        let (time, digest, org) = match after {
+            Some((time, digest, org)) => (Some(time), Some(digest), Some(org)),
+            None => (None, None, None),
         };
         sqlx::query(
             "SELECT digest, label, source, feature_space, features, org_id, account_id, created_at \
              FROM spam_corpus WHERE label = $1 AND feature_space = $2 \
-             AND ($3::BIGINT IS NULL OR (created_at, digest) < ($3, $4)) \
-             ORDER BY created_at DESC, digest DESC LIMIT $5",
+             AND ($3::BIGINT IS NULL OR (created_at, digest, org_key) < ($3, $4, $6)) \
+             ORDER BY created_at DESC, digest DESC, org_key DESC LIMIT $5",
         )
         .bind(label)
         .bind(feature_space)
         .bind(time)
         .bind(digest)
         .bind(limit.clamp(1, 10_000))
+        .bind(org)
         .fetch_all(&self.pool)
         .await
         .map_err(map_err)?
@@ -277,9 +278,10 @@ impl rp_store::ModelStore for PostgresStore {
 
     async fn trim_corpus(&self, label: &str, keep: i64, feature_space: i64) -> Result<u64> {
         Ok(sqlx::query(
-            "DELETE FROM spam_corpus WHERE label = $1 AND (feature_space <> $3 OR digest IN \
-             (SELECT digest FROM spam_corpus WHERE label = $1 AND feature_space = $3 \
-              ORDER BY created_at DESC, digest DESC OFFSET $2))",
+            "DELETE FROM spam_corpus WHERE label = $1 AND (feature_space <> $3 OR \
+             (org_key, digest) IN (SELECT org_key, digest FROM spam_corpus \
+              WHERE label = $1 AND feature_space = $3 \
+              ORDER BY created_at DESC, digest DESC, org_key DESC OFFSET $2))",
         )
         .bind(label)
         .bind(keep.max(0))

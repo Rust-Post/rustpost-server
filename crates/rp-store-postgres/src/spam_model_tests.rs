@@ -284,7 +284,7 @@ async fn corpus_samples_are_replaced_by_digest_paged_newest_first_and_trimmed() 
     );
     let last = first.last().unwrap();
     let next = spam
-        .corpus_page("spam", 1, Some((last.created_at, last.digest.clone())), 10)
+        .corpus_page("spam", 1, Some(last.cursor()), 10)
         .await
         .unwrap();
     assert_eq!(next.iter().map(|s| s.digest[0]).collect::<Vec<_>>(), [1, 0]);
@@ -553,7 +553,7 @@ async fn corpus_pages_neither_skip_samples_of_one_second_nor_mix_extractors() {
         let Some(last) = page.last() else {
             break;
         };
-        after = Some((last.created_at, last.digest.clone()));
+        after = Some(last.cursor());
         seen.extend(page.iter().map(|s| s.digest[0]));
     }
     assert_eq!(seen, [6, 5, 4, 3, 2, 1, 0]);
@@ -629,4 +629,70 @@ async fn corpus_rows_go_with_their_account_and_organization_and_expire() {
     let ham = spam.corpus_page("ham", 1, None, 10).await.unwrap();
     assert_eq!(ham.len(), 1);
     assert_eq!(ham[0].digest[0], 4);
+}
+
+/// Rule 7 (docs/spam-engine.md): one organization's label of a message
+/// never replaces another's.
+#[tokio::test]
+async fn each_organization_labels_a_message_in_its_own_row() {
+    let store = testing::store().await;
+    let a = store.create_org("a").await.unwrap();
+    let b = store.create_org("b").await.unwrap();
+    let spam = store.spam();
+    let mut of_a = sample(1, "spam", 10);
+    of_a.org = Some(a);
+    let mut of_b = sample(1, "ham", 11);
+    of_b.org = Some(b);
+    let imported = sample(1, "spam", 12);
+    for row in [&of_a, &of_b, &imported] {
+        spam.put_corpus_sample(row.clone()).await.unwrap();
+    }
+    let counts = spam.corpus_counts(1).await.unwrap();
+    assert_eq!((counts.spam, counts.ham), (2, 1));
+    // A correction in A flips A's row only.
+    let mut corrected = of_a.clone();
+    corrected.label = "ham".into();
+    corrected.created_at = 13;
+    spam.put_corpus_sample(corrected.clone()).await.unwrap();
+    let counts = spam.corpus_counts(1).await.unwrap();
+    assert_eq!((counts.spam, counts.ham), (1, 2));
+    let ham = spam.corpus_page("ham", 1, None, 10).await.unwrap();
+    assert_eq!(ham, vec![corrected, of_b.clone()]);
+    assert_eq!(
+        spam.corpus_page("spam", 1, None, 10).await.unwrap(),
+        vec![imported]
+    );
+}
+
+#[tokio::test]
+async fn pages_keep_rows_of_one_message_and_second_from_several_organizations() {
+    let store = testing::store().await;
+    let spam = store.spam();
+    let mut orgs = Vec::new();
+    for i in 0..5 {
+        orgs.push(store.create_org(&format!("o{i}")).await.unwrap());
+    }
+    for org in &orgs {
+        let mut row = sample(7, "spam", 50);
+        row.org = Some(*org);
+        spam.put_corpus_sample(row).await.unwrap();
+    }
+    spam.put_corpus_sample(sample(7, "spam", 50)).await.unwrap();
+    let mut seen = Vec::new();
+    let mut after = None;
+    loop {
+        let page = spam.corpus_page("spam", 1, after, 2).await.unwrap();
+        let Some(last) = page.last() else {
+            break;
+        };
+        after = Some(last.cursor());
+        seen.extend(page.iter().map(|s| s.org_key()));
+    }
+    assert_eq!(seen.len(), 6);
+    seen.sort();
+    seen.dedup();
+    assert_eq!(seen.len(), 6);
+    // Trimming counts each organization's row.
+    assert_eq!(spam.trim_corpus("spam", 4, 1).await.unwrap(), 2);
+    assert_eq!(spam.corpus_counts(1).await.unwrap().spam, 4);
 }
