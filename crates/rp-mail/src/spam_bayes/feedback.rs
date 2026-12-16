@@ -25,7 +25,9 @@
 //!    lease before every row and before telling the listeners, and stops
 //!    at once when it lost it.
 //! 8. A row that keeps failing is given up (`failed`) after
-//!    [`MAX_ATTEMPTS`] tries, so it cannot block the queue.
+//!    [`MAX_ATTEMPTS`] tries, so it cannot block the queue; a round stops
+//!    at its first failure, so an outage costs one row one try per round.
+//!    A row with a label that is neither spam nor ham fails at once.
 
 use super::{BLOB_TIMEOUT, Owner, STORE_TIMEOUT, SpamBayes, key_of, timed, unix_now};
 use crate::{MailError, Result};
@@ -36,8 +38,8 @@ use rp_spam::metrics::Metrics;
 use rp_spam::{Label, MessageView, Source, Trained};
 use rp_store::StoreError;
 use rp_store::spam::{
-    BayesScopeOutcome, BayesTrainOutcome, BayesTraining, FEEDBACK_DONE, FEEDBACK_GONE,
-    FEEDBACK_LIMITED, FEEDBACK_PENDING, FEEDBACK_TRAINED, SpamFeedbackRecord,
+    BayesScopeOutcome, BayesTrainOutcome, BayesTraining, FEEDBACK_DONE, FEEDBACK_FAILED,
+    FEEDBACK_GONE, FEEDBACK_LIMITED, FEEDBACK_PENDING, FEEDBACK_TRAINED, SpamFeedbackRecord,
 };
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -47,7 +49,7 @@ pub(crate) const BATCH: i64 = 100;
 /// Rounds of one call of [`SpamBayes::run_feedback`].
 const MAX_ROUNDS: usize = 20;
 /// Tries before a row is given up (rule 8).
-pub(crate) const MAX_ATTEMPTS: i32 = 5;
+pub(crate) const MAX_ATTEMPTS: i32 = 20;
 /// The daily limit's window (rule 3).
 pub(crate) const DAY: i64 = 24 * 3600;
 /// The queue's lease: how long a node holds it, and how often it renews.
@@ -167,8 +169,11 @@ pub(crate) async fn round(
             Ok(true) => run.trained += 1,
             Ok(false) => {}
             Err(error) => {
+                // One failure per round: an outage of the store or the
+                // blobs costs the first open row one try, not every row.
                 tracing::warn!(row = %row.id, %error, "spam feedback row failed");
                 io.failed(&row.id, &error.to_string()).await?;
+                return Ok(run);
             }
         }
     }
@@ -183,7 +188,8 @@ async fn learn(
     row: &SpamFeedbackRecord,
 ) -> Result<bool> {
     let Some(label) = Label::parse(&row.label) else {
-        io.failed(&row.id, "unknown label").await?;
+        io.set_state(&row.id, FEEDBACK_PENDING, FEEDBACK_FAILED)
+            .await?;
         return Ok(false);
     };
     // Rule 3.

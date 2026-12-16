@@ -56,6 +56,7 @@ const WORK_EVERY: Duration = Duration::from_secs(5);
 /// The daily cleanup: expiry, orphans, old queue rows.
 const CLEANUP_EVERY: i64 = 24 * 3600;
 const CLEANUP_JOB: &str = "spam-bayes-cleanup";
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(1800);
 /// Finished queue rows are kept this long.
 const FEEDBACK_KEEP: i64 = 7 * 24 * 3600;
 
@@ -415,6 +416,12 @@ impl SpamBayes {
         &self.node
     }
 
+    /// Whether this node could hold `bytes` more of file trainings now
+    /// (a hint for refusing an upload before reading it).
+    pub fn has_room(&self, bytes: usize) -> bool {
+        self.held.load(std::sync::atomic::Ordering::SeqCst) + bytes <= MAX_HELD_BYTES
+    }
+
     /// The hashing key, made on first use.
     async fn key(&self) -> Result<[u8; 16]> {
         if let Ok(key) = self.key.lock()
@@ -540,6 +547,12 @@ impl SpamBayes {
         let prepared = self.prepare(raws.clone()).await?;
         let mut counts = TrainCounts::default();
         for (raw, (view, hashes)) in raws.iter().zip(prepared) {
+            // Not a message (a Maildir's index file, say): nothing to learn.
+            if view.fields.is_empty() {
+                counts.processed += 1;
+                counts.skipped += 1;
+                continue;
+            }
             let outcomes = self
                 .learn(
                     &view,
@@ -678,8 +691,22 @@ pub fn spawn(bayes: Arc<SpamBayes>) -> tokio::task::JoinHandle<()> {
                         Ok(_) => {}
                         Err(error) => tracing::warn!(%error, "spam feedback failed"),
                     }
-                    if let Err(error) = bayes.cleanup().await {
-                        tracing::warn!(%error, "Bayes cleanup failed");
+                }
+            }
+        };
+        // The cleanup has a loop of its own, so a slow expiry never holds
+        // the queue up, and a time limit; a cleanup cut short is undone by
+        // its transactions and runs again the next day.
+        let cleanup = {
+            let bayes = bayes.clone();
+            async move {
+                let mut tick = tokio::time::interval(Duration::from_secs(3600));
+                loop {
+                    tick.tick().await;
+                    match tokio::time::timeout(CLEANUP_TIMEOUT, bayes.cleanup()).await {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(error)) => tracing::warn!(%error, "Bayes cleanup failed"),
+                        Err(_) => tracing::warn!("Bayes cleanup ran out of time"),
                     }
                 }
             }
@@ -695,6 +722,6 @@ pub fn spawn(bayes: Arc<SpamBayes>) -> tokio::task::JoinHandle<()> {
                 }
             }
         };
-        tokio::join!(queue, jobs);
+        tokio::join!(queue, cleanup, jobs);
     })
 }

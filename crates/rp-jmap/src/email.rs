@@ -666,15 +666,23 @@ async fn update_one(
     // A move into or out of Junk teaches the classifiers
     // (docs/spam-engine.md 8): what the email's mailboxes were before is
     // read only when the patch could be one.
+    // Queueing never fails the user's change (docs/spam-engine.md 8): a
+    // read that fails here or after the update only loses the lesson.
     let before = if touches_junk(&change, roles) {
-        ctx.mail.email(ctx.account.id, email).await?
+        ctx.mail
+            .email(ctx.account.id, email)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "no spam feedback: the email could not be read");
+                None
+            })
     } else {
         None
     };
     match ctx.mail.update_email(ctx.account.id, email, change).await {
         Ok(_) => {
             if let Some(before) = before {
-                spam_feedback(ctx, email, &before, roles).await?;
+                spam_feedback(ctx, email, &before, roles).await;
             }
             Ok(Ok(()))
         }
@@ -712,9 +720,14 @@ async fn spam_feedback(
     email: rp_core::EmailId,
     before: &EmailRecord,
     roles: &Roles,
-) -> Result<(), MethodError> {
-    let Some(after) = ctx.mail.email(ctx.account.id, email).await? else {
-        return Ok(());
+) {
+    let after = match ctx.mail.email(ctx.account.id, email).await {
+        Ok(Some(after)) => after,
+        Ok(None) => return,
+        Err(error) => {
+            tracing::warn!(%error, "no spam feedback: the email could not be read");
+            return;
+        }
     };
     let with_roles = |record: &EmailRecord| -> Vec<(MailboxId, Option<&str>)> {
         record
@@ -733,7 +746,6 @@ async fn spam_feedback(
             .spam_feedback(ctx.account.id, &[email], label, from.as_deref())
             .await;
     }
-    Ok(())
 }
 
 fn too_many_keywords() -> Value {

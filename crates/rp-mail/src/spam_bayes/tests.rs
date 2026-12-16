@@ -706,3 +706,74 @@ async fn sieve_filing_into_junk_queues_no_feedback() {
     assert_eq!(junk.total, 1);
     assert!(rows(&w).await.is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_file_job_stops_when_cancelled() {
+    let w = world(Settings::default()).await;
+    let mut mbox = Vec::new();
+    for n in 0..3000 {
+        mbox.extend_from_slice(b"From sender@test Mon Jan  1 00:00:00 2024\n");
+        mbox.extend_from_slice(&message(n, true));
+    }
+    let job = w
+        .bayes
+        .start_file_training(mbox, FileFormat::Mbox, Label::Spam, "admin")
+        .await
+        .unwrap();
+    assert!(w.bayes.cancel_job(&job.id).await.unwrap());
+    let job = wait_job(&w, &job.id).await;
+    assert_eq!(job.state, JOB_CANCELLED);
+    // It stopped at a batch's end, long before the file's.
+    for _ in 0..100 {
+        if w.bayes.held.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(w.bayes.held.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(totals(&w, &key_of(&Scope::Global)).await.0 < 3000);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_with_an_unknown_label_fails_at_once() {
+    let w = world(Settings::default()).await;
+    let m = w.mail.deliver(&w.ana, message(1, true)).await.unwrap();
+    w.mail
+        .store
+        .spam()
+        .add_spam_feedback(vec![SpamFeedbackRecord {
+            id: "00".into(),
+            account: w.ana.id,
+            email: m.email_id,
+            label: "maybe".into(),
+            source: "user".into(),
+            mailbox_role: None,
+            created_at: 1,
+            state: "pending".into(),
+            attempts: 0,
+            error: None,
+            previous: None,
+            processed_at: None,
+        }])
+        .await
+        .unwrap();
+    w.bayes.run_feedback().await.unwrap();
+    assert_eq!(state(&w, "00").await, rp_store::spam::FEEDBACK_FAILED);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_that_are_no_messages_are_skipped() {
+    let w = world(Settings::default()).await;
+    let counts = w
+        .bayes
+        .train_messages(
+            vec![b"3 V1234 N1 G0123\n".to_vec(), message(1, true).to_vec()],
+            Label::Spam,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (counts.processed, counts.trained, counts.skipped),
+        (2, 1, 1)
+    );
+}

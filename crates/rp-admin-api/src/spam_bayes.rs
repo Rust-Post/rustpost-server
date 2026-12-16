@@ -403,6 +403,20 @@ pub async fn train_file(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_owned();
+    // Refused before it is read when the size it announces does not fit.
+    let announced = request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok());
+    if let Some(length) = announced {
+        if length > MAX_TRAIN_FILE + 64 * 1024 {
+            return Err(ApiError::too_large());
+        }
+        if !bayes.has_room(length) {
+            return Err(BayesError::Busy.into());
+        }
+    }
     let body = to_bytes(request.into_body(), MAX_TRAIN_FILE + 64 * 1024)
         .await
         .map_err(|_| ApiError::too_large())?;
@@ -431,7 +445,7 @@ pub async fn train_file(
             }
             file.ok_or_else(|| ApiError::field("file", "value.required"))?
         }
-        None => body.to_vec(),
+        None => Vec::from(body),
     };
     if file.len() > MAX_TRAIN_FILE {
         return Err(ApiError::too_large());

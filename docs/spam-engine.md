@@ -438,7 +438,16 @@ seeded model test):
    listeners; a node paused past its lease may still tell one stale event
    (the Bayes counts stay right: rule 2).
 7. A message gone before the worker read it is `gone`; a row that fails
-   five times is `failed`.
+   20 times is `failed` (a round stops at its first failure, so an outage
+   costs one row one try per round); a row whose label is neither spam
+   nor ham fails at once.
+
+Known limits of the order of actions: a row's id is made when the move
+has committed, on the clock of the node that ran it, so two moves of one
+message on two nodes within their clock skew may be ordered wrongly. The
+JMAP hook reads the email's mailboxes before the update outside the
+account's lock, so an IMAP move between that read and the update may be
+judged from the wrong "before".
 
 Row states: `pending`, `trained`, `done`, `superseded`, `gone`, `limited`,
 `failed`. Training a mailbox (`train-mailbox` job) teaches the global

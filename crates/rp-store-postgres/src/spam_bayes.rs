@@ -545,8 +545,9 @@ impl rp_store::BayesStore for PostgresStore {
 
     async fn bayes_reset(&self, scope: Option<&BayesScopeKey>) -> Result<u64> {
         let mut tx = self.pool.begin().await.map_err(map_err)?;
-        // Rule 1: the scopes' locks first, in id order, then the rows they
-        // own go with them (ON DELETE CASCADE).
+        // Rule 1: the scopes' locks first, in the order a training takes
+        // them (kind, then id), then the rows they own go with them (ON
+        // DELETE CASCADE).
         let ids: Vec<i64> = match scope {
             Some(scope) => sqlx::query_scalar(
                 "SELECT id FROM spam_bayes_scope WHERE kind = $1 AND scope_id = $2 FOR UPDATE",
@@ -556,10 +557,12 @@ impl rp_store::BayesStore for PostgresStore {
             .fetch_all(&mut *tx)
             .await
             .map_err(map_err)?,
-            None => sqlx::query_scalar("SELECT id FROM spam_bayes_scope ORDER BY id FOR UPDATE")
-                .fetch_all(&mut *tx)
-                .await
-                .map_err(map_err)?,
+            None => sqlx::query_scalar(
+                "SELECT id FROM spam_bayes_scope ORDER BY kind, scope_id FOR UPDATE",
+            )
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(map_err)?,
         };
         let n = sqlx::query("DELETE FROM spam_bayes_scope WHERE id = ANY($1)")
             .bind(&ids)

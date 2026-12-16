@@ -687,3 +687,83 @@ async fn a_newer_row_learned_while_an_older_one_waits_for_its_lock_wins() {
     assert_eq!(older.await.unwrap(), BayesTrainOutcome::Superseded);
     assert_eq!(counts(&store, &user, &[1]).await, [(0, 1)]);
 }
+
+/// Review finding: a reset of everything locked scopes by id while a
+/// training locks them by (kind, id); with the global scope made first,
+/// the two waited for each other and PostgreSQL killed the reset.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resetting_everything_never_deadlocks_with_trainings() {
+    let store = Arc::new(testing::store().await);
+    for round in 0..15u8 {
+        // Global first, so its id is lower than the domain's.
+        store
+            .spam()
+            .bayes_train(training(200, "spam", &[1], 1))
+            .await
+            .unwrap();
+        let mut both = training(201, "spam", &[1], 1);
+        both.scopes = vec![global(), domain()];
+        store.spam().bayes_train(both).await.unwrap();
+        let trainers: Vec<_> = (0..6u8)
+            .map(|i| {
+                let store = store.clone();
+                tokio::spawn(async move {
+                    let mut t = training(i, "ham", &(0..200).collect::<Vec<_>>(), 2);
+                    t.scopes = vec![global(), domain()];
+                    store.spam().bayes_train(t).await.unwrap();
+                })
+            })
+            .collect();
+        let reset = store.spam().bayes_reset(None).await;
+        assert!(reset.is_ok(), "round {round}: {reset:?}");
+        for trainer in trainers {
+            trainer.await.unwrap();
+        }
+        store.spam().bayes_reset(None).await.unwrap();
+    }
+}
+
+/// Review finding: two workers training the same row at once; the row
+/// lock makes the second one stale instead of training it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_row_trained_by_two_workers_at_once_trains_once() {
+    let store = Arc::new(testing::store().await);
+    let ana = account(&store, "ana").await;
+    let user = BayesScopeKey::new("user", &ana.id.to_string());
+    for round in 0..10i64 {
+        let id = format!("{round:02}");
+        store
+            .spam()
+            .add_spam_feedback(vec![feedback(&id, ana.id, round, "spam")])
+            .await
+            .unwrap();
+        let tasks: Vec<_> = (0..2)
+            .map(|_| {
+                let (store, user, id) = (store.clone(), user.clone(), id.clone());
+                tokio::spawn(async move {
+                    store
+                        .spam()
+                        .bayes_train(BayesTraining {
+                            scopes: vec![user, domain()],
+                            digest: vec![round as u8; 32],
+                            label: "spam".into(),
+                            source: "user".into(),
+                            hashes: vec![1],
+                            now: 50,
+                            feedback: Some(id),
+                        })
+                        .await
+                        .unwrap()
+                })
+            })
+            .collect();
+        let mut outcomes = Vec::new();
+        for task in tasks {
+            outcomes.push(task.await.unwrap());
+        }
+        assert!(
+            outcomes.contains(&BayesTrainOutcome::Stale),
+            "round {round}: {outcomes:?}"
+        );
+    }
+}
