@@ -96,34 +96,114 @@ fn to_json(value: &impl Serialize) -> String {
     serde_json::to_string(value).unwrap_or_else(|_| "{}".into())
 }
 
-/// The messages of an MBOX file (`mboxo` and `mboxrd`): split at lines
-/// that begin with `From `, which are dropped, with one `>` taken off
-/// lines that begin with `>From `, `>>From ` and so on. A message is cut
-/// at `max_bytes`. Lazy: one message at a time.
+/// The messages of an MBOX file (`mboxo` and `mboxrd`) in memory; see
+/// [`Mbox`].
 pub fn split_mbox(data: &[u8], max_bytes: usize) -> impl Iterator<Item = Vec<u8>> + '_ {
-    let mut lines = data.split_inclusive(|b| *b == b'\n').peekable();
-    // Text before the first separator is not a message.
-    while lines.peek().is_some_and(|l| !l.starts_with(b"From ")) {
-        lines.next();
+    Mbox::new(data, max_bytes).map_while(std::io::Result::ok)
+}
+
+/// Pieces of a line read at a time, so a file without line ends never
+/// sits in memory whole.
+const LINE_CAP: u64 = 64 * 1024;
+
+/// The messages of an MBOX file, read as a stream: split at lines that
+/// begin with `From `, which are dropped, with one `>` taken off lines
+/// that begin with `>From `, `>>From ` and so on. Text before the first
+/// separator is no message. A message is cut at `max_bytes`, so memory
+/// stays bounded whatever the file holds.
+pub struct Mbox<R> {
+    reader: R,
+    max_bytes: usize,
+    /// A piece put back, and whether it begins a line.
+    next: Option<(Vec<u8>, bool)>,
+    /// The next piece read begins a line.
+    next_starts_line: bool,
+}
+
+impl<R: std::io::BufRead> Mbox<R> {
+    pub fn new(reader: R, max_bytes: usize) -> Self {
+        Self {
+            reader,
+            max_bytes,
+            next: None,
+            next_starts_line: true,
+        }
     }
-    std::iter::from_fn(move || {
-        lines.next()?; // the separator
+
+    /// The next piece of a line (all of it, up to [`LINE_CAP`]), and
+    /// whether it begins a line.
+    fn piece(&mut self) -> std::io::Result<Option<(Vec<u8>, bool)>> {
+        if let Some(put_back) = self.next.take() {
+            return Ok(Some(put_back));
+        }
+        let starts_line = self.next_starts_line;
+        let mut piece = Vec::new();
+        let n = std::io::BufRead::read_until(
+            &mut std::io::Read::take(&mut self.reader, LINE_CAP),
+            b'\n',
+            &mut piece,
+        )?;
+        if n == 0 {
+            return Ok(None);
+        }
+        self.next_starts_line = piece.ends_with(b"\n");
+        Ok(Some((piece, starts_line)))
+    }
+
+    fn unread(&mut self, piece: Vec<u8>, starts_line: bool) {
+        self.next = Some((piece, starts_line));
+    }
+}
+
+fn separator(piece: &[u8], starts_line: bool) -> bool {
+    starts_line && piece.starts_with(b"From ")
+}
+
+impl<R: std::io::BufRead> Iterator for Mbox<R> {
+    type Item = std::io::Result<Vec<u8>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        // Skip to the next separator (only text before the first one).
+        loop {
+            match self.piece() {
+                Err(error) => return Some(Err(error)),
+                Ok(None) => return None,
+                Ok(Some((piece, starts))) if separator(&piece, starts) => {
+                    // The rest of a long separator line is dropped too.
+                    if !piece.ends_with(b"\n") {
+                        loop {
+                            match self.piece() {
+                                Err(error) => return Some(Err(error)),
+                                Ok(None) => break,
+                                Ok(Some((rest, _))) if rest.ends_with(b"\n") => break,
+                                Ok(Some(_)) => {}
+                            }
+                        }
+                    }
+                    break;
+                }
+                Ok(Some(_)) => {}
+            }
+        }
         let mut message = Vec::new();
-        while let Some(line) = lines.peek() {
-            if line.starts_with(b"From ") {
+        loop {
+            let (piece, starts) = match self.piece() {
+                Err(error) => return Some(Err(error)),
+                Ok(None) => break,
+                Ok(Some(found)) => found,
+            };
+            if separator(&piece, starts) {
+                self.unread(piece, starts);
                 break;
             }
-            let line = lines.next().unwrap_or_default();
-            let quoted = line.iter().take_while(|b| **b == b'>').count();
-            let line = if quoted > 0 && line[quoted..].starts_with(b"From ") {
-                &line[1..]
+            let quoted = piece.iter().take_while(|b| **b == b'>').count();
+            let piece = if starts && quoted > 0 && piece[quoted..].starts_with(b"From ") {
+                &piece[1..]
             } else {
-                line
+                &piece[..]
             };
-            if message.len() < max_bytes {
-                let room = max_bytes - message.len();
-                message.extend_from_slice(&line[..line.len().min(room)]);
-            }
+            let room = self.max_bytes.saturating_sub(message.len());
+            message.extend_from_slice(&piece[..piece.len().min(room)]);
         }
         // The empty line that separates messages is not part of one.
         if message.ends_with(b"\r\n\r\n") {
@@ -131,8 +211,8 @@ pub fn split_mbox(data: &[u8], max_bytes: usize) -> impl Iterator<Item = Vec<u8>
         } else if message.ends_with(b"\n\n") {
             message.truncate(message.len() - 1);
         }
-        Some(message)
-    })
+        Some(Ok(message))
+    }
 }
 
 impl SpamBayes {
@@ -503,5 +583,24 @@ mod tests {
         assert_eq!(cut.len(), 2);
         assert_eq!(cut[0].len(), 100);
         assert_eq!(cut[1], b"short\n");
+    }
+
+    #[test]
+    fn a_stream_with_huge_lines_stays_bounded() {
+        // A line longer than a piece, holding something that looks like a
+        // separator where no line begins.
+        let line = format!("{}From not-a-separator\n", "x".repeat(LINE_CAP as usize));
+        let data = format!("From a\n{line}tail\nFrom b\nsecond\n");
+        let messages: Vec<Vec<u8>> = Mbox::new(std::io::Cursor::new(data.as_bytes()), 1 << 20)
+            .map(|m| m.unwrap())
+            .collect();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0], format!("{line}tail\n").into_bytes());
+        assert_eq!(messages[1], b"second\n");
+        // Messages are cut at the limit even when one line is huge.
+        let small: Vec<Vec<u8>> = Mbox::new(std::io::Cursor::new(data.as_bytes()), 10)
+            .map(|m| m.unwrap())
+            .collect();
+        assert_eq!(small[0].len(), 10);
     }
 }

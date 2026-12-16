@@ -27,7 +27,7 @@ mod model_tests;
 mod tests;
 
 pub use feedback::FeedbackRun;
-pub use jobs::{FileFormat, JOB_TRAIN_FILE, JOB_TRAIN_MAILBOX, MAX_HELD_BYTES, split_mbox};
+pub use jobs::{FileFormat, JOB_TRAIN_FILE, JOB_TRAIN_MAILBOX, MAX_HELD_BYTES, Mbox, split_mbox};
 pub use rp_spam::{Label, Source};
 
 use crate::{Mail, MailError, Result};
@@ -164,6 +164,21 @@ impl Mail {
             tracing::warn!(%account, count, %error, "spam feedback was not queued");
         }
     }
+}
+
+/// The engine settings as saved by the console (defaults when none were
+/// saved, or when the saved document cannot be read), and their version:
+/// for the command line, which runs without a server's engine.
+pub async fn stored_settings(mail: &Mail) -> Result<(rp_spam::Settings, i64)> {
+    let record = mail.store.spam().spam_settings().await?;
+    let settings = match record.document.as_deref() {
+        None => rp_spam::Settings::default(),
+        Some(document) => serde_json::from_str(document).unwrap_or_else(|error| {
+            tracing::warn!(%error, "the saved engine settings cannot be read; using the defaults");
+            rp_spam::Settings::default()
+        }),
+    };
+    Ok((settings, record.version))
 }
 
 /// The store as the `bayes` analyzer reads it. Only reads (bayes rule 4).

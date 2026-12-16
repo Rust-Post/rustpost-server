@@ -3979,6 +3979,7 @@ dependencies = [
  "rp-net",
  "rp-queue",
  "rp-smtp",
+ "rp-spam",
  "rp-store",
  "rp-store-postgres",
  "rustls",

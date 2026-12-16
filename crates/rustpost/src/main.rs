@@ -4,6 +4,7 @@ mod blobs;
 mod config;
 mod directory;
 mod setup;
+mod spam_bayes;
 mod sts;
 
 use anyhow::{Context, bail};
@@ -415,6 +416,9 @@ enum Top {
     /// Check or move the message store (docs/storage.md)
     #[command(subcommand)]
     Blobs(BlobsCommand),
+    /// The content filter: train its classifier, show what it learned
+    #[command(subcommand)]
+    Antispam(spam_bayes::AntispamCommand),
 }
 
 #[derive(Subcommand)]
@@ -1130,6 +1134,9 @@ async fn main() -> anyhow::Result<()> {
             change_grant(&config, &address, domain.as_deref(), false).await
         }
         Top::Dns { domain, check } => print_dns(&config, &domain, check).await,
+        Top::Antispam(command) => {
+            spam_bayes::run(open_mail(&config).await?, &config.hostname, command).await
+        }
         Top::Blobs(BlobsCommand::Check { backend }) => {
             let backend = match backend {
                 Some(name) => config.blobs.named(&name)?,

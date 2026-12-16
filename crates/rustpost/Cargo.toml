@@ -32,6 +32,7 @@ rp-mail.workspace = true
 rp-net.workspace = true
 rp-queue.workspace = true
 rp-smtp.workspace = true
+rp-spam.workspace = true
 rp-store.workspace = true
 rp-store-postgres.workspace = true
 rustls.workspace = true
