@@ -11,8 +11,8 @@ use rp_mail::spam::SpamRuntime;
 use rp_mail::spam_campaign::{CampaignSource, CampaignTrainer};
 use rp_mail::spam_reputation::{CorrespondentRecorder, ReputationSource, ReputationTrainer};
 use rp_mail::spam_writer::Writer;
+use rp_spam::TrainingListener;
 use rp_spam::buffer::Merge;
-use rp_spam::{SpamAnalyzer, TrainingListener};
 use rp_store::Store;
 use std::future::Future;
 use std::pin::Pin;
@@ -50,13 +50,28 @@ impl SpamParts {
         let campaigns = CampaignSource::new(store.clone())
             .await
             .context("setting up campaign detection")?;
-        let analyzers: Vec<Arc<dyn SpamAnalyzer>> = vec![
-            Arc::new(rp_spam::reputation::ReputationAnalyzer::new(
-                reputation.clone(),
-            )),
-            Arc::new(rp_spam::campaign::CampaignAnalyzer::new(campaigns.clone())),
-        ];
-        let runtime = Arc::new(SpamRuntime::new(analyzers));
+        let metrics = Arc::new(rp_spam::Metrics::default());
+        let rspamd_client = Arc::new(rp_spam::rspamd::Client::new());
+        let rspamd = Arc::new(rp_spam::rspamd::RspamdAnalyzer::new(
+            rspamd_client.clone(),
+            metrics.clone(),
+        ));
+        let mut analyzers = rp_spam::offline_analyzers();
+        analyzers.push(Arc::new(rp_spam::reputation::ReputationAnalyzer::new(
+            reputation.clone(),
+        )));
+        analyzers.push(Arc::new(rp_spam::campaign::CampaignAnalyzer::new(
+            campaigns.clone(),
+        )));
+        analyzers.push(rspamd.clone());
+        let publish = rspamd.clone();
+        let publishers: Vec<rp_mail::spam::Publisher> =
+            vec![Box::new(move |settings| publish.publish(settings))];
+        let runtime = Arc::new(SpamRuntime::with_metrics(
+            analyzers,
+            metrics.clone(),
+            publishers,
+        ));
         let engine = runtime.engine.clone();
         let listeners: Vec<Arc<dyn TrainingListener>> = vec![
             Arc::new(
@@ -65,6 +80,14 @@ impl SpamParts {
                     .context("setting up reputation feedback")?,
             ),
             Arc::new(CampaignTrainer::new(store.clone(), engine.clone())),
+            Arc::new(rp_spam::rspamd::RspamdLearner::new(
+                rspamd_client,
+                metrics,
+                {
+                    let engine = engine.clone();
+                    move || engine.settings().0
+                },
+            )),
         ];
         let observers: Vec<Arc<dyn SubmitObserver>> = vec![Arc::new(
             CorrespondentRecorder::new(store.clone(), engine.clone())

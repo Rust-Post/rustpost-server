@@ -67,22 +67,33 @@ fn invalid(field: &str, code: &'static str) -> SpamError {
     }])
 }
 
+/// Brings a gauge up to date with the settings in effect.
+pub type Publisher = Box<dyn Fn(&Settings) + Send + Sync>;
+
 /// The engine of this node with what it needs from the database at hand.
 pub struct SpamRuntime {
     pub engine: Arc<Engine>,
+    /// Called with the settings whenever they load, and before metrics
+    /// are read, for gauges that depend on them (the Rspamd breaker).
+    publishers: Vec<Publisher>,
     domains: RwLock<Arc<HashMap<String, DomainPolicy>>>,
     local_domains: RwLock<Arc<Vec<String>>>,
 }
 
 impl SpamRuntime {
     pub fn new(analyzers: Vec<Arc<dyn SpamAnalyzer>>) -> Self {
+        Self::with_metrics(analyzers, Arc::new(Metrics::default()), Vec::new())
+    }
+
+    /// With metrics an analyzer already reports to, and publishers.
+    pub fn with_metrics(
+        analyzers: Vec<Arc<dyn SpamAnalyzer>>,
+        metrics: Arc<Metrics>,
+        publishers: Vec<Publisher>,
+    ) -> Self {
         Self {
-            engine: Arc::new(Engine::new(
-                Settings::default(),
-                0,
-                analyzers,
-                Arc::new(Metrics::default()),
-            )),
+            engine: Arc::new(Engine::new(Settings::default(), 0, analyzers, metrics)),
+            publishers,
             domains: RwLock::new(Arc::new(HashMap::new())),
             local_domains: RwLock::new(Arc::new(Vec::new())),
         }
@@ -90,6 +101,14 @@ impl SpamRuntime {
 
     pub fn metrics(&self) -> &Arc<Metrics> {
         self.engine.metrics()
+    }
+
+    /// Brings the gauges up to date with the settings in effect.
+    pub fn publish(&self) {
+        let (settings, _) = self.engine.settings();
+        for publish in &self.publishers {
+            publish(&settings);
+        }
     }
 
     pub fn domain_policy(&self, domain: &str) -> Option<DomainPolicy> {
@@ -489,6 +508,7 @@ impl Mail {
             }
         }
         runtime.engine.set_settings(settings.settings, revision);
+        runtime.publish();
         if let Ok(mut slot) = runtime.domains.write() {
             *slot = Arc::new(domains);
         }

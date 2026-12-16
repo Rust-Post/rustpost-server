@@ -21,6 +21,7 @@ mod routes;
 mod sieve;
 mod spam_engine;
 mod spam_reputation;
+mod spam_rspamd;
 mod tracking;
 
 pub use auth::Caller;
@@ -31,6 +32,7 @@ pub use model::{DnsCheck, DnsRecord, DnsRecordCheck};
 pub use resolve::{DnsError, DnsResolver, RecordKind, Status, SystemResolver, reverse_name};
 /// The inbound filter, as the antispam endpoints use it.
 pub use rp_antispam::Filter as AntispamFilter;
+pub use spam_rspamd::SpamSettingsSource;
 
 use axum::Router;
 use axum::routing::{delete, get, patch, post, put};
@@ -69,6 +71,9 @@ pub struct Admin {
     /// The content filter (docs/spam-engine.md). `None`: its endpoints
     /// answer 409 `engine.unavailable`.
     spam: Option<Arc<rp_mail::spam::SpamRuntime>>,
+    /// The content filter's saved settings. `None`: its endpoints answer
+    /// 409.
+    spam_settings: Option<Arc<dyn SpamSettingsSource>>,
 }
 
 impl Admin {
@@ -87,6 +92,7 @@ impl Admin {
             tls_cert_path: None,
             sieve_listener: None,
             spam: None,
+            spam_settings: None,
         }
     }
 
@@ -164,12 +170,19 @@ impl Admin {
     /// The content filter this node runs.
     pub fn with_spam(mut self, runtime: Arc<rp_mail::spam::SpamRuntime>) -> Self {
         self.spam = Some(runtime);
+        self.spam_settings = Some(Arc::new(spam_engine::MailSettings(self.mail.clone())));
         self
     }
 
     /// The inbound filter this server runs.
     pub fn with_antispam(mut self, filter: Arc<AntispamFilter>) -> Self {
         self.antispam = Some(filter);
+        self
+    }
+
+    /// Where the content filter's saved settings are read from.
+    pub fn with_spam_settings(mut self, source: Arc<dyn SpamSettingsSource>) -> Self {
+        self.spam_settings = Some(source);
         self
     }
 
@@ -296,6 +309,10 @@ pub fn router<S: Clone + Send + Sync + 'static>(admin: Admin) -> Router<S> {
             get(spam_engine::list_disagreements),
         )
         .route(
+            "/antispam/engine/rspamd/test",
+            post(spam_rspamd::test_rspamd),
+        )
+        .route(
             "/sieve/settings",
             get(sieve::get_settings).patch(sieve::update_settings),
         )
@@ -410,6 +427,7 @@ impl Modify for Security {
         spam_engine::list_disagreements,
         spam_reputation::reset_reputation,
         spam_reputation::list_campaigns,
+        spam_rspamd::test_rspamd,
         sieve::get_settings,
         sieve::update_settings,
         sieve::get_domain,
@@ -490,6 +508,9 @@ impl Modify for Security {
         spam_engine::QuarantineList,
         spam_engine::Disagreement,
         spam_engine::DisagreementList,
+        spam_rspamd::RspamdTestRequest,
+        spam_rspamd::RspamdTest,
+        spam_rspamd::RspamdControllerTest,
         sieve::SieveSettings,
         sieve::UpdateSieveSettings,
         sieve::DomainSieveSettings,

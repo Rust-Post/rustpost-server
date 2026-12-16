@@ -379,13 +379,40 @@ evidence). Each one can be switched off. Incoming `X-Spam-*` and
 
 ## 7. Rspamd
 
-Optional; off by default. `rspamd.url` (e.g. `http://127.0.0.1:11333`) is
-asked `POST /checkv2` with the raw message and the headers `IP`, `Helo`,
-`From`, `Rcpt` (one per recipient), `Queue-Id`, `Hostname`, `Pass: all`,
-and `Password` when set. Learning uses the controller
-(`rspamd.controllerUrl`, `POST /learnspam`, `/learnham`) when
-`rspamd.learn` is on. The client uses `reqwest` with a connection pool,
-`rspamd.timeoutMs`, optional TLS and basic or `Password` authentication.
+Optional; off by default. The operator's guide is [rspamd.md](rspamd.md).
+`rspamd.url` (e.g. `http://127.0.0.1:11333`) is asked `POST /checkv2` with
+the raw message and the headers `IP`, `Helo`, `From` (`<>` for a bounce),
+`Rcpt` (one per recipient), `Queue-Id`, `MTA-Name` (our host name),
+`Pass: all`, and `Password` when set. `Hostname` is not sent: in Rspamd's
+protocol it is the client's resolved name, not ours, and without it Rspamd
+resolves the client itself. Learning uses the controller
+(`rspamd.controllerUrl`, `POST /learnspam`, `/learnham`, with `Password`)
+when `rspamd.learn` is on; "already learned" (HTTP 208, or Rspamd 3's 404
+saying so) counts as success. The client (`rp_spam::rspamd`) uses one
+pooled `reqwest` client per TLS policy (`rspamd.insecureTls`), a time limit
+of `rspamd.timeoutMs` per request, no redirects and no proxy; it reads at
+most 2 MiB of an answer, parses it strictly, keeps at most 1000 symbols
+(the strongest) and names only the host in
+its errors. URLs with a user name are refused by validation: the password
+goes in `rspamd.password`.
+
+Scoring: in `hybrid` mode each Rspamd symbol with a score, not matching
+`rspamd.suppress`, is a hit `RSPAMD:<SYMBOL>` with factor = the symbol's
+score, weighed by `rspamd.weight` (symbols are kept only with names of
+`[A-Za-z0-9_]`, which patterns and rule overrides can name). When a
+pre-result decided (GTUBE, a
+settings rule: `passthrough_module` in the answer) the symbols do not add
+up to the score, so the total is used as below. In the other modes one hit
+`RSPAMD_SCORE` has factor = Rspamd's total × `rspamd.weight` (the rule's own
+weight, 1.0, multiplies it again). The trace's facts are `score`,
+`requiredScore`, `action`, `symbols` (name → score), `latencyMs`, and
+`skipped`/`passthrough` when they apply; Rspamd's symbol options, which may
+quote the message, are never traced.
+
+A console test (`Purpose::Test`, the `compare` of `POST /analyze`) asks
+Rspamd without the circuit breaker: it is not refused when the breaker is
+open and its answer does not count. Tests never produce training events,
+so they never reach Rspamd's learning.
 
 Modes (`mode`):
 
@@ -417,6 +444,38 @@ breaker is open: `native` (use the native score; default), `accept`
 5. An answer that belongs to an earlier state (a request sent before the
    breaker opened or before the probe) never closes or opens it: every
    request carries the generation it was sent in.
+6. A probe that neither succeeds nor fails within its time limit (the
+   larger of `rspamd.timeoutMs` and `limits.analyzerTimeoutMs`) fails at
+   the end of that limit.
+7. Settings of an older revision never replace newer ones (messages
+   analyzed with older settings may still be running); a new `url` or TLS
+   policy closes the breaker in a new generation; new thresholds apply from
+   the next answer. A request still sent to the old target is neither
+   refused nor counted.
+8. Only an outage is a failure: no connection, no answer in time, a broken
+   connection, HTTP 5xx. A 4xx or an answer that is too large or cannot be
+   read proves Rspamd is up, so one odd message cannot open the breaker for
+   all mail.
+9. A request we cancel (the engine's total deadline after the message
+   waited for the blocking pool, a closed session) says nothing about
+   Rspamd and does not count; a cancelled probe frees the probe's place.
+   The request's own time limit is `rspamd.timeoutMs`, but always shorter
+   than `limits.analyzerTimeoutMs` (by a tenth, at most 200 ms), so a slow
+   Rspamd ends in the client's timeout, which counts.
+
+The breaker (`rp_spam::breaker`) is a pure controller with an injectable
+clock; its model test checks these rules after every step of random
+interleavings. Its state is `rustpost_spam_rspamd_breaker_state`;
+`RspamdAnalyzer::publish` refreshes it (open turns half-open with time; a
+mode without Rspamd shows closed) and is called before the metrics are read
+and when the settings change.
+
+Settings rules for Rspamd: `rspamd.learn` needs `rspamd.controllerUrl`
+(`value.required`). A saved password is kept for a redacted `"********"`
+only while `url` and `controllerUrl` stay the same; a new host needs the
+password typed again (`rspamd.password` `value.required`), so a saved
+password never goes to a host it was not saved for. In `rspamd.suppress`,
+`*` matches any run of characters (`R_SPF_*`, `*_FAIL`, `R_*_ALLOW`).
 
 ## 8. Feedback and training
 
@@ -502,7 +561,7 @@ policies, which a domain admin may read and change for their domains.
 | `GET /models`, `POST /models/train`, `POST /models/{id}/activate` | `Model` |
 | `GET /campaigns?limit=&order=` | top fingerprints by sightings or reports (counts only) |
 | `GET /reputation?kind=&key=`, `DELETE /reputation` `{ "kind", "key" }` | counters per organization; `{ "removed" }` |
-| `POST /rspamd/test` | `{ "ok", "latencyMs", "version"?, "error"? }` |
+| `POST /rspamd/test` `{ "rspamd"? }` | `{ "ok", "latencyMs", "version"?, "controller"?, "error"? }` (admin-api.md, "Content filter: Rspamd") |
 | `GET /disagreements` | shadow disagreements, newest first |
 | `GET /quarantine`, `POST /quarantine/{id}/release`, `DELETE /quarantine/{id}` | entries |
 | `GET/PUT/DELETE /domains/{domain}` | `DomainPolicy` |

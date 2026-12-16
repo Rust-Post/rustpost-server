@@ -583,6 +583,7 @@ fn ms(seconds: Option<f64>) -> Option<f64> {
 pub async fn stats(State(admin): State<Admin>, authz: Authz) -> Result<Json<EngineStats>> {
     authz.require_server_admin()?;
     let runtime = runtime(&admin)?;
+    runtime.publish();
     let s = runtime.metrics().snapshot();
     let to_value = |v: &dyn erased::Ser| v.value();
     Ok(Json(EngineStats {
@@ -975,4 +976,19 @@ pub async fn list_disagreements(
             .collect(),
         next,
     }))
+}
+
+/// The saved settings, for endpoints that test with them.
+pub struct MailSettings(pub rp_mail::Mail);
+
+impl crate::SpamSettingsSource for MailSettings {
+    fn load(&self) -> rp_spam::BoxFuture<'_, std::result::Result<rp_spam::Settings, String>> {
+        Box::pin(async move {
+            self.0
+                .spam_settings()
+                .await
+                .map(|s| s.settings)
+                .map_err(|e| e.to_string())
+        })
+    }
 }
