@@ -831,6 +831,11 @@ Counters and histograms per node, exposed in Prometheus text format:
   precision, recall, F1, false positive and negative rates, throughput,
   latency percentiles and memory on labeled sets (EML, mbox, Maildir), with
   the offline analyzers. Nothing it prints is estimated.
+- **Memory.** Measured with a release build on Apple silicon, one
+  domain: the server process takes about 20 MB idle and peaked at about
+  31 MB while 8 SMTP clients delivered 800 messages through every native
+  analyzer (PostgreSQL not included). The local models add 1.6–2.3 GB
+  (docs/classify.md 7).
 - **Data kept.** Token hashes, counters, fingerprints and keyed address
   hashes; quarantined messages until they expire (`quarantineDays`);
   disagreements for 30 days. No body text is logged or traced.

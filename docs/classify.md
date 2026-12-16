@@ -288,6 +288,23 @@ Loading takes 1.5 s and 0.9 s. The fp32 graphs need about twice the memory
 ones. A long input costs more: the phishing model needs about 300 ms for 384
 tokens on one thread.
 
+Peak memory of the process (maximum resident set size), measured on the
+same machine with a probe that loads the quantized models and runs
+inferences at once on a 2,400-word message:
+
+| Models | `maxConcurrent` | `maxTokens` | `threads` | Peak |
+|---|---|---|---|---|
+| phishing only | 1 | 256 | 1 | 1,571 MB |
+| categories only | 1 | 256 | 1 | 744 MB |
+| both (defaults) | 2 | 256 | 1 | 1,748 MB |
+| both | 2 | 1,024 | 1 | 1,752 MB |
+| both | 8 | 1,024 | 1 | 1,946 MB |
+| both (largest allowed) | 16 | 1,024 | 4 | 2,313 MB |
+
+The peak is above the resident size after loading (loading briefly holds
+more), and grows with concurrent inferences. These figures are for Apple
+silicon; other CPUs were not measured.
+
 **These models do not fit a small server.** With both loaded, plan on 2 GB
 of RAM for them alone, on top of the mail server and PostgreSQL. On a 1–2
 GB machine leave both off, or enable only the zero-shot model (about
