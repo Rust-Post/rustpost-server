@@ -9,8 +9,8 @@
 use crate::{PostgresStore, map_err};
 use async_trait::async_trait;
 use rp_store::spam::{
-    Activation, ActiveGuard, CorpusCounts, CorpusSample, JOB_QUEUED, JOB_RUNNING, JOB_TRAIN_MODEL,
-    ModelRecord, NewModel,
+    Activation, ActiveGuard, CorpusCounts, CorpusSample, JOB_DONE, JOB_FAILED, JOB_QUEUED,
+    JOB_RUNNING, JOB_TRAIN_MODEL, JobFence, ModelRecord, NewModel,
 };
 use rp_store::{Result, SpamJobRecord, StoreError};
 use sqlx::Row;
@@ -19,7 +19,7 @@ use sqlx::postgres::PgRow;
 type Conn = sqlx::PgConnection;
 
 const MODEL_COLUMNS: &str = "id, version, created_at, dimension_bits, extractor_version, \
-     metrics, samples, active, activated_at, created_by";
+     metrics, samples, active, activated_at, activation, created_by";
 
 const JOB_COLUMNS: &str = "id, kind, state, params, progress, error, created_by, created_at, \
      updated_at, owner, lease_until";
@@ -38,6 +38,7 @@ fn model_row(row: &PgRow) -> Result<ModelRecord> {
         samples: row.try_get("samples").map_err(map_err)?,
         active: row.try_get("active").map_err(map_err)?,
         activated_at: row.try_get("activated_at").map_err(map_err)?,
+        activation: row.try_get("activation").map_err(map_err)?,
         created_by: row.try_get("created_by").map_err(map_err)?,
     })
 }
@@ -83,47 +84,133 @@ fn small(value: i64, what: &str) -> Result<i32> {
     i32::try_from(value).map_err(|_| StoreError::Backend(format!("{what} out of range")))
 }
 
-async fn activate(conn: &mut Conn, id: String, guard: ActiveGuard, now: i64) -> Result<Activation> {
+/// Whether `fence`'s job is no longer running for its owner. Locks the
+/// job's row until the transaction ends, so a cancellation or a takeover
+/// lands either before the write (which is then refused) or after it.
+async fn fenced(conn: &mut Conn, fence: &Option<JobFence>) -> Result<bool> {
+    let Some(fence) = fence else {
+        return Ok(false);
+    };
+    let sql = format!(
+        "SELECT id FROM spam_job WHERE id = $1 AND owner = $2 AND state = '{JOB_RUNNING}' \
+         FOR UPDATE"
+    );
+    let held: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(&fence.job)
+        .bind(&fence.owner)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(map_err)?;
+    Ok(held.is_none())
+}
+
+async fn insert(
+    conn: &mut Conn,
+    model: NewModel,
+    fence: Option<JobFence>,
+) -> Result<Option<ModelRecord>> {
+    if fenced(conn, &fence).await? {
+        return Ok(None);
+    }
+    let bits = i16::try_from(model.dimension_bits)
+        .map_err(|_| StoreError::Backend("dimension bits out of range".into()))?;
+    let sql = format!(
+        "INSERT INTO spam_model (id, created_at, dimension_bits, extractor_version, weights, \
+         metrics, samples, created_by) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+         RETURNING {MODEL_COLUMNS}"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(&model.id)
+        .bind(model.created_at)
+        .bind(bits)
+        .bind(small(model.extractor_version, "extractor version")?)
+        .bind(&model.weights)
+        .bind(&model.metrics)
+        .bind(model.samples)
+        .bind(&model.created_by)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(map_err)?;
+    model_row(&row).map(Some)
+}
+
+async fn activate(
+    conn: &mut Conn,
+    id: String,
+    guard: ActiveGuard,
+    fence: Option<JobFence>,
+    now: i64,
+) -> Result<Activation> {
     // The lock every activation takes first (see the module comment).
     sqlx::query("SELECT revision FROM antispam_settings WHERE id = 1 FOR UPDATE")
         .fetch_one(&mut *conn)
         .await
         .map_err(map_err)?;
-    let exists: Option<String> = sqlx::query_scalar("SELECT id FROM spam_model WHERE id = $1")
-        .bind(&id)
-        .fetch_optional(&mut *conn)
-        .await
-        .map_err(map_err)?;
+    if fenced(conn, &fence).await? {
+        return Ok(Activation::Fenced);
+    }
+    // Locks the version too, so a deletion of old versions either comes
+    // first (not found) or waits and then finds it active.
+    let exists: Option<String> =
+        sqlx::query_scalar("SELECT id FROM spam_model WHERE id = $1 FOR UPDATE")
+            .bind(&id)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(map_err)?;
     if exists.is_none() {
         return Ok(Activation::NotFound);
     }
-    let active: Option<String> = sqlx::query_scalar("SELECT id FROM spam_model WHERE active")
-        .fetch_optional(&mut *conn)
-        .await
-        .map_err(map_err)?;
+    let active: Option<(String, Option<i64>)> =
+        sqlx::query_as("SELECT id, activation FROM spam_model WHERE active")
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(map_err)?;
     if let ActiveGuard::Expect(expected) = &guard
-        && *expected != active
+        && *expected != active.as_ref().and_then(|a| a.1)
     {
-        return Ok(Activation::Changed { active });
+        return Ok(Activation::Changed {
+            active: active.map(|a| a.0),
+        });
     }
-    if active.as_deref() == Some(id.as_str()) {
+    if active.as_ref().map(|a| a.0.as_str()) == Some(id.as_str()) {
         return Ok(Activation::Activated);
     }
     sqlx::query("UPDATE spam_model SET active = FALSE WHERE active")
         .execute(&mut *conn)
         .await
         .map_err(map_err)?;
-    sqlx::query("UPDATE spam_model SET active = TRUE, activated_at = $2 WHERE id = $1")
-        .bind(&id)
-        .bind(now)
-        .execute(&mut *conn)
-        .await
-        .map_err(map_err)?;
+    let updated = sqlx::query(
+        "UPDATE spam_model SET active = TRUE, activated_at = $2, \
+         activation = nextval('spam_model_activation') WHERE id = $1",
+    )
+    .bind(&id)
+    .bind(now)
+    .execute(&mut *conn)
+    .await
+    .map_err(map_err)?
+    .rows_affected();
+    if updated != 1 {
+        // An error rolls the transaction back.
+        return Err(StoreError::Backend(
+            "the version vanished while it was activated".into(),
+        ));
+    }
     sqlx::query("UPDATE antispam_settings SET revision = revision + 1 WHERE id = 1")
         .execute(&mut *conn)
         .await
         .map_err(map_err)?;
     Ok(Activation::Activated)
+}
+
+/// The activation inside a caller's transaction, for race tests.
+#[cfg(test)]
+pub(crate) async fn activate_for_test(
+    conn: &mut Conn,
+    id: String,
+    guard: ActiveGuard,
+    now: i64,
+) -> Activation {
+    activate(conn, id, guard, None, now).await.unwrap()
 }
 
 #[async_trait]
@@ -210,27 +297,12 @@ impl rp_store::ModelStore for PostgresStore {
         .rows_affected())
     }
 
-    async fn insert_model(&self, model: NewModel) -> Result<ModelRecord> {
-        let bits = i16::try_from(model.dimension_bits)
-            .map_err(|_| StoreError::Backend("dimension bits out of range".into()))?;
-        let sql = format!(
-            "INSERT INTO spam_model (id, created_at, dimension_bits, extractor_version, weights, \
-             metrics, samples, created_by) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
-             RETURNING {MODEL_COLUMNS}"
-        );
-        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
-            .bind(&model.id)
-            .bind(model.created_at)
-            .bind(bits)
-            .bind(small(model.extractor_version, "extractor version")?)
-            .bind(&model.weights)
-            .bind(&model.metrics)
-            .bind(model.samples)
-            .bind(&model.created_by)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(map_err)?;
-        model_row(&row)
+    async fn insert_model(
+        &self,
+        model: NewModel,
+        fence: Option<JobFence>,
+    ) -> Result<Option<ModelRecord>> {
+        write!(self, |c| insert(c, model, fence))
     }
 
     async fn models(&self) -> Result<Vec<ModelRecord>> {
@@ -273,9 +345,15 @@ impl rp_store::ModelStore for PostgresStore {
             .map_err(map_err)
     }
 
-    async fn activate_model(&self, id: &str, guard: ActiveGuard, now: i64) -> Result<Activation> {
+    async fn activate_model(
+        &self,
+        id: &str,
+        guard: ActiveGuard,
+        fence: Option<JobFence>,
+        now: i64,
+    ) -> Result<Activation> {
         let id = id.to_owned();
-        write!(self, |c| activate(c, id, guard, now))
+        write!(self, |c| activate(c, id, guard, fence, now))
     }
 
     async fn prune_models(&self, keep: i64) -> Result<u64> {
@@ -321,6 +399,17 @@ impl rp_store::ModelStore for PostgresStore {
         );
         sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
             .bind(now)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(map_err)
+    }
+
+    async fn last_model_job_end(&self) -> Result<Option<i64>> {
+        let sql = format!(
+            "SELECT MAX(updated_at) FROM spam_job WHERE kind = '{JOB_TRAIN_MODEL}' AND \
+             state IN ('{JOB_DONE}', '{JOB_FAILED}')"
+        );
+        sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
             .fetch_one(&self.pool)
             .await
             .map_err(map_err)

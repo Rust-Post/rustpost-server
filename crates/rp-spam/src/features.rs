@@ -565,7 +565,10 @@ pub fn extract(view: &MessageView, auth: Option<&AuthFacts>) -> Features {
         NS_SUBJECT_WORD,
         NS_SUBJECT_BIGRAM,
     );
-    let subject: Vec<char> = squeeze(&view.subject).into_iter().take(256).collect();
+    let subject: Vec<char> = squeeze(prefix(&view.subject, 1024))
+        .into_iter()
+        .take(256)
+        .collect();
     char_grams(&mut counter, NS_SUBJECT_CHARS, &subject);
 
     word_features(&mut counter, &body_words, NS_BODY_WORD, NS_BODY_BIGRAM);

@@ -19,7 +19,7 @@ use rp_spam::engine::BoxFuture;
 use rp_spam::metrics::Metrics;
 use rp_spam::ml::train::XorShift;
 use rp_spam::ml::{Evaluation, LogisticModel, MlAnalyzer, Model, TrainConfig, TrainError};
-use rp_store::spam::{Activation, ActiveGuard, CorpusCounts, CorpusSample};
+use rp_store::spam::{Activation, ActiveGuard, CorpusCounts, CorpusSample, JobFence};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -39,8 +39,9 @@ enum CallKind {
     Counts,
     Page(bool),
     Fit(bool),
-    Insert,
-    Activate(String, ActiveGuard),
+    /// With the job its fence names.
+    Insert(Option<usize>),
+    Activate(String, ActiveGuard, Option<usize>),
     Renew(usize),
 }
 
@@ -51,7 +52,7 @@ enum Reply {
     Counts(CorpusCounts),
     Page(Vec<CorpusSample>),
     Fit(Box<Result<Fit, TrainError>>),
-    Inserted(Head),
+    Inserted(Option<Head>),
     Activation(Activation),
     Renewed(bool),
 }
@@ -96,7 +97,7 @@ struct Flow {
     admin_id: Option<String>,
     done: bool,
     /// The training's first answer about the active version.
-    snapshot: Option<Option<String>>,
+    snapshot: Option<Option<Head>>,
     /// The version the training's fit compared against.
     compared: Option<Option<i64>>,
     fit: Option<Fit>,
@@ -117,6 +118,9 @@ struct World {
     models: Vec<StoredModel>,
     next_version: i64,
     active: Option<String>,
+    /// The number of the current activation (rule 5's guard).
+    activation: Option<i64>,
+    next_activation: i64,
     /// When the active version last changed.
     last_change: usize,
     corpus: CorpusCounts,
@@ -158,6 +162,11 @@ impl World {
             version: m.version,
             bits: m.bits,
             extractor_version: 1,
+            activation: if self.active.as_deref() == Some(id) {
+                self.activation
+            } else {
+                None
+            },
         })
     }
 
@@ -202,6 +211,10 @@ impl World {
 
     fn set_active(&mut self, id: Option<String>) {
         if self.active != id {
+            self.activation = id.as_ref().map(|_| {
+                self.next_activation += 1;
+                self.next_activation
+            });
             self.active = id;
             self.last_change = self.step;
         }
@@ -226,7 +239,7 @@ impl World {
             CallKind::Weights(id) => Reply::Weights(self.model(id).map(|m| m.bytes.clone())),
             CallKind::Counts => Reply::Counts(self.corpus),
             CallKind::Page(first) => Reply::Page(if *first {
-                (0..3u8)
+                (0..6u8)
                     .map(|i| CorpusSample {
                         digest: vec![i; 32],
                         label: "spam".into(),
@@ -257,14 +270,20 @@ impl World {
                     })))
                 }
             }
-            CallKind::Insert => {
-                let id = self.add_model(BITS, 0);
-                Reply::Inserted(self.head(&id).expect("just inserted"))
+            CallKind::Insert(fence) => {
+                if self.fenced(flow, *fence) {
+                    Reply::Inserted(None)
+                } else {
+                    let id = self.add_model(BITS, 0);
+                    Reply::Inserted(self.head(&id))
+                }
             }
-            CallKind::Activate(id, guard) => {
-                let outcome = if self.model(id).is_none() {
+            CallKind::Activate(id, guard, fence) => {
+                let outcome = if self.fenced(flow, *fence) {
+                    Activation::Fenced
+                } else if self.model(id).is_none() {
                     Activation::NotFound
-                } else if matches!(guard, ActiveGuard::Expect(e) if *e != self.active) {
+                } else if matches!(guard, ActiveGuard::Expect(e) if *e != self.activation) {
                     Activation::Changed {
                         active: self.active.clone(),
                     }
@@ -274,12 +293,15 @@ impl World {
                 if let FlowKind::Train(_) = self.flows[flow].kind
                     && outcome == Activation::Activated
                 {
-                    // Rule 5: what it displaces is what it compared against.
+                    // Rule 5: what it displaces is the activation it
+                    // compared against.
                     let snapshot = self.flows[flow].snapshot.clone().flatten();
-                    if self.active != snapshot {
+                    let read = snapshot.as_ref().and_then(|h| h.activation);
+                    if self.activation != read {
                         let why = format!(
-                            "flow {flow}: a training activates over {:?}, it read {:?}",
-                            self.active, snapshot
+                            "flow {flow}: a training activates over {:?} (activation {:?}), \
+                             it read {:?}",
+                            self.active, self.activation, snapshot
                         );
                         self.fail(why);
                     }
@@ -300,19 +322,31 @@ impl World {
         call.state = State::Applied(reply);
     }
 
+    /// Whether the store refuses a write for `fence`'s job; and rule 6:
+    /// a training's write that goes through while its job is cancelled.
+    fn fenced(&mut self, flow: usize, fence: Option<usize>) -> bool {
+        if let Some(job) = fence
+            && self.cancelled[job]
+        {
+            return true;
+        }
+        if let FlowKind::Train(job) = self.flows[flow].kind
+            && self.cancelled[job]
+        {
+            self.fail(format!("flow {flow}: writes while job {job} is cancelled"));
+        }
+        false
+    }
+
     /// Checks made when a flow sends a call (rules 5-7).
     fn on_send(&mut self, flow: usize, kind: &CallKind) {
         let FlowKind::Train(_) = self.flows[flow].kind else {
             return;
         };
-        // The newest renewal the flow had an answer to: it must have said
-        // yes, and have been sent after `after`.
-        let last_renewal = |after: usize, this: &World| -> bool {
-            this.flows[flow]
-                .renewals
-                .last()
-                .is_some_and(|(sent, ok)| *ok && *sent >= after)
-        };
+        // Rule 6: nothing more after a renewal that said no.
+        if self.flows[flow].renewals.iter().any(|(_, ok)| !ok) {
+            self.fail(format!("flow {flow}: goes on after its lease said no"));
+        }
         // Rule 7: below the minimum, nothing is loaded or trained.
         if matches!(kind, CallKind::Page(_) | CallKind::Fit(_)) {
             let enough = self.flows[flow]
@@ -326,22 +360,7 @@ impl World {
             }
         }
         match kind {
-            CallKind::Insert => {
-                let after = self.flows[flow].fit_answered.unwrap_or(usize::MAX);
-                if !last_renewal(after, self) {
-                    self.fail(format!(
-                        "flow {flow}: stores a version without a renewed lease"
-                    ));
-                }
-            }
             CallKind::Activate(..) => {
-                let after = self.flows[flow]
-                    .inserted
-                    .as_ref()
-                    .map_or(usize::MAX, |i| i.1);
-                if !last_renewal(after, self) {
-                    self.fail(format!("flow {flow}: activates without a renewed lease"));
-                }
                 if let Some(fit) = &self.flows[flow].fit
                     && !not_worse(fit)
                 {
@@ -352,7 +371,7 @@ impl World {
                 let snapshot = self.flows[flow].snapshot.clone().flatten();
                 let usable = snapshot
                     .as_ref()
-                    .and_then(|id| self.models.iter().find(|m| &m.id == id))
+                    .and_then(|h| self.models.iter().find(|m| m.id == h.id))
                     .filter(|m| m.usable)
                     .map(|m| m.version);
                 let compared = self.flows[flow].compared.flatten();
@@ -453,7 +472,7 @@ impl Port for FakePort {
             let head = expect!(call.await, Head)?;
             let mut world = lock(&world);
             if world.flows[flow].snapshot.is_none() {
-                world.flows[flow].snapshot = Some(head.as_ref().map(|h| h.id.clone()));
+                world.flows[flow].snapshot = Some(head.clone());
             }
             Ok(head)
         })
@@ -508,15 +527,21 @@ impl Port for FakePort {
         })
     }
 
-    fn insert(&self, _: NewVersion) -> BoxFuture<'_, PortResult<Head>> {
-        let call = self.send(CallKind::Insert);
+    fn insert(
+        &self,
+        _: NewVersion,
+        fence: Option<JobFence>,
+    ) -> BoxFuture<'_, PortResult<Option<Head>>> {
+        let call = self.send(CallKind::Insert(job_of(fence)));
         let world = self.world.clone();
         let flow = self.flow;
         Box::pin(async move {
             let head = expect!(call.await, Inserted)?;
-            let mut world = lock(&world);
-            let step = world.step;
-            world.flows[flow].inserted = Some((head.clone(), step));
+            if let Some(head) = &head {
+                let mut world = lock(&world);
+                let step = world.step;
+                world.flows[flow].inserted = Some((head.clone(), step));
+            }
             Ok(head)
         })
     }
@@ -525,8 +550,9 @@ impl Port for FakePort {
         &'a self,
         id: &'a str,
         guard: ActiveGuard,
+        fence: Option<JobFence>,
     ) -> BoxFuture<'a, PortResult<Activation>> {
-        let call = self.send(CallKind::Activate(id.to_owned(), guard));
+        let call = self.send(CallKind::Activate(id.to_owned(), guard, job_of(fence)));
         let world = self.world.clone();
         let flow = self.flow;
         Box::pin(async move {
@@ -535,6 +561,10 @@ impl Port for FakePort {
             Ok(outcome)
         })
     }
+}
+
+fn job_of(fence: Option<JobFence>) -> Option<usize> {
+    fence.map(|f| f.job.parse().expect("a job index"))
 }
 
 struct FakeLease {
@@ -549,12 +579,19 @@ impl Lease for FakeLease {
         let world = self.port.world.clone();
         let flow = self.port.flow;
         Box::pin(async move {
-            let result = expect!(call.await, Renewed);
-            lock(&world).flows[flow]
-                .renewals
-                .push((sent, matches!(result, Ok(true))));
-            result
+            let reply = call.await;
+            // Recorded whatever came back: a failed renewal is not a yes.
+            let yes = matches!(reply, Ok(Reply::Renewed(true)));
+            lock(&world).flows[flow].renewals.push((sent, yes));
+            expect!(reply, Renewed)
         })
+    }
+
+    fn fence(&self) -> JobFence {
+        JobFence {
+            job: self.job.to_string(),
+            owner: "fake".into(),
+        }
     }
 }
 
@@ -600,6 +637,8 @@ impl Run {
             models: Vec::new(),
             next_version: 1,
             active: None,
+            activation: None,
+            next_activation: 0,
             last_change: 0,
             corpus: CorpusCounts {
                 spam: 10,

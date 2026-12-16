@@ -18,16 +18,19 @@
 //!    already replaced.
 //! 4. A node installs only what strict loading accepts (size, checksum,
 //!    format, dimension bits, feature extractor).
-//! 5. A training activates its model only if the version active then is
-//!    still the one it read before it trained and compared against (an
-//!    administrator's activation or another training that landed in
-//!    between wins), and only if its model is not worse on the same
-//!    validation split, or there was no usable active version.
+//! 5. A training activates its model only if the activation it read
+//!    before it trained, and compared against, is still the current one:
+//!    any activation that landed in between wins, an administrator's or
+//!    another training's, even one that went away and back to the same
+//!    version. And only if its model is not worse on the same validation
+//!    split, or there was no usable active version.
 //! 6. A training stores and activates nothing once its job is no longer
-//!    its own: it renews the job's lease before storing and before
-//!    activating, and stops when the renewal says no or fails.
+//!    its own: the store refuses its writes when the job is not running
+//!    for this worker at the moment it acts (cancelled or taken over), and
+//!    the training stops at the first lease renewal that says no.
 //! 7. A training below `ml.minSamples` per class loads nothing and stores
-//!    nothing.
+//!    nothing, and one that could load fewer than that (memory bound,
+//!    unreadable samples) stores nothing.
 //! 8. An administrator activates only a version that loads and whose
 //!    dimension bits are the settings' (409 otherwise), and the node that
 //!    did it uses it when the call returns, unless another activation came
@@ -39,7 +42,7 @@ use rp_spam::engine::BoxFuture;
 use rp_spam::metrics::Metrics;
 use rp_spam::ml::{Evaluation, LogisticModel, MlAnalyzer, Model, Sample, TrainConfig, TrainError};
 use rp_spam::{Label, features};
-use rp_store::spam::{Activation, ActiveGuard, CorpusCounts, CorpusSample, ModelRecord};
+use rp_store::spam::{Activation, ActiveGuard, CorpusCounts, CorpusSample, JobFence, ModelRecord};
 use std::fmt;
 use std::sync::Arc;
 
@@ -63,6 +66,8 @@ pub struct Head {
     pub version: i64,
     pub bits: i64,
     pub extractor_version: i64,
+    /// The number of its activation, when it is active.
+    pub activation: Option<i64>,
 }
 
 impl From<&ModelRecord> for Head {
@@ -72,6 +77,7 @@ impl From<&ModelRecord> for Head {
             version: record.version,
             bits: record.dimension_bits,
             extractor_version: record.extractor_version,
+            activation: record.activation,
         }
     }
 }
@@ -119,11 +125,17 @@ pub trait Port: Send + Sync {
     ) -> BoxFuture<'_, PortResult<Vec<CorpusSample>>>;
     /// Trains on the blocking pool.
     fn fit(&self, request: FitRequest) -> BoxFuture<'_, PortResult<Result<Fit, TrainError>>>;
-    fn insert(&self, version: NewVersion) -> BoxFuture<'_, PortResult<Head>>;
+    /// `None` when the fence refused it (rule 6).
+    fn insert(
+        &self,
+        version: NewVersion,
+        fence: Option<JobFence>,
+    ) -> BoxFuture<'_, PortResult<Option<Head>>>;
     fn activate<'a>(
         &'a self,
         id: &'a str,
         guard: ActiveGuard,
+        fence: Option<JobFence>,
     ) -> BoxFuture<'a, PortResult<Activation>>;
 }
 
@@ -132,6 +144,8 @@ pub trait Lease: Send + Sync {
     /// Records progress and extends the lease; `false` when the job is no
     /// longer this worker's (taken over or cancelled).
     fn renew<'a>(&'a self, progress: &'a str) -> BoxFuture<'a, PortResult<bool>>;
+    /// What the store checks the training's writes against.
+    fn fence(&self) -> JobFence;
 }
 
 /// What a reload did.
@@ -178,7 +192,6 @@ impl Node {
         let mut refused = self.reload.lock().await;
         // Read only now that no other reload of this node runs (rule 3).
         let Some(head) = port.active().await? else {
-            *refused = None;
             if self.analyzer.model().is_some() {
                 self.install(None);
                 return Ok(Reloaded::Cleared("no version is active".into()));
@@ -245,10 +258,10 @@ pub async fn activate(
     if let Err(error) = LogisticModel::from_bytes(&bytes, head.version) {
         return Ok(Err(Refusal::Unusable(error.to_string())));
     }
-    match port.activate(id, ActiveGuard::Any).await? {
+    match port.activate(id, ActiveGuard::Any, None).await? {
         Activation::Activated => {}
         Activation::NotFound => return Ok(Err(Refusal::NotFound)),
-        Activation::Changed { .. } => {
+        Activation::Changed { .. } | Activation::Fenced => {
             return Err(PortError("an unguarded activation was refused".into()));
         }
     }
@@ -332,6 +345,12 @@ pub enum TrainFailure {
         ham: i64,
         min: u64,
     },
+    /// The corpus has enough samples but fewer could be loaded.
+    NotEnoughLoaded {
+        spam: u64,
+        ham: u64,
+        min: u64,
+    },
     /// The job is no longer this worker's (rule 6).
     Stale,
     Train(TrainError),
@@ -350,6 +369,11 @@ impl fmt::Display for TrainFailure {
             TrainFailure::NotEnoughSamples { spam, ham, min } => write!(
                 f,
                 "not enough samples: {spam} spam and {ham} ham, {min} of each needed"
+            ),
+            TrainFailure::NotEnoughLoaded { spam, ham, min } => write!(
+                f,
+                "only {spam} spam and {ham} ham samples could be loaded (memory bound or \
+                 unreadable samples), {min} of each needed"
             ),
             TrainFailure::Stale => write!(f, "the job is no longer this worker's"),
             TrainFailure::Train(error) => write!(f, "{error}"),
@@ -457,6 +481,15 @@ pub async fn train(
     renew(lease, "loading").await?;
     let (samples, truncated) = load(port, lease, options).await?;
     let sample_count = samples.len() as u64;
+    let loaded_spam = samples.iter().filter(|s| s.spam).count() as u64;
+    let loaded_ham = sample_count - loaded_spam;
+    if loaded_spam < min || loaded_ham < min {
+        return Err(TrainFailure::NotEnoughLoaded {
+            spam: loaded_spam,
+            ham: loaded_ham,
+            min,
+        });
+    }
     renew(lease, "training").await?;
     let fit = port
         .fit(FitRequest {
@@ -481,15 +514,22 @@ pub async fn train(
     })
     .to_string();
     renew(lease, "storing").await?;
-    let head = port
-        .insert(NewVersion {
-            bits: i64::from(fit.model.bits()),
-            weights: fit.model.to_bytes(),
-            metrics,
-            samples: sample_count as i64,
-            created_by: options.created_by.clone(),
-        })
-        .await?;
+    let fence = lease.fence();
+    let Some(head) = port
+        .insert(
+            NewVersion {
+                bits: i64::from(fit.model.bits()),
+                weights: fit.model.to_bytes(),
+                metrics,
+                samples: sample_count as i64,
+                created_by: options.created_by.clone(),
+            },
+            Some(fence.clone()),
+        )
+        .await?
+    else {
+        return Err(TrainFailure::Stale);
+    };
     let mut report = TrainReport {
         id: head.id.clone(),
         version: head.version,
@@ -505,9 +545,12 @@ pub async fn train(
         return Ok(report);
     }
     renew(lease, "activating").await?;
-    let guard = ActiveGuard::Expect(snapshot.map(|h| h.id));
-    match port.activate(&head.id, guard).await? {
+    // The activation it read, not just the version: one that went away and
+    // back is a change too (rule 5).
+    let guard = ActiveGuard::Expect(snapshot.and_then(|h| h.activation));
+    match port.activate(&head.id, guard, Some(fence)).await? {
         Activation::Activated => report.activated = true,
+        Activation::Fenced => return Err(TrainFailure::Stale),
         Activation::Changed { .. } => {
             report.reason =
                 "another version was activated while it trained; it was kept inactive".into();
@@ -520,12 +563,13 @@ pub async fn train(
 }
 
 /// Whether the scheduler should queue a training: retraining is on, the
-/// last version is `retrain_hours` old, samples arrived since, there are
-/// enough of them and no training is queued or running.
+/// last attempt (the newest version, or the newest training that ended,
+/// failed ones included) is `retrain_hours` old, samples arrived since,
+/// there are enough of them and no training is queued or running.
 pub fn due(
     now: i64,
     retrain_hours: u64,
-    last_version_at: Option<i64>,
+    last_attempt_at: Option<i64>,
     counts: &CorpusCounts,
     min_samples: u64,
     pending: bool,
@@ -539,7 +583,7 @@ pub fn due(
     let Some(newest) = counts.newest else {
         return false;
     };
-    match last_version_at {
+    match last_attempt_at {
         None => true,
         Some(at) => {
             let period = i64::try_from(retrain_hours.saturating_mul(3600)).unwrap_or(i64::MAX);

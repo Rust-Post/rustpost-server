@@ -3,6 +3,9 @@
 -- version bumps antispam_settings.revision, so every node reloads it.
 
 CREATE SEQUENCE spam_model_version;
+-- Numbers each activation, so a version activated away and back again is
+-- told apart from one that stayed active.
+CREATE SEQUENCE spam_model_activation;
 
 -- One trained model. `weights` is its binary form (rp_spam::ml), checked
 -- by a SHA-256 of its own; `metrics` its validation metrics and the
@@ -18,6 +21,8 @@ CREATE TABLE spam_model (
     samples BIGINT NOT NULL,
     active BOOLEAN NOT NULL DEFAULT FALSE,
     activated_at BIGINT,
+    -- From spam_model_activation, set at each activation.
+    activation BIGINT,
     -- The administrator who asked for it, or `scheduler`.
     created_by TEXT NOT NULL
 );

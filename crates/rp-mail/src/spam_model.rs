@@ -31,16 +31,16 @@ use rp_spam::ml::{MlAnalyzer, TrainConfig, TrainError, evaluate, train};
 use rp_spam::{Engine, Label, Source, Trained, TrainingListener};
 use rp_store::spam::{
     Activation, ActiveGuard, CorpusCounts, CorpusSample, JOB_DONE, JOB_FAILED, JOB_QUEUED,
-    JOB_TRAIN_MODEL, NewModel,
+    JOB_TRAIN_MODEL, JobFence, NewModel,
 };
 use rp_store::{SpamJobRecord, Store};
 use std::future::Future;
-
-pub use control::Reloaded;
-pub use rp_store::spam::ModelRecord;
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
+
+pub use control::Reloaded;
+pub use rp_store::spam::ModelRecord;
 
 /// How long one store call may take.
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -48,8 +48,9 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const FIT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// How long a whole reload may take.
 const RELOAD_TIMEOUT: Duration = Duration::from_secs(60);
-/// A training job's lease, renewed at every step.
-const JOB_LEASE: Duration = Duration::from_secs(15 * 60);
+/// A training job's lease, renewed at every step. Longer than
+/// [`FIT_TIMEOUT`], since nothing renews it while the model is fitted.
+const JOB_LEASE: Duration = Duration::from_secs(45 * 60);
 /// How often the worker looks for queued trainings.
 const JOB_POLL: Duration = Duration::from_secs(30);
 /// How often the scheduler looks whether a training is due.
@@ -175,23 +176,30 @@ impl Port for StorePort {
         })
     }
 
-    fn insert(&self, version: NewVersion) -> BoxFuture<'_, PortResult<Head>> {
+    fn insert(
+        &self,
+        version: NewVersion,
+        fence: Option<JobFence>,
+    ) -> BoxFuture<'_, PortResult<Option<Head>>> {
         Box::pin(async move {
             let record = timed(
                 CALL_TIMEOUT,
-                self.store.spam().insert_model(NewModel {
-                    id: uuid::Uuid::now_v7().to_string(),
-                    created_at: unix_now(),
-                    dimension_bits: version.bits,
-                    extractor_version: i64::from(EXTRACTOR_VERSION),
-                    weights: version.weights,
-                    metrics: version.metrics,
-                    samples: version.samples,
-                    created_by: version.created_by,
-                }),
+                self.store.spam().insert_model(
+                    NewModel {
+                        id: uuid::Uuid::now_v7().to_string(),
+                        created_at: unix_now(),
+                        dimension_bits: version.bits,
+                        extractor_version: i64::from(EXTRACTOR_VERSION),
+                        weights: version.weights,
+                        metrics: version.metrics,
+                        samples: version.samples,
+                        created_by: version.created_by,
+                    },
+                    fence,
+                ),
             )
             .await?;
-            Ok(Head::from(&record))
+            Ok(record.as_ref().map(Head::from))
         })
     }
 
@@ -199,10 +207,13 @@ impl Port for StorePort {
         &'a self,
         id: &'a str,
         guard: ActiveGuard,
+        fence: Option<JobFence>,
     ) -> BoxFuture<'a, PortResult<Activation>> {
         Box::pin(timed(
             CALL_TIMEOUT,
-            self.store.spam().activate_model(id, guard, unix_now()),
+            self.store
+                .spam()
+                .activate_model(id, guard, fence, unix_now()),
         ))
     }
 }
@@ -249,6 +260,18 @@ impl Lease for JobLease {
             .await
         })
     }
+
+    fn fence(&self) -> JobFence {
+        JobFence {
+            job: self.id.clone(),
+            owner: self.owner.clone(),
+        }
+    }
+}
+
+/// A store call outside the flows, with the same time limit.
+async fn call<T>(call: impl Future<Output = rp_store::Result<T>>) -> Result<T, ModelError> {
+    Ok(timed(CALL_TIMEOUT, call).await?)
 }
 
 struct Inner {
@@ -331,8 +354,8 @@ impl Models {
         let spam = self.store().spam();
         let settings = self.settings();
         Ok(ModelOverview {
-            versions: spam.models().await?,
-            corpus: spam.corpus_counts(i64::from(EXTRACTOR_VERSION)).await?,
+            versions: call(spam.models()).await?,
+            corpus: call(spam.corpus_counts(i64::from(EXTRACTOR_VERSION))).await?,
             installed: self.inner.node.analyzer().version(),
             min_samples: settings.min_samples,
             dimension_bits: settings.dimension_bits,
@@ -361,7 +384,7 @@ impl Models {
             owner: None,
             lease_until: None,
         };
-        self.store().spam().create_spam_job(job.clone()).await?;
+        call(self.store().spam().create_spam_job(job.clone())).await?;
         Ok(job)
     }
 
@@ -434,16 +457,15 @@ impl Models {
                 (JOB_FAILED, progress, Some(failure.to_string()), None)
             }
         };
-        if let Err(error) = spam
-            .finish_spam_job(
-                &job.id,
-                &self.inner.owner,
-                state,
-                &progress,
-                error.as_deref(),
-                now,
-            )
-            .await
+        if let Err(error) = call(spam.finish_spam_job(
+            &job.id,
+            &self.inner.owner,
+            state,
+            &progress,
+            error.as_deref(),
+            now,
+        ))
+        .await
         {
             tracing::warn!(%error, job = %job.id, "could not finish a model training job");
         }
@@ -455,7 +477,7 @@ impl Models {
                 reason = %report.reason,
                 "content filter model trained"
             );
-            if let Err(error) = spam.prune_models(KEEP_VERSIONS).await {
+            if let Err(error) = call(spam.prune_models(KEEP_VERSIONS)).await {
                 tracing::warn!(%error, "could not delete old model versions");
             }
             if report.activated {
@@ -468,25 +490,32 @@ impl Models {
         report
     }
 
-    /// Claims and runs one queued training, if there is one.
+    /// Claims and runs one queued training, if there is one; the report
+    /// when it stored a version.
     pub async fn run_one_job(&self) -> Result<Option<TrainReport>, ModelError> {
+        Ok(self.claim_and_run().await?.flatten())
+    }
+
+    /// `None` when no training was queued.
+    async fn claim_and_run(&self) -> Result<Option<Option<TrainReport>>, ModelError> {
         let now = unix_now();
-        let Some(job) = self
+        let lease_until = now + JOB_LEASE.as_secs() as i64;
+        let claim = self
             .store()
             .spam()
-            .claim_model_job(&self.inner.owner, now, now + JOB_LEASE.as_secs() as i64)
-            .await?
-        else {
+            .claim_model_job(&self.inner.owner, now, lease_until);
+        let Some(job) = call(claim).await? else {
             return Ok(None);
         };
-        Ok(self.run_job(job).await)
+        Ok(Some(self.run_job(job).await))
     }
 
     /// Runs queued trainings, forever: when woken, and every
     /// [`JOB_POLL`].
     pub async fn run_jobs(self) {
         loop {
-            match self.run_one_job().await {
+            match self.claim_and_run().await {
+                // Ran one, failed or not: look for the next at once.
                 Ok(Some(_)) => continue,
                 Ok(None) => {}
                 Err(error) => tracing::warn!(%error, "could not look for model trainings"),
@@ -503,23 +532,25 @@ impl Models {
     /// it queued one.
     pub async fn schedule_once(&self, now: i64) -> Result<bool, ModelError> {
         let until = now + 2 * SCHEDULE_POLL.as_secs() as i64;
-        if !self
+        let claim = self
             .store()
-            .claim_job(SCHEDULE_LEASE, &self.inner.owner, now, until)
-            .await?
-        {
+            .claim_job(SCHEDULE_LEASE, &self.inner.owner, now, until);
+        if !call(claim).await? {
             return Ok(false);
         }
         let settings = self.settings();
         let spam = self.store().spam();
         let keep = i64::try_from(settings.max_corpus).unwrap_or(i64::MAX);
         for label in [Label::Spam, Label::Ham] {
-            spam.trim_corpus(label.as_str(), keep, i64::from(EXTRACTOR_VERSION))
-                .await?;
+            call(spam.trim_corpus(label.as_str(), keep, i64::from(EXTRACTOR_VERSION))).await?;
         }
-        let counts = spam.corpus_counts(i64::from(EXTRACTOR_VERSION)).await?;
-        let last = spam.models().await?.first().map(|m| m.created_at);
-        let pending = spam.model_job_pending(now).await?;
+        let counts = call(spam.corpus_counts(i64::from(EXTRACTOR_VERSION))).await?;
+        // A failed training counts as an attempt too, or it would be
+        // queued again every round.
+        let last_version = call(spam.models()).await?.first().map(|m| m.created_at);
+        let last_end = call(spam.last_model_job_end()).await?;
+        let last = last_version.max(last_end);
+        let pending = call(spam.model_job_pending(now)).await?;
         if !control::due(
             now,
             settings.retrain_hours,
@@ -578,9 +609,7 @@ impl TrainingListener for CorpusListener {
                 org: event.org.and_then(|o| o.parse::<OrgId>().ok()),
                 created_at: unix_now(),
             };
-            self.store
-                .spam()
-                .put_corpus_sample(sample)
+            timed(CALL_TIMEOUT, self.store.spam().put_corpus_sample(sample))
                 .await
                 .map_err(|e| e.to_string())?;
             self.engine.metrics().training("ml", 1);

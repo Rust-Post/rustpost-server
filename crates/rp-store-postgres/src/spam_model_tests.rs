@@ -4,7 +4,8 @@
 
 use crate::testing;
 use rp_store::spam::{
-    Activation, ActiveGuard, CorpusSample, JOB_QUEUED, JOB_RUNNING, JOB_TRAIN_MODEL, NewModel,
+    Activation, ActiveGuard, CorpusSample, JOB_FAILED, JOB_QUEUED, JOB_RUNNING, JOB_TRAIN_MODEL,
+    JobFence, NewModel,
 };
 use rp_store::{SpamJobRecord, Store};
 use std::sync::Arc;
@@ -42,8 +43,16 @@ async fn revision(store: &impl Store) -> i64 {
 async fn versions_grow_and_one_is_active_after_activation() {
     let store = testing::store().await;
     let spam = store.spam();
-    let a = spam.insert_model(new_model("a", 10)).await.unwrap();
-    let b = spam.insert_model(new_model("b", 11)).await.unwrap();
+    let a = spam
+        .insert_model(new_model("a", 10), None)
+        .await
+        .unwrap()
+        .unwrap();
+    let b = spam
+        .insert_model(new_model("b", 11), None)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(b.version > a.version);
     assert!(!a.active && !b.active);
     assert_eq!(spam.active_model().await.unwrap(), None);
@@ -55,7 +64,7 @@ async fn versions_grow_and_one_is_active_after_activation() {
 
     let before = revision(&store).await;
     assert_eq!(
-        spam.activate_model("a", ActiveGuard::Expect(None), 20)
+        spam.activate_model("a", ActiveGuard::Expect(None), None, 20)
             .await
             .unwrap(),
         Activation::Activated
@@ -63,10 +72,12 @@ async fn versions_grow_and_one_is_active_after_activation() {
     assert_eq!(revision(&store).await, before + 1);
     let active = spam.active_model().await.unwrap().unwrap();
     assert_eq!((active.id.as_str(), active.activated_at), ("a", Some(20)));
+    let a_activation = active.activation;
+    assert!(a_activation.is_some());
 
     // Activating the active one again changes nothing.
     assert_eq!(
-        spam.activate_model("a", ActiveGuard::Any, 21)
+        spam.activate_model("a", ActiveGuard::Any, None, 21)
             .await
             .unwrap(),
         Activation::Activated
@@ -75,7 +86,7 @@ async fn versions_grow_and_one_is_active_after_activation() {
 
     // A stale guard loses and says who is active.
     assert_eq!(
-        spam.activate_model("b", ActiveGuard::Expect(None), 22)
+        spam.activate_model("b", ActiveGuard::Expect(None), None, 22)
             .await
             .unwrap(),
         Activation::Changed {
@@ -83,20 +94,20 @@ async fn versions_grow_and_one_is_active_after_activation() {
         }
     );
     assert_eq!(
-        spam.activate_model("zz", ActiveGuard::Any, 22)
+        spam.activate_model("zz", ActiveGuard::Any, None, 22)
             .await
             .unwrap(),
         Activation::NotFound
     );
     // Rolling forward and back.
     assert_eq!(
-        spam.activate_model("b", ActiveGuard::Expect(Some("a".into())), 23)
+        spam.activate_model("b", ActiveGuard::Expect(a_activation), None, 23)
             .await
             .unwrap(),
         Activation::Activated
     );
     assert_eq!(
-        spam.activate_model("a", ActiveGuard::Any, 24)
+        spam.activate_model("a", ActiveGuard::Any, None, 24)
             .await
             .unwrap(),
         Activation::Activated
@@ -120,15 +131,21 @@ async fn versions_grow_and_one_is_active_after_activation() {
 async fn racing_activations_with_the_same_guard_let_exactly_one_win() {
     let store = Arc::new(testing::store().await);
     for id in ["base", "m0", "m1", "m2", "m3", "m4", "m5"] {
-        store.spam().insert_model(new_model(id, 1)).await.unwrap();
+        store
+            .spam()
+            .insert_model(new_model(id, 1), None)
+            .await
+            .unwrap()
+            .unwrap();
     }
     store
         .spam()
-        .activate_model("base", ActiveGuard::Any, 1)
+        .activate_model("base", ActiveGuard::Any, None, 1)
         .await
         .unwrap();
     for round in 0..3 {
-        let expected = store.spam().active_model().await.unwrap().unwrap().id;
+        let current = store.spam().active_model().await.unwrap().unwrap();
+        let (expected, activation) = (current.id, current.activation);
         let racers: Vec<String> = (0..6)
             .map(|i| format!("m{i}"))
             .filter(|id| *id != expected)
@@ -137,11 +154,10 @@ async fn racing_activations_with_the_same_guard_let_exactly_one_win() {
             .into_iter()
             .map(|id| {
                 let store = store.clone();
-                let expected = expected.clone();
                 tokio::spawn(async move {
                     let outcome = store
                         .spam()
-                        .activate_model(&id, ActiveGuard::Expect(Some(expected)), 10)
+                        .activate_model(&id, ActiveGuard::Expect(activation), None, 10)
                         .await
                         .unwrap();
                     (id, outcome)
@@ -154,7 +170,7 @@ async fn racing_activations_with_the_same_guard_let_exactly_one_win() {
             match outcome {
                 Activation::Activated => winners.push(id),
                 Activation::Changed { active } => assert_ne!(active, Some(expected.clone())),
-                Activation::NotFound => panic!("{id} not found"),
+                other => panic!("{id}: {other:?}"),
             }
         }
         assert_eq!(winners.len(), 1, "round {round}: {winners:?}");
@@ -180,8 +196,9 @@ async fn unguarded_activations_racing_leave_exactly_one_active() {
     for i in 0..8 {
         store
             .spam()
-            .insert_model(new_model(&format!("m{i}"), i))
+            .insert_model(new_model(&format!("m{i}"), i), None)
             .await
+            .unwrap()
             .unwrap();
     }
     let tasks: Vec<_> = (0..8)
@@ -190,7 +207,7 @@ async fn unguarded_activations_racing_leave_exactly_one_active() {
             tokio::spawn(async move {
                 store
                     .spam()
-                    .activate_model(&format!("m{i}"), ActiveGuard::Any, i)
+                    .activate_model(&format!("m{i}"), ActiveGuard::Any, None, i)
                     .await
                     .unwrap()
             })
@@ -215,11 +232,12 @@ async fn pruning_keeps_the_newest_and_the_active() {
     let store = testing::store().await;
     let spam = store.spam();
     for i in 0..6 {
-        spam.insert_model(new_model(&format!("m{i}"), i))
+        spam.insert_model(new_model(&format!("m{i}"), i), None)
             .await
+            .unwrap()
             .unwrap();
     }
-    spam.activate_model("m0", ActiveGuard::Any, 1)
+    spam.activate_model("m0", ActiveGuard::Any, None, 1)
         .await
         .unwrap();
     assert_eq!(spam.prune_models(2).await.unwrap(), 3);
@@ -334,4 +352,222 @@ async fn model_jobs_are_claimed_apart_from_other_jobs() {
         spam.spam_job("other").await.unwrap().unwrap().state,
         JOB_QUEUED
     );
+}
+
+#[tokio::test]
+async fn a_version_activated_away_and_back_is_a_new_activation() {
+    let store = testing::store().await;
+    let spam = store.spam();
+    for id in ["a", "b", "new"] {
+        spam.insert_model(new_model(id, 1), None).await.unwrap();
+    }
+    spam.activate_model("a", ActiveGuard::Any, None, 1)
+        .await
+        .unwrap();
+    let read = spam.active_model().await.unwrap().unwrap().activation;
+    // A training read `a`; meanwhile an administrator went to `b` and back.
+    spam.activate_model("b", ActiveGuard::Any, None, 2)
+        .await
+        .unwrap();
+    spam.activate_model("a", ActiveGuard::Any, None, 3)
+        .await
+        .unwrap();
+    assert_eq!(
+        spam.activate_model("new", ActiveGuard::Expect(read), None, 4)
+            .await
+            .unwrap(),
+        Activation::Changed {
+            active: Some("a".into())
+        }
+    );
+}
+
+/// The deletion of old versions racing a rollback to one of them: either
+/// the rollback finds it gone and changes nothing, or it is active after.
+#[tokio::test(flavor = "multi_thread")]
+async fn pruning_racing_a_rollback_never_leaves_no_version_active() {
+    for prune_first in [true, false] {
+        let store = Arc::new(testing::store().await);
+        let spam = store.spam();
+        for (id, at) in [("old", 1), ("cur", 2)] {
+            spam.insert_model(new_model(id, at), None).await.unwrap();
+        }
+        spam.activate_model("cur", ActiveGuard::Any, None, 2)
+            .await
+            .unwrap();
+        spam.insert_model(new_model("new", 3), None).await.unwrap();
+        let racer = store.clone();
+        let outcome = if prune_first {
+            // The prune holds its row lock while the rollback starts.
+            let mut prune = store.pool.begin().await.unwrap();
+            let deleted = sqlx::query(
+                "DELETE FROM spam_model WHERE NOT active AND id NOT IN \
+                 (SELECT id FROM spam_model ORDER BY version DESC LIMIT 2)",
+            )
+            .execute(&mut *prune)
+            .await
+            .unwrap()
+            .rows_affected();
+            assert_eq!(deleted, 1);
+            let rollback = tokio::spawn(async move {
+                racer
+                    .spam()
+                    .activate_model("old", ActiveGuard::Any, None, 5)
+                    .await
+                    .unwrap()
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            prune.commit().await.unwrap();
+            rollback.await.unwrap()
+        } else {
+            // The rollback holds its locks while the prune starts.
+            let mut rollback = store.pool.begin().await.unwrap();
+            let outcome = super::spam_model::activate_for_test(
+                &mut rollback,
+                "old".into(),
+                ActiveGuard::Any,
+                5,
+            )
+            .await;
+            let prune = tokio::spawn(async move { racer.spam().prune_models(2).await.unwrap() });
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            rollback.commit().await.unwrap();
+            assert_eq!(prune.await.unwrap(), 0);
+            outcome
+        };
+        let active = store.spam().active_model().await.unwrap().map(|m| m.id);
+        match outcome {
+            Activation::Activated => assert_eq!(active.as_deref(), Some("old")),
+            Activation::NotFound => assert_eq!(active.as_deref(), Some("cur")),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn writes_for_a_job_that_is_no_longer_its_owners_are_refused() {
+    let store = testing::store().await;
+    let spam = store.spam();
+    spam.create_spam_job(job("t1", JOB_TRAIN_MODEL, 1))
+        .await
+        .unwrap();
+    spam.claim_model_job("n1", 5, 100).await.unwrap().unwrap();
+    let fence = |owner: &str| {
+        Some(JobFence {
+            job: "t1".into(),
+            owner: owner.into(),
+        })
+    };
+    assert!(
+        spam.insert_model(new_model("a", 1), fence("n2"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    spam.insert_model(new_model("a", 1), fence("n1"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        spam.activate_model("a", ActiveGuard::Expect(None), fence("n2"), 6)
+            .await
+            .unwrap(),
+        Activation::Fenced
+    );
+    assert!(spam.cancel_spam_job("t1", 7).await.unwrap());
+    assert!(
+        spam.insert_model(new_model("b", 1), fence("n1"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        spam.activate_model("a", ActiveGuard::Expect(None), fence("n1"), 8)
+            .await
+            .unwrap(),
+        Activation::Fenced
+    );
+    assert_eq!(spam.active_model().await.unwrap(), None);
+    assert_eq!(spam.models().await.unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_of_many_nodes_claims_a_model_job() {
+    let store = Arc::new(testing::store().await);
+    store
+        .spam()
+        .create_spam_job(job("t1", JOB_TRAIN_MODEL, 1))
+        .await
+        .unwrap();
+    let tasks: Vec<_> = (0..6)
+        .map(|i| {
+            let store = store.clone();
+            tokio::spawn(async move {
+                store
+                    .spam()
+                    .claim_model_job(&format!("n{i}"), 5, 100)
+                    .await
+                    .unwrap()
+            })
+        })
+        .collect();
+    let mut claimed = 0;
+    for task in tasks {
+        claimed += usize::from(task.await.unwrap().is_some());
+    }
+    assert_eq!(claimed, 1);
+}
+
+#[tokio::test]
+async fn the_generic_claimer_leaves_model_jobs_alone() {
+    let store = testing::store().await;
+    let spam = store.spam();
+    spam.create_spam_job(job("t1", JOB_TRAIN_MODEL, 1))
+        .await
+        .unwrap();
+    assert_eq!(spam.claim_spam_job("generic", 5, 100).await.unwrap(), None);
+    assert!(spam.claim_model_job("n1", 5, 100).await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn corpus_pages_neither_skip_samples_of_one_second_nor_mix_extractors() {
+    let store = testing::store().await;
+    let spam = store.spam();
+    for i in 0..7u8 {
+        spam.put_corpus_sample(sample(i, "spam", 50)).await.unwrap();
+    }
+    let mut other = sample(99, "spam", 50);
+    other.extractor_version = 2;
+    spam.put_corpus_sample(other).await.unwrap();
+    let mut seen = Vec::new();
+    let mut after = None;
+    loop {
+        let page = spam.corpus_page("spam", 1, after, 3).await.unwrap();
+        let Some(last) = page.last() else {
+            break;
+        };
+        after = Some((last.created_at, last.digest.clone()));
+        seen.extend(page.iter().map(|s| s.digest[0]));
+    }
+    assert_eq!(seen, [6, 5, 4, 3, 2, 1, 0]);
+    assert_eq!(
+        spam.corpus_page("spam", 2, None, 10).await.unwrap().len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn the_last_training_end_is_known() {
+    let store = testing::store().await;
+    let spam = store.spam();
+    assert_eq!(spam.last_model_job_end().await.unwrap(), None);
+    spam.create_spam_job(job("t1", JOB_TRAIN_MODEL, 1))
+        .await
+        .unwrap();
+    spam.claim_model_job("n1", 5, 100).await.unwrap().unwrap();
+    assert_eq!(spam.last_model_job_end().await.unwrap(), None);
+    spam.finish_spam_job("t1", "n1", JOB_FAILED, "{}", Some("x"), 42)
+        .await
+        .unwrap();
+    assert_eq!(spam.last_model_job_end().await.unwrap(), Some(42));
 }

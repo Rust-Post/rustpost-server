@@ -260,17 +260,21 @@ async fn a_training_below_the_minimum_fails_its_job_and_stores_nothing() {
 
 async fn store_version(env: &Env, bytes: Vec<u8>, bits: i64) -> ModelRecord {
     env.spam()
-        .insert_model(NewModel {
-            id: uuid::Uuid::now_v7().to_string(),
-            created_at: unix_now(),
-            dimension_bits: bits,
-            extractor_version: i64::from(EXTRACTOR_VERSION),
-            weights: bytes,
-            metrics: "{}".into(),
-            samples: 0,
-            created_by: "test".into(),
-        })
+        .insert_model(
+            NewModel {
+                id: uuid::Uuid::now_v7().to_string(),
+                created_at: unix_now(),
+                dimension_bits: bits,
+                extractor_version: i64::from(EXTRACTOR_VERSION),
+                weights: bytes,
+                metrics: "{}".into(),
+                samples: 0,
+                created_by: "test".into(),
+            },
+            None,
+        )
         .await
+        .unwrap()
         .unwrap()
 }
 
@@ -379,16 +383,68 @@ async fn the_scheduler_trims_the_corpus_to_its_bound_keeping_the_newest() {
     assert_eq!(kept[0].digest, newest.digest);
 }
 
-/// A port that answers at once from memory, with a hook before the fit.
-#[derive(Default)]
+/// A port that answers at once from memory, with hooks.
 struct Script {
     models: Vec<(Head, Vec<u8>)>,
     active: Option<String>,
+    activation: Option<i64>,
+    activations: i64,
     counts: CorpusCounts,
+    /// `(spam, created_at, digest, features)`, any order.
+    corpus: Vec<(bool, i64, u8, usize)>,
     calls: Vec<&'static str>,
     lease: Vec<bool>,
-    during_fit: Option<String>,
+    /// Activated, in order, while the model is fitted.
+    during_fit: Vec<String>,
     vanish_on_weights: bool,
+    /// The job is cancelled right after the renewal of this step said yes.
+    cancel_after: Option<&'static str>,
+    cancelled: bool,
+}
+
+impl Default for Script {
+    fn default() -> Self {
+        Self {
+            models: Vec::new(),
+            active: None,
+            activation: None,
+            activations: 0,
+            counts: CorpusCounts {
+                spam: 50,
+                ham: 50,
+                newest: Some(1),
+            },
+            corpus: (0..100u8)
+                .map(|i| (i % 2 == 0, i64::from(i / 2), i, 4))
+                .collect(),
+            calls: Vec::new(),
+            lease: Vec::new(),
+            during_fit: Vec::new(),
+            vanish_on_weights: false,
+            cancel_after: None,
+            cancelled: false,
+        }
+    }
+}
+
+impl Script {
+    fn set_active(&mut self, id: &str) {
+        if self.active.as_deref() != Some(id) {
+            self.activations += 1;
+            self.activation = Some(self.activations);
+            self.active = Some(id.to_owned());
+        }
+    }
+
+    fn head(&self, id: &str) -> Option<Head> {
+        let mut head = self.models.iter().find(|m| m.0.id == id)?.0.clone();
+        head.activation = if self.active.as_deref() == Some(id) {
+            self.activation
+        } else {
+            None
+        };
+        Some(head)
+    }
 }
 
 struct ScriptPort(Mutex<Script>);
@@ -408,28 +464,32 @@ impl ScriptPort {
                 version,
                 bits: 10,
                 extractor_version: 1,
+                activation: None,
             },
             bytes,
         ));
         id
     }
+
+    fn activate_now(&self, id: &str) {
+        self.with().set_active(id);
+    }
+}
+
+fn ready<T: Send + 'static>(value: T) -> BoxFuture<'static, PortResult<T>> {
+    Box::pin(std::future::ready(Ok(value)))
 }
 
 impl Port for ScriptPort {
     fn active(&self) -> BoxFuture<'_, PortResult<Option<Head>>> {
         let mut s = self.with();
         s.calls.push("active");
-        let head = s
-            .active
-            .clone()
-            .and_then(|id| s.models.iter().find(|m| m.0.id == id).map(|m| m.0.clone()));
-        Box::pin(std::future::ready(Ok(head)))
+        let head = s.active.clone().and_then(|id| s.head(&id));
+        ready(head)
     }
 
     fn head<'a>(&'a self, id: &'a str) -> BoxFuture<'a, PortResult<Option<Head>>> {
-        let s = self.with();
-        let head = s.models.iter().find(|m| m.0.id == id).map(|m| m.0.clone());
-        Box::pin(std::future::ready(Ok(head)))
+        ready(self.with().head(id))
     }
 
     fn weights<'a>(&'a self, id: &'a str) -> BoxFuture<'a, PortResult<Option<Vec<u8>>>> {
@@ -440,38 +500,66 @@ impl Port for ScriptPort {
         } else {
             s.models.iter().find(|m| m.0.id == id).map(|m| m.1.clone())
         };
-        Box::pin(std::future::ready(Ok(bytes)))
+        ready(bytes)
     }
 
     fn counts(&self) -> BoxFuture<'_, PortResult<CorpusCounts>> {
         let mut s = self.with();
         s.calls.push("counts");
-        Box::pin(std::future::ready(Ok(s.counts)))
+        ready(s.counts)
     }
 
     fn page(
         &self,
-        _: Label,
-        _: Option<(i64, Vec<u8>)>,
-        _: i64,
+        label: Label,
+        after: Option<(i64, Vec<u8>)>,
+        limit: i64,
     ) -> BoxFuture<'_, PortResult<Vec<CorpusSample>>> {
-        self.with().calls.push("page");
-        Box::pin(std::future::ready(Ok(Vec::new())))
+        let mut s = self.with();
+        s.calls.push("page");
+        let mut rows: Vec<(i64, u8, usize)> = s
+            .corpus
+            .iter()
+            .filter(|r| r.0 == (label == Label::Spam))
+            .map(|r| (r.1, r.2, r.3))
+            .collect();
+        rows.sort_by_key(|r| std::cmp::Reverse((r.0, r.1)));
+        let page = rows
+            .into_iter()
+            .filter(|r| {
+                after
+                    .as_ref()
+                    .is_none_or(|(t, d)| (r.0, vec![r.1; 32]) < (*t, d.clone()))
+            })
+            .take(limit as usize)
+            .map(|(at, digest, n)| CorpusSample {
+                digest: vec![digest; 32],
+                label: label.as_str().into(),
+                source: "admin".into(),
+                extractor_version: 1,
+                features: (0..n as u32)
+                    .flat_map(|i| [i.to_le_bytes(), 0.5f32.to_le_bytes()].concat())
+                    .collect(),
+                org: None,
+                created_at: at,
+            })
+            .collect();
+        ready(page)
     }
 
     fn fit(&self, request: FitRequest) -> BoxFuture<'_, PortResult<Result<Fit, TrainError>>> {
         let mut s = self.with();
         s.calls.push("fit");
-        if let Some(id) = s.during_fit.take() {
-            s.active = Some(id);
+        for id in std::mem::take(&mut s.during_fit) {
+            s.set_active(&id);
         }
-        let validation = rp_spam::ml::Evaluation {
-            log_loss: 0.1,
-            ..Default::default()
-        };
         let fit = Fit {
             model: LogisticModel::zeros(10),
-            validation: validation.clone(),
+            validation: rp_spam::ml::Evaluation {
+                log_loss: 0.1,
+                samples: request.samples.len() as u64,
+                ..Default::default()
+            },
             active_validation: request.active.map(|_| rp_spam::ml::Evaluation {
                 log_loss: 0.2,
                 ..Default::default()
@@ -481,65 +569,74 @@ impl Port for ScriptPort {
             epochs: 1,
             best_epoch: 1,
         };
-        Box::pin(std::future::ready(Ok(Ok(fit))))
+        ready(Ok(fit))
     }
 
-    fn insert(&self, _: NewVersion) -> BoxFuture<'_, PortResult<Head>> {
+    fn insert(
+        &self,
+        _: NewVersion,
+        fence: Option<JobFence>,
+    ) -> BoxFuture<'_, PortResult<Option<Head>>> {
+        if fence.is_some() && self.with().cancelled {
+            self.with().calls.push("insert refused");
+            return ready(None);
+        }
         self.with().calls.push("insert");
         let id = self.add(LogisticModel::zeros(10).to_bytes());
-        let head = self
-            .with()
-            .models
-            .iter()
-            .find(|m| m.0.id == id)
-            .unwrap()
-            .0
-            .clone();
-        Box::pin(std::future::ready(Ok(head)))
+        ready(self.with().head(&id))
     }
 
     fn activate<'a>(
         &'a self,
         id: &'a str,
         guard: ActiveGuard,
+        fence: Option<JobFence>,
     ) -> BoxFuture<'a, PortResult<Activation>> {
         let mut s = self.with();
+        if fence.is_some() && s.cancelled {
+            s.calls.push("activate refused");
+            return ready(Activation::Fenced);
+        }
         s.calls.push("activate");
         let outcome = match guard {
-            ActiveGuard::Expect(expected) if expected != s.active => Activation::Changed {
+            ActiveGuard::Expect(expected) if expected != s.activation => Activation::Changed {
                 active: s.active.clone(),
             },
             _ => {
-                s.active = Some(id.to_owned());
+                s.set_active(id);
                 Activation::Activated
             }
         };
-        Box::pin(std::future::ready(Ok(outcome)))
+        ready(outcome)
     }
 }
 
 impl Lease for ScriptPort {
-    fn renew<'a>(&'a self, _: &'a str) -> BoxFuture<'a, PortResult<bool>> {
+    fn renew<'a>(&'a self, progress: &'a str) -> BoxFuture<'a, PortResult<bool>> {
         let mut s = self.with();
         s.calls.push("renew");
-        let yes = if s.lease.is_empty() {
-            true
-        } else {
-            s.lease.remove(0)
-        };
-        Box::pin(std::future::ready(Ok(yes)))
+        let yes = !s.cancelled
+            && if s.lease.is_empty() {
+                true
+            } else {
+                s.lease.remove(0)
+            };
+        if yes && s.cancel_after.is_some_and(|step| progress.contains(step)) {
+            s.cancelled = true;
+        }
+        ready(yes)
+    }
+
+    fn fence(&self) -> JobFence {
+        JobFence {
+            job: "j".into(),
+            owner: "me".into(),
+        }
     }
 }
 
 fn script() -> ScriptPort {
-    ScriptPort(Mutex::new(Script {
-        counts: CorpusCounts {
-            spam: 50,
-            ham: 50,
-            newest: Some(1),
-        },
-        ..Script::default()
-    }))
+    ScriptPort(Mutex::new(Script::default()))
 }
 
 fn options() -> TrainOptions {
@@ -555,13 +652,108 @@ fn options() -> TrainOptions {
     }
 }
 
+/// The samples a training got, from the fit's validation count.
+async fn trained_on(port: &ScriptPort, options: &TrainOptions) -> Result<u64, TrainFailure> {
+    Ok(control::train(port, port, options)
+        .await?
+        .validation
+        .samples)
+}
+
+#[tokio::test]
+async fn loading_takes_the_newest_samples_within_both_bounds() {
+    // At most max_per_class of each class.
+    let port = script();
+    let mut bounded = options();
+    bounded.max_per_class = 20;
+    assert_eq!(trained_on(&port, &bounded).await.unwrap(), 40);
+    // Half the memory budget per class: 4 features of 8 bytes and 64 bytes
+    // of overhead each, so 12 samples' worth stops at 12 of each.
+    let port = script();
+    let mut tight = options();
+    tight.budget_bytes = 2 * 12 * (4 * 8 + 64);
+    let report = control::train(&port, &port, &tight).await.unwrap();
+    assert_eq!(report.samples, 24);
+    assert!(report.truncated);
+    // A budget below the minimum loads too few to train.
+    let port = script();
+    let mut starved = options();
+    starved.budget_bytes = 2 * 5 * (4 * 8 + 64);
+    assert_eq!(
+        control::train(&port, &port, &starved).await.unwrap_err(),
+        TrainFailure::NotEnoughLoaded {
+            spam: 5,
+            ham: 5,
+            min: 10
+        }
+    );
+    assert!(!port.with().calls.contains(&"fit"));
+}
+
+#[tokio::test]
+async fn loading_pages_until_a_short_page_and_renews_on_long_loads() {
+    let port = script();
+    let mut small = options();
+    small.page = 3;
+    assert_eq!(trained_on(&port, &small).await.unwrap(), 100);
+    let calls = port.with().calls.clone();
+    // 50 per class in pages of 3: 16 full pages and a short one each.
+    assert_eq!(calls.iter().filter(|c| **c == "page").count(), 34);
+    // Loading, every 16 pages (twice), training, storing, activating.
+    assert_eq!(calls.iter().filter(|c| **c == "renew").count(), 6);
+    // Exactly full pages end with an empty one.
+    let port = script();
+    let mut exact = options();
+    exact.page = 10;
+    trained_on(&port, &exact).await.unwrap();
+    assert_eq!(
+        port.with().calls.iter().filter(|c| **c == "page").count(),
+        12
+    );
+}
+
+#[tokio::test]
+async fn a_job_cancelled_after_a_renewal_said_yes_stores_and_activates_nothing() {
+    // Found by review: the store's fence, not the renewal, keeps rule 6.
+    let port = script();
+    port.with().cancel_after = Some("storing");
+    assert_eq!(
+        control::train(&port, &port, &options()).await.unwrap_err(),
+        TrainFailure::Stale
+    );
+    assert!(port.with().calls.contains(&"insert refused"));
+    assert!(port.with().models.is_empty());
+
+    let port = script();
+    port.with().cancel_after = Some("activating");
+    assert_eq!(
+        control::train(&port, &port, &options()).await.unwrap_err(),
+        TrainFailure::Stale
+    );
+    assert!(port.with().calls.contains(&"activate refused"));
+    assert_eq!(port.with().active, None);
+}
+
+#[tokio::test]
+async fn an_activation_away_and_back_during_training_still_wins() {
+    // Found by review: A, then B, then A again while it trained.
+    let port = script();
+    let a = port.add(LogisticModel::zeros(10).to_bytes());
+    let b = port.add(LogisticModel::zeros(10).to_bytes());
+    port.activate_now(&a);
+    port.with().during_fit = vec![b, a.clone()];
+    let report = control::train(&port, &port, &options()).await.unwrap();
+    assert!(!report.activated, "{report:?}");
+    assert_eq!(port.with().active, Some(a));
+}
+
 #[tokio::test]
 async fn a_training_whose_rival_vanished_stops_instead_of_competing_with_nothing() {
     // Found by the model test (seed 29): the active version read before
     // training was replaced and deleted before its weights were read.
     let port = script();
     let id = port.add(LogisticModel::zeros(10).to_bytes());
-    port.with().active = Some(id);
+    port.activate_now(&id);
     port.with().vanish_on_weights = true;
     let outcome = control::train(&port, &port, &options()).await;
     assert!(matches!(outcome, Err(TrainFailure::Port(_))), "{outcome:?}");
@@ -573,8 +765,8 @@ async fn an_activation_during_training_wins_over_the_trained_model() {
     let port = script();
     let first = port.add(LogisticModel::zeros(10).to_bytes());
     let chosen = port.add(LogisticModel::zeros(10).to_bytes());
-    port.with().active = Some(first);
-    port.with().during_fit = Some(chosen.clone());
+    port.activate_now(&first);
+    port.with().during_fit = vec![chosen.clone()];
     let report = control::train(&port, &port, &options()).await.unwrap();
     assert!(!report.activated);
     assert!(
@@ -627,7 +819,7 @@ async fn a_broken_active_version_is_refused_once_and_not_loaded_again() {
     let mut broken = LogisticModel::zeros(10).to_bytes();
     broken[40] ^= 1;
     let id = port.add(broken);
-    port.with().active = Some(id);
+    port.activate_now(&id);
     let node = Node::new(Arc::new(MlAnalyzer::new()), Arc::new(Metrics::default()));
     node.analyzer()
         .set_model(Some(Arc::new(LogisticModel::zeros(10).with_version(99))));
@@ -665,13 +857,18 @@ async fn a_broken_active_version_is_refused_once_and_not_loaded_again() {
         fn fit(&self, _: FitRequest) -> BoxFuture<'_, PortResult<Result<Fit, TrainError>>> {
             unreachable!()
         }
-        fn insert(&self, _: NewVersion) -> BoxFuture<'_, PortResult<Head>> {
+        fn insert(
+            &self,
+            _: NewVersion,
+            _: Option<JobFence>,
+        ) -> BoxFuture<'_, PortResult<Option<Head>>> {
             unreachable!()
         }
         fn activate<'a>(
             &'a self,
             _: &'a str,
             _: ActiveGuard,
+            _: Option<JobFence>,
         ) -> BoxFuture<'a, PortResult<Activation>> {
             unreachable!()
         }
@@ -693,7 +890,135 @@ fn a_training_is_due_only_with_new_samples_after_the_period() {
     assert!(!control::due(5000, 1, None, &counts, 20, true));
     assert!(!control::due(5000, 0, None, &counts, 20, false));
     assert!(!control::due(5000, 1, None, &counts, 31, false));
+    let few_ham = CorpusCounts { ham: 19, ..counts };
+    assert!(!control::due(5000, 1, None, &few_ham, 20, false));
+    let few_spam = CorpusCounts { spam: 19, ..counts };
+    assert!(!control::due(5000, 1, None, &few_spam, 20, false));
     assert!(!control::due(5000, 1, Some(4000), &counts, 20, false));
     assert!(control::due(7600, 1, Some(4000), &counts, 20, false));
     assert!(!control::due(7600, 1, Some(5000), &counts, 20, false));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_training_waits_a_period_before_it_is_queued_again() {
+    // Found by review: due() looked at versions only, so a training that
+    // failed every time was queued again every scheduler round.
+    let env = env(20).await;
+    let now = unix_now();
+    for i in 0..25u8 {
+        for (label, base) in [("spam", 0u8), ("ham", 100)] {
+            env.spam()
+                .put_corpus_sample(CorpusSample {
+                    digest: vec![base + i; 32],
+                    label: label.into(),
+                    source: "admin".into(),
+                    extractor_version: i64::from(EXTRACTOR_VERSION),
+                    // Not a whole number of pairs: unreadable.
+                    features: vec![1, 2, 3],
+                    org: None,
+                    created_at: now,
+                })
+                .await
+                .unwrap();
+        }
+    }
+    assert!(env.models.schedule_once(now).await.unwrap());
+    assert_eq!(env.models.run_one_job().await.unwrap(), None);
+    let job = env.spam().spam_jobs(1).await.unwrap().remove(0);
+    assert_eq!(job.state, JOB_FAILED);
+    assert!(
+        job.error.as_deref().unwrap().contains("could be loaded"),
+        "{job:?}"
+    );
+    let ended = env.spam().last_model_job_end().await.unwrap().unwrap();
+    assert!(!env.models.schedule_once(ended + 300).await.unwrap());
+    // A period later, with new samples, it is tried again.
+    let mut fresh = env
+        .spam()
+        .corpus_page("spam", i64::from(EXTRACTOR_VERSION), None, 1)
+        .await
+        .unwrap()
+        .remove(0);
+    fresh.digest = vec![99; 32];
+    fresh.created_at = ended + 10;
+    env.spam().put_corpus_sample(fresh).await.unwrap();
+    assert!(env.models.schedule_once(ended + 3700).await.unwrap());
+}
+
+#[tokio::test]
+async fn only_the_node_holding_the_scheduler_lease_queues() {
+    let env = env(20).await;
+    let (_, other) = env.node("node-b");
+    let now = unix_now();
+    // Node A takes the lease while there is nothing to do.
+    assert!(!env.models.schedule_once(now).await.unwrap());
+    feed(&env, 25, 0).await;
+    assert!(!other.schedule_once(now + 1).await.unwrap());
+    assert!(env.spam().spam_jobs(10).await.unwrap().is_empty());
+    assert!(env.models.schedule_once(now + 1).await.unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_training_deletes_old_versions_and_activations_tell_the_sync_loop() {
+    let env = env(20).await;
+    for _ in 0..12 {
+        store_version(&env, LogisticModel::zeros(12).to_bytes(), 12).await;
+    }
+    feed(&env, 25, 0).await;
+    let mut notices = env.mail.subscribe(crate::antispam::ANTISPAM_CHANNEL);
+    env.models.request_training("root").await.unwrap();
+    let report = env.models.run_one_job().await.unwrap().unwrap();
+    assert!(report.activated);
+    let versions = env.spam().models().await.unwrap();
+    assert_eq!(versions.len(), 10);
+    assert!(versions.iter().any(|v| v.active));
+    tokio::time::timeout(std::time::Duration::from_secs(5), notices.changed())
+        .await
+        .expect("a training's activation is announced");
+
+    let mut notices = env.mail.subscribe(crate::antispam::ANTISPAM_CHANNEL);
+    let older = versions.last().unwrap().id.clone();
+    env.models.activate(&older).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), notices.changed())
+        .await
+        .expect("an administrator's activation is announced");
+}
+
+#[tokio::test]
+async fn a_claimed_job_holds_its_lease_longer_than_a_fit_may_take() {
+    let env = env(20).await;
+    let job = env.models.queue_training("root").await.unwrap();
+    let now = unix_now();
+    let claimed = env
+        .spam()
+        .claim_model_job("node-a", now, now + JOB_LEASE.as_secs() as i64)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed.id, job.id);
+    let lease = JobLease {
+        store: env.mail.store.clone(),
+        id: job.id.clone(),
+        owner: "node-a".into(),
+    };
+    assert!(lease.renew("{}").await.unwrap());
+    let renewed = env.spam().spam_job(&job.id).await.unwrap().unwrap();
+    let held = renewed.lease_until.unwrap() - unix_now();
+    assert!(held > FIT_TIMEOUT.as_secs() as i64, "{held}");
+}
+
+#[tokio::test]
+async fn a_version_that_vanishes_during_a_reload_leaves_the_node_as_it_was() {
+    let port = script();
+    let id = port.add(LogisticModel::zeros(10).to_bytes());
+    port.activate_now(&id);
+    port.with().vanish_on_weights = true;
+    let node = Node::new(Arc::new(MlAnalyzer::new()), Arc::new(Metrics::default()));
+    node.analyzer()
+        .set_model(Some(Arc::new(LogisticModel::zeros(10).with_version(7))));
+    assert!(node.reload(&port).await.is_err());
+    assert_eq!(node.analyzer().version(), Some(7));
+    // And the next reload, once it can read it, loads it.
+    port.with().vanish_on_weights = false;
+    assert_eq!(node.reload(&port).await.unwrap(), Reloaded::Installed(1));
 }

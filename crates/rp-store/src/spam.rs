@@ -242,6 +242,9 @@ pub struct ModelRecord {
     pub samples: i64,
     pub active: bool,
     pub activated_at: Option<i64>,
+    /// Unique per activation, growing: set each time the version becomes
+    /// the active one, so a version activated again is told apart.
+    pub activation: Option<i64>,
     pub created_by: String,
 }
 
@@ -262,9 +265,18 @@ pub struct NewModel {
 pub enum ActiveGuard {
     /// Whatever is active (an administrator's choice).
     Any,
-    /// Only if this one, or none, is still active (a training that compared
-    /// its model against it).
-    Expect(Option<String>),
+    /// Only if the activation with this number, or none, is still the
+    /// current one (a training that compared its model against it). A
+    /// version activated away and back again has a new number.
+    Expect(Option<i64>),
+}
+
+/// The job a write is made for: the store refuses the write when the job
+/// is not running for `owner` when it acts (taken over or cancelled).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobFence {
+    pub job: String,
+    pub owner: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -276,6 +288,8 @@ pub enum Activation {
     Changed {
         active: Option<String>,
     },
+    /// The fence's job is no longer its owner's; nothing changed.
+    Fenced,
 }
 
 /// Statistical models and their corpus (docs/spam-engine.md 5 ml). Lane E.
@@ -298,8 +312,13 @@ pub trait ModelStore: Send + Sync + 'static {
     /// samples of other extractor versions than `extractor_version`.
     async fn trim_corpus(&self, label: &str, keep: i64, extractor_version: i64) -> Result<u64>;
 
-    /// Stores a new, inactive version and returns it with its number.
-    async fn insert_model(&self, model: NewModel) -> Result<ModelRecord>;
+    /// Stores a new, inactive version and returns it with its number;
+    /// `None` when `fence` fails.
+    async fn insert_model(
+        &self,
+        model: NewModel,
+        fence: Option<JobFence>,
+    ) -> Result<Option<ModelRecord>>;
     /// Every version, newest first.
     async fn models(&self) -> Result<Vec<ModelRecord>>;
     async fn model(&self, id: &str) -> Result<Option<ModelRecord>>;
@@ -309,7 +328,13 @@ pub trait ModelStore: Send + Sync + 'static {
     /// antispam revision when that changed anything. Activations are
     /// serialized: of two racing ones with the same `Expect` guard, one
     /// sees the other's result.
-    async fn activate_model(&self, id: &str, guard: ActiveGuard, now: i64) -> Result<Activation>;
+    async fn activate_model(
+        &self,
+        id: &str,
+        guard: ActiveGuard,
+        fence: Option<JobFence>,
+        now: i64,
+    ) -> Result<Activation>;
     /// Deletes inactive versions other than the newest `keep` ones.
     async fn prune_models(&self, keep: i64) -> Result<u64>;
 
@@ -324,6 +349,8 @@ pub trait ModelStore: Send + Sync + 'static {
     /// Whether a training job is queued, or running with a lease that has
     /// not run out at `now`.
     async fn model_job_pending(&self, now: i64) -> Result<bool>;
+    /// When the newest training job that ended (done or failed) ended.
+    async fn last_model_job_end(&self) -> Result<Option<i64>>;
 }
 
 /// Everything the engine stores.
