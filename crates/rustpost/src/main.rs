@@ -929,7 +929,7 @@ async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<
                 analyzers = runtime.engine.analyzers().len(),
                 "content filter enabled"
             );
-            parts.start(&mut tasks, &mail, &config.hostname, revision);
+            parts.start(&mut tasks, &mail, revision);
             smtp.spam = Some(runtime.clone());
             Some(runtime)
         }
@@ -1222,7 +1222,8 @@ async fn main() -> anyhow::Result<()> {
         }
         Top::Dns { domain, check } => print_dns(&config, &domain, check).await,
         Top::Antispam(command) => {
-            spam_bayes::run(open_mail(&config).await?, &config.hostname, command).await
+            let (mail, postgres, _) = open_stores(&config).await?;
+            spam_bayes::run(mail, postgres as Arc<dyn rp_store::Store>, &config, command).await
         }
         Top::Blobs(BlobsCommand::Check { backend }) => {
             let backend = match backend {

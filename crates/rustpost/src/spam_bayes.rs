@@ -34,23 +34,37 @@ pub enum AntispamCommand {
     BayesStats,
 }
 
-pub async fn run(mail: Mail, hostname: &str, command: AntispamCommand) -> anyhow::Result<()> {
-    let (settings, version) = rp_mail::spam_bayes::stored_settings(&mail).await?;
-    let engine = Arc::new(rp_spam::Engine::new(
-        settings,
-        version,
-        vec![],
-        Arc::new(rp_spam::Metrics::default()),
-    ));
-    let node = format!("{hostname}/cli/{}", std::process::id());
-    let bayes = SpamBayes::new(mail, engine, vec![], node);
-    match command {
+/// Runs a command with the same learners `rustpost serve` has, so an
+/// import teaches the model corpus, reputation, campaigns and Rspamd too
+/// (docs/spam-engine.md 8), and flushes their counters at the end.
+pub async fn run(
+    mail: Mail,
+    store: Arc<dyn rp_store::Store>,
+    config: &crate::config::Config,
+    command: AntispamCommand,
+) -> anyhow::Result<()> {
+    let mut parts = crate::spam::SpamParts::build(config, store, &mail).await?;
+    mail.load_spam(&parts.runtime)
+        .await
+        .context("reading the content filter settings")?;
+    let node = format!("{}/cli/{}", config.hostname, std::process::id());
+    let bayes = SpamBayes::new(
+        mail,
+        parts.runtime.engine.clone(),
+        parts.listeners.clone(),
+        node,
+    );
+    let flushing = parts.run_writers();
+    let result = match command {
         AntispamCommand::Train { label, paths } => {
             let label = Label::parse(&label).context("--label is spam or ham")?;
             train(&bayes, label, &paths).await
         }
         AntispamCommand::BayesStats => stats(&bayes).await,
-    }
+    };
+    parts.shutdown().await;
+    drop(flushing);
+    result
 }
 
 /// Message files under `path`: the file itself, or every regular file in
@@ -261,5 +275,48 @@ mod store_tests {
         // Again: known already, nothing counts twice.
         train(&bayes, Label::Spam, &[mbox_path]).await.unwrap();
         assert_eq!(bayes.stats(10).await.unwrap().kinds[0].spam, 4);
+    }
+}
+
+#[cfg(test)]
+mod learner_tests {
+    use super::*;
+    use rp_store::Store;
+
+    /// An import teaches every learner `rustpost serve` has, the model
+    /// corpus included (a review found it reached Bayes alone).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_import_reaches_the_model_corpus() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(rp_store_postgres::testing::store().await);
+        let blobs = rp_blob::FsBlobStore::new(dir.path().join("blobs"));
+        let mail = Mail::new(store.clone(), Arc::new(blobs));
+        let file = dir.path().join("1.eml");
+        std::fs::write(
+            &file,
+            "Message-ID: <1@x.test>\r\nFrom: x@x.test\r\nSubject: cheap pills\r\n\r\nbuy cheap pills now\r\n",
+        )
+        .unwrap();
+        let config: crate::config::Config = toml::from_str(
+            "hostname = \"mx.test\"\n[store]\nurl = \"postgres://unused\"\n[blobs]\nbackend = \"fs\"\n[blobs.fs]\npath = \"/unused\"\n[smtp]\nlisten = \"127.0.0.1:0\"\n",
+        )
+        .unwrap();
+        run(
+            mail,
+            store.clone() as Arc<dyn rp_store::Store>,
+            &config,
+            AntispamCommand::Train {
+                label: "spam".into(),
+                paths: vec![file],
+            },
+        )
+        .await
+        .unwrap();
+        let counts = store
+            .spam()
+            .corpus_counts(i64::from(rp_spam::features::EXTRACTOR_VERSION))
+            .await
+            .unwrap();
+        assert_eq!(counts.spam, 1);
     }
 }

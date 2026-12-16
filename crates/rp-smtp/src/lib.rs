@@ -1041,9 +1041,15 @@ impl Session {
                         && let Some(spam) = &self.config.spam
                     {
                         let emails: Vec<_> = outcome.stored.iter().map(|d| d.email_id).collect();
-                        self.mail
-                            .queue_for_categories(spam, account.id, &emails)
-                            .await;
+                        // Never holds the reply up for long: the
+                        // categories are a nicety, the mail is stored.
+                        let queued = self.mail.queue_for_categories(spam, account.id, &emails);
+                        if tokio::time::timeout(CATEGORY_QUEUE_TIMEOUT, queued)
+                            .await
+                            .is_err()
+                        {
+                            tracing::warn!(account = %account.id, "queueing for categories timed out");
+                        }
                     }
                     filters.push(outcome.trace);
                     fates[at] = RcptFate::Stored {
@@ -1409,6 +1415,9 @@ impl Session {
         Ok(raw)
     }
 }
+
+/// The longest queueing a delivered message for categories may take.
+const CATEGORY_QUEUE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The most bytes the copies of one message may take: one per distinct set
 /// of header fields until then, one per disposition after.

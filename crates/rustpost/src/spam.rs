@@ -40,8 +40,13 @@ pub struct SpamParts {
     pub listeners: Vec<Arc<dyn TrainingListener>>,
     /// Told about every submission, besides the contacts.
     pub observers: Vec<Arc<dyn SubmitObserver>>,
+    /// This process's name in leases: host, process and a random part,
+    /// unique even for containers that share a host name and PID 1.
+    pub node: String,
     /// Background loops to start with the server.
-    starts: Starts,
+    loops: Vec<Loop>,
+    /// The buffered writers, which a command-line run needs too.
+    writers: Vec<Loop>,
     /// What to flush when the server stops.
     shutdowns: Vec<Shutdown>,
 }
@@ -104,7 +109,12 @@ impl SpamParts {
             publishers,
         ));
         let engine = runtime.engine.clone();
-        let node = format!("{}/{}", config.hostname, std::process::id());
+        let node = format!(
+            "{}/{}/{}",
+            config.hostname,
+            std::process::id(),
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        );
         let models = rp_mail::spam_model::Models::new(mail, engine.clone(), ml, node.clone());
         let listeners: Vec<Arc<dyn TrainingListener>> = vec![
             Arc::new(
@@ -128,19 +138,26 @@ impl SpamParts {
                 .await
                 .context("setting up correspondents")?,
         )];
-        let mut starts: Starts = Vec::new();
+        let mut loops: Vec<Loop> = Vec::new();
+        let mut writers: Vec<Loop> = Vec::new();
         let mut shutdowns: Vec<Shutdown> = Vec::new();
         // The sources run their writers, and flush them on a clean stop.
         {
             let run = reputation.clone();
-            starts.push(Box::pin(async move {
-                run.run().await;
-                Ok(())
+            writers.push(Loop::new("reputation writer", move || {
+                let run = run.clone();
+                async move {
+                    run.run().await;
+                    Ok(())
+                }
             }));
             let run = campaigns.clone();
-            starts.push(Box::pin(async move {
-                run.run().await;
-                Ok(())
+            writers.push(Loop::new("campaign writer", move || {
+                let run = run.clone();
+                async move {
+                    run.run().await;
+                    Ok(())
+                }
             }));
             let stop = reputation.clone();
             shutdowns.push(Box::new(move || {
@@ -153,28 +170,34 @@ impl SpamParts {
                 Box::pin(async move { stop.shutdown(WRITER_SHUTDOWN).await })
             }));
         }
-        starts.push(Box::pin(purge_loop(store, engine, node)));
+        {
+            let (store, engine, node) = (store.clone(), engine.clone(), node.clone());
+            loops.push(Loop::new("reputation purge", move || {
+                purge_loop(store.clone(), engine.clone(), node.clone())
+            }));
+        }
         // The statistical model: trainings, the retraining schedule, and
         // loading the active version (docs/spam-engine.md 5, ml).
-        for run in [
-            Box::pin({
-                let models = models.clone();
-                async move {
-                    models.run_jobs().await;
-                    Ok(())
-                }
-            }) as Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>>,
-            Box::pin({
-                let models = models.clone();
-                async move {
-                    models.run_scheduler().await;
-                    Ok(())
-                }
-            }),
-            Box::pin(reload_loop(models.clone())),
-        ] {
-            starts.push(run);
-        }
+        let jobs = models.clone();
+        loops.push(Loop::new("model trainings", move || {
+            let models = jobs.clone();
+            async move {
+                models.run_jobs().await;
+                Ok(())
+            }
+        }));
+        let scheduler = models.clone();
+        loops.push(Loop::new("model schedule", move || {
+            let models = scheduler.clone();
+            async move {
+                models.run_scheduler().await;
+                Ok(())
+            }
+        }));
+        let reload = models.clone();
+        loops.push(Loop::new("model reload", move || {
+            reload_loop(reload.clone())
+        }));
         Ok(Self {
             runtime,
             classify,
@@ -182,56 +205,80 @@ impl SpamParts {
             bayes: None,
             listeners,
             observers,
-            starts,
+            node,
+            loops,
+            writers,
             shutdowns,
         })
     }
 
-    /// Starts the background loops: settings sync, housekeeping, writers,
-    /// purges. `loaded` is the revision the runtime was loaded at.
-    pub fn start(
-        &mut self,
-        tasks: &mut JoinSet<anyhow::Result<()>>,
-        mail: &Mail,
-        hostname: &str,
-        loaded: i64,
-    ) {
-        let sync = mail.clone().sync_spam(
-            self.runtime.clone(),
-            loaded,
-            rp_mail::antispam::ANTISPAM_POLL,
-        );
-        tasks.spawn(async move {
-            sync.await;
-            Ok(())
-        });
-        tasks.spawn(housekeeping(mail.clone(), hostname.to_owned()));
+    /// Starts the background loops: settings sync, housekeeping, learning,
+    /// classification, writers, purges, each supervised (a loop that ends
+    /// or panics is logged and started again). `loaded` is the revision
+    /// the runtime was loaded at.
+    pub fn start(&mut self, tasks: &mut JoinSet<anyhow::Result<()>>, mail: &Mail, loaded: i64) {
+        let (sync_mail, runtime) = (mail.clone(), self.runtime.clone());
+        let revision = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(loaded));
+        self.loops.push(Loop::new("settings sync", move || {
+            let (mail, runtime) = (sync_mail.clone(), runtime.clone());
+            let loaded = revision.load(std::sync::atomic::Ordering::Relaxed);
+            async move {
+                mail.sync_spam(runtime, loaded, rp_mail::antispam::ANTISPAM_POLL)
+                    .await;
+                Ok(())
+            }
+        }));
+        let (keeper, node) = (mail.clone(), self.node.clone());
+        self.loops.push(Loop::new("housekeeping", move || {
+            housekeeping(keeper.clone(), node.clone())
+        }));
         // Learning from users' moves and administrators' training, with
         // every learner listening (docs/spam-engine.md 8).
         let bayes = rp_mail::spam_bayes::SpamBayes::new(
             mail.clone(),
             self.runtime.engine.clone(),
             self.listeners.clone(),
-            format!("{hostname}/{}", std::process::id()),
+            self.node.clone(),
         );
-        let worker = rp_mail::spam_bayes::spawn(bayes.clone());
-        tasks.spawn(async move {
-            worker.await.ok();
-            Ok(())
-        });
+        let learner = bayes.clone();
+        self.loops.push(Loop::new("feedback and training", move || {
+            let worker = rp_mail::spam_bayes::spawn(learner.clone());
+            async move {
+                worker.await.map_err(|e| anyhow::anyhow!("{e}"))?;
+                Ok(())
+            }
+        }));
         self.bayes = Some(bayes);
-        let classify = mail.clone().run_classify(
+        let (classify_mail, runtime, classify, node) = (
+            mail.clone(),
             self.runtime.clone(),
             self.classify.clone(),
-            format!("{hostname}/{}", std::process::id()),
+            self.node.clone(),
         );
-        tasks.spawn(async move {
-            classify.await;
-            Ok(())
-        });
-        for start in self.starts.drain(..) {
-            tasks.spawn(start);
+        self.loops.push(Loop::new("categories", move || {
+            let work =
+                classify_mail
+                    .clone()
+                    .run_classify(runtime.clone(), classify.clone(), node.clone());
+            async move {
+                work.await;
+                Ok(())
+            }
+        }));
+        for lp in self.loops.drain(..).chain(self.writers.drain(..)) {
+            tasks.spawn(supervise(lp));
         }
+    }
+
+    /// Runs only the buffered writers, for a command-line run that learns
+    /// and must not start the server's other loops. Dropping the set stops
+    /// them; [`SpamParts::shutdown`] flushes what is left.
+    pub fn run_writers(&mut self) -> JoinSet<anyhow::Result<()>> {
+        let mut set = JoinSet::new();
+        for lp in self.writers.drain(..) {
+            set.spawn(supervise(lp));
+        }
+        set
     }
 
     /// Flushes what the writers still hold, briefly.
@@ -242,10 +289,52 @@ impl SpamParts {
     }
 }
 
-type Starts = Vec<Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>>>;
+type LoopFuture = Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>>;
 
-async fn housekeeping(mail: Mail, hostname: String) -> anyhow::Result<()> {
-    let node = format!("{hostname}/{}", std::process::id());
+/// A background loop that can be started again.
+struct Loop {
+    name: &'static str,
+    start: Box<dyn Fn() -> LoopFuture + Send + Sync>,
+}
+
+impl Loop {
+    fn new<F, Fut>(name: &'static str, start: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = anyhow::Result<()>> + Send + 'static,
+    {
+        Self {
+            name,
+            start: Box::new(move || Box::pin(start())),
+        }
+    }
+}
+
+/// How long a loop that ended or panicked waits before it starts again.
+const RESTART_AFTER: Duration = Duration::from_secs(5);
+
+/// Runs a loop forever: these loops never end on their own, so one that
+/// returns, fails or panics is logged and started again. A panic in the
+/// content filter never takes the mail server down with it.
+async fn supervise(lp: Loop) -> anyhow::Result<()> {
+    loop {
+        match tokio::spawn((lp.start)()).await {
+            Ok(Ok(())) => tracing::warn!(
+                task = lp.name,
+                "content filter task ended; starting it again"
+            ),
+            Ok(Err(error)) => {
+                tracing::error!(task = lp.name, %error, "content filter task failed; starting it again")
+            }
+            Err(error) => {
+                tracing::error!(task = lp.name, %error, "content filter task panicked; starting it again")
+            }
+        }
+        tokio::time::sleep(RESTART_AFTER).await;
+    }
+}
+
+async fn housekeeping(mail: Mail, node: String) -> anyhow::Result<()> {
     loop {
         match mail.spam_housekeeping(&node).await {
             Ok(0) => {}
@@ -282,5 +371,39 @@ async fn purge_loop(
             Err(error) => tracing::warn!(%error, "purging reputation and campaign data failed"),
         }
         tokio::time::sleep(PURGE_EVERY).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test(start_paused = true)]
+    async fn a_loop_that_panics_or_ends_is_started_again() {
+        let starts = Arc::new(AtomicUsize::new(0));
+        let counter = starts.clone();
+        let lp = Loop::new("test", move || {
+            let n = counter.fetch_add(1, Ordering::SeqCst);
+            async move {
+                match n {
+                    0 => panic!("a listener panicked"),
+                    1 => Err(anyhow::anyhow!("the database went away")),
+                    _ => Ok(()),
+                }
+            }
+        });
+        let supervisor = tokio::spawn(supervise(lp));
+        for _ in 0..4 {
+            tokio::time::sleep(RESTART_AFTER + Duration::from_millis(10)).await;
+        }
+        assert!(
+            starts.load(Ordering::SeqCst) >= 4,
+            "{}",
+            starts.load(Ordering::SeqCst)
+        );
+        // The supervisor itself is still running: nothing reached serve.
+        assert!(!supervisor.is_finished());
+        supervisor.abort();
     }
 }

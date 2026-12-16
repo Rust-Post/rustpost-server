@@ -417,3 +417,33 @@ async fn a_failed_quarantine_is_a_temporary_failure() {
     // Not counted: the sender will try again.
     assert!(server.runtime.metrics().snapshot().messages.is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_mail_kept_out_of_junk_is_queued_for_categories() {
+    let server = server(json!({ "classify": { "enabled": true, "modelDir": "/models" } })).await;
+    let classify = rp_mail::classify::ClassifyRuntime::new();
+    let mut c = Smtp::connect(&server).await;
+    assert!(
+        c.message(&["ana@example.org"], "Hello", "")
+            .await
+            .starts_with("250")
+    );
+    let status = server
+        .mail
+        .classify_status(&server.runtime, &classify)
+        .await
+        .unwrap();
+    assert_eq!(status.pending, 1);
+    assert!(
+        c.message(&["ana@example.org"], "Junky S=6", "")
+            .await
+            .starts_with("250")
+    );
+    assert_eq!(stored(&server, &server.ana, "Junk").await.len(), 1);
+    let status = server
+        .mail
+        .classify_status(&server.runtime, &classify)
+        .await
+        .unwrap();
+    assert_eq!(status.pending, 1);
+}

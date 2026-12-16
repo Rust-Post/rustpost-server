@@ -409,3 +409,68 @@ async fn jobs_are_claimed_once_and_reclaimed_after_their_lease() {
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn a_deleted_domains_policy_goes_with_it() {
+    let store = testing::store().await;
+    let first = store.create_org("first").await.unwrap();
+    store.add_domain(first, "example.org").await.unwrap();
+    store
+        .spam()
+        .put_spam_domain_policy("example.org", "{\"junkThreshold\":1.0}", 5)
+        .await
+        .unwrap();
+    store.delete_domain("example.org").await.unwrap();
+    let second = store.create_org("second").await.unwrap();
+    store.add_domain(second, "example.org").await.unwrap();
+    assert!(
+        store
+            .spam()
+            .spam_domain_policy("example.org")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn a_deleted_accounts_quarantine_and_preferences_go_with_it() {
+    let store = Arc::new(testing::store().await);
+    let org = store.create_org("o").await.unwrap();
+    store.add_domain(org, "example.org").await.unwrap();
+    let ana = store
+        .create_account(org, "ana@example.org", "Ana")
+        .await
+        .unwrap();
+    let ben = store
+        .create_account(org, "ben@example.org", "Ben")
+        .await
+        .unwrap();
+    let spam = store.spam();
+    spam.add_quarantine(entry(org, ana.id, "q-ana", 10))
+        .await
+        .unwrap();
+    spam.add_quarantine(entry(org, ben.id, "q-ben", 10))
+        .await
+        .unwrap();
+    spam.put_spam_user_preference(ana.id, "{}", 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.blob_refs(org, &BlobHash("abc".into())).await.unwrap(),
+        2
+    );
+    store.delete_account(ana.id).await.unwrap();
+    assert!(spam.quarantine_entry("q-ana").await.unwrap().is_none());
+    assert!(spam.quarantine_entry("q-ben").await.unwrap().is_some());
+    assert!(
+        spam.spam_user_preferences(&[ana.id])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        store.blob_refs(org, &BlobHash("abc".into())).await.unwrap(),
+        1
+    );
+}

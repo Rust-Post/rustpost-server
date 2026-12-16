@@ -73,7 +73,8 @@ the classifiers have learned enough, extra score.
    feedback trains that user's and that domain's scopes. The global scope
    and the shared model learn from administrator training only, unless the
    administrator opts in (`bayes.globalFromFeedback`, `ml.learnFromFeedback`,
-   `campaign.shareReports`).
+   `campaign.shareReports`, and `rspamd.learn`: Rspamd's statistics are
+   one for every tenant).
 8. Cold start is neutral: a classifier below its minimum samples
    contributes exactly 0.
 9. A sender's address or domain reputation is used only when the message is

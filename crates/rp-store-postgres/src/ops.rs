@@ -439,8 +439,14 @@ pub async fn delete_domain(conn: &mut Conn, domain: String) -> Result<()> {
         .map_err(map_err)?;
     // The signing keys go with the domain, including the table
     // nodes of the previous version still read, and so do its filter
-    // overrides.
-    for table in ["dkim_signing_key", "dkim_key", "sieve_domain_settings"] {
+    // overrides and its content filter policy (a later owner of the name
+    // must not inherit them).
+    for table in [
+        "dkim_signing_key",
+        "dkim_key",
+        "sieve_domain_settings",
+        "spam_domain_policy",
+    ] {
         let sql = format!("DELETE FROM {table} WHERE domain = $1");
         sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(&info.name)
@@ -876,6 +882,42 @@ pub async fn delete_account(conn: &mut Conn, account: AccountId) -> Result<()> {
             "DELETE FROM {table} WHERE message_id IN \
              (SELECT id FROM queue_message WHERE account_id = $1)"
         );
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(account.to_string())
+            .execute(&mut *conn)
+            .await
+            .map_err(map_err)?;
+    }
+
+    // Held messages of the account go with it, releasing their blob
+    // references, and so do its spam preferences (docs/spam-engine.md 9).
+    let held = sqlx::query(
+        "SELECT org_id, blob_hash, COUNT(*) AS n FROM spam_quarantine \
+         WHERE account_id = $1 GROUP BY org_id, blob_hash",
+    )
+    .bind(account.to_string())
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(map_err)?;
+    for row in &held {
+        let org: String = row.try_get("org_id").map_err(map_err)?;
+        let hash: String = row.try_get("blob_hash").map_err(map_err)?;
+        let n: i64 = row.try_get("n").map_err(map_err)?;
+        sqlx::query(
+            "UPDATE blob SET refs = refs - $1, gc_after = CASE \
+             WHEN refs - $1 <= 0 THEN $2 ELSE gc_after END \
+             WHERE org_id = $3 AND hash = $4",
+        )
+        .bind(n)
+        .bind(now())
+        .bind(org)
+        .bind(hash)
+        .execute(&mut *conn)
+        .await
+        .map_err(map_err)?;
+    }
+    for table in ["spam_quarantine", "spam_user_pref"] {
+        let sql = format!("DELETE FROM {table} WHERE account_id = $1");
         sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(account.to_string())
             .execute(&mut *conn)
