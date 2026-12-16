@@ -86,6 +86,14 @@ async fn server(settings: Value) -> Server {
 
 /// `broken_blobs`: every blob write fails (a full or unwritable disk).
 async fn server_with(settings: Value, broken_blobs: bool) -> Server {
+    server_with_analyzers(settings, broken_blobs, vec![Arc::new(Fake), Arc::new(Down)]).await
+}
+
+async fn server_with_analyzers(
+    settings: Value,
+    broken_blobs: bool,
+    analyzers: Vec<Arc<dyn SpamAnalyzer>>,
+) -> Server {
     let dir = tempfile::tempdir().unwrap();
     let store = rp_store_postgres::testing::store().await;
     if broken_blobs {
@@ -110,7 +118,7 @@ async fn server_with(settings: Value, broken_blobs: bool) -> Server {
         base.extend(extra.clone());
     }
     mail.save_spam_settings(document, 0).await.unwrap();
-    let runtime = Arc::new(SpamRuntime::new(vec![Arc::new(Fake), Arc::new(Down)]));
+    let runtime = Arc::new(SpamRuntime::new(analyzers));
     mail.load_spam(&runtime).await.unwrap();
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -446,4 +454,59 @@ async fn only_mail_kept_out_of_junk_is_queued_for_categories() {
         .await
         .unwrap();
     assert_eq!(status.pending, 1);
+}
+
+/// A reputation analyzer that hands out a copy token per recipient, as
+/// the real one does on delivery: the recipient's account, a dot, its
+/// index.
+struct Copies;
+
+impl SpamAnalyzer for Copies {
+    fn name(&self) -> &'static str {
+        rp_spam::catalog::REPUTATION
+    }
+    fn kind(&self) -> Kind {
+        Kind::Io
+    }
+    fn analyze<'a>(&'a self, input: &'a Input) -> BoxFuture<'a, Result<Output, Failure>> {
+        Box::pin(async move {
+            let fields: Vec<String> = input
+                .envelope
+                .recipients
+                .iter()
+                .enumerate()
+                .map(|(at, r)| format!("{}.{at}", r.account.clone().unwrap_or_default()))
+                .collect();
+            Ok(Output {
+                facts: Some(json!({ "copyFields": fields })),
+                ..Output::default()
+            })
+        })
+    }
+}
+
+/// Each recipient's stored copy names the copy it received, and an
+/// incoming `X-Spam-Copy` field never reaches a mailbox
+/// (docs/spam-engine.md 5, "reputation").
+#[tokio::test(flavor = "multi_thread")]
+async fn each_recipient_gets_its_own_copy_field() {
+    let server = server_with_analyzers(json!({}), false, vec![Arc::new(Copies)]).await;
+    let mut c = Smtp::connect(&server).await;
+    let reply = c
+        .message(
+            &["ana@example.org", "ben@example.org"],
+            "Hello",
+            "X-Spam-Copy: forged.token\r\n",
+        )
+        .await;
+    assert!(reply.starts_with("250"), "{reply}");
+    for (at, account) in [(0, &server.ana), (1, &server.ben)] {
+        let inbox = stored(&server, account, "INBOX").await;
+        assert_eq!(inbox.len(), 1);
+        let fields: Vec<&str> = inbox[0]
+            .lines()
+            .filter(|l| l.starts_with("X-Spam-Copy:"))
+            .collect();
+        assert_eq!(fields, [format!("X-Spam-Copy: {}.{at}", account.id)]);
+    }
 }

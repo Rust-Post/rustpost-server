@@ -224,6 +224,7 @@ impl MessageView {
     /// Parses `raw` within `limits`. Never fails.
     pub fn parse(raw: &[u8], limits: &Limits) -> MessageView {
         let size = raw.len();
+        let whole = raw;
         let truncated = size > limits.max_message_bytes;
         let raw = if truncated {
             &raw[..limits.max_message_bytes]
@@ -253,7 +254,10 @@ impl MessageView {
         let mut digest = Sha256::new();
         digest.update(view.message_id.as_deref().unwrap_or("").as_bytes());
         digest.update([0]);
-        digest.update(raw.get(header_end..).unwrap_or_default());
+        // The whole body, not the analysed start: fields added in front of
+        // the message (our trace fields) must not change where it is cut,
+        // or the same message would digest differently once stored.
+        digest.update(whole.get(header_end..).unwrap_or_default());
         view.digest = digest.finalize().into();
 
         let mut walk = Walk {

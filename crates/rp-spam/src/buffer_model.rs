@@ -26,7 +26,7 @@ const NODES: usize = 3;
 /// Texts, each sent by every sender: a copy is (text, sender), presented
 /// many times.
 const BODIES: u64 = 3;
-const SENDERS: u64 = 4;
+const SENDERS: u64 = 6;
 const STEPS: usize = 400;
 
 fn config() -> Config {
@@ -89,22 +89,43 @@ fn sender(m: u64) -> u64 {
     m % SENDERS
 }
 
+/// Who the senders are: `(envelope, From, network, authenticated)`.
+/// Senders 0 and 2 authenticate; the others do not, and differ from each
+/// other in one part only (1 and 3 in the network, 3 and 5 in the From, 3
+/// and 4 in the envelope), so a copy id that leaves a part out merges two
+/// senders' copies.
+fn identity(s: u64) -> (&'static str, &'static str, u8, bool) {
+    match s {
+        0 => ("bounce@a.test", "news@a.test", 10, true),
+        1 => ("bounce@b.test", "x@b.test", 11, false),
+        2 => ("bounce@c.test", "news@c.test", 12, true),
+        3 => ("bounce@b.test", "x@b.test", 13, false),
+        4 => ("other@b.test", "x@b.test", 13, false),
+        _ => ("bounce@b.test", "y@b.test", 13, false),
+    }
+}
+
 /// The copy's key in the buffer and the store: the real
 /// [`reputation::copy_id`] of the text's digest and the sender's envelope,
-/// network and From, which every presentation of the copy keeps.
-fn copy_key(m: u64) -> [u8; 32] {
-    let s = sender(m);
+/// From and network (or authenticated domain). An authenticated sender
+/// retries from any network (`net`); an unauthenticated one always from
+/// its own: every presentation of a copy has the same key.
+fn copy_key(m: u64, net: u8) -> [u8; 32] {
+    let (envelope, author, own, authenticated) = identity(sender(m));
+    let net = if authenticated { net } else { own };
+    let domain = author.rsplit_once('@').map(|(_, d)| d);
     reputation::copy_id(
         &[body(m) as u8; 32],
-        &format!("bounce{s}@sender{s}.test"),
-        Some(std::net::IpAddr::from([198, 51, 100 + s as u8, 7])),
-        Some(&format!("news@sender{s}.test")),
+        envelope,
+        Some(std::net::IpAddr::from([198, 51, net, 7])),
+        Some(author),
+        domain.filter(|_| authenticated),
     )
 }
 
-/// The counter keys of a copy (six in all): its sender's two.
+/// The counter keys of a copy: its sender's two.
 fn keys_of(m: u64) -> Vec<u8> {
-    vec![sender(m) as u8, 4 + (sender(m) % 2) as u8]
+    vec![sender(m) as u8, 10 + (sender(m) % 2) as u8]
 }
 
 /// The campaign a copy belongs to: its text's.
@@ -117,7 +138,7 @@ fn sender_hash(m: u64) -> u32 {
 }
 
 fn authenticated(m: u64) -> bool {
-    sender(m).is_multiple_of(2)
+    identity(sender(m)).3
 }
 
 /// The bottom-k sketch of some messages' senders, computed from scratch.
@@ -272,7 +293,9 @@ impl World {
             ids: BTreeSet::from([id]),
             overlap: false,
         };
-        let accepted = self.nodes[n].buffer.record(copy_key(message), value, now);
+        let net = self.rng.below(200) as u8;
+        let key = copy_key(message, net);
+        let accepted = self.nodes[n].buffer.record(key, value, now);
         self.log(format!(
             "node {n} records #{id}, message {message} at wall {wall}: {accepted}"
         ));
@@ -280,7 +303,7 @@ impl World {
             let real = self.real;
             let node = &mut self.nodes[n];
             node.accepted.insert(id);
-            node.open_keys.insert(copy_key(message));
+            node.open_keys.insert(key);
             node.first_open.get_or_insert(real);
         }
     }
@@ -490,7 +513,7 @@ impl World {
             return;
         }
         let m = delivered[self.rng.below(delivered.len() as u64) as usize];
-        let found = self.stored.get(&copy_key(m)).copied();
+        let found = self.stored.get(&copy_key(m, 0)).copied();
         self.log(format!(
             "a user reports copy {m}: the store has copy {found:?}"
         ));

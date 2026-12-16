@@ -29,27 +29,39 @@
 //!
 //! 1. A user's report changes the reputation of exactly the keys the
 //!    analyzer authenticated when the reported copy was delivered to the
-//!    user's organization, remembered by copy ([`reputation::copy_id`]:
-//!    digest, envelope sender, client network, From) for
-//!    [`DELIVERY_DAYS`]. The copy of a stored message is read from it
-//!    ([`stored_copy`]): its digest, our leading `Return-Path` field, our
-//!    first `Received` field, its From. A message that was not delivered
-//!    there (appended, imported, written by the user, or older) changes no
-//!    sender's reputation, whatever its header fields claim (rule 9): a
-//!    forged field can only name a copy that was really delivered, with
-//!    the same text from the same sender. Another sender's copy of the
-//!    same text is another copy: a report reaches only the sender of the
-//!    copy reported.
-//! 2. Administrator training without a delivery record falls back to our
+//!    user's organization, remembered by copy ([`reputation::copy_id`])
+//!    for [`DELIVERY_DAYS`].
+//! 2. The reported copy is the one the stored message's
+//!    `X-Spam-Copy` field names ([`SpamHasher::stamp`]): written by inbound
+//!    SMTP for each recipient, its token is the keyed copy id with a MAC
+//!    (HMAC-SHA-256 under a key derived from the installation secret for
+//!    this purpose alone) over the copy and the recipient's account. It is
+//!    never derived again from other header fields: the client writes them
+//!    (`EHLO x([198.51.100.7])` puts an address in our `Received` field),
+//!    and they change once stored. A missing or forged field names no
+//!    copy; a field copied from another message names only a copy the
+//!    reporting account itself received, since the MAC binds the account.
+//!    Incoming fields of that name are removed with the other `X-Spam-*`
+//!    fields; one that stays (stripping switched off) cannot verify.
+//!    A message that was not delivered (appended, imported, written by the
+//!    user, or older than the window) changes no sender's reputation (rule
+//!    9), and a report reaches only the sender of the copy reported, not
+//!    another who sent the same text.
+//! 3. Past the copy budget of inbound SMTP (recipients sharing one stored
+//!    copy), a recipient whose copy names another account reports nothing:
+//!    never the wrong sender.
+//! 4. Administrator training without a delivery record falls back to our
 //!    own `Authentication-Results` field: the administrator chose the
 //!    messages.
-//! 3. A user without an organization reports nothing (rule 7).
-//! 4. Recording correspondents never holds a submission up for more than
+//! 5. A user without an organization reports nothing (rule 7).
+//! 6. Recording correspondents never holds a submission up for more than
 //!    [`OBSERVER_TIMEOUT`].
 
 use crate::spam_writer::{Writer, node_nonce};
 use crate::{Mail, MailError, Result, SentRecipient, SubmitObserver, unix_now};
 use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rp_core::AccountId;
 use rp_spam::buffer::{Config, First};
 use rp_spam::engine::BoxFuture;
@@ -81,10 +93,36 @@ pub const DELIVERY_DAYS: i64 = 30;
 /// The longest the correspondent recorder holds a submission up.
 pub const OBSERVER_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Keyed hashes of what the store must not hold in clear.
+/// Keyed hashes of what the store must not hold in clear, and the tokens
+/// of the `X-Spam-Copy` field.
 pub struct SpamHasher {
     key: Vec<u8>,
+    /// The MAC key of copy tokens: derived for that purpose alone.
+    stamp_key: [u8; 32],
 }
+
+/// HMAC-SHA-256 (RFC 2104).
+fn hmac(key: &[u8; 32], message: &[&[u8]]) -> [u8; 32] {
+    let mut inner = Sha256::new();
+    let mut outer = Sha256::new();
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for (i, byte) in key.iter().enumerate() {
+        ipad[i] ^= byte;
+        opad[i] ^= byte;
+    }
+    inner.update(ipad);
+    for part in message {
+        inner.update(part);
+    }
+    outer.update(opad);
+    outer.update(inner.finalize());
+    outer.finalize().into()
+}
+
+/// Bytes of the copy id and of the MAC in a token.
+const COPY_BYTES: usize = 16;
+const TAG_BYTES: usize = 16;
 
 impl SpamHasher {
     /// With the installation's classifier key, made now if there is none.
@@ -95,11 +133,43 @@ impl SpamHasher {
         // A key of its own, derived from the installation secret that the
         // other learners derive theirs from.
         let key = rp_spam::tokenize::derive_key(&secret, "reputation").to_vec();
-        Ok(Self { key })
+        let stamp_key = rp_spam::tokenize::derive_key(&secret, "reputation copy stamp");
+        Ok(Self { key, stamp_key })
     }
 
+    /// For tests: the stamp key derived from `key`.
     pub fn with_key(key: Vec<u8>) -> Self {
-        Self { key }
+        let stamp_key = rp_spam::tokenize::derive_key(&key, "reputation copy stamp");
+        Self { key, stamp_key }
+    }
+
+    /// The token of `copy` for `account`: the keyed copy id and a MAC over
+    /// it and the account, base64url, joined by a dot (rule 2).
+    pub fn stamp(&self, copy: &[u8; 32], account: &str) -> String {
+        let keyed = self.copy(copy);
+        let tag = hmac(&self.stamp_key, &[&keyed, account.as_bytes()]);
+        format!(
+            "{}.{}",
+            URL_SAFE_NO_PAD.encode(&keyed),
+            URL_SAFE_NO_PAD.encode(&tag[..TAG_BYTES])
+        )
+    }
+
+    /// The keyed copy id a token names, if it was made for `account`.
+    pub fn verify(&self, token: &str, account: &str) -> Option<Vec<u8>> {
+        let (copy, tag) = token.trim().split_once('.')?;
+        let copy = URL_SAFE_NO_PAD.decode(copy).ok()?;
+        let tag = URL_SAFE_NO_PAD.decode(tag).ok()?;
+        if copy.len() != COPY_BYTES || tag.len() != TAG_BYTES {
+            return None;
+        }
+        let expected = hmac(&self.stamp_key, &[&copy, account.as_bytes()]);
+        // In constant time.
+        let differ = expected[..TAG_BYTES]
+            .iter()
+            .zip(&tag)
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b));
+        (differ == 0).then_some(copy)
     }
 
     fn digest(&self, domain: &str, parts: &[&str]) -> [u8; 32] {
@@ -308,6 +378,10 @@ impl ReputationData for ReputationSource {
         })
     }
 
+    fn stamp(&self, copy: &[u8; 32], account: &str) -> Option<String> {
+        Some(self.hasher.stamp(copy, account))
+    }
+
     fn sighting(&self, sighting: Sighting) {
         self.half_life.store(
             reputation::half_life_secs(sighting.half_life_days).to_bits(),
@@ -363,23 +437,18 @@ pub fn message_keys(raw: &[u8], view: &rp_spam::MessageView, hostname: &str) -> 
     keys
 }
 
-/// Which copy a stored message is ([`reputation::copy_id`]): its digest,
-/// the envelope sender of our leading `Return-Path` field, the client
-/// address of our first `Received` field (`from <helo> ([<ip>])`), its
-/// From. `None` without a `Return-Path` (a message SMTP did not deliver).
-pub fn stored_copy(view: &rp_spam::MessageView) -> Option<[u8; 32]> {
-    let return_path = view.field("return-path")?.trim();
-    let mail_from = return_path
-        .strip_prefix('<')
-        .and_then(|rest| rest.strip_suffix('>'))
-        .unwrap_or(return_path);
-    let ip = view.field("received").and_then(|received| {
-        let start = received.find("([")? + 2;
-        let end = received[start..].find("])")? + start;
-        received[start..end].parse::<IpAddr>().ok()
-    });
-    let author = view.author().and_then(|a| a.address.as_deref());
-    Some(reputation::copy_id(&view.digest, mail_from, ip, author))
+/// The keyed copy the stored message's `X-Spam-Copy` fields name for
+/// `account` (rule 2): the first whose token verifies for it.
+pub fn reported_copy(
+    hasher: &SpamHasher,
+    view: &rp_spam::MessageView,
+    account: &str,
+) -> Option<Vec<u8>> {
+    let name = reputation::COPY_FIELD.to_ascii_lowercase();
+    view.fields
+        .iter()
+        .filter(|f| f.name == name)
+        .find_map(|f| hasher.verify(&f.value, account))
 }
 
 fn authserv_id(value: &str) -> Option<String> {
@@ -449,21 +518,20 @@ impl ReputationTrainer {
         let Some((reporter, org)) = reporter(event) else {
             return Ok(None);
         };
-        // Rule 1: the keys the copy had when it was delivered to the
-        // organization whose mailbox holds it.
-        let copy = stored_copy(event.view);
+        // Rules 1 and 2: the keys the copy named for the mailbox's account
+        // had when it was delivered to that account's organization.
+        let copy = event
+            .account
+            .and_then(|account| reported_copy(&self.hasher, event.view, account));
         let delivered = match (event.org.filter(|o| !o.is_empty()), copy) {
             (Some(mailbox_org), Some(copy)) => {
-                self.store
-                    .spam()
-                    .delivery_keys(mailbox_org, &self.hasher.copy(&copy))
-                    .await?
+                self.store.spam().delivery_keys(mailbox_org, &copy).await?
             }
             _ => None,
         };
         let hashed: Vec<(String, Vec<u8>)> = match delivered {
             Some(keys) => keys,
-            // Rule 2.
+            // Rule 4.
             None if event.source.is_admin() => message_keys(event.raw, event.view, &self.hostname)
                 .iter()
                 .map(|k| (k.kind.as_str().to_owned(), self.hasher.key(k)))
