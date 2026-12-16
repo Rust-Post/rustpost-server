@@ -211,7 +211,30 @@ impl CampaignStore for PostgresStore {
     ) -> Result<Option<ReportChange>> {
         let report = report.clone();
         write!(self, |c| async move {
-            let target = nearest(c, hash, max_distance).await?.unwrap_or(hash);
+            // One reporter reports one campaign once, whatever messages of
+            // it they report: the claim is the campaign's fingerprint, the
+            // one their earlier report of it went to if there is one (a
+            // correction goes there), else the nearest.
+            let claimed: Vec<i64> = sqlx::query_scalar(
+                "SELECT target FROM spam_report \
+                 WHERE area = 'campaign' AND reporter = $1 AND target IS NOT NULL",
+            )
+            .bind(&report.reporter)
+            .fetch_all(&mut *c)
+            .await
+            .map_err(map_err)?;
+            let earlier = claimed
+                .into_iter()
+                .map(|t| (((t ^ hash) as u64).count_ones(), (t as u64), t))
+                .filter(|(d, _, _)| *d <= max_distance)
+                .min()
+                .map(|(_, _, t)| t);
+            let target = match earlier {
+                Some(target) => target,
+                None => nearest(c, hash, max_distance).await?.unwrap_or(hash),
+            };
+            let mut report = report;
+            report.digest = target.to_be_bytes().to_vec();
             let Some(claim) = claim_report(c, "campaign", &report, Some(target)).await? else {
                 return Ok::<_, StoreError>(None);
             };

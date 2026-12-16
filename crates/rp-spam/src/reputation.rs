@@ -37,14 +37,18 @@
 //! 6. Analysing a message for a test records nothing.
 //! 7. A delivered message counts per copy: one sender's presentation of
 //!    one text ([`copy_id`]: digest, envelope sender, From, and the
-//!    authenticated domain or, unauthenticated, the client network), once
-//!    however often it is presented. Each recipient's stored copy names
-//!    the copy it received in an [`COPY_FIELD`] field whose token only
-//!    verifies for that recipient's organization (the scope the delivery
-//!    is recorded and counted in, so recipients of one organization share
-//!    a stored copy); a report finds its copy through that token alone,
-//!    never by deriving it again from other header fields (which the
-//!    client writes, or which change once stored).
+//!    authenticated domain or, unauthenticated, the client network), its
+//!    address and domain once however often it is presented, its network
+//!    once per network that presented it (a DKIM-signed copy can be
+//!    replayed from anywhere, so the network is a fact of the
+//!    presentation, not of the copy). Each recipient's stored copy names
+//!    what it received in a [`COPY_FIELD`] field ([`token`]): the
+//!    organization's reference to the copy, the presenting network, and a
+//!    MAC over both, the organization and the message's digest. It only
+//!    verifies for that organization and in that message; a report finds
+//!    its copy through it alone, never by deriving it again from other
+//!    header fields (which the client writes, or which change once
+//!    stored), and reaches the network that presented that stored copy.
 
 use crate::catalog;
 use crate::engine::{BoxFuture, Failure, Hit, Input, Kind, Output, Purpose, SpamAnalyzer};
@@ -315,11 +319,9 @@ pub fn copy_id(
     let mut hash = Sha256::new();
     hash.update(b"rp-spam copy\0");
     hash.update(digest);
+    // The engine's own string: every presentation of a copy gets the same.
     let origin = match authenticated_domain {
-        Some(domain) => format!(
-            "auth:{}",
-            domain.trim().trim_end_matches('.').to_lowercase()
-        ),
+        Some(domain) => format!("auth:{domain}"),
         None => format!("net:{}", client_ip.map(ip_prefix).unwrap_or_default()),
     };
     for part in [
@@ -345,6 +347,130 @@ pub fn copy_of(input: &Input) -> [u8; 32] {
             .as_deref()
             .filter(|d| !d.trim().is_empty()),
     )
+}
+
+/// The `X-Spam-Copy` token (rule 7): pure functions, so the store, the
+/// trainer and the model test share one definition.
+pub mod token {
+    use sha2::{Digest, Sha256};
+
+    /// Bytes of each part of a token: reference, network, tag.
+    pub const PART_BYTES: usize = 16;
+
+    /// HMAC-SHA-256 (RFC 2104) with a 32-byte key.
+    pub fn hmac(key: &[u8; 32], message: &[&[u8]]) -> [u8; 32] {
+        let mut inner = Sha256::new();
+        let mut outer = Sha256::new();
+        let mut ipad = [0x36u8; 64];
+        let mut opad = [0x5cu8; 64];
+        for (i, byte) in key.iter().enumerate() {
+            ipad[i] ^= byte;
+            opad[i] ^= byte;
+        }
+        inner.update(ipad);
+        for part in message {
+            inner.update(part);
+        }
+        outer.update(opad);
+        outer.update(inner.finalize());
+        outer.finalize().into()
+    }
+
+    /// A keyed hash of labelled, length-prefixed parts, cut to 16 bytes.
+    fn keyed(key: &[u8; 32], label: &str, parts: &[&[u8]]) -> [u8; PART_BYTES] {
+        let lengths: Vec<[u8; 8]> = parts
+            .iter()
+            .map(|p| (p.len() as u64).to_be_bytes())
+            .collect();
+        let mut message: Vec<&[u8]> = vec![label.as_bytes(), &[0]];
+        for (part, length) in parts.iter().zip(&lengths) {
+            message.push(length);
+            message.push(part);
+        }
+        let mut out = [0u8; PART_BYTES];
+        out.copy_from_slice(&hmac(key, &message)[..PART_BYTES]);
+        out
+    }
+
+    /// The organization's reference to a copy: what its delivery records
+    /// are keyed by. Another organization's reference to the same copy
+    /// differs, so tokens of two organizations cannot be linked.
+    pub fn reference(key: &[u8; 32], copy: &[u8; 32], org: &str) -> [u8; PART_BYTES] {
+        keyed(key, "copy reference", &[copy, org.as_bytes()])
+    }
+
+    /// The presenting network as the organization names it, from its
+    /// stored key (`None`: no network).
+    pub fn network(key: &[u8; 32], ip_key: Option<&[u8]>, org: &str) -> [u8; PART_BYTES] {
+        match ip_key {
+            Some(ip) => keyed(key, "copy network", &[ip, org.as_bytes()]),
+            None => keyed(key, "copy network", &[b"none", org.as_bytes()]),
+        }
+    }
+
+    fn tag(
+        key: &[u8; 32],
+        reference: &[u8],
+        network: &[u8],
+        org: &str,
+        digest: &[u8; 32],
+    ) -> [u8; PART_BYTES] {
+        keyed(
+            key,
+            "copy tag",
+            &[reference, network, org.as_bytes(), digest],
+        )
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn unhex(text: &str) -> Option<[u8; PART_BYTES]> {
+        if text.len() != 2 * PART_BYTES || !text.is_ascii() {
+            return None;
+        }
+        let mut out = [0u8; PART_BYTES];
+        for (i, byte) in out.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&text[2 * i..2 * i + 2], 16).ok()?;
+        }
+        Some(out)
+    }
+
+    /// `reference.network.tag`, lower-case hexadecimal.
+    pub fn stamp(
+        key: &[u8; 32],
+        reference: &[u8; PART_BYTES],
+        network: &[u8; PART_BYTES],
+        org: &str,
+        digest: &[u8; 32],
+    ) -> String {
+        let tag = tag(key, reference, network, org, digest);
+        format!("{}.{}.{}", hex(reference), hex(network), hex(&tag))
+    }
+
+    /// The reference and network a token names, if it was made for `org`
+    /// and the message with `digest`.
+    pub fn verify(
+        key: &[u8; 32],
+        token: &str,
+        org: &str,
+        digest: &[u8; 32],
+    ) -> Option<([u8; PART_BYTES], [u8; PART_BYTES])> {
+        let mut parts = token.trim().split('.');
+        let mut part = || unhex(parts.next()?);
+        let (reference, network, given) = (part()?, part()?, part()?);
+        if parts.next().is_some() {
+            return None;
+        }
+        let expected = tag(key, &reference, &network, org, digest);
+        // In constant time.
+        let differ = expected
+            .iter()
+            .zip(&given)
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b));
+        (differ == 0).then_some((reference, network))
+    }
 }
 
 /// The header field that names, for one recipient, the copy it received
@@ -430,12 +556,18 @@ pub trait ReputationData: Send + Sync + 'static {
     fn lookup<'a>(&'a self, lookup: &'a Lookup) -> BoxFuture<'a, Result<Found, String>>;
     /// Counts a delivered message; buffered, never waits.
     fn sighting(&self, sighting: Sighting);
-    /// The token naming `copy` for the organization `org` in its stored
-    /// copies' [`COPY_FIELD`]: unforgeable, and verifiable only for that
-    /// organization
-    /// (rule 7). `None`: reports of the copy reach no sender.
-    fn stamp(&self, copy: &[u8; 32], org: &str) -> Option<String> {
-        let _ = (copy, org);
+    /// The token naming, in the [`COPY_FIELD`] of the organization `org`'s
+    /// stored copies, the copy `copy` as presented from `network` in the
+    /// message with `digest` (rule 7, [`token`]). `None`: reports of it
+    /// reach no sender.
+    fn stamp(
+        &self,
+        copy: &[u8; 32],
+        network: Option<&Key>,
+        org: &str,
+        digest: &[u8; 32],
+    ) -> Option<String> {
+        let _ = (copy, network, org, digest);
         None
     }
 }
@@ -806,19 +938,18 @@ impl SpamAnalyzer for ReputationAnalyzer {
             if input.purpose == Purpose::Delivery
                 && let Some(sighting) = sighting(input, &sender, now)
             {
-                // Rule 7: each recipient of an organization the delivery is
-                // recorded for gets the token of its copy.
+                // Rule 7: each recipient of an organization (the sighting is
+                // recorded for every one) gets the token of its copy as
+                // presented from this network, in this message.
+                let network = sighting.keys.iter().find(|k| k.kind == KeyKind::Ip);
                 let fields: Vec<Option<String>> = input
                     .envelope
                     .recipients
                     .iter()
                     .map(|r| {
                         let org = org_of(r)?;
-                        sighting
-                            .orgs
-                            .contains(&org)
-                            .then(|| self.data.stamp(&sighting.copy, &org))
-                            .flatten()
+                        self.data
+                            .stamp(&sighting.copy, network, &org, &input.view.digest)
                     })
                     .collect();
                 self.data.sighting(sighting);
@@ -870,6 +1001,80 @@ mod tests {
             assert_eq!(t, reference.1);
             assert!((v - reference.0).abs() < 1e-9, "{v} {}", reference.0);
         }
+    }
+
+    #[test]
+    fn hmac_meets_rfc_4231() {
+        let hex = |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() };
+        let mut key = [0u8; 32];
+        key[..20].copy_from_slice(&[0x0b; 20]);
+        assert_eq!(
+            hex(&token::hmac(&key, &[b"Hi There"])),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+        let mut key = [0u8; 32];
+        key[..4].copy_from_slice(b"Jefe");
+        assert_eq!(
+            hex(&token::hmac(&key, &[b"what do ya want ", b"for nothing?"])),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+    }
+
+    #[test]
+    fn a_token_verifies_only_whole_for_its_organization_and_message() {
+        let key = [7u8; 32];
+        let copy = [1u8; 32];
+        let digest = [2u8; 32];
+        let reference = token::reference(&key, &copy, "o");
+        let network = token::network(&key, Some(b"net"), "o");
+        let made = token::stamp(&key, &reference, &network, "o", &digest);
+        assert_eq!(
+            token::verify(&key, &made, "o", &digest),
+            Some((reference, network))
+        );
+        assert_eq!(token::verify(&key, &made, "p", &digest), None);
+        assert_eq!(token::verify(&key, &made, "o", &[3; 32]), None);
+        // Another organization's reference to the same copy differs.
+        assert_ne!(token::reference(&key, &copy, "p"), reference);
+        let (front, tag) = made.rsplit_once('.').unwrap();
+        for broken in [
+            format!("{front}."),
+            format!("{front}.{}", &tag[..30]),
+            format!("{front}.{tag}00"),
+            format!("{made}.00"),
+            front.to_owned(),
+            String::new(),
+            format!("{front}.{}", "0".repeat(32)),
+        ] {
+            assert_eq!(token::verify(&key, &broken, "o", &digest), None, "{broken}");
+        }
+    }
+
+    #[test]
+    fn copy_fields_carry_only_token_characters() {
+        let report = |fields: serde_json::Value| crate::engine::Report {
+            analyzer: catalog::REPUTATION,
+            status: crate::engine::Status::Ok,
+            duration_ms: 0.0,
+            output: Output {
+                facts: Some(json!({ "copyFields": fields })),
+                ..Output::default()
+            },
+        };
+        let analysis = crate::engine::Analysis {
+            view: Arc::new(MessageView::default()),
+            reports: vec![report(json!(["ab.cd.ef", "ab\r\nX-Evil: 1", null]))],
+            settings: Arc::new(Settings::default()),
+            revision: 1,
+            elapsed: std::time::Duration::ZERO,
+        };
+        assert_eq!(
+            copy_field(&analysis, 0).as_deref(),
+            Some("X-Spam-Copy: ab.cd.ef\r\n")
+        );
+        assert_eq!(copy_field(&analysis, 1), None);
+        assert_eq!(copy_field(&analysis, 2), None);
+        assert_eq!(copy_field(&analysis, 3), None);
     }
 
     #[test]
