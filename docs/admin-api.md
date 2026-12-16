@@ -409,6 +409,52 @@ parallel with a 5 s limit each.
 - `GET` takes `?list=allow|block` and `?q=` (substring of `value` or
   `note`).
 
+### Content filter: Rspamd
+
+The content filter engine (docs/spam-engine.md) can ask an
+[Rspamd](rspamd.md) next to the server. Its settings are the `rspamd`
+section of the engine settings. This endpoint tests the connection, so the
+console can check what the administrator typed before saving it.
+`server_admin` only (a domain admin gets 403 `admin.forbidden`); 409
+`engine.unavailable` when the server runs without the engine.
+
+| Request | Result |
+|---|---|
+| `POST /api/admin/antispam/engine/rspamd/test` `{ "rspamd"? }` | `RspamdTest`; 422 field errors under `rspamd.*` |
+
+- Without a body (or without `rspamd`) the saved settings are tested. With
+  `rspamd`, the whole section as the console is about to save it: fields
+  left out take their defaults, and a `password` of `"********"` (what the
+  settings endpoint shows for a saved password) keeps the saved one, but
+  only while `url` and `controllerUrl` are the saved ones: for another host
+  the password must be typed again (`rspamd.password` `value.required`), so
+  a saved password never goes to a host it was not saved for.
+- 422: `rspamd.password` `value.required` (above), `rspamd.url`
+  `value.required` or `url.invalid` (http or https only, no user name or
+  password in the URL, no query), `rspamd.controllerUrl` `url.invalid` or
+  `value.required` (learning on without one), `rspamd.timeoutMs` and
+  `rspamd.breaker.*` `value.range`,
+  `rspamd.password` `value.invalid`, `rspamd.<name>` `field.unknown`.
+- The test sends no message. It asks the worker `GET {url}/ping` and, when
+  learning is on or a password is set, the controller
+  `GET {controllerUrl}/stat` with the `Password` header, both at once.
+  Each request has `rspamd.timeoutMs`, at most 10 s, so the console waits
+  at most that long; redirects are not followed and no proxy is used.
+- An Rspamd that does not answer is a 200 with `ok: false` and the reason;
+  errors name the host and port, never the password.
+
+```json
+// RspamdTest
+{ "ok": true,                 // the worker answered "pong"
+  "latencyMs": 3,             // how long the worker took
+  "version": "3.13.2",        // from Rspamd's Server field or /stat; optional
+  "controller": {             // only when learning is on or a password is set
+    "ok": false,
+    "error": "Rspamd at 127.0.0.1:11334 answered HTTP 401: Unauthorized" } }
+// When the worker does not answer: { "ok": false, "latencyMs": 5000,
+//   "error": "Rspamd at 127.0.0.1:11333 did not answer in time" }
+```
+
 ### Mail filters
 
 Server defaults and per-domain overrides for Sieve filters, ManageSieve

@@ -17,7 +17,13 @@ D Rspamd, E logistic regression, W web console.
 - [ ] Settings persistence and hot reload through the antispam revision
 - [ ] SMTP integration: per-recipient decisions, headers, quarantine, tempfail
 - [ ] Message trace: signals, scores, timings, decision, shadow disagreement
-- [ ] Rspamd client, circuit breaker (model test), modes (lane D)
+- [x] Rspamd client, circuit breaker (model test), modes (lane D): `rp_spam::breaker`,
+  `rp_spam::rspamd` (client, `RspamdAnalyzer`, `RspamdLearner`, scripted fake),
+  `POST /api/admin/antispam/engine/rspamd/test`, interop/rspamd.py (Rspamd 3.13.2
+  in Docker), docs/rspamd.md. Left to the integrator: register the analyzer and
+  the learner (sharing one `rspamd::Client`), wire `Admin::with_spam_settings`
+  to the settings persistence, call `RspamdAnalyzer::publish` before metrics are
+  read and on every settings reload
 - [ ] Admin API: settings, rules, analyze, stats, metrics, export/import, domains, quarantine, disagreements
 
 ## Phase 2: native content analysis (lane A)
