@@ -67,3 +67,4 @@ D Rspamd, E logistic regression, F local models, W web console.
 - [ ] Webmail spam preferences
 - [ ] Evaluation utility and benchmarks
 - [ ] Docs: admin API, configuration reference, installation, architecture
+- [ ] Investigate intermittent failures seen only under heavy parallel load: rp-admin-api admin.rs dkim_keys_rotate_through_pending_active_and_retired (line 2037), rp-mail spam_reputation end-to-end (lane C working on it)
