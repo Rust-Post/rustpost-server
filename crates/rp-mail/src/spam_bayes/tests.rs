@@ -668,3 +668,41 @@ async fn cleanup_runs_once_a_day_per_node() {
     assert_eq!(totals(&w, &key_of(&Scope::Global)).await, (1, 0));
     assert_eq!(w.bayes.cleanup().await.unwrap(), 0);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sieve_filing_into_junk_queues_no_feedback() {
+    use crate::sieve::{Inbound, InboundSource, PutScript};
+    let w = world(Settings::default()).await;
+    w.mail
+        .put_script(
+            &w.ana,
+            PutScript {
+                id: None,
+                name: Some("rules".into()),
+                content: Some("require \"fileinto\";\r\nfileinto \"Junk\";\r\n".into()),
+                activate: true,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let outcome = w
+        .mail
+        .deliver_inbound(
+            &w.ana,
+            &Inbound {
+                raw: message(1, true),
+                envelope_from: "someone@sender.test",
+                rcpt: "ana@example.org",
+                source: InboundSource::Smtp,
+                verdict: None,
+                trace: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.trace.result, "filed");
+    let junk = w.mail.mailbox(w.ana.id, "Junk").await.unwrap().unwrap();
+    assert_eq!(junk.total, 1);
+    assert!(rows(&w).await.is_empty());
+}

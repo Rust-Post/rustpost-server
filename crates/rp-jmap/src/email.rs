@@ -10,7 +10,7 @@ use rp_core::{EmailId, MailboxId};
 use rp_mail::{EmailChange, EmailRecord, KeywordSet, MessageMeta, Refusal, header_block, keyword};
 use rp_mime::{Addr, Protection};
 use serde_json::{Map, Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 const EMAIL_PROPERTIES: &[&str] = &[
     "id",
@@ -560,16 +560,19 @@ pub(crate) async fn set(ctx: &Ctx<'_>, args: &Args) -> MethodResult {
     // RFC 8620 §5.3 order: create, then update, then destroy.
     let (created, not_created) = crate::compose::create(ctx, create).await?;
 
-    let mailboxes: BTreeSet<MailboxId> = if update.is_empty() {
-        BTreeSet::new()
+    let (mailboxes, roles): (BTreeSet<MailboxId>, Roles) = if update.is_empty() {
+        (BTreeSet::new(), Roles::new())
     } else {
         let all = ctx.mail.mailboxes(ctx.account.id).await?;
-        all.iter().map(|m| m.id).collect()
+        (
+            all.iter().map(|m| m.id).collect(),
+            all.iter().map(|m| (m.id, m.role.clone())).collect(),
+        )
     };
     let mut updated = Map::new();
     let mut not_updated = Map::new();
     for (id, patch) in update {
-        match update_one(ctx, &id, &patch, &mailboxes).await? {
+        match update_one(ctx, &id, &patch, &mailboxes, &roles).await? {
             Ok(()) => {
                 updated.insert(id, Value::Null);
             }
@@ -631,6 +634,7 @@ async fn update_one(
     id: &str,
     patch: &Value,
     mailboxes: &BTreeSet<MailboxId>,
+    roles: &Roles,
 ) -> Result<Result<(), Value>, MethodError> {
     let not_found = || set_error("notFound", "no such email", None);
     let Value::Object(patch) = patch else {
@@ -659,8 +663,21 @@ async fn update_one(
     // account's lock, and refuses there what only the current email can
     // tell: a patch that takes away its last mailbox, or one that leaves
     // it with too many keywords.
+    // A move into or out of Junk teaches the classifiers
+    // (docs/spam-engine.md 8): what the email's mailboxes were before is
+    // read only when the patch could be one.
+    let before = if touches_junk(&change, roles) {
+        ctx.mail.email(ctx.account.id, email).await?
+    } else {
+        None
+    };
     match ctx.mail.update_email(ctx.account.id, email, change).await {
-        Ok(_) => Ok(Ok(())),
+        Ok(_) => {
+            if let Some(before) = before {
+                spam_feedback(ctx, email, &before, roles).await?;
+            }
+            Ok(Ok(()))
+        }
         Err(error) => match error.refusal() {
             Some(Refusal::TooManyKeywords) => Ok(Err(too_many_keywords())),
             Some(Refusal::NoMailboxes) => Ok(Err(no_mailboxes())),
@@ -674,6 +691,49 @@ async fn update_one(
             None => Err(error.into()),
         },
     }
+}
+
+/// Every mailbox of the account and its role.
+type Roles = BTreeMap<MailboxId, Option<String>>;
+
+/// Whether a change could move an email into or out of Junk.
+fn touches_junk(change: &EmailChange, roles: &Roles) -> bool {
+    let junk = |id: &MailboxId| roles.get(id).is_some_and(|r| r.as_deref() == Some("junk"));
+    let has_junk = roles.values().any(|r| r.as_deref() == Some("junk"));
+    has_junk
+        && (change.mailboxes.is_some()
+            || change.add_mailboxes.iter().any(junk)
+            || change.remove_mailboxes.iter().any(junk))
+}
+
+/// Queues what the change of an email's mailboxes teaches, if anything.
+async fn spam_feedback(
+    ctx: &Ctx<'_>,
+    email: rp_core::EmailId,
+    before: &EmailRecord,
+    roles: &Roles,
+) -> Result<(), MethodError> {
+    let Some(after) = ctx.mail.email(ctx.account.id, email).await? else {
+        return Ok(());
+    };
+    let with_roles = |record: &EmailRecord| -> Vec<(MailboxId, Option<&str>)> {
+        record
+            .mailboxes
+            .iter()
+            .map(|m| {
+                let role = roles.get(&m.mailbox_id).and_then(|r| r.as_deref());
+                (m.mailbox_id, role)
+            })
+            .collect()
+    };
+    if let Some((label, from)) =
+        rp_mail::spam_bayes::label_for_change(&with_roles(before), &with_roles(&after))
+    {
+        ctx.mail
+            .spam_feedback(ctx.account.id, &[email], label, from.as_deref())
+            .await;
+    }
+    Ok(())
 }
 
 fn too_many_keywords() -> Value {

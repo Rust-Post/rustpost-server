@@ -1767,3 +1767,89 @@ async fn the_notes_folder_over_jmap() {
         .await;
     assert_eq!(gone[1]["destroyed"], json!([folder]), "{gone}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn moving_into_and_out_of_junk_queues_spam_feedback() {
+    let env = Env::new().await;
+    env.deliver(SIMPLE, 1_000).await;
+    env.deliver(SIMPLE, 2_000).await;
+    let ids = env.inbox_ids().await;
+    let boxes = env.mailbox_ids().await;
+    let (inbox, junk, trash, archive) = (
+        &boxes["inbox"],
+        &boxes["junk"],
+        &boxes["trash"],
+        &boxes["archive"],
+    );
+    let rows = || async {
+        env.store
+            .spam()
+            .open_spam_feedback(100)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.email, r.label, r.mailbox_role))
+            .collect::<Vec<_>>()
+    };
+    let email = |id: &str| ids::parse_email(id).unwrap();
+
+    // Keywords alone teach nothing.
+    let r = env
+        .email_set(json!({ "update": { ids[0].clone(): { "keywords/$junk": true } } }))
+        .await;
+    assert!(r["updated"].is_object(), "{r}");
+    assert!(rows().await.is_empty());
+
+    // The webmail's "Spam" button: into Junk, with $junk.
+    let r = env
+        .email_set(json!({ "update": { ids[0].clone(): {
+            format!("mailboxIds/{junk}"): true,
+            format!("mailboxIds/{inbox}"): null,
+            "keywords/$junk": true,
+        } } }))
+        .await;
+    assert!(r["updated"].is_object(), "{r}");
+    assert_eq!(
+        rows().await,
+        [(email(&ids[0]), "spam".to_owned(), Some("inbox".to_owned()))]
+    );
+
+    // "Not spam": out of Junk into the INBOX, as a whole object.
+    let r = env
+        .email_set(json!({ "update": { ids[0].clone(): {
+            "mailboxIds": { inbox.clone(): true },
+            "keywords/$notjunk": true,
+        } } }))
+        .await;
+    assert!(r["updated"].is_object(), "{r}");
+    let all = rows().await;
+    assert_eq!(all.len(), 2);
+    assert_eq!(
+        all[1],
+        (email(&ids[0]), "ham".to_owned(), Some("junk".to_owned()))
+    );
+
+    // Junk to Trash, Trash to Junk, and moves elsewhere: nothing.
+    env.email_set(
+        json!({ "update": { ids[1].clone(): { "mailboxIds": { junk.clone(): true } } } }),
+    )
+    .await;
+    assert_eq!(rows().await.len(), 3);
+    for patch in [
+        json!({ "mailboxIds": { trash.clone(): true } }),
+        json!({ "mailboxIds": { junk.clone(): true } }),
+        json!({ "mailboxIds": { archive.clone(): true, junk.clone(): true } }),
+    ] {
+        let r = env
+            .email_set(json!({ "update": { ids[1].clone(): patch.clone() } }))
+            .await;
+        assert!(r["updated"].is_object(), "{patch}: {r}");
+    }
+    assert_eq!(rows().await.len(), 3, "{:?}", rows().await);
+    // A failed patch teaches nothing either.
+    let r = env
+        .email_set(json!({ "update": { ids[1].clone(): { "mailboxIds": {} } } }))
+        .await;
+    assert!(r["notUpdated"].is_object(), "{r}");
+    assert_eq!(rows().await.len(), 3);
+}
