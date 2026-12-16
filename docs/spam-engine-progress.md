@@ -21,10 +21,11 @@ D Rspamd, E logistic regression, W web console.
 - [ ] Admin API: settings, rules, analyze, stats, metrics, export/import, domains, quarantine, disagreements
 
 ## Phase 2: native content analysis (lane A)
-- [ ] Heuristics analyzer: structure, HTML visibility, Unicode, language (EN/ES), headers, attachments
-- [ ] URL analyzer: mismatch, IP, encoding, credentials, depth, IDN, lookalikes, brands, shorteners, redirects, login pages, sender mismatch, local lists
-- [ ] URL DNS lists with bounded cache and TTL
-- [ ] Fixtures: legitimate, phishing, spam, Unicode impersonation, malformed MIME, attachments
+- [x] Heuristics analyzer: structure, HTML visibility, Unicode, language (EN/ES), headers, attachments
+- [x] URL analyzer: mismatch, IP, encoding, credentials, depth, IDN, lookalikes, brands, shorteners, redirects, login pages, sender mismatch, local lists
+- [x] URL DNS lists with bounded cache and TTL (`url-lists` analyzer, model test, mutation check)
+- [x] Fixtures: legitimate, phishing, spam, Unicode impersonation, malformed MIME, attachments (`crates/rp-spam/tests/fixtures`)
+- [ ] Wire `heuristics()`, `urls()` and `url_lists(resolver, metrics)` into the engine's analyzer list (integration)
 
 ## Phase 3: Bayes and feedback (lane B)
 - [ ] Tokenizer, keyed hashing, Fisher combination

@@ -1,0 +1,28 @@
+Received: from mta.prestamos-ya.example (mta.prestamos-ya.example [198.51.100.150])
+	by mx.rustpost.test (RustPost) with ESMTPS id 4F2a9b
+	for <ana@rustpost.test>; Thu, 17 Dec 2026 09:00:00 +0000
+Authentication-Results: mx.rustpost.test;
+	spf=softfail smtp.mailfrom=prestamos-ya.example;
+	dkim=none;
+	dmarc=none header.from=prestamos-ya.example
+From: Financiera Rapida <info@prestamos-ya.example>
+To: ana@rustpost.test
+Subject: =?UTF-8?B?wqHCocKhUFLDiVNUQU1PIFLDgVBJRE8gU0lOIEFWQUwgSEFTVEEgNTAuMDAw4oKsISEh?=
+Date: Thu, 17 Dec 2026 10:00:00 +0100
+Message-ID: <oferta-9981@prestamos-ya.example>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: 8bit
+
+Hola:
+
+¿Necesitas dinero rápido? Te ofrecemos un préstamo personal de hasta
+50.000€ con aprobación inmediata, sin aval y sin consultar ASNEF.
+
+- Intereses bajos desde el 1,9%
+- Dinero en tu cuenta en 24 horas
+- Sin papeleo ni comisiones
+
+¡Solo hoy! Solicítalo aquí: http://prestamos-ya.example/solicitar?ref=9981
+
+Si no deseas recibir más ofertas, responde con BAJA.

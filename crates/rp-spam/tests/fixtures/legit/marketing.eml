@@ -1,0 +1,38 @@
+Received: from bulk3.outdoorgear.example (bulk3.outdoorgear.example [203.0.113.90])
+	by mx.rustpost.test (RustPost) with ESMTPS id 4F2a9b
+	for <ana@rustpost.test>; Wed, 16 Dec 2026 08:30:00 +0000
+Authentication-Results: mx.rustpost.test;
+	spf=pass smtp.mailfrom=outdoorgear.example;
+	dkim=pass header.d=outdoorgear.example;
+	dmarc=pass header.from=outdoorgear.example
+From: Outdoor Gear <deals@outdoorgear.example>
+To: ana@rustpost.test
+Subject: Winter sale: 30% off jackets and boots
+Date: Wed, 16 Dec 2026 08:30:00 +0000
+Message-ID: <winter-sale-2026.ana@outdoorgear.example>
+List-Unsubscribe: <https://outdoorgear.example/unsubscribe/ana-55d1>
+List-Unsubscribe-Post: List-Unsubscribe=One-Click
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+
+<!DOCTYPE html><html><body style="margin:0;font-family:Arial,sans-serif;background:#eef2f3">
+<span style="display:none">Our biggest sale of the season, for a limited time.</span>
+<table width="600" align="center" bgcolor="#ffffff" cellpadding="0" cellspacing="0">
+<tr><td><a href="https://shop.outdoorgear.example/winter-sale?utm_source=email"><img src="https://img.outdoorgear.example/2026/winter-hero.jpg" width="600" height="300" alt="Winter sale"></a></td></tr>
+<tr><td style="padding:20px">
+<h1 style="color:#14532d">Winter sale: 30% off jackets and boots</h1>
+<p>The days are short and the trails are white. For a limited time, every insulated jacket,
+every pair of winter boots and all our base layers are 30% off, online and in our stores.</p>
+<p>Members get free shipping on every order and free returns for 60 days.</p>
+<p><a href="https://shop.outdoorgear.example/winter-sale?utm_source=email" style="background:#14532d;color:#ffffff;padding:12px 20px">Shop the sale</a></p>
+<table><tr>
+<td><img src="https://img.outdoorgear.example/2026/jacket.jpg" width="180" height="180" alt=""><br>Alpine down jacket</td>
+<td><img src="https://img.outdoorgear.example/2026/boots.jpg" width="180" height="180" alt=""><br>Trail winter boots</td>
+<td><img src="https://img.outdoorgear.example/2026/layers.jpg" width="180" height="180" alt=""><br>Merino base layers</td>
+</tr></table>
+<p>Last chance: the sale ends on Sunday at midnight.</p>
+</td></tr>
+<tr><td style="font-size:11px;color:#666;padding:20px">Outdoor Gear, Calle del Prado 4, Madrid.
+<a href="https://outdoorgear.example/preferences">Email preferences</a> |
+<a href="https://outdoorgear.example/unsubscribe/ana-55d1">Unsubscribe</a></td></tr>
+</table></body></html>

@@ -1,0 +1,52 @@
+Received: from lists.pgusers.example (lists.pgusers.example [198.51.100.60])
+	by mx.rustpost.test (RustPost) with ESMTPS id 4F2a9b
+	for <ana@rustpost.test>; Sat, 12 Dec 2026 16:45:20 +0000
+Authentication-Results: mx.rustpost.test;
+	spf=pass smtp.mailfrom=lists.pgusers.example;
+	dkim=pass header.d=lists.pgusers.example;
+	dmarc=pass header.from=lists.pgusers.example
+From: Henrik Larsen <henrik@larsen-consulting.example>
+To: pgsql-users@lists.pgusers.example
+Subject: Re: Slow VACUUM on a large partitioned table
+Date: Sat, 12 Dec 2026 17:45:11 +0100
+Message-ID: <CAHk2x9=Lq8@mail.larsen-consulting.example>
+In-Reply-To: <87v8abc.fsf@db.example>
+References: <87v8abc.fsf@db.example>
+List-Id: PostgreSQL users <pgsql-users.lists.pgusers.example>
+List-Unsubscribe: <mailto:pgsql-users-request@lists.pgusers.example?subject=unsubscribe>
+List-Archive: <https://lists.pgusers.example/archive/pgsql-users/>
+List-Post: <mailto:pgsql-users@lists.pgusers.example>
+Precedence: list
+Reply-To: pgsql-users@lists.pgusers.example
+Sender: pgsql-users-bounces@lists.pgusers.example
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+On Sat, Dec 12, 2026 at 2:10 PM Priya Raman <priya@db.example> wrote:
+> We have a table partitioned by month, about 2 TB in total, and the
+> autovacuum on the current partition never seems to finish. Is there
+> anything obvious we should look at???
+>
+> SELECT relname, n_dead_tup FROM pg_stat_user_tables ORDER BY 2 DESC;
+
+The usual suspects, in order:
+
+1. autovacuum_vacuum_cost_limit is still at its default, which is far too
+   low for a table that size. Try 2000 and watch the I/O.
+2. A long-running transaction (often an idle-in-transaction session from a
+   connection pool) holds back the xmin horizon, so VACUUM cannot remove
+   anything. Check pg_stat_activity for old backend_xmin values.
+3. maintenance_work_mem limits how many dead tuples one pass can collect.
+
+The docs have a good section on this:
+https://docs.pgusers.example/current/routine-vacuuming.html
+
+If none of that helps, post the output of VACUUM (VERBOSE) for the
+partition and we can take a closer look.
+
+Regards,
+Henrik
+
+--
+Henrik Larsen
+Larsen Consulting - databases that stay fast

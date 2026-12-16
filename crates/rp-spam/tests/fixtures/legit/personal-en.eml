@@ -1,0 +1,29 @@
+Received: from mail.fastpost.example (mail.fastpost.example [192.0.2.40])
+	by mx.rustpost.test (RustPost) with ESMTPS id 4F2a9b
+	for <ana@rustpost.test>; Tue, 08 Dec 2026 18:22:04 +0000
+Authentication-Results: mx.rustpost.test;
+	spf=pass smtp.mailfrom=fastpost.example;
+	dkim=pass header.d=fastpost.example;
+	dmarc=pass header.from=fastpost.example
+From: Laura Chen <laura.chen@fastpost.example>
+To: Ana Martin <ana@rustpost.test>
+Subject: Photos from the hike
+Date: Tue, 08 Dec 2026 19:21:55 +0100
+Message-ID: <20261208182155.GA1123@fastpost.example>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: 8bit
+
+Hi Ana,
+
+It was so good to see you on Saturday! I finally sorted the photos from the
+hike; the ones from the ridge came out much better than I expected, even with
+all that fog in the morning.
+
+The album is here: https://photos.sharebox.example/album/7Kp2Qx
+
+Tom says thanks again for the sandwiches. Are you free for dinner next
+Thursday? We could try the new Lebanese place near the station.
+
+Love,
+Laura

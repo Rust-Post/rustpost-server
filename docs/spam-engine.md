@@ -201,9 +201,34 @@ Language lists cover English and Spanish first (`lexicon.rs`), matched on
 text that was lower-cased, de-accented, de-leeted and stripped of
 zero-width characters, by whole words, with Aho–Corasick. A phrase list
 match is a weak signal; the credential/urgency/threat rules need two
-independent phrases or one phrase plus a link.
+independent phrases or one phrase plus a link that does not go to the
+authenticated sender's own registrable domain (a genuine "update your
+payment method" from a shop linking to itself is not a lure).
+`OBFUSCATED_WORDS` fires only for a spam word that appears once the
+disguises are undone (`fr33`, `v 1 a g r a`, `c@sh`, zero-width
+characters) and not in the plainly lower-cased text.
 
-### urls (Cpu + Io, Phase 2)
+What keeps the heuristics quiet on ordinary mail (`heuristics.rs`):
+
+- Language rules read prose only: quoted lines (`>`) and the diffstat and
+  diff of a patch are skipped.
+- `HTML_HIDDEN_TEXT` counts only hidden words that are not shown elsewhere
+  (a preheader or a mobile-only copy of the content is not a salad), from
+  200 letters; `HTML_COLOR_MATCH` ignores text whose background comes from
+  a style sheet class or an image, which the reader cannot see.
+- `HTML_OBFUSCATED` needs 20 encoded letters (5% of the text) or 8 words
+  split by markup (10% of the words): word processors split a few.
+- `REPLYTO_MISMATCH` fires for a Reply-To at a free mail provider other
+  than the author's domain; the age of a domain is not known here.
+  `DISPLAY_NAME_SPOOF` ignores lists (`List-Id`, "via"); brand names of
+  three letters or less (`UPS`, `DHL`) count only in capitals; names are
+  compared by TR39 skeleton, so `PayPaI` and `Pаypal` name PayPal.
+- Unicode: an invisible character counts between Latin, Greek or Cyrillic
+  letters only (Persian joiners and Thai word breaks are ordinary), a soft
+  hyphen only after most letters of a word; embeddings and isolates count
+  only in text without right-to-left letters.
+
+### urls (Cpu) and url-lists (Io), Phase 2
 
 `URL_HREF_MISMATCH` 2.0, `URL_IP` 1.5, `URL_ENCODED_HOST` 1.0,
 `URL_CREDENTIALS` 2.0, `URL_DEEP_SUBDOMAIN` 0.5, `URL_PUNYCODE` 1.0,
@@ -214,16 +239,33 @@ independent phrases or one phrase plus a link.
 - Registrable domains come from the Public Suffix List (`psl` crate,
   compiled in).
 - Lookalikes: a domain whose skeleton (Unicode TR39 confusables via
-  `unicode-security`, then NFKC, lower case, `rn→m`, `0→o`, `1→l`) equals a
-  protected domain's, or whose label is within edit distance 1 (2 for
-  labels of 9+ characters) of one, and is not itself protected.
+  `unicode-security`, then NFKC, lower case, `rn→m`, `vv→w`, `0→o`, `1→l`)
+  equals a protected domain's, or whose label is within edit distance 1
+  (2 for labels of 9+ characters) of a protected label of 6 or more
+  characters (shorter ones are too often other words: `ample`, `apple`)
+  with the same suffix or a swap between generic TLDs (`paypal.net`), and
+  is not itself protected. At most 50 registrable domains per message are
+  compared.
+- `URL_BRAND_SPOOF`: a brand name or protected label of 4 or more
+  characters, other than common words (`live`, `office`, `apple`...), as
+  a label or hyphenated token of a clickable link's host outside the
+  brand's domains. `URL_HREF_MISMATCH` in a bulk mailing (click tracking)
+  counts only when the shown domain is protected.
 - Protected domains: the configured list, the configured brands' domains
   and, when `phishing.includeLocalDomains`, every domain this server hosts.
 - URL DNS lists (`urls.dnsbl`, e.g. `dbl.spamhaus.org`, `multi.uribl.com`)
-  are asked about registrable domains and IPs only, with the blocklist
-  cache and cooldown logic of `rp_antispam`, bounded by `urls.maxLookups`.
+  are a separate analyzer, `url-lists` (`URL_DNSBL`), the only URL check
+  that waits on the network. It asks about registrable domains and IPs
+  only (never allowlisted, brand or local domains), at most
+  `urls.maxLookups` questions per message, each with a 2 s limit. An
+  answer in 127.255.255.0/24 or 127.0.0.1 is a refusal, never a listing:
+  the zone is left alone for 5 minutes (1 minute after a timeout), and a
+  later failure only ever extends that.
 - Results are cached in a bounded LRU with TTL (`urls.cacheSize`,
-  `urls.cacheTtlSeconds`).
+  `urls.cacheTtlSeconds`, shorter when the record's TTL is, at most 15
+  minutes for "not listed"). The cache's rules are in `url_lists.rs`; an
+  answer to an older question never replaces a newer one, even after the
+  newer one was evicted.
 
 ### bayes (Io, Phase 3)
 

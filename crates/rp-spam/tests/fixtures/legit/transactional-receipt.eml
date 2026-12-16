@@ -1,0 +1,56 @@
+Received: from out-12.mail.bookshop.example (out-12.mail.bookshop.example [203.0.113.30])
+	by mx.rustpost.test (RustPost) with ESMTPS id 4F2a9b
+	for <ana@rustpost.test>; Fri, 11 Dec 2026 14:31:40 +0000
+Authentication-Results: mx.rustpost.test;
+	spf=pass smtp.mailfrom=bookshop.example;
+	dkim=pass header.d=bookshop.example;
+	dmarc=pass header.from=bookshop.example
+From: Bookshop Orders <orders@bookshop.example>
+To: ana@rustpost.test
+Subject: Your order #BK-48213 has shipped
+Date: Fri, 11 Dec 2026 14:31:38 +0000
+Message-ID: <order-BK-48213-shipped@bookshop.example>
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="b-48213"
+
+--b-48213
+Content-Type: text/plain; charset=utf-8
+
+Hello Ana,
+
+Good news: your order #BK-48213 has shipped and should arrive on Tuesday.
+
+  1 x  The Left Hand of Darkness (paperback)     9.99 EUR
+  1 x  A Field Guide to Mushrooms                24.50 EUR
+  Shipping                                        3.90 EUR
+  Total paid                                     38.39 EUR
+
+Payment method: Visa ending in 4242
+Delivery address: Calle Mayor 12, 28013 Madrid
+
+Track your parcel: https://www.bookshop.example/account/orders/BK-48213/tracking
+
+Thank you for shopping with us.
+Bookshop customer service
+https://www.bookshop.example/help
+
+--b-48213
+Content-Type: text/html; charset=utf-8
+
+<html><body style="font-family:Georgia,serif">
+<img src="https://static.bookshop.example/img/logo.png" width="160" height="48" alt="Bookshop">
+<h2>Your order has shipped</h2>
+<p>Hello Ana,</p>
+<p>Good news: your order <b>#BK-48213</b> has shipped and should arrive on Tuesday.</p>
+<table cellpadding="4">
+<tr><td>1 x The Left Hand of Darkness (paperback)</td><td>9.99 EUR</td></tr>
+<tr><td>1 x A Field Guide to Mushrooms</td><td>24.50 EUR</td></tr>
+<tr><td>Shipping</td><td>3.90 EUR</td></tr>
+<tr><td><b>Total paid</b></td><td><b>38.39 EUR</b></td></tr>
+</table>
+<p>Payment method: Visa ending in 4242<br>Delivery address: Calle Mayor 12, 28013 Madrid</p>
+<p><a href="https://www.bookshop.example/account/orders/BK-48213/tracking">Track your parcel</a></p>
+<p>Thank you for shopping with us.<br><a href="https://www.bookshop.example/help">Bookshop customer service</a></p>
+</body></html>
+
+--b-48213--

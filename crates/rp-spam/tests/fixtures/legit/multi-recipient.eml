@@ -1,0 +1,39 @@
+Received: from mail.studio-norte.example (mail.studio-norte.example [198.51.100.30])
+	by mx.rustpost.test (RustPost) with ESMTPS id 4F2a9b
+	for <ana@rustpost.test>; Wed, 16 Dec 2026 12:00:00 +0000
+Authentication-Results: mx.rustpost.test;
+	spf=pass smtp.mailfrom=studio-norte.example;
+	dkim=pass header.d=studio-norte.example;
+	dmarc=pass header.from=studio-norte.example
+From: Pablo Ortega <pablo@studio-norte.example>
+To: Ana Martin <ana@rustpost.test>, Luis Romero <luis@studio-norte.example>, Irene Sanz <irene@studio-norte.example>, Kenji Watanabe <kenji@partner-design.example>
+Cc: Marta Vidal <marta@studio-norte.example>, project-orion@studio-norte.example
+Subject: Notes from today's kickoff (Orion redesign)
+Date: Wed, 16 Dec 2026 12:59:41 +0100
+Message-ID: <0f6e2c1a-kickoff@studio-norte.example>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+Hi all,
+
+Thanks for joining the kickoff. A short summary so we all start from the
+same page:
+
+Decisions
+- We keep the current information architecture and focus on the visual
+  language and the checkout flow.
+- Kenji's team owns the illustration set; we own the components.
+- Weekly check-in on Tuesdays at 10:00 (Madrid) / 18:00 (Tokyo).
+
+Next steps
+- Ana: audit of the current components by 8 January.
+- Luis and Irene: three moodboards by 12 January.
+- Kenji: first illustration sketches by 15 January.
+- Marta: budget and invoicing schedule with the client.
+
+Shared folder: https://files.studio-norte.example/projects/orion
+Board: https://board.kanbanly.example/b/orion-redesign
+
+Have a good break, and see you on the 8th.
+
+Pablo

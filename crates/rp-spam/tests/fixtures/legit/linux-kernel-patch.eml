@@ -1,0 +1,70 @@
+Received: from smtp.subspace.kernel.org (smtp.subspace.kernel.org [198.51.100.88])
+	by mx.rustpost.test (RustPost) with ESMTPS id 4F2a9b
+	for <ana@rustpost.test>; Sun, 13 Dec 2026 11:02:33 +0000
+Authentication-Results: mx.rustpost.test;
+	spf=pass smtp.mailfrom=kernel-dev.example;
+	dkim=pass header.d=kernel-dev.example;
+	dmarc=pass header.from=kernel-dev.example
+From: Jane Developer <jane.dev@kernel-dev.example>
+To: Michael Turquette <mturquette@baylibre.example>, Stephen Boyd <sboyd@kernel.example>
+Cc: Abel Vesa <abelvesa@kernel.example>, linux-clk@vger.kernel.org, linux-arm-kernel@lists.infradead.org, linux-kernel@vger.kernel.org
+Subject: [PATCH v2 3/7] clk: imx8mp: fix the audio PLL rate table
+Date: Sun, 13 Dec 2026 12:02:21 +0100
+Message-ID: <20261213110228.31337-4-jane.dev@kernel-dev.example>
+X-Mailer: git-send-email 2.47.1
+In-Reply-To: <20261213110228.31337-1-jane.dev@kernel-dev.example>
+References: <20261213110228.31337-1-jane.dev@kernel-dev.example>
+List-Id: <linux-clk.vger.kernel.org>
+List-Subscribe: <mailto:linux-clk+subscribe@vger.kernel.org>
+List-Unsubscribe: <mailto:linux-clk+unsubscribe@vger.kernel.org>
+Precedence: bulk
+MIME-Version: 1.0
+Content-Transfer-Encoding: 8bit
+Content-Type: text/plain; charset=UTF-8
+
+The 393.216 MHz entry of the audio PLL table uses a wrong KDIV value, so
+the PLL locks at 393.215 MHz and the SAI drifts by about 2 ppm. That is
+enough to drop a sample every few minutes at 192 kHz.
+
+Recompute the entry from the reference manual formula and add the
+361.2672 MHz rate that the 44.1 kHz family needs.
+
+Fixes: 8646d4dcc7fb ("clk: imx: Add PLLs driver for imx8mp")
+Cc: stable@vger.kernel.org
+Link: https://lore.kernel.org/r/20261130091522.1123-1-jane.dev@kernel-dev.example
+Reviewed-by: Peng Fan <peng.fan@nxp.example>
+Signed-off-by: Jane Developer <jane.dev@kernel-dev.example>
+---
+Changes in v2:
+ - add the 361.2672 MHz entry (Peng)
+ - reword the commit message
+
+ drivers/clk/imx/clk-pll14xx.c | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/clk/imx/clk-pll14xx.c b/drivers/clk/imx/clk-pll14xx.c
+index 0a4a4c2c5d1b..5d3f1a7c0e1b 100644
+--- a/drivers/clk/imx/clk-pll14xx.c
++++ b/drivers/clk/imx/clk-pll14xx.c
+@@ -66,8 +66,9 @@ static const struct imx_pll14xx_rate_table imx_pll1443x_tbl[] = {
+ 	PLL_1443X_RATE(650000000U, 325, 3, 2, 0),
+ 	PLL_1443X_RATE(594000000U, 198, 2, 2, 0),
+ 	PLL_1443X_RATE(519750000U, 173, 2, 2, 16384),
+-	PLL_1443X_RATE(393216000U, 262, 2, 3, 9437),
++	PLL_1443X_RATE(393216000U, 262, 2, 3, 9438),
++	PLL_1443X_RATE(361267200U, 361, 3, 3, 17511),
+ 	PLL_1443X_RATE(300000000U, 200, 2, 3, 0),
+ };
+ 
+@@ -151,7 +152,7 @@ static int clk_pll1443x_set_rate(struct clk_hw *hw, unsigned long drate,
+ 	const struct imx_pll14xx_rate_table *rate;
+ 	u32 div_ctl0, div_ctl1;
+ 
+-	if (!rate) {
++	if (!rate || !rate->rate) {
+ 		pr_err("%s: INVALID RATE!!! %lu\n", clk_hw_get_name(hw), drate);
+ 		return -EINVAL;
+ 	}
+-- 
+2.47.1
+
