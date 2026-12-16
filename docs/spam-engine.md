@@ -555,7 +555,11 @@ one, a recipient whose copy names another organization reports nothing.
 Administrator training of a message without such a record falls
 back to this server's own `Authentication-Results` field (the address and
 domain only when it says the From domain authenticated, the network from
-its `policy.iprev`).
+its `policy.iprev`). A user can write such a field into a message they append, so
+this fallback is only as good as the mailbox it trains from: an
+administrator should train global reputation only from mailboxes whose
+messages arrived by delivery (for example a shared spam trap), not from a
+user's own folder.
 
 ### llm (Cpu, lane F)
 
