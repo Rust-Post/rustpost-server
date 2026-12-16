@@ -312,11 +312,10 @@ mod learner_tests {
         )
         .await
         .unwrap();
-        let counts = store
-            .spam()
-            .corpus_counts(i64::from(rp_spam::features::EXTRACTOR_VERSION))
-            .await
-            .unwrap();
+        // The corpus counts in the feature space of the installation key.
+        let secret = store.spam().spam_token_key(&[0; 32]).await.unwrap();
+        let space = rp_spam::features::FeatureKey::from_secret(&secret).space();
+        let counts = store.spam().corpus_counts(space).await.unwrap();
         assert_eq!(counts.spam, 1);
     }
 }
