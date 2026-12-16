@@ -338,13 +338,25 @@ impl SpamEngineStore for PostgresStore {
             .transpose()
     }
 
-    async fn take_quarantine(&self, id: &str, now: i64) -> Result<Option<QuarantineRecord>> {
+    async fn take_quarantine(
+        &self,
+        id: &str,
+        claimed_at: Option<i64>,
+        stale_before: i64,
+        now: i64,
+    ) -> Result<Option<QuarantineRecord>> {
         let id = id.to_owned();
         write!(self, |c| async move {
-            let sql =
-                format!("DELETE FROM spam_quarantine WHERE id = $1 RETURNING {QUARANTINE_COLUMNS}");
+            let sql = format!(
+                "DELETE FROM spam_quarantine WHERE id = $1 AND CASE WHEN $2::BIGINT IS NULL \
+                 THEN state = 'held' OR (state = 'releasing' AND released_at < $3) \
+                 ELSE state = 'releasing' AND released_at = $2 END \
+                 RETURNING {QUARANTINE_COLUMNS}"
+            );
             let Some(row) = sqlx::query(sqlx::AssertSqlSafe(sql))
                 .bind(&id)
+                .bind(claimed_at)
+                .bind(stale_before)
                 .fetch_optional(&mut *c)
                 .await
                 .map_err(map_err)?

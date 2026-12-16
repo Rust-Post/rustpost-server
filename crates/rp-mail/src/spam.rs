@@ -30,8 +30,10 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use thiserror::Error;
 
-/// How long a release may take before another one may take it over.
-pub const RELEASE_STALE: i64 = 300;
+/// How long a release may take before another one may take it over. A
+/// release that delivered but could not remove its entry is repeated only
+/// after this: release is at least once, and twice only past an hour.
+pub const RELEASE_STALE: i64 = 3600;
 /// Disagreements are kept this long.
 pub const DISAGREEMENT_RETENTION: i64 = 30 * 86_400;
 const HOUSEKEEPING_JOB: &str = "spam-housekeeping";
@@ -640,12 +642,18 @@ impl Mail {
     /// it from quarantine (rule 4).
     pub async fn release_quarantined(&self, id: &str) -> SpamResult<QuarantineRecord> {
         let now = unix_now();
-        let entry = self
+        let entry = match self
             .store
             .spam()
             .claim_quarantine_release(id, now, now - RELEASE_STALE)
             .await?
-            .ok_or(SpamError::Conflict("quarantine.busy_or_gone"))?;
+        {
+            Some(entry) => entry,
+            None if self.store.spam().quarantine_entry(id).await?.is_some() => {
+                return Err(SpamError::Conflict("quarantine.busy"));
+            }
+            None => return Err(SpamError::NotFound),
+        };
         let account = self
             .store
             .account_info(entry.account)
@@ -658,17 +666,30 @@ impl Mail {
             .await
             .map_err(MailError::from)?;
         self.deliver(&account, Arc::new(raw)).await?;
-        self.store.spam().take_quarantine(id, unix_now()).await?;
+        // Only this release's claim: nobody else removed or reclaimed it.
+        self.store
+            .spam()
+            .take_quarantine(id, Some(now), now - RELEASE_STALE, unix_now())
+            .await?;
         Ok(entry)
     }
 
+    /// Deletes a held message; one being released is left to its release
+    /// (`quarantine.busy`).
     pub async fn delete_quarantined(&self, id: &str) -> SpamResult<()> {
-        self.store
+        let now = unix_now();
+        match self
+            .store
             .spam()
-            .take_quarantine(id, unix_now())
+            .take_quarantine(id, None, now - RELEASE_STALE, now)
             .await?
-            .map(|_| ())
-            .ok_or(SpamError::NotFound)
+        {
+            Some(_) => Ok(()),
+            None if self.store.spam().quarantine_entry(id).await?.is_some() => {
+                Err(SpamError::Conflict("quarantine.busy"))
+            }
+            None => Err(SpamError::NotFound),
+        }
     }
 
     pub async fn record_disagreement(&self, record: DisagreementRecord) {
@@ -703,7 +724,13 @@ impl Mail {
                 break;
             }
             for id in &ids {
-                if self.store.spam().take_quarantine(id, now).await?.is_some() {
+                if self
+                    .store
+                    .spam()
+                    .take_quarantine(id, None, now - RELEASE_STALE, now)
+                    .await?
+                    .is_some()
+                {
                     removed += 1;
                 }
             }

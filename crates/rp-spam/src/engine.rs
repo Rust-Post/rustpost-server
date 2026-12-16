@@ -327,6 +327,7 @@ impl Engine {
         let deadline = started + Duration::from_millis(limits.total_timeout_ms);
         let per_analyzer = Duration::from_millis(limits.analyzer_timeout_ms);
 
+        let request_purpose = request.purpose;
         // Rule 1: parse once, on the blocking pool, within the bound.
         let raw = request.raw.clone();
         let parse_limits = limits.clone();
@@ -334,7 +335,9 @@ impl Engine {
             .blocking(deadline, move || MessageView::parse(&raw, &parse_limits))
             .await;
         let Some(view) = view else {
-            self.metrics.parse_timeout();
+            if request_purpose == Purpose::Delivery {
+                self.metrics.parse_timeout();
+            }
             return Analysis {
                 view: Arc::new(MessageView::default()),
                 reports: self
@@ -362,6 +365,7 @@ impl Engine {
             purpose: request.purpose,
         });
 
+        let counted = input.purpose == Purpose::Delivery;
         let enabled: Vec<&Arc<dyn SpamAnalyzer>> = self
             .analyzers
             .iter()
@@ -419,17 +423,22 @@ impl Engine {
                     } else {
                         result
                     };
-                    reports.push(self.report(name, result, elapsed));
+                    reports.push(self.report(name, result, elapsed, counted));
                 }
             }
             None => {
                 for name in cpu_names {
-                    reports.push(self.report(name, Err(Failure::Timeout), started.elapsed()));
+                    reports.push(self.report(
+                        name,
+                        Err(Failure::Timeout),
+                        started.elapsed(),
+                        counted,
+                    ));
                 }
             }
         }
         for (name, result, elapsed) in io_results {
-            reports.push(self.report(name, result, elapsed));
+            reports.push(self.report(name, result, elapsed, counted));
         }
         for analyzer in &self.analyzers {
             if !settings.analyzer_enabled(analyzer.name()) {
@@ -457,6 +466,7 @@ impl Engine {
         name: &'static str,
         result: Result<Output, Failure>,
         elapsed: Duration,
+        counted: bool,
     ) -> Report {
         let (status, output) = match result {
             Ok(output) => (Status::Ok, output),
@@ -464,7 +474,10 @@ impl Engine {
             Err(Failure::Error(error)) => (Status::Error(error), Output::default()),
             Err(Failure::Skipped(why)) => (Status::Skipped(why), Output::default()),
         };
-        self.metrics.analyzer(name, &status, elapsed);
+        // The console's tests leave the node's numbers alone.
+        if counted {
+            self.metrics.analyzer(name, &status, elapsed);
+        }
         if let Status::Error(error) = &status {
             tracing::warn!(analyzer = name, %error, "content analyzer failed");
         }
@@ -661,8 +674,23 @@ pub(crate) mod tests {
             auth: AuthResults::temp_error(),
             authenticated_domain: None,
             local_domains: Arc::new(vec!["example.org".into()]),
-            purpose: Purpose::Test,
+            purpose: Purpose::Delivery,
         }
+    }
+
+    #[tokio::test]
+    async fn tests_from_the_console_leave_the_metrics_alone() {
+        let engine = engine(
+            Settings::default(),
+            vec![Arc::new(Fake::new("urls", Kind::Cpu, "URL_IP"))],
+        );
+        let mut test = request("Subject: x\r\n\r\nhi");
+        test.purpose = Purpose::Test;
+        let analysis = engine.analyze(test).await;
+        assert_eq!(analysis.reports[0].status, Status::Ok);
+        assert_eq!(engine.metrics().snapshot().analyzer("urls").runs, 0);
+        engine.analyze(request("Subject: x\r\n\r\nhi")).await;
+        assert_eq!(engine.metrics().snapshot().analyzer("urls").runs, 1);
     }
 
     fn engine(settings: Settings, analyzers: Vec<Arc<dyn SpamAnalyzer>>) -> Engine {

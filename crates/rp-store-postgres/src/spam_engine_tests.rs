@@ -237,11 +237,11 @@ async fn quarantine_holds_a_blob_reference_until_taken() {
     let (a, b) = tokio::join!(
         {
             let s = store.clone();
-            async move { s.spam().take_quarantine("q1", 50).await.unwrap() }
+            async move { s.spam().take_quarantine("q1", None, 0, 50).await.unwrap() }
         },
         {
             let s = store.clone();
-            async move { s.spam().take_quarantine("q1", 50).await.unwrap() }
+            async move { s.spam().take_quarantine("q1", None, 0, 50).await.unwrap() }
         }
     );
     assert_eq!(a.is_some() as u8 + b.is_some() as u8, 1);
@@ -252,6 +252,31 @@ async fn quarantine_holds_a_blob_reference_until_taken() {
     assert_eq!(
         spam.quarantine_entry("q2").await.unwrap().unwrap().score,
         9.5
+    );
+    // q2 is being released (claimed again at 400): a delete or the expiry
+    // must leave it, and so must the release that lost its claim; the
+    // release holding the claim removes it.
+    assert!(
+        spam.take_quarantine("q2", None, 100, 401)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        spam.take_quarantine("q2", Some(60), 100, 401)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        spam.take_quarantine("q2", Some(400), 100, 401)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        store.blob_refs(org, &BlobHash("abc".into())).await.unwrap(),
+        0
     );
 }
 

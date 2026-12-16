@@ -483,6 +483,9 @@ signal per Rspamd symbol not suppressed. See section 7.
 `decide(auth verdict, content signals, recipient policy)`:
 
 1. Allowed sender (rule of `rp_antispam`): accept, score 0.
+   (A refusal by the inbound filter itself, a DMARC reject, a blocklist
+   or its own score at the global reject threshold, happens before the
+   content filter runs, for the whole transaction, as before it existed.)
 2. An auth policy action (reject/junk with its reason) stands.
 3. `total ≥ policy.rejectThreshold` and `contentReject`: reject;
    without `contentReject`: as step 5 with reason `content-reject-disabled`.

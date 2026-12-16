@@ -193,7 +193,9 @@ pub enum InboundOutcome {
         fates: Vec<RcptFate>,
     },
     /// Refused after DATA. `reason` is `spam`, `dmarc`, `blocked`,
-    /// `dnsbl`, or `sieve` when every recipient's filter refused it.
+    /// `dnsbl`, `content` when every recipient's content decision was
+    /// reject (docs/spam-engine.md 6), or `sieve` when every recipient's
+    /// filter refused it.
     Rejected { reason: &'static str, reply: String },
 }
 

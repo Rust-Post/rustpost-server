@@ -357,14 +357,15 @@ async fn the_test_scores_without_delivering() {
     assert_eq!(empty.fields(), ["raw"]);
     // The statistics and metrics of this node.
     let stats = env.root("GET", "/stats", None).await.ok();
-    assert_eq!(stats["analyzers"][0]["analyzer"], "heuristics");
-    assert!(stats["analyzers"][0]["runs"].as_u64().unwrap() >= 1);
+    // A test is not mail: the node's numbers do not count it.
+    assert!(stats["analyzers"].as_array().unwrap().is_empty(), "{stats}");
     let metrics = env.root("GET", "/metrics", None).await;
     assert_eq!(metrics.status, StatusCode::OK);
     assert!(
         metrics
             .text
-            .contains("rustpost_spam_analyzer_seconds_bucket{analyzer=\"heuristics\""),
+            .contains("# TYPE rustpost_spam_messages_total counter")
+            && !metrics.text.contains("analyzer=\"heuristics\""),
         "{}",
         metrics.text
     );

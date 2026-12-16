@@ -148,8 +148,17 @@ pub trait SpamEngineStore: Send + Sync + 'static {
         stale_before: i64,
     ) -> Result<Option<QuarantineRecord>>;
     /// Removes the entry and its blob reference; returns it if it was
-    /// there. Exactly one of two concurrent removals gets it.
-    async fn take_quarantine(&self, id: &str, now: i64) -> Result<Option<QuarantineRecord>>;
+    /// there. With `claimed_at`, only the release that claimed it then may
+    /// remove it; without, only a held entry (or one whose release started
+    /// before `stale_before`) goes. Exactly one of two concurrent removals
+    /// gets it.
+    async fn take_quarantine(
+        &self,
+        id: &str,
+        claimed_at: Option<i64>,
+        stale_before: i64,
+        now: i64,
+    ) -> Result<Option<QuarantineRecord>>;
     /// Ids of entries that expired at `now`, oldest first.
     async fn expired_quarantine(&self, now: i64, limit: i64) -> Result<Vec<String>>;
 

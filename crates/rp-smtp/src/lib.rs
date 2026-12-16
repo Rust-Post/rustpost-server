@@ -154,6 +154,9 @@ struct Session {
     /// Inbound: what the filter knows about the client address, once
     /// looked up.
     screening: Option<Arc<Screening>>,
+    /// The content filter's decision of the message being delivered, to
+    /// count once it is accepted.
+    decided: Option<(Arc<rp_spam::Metrics>, &'static str, std::time::Instant)>,
 }
 
 enum Flow {
@@ -174,6 +177,7 @@ impl Session {
             account: None,
             auth_failures: 0,
             screening: None,
+            decided: None,
         }
     }
 
@@ -520,6 +524,8 @@ impl Session {
         if self.submission() {
             return self.finish_submission(envelope, body).await;
         }
+        // A decision left by a message that got a 4xx is not this one's.
+        self.decided = None;
         let trace_id = rp_mail::trace::new_trace_id();
         let Some(filter) = self.filter() else {
             let raw = Arc::new(self.with_trace_headers(&envelope.from, "", &body)?);
@@ -760,6 +766,7 @@ impl Session {
         }
         if evaluation.plan.tempfail {
             metrics.message("tempfail", started.elapsed());
+            verdict.action = "tempfail".into();
             let text = "451 4.7.1 content filter unavailable, try again later";
             let outcome = InboundOutcome::Stored {
                 junk: false,
@@ -804,7 +811,9 @@ impl Session {
             checked.message.clone()
         };
         let auth_tests: Vec<&str> = checked.verdict.tests.iter().map(|t| t.name()).collect();
-        let mut by_headers: Vec<(String, Arc<Vec<u8>>)> = Vec::new();
+        // One copy per set of header fields, within a memory budget; past
+        // it, recipients with the same disposition share one copy.
+        let mut copies: Vec<(String, rp_spam::Disposition, Arc<Vec<u8>>)> = Vec::new();
         let mut deliveries = Vec::with_capacity(recipients.len());
         let mut worst = rp_spam::Disposition::Inbox;
         for at in 0..recipients.len() {
@@ -820,12 +829,14 @@ impl Session {
                 &auth_tests,
                 &settings.headers,
             ));
-            let raw = match by_headers.iter().find(|(h, _)| *h == added) {
-                Some((_, raw)) => raw.clone(),
+            let keys: Vec<(&str, rp_spam::Disposition)> =
+                copies.iter().map(|(h, d, _)| (h.as_str(), *d)).collect();
+            let raw = match choose_copy(&keys, &added, decision.disposition, message.len()) {
+                Some(at) => copies[at].2.clone(),
                 None => {
                     let raw =
                         Arc::new(self.with_trace_headers(&envelope.from, &added, &message)?);
-                    by_headers.push((added, raw.clone()));
+                    copies.push((added, decision.disposition, raw.clone()));
                     raw
                 }
             };
@@ -846,7 +857,7 @@ impl Session {
                 }
             });
         }
-        metrics.message(worst.as_str(), started.elapsed());
+        self.decided = Some((metrics.clone(), worst.as_str(), started));
         self.deliver_all(&envelope, &body, &trace_id, Some(verdict), deliveries, true)
             .await
     }
@@ -1063,6 +1074,11 @@ impl Session {
             "message accepted"
         );
         let text = "250 2.0.0 message accepted";
+        // Counted only once the message is the server's: a 4xx is retried
+        // and would count again.
+        if let Some((metrics, disposition, started)) = self.decided.take() {
+            metrics.message(disposition, started.elapsed());
+        }
         self.mail.trace_inbound(self.inbound_trace(
             envelope,
             body,
@@ -1394,6 +1410,28 @@ impl Session {
     }
 }
 
+/// The most bytes the copies of one message may take: one per distinct set
+/// of header fields until then, one per disposition after.
+const COPY_BUDGET: usize = 64 * 1024 * 1024;
+
+/// Which of `copies` (header fields, disposition) a recipient with
+/// `headers` and `disposition` can use; `None`: make a new copy. Every
+/// copy is `size` bytes.
+fn choose_copy(
+    copies: &[(&str, rp_spam::Disposition)],
+    headers: &str,
+    disposition: rp_spam::Disposition,
+    size: usize,
+) -> Option<usize> {
+    if let Some(at) = copies.iter().position(|(h, _)| *h == headers) {
+        return Some(at);
+    }
+    if (copies.len() + 1).saturating_mul(size.max(1)) <= COPY_BUDGET {
+        return None;
+    }
+    copies.iter().position(|(_, d)| *d == disposition)
+}
+
 /// What happens to a message for one recipient.
 struct Delivery {
     raw: Arc<Vec<u8>>,
@@ -1637,6 +1675,29 @@ mod sieve_tests;
 
 #[cfg(test)]
 mod spam_tests;
+
+#[cfg(test)]
+mod copy_tests {
+    use super::*;
+    use rp_spam::Disposition::{Inbox, Junk};
+
+    #[test]
+    fn copies_are_shared_by_headers_then_by_disposition_past_the_budget() {
+        // Small messages: one copy per distinct set of header fields.
+        assert_eq!(choose_copy(&[("a", Inbox)], "a", Inbox, 100), Some(0));
+        assert_eq!(choose_copy(&[("a", Inbox)], "b", Inbox, 100), None);
+        // A large one: the second copy would pass the budget, so a recipient
+        // with the same disposition shares the first; another disposition
+        // still gets its own.
+        let big = COPY_BUDGET / 2 + 1;
+        assert_eq!(choose_copy(&[("a", Inbox)], "b", Inbox, big), Some(0));
+        assert_eq!(choose_copy(&[("a", Inbox)], "c", Junk, big), None);
+        assert_eq!(
+            choose_copy(&[("a", Inbox), ("c", Junk)], "d", Junk, big),
+            Some(1)
+        );
+    }
+}
 
 #[cfg(test)]
 mod tests {
