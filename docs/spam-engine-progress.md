@@ -29,7 +29,11 @@ D Rspamd, E logistic regression, F local models, W web console.
 - [x] Startup composition (crates/rustpost/src/spam.rs), `[antispam] content_filter`
 - [x] Webmail spam preferences endpoint `/api/spam/preferences`
 - [x] Evaluation tool `rustpost-spam-eval` (rp-spam/src/bin) and `rp_spam::dataset`
-- [ ] Fresh reviewer over the whole branch before the first push (CLAUDE.md)
+- [x] Fresh reviewer over the integration code (2026-12-15): 2 defects (stale
+  reload, Bayes/campaign CPU outside the gate) fixed with failing-first tests;
+  quarantine release fence, metrics on acceptance, copy budget fixed; 17 of
+  18 of its mutations now caught (release fence covered in the store tests)
+- [ ] Second review round after the web console lands, then push
 
 ## Phase 2: native content analysis (lane A)
 - [x] Heuristics analyzer: structure, HTML visibility, Unicode, language (EN/ES), headers, attachments
