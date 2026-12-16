@@ -494,7 +494,14 @@ async fn learners_still_to_tell_are_shown() {
         BayesScopeKey, BayesTraining, SpamFeedbackRecord, SpamTellOutcome, SpamTellRetry,
     };
     let env = env(true).await;
-    assert_eq!(env.get("/bayes").await.ok()["learners"], json!([]));
+    let none = env.get("/bayes").await.ok();
+    assert_eq!(
+        (
+            none["learners"].clone(),
+            none["learnersUnavailable"].clone()
+        ),
+        (json!([]), json!(false))
+    );
     let root = env
         .mail
         .lookup_recipient("root@example.org")
@@ -544,5 +551,34 @@ async fn learners_still_to_tell_are_shown() {
     assert_eq!(
         stats["learners"],
         json!([{ "learner": "rspamd", "retrying": 1, "stalled": 0, "retold": 0, "givenUp": 1 }])
+    );
+}
+
+/// Review U1: when the learners' counts cannot be read, the answer says
+/// so; it is not what a healthy server with nothing to show answers, and
+/// the Bayes numbers still come back.
+#[tokio::test(flavor = "multi_thread")]
+async fn unreadable_learners_are_not_all_is_well() {
+    let env = env(true).await;
+    let healthy = env.get("/bayes").await.ok();
+    assert_eq!(healthy["learners"], json!([]));
+    assert_eq!(healthy["learnersUnavailable"], false);
+    env.store
+        .execute_sql(
+            "INSERT INTO spam_learner_count (listener, retold, given_up) VALUES ('rspamd', 0, 3)",
+        )
+        .await;
+    let shown = env.get("/bayes").await.ok();
+    assert_eq!(shown["learners"][0]["givenUp"], 3, "{shown}");
+    // The learners' table cannot be read any more.
+    env.store
+        .execute_sql("ALTER TABLE spam_learner_count RENAME TO spam_learner_count_gone")
+        .await;
+    let broken = env.get("/bayes").await.ok();
+    assert_eq!(broken["learners"], Value::Null, "{broken}");
+    assert_eq!(broken["learnersUnavailable"], true, "{broken}");
+    assert_eq!(
+        broken["pendingFeedback"], 0,
+        "the Bayes numbers stand: {broken}"
     );
 }

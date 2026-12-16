@@ -651,7 +651,8 @@ server runs without it.
   "learners": [
     { "learner": "rspamd", "retrying": 4, "stalled": 0, "retold": 17,
       "givenUp": 1 }
-  ]
+  ],
+  "learnersUnavailable": false
 }
 ```
 
@@ -666,8 +667,10 @@ server runs without it.
   read at their last try, `retold` events it took after failing them and `givenUp`
   events it was given up for (12 failures, or the message unreadable for
   about a day), both since the installation began. Learners with nothing
-  to show are left out; when they cannot be read the list is empty and
-  the error is logged, and the rest of the answer stands.
+  to show are left out, so `[]` means all is well. When the counts
+  cannot be read, `learners` is `null` and `learnersUnavailable` is
+  `true` (unknown, not all is well); the error is logged and the rest of
+  the answer stands.
 - Reset `scope`: `all`, `global`, `domain:<name>` or `user:<address>`.
   Without `"confirm": "RESET"`: 422 `confirm.required` on `confirm`; an
   unknown form: `scope.invalid`; an unknown user: `user.unknown`.
