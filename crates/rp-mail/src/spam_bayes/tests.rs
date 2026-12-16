@@ -975,3 +975,43 @@ async fn a_panicking_learner_fails_a_mailbox_job_not_the_jobs_loop() {
     assert_eq!(job.state, JOB_FAILED);
     assert!(job.error.unwrap().contains("panicked"));
 }
+
+/// Another lane's job is never touched by this worker, whatever its lease
+/// says: only file trainings are failed when their node is gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn other_kinds_of_jobs_are_left_alone() {
+    let w = world(Settings::default()).await;
+    let now = unix_now();
+    for (id, state) in [
+        ("model-running", rp_store::spam::JOB_RUNNING),
+        ("model-queued", rp_store::spam::JOB_QUEUED),
+    ] {
+        w.mail
+            .store
+            .spam()
+            .create_spam_job(SpamJobRecord {
+                id: id.into(),
+                kind: rp_store::spam::JOB_TRAIN_MODEL.into(),
+                state: state.into(),
+                params: "{}".into(),
+                progress: "{}".into(),
+                error: None,
+                created_by: "admin".into(),
+                created_at: now - 1000,
+                updated_at: now - 1000,
+                owner: Some("dead-node".into()),
+                lease_until: Some(now - 1),
+            })
+            .await
+            .unwrap();
+    }
+    assert_eq!(w.bayes.run_jobs().await.unwrap(), 0);
+    for (id, state) in [("model-running", "running"), ("model-queued", "queued")] {
+        let job = w.mail.store.spam().spam_job(id).await.unwrap().unwrap();
+        assert_eq!((job.state.as_str(), job.error), (state, None), "{id}");
+        // Nor can the Bayes job calls see or cancel it.
+        assert!(w.bayes.job(id).await.unwrap().is_none());
+        assert!(!w.bayes.cancel_job(id).await.unwrap());
+    }
+    assert!(w.bayes.jobs(10).await.unwrap().is_empty());
+}
