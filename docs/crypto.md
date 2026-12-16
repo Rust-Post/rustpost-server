@@ -1049,8 +1049,9 @@ is already reserved in `files.rs`):
 **DNS and certificate.** The admin DNS list gains one record per domain
 with WKD on: `CNAME openpgpkey.<domain>. → <hostname>.`, purpose `wkd`,
 not required (section 6.2). The server's TLS certificate must name
-`openpgpkey.<domain>`; RustPost loads one certificate file today (no ACME,
-no SNI selection), so administrators add the name to that certificate,
+`openpgpkey.<domain>`; RustPost serves one certificate (no SNI selection),
+so the name goes into that certificate (with ACME it is one of the offered
+names),
 and the DNS check warns when it is missing. Domains with wildcard DNS
 must keep `openpgpkey` out of the wildcard (for example with an explicit
 record), or clients never fall back to the direct method; the console help

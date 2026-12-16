@@ -5,7 +5,7 @@ certificate authority (RFC 8555), Let's Encrypt by default, and the
 administrator manages it from the admin console or the setup wizard. No
 certbot, no cron job, no restart after a renewal. Plan milestone M5.
 
-The code will be in `crates/rp-acme` (the controller and its model test,
+The code is in `crates/rp-acme` (the controller and its model test,
 no real I/O), `crates/rp-net` (the certificate store every listener reads,
 and the TLS-ALPN-01 answer), `crates/rp-store-postgres` (migration 0023)
 and `crates/rp-admin-api` (the console's routes).
