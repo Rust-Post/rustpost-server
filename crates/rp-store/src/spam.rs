@@ -501,13 +501,10 @@ pub trait ReputationStore: Send + Sync + 'static {
     /// any order. Returns how many `(message, key)` were counted now.
     async fn apply_deliveries(&self, rows: &[DeliveryRecord], half_lives: HalfLives)
     -> Result<u64>;
-    /// The keys `(kind, key hash)` a message delivered to `org` had;
-    /// `None` when it was not delivered there (or too long ago).
-    async fn delivery_keys(
-        &self,
-        org: &str,
-        digest: &[u8],
-    ) -> Result<Option<Vec<(String, Vec<u8>)>>>;
+    /// The keys `(kind, key hash)` a copy delivered to `org` had; `None`
+    /// when it was not delivered there (or too long ago).
+    async fn delivery_keys(&self, org: &str, copy: &[u8])
+    -> Result<Option<Vec<(String, Vec<u8>)>>>;
     /// The counters of these keys in these organizations.
     async fn reputation(
         &self,
@@ -564,13 +561,15 @@ pub trait ReputationStore: Send + Sync + 'static {
     ) -> Result<u64>;
 }
 
-/// One key of a delivered message (see
-/// [`ReputationStore::apply_deliveries`]). The digest is a keyed hash of
-/// the message's digest.
+/// One key of a delivered copy (see
+/// [`ReputationStore::apply_deliveries`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeliveryRecord {
     pub org: String,
-    pub digest: Vec<u8>,
+    /// A keyed hash of which sender's copy of which message it is
+    /// (`rp_spam::reputation::copy_id`): another sender's copy of the same
+    /// text is another delivery.
+    pub copy: Vec<u8>,
     pub kind: String,
     pub key: Vec<u8>,
     pub at: i64,
@@ -604,8 +603,10 @@ pub struct FingerprintRecord {
 /// [`CampaignStore::apply_sightings`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SightingRecord {
-    /// A keyed hash of the message's digest.
-    pub digest: Vec<u8>,
+    /// A keyed hash of which sender's copy of which message it is
+    /// (`rp_spam::reputation::copy_id`): a copy counts once, other
+    /// senders' copies of the same text each.
+    pub copy: Vec<u8>,
     /// The fingerprint it counts for.
     pub hash: i64,
     /// The sender's keyed 32-bit hash.

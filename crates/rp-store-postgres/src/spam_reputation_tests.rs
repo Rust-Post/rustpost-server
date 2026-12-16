@@ -27,7 +27,7 @@ fn half_lives() -> HalfLives {
 fn delivery(org: &str, key: &[u8], message: u32, at: i64) -> DeliveryRecord {
     DeliveryRecord {
         org: org.into(),
-        digest: message.to_be_bytes().to_vec(),
+        copy: message.to_be_bytes().to_vec(),
         kind: "address".into(),
         key: key.to_vec(),
         at,
@@ -402,7 +402,7 @@ async fn lookups_resets_and_purges() {
 /// Message `message` of the campaign `hash`.
 fn sighting(message: u32, hash: i64, sender: i64, authenticated: bool, at: i64) -> SightingRecord {
     SightingRecord {
-        digest: message.to_be_bytes().to_vec(),
+        copy: message.to_be_bytes().to_vec(),
         hash,
         sender,
         authenticated,
@@ -684,7 +684,7 @@ async fn deliveries_remember_their_keys_once_per_organization() {
     let spam = store.spam();
     let row = |org: &str, digest: u8, kind: &str, key: u8, at: i64| DeliveryRecord {
         org: org.into(),
-        digest: vec![digest; 16],
+        copy: vec![digest; 16],
         kind: kind.into(),
         key: vec![key; 16],
         at,

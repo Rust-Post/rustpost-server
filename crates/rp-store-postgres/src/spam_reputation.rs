@@ -50,9 +50,9 @@ const UPSERT: &str = "INSERT INTO spam_reputation AS r \
 /// by one. A delivery a concurrent transaction inserted first waits for
 /// it and then counts nothing. Returns how many deliveries counted.
 const DELIVER: &str = "WITH new AS ( \
-       INSERT INTO spam_delivery (org_id, digest, kind, key, at) \
+       INSERT INTO spam_delivery (org_id, copy, kind, key, at) \
        SELECT * FROM unnest($1::text[], $2::bytea[], $3::text[], $4::bytea[], $5::int8[]) \
-       ON CONFLICT (org_id, digest, kind) DO NOTHING \
+       ON CONFLICT (org_id, copy, kind) DO NOTHING \
        RETURNING org_id, kind, key, at), \
      latest AS ( \
        SELECT org_id, kind, key, max(at) AS t, min(at) AS f FROM new \
@@ -282,11 +282,11 @@ impl ReputationStore for PostgresStore {
         }
         let mut rows = rows.to_vec();
         // Sorted, two nodes lock the rows they share in the same order.
-        rows.sort_by(|a, b| (&a.org, &a.digest, &a.kind).cmp(&(&b.org, &b.digest, &b.kind)));
+        rows.sort_by(|a, b| (&a.org, &a.copy, &a.kind).cmp(&(&b.org, &b.copy, &b.kind)));
         let mut columns = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for row in rows {
             columns.0.push(row.org);
-            columns.1.push(row.digest);
+            columns.1.push(row.copy);
             columns.2.push(row.kind);
             columns.3.push(row.key);
             columns.4.push(row.at);
@@ -334,13 +334,13 @@ impl ReputationStore for PostgresStore {
     async fn delivery_keys(
         &self,
         org: &str,
-        digest: &[u8],
+        copy: &[u8],
     ) -> Result<Option<Vec<(String, Vec<u8>)>>> {
         let rows = sqlx::query(
-            "SELECT kind, key FROM spam_delivery WHERE org_id = $1 AND digest = $2 ORDER BY kind",
+            "SELECT kind, key FROM spam_delivery WHERE org_id = $1 AND copy = $2 ORDER BY kind",
         )
         .bind(org)
-        .bind(digest)
+        .bind(copy)
         .fetch_all(&self.pool)
         .await
         .map_err(map_err)?;
@@ -550,8 +550,8 @@ impl ReputationStore for PostgresStore {
         .map_err(map_err)?
         .rows_affected();
         purged += sqlx::query(
-            "DELETE FROM spam_delivery WHERE (org_id, digest, kind) IN ( \
-               SELECT org_id, digest, kind FROM spam_delivery WHERE at < $1 LIMIT $2)",
+            "DELETE FROM spam_delivery WHERE (org_id, copy, kind) IN ( \
+               SELECT org_id, copy, kind FROM spam_delivery WHERE at < $1 LIMIT $2)",
         )
         .bind(deliveries_before)
         .bind(limit)
@@ -560,8 +560,8 @@ impl ReputationStore for PostgresStore {
         .map_err(map_err)?
         .rows_affected();
         purged += sqlx::query(
-            "DELETE FROM spam_campaign_sighting WHERE digest IN ( \
-               SELECT digest FROM spam_campaign_sighting WHERE at < $1 LIMIT $2)",
+            "DELETE FROM spam_campaign_sighting WHERE copy IN ( \
+               SELECT copy FROM spam_campaign_sighting WHERE at < $1 LIMIT $2)",
         )
         .bind(deliveries_before)
         .bind(limit)

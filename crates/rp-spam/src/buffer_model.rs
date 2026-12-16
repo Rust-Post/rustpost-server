@@ -1,7 +1,8 @@
 //! A model test of [`Buffer`] (rp-mail's writer task around it, and the
-//! store's application of deliveries): a few messages are presented again
-//! and again (a sending server retries after a temporary failure, at
-//! another time, to another node); several nodes record the presentations,
+//! store's application of deliveries): a few texts are sent by several
+//! senders, each sender's copy presented again and again (a sending server
+//! retries after a temporary failure, at another time, to another node),
+//! and reports name specific copies; several nodes record the presentations,
 //! flush, crash and restart, their wall clocks jump (their monotonic
 //! clocks, which the buffer waits by, do not), and a fake store applies
 //! batches in any order, late, after their sender gave up on them, or
@@ -22,8 +23,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const HALF_LIFE_DAYS: f64 = 0.01;
 const NODES: usize = 3;
-/// Messages presented; each is presented many times.
-const MESSAGES: u64 = 10;
+/// Texts, each sent by every sender: a copy is (text, sender), presented
+/// many times.
+const BODIES: u64 = 3;
+const SENDERS: u64 = 4;
 const STEPS: usize = 400;
 
 fn config() -> Config {
@@ -77,23 +80,44 @@ impl Merge for Value {
     }
 }
 
-/// The counter keys of a message (six in all): always the same two.
-fn keys_of(message: u64) -> Vec<u8> {
-    vec![(message % 4) as u8, 4 + (message % 2) as u8]
+/// A copy `m` is text `m / SENDERS` from sender `m % SENDERS`.
+fn body(m: u64) -> u64 {
+    m / SENDERS
 }
 
-/// The campaign a message belongs to.
-fn target_of(message: u64) -> u64 {
-    message % 3
+fn sender(m: u64) -> u64 {
+    m % SENDERS
 }
 
-/// Senders repeat across messages.
-fn sender_hash(message: u64) -> u32 {
-    ((message % 7).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as u32
+/// The copy's key in the buffer and the store: the real
+/// [`reputation::copy_id`] of the text's digest and the sender's envelope,
+/// network and From, which every presentation of the copy keeps.
+fn copy_key(m: u64) -> [u8; 32] {
+    let s = sender(m);
+    reputation::copy_id(
+        &[body(m) as u8; 32],
+        &format!("bounce{s}@sender{s}.test"),
+        Some(std::net::IpAddr::from([198, 51, 100 + s as u8, 7])),
+        Some(&format!("news@sender{s}.test")),
+    )
 }
 
-fn authenticated(message: u64) -> bool {
-    message.is_multiple_of(2)
+/// The counter keys of a copy (six in all): its sender's two.
+fn keys_of(m: u64) -> Vec<u8> {
+    vec![sender(m) as u8, 4 + (sender(m) % 2) as u8]
+}
+
+/// The campaign a copy belongs to: its text's.
+fn target_of(m: u64) -> u64 {
+    body(m)
+}
+
+fn sender_hash(m: u64) -> u32 {
+    (sender(m).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as u32
+}
+
+fn authenticated(m: u64) -> bool {
+    sender(m).is_multiple_of(2)
 }
 
 /// The bottom-k sketch of some messages' senders, computed from scratch.
@@ -127,14 +151,14 @@ struct Request {
     life: u64,
     id: String,
     attempt: u32,
-    entries: Arc<Vec<(u64, Value)>>,
+    entries: Arc<Vec<([u8; 32], Value)>>,
     state: State,
     /// The sender still waits for this answer.
     awaited: bool,
 }
 
 struct Node {
-    buffer: Buffer<u64, Value>,
+    buffer: Buffer<[u8; 32], Value>,
     life: u64,
     /// Wall clock minus real time; jumps.
     offset: i64,
@@ -143,7 +167,7 @@ struct Node {
     /// Model bookkeeping, independent of the buffer's.
     accepted: BTreeSet<u64>,
     given_up: BTreeSet<u64>,
-    open_keys: BTreeSet<u64>,
+    open_keys: BTreeSet<[u8; 32]>,
     first_open: Option<i64>,
     /// A sealed batch that failed, since when (real time).
     failed_at: Option<i64>,
@@ -160,8 +184,10 @@ struct World {
     rows: BTreeMap<u8, Row>,
     /// Campaign rows by target, merged as the SQL merges.
     campaigns: BTreeMap<u64, campaign::Delta>,
-    /// When each message was counted (the presentation the store applied).
+    /// When each copy was counted (the presentation the store applied).
     delivered: BTreeMap<u64, i64>,
+    /// The store's deliveries, by key: which copy each one is.
+    stored: BTreeMap<[u8; 32], u64>,
     /// Which presentation is of which message.
     message_of: BTreeMap<u64, u64>,
     attempts: BTreeMap<String, u32>,
@@ -182,6 +208,7 @@ impl World {
             rows: BTreeMap::new(),
             campaigns: BTreeMap::new(),
             delivered: BTreeMap::new(),
+            stored: BTreeMap::new(),
             message_of: BTreeMap::new(),
             attempts: BTreeMap::new(),
             next_id: 1,
@@ -237,7 +264,7 @@ impl World {
     fn record(&mut self, n: usize) {
         let id = self.next_id;
         self.next_id += 1;
-        let message = self.rng.below(MESSAGES);
+        let message = self.rng.below(BODIES * SENDERS);
         let (now, wall) = (self.now(n), self.wall(n));
         self.message_of.insert(id, message);
         let value = Value {
@@ -245,7 +272,7 @@ impl World {
             ids: BTreeSet::from([id]),
             overlap: false,
         };
-        let accepted = self.nodes[n].buffer.record(message, value, now);
+        let accepted = self.nodes[n].buffer.record(copy_key(message), value, now);
         self.log(format!(
             "node {n} records #{id}, message {message} at wall {wall}: {accepted}"
         ));
@@ -253,7 +280,7 @@ impl World {
             let real = self.real;
             let node = &mut self.nodes[n];
             node.accepted.insert(id);
-            node.open_keys.insert(message);
+            node.open_keys.insert(copy_key(message));
             node.first_open.get_or_insert(real);
         }
     }
@@ -335,20 +362,26 @@ impl World {
             half_life_secs(HALF_LIFE_DAYS),
             half_life_secs(SHORT_HALF_LIFE_DAYS),
         );
-        for (message, value) in entries.iter() {
+        for (key, value) in entries.iter() {
+            let Some(first) = value.ids.iter().next() else {
+                continue;
+            };
+            let message = &self.message_of[first].clone();
             if value.overlap {
                 self.fail(format!(
-                    "a value of message {message} holds a presentation twice"
+                    "a value of copy {message} holds a presentation twice"
                 ));
             }
             if value.ids.iter().any(|p| self.message_of[p] != *message) {
                 self.fail(format!(
-                    "message {message} holds another message's presentation"
+                    "copy {message} holds another copy's presentation (another sender's?)"
                 ));
             }
-            if self.delivered.contains_key(message) {
+            // The store counts a key once, as the SQL does.
+            if self.stored.contains_key(key) {
                 continue;
             }
+            self.stored.insert(*key, *message);
             let at = value.first.at;
             self.delivered.insert(*message, at);
             for key in &value.first.value {
@@ -449,6 +482,26 @@ impl World {
         }
     }
 
+    /// A user reports a copy the store has: the trainer finds its delivery
+    /// from the copy's own identity, and must reach its sender.
+    fn report(&mut self) {
+        let delivered: Vec<u64> = self.delivered.keys().copied().collect();
+        if delivered.is_empty() {
+            return;
+        }
+        let m = delivered[self.rng.below(delivered.len() as u64) as usize];
+        let found = self.stored.get(&copy_key(m)).copied();
+        self.log(format!(
+            "a user reports copy {m}: the store has copy {found:?}"
+        ));
+        if found != Some(m) {
+            self.fail(format!(
+                "a report of copy {m} (sender {}) reaches {found:?}",
+                sender(m)
+            ));
+        }
+    }
+
     fn crash(&mut self, n: usize) {
         self.log(format!("node {n} crashes"));
         let mut node = self.fresh_node();
@@ -493,7 +546,8 @@ impl World {
                 self.real += by;
                 self.log(format!("time +{by}s"));
             }
-            90..=93 => self.jump(n),
+            90..=91 => self.jump(n),
+            92..=93 => self.report(),
             94..=95 => self.crash(n),
             _ => self.poll(n, true),
         }

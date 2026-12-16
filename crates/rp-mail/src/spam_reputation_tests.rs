@@ -148,9 +148,36 @@ impl Env {
         self.campaigns.shutdown(Duration::from_secs(30)).await;
     }
 
-    /// Cy reports a message as spam.
+    /// Cy reports a message as spam, as stored after Bo delivered it.
     async fn report(&self, id: &str, label: Label) {
-        self.report_raw(&message(id, true), label, Source::User)
+        let raw = stored(&message(id, true), "bo@partner.test", "198.51.100.7");
+        self.report_raw(&raw, label, Source::User).await;
+    }
+
+    /// Analyses `raw` as `mail_from` sent it from `ip`, for Cy.
+    async fn analyze_copy(
+        &self,
+        raw: &str,
+        mail_from: &str,
+        ip: &str,
+        authenticated: Option<&str>,
+    ) {
+        self.engine
+            .analyze(Request {
+                raw: Arc::new(raw.as_bytes().to_vec()),
+                envelope: Envelope {
+                    client_ip: Some(ip.parse().unwrap()),
+                    helo: "bot.test".into(),
+                    mail_from: mail_from.into(),
+                    recipients: vec![Self::recipient(&self.cy)],
+                    queue_id: "q".into(),
+                    hostname: HOST.into(),
+                },
+                auth: rp_antispam::AuthResults::temp_error(),
+                authenticated_domain: authenticated.map(str::to_owned),
+                local_domains: Arc::new(vec!["ours.test".into(), "two.test".into()]),
+                purpose: Purpose::Delivery,
+            })
             .await;
     }
 
@@ -182,6 +209,15 @@ impl Env {
         campaign.trained(&event).await.unwrap();
         campaign.trained(&event).await.unwrap();
     }
+}
+
+/// `raw` as inbound SMTP stores it: our `Return-Path` and `Received`
+/// fields first.
+fn stored(raw: &str, mail_from: &str, ip: &str) -> String {
+    format!(
+        "Return-Path: <{mail_from}>\r\nReceived: from bot.test ([{ip}])\r\n\tby {HOST} with ESMTP; \
+         Tue, 15 Dec 2026 10:00:00 +0000\r\n{raw}"
+    )
 }
 
 /// The rules that fired for recipient `index` (0: Ana, 1: Cy).
@@ -458,4 +494,133 @@ async fn a_message_retried_after_a_temporary_failure_counts_once() {
     assert_eq!(campaigns[0].sightings, 2);
     let presented = env.reputation.stats().accepted + other.reputation.stats().accepted;
     assert_eq!(presented, 12, "six presentations to two organizations");
+}
+
+/// The same text from many senders, without a Message-ID: each sender's
+/// copy is a delivery and a sighting of its own (an exact copy is no
+/// retry unless the sender is the same), so CAMPAIGN_BURST can count the
+/// senders and each sender's own counters grow.
+#[tokio::test]
+async fn identical_copies_from_many_senders_count_each() {
+    let env = env().await;
+    let copy = |i: usize| {
+        format!(
+            "From: Bot <bot{i}@spam{i}.test>\r\nTo: cy@two.test\r\nSubject: proposal\r\n\r\n{BODY}\r\n"
+        )
+    };
+    for i in 0..25 {
+        let ip = format!("203.0.{}.7", i + 1);
+        env.analyze_copy(&copy(i), &format!("bot{i}@spam{i}.test"), &ip, None)
+            .await;
+    }
+    // Three authenticated senders of the same text, each for its domain.
+    for i in 100..103 {
+        env.analyze_copy(
+            &copy(i),
+            &format!("bot{i}@spam{i}.test"),
+            "198.51.100.9",
+            Some(&format!("spam{i}.test")),
+        )
+        .await;
+    }
+    env.flush().await;
+    let mail = Mail::new(
+        env.store.clone(),
+        Arc::new(rp_blob::FsBlobStore::new(std::env::temp_dir())),
+    );
+    for i in [0, 1, 24] {
+        let network = mail
+            .spam_reputation(&parse_key("ip", &format!("203.0.{}.7", i + 1)).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(network.len(), 1, "sender {i} has no counters");
+    }
+    for i in 100..103 {
+        let address = mail
+            .spam_reputation(&parse_key("address", &format!("bot{i}@spam{i}.test")).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(address.len(), 1, "sender {i} has no counters");
+    }
+    let campaigns = mail
+        .spam_campaigns(rp_store::spam::CampaignOrder::Sightings, 10)
+        .await
+        .unwrap();
+    assert_eq!(campaigns.len(), 1);
+    assert_eq!(campaigns[0].sightings, 28);
+    assert_eq!(
+        campaigns[0].burst_senders, 25,
+        "distinct unauthenticated senders"
+    );
+}
+
+/// A report of one sender's copy reaches that sender, not another who
+/// sent the same text first.
+#[tokio::test]
+async fn a_report_reaches_the_sender_of_the_copy_reported() {
+    let env = env().await;
+    let copy = |i: usize| {
+        format!(
+            "From: Bot <bot{i}@spam{i}.test>\r\nTo: cy@two.test\r\nSubject: proposal\r\n\r\n{BODY}\r\n"
+        )
+    };
+    for i in 1..=7 {
+        let ip = format!("203.0.{i}.7");
+        env.analyze_copy(&copy(i), &format!("bot{i}@spam{i}.test"), &ip, None)
+            .await;
+    }
+    env.flush().await;
+    // Cy reports sender 7's copy as stored.
+    let raw = stored(&copy(7), "bot7@spam7.test", "203.0.7.7");
+    let view = rp_spam::MessageView::parse(raw.as_bytes(), &Limits::default());
+    assert!(stored_copy(&view).is_some());
+    env.report_raw(&raw, Label::Spam, Source::User).await;
+    let mail = Mail::new(
+        env.store.clone(),
+        Arc::new(rp_blob::FsBlobStore::new(std::env::temp_dir())),
+    );
+    let spam_of = |i: usize| {
+        let mail = &mail;
+        async move {
+            mail.spam_reputation(&parse_key("ip", &format!("203.0.{i}.7")).unwrap())
+                .await
+                .unwrap()[0]
+                .counters
+                .spam
+        }
+    };
+    assert!((spam_of(7).await - 1.0).abs() < 0.01);
+    assert_eq!(
+        spam_of(1).await,
+        0.0,
+        "the first sender of the text is not reported"
+    );
+}
+
+/// The copy read from a stored message is the copy its analysis recorded.
+#[test]
+fn a_stored_copy_is_the_analysed_copy() {
+    let raw = format!("From: Bo <Bo@Partner.test>\r\nSubject: x\r\n\r\n{BODY}\r\n");
+    let view = rp_spam::MessageView::parse(raw.as_bytes(), &Limits::default());
+    let analysed = reputation::copy_id(
+        &view.digest,
+        "Bo@Partner.test",
+        Some("2001:db8::5".parse().unwrap()),
+        Some("bo@partner.test"),
+    );
+    let raw = stored(&raw, "Bo@Partner.test", "2001:db8::9");
+    let view = rp_spam::MessageView::parse(raw.as_bytes(), &Limits::default());
+    assert_eq!(stored_copy(&view), Some(analysed));
+    // Another sender's copy of the same text is another copy.
+    let other = reputation::copy_id(
+        &view.digest,
+        "eve@elsewhere.test",
+        Some("2001:db8::5".parse().unwrap()),
+        Some("bo@partner.test"),
+    );
+    assert_ne!(other, analysed);
+    // Without our Return-Path the copy is unknown.
+    let raw = format!("From: bo@partner.test\r\n\r\n{BODY}\r\n");
+    let view = rp_spam::MessageView::parse(raw.as_bytes(), &Limits::default());
+    assert_eq!(stored_copy(&view), None);
 }

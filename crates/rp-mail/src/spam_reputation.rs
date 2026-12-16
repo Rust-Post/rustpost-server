@@ -28,11 +28,18 @@
 //! Rules this module keeps (with those of `rp_spam::reputation`):
 //!
 //! 1. A user's report changes the reputation of exactly the keys the
-//!    analyzer authenticated when the message was delivered to the user's
-//!    organization, remembered by message digest for [`DELIVERY_DAYS`].
-//!    A message that was not delivered there (appended, imported, written
-//!    by the user, or older) changes no sender's reputation, whatever its
-//!    header fields claim (rule 9).
+//!    analyzer authenticated when the reported copy was delivered to the
+//!    user's organization, remembered by copy ([`reputation::copy_id`]:
+//!    digest, envelope sender, client network, From) for
+//!    [`DELIVERY_DAYS`]. The copy of a stored message is read from it
+//!    ([`stored_copy`]): its digest, our leading `Return-Path` field, our
+//!    first `Received` field, its From. A message that was not delivered
+//!    there (appended, imported, written by the user, or older) changes no
+//!    sender's reputation, whatever its header fields claim (rule 9): a
+//!    forged field can only name a copy that was really delivered, with
+//!    the same text from the same sender. Another sender's copy of the
+//!    same text is another copy: a report reaches only the sender of the
+//!    copy reported.
 //! 2. Administrator training without a delivery record falls back to our
 //!    own `Authentication-Results` field: the administrator chose the
 //!    messages.
@@ -118,14 +125,15 @@ impl SpamHasher {
         self.digest("rp-spam correspondent", &[&address])[..16].to_vec()
     }
 
-    /// A message's digest, for the delivery records.
-    pub fn message(&self, digest: &[u8; 32]) -> Vec<u8> {
+    /// A copy ([`reputation::copy_id`]), for the delivery records and the
+    /// campaign sightings.
+    pub fn copy(&self, copy: &[u8; 32]) -> Vec<u8> {
         let mut hash = Sha256::new();
         hash.update((self.key.len() as u64).to_be_bytes());
         hash.update(&self.key);
-        hash.update(b"rp-spam delivery");
+        hash.update(b"rp-spam copy");
         hash.update([0]);
-        hash.update(digest);
+        hash.update(copy);
         hash.finalize()[..16].to_vec()
     }
 
@@ -154,20 +162,22 @@ fn counters(record: &ReputationRecord) -> Counters {
     }
 }
 
-/// `(org, keyed message digest)`.
+/// `(org, keyed copy id)`.
 type DeliveryKey = (String, Vec<u8>);
 
-/// The first presentation of a message to an organization: its keys
+/// The first presentation of a copy to an organization: its keys
 /// `(kind, key hash)`.
 type Delivered = First<Vec<(String, Vec<u8>)>>;
 
 /// What the reputation analyzer reads and records through.
 ///
-/// A delivered message is buffered by organization and keyed digest, and
-/// counted once by the store however often it is presented (a sending
+/// A delivered copy (one sender's presentation of one message,
+/// [`reputation::copy_id`]) is buffered by organization and keyed copy id,
+/// and counted once by the store however often it is presented (a sending
 /// server retrying after a temporary failure, another node, a batch sent
 /// again): the store records the delivery and adds to the counters in one
-/// statement, only for deliveries it did not have.
+/// statement, only for deliveries it did not have. Other senders' copies of
+/// the same text are other deliveries, each counted for its own sender.
 pub struct ReputationSource {
     store: Arc<dyn Store>,
     hasher: Arc<SpamHasher>,
@@ -209,7 +219,7 @@ impl ReputationSource {
                         .flat_map(|((org, digest), delivered)| {
                             delivered.value.iter().map(|(kind, key)| DeliveryRecord {
                                 org: org.clone(),
-                                digest: digest.clone(),
+                                copy: digest.clone(),
                                 kind: kind.clone(),
                                 key: key.clone(),
                                 at: delivered.at,
@@ -309,7 +319,7 @@ impl ReputationData for ReputationSource {
             .map(|key| (key.kind.as_str().to_owned(), self.hasher.key(key)))
             .collect();
         keys.sort();
-        let digest = self.hasher.message(&sighting.digest);
+        let digest = self.hasher.copy(&sighting.copy);
         for org in &sighting.orgs {
             self.deliveries.record(
                 (org.clone(), digest.clone()),
@@ -351,6 +361,25 @@ pub fn message_keys(raw: &[u8], view: &rp_spam::MessageView, hostname: &str) -> 
         keys.push(Key::ip(ip));
     }
     keys
+}
+
+/// Which copy a stored message is ([`reputation::copy_id`]): its digest,
+/// the envelope sender of our leading `Return-Path` field, the client
+/// address of our first `Received` field (`from <helo> ([<ip>])`), its
+/// From. `None` without a `Return-Path` (a message SMTP did not deliver).
+pub fn stored_copy(view: &rp_spam::MessageView) -> Option<[u8; 32]> {
+    let return_path = view.field("return-path")?.trim();
+    let mail_from = return_path
+        .strip_prefix('<')
+        .and_then(|rest| rest.strip_suffix('>'))
+        .unwrap_or(return_path);
+    let ip = view.field("received").and_then(|received| {
+        let start = received.find("([")? + 2;
+        let end = received[start..].find("])")? + start;
+        received[start..end].parse::<IpAddr>().ok()
+    });
+    let author = view.author().and_then(|a| a.address.as_deref());
+    Some(reputation::copy_id(&view.digest, mail_from, ip, author))
 }
 
 fn authserv_id(value: &str) -> Option<String> {
@@ -420,16 +449,17 @@ impl ReputationTrainer {
         let Some((reporter, org)) = reporter(event) else {
             return Ok(None);
         };
-        // Rule 1: the keys the message had when it was delivered to the
+        // Rule 1: the keys the copy had when it was delivered to the
         // organization whose mailbox holds it.
-        let delivered = match event.org.filter(|o| !o.is_empty()) {
-            Some(mailbox_org) => {
+        let copy = stored_copy(event.view);
+        let delivered = match (event.org.filter(|o| !o.is_empty()), copy) {
+            (Some(mailbox_org), Some(copy)) => {
                 self.store
                     .spam()
-                    .delivery_keys(mailbox_org, &self.hasher.message(&event.view.digest))
+                    .delivery_keys(mailbox_org, &self.hasher.copy(&copy))
                     .await?
             }
-            None => None,
+            _ => None,
         };
         let hashed: Vec<(String, Vec<u8>)> = match delivered {
             Some(keys) => keys,
