@@ -138,8 +138,13 @@ pub struct BayesStats {
     /// The learners told of feedback (Rspamd, the model corpus,
     /// reputation, campaigns), cluster-wide: what each is still to be told
     /// again after failing, and what it was told again and given up for.
-    /// Empty, with the error logged, when they cannot be read.
-    pub learners: Vec<LearnerStatus>,
+    /// `null` when they cannot be read (then `learnersUnavailable` is
+    /// `true` and the error is logged); empty when none has anything to
+    /// show.
+    #[schema(required = true)]
+    pub learners: Option<Vec<LearnerStatus>>,
+    /// The learners' counts could not be read: unknown, not "all is well".
+    pub learners_unavailable: bool,
 }
 
 /// One learner's retellings (docs/spam-engine.md 8, queue rule 6).
@@ -283,6 +288,26 @@ pub async fn stats(State(admin): State<Admin>, authz: Authz) -> Result<Json<Baye
             last_trained: scope.last_trained.map(timestamp),
         });
     }
+    // Secondary: when the learners cannot be read, the Bayes numbers are
+    // still shown, and the answer says the learners are unknown.
+    let learners = match bayes.learner_stats().await {
+        Ok(learners) => Some(
+            learners
+                .into_iter()
+                .map(|l| LearnerStatus {
+                    learner: l.listener,
+                    retrying: l.retrying,
+                    stalled: l.stalled,
+                    retold: l.retold,
+                    given_up: l.given_up,
+                })
+                .collect(),
+        ),
+        Err(error) => {
+            tracing::warn!(%error, "reading the learners' retellings failed");
+            None
+        }
+    };
     Ok(Json(BayesStats {
         kinds: stats
             .kinds
@@ -298,24 +323,8 @@ pub async fn stats(State(admin): State<Admin>, authz: Authz) -> Result<Json<Baye
         top,
         tokens: stats.tokens,
         pending_feedback: stats.pending_feedback,
-        // Secondary: when the learners cannot be read, the Bayes numbers
-        // are still shown, with no learners, and the error is logged.
-        learners: bayes
-            .learner_stats()
-            .await
-            .unwrap_or_else(|error| {
-                tracing::warn!(%error, "reading the learners' retellings failed");
-                Vec::new()
-            })
-            .into_iter()
-            .map(|l| LearnerStatus {
-                learner: l.listener,
-                retrying: l.retrying,
-                stalled: l.stalled,
-                retold: l.retold,
-                given_up: l.given_up,
-            })
-            .collect(),
+        learners_unavailable: learners.is_none(),
+        learners,
     }))
 }
 
