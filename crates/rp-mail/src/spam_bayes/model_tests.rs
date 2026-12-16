@@ -822,7 +822,7 @@ fn user(world: &Shared, name: &'static str) -> Actor {
                 }
                 _ => {
                     let label = if action < 20 { "spam" } else { "ham" };
-                    op(&world, name, "queue", true, move |w| {
+                    let mut queue = op(&world, name, "queue", true, move |w| {
                         let account_id = w.accounts[account].0;
                         let now = w.now;
                         w.log(format!(
@@ -852,8 +852,16 @@ fn user(world: &Shared, name: &'static str) -> Actor {
                             .or_default()
                             .push(FEEDBACK_PENDING.into());
                         Ok(())
-                    })
-                    .await
+                    });
+                    // A session slow to queue: its row (with the older id)
+                    // arrives after newer rows were learned.
+                    {
+                        let mut w = world.lock().unwrap();
+                        if w.rng.chance(30) {
+                            queue.before += 5 + w.rng.below(40) as u32;
+                        }
+                    }
+                    queue.await
                 }
             };
             let _ = result;
