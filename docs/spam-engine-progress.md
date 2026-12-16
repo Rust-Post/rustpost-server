@@ -27,10 +27,11 @@ D Rspamd, E logistic regression, W web console.
 - [ ] Fixtures: legitimate, phishing, spam, Unicode impersonation, malformed MIME, attachments
 
 ## Phase 3: Bayes and feedback (lane B)
-- [ ] Tokenizer, keyed hashing, Fisher combination
-- [ ] Migration 0031, token store, scopes, cleanup
-- [ ] Feedback queue, worker, corrections, limits; IMAP and JMAP hooks
-- [ ] Administrator training from mailboxes, EML and MBOX; CLI
+- [x] Tokenizer, keyed hashing, Fisher combination
+- [x] Migration 0031, token store, scopes, cleanup
+- [x] Feedback queue, worker, corrections, limits; IMAP and JMAP hooks
+- [x] Administrator training from mailboxes, EML and MBOX; CLI
+- [ ] Wire into the server: `BayesAnalyzer::new(rp_mail::spam_bayes::analyzer_data(&mail))` in the engine, `rp_mail::spam_bayes::spawn(SpamBayes::new(...))` in `serve`, `rp_http::Config::spam_bayes` (integrator)
 
 ## Phase 4: reputation and campaigns (lane C)
 - [ ] Migration 0032, decayed counters, buffered writer
