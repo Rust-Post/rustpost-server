@@ -201,6 +201,32 @@ impl Env {
         stored(raw, mail_from, ip, &analysis, 0)
     }
 
+    /// `account` reports `raw` from its mailbox (reputation only).
+    async fn report_as(&self, account: &crate::Account, raw: &str) {
+        let view = rp_spam::MessageView::parse(raw.as_bytes(), &Limits::default());
+        let org = account.org_id.to_string();
+        let id = account.id.to_string();
+        let event = Trained {
+            view: &view,
+            raw: raw.as_bytes(),
+            label: Label::Spam,
+            previous: None,
+            source: Source::User,
+            account: Some(&id),
+            org: Some(&org),
+            domain: None,
+        };
+        ReputationTrainer::with_hasher(
+            self.store.clone(),
+            self.engine.clone(),
+            self.hasher.clone(),
+            HOST,
+        )
+        .trained(&event)
+        .await
+        .unwrap();
+    }
+
     /// Cy, or an administrator training from her mailbox, reports `raw`.
     async fn report_raw(&self, raw: &str, label: Label, source: Source) {
         let view = rp_spam::MessageView::parse(raw.as_bytes(), &Limits::default());
@@ -642,36 +668,76 @@ async fn a_forged_helo_does_not_turn_a_report_onto_another_sender() {
     assert_eq!(spam_of(&env, "198.51.100.7").await, 0.0);
 }
 
-/// A copy field missing, tampered with, or made for another account names
-/// no copy: the report changes no sender's reputation.
+/// A copy field missing, tampered with, or made for another organization
+/// names no copy: the report changes no sender's reputation. A field made
+/// for the organization names its copy whichever of its accounts holds it.
 #[tokio::test]
-async fn a_copy_field_names_a_copy_only_for_its_own_account() {
+async fn a_copy_field_names_a_copy_only_for_its_own_organization() {
     let env = env().await;
-    let text = format!("From: Bo <bo@partner.test>\r\nSubject: hi\r\n\r\n{BODY}\r\n");
-    let mine = env
-        .analyze_copy(&text, "bo@partner.test", "198.51.100.7", None)
-        .await;
+    // Bo's unauthenticated message to Ana (organization one) and Cy (two).
+    let analysis = env.analyze("c1", false, Purpose::Delivery).await;
     env.flush().await;
-    let field_line = mine
-        .lines()
-        .find(|l| l.starts_with("X-Spam-Copy: "))
-        .unwrap()
-        .to_owned();
-    let token = field_line.trim_start_matches("X-Spam-Copy: ");
-    // Ana's token for the same copy, and a tampered one.
-    let copy = env.hasher.verify(token, &env.cy.id.to_string()).unwrap();
-    assert!(env.hasher.verify(token, &env.ana.id.to_string()).is_none());
-    let (id, tag) = token.split_once('.').unwrap();
-    let tampered = format!("{id}.{}", tag.chars().rev().collect::<String>());
-    for bad in [String::new(), format!("X-Spam-Copy: {tampered}\r\n")] {
-        let raw = mine.replace(&format!("{field_line}\r\n"), &bad);
-        env.report_raw(&raw, Label::Spam, Source::User).await;
+    let cys = env.mailbox.lock().unwrap()["c1"].clone();
+    let anas = stored(
+        &message("c1", false),
+        "bo@partner.test",
+        "198.51.100.7",
+        &analysis,
+        0,
+    );
+    let token = |raw: &str| {
+        raw.lines()
+            .find_map(|l| l.strip_prefix("X-Spam-Copy: "))
+            .unwrap()
+            .to_owned()
+    };
+    let (one, two) = (env.ana.org_id.to_string(), env.cy.org_id.to_string());
+    assert_ne!(token(&cys), token(&anas));
+    assert!(env.hasher.verify(&token(&cys), &two).is_some());
+    assert!(env.hasher.verify(&token(&cys), &one).is_none());
+    // Ana's mailbox holding Cy's field, copied from another
+    // organization's message: no copy.
+    let swapped = anas.replace(&token(&anas), &token(&cys));
+    env.report_as(&env.ana, &swapped).await;
+    // Cy's mailbox without the field, or with a tampered one: no copy.
+    let field = format!("X-Spam-Copy: {}\r\n", token(&cys));
+    let (id, tag) = token(&cys)
+        .split_once('.')
+        .map(|(a, b)| (a.to_owned(), b.to_owned()))
+        .unwrap();
+    let tampered = format!(
+        "X-Spam-Copy: {id}.{}\r\n",
+        tag.chars().rev().collect::<String>()
+    );
+    for bad in [String::new(), tampered] {
+        env.report_as(&env.cy, &cys.replace(&field, &bad)).await;
     }
-    assert_eq!(spam_of(&env, "198.51.100.7").await, 0.0);
-    // Cy's own token works, and names the copy of the store's record.
-    env.report_raw(&mine, Label::Spam, Source::User).await;
-    assert!((spam_of(&env, "198.51.100.7").await - 1.0).abs() < 0.01);
-    assert_eq!(copy.len(), 16);
+    assert_eq!(spam_in(&env, &one).await, 0.0);
+    assert_eq!(spam_in(&env, &two).await, 0.0);
+    // Another account of Cy's organization holding her field names that
+    // organization's copy, the scope the report counts in.
+    let dee = env
+        .store
+        .create_account(env.cy.org_id, "dee@two.test", "Dee")
+        .await
+        .unwrap();
+    env.report_as(&dee, &cys).await;
+    assert!((spam_in(&env, &two).await - 1.0).abs() < 0.01);
+    assert_eq!(spam_in(&env, &one).await, 0.0);
+}
+
+/// Spam reports on Bo's network in organization `org`.
+async fn spam_in(env: &Env, org: &str) -> f64 {
+    let mail = Mail::new(
+        env.store.clone(),
+        Arc::new(rp_blob::FsBlobStore::new(std::env::temp_dir())),
+    );
+    mail.spam_reputation(&parse_key("ip", "198.51.100.7").unwrap())
+        .await
+        .unwrap()
+        .iter()
+        .find(|e| e.org == org)
+        .map_or(0.0, |e| e.counters.spam)
 }
 
 /// Review D2: an authenticated sender retrying after a 451 from another

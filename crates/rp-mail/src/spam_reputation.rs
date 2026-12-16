@@ -35,21 +35,24 @@
 //!    `X-Spam-Copy` field names ([`SpamHasher::stamp`]): written by inbound
 //!    SMTP for each recipient, its token is the keyed copy id with a MAC
 //!    (HMAC-SHA-256 under a key derived from the installation secret for
-//!    this purpose alone) over the copy and the recipient's account. It is
-//!    never derived again from other header fields: the client writes them
-//!    (`EHLO x([198.51.100.7])` puts an address in our `Received` field),
-//!    and they change once stored. A missing or forged field names no
-//!    copy; a field copied from another message names only a copy the
-//!    reporting account itself received, since the MAC binds the account.
+//!    this purpose alone) over the copy and the recipient's organization.
+//!    It is never derived again from other header fields: the client
+//!    writes them (`EHLO x([198.51.100.7])` puts an address in our
+//!    `Received` field), and they change once stored. A missing or forged
+//!    field names no copy; a field copied from another message names only
+//!    a copy delivered to the reporting mailbox's own organization, the
+//!    scope deliveries are recorded and counted in anyway. Binding the
+//!    organization, not the account, lets the recipients of one
+//!    organization with the same fields share a stored copy.
 //!    Incoming fields of that name are removed with the other `X-Spam-*`
 //!    fields; one that stays (stripping switched off) cannot verify.
 //!    A message that was not delivered (appended, imported, written by the
 //!    user, or older than the window) changes no sender's reputation (rule
 //!    9), and a report reaches only the sender of the copy reported, not
 //!    another who sent the same text.
-//! 3. Past the copy budget of inbound SMTP (recipients sharing one stored
-//!    copy), a recipient whose copy names another account reports nothing:
-//!    never the wrong sender.
+//! 3. Past the copy budget of inbound SMTP (recipients of several
+//!    organizations sharing one stored copy), a recipient whose copy names
+//!    another organization reports nothing: never the wrong sender.
 //! 4. Administrator training without a delivery record falls back to our
 //!    own `Authentication-Results` field: the administrator chose the
 //!    messages.
@@ -143,11 +146,12 @@ impl SpamHasher {
         Self { key, stamp_key }
     }
 
-    /// The token of `copy` for `account`: the keyed copy id and a MAC over
-    /// it and the account, base64url, joined by a dot (rule 2).
-    pub fn stamp(&self, copy: &[u8; 32], account: &str) -> String {
+    /// The token of `copy` for the organization `org`: the keyed copy id
+    /// and a MAC over it and the organization, base64url, joined by a dot
+    /// (rule 2).
+    pub fn stamp(&self, copy: &[u8; 32], org: &str) -> String {
         let keyed = self.copy(copy);
-        let tag = hmac(&self.stamp_key, &[&keyed, account.as_bytes()]);
+        let tag = hmac(&self.stamp_key, &[&keyed, org.as_bytes()]);
         format!(
             "{}.{}",
             URL_SAFE_NO_PAD.encode(&keyed),
@@ -155,15 +159,15 @@ impl SpamHasher {
         )
     }
 
-    /// The keyed copy id a token names, if it was made for `account`.
-    pub fn verify(&self, token: &str, account: &str) -> Option<Vec<u8>> {
+    /// The keyed copy id a token names, if it was made for `org`.
+    pub fn verify(&self, token: &str, org: &str) -> Option<Vec<u8>> {
         let (copy, tag) = token.trim().split_once('.')?;
         let copy = URL_SAFE_NO_PAD.decode(copy).ok()?;
         let tag = URL_SAFE_NO_PAD.decode(tag).ok()?;
         if copy.len() != COPY_BYTES || tag.len() != TAG_BYTES {
             return None;
         }
-        let expected = hmac(&self.stamp_key, &[&copy, account.as_bytes()]);
+        let expected = hmac(&self.stamp_key, &[&copy, org.as_bytes()]);
         // In constant time.
         let differ = expected[..TAG_BYTES]
             .iter()
@@ -378,8 +382,8 @@ impl ReputationData for ReputationSource {
         })
     }
 
-    fn stamp(&self, copy: &[u8; 32], account: &str) -> Option<String> {
-        Some(self.hasher.stamp(copy, account))
+    fn stamp(&self, copy: &[u8; 32], org: &str) -> Option<String> {
+        Some(self.hasher.stamp(copy, org))
     }
 
     fn sighting(&self, sighting: Sighting) {
@@ -437,18 +441,18 @@ pub fn message_keys(raw: &[u8], view: &rp_spam::MessageView, hostname: &str) -> 
     keys
 }
 
-/// The keyed copy the stored message's `X-Spam-Copy` fields name for
-/// `account` (rule 2): the first whose token verifies for it.
+/// The keyed copy the stored message's `X-Spam-Copy` fields name for the
+/// organization `org` (rule 2): the first whose token verifies for it.
 pub fn reported_copy(
     hasher: &SpamHasher,
     view: &rp_spam::MessageView,
-    account: &str,
+    org: &str,
 ) -> Option<Vec<u8>> {
     let name = reputation::COPY_FIELD.to_ascii_lowercase();
     view.fields
         .iter()
         .filter(|f| f.name == name)
-        .find_map(|f| hasher.verify(&f.value, account))
+        .find_map(|f| hasher.verify(&f.value, org))
 }
 
 fn authserv_id(value: &str) -> Option<String> {
@@ -518,12 +522,11 @@ impl ReputationTrainer {
         let Some((reporter, org)) = reporter(event) else {
             return Ok(None);
         };
-        // Rules 1 and 2: the keys the copy named for the mailbox's account
-        // had when it was delivered to that account's organization.
-        let copy = event
-            .account
-            .and_then(|account| reported_copy(&self.hasher, event.view, account));
-        let delivered = match (event.org.filter(|o| !o.is_empty()), copy) {
+        // Rules 1 and 2: the keys the copy named for the mailbox's
+        // organization had when it was delivered there.
+        let mailbox_org = event.org.filter(|o| !o.is_empty());
+        let copy = mailbox_org.and_then(|org| reported_copy(&self.hasher, event.view, org));
+        let delivered = match (mailbox_org, copy) {
             (Some(mailbox_org), Some(copy)) => {
                 self.store.spam().delivery_keys(mailbox_org, &copy).await?
             }

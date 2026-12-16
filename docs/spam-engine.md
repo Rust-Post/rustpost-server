@@ -508,16 +508,19 @@ delivery records them per organization and keyed copy id (kept 30 days).
 Which copy a stored message is comes from the `X-Spam-Copy` field inbound
 SMTP writes for each recipient: the keyed copy id with a MAC
 (HMAC-SHA-256, a key derived from the installation secret for this alone)
-over the copy and the recipient's account. It is never derived again from
+over the copy and the recipient's organization, the scope a delivery is
+recorded and counted in. It is never derived again from
 other header fields, which the client writes (a HELO can put any address
 in our `Received` field) or which change once stored. A missing, forged or
 tampered field names no copy; a field copied from another message names
-only a copy the reporting account itself received. A report of one
+only a copy delivered to the reporting mailbox's own organization. A report of one
 sender's copy therefore reaches that sender and not another who sent the
 same text, and a message that was not delivered there (appended,
 imported, written by the user, or older) changes no sender's reputation.
-Past the copy budget of inbound SMTP, when recipients share one stored
-copy, a recipient whose copy names another account reports nothing.
+Recipients of one organization with the same fields share one stored
+copy. Past the copy budget of inbound SMTP, when recipients of several
+organizations share one, a recipient whose copy names another organization
+reports nothing.
 Administrator training of a message without such a record falls
 back to this server's own `Authentication-Results` field (the address and
 domain only when it says the From domain authenticated, the network from
@@ -567,9 +570,8 @@ copy of the message): `X-Spam-Status` (existing format, extended with
 `tests=` of content rules), `X-Spam-Score`, `X-Spam-Flag: YES` when junk or
 quarantine, `X-Spam-Report` (off by default: rule ids and scores only, no
 evidence). Each one can be switched off. `X-Spam-Copy` (an opaque token per
-recipient, see "reputation") is always added when the reputation analyzer
-recorded the delivery; it makes each recipient's copy its own until the
-copy budget. Incoming `X-Spam-*` and `X-Rspamd-*` fields are removed first
+recipient organization, see "reputation") is always added when the
+reputation analyzer recorded the delivery. Incoming `X-Spam-*` and `X-Rspamd-*` fields are removed first
 (rule 12).
 
 ## 7. Rspamd

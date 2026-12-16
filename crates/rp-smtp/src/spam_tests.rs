@@ -456,9 +456,8 @@ async fn only_mail_kept_out_of_junk_is_queued_for_categories() {
     assert_eq!(status.pending, 1);
 }
 
-/// A reputation analyzer that hands out a copy token per recipient, as
-/// the real one does on delivery: the recipient's account, a dot, its
-/// index.
+/// A reputation analyzer that hands out a copy token per recipient's
+/// organization, as the real one does on delivery: `org.<organization>`.
 struct Copies;
 
 impl SpamAnalyzer for Copies {
@@ -474,8 +473,7 @@ impl SpamAnalyzer for Copies {
                 .envelope
                 .recipients
                 .iter()
-                .enumerate()
-                .map(|(at, r)| format!("{}.{at}", r.account.clone().unwrap_or_default()))
+                .map(|r| format!("org.{}", r.org.clone().unwrap_or_default()))
                 .collect();
             Ok(Output {
                 facts: Some(json!({ "copyFields": fields })),
@@ -485,28 +483,54 @@ impl SpamAnalyzer for Copies {
     }
 }
 
-/// Each recipient's stored copy names the copy it received, and an
-/// incoming `X-Spam-Copy` field never reaches a mailbox
-/// (docs/spam-engine.md 5, "reputation").
+/// Each recipient's stored copy names the copy its organization received,
+/// and an incoming `X-Spam-Copy` field never reaches a mailbox
+/// (docs/spam-engine.md 5, "reputation"). Recipients of one organization
+/// with the same disposition share one stored copy; a recipient of
+/// another organization gets its own.
 #[tokio::test(flavor = "multi_thread")]
-async fn each_recipient_gets_its_own_copy_field() {
+async fn one_copy_field_per_organization_and_shared_copies() {
     let server = server_with_analyzers(json!({}), false, vec![Arc::new(Copies)]).await;
+    let other = server.mail.create_org("p").await.unwrap();
+    server.mail.add_domain(other, "other.test").await.unwrap();
+    let cid = server
+        .mail
+        .create_user(
+            other,
+            "cid@other.test",
+            "Cid",
+            rp_core::AccountId::generate().to_string(),
+        )
+        .await
+        .unwrap();
     let mut c = Smtp::connect(&server).await;
     let reply = c
         .message(
-            &["ana@example.org", "ben@example.org"],
+            &["ana@example.org", "ben@example.org", "cid@other.test"],
             "Hello",
             "X-Spam-Copy: forged.token\r\n",
         )
         .await;
     assert!(reply.starts_with("250"), "{reply}");
-    for (at, account) in [(0, &server.ana), (1, &server.ben)] {
-        let inbox = stored(&server, account, "INBOX").await;
-        assert_eq!(inbox.len(), 1);
-        let fields: Vec<&str> = inbox[0]
+    let mut blobs = Vec::new();
+    for account in [&server.ana, &server.ben, &cid] {
+        let mailbox = server
+            .mail
+            .mailbox(account.id, "INBOX")
+            .await
+            .unwrap()
+            .unwrap();
+        let rows = server.mail.messages(account.id, mailbox.id).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        let raw = server.mail.raw(account.org_id, &rows[0]).await.unwrap();
+        let raw = String::from_utf8(raw).unwrap();
+        let fields: Vec<&str> = raw
             .lines()
             .filter(|l| l.starts_with("X-Spam-Copy:"))
             .collect();
-        assert_eq!(fields, [format!("X-Spam-Copy: {}.{at}", account.id)]);
+        assert_eq!(fields, [format!("X-Spam-Copy: org.{}", account.org_id)]);
+        blobs.push(rows[0].blob_hash.clone());
     }
+    assert_eq!(blobs[0], blobs[1], "one organization shares one copy");
+    assert_ne!(blobs[0], blobs[2], "another organization has its own");
 }

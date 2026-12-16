@@ -40,10 +40,11 @@
 //!    authenticated domain or, unauthenticated, the client network), once
 //!    however often it is presented. Each recipient's stored copy names
 //!    the copy it received in an [`COPY_FIELD`] field whose token only
-//!    verifies for that recipient's account; a report finds its copy
-//!    through that token alone, never by deriving it again from other
-//!    header fields (which the client writes, or which change once
-//!    stored).
+//!    verifies for that recipient's organization (the scope the delivery
+//!    is recorded and counted in, so recipients of one organization share
+//!    a stored copy); a report finds its copy through that token alone,
+//!    never by deriving it again from other header fields (which the
+//!    client writes, or which change once stored).
 
 use crate::catalog;
 use crate::engine::{BoxFuture, Failure, Hit, Input, Kind, Output, Purpose, SpamAnalyzer};
@@ -349,7 +350,7 @@ pub fn copy_of(input: &Input) -> [u8; 32] {
 /// The header field that names, for one recipient, the copy it received
 /// (rule 7): `X-Spam-Copy: <token>`. Incoming fields of that name are
 /// removed with the other `X-Spam-*` fields, and a token only verifies
-/// for the account it was made for.
+/// for the organization it was made for.
 pub const COPY_FIELD: &str = "X-Spam-Copy";
 
 /// The `X-Spam-Copy` field (with CRLF) to store with recipient `at`'s
@@ -429,11 +430,12 @@ pub trait ReputationData: Send + Sync + 'static {
     fn lookup<'a>(&'a self, lookup: &'a Lookup) -> BoxFuture<'a, Result<Found, String>>;
     /// Counts a delivered message; buffered, never waits.
     fn sighting(&self, sighting: Sighting);
-    /// The token naming `copy` for `account` in its stored copy's
-    /// [`COPY_FIELD`]: unforgeable, and verifiable only for that account
+    /// The token naming `copy` for the organization `org` in its stored
+    /// copies' [`COPY_FIELD`]: unforgeable, and verifiable only for that
+    /// organization
     /// (rule 7). `None`: reports of the copy reach no sender.
-    fn stamp(&self, copy: &[u8; 32], account: &str) -> Option<String> {
-        let _ = (copy, account);
+    fn stamp(&self, copy: &[u8; 32], org: &str) -> Option<String> {
+        let _ = (copy, org);
         None
     }
 }
@@ -812,11 +814,10 @@ impl SpamAnalyzer for ReputationAnalyzer {
                     .iter()
                     .map(|r| {
                         let org = org_of(r)?;
-                        let account = r.account.as_deref()?;
                         sighting
                             .orgs
                             .contains(&org)
-                            .then(|| self.data.stamp(&sighting.copy, account))
+                            .then(|| self.data.stamp(&sighting.copy, &org))
                             .flatten()
                     })
                     .collect();
