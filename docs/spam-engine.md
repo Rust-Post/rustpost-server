@@ -781,10 +781,10 @@ seeded model test):
    the same newsletter. Where a listener keeps one label per message, the
    label given last wins whatever the order of arrival: the model corpus
    (per organization and digest) and the reputation and campaign reports
-   (per reporter and digest) replace a label only with one given later in
-   that order (the corpus stores the 16-byte key in
-   `spam_corpus.label_order`; the reports compare seconds until they
-   store it too). Counts across reporters do not depend on order. The ids
+   (per reporter and copy or campaign) replace a label only with one given later in
+   that order (both store the 16-byte key, in `spam_corpus.label_order`
+   and `spam_report.label_order`). Counts across reporters do not depend
+   on order. The ids
    come from the clock of the node that ran the move, so two moves of one
    message on two nodes within their clock skew may be ordered wrongly,
    by the queue and the learners alike.

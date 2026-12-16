@@ -112,6 +112,9 @@ CREATE TABLE spam_report (
     label TEXT NOT NULL,
     target BIGINT,
     at BIGINT NOT NULL,
+    -- Where the label falls in the order labels were given
+    -- (rp_spam::Given): one told late never replaces one given after it.
+    label_order BYTEA NOT NULL DEFAULT '\x'::BYTEA,
     PRIMARY KEY (area, reporter, digest)
 );
 CREATE INDEX spam_report_at ON spam_report (at);

@@ -187,6 +187,7 @@ impl Env {
                 org: self.org.clone(),
                 label: "spam".into(),
                 at: NOW,
+                order: Vec::new(),
             };
             spam.report_reputation(&report, &[("address".into(), address.clone())], lives)
                 .await
@@ -199,6 +200,7 @@ impl Env {
             org: String::new(),
             label: "spam".into(),
             at: NOW,
+            order: Vec::new(),
         };
         spam.report_reputation(&report, &[("ip".into(), network)], lives)
             .await

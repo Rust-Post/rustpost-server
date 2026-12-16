@@ -548,7 +548,13 @@ pub struct SpamReport {
     pub org: String,
     /// spam or ham.
     pub label: String,
+    /// When the label was given, Unix seconds (expiry, decay).
     pub at: i64,
+    /// Where the label falls in the order labels were given
+    /// (`rp_spam::Given::key`, 16 bytes; empty sorts first): a
+    /// reporter's label is replaced only by one given at the same point or
+    /// later (docs/spam-engine.md 8, queue rule 10).
+    pub order: Vec<u8>,
 }
 
 /// What a report changed: `None` when it was a repeat.

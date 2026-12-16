@@ -52,23 +52,22 @@
 //!    never leaves the worker, and the row ends `failed` after the limit
 //!    instead of panicking every round.
 //! 10. Every event carries when its label was given ([`Given`]: the
-//!     row's UUIDv7 id as a number, so labels compare exactly as the queue
-//!     orders rows, even within one millisecond; kept when told again),
-//!     because retelling
-//!     reorders events: Ana's spam, told again, can arrive after Cid's ham
-//!     for the same message. Where a listener keeps one label per message,
-//!     the label given last wins whatever the order of arrival: the corpus
-//!     (per organization and digest) and the reputation and campaign
-//!     reports (per reporter and digest) replace a label only with one
-//!     given later in that order (the corpus stores the 16-byte key; the
-//!     reports compare its seconds until they store the key too). The
-//!     ids come from the clock of the node that ran the move: two moves
-//!     of one message on two nodes within their clock skew may be ordered
-//!     wrongly, by the queue and the learners alike. Counts of different reporters
-//!     are order-independent. Rspamd's own learning is not: it keeps
-//!     whatever it was told last, so a late retelling can undo a newer
-//!     label there. The Bayes scopes are not listeners: they learn in the
-//!     queue's order (rule 2) and are never told again.
+//!     row's UUIDv7 id as a number, so labels compare exactly as the
+//!     queue orders rows, even within one millisecond; kept when told
+//!     again), because retelling reorders events: Ana's spam, told again,
+//!     can arrive after Cid's ham for the same message. Where a listener
+//!     keeps one label per message, the label given last wins whatever
+//!     the order of arrival: the corpus (per organization and digest) and
+//!     the reputation and campaign reports (per reporter and copy or
+//!     campaign) store the 16-byte order key and replace a label only
+//!     with one given at the same point or later. Counts of different
+//!     reporters are order-independent. Rspamd's own learning is not: it
+//!     keeps whatever it was told last, so a late retelling can undo a
+//!     newer label there. The Bayes scopes are not listeners: they learn
+//!     in the queue's order (rule 2) and are never told again. The ids
+//!     come from the clock of the node that ran the move: two moves of
+//!     one message on two nodes within their clock skew may be ordered
+//!     wrongly, by the queue and the learners alike.
 
 use super::{BLOB_TIMEOUT, Owner, STORE_TIMEOUT, SpamBayes, key_of, timed, unix_now};
 use crate::{MailError, Result};

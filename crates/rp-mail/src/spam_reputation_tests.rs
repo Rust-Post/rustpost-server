@@ -215,7 +215,7 @@ impl Env {
             account: Some(&id),
             org: Some(&org),
             domain: None,
-            given_at: unix_now(),
+            given: rp_spam::Given::secs(unix_now()),
         };
         CampaignTrainer::new(self.store.clone(), self.engine.clone())
             .trained(&event)
@@ -979,4 +979,68 @@ async fn a_dkim_replay_is_reported_on_the_replayers_network() {
             None
         );
     }
+}
+
+/// Feedback queue rule 10 (docs/spam-engine.md 8): a label told late (a
+/// retelling) never replaces one the same reporter gave later, for the
+/// reputation and the campaign learners alike, even within one second.
+#[tokio::test]
+async fn a_label_told_late_never_replaces_one_given_later() {
+    let env = env().await;
+    env.analyze("m1", true, Purpose::Delivery).await;
+    env.flush().await;
+    let raw = env.mailbox.lock().unwrap()["m1"].clone();
+    let view = rp_spam::MessageView::parse(raw.as_bytes(), &Limits::default());
+    let (org, account) = (env.cy.org_id.to_string(), env.cy.id.to_string());
+    let now = crate::unix_now();
+    // Two of Cy's moves in one second, as the queue orders them.
+    let earlier = rp_spam::Given::of_row(&uuid::Uuid::now_v7().simple().to_string(), now);
+    let later = rp_spam::Given::of_row(&uuid::Uuid::now_v7().simple().to_string(), now);
+    assert!(earlier < later);
+    let reputation = ReputationTrainer::with_hasher(
+        env.store.clone(),
+        env.engine.clone(),
+        env.hasher.clone(),
+        HOST,
+    );
+    let campaign = CampaignTrainer::new(env.store.clone(), env.engine.clone());
+    // Her ham, given later, is told first; her spam, given before it,
+    // arrives late.
+    for (label, given) in [(Label::Ham, later), (Label::Spam, earlier)] {
+        let event = Trained {
+            view: &view,
+            raw: raw.as_bytes(),
+            label,
+            previous: None,
+            source: Source::User,
+            account: Some(&account),
+            org: Some(&org),
+            domain: Some("two.test"),
+            given,
+        };
+        reputation.trained(&event).await.unwrap();
+        campaign.trained(&event).await.unwrap();
+    }
+    let mail = Mail::new(
+        env.store.clone(),
+        Arc::new(rp_blob::FsBlobStore::new(std::env::temp_dir())),
+    );
+    let entries = mail
+        .spam_reputation(&parse_key("ip", "198.51.100.7").unwrap())
+        .await
+        .unwrap();
+    let cy = entries.iter().find(|e| e.org == org).unwrap();
+    assert!(
+        cy.counters.spam.abs() < 0.01 && (cy.counters.ham - 1.0).abs() < 0.01,
+        "Cy's last label is ham: {cy:?}"
+    );
+    let campaigns = mail
+        .spam_campaigns(rp_store::spam::CampaignOrder::Reports, 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        (campaigns[0].spam_reports, campaigns[0].ham_reports),
+        (0, 1),
+        "Cy's last label is ham"
+    );
 }

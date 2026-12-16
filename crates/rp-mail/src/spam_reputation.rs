@@ -594,8 +594,9 @@ impl ReputationTrainer {
             digest: claim,
             org,
             label: event.label.as_str().to_owned(),
-            // When the label was given (queue rule 6).
+            // When the label was given (queue rule 10).
             at: event.given.at,
+            order: event.given.key().to_vec(),
         };
         let lives = half_lives(&self.engine.settings().0);
         Ok(self

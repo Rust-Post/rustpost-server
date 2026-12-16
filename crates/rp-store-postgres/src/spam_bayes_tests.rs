@@ -943,27 +943,38 @@ async fn an_older_label_told_late_never_replaces_a_newer_one() {
         .unwrap();
     assert_eq!(kept().await, [("spam".to_owned(), 20)]);
 
-    let report = |label: &str, at: i64| SpamReport {
+    // Order keys as rp_spam::Given makes them: milliseconds on top, then
+    // the row's own bits, so two labels of one second still compare.
+    let report = |label: &str, at: i64, tie: u128| SpamReport {
         reporter: "ana".into(),
         digest: vec![9; 32],
         org: "org".into(),
         label: label.into(),
         at,
+        order: (((u128::from(at as u64) * 1000) << 80) | tie)
+            .to_be_bytes()
+            .to_vec(),
     };
     let mut conn = store.pool.acquire().await.unwrap();
     let mut changes = Vec::new();
-    for (label, at) in [("ham", 20), ("spam", 10), ("spam", 30)] {
+    for (label, at, tie) in [
+        ("ham", 20, 5),
+        ("spam", 10, 9),
+        ("spam", 20, 3),
+        ("spam", 30, 0),
+    ] {
         let claim =
-            crate::spam_reputation::claim_report(&mut conn, "test", &report(label, at), None)
+            crate::spam_reputation::claim_report(&mut conn, "test", &report(label, at, tie), None)
                 .await
                 .unwrap();
         changes.push(claim.map(|c| c.change));
     }
-    // The older spam, told late, is ignored.
+    // The older spam, told late, is ignored, even in the same second.
     assert_eq!(
         changes,
         [
             Some(ReportChange::Added),
+            None,
             None,
             Some(ReportChange::Corrected)
         ]
