@@ -1002,6 +1002,16 @@ impl Session {
                 .await
             {
                 Ok(outcome) => {
+                    // Categories for mail that did not go to Junk
+                    // (docs/classify.md); a queue row, nothing more.
+                    if !delivery.junk
+                        && let Some(spam) = &self.config.spam
+                    {
+                        let emails: Vec<_> = outcome.stored.iter().map(|d| d.email_id).collect();
+                        self.mail
+                            .queue_for_categories(spam, account.id, &emails)
+                            .await;
+                    }
                     filters.push(outcome.trace);
                     fates[at] = RcptFate::Stored {
                         junk: delivery.junk,

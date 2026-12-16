@@ -29,6 +29,8 @@ const HOUSEKEEPING_EVERY: Duration = Duration::from_secs(3600);
 
 pub struct SpamParts {
     pub runtime: Arc<SpamRuntime>,
+    /// The optional local models (docs/classify.md).
+    pub classify: Arc<rp_mail::classify::ClassifyRuntime>,
     /// Told about every message learned (docs/spam-engine.md 8). The
     /// feedback worker takes them once lane B's queue is merged.
     #[allow(dead_code)]
@@ -79,6 +81,8 @@ impl SpamParts {
             campaigns.clone(),
         )));
         analyzers.push(rspamd.clone());
+        let classify = Arc::new(rp_mail::classify::ClassifyRuntime::new());
+        analyzers.push(classify.analyzer());
         let publish = rspamd.clone();
         let publishers: Vec<rp_mail::spam::Publisher> =
             vec![Box::new(move |settings| publish.publish(settings))];
@@ -117,6 +121,7 @@ impl SpamParts {
         starts.push(Box::pin(purge_loop(store, engine, node)));
         Ok(Self {
             runtime,
+            classify,
             listeners,
             observers,
             starts,
@@ -143,6 +148,15 @@ impl SpamParts {
             Ok(())
         });
         tasks.spawn(housekeeping(mail.clone(), hostname.to_owned()));
+        let classify = mail.clone().run_classify(
+            self.runtime.clone(),
+            self.classify.clone(),
+            format!("{hostname}/{}", std::process::id()),
+        );
+        tasks.spawn(async move {
+            classify.await;
+            Ok(())
+        });
         for start in self.starts.drain(..) {
             tasks.spawn(start);
         }

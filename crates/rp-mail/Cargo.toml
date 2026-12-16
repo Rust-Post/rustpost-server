@@ -13,6 +13,7 @@ getrandom.workspace = true
 jiff = { version = "1", features = ["tzdb-bundle-always"] }
 pulldown-cmark.workspace = true
 rp-antispam.workspace = true
+rp-classify.workspace = true
 rp-spam.workspace = true
 rp-blob.workspace = true
 rp-bus.workspace = true

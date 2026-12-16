@@ -12,6 +12,7 @@ pub mod breaker;
 pub mod buffer;
 pub mod campaign;
 pub mod catalog;
+pub mod classify;
 pub mod dataset;
 pub mod decide;
 pub mod engine;

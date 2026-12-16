@@ -388,6 +388,13 @@ domain only when it says the From domain authenticated (DMARC pass, or
 aligned SPF/DKIM without a DMARC policy), the network from its
 `policy.iprev`.
 
+### llm (Cpu, lane F)
+
+`LLM_PHISHING` 2.0 (phishing) and `LLM_SPAM` 1.5 (content), in the
+`statistical-spam` group: a local phishing and scam model, off by default
+and in observation when first enabled. See [classify.md](classify.md),
+which also covers the category keywords of delivered mail.
+
 ### rspamd (Io, Phase 1)
 
 `RSPAMD_SCORE` (weight 1.0 × Rspamd's score) plus, in hybrid mode, one
@@ -579,6 +586,7 @@ antispam evaluate` do the same from the command line.
   idempotence), `spam_batch` (batch ids applied, kept a day), and the SQL
   functions `spam_decay` and `spam_sketch`.
 - 0033 `spam_model`, `spam_corpus`.
+- 0034 `spam_classify_queue` (lane F, [classify.md](classify.md)).
 
 Every change to the settings, domain policies or models bumps
 `antispam_settings.revision`, so nodes follow the existing 30-second poll
@@ -610,6 +618,7 @@ policies, which a domain admin may read and change for their domains.
 | `GET /reputation?kind=&key=`, `DELETE /reputation` `{ "kind", "key" }` | counters per organization; `{ "removed" }` |
 | `POST /rspamd/test` `{ "rspamd"? }` | `{ "ok", "latencyMs", "version"?, "controller"?, "error"? }` (admin-api.md, "Content filter: Rspamd") |
 | `GET /disagreements` | shadow disagreements, newest first |
+| `GET /classify`, `POST /classify/test` `{ "raw" }` | local models ([classify.md](classify.md)) |
 | `GET /quarantine`, `POST /quarantine/{id}/release`, `DELETE /quarantine/{id}` | entries |
 | `GET/PUT/DELETE /domains/{domain}` | `DomainPolicy` |
 

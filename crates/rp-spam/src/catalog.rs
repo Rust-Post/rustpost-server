@@ -85,8 +85,8 @@ pub struct RuleDef {
 }
 
 /// The analyzers, in the order the console lists them.
-pub const ANALYZERS: [&str; 8] = [
-    HEURISTICS, URLS, URL_LISTS, BAYES, ML, CAMPAIGN, REPUTATION, RSPAMD,
+pub const ANALYZERS: [&str; 9] = [
+    HEURISTICS, URLS, URL_LISTS, BAYES, ML, CAMPAIGN, REPUTATION, RSPAMD, LLM,
 ];
 
 pub const HEURISTICS: &str = "heuristics";
@@ -99,6 +99,8 @@ pub const ML: &str = "ml";
 pub const CAMPAIGN: &str = "campaign";
 pub const REPUTATION: &str = "reputation";
 pub const RSPAMD: &str = "rspamd";
+/// The local phishing and scam model (docs/classify.md).
+pub const LLM: &str = "llm";
 
 /// The rule id of the engine's own note that it analyzed only the start of
 /// a message. It scores nothing.
@@ -646,6 +648,27 @@ pub static RULES: &[RuleDef] = &[
         1.0,
         None,
         "Rspamd's score for the message",
+    ),
+    // --- llm (docs/classify.md) ----------------------------------------
+    // In the statistical group: a third classifier reading the same words
+    // as Bayes and the logistic model must not add to them, only stand in
+    // while they are cold (and its false alarms on genuine notifications
+    // stay bounded by theirs).
+    rule(
+        "LLM_PHISHING",
+        LLM,
+        C::Phishing,
+        2.0,
+        Some("statistical-spam"),
+        "the local phishing model rates the message fraud (phishing or scam)",
+    ),
+    rule(
+        "LLM_SPAM",
+        LLM,
+        C::Content,
+        1.5,
+        Some("statistical-spam"),
+        "the local phishing model rates the message unwanted advertising",
     ),
 ];
 

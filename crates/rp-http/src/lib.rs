@@ -89,6 +89,12 @@ pub struct Config {
     pub spam: Option<Arc<rp_mail::spam::SpamRuntime>>,
     /// The bearer token of `GET /metrics`; `None` or empty: no such path.
     pub metrics_token: Option<String>,
+    /// The content filter and its local models (docs/classify.md), for
+    /// the classify endpoints. `None`: they answer 409.
+    pub classify: Option<(
+        Arc<rp_mail::spam::SpamRuntime>,
+        Arc<rp_mail::classify::ClassifyRuntime>,
+    )>,
     /// The buffer behind the admin console's log page, filled by the
     /// process's log layer. `None` leaves the page empty.
     pub admin_logs: Option<rp_admin_api::LogBuffer>,
@@ -182,6 +188,7 @@ impl Config {
             antispam: None,
             spam: None,
             metrics_token: None,
+            classify: None,
             admin_logs: None,
             calendars: None,
             crypto: None,
@@ -399,6 +406,9 @@ pub fn router(mail: Mail, config: &Config) -> anyhow::Result<Router> {
     }
     if let Some(spam) = &config.spam {
         admin = admin.with_spam(spam.clone());
+    }
+    if let Some((spam, classify)) = &config.classify {
+        admin = admin.with_classify(spam.clone(), classify.clone());
     }
     admin = admin.with_sieve_listener(config.managesieve_listen.clone());
     if let Some(logs) = &config.admin_logs {

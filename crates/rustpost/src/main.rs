@@ -3,6 +3,7 @@
 mod blobs;
 mod config;
 mod directory;
+mod models;
 mod setup;
 mod spam;
 mod sts;
@@ -416,6 +417,28 @@ enum Top {
     /// Check or move the message store (docs/storage.md)
     #[command(subcommand)]
     Blobs(BlobsCommand),
+    /// The content filter's local models (docs/classify.md)
+    #[command(subcommand)]
+    Models(ModelsCommand),
+}
+
+#[derive(Subcommand)]
+enum ModelsCommand {
+    /// Download a model from Hugging Face into <DIR>/<name>, checking
+    /// every file's SHA-256 (the server never downloads anything itself)
+    Fetch {
+        /// e.g. Horizon-Labs/phishing-scam-detector-base
+        id: String,
+        /// The model directory (classify.modelDir)
+        dir: PathBuf,
+        /// A branch, tag or commit
+        #[arg(long, default_value = "main")]
+        revision: String,
+        /// onnx/model.onnx (fp32, twice the memory) instead of the
+        /// quantized graph
+        #[arg(long)]
+        full: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1015,6 +1038,9 @@ async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<
         web.allow_insecure_http = http.allow_insecure_http;
         web.antispam = filter.as_ref().map(|(filter, _)| filter.clone());
         web.spam = spam.clone();
+        web.classify = spam
+            .clone()
+            .zip(spam_parts.as_ref().map(|parts| parts.classify.clone()));
         web.metrics_token = config.antispam.metrics_token.clone();
         web.calendars = calendars.clone();
         web.crypto = crypto.clone();
@@ -1119,13 +1145,20 @@ async fn main() -> anyhow::Result<()> {
             init_logs("setup");
             return setup::cli::run(&cli.config, *args).await;
         }
+        // No configuration needed: it only writes files.
+        Top::Models(ModelsCommand::Fetch {
+            id,
+            dir,
+            revision,
+            full,
+        }) => return models::fetch(&id, &dir, &revision, full).await,
         command => command,
     };
     let config = Config::load(&cli.config)?;
     init_logs(&config.hostname);
 
     match command {
-        Top::Serve(_) | Top::Setup(_) => unreachable!("handled above"),
+        Top::Serve(_) | Top::Setup(_) | Top::Models(_) => unreachable!("handled above"),
         Top::Domain(DomainCommand::Add { domain }) => {
             let mail = open_mail(&config).await?;
             let org = mail.create_org(&domain).await?;

@@ -32,6 +32,7 @@ uuid.workspace = true
 workspace = true
 
 [dev-dependencies]
+rp-classify.workspace = true
 http-body-util.workspace = true
 rcgen.workspace = true
 rp-blob.workspace = true

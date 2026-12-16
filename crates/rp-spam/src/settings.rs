@@ -477,6 +477,8 @@ pub struct Settings {
     pub campaign: Campaign,
     pub reputation: Reputation,
     pub rspamd: Rspamd,
+    /// Local models (docs/classify.md).
+    pub classify: crate::classify::ClassifySettings,
 }
 
 impl Default for Settings {
@@ -500,6 +502,7 @@ impl Default for Settings {
             campaign: Campaign::default(),
             reputation: Reputation::default(),
             rspamd: Rspamd::default(),
+            classify: crate::classify::ClassifySettings::default(),
         }
     }
 }
@@ -520,9 +523,20 @@ pub const MAX_LIST: usize = 5_000;
 
 impl Settings {
     /// An analyzer's settings; analyzers not saved are on with
-    /// multiplier 1, except Rspamd, which the mode switches.
+    /// multiplier 1, except Rspamd, which the mode switches, and the local
+    /// model, off and in observation until switched on (docs/classify.md).
     pub fn analyzer(&self, name: &str) -> AnalyzerSettings {
-        self.analyzers.get(name).cloned().unwrap_or_default()
+        self.analyzers.get(name).cloned().unwrap_or_else(|| {
+            if name == catalog::LLM {
+                AnalyzerSettings {
+                    enabled: false,
+                    observe: true,
+                    ..AnalyzerSettings::default()
+                }
+            } else {
+                AnalyzerSettings::default()
+            }
+        })
     }
 
     /// Whether the analyzer runs at all.
@@ -849,6 +863,8 @@ impl Settings {
         if self.mode == Mode::Rspamd && self.rspamd.url.is_empty() {
             bad("mode".into(), "rspamd.unset");
         }
+        self.classify
+            .validate(self.analyzer_enabled(catalog::LLM), &mut errors);
         errors
     }
 }

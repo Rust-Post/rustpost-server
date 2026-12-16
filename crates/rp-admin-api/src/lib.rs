@@ -19,6 +19,7 @@ mod model;
 mod resolve;
 mod routes;
 mod sieve;
+mod spam_classify;
 mod spam_engine;
 mod spam_reputation;
 mod spam_rspamd;
@@ -74,6 +75,12 @@ pub struct Admin {
     /// The content filter's saved settings. `None`: its endpoints answer
     /// 409.
     spam_settings: Option<Arc<dyn SpamSettingsSource>>,
+    /// The content filter and its local models. `None`: the classify
+    /// endpoints answer 409.
+    classify: Option<(
+        Arc<rp_mail::spam::SpamRuntime>,
+        Arc<rp_mail::classify::ClassifyRuntime>,
+    )>,
 }
 
 impl Admin {
@@ -93,7 +100,19 @@ impl Admin {
             sieve_listener: None,
             spam: None,
             spam_settings: None,
+            classify: None,
         }
+    }
+
+    /// The content filter's runtime and its local models
+    /// (docs/classify.md).
+    pub fn with_classify(
+        mut self,
+        spam: Arc<rp_mail::spam::SpamRuntime>,
+        classify: Arc<rp_mail::classify::ClassifyRuntime>,
+    ) -> Self {
+        self.classify = Some((spam, classify));
+        self
     }
 
     /// The crypto domain (docs/crypto.md 6).
@@ -256,6 +275,8 @@ pub fn router<S: Clone + Send + Sync + 'static>(admin: Admin) -> Router<S> {
             get(antispam::list_senders).post(antispam::create_sender),
         )
         .route("/antispam/senders/{id}", delete(antispam::delete_sender))
+        .route("/antispam/engine/classify", get(spam_classify::status))
+        .route("/antispam/engine/classify/test", post(spam_classify::test))
         .route(
             "/antispam/engine/reputation",
             get(spam_reputation::get_reputation).delete(spam_reputation::reset_reputation),
@@ -428,6 +449,8 @@ impl Modify for Security {
         spam_reputation::reset_reputation,
         spam_reputation::list_campaigns,
         spam_rspamd::test_rspamd,
+        spam_classify::status,
+        spam_classify::test,
         sieve::get_settings,
         sieve::update_settings,
         sieve::get_domain,
@@ -511,6 +534,14 @@ impl Modify for Security {
         spam_rspamd::RspamdTestRequest,
         spam_rspamd::RspamdTest,
         spam_rspamd::RspamdControllerTest,
+        spam_classify::ClassifyStatus,
+        spam_classify::ModelStatus,
+        spam_classify::QueueStatus,
+        spam_classify::WorkerError,
+        spam_classify::ClassifyTestRequest,
+        spam_classify::ClassifyTest,
+        spam_classify::CategoryScore,
+        spam_classify::PhishingScore,
         sieve::SieveSettings,
         sieve::UpdateSieveSettings,
         sieve::DomainSieveSettings,

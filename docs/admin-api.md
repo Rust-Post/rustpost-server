@@ -589,6 +589,33 @@ console can check what the administrator typed before saving it.
 // When the worker does not answer: { "ok": false, "latencyMs": 5000,
 //   "error": "Rspamd at 127.0.0.1:11333 did not answer in time" }
 ```
+#### Local models (content filter)
+
+The content filter's optional local models (docs/classify.md): the phishing
+and scam detector behind the `llm` analyzer, and the zero-shot classifier
+that sets category keywords on delivered mail. Their settings are the
+`classify` section and `analyzers.llm` of the engine settings. Both
+endpoints are for `server_admin`; a server started without the models
+runtime answers 409 `classify.unavailable`.
+
+| Request | Result |
+|---|---|
+| `GET /api/admin/antispam/engine/classify` | `ClassifyStatus` |
+| `POST /api/admin/antispam/engine/classify/test` `{ "raw" }` | `ClassifyTest`; 422 `value.required`, `value.too_long` (over 2 MiB) on `raw` |
+
+- `ClassifyStatus`: `available` (built with the `onnx` feature), `enabled`
+  (`classify.enabled`), `analyzerEnabled`, `models` (one per model:
+  `model` `phishing` or `zeroShot`, `wanted`, `loaded`, `loading`, `name`,
+  `file`, `bytes`, the model's classes as `labels`, the last load `error`),
+  `labels` (the configured keywords, as configured), `queue` (`pending`,
+  `done`, `skipped`, `failed`, `oldestPending`), and `errors` (the last ten
+  errors of this node's worker, `{ "at", "error" }`, oldest first). Models
+  and errors are this node's; the queue is the cluster's.
+- `ClassifyTest`: `categories` (`keyword`, `probability`, `chosen` for
+  every configured label), `keywords` (what the worker would set, lower
+  case, most probable first), `phishing` (`fraud`, `spam`, `legitimate`) and
+  `errors` (a model not loaded, an inference error). It uses the models
+  this node has loaded; nothing is stored, delivered or learned.
 
 ### Mail filters
 
