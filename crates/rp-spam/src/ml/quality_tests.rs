@@ -4,6 +4,7 @@
 
 use super::train::XorShift;
 use super::*;
+use crate::features::FeatureKey;
 use crate::settings::Limits;
 use std::time::Instant;
 
@@ -124,6 +125,10 @@ const SPAM_SUBJECTS: &[&str] = &[
     "Limited time discount",
 ];
 
+fn key() -> FeatureKey {
+    FeatureKey::from_secret(&[42; 32])
+}
+
 fn pick<'a>(rng: &mut XorShift, list: &[&'a str]) -> &'a str {
     list[rng.below(list.len())]
 }
@@ -210,7 +215,7 @@ fn corpus(n: usize) -> Vec<Sample> {
             Sample {
                 key: Sample::key_of(&view.digest),
                 spam: label,
-                features: features::extract(&view, None),
+                features: features::extract(&view, None, &key()),
             }
         })
         .collect()
@@ -222,7 +227,7 @@ fn a_synthetic_corpus_is_learned_with_reasonable_validation_metrics() {
     let mut config = TrainConfig::from_settings(&Ml::default());
     config.min_samples = 500;
     let started = Instant::now();
-    let trained = train(&samples, &config).unwrap();
+    let trained = train(&samples, &config, &key()).unwrap();
     let took = started.elapsed();
     let v = &trained.validation;
     println!(
@@ -251,7 +256,7 @@ fn a_synthetic_corpus_is_learned_with_reasonable_validation_metrics() {
 
     // Bit-exact round trip of what would be stored.
     let bytes = trained.model.to_bytes();
-    let loaded = LogisticModel::from_bytes(&bytes, 1).unwrap();
+    let loaded = LogisticModel::from_bytes(&bytes, 1, &key()).unwrap();
     assert_eq!(loaded.to_bytes(), bytes);
     assert_eq!(
         evaluate(&loaded, &samples),
@@ -266,7 +271,7 @@ fn inference_is_fast_and_the_model_is_its_weights() {
     let mut config = TrainConfig::from_settings(&Ml::default());
     config.min_samples = 100;
     config.epochs = 2;
-    let trained = train(&samples, &config).unwrap();
+    let trained = train(&samples, &config, &key()).unwrap();
     assert_eq!(trained.model.bits(), 18);
     let dims = 1usize << 18;
     let memory = trained.model.memory_bytes();

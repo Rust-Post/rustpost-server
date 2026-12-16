@@ -293,6 +293,8 @@ pub struct Ml {
     pub retrain_hours: u64,
     /// Corpus samples kept per class, newest first.
     pub max_corpus: u64,
+    /// Days a corpus sample is kept after it was labelled.
+    pub corpus_days: u64,
     pub spam_threshold: f64,
     pub ham_threshold: f64,
     pub epochs: u32,
@@ -308,6 +310,7 @@ impl Default for Ml {
             learn_from_feedback: false,
             retrain_hours: 24,
             max_corpus: 20_000,
+            corpus_days: 365,
             spam_threshold: 0.9,
             ham_threshold: 0.1,
             epochs: 8,
@@ -776,6 +779,9 @@ impl Settings {
         }
         if !(100..=1_000_000).contains(&m.max_corpus) {
             bad("ml.maxCorpus".into(), "value.range");
+        }
+        if !(1..=3650).contains(&m.corpus_days) {
+            bad("ml.corpusDays".into(), "value.range");
         }
         if m.retrain_hours > 24 * 365 {
             bad("ml.retrainHours".into(), "value.range");

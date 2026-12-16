@@ -58,6 +58,14 @@ async fn env(min: u64) -> Env {
 }
 
 impl Env {
+    async fn key(&self) -> FeatureKey {
+        self.models.inner.port.key.get().await.unwrap()
+    }
+
+    async fn space(&self) -> i64 {
+        self.key().await.space()
+    }
+
     /// Another node of the same cluster.
     fn node(&self, owner: &str) -> (Arc<MlAnalyzer>, Models) {
         let analyzer = Arc::new(MlAnalyzer::new());
@@ -125,11 +133,7 @@ async fn feed(env: &Env, per_class: usize, offset: usize) {
 }
 
 async fn counts(env: &Env) -> (i64, i64) {
-    let c = env
-        .spam()
-        .corpus_counts(i64::from(EXTRACTOR_VERSION))
-        .await
-        .unwrap();
+    let c = env.spam().corpus_counts(env.space().await).await.unwrap();
     (c.spam, c.ham)
 }
 
@@ -154,7 +158,7 @@ async fn the_corpus_takes_admin_training_always_and_user_feedback_only_when_allo
     assert_eq!(counts(&env).await, (0, 2));
     let stored = env
         .spam()
-        .corpus_page("ham", i64::from(EXTRACTOR_VERSION), None, 10)
+        .corpus_page("ham", env.space().await, None, 10)
         .await
         .unwrap();
     assert!(stored.iter().all(|s| !s.features.is_empty()));
@@ -265,7 +269,7 @@ async fn store_version(env: &Env, bytes: Vec<u8>, bits: i64) -> ModelRecord {
                 id: uuid::Uuid::now_v7().to_string(),
                 created_at: unix_now(),
                 dimension_bits: bits,
-                extractor_version: i64::from(EXTRACTOR_VERSION),
+                feature_space: env.space().await,
                 weights: bytes,
                 metrics: "{}".into(),
                 samples: 0,
@@ -281,8 +285,18 @@ async fn store_version(env: &Env, bytes: Vec<u8>, bits: i64) -> ModelRecord {
 #[tokio::test]
 async fn rollback_activates_an_older_version_and_refuses_what_cannot_be_used() {
     let env = env(20).await;
-    let old = store_version(&env, LogisticModel::zeros(12).to_bytes(), 12).await;
-    let new = store_version(&env, LogisticModel::zeros(12).to_bytes(), 12).await;
+    let old = store_version(
+        &env,
+        LogisticModel::zeros(12, &env.key().await).to_bytes(),
+        12,
+    )
+    .await;
+    let new = store_version(
+        &env,
+        LogisticModel::zeros(12, &env.key().await).to_bytes(),
+        12,
+    )
+    .await;
     assert_eq!(
         env.models.activate(&new.id).await.unwrap(),
         Reloaded::Installed(new.version)
@@ -300,22 +314,27 @@ async fn rollback_activates_an_older_version_and_refuses_what_cannot_be_used() {
         env.models.activate("nope").await,
         Err(ModelError::NotFound)
     ));
-    let mut corrupt = LogisticModel::zeros(12).to_bytes();
+    let mut corrupt = LogisticModel::zeros(12, &env.key().await).to_bytes();
     corrupt[100] ^= 1;
     let corrupt = store_version(&env, corrupt, 12).await;
     assert!(matches!(
         env.models.activate(&corrupt.id).await,
         Err(ModelError::Unusable(_))
     ));
-    let foreign = LogisticModel::zeros(12)
-        .with_extractor_version(EXTRACTOR_VERSION + 1)
+    let foreign = LogisticModel::zeros(12, &env.key().await)
+        .with_extractor_version(rp_spam::features::EXTRACTOR_VERSION + 1)
         .to_bytes();
     let foreign = store_version(&env, foreign, 12).await;
     assert!(matches!(
         env.models.activate(&foreign.id).await,
         Err(ModelError::Unusable(_))
     ));
-    let wide = store_version(&env, LogisticModel::zeros(14).to_bytes(), 14).await;
+    let wide = store_version(
+        &env,
+        LogisticModel::zeros(14, &env.key().await).to_bytes(),
+        14,
+    )
+    .await;
     assert!(matches!(
         env.models.activate(&wide.id).await,
         Err(ModelError::DimensionBits {
@@ -346,7 +365,7 @@ async fn the_scheduler_queues_one_training_when_due_on_one_node() {
     assert!(!env.models.schedule_once(now + 7300).await.unwrap());
     let mut sample = env
         .spam()
-        .corpus_page("spam", i64::from(EXTRACTOR_VERSION), None, 1)
+        .corpus_page("spam", env.space().await, None, 1)
         .await
         .unwrap()
         .remove(0);
@@ -366,7 +385,7 @@ async fn the_scheduler_trims_the_corpus_to_its_bound_keeping_the_newest() {
     feed(&env, 12, 0).await;
     let newest = env
         .spam()
-        .corpus_page("ham", i64::from(EXTRACTOR_VERSION), None, 1)
+        .corpus_page("ham", env.space().await, None, 1)
         .await
         .unwrap()
         .remove(0);
@@ -377,7 +396,7 @@ async fn the_scheduler_trims_the_corpus_to_its_bound_keeping_the_newest() {
     assert_eq!(counts(&env).await, (8, 8));
     let kept = env
         .spam()
-        .corpus_page("ham", i64::from(EXTRACTOR_VERSION), None, 1)
+        .corpus_page("ham", env.space().await, None, 1)
         .await
         .unwrap();
     assert_eq!(kept[0].digest, newest.digest);
@@ -463,7 +482,7 @@ impl ScriptPort {
                 id: id.clone(),
                 version,
                 bits: 10,
-                extractor_version: 1,
+                feature_space: 1,
                 activation: None,
             },
             bytes,
@@ -480,7 +499,15 @@ fn ready<T: Send + 'static>(value: T) -> BoxFuture<'static, PortResult<T>> {
     Box::pin(std::future::ready(Ok(value)))
 }
 
+fn test_key() -> FeatureKey {
+    FeatureKey::from_secret(&[5; 32])
+}
+
 impl Port for ScriptPort {
+    fn key(&self) -> BoxFuture<'_, PortResult<FeatureKey>> {
+        ready(test_key())
+    }
+
     fn active(&self) -> BoxFuture<'_, PortResult<Option<Head>>> {
         let mut s = self.with();
         s.calls.push("active");
@@ -536,11 +563,12 @@ impl Port for ScriptPort {
                 digest: vec![digest; 32],
                 label: label.as_str().into(),
                 source: "admin".into(),
-                extractor_version: 1,
+                feature_space: 1,
                 features: (0..n as u32)
                     .flat_map(|i| [i.to_le_bytes(), 0.5f32.to_le_bytes()].concat())
                     .collect(),
                 org: None,
+                account: None,
                 created_at: at,
             })
             .collect();
@@ -554,7 +582,7 @@ impl Port for ScriptPort {
             s.set_active(&id);
         }
         let fit = Fit {
-            model: LogisticModel::zeros(10),
+            model: LogisticModel::zeros(10, &test_key()),
             validation: rp_spam::ml::Evaluation {
                 log_loss: 0.1,
                 samples: request.samples.len() as u64,
@@ -582,7 +610,7 @@ impl Port for ScriptPort {
             return ready(None);
         }
         self.with().calls.push("insert");
-        let id = self.add(LogisticModel::zeros(10).to_bytes());
+        let id = self.add(LogisticModel::zeros(10, &test_key()).to_bytes());
         ready(self.with().head(&id))
     }
 
@@ -738,8 +766,8 @@ async fn a_job_cancelled_after_a_renewal_said_yes_stores_and_activates_nothing()
 async fn an_activation_away_and_back_during_training_still_wins() {
     // Found by review: A, then B, then A again while it trained.
     let port = script();
-    let a = port.add(LogisticModel::zeros(10).to_bytes());
-    let b = port.add(LogisticModel::zeros(10).to_bytes());
+    let a = port.add(LogisticModel::zeros(10, &test_key()).to_bytes());
+    let b = port.add(LogisticModel::zeros(10, &test_key()).to_bytes());
     port.activate_now(&a);
     port.with().during_fit = vec![b, a.clone()];
     let report = control::train(&port, &port, &options()).await.unwrap();
@@ -752,7 +780,7 @@ async fn a_training_whose_rival_vanished_stops_instead_of_competing_with_nothing
     // Found by the model test (seed 29): the active version read before
     // training was replaced and deleted before its weights were read.
     let port = script();
-    let id = port.add(LogisticModel::zeros(10).to_bytes());
+    let id = port.add(LogisticModel::zeros(10, &test_key()).to_bytes());
     port.activate_now(&id);
     port.with().vanish_on_weights = true;
     let outcome = control::train(&port, &port, &options()).await;
@@ -763,8 +791,8 @@ async fn a_training_whose_rival_vanished_stops_instead_of_competing_with_nothing
 #[tokio::test]
 async fn an_activation_during_training_wins_over_the_trained_model() {
     let port = script();
-    let first = port.add(LogisticModel::zeros(10).to_bytes());
-    let chosen = port.add(LogisticModel::zeros(10).to_bytes());
+    let first = port.add(LogisticModel::zeros(10, &test_key()).to_bytes());
+    let chosen = port.add(LogisticModel::zeros(10, &test_key()).to_bytes());
     port.activate_now(&first);
     port.with().during_fit = vec![chosen.clone()];
     let report = control::train(&port, &port, &options()).await.unwrap();
@@ -816,13 +844,14 @@ async fn a_training_below_the_minimum_loads_nothing() {
 #[tokio::test]
 async fn a_broken_active_version_is_refused_once_and_not_loaded_again() {
     let port = script();
-    let mut broken = LogisticModel::zeros(10).to_bytes();
+    let mut broken = LogisticModel::zeros(10, &test_key()).to_bytes();
     broken[40] ^= 1;
     let id = port.add(broken);
     port.activate_now(&id);
     let node = Node::new(Arc::new(MlAnalyzer::new()), Arc::new(Metrics::default()));
-    node.analyzer()
-        .set_model(Some(Arc::new(LogisticModel::zeros(10).with_version(99))));
+    node.analyzer().set_model(Some(Arc::new(
+        LogisticModel::zeros(10, &test_key()).with_version(99),
+    )));
     assert!(matches!(
         node.reload(&port).await.unwrap(),
         Reloaded::Cleared(_)
@@ -834,6 +863,9 @@ async fn a_broken_active_version_is_refused_once_and_not_loaded_again() {
     // A store that fails leaves the node as it is.
     struct Down;
     impl Port for Down {
+        fn key(&self) -> BoxFuture<'_, PortResult<FeatureKey>> {
+            unreachable!()
+        }
         fn active(&self) -> BoxFuture<'_, PortResult<Option<Head>>> {
             Box::pin(std::future::ready(Err(PortError("down".into()))))
         }
@@ -873,8 +905,9 @@ async fn a_broken_active_version_is_refused_once_and_not_loaded_again() {
             unreachable!()
         }
     }
-    node.analyzer()
-        .set_model(Some(Arc::new(LogisticModel::zeros(10).with_version(7))));
+    node.analyzer().set_model(Some(Arc::new(
+        LogisticModel::zeros(10, &test_key()).with_version(7),
+    )));
     assert!(node.reload(&Down).await.is_err());
     assert_eq!(node.analyzer().version(), Some(7));
 }
@@ -912,10 +945,11 @@ async fn a_failed_training_waits_a_period_before_it_is_queued_again() {
                     digest: vec![base + i; 32],
                     label: label.into(),
                     source: "admin".into(),
-                    extractor_version: i64::from(EXTRACTOR_VERSION),
+                    feature_space: env.space().await,
                     // Not a whole number of pairs: unreadable.
                     features: vec![1, 2, 3],
                     org: None,
+                    account: None,
                     created_at: now,
                 })
                 .await
@@ -935,7 +969,7 @@ async fn a_failed_training_waits_a_period_before_it_is_queued_again() {
     // A period later, with new samples, it is tried again.
     let mut fresh = env
         .spam()
-        .corpus_page("spam", i64::from(EXTRACTOR_VERSION), None, 1)
+        .corpus_page("spam", env.space().await, None, 1)
         .await
         .unwrap()
         .remove(0);
@@ -962,7 +996,12 @@ async fn only_the_node_holding_the_scheduler_lease_queues() {
 async fn a_training_deletes_old_versions_and_activations_tell_the_sync_loop() {
     let env = env(20).await;
     for _ in 0..12 {
-        store_version(&env, LogisticModel::zeros(12).to_bytes(), 12).await;
+        store_version(
+            &env,
+            LogisticModel::zeros(12, &env.key().await).to_bytes(),
+            12,
+        )
+        .await;
     }
     feed(&env, 25, 0).await;
     let mut notices = env.mail.subscribe(crate::antispam::ANTISPAM_CHANNEL);
@@ -1010,15 +1049,134 @@ async fn a_claimed_job_holds_its_lease_longer_than_a_fit_may_take() {
 #[tokio::test]
 async fn a_version_that_vanishes_during_a_reload_leaves_the_node_as_it_was() {
     let port = script();
-    let id = port.add(LogisticModel::zeros(10).to_bytes());
+    let id = port.add(LogisticModel::zeros(10, &test_key()).to_bytes());
     port.activate_now(&id);
     port.with().vanish_on_weights = true;
     let node = Node::new(Arc::new(MlAnalyzer::new()), Arc::new(Metrics::default()));
-    node.analyzer()
-        .set_model(Some(Arc::new(LogisticModel::zeros(10).with_version(7))));
+    node.analyzer().set_model(Some(Arc::new(
+        LogisticModel::zeros(10, &test_key()).with_version(7),
+    )));
     assert!(node.reload(&port).await.is_err());
     assert_eq!(node.analyzer().version(), Some(7));
     // And the next reload, once it can read it, loads it.
     port.with().vanish_on_weights = false;
     assert_eq!(node.reload(&port).await.unwrap(), Reloaded::Installed(1));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_corpus_holds_features_hashed_with_the_installation_key() {
+    let env = env(10).await;
+    let listener = env.models.corpus_listener();
+    let message = raw(1, true);
+    learn(&*listener, &message, Label::Spam, Source::Admin).await;
+    let stored = env
+        .spam()
+        .corpus_page("spam", env.space().await, None, 1)
+        .await
+        .unwrap()
+        .remove(0);
+    // The key comes from the installation secret, the same on every node.
+    let secret = env
+        .mail
+        .store
+        .spam()
+        .spam_token_key(&[0; 32])
+        .await
+        .unwrap();
+    let key = FeatureKey::from_secret(&secret);
+    assert_eq!(key, env.key().await);
+    assert_eq!(stored.feature_space, key.space());
+    let view = view(&message);
+    let auth = AuthFacts::from_view(&view);
+    assert_eq!(
+        stored.features,
+        features::extract(&view, Some(&auth), &key).to_bytes()
+    );
+    assert_ne!(
+        stored.features,
+        features::extract(&view, Some(&auth), &FeatureKey::from_secret(&[1; 32])).to_bytes()
+    );
+    // A version trained under another key is not activated or loaded.
+    let other = store_version(
+        &env,
+        LogisticModel::zeros(12, &FeatureKey::from_secret(&[1; 32])).to_bytes(),
+        12,
+    )
+    .await;
+    assert!(matches!(
+        env.models.activate(&other.id).await,
+        Err(ModelError::Unusable(_))
+    ));
+    env.spam()
+        .activate_model(&other.id, ActiveGuard::Any, None, unix_now())
+        .await
+        .unwrap();
+    assert!(matches!(
+        env.models.reload_model().await.unwrap(),
+        Reloaded::Cleared(_) | Reloaded::Unchanged
+    ));
+    assert_eq!(env.analyzer.version(), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn corpus_rows_go_with_the_account_and_expire_after_corpus_days() {
+    use crate::admin::NewUser;
+    let env = env(10).await;
+    env.mail.create_domain("example.org").await.unwrap();
+    let user = env
+        .mail
+        .add_user(NewUser {
+            address: "ana@example.org".into(),
+            display_name: "Ana".into(),
+            password: "a long enough password 1".into(),
+            quota_bytes: None,
+            grants: vec![],
+            directory: None,
+        })
+        .await
+        .unwrap();
+    let account = user.account.id.to_string();
+    let org = user.account.org_id.to_string();
+    let listener = env.models.corpus_listener();
+    let message = raw(7, false);
+    let view = view(&message);
+    listener
+        .trained(&Trained {
+            view: &view,
+            raw: message.as_bytes(),
+            label: Label::Ham,
+            previous: None,
+            source: Source::Admin,
+            account: Some(&account),
+            org: Some(&org),
+            domain: Some("example.org"),
+        })
+        .await
+        .unwrap();
+    learn(&*listener, &raw(8, true), Label::Spam, Source::Import).await;
+    let row = env
+        .spam()
+        .corpus_page("ham", env.space().await, None, 1)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(row.account, Some(user.account.id));
+    assert_eq!(row.org, Some(user.account.org_id));
+    env.mail.delete_user(None, user.account.id).await.unwrap();
+    assert_eq!(counts(&env).await, (1, 0));
+
+    // An old sample expires at the next scheduler round; a recent one stays.
+    let now = unix_now();
+    let mut old = env
+        .spam()
+        .corpus_page("spam", env.space().await, None, 1)
+        .await
+        .unwrap()
+        .remove(0);
+    old.digest = vec![1; 32];
+    old.created_at = now - 366 * 86_400;
+    env.spam().put_corpus_sample(old).await.unwrap();
+    assert_eq!(counts(&env).await, (2, 0));
+    env.models.schedule_once(now).await.unwrap();
+    assert_eq!(counts(&env).await, (1, 0));
 }

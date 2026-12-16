@@ -81,7 +81,9 @@ impl From<ModelRecord> for ModelVersion {
             created_at: timestamp(record.created_at),
             created_by: record.created_by,
             dimension_bits: record.dimension_bits,
-            extractor_version: record.extractor_version,
+            // The high half of the feature space; the low half names the
+            // key, which the console has no use for.
+            extractor_version: record.feature_space >> 32,
             samples: record.samples,
             active: record.active,
             activated_at: record.activated_at.map(timestamp),

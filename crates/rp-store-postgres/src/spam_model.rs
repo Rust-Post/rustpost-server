@@ -18,7 +18,7 @@ use sqlx::postgres::PgRow;
 
 type Conn = sqlx::PgConnection;
 
-const MODEL_COLUMNS: &str = "id, version, created_at, dimension_bits, extractor_version, \
+const MODEL_COLUMNS: &str = "id, version, created_at, dimension_bits, feature_space, \
      metrics, samples, active, activated_at, activation, created_by";
 
 const JOB_COLUMNS: &str = "id, kind, state, params, progress, error, created_by, created_at, \
@@ -30,10 +30,7 @@ fn model_row(row: &PgRow) -> Result<ModelRecord> {
         version: row.try_get("version").map_err(map_err)?,
         created_at: row.try_get("created_at").map_err(map_err)?,
         dimension_bits: i64::from(row.try_get::<i16, _>("dimension_bits").map_err(map_err)?),
-        extractor_version: i64::from(
-            row.try_get::<i32, _>("extractor_version")
-                .map_err(map_err)?,
-        ),
+        feature_space: row.try_get("feature_space").map_err(map_err)?,
         metrics: row.try_get("metrics").map_err(map_err)?,
         samples: row.try_get("samples").map_err(map_err)?,
         active: row.try_get("active").map_err(map_err)?,
@@ -45,19 +42,23 @@ fn model_row(row: &PgRow) -> Result<ModelRecord> {
 
 fn sample_row(row: &PgRow) -> Result<CorpusSample> {
     let org: Option<String> = row.try_get("org_id").map_err(map_err)?;
+    let account: Option<String> = row.try_get("account_id").map_err(map_err)?;
     Ok(CorpusSample {
         digest: row.try_get("digest").map_err(map_err)?,
         label: row.try_get("label").map_err(map_err)?,
         source: row.try_get("source").map_err(map_err)?,
-        extractor_version: i64::from(
-            row.try_get::<i32, _>("extractor_version")
-                .map_err(map_err)?,
-        ),
+        feature_space: row.try_get("feature_space").map_err(map_err)?,
         features: row.try_get("features").map_err(map_err)?,
         org: org
             .map(|o| {
                 o.parse()
                     .map_err(|_| StoreError::Backend("malformed org id".into()))
+            })
+            .transpose()?,
+        account: account
+            .map(|a| {
+                a.parse()
+                    .map_err(|_| StoreError::Backend("malformed account id".into()))
             })
             .transpose()?,
         created_at: row.try_get("created_at").map_err(map_err)?,
@@ -78,10 +79,6 @@ fn job_row(row: &PgRow) -> Result<SpamJobRecord> {
         owner: row.try_get("owner").map_err(map_err)?,
         lease_until: row.try_get("lease_until").map_err(map_err)?,
     })
-}
-
-fn small(value: i64, what: &str) -> Result<i32> {
-    i32::try_from(value).map_err(|_| StoreError::Backend(format!("{what} out of range")))
 }
 
 /// Whether `fence`'s job is no longer running for its owner. Locks the
@@ -115,7 +112,7 @@ async fn insert(
     let bits = i16::try_from(model.dimension_bits)
         .map_err(|_| StoreError::Backend("dimension bits out of range".into()))?;
     let sql = format!(
-        "INSERT INTO spam_model (id, created_at, dimension_bits, extractor_version, weights, \
+        "INSERT INTO spam_model (id, created_at, dimension_bits, feature_space, weights, \
          metrics, samples, created_by) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
          RETURNING {MODEL_COLUMNS}"
     );
@@ -123,7 +120,7 @@ async fn insert(
         .bind(&model.id)
         .bind(model.created_at)
         .bind(bits)
-        .bind(small(model.extractor_version, "extractor version")?)
+        .bind(model.feature_space)
         .bind(&model.weights)
         .bind(&model.metrics)
         .bind(model.samples)
@@ -211,17 +208,19 @@ pub(crate) async fn activate_for_test(
 impl rp_store::ModelStore for PostgresStore {
     async fn put_corpus_sample(&self, sample: CorpusSample) -> Result<()> {
         sqlx::query(
-            "INSERT INTO spam_corpus (digest, label, source, extractor_version, features, \
-             org_id, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7) \
+            "INSERT INTO spam_corpus (digest, label, source, feature_space, features, \
+             org_id, account_id, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
              ON CONFLICT (digest) DO UPDATE SET label = $2, source = $3, \
-             extractor_version = $4, features = $5, org_id = $6, created_at = $7",
+             feature_space = $4, features = $5, org_id = $6, account_id = $7, \
+             created_at = $8",
         )
         .bind(&sample.digest)
         .bind(&sample.label)
         .bind(&sample.source)
-        .bind(small(sample.extractor_version, "extractor version")?)
+        .bind(sample.feature_space)
         .bind(&sample.features)
         .bind(sample.org.map(|o| o.to_string()))
+        .bind(sample.account.map(|a| a.to_string()))
         .bind(sample.created_at)
         .execute(&self.pool)
         .await
@@ -229,13 +228,13 @@ impl rp_store::ModelStore for PostgresStore {
         Ok(())
     }
 
-    async fn corpus_counts(&self, extractor_version: i64) -> Result<CorpusCounts> {
+    async fn corpus_counts(&self, feature_space: i64) -> Result<CorpusCounts> {
         let row = sqlx::query(
             "SELECT COUNT(*) FILTER (WHERE label = 'spam') AS spam, \
              COUNT(*) FILTER (WHERE label = 'ham') AS ham, MAX(created_at) AS newest \
-             FROM spam_corpus WHERE extractor_version = $1",
+             FROM spam_corpus WHERE feature_space = $1",
         )
-        .bind(small(extractor_version, "extractor version")?)
+        .bind(feature_space)
         .fetch_one(&self.pool)
         .await
         .map_err(map_err)?;
@@ -249,7 +248,7 @@ impl rp_store::ModelStore for PostgresStore {
     async fn corpus_page(
         &self,
         label: &str,
-        extractor_version: i64,
+        feature_space: i64,
         after: Option<(i64, Vec<u8>)>,
         limit: i64,
     ) -> Result<Vec<CorpusSample>> {
@@ -258,13 +257,13 @@ impl rp_store::ModelStore for PostgresStore {
             None => (None, None),
         };
         sqlx::query(
-            "SELECT digest, label, source, extractor_version, features, org_id, created_at \
-             FROM spam_corpus WHERE label = $1 AND extractor_version = $2 \
+            "SELECT digest, label, source, feature_space, features, org_id, account_id, created_at \
+             FROM spam_corpus WHERE label = $1 AND feature_space = $2 \
              AND ($3::BIGINT IS NULL OR (created_at, digest) < ($3, $4)) \
              ORDER BY created_at DESC, digest DESC LIMIT $5",
         )
         .bind(label)
-        .bind(small(extractor_version, "extractor version")?)
+        .bind(feature_space)
         .bind(time)
         .bind(digest)
         .bind(limit.clamp(1, 10_000))
@@ -276,19 +275,28 @@ impl rp_store::ModelStore for PostgresStore {
         .collect()
     }
 
-    async fn trim_corpus(&self, label: &str, keep: i64, extractor_version: i64) -> Result<u64> {
+    async fn trim_corpus(&self, label: &str, keep: i64, feature_space: i64) -> Result<u64> {
         Ok(sqlx::query(
-            "DELETE FROM spam_corpus WHERE label = $1 AND (extractor_version <> $3 OR digest IN \
-             (SELECT digest FROM spam_corpus WHERE label = $1 AND extractor_version = $3 \
+            "DELETE FROM spam_corpus WHERE label = $1 AND (feature_space <> $3 OR digest IN \
+             (SELECT digest FROM spam_corpus WHERE label = $1 AND feature_space = $3 \
               ORDER BY created_at DESC, digest DESC OFFSET $2))",
         )
         .bind(label)
         .bind(keep.max(0))
-        .bind(small(extractor_version, "extractor version")?)
+        .bind(feature_space)
         .execute(&self.pool)
         .await
         .map_err(map_err)?
         .rows_affected())
+    }
+
+    async fn expire_corpus(&self, before: i64) -> Result<u64> {
+        Ok(sqlx::query("DELETE FROM spam_corpus WHERE created_at < $1")
+            .bind(before)
+            .execute(&self.pool)
+            .await
+            .map_err(map_err)?
+            .rows_affected())
     }
 
     async fn insert_model(

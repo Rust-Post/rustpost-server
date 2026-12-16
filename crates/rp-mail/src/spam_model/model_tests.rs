@@ -16,6 +16,7 @@ use super::control::{
 };
 use rp_spam::Label;
 use rp_spam::engine::BoxFuture;
+use rp_spam::features::FeatureKey;
 use rp_spam::metrics::Metrics;
 use rp_spam::ml::train::XorShift;
 use rp_spam::ml::{Evaluation, LogisticModel, MlAnalyzer, Model, TrainConfig, TrainError};
@@ -161,7 +162,7 @@ impl World {
             id: m.id.clone(),
             version: m.version,
             bits: m.bits,
-            extractor_version: 1,
+            feature_space: 1,
             activation: if self.active.as_deref() == Some(id) {
                 self.activation
             } else {
@@ -182,7 +183,7 @@ impl World {
         let version = self.next_version;
         self.next_version += 1;
         let id = format!("m{version}");
-        let model = LogisticModel::zeros(bits).with_version(version);
+        let model = LogisticModel::zeros(bits, &fake_key()).with_version(version);
         let (bytes, usable) = match broken {
             1 => {
                 let mut bytes = model.to_bytes();
@@ -193,6 +194,13 @@ impl World {
             2 => (
                 model
                     .with_extractor_version(rp_spam::features::EXTRACTOR_VERSION + 1)
+                    .to_bytes(),
+                false,
+            ),
+            // Trained before the installation secret changed.
+            3 => (
+                LogisticModel::zeros(bits, &FeatureKey::from_secret(&[10; 32]))
+                    .with_version(version)
                     .to_bytes(),
                 false,
             ),
@@ -244,9 +252,10 @@ impl World {
                         digest: vec![i; 32],
                         label: "spam".into(),
                         source: "admin".into(),
-                        extractor_version: 1,
+                        feature_space: 1,
                         features: Vec::new(),
                         org: None,
+                        account: None,
                         created_at: i64::from(10 - i),
                     })
                     .collect()
@@ -260,7 +269,7 @@ impl World {
                     let validation = self.random_metrics();
                     let active_validation = with_active.then(|| self.random_metrics());
                     Reply::Fit(Box::new(Ok(Fit {
-                        model: LogisticModel::zeros(BITS),
+                        model: LogisticModel::zeros(BITS, &fake_key()),
                         validation,
                         active_validation,
                         training_samples: 16,
@@ -463,7 +472,16 @@ macro_rules! expect {
     };
 }
 
+/// The installation's key in the model test; never changes.
+fn fake_key() -> FeatureKey {
+    FeatureKey::from_secret(&[9; 32])
+}
+
 impl Port for FakePort {
+    fn key(&self) -> BoxFuture<'_, PortResult<FeatureKey>> {
+        Box::pin(std::future::ready(Ok(fake_key())))
+    }
+
     fn active(&self) -> BoxFuture<'_, PortResult<Option<Head>>> {
         let call = self.send(CallKind::Active);
         let world = self.world.clone();
@@ -923,9 +941,11 @@ impl Run {
             }
             91..=92 => {
                 let mut world = lock(&self.world);
-                let kind = world.rng.below(4) as u8;
-                let bits = if kind == 3 { BITS + 2 } else { BITS };
-                let id = world.add_model(bits, kind.min(2));
+                // 0 sound, 1 corrupt, 2 another extractor, 3 another key,
+                // 4 sound with other dimension bits.
+                let kind = world.rng.below(5) as u8;
+                let bits = if kind == 4 { BITS + 2 } else { BITS };
+                let id = world.add_model(bits, kind.min(3));
                 world.note(format!("someone stores {id} (kind {kind})"));
             }
             93 => {
