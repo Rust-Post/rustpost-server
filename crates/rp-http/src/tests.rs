@@ -1104,3 +1104,49 @@ fn only_discovery_routes_log_their_query() {
     assert!(!logs_query("/api/auth/login"));
     assert!(!logs_query("/dav/calendars/ana"));
 }
+
+/// The user's own client, through the JMAP endpoint, teaches the spam
+/// classifiers when it moves mail into Junk (docs/spam-engine.md 8); the
+/// same request from the server itself (MCP) does not, see rp-mcp.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_webmail_move_into_junk_queues_spam_feedback() {
+    let env = env().await;
+    env.mail.enable_spam_learning();
+    let cookie = env.session().await;
+    let account = env.mail.lookup_recipient(USER).await.unwrap().unwrap();
+    env.mail
+        .deliver(
+            &account,
+            Arc::new(b"Subject: offer\r\n\r\ncheap\r\n".to_vec()),
+        )
+        .await
+        .unwrap();
+    let inbox = env
+        .mail
+        .mailbox(account.id, "INBOX")
+        .await
+        .unwrap()
+        .unwrap();
+    let junk = env.mail.mailbox(account.id, "Junk").await.unwrap().unwrap();
+    let email = env.mail.messages(account.id, inbox.id).await.unwrap()[0].email_id;
+    let body = json!({
+        "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+        "methodCalls": [["Email/set", {
+            "accountId": account.id.to_string(),
+            "update": { rp_jmap::email_jmap_id(email): {
+                "mailboxIds": { rp_jmap::mailbox_jmap_id(junk.id): true },
+            } },
+        }, "0"]],
+    });
+    let reply = env.post("/jmap/api", body, Some(&cookie)).await.json();
+    assert!(
+        reply["methodResponses"][0][1]["updated"].is_object(),
+        "{reply}"
+    );
+    let rows = rp_store::Store::spam(env.store.as_ref())
+        .open_spam_feedback(10)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!((rows[0].email, rows[0].label.as_str()), (email, "spam"));
+}

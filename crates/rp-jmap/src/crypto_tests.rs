@@ -85,6 +85,7 @@ async fn session_announces_crypto_only_when_enabled() {
         contacts: None,
         calendars: None,
         crypto: Some(&t.double),
+        origin: crate::Origin::Internal,
     };
     let s = session_for(&t.env.mail, services, &t.env.ana).await;
     let id = t.id();
@@ -607,6 +608,7 @@ async fn key_lookup_answers_in_order_with_every_source() {
         contacts: None,
         calendars: None,
         crypto: Some(&t.double),
+        origin: crate::Origin::Internal,
     };
     let r = api_for(
         &t.env.mail,

@@ -569,6 +569,7 @@ impl Session {
         }
         // An explicit move into or out of Junk teaches the classifiers
         // (docs/spam-engine.md 8); queueing never fails the command.
+        // (While no worker runs, `Mail::spam_feedback` queues nothing.)
         if let Some(label) =
             rp_mail::spam_bayes::label_for_move(source_role.as_deref(), target.role.as_deref())
         {

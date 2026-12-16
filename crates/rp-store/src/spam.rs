@@ -177,14 +177,8 @@ pub trait SpamEngineStore: Send + Sync + 'static {
     async fn spam_job(&self, id: &str) -> Result<Option<SpamJobRecord>>;
     /// Newest first.
     async fn spam_jobs(&self, limit: i64) -> Result<Vec<SpamJobRecord>>;
-    /// Takes the oldest queued job, or a running one whose lease ran out,
-    /// for `owner` until `lease_until`.
-    async fn claim_spam_job(
-        &self,
-        owner: &str,
-        now: i64,
-        lease_until: i64,
-    ) -> Result<Option<SpamJobRecord>>;
+    // Jobs are claimed by kind, each by the code that knows how to run it:
+    // `BayesStore::claim_spam_job_of`, `ModelStore::claim_model_job`.
     /// Records progress of a job `owner` holds, renewing the lease; `false`
     /// if the job is no longer this owner's or was cancelled (the worker
     /// must stop).
@@ -370,7 +364,8 @@ pub trait BayesStore: Send + Sync + 'static {
     /// Deletes token rows not trained since `before`, and trainings not
     /// changed since then, a scope at a time. Returns token rows deleted.
     async fn bayes_expire(&self, before: i64) -> Result<u64>;
-    /// Deletes user scopes whose account is gone. Returns how many.
+    /// Deletes user scopes whose account is gone and domain scopes whose
+    /// domain is gone. Returns how many.
     async fn bayes_drop_orphans(&self) -> Result<u64>;
     /// Forgets one scope, or every scope with `None`. Returns the scopes
     /// deleted.
@@ -408,7 +403,8 @@ pub trait BayesStore: Send + Sync + 'static {
     async fn purge_spam_feedback(&self, before: i64) -> Result<u64>;
 
     /// Takes the oldest queued job of one of `kinds`, or a running one of
-    /// them whose lease ran out (as [`SpamEngineStore::claim_spam_job`]).
+    /// them whose lease ran out, for `owner` until `lease_until`; jobs of
+    /// other kinds are never taken.
     async fn claim_spam_job_of(
         &self,
         kinds: &[&str],
@@ -799,8 +795,8 @@ pub trait ModelStore: Send + Sync + 'static {
     /// Deletes inactive versions other than the newest `keep` ones.
     async fn prune_models(&self, keep: i64) -> Result<u64>;
 
-    /// Like [`SpamEngineStore::claim_spam_job`], for jobs of kind
-    /// [`JOB_TRAIN_MODEL`] only.
+    /// Takes the oldest queued job of kind [`JOB_TRAIN_MODEL`], or a
+    /// running one whose lease ran out, for `owner` until `lease_until`.
     async fn claim_model_job(
         &self,
         owner: &str,

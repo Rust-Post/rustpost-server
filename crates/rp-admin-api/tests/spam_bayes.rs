@@ -28,6 +28,8 @@ struct Env {
     _dir: TempDir,
     router: Router,
     mail: Mail,
+    /// The store under `mail`, for jobs of other kinds.
+    store: Arc<rp_store_postgres::PostgresStore>,
     root: String,
     dana: String,
 }
@@ -66,9 +68,9 @@ fn message(n: usize) -> String {
 
 async fn env(with_bayes: bool) -> Env {
     let dir = tempfile::tempdir().unwrap();
-    let store = rp_store_postgres::testing::store().await;
+    let store = Arc::new(rp_store_postgres::testing::store().await);
     let blobs = FsBlobStore::new(dir.path().join("blobs"));
-    let mail = Mail::new(Arc::new(store), Arc::new(blobs));
+    let mail = Mail::new(store.clone(), Arc::new(blobs));
     mail.create_domain("example.org").await.unwrap();
     for (address, grants) in [
         ("root@example.org", vec![Grant::server_admin()]),
@@ -102,6 +104,7 @@ async fn env(with_bayes: bool) -> Env {
         _dir: dir,
         router,
         mail,
+        store,
         root: String::new(),
         dana: String::new(),
     };
@@ -449,4 +452,35 @@ fn the_openapi_document_lists_the_bayes_endpoints() {
     ] {
         assert!(paths.iter().any(|p| *p == path), "{path}");
     }
+}
+
+/// The Bayes job endpoints see and cancel Bayes jobs only: a model
+/// training (another lane's job) is not theirs.
+#[tokio::test(flavor = "multi_thread")]
+async fn other_kinds_of_jobs_are_not_found() {
+    use rp_store::Store;
+    let env = env(true).await;
+    env.store
+        .spam()
+        .create_spam_job(rp_store::spam::SpamJobRecord {
+            id: "model-1".into(),
+            kind: rp_store::spam::JOB_TRAIN_MODEL.into(),
+            state: rp_store::spam::JOB_QUEUED.into(),
+            params: "{}".into(),
+            progress: "{}".into(),
+            error: None,
+            created_by: "root@example.org".into(),
+            created_at: 1,
+            updated_at: 1,
+            owner: None,
+            lease_until: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(env.get("/jobs/model-1").await.status, StatusCode::NOT_FOUND);
+    let reply = env.post("/jobs/model-1/cancel", json!({})).await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND, "{}", reply.body);
+    assert_eq!(env.get("/jobs").await.ok()["items"], json!([]));
+    let job = env.store.spam().spam_job("model-1").await.unwrap().unwrap();
+    assert_eq!(job.state, rp_store::spam::JOB_QUEUED);
 }

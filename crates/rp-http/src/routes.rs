@@ -337,7 +337,13 @@ async fn api(
             )
             .with("limit", "maxSizeRequest".into()),
         })?;
-    rp_jmap::api_in(&app.mail, app.domains(), &authed.account, request)
+    // The signed-in user's own client: its moves into and out of Junk
+    // teach the classifiers (docs/spam-engine.md rule 5).
+    let domains = rp_jmap::Domains {
+        origin: rp_jmap::Origin::Client,
+        ..app.domains()
+    };
+    rp_jmap::api_in(&app.mail, domains, &authed.account, request)
         .await
         .map(Json)
         .map_err(|error| Problem::jmap(error.status, error.kind, &error.detail))

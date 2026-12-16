@@ -314,7 +314,7 @@ impl SpamBayes {
         let id = job.id.clone();
         tokio::spawn(async move {
             let _release = release;
-            let result = bayes.run_file(&id, &bytes, format, label).await;
+            let result = guarded(bayes.run_file(&id, &bytes, format, label)).await;
             bayes.end_job(&id, result).await;
         });
         Ok(job)
@@ -341,7 +341,7 @@ impl SpamBayes {
             )
             .await?
         {
-            let result = self.run_mailbox(&job).await;
+            let result = guarded(self.run_mailbox(&job)).await;
             self.end_job(&job.id, result).await;
             ran += 1;
         }
@@ -531,6 +531,19 @@ impl SpamBayes {
             counts.count(&outcomes);
         }
         Ok(())
+    }
+}
+
+/// Runs a job, a panic in it (in a learner, say) failing the job instead
+/// of the task that runs it.
+async fn guarded<'a>(
+    work: impl Future<Output = Result<Option<Progress>>> + Send + 'a,
+) -> Result<Option<Progress>> {
+    match super::feedback::CatchPanic(Box::pin(work)).await {
+        Ok(result) => result,
+        Err(panic) => Err(MailError::Store(rp_store::StoreError::Backend(format!(
+            "the job panicked: {panic}"
+        )))),
     }
 }
 

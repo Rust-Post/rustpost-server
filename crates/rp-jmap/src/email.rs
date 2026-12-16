@@ -668,7 +668,9 @@ async fn update_one(
     // read only when the patch could be one.
     // Queueing never fails the user's change (docs/spam-engine.md 8): a
     // read that fails here or after the update only loses the lesson.
-    let before = if touches_junk(&change, roles) {
+    // (While no worker runs, `Mail::spam_feedback` queues nothing.)
+    let learns = ctx.origin == crate::Origin::Client;
+    let before = if learns && touches_junk(&change, roles) {
         ctx.mail
             .email(ctx.account.id, email)
             .await

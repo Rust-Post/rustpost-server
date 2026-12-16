@@ -56,6 +56,7 @@ async fn world(settings: Settings) -> World {
     let store = rp_store_postgres::testing::store().await;
     let blobs = FsBlobStore::new(dir.path().join("blobs"));
     let mail = Mail::new(Arc::new(store), Arc::new(blobs));
+    mail.enable_spam_learning();
     let org = mail.create_org("o").await.unwrap();
     mail.add_domain(org, "example.org").await.unwrap();
     let other = mail.create_org("p").await.unwrap();
@@ -804,4 +805,213 @@ async fn an_outage_costs_one_row_one_try_per_round() {
     w.bayes.run_feedback().await.unwrap();
     let attempts: Vec<i32> = rows(&w).await.iter().map(|r| r.attempts).collect();
     assert_eq!(attempts, [1, 0, 0]);
+}
+
+/// Review finding: without a worker, feedback rows piled up for ever.
+/// Queueing is off until the worker starts, for every clone of `Mail`.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_queued_until_the_worker_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = rp_store_postgres::testing::store().await;
+    let blobs = FsBlobStore::new(dir.path().join("blobs"));
+    let mail = Mail::new(Arc::new(store), Arc::new(blobs));
+    let org = mail.create_org("o").await.unwrap();
+    mail.add_domain(org, "example.org").await.unwrap();
+    let ana = mail
+        .create_user(org, "ana@example.org", "Ana", "pw-ana-123456".into())
+        .await
+        .unwrap();
+    let m = mail.deliver(&ana, message(1, true)).await.unwrap();
+    let hook = mail.clone();
+    assert!(!hook.spam_learning());
+    hook.spam_feedback(ana.id, &[m.email_id], Label::Spam, None)
+        .await;
+    assert!(
+        mail.store
+            .spam()
+            .open_spam_feedback(10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let engine = Arc::new(Engine::new(
+        Settings::default(),
+        1,
+        vec![],
+        Arc::new(Metrics::default()),
+    ));
+    let worker = spawn(SpamBayes::new(mail.clone(), engine, vec![], "node-a"));
+    // Starting it is what turns queueing on; it need not run on.
+    worker.abort();
+    let _ = worker.await;
+    assert!(hook.spam_learning());
+    hook.spam_feedback(ana.id, &[m.email_id], Label::Spam, None)
+        .await;
+    assert_eq!(
+        mail.store
+            .spam()
+            .open_spam_feedback(10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+/// A learner that panics, or fails its first `failures` events.
+struct Unruly {
+    panics: bool,
+    failures: std::sync::atomic::AtomicUsize,
+    told: std::sync::atomic::AtomicUsize,
+}
+
+impl TrainingListener for Unruly {
+    fn name(&self) -> &'static str {
+        "unruly"
+    }
+    fn trained<'a>(&'a self, _: &'a Trained<'a>) -> BoxFuture<'a, std::result::Result<(), String>> {
+        use std::sync::atomic::Ordering::SeqCst;
+        Box::pin(async move {
+            if self.panics {
+                panic!("this learner always panics");
+            }
+            self.told.fetch_add(1, SeqCst);
+            let left = self.failures.load(SeqCst);
+            if left > 0 {
+                self.failures.store(left - 1, SeqCst);
+                return Err("not now".to_owned());
+            }
+            Ok(())
+        })
+    }
+}
+
+async fn with_listener(listener: Arc<Unruly>) -> (World, Arc<SpamBayes>) {
+    let w = world(Settings::default()).await;
+    let bayes = SpamBayes::new(w.mail.clone(), w.engine.clone(), vec![listener], "node-u");
+    (w, bayes)
+}
+
+/// Review finding: a panicking learner left its row `trained` and
+/// panicked the worker in every round. Now each panic is a failed try of
+/// that row, which ends `failed`, and the worker goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_panicking_learner_fails_its_row_not_the_worker() {
+    let (w, bayes) = with_listener(Arc::new(Unruly {
+        panics: true,
+        failures: 0.into(),
+        told: 0.into(),
+    }))
+    .await;
+    let m = w.mail.deliver(&w.ana, message(1, true)).await.unwrap();
+    w.mail
+        .spam_feedback(w.ana.id, &[m.email_id], Label::Spam, None)
+        .await;
+    let id = rows(&w).await[0].id.clone();
+    bayes.run_feedback().await.unwrap();
+    let row = w
+        .mail
+        .store
+        .spam()
+        .spam_feedback_row(&id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((row.state.as_str(), row.attempts), ("trained", 1));
+    assert!(row.error.unwrap().contains("always panics"));
+    for _ in 1..feedback::MAX_ATTEMPTS {
+        bayes.run_feedback().await.unwrap();
+    }
+    assert_eq!(state(&w, &id).await, rp_store::spam::FEEDBACK_FAILED);
+    // Learned all the same: the learner's trouble is not the store's.
+    assert_eq!(totals(&w, &user_scope(&w.ana)).await, (1, 0));
+}
+
+/// Review finding: a learner that failed or timed out lost its event.
+/// Now the row stays `trained` and every learner is told again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failing_learner_is_told_again_until_it_takes_the_event() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let listener = Arc::new(Unruly {
+        panics: false,
+        failures: 2.into(),
+        told: 0.into(),
+    });
+    let (w, bayes) = with_listener(listener.clone()).await;
+    let m = w.mail.deliver(&w.ana, message(1, true)).await.unwrap();
+    w.mail
+        .spam_feedback(w.ana.id, &[m.email_id], Label::Spam, None)
+        .await;
+    let id = rows(&w).await[0].id.clone();
+    for (round, want) in [(1, "trained"), (2, "trained"), (3, "done")] {
+        bayes.run_feedback().await.unwrap();
+        assert_eq!(state(&w, &id).await, want, "round {round}");
+    }
+    assert_eq!(listener.told.load(SeqCst), 3);
+    // Learned once, however often it was told.
+    assert_eq!(totals(&w, &user_scope(&w.ana)).await, (1, 0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_panicking_learner_fails_a_mailbox_job_not_the_jobs_loop() {
+    let (w, bayes) = with_listener(Arc::new(Unruly {
+        panics: true,
+        failures: 0.into(),
+        told: 0.into(),
+    }))
+    .await;
+    let junk = w.mail.mailbox(w.ana.id, "Junk").await.unwrap().unwrap();
+    w.mail
+        .append(&w.ana, junk.id, message(1, true), 0, None)
+        .await
+        .unwrap();
+    let job = bayes
+        .start_mailbox_training("ana@example.org", "Junk", Label::Spam, "admin")
+        .await
+        .unwrap();
+    assert_eq!(bayes.run_jobs().await.unwrap(), 1);
+    let job = bayes.job(&job.id).await.unwrap().unwrap();
+    assert_eq!(job.state, JOB_FAILED);
+    assert!(job.error.unwrap().contains("panicked"));
+}
+
+/// Another lane's job is never touched by this worker, whatever its lease
+/// says: only file trainings are failed when their node is gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn other_kinds_of_jobs_are_left_alone() {
+    let w = world(Settings::default()).await;
+    let now = unix_now();
+    for (id, state) in [
+        ("model-running", rp_store::spam::JOB_RUNNING),
+        ("model-queued", rp_store::spam::JOB_QUEUED),
+    ] {
+        w.mail
+            .store
+            .spam()
+            .create_spam_job(SpamJobRecord {
+                id: id.into(),
+                kind: rp_store::spam::JOB_TRAIN_MODEL.into(),
+                state: state.into(),
+                params: "{}".into(),
+                progress: "{}".into(),
+                error: None,
+                created_by: "admin".into(),
+                created_at: now - 1000,
+                updated_at: now - 1000,
+                owner: Some("dead-node".into()),
+                lease_until: Some(now - 1),
+            })
+            .await
+            .unwrap();
+    }
+    assert_eq!(w.bayes.run_jobs().await.unwrap(), 0);
+    for (id, state) in [("model-running", "running"), ("model-queued", "queued")] {
+        let job = w.mail.store.spam().spam_job(id).await.unwrap().unwrap();
+        assert_eq!((job.state.as_str(), job.error), (state, None), "{id}");
+        // Nor can the Bayes job calls see or cancel it.
+        assert!(w.bayes.job(id).await.unwrap().is_none());
+        assert!(!w.bayes.cancel_job(id).await.unwrap());
+    }
+    assert!(w.bayes.jobs(10).await.unwrap().is_empty());
 }
