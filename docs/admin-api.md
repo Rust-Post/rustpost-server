@@ -409,6 +409,80 @@ parallel with a 5 s limit each.
 - `GET` takes `?list=allow|block` and `?q=` (substring of `value` or
   `note`).
 
+### Content filter: Bayes and training
+
+The content filter's Bayesian classifier (docs/spam-engine.md 5 and 8):
+its statistics, resets, and training from files and mailboxes as
+background jobs. Server admins only; 409 `bayes.unavailable` when the
+server runs without it.
+
+| Request | Result |
+|---|---|
+| `GET /antispam/engine/bayes` | `BayesStats` |
+| `POST /antispam/engine/bayes/reset` `{ "scope", "confirm": "RESET" }` | 204 |
+| `POST /antispam/engine/train?label=&format=` (file or multipart form) | 202 `Job` |
+| `POST /antispam/engine/train/mailbox` `{ "account", "mailbox", "label" }` | 202 `Job` |
+| `GET /antispam/engine/jobs` | `{ "items": [Job] }`, newest first |
+| `GET /antispam/engine/jobs/{id}` | `Job` |
+| `POST /antispam/engine/jobs/{id}/cancel` | `Job`; 409 `job.ended` |
+
+```json
+{
+  "kinds": [
+    { "kind": "domain", "scopes": 1, "spam": 220, "ham": 410,
+      "lastTrained": "2026-12-15T10:00:00Z" }
+  ],
+  "top": [
+    { "kind": "user", "id": "0193…", "address": "ana@example.org",
+      "spam": 120, "ham": 300, "tokens": 18211,
+      "lastTrained": "2026-12-15T10:00:00Z" }
+  ],
+  "tokens": 52011,
+  "pendingFeedback": 3
+}
+```
+
+- `kinds` sums every scope of a kind (`global`, `domain`, `user`); `top`
+  lists the 20 scopes with the most messages learned, with their token
+  rows. A scope is used for a recipient only once it holds `minSpam` and
+  `minHam` messages.
+- Reset `scope`: `all`, `global`, `domain:<name>` or `user:<address>`.
+  Without `"confirm": "RESET"`: 422 `confirm.required` on `confirm`; an
+  unknown form: `scope.invalid`; an unknown user: `user.unknown`.
+- `train` takes the file as the body (`label=spam|ham`, `format=eml|mbox`,
+  default `eml`, in the query), or a `multipart/form-data` form with a
+  `file` field and `label` and `format` as fields or in the query. At most
+  100 MiB (413). Missing label: `value.required` on `label`; an empty
+  file: `file.empty`. The global scope learns it. The node that received
+  the file holds it in memory and works it (at most 200 MiB of files per
+  node; more is 409 `train.busy`). If that node stops before the job is
+  done, the job fails once its lease runs out: send the file again
+  (learning is idempotent, so nothing counts twice).
+- `train/mailbox` learns every message of an account's mailbox (by its
+  full name) as `label`; the global scope and the account's domain learn
+  it. Unknown account or mailbox: `account.unknown` on `account`,
+  `mailbox.unknown` on `mailbox`. Any node may run it; a node that takes
+  over a job whose holder died resumes after the last UID it recorded.
+
+`Job`:
+
+```json
+{
+  "id": "0193…", "kind": "train-mailbox", "state": "running",
+  "params": { "account": "ana@example.org", "accountId": "0193…",
+              "mailbox": "Junk", "mailboxId": 7, "label": "spam" },
+  "progress": { "processed": 150, "trained": 140, "unchanged": 8,
+                "corrected": 2, "skipped": 0, "lastUid": 151 },
+  "error": null, "createdBy": "root@example.org",
+  "createdAt": "2026-12-15T10:00:00Z", "updatedAt": "2026-12-15T10:00:05Z"
+}
+```
+
+`state` is `queued`, `running`, `done`, `failed` or `cancelled`. A file
+job's `params` hold `format`, `label`, `bytes` and `node`, and its
+`progress` a `total` once done. A cancelled job stops at its next batch
+of 50 messages.
+
 ### Mail filters
 
 Server defaults and per-domain overrides for Sieve filters, ManageSieve

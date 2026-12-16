@@ -19,6 +19,7 @@ mod model;
 mod resolve;
 mod routes;
 mod sieve;
+mod spam_bayes;
 mod tracking;
 
 pub use auth::Caller;
@@ -64,6 +65,8 @@ pub struct Admin {
     tls_cert_path: Option<PathBuf>,
     /// This node's `[managesieve] listen`, shown on the filter settings.
     sieve_listener: Option<String>,
+    /// The Bayesian classifier's learning. `None`: its endpoints answer 409.
+    spam_bayes: Option<Arc<rp_mail::spam_bayes::SpamBayes>>,
 }
 
 impl Admin {
@@ -81,7 +84,14 @@ impl Admin {
             tls_chain: Arc::new([]),
             tls_cert_path: None,
             sieve_listener: None,
+            spam_bayes: None,
         }
+    }
+
+    /// The content filter's Bayesian classifier (docs/spam-engine.md 8).
+    pub fn with_spam_bayes(mut self, bayes: Arc<rp_mail::spam_bayes::SpamBayes>) -> Self {
+        self.spam_bayes = Some(bayes);
+        self
     }
 
     /// The crypto domain (docs/crypto.md 6).
@@ -258,6 +268,7 @@ pub fn router<S: Clone + Send + Sync + 'static>(admin: Admin) -> Router<S> {
             get(crypto::list_roots).post(crypto::create_root),
         )
         .route("/crypto/roots/{id}", delete(crypto::delete_root))
+        .merge(spam_bayes::routes())
         .route("/openapi.json", get(openapi_json))
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
@@ -434,5 +445,7 @@ struct ApiDoc;
 
 /// The OpenAPI 3.1 description, also served at `/api/admin/openapi.json`.
 pub fn openapi() -> utoipa::openapi::OpenApi {
-    ApiDoc::openapi()
+    let mut doc = ApiDoc::openapi();
+    doc.merge(<spam_bayes::BayesApi as OpenApi>::openapi());
+    doc
 }

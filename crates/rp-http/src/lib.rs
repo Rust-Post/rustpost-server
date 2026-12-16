@@ -85,6 +85,9 @@ pub struct Config {
     /// The inbound filter, so the admin API can test blocklists and look
     /// addresses up through its resolver. `None`: those two answer 409.
     pub antispam: Option<Arc<rp_admin_api::AntispamFilter>>,
+    /// The content filter's Bayesian classifier, for the admin API's
+    /// training endpoints. `None`: those answer 409.
+    pub spam_bayes: Option<Arc<rp_mail::spam_bayes::SpamBayes>>,
     /// The buffer behind the admin console's log page, filled by the
     /// process's log layer. `None` leaves the page empty.
     pub admin_logs: Option<rp_admin_api::LogBuffer>,
@@ -176,6 +179,7 @@ impl Config {
             limiter: Arc::new(MemoryLimiter::new(LoginLimits::default())),
             admin_dns: None,
             antispam: None,
+            spam_bayes: None,
             admin_logs: None,
             calendars: None,
             crypto: None,
@@ -383,6 +387,9 @@ pub fn router(mail: Mail, config: &Config) -> anyhow::Result<Router> {
     }
     if let Some(filter) = &config.antispam {
         admin = admin.with_antispam(filter.clone());
+    }
+    if let Some(bayes) = &config.spam_bayes {
+        admin = admin.with_spam_bayes(bayes.clone());
     }
     admin = admin.with_sieve_listener(config.managesieve_listen.clone());
     if let Some(logs) = &config.admin_logs {
