@@ -3,18 +3,22 @@
 //!
 //! Every delivered message updates a few counters (its sender's
 //! reputation, its campaign's sightings). Writing each one at once would
-//! cost a transaction per message; the buffer merges them by key and a
-//! writer task in `rp-mail` sends one batch every few seconds. This module
+//! cost a transaction per message; the buffer keeps them by message (its
+//! keyed digest) and a writer task in `rp-mail` sends one batch every few
+//! seconds. This module
 //! holds every decision of that writer and does no I/O: it reads no clock
 //! (callers pass `now`, monotonic seconds) and sends nothing (callers take a
 //! [`Batch`], send it, and report the [`Answer`]).
 //!
 //! Rules it keeps:
 //!
-//! 1. An update is applied at most once. A batch keeps its id and its
-//!    content across retries, and the store applies a batch id once, so a
-//!    retry after an answer that was lost (the store had applied it) adds
-//!    nothing.
+//! 1. A message counts at most once, however often it is presented: a
+//!    batch retried after a lost answer, a message the sending server
+//!    retries after a temporary failure, the same message on another node.
+//!    The buffer keeps the first presentation of each message ([`First`])
+//!    and the store applies each message once (by its keyed digest, within
+//!    the window it remembers deliveries), in the same statement that
+//!    updates the counters.
 //! 2. While the node lives, an accepted update is applied, or counted as
 //!    dropped when its batch is given up after `max_attempts` failures.
 //! 3. Memory is bounded: at most `max_keys` keys wait in the open batch,
@@ -31,7 +35,7 @@
 //!    by, are wall-clock times the values carry themselves. A wall clock
 //!    that jumps changes what the values say, never when they are sent.
 //!
-//! Across a crash the buffer is lost (at most `max_keys` keys and one
+//! Across a crash the buffer is lost (at most `max_keys` messages and one
 //! batch): the counters are statistics, and losing a few seconds of them
 //! is better than counting them twice.
 
@@ -47,6 +51,41 @@ pub trait Merge {
     /// How many updates the value holds, for the counts of applied and
     /// dropped updates.
     fn updates(&self) -> u64;
+}
+
+/// The first presentation of one message, with how many times it was
+/// presented: another presentation (a retry, a copy) is the same message.
+/// The earliest wins (then the smallest value), so the choice does not
+/// depend on the order presentations merge in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct First<T> {
+    pub at: i64,
+    pub value: T,
+    pub count: u64,
+}
+
+impl<T> First<T> {
+    pub fn new(at: i64, value: T) -> Self {
+        Self {
+            at,
+            value,
+            count: 1,
+        }
+    }
+}
+
+impl<T: Ord> Merge for First<T> {
+    fn merge(&mut self, other: Self) {
+        if (other.at, &other.value) < (self.at, &self.value) {
+            self.at = other.at;
+            self.value = other.value;
+        }
+        self.count += other.count;
+    }
+
+    fn updates(&self) -> u64 {
+        self.count
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -457,6 +496,30 @@ mod tests {
             now = at;
         }
         assert_eq!(waits, [2, 4, 8, 8, 8]);
+    }
+
+    #[test]
+    fn the_first_presentation_wins_in_any_order() {
+        let presentations = [
+            First::new(20, "b"),
+            First::new(10, "c"),
+            First::new(10, "a"),
+        ];
+        let fold = |order: [usize; 3]| {
+            let mut first = presentations[order[0]].clone();
+            for i in &order[1..] {
+                first.merge(presentations[*i].clone());
+            }
+            first
+        };
+        let expected = First {
+            at: 10,
+            value: "a",
+            count: 3,
+        };
+        for order in [[0, 1, 2], [2, 1, 0], [1, 0, 2], [1, 2, 0]] {
+            assert_eq!(fold(order), expected, "{order:?}");
+        }
     }
 
     #[test]

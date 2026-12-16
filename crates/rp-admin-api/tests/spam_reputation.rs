@@ -10,9 +10,9 @@ use rp_blob::FsBlobStore;
 use rp_mail::Mail;
 use rp_mail::admin::{Grant, NewUser};
 use rp_mail::spam_reputation::{Key, SpamHasher};
-use rp_spam::campaign::{Delta, SKETCH};
+use rp_spam::campaign::SKETCH;
 use rp_store::Store;
-use rp_store::spam::{FingerprintDelta, HalfLives, ReputationDelta, SpamReport};
+use rp_store::spam::{DeliveryRecord, HalfLives, SightingRecord, SpamReport};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tempfile::TempDir;
@@ -170,21 +170,16 @@ impl Env {
             short: 86_400.0,
         };
         let address = hasher.key(&Key::address("bo@partner.test"));
-        spam.apply_reputation_batch(
-            "seed",
-            &[ReputationDelta {
+        let deliveries: Vec<DeliveryRecord> = (0..10u8)
+            .map(|m| DeliveryRecord {
                 org: self.org.clone(),
+                digest: vec![m; 16],
                 kind: "address".into(),
                 key: address.clone(),
-                messages: 10.0,
-                short: 10.0,
-                first_seen: NOW,
                 at: NOW,
-            }],
-            lives,
-        )
-        .await
-        .unwrap();
+            })
+            .collect();
+        spam.apply_deliveries(&deliveries, lives).await.unwrap();
         for i in 0..4u8 {
             let report = SpamReport {
                 reporter: "someone".into(),
@@ -209,25 +204,18 @@ impl Env {
             .await
             .unwrap();
         // Two campaigns: one seen often, one reported.
-        let delta = |hash: i64, n: i64| {
-            let d = Delta::one(7, false, NOW);
-            FingerprintDelta {
-                hash,
-                sightings: n,
-                first_seen: d.first_seen,
-                last_seen: d.last_seen,
-                senders: vec![7],
-                burst_day: d.burst_day,
-                burst: vec![7],
-            }
-        };
-        spam.apply_fingerprint_batch(
-            "campaigns",
-            &[delta(0x00ff, 40), delta(-2, 3)],
-            SKETCH as i64,
-        )
-        .await
-        .unwrap();
+        let sightings: Vec<SightingRecord> = (0..43u32)
+            .map(|m| SightingRecord {
+                digest: m.to_be_bytes().to_vec(),
+                hash: if m < 40 { 0x00ff } else { -2 },
+                sender: 7,
+                authenticated: false,
+                at: NOW,
+            })
+            .collect();
+        spam.apply_sightings(&sightings, SKETCH as i64)
+            .await
+            .unwrap();
         spam.report_fingerprint(&report, -2, 3).await.unwrap();
     }
 }

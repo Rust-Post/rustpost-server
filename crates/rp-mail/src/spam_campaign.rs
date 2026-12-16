@@ -17,15 +17,15 @@
 use crate::spam_reputation::{SpamHasher, reporter};
 use crate::spam_writer::{Writer, node_nonce};
 use crate::{Mail, Result, unix_now};
-use rp_spam::buffer::Config;
-use rp_spam::campaign::{CampaignData, Candidate, Delta, Query, SKETCH, Sighting, sketch_estimate};
+use rp_spam::buffer::{Config, First};
+use rp_spam::campaign::{CampaignData, Candidate, Query, SKETCH, Sighting, sketch_estimate};
 use rp_spam::engine::BoxFuture;
 use rp_spam::feedback::{Trained, TrainingListener};
 use rp_spam::{Engine, simhash};
 use rp_store::Store;
 pub use rp_store::spam::CampaignOrder;
 use rp_store::spam::{
-    FINGERPRINT_CANDIDATES, FingerprintDelta, FingerprintRecord, ReportChange, SpamReport,
+    FINGERPRINT_CANDIDATES, FingerprintRecord, ReportChange, SightingRecord, SpamReport,
 };
 use std::sync::Arc;
 
@@ -34,10 +34,6 @@ fn to_u32s(values: &[i64]) -> Vec<u32> {
         .iter()
         .filter_map(|v| u32::try_from(*v).ok())
         .collect()
-}
-
-fn to_i64s(values: &[u32]) -> Vec<i64> {
-    values.iter().map(|v| i64::from(*v)).collect()
 }
 
 fn candidate(record: &FingerprintRecord) -> Candidate {
@@ -60,11 +56,18 @@ fn candidate(record: &FingerprintRecord) -> Candidate {
     }
 }
 
-/// What the campaign analyzer reads and records through.
+/// The first presentation of a message: `(fingerprint, sender hash,
+/// authenticated)`.
+type Seen = First<(u64, u32, bool)>;
+
+/// What the campaign analyzer reads and records through. A delivered
+/// message is buffered by its keyed digest and counted once by the store
+/// however often it is presented (a retry after a temporary failure,
+/// another node, a batch sent again).
 pub struct CampaignSource {
     store: Arc<dyn Store>,
     hasher: Arc<SpamHasher>,
-    writer: Arc<Writer<u64, Delta>>,
+    writer: Arc<Writer<Vec<u8>, Seen>>,
 }
 
 impl CampaignSource {
@@ -83,25 +86,27 @@ impl CampaignSource {
             "campaign",
             config,
             node_nonce(),
-            Box::new(move |id, entries: Arc<Vec<(u64, Delta)>>| {
+            Box::new(move |_id, entries: Arc<Vec<(Vec<u8>, Seen)>>| {
                 let store = sink_store.clone();
                 Box::pin(async move {
-                    let rows: Vec<FingerprintDelta> = entries
+                    let rows: Vec<SightingRecord> = entries
                         .iter()
-                        .map(|(hash, d)| FingerprintDelta {
-                            hash: *hash as i64,
-                            sightings: i64::try_from(d.sightings).unwrap_or(i64::MAX),
-                            first_seen: d.first_seen,
-                            last_seen: d.last_seen,
-                            senders: to_i64s(&d.senders),
-                            burst_day: d.burst_day,
-                            burst: to_i64s(&d.burst),
+                        .map(|(digest, seen)| {
+                            let (hash, sender, authenticated) = seen.value;
+                            SightingRecord {
+                                digest: digest.clone(),
+                                hash: hash as i64,
+                                sender: i64::from(sender),
+                                authenticated,
+                                at: seen.at,
+                            }
                         })
                         .collect();
                     store
                         .spam()
-                        .apply_fingerprint_batch(&id, &rows, SKETCH as i64)
+                        .apply_sightings(&rows, SKETCH as i64)
                         .await
+                        .map(|_| true)
                         .map_err(|e| e.to_string())
                 })
             }),
@@ -149,8 +154,11 @@ impl CampaignData for CampaignSource {
     fn sighting(&self, sighting: Sighting) {
         let sender = self.hasher.sender(&sighting.sender);
         self.writer.record(
-            sighting.target,
-            Delta::one(sender, sighting.authenticated, sighting.at),
+            self.hasher.message(&sighting.digest),
+            First::new(
+                sighting.at,
+                (sighting.target, sender, sighting.authenticated),
+            ),
         );
     }
 }

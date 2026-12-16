@@ -336,58 +336,6 @@ pub struct Sighting {
     pub half_life_days: f64,
 }
 
-/// Sightings of one key, waiting in the buffer (see [`crate::buffer`]).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Delta {
-    /// Decayed with `half_life` (seconds), as of `at`.
-    pub messages: f64,
-    /// Decayed with [`SHORT_HALF_LIFE_DAYS`], as of `at`.
-    pub short: f64,
-    pub at: i64,
-    pub first_seen: i64,
-    pub count: u64,
-    pub half_life: f64,
-}
-
-impl Delta {
-    pub fn one(at: i64, half_life_days: f64) -> Self {
-        Self {
-            messages: 1.0,
-            short: 1.0,
-            at,
-            first_seen: at,
-            count: 1,
-            half_life: half_life_secs(half_life_days),
-        }
-    }
-}
-
-impl crate::buffer::Merge for Delta {
-    fn merge(&mut self, other: Self) {
-        self.messages = combine(
-            self.messages,
-            self.at,
-            other.messages,
-            other.at,
-            self.half_life,
-        );
-        self.short = combine(
-            self.short,
-            self.at,
-            other.short,
-            other.at,
-            half_life_secs(SHORT_HALF_LIFE_DAYS),
-        );
-        self.at = self.at.max(other.at);
-        self.first_seen = self.first_seen.min(other.first_seen);
-        self.count += other.count;
-    }
-
-    fn updates(&self) -> u64 {
-        self.count
-    }
-}
-
 /// Where the counters live (`rp-mail` over the store).
 pub trait ReputationData: Send + Sync + 'static {
     /// Counters of the keys in the organizations, and the relations asked
@@ -773,7 +721,6 @@ impl SpamAnalyzer for ReputationAnalyzer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::buffer::Merge;
     use crate::engine::{Envelope, Recipient};
     use crate::message::MessageView;
     use crate::settings::{Limits, Settings};
@@ -810,12 +757,6 @@ mod tests {
             assert_eq!(t, reference.1);
             assert!((v - reference.0).abs() < 1e-9, "{v} {}", reference.0);
         }
-        let mut a = Delta::one(10, 2.0);
-        a.merge(Delta::one(5, 2.0));
-        let mut b = Delta::one(5, 2.0);
-        b.merge(Delta::one(10, 2.0));
-        assert_eq!(a, b);
-        assert_eq!((a.count, a.first_seen, a.at), (2, 5, 10));
     }
 
     #[test]

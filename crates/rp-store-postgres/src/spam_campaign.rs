@@ -1,17 +1,18 @@
 //! The SQL behind [`rp_store::CampaignStore`] (docs/spam-engine.md 5
 //! "campaign", 9).
 //!
-//! Sightings merge as `rp_spam::campaign::Delta` merges in memory: counts
-//! add up, sketches keep the smallest distinct hashes (`spam_sketch`), the
-//! burst sketch is the latest day's. All of it commutes, so batches of
-//! several nodes may be applied in any order.
+//! A message counts once, however often it is presented
+//! (`spam_campaign_sighting`). Sightings merge as `rp_spam::campaign::Delta`
+//! merges in memory: counts add up, sketches keep the smallest distinct
+//! hashes (`spam_sketch`), the burst sketch is the latest day's. All of it
+//! commutes, so batches of several nodes may be applied in any order.
 
-use crate::spam_reputation::{claim_batch, claim_report, report_counts};
+use crate::spam_reputation::{claim_report, report_counts};
 use crate::{PostgresStore, map_err};
 use async_trait::async_trait;
 use rp_store::spam::{
-    CampaignOrder, CampaignStore, FINGERPRINT_CANDIDATES, FingerprintDelta, FingerprintRecord,
-    ReportChange, SpamReport,
+    CampaignOrder, CampaignStore, FINGERPRINT_CANDIDATES, FingerprintRecord, ReportChange,
+    SightingRecord, SpamReport,
 };
 use rp_store::{Result, StoreError};
 use sqlx::postgres::PgRow;
@@ -66,6 +67,48 @@ fn reports_of(orgs: &str) -> String {
          FROM spam_fingerprint_report r WHERE r.fingerprint = f.hash) rep ON true"
     )
 }
+
+/// Counts delivered messages once (see [`CampaignStore::apply_sightings`]):
+/// the messages not recorded yet are inserted, and only those are added
+/// to their fingerprints, merged as `rp_spam::campaign::Delta` merges. A
+/// message a concurrent transaction inserted first waits for it and then
+/// counts nothing. Returns how many messages counted.
+const SIGHT: &str = "WITH input AS ( \
+       SELECT DISTINCT ON (digest) * FROM unnest($1::bytea[], $2::int8[], $3::int8[], \
+         $4::bool[], $5::int8[]) AS u(digest, hash, sender, authenticated, at) \
+       ORDER BY digest, at, hash), \
+     new AS ( \
+       INSERT INTO spam_campaign_sighting (digest, at) \
+       SELECT digest, at FROM input ORDER BY digest \
+       ON CONFLICT (digest) DO NOTHING RETURNING digest), \
+     fresh AS ( \
+       SELECT i.hash, i.sender, i.authenticated, i.at, \
+         CASE WHEN i.authenticated THEN 0 ELSE floor(i.at::numeric / 86400)::int8 END AS day \
+       FROM input i JOIN new USING (digest)), \
+     days AS ( \
+       SELECT fresh.*, max(day) OVER (PARTITION BY hash) AS bday FROM fresh), \
+     agg AS ( \
+       SELECT hash, count(*)::int8 AS n, min(at) AS f, max(at) AS l, \
+         spam_sketch(array_agg(sender), '{}', $6) AS senders, max(bday) AS bday, \
+         spam_sketch(coalesce(array_agg(sender) \
+           FILTER (WHERE NOT authenticated AND day = bday), '{}'), '{}', $6) AS burst \
+       FROM days GROUP BY hash), \
+     counted AS ( \
+       INSERT INTO spam_fingerprint AS f (hash, band0, band1, band2, band3, \
+         first_seen, last_seen, sightings, senders, burst_day, burst) \
+       SELECT hash, spam_band(hash, 0), spam_band(hash, 1), spam_band(hash, 2), \
+         spam_band(hash, 3), f, l, n, senders, bday, burst FROM agg ORDER BY hash \
+       ON CONFLICT (hash) DO UPDATE SET \
+         first_seen = LEAST(f.first_seen, EXCLUDED.first_seen), \
+         last_seen = GREATEST(f.last_seen, EXCLUDED.last_seen), \
+         sightings = f.sightings + EXCLUDED.sightings, \
+         senders = spam_sketch(f.senders, EXCLUDED.senders, $6), \
+         burst = CASE WHEN EXCLUDED.burst_day > f.burst_day THEN EXCLUDED.burst \
+           WHEN EXCLUDED.burst_day < f.burst_day THEN f.burst \
+           ELSE spam_sketch(f.burst, EXCLUDED.burst, $6) END, \
+         burst_day = GREATEST(f.burst_day, EXCLUDED.burst_day) \
+       RETURNING 1) \
+     SELECT count(*) FROM new";
 
 /// Creates the fingerprint if there is none (a report of a message whose
 /// campaign was never seen, or was purged).
@@ -133,65 +176,30 @@ impl CampaignStore for PostgresStore {
         rows.iter().map(record).collect()
     }
 
-    async fn apply_fingerprint_batch(
-        &self,
-        batch: &str,
-        rows: &[FingerprintDelta],
-        sketch: i64,
-    ) -> Result<bool> {
-        let mut rows = rows.to_vec();
-        rows.sort_by_key(|r| r.hash);
-        let document = serde_json::Value::Array(
-            rows.iter()
-                .map(|r| {
-                    let [b0, b1, b2, b3] = bands(r.hash);
-                    serde_json::json!({
-                        "hash": r.hash,
-                        "band0": b0, "band1": b1, "band2": b2, "band3": b3,
-                        "first_seen": r.first_seen,
-                        "last_seen": r.last_seen,
-                        "sightings": r.sightings,
-                        "senders": r.senders,
-                        "burst_day": r.burst_day,
-                        "burst": r.burst,
-                    })
-                })
-                .collect(),
-        );
-        let batch = batch.to_owned();
+    async fn apply_sightings(&self, rows: &[SightingRecord], sketch: i64) -> Result<u64> {
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let mut columns = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for row in rows {
+            columns.0.push(row.digest.clone());
+            columns.1.push(row.hash);
+            columns.2.push(row.sender);
+            columns.3.push(row.authenticated);
+            columns.4.push(row.at);
+        }
         write!(self, |c| async move {
-            if !claim_batch(c, &batch).await? {
-                return Ok::<_, StoreError>(false);
-            }
-            if rows.is_empty() {
-                return Ok(true);
-            }
-            sqlx::query(
-                "INSERT INTO spam_fingerprint AS f (hash, band0, band1, band2, band3, \
-                   first_seen, last_seen, sightings, senders, burst_day, burst) \
-                 SELECT x.hash, x.band0, x.band1, x.band2, x.band3, x.first_seen, x.last_seen, \
-                   x.sightings, spam_sketch(x.senders, '{}', $2), x.burst_day, \
-                   spam_sketch(x.burst, '{}', $2) \
-                 FROM jsonb_to_recordset($1::text::jsonb) AS x(hash int8, band0 int4, band1 int4, \
-                   band2 int4, band3 int4, first_seen int8, last_seen int8, sightings int8, \
-                   senders int8[], burst_day int8, burst int8[]) \
-                 ORDER BY x.hash \
-                 ON CONFLICT (hash) DO UPDATE SET \
-                   first_seen = LEAST(f.first_seen, EXCLUDED.first_seen), \
-                   last_seen = GREATEST(f.last_seen, EXCLUDED.last_seen), \
-                   sightings = f.sightings + EXCLUDED.sightings, \
-                   senders = spam_sketch(f.senders, EXCLUDED.senders, $2), \
-                   burst = CASE WHEN EXCLUDED.burst_day > f.burst_day THEN EXCLUDED.burst \
-                     WHEN EXCLUDED.burst_day < f.burst_day THEN f.burst \
-                     ELSE spam_sketch(f.burst, EXCLUDED.burst, $2) END, \
-                   burst_day = GREATEST(f.burst_day, EXCLUDED.burst_day)",
-            )
-            .bind(document.to_string())
-            .bind(sketch)
-            .execute(&mut *c)
-            .await
-            .map_err(map_err)?;
-            Ok(true)
+            let counted: i64 = sqlx::query_scalar(SIGHT)
+                .bind(columns.0)
+                .bind(columns.1)
+                .bind(columns.2)
+                .bind(columns.3)
+                .bind(columns.4)
+                .bind(sketch)
+                .fetch_one(&mut *c)
+                .await
+                .map_err(map_err)?;
+            Ok::<_, StoreError>(u64::try_from(counted).unwrap_or(0))
         })
     }
 

@@ -52,6 +52,17 @@ async fn env() -> Env {
         .await
         .unwrap();
     let hasher = Arc::new(SpamHasher::load(&*store).await.unwrap());
+    node(pg, store, hasher, ana, cy)
+}
+
+/// A node over the store: its own sources, writers and engine.
+fn node(
+    pg: Arc<PostgresStore>,
+    store: Arc<dyn Store>,
+    hasher: Arc<SpamHasher>,
+    ana: crate::Account,
+    cy: crate::Account,
+) -> Env {
     let reputation =
         ReputationSource::with_hasher(store.clone(), hasher.clone(), Config::default());
     let campaigns = CampaignSource::with_hasher(store.clone(), hasher.clone(), Config::default());
@@ -73,6 +84,19 @@ async fn env() -> Env {
         hasher,
         ana,
         cy,
+    }
+}
+
+impl Env {
+    /// Another node over the same store.
+    fn other_node(&self) -> Env {
+        node(
+            self.pg.clone(),
+            self.store.clone(),
+            self.hasher.clone(),
+            self.ana.clone(),
+            self.cy.clone(),
+        )
     }
 }
 
@@ -189,7 +213,11 @@ async fn reputation_and_campaigns_end_to_end() {
     assert!(rules(&first, catalog::CAMPAIGN, 0).is_empty());
     // A test from the console records nothing.
     env.analyze("t0", true, Purpose::Test).await;
-    assert_eq!(env.reputation.stats().accepted, 6, "3 keys x 2 orgs");
+    assert_eq!(
+        env.reputation.stats().accepted,
+        2,
+        "one message, two organizations"
+    );
     assert_eq!(env.campaigns.stats().accepted, 1);
     // Five more of Bo's messages arrive.
     for i in 1..=5 {
@@ -377,4 +405,57 @@ async fn correspondents_are_not_recorded_when_switched_off() {
         .await
         .unwrap();
     assert!(correspondents.is_empty());
+}
+
+/// A message the sending server presents again after a temporary failure
+/// (451, an Rspamd tempfail, a delivery error) is the same message: it
+/// counts once for reputation and campaigns, on this node and another,
+/// before or after the first presentation was written.
+#[tokio::test]
+async fn a_message_retried_after_a_temporary_failure_counts_once() {
+    let env = env().await;
+    let other = env.other_node();
+    // Presented, refused with 451, presented again to the same node before
+    // its buffer is written.
+    env.analyze("r1", true, Purpose::Delivery).await;
+    env.analyze("r1", true, Purpose::Delivery).await;
+    env.flush().await;
+    // Retried later, to this node and to another one, twice.
+    env.analyze("r1", true, Purpose::Delivery).await;
+    other.analyze("r1", true, Purpose::Delivery).await;
+    other.analyze("r1", true, Purpose::Delivery).await;
+    tokio::join!(env.flush(), other.flush());
+    // A different message from the same sender counts.
+    other.analyze("r2", true, Purpose::Delivery).await;
+    other.flush().await;
+
+    let mail = Mail::new(
+        env.store.clone(),
+        Arc::new(rp_blob::FsBlobStore::new(std::env::temp_dir())),
+    );
+    for (kind, key) in [
+        ("address", "bo@partner.test"),
+        ("domain", "partner.test"),
+        ("ip", "198.51.100.7"),
+    ] {
+        let entries = mail
+            .spam_reputation(&parse_key(kind, key).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 2, "{kind}");
+        for entry in entries {
+            assert!(
+                (entry.counters.messages - 2.0).abs() < 0.01,
+                "{kind}: {entry:?}"
+            );
+        }
+    }
+    let campaigns = mail
+        .spam_campaigns(rp_store::spam::CampaignOrder::Sightings, 10)
+        .await
+        .unwrap();
+    assert_eq!(campaigns.len(), 1);
+    assert_eq!(campaigns[0].sightings, 2);
+    let presented = env.reputation.stats().accepted + other.reputation.stats().accepted;
+    assert_eq!(presented, 12, "six presentations to two organizations");
 }

@@ -1,14 +1,17 @@
 //! A model test of [`Buffer`] (rp-mail's writer task around it, and the
-//! store's batch application): several nodes record sightings, flush,
-//! crash and restart, their wall clocks jump (their monotonic clocks, which
-//! the buffer waits by, do not), and a fake store applies batches
-//! in any order, late, after their sender gave up on them, or never. Every
-//! rule of the buffer and of the counters' arithmetic is checked after
-//! every step. A failure prints the seed and the trace.
+//! store's application of deliveries): a few messages are presented again
+//! and again (a sending server retries after a temporary failure, at
+//! another time, to another node); several nodes record the presentations,
+//! flush, crash and restart, their wall clocks jump (their monotonic
+//! clocks, which the buffer waits by, do not), and a fake store applies
+//! batches in any order, late, after their sender gave up on them, or
+//! never, counting each message once per key as the SQL of migration 0032
+//! does. Every rule of the buffer and of the counters' arithmetic is
+//! checked after every step. A failure prints the seed and the trace.
 //!
-//! The values carry the ids of the sightings they hold, so the store can
-//! tell a sighting applied twice from two sightings, and the decayed
-//! counters are compared with the sum over the sightings they hold.
+//! Values carry the ids of the presentations they hold, so the model can
+//! tell what was lost from what was applied, and the decayed counters are
+//! compared with the sum over the messages they count.
 //!
 //! `RP_MODEL_SEEDS=n` runs more seeds.
 
@@ -19,7 +22,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const HALF_LIFE_DAYS: f64 = 0.01;
 const NODES: usize = 3;
-const KEYS: u8 = 6;
+/// Messages presented; each is presented many times.
+const MESSAGES: u64 = 10;
 const STEPS: usize = 400;
 
 fn config() -> Config {
@@ -52,58 +56,61 @@ impl Rng {
     }
 }
 
-/// What the model's values hold: the real reputation and campaign deltas,
-/// and the ids of the sightings merged into them.
+/// What the model's values hold: the first presentation of a message
+/// (the real [`First`]) and the ids of every presentation merged in.
 #[derive(Clone, Debug)]
 struct Value {
-    reputation: reputation::Delta,
-    campaign: campaign::Delta,
+    first: First<Vec<u8>>,
     ids: BTreeSet<u64>,
-    /// A sighting merged twice into one value.
+    /// A presentation merged twice into one value.
     overlap: bool,
 }
 
 impl Merge for Value {
     fn merge(&mut self, other: Self) {
-        self.reputation.merge(other.reputation);
-        self.campaign.merge(other.campaign);
+        self.first.merge(other.first);
         self.overlap |= other.overlap || !self.ids.is_disjoint(&other.ids);
         self.ids.extend(other.ids);
     }
     fn updates(&self) -> u64 {
-        self.reputation.count
+        self.first.updates()
     }
 }
 
-/// Senders repeat: thirteen of them.
-fn sender_hash(id: u64) -> u32 {
-    ((id % 13).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as u32
+/// The counter keys of a message (six in all): always the same two.
+fn keys_of(message: u64) -> Vec<u8> {
+    vec![(message % 4) as u8, 4 + (message % 2) as u8]
 }
 
-/// The bottom-k sketch of some senders, computed from scratch.
-fn sketch_of(ids: impl Iterator<Item = u64>) -> Vec<u32> {
-    let all: BTreeSet<u32> = ids.map(sender_hash).collect();
+/// The campaign a message belongs to.
+fn target_of(message: u64) -> u64 {
+    message % 3
+}
+
+/// Senders repeat across messages.
+fn sender_hash(message: u64) -> u32 {
+    ((message % 7).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as u32
+}
+
+fn authenticated(message: u64) -> bool {
+    message.is_multiple_of(2)
+}
+
+/// The bottom-k sketch of some messages' senders, computed from scratch.
+fn sketch_of(messages: impl Iterator<Item = u64>) -> Vec<u32> {
+    let all: BTreeSet<u32> = messages.map(sender_hash).collect();
     all.into_iter().take(campaign::SKETCH).collect()
 }
 
-fn sighting(id: u64, at: i64) -> Value {
-    Value {
-        reputation: reputation::Delta::one(at, HALF_LIFE_DAYS),
-        campaign: campaign::Delta::one(sender_hash(id), id.is_multiple_of(2), at),
-        ids: BTreeSet::from([id]),
-        overlap: false,
-    }
-}
-
-/// A stored row, merged as the SQL of migration 0032 merges.
+/// A stored counter row, merged as the SQL of migration 0032 merges.
 #[derive(Clone, Debug)]
 struct Row {
     messages: f64,
     short: f64,
     at: i64,
     first_seen: i64,
-    campaign: campaign::Delta,
-    ids: BTreeSet<u64>,
+    /// The messages it counts.
+    counted: BTreeSet<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,14 +127,14 @@ struct Request {
     life: u64,
     id: String,
     attempt: u32,
-    entries: Arc<Vec<(u8, Value)>>,
+    entries: Arc<Vec<(u64, Value)>>,
     state: State,
     /// The sender still waits for this answer.
     awaited: bool,
 }
 
 struct Node {
-    buffer: Buffer<u8, Value>,
+    buffer: Buffer<u64, Value>,
     life: u64,
     /// Wall clock minus real time; jumps.
     offset: i64,
@@ -136,7 +143,7 @@ struct Node {
     /// Model bookkeeping, independent of the buffer's.
     accepted: BTreeSet<u64>,
     given_up: BTreeSet<u64>,
-    open_keys: BTreeSet<u8>,
+    open_keys: BTreeSet<u64>,
     first_open: Option<i64>,
     /// A sealed batch that failed, since when (real time).
     failed_at: Option<i64>,
@@ -151,9 +158,12 @@ struct World {
     lives: u64,
     requests: Vec<Request>,
     rows: BTreeMap<u8, Row>,
-    applied_batches: BTreeSet<String>,
-    applied_ids: BTreeSet<u64>,
-    at_of: BTreeMap<u64, i64>,
+    /// Campaign rows by target, merged as the SQL merges.
+    campaigns: BTreeMap<u64, campaign::Delta>,
+    /// When each message was counted (the presentation the store applied).
+    delivered: BTreeMap<u64, i64>,
+    /// Which presentation is of which message.
+    message_of: BTreeMap<u64, u64>,
     attempts: BTreeMap<String, u32>,
     next_id: u64,
     trace: Vec<String>,
@@ -170,9 +180,9 @@ impl World {
             lives: 0,
             requests: Vec::new(),
             rows: BTreeMap::new(),
-            applied_batches: BTreeSet::new(),
-            applied_ids: BTreeSet::new(),
-            at_of: BTreeMap::new(),
+            campaigns: BTreeMap::new(),
+            delivered: BTreeMap::new(),
+            message_of: BTreeMap::new(),
             attempts: BTreeMap::new(),
             next_id: 1,
             trace: Vec::new(),
@@ -223,21 +233,27 @@ impl World {
 
     // --- events ------------------------------------------------------------
 
+    /// A message is presented to node `n` (again, perhaps).
     fn record(&mut self, n: usize) {
         let id = self.next_id;
         self.next_id += 1;
-        let key = self.rng.below(KEYS as u64) as u8;
+        let message = self.rng.below(MESSAGES);
         let (now, wall) = (self.now(n), self.wall(n));
-        self.at_of.insert(id, wall);
-        let accepted = self.nodes[n].buffer.record(key, sighting(id, wall), now);
+        self.message_of.insert(id, message);
+        let value = Value {
+            first: First::new(wall, keys_of(message)),
+            ids: BTreeSet::from([id]),
+            overlap: false,
+        };
+        let accepted = self.nodes[n].buffer.record(message, value, now);
         self.log(format!(
-            "node {n} records #{id} key {key} at wall {wall}: {accepted}"
+            "node {n} records #{id}, message {message} at wall {wall}: {accepted}"
         ));
         if accepted {
             let real = self.real;
             let node = &mut self.nodes[n];
             node.accepted.insert(id);
-            node.open_keys.insert(key);
+            node.open_keys.insert(message);
             node.first_open.get_or_insert(real);
         }
     }
@@ -308,51 +324,55 @@ impl World {
         });
     }
 
-    /// The store acts on a travelling request.
+    /// The store acts on a travelling request: each message once, the
+    /// first presentation that reaches it.
     fn arrive(&mut self, r: usize) {
         self.requests[r].state = State::Applied;
         let id = self.requests[r].id.clone();
-        if !self.applied_batches.insert(id.clone()) {
-            self.log(format!("store: batch {id} again, nothing to do"));
-            return;
-        }
         self.log(format!("store applies batch {id}"));
         let entries = self.requests[r].entries.clone();
         let (long, short) = (
             half_life_secs(HALF_LIFE_DAYS),
             half_life_secs(SHORT_HALF_LIFE_DAYS),
         );
-        for (key, value) in entries.iter() {
+        for (message, value) in entries.iter() {
             if value.overlap {
-                self.fail(format!("a value of key {key} holds one sighting twice"));
+                self.fail(format!(
+                    "a value of message {message} holds a presentation twice"
+                ));
             }
-            for sid in &value.ids {
-                if !self.applied_ids.insert(*sid) {
-                    self.fail(format!("sighting #{sid} applied twice (batch {id})"));
+            if value.ids.iter().any(|p| self.message_of[p] != *message) {
+                self.fail(format!(
+                    "message {message} holds another message's presentation"
+                ));
+            }
+            if self.delivered.contains_key(message) {
+                continue;
+            }
+            let at = value.first.at;
+            self.delivered.insert(*message, at);
+            for key in &value.first.value {
+                let row = self.rows.entry(*key).or_insert(Row {
+                    messages: 0.0,
+                    short: 0.0,
+                    at,
+                    first_seen: at,
+                    counted: BTreeSet::new(),
+                });
+                if !row.counted.insert(*message) {
+                    self.failure
+                        .get_or_insert(format!("message {message} counted twice for key {key}"));
                 }
+                row.messages = combine(row.messages, row.at, 1.0, at, long);
+                row.short = combine(row.short, row.at, 1.0, at, short);
+                row.at = row.at.max(at);
+                row.first_seen = row.first_seen.min(at);
             }
-            let d = &value.reputation;
-            match self.rows.get_mut(key) {
+            let one = campaign::Delta::one(sender_hash(*message), authenticated(*message), at);
+            match self.campaigns.get_mut(&target_of(*message)) {
+                Some(row) => row.merge(one),
                 None => {
-                    self.rows.insert(
-                        *key,
-                        Row {
-                            messages: d.messages,
-                            short: d.short,
-                            at: d.at,
-                            first_seen: d.first_seen,
-                            campaign: value.campaign.clone(),
-                            ids: value.ids.clone(),
-                        },
-                    );
-                }
-                Some(row) => {
-                    row.messages = combine(row.messages, row.at, d.messages, d.at, long);
-                    row.short = combine(row.short, row.at, d.short, d.at, short);
-                    row.at = row.at.max(d.at);
-                    row.first_seen = row.first_seen.min(d.first_seen);
-                    row.campaign.merge(value.campaign.clone());
-                    row.ids.extend(value.ids.iter().copied());
+                    self.campaigns.insert(target_of(*message), one);
                 }
             }
         }
@@ -504,77 +524,103 @@ impl World {
             for (_, value) in node.buffer.sealed_entries().unwrap_or_default() {
                 held.extend(value.ids.iter().copied());
             }
+            // Every presentation is waiting, or its message was counted
+            // (by it or another), or its batch was given up.
             let missing: Vec<u64> = node
                 .accepted
                 .iter()
                 .filter(|id| {
                     !held.contains(id)
-                        && !self.applied_ids.contains(id)
+                        && !self.delivered.contains_key(&self.message_of[id])
                         && !node.given_up.contains(id)
                 })
                 .copied()
                 .collect();
             if !missing.is_empty() {
-                self.fail(format!("node {n} lost sightings {missing:?} (rule 2)"));
+                self.fail(format!("node {n} lost presentations {missing:?} (rule 2)"));
             }
         }
         let (long, short) = (
             half_life_secs(HALF_LIFE_DAYS),
             half_life_secs(SHORT_HALF_LIFE_DAYS),
         );
+        let mut problem = None;
         for (key, row) in &self.rows {
+            let at_of = |m: &u64| self.delivered[m];
             let expect = |half_life: f64| -> f64 {
-                row.ids
+                row.counted
                     .iter()
-                    .map(|id| reputation::decay(1.0, row.at - self.at_of[id], half_life))
+                    .map(|m| reputation::decay(1.0, row.at - at_of(m), half_life))
                     .sum()
             };
             let (messages, shorts) = (expect(long), expect(short));
-            let tolerance = 1e-6 + 1e-9 * row.ids.len() as f64;
-            let first = row.ids.iter().map(|id| self.at_of[id]).min().unwrap_or(0);
-            let latest = row.ids.iter().map(|id| self.at_of[id]).max().unwrap_or(0);
-            let c = &row.campaign;
-            let senders = sketch_of(row.ids.iter().copied());
-            let unauthenticated: Vec<u64> =
-                row.ids.iter().copied().filter(|id| id % 2 == 1).collect();
+            let tolerance = 1e-6 + 1e-9 * row.counted.len() as f64;
+            let first = row.counted.iter().map(at_of).min().unwrap_or(0);
+            let latest = row.counted.iter().map(at_of).max().unwrap_or(0);
+            let should: BTreeSet<u64> = self
+                .delivered
+                .keys()
+                .copied()
+                .filter(|m| keys_of(*m).contains(key))
+                .collect();
+            if row.counted != should {
+                problem = Some(format!(
+                    "key {key} counts messages {:?}, not {should:?}",
+                    row.counted
+                ));
+            } else if (row.messages - messages).abs() > tolerance
+                || (row.short - shorts).abs() > tolerance
+            {
+                problem = Some(format!(
+                    "key {key}: decayed counters {}/{} but the messages say {messages}/{shorts} (rule 3 of reputation)",
+                    row.messages, row.short
+                ));
+            } else if row.first_seen != first || row.at != latest {
+                problem = Some(format!(
+                    "key {key}: times {}/{} instead of {first}/{latest}",
+                    row.first_seen, row.at
+                ));
+            }
+        }
+        for (target, c) in &self.campaigns {
+            let counted: Vec<u64> = self
+                .delivered
+                .keys()
+                .copied()
+                .filter(|m| target_of(*m) == *target)
+                .collect();
+            let at_of = |m: &u64| self.delivered[m];
+            let first = counted.iter().map(at_of).min().unwrap_or(0);
+            let latest = counted.iter().map(at_of).max().unwrap_or(0);
+            let unauthenticated: Vec<u64> = counted
+                .iter()
+                .copied()
+                .filter(|m| !authenticated(*m))
+                .collect();
             let burst_day = unauthenticated
                 .iter()
-                .map(|id| campaign::day(self.at_of[id]))
+                .map(|m| campaign::day(at_of(m)))
                 .max()
                 .unwrap_or(0);
             let burst = sketch_of(
                 unauthenticated
                     .iter()
                     .copied()
-                    .filter(|id| campaign::day(self.at_of[id]) == burst_day),
+                    .filter(|m| campaign::day(at_of(m)) == burst_day),
             );
-            let problem = if (row.messages - messages).abs() > tolerance
-                || (row.short - shorts).abs() > tolerance
-            {
-                Some(format!(
-                    "key {key}: decayed counters {}/{} but the sightings say {messages}/{shorts} (rule 3 of reputation)",
-                    row.messages, row.short
-                ))
-            } else if row.first_seen != first || row.at != latest {
-                Some(format!(
-                    "key {key}: times {}/{} instead of {first}/{latest}",
-                    row.first_seen, row.at
-                ))
-            } else if c.sightings != row.ids.len() as u64
-                || c.senders != senders
+            if c.sightings != counted.len() as u64
+                || c.senders != sketch_of(counted.iter().copied())
                 || (c.burst_day, &c.burst) != (burst_day, &burst)
                 || c.first_seen != first
                 || c.last_seen != latest
             {
-                Some(format!(
-                    "key {key}: campaign counters {c:?} disagree with the sightings"
-                ))
-            } else {
-                None
-            };
-            if let Some(problem) = problem {
-                self.failure.get_or_insert(problem);
+                problem.get_or_insert(format!(
+                    "campaign {target}: counters {c:?} disagree with the messages {counted:?}"
+                ));
             }
+        }
+        if let Some(problem) = problem {
+            self.failure.get_or_insert(problem);
         }
     }
 }
@@ -628,6 +674,7 @@ fn the_model_reaches_the_interesting_states() {
     let mut applied_late = 0;
     let mut retried = 0;
     let mut dropped = 0;
+    let mut presented_again = 0;
     for i in 0..60 {
         let mut world = World::new(0xabc0_0000 + i);
         for _ in 0..STEPS {
@@ -638,11 +685,17 @@ fn the_model_reaches_the_interesting_states() {
         }
         gave_up += world.nodes.iter().map(|n| n.given_up.len()).sum::<usize>();
         applied_late += world
-            .attempts
+            .requests
             .iter()
-            .filter(|(id, n)| **n > 1 && world.applied_batches.contains(*id))
+            .filter(|r| r.attempt > 1 && r.state == State::Applied)
+            .count();
+        presented_again += world
+            .delivered
+            .keys()
+            .filter(|m| world.message_of.values().filter(|x| x == m).count() > 1)
             .count();
         retried += world.attempts.values().filter(|n| **n > 1).count();
     }
     assert!(gave_up > 0 && applied_late > 0 && retried > 0 && dropped > 0);
+    assert!(presented_again > 0);
 }
