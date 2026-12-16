@@ -23,7 +23,7 @@ pub type Sink<K, V> =
 
 /// The longest a write may take before it counts as failed (it may still
 /// reach the store; the retry has the same id).
-pub const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+pub const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// The task looks at the clock at least this often.
 const TICK: Duration = Duration::from_secs(1);
 
