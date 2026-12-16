@@ -588,3 +588,24 @@ Counters and histograms per node, exposed in Prometheus text format:
   that is nearly the whole message still scores `IMAGE_ONLY`.
 - Archives are inspected by entry name only, never decompressed.
 - Character sets that `rp-mime` cannot decode are analysed as Latin-1.
+
+## 13. Operating it
+
+- **Switch.** `[antispam] content_filter = true` (the default) runs the
+  engine on a node whose inbound filter is on. Everything else is in the
+  database, edited from the console's Antispam page, and reloaded without a
+  restart. A fresh install runs native-only, with conservative weights, no
+  content rejection, no quarantine, and no external lookups or submission:
+  URL DNS lists, Rspamd and shared learning are all opt-in.
+- **Rollout.** Turn new analyzers on with `observe: true` first, watch the
+  trace and the statistics, then let them count. Use shadow mode to compare
+  the native engine with Rspamd before switching (docs/rspamd.md).
+- **Metrics.** `GET /api/admin/antispam/engine/metrics` (Prometheus text)
+  and `/stats` (JSON with p50/p95/p99), per node since it started.
+- **Evaluation.** `rustpost-spam-eval --spam DIR --ham DIR` measures
+  precision, recall, F1, false positive and negative rates, throughput,
+  latency percentiles and memory on labeled sets (EML, mbox, Maildir), with
+  the offline analyzers. Nothing it prints is estimated.
+- **Data kept.** Token hashes, counters, fingerprints and keyed address
+  hashes; quarantined messages until they expire (`quarantineDays`);
+  disagreements for 30 days. No body text is logged or traced.

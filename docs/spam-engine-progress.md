@@ -13,18 +13,23 @@ D Rspamd, E logistic regression, W web console.
 - [x] Design document with rules, schema, API (docs/spam-engine.md)
 - [x] `rp-spam` crate: catalog, settings, engine runner, scoring, decisions, headers, metrics
 - [x] Shared bounded message view: MIME walk, HTML reader, URL extraction, attachments
-- [ ] Store scaffolding: `SpamStore` sub-traits, migration 0030 (settings, domain policies, user preferences, quarantine, disagreements, jobs)
-- [ ] Settings persistence and hot reload through the antispam revision
-- [ ] SMTP integration: per-recipient decisions, headers, quarantine, tempfail
-- [ ] Message trace: signals, scores, timings, decision, shadow disagreement
+- [x] Store scaffolding: `SpamStore` sub-traits, migration 0030 (settings, domain policies, user preferences, quarantine, disagreements, jobs)
+- [x] Settings persistence and hot reload through the antispam revision
+- [x] SMTP integration: per-recipient decisions, headers, quarantine, tempfail
+- [x] Message trace: signals, scores, timings, decision, shadow disagreement
 - [x] Rspamd client, circuit breaker (model test), modes (lane D): `rp_spam::breaker`,
   `rp_spam::rspamd` (client, `RspamdAnalyzer`, `RspamdLearner`, scripted fake),
   `POST /api/admin/antispam/engine/rspamd/test`, interop/rspamd.py (Rspamd 3.13.2
   in Docker), docs/rspamd.md. Left to the integrator: register the analyzer and
   the learner (sharing one `rspamd::Client`), wire `Admin::with_spam_settings`
   to the settings persistence, call `RspamdAnalyzer::publish` before metrics are
-  read and on every settings reload
-- [ ] Admin API: settings, rules, analyze, stats, metrics, export/import, domains, quarantine, disagreements
+  read and on every settings reload — done in crates/rustpost/src/spam.rs
+- [x] Admin API: settings, rules, analyze, stats, metrics, export/import, domains, quarantine, disagreements
+
+- [x] Startup composition (crates/rustpost/src/spam.rs), `[antispam] content_filter`
+- [x] Webmail spam preferences endpoint `/api/spam/preferences`
+- [x] Evaluation tool `rustpost-spam-eval` (rp-spam/src/bin) and `rp_spam::dataset`
+- [ ] Fresh reviewer over the whole branch before the first push (CLAUDE.md)
 
 ## Phase 2: native content analysis (lane A)
 - [ ] Heuristics analyzer: structure, HTML visibility, Unicode, language (EN/ES), headers, attachments
