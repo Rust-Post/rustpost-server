@@ -1,7 +1,460 @@
-//! The SQL behind [`rp_store::ReputationStore`] (docs/spam-engine.md 9). Lane C.
+//! The SQL behind [`rp_store::ReputationStore`] (docs/spam-engine.md 5
+//! "reputation", 9), and the report bookkeeping campaigns share.
+//!
+//! Counters combine with the SQL function `spam_decay` (migration 0032)
+//! exactly as `rp_spam::reputation::combine` does in memory: an update
+//! made at `t` added to a row as of `T` gives the row as of `max(t, T)`,
+//! whatever the order, so batches of several nodes commute. Rows of one
+//! statement are sorted by key, so two batches lock shared rows in the
+//! same order.
 
-use crate::PostgresStore;
+use crate::{PostgresStore, map_err};
 use async_trait::async_trait;
+use rp_core::AccountId;
+use rp_store::spam::{
+    HalfLives, ReportChange, ReputationDelta, ReputationRecord, ReputationStore, SpamReport,
+};
+use rp_store::{Result, StoreError};
+use sqlx::postgres::PgRow;
+use sqlx::{AssertSqlSafe, Row};
+
+type Conn = sqlx::PgConnection;
+
+/// Batch ids are kept this long; a node gives a batch up within minutes.
+const BATCH_RETENTION: i64 = 86_400;
+
+/// Adds `rows` to the counters (see the module's comment).
+const UPSERT: &str = "INSERT INTO spam_reputation AS r \
+       (org_id, kind, key, messages, spam, ham, short, first_seen, updated_at) \
+     SELECT * FROM unnest($1::text[], $2::text[], $3::bytea[], $4::float8[], $5::float8[], \
+       $6::float8[], $7::float8[], $8::int8[], $9::int8[]) \
+     ORDER BY 1, 2, 3 \
+     ON CONFLICT (org_id, kind, key) DO UPDATE SET \
+       messages = CASE WHEN EXCLUDED.updated_at >= r.updated_at \
+         THEN spam_decay(r.messages, (EXCLUDED.updated_at - r.updated_at)::float8, $10) + EXCLUDED.messages \
+         ELSE r.messages + spam_decay(EXCLUDED.messages, (r.updated_at - EXCLUDED.updated_at)::float8, $10) END, \
+       spam = CASE WHEN EXCLUDED.updated_at >= r.updated_at \
+         THEN spam_decay(r.spam, (EXCLUDED.updated_at - r.updated_at)::float8, $10) + EXCLUDED.spam \
+         ELSE r.spam + spam_decay(EXCLUDED.spam, (r.updated_at - EXCLUDED.updated_at)::float8, $10) END, \
+       ham = CASE WHEN EXCLUDED.updated_at >= r.updated_at \
+         THEN spam_decay(r.ham, (EXCLUDED.updated_at - r.updated_at)::float8, $10) + EXCLUDED.ham \
+         ELSE r.ham + spam_decay(EXCLUDED.ham, (r.updated_at - EXCLUDED.updated_at)::float8, $10) END, \
+       short = CASE WHEN EXCLUDED.updated_at >= r.updated_at \
+         THEN spam_decay(r.short, (EXCLUDED.updated_at - r.updated_at)::float8, $11) + EXCLUDED.short \
+         ELSE r.short + spam_decay(EXCLUDED.short, (r.updated_at - EXCLUDED.updated_at)::float8, $11) END, \
+       first_seen = LEAST(r.first_seen, EXCLUDED.first_seen), \
+       updated_at = GREATEST(r.updated_at, EXCLUDED.updated_at)";
+
+/// One counter update: `(org, kind, key, messages, spam, ham, short,
+/// first_seen, at)`.
+pub(crate) struct Update {
+    pub org: String,
+    pub kind: String,
+    pub key: Vec<u8>,
+    pub messages: f64,
+    pub spam: f64,
+    pub ham: f64,
+    pub short: f64,
+    pub first_seen: i64,
+    pub at: i64,
+}
+
+async fn upsert(conn: &mut Conn, mut updates: Vec<Update>, half_lives: HalfLives) -> Result<()> {
+    if updates.is_empty() {
+        return Ok(());
+    }
+    // Callers give each key once (a batch is a map); sorted, two batches
+    // lock the rows they share in the same order.
+    updates.sort_by(|a, b| (&a.org, &a.kind, &a.key).cmp(&(&b.org, &b.kind, &b.key)));
+    let mut columns = (
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
+    for u in updates {
+        columns.0.push(u.org);
+        columns.1.push(u.kind);
+        columns.2.push(u.key);
+        columns.3.push(u.messages);
+        columns.4.push(u.spam);
+        columns.5.push(u.ham);
+        columns.6.push(u.short);
+        columns.7.push(u.first_seen);
+        columns.8.push(u.at);
+    }
+    sqlx::query(UPSERT)
+        .bind(columns.0)
+        .bind(columns.1)
+        .bind(columns.2)
+        .bind(columns.3)
+        .bind(columns.4)
+        .bind(columns.5)
+        .bind(columns.6)
+        .bind(columns.7)
+        .bind(columns.8)
+        .bind(half_lives.long)
+        .bind(half_lives.short)
+        .execute(&mut *conn)
+        .await
+        .map_err(map_err)?;
+    Ok(())
+}
+
+/// Records the batch id; `false` when it was applied before.
+pub(crate) async fn claim_batch(conn: &mut Conn, batch: &str, now: i64) -> Result<bool> {
+    let inserted = sqlx::query(
+        "INSERT INTO spam_batch (id, applied_at) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(batch)
+    .bind(now)
+    .execute(&mut *conn)
+    .await
+    .map_err(map_err)?
+    .rows_affected();
+    Ok(inserted == 1)
+}
+
+/// What a report does, once per `(area, reporter, digest)` (rule 6): the
+/// change and, for a correction, the target the first report went to.
+/// `target` is stored with a first report.
+pub(crate) async fn claim_report(
+    conn: &mut Conn,
+    area: &str,
+    report: &SpamReport,
+    target: Option<i64>,
+) -> Result<Option<(ReportChange, Option<i64>)>> {
+    if report.label != "spam" && report.label != "ham" {
+        return Err(StoreError::Backend("a report is spam or ham".into()));
+    }
+    let inserted = sqlx::query(
+        "INSERT INTO spam_report (area, reporter, digest, org_id, label, target, at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7) \
+         ON CONFLICT (area, reporter, digest) DO NOTHING",
+    )
+    .bind(area)
+    .bind(&report.reporter)
+    .bind(&report.digest)
+    .bind(&report.org)
+    .bind(&report.label)
+    .bind(target)
+    .bind(report.at)
+    .execute(&mut *conn)
+    .await
+    .map_err(map_err)?
+    .rows_affected();
+    if inserted == 1 {
+        return Ok(Some((ReportChange::Added, target)));
+    }
+    // There is one, committed: a concurrent insert of the same report made
+    // ours wait and do nothing.
+    let row = sqlx::query(
+        "SELECT label, target FROM spam_report \
+         WHERE area = $1 AND reporter = $2 AND digest = $3 FOR UPDATE",
+    )
+    .bind(area)
+    .bind(&report.reporter)
+    .bind(&report.digest)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(map_err)?;
+    let label: String = row.try_get("label").map_err(map_err)?;
+    let old_target: Option<i64> = row.try_get("target").map_err(map_err)?;
+    if label == report.label {
+        return Ok(None);
+    }
+    sqlx::query(
+        "UPDATE spam_report SET label = $4, at = $5, target = coalesce(target, $6) \
+         WHERE area = $1 AND reporter = $2 AND digest = $3",
+    )
+    .bind(area)
+    .bind(&report.reporter)
+    .bind(&report.digest)
+    .bind(&report.label)
+    .bind(report.at)
+    .bind(target)
+    .execute(&mut *conn)
+    .await
+    .map_err(map_err)?;
+    Ok(Some((ReportChange::Corrected, old_target.or(target))))
+}
+
+/// `(spam, ham)` a report adds: one of its label, and one of the other
+/// label less for a correction.
+pub(crate) fn report_counts(label: &str, change: ReportChange) -> (i64, i64) {
+    let undo = i64::from(change == ReportChange::Corrected);
+    if label == "spam" {
+        (1, -undo)
+    } else {
+        (-undo, 1)
+    }
+}
+
+fn record(row: &PgRow) -> Result<ReputationRecord> {
+    Ok(ReputationRecord {
+        org: row.try_get("org_id").map_err(map_err)?,
+        kind: row.try_get("kind").map_err(map_err)?,
+        key: row.try_get("key").map_err(map_err)?,
+        messages: row.try_get("messages").map_err(map_err)?,
+        spam: row.try_get("spam").map_err(map_err)?,
+        ham: row.try_get("ham").map_err(map_err)?,
+        short: row.try_get("short").map_err(map_err)?,
+        first_seen: row.try_get("first_seen").map_err(map_err)?,
+        updated_at: row.try_get("updated_at").map_err(map_err)?,
+    })
+}
+
+const COLUMNS: &str = "r.org_id, r.kind, r.key, r.messages, r.spam, r.ham, r.short, \
+     r.first_seen, r.updated_at";
 
 #[async_trait]
-impl rp_store::ReputationStore for PostgresStore {}
+impl ReputationStore for PostgresStore {
+    async fn apply_reputation_batch(
+        &self,
+        batch: &str,
+        rows: &[ReputationDelta],
+        half_lives: HalfLives,
+        now: i64,
+    ) -> Result<bool> {
+        let updates: Vec<Update> = rows
+            .iter()
+            .map(|r| Update {
+                org: r.org.clone(),
+                kind: r.kind.clone(),
+                key: r.key.clone(),
+                messages: r.messages,
+                spam: 0.0,
+                ham: 0.0,
+                short: r.short,
+                first_seen: r.first_seen,
+                at: r.at,
+            })
+            .collect();
+        let batch = batch.to_owned();
+        write!(self, |c| async move {
+            if !claim_batch(c, &batch, now).await? {
+                return Ok::<_, StoreError>(false);
+            }
+            upsert(c, updates, half_lives).await?;
+            Ok(true)
+        })
+    }
+
+    async fn reputation(
+        &self,
+        orgs: &[String],
+        keys: &[(String, Vec<u8>)],
+    ) -> Result<Vec<ReputationRecord>> {
+        if orgs.is_empty() || keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (kinds, hashes): (Vec<String>, Vec<Vec<u8>>) = keys.iter().cloned().unzip();
+        let rows = sqlx::query(AssertSqlSafe(format!(
+            "SELECT {COLUMNS} FROM spam_reputation r \
+             JOIN unnest($2::text[], $3::bytea[]) AS k(kind, key) \
+               ON r.kind = k.kind AND r.key = k.key \
+             WHERE r.org_id = ANY($1)"
+        )))
+        .bind(orgs)
+        .bind(kinds)
+        .bind(hashes)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_err)?;
+        rows.iter().map(record).collect()
+    }
+
+    async fn report_reputation(
+        &self,
+        report: &SpamReport,
+        keys: &[(String, Vec<u8>)],
+        half_lives: HalfLives,
+    ) -> Result<Option<ReportChange>> {
+        let report = report.clone();
+        let keys = keys.to_vec();
+        write!(self, |c| async move {
+            let Some((change, _)) = claim_report(c, "reputation", &report, None).await? else {
+                return Ok::<_, StoreError>(None);
+            };
+            let (spam, ham) = report_counts(&report.label, change);
+            let updates = keys
+                .into_iter()
+                .map(|(kind, key)| Update {
+                    org: report.org.clone(),
+                    kind,
+                    key,
+                    messages: 0.0,
+                    spam: spam as f64,
+                    ham: ham as f64,
+                    short: 0.0,
+                    first_seen: report.at,
+                    at: report.at,
+                })
+                .collect();
+            upsert(c, updates, half_lives).await?;
+            Ok(Some(change))
+        })
+    }
+
+    async fn spam_relations(
+        &self,
+        accounts: &[AccountId],
+        address: &str,
+        address_hash: &[u8],
+        contacts: bool,
+        correspondents: bool,
+    ) -> Result<(Vec<AccountId>, Vec<AccountId>)> {
+        if accounts.is_empty() || !(contacts || correspondents) {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let ids: Vec<String> = accounts.iter().map(|a| a.to_string()).collect();
+        let rows = sqlx::query(
+            "SELECT a.account_id, \
+               ($4 AND EXISTS (SELECT 1 FROM contact_email c \
+                 WHERE c.account_id = a.account_id AND c.address = $2)) AS contact, \
+               ($5 AND EXISTS (SELECT 1 FROM spam_correspondent s \
+                 WHERE s.account_id = a.account_id AND s.address_hash = $3)) AS correspondent \
+             FROM unnest($1::text[]) AS a(account_id)",
+        )
+        .bind(ids)
+        .bind(rp_core::normalize_address(address))
+        .bind(address_hash)
+        .bind(contacts)
+        .bind(correspondents)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_err)?;
+        let (mut known, mut wrote) = (Vec::new(), Vec::new());
+        for row in rows {
+            let id: String = row.try_get("account_id").map_err(map_err)?;
+            let id: AccountId = id
+                .parse()
+                .map_err(|_| StoreError::Backend("malformed account id".into()))?;
+            if row.try_get::<bool, _>("contact").map_err(map_err)? {
+                known.push(id);
+            }
+            if row.try_get::<bool, _>("correspondent").map_err(map_err)? {
+                wrote.push(id);
+            }
+        }
+        Ok((known, wrote))
+    }
+
+    async fn record_correspondents(
+        &self,
+        account: AccountId,
+        hashes: &[Vec<u8>],
+        now: i64,
+    ) -> Result<()> {
+        let mut hashes = hashes.to_vec();
+        hashes.sort();
+        hashes.dedup();
+        if hashes.is_empty() {
+            return Ok(());
+        }
+        sqlx::query(
+            "INSERT INTO spam_correspondent AS s (account_id, address_hash, last_at, count) \
+             SELECT $1, h, $3, 1 FROM unnest($2::bytea[]) AS u(h) ORDER BY h \
+             ON CONFLICT (account_id, address_hash) DO UPDATE SET \
+               last_at = GREATEST(s.last_at, EXCLUDED.last_at), count = s.count + 1",
+        )
+        .bind(account.to_string())
+        .bind(hashes)
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .map_err(map_err)?;
+        Ok(())
+    }
+
+    async fn reputation_entries(&self, kind: &str, key: &[u8]) -> Result<Vec<ReputationRecord>> {
+        let rows = sqlx::query(AssertSqlSafe(format!(
+            "SELECT {COLUMNS} FROM spam_reputation r WHERE r.kind = $1 AND r.key = $2 \
+             ORDER BY r.org_id"
+        )))
+        .bind(kind)
+        .bind(key)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_err)?;
+        rows.iter().map(record).collect()
+    }
+
+    async fn reset_reputation(&self, kind: &str, key: &[u8]) -> Result<u64> {
+        Ok(
+            sqlx::query("DELETE FROM spam_reputation WHERE kind = $1 AND key = $2")
+                .bind(kind)
+                .bind(key)
+                .execute(&self.pool)
+                .await
+                .map_err(map_err)?
+                .rows_affected(),
+        )
+    }
+
+    async fn purge_reputation(
+        &self,
+        before: i64,
+        now: i64,
+        half_lives: HalfLives,
+        negligible: f64,
+        limit: i64,
+    ) -> Result<u64> {
+        let mut purged = sqlx::query(
+            "DELETE FROM spam_reputation WHERE (org_id, kind, key) IN ( \
+               SELECT org_id, kind, key FROM spam_reputation \
+               WHERE updated_at < $1 \
+                 AND abs(spam_decay(messages, ($2 - updated_at)::float8, $3)) < $5 \
+                 AND abs(spam_decay(spam, ($2 - updated_at)::float8, $3)) < $5 \
+                 AND abs(spam_decay(ham, ($2 - updated_at)::float8, $3)) < $5 \
+                 AND abs(spam_decay(short, ($2 - updated_at)::float8, $4)) < $5 \
+               LIMIT $6)",
+        )
+        .bind(before)
+        .bind(now)
+        .bind(half_lives.long)
+        .bind(half_lives.short)
+        .bind(negligible)
+        .bind(limit)
+        .execute(&self.pool)
+        .await
+        .map_err(map_err)?
+        .rows_affected();
+        purged += sqlx::query(
+            "DELETE FROM spam_report WHERE (area, reporter, digest) IN ( \
+               SELECT area, reporter, digest FROM spam_report WHERE at < $1 LIMIT $2)",
+        )
+        .bind(before)
+        .bind(limit)
+        .execute(&self.pool)
+        .await
+        .map_err(map_err)?
+        .rows_affected();
+        purged += sqlx::query(
+            "DELETE FROM spam_correspondent WHERE (account_id, address_hash) IN ( \
+               SELECT account_id, address_hash FROM spam_correspondent WHERE last_at < $1 LIMIT $2)",
+        )
+        .bind(before)
+        .bind(limit)
+        .execute(&self.pool)
+        .await
+        .map_err(map_err)?
+        .rows_affected();
+        purged += sqlx::query(
+            "DELETE FROM spam_batch WHERE id IN ( \
+               SELECT id FROM spam_batch WHERE applied_at < $1 LIMIT $2)",
+        )
+        .bind(now - BATCH_RETENTION)
+        .bind(limit)
+        .execute(&self.pool)
+        .await
+        .map_err(map_err)?
+        .rows_affected();
+        Ok(purged)
+    }
+}

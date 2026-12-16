@@ -1,0 +1,118 @@
+-- Sender reputation, correspondents and campaign fingerprints
+-- (docs/spam-engine.md 5 "reputation" and "campaign", 9). Nothing of a
+-- message is stored here: keyed hashes of addresses, domains and
+-- networks, 64-bit SimHash fingerprints and counters.
+
+-- `v` decayed by `dt` seconds with a half-life of `hl` seconds. The same
+-- as rp_spam::reputation::decay: a negative `dt` changes nothing, and a
+-- value below 1e-9 or older than 60 half-lives is 0, so nothing underflows.
+CREATE FUNCTION spam_decay(v DOUBLE PRECISION, dt DOUBLE PRECISION, hl DOUBLE PRECISION)
+RETURNS DOUBLE PRECISION LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+    SELECT CASE
+        WHEN dt <= 0 THEN v
+        WHEN abs(v) < 1e-9 OR dt > 60 * hl THEN 0::DOUBLE PRECISION
+        ELSE v * power(2::DOUBLE PRECISION, -dt / hl)
+    END
+$$;
+
+-- The `k` smallest distinct values of two arrays, ascending (a bottom-k
+-- sketch of distinct senders). The same as rp_spam::campaign::sketch_merge.
+CREATE FUNCTION spam_sketch(a BIGINT[], b BIGINT[], k BIGINT)
+RETURNS BIGINT[] LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+    SELECT coalesce(array_agg(x ORDER BY x), '{}')
+    FROM (SELECT DISTINCT x FROM unnest(a || b) AS u(x) ORDER BY x LIMIT k) s
+$$;
+
+-- Decayed counters per sender key and organization. Reputation belongs to
+-- an organization (rule 7): a recipient's verdict reads its
+-- organization's row plus the global one (org_id ''), which only
+-- administrator training writes. `key` is a keyed hash (SHA-256 under the
+-- classifiers' secret key, cut to 16 bytes) of the authenticated address,
+-- the authenticated domain or the client network (/24, /64). Each value is
+-- as of `updated_at`; `short` decays with a one-day half-life, the others
+-- with the configured one. Reports may make a value negative for a while
+-- (a correction); readers take it as 0.
+CREATE TABLE spam_reputation (
+    org_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    key BYTEA NOT NULL,
+    messages DOUBLE PRECISION NOT NULL DEFAULT 0,
+    spam DOUBLE PRECISION NOT NULL DEFAULT 0,
+    ham DOUBLE PRECISION NOT NULL DEFAULT 0,
+    short DOUBLE PRECISION NOT NULL DEFAULT 0,
+    first_seen BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL,
+    PRIMARY KEY (org_id, kind, key)
+);
+-- The console looks a key up across organizations.
+CREATE INDEX spam_reputation_key ON spam_reputation (kind, key);
+CREATE INDEX spam_reputation_updated ON spam_reputation (updated_at);
+
+-- Addresses an account sent mail to, as keyed hashes (recorded at
+-- submission), for CORRESPONDENT.
+CREATE TABLE spam_correspondent (
+    account_id TEXT NOT NULL REFERENCES account (id) ON DELETE CASCADE,
+    address_hash BYTEA NOT NULL,
+    last_at BIGINT NOT NULL,
+    count BIGINT NOT NULL,
+    PRIMARY KEY (account_id, address_hash)
+);
+CREATE INDEX spam_correspondent_last ON spam_correspondent (last_at);
+
+-- Campaign fingerprints: the 64-bit SimHash (bit for bit as a signed
+-- BIGINT) is the id. Its four 16-bit bands are indexed one by one: two
+-- fingerprints within Hamming distance 3 share a band. Senders are
+-- bottom-64 sketches of keyed 32-bit hashes; `burst` holds the
+-- unauthenticated senders of `burst_day` (Unix days; 0: none).
+CREATE TABLE spam_fingerprint (
+    hash BIGINT PRIMARY KEY,
+    band0 INT NOT NULL,
+    band1 INT NOT NULL,
+    band2 INT NOT NULL,
+    band3 INT NOT NULL,
+    first_seen BIGINT NOT NULL,
+    last_seen BIGINT NOT NULL,
+    sightings BIGINT NOT NULL DEFAULT 0,
+    senders BIGINT[] NOT NULL DEFAULT '{}',
+    burst_day BIGINT NOT NULL DEFAULT 0,
+    burst BIGINT[] NOT NULL DEFAULT '{}'
+);
+CREATE INDEX spam_fingerprint_band0 ON spam_fingerprint (band0);
+CREATE INDEX spam_fingerprint_band1 ON spam_fingerprint (band1);
+CREATE INDEX spam_fingerprint_band2 ON spam_fingerprint (band2);
+CREATE INDEX spam_fingerprint_band3 ON spam_fingerprint (band3);
+CREATE INDEX spam_fingerprint_last_seen ON spam_fingerprint (last_seen);
+
+-- Spam and ham reports of a fingerprint per organization ('' for
+-- administrator training, which counts for everyone).
+CREATE TABLE spam_fingerprint_report (
+    fingerprint BIGINT NOT NULL REFERENCES spam_fingerprint (hash) ON DELETE CASCADE,
+    org_id TEXT NOT NULL,
+    spam BIGINT NOT NULL DEFAULT 0,
+    ham BIGINT NOT NULL DEFAULT 0,
+    PRIMARY KEY (fingerprint, org_id)
+);
+
+-- Reports already applied, so the feedback worker may repeat one (rule 6):
+-- per area (reputation, campaign), reporter (an account, or admin) and
+-- message digest, the label it counted as and, for campaigns, the
+-- fingerprint it went to.
+CREATE TABLE spam_report (
+    area TEXT NOT NULL,
+    reporter TEXT NOT NULL,
+    digest BYTEA NOT NULL,
+    org_id TEXT NOT NULL,
+    label TEXT NOT NULL,
+    target BIGINT,
+    at BIGINT NOT NULL,
+    PRIMARY KEY (area, reporter, digest)
+);
+CREATE INDEX spam_report_at ON spam_report (at);
+
+-- Batches of sightings already applied: a node retries a batch whose
+-- answer it lost with the same id, and it is applied once. Kept a day.
+CREATE TABLE spam_batch (
+    id TEXT PRIMARY KEY,
+    applied_at BIGINT NOT NULL
+);
+CREATE INDEX spam_batch_applied ON spam_batch (applied_at);

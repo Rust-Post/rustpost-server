@@ -15,6 +15,9 @@ sqlx = { workspace = true, features = ["postgres", "tls-rustls-aws-lc-rs"] }
 tokio.workspace = true
 uuid.workspace = true
 
+[dev-dependencies]
+rp-spam.workspace = true
+
 [features]
 # `testing`: disposable stores for the tests of other crates.
 test-support = []

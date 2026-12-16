@@ -32,7 +32,7 @@ SMTP DATA ──► rp_antispam::Filter::check      (SPF, DKIM, DMARC, ARC, DNSB
   interface, the message view, the analyzers, scoring, the classifiers'
   mathematics and the Rspamd client. It does no database I/O itself: the
   analyzers that need stored statistics get them through small traits
-  (`TokenSource`, `ReputationSource`, `CampaignSource`, `ModelSource`) that
+  (`TokenSource`, `ReputationData`, `CampaignData`, `ModelSource`) that
   `rp-mail` implements over `rp-store`.
 - `rp-store` gains `SpamStore` (`Store::spam()`), split into one trait per
   area so each area's code stays in its own files.
@@ -266,24 +266,80 @@ Below `ml.minSamples` per class (default 500) no model is trained. The
 `CAMPAIGN_SPAM` 3.0, `CAMPAIGN_HAM` −1.0, `CAMPAIGN_BURST` 0.5.
 
 64-bit SimHash over word 3-shingles of the normalised text (HTML reduced to
-visible text, URLs reduced to their host, numbers collapsed). Lookup by LSH:
-four 16-bit bands indexed separately; candidates within Hamming distance
-`campaign.maxDistance` (3) match. Each fingerprint counts sightings,
-distinct senders and spam/ham reports (per organisation). Score comes only
-from reports (rule 10); `CAMPAIGN_BURST` needs many distinct unauthenticated
-senders in a short time. Fingerprints expire after `ttlDays` (30) without a
-sighting.
+visible text, URLs reduced to their host, numbers collapsed, lower case,
+quoted reply lines starting with `>` dropped); the distinct shingles are
+hashed with SipHash-1-3 under a fixed key, so fingerprints agree across
+nodes. Texts with fewer than 20 distinct shingles are not fingerprinted.
+Lookup by LSH: four 16-bit bands indexed separately; candidates within
+Hamming distance `campaign.maxDistance` (3) match. Two fingerprints within
+distance 3 always share a band; with a larger `maxDistance` a match is
+found only when a band agrees. A delivered message counts as a sighting of
+the nearest match (or of its own fingerprint, which then becomes one).
+
+Each fingerprint counts sightings, a bottom-64 sketch of its senders'
+keyed 32-bit hashes (an estimate of distinct senders within about 13%),
+the sketch of the unauthenticated senders of the latest day with such
+sightings, and spam/ham reports per organization. Score comes only from
+reports (rule 10): `CAMPAIGN_SPAM` or `CAMPAIGN_HAM` with `minReports` (3)
+reports of one kind, more than of the other, strength the share of that
+kind. Reports count for the recipient's organization plus the global ones
+of administrator training; other organizations' only with
+`campaign.shareReports`. `CAMPAIGN_BURST` needs `burstSenders` distinct
+unauthenticated senders on the latest day with unauthenticated sightings,
+when that is today or yesterday, and never fires for authenticated mail
+that is bulk, a list or automated. Fingerprints expire after `ttlDays`
+(30) without a sighting. The trace's facts carry the fingerprint (hex),
+match distance, sightings, sender estimates and reports per recipient.
 
 ### reputation (Io, Phase 4)
 
 `REP_GOOD` −2.0, `REP_BAD` 3.0, `REP_IP_BAD` 2.0, `KNOWN_CONTACT` −1.5,
 `CORRESPONDENT` −2.0, `FIRST_TIME_SENDER` 0.3, `REP_SPIKE` 1.0.
 
-Keys: authenticated address, authenticated domain, IP (/24 for IPv4, /64
-for IPv6). Counters are exponentially decayed (`halfLifeDays`, 30) and
-updated in batches by a buffered writer. Known contacts come from the
-recipient's address books; correspondents from addresses the recipient has
-sent mail to (recorded at submission, hashed). Rule 9 applies.
+Keys: the authenticated address (only when the From address's domain is
+the authenticated domain), the authenticated domain, the client network
+(/24 for IPv4, /64 for IPv6). The store holds them as keyed hashes
+(SHA-256 under the classifiers' secret key, 16 bytes). Rule 9 applies: an
+unauthenticated message reads and adds to its network's counters only, and
+never gets `REP_GOOD`, `KNOWN_CONTACT` or `CORRESPONDENT`; its From address
+and domain are looked up for `FIRST_TIME_SENDER` alone.
+
+Reputation belongs to an organization (rule 7): counters are kept per
+recipient organization, and a recipient's verdict reads its organization's
+counters plus the global ones, which only administrator training writes.
+Each counter (messages, spam, ham) is stored as of its last update and
+decays exponentially with `halfLifeDays` (30); a short counter of messages
+decays with a one-day half-life. Adding an update made at `t` to a counter
+as of `T` gives the counter as of `max(t, T)` whatever the order, so nodes
+may write in any order. Sightings are buffered per node and written in
+batches every 5 seconds or 500 keys (bounded at 20 000 keys); a batch keeps
+its id across retries and the store applies an id once, so a lost answer
+never counts twice; a crash loses what was buffered. Reports from feedback
+go to the store directly, once per reporter and message; a correction moves
+the count.
+
+- `REP_BAD`: spam reports per message seen ≥ `badRatio` (0.3), seen at
+  least `minMessages` (5) times (reports count as sightings, so senders
+  known only from training files qualify); the address first, then the
+  domain. `REP_IP_BAD` likewise for the network.
+- `REP_GOOD`: `goodMessages` (20) messages with a spam ratio below a quarter
+  of `badRatio`; the address, or the domain unless it is a free mail domain
+  (`phishing.freeMailDomains`).
+- `KNOWN_CONTACT`: the authenticated address is in one of the recipient's
+  own address books. `CORRESPONDENT`: the recipient sent mail to it
+  (recorded at submission as a keyed hash). Per recipient.
+- `FIRST_TIME_SENDER`: the recipient's organization has no counters for
+  the From address or domain.
+- `REP_SPIKE`: for a sender known for a week, the short counter's rate is
+  `spikeFactor` (10) times the rate before it, with at least
+  max(2 × `minMessages`, 10) recent messages; never for authenticated bulk,
+  list or automated mail (rule 10).
+
+Feedback reports reach reputation through the stored message's own
+`Authentication-Results` field written by this server: the address and
+domain only when it says the From domain authenticated (DMARC pass, or
+aligned SPF/DKIM without a DMARC policy), the network from its
+`policy.iprev`.
 
 ### rspamd (Io, Phase 1)
 
@@ -413,7 +469,9 @@ antispam evaluate` do the same from the command line.
   `spam_disagreement`, `spam_job`.
 - 0031 `spam_bayes_scope`, `spam_token`, `spam_training`, `spam_feedback`.
 - 0032 `spam_reputation`, `spam_correspondent`, `spam_fingerprint`,
-  `spam_fingerprint_report`.
+  `spam_fingerprint_report`, `spam_report` (reports applied, for
+  idempotence), `spam_batch` (batch ids applied, kept a day), and the SQL
+  functions `spam_decay` and `spam_sketch`.
 - 0033 `spam_model`, `spam_corpus`.
 
 Every change to the settings, domain policies or models bumps
@@ -442,8 +500,8 @@ policies, which a domain admin may read and change for their domains.
 | `POST /train/mailbox` `{ "account", "mailbox", "label" }` | 202 `Job` |
 | `GET /jobs`, `GET /jobs/{id}`, `POST /jobs/{id}/cancel` | `Job` |
 | `GET /models`, `POST /models/train`, `POST /models/{id}/activate` | `Model` |
-| `GET /campaigns?q=` | top fingerprints |
-| `GET /reputation?key=`, `DELETE /reputation` `{ "kind", "key" }` | entries |
+| `GET /campaigns?limit=&order=` | top fingerprints by sightings or reports (counts only) |
+| `GET /reputation?kind=&key=`, `DELETE /reputation` `{ "kind", "key" }` | counters per organization; `{ "removed" }` |
 | `POST /rspamd/test` | `{ "ok", "latencyMs", "version"?, "error"? }` |
 | `GET /disagreements` | shadow disagreements, newest first |
 | `GET /quarantine`, `POST /quarantine/{id}/release`, `DELETE /quarantine/{id}` | entries |

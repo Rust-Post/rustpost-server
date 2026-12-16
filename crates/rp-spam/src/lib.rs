@@ -8,6 +8,8 @@
 //! database I/O itself: analyzers that need stored statistics reach them
 //! through traits implemented in `rp-mail`.
 
+pub mod buffer;
+pub mod campaign;
 pub mod catalog;
 pub mod decide;
 pub mod engine;
@@ -18,8 +20,10 @@ pub mod html;
 pub mod lexicon;
 pub mod message;
 pub mod metrics;
+pub mod reputation;
 pub mod score;
 pub mod settings;
+pub mod simhash;
 pub mod url;
 
 pub use catalog::{Category, RULES, RuleDef};
