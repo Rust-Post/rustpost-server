@@ -569,8 +569,10 @@ impl Session {
         }
         // An explicit move into or out of Junk teaches the classifiers
         // (docs/spam-engine.md 8); queueing never fails the command.
+        let learning = self.mail.spam_learning();
         if let Some(label) =
             rp_mail::spam_bayes::label_for_move(source_role.as_deref(), target.role.as_deref())
+                .filter(|_| learning)
         {
             let emails: Vec<rp_core::EmailId> = matched
                 .iter()

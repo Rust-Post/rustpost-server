@@ -600,7 +600,13 @@ async fn jmap(ctx: &ToolCtx<'_>, calls: Vec<Value>) -> Result<Answers, ToolError
         "using": [rp_jmap::CORE, rp_jmap::MAIL, rp_jmap::SUBMISSION],
         "methodCalls": calls,
     });
-    match rp_jmap::api_in(ctx.mail, ctx.domains, ctx.caller.account, request).await {
+    // The server acting for the user: its moves never teach the spam
+    // classifiers (docs/spam-engine.md rule 5), whatever it was given.
+    let domains = rp_jmap::Domains {
+        origin: rp_jmap::Origin::Internal,
+        ..ctx.domains
+    };
+    match rp_jmap::api_in(ctx.mail, domains, ctx.caller.account, request).await {
         Ok(mut response) => match response["methodResponses"].take() {
             Value::Array(responses) => Ok(Answers(responses)),
             _ => Err(ToolError::Internal),

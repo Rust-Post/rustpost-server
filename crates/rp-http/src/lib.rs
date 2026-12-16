@@ -348,6 +348,7 @@ impl App {
                 .crypto
                 .as_ref()
                 .map(|crypto| crypto as &dyn rp_jmap::CryptoApi),
+            origin: rp_jmap::Origin::Internal,
         }
     }
 

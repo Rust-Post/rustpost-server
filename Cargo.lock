@@ -3983,6 +3983,7 @@ dependencies = [
  "rp-mail",
  "rp-mime",
  "rp-queue",
+ "rp-store",
  "rp-store-postgres",
  "serde_json",
  "tempfile",

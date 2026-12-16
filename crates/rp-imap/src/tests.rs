@@ -6576,6 +6576,7 @@ async fn feedback_rows(server: &Server) -> Vec<(String, Option<String>)> {
 #[tokio::test(flavor = "multi_thread")]
 async fn moving_into_and_out_of_junk_queues_spam_feedback() {
     let server = start(true).await;
+    server.mail.enable_spam_learning();
     deliver(&server, 3).await;
     let mut client = Client::login(server.addr).await;
     client.run("SELECT INBOX").await;
@@ -6629,4 +6630,19 @@ async fn moving_into_and_out_of_junk_queues_spam_feedback() {
         .await
         .unwrap();
     assert!(in_junk.iter().any(|m| m.email_id == rows[1].email));
+}
+
+/// No node runs the classifiers' worker: nothing is queued, so nothing
+/// piles up (docs/spam-engine.md 8).
+#[tokio::test(flavor = "multi_thread")]
+async fn moving_into_junk_queues_nothing_while_learning_is_off() {
+    let server = start(true).await;
+    deliver(&server, 2).await;
+    let mut client = Client::login(server.addr).await;
+    client.run("SELECT INBOX").await;
+    let reply = client.run("UID MOVE 1 Junk").await;
+    assert!(reply.contains("OK MOVE completed"), "{reply}");
+    let reply = client.run("UID COPY 2 Junk").await;
+    assert!(reply.contains("OK [COPYUID"), "{reply}");
+    assert!(feedback_rows(&server).await.is_empty());
 }

@@ -56,6 +56,7 @@ async fn world(settings: Settings) -> World {
     let store = rp_store_postgres::testing::store().await;
     let blobs = FsBlobStore::new(dir.path().join("blobs"));
     let mail = Mail::new(Arc::new(store), Arc::new(blobs));
+    mail.enable_spam_learning();
     let org = mail.create_org("o").await.unwrap();
     mail.add_domain(org, "example.org").await.unwrap();
     let other = mail.create_org("p").await.unwrap();
@@ -804,4 +805,56 @@ async fn an_outage_costs_one_row_one_try_per_round() {
     w.bayes.run_feedback().await.unwrap();
     let attempts: Vec<i32> = rows(&w).await.iter().map(|r| r.attempts).collect();
     assert_eq!(attempts, [1, 0, 0]);
+}
+
+/// Review finding: without a worker, feedback rows piled up for ever.
+/// Queueing is off until the worker starts, for every clone of `Mail`.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_queued_until_the_worker_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = rp_store_postgres::testing::store().await;
+    let blobs = FsBlobStore::new(dir.path().join("blobs"));
+    let mail = Mail::new(Arc::new(store), Arc::new(blobs));
+    let org = mail.create_org("o").await.unwrap();
+    mail.add_domain(org, "example.org").await.unwrap();
+    let ana = mail
+        .create_user(org, "ana@example.org", "Ana", "pw-ana-123456".into())
+        .await
+        .unwrap();
+    let m = mail.deliver(&ana, message(1, true)).await.unwrap();
+    let hook = mail.clone();
+    assert!(!hook.spam_learning());
+    hook.spam_feedback(ana.id, &[m.email_id], Label::Spam, None)
+        .await;
+    assert!(
+        mail.store
+            .spam()
+            .open_spam_feedback(10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let engine = Arc::new(Engine::new(
+        Settings::default(),
+        1,
+        vec![],
+        Arc::new(Metrics::default()),
+    ));
+    let worker = spawn(SpamBayes::new(mail.clone(), engine, vec![], "node-a"));
+    // Starting it is what turns queueing on; it need not run on.
+    worker.abort();
+    let _ = worker.await;
+    assert!(hook.spam_learning());
+    hook.spam_feedback(ana.id, &[m.email_id], Label::Spam, None)
+        .await;
+    assert_eq!(
+        mail.store
+            .spam()
+            .open_spam_feedback(10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
 }

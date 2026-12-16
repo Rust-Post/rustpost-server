@@ -15,6 +15,8 @@
 //!    scope and the account's domain; imported files the global scope.
 //! 3. Queueing feedback never fails or slows the user's move: the rows are
 //!    written within a time limit and an error is logged, not returned.
+//!    Nothing is queued until this process runs the worker
+//!    ([`Mail::enable_spam_learning`]), so nothing piles up without one.
 //! 4. Tokenising runs on the blocking pool, a batch at a time; no job holds
 //!    more than one batch of messages, and file trainings held in memory on
 //!    this node stay under [`MAX_HELD_BYTES`] in all.
@@ -124,6 +126,20 @@ pub fn label_for_change(
 }
 
 impl Mail {
+    /// Turns queueing of spam feedback on, for this `Mail` and its
+    /// clones ([`spawn`] does it when the worker starts). Off, the hooks of
+    /// IMAP and JMAP queue nothing, so no rows pile up on a server where
+    /// nothing would ever work them.
+    pub fn enable_spam_learning(&self) {
+        self.spam_learning
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether moves into and out of Junk are queued for learning.
+    pub fn spam_learning(&self) -> bool {
+        self.spam_learning.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Queues what a user's explicit move into or out of Junk teaches the
     /// classifiers (rules 1 and 3): one row per email, processed later by
     /// the worker of [`SpamBayes`]. Never fails: an error is logged.
@@ -134,7 +150,7 @@ impl Mail {
         label: Label,
         source_role: Option<&str>,
     ) {
-        if emails.is_empty() {
+        if emails.is_empty() || !self.spam_learning() {
             return;
         }
         let now = unix_now();
@@ -670,9 +686,11 @@ impl SpamBayes {
 }
 
 /// Runs the feedback worker and the training jobs on this node until the
-/// task is aborted. Every node may run it: the queue is worked by one node
+/// task is aborted, and turns queueing of feedback on
+/// ([`Mail::enable_spam_learning`]). Every node may run it: the queue is worked by one node
 /// at a time (a job lease), and jobs are claimed one by one.
 pub fn spawn(bayes: Arc<SpamBayes>) -> tokio::task::JoinHandle<()> {
+    bayes.mail.enable_spam_learning();
     tokio::spawn(async move {
         let queue = {
             let bayes = bayes.clone();

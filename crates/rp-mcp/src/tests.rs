@@ -3207,3 +3207,31 @@ async fn mail_tools_cannot_put_mail_into_the_notes_folder() {
         .await;
     assert_eq!(out["updated"], json!([written["id"]]));
 }
+
+/// An assistant's moves into and out of Junk never teach the spam
+/// classifiers (docs/spam-engine.md rule 5), even while they learn from
+/// users' own moves.
+#[tokio::test(flavor = "multi_thread")]
+async fn moves_through_mcp_never_queue_spam_feedback() {
+    let env = Env::new().await;
+    env.mail.enable_spam_learning();
+    env.deliver(&plain("eva@example.org", "Offer", "text"), 1_000)
+        .await;
+    let id = env.ids_in("inbox").await.remove(0);
+    let (inbox, junk) = (env.mailbox("inbox").await, env.mailbox("junk").await);
+    for target in [&junk, &inbox] {
+        let done = env
+            .tool_as(
+                WRITE,
+                "update_emails",
+                json!({ "ids": [id], "mailbox_id": target }),
+            )
+            .await;
+        assert_eq!(done["updated"], json!([id]), "{done}");
+    }
+    let rows = rp_store::Store::spam(env.store.as_ref())
+        .open_spam_feedback(10)
+        .await
+        .unwrap();
+    assert!(rows.is_empty(), "{rows:?}");
+}

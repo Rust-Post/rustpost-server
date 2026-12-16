@@ -164,6 +164,9 @@ pub struct Mail {
     observer: Option<Arc<dyn SubmitObserver>>,
     /// Compiled Sieve scripts on this node.
     sieve_cache: Arc<sieve::Cache>,
+    /// Whether explicit moves into and out of Junk are queued for the
+    /// classifiers: on once a node runs their worker (shared by clones).
+    spam_learning: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Mail {
@@ -185,6 +188,7 @@ impl Mail {
             crypto_inbox: true,
             observer: None,
             sieve_cache: Arc::new(sieve::Cache::new()),
+            spam_learning: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
