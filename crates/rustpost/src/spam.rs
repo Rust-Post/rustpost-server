@@ -10,9 +10,7 @@ use rp_mail::SubmitObserver;
 use rp_mail::spam::SpamRuntime;
 use rp_mail::spam_campaign::{CampaignSource, CampaignTrainer};
 use rp_mail::spam_reputation::{CorrespondentRecorder, ReputationSource, ReputationTrainer};
-use rp_mail::spam_writer::Writer;
 use rp_spam::TrainingListener;
-use rp_spam::buffer::Merge;
 use rp_store::Store;
 use std::future::Future;
 use std::pin::Pin;
@@ -24,6 +22,9 @@ type Shutdown = Box<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send 
 
 /// How often the reputation and campaign data are purged.
 const PURGE_EVERY: Duration = Duration::from_secs(24 * 3600);
+/// How long a clean stop waits for each source's counters: one write
+/// may take five seconds (rp_mail::spam_writer).
+const WRITER_SHUTDOWN: Duration = Duration::from_secs(6);
 /// How often expired quarantine and old disagreements are removed.
 const HOUSEKEEPING_EVERY: Duration = Duration::from_secs(3600);
 
@@ -115,8 +116,29 @@ impl SpamParts {
         )];
         let mut starts: Starts = Vec::new();
         let mut shutdowns: Vec<Shutdown> = Vec::new();
-        add_writer(&mut starts, &mut shutdowns, reputation.writer());
-        add_writer(&mut starts, &mut shutdowns, campaigns.writer());
+        // The sources run their writers, and flush them on a clean stop.
+        {
+            let run = reputation.clone();
+            starts.push(Box::pin(async move {
+                run.run().await;
+                Ok(())
+            }));
+            let run = campaigns.clone();
+            starts.push(Box::pin(async move {
+                run.run().await;
+                Ok(())
+            }));
+            let stop = reputation.clone();
+            shutdowns.push(Box::new(move || {
+                let stop = stop.clone();
+                Box::pin(async move { stop.shutdown(WRITER_SHUTDOWN).await })
+            }));
+            let stop = campaigns.clone();
+            shutdowns.push(Box::new(move || {
+                let stop = stop.clone();
+                Box::pin(async move { stop.shutdown(WRITER_SHUTDOWN).await })
+            }));
+        }
         let node = format!("{}/{}", config.hostname, std::process::id());
         starts.push(Box::pin(purge_loop(store, engine, node)));
         Ok(Self {
@@ -164,30 +186,13 @@ impl SpamParts {
 
     /// Flushes what the writers still hold, briefly.
     pub async fn shutdown(&self) {
-        for shutdown in &self.shutdowns {
-            shutdown().await;
-        }
+        // Side by side, so the whole stop fits in `docker stop`'s ten
+        // seconds with the trace flush.
+        rp_spam::engine::join_all(self.shutdowns.iter().map(|shutdown| shutdown()).collect()).await;
     }
 }
 
 type Starts = Vec<Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>>>;
-
-/// A buffered writer runs with the server and is flushed when it stops.
-fn add_writer<K, V>(starts: &mut Starts, shutdowns: &mut Vec<Shutdown>, writer: Arc<Writer<K, V>>)
-where
-    K: Ord + Send + Sync + 'static,
-    V: Merge + Send + Sync + 'static,
-{
-    let run = writer.clone();
-    starts.push(Box::pin(async move {
-        run.run().await;
-        Ok(())
-    }));
-    shutdowns.push(Box::new(move || {
-        let writer = writer.clone();
-        Box::pin(async move { writer.shutdown(Duration::from_secs(2)).await })
-    }));
-}
 
 async fn housekeeping(mail: Mail, hostname: String) -> anyhow::Result<()> {
     let node = format!("{hostname}/{}", std::process::id());
