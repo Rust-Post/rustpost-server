@@ -18,11 +18,19 @@
 //!    7).
 //! 5. A row whose message is gone is `gone`, not an error.
 //! 6. The listeners hear of a learned row after the learning committed
-//!    (the row is then `trained`) and before the row is `done`; a row left
-//!    `trained` by a crash, or by a listener that failed or timed out, is
-//!    told again (to every listener) in a later round: delivery is at
-//!    least once, so listeners must accept an event twice. A row becomes
-//!    `done` only once every listener took it.
+//!    (the row is then `trained`), all at once, each within its own time
+//!    limit. The row then becomes `done` whatever they answered: a
+//!    listener that failed, timed out or panicked is told again later from
+//!    a record of its own (row, listener), with a back-off, at most
+//!    [`MAX_TELLS`] times; a later row of the same email, once done,
+//!    removes the earlier rows' records, as what it tells supersedes them.
+//!    A listener that failed is not called again until its back-off ends:
+//!    rows meanwhile get a record at once. So a listener's trouble never
+//!    holds up Bayes learning or other rows: every row a round reads is
+//!    learned (or found superseded, limited, gone) in that round unless
+//!    the store or the blobs failed, and a listener that is down costs at
+//!    most one time limit per back-off. Delivery is at least once (a crash
+//!    after telling tells again), so listeners must accept an event twice.
 //! 7. Only the node that holds the queue's lease works; it checks the
 //!    lease before every row and before telling the listeners, and stops
 //!    at once when it lost it.
@@ -30,9 +38,10 @@
 //!    [`MAX_ATTEMPTS`] tries, so it cannot block the queue; a round stops
 //!    at its first failure, so an outage costs one row one try per round.
 //!    A row with a label that is neither spam nor ham fails at once.
-//! 9. A panic while processing a row (in a listener, say) is a failed try
-//!    of that row: it never leaves the worker, and the row ends `failed`
-//!    after the limit instead of panicking every round.
+//! 9. A panic in a listener is that listener's failure (rule 6); any
+//!    other panic while processing a row is a failed try of that row. It
+//!    never leaves the worker, and the row ends `failed` after the limit
+//!    instead of panicking every round.
 
 use super::{BLOB_TIMEOUT, Owner, STORE_TIMEOUT, SpamBayes, key_of, timed, unix_now};
 use crate::{MailError, Result};
@@ -43,8 +52,9 @@ use rp_spam::metrics::Metrics;
 use rp_spam::{Label, MessageView, Source, Trained};
 use rp_store::StoreError;
 use rp_store::spam::{
-    BayesScopeOutcome, BayesTrainOutcome, BayesTraining, FEEDBACK_DONE, FEEDBACK_FAILED,
-    FEEDBACK_GONE, FEEDBACK_LIMITED, FEEDBACK_PENDING, FEEDBACK_TRAINED, SpamFeedbackRecord,
+    BayesScopeOutcome, BayesTrainOutcome, BayesTraining, FEEDBACK_FAILED, FEEDBACK_GONE,
+    FEEDBACK_LIMITED, FEEDBACK_PENDING, FEEDBACK_TRAINED, SpamFeedbackRecord, SpamTellDue,
+    SpamTellRetry,
 };
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -55,6 +65,13 @@ pub(crate) const BATCH: i64 = 100;
 const MAX_ROUNDS: usize = 20;
 /// Tries before a row is given up (rule 8).
 pub(crate) const MAX_ATTEMPTS: i32 = 20;
+/// Times a listener is told again before it is given up (rule 6), the
+/// first back-off and its ceiling, in seconds, and how many retries a
+/// round looks at.
+pub(crate) const MAX_TELLS: i32 = 12;
+const TELL_BACKOFF: i64 = 60;
+const TELL_BACKOFF_MAX: i64 = 3600;
+const TELL_BATCH: i64 = 20;
 /// The daily limit's window (rule 3).
 pub(crate) const DAY: i64 = 24 * 3600;
 /// The queue's lease: how long a node holds it, and how often it renews.
@@ -97,13 +114,70 @@ pub(crate) trait FeedbackIo: Send + Sync {
     ) -> BoxFuture<'a, Result<bool>>;
     /// Counts a failed try (rule 8).
     fn failed<'a>(&'a self, id: &'a str, error: &'a str) -> BoxFuture<'a, Result<()>>;
-    /// Tells the listeners about `row`.
-    /// Tells the listeners about `row`; an error if any of them failed.
-    fn emit<'a>(
+    /// The listeners' names.
+    fn learners(&self) -> Vec<String>;
+    /// Tells the listeners named in `only` about `row`, all at once, each
+    /// within its time limit, a panic being that listener's failure
+    /// (rules 6, 9). One answer per name; never fails as a whole.
+    fn tell<'a>(
         &'a self,
         row: &'a SpamFeedbackRecord,
         event: &'a Trained<'a>,
+        only: &'a [String],
+    ) -> BoxFuture<'a, Vec<(String, std::result::Result<(), String>)>>;
+    /// Ends a `trained` row with the listeners to tell again (see
+    /// `BayesStore::finish_spam_feedback`).
+    fn finish_row<'a>(
+        &'a self,
+        id: &'a str,
+        retries: Vec<SpamTellRetry>,
+    ) -> BoxFuture<'a, Result<bool>>;
+    /// Listeners due to be told again.
+    fn due_tells(&self, limit: i64) -> BoxFuture<'_, Result<Vec<SpamTellDue>>>;
+    /// `None`: told or given up; `Some`: again at `next_try`.
+    fn settle_tell<'a>(
+        &'a self,
+        id: &'a str,
+        listener: &'a str,
+        again: Option<(i32, i64, String)>,
     ) -> BoxFuture<'a, Result<()>>;
+}
+
+/// The listeners that failed lately, kept by a worker across rounds, so a
+/// listener that is down is not waited for again until its back-off ends
+/// (rule 6).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Learners {
+    /// Name: (not before, failures in a row).
+    down: std::collections::HashMap<String, (i64, u32)>,
+}
+
+impl Learners {
+    pub fn ready(&self, name: &str, now: i64) -> bool {
+        self.down.get(name).is_none_or(|(until, _)| *until <= now)
+    }
+
+    /// When a listener that is down may be called again.
+    pub fn until(&self, name: &str, now: i64) -> i64 {
+        self.down.get(name).map_or(now, |(until, _)| *until)
+    }
+
+    /// Records a failure; returns when to try again.
+    pub fn failed(&mut self, name: &str, now: i64) -> i64 {
+        let entry = self.down.entry(name.to_owned()).or_insert((now, 0));
+        let until = now + backoff(entry.1);
+        *entry = (until, entry.1 + 1);
+        until
+    }
+
+    pub fn told(&mut self, name: &str) {
+        self.down.remove(name);
+    }
+}
+
+/// How long to wait after `failures` failures in a row.
+pub(crate) fn backoff(failures: u32) -> i64 {
+    (TELL_BACKOFF << failures.min(16)).min(TELL_BACKOFF_MAX)
 }
 
 /// The settings a round works with.
@@ -135,6 +209,10 @@ pub struct FeedbackRun {
     pub more: bool,
     /// The lease was not ours, or was lost.
     pub not_leader: bool,
+    /// The round stopped at a row that failed (rule 8).
+    pub failed: bool,
+    /// Listeners told again (rule 6).
+    pub told_again: usize,
 }
 
 /// The scopes a user's row trains (rule 4), the user's first.
@@ -154,6 +232,7 @@ pub(crate) async fn round(
     io: &dyn FeedbackIo,
     policy: Policy,
     metrics: &Metrics,
+    learners: &mut Learners,
 ) -> Result<FeedbackRun> {
     let mut run = FeedbackRun::default();
     if !io.holds_lease().await? {
@@ -170,11 +249,12 @@ pub(crate) async fn round(
         }
         run.rows += 1;
         // Rule 9: a row's panic stays with the row.
-        let work: BoxFuture<'_, Result<bool>> = Box::pin(async move {
+        let shared = &mut *learners;
+        let work: BoxFuture<'_, Result<Step>> = Box::pin(async move {
             match row.state.as_str() {
-                FEEDBACK_PENDING => learn(io, policy, metrics, row).await,
-                FEEDBACK_TRAINED => tell(io, row).await.map(|_| false),
-                _ => Ok(false),
+                FEEDBACK_PENDING => learn(io, policy, metrics, shared, row).await,
+                FEEDBACK_TRAINED => tell(io, shared, row).await,
+                _ => Ok(Step::Ended),
             }
         });
         let result = match CatchPanic(work).await {
@@ -182,18 +262,113 @@ pub(crate) async fn round(
             Err(panic) => Err(backend(format!("processing the row panicked: {panic}"))),
         };
         match result {
-            Ok(true) => run.trained += 1,
-            Ok(false) => {}
+            Ok(Step::Learned) => run.trained += 1,
+            Ok(Step::Ended) => {}
+            Ok(Step::LeaseLost) => {
+                run.not_leader = true;
+                return Ok(run);
+            }
             Err(error) => {
                 // One failure per round: an outage of the store or the
                 // blobs costs the first open row one try, not every row.
                 tracing::warn!(row = %row.id, %error, "spam feedback row failed");
                 io.failed(&row.id, &error.to_string()).await?;
+                run.failed = true;
                 return Ok(run);
             }
         }
     }
+    // Rule 6: listeners told again after the rows, a few at a time.
+    match tell_again(io, learners).await {
+        Ok((told, lost)) => {
+            run.told_again = told;
+            run.not_leader = lost;
+        }
+        Err(error) => tracing::warn!(%error, "telling learners again failed"),
+    }
     Ok(run)
+}
+
+/// Tells again the listeners whose record is due (rule 6). Returns how
+/// many were told, and whether the lease was lost.
+async fn tell_again(io: &dyn FeedbackIo, learners: &mut Learners) -> Result<(usize, bool)> {
+    let mut told = 0;
+    for due in io.due_tells(TELL_BATCH).await? {
+        if !io.holds_lease().await? {
+            return Ok((told, true));
+        }
+        let (id, name) = (due.feedback.id.as_str(), due.listener.as_str());
+        let now = io.now();
+        if !learners.ready(name, now) {
+            // Still backing off: no try spent.
+            let again = (
+                due.attempts,
+                learners.until(name, now),
+                "backing off".to_owned(),
+            );
+            io.settle_tell(id, name, Some(again)).await?;
+            continue;
+        }
+        let shared = &mut *learners;
+        let work: BoxFuture<'_, Result<Option<std::result::Result<(), String>>>> =
+            Box::pin(retell(io, &due));
+        let result = match CatchPanic(work).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(error)) => Some(Err(error.to_string())),
+            Err(panic) => Some(Err(format!("panicked: {panic}"))),
+        };
+        match result {
+            // Nothing left to tell (the message or the label is gone).
+            None => io.settle_tell(id, name, None).await?,
+            Some(Ok(())) => {
+                shared.told(name);
+                told += 1;
+                io.settle_tell(id, name, None).await?;
+            }
+            Some(Err(error)) => {
+                let until = shared.failed(name, now);
+                let attempts = due.attempts + 1;
+                if attempts >= MAX_TELLS {
+                    tracing::warn!(row = id, listener = name, %error,
+                        "a learner was given up for a feedback row");
+                    io.settle_tell(id, name, None).await?;
+                } else {
+                    io.settle_tell(id, name, Some((attempts, until, error)))
+                        .await?;
+                }
+            }
+        }
+    }
+    Ok((told, false))
+}
+
+/// Tells one listener about a learned row again; `None` when there is
+/// nothing to tell any more.
+async fn retell(
+    io: &dyn FeedbackIo,
+    due: &SpamTellDue,
+) -> Result<Option<std::result::Result<(), String>>> {
+    let row = &due.feedback;
+    let Some(label) = Label::parse(&row.label) else {
+        return Ok(None);
+    };
+    let Some(loaded) = io.load(row.account, row.email).await? else {
+        return Ok(None);
+    };
+    let prepared = io.prepare(loaded.raw.clone()).await?;
+    let event = Trained {
+        view: &prepared.view,
+        raw: &loaded.raw,
+        label,
+        previous: row.previous.as_deref().and_then(Label::parse),
+        source: Source::User,
+        account: loaded.owner.account.as_deref(),
+        org: loaded.owner.org.as_deref(),
+        domain: loaded.owner.domain.as_deref(),
+    };
+    let only = [due.listener.clone()];
+    let answer = io.tell(row, &event, &only).await.pop().map(|(_, r)| r);
+    Ok(Some(answer.unwrap_or(Ok(()))))
 }
 
 /// A pending row: learn it, then tell the listeners. `true` if learned.
@@ -201,25 +376,26 @@ async fn learn(
     io: &dyn FeedbackIo,
     policy: Policy,
     metrics: &Metrics,
+    learners: &mut Learners,
     row: &SpamFeedbackRecord,
-) -> Result<bool> {
+) -> Result<Step> {
     let Some(label) = Label::parse(&row.label) else {
         io.set_state(&row.id, FEEDBACK_PENDING, FEEDBACK_FAILED)
             .await?;
-        return Ok(false);
+        return Ok(Step::Ended);
     };
     // Rule 3.
     let since = io.now() - DAY;
     if io.learned_since(row.account, since).await? >= policy.daily_limit {
         io.set_state(&row.id, FEEDBACK_PENDING, FEEDBACK_LIMITED)
             .await?;
-        return Ok(false);
+        return Ok(Step::Ended);
     }
     // Rule 5.
     let Some(loaded) = io.load(row.account, row.email).await? else {
         io.set_state(&row.id, FEEDBACK_PENDING, FEEDBACK_GONE)
             .await?;
-        return Ok(false);
+        return Ok(Step::Ended);
     };
     let prepared = io.prepare(loaded.raw.clone()).await?;
     let scopes = scopes_for(row.account, loaded.owner.domain.as_deref(), policy.global);
@@ -237,7 +413,7 @@ async fn learn(
         })
         .await?;
     let BayesTrainOutcome::Trained(outcomes) = outcome else {
-        return Ok(false);
+        return Ok(Step::Ended);
     };
     let changed = outcomes
         .iter()
@@ -255,41 +431,48 @@ async fn learn(
         Some(BayesScopeOutcome::Unchanged) => Some(label),
         _ => None,
     };
-    finish(io, row, &loaded, &prepared.view, label, previous).await?;
-    Ok(true)
+    match finish(io, learners, row, &loaded, &prepared.view, label, previous).await? {
+        Step::Ended => Ok(Step::Learned),
+        other => Ok(other),
+    }
 }
 
 /// A row learned before a crash: tell the listeners now (rule 6).
-async fn tell(io: &dyn FeedbackIo, row: &SpamFeedbackRecord) -> Result<()> {
+async fn tell(
+    io: &dyn FeedbackIo,
+    learners: &mut Learners,
+    row: &SpamFeedbackRecord,
+) -> Result<Step> {
     let Some(label) = Label::parse(&row.label) else {
-        io.set_state(&row.id, FEEDBACK_TRAINED, FEEDBACK_DONE)
-            .await?;
-        return Ok(());
+        io.finish_row(&row.id, Vec::new()).await?;
+        return Ok(Step::Ended);
     };
     let Some(loaded) = io.load(row.account, row.email).await? else {
         // Learned, but nothing left to show the listeners.
-        io.set_state(&row.id, FEEDBACK_TRAINED, FEEDBACK_DONE)
-            .await?;
-        return Ok(());
+        io.finish_row(&row.id, Vec::new()).await?;
+        return Ok(Step::Ended);
     };
     let prepared = io.prepare(loaded.raw.clone()).await?;
     let previous = row.previous.as_deref().and_then(Label::parse);
-    finish(io, row, &loaded, &prepared.view, label, previous).await
+    finish(io, learners, row, &loaded, &prepared.view, label, previous).await
 }
 
-/// Tells the listeners, if the lease is still ours, and ends the row.
+/// Tells the listeners, if the lease is still ours, and ends the row
+/// whatever they answered (rule 6).
+#[allow(clippy::too_many_arguments)]
 async fn finish(
     io: &dyn FeedbackIo,
+    learners: &mut Learners,
     row: &SpamFeedbackRecord,
     loaded: &Loaded,
     view: &MessageView,
     label: Label,
     previous: Option<Label>,
-) -> Result<()> {
+) -> Result<Step> {
     // Rule 7: a node that lost the lease leaves the row `trained` for the
     // one that has it.
     if !io.holds_lease().await? {
-        return Ok(());
+        return Ok(Step::LeaseLost);
     }
     let event = Trained {
         view,
@@ -301,12 +484,47 @@ async fn finish(
         org: loaded.owner.org.as_deref(),
         domain: loaded.owner.domain.as_deref(),
     };
-    // Rule 6: a listener that failed leaves the row `trained`, to be
-    // told again.
-    io.emit(row, &event).await?;
-    io.set_state(&row.id, FEEDBACK_TRAINED, FEEDBACK_DONE)
-        .await?;
-    Ok(())
+    let now = io.now();
+    let (ready, waiting): (Vec<String>, Vec<String>) = io
+        .learners()
+        .into_iter()
+        .partition(|name| learners.ready(name, now));
+    // A listener that is down is not waited for (rule 6).
+    let mut retries: Vec<SpamTellRetry> = waiting
+        .into_iter()
+        .map(|name| SpamTellRetry {
+            next_try: learners.until(&name, now),
+            listener: name,
+            error: "backing off".into(),
+        })
+        .collect();
+    for (name, answer) in io.tell(row, &event, &ready).await {
+        match answer {
+            Ok(()) => learners.told(&name),
+            Err(error) => {
+                tracing::warn!(row = %row.id, listener = %name, %error,
+                    "a learner failed; it will be told again");
+                retries.push(SpamTellRetry {
+                    next_try: learners.failed(&name, now),
+                    listener: name,
+                    error,
+                });
+            }
+        }
+    }
+    io.finish_row(&row.id, retries).await?;
+    Ok(Step::Ended)
+}
+
+/// How a row's processing ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    /// Learned and done (or told and done).
+    Learned,
+    /// Done with otherwise: limited, gone, superseded, failed.
+    Ended,
+    /// The lease went before the row was done (rule 7).
+    LeaseLost,
 }
 
 /// Runs a future and turns a panic in it into an error with its message
@@ -494,12 +712,84 @@ impl FeedbackIo for StoreIo<'_> {
         ))
     }
 
-    fn emit<'b>(
+    fn learners(&self) -> Vec<String> {
+        self.bayes
+            .listeners
+            .iter()
+            .map(|l| l.name().to_owned())
+            .collect()
+    }
+
+    fn tell<'b>(
         &'b self,
         _row: &'b SpamFeedbackRecord,
         event: &'b Trained<'b>,
+        only: &'b [String],
+    ) -> BoxFuture<'b, Vec<(String, std::result::Result<(), String>)>> {
+        Box::pin(async move {
+            let calls = self
+                .bayes
+                .listeners
+                .iter()
+                .filter(|l| only.iter().any(|name| name == l.name()))
+                .map(|listener| async move {
+                    let call: BoxFuture<'_, std::result::Result<(), String>> =
+                        Box::pin(async move {
+                            match tokio::time::timeout(
+                                self.bayes.listener_timeout,
+                                listener.trained(event),
+                            )
+                            .await
+                            {
+                                Ok(answer) => answer,
+                                Err(_) => Err("timed out".to_owned()),
+                            }
+                        });
+                    let answer = match CatchPanic(call).await {
+                        Ok(answer) => answer,
+                        Err(panic) => Err(format!("panicked: {panic}")),
+                    };
+                    (listener.name().to_owned(), answer)
+                })
+                .collect();
+            rp_spam::engine::join_all(calls).await
+        })
+    }
+
+    fn finish_row<'b>(
+        &'b self,
+        id: &'b str,
+        retries: Vec<SpamTellRetry>,
+    ) -> BoxFuture<'b, Result<bool>> {
+        let store = self.bayes.store().clone();
+        Box::pin(timed(STORE_TIMEOUT, "ending a feedback row", async move {
+            Ok(store
+                .spam()
+                .finish_spam_feedback(id, retries, unix_now())
+                .await?)
+        }))
+    }
+
+    fn due_tells(&self, limit: i64) -> BoxFuture<'_, Result<Vec<SpamTellDue>>> {
+        let store = self.bayes.store().clone();
+        Box::pin(timed(
+            STORE_TIMEOUT,
+            "reading learners to tell",
+            async move { Ok(store.spam().due_spam_tells(unix_now(), limit).await?) },
+        ))
+    }
+
+    fn settle_tell<'b>(
+        &'b self,
+        id: &'b str,
+        listener: &'b str,
+        again: Option<(i32, i64, String)>,
     ) -> BoxFuture<'b, Result<()>> {
-        Box::pin(self.bayes.announce(event))
+        let store = self.bayes.store().clone();
+        Box::pin(timed(STORE_TIMEOUT, "recording a learner", async move {
+            let again = again.as_ref().map(|(a, n, e)| (*a, *n, e.as_str()));
+            Ok(store.spam().settle_spam_tell(id, listener, again).await?)
+        }))
     }
 }
 
@@ -509,16 +799,30 @@ impl SpamBayes {
     pub async fn run_feedback(&self) -> Result<FeedbackRun> {
         let io = StoreIo::new(self);
         let mut total = FeedbackRun::default();
+        // The listeners' back-offs live across calls (rule 6).
+        let mut learners = self.learners.lock().map(|l| l.clone()).unwrap_or_default();
+        let mut result = Ok(());
         for _ in 0..MAX_ROUNDS {
             let policy = Policy::from_settings(&self.engine.settings().0);
-            let run = round(&io, policy, self.engine.metrics()).await?;
+            let run = match round(&io, policy, self.engine.metrics(), &mut learners).await {
+                Ok(run) => run,
+                Err(error) => {
+                    result = Err(error);
+                    break;
+                }
+            };
             total.rows += run.rows;
             total.trained += run.trained;
+            total.told_again += run.told_again;
             total.not_leader = run.not_leader;
-            if !run.more || run.not_leader {
+            total.failed |= run.failed;
+            if !run.more || run.not_leader || run.failed {
                 break;
             }
         }
-        Ok(total)
+        if let Ok(mut kept) = self.learners.lock() {
+            *kept = learners;
+        }
+        result.map(|()| total)
     }
 }
