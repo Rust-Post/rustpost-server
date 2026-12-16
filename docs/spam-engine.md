@@ -285,6 +285,13 @@ updated in batches by a buffered writer. Known contacts come from the
 recipient's address books; correspondents from addresses the recipient has
 sent mail to (recorded at submission, hashed). Rule 9 applies.
 
+### llm (Cpu, lane F)
+
+`LLM_PHISHING` 2.0 (phishing) and `LLM_SPAM` 1.5 (content), in the
+`statistical-spam` group: a local phishing and scam model, off by default
+and in observation when first enabled. See [classify.md](classify.md),
+which also covers the category keywords of delivered mail.
+
 ### rspamd (Io, Phase 1)
 
 `RSPAMD_SCORE` (weight 1.0 × Rspamd's score) plus, in hybrid mode, one
@@ -415,6 +422,7 @@ antispam evaluate` do the same from the command line.
 - 0032 `spam_reputation`, `spam_correspondent`, `spam_fingerprint`,
   `spam_fingerprint_report`.
 - 0033 `spam_model`, `spam_corpus`.
+- 0034 `spam_classify_queue` (lane F, [classify.md](classify.md)).
 
 Every change to the settings, domain policies or models bumps
 `antispam_settings.revision`, so nodes follow the existing 30-second poll
@@ -446,6 +454,7 @@ policies, which a domain admin may read and change for their domains.
 | `GET /reputation?key=`, `DELETE /reputation` `{ "kind", "key" }` | entries |
 | `POST /rspamd/test` | `{ "ok", "latencyMs", "version"?, "error"? }` |
 | `GET /disagreements` | shadow disagreements, newest first |
+| `GET /classify`, `POST /classify/test` `{ "raw" }` | local models ([classify.md](classify.md)) |
 | `GET /quarantine`, `POST /quarantine/{id}/release`, `DELETE /quarantine/{id}` | entries |
 | `GET/PUT/DELETE /domains/{domain}` | `DomainPolicy` |
 

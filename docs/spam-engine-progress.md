@@ -7,7 +7,7 @@ Design: [spam-engine.md](spam-engine.md). Branch `feature/spam-engine`
 
 Lanes run as separate branches merged into `feature/spam-engine`:
 A heuristics + URLs, B Bayes + feedback, C reputation + campaigns,
-D Rspamd, E logistic regression, W web console.
+D Rspamd, E logistic regression, F local models, W web console.
 
 ## Phase 1: architecture, scoring, tracing, Rspamd, shadow mode
 - [x] Design document with rules, schema, API (docs/spam-engine.md)
@@ -40,6 +40,13 @@ D Rspamd, E logistic regression, W web console.
 ## Phase 5: logistic regression (lane E)
 - [ ] Features, SGD training, validation metrics, model versions, rollback, reload
 - [ ] Migration 0033, corpus
+
+## Lane F: local models ([classify.md](classify.md), branch `feature/spam-classify`)
+- [x] rp-classify: tokenizer (matches the reference library), tract inference behind `onnx`
+- [x] `llm` analyzer, `LLM_PHISHING`/`LLM_SPAM`, `classify` settings, model loading
+- [x] Migration 0034, category queue, worker with model test, admin endpoints, `rustpost models fetch`
+- [ ] Wiring in `rustpost serve`: analyzer, worker, delivery hook, `rp_http::Config::classify`
+- [ ] Console: classify settings and status (lane W)
 
 ## Phase 6: console, diagnostics, metrics, benchmarks, docs
 - [ ] Web console sections (lane W)

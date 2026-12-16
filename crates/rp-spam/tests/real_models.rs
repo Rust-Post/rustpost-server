@@ -242,6 +242,12 @@ fn samples_get_their_categories_and_phishing_scores() {
                 phishing.legitimate,
                 all.join(", ")
             );
+            if sample.name.ends_with("phishing") {
+                assert!(phishing.fraud > 0.9, "{}", sample.name);
+            }
+            if sample.name.contains("legitimate") {
+                assert!(phishing.fraud < 0.9, "{}", sample.name);
+            }
             for want in sample.expect {
                 if !chosen.iter().any(|c| c == want) {
                     missed.push(format!("{language:?} {}: {want}", sample.name));
@@ -262,4 +268,5 @@ fn samples_get_their_categories_and_phishing_scores() {
     );
     eprintln!("RSS after the runs: {} MB", rss_mb());
     eprintln!("missed: {missed:?}");
+    assert!(missed.is_empty(), "{missed:?}");
 }
