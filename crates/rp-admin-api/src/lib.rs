@@ -19,6 +19,7 @@ mod model;
 mod resolve;
 mod routes;
 mod sieve;
+mod spam_engine;
 mod spam_reputation;
 mod tracking;
 
@@ -251,6 +252,50 @@ pub fn router<S: Clone + Send + Sync + 'static>(admin: Admin) -> Router<S> {
             get(spam_reputation::list_campaigns),
         )
         .route(
+            "/antispam/engine/settings",
+            get(spam_engine::get_settings).put(spam_engine::save_settings),
+        )
+        .route(
+            "/antispam/engine/settings/reset-weights",
+            post(spam_engine::reset_weights),
+        )
+        .route("/antispam/engine/rules", get(spam_engine::list_rules))
+        .route("/antispam/engine/export", get(spam_engine::export))
+        .route("/antispam/engine/import", post(spam_engine::import))
+        .route("/antispam/engine/analyze", post(spam_engine::analyze))
+        .route("/antispam/engine/stats", get(spam_engine::stats))
+        .route("/antispam/engine/metrics", get(spam_engine::metrics))
+        .route(
+            "/antispam/engine/domains",
+            get(spam_engine::list_domain_policies),
+        )
+        .route(
+            "/antispam/engine/domains/{domain}",
+            get(spam_engine::get_domain_policy)
+                .put(spam_engine::put_domain_policy)
+                .delete(spam_engine::delete_domain_policy),
+        )
+        .route(
+            "/antispam/engine/quarantine",
+            get(spam_engine::list_quarantine),
+        )
+        .route(
+            "/antispam/engine/quarantine/{id}",
+            delete(spam_engine::delete_quarantine),
+        )
+        .route(
+            "/antispam/engine/quarantine/{id}/raw",
+            get(spam_engine::quarantine_raw),
+        )
+        .route(
+            "/antispam/engine/quarantine/{id}/release",
+            post(spam_engine::release_quarantine),
+        )
+        .route(
+            "/antispam/engine/disagreements",
+            get(spam_engine::list_disagreements),
+        )
+        .route(
             "/sieve/settings",
             get(sieve::get_settings).patch(sieve::update_settings),
         )
@@ -345,6 +390,24 @@ impl Modify for Security {
         antispam::create_sender,
         antispam::delete_sender,
         spam_reputation::get_reputation,
+        spam_engine::get_settings,
+        spam_engine::save_settings,
+        spam_engine::reset_weights,
+        spam_engine::list_rules,
+        spam_engine::export,
+        spam_engine::import,
+        spam_engine::analyze,
+        spam_engine::stats,
+        spam_engine::metrics,
+        spam_engine::list_domain_policies,
+        spam_engine::get_domain_policy,
+        spam_engine::put_domain_policy,
+        spam_engine::delete_domain_policy,
+        spam_engine::list_quarantine,
+        spam_engine::quarantine_raw,
+        spam_engine::release_quarantine,
+        spam_engine::delete_quarantine,
+        spam_engine::list_disagreements,
         spam_reputation::reset_reputation,
         spam_reputation::list_campaigns,
         sieve::get_settings,
@@ -409,6 +472,24 @@ impl Modify for Security {
         spam_reputation::SenderReputationReset,
         spam_reputation::SpamCampaign,
         spam_reputation::SpamCampaignList,
+        spam_engine::EngineSettingsView,
+        spam_engine::SaveEngineSettings,
+        spam_engine::ExpectedVersion,
+        spam_engine::EngineRule,
+        spam_engine::EngineRuleList,
+        spam_engine::ImportConfiguration,
+        spam_engine::ImportResult,
+        spam_engine::AnalyzeEnvelope,
+        spam_engine::AnalyzeMessage,
+        spam_engine::Analysis,
+        spam_engine::AnalyzerStats,
+        spam_engine::EngineStats,
+        spam_engine::DomainPolicyView,
+        spam_engine::DomainPolicyList,
+        spam_engine::QuarantineEntry,
+        spam_engine::QuarantineList,
+        spam_engine::Disagreement,
+        spam_engine::DisagreementList,
         sieve::SieveSettings,
         sieve::UpdateSieveSettings,
         sieve::DomainSieveSettings,

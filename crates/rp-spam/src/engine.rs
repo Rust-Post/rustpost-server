@@ -305,8 +305,15 @@ impl Engine {
 
     /// Analyzes one message. Never fails; see the module's rules.
     pub async fn analyze(&self, request: Request) -> Analysis {
+        self.analyze_with(request, None).await
+    }
+
+    /// Analyzes one message with other settings than the current ones:
+    /// the console's test compares engines this way. Nothing is saved.
+    pub async fn analyze_with(&self, request: Request, settings: Option<Settings>) -> Analysis {
         let started = Instant::now();
-        let (settings, revision) = self.settings();
+        let (current, revision) = self.settings();
+        let settings = settings.map(Arc::new).unwrap_or(current);
         let limits = settings.limits.clone();
         let deadline = started + Duration::from_millis(limits.total_timeout_ms);
         let per_analyzer = Duration::from_millis(limits.analyzer_timeout_ms);

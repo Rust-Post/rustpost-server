@@ -28,6 +28,10 @@ pub(crate) fn routes() -> Router<App> {
         .route("/api/auth/login", post(login))
         .route("/api/auth/logout", post(logout))
         .route("/api/auth/me", get(me))
+        .route(
+            "/api/spam/preferences",
+            get(spam_preferences).put(save_spam_preferences),
+        )
         .route("/api/autoconfig/apple.mobileconfig", get(apple_profile))
         .route("/jmap/session", get(session))
         .route("/.well-known/jmap", get(well_known))
@@ -38,6 +42,32 @@ pub(crate) fn routes() -> Router<App> {
 }
 
 /// A request with a live session.
+/// The signed-in user's spam preferences (docs/web-api.md, "Spam
+/// preferences"; docs/spam-engine.md 6): how sensitive the filter is for
+/// them and whether quarantine applies.
+async fn spam_preferences(State(app): State<App>, authed: Authed) -> Result<Json<Value>, Problem> {
+    let preference = app
+        .mail
+        .spam_preference(authed.account.id)
+        .await
+        .map_err(Problem::server_error)?;
+    Ok(Json(serde_json::to_value(preference).unwrap_or_default()))
+}
+
+async fn save_spam_preferences(
+    State(app): State<App>,
+    authed: Authed,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, Problem> {
+    match app.mail.put_spam_preference(authed.account.id, body).await {
+        Ok(preference) => Ok(Json(serde_json::to_value(preference).unwrap_or_default())),
+        Err(rp_mail::spam::SpamError::Invalid(_)) => Err(Problem::invalid(
+            "Spam preferences are { sensitivity: low | normal | high, quarantine: boolean }",
+        )),
+        Err(error) => Err(Problem::server_error(error)),
+    }
+}
+
 pub(crate) struct Authed {
     pub account: Account,
     /// The session's token, for what must end with the session.

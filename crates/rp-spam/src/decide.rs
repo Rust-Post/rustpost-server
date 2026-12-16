@@ -56,6 +56,7 @@ pub struct DomainPolicy {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content_reject: Option<bool>,
     /// Let users choose a sensitivity.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub allow_user_preferences: Option<bool>,
 }
 

@@ -409,6 +409,85 @@ parallel with a 5 s limit each.
 - `GET` takes `?list=allow|block` and `?q=` (substring of `value` or
   `note`).
 
+#### Content filter: settings, test, quarantine
+
+The content filter (docs/spam-engine.md) runs after the checks above. Its
+settings are one JSON document, saved with compare-and-set: every save
+names the `version` it was based on, and a save based on an older one gets
+409 `engine.settings_changed`. Changes apply at once on the node that took
+them and within a minute on the others. Without the filter on this node
+(`[antispam] content_filter = false`, or the inbound filter missing) these
+endpoints answer 409 `engine.unavailable`.
+
+| Request | Result |
+|---|---|
+| `GET /api/admin/antispam/engine/settings` | `EngineSettings` |
+| `PUT /api/admin/antispam/engine/settings` `{ "settings", "expectedVersion" }` | `EngineSettings`; 409 `engine.settings_changed`; 422 with one error per invalid field (`limits.maxUrls`, `rules.<ID>.weight`, `rspamd.url`...) |
+| `POST /api/admin/antispam/engine/settings/reset-weights` `{ "expectedVersion" }` | `EngineSettings`: weights, analyzer multipliers and category caps back to their defaults; rules switched off stay off |
+| `GET /api/admin/antispam/engine/rules` | `{ "items": [EngineRule] }` |
+| `GET /api/admin/antispam/engine/export` | the configuration document (attachment): settings without the Rspamd password, domain policies, allowed and blocked senders |
+| `POST /api/admin/antispam/engine/import` `{ "document", "expectedVersion" }` | `{ "version", "domainPolicies", "skippedDomains", "senders" }`; 422 `format.unknown` or field errors under `settings.` and `domainPolicies[i]`. Senders are returned for the console to add one by one |
+| `POST /api/admin/antispam/engine/analyze` `{ "raw", "envelope"?: { "clientIp"?, "helo"?, "mailFrom"?, "rcpt"?: [] }, "verifySender"?, "compare"? }` | `{ "auth", "engine", "message" }`; 422 `raw.empty`, `raw.too_large` (10 MiB), `ip.invalid`, `rcpt.unknown`. Nothing is delivered, learned or counted in reputation. `verifySender` checks SPF, DKIM and DMARC with live DNS; `compare` asks Rspamd too (shadow mode for this test) |
+| `GET /api/admin/antispam/engine/stats` | `EngineStats` of this node since it started |
+| `GET /api/admin/antispam/engine/metrics` | the same as Prometheus text (format 0.0.4) |
+| `GET /api/admin/antispam/engine/disagreements?after=&limit=` | `{ "items": [Disagreement], "next" }`, newest first (shadow mode) |
+
+`engine` in the analysis is the same object the message trace keeps under
+`verdict.engine`: `mode`, `plan` (`primary`, `shadow`, `tempfail`,
+`rspamdFailed`), `elapsedMs`, `truncated`, `rspamdScore`, `analyzers`
+(`analyzer`, `status`, `durationMs`, `facts`), `signals` (when every
+recipient has the same), `recipients` (`rcpt`, `disposition`, `decision`
+with `reason`, `authScore`, `contentScore`, `total` and the `policy`
+thresholds, `positive`, `negative`, `categories`, `capped`, and `shadow`
+in shadow mode) and `disagreements`.
+
+```json
+// EngineRule
+{ "id": "URL_LOOKALIKE", "analyzer": "urls", "category": "phishing",
+  "description": "a link goes to a domain that imitates a protected one",
+  "defaultWeight": 3.0, "weight": 3.0, "enabled": true,
+  "group": "lookalike", "customized": false }
+
+// Signal (in signals)
+{ "rule": "URL_LOOKALIKE", "analyzer": "urls", "category": "phishing",
+  "score": 3.0, "explanation": "...", "evidence": ["https://paypa1.example/…"],
+  "durationMs": 0.4, "suppressed": "group" }   // suppressed: group | observe, absent when counted
+
+// EngineStats
+{ "node": "mail.example.org", "messages": { "inbox": 10, "junk": 2 },
+  "analyzers": [ { "analyzer": "bayes", "runs": 12, "errors": 0, "timeouts": 0,
+                   "skipped": 0, "p50Ms": 1.2, "p95Ms": 4.0, "p99Ms": 9.1 } ],
+  "analysisP50Ms": 3.1, "analysisP95Ms": 8.0, "analysisP99Ms": 12.5,
+  "feedback": { "fp": 1, "fn": 3 }, "training": { "bayes": 40 },
+  "disagreements": 0, "rspamdBreaker": 0, "caches": {}, "modelVersion": 0 }
+```
+
+**Domain policies** (a server_admin, or the admin of that domain):
+
+| Request | Result |
+|---|---|
+| `GET /api/admin/antispam/engine/domains` | `{ "items": [ { "domain", "policy" } ] }`, the caller's domains |
+| `GET /api/admin/antispam/engine/domains/{domain}` | `{ "domain", "policy" }`; `{}` follows the server |
+| `PUT /api/admin/antispam/engine/domains/{domain}` `{ "junkThreshold"?, "rejectThreshold"?, "quarantineThreshold"?: number \| null, "contentReject"?, "allowUserPreferences"? }` | `{ "domain", "policy" }`; 422 `threshold.range`, `threshold.order`, `value.invalid` |
+| `DELETE /api/admin/antispam/engine/domains/{domain}` | 204 |
+
+**Quarantine** (a server_admin sees everything, a domain admin the
+messages for their domains; others 404):
+
+| Request | Result |
+|---|---|
+| `GET /api/admin/antispam/engine/quarantine?domain=&after=&limit=` | `{ "items": [QuarantineEntry], "next" }`, newest first |
+| `GET /api/admin/antispam/engine/quarantine/{id}/raw` | the message, `message/rfc822`, as an attachment |
+| `POST /api/admin/antispam/engine/quarantine/{id}/release` | `QuarantineEntry`: delivered to the recipient's INBOX; a second release gets 404 or 409 `quarantine.busy` |
+| `DELETE /api/admin/antispam/engine/quarantine/{id}` | 204 |
+
+```json
+// QuarantineEntry
+{ "id": "0193…", "rcpt": "ana@example.org", "sender": "x@bad.test",
+  "subject": "Win", "score": 9.5, "reason": "score", "traceId": "0193…",
+  "size": 4211, "createdAt": "…", "expiresAt": "…", "state": "held" }
+```
+
 #### Content filter: reputation and campaigns
 
 What the content filter learned about senders and repeated messages
