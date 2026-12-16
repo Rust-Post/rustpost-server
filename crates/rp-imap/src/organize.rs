@@ -535,11 +535,13 @@ impl Session {
             return self.line(&format!("{tag} NO mailbox is read-only")).await;
         }
         let source = selected.mailbox.id;
-        let uids: Vec<u32> = selected
+        let source_role = selected.mailbox.role.clone();
+        let matched: Vec<(u32, rp_core::EmailId)> = selected
             .matching(&set, uid)
             .into_iter()
-            .map(|i| selected.rows[i].uid)
+            .map(|i| (selected.rows[i].uid, selected.rows[i].email_id))
             .collect();
+        let uids: Vec<u32> = matched.iter().map(|(uid, _)| *uid).collect();
         let Some(target) = self.mail.mailbox_by_path(account.id, &name).await? else {
             return self
                 .line(&format!("{tag} NO [TRYCREATE] no such mailbox"))
@@ -564,6 +566,20 @@ impl Session {
         if pairs.is_empty() {
             self.sync().await?;
             return self.ok(&tag, command).await;
+        }
+        // An explicit move into or out of Junk teaches the classifiers
+        // (docs/spam-engine.md 8); queueing never fails the command.
+        if let Some(label) =
+            rp_mail::spam_bayes::label_for_move(source_role.as_deref(), target.role.as_deref())
+        {
+            let emails: Vec<rp_core::EmailId> = matched
+                .iter()
+                .filter(|(uid, _)| pairs.iter().any(|(from, _)| from == uid))
+                .map(|(_, email)| *email)
+                .collect();
+            self.mail
+                .spam_feedback(account.id, &emails, label, source_role.as_deref())
+                .await;
         }
         let (from, to) = uid_sets(&pairs);
         let copyuid = format!("COPYUID {} {from} {to}", target.uidvalidity);

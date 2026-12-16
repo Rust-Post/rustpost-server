@@ -8,6 +8,7 @@
 //! database I/O itself: analyzers that need stored statistics reach them
 //! through traits implemented in `rp-mail`.
 
+pub mod bayes;
 pub mod breaker;
 pub mod buffer;
 pub mod campaign;
@@ -32,6 +33,7 @@ pub mod settings;
 pub mod simhash;
 #[cfg(test)]
 mod test_support;
+pub mod tokenize;
 pub mod unicode;
 pub mod url;
 pub mod url_lists;

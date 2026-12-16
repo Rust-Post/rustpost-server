@@ -19,6 +19,7 @@ mod model;
 mod resolve;
 mod routes;
 mod sieve;
+mod spam_bayes;
 mod spam_classify;
 mod spam_engine;
 mod spam_reputation;
@@ -81,6 +82,8 @@ pub struct Admin {
         Arc<rp_mail::spam::SpamRuntime>,
         Arc<rp_mail::classify::ClassifyRuntime>,
     )>,
+    /// The Bayesian classifier's learning. `None`: its endpoints answer 409.
+    spam_bayes: Option<Arc<rp_mail::spam_bayes::SpamBayes>>,
 }
 
 impl Admin {
@@ -101,6 +104,7 @@ impl Admin {
             spam: None,
             spam_settings: None,
             classify: None,
+            spam_bayes: None,
         }
     }
 
@@ -112,6 +116,12 @@ impl Admin {
         classify: Arc<rp_mail::classify::ClassifyRuntime>,
     ) -> Self {
         self.classify = Some((spam, classify));
+        self
+    }
+
+    /// The content filter's Bayesian classifier (docs/spam-engine.md 8).
+    pub fn with_spam_bayes(mut self, bayes: Arc<rp_mail::spam_bayes::SpamBayes>) -> Self {
+        self.spam_bayes = Some(bayes);
         self
     }
 
@@ -360,6 +370,7 @@ pub fn router<S: Clone + Send + Sync + 'static>(admin: Admin) -> Router<S> {
             get(crypto::list_roots).post(crypto::create_root),
         )
         .route("/crypto/roots/{id}", delete(crypto::delete_root))
+        .merge(spam_bayes::routes())
         .route("/openapi.json", get(openapi_json))
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
@@ -595,5 +606,7 @@ struct ApiDoc;
 
 /// The OpenAPI 3.1 description, also served at `/api/admin/openapi.json`.
 pub fn openapi() -> utoipa::openapi::OpenApi {
-    ApiDoc::openapi()
+    let mut doc = ApiDoc::openapi();
+    doc.merge(<spam_bayes::BayesApi as OpenApi>::openapi());
+    doc
 }

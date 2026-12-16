@@ -15,6 +15,7 @@ mod organize;
 mod queue;
 pub mod sieve;
 pub mod spam;
+pub mod spam_bayes;
 pub mod spam_campaign;
 pub mod spam_reputation;
 pub mod spam_writer;

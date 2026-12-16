@@ -32,9 +32,9 @@ pub struct SpamParts {
     pub runtime: Arc<SpamRuntime>,
     /// The optional local models (docs/classify.md).
     pub classify: Arc<rp_mail::classify::ClassifyRuntime>,
-    /// Told about every message learned (docs/spam-engine.md 8). The
-    /// feedback worker takes them once lane B's queue is merged.
-    #[allow(dead_code)]
+    /// The feedback queue, training jobs and Bayes cleanup, once started.
+    pub bayes: Option<Arc<rp_mail::spam_bayes::SpamBayes>>,
+    /// Told about every message learned (docs/spam-engine.md 8).
     pub listeners: Vec<Arc<dyn TrainingListener>>,
     /// Told about every submission, besides the contacts.
     pub observers: Vec<Arc<dyn SubmitObserver>>,
@@ -46,7 +46,11 @@ pub struct SpamParts {
 
 impl SpamParts {
     /// Builds every part. Nothing runs until [`SpamParts::start`].
-    pub async fn build(config: &Config, store: Arc<dyn Store>) -> anyhow::Result<Self> {
+    pub async fn build(
+        config: &Config,
+        store: Arc<dyn Store>,
+        mail: &Mail,
+    ) -> anyhow::Result<Self> {
         let reputation = ReputationSource::new(store.clone())
             .await
             .context("setting up sender reputation")?;
@@ -60,6 +64,9 @@ impl SpamParts {
             metrics.clone(),
         ));
         let mut analyzers = rp_spam::offline_analyzers();
+        analyzers.push(Arc::new(rp_spam::bayes::BayesAnalyzer::new(
+            rp_mail::spam_bayes::analyzer_data(mail),
+        )));
         // URL DNS lists ask with the same name servers as the inbound
         // filter; skipped while no list is configured.
         let servers = config.antispam.nameservers()?;
@@ -144,6 +151,7 @@ impl SpamParts {
         Ok(Self {
             runtime,
             classify,
+            bayes: None,
             listeners,
             observers,
             starts,
@@ -170,6 +178,20 @@ impl SpamParts {
             Ok(())
         });
         tasks.spawn(housekeeping(mail.clone(), hostname.to_owned()));
+        // Learning from users' moves and administrators' training, with
+        // every learner listening (docs/spam-engine.md 8).
+        let bayes = rp_mail::spam_bayes::SpamBayes::new(
+            mail.clone(),
+            self.runtime.engine.clone(),
+            self.listeners.clone(),
+            format!("{hostname}/{}", std::process::id()),
+        );
+        let worker = rp_mail::spam_bayes::spawn(bayes.clone());
+        tasks.spawn(async move {
+            worker.await.ok();
+            Ok(())
+        });
+        self.bayes = Some(bayes);
         let classify = mail.clone().run_classify(
             self.runtime.clone(),
             self.classify.clone(),

@@ -95,6 +95,9 @@ pub struct Config {
         Arc<rp_mail::spam::SpamRuntime>,
         Arc<rp_mail::classify::ClassifyRuntime>,
     )>,
+    /// The content filter's Bayesian classifier, for the admin API's
+    /// training endpoints. `None`: those answer 409.
+    pub spam_bayes: Option<Arc<rp_mail::spam_bayes::SpamBayes>>,
     /// The buffer behind the admin console's log page, filled by the
     /// process's log layer. `None` leaves the page empty.
     pub admin_logs: Option<rp_admin_api::LogBuffer>,
@@ -189,6 +192,7 @@ impl Config {
             spam: None,
             metrics_token: None,
             classify: None,
+            spam_bayes: None,
             admin_logs: None,
             calendars: None,
             crypto: None,
@@ -409,6 +413,9 @@ pub fn router(mail: Mail, config: &Config) -> anyhow::Result<Router> {
     }
     if let Some((spam, classify)) = &config.classify {
         admin = admin.with_classify(spam.clone(), classify.clone());
+    }
+    if let Some(bayes) = &config.spam_bayes {
+        admin = admin.with_spam_bayes(bayes.clone());
     }
     admin = admin.with_sieve_listener(config.managesieve_listen.clone());
     if let Some(logs) = &config.admin_logs {

@@ -6,6 +6,7 @@ mod directory;
 mod models;
 mod setup;
 mod spam;
+mod spam_bayes;
 mod sts;
 
 use anyhow::{Context, bail};
@@ -417,6 +418,9 @@ enum Top {
     /// Check or move the message store (docs/storage.md)
     #[command(subcommand)]
     Blobs(BlobsCommand),
+    /// The content filter: train its classifier, show what it learned
+    #[command(subcommand)]
+    Antispam(spam_bayes::AntispamCommand),
     /// The content filter's local models (docs/classify.md)
     #[command(subcommand)]
     Models(ModelsCommand),
@@ -842,7 +846,10 @@ async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<
     // The content filter's parts, before the observers: it records who
     // users write to (docs/spam-engine.md 5, reputation).
     let mut spam_parts = if config.antispam.content_filter {
-        Some(spam::SpamParts::build(&config, postgres.clone() as Arc<dyn rp_store::Store>).await?)
+        Some(
+            spam::SpamParts::build(&config, postgres.clone() as Arc<dyn rp_store::Store>, &mail)
+                .await?,
+        )
     } else {
         None
     };
@@ -1042,6 +1049,7 @@ async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<
             .clone()
             .zip(spam_parts.as_ref().map(|parts| parts.classify.clone()));
         web.metrics_token = config.antispam.metrics_token.clone();
+        web.spam_bayes = spam_parts.as_ref().and_then(|parts| parts.bayes.clone());
         web.calendars = calendars.clone();
         web.crypto = crypto.clone();
         web.tls_names = tls_names(&config);
@@ -1209,6 +1217,9 @@ async fn main() -> anyhow::Result<()> {
             change_grant(&config, &address, domain.as_deref(), false).await
         }
         Top::Dns { domain, check } => print_dns(&config, &domain, check).await,
+        Top::Antispam(command) => {
+            spam_bayes::run(open_mail(&config).await?, &config.hostname, command).await
+        }
         Top::Blobs(BlobsCommand::Check { backend }) => {
             let backend = match backend {
                 Some(name) => config.blobs.named(&name)?,

@@ -276,12 +276,18 @@ What keeps the heuristics quiet on ordinary mail (`heuristics.rs`):
 
 `BAYES_SPAM` 4.0 and `BAYES_HAM` −2.0, scaled by confidence.
 
-- Tokens: words (Unicode word boundaries, NFKC, lower case, 2–40 chars,
-  numbers collapsed), word bigrams, subject tokens prefixed `s:`, URL hosts
-  `u:`, selected header tokens (`h:from-domain`, `h:list-id`, `h:mailer`,
-  `h:content-type`). Each token is hashed to 64 bits with SipHash-2-4 under
+- Tokens (`tokenize.rs`): words (runs of letters, digits and combining
+  marks found by hand, NFKC, lower case, 2–40 chars; a digit run inside a
+  word becomes `#`, a number alone its length class `#n<len>`; zero-width
+  characters and soft hyphens inside a word are dropped; runs over 160
+  characters are skipped; Han and kana, written without spaces, give
+  overlapping character pairs), word bigrams, subject tokens prefixed
+  `s:`, URL hosts and registrable domains `u:`, and header tokens
+  `h:fromdom:`, `h:listid:`, `h:mailer:` (the product, without version)
+  and `h:ctype:`. Each token is hashed to 64 bits with SipHash-2-4 under
   a per-installation secret key (`spam_engine_settings.token_key`), so the
-  database holds no words.
+  database holds no words. The key is made by the first training; an
+  analysis never makes it (no key: nothing learned, neutral).
 - At most `bayes.maxTokens` distinct tokens per message (1000).
 - Probability per token: Robinson's `f(w) = (s·x + n·p(w)) / (s + n)` with
   `s = 1`, `x = 0.5`; combination by Fisher's χ² (SpamBayes), computed in
@@ -290,9 +296,18 @@ What keeps the heuristics quiet on ordinary mail (`heuristics.rs`):
   (default 0.9) for spam, below `bayes.hamThreshold` (0.1) for ham.
 - Scopes: user (account id), domain (domain name), global. The engine uses
   the most specific scope whose samples reach `minSpam` and `minHam`
-  (default 200 each). Below every minimum: neutral (rule 8).
-- Expiry: token rows not seen for `tokenTtlDays` (180) are deleted by the
-  daily cleanup (one node, `job_lease`).
+  (default 200 each). Below every minimum: neutral (rule 8). One message
+  reads at most 8 distinct scopes (global, then domains, then users in
+  recipient order); a recipient whose own scope did not fit falls back to
+  its domain or the global scope. The trace's `facts` give, per
+  recipient, the scope used, the probability, the confidence and the
+  scope's spam and ham counts.
+- Expiry: token rows no training touched for `tokenTtlDays` (180), and
+  trainings not changed for as long, are deleted by the daily cleanup
+  (one node at a time, `job_lease`), with user scopes of deleted accounts
+  and finished queue rows older than 7 days. Classifying does not touch
+  `last_seen`: deliveries never write. A training whose record expired is
+  counted again if the message is learned again.
 
 ### ml (Cpu, Phase 5)
 
@@ -559,6 +574,14 @@ themselves), except through JMAP when the webmail sets `$junk`/`$notjunk`
 together with the move (that is the same move). Sieve, delivery, MCP and
 server-side rule runs call `rp-mail` functions without this hook.
 
+IMAP: MOVE, UID MOVE, COPY and UID COPY, by the roles of the selected and
+the target mailbox. JMAP `Email/set`: an email that gains the junk mailbox
+while it was in no Trash (spam), or loses it while gaining a mailbox that
+is neither Trash nor Junk (ham); the email's mailboxes are read before and
+after the update only when the patch names the junk mailbox or replaces
+`mailboxIds` whole. Queueing has a 5-second limit and only logs a
+failure: it never fails or slows the user's command.
+
 The call inserts rows into `spam_feedback` and returns; a worker (one node
 at a time through `job_lease`) processes the queue in batches:
 
@@ -575,27 +598,65 @@ at a time through `job_lease`) processes the queue in batches:
 5. count a false positive (ham out of Junk) or false negative (spam out of
    a non-Junk mailbox) for the metrics.
 
-Rules of the queue:
+Rules of the queue (`rp-mail/src/spam_bayes/feedback.rs`, checked by a
+seeded model test):
 
 1. Every row is processed at least once; processing is idempotent (rule 6),
    so a crash between steps repeats safely.
-2. Rows of one (account, email) are processed in insertion order; a later
-   row supersedes an earlier unprocessed one.
-3. A user has at most `bayes.dailyUserLimit` (500) trainings a day; more
-   are recorded and skipped (poisoning bound).
+2. Rows of one (account, email) are processed in insertion order (ids are
+   UUIDv7); a row learns only while it is `pending` and no later row of
+   the same email exists. The store checks both inside the training's
+   transaction, after it locked the scopes, so a node that lost the lease
+   or a newer action processed first can never be overwritten by an
+   older one; the older row becomes `superseded`.
+3. A user has at most `bayes.dailyUserLimit` (500) trainings in any 24
+   hours; more are recorded as `limited` and skipped (poisoning bound).
 4. Each training adds at most one count per distinct token per class.
+5. A training of all of a message's scopes is one transaction; it locks
+   the scopes' rows in a fixed order, so trainings of one scope are serial
+   and never deadlock.
+6. The listeners hear of a row after its training committed (the row is
+   then `trained`) and before it is `done`; a row left `trained` by a
+   crash is told again, so listeners must accept an event twice. The
+   worker checks its lease before every row and before telling the
+   listeners; a node paused past its lease may still tell one stale event
+   (the Bayes counts stay right: rule 2).
+7. A message gone before the worker read it is `gone`; a row that fails
+   20 times is `failed` (a round stops at its first failure, so an outage
+   costs one row one try per round); a row whose label is neither spam
+   nor ham fails at once.
+
+Known limits of the order of actions: a row's id is made when the move
+has committed, on the clock of the node that ran it, so two moves of one
+message on two nodes within their clock skew may be ordered wrongly. The
+JMAP hook reads the email's mailboxes before the update outside the
+account's lock, so an IMAP move between that read and the update may be
+judged from the wrong "before".
+
+Row states: `pending`, `trained`, `done`, `superseded`, `gone`, `limited`,
+`failed`. Training a mailbox (`train-mailbox` job) teaches the global
+scope and the account's domain with source `admin`, and may run on any
+node: a node taking over a job whose lease ran out resumes after the last
+UID in its progress. An uploaded file (`train-file`) teaches the global
+scope with source `import`; the node that received it holds it in memory
+(200 MiB in all per node) and works it. If that node dies, nobody has the
+bytes: once its lease runs out any node fails the job and the file must
+be sent again.
 
 Administrator training: from uploaded EML or MBOX files, or from a mailbox
 of an account ("train from Junk as spam, from Inbox as ham"), as background
-jobs (`spam_job`) with progress. `rustpost antispam train` and `rustpost
-antispam evaluate` do the same from the command line.
+jobs (`spam_job`) with progress. `rustpost antispam train` does the same from the command line, and
+`rustpost-spam-eval` measures a labeled set (section 13).
 
 ## 9. Storage (migrations 0030–0033)
 
 - 0030 `spam_engine_settings` (one row: JSON document, revision, token key),
   `spam_domain_policy`, `spam_user_pref`, `spam_quarantine`,
   `spam_disagreement`, `spam_job`.
-- 0031 `spam_bayes_scope`, `spam_token`, `spam_training`, `spam_feedback`.
+- 0031 `spam_bayes_scope` (kind, id, spam and ham totals, last training),
+  `spam_token` (scope, hash, spam, ham, last_seen), `spam_training`
+  (scope, digest, label, source, token hashes as u64 little endian),
+  `spam_feedback` (the queue).
 - 0032 `spam_reputation`, `spam_correspondent`, `spam_fingerprint`,
   `spam_fingerprint_report`, `spam_report` (reports applied, for
   idempotence), `spam_delivery` (the keys of delivered messages, for
@@ -626,7 +687,7 @@ policies, which a domain admin may read and change for their domains.
 | `GET /metrics` | Prometheus text (also `GET /metrics` on the admin listener with `metrics_token`) |
 | `GET /bayes` | per scope: spam, ham, tokens, last training |
 | `POST /bayes/reset` `{ "scope", "confirm": "RESET" }` | 204 |
-| `POST /train` multipart (`file`, `label`, `format`: eml/mbox) | 202 `Job` |
+| `POST /train` file body or multipart (`file`, `label`, `format`: eml/mbox) | 202 `Job` |
 | `POST /train/mailbox` `{ "account", "mailbox", "label" }` | 202 `Job` |
 | `GET /jobs`, `GET /jobs/{id}`, `POST /jobs/{id}/cancel` | `Job` |
 | `GET /models`, `POST /models/train`, `POST /models/{id}/activate` | `Model` |

@@ -39,10 +39,11 @@ D Rspamd, E logistic regression, F local models, W web console.
 - [ ] Wire `heuristics()`, `urls()` and `url_lists(resolver, metrics)` into the engine's analyzer list (integration)
 
 ## Phase 3: Bayes and feedback (lane B)
-- [ ] Tokenizer, keyed hashing, Fisher combination
-- [ ] Migration 0031, token store, scopes, cleanup
-- [ ] Feedback queue, worker, corrections, limits; IMAP and JMAP hooks
-- [ ] Administrator training from mailboxes, EML and MBOX; CLI
+- [x] Tokenizer, keyed hashing, Fisher combination
+- [x] Migration 0031, token store, scopes, cleanup
+- [x] Feedback queue, worker, corrections, limits; IMAP and JMAP hooks
+- [x] Administrator training from mailboxes, EML and MBOX; CLI
+- [ ] Wire into the server: `BayesAnalyzer::new(rp_mail::spam_bayes::analyzer_data(&mail))` in the engine, `rp_mail::spam_bayes::spawn(SpamBayes::new(...))` in `serve`, `rp_http::Config::spam_bayes` (integrator)
 
 ## Phase 4: reputation and campaigns (lane C)
 - [x] Migration 0032, decayed counters, buffered writer (model test and component tests: detect 42 of 42 seeded bugs)
