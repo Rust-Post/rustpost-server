@@ -45,7 +45,7 @@ D Rspamd, E logistic regression, F local models, W web console.
 - [ ] Administrator training from mailboxes, EML and MBOX; CLI
 
 ## Phase 4: reputation and campaigns (lane C)
-- [x] Migration 0032, decayed counters, buffered writer (model test: detects 22 of 22 seeded bugs)
+- [x] Migration 0032, decayed counters, buffered writer (model test and component tests: detect 42 of 42 seeded bugs)
 - [x] Contacts and correspondents
 - [x] SimHash, LSH bands, reports per organization
 - [x] Admin API: reputation lookup and reset, campaign list

@@ -435,6 +435,31 @@ mod tests {
     }
 
     #[test]
+    fn backoff_doubles_up_to_its_cap_and_nothing_is_due_in_flight() {
+        let mut buffer = Buffer::new(
+            Config {
+                max_attempts: 10,
+                ..config()
+            },
+            1,
+        );
+        buffer.record("a", Count(1), 0);
+        let mut now = 10;
+        let mut waits = Vec::new();
+        for attempt in 1..=5 {
+            let batch = buffer.next(now, false).unwrap();
+            assert_eq!(buffer.deadline(), None, "in flight");
+            let Outcome::Retry { at } = buffer.done(&batch.id, attempt, Answer::Failed, now) else {
+                panic!("not retried");
+            };
+            assert_eq!(buffer.deadline(), Some(at));
+            waits.push(at - now);
+            now = at;
+        }
+        assert_eq!(waits, [2, 4, 8, 8, 8]);
+    }
+
+    #[test]
     fn closing_seals_and_sends_at_once() {
         let mut buffer = Buffer::new(config(), 1);
         buffer.record("a", Count(1), 0);

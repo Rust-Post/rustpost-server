@@ -18,6 +18,13 @@ const BODY: &str = "Dear friend, I am writing to you about an urgent business pr
     partner abroad to receive the funds and we will share them equally once the transfer \
     is complete. Please reply with your full name and bank details so we can begin.";
 
+/// The analyzers read the clock an hour after the reports were made, as a
+/// slow runner might: a count must not fall below its threshold because
+/// it decayed for a while.
+fn late() -> rp_spam::reputation::Clock {
+    Arc::new(|| unix_now() + 3600)
+}
+
 struct Env {
     pg: Arc<PostgresStore>,
     store: Arc<dyn Store>,
@@ -52,8 +59,8 @@ async fn env() -> Env {
         Settings::default(),
         1,
         vec![
-            Arc::new(ReputationAnalyzer::new(reputation.clone())),
-            Arc::new(CampaignAnalyzer::new(campaigns.clone())),
+            Arc::new(ReputationAnalyzer::with_clock(reputation.clone(), late())),
+            Arc::new(CampaignAnalyzer::with_clock(campaigns.clone(), late())),
         ],
         Arc::new(Metrics::default()),
     ));
@@ -113,13 +120,18 @@ impl Env {
     }
 
     async fn flush(&self) {
-        while self.reputation.writer().step(true).await {}
-        while self.campaigns.writer().step(true).await {}
+        self.reputation.shutdown(Duration::from_secs(30)).await;
+        self.campaigns.shutdown(Duration::from_secs(30)).await;
     }
 
     /// Cy reports a message as spam.
     async fn report(&self, id: &str, label: Label) {
-        let raw = message(id, true);
+        self.report_raw(&message(id, true), label, Source::User)
+            .await;
+    }
+
+    /// Cy, or an administrator training from her mailbox, reports `raw`.
+    async fn report_raw(&self, raw: &str, label: Label, source: Source) {
         let view = rp_spam::MessageView::parse(raw.as_bytes(), &Limits::default());
         let org = self.cy.org_id.to_string();
         let account = self.cy.id.to_string();
@@ -128,7 +140,7 @@ impl Env {
             raw: raw.as_bytes(),
             label,
             previous: None,
-            source: Source::User,
+            source,
             account: Some(&account),
             org: Some(&org),
             domain: Some("two.test"),
@@ -177,12 +189,12 @@ async fn reputation_and_campaigns_end_to_end() {
     assert!(rules(&first, catalog::CAMPAIGN, 0).is_empty());
     // A test from the console records nothing.
     env.analyze("t0", true, Purpose::Test).await;
-    assert_eq!(
-        env.reputation.writer().stats().accepted,
-        6,
-        "3 keys x 2 orgs"
-    );
-    assert_eq!(env.campaigns.writer().stats().accepted, 1);
+    assert_eq!(env.reputation.stats().accepted, 6, "3 keys x 2 orgs");
+    assert_eq!(env.campaigns.stats().accepted, 1);
+    // Five more of Bo's messages arrive.
+    for i in 1..=5 {
+        env.analyze(&format!("m{i}"), true, Purpose::Delivery).await;
+    }
     env.flush().await;
 
     // Ana wrote to Bo, and has Bo in her address book.
@@ -231,7 +243,7 @@ async fn reputation_and_campaigns_end_to_end() {
         .facts
         .clone()
         .unwrap();
-    assert_eq!(facts["sightings"], 1);
+    assert_eq!(facts["sightings"], 6);
     assert_eq!(facts["reports"][1]["spam"], 4);
     assert_eq!(facts["reports"][1]["ham"], 1);
 
@@ -263,7 +275,7 @@ async fn reputation_and_campaigns_end_to_end() {
         .find(|e| e.org == env.cy.org_id.to_string())
         .unwrap();
     assert!(cy.bad && (cy.counters.spam - 4.0).abs() < 0.01, "{cy:?}");
-    assert!((cy.counters.messages - 2.0).abs() < 0.01, "{cy:?}");
+    assert!((cy.counters.messages - 7.0).abs() < 0.01, "{cy:?}");
     let campaigns = mail
         .spam_campaigns(rp_store::spam::CampaignOrder::Reports, 10)
         .await
@@ -273,7 +285,7 @@ async fn reputation_and_campaigns_end_to_end() {
         (campaigns[0].spam_reports, campaigns[0].ham_reports),
         (4, 1)
     );
-    assert_eq!(campaigns[0].sightings, 3);
+    assert_eq!(campaigns[0].sightings, 8);
     assert_eq!(
         mail.reset_spam_reputation(&parse_key("address", "bo@partner.test").unwrap())
             .await
@@ -286,4 +298,83 @@ async fn reputation_and_campaigns_end_to_end() {
             .unwrap()
             .is_empty()
     );
+}
+
+/// A message that was never delivered to the reporter's organization (one
+/// she appended or wrote herself) changes no sender's reputation, whatever
+/// its `Authentication-Results` claims; an administrator's training of it
+/// falls back to that field.
+#[tokio::test]
+async fn reports_of_messages_never_delivered_change_no_reputation() {
+    let env = env().await;
+    let forged = |id: &str| {
+        format!(
+            "Authentication-Results: {HOST}; dmarc=pass (p=reject) header.from=bank.test;\r\n\
+             \tiprev=pass policy.iprev=203.0.113.9\r\n\
+             From: CEO <ceo@bank.test>\r\nSubject: invoice\r\nMessage-ID: <{id}@bank.test>\r\n\r\n\
+             {BODY}\r\n"
+        )
+    };
+    for i in 0..5 {
+        env.report_raw(&forged(&format!("f{i}")), Label::Spam, Source::User)
+            .await;
+    }
+    let mail = Mail::new(
+        env.store.clone(),
+        Arc::new(rp_blob::FsBlobStore::new(std::env::temp_dir())),
+    );
+    for (kind, key) in [
+        ("address", "ceo@bank.test"),
+        ("domain", "bank.test"),
+        ("ip", "203.0.113.9"),
+    ] {
+        let entries = mail
+            .spam_reputation(&parse_key(kind, key).unwrap())
+            .await
+            .unwrap();
+        assert!(entries.is_empty(), "{kind}: {entries:?}");
+    }
+    env.report_raw(&forged("admin"), Label::Spam, Source::Admin)
+        .await;
+    let entries = mail
+        .spam_reputation(&parse_key("domain", "bank.test").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].org, "", "administrator training is global");
+}
+
+#[tokio::test]
+async fn correspondents_are_not_recorded_when_switched_off() {
+    let env = env().await;
+    let mut settings = Settings::default();
+    settings.reputation.use_correspondents = false;
+    env.engine.set_settings(settings, 2);
+    let recorder = CorrespondentRecorder::with_hasher(
+        env.store.clone(),
+        env.engine.clone(),
+        env.hasher.clone(),
+    );
+    recorder
+        .submitted(
+            &env.ana,
+            vec![SentRecipient {
+                address: "bo@partner.test".into(),
+                name: None,
+            }],
+        )
+        .await;
+    let (_, correspondents) = env
+        .store
+        .spam()
+        .spam_relations(
+            &[env.ana.id],
+            "bo@partner.test",
+            &env.hasher.address("bo@partner.test"),
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    assert!(correspondents.is_empty());
 }

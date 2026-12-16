@@ -23,6 +23,13 @@ RETURNS BIGINT[] LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
     FROM (SELECT DISTINCT x FROM unnest(a || b) AS u(x) ORDER BY x LIMIT k) s
 $$;
 
+-- Band `i` (0 to 3, low bits first) of a 64-bit fingerprint stored as a
+-- signed BIGINT: the same as rp_spam::simhash::bands.
+CREATE FUNCTION spam_band(hash BIGINT, i INT)
+RETURNS INT LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+    SELECT ((hash >> (16 * i)) & 65535)::INT
+$$;
+
 -- Decayed counters per sender key and organization. Reputation belongs to
 -- an organization (rule 7): a recipient's verdict reads its
 -- organization's row plus the global one (org_id ''), which only
@@ -109,8 +116,25 @@ CREATE TABLE spam_report (
 );
 CREATE INDEX spam_report_at ON spam_report (at);
 
+-- The keys each delivered message had, per organization and keyed hash
+-- of the message digest (SHA-256 of Message-ID and body): what the
+-- analyzer authenticated at delivery (docs/spam-engine.md rule 9). A
+-- user's report of the message uses these keys and nothing its header
+-- fields claim, so a message a user wrote or appended changes no sender's
+-- reputation. Kept 30 days.
+CREATE TABLE spam_delivery (
+    org_id TEXT NOT NULL,
+    digest BYTEA NOT NULL,
+    kind TEXT NOT NULL,
+    key BYTEA NOT NULL,
+    at BIGINT NOT NULL,
+    PRIMARY KEY (org_id, digest, kind)
+);
+CREATE INDEX spam_delivery_at ON spam_delivery (at);
+
 -- Batches of sightings already applied: a node retries a batch whose
--- answer it lost with the same id, and it is applied once. Kept a day.
+-- answer it lost with the same id, and it is applied once. Kept a day by
+-- the database's clock.
 CREATE TABLE spam_batch (
     id TEXT PRIMARY KEY,
     applied_at BIGINT NOT NULL

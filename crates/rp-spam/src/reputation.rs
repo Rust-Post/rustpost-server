@@ -13,7 +13,9 @@
 //! 2. Reputation belongs to an organization: the counters a recipient's
 //!    verdict reads are those of the recipient's organization, plus the
 //!    global ones that only administrator training writes (rule 7). One
-//!    tenant's reports never change another tenant's verdicts.
+//!    tenant's reports never change another tenant's verdicts. A recipient
+//!    without an organization reads the global counters only and adds
+//!    nothing to any.
 //! 3. Every counter decays exponentially with `halfLifeDays`; the short
 //!    counter for spikes with [`SHORT_HALF_LIFE_DAYS`]. Adding an update
 //!    made at time `t` to a counter as of `T` gives the same result in any
@@ -23,8 +25,11 @@
 //!    seen `minMessages` times (reports count as sightings too, so a sender
 //!    known only from training files can be bad). It is good from
 //!    `goodMessages` messages with a spam ratio below a quarter of
-//!    `badRatio`. A free mail domain's good reputation is never used: it
-//!    says nothing about one of its millions of users.
+//!    `badRatio`. Counts are compared with these thresholds in whole
+//!    messages (rounded), so a count does not fall below a threshold
+//!    seconds after it reached it because it decays. A free mail domain's
+//!    reputation, good or bad, is never used: it says nothing about one of
+//!    its millions of users.
 //! 5. `REP_SPIKE` fires when the short-window rate is `spikeFactor` times
 //!    the long-window rate before it, for a sender known for a week, and
 //!    never for authenticated mail that says it is bulk or automated
@@ -247,11 +252,11 @@ impl Counters {
     }
 
     pub fn is_bad(&self, settings: &Reputation) -> bool {
-        self.observed() >= settings.min_messages && self.spam_ratio() >= settings.bad_ratio
+        whole(self.observed()) >= settings.min_messages && self.spam_ratio() >= settings.bad_ratio
     }
 
     pub fn is_good(&self, settings: &Reputation) -> bool {
-        self.messages >= settings.good_messages
+        whole(self.messages) >= settings.good_messages
             && self.spam_ratio() < settings.bad_ratio * GOOD_RATIO_SHARE
     }
 
@@ -262,7 +267,7 @@ impl Counters {
         if age_days < SPIKE_MIN_AGE_DAYS {
             return None;
         }
-        if self.short < (2.0 * settings.min_messages).max(10.0) {
+        if whole(self.short) < (2.0 * settings.min_messages).max(10.0) {
             return None;
         }
         // How many days of sending a decayed counter of this age holds.
@@ -277,6 +282,11 @@ impl Counters {
         let factor = recent / before;
         (factor >= settings.spike_factor).then_some(factor)
     }
+}
+
+/// A decayed count in whole messages, for thresholds (rule 4).
+fn whole(count: f64) -> f64 {
+    count.round()
 }
 
 /// What the analyzer asks the store.
@@ -313,7 +323,12 @@ pub struct Found {
 /// organization it went to.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Sighting {
+    /// The recipients' organizations; never empty.
     pub orgs: Vec<String>,
+    /// The message's digest (SHA-256 of its Message-ID and body): the
+    /// store remembers which keys a delivered message had, so a report of
+    /// it later uses those and nothing its header fields claim.
+    pub digest: [u8; 32],
     pub keys: Vec<Key>,
     pub at: i64,
     /// `reputation.halfLifeDays` of the settings the message was analysed
@@ -470,9 +485,9 @@ impl Sender {
     }
 }
 
-/// The organization a recipient's verdict reads.
-fn org_of(recipient: &crate::engine::Recipient) -> String {
-    recipient.org.clone().unwrap_or_default()
+/// The recipient's organization, if it has one (rule 2).
+fn org_of(recipient: &crate::engine::Recipient) -> Option<String> {
+    recipient.org.clone().filter(|org| !org.is_empty())
 }
 
 /// The question for the store about this message.
@@ -480,7 +495,12 @@ pub fn lookup(input: &Input, sender: &Sender) -> Lookup {
     let settings = &input.settings.reputation;
     let mut keys: BTreeSet<Key> = sender.keys().into_iter().collect();
     keys.extend(sender.claimed_keys());
-    let mut orgs: BTreeSet<String> = input.envelope.recipients.iter().map(org_of).collect();
+    let mut orgs: BTreeSet<String> = input
+        .envelope
+        .recipients
+        .iter()
+        .filter_map(org_of)
+        .collect();
     orgs.insert(GLOBAL.to_owned());
     let relations = sender
         .address
@@ -511,12 +531,18 @@ pub fn lookup(input: &Input, sender: &Sender) -> Lookup {
 /// only to its IP's).
 pub fn sighting(input: &Input, sender: &Sender, now: i64) -> Option<Sighting> {
     let keys = sender.keys();
-    if keys.is_empty() || input.envelope.recipients.is_empty() {
+    let orgs: BTreeSet<String> = input
+        .envelope
+        .recipients
+        .iter()
+        .filter_map(org_of)
+        .collect();
+    if keys.is_empty() || orgs.is_empty() {
         return None;
     }
-    let orgs: BTreeSet<String> = input.envelope.recipients.iter().map(org_of).collect();
     Some(Sighting {
         orgs: orgs.into_iter().collect(),
+        digest: input.view.digest,
         keys,
         at: now,
         half_life_days: input.settings.reputation.half_life_days,
@@ -556,14 +582,19 @@ pub fn judge(input: &Input, sender: &Sender, found: &Found, now: i64) -> Output 
         }
     };
     let address = sender.address.as_deref().map(Key::address);
-    let domain = sender.domain.as_deref().map(Key::domain);
+    // A free mail domain is never judged (rule 4).
+    let domain = sender
+        .domain
+        .as_deref()
+        .filter(|d| !free_mail(d))
+        .map(Key::domain);
     let ip = sender.ip.map(Key::ip);
     let claimed = sender.claimed_keys();
 
     let mut output = Output::default();
     let mut decisions = Vec::new();
     for (index, recipient) in input.envelope.recipients.iter().enumerate() {
-        let org = org_of(recipient);
+        let org = org_of(recipient).unwrap_or_default();
         let get = |key: &Option<Key>| key.as_ref().and_then(|k| view(&org, k));
         let (a, d, i) = (get(&address), get(&domain), get(&ip));
         let mut hits = Vec::new();
@@ -591,10 +622,6 @@ pub fn judge(input: &Input, sender: &Sender, found: &Found, now: i64) -> Output 
         } else {
             let good = [(&a, &address), (&d, &domain)]
                 .into_iter()
-                .filter(|(_, k)| {
-                    k.as_ref()
-                        .is_some_and(|k| k.kind != KeyKind::Domain || !free_mail(&k.value))
-                })
                 .find_map(|(c, k)| c.filter(|c| c.is_good(settings)).map(|c| (c, k)));
             if let Some((counters, key)) = good {
                 hits.push(
@@ -833,6 +860,28 @@ mod tests {
         assert!(counters(20.0, 1.0).is_good(&settings));
         assert!(!counters(20.0, 2.0).is_good(&settings), "10% spam");
         assert!(!counters(19.0, 0.0).is_good(&settings));
+        // Whole messages: five reports that decayed for an hour are still
+        // five; four and a half are not.
+        let hour = |c: Counters| {
+            Counters {
+                updated_at: -3600,
+                ..c
+            }
+            .at(0, &settings)
+        };
+        assert!(hour(counters(0.0, 5.0)).is_bad(&settings));
+        assert!(!counters(0.0, 4.4).is_bad(&settings));
+        assert!(hour(counters(20.0, 0.0)).is_good(&settings));
+        assert!(!counters(19.4, 0.0).is_good(&settings));
+        // A spike needs ten recent messages, in whole messages too.
+        let spiking = |short: f64| Counters {
+            messages: 12.0,
+            short,
+            first_seen: -100 * DAY,
+            ..Counters::default()
+        };
+        assert!(spiking(10.0).spike(0, &settings).is_some());
+        assert!(spiking(9.4).spike(0, &settings).is_none());
     }
 
     #[test]
@@ -1015,8 +1064,94 @@ mod tests {
             Purpose::Delivery,
         );
         let (_, data) = run(data, &input).await;
-        let keys = &data.lookups.lock().unwrap()[0].keys;
+        let keys = data.lookups.lock().unwrap()[0].keys.clone();
         assert!(keys.iter().all(|k| k.kind != KeyKind::Address), "{keys:?}");
+        // Authenticated for another domain than the From's: the From
+        // address is neither judged nor counted, nor asked about.
+        let data = FakeData {
+            found: Found {
+                counters: vec![(
+                    "orgA".into(),
+                    Key::address("bo@partner.test"),
+                    counters(50.0, 0.0),
+                )],
+                contacts: vec!["acct0".into()],
+                correspondents: vec!["acct0".into()],
+            },
+            ..FakeData::default()
+        };
+        let input = self::input("bo@partner.test", Some("relay.test"), "", Purpose::Delivery);
+        let (output, data) = run(data, &input).await;
+        assert_eq!(rules(&output, 0), Vec::<&str>::new());
+        assert!(data.lookups.lock().unwrap()[0].relations.is_none());
+        let sightings = data.sightings.lock().unwrap().clone();
+        assert!(
+            sightings[0].keys.iter().all(|k| k.kind != KeyKind::Address),
+            "{sightings:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_organizations_counters_add_to_the_global_ones() {
+        let address = Key::address("bo@partner.test");
+        // Neither is bad alone: 10% spam here, 3 reports globally.
+        let data = FakeData {
+            found: Found {
+                counters: vec![
+                    ("orgA".into(), address.clone(), counters(10.0, 1.0)),
+                    ("".into(), address.clone(), counters(0.0, 3.0)),
+                ],
+                ..Found::default()
+            },
+            ..FakeData::default()
+        };
+        let input = input("bo@partner.test", Some("partner.test"), "", Purpose::Test);
+        let (output, _) = run(data, &input).await;
+        assert_eq!(rules(&output, 0), ["REP_BAD"]);
+        assert_eq!(rules(&output, 1), Vec::<&str>::new());
+    }
+
+    #[tokio::test]
+    async fn recipients_without_an_organization_read_and_write_no_tenant() {
+        let address = Key::address("bo@partner.test");
+        let data = FakeData {
+            found: Found {
+                counters: vec![
+                    ("orgA".into(), address.clone(), counters(10.0, 9.0)),
+                    ("".into(), Key::domain("partner.test"), counters(30.0, 0.0)),
+                ],
+                ..Found::default()
+            },
+            ..FakeData::default()
+        };
+        let mut input = input(
+            "bo@partner.test",
+            Some("partner.test"),
+            "",
+            Purpose::Delivery,
+        );
+        for recipient in &mut input.envelope.recipients {
+            recipient.org = None;
+        }
+        let (output, data) = run(data, &input).await;
+        // Only the global counters: the good domain, not orgA's reports.
+        assert_eq!(rules(&output, 0), ["REP_GOOD"]);
+        assert_eq!(data.lookups.lock().unwrap()[0].orgs, [""]);
+        assert!(data.sightings.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_free_mail_domain_is_never_judged() {
+        let data = FakeData {
+            found: Found {
+                counters: vec![("orgA".into(), Key::domain("gmail.com"), counters(10.0, 9.0))],
+                ..Found::default()
+            },
+            ..FakeData::default()
+        };
+        let input = input("y@gmail.com", Some("gmail.com"), "", Purpose::Test);
+        let (output, _) = run(data, &input).await;
+        assert_eq!(rules(&output, 0), Vec::<&str>::new());
     }
 
     #[tokio::test]
@@ -1087,5 +1222,26 @@ mod tests {
         )
         .await;
         assert!(!rules(&output, 0).contains(&"REP_SPIKE"));
+        // Unauthenticated, a list header proves nothing: its network spikes.
+        let ip = Key::ip("198.51.100.20".parse().unwrap());
+        let found = Found {
+            counters: vec![("orgA".into(), ip, spiking)],
+            ..Found::default()
+        };
+        let unauthenticated = input(
+            "news@shop.test",
+            None,
+            "List-Unsubscribe: <mailto:u@shop.test>\r\n",
+            Purpose::Test,
+        );
+        let (output, _) = run(
+            FakeData {
+                found,
+                ..FakeData::default()
+            },
+            &unauthenticated,
+        )
+        .await;
+        assert!(rules(&output, 0).contains(&"REP_SPIKE"));
     }
 }

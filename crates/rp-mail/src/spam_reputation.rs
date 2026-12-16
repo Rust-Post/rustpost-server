@@ -13,7 +13,7 @@
 //!
 //! ```ignore
 //! let reputation = ReputationSource::new(store.clone()).await?;
-//! tokio::spawn(reputation.writer().run());
+//! tokio::spawn(reputation.clone().run());
 //! analyzers.push(Arc::new(ReputationAnalyzer::new(reputation.clone())));
 //! let engine = Arc::new(Engine::new(settings, revision, analyzers, metrics));
 //! listeners.push(Arc::new(ReputationTrainer::new(store.clone(), engine.clone(), hostname).await?));
@@ -21,8 +21,24 @@
 //!     Arc::new(contacts), Arc::new(CorrespondentRecorder::new(store.clone(), engine.clone()).await?),
 //! ])));
 //! // daily, on every node (one does the work): purge(&*store, &engine.settings().0, node).await
-//! // on shutdown: reputation.writer().shutdown(Duration::from_secs(2)).await
+//! // on shutdown, with at least WRITE_TIMEOUT to spare:
+//! // reputation.shutdown(Duration::from_secs(6)).await
 //! ```
+//!
+//! Rules this module keeps (with those of `rp_spam::reputation`):
+//!
+//! 1. A user's report changes the reputation of exactly the keys the
+//!    analyzer authenticated when the message was delivered to the user's
+//!    organization, remembered by message digest for [`DELIVERY_DAYS`].
+//!    A message that was not delivered there (appended, imported, written
+//!    by the user, or older) changes no sender's reputation, whatever its
+//!    header fields claim (rule 9).
+//! 2. Administrator training without a delivery record falls back to our
+//!    own `Authentication-Results` field: the administrator chose the
+//!    messages.
+//! 3. A user without an organization reports nothing (rule 7).
+//! 4. Recording correspondents never holds a submission up for more than
+//!    [`OBSERVER_TIMEOUT`].
 
 use crate::spam_writer::{Writer, node_nonce};
 use crate::{Mail, MailError, Result, SentRecipient, SubmitObserver, unix_now};
@@ -37,11 +53,14 @@ use rp_spam::reputation::{
 pub use rp_spam::reputation::{Key, KeyKind};
 use rp_spam::{Engine, Settings};
 use rp_store::Store;
-use rp_store::spam::{HalfLives, ReportChange, ReputationDelta, ReputationRecord, SpamReport};
+use rp_store::spam::{
+    DeliveryRecord, HalfLives, ReportChange, ReputationDelta, ReputationRecord, SpamReport,
+};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// The scheduled job that deletes old counters and fingerprints.
 pub const PURGE_JOB: &str = "spam-reputation-purge";
@@ -51,6 +70,10 @@ const KEEP_DAYS: i64 = 400;
 const PURGE_CHUNK: i64 = 1000;
 /// What a counter that decayed below counts as nothing, for the purge.
 const NEGLIGIBLE: f64 = 0.01;
+/// How long a delivered message's keys are remembered for reports.
+pub const DELIVERY_DAYS: i64 = 30;
+/// The longest the correspondent recorder holds a submission up.
+pub const OBSERVER_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Keyed hashes of what the store must not hold in clear.
 pub struct SpamHasher {
@@ -93,6 +116,17 @@ impl SpamHasher {
         self.digest("rp-spam correspondent", &[&address])[..16].to_vec()
     }
 
+    /// A message's digest, for the delivery records.
+    pub fn message(&self, digest: &[u8; 32]) -> Vec<u8> {
+        let mut hash = Sha256::new();
+        hash.update((self.key.len() as u64).to_be_bytes());
+        hash.update(&self.key);
+        hash.update(b"rp-spam delivery");
+        hash.update([0]);
+        hash.update(digest);
+        hash.finalize()[..16].to_vec()
+    }
+
     /// A campaign's sender, for its sketches.
     pub fn sender(&self, sender: &str) -> u32 {
         let digest = self.digest("rp-spam campaign sender", &[sender]);
@@ -121,12 +155,39 @@ fn counters(record: &ReputationRecord) -> Counters {
 /// `(org, kind, key hash)`.
 type RowKey = (String, String, Vec<u8>);
 
+/// `(org, keyed message digest)`.
+type DeliveryKey = (String, Vec<u8>);
+
+/// The keys a delivered message had, waiting to be recorded.
+pub struct Delivered {
+    keys: Vec<(String, Vec<u8>)>,
+    at: i64,
+    count: u64,
+}
+
+impl rp_spam::buffer::Merge for Delivered {
+    /// The same message again (another copy to the organization): the
+    /// first record stays, as in the store.
+    fn merge(&mut self, other: Self) {
+        if other.at < self.at {
+            self.keys = other.keys;
+            self.at = other.at;
+        }
+        self.count += other.count;
+    }
+
+    fn updates(&self) -> u64 {
+        self.count
+    }
+}
+
 /// What the reputation analyzer reads and records through. It needs no
 /// settings: the half-life travels with each sighting.
 pub struct ReputationSource {
     store: Arc<dyn Store>,
     hasher: Arc<SpamHasher>,
     writer: Arc<Writer<RowKey, Delta>>,
+    deliveries: Arc<Writer<DeliveryKey, Delivered>>,
 }
 
 impl ReputationSource {
@@ -170,7 +231,35 @@ impl ReputationSource {
                         .collect();
                     store
                         .spam()
-                        .apply_reputation_batch(&id, &rows, lives, unix_now())
+                        .apply_reputation_batch(&id, &rows, lives)
+                        .await
+                        .map_err(|e| e.to_string())
+                })
+            }),
+        );
+        let sink_store = store.clone();
+        let deliveries = Writer::new(
+            "deliveries",
+            config,
+            node_nonce(),
+            Box::new(move |id, entries: Arc<Vec<(DeliveryKey, Delivered)>>| {
+                let store = sink_store.clone();
+                Box::pin(async move {
+                    let rows: Vec<DeliveryRecord> = entries
+                        .iter()
+                        .flat_map(|((org, digest), delivered)| {
+                            delivered.keys.iter().map(|(kind, key)| DeliveryRecord {
+                                org: org.clone(),
+                                digest: digest.clone(),
+                                kind: kind.clone(),
+                                key: key.clone(),
+                                at: delivered.at,
+                            })
+                        })
+                        .collect();
+                    store
+                        .spam()
+                        .record_deliveries(&id, &rows)
                         .await
                         .map_err(|e| e.to_string())
                 })
@@ -180,12 +269,23 @@ impl ReputationSource {
             store,
             hasher,
             writer: Arc::new(writer),
+            deliveries: Arc::new(deliveries),
         })
     }
 
-    /// The buffered writer: spawn its `run`, call its `shutdown` on stop.
-    pub fn writer(&self) -> Arc<Writer<RowKey, Delta>> {
-        self.writer.clone()
+    /// Writes buffered counters and deliveries as they fall due, forever.
+    pub async fn run(self: Arc<Self>) {
+        tokio::join!(self.writer.clone().run(), self.deliveries.clone().run());
+    }
+
+    /// Writes everything still buffered, within `limit` (a clean stop).
+    pub async fn shutdown(&self, limit: Duration) {
+        tokio::join!(self.writer.shutdown(limit), self.deliveries.shutdown(limit));
+    }
+
+    /// Counter updates accepted, written and dropped.
+    pub fn stats(&self) -> rp_spam::buffer::Stats {
+        self.writer.stats()
     }
 }
 
@@ -240,14 +340,27 @@ impl ReputationData for ReputationSource {
 
     fn sighting(&self, sighting: Sighting) {
         let half_life = sighting.half_life_days;
-        for key in &sighting.keys {
-            let hash = self.hasher.key(key);
-            for org in &sighting.orgs {
+        let keys: Vec<(String, Vec<u8>)> = sighting
+            .keys
+            .iter()
+            .map(|key| (key.kind.as_str().to_owned(), self.hasher.key(key)))
+            .collect();
+        let digest = self.hasher.message(&sighting.digest);
+        for org in &sighting.orgs {
+            for (kind, hash) in &keys {
                 self.writer.record(
-                    (org.clone(), key.kind.as_str().to_owned(), hash.clone()),
+                    (org.clone(), kind.clone(), hash.clone()),
                     Delta::one(sighting.at, half_life),
                 );
             }
+            self.deliveries.record(
+                (org.clone(), digest.clone()),
+                Delivered {
+                    keys: keys.clone(),
+                    at: sighting.at,
+                    count: 1,
+                },
+            );
         }
     }
 }
@@ -305,14 +418,16 @@ fn client_ip(value: &str) -> Option<IpAddr> {
 }
 
 /// Who a report counts as, and for which organization (rule 7): a user's
-/// for their organization, an administrator's for everyone.
-pub(crate) fn reporter(event: &Trained<'_>) -> (String, String) {
+/// for their organization, an administrator's for everyone. `None` for a
+/// user without an account or an organization (rule 3).
+pub(crate) fn reporter(event: &Trained<'_>) -> Option<(String, String)> {
     match event.source {
-        Source::User => (
-            event.account.unwrap_or("unknown").to_owned(),
-            event.org.unwrap_or_default().to_owned(),
-        ),
-        Source::Admin | Source::Import => ("admin".to_owned(), reputation::GLOBAL.to_owned()),
+        Source::User => {
+            let account = event.account.filter(|a| !a.is_empty())?;
+            let org = event.org.filter(|o| !o.is_empty())?;
+            Some((account.to_owned(), org.to_owned()))
+        }
+        Source::Admin | Source::Import => Some(("admin".to_owned(), reputation::GLOBAL.to_owned())),
     }
 }
 
@@ -348,15 +463,32 @@ impl ReputationTrainer {
     }
 
     pub async fn train(&self, event: &Trained<'_>) -> Result<Option<ReportChange>> {
-        let keys = message_keys(event.raw, event.view, &self.hostname);
-        if keys.is_empty() {
+        let Some((reporter, org)) = reporter(event) else {
+            return Ok(None);
+        };
+        // Rule 1: the keys the message had when it was delivered to the
+        // organization whose mailbox holds it.
+        let delivered = match event.org.filter(|o| !o.is_empty()) {
+            Some(mailbox_org) => {
+                self.store
+                    .spam()
+                    .delivery_keys(mailbox_org, &self.hasher.message(&event.view.digest))
+                    .await?
+            }
+            None => None,
+        };
+        let hashed: Vec<(String, Vec<u8>)> = match delivered {
+            Some(keys) => keys,
+            // Rule 2.
+            None if event.source.is_admin() => message_keys(event.raw, event.view, &self.hostname)
+                .iter()
+                .map(|k| (k.kind.as_str().to_owned(), self.hasher.key(k)))
+                .collect(),
+            None => Vec::new(),
+        };
+        if hashed.is_empty() {
             return Ok(None);
         }
-        let hashed: Vec<(String, Vec<u8>)> = keys
-            .iter()
-            .map(|k| (k.kind.as_str().to_owned(), self.hasher.key(k)))
-            .collect();
-        let (reporter, org) = reporter(event);
         let report = SpamReport {
             reporter,
             digest: event.view.digest.to_vec(),
@@ -429,13 +561,18 @@ impl SubmitObserver for CorrespondentRecorder {
             .iter()
             .map(|r| self.hasher.address(&r.address))
             .collect();
-        if let Err(error) = self
+        let write = self
             .store
             .spam()
-            .record_correspondents(account.id, &hashes, unix_now())
-            .await
-        {
-            tracing::warn!(%error, account = %account.id, "recording correspondents failed");
+            .record_correspondents(account.id, &hashes, unix_now());
+        match tokio::time::timeout(OBSERVER_TIMEOUT, write).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(%error, account = %account.id, "recording correspondents failed");
+            }
+            Err(_) => {
+                tracing::warn!(account = %account.id, "recording correspondents timed out");
+            }
         }
     }
 }
@@ -470,7 +607,14 @@ pub async fn purge(store: &dyn Store, settings: &Settings, node: &str) -> Result
     let mut purged = 0;
     loop {
         let n = spam
-            .purge_reputation(before, now, lives, NEGLIGIBLE, PURGE_CHUNK)
+            .purge_reputation(
+                before,
+                now - DELIVERY_DAYS * reputation::DAY,
+                now,
+                lives,
+                NEGLIGIBLE,
+                PURGE_CHUNK,
+            )
             .await?;
         purged += n;
         if n == 0 {
@@ -630,12 +774,20 @@ mod tests {
         };
         assert_eq!(
             reporter(&event(Source::User)),
-            ("acct".into(), "org1".into())
+            Some(("acct".into(), "org1".into()))
         );
-        assert_eq!(reporter(&event(Source::Admin)), ("admin".into(), "".into()));
+        assert_eq!(
+            reporter(&event(Source::Admin)),
+            Some(("admin".into(), "".into()))
+        );
         assert_eq!(
             reporter(&event(Source::Import)),
-            ("admin".into(), "".into())
+            Some(("admin".into(), "".into()))
         );
+        let orphan = Trained {
+            org: None,
+            ..event(Source::User)
+        };
+        assert_eq!(reporter(&orphan), None);
     }
 }

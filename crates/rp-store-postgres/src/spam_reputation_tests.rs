@@ -7,7 +7,8 @@ use rp_spam::campaign::{self, sketch_merge};
 use rp_spam::reputation::{combine, decay, half_life_secs};
 use rp_store::Store;
 use rp_store::spam::{
-    CampaignOrder, FingerprintDelta, HalfLives, ReportChange, ReputationDelta, SpamReport,
+    CampaignOrder, DeliveryRecord, FingerprintDelta, HalfLives, ReportChange, ReputationDelta,
+    SpamReport,
 };
 use std::sync::Arc;
 
@@ -54,19 +55,19 @@ async fn batches_decay_like_the_engine_and_apply_once() {
     let hl = half_lives();
     // Out of order: the later update first.
     assert!(
-        spam.apply_reputation_batch("n1-1", &[delta("o", b"k", 2.0, NOW)], hl, NOW)
+        spam.apply_reputation_batch("n1-1", &[delta("o", b"k", 2.0, NOW)], hl)
             .await
             .unwrap()
     );
     assert!(
-        spam.apply_reputation_batch("n2-1", &[delta("o", b"k", 3.0, NOW - 10 * DAY)], hl, NOW)
+        spam.apply_reputation_batch("n2-1", &[delta("o", b"k", 3.0, NOW - 10 * DAY)], hl)
             .await
             .unwrap()
     );
     // A retry of a batch that was applied changes nothing.
     assert!(
         !spam
-            .apply_reputation_batch("n1-1", &[delta("o", b"k", 2.0, NOW)], hl, NOW)
+            .apply_reputation_batch("n1-1", &[delta("o", b"k", 2.0, NOW)], hl)
             .await
             .unwrap()
     );
@@ -110,17 +111,12 @@ async fn the_sql_decay_is_the_engines() {
     ];
     for (i, (value, gap)) in cases.into_iter().enumerate() {
         let key = [i as u8];
-        spam.apply_reputation_batch(&format!("a{i}"), &[delta("o", &key, value, NOW)], hl, NOW)
+        spam.apply_reputation_batch(&format!("a{i}"), &[delta("o", &key, value, NOW)], hl)
             .await
             .unwrap();
-        spam.apply_reputation_batch(
-            &format!("b{i}"),
-            &[delta("o", &key, 1.0, NOW + gap)],
-            hl,
-            NOW,
-        )
-        .await
-        .unwrap();
+        spam.apply_reputation_batch(&format!("b{i}"), &[delta("o", &key, 1.0, NOW + gap)], hl)
+            .await
+            .unwrap();
         let row = &spam
             .reputation(&["o".into()], &[("address".into(), key.to_vec())])
             .await
@@ -130,6 +126,12 @@ async fn the_sql_decay_is_the_engines() {
             close(row.messages, expect),
             "case {i}: {} {expect}",
             row.messages
+        );
+        let expect = decay(value, gap, hl.short) + 1.0;
+        assert!(
+            close(row.short, expect),
+            "case {i}: short {} {expect}",
+            row.short
         );
     }
 }
@@ -170,7 +172,7 @@ async fn two_nodes_flushing_at_once_lose_and_double_nothing() {
                 // Two nodes updating the same rows may deadlock; the loser
                 // retries the same batch, as the writer does.
                 loop {
-                    match node.spam().apply_reputation_batch(id, rows, hl, NOW).await {
+                    match node.spam().apply_reputation_batch(id, rows, hl).await {
                         Ok(true) => {
                             applied += 1;
                             break;
@@ -329,7 +331,7 @@ async fn relations_come_from_contacts_and_correspondents() {
     assert_eq!(correspondents, [bo.id]);
     // Old correspondents go with the purge.
     let purged = spam
-        .purge_reputation(NOW + 10, NOW + 10, half_lives(), 1e-3, 100)
+        .purge_reputation(NOW + 10, 0, NOW + 10, half_lives(), 1e-3, 100)
         .await
         .unwrap();
     assert_eq!(purged, 1);
@@ -353,7 +355,6 @@ async fn lookups_resets_and_purges() {
             delta("o1", b"j", 4.0, NOW),
         ],
         hl,
-        NOW - 400 * DAY,
     )
     .await
     .unwrap();
@@ -363,12 +364,19 @@ async fn lookups_resets_and_purges() {
         ["o1", "o2"]
     );
     // The old, decayed row goes; the recent ones stay; so does the batch
-    // id, which is kept for a day only.
+    // id, kept a day by the database's clock whatever `now` says.
     let purged = spam
-        .purge_reputation(NOW - 30 * DAY, NOW, hl, 0.01, 100)
+        .purge_reputation(NOW - 30 * DAY, 0, NOW + 400 * DAY, hl, 0.01, 100)
         .await
         .unwrap();
-    assert_eq!(purged, 2, "one counter row and one batch id");
+    assert_eq!(purged, 1, "the counter row not updated since before");
+    assert!(
+        !spam
+            .apply_reputation_batch("b1", &[delta("o1", b"z", 1.0, NOW)], hl)
+            .await
+            .unwrap(),
+        "the batch id is still known"
+    );
     assert_eq!(
         spam.reputation_entries("address", b"k")
             .await
@@ -438,15 +446,11 @@ async fn fingerprints_merge_like_the_engine() {
                 sighting(negative, sender, true, at),
             ],
             k,
-            NOW,
         )
         .await
         .unwrap();
     }
-    let found = spam
-        .fingerprint_candidates(crate::spam_campaign::bands(hash), &[], 10)
-        .await
-        .unwrap();
+    let found = spam.fingerprint_candidates(hash, &[], 10).await.unwrap();
     assert_eq!(found.len(), 1);
     let row = &found[0];
     assert_eq!(row.hash, hash);
@@ -461,14 +465,14 @@ async fn fingerprints_merge_like_the_engine() {
     assert_eq!(sketch_merge(&expected.senders, &[]).len(), campaign::SKETCH);
     // A negative BIGINT keeps its 64 bits.
     let found = spam
-        .fingerprint_candidates(crate::spam_campaign::bands(negative), &[], 10)
+        .fingerprint_candidates(negative, &[], 10)
         .await
         .unwrap();
     assert_eq!(found[0].hash, negative);
     // A batch id applied before changes nothing.
     assert!(
         !spam
-            .apply_fingerprint_batch("f1", &[sighting(hash, 1, false, NOW)], k, NOW)
+            .apply_fingerprint_batch("f1", &[sighting(hash, 1, false, NOW)], k)
             .await
             .unwrap()
     );
@@ -488,7 +492,6 @@ async fn candidates_share_a_band_and_carry_their_organizations_reports() {
             sighting(stranger, 2, false, NOW),
         ],
         64,
-        NOW,
     )
     .await
     .unwrap();
@@ -514,7 +517,7 @@ async fn candidates_share_a_band_and_carry_their_organizations_reports() {
     );
     // A correction goes where the first report went, even when a nearer
     // fingerprint exists by now.
-    spam.apply_fingerprint_batch("c", &[sighting(near, 1, false, NOW)], 64, NOW)
+    spam.apply_fingerprint_batch("c", &[sighting(near, 1, false, NOW)], 64)
         .await
         .unwrap();
     assert_eq!(
@@ -524,11 +527,7 @@ async fn candidates_share_a_band_and_carry_their_organizations_reports() {
         Some(ReportChange::Corrected)
     );
     let found = spam
-        .fingerprint_candidates(
-            crate::spam_campaign::bands(near),
-            &["orgA".into(), "".into()],
-            10,
-        )
+        .fingerprint_candidates(near, &["orgA".into(), "".into()], 10)
         .await
         .unwrap();
     let mut hashes: Vec<i64> = found.iter().map(|f| f.hash).collect();
@@ -557,7 +556,7 @@ async fn candidates_share_a_band_and_carry_their_organizations_reports() {
         .await
         .unwrap();
     let found = spam
-        .fingerprint_candidates(crate::spam_campaign::bands(fresh), &["orgA".into()], 10)
+        .fingerprint_candidates(fresh, &["orgA".into()], 10)
         .await
         .unwrap();
     assert_eq!(found[0].reports, [("orgA".to_owned(), 1, 0)]);
@@ -570,4 +569,182 @@ async fn candidates_share_a_band_and_carry_their_organizations_reports() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[tokio::test]
+async fn a_correction_takes_back_the_first_label_as_it_decayed() {
+    let store = testing::store().await;
+    let spam = store.spam();
+    let hl = half_lives();
+    let keys = [("address".to_owned(), b"a".to_vec())];
+    // r1 and r2 report spam; two months (two half-lives) later r1 corrects
+    // hers: what is taken back is her report as it decayed, a quarter.
+    for reporter in ["r1", "r2"] {
+        spam.report_reputation(&report(reporter, 1, "o", "spam", NOW), &keys, hl)
+            .await
+            .unwrap();
+    }
+    let later = NOW + 60 * DAY;
+    // Mail arrived since: taking back an older label leaves it alone.
+    spam.apply_reputation_batch("m", &[delta("o", b"a", 4.0, later)], hl)
+        .await
+        .unwrap();
+    spam.report_reputation(&report("r1", 1, "o", "ham", later), &keys, hl)
+        .await
+        .unwrap();
+    let row = &spam.reputation(&["o".into()], &keys).await.unwrap()[0];
+    assert!(close(row.messages, 4.0), "{row:?}");
+    assert!(close(row.spam, 0.25), "{row:?}");
+    assert!(close(row.ham, 1.0), "{row:?}");
+    // After a reset, a correction takes back nothing it cannot find and
+    // leaves nothing negative behind to swallow later reports.
+    spam.reset_reputation("address", b"a").await.unwrap();
+    spam.report_reputation(&report("r3", 3, "o", "ham", later), &keys, hl)
+        .await
+        .unwrap();
+    spam.report_reputation(&report("r2", 1, "o", "ham", later), &keys, hl)
+        .await
+        .unwrap();
+    spam.report_reputation(&report("r4", 4, "o", "spam", later), &keys, hl)
+        .await
+        .unwrap();
+    let row = &spam.reputation(&["o".into()], &keys).await.unwrap()[0];
+    assert!(close(row.spam, 1.0) && close(row.ham, 2.0), "{row:?}");
+}
+
+#[tokio::test]
+async fn concurrent_corrections_move_one_count() {
+    let store = Arc::new(testing::store().await);
+    let keys = vec![("address".to_owned(), b"c".to_vec())];
+    store
+        .spam()
+        .report_reputation(&report("r", 4, "o", "spam", NOW), &keys, half_lives())
+        .await
+        .unwrap();
+    // The same user flips the label from several sessions at once.
+    let tasks: Vec<_> = (0..8)
+        .map(|i| {
+            let store = store.clone();
+            let keys = keys.clone();
+            let label = if i % 2 == 0 { "ham" } else { "spam" };
+            tokio::spawn(async move {
+                store
+                    .spam()
+                    .report_reputation(&report("r", 4, "o", label, NOW), &keys, half_lives())
+                    .await
+                    .unwrap()
+            })
+        })
+        .collect();
+    for task in tasks {
+        task.await.unwrap();
+    }
+    let row = &store.spam().reputation(&["o".into()], &keys).await.unwrap()[0];
+    assert!(close(row.spam + row.ham, 1.0), "{row:?}");
+    assert!(close(row.spam, 0.0) || close(row.spam, 1.0), "{row:?}");
+}
+
+#[tokio::test]
+async fn deliveries_remember_their_keys_once_per_organization() {
+    let store = testing::store().await;
+    let spam = store.spam();
+    let row = |org: &str, digest: u8, kind: &str, key: u8, at: i64| DeliveryRecord {
+        org: org.into(),
+        digest: vec![digest; 16],
+        kind: kind.into(),
+        key: vec![key; 16],
+        at,
+    };
+    assert!(
+        spam.record_deliveries(
+            "d1",
+            &[
+                row("o", 1, "address", 1, NOW),
+                row("o", 1, "ip", 2, NOW),
+                row("p", 1, "ip", 2, NOW),
+            ],
+        )
+        .await
+        .unwrap()
+    );
+    assert!(!spam.record_deliveries("d1", &[]).await.unwrap());
+    // The first record of a message stays.
+    spam.record_deliveries("d2", &[row("o", 1, "address", 9, NOW + 5)])
+        .await
+        .unwrap();
+    assert_eq!(
+        spam.delivery_keys("o", &[1; 16]).await.unwrap(),
+        Some(vec![
+            ("address".to_owned(), vec![1; 16]),
+            ("ip".to_owned(), vec![2; 16]),
+        ])
+    );
+    assert_eq!(
+        spam.delivery_keys("p", &[1; 16]).await.unwrap(),
+        Some(vec![("ip".to_owned(), vec![2; 16])])
+    );
+    assert_eq!(spam.delivery_keys("q", &[1; 16]).await.unwrap(), None);
+    assert_eq!(spam.delivery_keys("o", &[2; 16]).await.unwrap(), None);
+    let purged = spam
+        .purge_reputation(0, NOW + 1, NOW, half_lives(), 0.01, 100)
+        .await
+        .unwrap();
+    assert_eq!(purged, 3);
+    assert_eq!(spam.delivery_keys("o", &[1; 16]).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn candidates_come_nearest_first_and_reports_choose_as_lookups_do() {
+    let store = testing::store().await;
+    let spam = store.spam();
+    let h = 0x0123_4567_89ab_cdefu64 as i64;
+    // Two fingerprints at distance 1: the smaller as an unsigned number
+    // is the one both the analyzer and a report choose.
+    let a = h ^ 1;
+    let b = h ^ i64::MIN;
+    spam.apply_fingerprint_batch(
+        "ab",
+        &[sighting(b, 1, true, NOW + 10), sighting(a, 1, true, NOW)],
+        64,
+    )
+    .await
+    .unwrap();
+    // A flood of newer fingerprints sharing a band, farther away.
+    let decoys: Vec<FingerprintDelta> = (0..300i64)
+        .map(|i| sighting((h & 0xffff) | ((i + 1) << 20), 1, false, NOW + 100))
+        .collect();
+    spam.apply_fingerprint_batch("decoys", &decoys, 64)
+        .await
+        .unwrap();
+    let found = spam
+        .fingerprint_candidates(h, &[], rp_store::spam::FINGERPRINT_CANDIDATES)
+        .await
+        .unwrap();
+    assert_eq!(found.len(), rp_store::spam::FINGERPRINT_CANDIDATES as usize);
+    assert_eq!((found[0].hash, found[1].hash), (a, b));
+    spam.report_fingerprint(&report("u", 1, "o", "spam", NOW), h, 3)
+        .await
+        .unwrap();
+    let found = spam
+        .fingerprint_candidates(h, &["o".into()], 2)
+        .await
+        .unwrap();
+    assert_eq!(found[0].reports, [("o".to_owned(), 1, 0)]);
+    assert!(found[1].reports.is_empty());
+}
+
+#[tokio::test]
+async fn a_first_insert_keeps_the_sketch_bounded_and_sorted() {
+    let store = testing::store().await;
+    let spam = store.spam();
+    let mut delta = sighting(77, 1, false, NOW);
+    delta.senders = (0..100).rev().collect();
+    delta.burst = (0..100).rev().collect();
+    spam.apply_fingerprint_batch("s", &[delta], 64)
+        .await
+        .unwrap();
+    let found = spam.fingerprint_candidates(77, &[], 1).await.unwrap();
+    let expected: Vec<i64> = (0..64).collect();
+    assert_eq!(found[0].senders, expected);
+    assert_eq!(found[0].burst, expected);
 }

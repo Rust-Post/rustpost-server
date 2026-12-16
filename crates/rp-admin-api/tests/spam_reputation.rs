@@ -182,7 +182,6 @@ impl Env {
                 at: NOW,
             }],
             lives,
-            NOW,
         )
         .await
         .unwrap();
@@ -226,7 +225,6 @@ impl Env {
             "campaigns",
             &[delta(0x00ff, 40), delta(-2, 3)],
             SKETCH as i64,
-            NOW,
         )
         .await
         .unwrap();

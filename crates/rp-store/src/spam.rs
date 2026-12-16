@@ -274,14 +274,27 @@ pub trait ReputationStore: Send + Sync + 'static {
     /// Adds sightings to the counters, decayed (docs/spam-engine.md 5): an
     /// update made at `at` and a row as of `updated_at` combine as of the
     /// later of the two, in any order. A `batch` id applied before changes
-    /// nothing; returns whether it was applied now.
+    /// nothing (ids are kept a day by the database's clock, whatever the
+    /// nodes' clocks say); returns whether it was applied now.
     async fn apply_reputation_batch(
         &self,
         batch: &str,
         rows: &[ReputationDelta],
         half_lives: HalfLives,
-        now: i64,
     ) -> Result<bool>;
+    /// Remembers which keys delivered messages had, per organization and
+    /// keyed message digest, so a report of the message later uses them
+    /// and nothing its header fields claim. The first record of a message
+    /// in an organization stays. Batch ids as for
+    /// [`ReputationStore::apply_reputation_batch`].
+    async fn record_deliveries(&self, batch: &str, rows: &[DeliveryRecord]) -> Result<bool>;
+    /// The keys `(kind, key hash)` a message delivered to `org` had;
+    /// `None` when it was not delivered there (or too long ago).
+    async fn delivery_keys(
+        &self,
+        org: &str,
+        digest: &[u8],
+    ) -> Result<Option<Vec<(String, Vec<u8>)>>>;
     /// The counters of these keys in these organizations.
     async fn reputation(
         &self,
@@ -289,7 +302,9 @@ pub trait ReputationStore: Send + Sync + 'static {
         keys: &[(String, Vec<u8>)],
     ) -> Result<Vec<ReputationRecord>>;
     /// Applies a report to the counters of `keys` (kind, key hash) in the
-    /// report's organization, once per reporter and message.
+    /// report's organization, once per reporter and message. A correction
+    /// takes back the first label as of when it was given (decayed since),
+    /// and spam and ham never go below zero.
     async fn report_reputation(
         &self,
         report: &SpamReport,
@@ -320,18 +335,35 @@ pub trait ReputationStore: Send + Sync + 'static {
     /// Deletes every organization's counters of one key; returns how many.
     async fn reset_reputation(&self, kind: &str, key: &[u8]) -> Result<u64>;
     /// Deletes counters not updated since `before` whose values decayed
-    /// below `negligible` at `now`, report and batch records older than
-    /// `before`, and correspondents not written to since `before`. At most
+    /// below `negligible` at `now`, report records older than `before`,
+    /// correspondents not written to since `before`, deliveries recorded
+    /// before `deliveries_before`, and batch ids older than a day. At most
     /// `limit` rows of each; returns how many went.
     async fn purge_reputation(
         &self,
         before: i64,
+        deliveries_before: i64,
         now: i64,
         half_lives: HalfLives,
         negligible: f64,
         limit: i64,
     ) -> Result<u64>;
 }
+
+/// One key of a delivered message (see
+/// [`ReputationStore::record_deliveries`]). The digest is a keyed hash of
+/// the message's digest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeliveryRecord {
+    pub org: String,
+    pub digest: Vec<u8>,
+    pub kind: String,
+    pub key: Vec<u8>,
+    pub at: i64,
+}
+
+/// Fingerprints a lookup reads: the nearest ones sharing a band.
+pub const FINGERPRINT_CANDIDATES: i64 = 256;
 
 /// One stored campaign fingerprint (docs/spam-engine.md 5 campaign). The
 /// 64-bit hash is stored as a signed BIGINT, bit for bit.
@@ -376,11 +408,13 @@ pub enum CampaignOrder {
 /// Campaign fingerprints (docs/spam-engine.md 5 campaign). Lane C.
 #[async_trait]
 pub trait CampaignStore: Send + Sync + 'static {
-    /// Fingerprints with one of these four 16-bit bands, most recently seen
-    /// first, at most `limit`, with the reports of `orgs`.
+    /// Fingerprints sharing one of the four 16-bit bands of `hash`, nearest
+    /// first (Hamming distance, then the hash as an unsigned number), at
+    /// most `limit`, with the reports of `orgs`. Nearest first, so a flood
+    /// of new fingerprints in a band cannot push a close one out.
     async fn fingerprint_candidates(
         &self,
-        bands: [i32; 4],
+        hash: i64,
         orgs: &[String],
         limit: i64,
     ) -> Result<Vec<FingerprintRecord>>;
@@ -392,10 +426,10 @@ pub trait CampaignStore: Send + Sync + 'static {
         batch: &str,
         rows: &[FingerprintDelta],
         sketch: i64,
-        now: i64,
     ) -> Result<bool>;
     /// Applies a report to the fingerprint nearest `hash` within
-    /// `max_distance` among those sharing a band (or to a new one), once
+    /// `max_distance` among the candidates a lookup reads (the same
+    /// choice as the analyzer's), or to a new one, once
     /// per reporter and message; a correction goes to the fingerprint the
     /// first report went to.
     async fn report_fingerprint(
