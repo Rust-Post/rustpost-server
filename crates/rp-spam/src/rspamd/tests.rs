@@ -802,6 +802,7 @@ async fn the_learner_follows_the_settings_and_counts_trainings() {
         account: Some("acc"),
         org: None,
         domain: Some("example.org"),
+        given_at: 1,
     };
     let set = |mode: Mode, learn: bool| {
         let mut settings = settings_for(mode, &fake.url());

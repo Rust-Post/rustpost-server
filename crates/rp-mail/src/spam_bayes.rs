@@ -571,6 +571,7 @@ impl SpamBayes {
             account: owner.account.as_deref(),
             org: owner.org.as_deref(),
             domain: owner.domain.as_deref(),
+            given_at: unix_now(),
         })
         .await
         .map_err(|error| {

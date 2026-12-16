@@ -891,3 +891,103 @@ async fn learners_to_tell_again_are_kept_per_row_and_superseded() {
     assert!(spam.finish_spam_feedback("04", vec![], 20).await.unwrap());
     assert!(spam.due_spam_tells(i64::MAX, 10).await.unwrap().is_empty());
 }
+
+/// Review finding D3, the store's half: a label told late never replaces
+/// one given later, in the corpus (one row per organization and digest)
+/// and in a reporter's report (one per reporter and digest).
+#[tokio::test]
+async fn an_older_label_told_late_never_replaces_a_newer_one() {
+    use rp_store::spam::{CorpusSample, ReportChange, SpamReport};
+    let store = testing::store().await;
+    let spam = store.spam();
+    let sample = |label: &str, at: i64| CorpusSample {
+        digest: vec![9; 32],
+        label: label.into(),
+        source: "user".into(),
+        feature_space: 1,
+        features: vec![9, 0, 0, 0, 0, 0, 128, 63],
+        org: None,
+        account: None,
+        created_at: at,
+    };
+    let kept = || async {
+        let mut labels = Vec::new();
+        for label in ["spam", "ham"] {
+            for s in spam.corpus_page(label, 1, None, 10).await.unwrap() {
+                labels.push((s.label, s.created_at));
+            }
+        }
+        labels
+    };
+    spam.put_corpus_sample(sample("ham", 20)).await.unwrap();
+    spam.put_corpus_sample(sample("spam", 10)).await.unwrap();
+    assert_eq!(kept().await, [("ham".to_owned(), 20)]);
+    spam.put_corpus_sample(sample("spam", 20)).await.unwrap();
+    assert_eq!(kept().await, [("spam".to_owned(), 20)]);
+
+    let report = |label: &str, at: i64| SpamReport {
+        reporter: "ana".into(),
+        digest: vec![9; 32],
+        org: "org".into(),
+        label: label.into(),
+        at,
+    };
+    let mut conn = store.pool.acquire().await.unwrap();
+    let mut changes = Vec::new();
+    for (label, at) in [("ham", 20), ("spam", 10), ("spam", 30)] {
+        let claim =
+            crate::spam_reputation::claim_report(&mut conn, "test", &report(label, at), None)
+                .await
+                .unwrap();
+        changes.push(claim.map(|c| c.change));
+    }
+    // The older spam, told late, is ignored.
+    assert_eq!(
+        changes,
+        [
+            Some(ReportChange::Added),
+            None,
+            Some(ReportChange::Corrected)
+        ]
+    );
+}
+
+/// An earlier row finished late (a stale worker's) leaves the records of
+/// later rows alone: only what came before a row is superseded by it.
+#[tokio::test]
+async fn finishing_an_earlier_row_keeps_later_rows_records() {
+    use rp_store::spam::SpamTellRetry;
+    let store = testing::store().await;
+    let spam = store.spam();
+    let ana = account(&store, "ana").await;
+    let user = BayesScopeKey::new("user", &ana.id.to_string());
+    let learn = |id: &str, label: &str| {
+        let mut t = training(7, label, &[1], 10);
+        t.feedback = Some(id.into());
+        t.scopes = vec![user.clone()];
+        t
+    };
+    spam.add_spam_feedback(vec![feedback("01", ana.id, 7, "spam")])
+        .await
+        .unwrap();
+    spam.bayes_train(learn("01", "spam")).await.unwrap();
+    spam.add_spam_feedback(vec![feedback("02", ana.id, 7, "ham")])
+        .await
+        .unwrap();
+    spam.bayes_train(learn("02", "ham")).await.unwrap();
+    let retry = SpamTellRetry {
+        listener: "corpus".into(),
+        error: "down".into(),
+        next_try: 50,
+    };
+    assert!(
+        spam.finish_spam_feedback("02", vec![retry], 10)
+            .await
+            .unwrap()
+    );
+    // "01" was left trained by a worker that stopped; one finishes it now.
+    assert!(spam.finish_spam_feedback("01", vec![], 11).await.unwrap());
+    let due = spam.due_spam_tells(100, 10).await.unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].feedback.id, "02");
+}

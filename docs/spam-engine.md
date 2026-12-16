@@ -739,23 +739,42 @@ seeded model test):
    failed, timed out or panicked is told again later from a record of
    its own (`spam_feedback_tell`: row, listener, tries, next try), with
    a back-off from 60 s doubling to 1 hour, at most 12 tries (about 7
-   hours), then given up and logged. A later row of the same email, once
-   done, removes the earlier rows' records: what it tells supersedes
-   them. A listener that failed is not called again until its back-off
-   ends; rows meanwhile get a record at once. So a listener's trouble
-   never holds up Bayes learning or other rows: every row a round reads
-   is learned, or found superseded, limited or gone, in that round unless
+   hours), then given up. Both are counted
+   (`rustpost_spam_learner_retold_total` and
+   `rustpost_spam_learner_given_up_total`, by learner). A later row of the
+   same email, once done, removes the earlier rows' records: what it
+   tells supersedes them. A listener that failed, first or when told
+   again, is not called again until its back-off ends; rows meanwhile get
+   a record at once, and due records wait. So a listener's trouble never
+   holds up Bayes learning or other rows: every row a round reads is
+   learned, or found superseded, limited or gone, in that round unless
    the store or the blobs failed, and a listener that is down costs the
-   queue at most one time limit per back-off. Delivery is at least once
-   (a crash after telling tells again), so listeners must accept an
-   event twice. A panic in a listener is that listener's failure; any
-   other panic while processing a row counts as a failed try of that row
-   and never leaves the worker; a panic in a training job fails the job.
-   A training job tells its listeners once: one that failed is logged,
-   and running the job again tells them again. The worker checks its
-   lease before every row, before telling the listeners and before each
-   listener it tells again; a node paused past its lease may still tell
-   one stale event (the Bayes counts stay right: rule 2).
+   queue at most one time limit per back-off. A failure to read the
+   message to tell again (store, blobs) is no fact about the listener: it
+   spends no try and backs nobody off. A round that stops at a failing row
+   still tells listeners again. Delivery is at least once (a crash after
+   telling tells again), so listeners must accept an event twice.
+
+   Every event carries when its label was given (`given_at`, the row's
+   `created_at`, kept when told again), because retelling reorders
+   events: Ana's spam, told again late, can arrive after Cid's ham for
+   the same newsletter. Where a listener keeps one label per message, the
+   label given last wins whatever the order of arrival: the model corpus
+   (per organization and digest) and the reputation and campaign reports
+   (per reporter and digest) replace a label only with one given at the
+   same second or later. Counts across reporters do not depend on order.
+   Rspamd's own learning does: it keeps what it was told last, so a late
+   retelling can undo a newer label there (a known limit). The Bayes
+   scopes are not listeners: they learn in the queue's order (rule 2) and
+   are never told again. A panic in a listener is that listener's
+   failure; any other panic while processing a row counts as a failed try
+   of that row and never leaves the worker; a panic in a training job
+   fails the job. A training job tells its listeners once (with the job's
+   time as `given_at`): one that failed is logged, and running the job
+   again tells them again. The worker checks its lease before every row,
+   before telling the listeners and before each listener it tells again;
+   a node paused past its lease may still tell one stale event (the Bayes
+   counts stay right: rule 2).
 7. A message gone before the worker read it is `gone`; a row that fails
    20 times is `failed` (a round stops at its first failure, so an outage
    costs one row one try per round); a row whose label is neither spam
@@ -847,6 +866,8 @@ Counters and histograms per node, exposed in Prometheus text format:
 `rustpost_spam_analyzer_failures_total{analyzer,kind="error|timeout"}`,
 `rustpost_spam_feedback_total{label,kind="fp|fn|other"}`,
 `rustpost_spam_training_total{classifier}`,
+`rustpost_spam_learner_retold_total{learner}`,
+`rustpost_spam_learner_given_up_total{learner}`,
 `rustpost_spam_disagreements_total`,
 `rustpost_spam_rspamd_breaker_state`,
 `rustpost_spam_cache_entries{cache}`, `rustpost_spam_cache_hits_total{cache}`,

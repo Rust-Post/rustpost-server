@@ -13,7 +13,12 @@
 //! queue exactly as the SQL does (pending, and no later row).
 //!
 //! The learner also goes down for hours at a time: rows behind it must
-//! still be learned in the round that reads them (queue rule 6).
+//! still be learned in the round that reads them (queue rule 6). It keeps
+//! one label per (organization, digest) as the corpus does, by when the
+//! label was given: when nothing is left to tell, it must hold the label
+//! of the organization's latest action on that message, whichever
+//! account gave it (rule 10). Each user move takes a second, so no two
+//! labels tie.
 //!
 //! Every rule is checked after every step. On a failure the test prints
 //! the seed and the trace; `RUSTPOST_MODEL_SEED=<n>` replays one seed and
@@ -123,6 +128,9 @@ struct World {
     superseded_tells: BTreeSet<String>,
     /// The ids each worker read in its current round.
     reads: HashMap<usize, Vec<String>>,
+    /// What the learner keeps per (organization, digest): every account
+    /// is in one organization here. Label and when it was given.
+    corpus: HashMap<Vec<u8>, (String, i64)>,
 }
 
 fn raw_of(account: usize, email: EmailId) -> Vec<u8> {
@@ -204,6 +212,7 @@ impl World {
             gave_up: BTreeSet::new(),
             superseded_tells: BTreeSet::new(),
             reads: HashMap::new(),
+            corpus: HashMap::new(),
         }
     }
 
@@ -513,6 +522,51 @@ impl World {
                 }
             }
         }
+        // Within an organization the last label given wins, however the
+        // learner heard them: per (organization, digest), once nothing is
+        // left to tell, the learner holds the label of the latest learned
+        // row of that message, whichever account gave it (rule 6).
+        if strict {
+            let mut groups: HashMap<&Vec<u8>, Vec<&SpamFeedbackRecord>> = HashMap::new();
+            for row in self.rows.values() {
+                let index = self.account_index(row.account);
+                if let Some(digest) = self.digests.get(&(index, row.email)) {
+                    groups.entry(digest).or_default().push(row);
+                }
+            }
+            for (digest, rows) in groups {
+                let open = rows
+                    .iter()
+                    .any(|r| r.state == FEEDBACK_PENDING || r.state == FEEDBACK_TRAINED);
+                let telling = rows
+                    .iter()
+                    .any(|r| self.tells.keys().any(|(t, _)| *t == r.id));
+                let latest = rows
+                    .iter()
+                    .filter(|r| self.ever_trained.contains(&r.id))
+                    .max_by_key(|r| (r.created_at, r.id.clone()));
+                let Some(latest) = latest else {
+                    continue;
+                };
+                let index = self.account_index(latest.account);
+                let exists = matches!(self.messages.get(&(index, latest.email)), Some(Some(_)));
+                if open
+                    || telling
+                    || !exists
+                    || latest.state != FEEDBACK_DONE
+                    || self.gave_up.contains(&latest.id)
+                {
+                    continue;
+                }
+                let kept = self.corpus.get(digest).map(|(label, _)| label.as_str());
+                if kept != Some(latest.label.as_str()) {
+                    return Err(format!(
+                        "the organization's last label for a message is {} (row {}), the learner keeps {kept:?}",
+                        latest.label, latest.id
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -638,7 +692,7 @@ impl FeedbackIo for FakeIo {
             let held = match w.lease {
                 None => true,
                 Some(holder) if holder == me => true,
-                Some(_) => w.theft && w.rng.chance(20),
+                Some(_) => w.theft && w.rng.chance(40),
             };
             if held && w.lease != Some(me) {
                 w.log(format!("worker {me} takes the lease"));
@@ -806,6 +860,7 @@ impl FeedbackIo for FakeIo {
             row.email,
             event.label.as_str().to_owned(),
         );
+        let (digest, given_at) = (event.view.digest.to_vec(), event.given_at);
         let me = self.worker;
         // The learner fails, loses its answer and panics like any
         // request, and is down for hours at a time.
@@ -822,7 +877,13 @@ impl FeedbackIo for FakeIo {
                 w.log(format!("  -> the learner is down: {id} not told"));
                 return Err(backend("the learner is down"));
             }
-            w.log(format!("  -> told {id} {label}"));
+            w.log(format!("  -> told {id} {label} given at {given_at}"));
+            // As the corpus keeps it: one label per (organization, digest),
+            // replaced only by one given at the same time or later.
+            let keep = w.corpus.get(&digest).is_none_or(|(_, at)| *at <= given_at);
+            if keep {
+                w.corpus.insert(digest, (label.clone(), given_at));
+            }
             w.events.push((id, account, email, label));
             Ok(())
         });
@@ -876,12 +937,10 @@ impl FeedbackIo for FakeIo {
                     w.superseded_tells.insert(key.0);
                 }
             }
+            // Finished once: the row has no records yet.
             for retry in retries {
-                let entry = w
-                    .tells
-                    .entry((id.clone(), retry.listener))
-                    .or_insert((0, 0));
-                *entry = (entry.0 + 1, retry.next_try);
+                w.tells
+                    .insert((id.clone(), retry.listener), (1, retry.next_try));
             }
             w.log(format!("  -> {id} done"));
             Ok(true)
@@ -1022,6 +1081,9 @@ fn user(world: &Shared, name: &'static str) -> Actor {
                     let label = if action < 20 { "spam" } else { "ham" };
                     let mut queue = op(&world, name, "queue", true, move |w| {
                         let account_id = w.accounts[account].0;
+                        // A second a move: labels given at one time do
+                        // not tie.
+                        w.now += 1;
                         let now = w.now;
                         w.log(format!(
                             "  -> {id}: account {account} email {email} {label}"

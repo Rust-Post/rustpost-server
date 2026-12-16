@@ -786,16 +786,15 @@ impl rp_store::BayesStore for PostgresStore {
         .execute(&mut *tx)
         .await
         .map_err(map_err)?;
+        // A row is finished once (it was `trained` until now), so it has
+        // no records yet.
         if !retries.is_empty() {
             let listeners: Vec<String> = retries.iter().map(|r| r.listener.clone()).collect();
             let errors: Vec<String> = retries.iter().map(|r| r.error.clone()).collect();
             let next: Vec<i64> = retries.iter().map(|r| r.next_try).collect();
             sqlx::query(
                 "INSERT INTO spam_feedback_tell (feedback_id, listener, attempts, next_try, error) \
-                 SELECT $1, l, 1, n, e FROM UNNEST($2::TEXT[], $3::BIGINT[], $4::TEXT[]) AS r(l, n, e) \
-                 ON CONFLICT (feedback_id, listener) DO UPDATE SET \
-                 attempts = spam_feedback_tell.attempts + 1, next_try = EXCLUDED.next_try, \
-                 error = EXCLUDED.error",
+                 SELECT $1, l, 1, n, e FROM UNNEST($2::TEXT[], $3::BIGINT[], $4::TEXT[]) AS r(l, n, e)",
             )
             .bind(id)
             .bind(&listeners)

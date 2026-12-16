@@ -86,6 +86,10 @@ pub struct Snapshot {
     pub feedback: BTreeMap<String, u64>,
     /// Trainings by classifier (`bayes`, `ml`, `rspamd`).
     pub training: BTreeMap<String, u64>,
+    /// Learners told again after a failure, and given up, by learner
+    /// (docs/spam-engine.md 8, queue rule 6).
+    pub learner_retold: BTreeMap<String, u64>,
+    pub learner_given_up: BTreeMap<String, u64>,
     pub disagreements: u64,
     /// 0 closed, 1 half-open, 2 open.
     pub breaker_state: u8,
@@ -158,6 +162,16 @@ impl Metrics {
 
     pub fn feedback(&self, kind: &str) {
         self.with(|s| *s.feedback.entry(kind.to_owned()).or_default() += 1);
+    }
+
+    /// A learner took an event it had failed before.
+    pub fn learner_retold(&self, learner: &str) {
+        self.with(|s| *s.learner_retold.entry(learner.to_owned()).or_default() += 1);
+    }
+
+    /// A learner failed an event too often and was given up for it.
+    pub fn learner_given_up(&self, learner: &str) {
+        self.with(|s| *s.learner_given_up.entry(learner.to_owned()).or_default() += 1);
     }
 
     pub fn training(&self, classifier: &str, count: u64) {
@@ -233,6 +247,22 @@ impl Metrics {
             let _ = writeln!(
                 out,
                 "rustpost_spam_training_total{{classifier=\"{}\"}} {n}",
+                label(k)
+            );
+        }
+        out.push_str("# HELP rustpost_spam_learner_retold_total Events a learner took after failing them before.\n# TYPE rustpost_spam_learner_retold_total counter\n");
+        for (k, n) in &s.learner_retold {
+            let _ = writeln!(
+                out,
+                "rustpost_spam_learner_retold_total{{learner=\"{}\"}} {n}",
+                label(k)
+            );
+        }
+        out.push_str("# HELP rustpost_spam_learner_given_up_total Events a learner failed too often and was given up for.\n# TYPE rustpost_spam_learner_given_up_total counter\n");
+        for (k, n) in &s.learner_given_up {
+            let _ = writeln!(
+                out,
+                "rustpost_spam_learner_given_up_total{{learner=\"{}\"}} {n}",
                 label(k)
             );
         }

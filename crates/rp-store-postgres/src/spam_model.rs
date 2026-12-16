@@ -211,7 +211,8 @@ impl rp_store::ModelStore for PostgresStore {
             "INSERT INTO spam_corpus (org_key, digest, label, source, feature_space, features, \
              org_id, account_id, created_at) VALUES ($9, $1, $2, $3, $4, $5, $6, $7, $8) \
              ON CONFLICT (org_key, digest) DO UPDATE SET label = $2, source = $3, \
-             feature_space = $4, features = $5, account_id = $7, created_at = $8",
+             feature_space = $4, features = $5, account_id = $7, created_at = $8 \
+             WHERE spam_corpus.created_at <= EXCLUDED.created_at",
         )
         .bind(&sample.digest)
         .bind(&sample.label)
