@@ -13,12 +13,16 @@ pub mod decide;
 pub mod engine;
 pub mod feedback;
 pub mod headers;
+pub mod heuristics;
 pub mod html;
 pub mod lexicon;
 pub mod message;
 pub mod metrics;
 pub mod score;
 pub mod settings;
+#[cfg(test)]
+mod test_support;
+pub mod unicode;
 pub mod url;
 
 pub use catalog::{Category, RULES, RuleDef};
@@ -28,6 +32,7 @@ pub use engine::{
     Request, SpamAnalyzer, Status,
 };
 pub use feedback::{Label, Source, Trained, TrainingListener};
+pub use heuristics::heuristics;
 pub use message::MessageView;
 pub use metrics::Metrics;
 pub use score::{ContentScore, Plan, Side, Signal};
