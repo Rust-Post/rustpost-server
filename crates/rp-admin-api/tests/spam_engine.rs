@@ -575,15 +575,24 @@ async fn users_set_their_own_spam_preferences() {
     let env = env(true).await;
     let path = "/api/spam/preferences";
     let first = env.send("GET", path, None, &env.ana).await.ok();
+    // The account the answer is for, so a page notices another sign-in.
+    let ana_id = env
+        .store
+        .account_by_login("ana@example.org")
+        .await
+        .unwrap()
+        .unwrap()
+        .id
+        .to_string();
     assert_eq!(
         first,
-        json!({ "sensitivity": "normal", "quarantine": true })
+        json!({ "sensitivity": "normal", "quarantine": true, "accountId": ana_id })
     );
     let saved = env
         .send(
             "PUT",
             path,
-            Some(json!({ "sensitivity": "high", "quarantine": false })),
+            Some(json!({ "sensitivity": "high", "quarantine": false, "accountId": "ignored" })),
             &env.ana,
         )
         .await
@@ -775,4 +784,32 @@ async fn an_import_with_a_bad_domain_policy_changes_nothing() {
         env.root("GET", "/domains/example.org", None).await.ok()["policy"],
         json!({})
     );
+}
+
+#[tokio::test]
+async fn an_import_for_another_rspamd_asks_for_its_password_again() {
+    let env = env(true).await;
+    let mut settings = env.root("GET", "/settings", None).await.ok()["settings"].clone();
+    settings["rspamd"]["password"] = json!("s3cret");
+    env.root(
+        "PUT",
+        "/settings",
+        Some(json!({ "settings": settings, "expectedVersion": 0 })),
+    )
+    .await
+    .ok();
+    let mut document = env.root("GET", "/export", None).await.ok();
+    document["settings"]["rspamd"]["url"] = json!("http://rspamd.elsewhere.example:11333");
+    let result = env
+        .root(
+            "POST",
+            "/import",
+            Some(json!({ "document": document, "expectedVersion": 1 })),
+        )
+        .await
+        .ok();
+    assert_eq!(result["rspamdPasswordCleared"], true);
+    let stored = env.mail.spam_settings().await.unwrap().settings;
+    assert_eq!(stored.rspamd.url, "http://rspamd.elsewhere.example:11333");
+    assert_eq!(stored.rspamd.password, "");
 }

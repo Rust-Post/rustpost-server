@@ -90,7 +90,7 @@ async fn spam_preferences(State(app): State<App>, authed: Authed) -> Result<Json
         .spam_preference(authed.account.id)
         .await
         .map_err(Problem::server_error)?;
-    Ok(Json(serde_json::to_value(preference).unwrap_or_default()))
+    Ok(Json(preference_json(&authed, preference)))
 }
 
 async fn save_spam_preferences(
@@ -98,13 +98,30 @@ async fn save_spam_preferences(
     authed: Authed,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, Problem> {
+    // `accountId` names whose preferences the page shows; it is not part
+    // of them.
+    let body = match body {
+        Value::Object(mut fields) => {
+            fields.remove("accountId");
+            Value::Object(fields)
+        }
+        other => other,
+    };
     match app.mail.put_spam_preference(authed.account.id, body).await {
-        Ok(preference) => Ok(Json(serde_json::to_value(preference).unwrap_or_default())),
+        Ok(preference) => Ok(Json(preference_json(&authed, preference))),
         Err(rp_mail::spam::SpamError::Invalid(_)) => Err(Problem::invalid(
             "Spam preferences are { sensitivity: low | normal | high, quarantine: boolean }",
         )),
         Err(error) => Err(Problem::server_error(error)),
     }
+}
+
+/// The preferences with the account they belong to, so a page can tell
+/// when another sign-in replaced the one it was loaded for.
+fn preference_json(authed: &Authed, preference: rp_spam::UserPreference) -> Value {
+    let mut value = serde_json::to_value(preference).unwrap_or_default();
+    value["accountId"] = Value::String(authed.account.id.to_string());
+    value
 }
 
 pub(crate) struct Authed {

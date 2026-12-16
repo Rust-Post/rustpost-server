@@ -270,6 +270,9 @@ pub struct ImportConfiguration {
 #[serde(rename_all = "camelCase")]
 pub struct ImportResult {
     pub version: i64,
+    /// The imported Rspamd is another host's: its password must be set
+    /// again (a saved password never goes to another host).
+    pub rspamd_password_cleared: bool,
     pub domain_policies: usize,
     /// Domains of the document this server does not host, not imported.
     pub skipped_domains: Vec<String>,
@@ -308,6 +311,7 @@ pub async fn import(
         .await?;
     reload(&admin, &runtime).await;
     Ok(Json(ImportResult {
+        rspamd_password_cleared: summary.rspamd_password_cleared,
         version: summary.version,
         domain_policies: summary.domain_policies,
         skipped_domains: summary.skipped_domains,

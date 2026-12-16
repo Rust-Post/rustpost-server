@@ -328,9 +328,21 @@ impl Mail {
         }
         let current = self.spam_settings().await?;
         let mut settings_value = document.get("settings").cloned().unwrap_or(Value::Null);
+        // An export carries no password. Keep the saved one when the
+        // document's Rspamd is this server's; otherwise there is none to
+        // keep (a saved password never goes to another host), and the
+        // administrator sets it again.
+        let mut password_cleared = false;
         if settings_value["rspamd"]["password"].as_str() == Some("") {
-            settings_value["rspamd"]["password"] =
-                Value::String(rp_spam::settings::REDACTED.into());
+            let incoming: Option<rp_spam::settings::Rspamd> =
+                serde_json::from_value(settings_value["rspamd"].clone()).ok();
+            let same = incoming.is_some_and(|r| r.same_hosts(&current.settings.rspamd));
+            if same || current.settings.rspamd.password.is_empty() {
+                settings_value["rspamd"]["password"] =
+                    Value::String(rp_spam::settings::REDACTED.into());
+            } else {
+                password_cleared = true;
+            }
         }
         let settings =
             Settings::from_json(settings_value, Some(&current.settings)).map_err(|errors| {
@@ -392,6 +404,7 @@ impl Mail {
         }
         self.spam_changed();
         Ok(ImportSummary {
+            rspamd_password_cleared: password_cleared,
             version: saved.version,
             domain_policies: applied,
             skipped_domains: skipped,
@@ -761,6 +774,9 @@ impl Mail {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImportSummary {
     pub version: i64,
+    /// The document's Rspamd is another host's, so the saved password was
+    /// not kept for it: set it again.
+    pub rspamd_password_cleared: bool,
     pub domain_policies: usize,
     /// Domains of the document this server does not host.
     pub skipped_domains: Vec<String>,

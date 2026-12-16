@@ -3804,6 +3804,7 @@ dependencies = [
  "rp-mail",
  "rp-mcp",
  "rp-net",
+ "rp-spam",
  "rp-store",
  "rp-store-postgres",
  "rp-vcard",

@@ -340,7 +340,8 @@ the signed-in user's content filter preferences (docs/spam-engine.md 6):
 
 ```json
 { "sensitivity": "normal",   // low | normal | high: moves the Junk threshold by +2, 0, -1.5
-  "quarantine": true }       // false: messages that would be quarantined go to Junk instead
+  "quarantine": true,        // false: messages that would be quarantined go to Junk instead
+  "accountId": "0193…" }     // read-only: whose preferences these are
 ```
 
 A domain policy may forbid preferences (`allowUserPreferences: false`);
