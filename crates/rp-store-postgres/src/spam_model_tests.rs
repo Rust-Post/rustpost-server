@@ -678,20 +678,31 @@ async fn pages_keep_rows_of_one_message_and_second_from_several_organizations() 
         spam.put_corpus_sample(row).await.unwrap();
     }
     spam.put_corpus_sample(sample(7, "spam", 50)).await.unwrap();
-    let mut seen = Vec::new();
-    let mut after = None;
-    loop {
-        let page = spam.corpus_page("spam", 1, after, 2).await.unwrap();
-        let Some(last) = page.last() else {
-            break;
-        };
-        after = Some(last.cursor());
-        seen.extend(page.iter().map(|s| s.org_key()));
+    // With the index, and without it: the order must come from the query,
+    // not from whichever plan answers it.
+    for drop_index in [false, true] {
+        if drop_index {
+            sqlx::query("DROP INDEX spam_corpus_label_time")
+                .execute(&store.pool)
+                .await
+                .unwrap();
+        }
+        let mut seen = Vec::new();
+        let mut after = None;
+        loop {
+            let page = spam.corpus_page("spam", 1, after, 2).await.unwrap();
+            let Some(last) = page.last() else {
+                break;
+            };
+            after = Some(last.cursor());
+            seen.extend(page.iter().map(|s| s.org_key()));
+        }
+        assert_eq!(seen.len(), 6, "index dropped: {drop_index}");
+        let mut sorted = seen.clone();
+        sorted.sort();
+        sorted.reverse();
+        assert_eq!(seen, sorted, "index dropped: {drop_index}");
     }
-    assert_eq!(seen.len(), 6);
-    seen.sort();
-    seen.dedup();
-    assert_eq!(seen.len(), 6);
     // Trimming counts each organization's row.
     assert_eq!(spam.trim_corpus("spam", 4, 1).await.unwrap(), 2);
     assert_eq!(spam.corpus_counts(1).await.unwrap().spam, 4);
