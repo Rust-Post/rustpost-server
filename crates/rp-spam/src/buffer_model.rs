@@ -2,7 +2,9 @@
 //! store's application of deliveries): a few texts are sent by several
 //! senders, each sender's copy presented again and again (a sending server
 //! retries after a temporary failure, at another time, to another node),
-//! and reports name specific copies; several nodes record the presentations,
+//! authenticated copies are replayed from other networks (DKIM replay),
+//! reports name specific presentations through the real `X-Spam-Copy`
+//! tokens, and tokens are moved into other messages and organizations; several nodes record the presentations,
 //! flush, crash and restart, their wall clocks jump (their monotonic
 //! clocks, which the buffer waits by, do not), and a fake store applies
 //! batches in any order, late, after their sender gave up on them, or
@@ -18,7 +20,7 @@
 
 use super::*;
 use crate::campaign;
-use crate::reputation::{self, SHORT_HALF_LIFE_DAYS, combine, half_life_secs};
+use crate::reputation::{self, SHORT_HALF_LIFE_DAYS, combine, half_life_secs, token};
 use std::collections::{BTreeMap, BTreeSet};
 
 const HALF_LIFE_DAYS: f64 = 0.01;
@@ -105,21 +107,45 @@ fn identity(s: u64) -> (&'static str, &'static str, u8, bool) {
     }
 }
 
-/// The copy's key in the buffer and the store: the real
-/// [`reputation::copy_id`] of the text's digest and the sender's envelope,
-/// From and network (or authenticated domain). An authenticated sender
-/// retries from any network (`net`); an unauthenticated one always from
-/// its own: every presentation of a copy has the same key.
-fn copy_key(m: u64, net: u8) -> [u8; 32] {
+/// The copy id: the real [`reputation::copy_id`] of the text's digest and
+/// the sender's envelope, From and network (or authenticated domain).
+/// Every presentation of a copy has the same id, whatever network an
+/// authenticated sender (or a replayer) presents it from.
+fn copy_key(m: u64) -> [u8; 32] {
     let (envelope, author, own, authenticated) = identity(sender(m));
-    let net = if authenticated { net } else { own };
     let domain = author.rsplit_once('@').map(|(_, d)| d);
     reputation::copy_id(
-        &[body(m) as u8; 32],
+        &digest(m),
         envelope,
-        Some(std::net::IpAddr::from([198, 51, net, 7])),
+        Some(std::net::IpAddr::from([198, 51, own, 7])),
         Some(author),
         domain.filter(|_| authenticated),
+    )
+}
+
+/// The message digest of a copy: its text's (same text, same Message-ID).
+fn digest(m: u64) -> [u8; 32] {
+    [body(m) as u8; 32]
+}
+
+/// The organization the model's recipients belong to, and another.
+const ORG: &str = "o";
+const OTHER_ORG: &str = "p";
+const TOKEN_KEY: [u8; 32] = [9; 32];
+
+/// The network key of a presentation (100 + network).
+fn network_key(net: u8) -> u8 {
+    100 + net
+}
+
+/// The token a stored presentation carries.
+fn token_of(m: u64, net: u8) -> String {
+    token::stamp(
+        &TOKEN_KEY,
+        &token::reference(&TOKEN_KEY, &copy_key(m), ORG),
+        &token::network(&TOKEN_KEY, Some(&[network_key(net)]), ORG),
+        ORG,
+        &digest(m),
     )
 }
 
@@ -154,9 +180,13 @@ struct Row {
     short: f64,
     at: i64,
     first_seen: i64,
-    /// The messages it counts.
-    counted: BTreeSet<u64>,
+    /// What it counts: `(copy, 255)` for a copy's address and domain keys,
+    /// `(copy, network)` for a network key.
+    counted: BTreeSet<(u64, u8)>,
 }
+
+/// The buffer's key: the copy and the presenting network.
+type Presentation = ([u8; 32], u8);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
@@ -172,14 +202,14 @@ struct Request {
     life: u64,
     id: String,
     attempt: u32,
-    entries: Arc<Vec<([u8; 32], Value)>>,
+    entries: Arc<Vec<(Presentation, Value)>>,
     state: State,
     /// The sender still waits for this answer.
     awaited: bool,
 }
 
 struct Node {
-    buffer: Buffer<[u8; 32], Value>,
+    buffer: Buffer<Presentation, Value>,
     life: u64,
     /// Wall clock minus real time; jumps.
     offset: i64,
@@ -188,7 +218,7 @@ struct Node {
     /// Model bookkeeping, independent of the buffer's.
     accepted: BTreeSet<u64>,
     given_up: BTreeSet<u64>,
-    open_keys: BTreeSet<[u8; 32]>,
+    open_keys: BTreeSet<Presentation>,
     first_open: Option<i64>,
     /// A sealed batch that failed, since when (real time).
     failed_at: Option<i64>,
@@ -207,10 +237,16 @@ struct World {
     campaigns: BTreeMap<u64, campaign::Delta>,
     /// When each copy was counted (the presentation the store applied).
     delivered: BTreeMap<u64, i64>,
-    /// The store's deliveries, by key: which copy each one is.
+    /// When each (copy, network) was counted for its network.
+    delivered_nets: BTreeMap<(u64, u8), i64>,
+    /// The store's deliveries: copy ids with their copy, and the
+    /// (copy id, network) pairs.
     stored: BTreeMap<[u8; 32], u64>,
-    /// Which presentation is of which message.
-    message_of: BTreeMap<u64, u64>,
+    stored_nets: BTreeSet<Presentation>,
+    /// Which presentation is of which copy, from which network.
+    message_of: BTreeMap<u64, (u64, u8)>,
+    /// Reports the model's reporters made, by (reporter, copy reference).
+    claims: BTreeSet<(u64, [u8; 16])>,
     attempts: BTreeMap<String, u32>,
     next_id: u64,
     trace: Vec<String>,
@@ -229,7 +265,10 @@ impl World {
             rows: BTreeMap::new(),
             campaigns: BTreeMap::new(),
             delivered: BTreeMap::new(),
+            delivered_nets: BTreeMap::new(),
             stored: BTreeMap::new(),
+            stored_nets: BTreeSet::new(),
+            claims: BTreeSet::new(),
             message_of: BTreeMap::new(),
             attempts: BTreeMap::new(),
             next_id: 1,
@@ -287,14 +326,24 @@ impl World {
         self.next_id += 1;
         let message = self.rng.below(BODIES * SENDERS);
         let (now, wall) = (self.now(n), self.wall(n));
-        self.message_of.insert(id, message);
+        // An authenticated copy comes from one of three networks: a retry
+        // from another egress, or a replay; an unauthenticated one from
+        // its own.
+        let (_, _, own, authenticated) = identity(sender(message));
+        let net = if authenticated {
+            20 + self.rng.below(3) as u8
+        } else {
+            own
+        };
+        self.message_of.insert(id, (message, net));
+        let mut keys = keys_of(message);
+        keys.push(network_key(net));
         let value = Value {
-            first: First::new(wall, keys_of(message)),
+            first: First::new(wall, keys),
             ids: BTreeSet::from([id]),
             overlap: false,
         };
-        let net = self.rng.below(200) as u8;
-        let key = copy_key(message, net);
+        let key = (copy_key(message), net);
         let accepted = self.nodes[n].buffer.record(key, value, now);
         self.log(format!(
             "node {n} records #{id}, message {message} at wall {wall}: {accepted}"
@@ -385,51 +434,76 @@ impl World {
             half_life_secs(HALF_LIFE_DAYS),
             half_life_secs(SHORT_HALF_LIFE_DAYS),
         );
-        for (key, value) in entries.iter() {
+        for ((copy, net), value) in entries.iter() {
             let Some(first) = value.ids.iter().next() else {
                 continue;
             };
-            let message = &self.message_of[first].clone();
+            let (message, presented) = self.message_of[first];
             if value.overlap {
                 self.fail(format!(
                     "a value of copy {message} holds a presentation twice"
                 ));
             }
-            if value.ids.iter().any(|p| self.message_of[p] != *message) {
+            if value
+                .ids
+                .iter()
+                .any(|p| self.message_of[p] != (message, presented))
+                || presented != *net
+            {
                 self.fail(format!(
-                    "copy {message} holds another copy's presentation (another sender's?)"
+                    "copy {message} from {net} holds another presentation (another sender's or network's?)"
                 ));
             }
-            // The store counts a key once, as the SQL does.
-            if self.stored.contains_key(key) {
-                continue;
-            }
-            self.stored.insert(*key, *message);
             let at = value.first.at;
-            self.delivered.insert(*message, at);
-            for key in &value.first.value {
-                let row = self.rows.entry(*key).or_insert(Row {
+            // The store counts a copy's keys once and its network once per
+            // network, as the SQL does.
+            let mut count = Vec::new();
+            if !self.stored.contains_key(copy) {
+                self.stored.insert(*copy, message);
+                self.delivered.insert(message, at);
+                count.extend(
+                    value
+                        .first
+                        .value
+                        .iter()
+                        .filter(|k| **k < 100)
+                        .map(|k| (*k, (message, 255))),
+                );
+                let one = campaign::Delta::one(sender_hash(message), authenticated(message), at);
+                match self.campaigns.get_mut(&target_of(message)) {
+                    Some(row) => row.merge(one),
+                    None => {
+                        self.campaigns.insert(target_of(message), one);
+                    }
+                }
+            }
+            if self.stored_nets.insert((*copy, *net)) {
+                self.delivered_nets.insert((message, *net), at);
+                count.extend(
+                    value
+                        .first
+                        .value
+                        .iter()
+                        .filter(|k| **k >= 100)
+                        .map(|k| (*k, (message, *net))),
+                );
+            }
+            for (key, unit) in count {
+                let row = self.rows.entry(key).or_insert(Row {
                     messages: 0.0,
                     short: 0.0,
                     at,
                     first_seen: at,
                     counted: BTreeSet::new(),
                 });
-                if !row.counted.insert(*message) {
+                if !row.counted.insert(unit) {
                     self.failure
-                        .get_or_insert(format!("message {message} counted twice for key {key}"));
+                        .get_or_insert(format!("{unit:?} counted twice for key {key}"));
                 }
                 row.messages = combine(row.messages, row.at, 1.0, at, long);
                 row.short = combine(row.short, row.at, 1.0, at, short);
                 row.at = row.at.max(at);
                 row.first_seen = row.first_seen.min(at);
-            }
-            let one = campaign::Delta::one(sender_hash(*message), authenticated(*message), at);
-            match self.campaigns.get_mut(&target_of(*message)) {
-                Some(row) => row.merge(one),
-                None => {
-                    self.campaigns.insert(target_of(*message), one);
-                }
             }
         }
     }
@@ -505,22 +579,71 @@ impl World {
         }
     }
 
-    /// A user reports a copy the store has: the trainer finds its delivery
-    /// from the copy's own identity, and must reach its sender.
+    /// A user reports a presentation the store has, through the token
+    /// its stored copy carries: the report must reach that copy's sender
+    /// and that presentation's network, and one reporter counts once per
+    /// copy.
     fn report(&mut self) {
-        let delivered: Vec<u64> = self.delivered.keys().copied().collect();
+        let delivered: Vec<(u64, u8)> = self.delivered_nets.keys().copied().collect();
         if delivered.is_empty() {
             return;
         }
-        let m = delivered[self.rng.below(delivered.len() as u64) as usize];
-        let found = self.stored.get(&copy_key(m, 0)).copied();
+        let (m, net) = delivered[self.rng.below(delivered.len() as u64) as usize];
+        let reporter = self.rng.below(3);
+        let Some((reference, network)) =
+            token::verify(&TOKEN_KEY, &token_of(m, net), ORG, &digest(m))
+        else {
+            self.fail(format!("the token of copy {m} from {net} does not verify"));
+            return;
+        };
+        // What the store finds: the copy with this reference, and of its
+        // networks the one the token names.
+        let copies: Vec<u64> = self
+            .stored
+            .iter()
+            .filter(|(copy, _)| token::reference(&TOKEN_KEY, copy, ORG) == reference)
+            .map(|(_, m)| *m)
+            .collect();
+        let nets: Vec<u8> = self
+            .stored_nets
+            .iter()
+            .filter(|(copy, _)| token::reference(&TOKEN_KEY, copy, ORG) == reference)
+            .map(|(_, n)| *n)
+            .filter(|n| token::network(&TOKEN_KEY, Some(&[network_key(*n)]), ORG) == network)
+            .collect();
+        let first = self.claims.insert((reporter, reference));
         self.log(format!(
-            "a user reports copy {m}: the store has copy {found:?}"
+            "reporter {reporter} reports copy {m} from {net}: copies {copies:?}, networks {nets:?}, counted {first}"
         ));
-        if found != Some(m) {
+        if copies != [m] || nets != [net] {
             self.fail(format!(
-                "a report of copy {m} (sender {}) reaches {found:?}",
+                "a report of copy {m} (sender {}) from network {net} reaches copies {copies:?}, networks {nets:?}",
                 sender(m)
+            ));
+        }
+    }
+
+    /// A user moves a stored copy's token into another message, or the
+    /// token reaches another organization: it names nothing.
+    fn move_token(&mut self) {
+        let delivered: Vec<(u64, u8)> = self.delivered_nets.keys().copied().collect();
+        if delivered.is_empty() {
+            return;
+        }
+        let (m, net) = delivered[self.rng.below(delivered.len() as u64) as usize];
+        let moved = token_of(m, net);
+        let other_text = digest(m + SENDERS * (1 + self.rng.below(BODIES - 1)));
+        let other_text = if other_text == digest(m) {
+            [255; 32]
+        } else {
+            other_text
+        };
+        self.log(format!("a user moves the token of copy {m} from {net}"));
+        if token::verify(&TOKEN_KEY, &moved, ORG, &other_text).is_some()
+            || token::verify(&TOKEN_KEY, &moved, OTHER_ORG, &digest(m)).is_some()
+        {
+            self.fail(format!(
+                "the token of copy {m} verifies in another message or organization"
             ));
         }
     }
@@ -570,7 +693,8 @@ impl World {
                 self.log(format!("time +{by}s"));
             }
             90..=91 => self.jump(n),
-            92..=93 => self.report(),
+            92 => self.report(),
+            93 => self.move_token(),
             94..=95 => self.crash(n),
             _ => self.poll(n, true),
         }
@@ -608,7 +732,7 @@ impl World {
                 .iter()
                 .filter(|id| {
                     !held.contains(id)
-                        && !self.delivered.contains_key(&self.message_of[id])
+                        && !self.delivered_nets.contains_key(&self.message_of[id])
                         && !node.given_up.contains(id)
                 })
                 .copied()
@@ -623,26 +747,41 @@ impl World {
         );
         let mut problem = None;
         for (key, row) in &self.rows {
-            let at_of = |m: &u64| self.delivered[m];
+            let at_of = |(m, net): &(u64, u8)| {
+                if *net == 255 {
+                    self.delivered[m]
+                } else {
+                    self.delivered_nets[&(*m, *net)]
+                }
+            };
             let expect = |half_life: f64| -> f64 {
                 row.counted
                     .iter()
-                    .map(|m| reputation::decay(1.0, row.at - at_of(m), half_life))
+                    .map(|unit| reputation::decay(1.0, row.at - at_of(unit), half_life))
                     .sum()
             };
             let (messages, shorts) = (expect(long), expect(short));
             let tolerance = 1e-6 + 1e-9 * row.counted.len() as f64;
             let first = row.counted.iter().map(at_of).min().unwrap_or(0);
             let latest = row.counted.iter().map(at_of).max().unwrap_or(0);
-            let should: BTreeSet<u64> = self
-                .delivered
-                .keys()
-                .copied()
-                .filter(|m| keys_of(*m).contains(key))
-                .collect();
+            // A copy's keys once per copy; a network key once per copy it
+            // presented.
+            let should: BTreeSet<(u64, u8)> = if *key < 100 {
+                self.delivered
+                    .keys()
+                    .filter(|m| keys_of(**m).contains(key))
+                    .map(|m| (*m, 255))
+                    .collect()
+            } else {
+                self.delivered_nets
+                    .keys()
+                    .filter(|(_, net)| network_key(*net) == *key)
+                    .copied()
+                    .collect()
+            };
             if row.counted != should {
                 problem = Some(format!(
-                    "key {key} counts messages {:?}, not {should:?}",
+                    "key {key} counts {:?}, not {should:?}",
                     row.counted
                 ));
             } else if (row.messages - messages).abs() > tolerance
@@ -752,6 +891,8 @@ fn the_model_reaches_the_interesting_states() {
     let mut retried = 0;
     let mut dropped = 0;
     let mut presented_again = 0;
+    let mut replayed = 0;
+    let mut reported = 0;
     for i in 0..60 {
         let mut world = World::new(0xabc0_0000 + i);
         for _ in 0..STEPS {
@@ -769,10 +910,16 @@ fn the_model_reaches_the_interesting_states() {
         presented_again += world
             .delivered
             .keys()
-            .filter(|m| world.message_of.values().filter(|x| x == m).count() > 1)
+            .filter(|m| world.message_of.values().filter(|(x, _)| x == *m).count() > 1)
             .count();
+        replayed += world
+            .delivered
+            .keys()
+            .filter(|m| world.delivered_nets.keys().filter(|(x, _)| x == *m).count() > 1)
+            .count();
+        reported += world.claims.len();
         retried += world.attempts.values().filter(|n| **n > 1).count();
     }
     assert!(gave_up > 0 && applied_late > 0 && retried > 0 && dropped > 0);
-    assert!(presented_again > 0);
+    assert!(presented_again > 0 && replayed > 0 && reported > 0);
 }

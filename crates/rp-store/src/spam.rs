@@ -528,11 +528,12 @@ pub enum ReportChange {
 /// reputation). Lane C.
 #[async_trait]
 pub trait ReputationStore: Send + Sync + 'static {
-    /// Counts delivered messages, each once per organization and key
-    /// however often it is presented (a retry after a temporary failure,
-    /// another node, a batch sent again): a message already recorded for
-    /// that organization and kind of key (within the window the purge
-    /// keeps) adds nothing. In the same statement it remembers the keys,
+    /// Counts delivered copies, each once per organization and key however
+    /// often it is presented (a retry after a temporary failure, another
+    /// node, a batch sent again): a copy already recorded for that
+    /// organization with that key (within the window the purge keeps) adds
+    /// nothing. Its network is one key per presenting network, so a replay
+    /// from another network counts for that network. In the same statement it remembers the keys,
     /// so a report of the message later uses them and nothing its header
     /// fields claim, and adds one message as of `at` to each key's
     /// counters, decayed (docs/spam-engine.md 5): an update made at `at`
@@ -551,7 +552,8 @@ pub trait ReputationStore: Send + Sync + 'static {
         keys: &[(String, Vec<u8>)],
     ) -> Result<Vec<ReputationRecord>>;
     /// Applies a report to the counters of `keys` (kind, key hash) in the
-    /// report's organization, once per reporter and message. A correction
+    /// report's organization, once per reporter and `report.digest` (the
+    /// copy's reference: one reporter reports one copy once). A correction
     /// takes back the first label as of when it was given (decayed since),
     /// and spam and ham never go below zero.
     async fn report_reputation(
@@ -683,9 +685,10 @@ pub trait CampaignStore: Send + Sync + 'static {
     async fn apply_sightings(&self, rows: &[SightingRecord], sketch: i64) -> Result<u64>;
     /// Applies a report to the fingerprint nearest `hash` within
     /// `max_distance` among the candidates a lookup reads (the same
-    /// choice as the analyzer's), or to a new one, once
-    /// per reporter and message; a correction goes to the fingerprint the
-    /// first report went to.
+    /// choice as the analyzer's), or to a new one, once per reporter and
+    /// fingerprint (one reporter reports one campaign once, whatever
+    /// messages of it they report); a correction goes to the fingerprint
+    /// the first report went to.
     async fn report_fingerprint(
         &self,
         report: &SpamReport,
