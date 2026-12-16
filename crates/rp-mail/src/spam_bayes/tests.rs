@@ -777,3 +777,31 @@ async fn files_that_are_no_messages_are_skipped() {
         (2, 1, 1)
     );
 }
+
+/// Review finding: an outage of the blob store must not use up every
+/// open row's tries in one round.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_outage_costs_one_row_one_try_per_round() {
+    let w = world(Settings::default()).await;
+    for n in 0..3 {
+        let m = w.mail.deliver(&w.ana, message(n, true)).await.unwrap();
+        w.mail
+            .spam_feedback(w.ana.id, &[m.email_id], Label::Spam, None)
+            .await;
+    }
+    // Every stored message is now damaged: reading any of them fails.
+    let mut stack = vec![w._dir.path().join("blobs")];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                std::fs::write(path, b"damaged").unwrap();
+            }
+        }
+    }
+    w.bayes.run_feedback().await.unwrap();
+    let attempts: Vec<i32> = rows(&w).await.iter().map(|r| r.attempts).collect();
+    assert_eq!(attempts, [1, 0, 0]);
+}
