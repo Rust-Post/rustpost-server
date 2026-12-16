@@ -111,12 +111,15 @@ const SIGHT: &str = "WITH input AS ( \
      SELECT count(*) FROM new";
 
 /// Creates the fingerprint if there is none (a report of a message whose
-/// campaign was never seen, or was purged).
+/// campaign was never seen, or was purged), and locks it until the
+/// transaction ends: a purge waits for the report, then deletes the
+/// fingerprint with every claim and count of it, or none of them.
 async fn ensure(conn: &mut Conn, hash: i64, at: i64) -> Result<()> {
     let [b0, b1, b2, b3] = bands(hash);
     sqlx::query(
         "INSERT INTO spam_fingerprint (hash, band0, band1, band2, band3, first_seen, last_seen) \
-         VALUES ($1, $2, $3, $4, $5, $6, $6) ON CONFLICT (hash) DO NOTHING",
+         VALUES ($1, $2, $3, $4, $5, $6, $6) \
+         ON CONFLICT (hash) DO UPDATE SET last_seen = spam_fingerprint.last_seen",
     )
     .bind(hash)
     .bind(b0)
@@ -238,6 +241,9 @@ impl CampaignStore for PostgresStore {
                 Some(target) => target,
                 None => nearest(c, hash, max_distance).await?.unwrap_or(hash),
             };
+            // The fingerprint first: a campaign claim lives as long as its
+            // fingerprint (deleted with it), so it must exist, locked.
+            ensure(c, target, report.at).await?;
             let mut report = report;
             report.digest = target.to_be_bytes().to_vec();
             let incoming = ReportClaim {
@@ -251,8 +257,8 @@ impl CampaignStore for PostgresStore {
                 return Ok::<_, StoreError>(None);
             };
             // Exactly the decision's counts, on the claim's stored target.
+            // The claim key is the target, so the stored target is it.
             let target = decision.claim.target.unwrap_or(target);
-            ensure(c, target, report.at).await?;
             let (spam, ham) = decision_counts(&decision);
             if (spam, ham) != (0, 0) {
                 sqlx::query(
@@ -297,8 +303,14 @@ impl CampaignStore for PostgresStore {
 
     async fn purge_fingerprints(&self, before: i64, limit: i64) -> Result<u64> {
         Ok(sqlx::query(
+            // With its reports and its claims, by the foreign keys: a
+            // claim lives as long as the counts it stands for. The age is
+            // checked again on the row as it is deleted (one a sighting
+            // just saw stays); a report in progress holds the row, and its
+            // claim and counts go with it once it commits.
             "DELETE FROM spam_fingerprint WHERE hash IN ( \
-               SELECT hash FROM spam_fingerprint WHERE last_seen < $1 LIMIT $2)",
+               SELECT hash FROM spam_fingerprint WHERE last_seen < $1 LIMIT $2) \
+               AND last_seen < $1",
         )
         .bind(before)
         .bind(limit)

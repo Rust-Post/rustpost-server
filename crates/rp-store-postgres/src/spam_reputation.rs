@@ -160,6 +160,11 @@ async fn upsert(conn: &mut Conn, mut updates: Vec<Update>, half_lives: HalfLives
     Ok(())
 }
 
+/// Held shared by every reputation report and alone by a reset of a key
+/// ("rpspamrp"), so a reset never runs between a first report's claim,
+/// which it cannot see until it commits, and that report's counts.
+pub(crate) const REPORTS_LOCK: i64 = 0x7270_7370_616d_7270;
+
 /// The claim stored for `(area, reporter, claim key)`, locked until the
 /// transaction ends.
 async fn locked_claim(
@@ -387,6 +392,11 @@ impl ReputationStore for PostgresStore {
             target: None,
         };
         write!(self, |c| async move {
+            sqlx::query("SELECT pg_advisory_xact_lock_shared($1)")
+                .bind(REPORTS_LOCK)
+                .execute(&mut *c)
+                .await
+                .map_err(map_err)?;
             let Some(decision) = claim_report(c, "reputation", &report, incoming).await? else {
                 return Ok::<_, StoreError>(None);
             };
@@ -517,15 +527,39 @@ impl ReputationStore for PostgresStore {
     }
 
     async fn reset_reputation(&self, kind: &str, key: &[u8]) -> Result<u64> {
-        Ok(
-            sqlx::query("DELETE FROM spam_reputation WHERE kind = $1 AND key = $2")
-                .bind(kind)
-                .bind(key)
-                .execute(&self.pool)
+        let (kind, key) = (kind.to_owned(), key.to_vec());
+        write!(self, |c| async move {
+            // No report is between its claim and its counts meanwhile: a
+            // first report's claim is not visible until it commits.
+            sqlx::query("SELECT pg_advisory_xact_lock($1)")
+                .bind(REPORTS_LOCK)
+                .execute(&mut *c)
                 .await
-                .map_err(map_err)?
-                .rows_affected(),
-        )
+                .map_err(map_err)?;
+            // Claims first, as reports lock them first.
+            sqlx::query(
+                "UPDATE spam_report SET (kinds, keys) = ( \
+                   SELECT coalesce(array_agg(k ORDER BY i), '{}'), \
+                     coalesce(array_agg(v ORDER BY i), '{}') \
+                   FROM unnest(kinds, keys) WITH ORDINALITY AS u (k, v, i) \
+                   WHERE NOT (k = $1 AND v = $2)) \
+                 WHERE area = 'reputation' AND keys @> ARRAY[$2::bytea]",
+            )
+            .bind(&kind)
+            .bind(&key)
+            .execute(&mut *c)
+            .await
+            .map_err(map_err)?;
+            Ok::<_, StoreError>(
+                sqlx::query("DELETE FROM spam_reputation WHERE kind = $1 AND key = $2")
+                    .bind(&kind)
+                    .bind(&key)
+                    .execute(&mut *c)
+                    .await
+                    .map_err(map_err)?
+                    .rows_affected(),
+            )
+        })
     }
 
     async fn purge_reputation(
@@ -537,16 +571,18 @@ impl ReputationStore for PostgresStore {
         negligible: f64,
         limit: i64,
     ) -> Result<u64> {
-        let mut purged = sqlx::query(
+        // The conditions are checked again on each row as it is deleted:
+        // one a delivery or a report just wrote stays.
+        const NEGLIGIBLE: &str = "updated_at < $1 \
+             AND abs(spam_decay(messages, ($2 - updated_at)::float8, $3)) < $5 \
+             AND abs(spam_decay(spam, ($2 - updated_at)::float8, $3)) < $5 \
+             AND abs(spam_decay(ham, ($2 - updated_at)::float8, $3)) < $5 \
+             AND abs(spam_decay(short, ($2 - updated_at)::float8, $4)) < $5";
+        let mut purged = sqlx::query(AssertSqlSafe(format!(
             "DELETE FROM spam_reputation WHERE (org_id, kind, key) IN ( \
-               SELECT org_id, kind, key FROM spam_reputation \
-               WHERE updated_at < $1 \
-                 AND abs(spam_decay(messages, ($2 - updated_at)::float8, $3)) < $5 \
-                 AND abs(spam_decay(spam, ($2 - updated_at)::float8, $3)) < $5 \
-                 AND abs(spam_decay(ham, ($2 - updated_at)::float8, $3)) < $5 \
-                 AND abs(spam_decay(short, ($2 - updated_at)::float8, $4)) < $5 \
-               LIMIT $6)",
-        )
+               SELECT org_id, kind, key FROM spam_reputation WHERE {NEGLIGIBLE} LIMIT $6) \
+               AND {NEGLIGIBLE}"
+        )))
         .bind(before)
         .bind(now)
         .bind(half_lives.long)
@@ -557,11 +593,21 @@ impl ReputationStore for PostgresStore {
         .await
         .map_err(map_err)?
         .rows_affected();
-        purged += sqlx::query(
+        // A reputation claim goes once what it counted is negligible, as
+        // the counters do (a repeat of its label keeps `at`, rule 2, and
+        // what it counted decays from there); a campaign claim only with
+        // its fingerprint (purge_fingerprints).
+        const SPENT: &str = "area = 'reputation' AND at < $1 \
+             AND spam_decay(1, ($2 - at)::float8, $3) < $4";
+        purged += sqlx::query(AssertSqlSafe(format!(
             "DELETE FROM spam_report WHERE (area, reporter, digest) IN ( \
-               SELECT area, reporter, digest FROM spam_report WHERE at < $1 LIMIT $2)",
-        )
+               SELECT area, reporter, digest FROM spam_report WHERE {SPENT} LIMIT $5) \
+               AND {SPENT}"
+        )))
         .bind(before)
+        .bind(now)
+        .bind(half_lives.long)
+        .bind(negligible)
         .bind(limit)
         .execute(&self.pool)
         .await

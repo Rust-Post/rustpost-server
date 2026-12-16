@@ -414,8 +414,9 @@ sharing a band, the 256 nearest are read (nearest first, so a flood of new
 fingerprints in a band cannot push a close one out), and those within
 Hamming distance `campaign.maxDistance` (3) match. A report goes to the
 fingerprint the analyzer would match, chosen the same way. Two fingerprints within
-distance 3 always share a band; with a larger `maxDistance` a match is
-found only when a band agrees. A delivered message counts as a sighting of
+distance 3 always share a band; with a larger `maxDistance` (up to 12) a
+match, and a reporter's earlier claim of a campaign, is found only when a
+band agrees. A delivered message counts as a sighting of
 the nearest match (or of its own fingerprint, which then becomes one).
 
 Each fingerprint counts sightings (each sender's copy once, however
@@ -528,10 +529,12 @@ Inbound SMTP and local delivery remove the `X-Spam-*` fields a sender
 wrote.
 
 Claims: a report claims, per reporter, a claim key: the organization's
-reference to the copy for a user, the message digest for an administrator
-or an import (which no organization changes, so a copy trained from two
-organizations' mailboxes counts once in the global counters), the
-fingerprint for a campaign. The claim is the only record of what the
+reference to the copy for a user; for an administrator or an import, the
+copy named without an organization (the message digest with the sender's
+keys: address and domain when authenticated, else the network), so a copy
+trained from two organizations' mailboxes counts once in the global
+counters while two senders of one text are two claims; the fingerprint
+for a campaign. The claim is the only record of what the
 reporter's reports counted: the label, where it falls in the order labels
 were given, when it was given, and the keys (or fingerprint) it was
 counted on, fixed by its first report. One function decides every report
@@ -543,7 +546,15 @@ the stored keys and counts the new label there, never on the keys of the
 presentation reported now (another network that presented the same copy
 keeps what other reporters gave it). The store applies exactly those
 counts in the transaction that locks the claim, so every counter is the
-sum over the claims of their stored keys. One reporter reports one copy once, whatever messages carry it,
+sum over the claims of their stored keys. A claim lives exactly as long as
+the counts it stands for: a campaign claim goes with its fingerprint (in
+the statement that deletes it; a report holds the fingerprint until it
+commits) and never by age while the fingerprint exists, as campaign
+counts do not decay; a reputation claim goes once one message given when
+it was has decayed below the amount the counters' own purge drops; a
+reset of a key removes the key from every claim counted on it, in the
+transaction that deletes its counters, so a later correction of an older
+report takes nothing back from the fresh counters. One reporter reports one copy once, whatever messages carry it,
 and one campaign once, whatever messages of it they report. A report of
 one sender's copy therefore reaches that sender (and that presentation's
 network) and not another who sent or replayed the same text, and a

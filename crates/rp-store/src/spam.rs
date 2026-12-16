@@ -543,8 +543,9 @@ pub struct SpamReport {
     /// The reporting account, or `admin`.
     pub reporter: String,
     /// The claim key ([`decide_claim`] rule 4): the organization's
-    /// reference to the copy for a user, the message's digest for an
-    /// administrator or an import, the fingerprint for a campaign report.
+    /// reference to the copy for a user, the copy without an organization
+    /// for an administrator or an import, the fingerprint for a campaign
+    /// report.
     pub digest: Vec<u8>,
     /// The organization the report counts for, "" for everyone.
     pub org: String,
@@ -608,11 +609,18 @@ pub struct ClaimDecision {
 /// 4. The claim key is the caller's: a user's report claims the
 ///    organization's reference to the copy (one reporter, one copy, whatever
 ///    message carries it); an administrator's or an import's claims the
-///    message's digest, which no organization changes (one copy counts once
-///    in the global counters); a campaign report claims the fingerprint.
+///    copy without an organization: the message's digest with the sender's
+///    keys (address and domain if authenticated, else the network), so one
+///    copy counts once in the global counters and two senders of one text
+///    are two claims; a campaign report claims the fingerprint.
 /// 5. A claim's keys (or target) are fixed by its first report. A later
 ///    report of the same claim from another presentation of the copy
 ///    (another network) does only rules 1 to 3, on the stored keys.
+/// 6. A claim lives exactly as long as the counts it stands for (the
+///    store's purges and resets keep this): a campaign claim as long as
+///    its fingerprint, a reputation claim until what it counted is
+///    negligible, and a reset key leaves every claim counted on it. A
+///    report whose claim is gone is a first report again.
 pub fn decide_claim(stored: Option<&ReportClaim>, report: &ReportClaim) -> Option<ClaimDecision> {
     let Some(stored) = stored else {
         return Some(ClaimDecision {
@@ -723,10 +731,15 @@ pub trait ReputationStore: Send + Sync + 'static {
     ) -> Result<()>;
     /// Every organization's counters of one key (the console's lookup).
     async fn reputation_entries(&self, kind: &str, key: &[u8]) -> Result<Vec<ReputationRecord>>;
-    /// Deletes every organization's counters of one key; returns how many.
+    /// Deletes every organization's counters of one key, and removes the
+    /// key from every claim counted on it in the same transaction (a later
+    /// correction takes nothing back from the fresh counters); returns how
+    /// many counters.
     async fn reset_reputation(&self, kind: &str, key: &[u8]) -> Result<u64>;
     /// Deletes counters not updated since `before` whose values decayed
-    /// below `negligible` at `now`, report records older than `before`,
+    /// below `negligible` at `now`, reputation claims given before `before`
+    /// whose one message decayed below `negligible` (a claim lives as long
+    /// as what it counted: campaign claims go with their fingerprint),
     /// correspondents not written to since `before`, and the deliveries and
     /// campaign sightings recorded before `deliveries_before` (after which
     /// a message presented again would count again). At most `limit` rows
@@ -842,8 +855,9 @@ pub trait CampaignStore: Send + Sync + 'static {
         order: CampaignOrder,
         limit: i64,
     ) -> Result<Vec<FingerprintRecord>>;
-    /// Deletes fingerprints last seen before `before` (with their
-    /// reports); at most `limit`; returns how many.
+    /// Deletes fingerprints last seen before `before`, with their report
+    /// counts and the claims that counted them (a claim lives as long as
+    /// the counts it stands for); at most `limit`; returns how many.
     async fn purge_fingerprints(&self, before: i64, limit: i64) -> Result<u64>;
 }
 
