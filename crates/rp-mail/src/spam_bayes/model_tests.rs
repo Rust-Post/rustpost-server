@@ -692,7 +692,7 @@ impl FeedbackIo for FakeIo {
             let held = match w.lease {
                 None => true,
                 Some(holder) if holder == me => true,
-                Some(_) => w.theft && w.rng.chance(20),
+                Some(_) => w.theft && w.rng.chance(40),
             };
             if held && w.lease != Some(me) {
                 w.log(format!("worker {me} takes the lease"));
