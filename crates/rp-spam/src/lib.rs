@@ -16,6 +16,7 @@ pub mod headers;
 pub mod heuristics;
 pub mod html;
 pub mod lexicon;
+pub mod links;
 pub mod message;
 pub mod metrics;
 pub mod score;
@@ -24,6 +25,7 @@ pub mod settings;
 mod test_support;
 pub mod unicode;
 pub mod url;
+pub mod url_lists;
 
 pub use catalog::{Category, RULES, RuleDef};
 pub use decide::{Decision, Disposition, DomainPolicy, Policy, Sensitivity, UserPreference};
@@ -33,7 +35,9 @@ pub use engine::{
 };
 pub use feedback::{Label, Source, Trained, TrainingListener};
 pub use heuristics::heuristics;
+pub use links::urls;
 pub use message::MessageView;
 pub use metrics::Metrics;
 pub use score::{ContentScore, Plan, Side, Signal};
 pub use settings::{Mode, Settings};
+pub use url_lists::url_lists;
