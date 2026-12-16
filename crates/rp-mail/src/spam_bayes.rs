@@ -490,16 +490,30 @@ impl SpamBayes {
         .await
     }
 
-    /// Tells every listener; their failures are logged, never fatal.
-    pub(crate) async fn announce(&self, event: &Trained<'_>) {
+    /// Tells every listener, each within its time limit; an error names
+    /// those that failed or timed out (the others were told).
+    pub(crate) async fn announce(&self, event: &Trained<'_>) -> Result<()> {
+        let mut failed = Vec::new();
         for listener in &self.listeners {
             match tokio::time::timeout(LISTENER_TIMEOUT, listener.trained(event)).await {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => {
                     tracing::warn!(listener = listener.name(), %error, "a learner failed");
+                    failed.push(listener.name());
                 }
-                Err(_) => tracing::warn!(listener = listener.name(), "a learner timed out"),
+                Err(_) => {
+                    tracing::warn!(listener = listener.name(), "a learner timed out");
+                    failed.push(listener.name());
+                }
             }
+        }
+        if failed.is_empty() {
+            Ok(())
+        } else {
+            Err(MailError::Store(StoreError::Backend(format!(
+                "learners failed: {}",
+                failed.join(", ")
+            ))))
         }
     }
 
@@ -552,7 +566,13 @@ impl SpamBayes {
             org: owner.org.as_deref(),
             domain: owner.domain.as_deref(),
         })
-        .await;
+        .await
+        .map_err(|error| {
+            // A job's learners are told once; the administrator runs the
+            // job again to retell them (training is idempotent).
+            tracing::warn!(%error, "a training job's message was not told to every learner");
+        })
+        .ok();
         Ok(outcomes)
     }
 

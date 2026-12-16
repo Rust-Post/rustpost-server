@@ -19,8 +19,10 @@
 //! 5. A row whose message is gone is `gone`, not an error.
 //! 6. The listeners hear of a learned row after the learning committed
 //!    (the row is then `trained`) and before the row is `done`; a row left
-//!    `trained` by a crash is told again. Listeners must therefore accept
-//!    an event twice.
+//!    `trained` by a crash, or by a listener that failed or timed out, is
+//!    told again (to every listener) in a later round: delivery is at
+//!    least once, so listeners must accept an event twice. A row becomes
+//!    `done` only once every listener took it.
 //! 7. Only the node that holds the queue's lease works; it checks the
 //!    lease before every row and before telling the listeners, and stops
 //!    at once when it lost it.
@@ -28,6 +30,9 @@
 //!    [`MAX_ATTEMPTS`] tries, so it cannot block the queue; a round stops
 //!    at its first failure, so an outage costs one row one try per round.
 //!    A row with a label that is neither spam nor ham fails at once.
+//! 9. A panic while processing a row (in a listener, say) is a failed try
+//!    of that row: it never leaves the worker, and the row ends `failed`
+//!    after the limit instead of panicking every round.
 
 use super::{BLOB_TIMEOUT, Owner, STORE_TIMEOUT, SpamBayes, key_of, timed, unix_now};
 use crate::{MailError, Result};
@@ -93,8 +98,12 @@ pub(crate) trait FeedbackIo: Send + Sync {
     /// Counts a failed try (rule 8).
     fn failed<'a>(&'a self, id: &'a str, error: &'a str) -> BoxFuture<'a, Result<()>>;
     /// Tells the listeners about `row`.
-    fn emit<'a>(&'a self, row: &'a SpamFeedbackRecord, event: &'a Trained<'a>)
-    -> BoxFuture<'a, ()>;
+    /// Tells the listeners about `row`; an error if any of them failed.
+    fn emit<'a>(
+        &'a self,
+        row: &'a SpamFeedbackRecord,
+        event: &'a Trained<'a>,
+    ) -> BoxFuture<'a, Result<()>>;
 }
 
 /// The settings a round works with.
@@ -160,10 +169,17 @@ pub(crate) async fn round(
             return Ok(run);
         }
         run.rows += 1;
-        let result = match row.state.as_str() {
-            FEEDBACK_PENDING => learn(io, policy, metrics, row).await,
-            FEEDBACK_TRAINED => tell(io, row).await.map(|_| false),
-            _ => Ok(false),
+        // Rule 9: a row's panic stays with the row.
+        let work: BoxFuture<'_, Result<bool>> = Box::pin(async move {
+            match row.state.as_str() {
+                FEEDBACK_PENDING => learn(io, policy, metrics, row).await,
+                FEEDBACK_TRAINED => tell(io, row).await.map(|_| false),
+                _ => Ok(false),
+            }
+        });
+        let result = match CatchPanic(work).await {
+            Ok(result) => result,
+            Err(panic) => Err(backend(format!("processing the row panicked: {panic}"))),
         };
         match result {
             Ok(true) => run.trained += 1,
@@ -285,10 +301,41 @@ async fn finish(
         org: loaded.owner.org.as_deref(),
         domain: loaded.owner.domain.as_deref(),
     };
-    io.emit(row, &event).await;
+    // Rule 6: a listener that failed leaves the row `trained`, to be
+    // told again.
+    io.emit(row, &event).await?;
     io.set_state(&row.id, FEEDBACK_TRAINED, FEEDBACK_DONE)
         .await?;
     Ok(())
+}
+
+/// Runs a future and turns a panic in it into an error with its message
+/// (rule 9). The future is dropped after a panic, never polled again.
+pub(crate) struct CatchPanic<'a, T>(pub BoxFuture<'a, T>);
+
+impl<T> Future for CatchPanic<'_, T> {
+    type Output = std::result::Result<T, String>;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let inner = &mut self.0;
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            inner.as_mut().poll(context)
+        })) {
+            Ok(std::task::Poll::Pending) => std::task::Poll::Pending,
+            Ok(std::task::Poll::Ready(value)) => std::task::Poll::Ready(Ok(value)),
+            Err(panic) => {
+                let message = panic
+                    .downcast_ref::<&str>()
+                    .map(|s| (*s).to_owned())
+                    .or_else(|| panic.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "a panic".to_owned());
+                std::task::Poll::Ready(Err(message))
+            }
+        }
+    }
 }
 
 /// The worker's world on a server: the store, the blob store, the
@@ -451,7 +498,7 @@ impl FeedbackIo for StoreIo<'_> {
         &'b self,
         _row: &'b SpamFeedbackRecord,
         event: &'b Trained<'b>,
-    ) -> BoxFuture<'b, ()> {
+    ) -> BoxFuture<'b, Result<()>> {
         Box::pin(self.bayes.announce(event))
     }
 }

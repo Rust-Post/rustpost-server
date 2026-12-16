@@ -304,8 +304,10 @@ What keeps the heuristics quiet on ordinary mail (`heuristics.rs`):
   scope's spam and ham counts.
 - Expiry: token rows no training touched for `tokenTtlDays` (180), and
   trainings not changed for as long, are deleted by the daily cleanup
-  (one node at a time, `job_lease`), with user scopes of deleted accounts
-  and finished queue rows older than 7 days. Classifying does not touch
+  (one node at a time, `job_lease`), with user scopes of deleted accounts,
+  domain scopes of deleted domains and finished queue rows older than 7
+  days. Deleting a domain deletes its scope in the same transaction, so a
+  later owner of the name starts from nothing (rule 7). Classifying does not touch
   `last_seen`: deliveries never write. A training whose record expired is
   counted again if the message is learned again.
 
@@ -630,8 +632,13 @@ the target mailbox. JMAP `Email/set`: an email that gains the junk mailbox
 while it was in no Trash (spam), or loses it while gaining a mailbox that
 is neither Trash nor Junk (ham); the email's mailboxes are read before and
 after the update only when the patch names the junk mailbox or replaces
-`mailboxIds` whole. Queueing has a 5-second limit and only logs a
-failure: it never fails or slows the user's command.
+`mailboxIds` whole. Only requests of the user's own client, through the
+JMAP endpoint, teach: rp-http marks them `Origin::Client`; MCP and every
+other internal caller of `rp_jmap::api_in` are `Origin::Internal` and never
+queue feedback. Queueing has a 5-second limit and only logs a failure: it
+never fails or slows the user's command. Nothing is queued until the
+process runs the worker (`spam_bayes::spawn` turns
+`Mail::enable_spam_learning` on), so no rows pile up without one.
 
 The call inserts rows into `spam_feedback` and returns; a worker (one node
 at a time through `job_lease`) processes the queue in batches:
@@ -668,7 +675,13 @@ seeded model test):
    and never deadlock.
 6. The listeners hear of a row after its training committed (the row is
    then `trained`) and before it is `done`; a row left `trained` by a
-   crash is told again, so listeners must accept an event twice. The
+   crash, or because a listener failed or timed out, is told again to
+   every listener in a later round, within the row's tries: delivery is
+   at least once, so listeners must accept an event twice. A panic while
+   processing a row (in a listener, say) counts as a failed try of that
+   row and never leaves the worker; a panic in a training job fails the
+   job. A training job tells its listeners once: one that failed is
+   logged, and running the job again tells them again. The
    worker checks its lease before every row and before telling the
    listeners; a node paused past its lease may still tell one stale event
    (the Bayes counts stay right: rule 2).

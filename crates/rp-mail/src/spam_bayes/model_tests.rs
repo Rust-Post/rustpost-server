@@ -8,8 +8,9 @@
 //! pause and lose the lease to each other, a clock that jumps hours, and
 //! requests that fail before or after they took effect. Every request is a
 //! future that takes effect at a random poll and answers at a later one;
-//! a crash drops it in between. The store's training applies rule 2 of
-//! the queue exactly as the SQL does (pending, and no later row).
+//! a crash drops it in between. Listeners fail, lose their answer and
+//! panic like any request. The store's training applies rule 2 of the
+//! queue exactly as the SQL does (pending, and no later row).
 //!
 //! Every rule is checked after every step. On a failure the test prints
 //! the seed and the trace; `RUSTPOST_MODEL_SEED=<n>` replays one seed and
@@ -93,6 +94,8 @@ struct World {
     shared: bool,
     /// Requests fail this often, in percent.
     failures: u64,
+    /// Listeners panic this often, in percent.
+    panics: u64,
     /// (row, account, email, label) told to the listeners.
     events: Vec<(String, AccountId, EmailId, String)>,
     policy: Policy,
@@ -155,6 +158,7 @@ impl World {
         // Half the seeds let workers take the lease from each other.
         let theft = seed % 2 == 1;
         let failures = rng.below(8);
+        let panics = rng.below(4);
         Self {
             rng,
             now: 1_000_000,
@@ -172,6 +176,7 @@ impl World {
             theft,
             shared: theft,
             failures,
+            panics,
             events: Vec::new(),
             policy,
             trace: Vec::new(),
@@ -487,9 +492,14 @@ struct Op<T> {
     result: Option<Result<T>>,
     /// Fails after taking effect (the answer is lost).
     lose_answer: bool,
+    /// Panics instead of taking effect (a listener that panics).
+    panics: bool,
 }
 
 impl<T> Unpin for Op<T> {}
+
+/// What a listener of the model panics with; the panic hook keeps it quiet.
+const LISTENER_PANIC: &str = "a listener of the model panics";
 
 impl<T: Send + 'static> Future for Op<T> {
     type Output = Result<T>;
@@ -497,6 +507,14 @@ impl<T: Send + 'static> Future for Op<T> {
         if self.before > 0 {
             self.before -= 1;
             return Poll::Pending;
+        }
+        if self.panics {
+            self.world
+                .lock()
+                .unwrap()
+                .log("  -> the listener panics".into());
+            // The lock is not held: a panic must not poison the world.
+            panic!("{LISTENER_PANIC}");
         }
         if let Some(effect) = self.effect.take() {
             let world = self.world.clone();
@@ -556,6 +574,7 @@ fn op<T: Send + 'static>(
         effect: Some(effect),
         result: None,
         lose_answer,
+        panics: false,
     }
 }
 
@@ -726,7 +745,7 @@ impl FeedbackIo for FakeIo {
         &'a self,
         row: &'a SpamFeedbackRecord,
         event: &'a Trained<'a>,
-    ) -> BoxFuture<'a, ()> {
+    ) -> BoxFuture<'a, Result<()>> {
         let (id, account, email, label) = (
             row.id.clone(),
             row.account,
@@ -734,7 +753,8 @@ impl FeedbackIo for FakeIo {
             event.label.as_str().to_owned(),
         );
         let me = self.worker;
-        let op = op(&self.world, &self.who(), "emit", false, move |w| {
+        // Listeners fail, lose their answer and panic like any request.
+        let op = op(&self.world, &self.who(), "emit", true, move |w| {
             // Rule 7: a worker that lost the lease tells only what it
             // checked the lease for after learning it.
             let checked = w.lease_ok.get(&me).copied().unwrap_or(0);
@@ -747,9 +767,12 @@ impl FeedbackIo for FakeIo {
             w.events.push((id, account, email, label));
             Ok(())
         });
-        Box::pin(async move {
-            let _ = op.await;
-        })
+        let mut op = op;
+        let mut w = self.world.lock().unwrap();
+        let panics = w.panics;
+        op.panics = w.rng.chance(panics);
+        drop(w);
+        Box::pin(op)
     }
 }
 
@@ -848,10 +871,11 @@ fn fail(world: &Shared, seed: u64, why: &str) -> ! {
     let w = world.lock().unwrap();
     let start = w.trace.len().saturating_sub(300);
     panic!(
-        "seed {seed}: {why}\npolicy {:?}, theft {}, failures {}%\ntrace (last {} lines):\n{}",
+        "seed {seed}: {why}\npolicy {:?}, theft {}, failures {}%, panics {}%\ntrace (last {} lines):\n{}",
         w.policy,
         w.theft,
         w.failures,
+        w.panics,
         w.trace.len() - start,
         w.trace[start..].join("\n")
     );
@@ -905,6 +929,7 @@ fn run(seed: u64) {
     {
         let mut w = world.lock().unwrap();
         w.failures = 0;
+        w.panics = 0;
         w.lease = None;
         w.theft = false;
         w.log("liveness: one worker, no failures".into());
@@ -950,8 +975,27 @@ fn seeds() -> Vec<u64> {
     (0..count).collect()
 }
 
+/// Keeps the model's own listener panics out of the output; every other
+/// panic is reported as usual.
+fn quiet_listener_panics() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let default = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let ours = info
+                .payload()
+                .downcast_ref::<String>()
+                .is_some_and(|m| m == LISTENER_PANIC);
+            if !ours {
+                default(info);
+            }
+        }));
+    });
+}
+
 #[test]
 fn the_feedback_queue_keeps_its_rules_in_any_order() {
+    quiet_listener_panics();
     for seed in seeds() {
         run(seed);
     }
