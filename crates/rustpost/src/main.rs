@@ -3,6 +3,7 @@
 mod blobs;
 mod config;
 mod directory;
+mod models;
 mod setup;
 mod sts;
 
@@ -415,6 +416,28 @@ enum Top {
     /// Check or move the message store (docs/storage.md)
     #[command(subcommand)]
     Blobs(BlobsCommand),
+    /// The content filter's local models (docs/classify.md)
+    #[command(subcommand)]
+    Models(ModelsCommand),
+}
+
+#[derive(Subcommand)]
+enum ModelsCommand {
+    /// Download a model from Hugging Face into <DIR>/<name>, checking
+    /// every file's SHA-256 (the server never downloads anything itself)
+    Fetch {
+        /// e.g. Horizon-Labs/phishing-scam-detector-base
+        id: String,
+        /// The model directory (classify.modelDir)
+        dir: PathBuf,
+        /// A branch, tag or commit
+        #[arg(long, default_value = "main")]
+        revision: String,
+        /// onnx/model.onnx (fp32, twice the memory) instead of the
+        /// quantized graph
+        #[arg(long)]
+        full: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1073,13 +1096,20 @@ async fn main() -> anyhow::Result<()> {
             init_logs("setup");
             return setup::cli::run(&cli.config, *args).await;
         }
+        // No configuration needed: it only writes files.
+        Top::Models(ModelsCommand::Fetch {
+            id,
+            dir,
+            revision,
+            full,
+        }) => return models::fetch(&id, &dir, &revision, full).await,
         command => command,
     };
     let config = Config::load(&cli.config)?;
     init_logs(&config.hostname);
 
     match command {
-        Top::Serve(_) | Top::Setup(_) => unreachable!("handled above"),
+        Top::Serve(_) | Top::Setup(_) | Top::Models(_) => unreachable!("handled above"),
         Top::Domain(DomainCommand::Add { domain }) => {
             let mail = open_mail(&config).await?;
             let org = mail.create_org(&domain).await?;

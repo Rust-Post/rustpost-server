@@ -15,11 +15,14 @@ base64.workspace = true
 clap.workspace = true
 getrandom.workspace = true
 rcgen.workspace = true
+# `rustpost models fetch` (docs/classify.md).
+reqwest.workspace = true
 rp-admin-api.workspace = true
 rp-antispam.workspace = true
 rp-blob.workspace = true
 rp-bus.workspace = true
 rp-calendar.workspace = true
+rp-classify.workspace = true
 rp-contacts.workspace = true
 rp-core.workspace = true
 rp-crypto.workspace = true
@@ -46,6 +49,12 @@ toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
+
+[features]
+# Local models for the content filter (docs/classify.md): inference with
+# tract, pure Rust. Off by default; without it the models cannot be loaded
+# and the llm analyzer and the category worker stay idle.
+onnx = ["rp-classify/onnx"]
 
 [lints]
 workspace = true
