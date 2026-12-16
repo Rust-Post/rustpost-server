@@ -138,6 +138,16 @@ impl SpamRuntime {
         revision
     }
 
+    #[cfg(test)]
+    pub(crate) fn apply_for_test(
+        &self,
+        revision: i64,
+        domains: HashMap<String, DomainPolicy>,
+        local: Vec<String>,
+    ) -> i64 {
+        self.apply(revision, Settings::default(), domains, local)
+    }
+
     /// Brings the gauges up to date with the settings in effect.
     pub fn publish(&self) {
         let (settings, _) = self.engine.settings();

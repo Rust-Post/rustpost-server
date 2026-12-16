@@ -81,8 +81,16 @@ struct Server {
 }
 
 async fn server(settings: Value) -> Server {
+    server_with(settings, false).await
+}
+
+/// `broken_blobs`: every blob write fails (a full or unwritable disk).
+async fn server_with(settings: Value, broken_blobs: bool) -> Server {
     let dir = tempfile::tempdir().unwrap();
     let store = rp_store_postgres::testing::store().await;
+    if broken_blobs {
+        std::fs::write(dir.path().join("blobs"), b"not a directory").unwrap();
+    }
     let blobs = FsBlobStore::new(dir.path().join("blobs"));
     let mail = Mail::new(Arc::new(store), Arc::new(blobs));
     let org = mail.create_org("o").await.unwrap();
@@ -370,4 +378,42 @@ async fn rspamd_failures_follow_the_failure_policy() {
     let reply = c.message(&["ana@example.org"], "S=9", "").await;
     assert!(reply.starts_with("250"), "{reply}");
     assert_eq!(stored(&server, &server.ana, "Junk").await.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_domain_policy_decides_for_its_recipients() {
+    let server = server(json!({})).await;
+    server
+        .mail
+        .put_spam_domain_policy("example.org", json!({ "junkThreshold": 2.5 }))
+        .await
+        .unwrap();
+    server.mail.load_spam(&server.runtime).await.unwrap();
+    let mut c = Smtp::connect(&server).await;
+    // 1 (no DKIM) + 2 = 3: Junk under the domain's 2.5, not the server's 5.
+    let reply = c.message(&["ana@example.org"], "Hm S=2", "").await;
+    assert!(reply.starts_with("250"), "{reply}");
+    let junk = stored(&server, &server.ana, "Junk").await;
+    assert_eq!(junk.len(), 1);
+    assert!(junk[0].contains("required=2.5"), "{}", junk[0]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_quarantine_is_a_temporary_failure() {
+    let server = server_with(json!({ "quarantineThreshold": 8.0 }), true).await;
+    let mut c = Smtp::connect(&server).await;
+    let reply = c.message(&["ana@example.org"], "Bad S=9", "").await;
+    assert_eq!(reply, "451 4.3.0 temporary failure\r\n");
+    let held = server
+        .mail
+        .quarantined(QuarantineQuery {
+            limit: 10,
+            ..QuarantineQuery::default()
+        })
+        .await
+        .unwrap();
+    assert!(held.is_empty());
+    assert_eq!(last_trace(&server.mail).await.summary.status, "deferred");
+    // Not counted: the sender will try again.
+    assert!(server.runtime.metrics().snapshot().messages.is_empty());
 }

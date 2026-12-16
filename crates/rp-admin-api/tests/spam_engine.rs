@@ -655,3 +655,124 @@ async fn prometheus_scrapes_with_the_token_only() {
     let body = metrics.into_body().collect().await.unwrap().to_bytes();
     assert!(!String::from_utf8_lossy(&body).contains("rustpost_spam"));
 }
+
+#[tokio::test]
+async fn domain_admins_reach_only_their_domains() {
+    let env = env(true).await;
+    env.root(
+        "PUT",
+        "/domains/other.org",
+        Some(json!({ "junkThreshold": 6.0 })),
+    )
+    .await
+    .ok();
+    env.root(
+        "PUT",
+        "/domains/example.org",
+        Some(json!({ "junkThreshold": 4.0 })),
+    )
+    .await
+    .ok();
+    let as_dana = |method: &'static str, path: String| {
+        let env = &env;
+        async move {
+            env.send(method, &format!("{BASE}{path}"), None, &env.dana)
+                .await
+        }
+    };
+    let mine = as_dana("GET", "/domains".into()).await.ok();
+    let domains: Vec<&str> = mine["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["domain"].as_str().unwrap())
+        .collect();
+    assert_eq!(domains, ["example.org"]);
+    assert_eq!(
+        as_dana("GET", "/domains/other.org".into()).await.status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        as_dana("DELETE", "/domains/other.org".into()).await.status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        env.root("GET", "/domains/other.org", None).await.ok()["policy"]["junkThreshold"],
+        6.0
+    );
+    // Otto's held message is invisible to her, raw included.
+    let settings = env.mail.spam_settings().await.unwrap().settings;
+    let otto = env
+        .store
+        .account_by_login("otto@other.org")
+        .await
+        .unwrap()
+        .unwrap();
+    let id = env
+        .mail
+        .quarantine_message(
+            &settings,
+            QuarantineNew {
+                org: otto.org_id,
+                account: otto.id,
+                rcpt: "otto@other.org",
+                sender: "x@bad.test",
+                subject: None,
+                score: 9.0,
+                reason: "score",
+                trace_id: None,
+                raw: Arc::new(b"Subject: s\r\n\r\nx\r\n".to_vec()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        as_dana("GET", format!("/quarantine/{id}/raw")).await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        as_dana("DELETE", format!("/quarantine/{id}")).await.status,
+        StatusCode::NOT_FOUND
+    );
+    // The test of a message and the settings are server admins' only.
+    let analyze = env
+        .send(
+            "POST",
+            &format!("{BASE}/analyze"),
+            Some(json!({ "raw": "Subject: x\n\nx" })),
+            &env.dana,
+        )
+        .await;
+    assert_eq!(analyze.status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn an_import_with_a_bad_domain_policy_changes_nothing() {
+    let env = env(true).await;
+    let mut document = env.root("GET", "/export", None).await.ok();
+    document["settings"]["quarantineThreshold"] = json!(10.0);
+    document["domainPolicies"] = json!([
+        { "domain": "example.org", "policy": { "junkThreshold": 9.0, "rejectThreshold": 8.0 } }
+    ]);
+    let reply = env
+        .root(
+            "POST",
+            "/import",
+            Some(json!({ "document": document, "expectedVersion": 0 })),
+        )
+        .await;
+    assert_eq!(reply.fields(), ["domainPolicies[0].policy"]);
+    assert_eq!(
+        env.mail
+            .spam_settings()
+            .await
+            .unwrap()
+            .settings
+            .quarantine_threshold,
+        None
+    );
+    assert_eq!(
+        env.root("GET", "/domains/example.org", None).await.ok()["policy"],
+        json!({})
+    );
+}

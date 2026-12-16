@@ -307,6 +307,30 @@ mod tests {
     }
 
     #[test]
+    fn a_lone_reject_goes_to_quarantine_when_the_policy_has_one() {
+        let settings = Settings {
+            content_reject: true,
+            quarantine_threshold: Some(6.0),
+            ..Settings::default()
+        };
+        let mut bayes = report("bayes", Status::Ok, vec![], None);
+        bayes.output.scoped = vec![(1, Hit::new("BAYES_SPAM", "x"))];
+        let heuristics = report(
+            "heuristics",
+            Status::Ok,
+            vec![Hit::new("ATTACH_EXECUTABLE", "x")],
+            None,
+        );
+        let analysis = analysis(settings.clone(), vec![heuristics, bayes]);
+        let strict = policy(3.0, 7.0, &settings, None, None);
+        let lenient = policy(5.0, 12.0, &Settings::default(), None, None);
+        let eval = evaluate(&analysis, &auth(), &[lenient, strict]);
+        assert_eq!(eval.recipients[1].decision.disposition, Disposition::Reject);
+        assert_eq!(eval.disposition(1), Disposition::Quarantine);
+        assert!(!eval.refused() && !evaluate(&analysis, &auth(), &[]).refused());
+    }
+
+    #[test]
     fn shadow_mode_decides_with_the_primary_and_records_disagreements() {
         let settings = Settings {
             mode: Mode::Shadow,

@@ -741,6 +741,67 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_cpu_analyzer_past_its_own_limit_times_out_within_the_total() {
+        let mut slow = Fake::new("heuristics", Kind::Cpu, "HTML_ONLY");
+        slow.sleep = Duration::from_millis(150);
+        let mut settings = Settings::default();
+        settings.limits.analyzer_timeout_ms = 50;
+        settings.limits.total_timeout_ms = 5_000;
+        let engine = engine(settings, vec![Arc::new(slow)]);
+        let analysis = engine.analyze(request("Subject: x\r\n\r\nhi")).await;
+        assert_eq!(analysis.reports[0].status, Status::Timeout);
+        assert!(analysis.reports[0].output.hits.is_empty());
+    }
+
+    #[test]
+    fn only_aligned_authentication_vouches_for_the_from_domain() {
+        use rp_antispam::{Dkim, Outcome};
+        let view = MessageView::parse(
+            b"From: a@mail.example.com\r\n\r\nx",
+            &Settings::default().limits,
+        );
+        let mut auth = AuthResults::temp_error();
+        auth.dkim.clear();
+        assert_eq!(authenticated_domain(&auth, &view), None);
+        // DMARC passing for another domain says nothing about this one.
+        auth.dmarc.result = Outcome::Pass;
+        auth.dmarc.domain = "other.example".into();
+        assert_eq!(authenticated_domain(&auth, &view), None);
+        auth.dmarc.domain = "mail.example.com".into();
+        assert_eq!(
+            authenticated_domain(&auth, &view).as_deref(),
+            Some("mail.example.com")
+        );
+        auth.dmarc.result = Outcome::Fail;
+        // SPF: only for the same registrable domain.
+        auth.spf.result = Outcome::Pass;
+        auth.spf.domain = "bounces.other.example".into();
+        assert_eq!(authenticated_domain(&auth, &view), None);
+        auth.spf.domain = "bounces.example.com".into();
+        assert_eq!(
+            authenticated_domain(&auth, &view).as_deref(),
+            Some("mail.example.com")
+        );
+        auth.spf.result = Outcome::Fail;
+        // DKIM likewise, and only a passing signature.
+        auth.dkim.push(Dkim {
+            result: Outcome::Fail,
+            domain: "example.com".into(),
+            selector: "s".into(),
+        });
+        assert_eq!(authenticated_domain(&auth, &view), None);
+        auth.dkim.push(Dkim {
+            result: Outcome::Pass,
+            domain: "example.com".into(),
+            selector: "s".into(),
+        });
+        assert_eq!(
+            authenticated_domain(&auth, &view).as_deref(),
+            Some("mail.example.com")
+        );
+    }
+
+    #[tokio::test]
     async fn disabled_analyzers_are_not_called() {
         let fake = Arc::new(Fake::new("bayes", Kind::Io, "BAYES_SPAM"));
         let mut settings = Settings::default();
@@ -777,6 +838,22 @@ pub(crate) mod tests {
         assert!(second.reports.iter().all(|r| r.status != Status::Ok));
         tokio::time::sleep(Duration::from_millis(400)).await;
         assert_eq!(engine.gate.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn settings_never_go_back_to_an_older_revision() {
+        let engine = engine(Settings::default(), vec![]);
+        let newer = Settings {
+            quarantine_days: 9,
+            ..Settings::default()
+        };
+        assert!(engine.set_settings(newer, 3));
+        assert!(!engine.set_settings(Settings::default(), 2));
+        assert_eq!(
+            (engine.settings().0.quarantine_days, engine.settings().1),
+            (9, 3)
+        );
+        assert!(engine.set_settings(Settings::default(), 3));
     }
 
     #[tokio::test]

@@ -138,9 +138,9 @@ mod tests {
 
     #[test]
     fn our_fields_are_removed_with_their_continuations() {
-        let raw = b"Received: x\r\nX-Spam-Status: No,\r\n\tscore=-100\r\nx-spam-flag: NO\r\nX-Rspamd-Score: -5\r\nX-Spamming: keep\r\nSubject: s\r\n\r\nX-Spam-Flag: body stays\r\n";
+        let raw = b"Received: x\r\nX-Spam-Status: No,\r\n\tscore=-100\r\nx-spam-flag: NO\r\nX-Rspamd-Score: -5\r\nX-Spam: no\r\nX-Spamming: keep\r\nSubject: s\r\n\r\nX-Spam-Flag: body stays\r\n";
         let (out, removed) = strip_incoming(raw);
-        assert_eq!(removed, 3);
+        assert_eq!(removed, 4);
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "Received: x\r\nX-Spamming: keep\r\nSubject: s\r\n\r\nX-Spam-Flag: body stays\r\n"
