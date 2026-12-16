@@ -449,19 +449,6 @@ pub struct ReputationRecord {
     pub updated_at: i64,
 }
 
-/// Sightings to add to one key's counters: `messages` and `short` are as
-/// of `at`. A batch holds each `(org, kind, key)` once.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ReputationDelta {
-    pub org: String,
-    pub kind: String,
-    pub key: Vec<u8>,
-    pub messages: f64,
-    pub short: f64,
-    pub first_seen: i64,
-    pub at: i64,
-}
-
 /// The half-lives counters decay with, in seconds.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HalfLives {
@@ -498,23 +485,18 @@ pub enum ReportChange {
 /// reputation). Lane C.
 #[async_trait]
 pub trait ReputationStore: Send + Sync + 'static {
-    /// Adds sightings to the counters, decayed (docs/spam-engine.md 5): an
-    /// update made at `at` and a row as of `updated_at` combine as of the
-    /// later of the two, in any order. A `batch` id applied before changes
-    /// nothing (ids are kept a day by the database's clock, whatever the
-    /// nodes' clocks say); returns whether it was applied now.
-    async fn apply_reputation_batch(
-        &self,
-        batch: &str,
-        rows: &[ReputationDelta],
-        half_lives: HalfLives,
-    ) -> Result<bool>;
-    /// Remembers which keys delivered messages had, per organization and
-    /// keyed message digest, so a report of the message later uses them
-    /// and nothing its header fields claim. The first record of a message
-    /// in an organization stays. Batch ids as for
-    /// [`ReputationStore::apply_reputation_batch`].
-    async fn record_deliveries(&self, batch: &str, rows: &[DeliveryRecord]) -> Result<bool>;
+    /// Counts delivered messages, each once per organization and key
+    /// however often it is presented (a retry after a temporary failure,
+    /// another node, a batch sent again): a message already recorded for
+    /// that organization and kind of key (within the window the purge
+    /// keeps) adds nothing. In the same statement it remembers the keys,
+    /// so a report of the message later uses them and nothing its header
+    /// fields claim, and adds one message as of `at` to each key's
+    /// counters, decayed (docs/spam-engine.md 5): an update made at `at`
+    /// and a row as of `updated_at` combine as of the later of the two, in
+    /// any order. Returns how many `(message, key)` were counted now.
+    async fn apply_deliveries(&self, rows: &[DeliveryRecord], half_lives: HalfLives)
+    -> Result<u64>;
     /// The keys `(kind, key hash)` a message delivered to `org` had;
     /// `None` when it was not delivered there (or too long ago).
     async fn delivery_keys(
@@ -563,9 +545,10 @@ pub trait ReputationStore: Send + Sync + 'static {
     async fn reset_reputation(&self, kind: &str, key: &[u8]) -> Result<u64>;
     /// Deletes counters not updated since `before` whose values decayed
     /// below `negligible` at `now`, report records older than `before`,
-    /// correspondents not written to since `before`, deliveries recorded
-    /// before `deliveries_before`, and batch ids older than a day. At most
-    /// `limit` rows of each; returns how many went.
+    /// correspondents not written to since `before`, and the deliveries and
+    /// campaign sightings recorded before `deliveries_before` (after which
+    /// a message presented again would count again). At most `limit` rows
+    /// of each; returns how many went.
     async fn purge_reputation(
         &self,
         before: i64,
@@ -578,7 +561,7 @@ pub trait ReputationStore: Send + Sync + 'static {
 }
 
 /// One key of a delivered message (see
-/// [`ReputationStore::record_deliveries`]). The digest is a keyed hash of
+/// [`ReputationStore::apply_deliveries`]). The digest is a keyed hash of
 /// the message's digest.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeliveryRecord {
@@ -613,16 +596,18 @@ pub struct FingerprintRecord {
     pub all_ham: i64,
 }
 
-/// Sightings to add to one fingerprint. A batch holds each hash once.
+/// One delivered message of a campaign (see
+/// [`CampaignStore::apply_sightings`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct FingerprintDelta {
+pub struct SightingRecord {
+    /// A keyed hash of the message's digest.
+    pub digest: Vec<u8>,
+    /// The fingerprint it counts for.
     pub hash: i64,
-    pub sightings: i64,
-    pub first_seen: i64,
-    pub last_seen: i64,
-    pub senders: Vec<i64>,
-    pub burst_day: i64,
-    pub burst: Vec<i64>,
+    /// The sender's keyed 32-bit hash.
+    pub sender: i64,
+    pub authenticated: bool,
+    pub at: i64,
 }
 
 /// Which fingerprints the console lists first.
@@ -645,15 +630,13 @@ pub trait CampaignStore: Send + Sync + 'static {
         orgs: &[String],
         limit: i64,
     ) -> Result<Vec<FingerprintRecord>>;
-    /// Adds sightings: counts add up, sketches keep the `sketch` smallest
-    /// distinct hashes, the burst sketch is the latest day's. A `batch` id
-    /// applied before changes nothing; returns whether it was applied now.
-    async fn apply_fingerprint_batch(
-        &self,
-        batch: &str,
-        rows: &[FingerprintDelta],
-        sketch: i64,
-    ) -> Result<bool>;
+    /// Counts delivered messages, each once however often it is presented
+    /// (a message already recorded within the window the purge keeps adds
+    /// nothing), in one statement: counts add up, sketches keep the
+    /// `sketch` smallest distinct sender hashes, the burst sketch is the
+    /// latest day's unauthenticated senders. Returns how many messages were
+    /// counted now.
+    async fn apply_sightings(&self, rows: &[SightingRecord], sketch: i64) -> Result<u64>;
     /// Applies a report to the fingerprint nearest `hash` within
     /// `max_distance` among the candidates a lookup reads (the same
     /// choice as the analyzer's), or to a new one, once

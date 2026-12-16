@@ -50,7 +50,7 @@ D Rspamd, E logistic regression, F local models, W web console.
 - [ ] Wire into the server: `BayesAnalyzer::new(rp_mail::spam_bayes::analyzer_data(&mail))` in the engine, `rp_mail::spam_bayes::spawn(SpamBayes::new(...))` in `serve`, `rp_http::Config::spam_bayes` (integrator)
 
 ## Phase 4: reputation and campaigns (lane C)
-- [x] Migration 0032, decayed counters, buffered writer (model test and component tests: detect 42 of 42 seeded bugs)
+- [x] Migration 0032, decayed counters, buffered writer (model test and component tests: detect 47 of 47 seeded bugs; a message counts once however often it is presented)
 - [x] Contacts and correspondents
 - [x] SimHash, LSH bands, reports per organization
 - [x] Admin API: reputation lookup and reset, campaign list

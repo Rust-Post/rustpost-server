@@ -389,7 +389,9 @@ distance 3 always share a band; with a larger `maxDistance` a match is
 found only when a band agrees. A delivered message counts as a sighting of
 the nearest match (or of its own fingerprint, which then becomes one).
 
-Each fingerprint counts sightings, a bottom-64 sketch of its senders'
+Each fingerprint counts sightings (a message once, however often it is
+presented: `spam_campaign_sighting` remembers messages by keyed digest for
+30 days), a bottom-64 sketch of its senders'
 keyed 32-bit hashes (an estimate of distinct senders within about 13%),
 the sketch of the unauthenticated senders of the latest day with such
 sightings, and spam/ham reports per organization. Score comes only from
@@ -427,12 +429,16 @@ Each counter (messages, spam, ham) is stored as of its last update and
 decays exponentially with `halfLifeDays` (30); a short counter of messages
 decays with a one-day half-life. Adding an update made at `t` to a counter
 as of `T` gives the counter as of `max(t, T)` whatever the order, so nodes
-may write in any order. Sightings are buffered per node and written in
-batches every 5 seconds or 500 keys (bounded at 20 000 keys); a batch keeps
-its id across retries and the store applies an id once (ids are kept a day
-by the database's clock), so a lost answer never counts twice; a crash
-loses what was buffered, and a write cancelled by a time limit counts as
-failed and is retried. Reports from feedback go to the store directly,
+may write in any order. A delivered message counts once per organization
+and key however often it is presented (the sending server retrying after a
+temporary failure such as a 451, another node, a batch sent again after a
+lost answer): sightings are buffered per node by organization and keyed
+message digest, keeping the first presentation, and written in batches
+every 5 seconds or 500 messages (bounded at 20 000); the store records each
+delivery and adds to the counters in one statement, only for deliveries it
+did not already have (`spam_delivery`, 30 days). A crash loses what was
+buffered, and a write cancelled by a time limit counts as failed and is
+retried. Reports from feedback go to the store directly,
 once per reporter and message; a correction takes back the first label as
 it decayed since it was given, and spam and ham never go below zero.
 Thresholds compare counts in whole messages (rounded), so a count does not
@@ -711,7 +717,8 @@ jobs (`spam_job`) with progress. `rustpost antispam train` does the same from th
 - 0032 `spam_reputation`, `spam_correspondent`, `spam_fingerprint`,
   `spam_fingerprint_report`, `spam_report` (reports applied, for
   idempotence), `spam_delivery` (the keys of delivered messages, for
-  reports), `spam_batch` (batch ids applied, kept a day), and the SQL
+  reports, and to count a message once), `spam_campaign_sighting` (to
+  count a message once for campaigns), and the SQL
   functions `spam_decay`, `spam_sketch` and `spam_band`.
 - 0033 `spam_model`, `spam_corpus`.
 - 0034 `spam_classify_queue` (lane F, [classify.md](classify.md)).

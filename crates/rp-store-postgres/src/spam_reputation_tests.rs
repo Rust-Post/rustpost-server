@@ -1,14 +1,14 @@
 //! Reputation counters, reports, correspondents and campaign fingerprints
-//! against PostgreSQL: the SQL arithmetic agrees with `rp_spam`'s, batches
-//! and reports apply once, and two nodes flushing at once lose nothing.
+//! against PostgreSQL: the SQL arithmetic agrees with `rp_spam`'s, a
+//! message counts once however often it is presented, reports apply once,
+//! and two nodes flushing at once lose nothing.
 
 use crate::testing;
 use rp_spam::campaign::{self, sketch_merge};
 use rp_spam::reputation::{combine, decay, half_life_secs};
 use rp_store::Store;
 use rp_store::spam::{
-    CampaignOrder, DeliveryRecord, FingerprintDelta, HalfLives, ReportChange, ReputationDelta,
-    SpamReport,
+    CampaignOrder, DeliveryRecord, HalfLives, ReportChange, SightingRecord, SpamReport,
 };
 use std::sync::Arc;
 
@@ -22,14 +22,14 @@ fn half_lives() -> HalfLives {
     }
 }
 
-fn delta(org: &str, key: &[u8], messages: f64, at: i64) -> ReputationDelta {
-    ReputationDelta {
+/// Message `message` delivered to `org` at `at`, counting for one address
+/// key.
+fn delivery(org: &str, key: &[u8], message: u32, at: i64) -> DeliveryRecord {
+    DeliveryRecord {
         org: org.into(),
+        digest: message.to_be_bytes().to_vec(),
         kind: "address".into(),
         key: key.to_vec(),
-        messages,
-        short: messages,
-        first_seen: at,
         at,
     }
 }
@@ -48,47 +48,50 @@ fn report(reporter: &str, digest: u8, org: &str, label: &str, at: i64) -> SpamRe
     }
 }
 
+async fn counters(store: &dyn Store, org: &str, key: &[u8]) -> rp_store::spam::ReputationRecord {
+    store
+        .spam()
+        .reputation(&[org.into()], &[("address".into(), key.to_vec())])
+        .await
+        .unwrap()
+        .remove(0)
+}
+
 #[tokio::test]
-async fn batches_decay_like_the_engine_and_apply_once() {
+async fn deliveries_decay_like_the_engine_and_count_once() {
     let store = testing::store().await;
     let spam = store.spam();
     let hl = half_lives();
-    // Out of order: the later update first.
-    assert!(
-        spam.apply_reputation_batch("n1-1", &[delta("o", b"k", 2.0, NOW)], hl)
-            .await
-            .unwrap()
-    );
-    assert!(
-        spam.apply_reputation_batch("n2-1", &[delta("o", b"k", 3.0, NOW - 10 * DAY)], hl)
-            .await
-            .unwrap()
-    );
-    // A retry of a batch that was applied changes nothing.
-    assert!(
-        !spam
-            .apply_reputation_batch("n1-1", &[delta("o", b"k", 2.0, NOW)], hl)
-            .await
-            .unwrap()
-    );
-    let rows = spam
-        .reputation(&["o".into()], &[("address".into(), b"k".to_vec())])
-        .await
-        .unwrap();
-    assert_eq!(rows.len(), 1);
-    let row = &rows[0];
-    let expect = combine(2.0, NOW, 3.0, NOW - 10 * DAY, hl.long);
+    // Out of order: the later message first.
+    let one = [delivery("o", b"k", 1, NOW)];
+    assert_eq!(spam.apply_deliveries(&one, hl).await.unwrap(), 1);
+    let two = [delivery("o", b"k", 2, NOW - 10 * DAY)];
+    assert_eq!(spam.apply_deliveries(&two, hl).await.unwrap(), 1);
+    // The first message again: the sending server retried it after a
+    // temporary failure, a day later, or a batch was sent again.
+    assert_eq!(spam.apply_deliveries(&one, hl).await.unwrap(), 0);
+    let again = [delivery("o", b"k", 1, NOW + DAY)];
+    assert_eq!(spam.apply_deliveries(&again, hl).await.unwrap(), 0);
+    let row = counters(&store as &dyn Store, "o", b"k").await;
+    let expect = combine(1.0, NOW, 1.0, NOW - 10 * DAY, hl.long);
     assert!(close(row.messages, expect), "{} {expect}", row.messages);
-    let expect_short = combine(2.0, NOW, 3.0, NOW - 10 * DAY, hl.short);
+    let expect_short = combine(1.0, NOW, 1.0, NOW - 10 * DAY, hl.short);
     assert!(
         close(row.short, expect_short),
         "{} {expect_short}",
         row.short
     );
     assert_eq!((row.first_seen, row.updated_at), (NOW - 10 * DAY, NOW));
-    // Another organization and another key are other rows.
+    // The same message counts in another organization; another key is
+    // another row.
+    assert_eq!(
+        spam.apply_deliveries(&[delivery("p", b"k", 1, NOW)], hl)
+            .await
+            .unwrap(),
+        1
+    );
     assert!(
-        spam.reputation(&["p".into()], &[("address".into(), b"k".to_vec())])
+        spam.reputation(&["o".into()], &[("address".into(), b"j".to_vec())])
             .await
             .unwrap()
             .is_empty()
@@ -100,109 +103,105 @@ async fn the_sql_decay_is_the_engines() {
     let store = testing::store().await;
     let spam = store.spam();
     let hl = half_lives();
-    // Values and gaps around the edges: tiny values and very old ones are 0.
-    let cases = [
-        (1.0, 1),
-        (5.0, 30 * DAY),
-        (1e-10, DAY),
-        (1e6, 61 * 30 * DAY),
-        (-2.0, 3 * DAY),
-        (7.0, 0),
-    ];
-    for (i, (value, gap)) in cases.into_iter().enumerate() {
+    // Gaps around the edges; very old messages are 0. Several messages of
+    // one key in one call add as they would one by one.
+    let gaps = [0, 1, 3 * DAY, 30 * DAY, 61 * 30 * DAY];
+    for (i, gap) in gaps.into_iter().enumerate() {
         let key = [i as u8];
-        spam.apply_reputation_batch(&format!("a{i}"), &[delta("o", &key, value, NOW)], hl)
+        // Messages of their own: one already counted would not count again.
+        let m = 10 * i as u32;
+        let rows = [
+            delivery("o", &key, m + 1, NOW + gap),
+            delivery("o", &key, m + 2, NOW),
+            delivery("o", &key, m + 3, NOW + gap / 2),
+        ];
+        spam.apply_deliveries(&rows, hl).await.unwrap();
+        let row = counters(&store as &dyn Store, "o", &key).await;
+        for (half_life, value) in [(hl.long, row.messages), (hl.short, row.short)] {
+            let expect = 1.0 + decay(1.0, gap, half_life) + decay(1.0, gap - gap / 2, half_life);
+            assert!(close(value, expect), "gap {gap}: {value} {expect}");
+        }
+        // And added to a row as of a later time.
+        spam.apply_deliveries(&[delivery("o", &key, m + 4, NOW - gap)], hl)
             .await
             .unwrap();
-        spam.apply_reputation_batch(&format!("b{i}"), &[delta("o", &key, 1.0, NOW + gap)], hl)
+        let later = counters(&store as &dyn Store, "o", &key).await;
+        let expect = combine(row.messages, row.updated_at, 1.0, NOW - gap, hl.long);
+        assert!(
+            close(later.messages, expect),
+            "gap {gap}: {} {expect}",
+            later.messages
+        );
+        // And a newer one added to it.
+        spam.apply_deliveries(&[delivery("o", &key, m + 5, NOW + 2 * gap)], hl)
             .await
             .unwrap();
-        let row = &spam
-            .reputation(&["o".into()], &[("address".into(), key.to_vec())])
-            .await
-            .unwrap()[0];
-        let expect = decay(value, gap, hl.long) + 1.0;
-        assert!(
-            close(row.messages, expect),
-            "case {i}: {} {expect}",
-            row.messages
-        );
-        let expect = decay(value, gap, hl.short) + 1.0;
-        assert!(
-            close(row.short, expect),
-            "case {i}: short {} {expect}",
-            row.short
-        );
+        let newer = counters(&store as &dyn Store, "o", &key).await;
+        for (half_life, before, after) in [
+            (hl.long, later.messages, newer.messages),
+            (hl.short, later.short, newer.short),
+        ] {
+            let expect = combine(before, later.updated_at, 1.0, NOW + 2 * gap, half_life);
+            assert!(close(after, expect), "gap {gap}: {after} {expect}");
+        }
     }
 }
 
 #[tokio::test]
-async fn two_nodes_flushing_at_once_lose_and_double_nothing() {
+async fn two_nodes_presenting_the_same_messages_count_each_once() {
     let store = testing::store().await;
     let other = store.reopen().await.unwrap();
     let nodes: [Arc<dyn Store>; 2] = [Arc::new(store), Arc::new(other)];
     let hl = half_lives();
-    // Each node flushes 20 batches over the same five keys, with times
-    // spread over two months; every batch is sent twice (a retry after a
-    // lost answer), once by each node.
-    let mut batches = Vec::new();
-    for b in 0..20 {
-        let rows: Vec<ReputationDelta> = (0..5u8)
-            .map(|k| {
-                let at = NOW - ((b * 7 + i64::from(k) * 3) % 60) * DAY;
-                delta("o", &[k], 1.0 + f64::from(k), at)
-            })
-            .collect();
-        batches.push((format!("batch-{b}"), rows));
-    }
-    let batches = Arc::new(batches);
+    // 60 messages over five keys and two months, in batches of 6; both
+    // nodes are presented every message (in opposite orders, so their
+    // batches overlap differently) and flush at once.
+    let messages: Vec<DeliveryRecord> = (0..60u32)
+        .map(|m| {
+            let at = NOW - i64::from((m * 7) % 60) * DAY;
+            delivery("o", &[(m % 5) as u8], m, at)
+        })
+        .collect();
+    let messages = Arc::new(messages);
     let mut tasks = Vec::new();
     for (n, node) in nodes.iter().enumerate() {
         let node = node.clone();
-        let batches = batches.clone();
+        let messages = messages.clone();
         tasks.push(tokio::spawn(async move {
-            let mut applied = 0;
-            let order: Vec<usize> = if n == 0 {
-                (0..20).collect()
-            } else {
-                (0..20).rev().collect()
-            };
-            for i in order {
-                let (id, rows) = &batches[i];
+            let mut order: Vec<DeliveryRecord> = messages.to_vec();
+            if n == 1 {
+                order.reverse();
+            }
+            let mut counted = 0;
+            for batch in order.chunks(6) {
                 // Two nodes updating the same rows may deadlock; the loser
-                // retries the same batch, as the writer does.
+                // sends the same batch again, as the writer does.
                 loop {
-                    match node.spam().apply_reputation_batch(id, rows, hl).await {
-                        Ok(true) => {
-                            applied += 1;
+                    match node.spam().apply_deliveries(batch, hl).await {
+                        Ok(n) => {
+                            counted += n;
                             break;
                         }
-                        Ok(false) => break,
                         Err(_) => tokio::task::yield_now().await,
                     }
                 }
             }
-            applied
+            counted
         }));
     }
-    let mut applied = 0;
+    let mut counted = 0;
     for task in tasks {
-        applied += task.await.unwrap();
+        counted += task.await.unwrap();
     }
-    assert_eq!(applied, 20, "each batch applied by exactly one node");
+    assert_eq!(counted, 60, "each message counted by exactly one node");
     for k in 0..5u8 {
         let mut value = 0.0;
         let mut at = i64::MIN / 2;
-        for (_, rows) in batches.iter() {
-            let row = &rows[usize::from(k)];
-            value = combine(value, at, row.messages, row.at, hl.long);
-            at = at.max(row.at);
+        for m in messages.iter().filter(|m| m.key == [k]) {
+            value = combine(value, at, 1.0, m.at, hl.long);
+            at = at.max(m.at);
         }
-        let stored = &nodes[0]
-            .spam()
-            .reputation(&["o".into()], &[("address".into(), vec![k])])
-            .await
-            .unwrap()[0];
+        let stored = counters(&*nodes[0], "o", &[k]).await;
         assert!(
             close(stored.messages, value),
             "key {k}: {} {value}",
@@ -347,12 +346,11 @@ async fn lookups_resets_and_purges() {
     let store = testing::store().await;
     let spam = store.spam();
     let hl = half_lives();
-    spam.apply_reputation_batch(
-        "b1",
+    spam.apply_deliveries(
         &[
-            delta("o1", b"k", 4.0, NOW - 400 * DAY),
-            delta("o2", b"k", 4.0, NOW),
-            delta("o1", b"j", 4.0, NOW),
+            delivery("o1", b"k", 1, NOW - 400 * DAY),
+            delivery("o2", b"k", 2, NOW),
+            delivery("o1", b"j", 3, NOW),
         ],
         hl,
     )
@@ -363,19 +361,18 @@ async fn lookups_resets_and_purges() {
         entries.iter().map(|e| e.org.as_str()).collect::<Vec<_>>(),
         ["o1", "o2"]
     );
-    // The old, decayed row goes; the recent ones stay; so does the batch
-    // id, kept a day by the database's clock whatever `now` says.
+    // The old, decayed row goes; the recent ones stay, and so do the
+    // deliveries, which keep a message from counting twice.
     let purged = spam
         .purge_reputation(NOW - 30 * DAY, 0, NOW + 400 * DAY, hl, 0.01, 100)
         .await
         .unwrap();
     assert_eq!(purged, 1, "the counter row not updated since before");
-    assert!(
-        !spam
-            .apply_reputation_batch("b1", &[delta("o1", b"z", 1.0, NOW)], hl)
+    assert_eq!(
+        spam.apply_deliveries(&[delivery("o2", b"k", 2, NOW)], hl)
             .await
             .unwrap(),
-        "the batch id is still known"
+        0
     );
     assert_eq!(
         spam.reputation_entries("address", b"k")
@@ -402,16 +399,14 @@ async fn lookups_resets_and_purges() {
 
 // --- campaigns ---------------------------------------------------------------
 
-fn sighting(hash: i64, sender: i64, authenticated: bool, at: i64) -> FingerprintDelta {
-    let delta = campaign::Delta::one(sender as u32, authenticated, at);
-    FingerprintDelta {
+/// Message `message` of the campaign `hash`.
+fn sighting(message: u32, hash: i64, sender: i64, authenticated: bool, at: i64) -> SightingRecord {
+    SightingRecord {
+        digest: message.to_be_bytes().to_vec(),
         hash,
-        sightings: delta.sightings as i64,
-        first_seen: delta.first_seen,
-        last_seen: delta.last_seen,
-        senders: delta.senders.iter().map(|s| i64::from(*s)).collect(),
-        burst_day: delta.burst_day,
-        burst: delta.burst.iter().map(|s| i64::from(*s)).collect(),
+        sender,
+        authenticated,
+        at,
     }
 }
 
@@ -422,8 +417,8 @@ async fn fingerprints_merge_like_the_engine() {
     let hash = 0x1234_5678_9abc_def0u64 as i64;
     let negative = -0x0f0f_0000_0000_0001i64;
     let k = campaign::SKETCH as i64;
-    // 100 sightings from 80 senders over three days, one batch each, in
-    // shuffled order.
+    // 100 messages from 80 senders over three days, a few per call, in
+    // shuffled order; each presented twice.
     let mut expected = campaign::Delta::one(0, true, NOW);
     expected.sightings = 0;
     expected.senders.clear();
@@ -439,16 +434,12 @@ async fn fingerprints_merge_like_the_engine() {
         } else {
             rp_spam::buffer::Merge::merge(&mut expected, one);
         }
-        spam.apply_fingerprint_batch(
-            &format!("f{i}"),
-            &[
-                sighting(hash, sender, authenticated, at),
-                sighting(negative, sender, true, at),
-            ],
-            k,
-        )
-        .await
-        .unwrap();
+        let rows = [
+            sighting(i as u32, hash, sender, authenticated, at),
+            sighting(1000 + i as u32, negative, sender, true, at),
+        ];
+        assert_eq!(spam.apply_sightings(&rows, k).await.unwrap(), 2);
+        assert_eq!(spam.apply_sightings(&rows, k).await.unwrap(), 0);
     }
     let found = spam.fingerprint_candidates(hash, &[], 10).await.unwrap();
     assert_eq!(found.len(), 1);
@@ -469,12 +460,55 @@ async fn fingerprints_merge_like_the_engine() {
         .await
         .unwrap();
     assert_eq!(found[0].hash, negative);
-    // A batch id applied before changes nothing.
-    assert!(
-        !spam
-            .apply_fingerprint_batch("f1", &[sighting(hash, 1, false, NOW)], k)
-            .await
-            .unwrap()
+    // A message presented again, at another time, changes nothing.
+    let again = [sighting(1, hash, 1, false, NOW + 9 * DAY)];
+    assert_eq!(spam.apply_sightings(&again, k).await.unwrap(), 0);
+    let found = spam.fingerprint_candidates(hash, &[], 10).await.unwrap();
+    assert_eq!(
+        (found[0].sightings, found[0].last_seen),
+        (100, NOW + 2 * DAY)
+    );
+    // Several messages of one campaign in one call merge as they would
+    // one by one, the same message twice in one call counts once.
+    let rows: Vec<SightingRecord> = (0..10)
+        .map(|i| {
+            sighting(
+                2000 + i,
+                99,
+                i64::from(i % 3),
+                i % 2 == 0,
+                NOW + i64::from(i) * DAY,
+            )
+        })
+        .chain([sighting(2000, 99, 7, false, NOW)])
+        // Another campaign in the same call, with its own latest day.
+        .chain([
+            sighting(3000, 98, 5, false, NOW),
+            sighting(3001, 98, 6, false, NOW),
+        ])
+        .collect();
+    assert_eq!(spam.apply_sightings(&rows, k).await.unwrap(), 12);
+    let other = &spam.fingerprint_candidates(98, &[], 1).await.unwrap()[0];
+    assert_eq!(
+        (other.burst_day, other.burst.clone()),
+        (campaign::day(NOW), vec![5, 6])
+    );
+    let mut expected = campaign::Delta::one(0, true, NOW);
+    for (i, row) in rows[..10].iter().enumerate() {
+        let one = campaign::Delta::one(row.sender as u32, row.authenticated, row.at);
+        if i == 0 {
+            expected = one;
+        } else {
+            rp_spam::buffer::Merge::merge(&mut expected, one);
+        }
+    }
+    let found = &spam.fingerprint_candidates(99, &[], 1).await.unwrap()[0];
+    let as_i64 = |v: &[u32]| v.iter().map(|s| i64::from(*s)).collect::<Vec<_>>();
+    assert_eq!(found.sightings, 10);
+    assert_eq!(found.senders, as_i64(&expected.senders));
+    assert_eq!(
+        (found.burst_day, found.burst.clone()),
+        (expected.burst_day, as_i64(&expected.burst))
     );
 }
 
@@ -485,11 +519,10 @@ async fn candidates_share_a_band_and_carry_their_organizations_reports() {
     let hash = 0x0000_1111_2222_3333i64;
     let near = hash ^ 0b1011; // three bits off, in band 0
     let stranger = 0x7777_6666_5555_4444i64;
-    spam.apply_fingerprint_batch(
-        "b",
+    spam.apply_sightings(
         &[
-            sighting(hash, 1, false, NOW),
-            sighting(stranger, 2, false, NOW),
+            sighting(1, hash, 1, false, NOW),
+            sighting(2, stranger, 2, false, NOW),
         ],
         64,
     )
@@ -517,7 +550,7 @@ async fn candidates_share_a_band_and_carry_their_organizations_reports() {
     );
     // A correction goes where the first report went, even when a nearer
     // fingerprint exists by now.
-    spam.apply_fingerprint_batch("c", &[sighting(near, 1, false, NOW)], 64)
+    spam.apply_sightings(&[sighting(3, near, 1, false, NOW)], 64)
         .await
         .unwrap();
     assert_eq!(
@@ -586,9 +619,10 @@ async fn a_correction_takes_back_the_first_label_as_it_decayed() {
     }
     let later = NOW + 60 * DAY;
     // Mail arrived since: taking back an older label leaves it alone.
-    spam.apply_reputation_batch("m", &[delta("o", b"a", 4.0, later)], hl)
-        .await
-        .unwrap();
+    let mail: Vec<DeliveryRecord> = (0..4)
+        .map(|m| delivery("o", b"a", 900 + m, later))
+        .collect();
+    spam.apply_deliveries(&mail, hl).await.unwrap();
     spam.report_reputation(&report("r1", 1, "o", "ham", later), &keys, hl)
         .await
         .unwrap();
@@ -655,23 +689,21 @@ async fn deliveries_remember_their_keys_once_per_organization() {
         key: vec![key; 16],
         at,
     };
-    assert!(
-        spam.record_deliveries(
-            "d1",
-            &[
-                row("o", 1, "address", 1, NOW),
-                row("o", 1, "ip", 2, NOW),
-                row("p", 1, "ip", 2, NOW),
-            ],
-        )
-        .await
-        .unwrap()
-    );
-    assert!(!spam.record_deliveries("d1", &[]).await.unwrap());
+    let hl = half_lives();
+    let first = [
+        row("o", 1, "address", 1, NOW),
+        row("o", 1, "ip", 2, NOW),
+        row("p", 1, "ip", 2, NOW),
+    ];
+    assert_eq!(spam.apply_deliveries(&first, hl).await.unwrap(), 3);
+    assert_eq!(spam.apply_deliveries(&first, hl).await.unwrap(), 0);
     // The first record of a message stays.
-    spam.record_deliveries("d2", &[row("o", 1, "address", 9, NOW + 5)])
-        .await
-        .unwrap();
+    assert_eq!(
+        spam.apply_deliveries(&[row("o", 1, "address", 9, NOW + 5)], hl)
+            .await
+            .unwrap(),
+        0
+    );
     assert_eq!(
         spam.delivery_keys("o", &[1; 16]).await.unwrap(),
         Some(vec![
@@ -685,12 +717,22 @@ async fn deliveries_remember_their_keys_once_per_organization() {
     );
     assert_eq!(spam.delivery_keys("q", &[1; 16]).await.unwrap(), None);
     assert_eq!(spam.delivery_keys("o", &[2; 16]).await.unwrap(), None);
-    let purged = spam
-        .purge_reputation(0, NOW + 1, NOW, half_lives(), 0.01, 100)
+    spam.apply_sightings(&[sighting(5, 42, 1, false, NOW)], 64)
         .await
         .unwrap();
-    assert_eq!(purged, 3);
+    let purged = spam
+        .purge_reputation(0, NOW + 1, NOW, hl, 0.01, 100)
+        .await
+        .unwrap();
+    assert_eq!(purged, 4, "three deliveries, one campaign sighting");
     assert_eq!(spam.delivery_keys("o", &[1; 16]).await.unwrap(), None);
+    // Past the window, the message would count again.
+    assert_eq!(
+        spam.apply_sightings(&[sighting(5, 42, 1, false, NOW)], 64)
+            .await
+            .unwrap(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -702,20 +744,28 @@ async fn candidates_come_nearest_first_and_reports_choose_as_lookups_do() {
     // is the one both the analyzer and a report choose.
     let a = h ^ 1;
     let b = h ^ i64::MIN;
-    spam.apply_fingerprint_batch(
-        "ab",
-        &[sighting(b, 1, true, NOW + 10), sighting(a, 1, true, NOW)],
+    spam.apply_sightings(
+        &[
+            sighting(10, b, 1, true, NOW + 10),
+            sighting(11, a, 1, true, NOW),
+        ],
         64,
     )
     .await
     .unwrap();
     // A flood of newer fingerprints sharing a band, farther away.
-    let decoys: Vec<FingerprintDelta> = (0..300i64)
-        .map(|i| sighting((h & 0xffff) | ((i + 1) << 20), 1, false, NOW + 100))
+    let decoys: Vec<SightingRecord> = (0..300i64)
+        .map(|i| {
+            sighting(
+                100 + i as u32,
+                (h & 0xffff) | ((i + 1) << 20),
+                1,
+                false,
+                NOW + 100,
+            )
+        })
         .collect();
-    spam.apply_fingerprint_batch("decoys", &decoys, 64)
-        .await
-        .unwrap();
+    spam.apply_sightings(&decoys, 64).await.unwrap();
     let found = spam
         .fingerprint_candidates(h, &[], rp_store::spam::FINGERPRINT_CANDIDATES)
         .await
@@ -737,14 +787,32 @@ async fn candidates_come_nearest_first_and_reports_choose_as_lookups_do() {
 async fn a_first_insert_keeps_the_sketch_bounded_and_sorted() {
     let store = testing::store().await;
     let spam = store.spam();
-    let mut delta = sighting(77, 1, false, NOW);
-    delta.senders = (0..100).rev().collect();
-    delta.burst = (0..100).rev().collect();
-    spam.apply_fingerprint_batch("s", &[delta], 64)
-        .await
-        .unwrap();
+    let rows: Vec<SightingRecord> = (0..100)
+        .rev()
+        .map(|i| sighting(200 + i as u32, 77, i, false, NOW))
+        .collect();
+    spam.apply_sightings(&rows, 64).await.unwrap();
     let found = spam.fingerprint_candidates(77, &[], 1).await.unwrap();
     let expected: Vec<i64> = (0..64).collect();
     assert_eq!(found[0].senders, expected);
     assert_eq!(found[0].burst, expected);
+}
+
+#[tokio::test]
+async fn a_report_decays_the_counters_it_finds() {
+    let store = testing::store().await;
+    let spam = store.spam();
+    let hl = half_lives();
+    spam.apply_deliveries(&[delivery("o", b"r", 1, NOW)], hl)
+        .await
+        .unwrap();
+    let keys = [("address".to_owned(), b"r".to_vec())];
+    spam.report_reputation(&report("u", 1, "o", "spam", NOW + DAY), &keys, hl)
+        .await
+        .unwrap();
+    let row = counters(&store as &dyn Store, "o", b"r").await;
+    assert_eq!(row.updated_at, NOW + DAY);
+    assert!(close(row.short, 0.5), "{row:?}");
+    assert!(close(row.messages, decay(1.0, DAY, hl.long)), "{row:?}");
+    assert!(close(row.spam, 1.0), "{row:?}");
 }

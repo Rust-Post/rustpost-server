@@ -121,7 +121,10 @@ CREATE INDEX spam_report_at ON spam_report (at);
 -- analyzer authenticated at delivery (docs/spam-engine.md rule 9). A
 -- user's report of the message uses these keys and nothing its header
 -- fields claim, so a message a user wrote or appended changes no sender's
--- reputation. Kept 30 days.
+-- reputation. It is also what counts a message once: the counters grow
+-- only by the rows inserted here, so a message presented again (a retry
+-- after a temporary failure, another node, a batch sent again) adds
+-- nothing. Kept 30 days.
 CREATE TABLE spam_delivery (
     org_id TEXT NOT NULL,
     digest BYTEA NOT NULL,
@@ -132,11 +135,11 @@ CREATE TABLE spam_delivery (
 );
 CREATE INDEX spam_delivery_at ON spam_delivery (at);
 
--- Batches of sightings already applied: a node retries a batch whose
--- answer it lost with the same id, and it is applied once. Kept a day by
--- the database's clock.
-CREATE TABLE spam_batch (
-    id TEXT PRIMARY KEY,
-    applied_at BIGINT NOT NULL
+-- Messages already counted for campaigns, by keyed digest: a message
+-- presented again (a retry after a temporary failure, another node, a batch
+-- sent again) counts once. Kept 30 days, like spam_delivery.
+CREATE TABLE spam_campaign_sighting (
+    digest BYTEA PRIMARY KEY,
+    at BIGINT NOT NULL
 );
-CREATE INDEX spam_batch_applied ON spam_batch (applied_at);
+CREATE INDEX spam_campaign_sighting_at ON spam_campaign_sighting (at);

@@ -44,22 +44,21 @@ use crate::spam_writer::{Writer, node_nonce};
 use crate::{Mail, MailError, Result, SentRecipient, SubmitObserver, unix_now};
 use async_trait::async_trait;
 use rp_core::AccountId;
-use rp_spam::buffer::Config;
+use rp_spam::buffer::{Config, First};
 use rp_spam::engine::BoxFuture;
 use rp_spam::feedback::{Source, Trained, TrainingListener};
 use rp_spam::reputation::{
-    self, Counters, Delta, Found, Lookup, ReputationData, SHORT_HALF_LIFE_DAYS, Sighting,
+    self, Counters, Found, Lookup, ReputationData, SHORT_HALF_LIFE_DAYS, Sighting,
 };
 pub use rp_spam::reputation::{Key, KeyKind};
 use rp_spam::{Engine, Settings};
 use rp_store::Store;
-use rp_store::spam::{
-    DeliveryRecord, HalfLives, ReportChange, ReputationDelta, ReputationRecord, SpamReport,
-};
+use rp_store::spam::{DeliveryRecord, HalfLives, ReportChange, ReputationRecord, SpamReport};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 /// The scheduled job that deletes old counters and fingerprints.
@@ -155,42 +154,27 @@ fn counters(record: &ReputationRecord) -> Counters {
     }
 }
 
-/// `(org, kind, key hash)`.
-type RowKey = (String, String, Vec<u8>);
-
 /// `(org, keyed message digest)`.
 type DeliveryKey = (String, Vec<u8>);
 
-/// The keys a delivered message had, waiting to be recorded.
-pub struct Delivered {
-    keys: Vec<(String, Vec<u8>)>,
-    at: i64,
-    count: u64,
-}
+/// The first presentation of a message to an organization: its keys
+/// `(kind, key hash)`.
+type Delivered = First<Vec<(String, Vec<u8>)>>;
 
-impl rp_spam::buffer::Merge for Delivered {
-    /// The same message again (another copy to the organization): the
-    /// first record stays, as in the store.
-    fn merge(&mut self, other: Self) {
-        if other.at < self.at {
-            self.keys = other.keys;
-            self.at = other.at;
-        }
-        self.count += other.count;
-    }
-
-    fn updates(&self) -> u64 {
-        self.count
-    }
-}
-
-/// What the reputation analyzer reads and records through. It needs no
-/// settings: the half-life travels with each sighting.
+/// What the reputation analyzer reads and records through.
+///
+/// A delivered message is buffered by organization and keyed digest, and
+/// counted once by the store however often it is presented (a sending
+/// server retrying after a temporary failure, another node, a batch sent
+/// again): the store records the delivery and adds to the counters in one
+/// statement, only for deliveries it did not have.
 pub struct ReputationSource {
     store: Arc<dyn Store>,
     hasher: Arc<SpamHasher>,
-    writer: Arc<Writer<RowKey, Delta>>,
     deliveries: Arc<Writer<DeliveryKey, Delivered>>,
+    /// The half-life of the latest sighting's settings, in seconds (`f64`
+    /// bits): what the counters decay by when the batch is written.
+    half_life: Arc<AtomicU64>,
 }
 
 impl ReputationSource {
@@ -204,54 +188,26 @@ impl ReputationSource {
         hasher: Arc<SpamHasher>,
         config: Config,
     ) -> Arc<Self> {
+        let half_life = Arc::new(AtomicU64::new(
+            reputation::half_life_secs(Settings::default().reputation.half_life_days).to_bits(),
+        ));
         let sink_store = store.clone();
-        let writer = Writer::new(
+        let sink_half_life = half_life.clone();
+        let deliveries = Writer::new(
             "reputation",
             config,
             node_nonce(),
-            Box::new(move |id, entries: Arc<Vec<(RowKey, Delta)>>| {
+            Box::new(move |_id, entries: Arc<Vec<(DeliveryKey, Delivered)>>| {
                 let store = sink_store.clone();
-                // Every value of a batch has the half-life of its settings;
-                // they differ only across a settings change.
                 let lives = HalfLives {
-                    long: entries
-                        .first()
-                        .map_or(reputation::half_life_secs(30.0), |(_, d)| d.half_life),
+                    long: f64::from_bits(sink_half_life.load(Ordering::Relaxed)),
                     short: reputation::half_life_secs(SHORT_HALF_LIFE_DAYS),
                 };
-                Box::pin(async move {
-                    let rows: Vec<ReputationDelta> = entries
-                        .iter()
-                        .map(|((org, kind, key), d)| ReputationDelta {
-                            org: org.clone(),
-                            kind: kind.clone(),
-                            key: key.clone(),
-                            messages: d.messages,
-                            short: d.short,
-                            first_seen: d.first_seen,
-                            at: d.at,
-                        })
-                        .collect();
-                    store
-                        .spam()
-                        .apply_reputation_batch(&id, &rows, lives)
-                        .await
-                        .map_err(|e| e.to_string())
-                })
-            }),
-        );
-        let sink_store = store.clone();
-        let deliveries = Writer::new(
-            "deliveries",
-            config,
-            node_nonce(),
-            Box::new(move |id, entries: Arc<Vec<(DeliveryKey, Delivered)>>| {
-                let store = sink_store.clone();
                 Box::pin(async move {
                     let rows: Vec<DeliveryRecord> = entries
                         .iter()
                         .flat_map(|((org, digest), delivered)| {
-                            delivered.keys.iter().map(|(kind, key)| DeliveryRecord {
+                            delivered.value.iter().map(|(kind, key)| DeliveryRecord {
                                 org: org.clone(),
                                 digest: digest.clone(),
                                 kind: kind.clone(),
@@ -262,8 +218,9 @@ impl ReputationSource {
                         .collect();
                     store
                         .spam()
-                        .record_deliveries(&id, &rows)
+                        .apply_deliveries(&rows, lives)
                         .await
+                        .map(|_| true)
                         .map_err(|e| e.to_string())
                 })
             }),
@@ -271,24 +228,24 @@ impl ReputationSource {
         Arc::new(Self {
             store,
             hasher,
-            writer: Arc::new(writer),
             deliveries: Arc::new(deliveries),
+            half_life,
         })
     }
 
-    /// Writes buffered counters and deliveries as they fall due, forever.
+    /// Writes buffered deliveries as they fall due, forever.
     pub async fn run(self: Arc<Self>) {
-        tokio::join!(self.writer.clone().run(), self.deliveries.clone().run());
+        self.deliveries.clone().run().await;
     }
 
     /// Writes everything still buffered, within `limit` (a clean stop).
     pub async fn shutdown(&self, limit: Duration) {
-        tokio::join!(self.writer.shutdown(limit), self.deliveries.shutdown(limit));
+        self.deliveries.shutdown(limit).await;
     }
 
-    /// Counter updates accepted, written and dropped.
+    /// Presentations accepted, written and dropped.
     pub fn stats(&self) -> rp_spam::buffer::Stats {
-        self.writer.stats()
+        self.deliveries.stats()
     }
 }
 
@@ -342,27 +299,21 @@ impl ReputationData for ReputationSource {
     }
 
     fn sighting(&self, sighting: Sighting) {
-        let half_life = sighting.half_life_days;
-        let keys: Vec<(String, Vec<u8>)> = sighting
+        self.half_life.store(
+            reputation::half_life_secs(sighting.half_life_days).to_bits(),
+            Ordering::Relaxed,
+        );
+        let mut keys: Vec<(String, Vec<u8>)> = sighting
             .keys
             .iter()
             .map(|key| (key.kind.as_str().to_owned(), self.hasher.key(key)))
             .collect();
+        keys.sort();
         let digest = self.hasher.message(&sighting.digest);
         for org in &sighting.orgs {
-            for (kind, hash) in &keys {
-                self.writer.record(
-                    (org.clone(), kind.clone(), hash.clone()),
-                    Delta::one(sighting.at, half_life),
-                );
-            }
             self.deliveries.record(
                 (org.clone(), digest.clone()),
-                Delivered {
-                    keys: keys.clone(),
-                    at: sighting.at,
-                    count: 1,
-                },
+                First::new(sighting.at, keys.clone()),
             );
         }
     }
@@ -594,7 +545,9 @@ impl SubmitObserver for SubmitObservers {
 }
 
 /// Deletes counters that decayed to nothing, old reports, correspondents
-/// and batch ids, and fingerprints not seen for `campaign.ttlDays`. Safe
+/// and the deliveries and campaign sightings past the window in which a
+/// message presented again counts once, and fingerprints not seen for
+/// `campaign.ttlDays`. Safe
 /// on every node: the holder of the job's lease does the work.
 pub async fn purge(store: &dyn Store, settings: &Settings, node: &str) -> Result<u64> {
     let now = unix_now();

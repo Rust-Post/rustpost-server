@@ -3,12 +3,14 @@
 //! [`rp_spam::buffer::Buffer`]'s; this file only gives it a monotonic
 //! clock, a time limit per write and a wake-up.
 //!
-//! Delivery semantics: an update recorded on a node that keeps running is
-//! written exactly once (a batch keeps its id across retries and the store
-//! applies an id once), unless its batch failed `max_attempts` times, in
-//! which case it is dropped, logged and counted. Updates still in memory
-//! when the process dies are lost; [`Writer::shutdown`] writes them on a
-//! clean stop. Counters may therefore come out a little low, never high.
+//! Delivery semantics: a message recorded on a node that keeps running is
+//! written until the store has it, and the store counts each message once
+//! (by its keyed digest), so a batch sent again after a lost answer, or a
+//! message presented again, adds nothing. A batch that failed
+//! `max_attempts` times is dropped, logged and counted. Messages still in
+//! memory when the process dies are lost; [`Writer::shutdown`] writes them
+//! on a clean stop. Counters may therefore come out a little low, never
+//! high.
 
 use rp_spam::buffer::{Answer, Buffer, Config, Merge, Outcome, Stats};
 use rp_spam::engine::BoxFuture;
