@@ -240,7 +240,8 @@ fn sender_mismatch() {
 fn local_lists() {
     let mut settings = Settings::default();
     settings.urls.blocklist = vec!["evil.example".into()];
-    settings.urls.allowlist = vec!["partner.example".into()];
+    // Spelled as the settings allow: any case, a trailing dot.
+    settings.urls.allowlist = vec!["Partner.Example.".into()];
     let out = run_with(&text("https://cdn.evil.example/x"), None, settings.clone());
     assert!(fired(&out, "URL_BLOCKLISTED"));
     let out = run_with(

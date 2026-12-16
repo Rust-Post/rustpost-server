@@ -3,7 +3,7 @@ use crate::settings::{Settings, UrlList};
 use crate::test_support::{LOCAL, input_with};
 use rp_antispam::StaticDns;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::net::IpAddr;
 
@@ -251,6 +251,291 @@ fn an_answer_to_an_older_question_never_overwrites_a_newer_one() {
     assert_eq!(cache.get("x", t0 + wait * 2), None);
 }
 
+/// DNS with fixed answers that records every question; names it does not
+/// know answer "not listed", names marked `hang` never answer.
+#[derive(Default)]
+struct Script {
+    answers: HashMap<String, Vec<Ipv4Addr>>,
+    hang: HashSet<String>,
+    failing: HashSet<String>,
+    asked: Mutex<Vec<String>>,
+}
+
+impl Script {
+    fn asked(&self) -> Vec<String> {
+        self.asked.lock().unwrap().clone()
+    }
+}
+
+impl Dns for Script {
+    fn ipv4<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Answer> {
+        self.asked.lock().unwrap().push(name.to_owned());
+        Box::pin(async move {
+            if self.hang.contains(name) {
+                std::future::pending::<()>().await;
+            }
+            if self.failing.contains(name) {
+                return Err(());
+            }
+            Ok((self.answers.get(name).cloned().unwrap_or_default(), None))
+        })
+    }
+}
+
+fn scripted(script: Arc<Script>) -> UrlLists {
+    UrlLists::new(script, Arc::new(TokioClock), None)
+}
+
+#[tokio::test(start_paused = true)]
+async fn list_entries_match_links_whatever_their_spelling() {
+    let script = Arc::new(Script::default());
+    let lists = scripted(script.clone());
+    let mut settings = settings(&[("dbl.test", false)]);
+    settings.urls.allowlist = vec!["Evil.Example.".into(), "Bücher.example".into()];
+    settings.phishing.protected_domains = vec!["mybank.example".into()];
+    let input = input_with(
+        &message(
+            "https://www.evil.example/ https://xn--bcher-kva.example/ https://mybank.example/ \
+             https://other.example/",
+        ),
+        None,
+        settings,
+    );
+    lists.run(&input).await.unwrap();
+    assert_eq!(script.asked(), ["other.example.dbl.test"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_question_goes_out_after_a_refusal_arrived() {
+    let mut script = Script::default();
+    script.answers.insert(
+        "a.example.dbl.test".into(),
+        vec![Ipv4Addr::new(127, 255, 255, 254)],
+    );
+    let script = Arc::new(script);
+    let lists = scripted(script.clone());
+    let input = input_with(
+        &message("https://a.example/ https://b.example/"),
+        None,
+        settings(&[("dbl.test", false)]),
+    );
+    lists.run(&input).await.unwrap();
+    assert_eq!(script.asked(), ["a.example.dbl.test"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cooldowns_last_as_long_as_their_cause_says() {
+    for (failing, cooldown) in [(true, TIMEOUT_COOLDOWN), (false, REFUSED_COOLDOWN)] {
+        let mut script = Script::default();
+        if failing {
+            script.failing.insert("a.example.dbl.test".into());
+        } else {
+            script.answers.insert(
+                "a.example.dbl.test".into(),
+                vec![Ipv4Addr::new(127, 0, 0, 1)],
+            );
+        }
+        let script = Arc::new(script);
+        let lists = scripted(script.clone());
+        let input = input_with(
+            &message("https://a.example/"),
+            None,
+            settings(&[("dbl.test", false)]),
+        );
+        lists.run(&input).await.unwrap();
+        tokio::time::advance(cooldown - Duration::from_secs(1)).await;
+        lists.run(&input).await.unwrap();
+        assert_eq!(script.asked().len(), 1, "asked again within {cooldown:?}");
+        tokio::time::advance(Duration::from_secs(1)).await;
+        lists.run(&input).await.unwrap();
+        assert_eq!(
+            script.asked().len(),
+            2,
+            "not asked again after {cooldown:?}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_question_cut_short_by_the_engine_counts_as_a_timeout() {
+    let mut script = Script::default();
+    script.hang.insert("a.example.dbl.test".into());
+    let script = Arc::new(script);
+    let lists = scripted(script.clone());
+    let input = input_with(
+        &message("https://a.example/"),
+        None,
+        settings(&[("dbl.test", false)]),
+    );
+    // The engine gives up before the question's own limit.
+    let cut = tokio::time::timeout(Duration::from_millis(1_500), lists.run(&input)).await;
+    assert!(cut.is_err());
+    for _ in 0..3 {
+        let next = tokio::time::timeout(Duration::from_millis(1_500), lists.run(&input)).await;
+        assert!(next.is_ok(), "the zone cools down, nothing waits");
+    }
+    assert_eq!(script.asked().len(), 1);
+    // A short analyzer limit shortens the question's own.
+    let mut short = settings(&[("dbl.test", false)]);
+    short.limits.analyzer_timeout_ms = 400;
+    let lists = scripted(script.clone());
+    let started = tokio::time::Instant::now();
+    let input = input_with(&message("https://a.example/"), None, short);
+    lists.run(&input).await.unwrap();
+    assert_eq!(started.elapsed(), Duration::from_millis(300));
+    assert!(lists.cooling("dbl.test", TokioClock.now()));
+}
+
+#[test]
+fn only_public_addresses_are_asked_about() {
+    for private in [
+        "127.0.0.1",
+        "10.1.2.3",
+        "172.16.0.1",
+        "192.168.1.1",
+        "169.254.1.1",
+        "100.64.0.1",
+        "0.0.0.0",
+        "224.0.0.1",
+        "240.0.0.1",
+        "255.255.255.255",
+        "::1",
+        "::",
+        "fd00::1",
+        "fe80::1",
+        "ff02::1",
+        "::ffff:10.0.0.1",
+    ] {
+        assert!(!public_ip(ip(private)), "{private}");
+    }
+    for public in ["203.0.113.7", "8.8.8.8", "2001:db8::1", "::ffff:8.8.8.8"] {
+        assert!(public_ip(ip(public)), "{public}");
+    }
+}
+
+#[test]
+fn expired_entries_go_before_live_ones_even_at_the_instant_they_expire() {
+    let cache = Cache::default();
+    let t0 = Instant::now();
+    let wait = Duration::from_secs(60);
+    let two = Bounds {
+        capacity: 2,
+        max_late: wait,
+    };
+    cache.put("old", &[], Duration::from_secs(100), t0, t0, two);
+    cache.put("short", &[], Duration::from_secs(10), t0, t0, two);
+    // "old" is the least recently used, "short" expires exactly now.
+    let now = t0 + Duration::from_secs(10);
+    cache.put("new", &[], Duration::from_secs(100), now, now, two);
+    assert_eq!(
+        cache.live(now),
+        BTreeSet::from(["new".into(), "old".into()])
+    );
+}
+
+#[test]
+fn the_newest_forgotten_answer_is_the_one_remembered() {
+    let cache = Cache::default();
+    let t0 = Instant::now();
+    let s = |n: u64| t0 + Duration::from_secs(n);
+    let one = Bounds {
+        capacity: 1,
+        max_late: Duration::from_secs(60),
+    };
+    let listed = [Ipv4Addr::new(127, 0, 1, 2)];
+    // n asked at 1 then at 3, each evicted by m.
+    cache.put("n", &[], Duration::from_secs(100), s(1), s(1), one);
+    cache.put("m", &[], Duration::from_secs(100), s(1), s(1), one);
+    cache.put("n", &[], Duration::from_secs(100), s(3), s(3), one);
+    cache.put("m", &[], Duration::from_secs(100), s(3), s(3), one);
+    // An answer asked at 2 is older than what was forgotten last.
+    cache.put("n", &listed, Duration::from_secs(100), s(2), s(4), one);
+    assert_eq!(cache.get("n", s(4)), None);
+}
+
+#[test]
+fn a_put_whose_clock_was_read_earlier_judges_by_the_latest_time() {
+    let cache = Cache::default();
+    let t0 = Instant::now();
+    let s = |n: u64| t0 + Duration::from_secs(n);
+    let one = Bounds {
+        capacity: 1,
+        max_late: Duration::from_secs(4),
+    };
+    let listed = [Ipv4Addr::new(127, 0, 1, 2)];
+    cache.put("n", &[], Duration::from_secs(100), s(1), s(1), one);
+    cache.put("m", &[], Duration::from_secs(100), s(1), s(1), one);
+    // A put at 6 forgets what is older than 2, the tombstone of n with it.
+    cache.put("x", &[], Duration::from_secs(100), s(6), s(6), one);
+    // An answer for n asked at 0, whose task read the clock at 3 before
+    // the put at 6 took the lock: late by now, it changes nothing.
+    cache.put("n", &listed, Duration::from_secs(100), s(0), s(3), one);
+    assert_eq!(cache.get("n", s(6)), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cooling_zone_does_not_use_up_the_budget() {
+    let mut script = Script::default();
+    script.failing.insert("a.example.one.test".into());
+    let script = Arc::new(script);
+    let lists = scripted(script.clone());
+    let mut settings = settings(&[("one.test", false), ("two.test", false)]);
+    settings.urls.max_lookups = 1;
+    let input = input_with(&message("https://a.example/"), None, settings);
+    lists.run(&input).await.unwrap();
+    assert_eq!(script.asked(), ["a.example.one.test"]);
+    // one.test cools down: the one question left goes to two.test.
+    lists.run(&input).await.unwrap();
+    assert_eq!(script.asked(), ["a.example.one.test", "a.example.two.test"]);
+}
+
+#[test]
+fn what_was_forgotten_is_kept_for_exactly_the_longest_wait() {
+    let cache = Cache::default();
+    let t0 = Instant::now();
+    let ms = |n: u64| t0 + Duration::from_millis(n);
+    let one = Bounds {
+        capacity: 1,
+        max_late: Duration::from_millis(4_000),
+    };
+    let listed = [Ipv4Addr::new(127, 0, 1, 2)];
+    cache.put(
+        "n",
+        &[],
+        Duration::from_secs(100),
+        ms(1_000),
+        ms(1_000),
+        one,
+    );
+    cache.put(
+        "m",
+        &[],
+        Duration::from_secs(100),
+        ms(1_000),
+        ms(1_000),
+        one,
+    );
+    // At 4.8 s, answers asked from 0.8 s on still count: n's tombstone
+    // (asked at 1 s) must stay.
+    cache.put(
+        "x",
+        &[],
+        Duration::from_secs(100),
+        ms(4_800),
+        ms(4_800),
+        one,
+    );
+    cache.put(
+        "n",
+        &listed,
+        Duration::from_secs(100),
+        ms(900),
+        ms(4_800),
+        one,
+    );
+    assert_eq!(cache.get("n", ms(4_800)), None);
+}
+
 // --- the cache's model test -------------------------------------------
 
 /// A deterministic random source; the seed reproduces a run.
@@ -464,6 +749,13 @@ fn cache_run(seed: u64, steps: usize) {
                 }
                 // Rule 2: never more than the capacity just given.
                 assert!(cache.len() <= capacity, "{} > {capacity}", cache.len());
+                // Rule 5's memory is bounded: nothing older than the
+                // longest wait is kept.
+                if let (Some(oldest), Some(horizon)) =
+                    (cache.oldest_forgotten(), now.checked_sub(max_late))
+                {
+                    assert!(oldest > horizon, "a useless tombstone is kept");
+                }
             }
             _ => {
                 let got = cache.get(&name, now);
@@ -542,6 +834,11 @@ struct Question {
     outcome: Outcome,
     /// When the answer (or the failure) reached the analyzer.
     arrived: Instant,
+    /// The order of questions and answers at one instant: this question
+    /// was the `seq`th event, its answer the `answer_seq`th (none for a
+    /// question that never got one).
+    seq: u64,
+    answer_seq: Option<u64>,
     /// The cache TTL setting in force.
     setting: Duration,
 }
@@ -549,6 +846,7 @@ struct Question {
 /// DNS that answers whatever the seed says, late, wrong or never.
 struct FakeDns {
     rng: Mutex<Rng>,
+    events: std::sync::atomic::AtomicU64,
     questions: Mutex<Vec<Question>>,
     setting: Mutex<Duration>,
 }
@@ -572,23 +870,41 @@ impl Dns for FakeDns {
                 10 => Outcome::Error,
                 _ => Outcome::Hang,
             };
-            (outcome, Duration::from_millis(rng.below(1_900)))
+            let delay = if rng.chance(4) { 0 } else { rng.below(1_900) };
+            (outcome, Duration::from_millis(delay))
         };
         let (arrived, delay) = match outcome {
             Outcome::Hang => (asked + LOOKUP_TIMEOUT, Duration::from_secs(10)),
             _ => (asked + delay, delay),
         };
         let setting = *self.setting.lock().unwrap();
-        self.questions.lock().unwrap().push(Question {
-            analysis,
-            name: name.to_owned(),
-            asked,
-            outcome: outcome.clone(),
-            arrived,
-            setting,
-        });
+        let seq = self
+            .events
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let at = {
+            let mut questions = self.questions.lock().unwrap();
+            questions.push(Question {
+                analysis,
+                name: name.to_owned(),
+                asked,
+                outcome: outcome.clone(),
+                arrived,
+                seq,
+                answer_seq: None,
+                setting,
+            });
+            questions.len() - 1
+        };
         Box::pin(async move {
-            tokio::time::sleep(delay).await;
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            if !matches!(outcome, Outcome::Hang) {
+                let seq = self
+                    .events
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.questions.lock().unwrap()[at].answer_seq = Some(seq);
+            }
             match outcome {
                 Outcome::Answer(answers, ttl) => Ok((answers, ttl)),
                 Outcome::Error | Outcome::Hang => Err(()),
@@ -651,13 +967,22 @@ fn listed_answer(q: &Question) -> bool {
 /// that arrived before, if it was stored and is still fresh. Eviction can
 /// only remove it, so this is an upper bound. Answers asked and arrived at
 /// the same instant may have been stored in either order: `(any, all)` of
-/// them are fresh listings.
-fn cached_view(questions: &[Question], name: &str, at: Instant, capacity: usize) -> (bool, bool) {
+/// them are fresh listings. Without `others_at_the_same_instant`, answers
+/// to questions asked at `at` itself (by the other analyses of a step) are
+/// left out.
+fn cached_view(
+    questions: &[Question],
+    name: &str,
+    at: Instant,
+    capacity: usize,
+    others_at_the_same_instant: bool,
+) -> (bool, bool) {
     let stored: Vec<&Question> = questions
         .iter()
         .filter(|q| {
             q.name == name
                 && q.arrived <= at
+                && (others_at_the_same_instant || q.asked < at)
                 && matches!(&q.outcome, Outcome::Answer(a, _) if !model_refused(a))
         })
         .collect();
@@ -686,6 +1011,7 @@ async fn analyzer_run(seed: u64, steps: usize) {
     let mut rng = Rng(seed | 1);
     let dns = Arc::new(FakeDns {
         rng: Mutex::new(Rng((seed ^ 0x5555) | 1)),
+        events: std::sync::atomic::AtomicU64::new(0),
         questions: Mutex::new(Vec::new()),
         setting: Mutex::new(Duration::from_secs(60)),
     });
@@ -699,6 +1025,7 @@ async fn analyzer_run(seed: u64, steps: usize) {
     };
     let mut next_id = 0usize;
     let mut reported = 0usize;
+    let epoch = TokioClock.now();
     for _ in 0..steps {
         if rng.chance(3) {
             let by = Duration::from_millis(rng.below(400_000));
@@ -813,7 +1140,10 @@ async fn analyzer_run(seed: u64, steps: usize) {
                 let zone = ZONES.iter().find(|z| q.name.ends_with(*z)).unwrap();
                 let cooling = questions.iter().any(|f| {
                     f.name.ends_with(zone)
-                        && failed(f).is_some_and(|d| f.arrived < q.asked && q.asked < f.arrived + d)
+                        && failed(f).is_some_and(|d| {
+                            let after = f.answer_seq.map_or(f.arrived < q.asked, |a| a < q.seq);
+                            after && q.asked < f.arrived + d
+                        })
                 });
                 assert!(!cooling, "asked {} while {zone} cools down", q.name);
             }
@@ -844,8 +1174,21 @@ async fn analyzer_run(seed: u64, steps: usize) {
                     .get(shown)
                     .unwrap_or_else(|| panic!("unknown evidence {shown}"));
                 let fresh = mine.iter().any(|q| &q.name == name && listed_answer(q));
-                let cached = cached_view(&questions, name, started, capacity).0;
-                assert!(fresh || cached, "{shown} reported without a fresh listing");
+                // The cache was read when the analysis began; answers to
+                // questions of the other analyses of this step, at that
+                // same instant, may or may not have arrived before.
+                let cached = cached_view(&questions, name, started, capacity, false).0
+                    || cached_view(&questions, name, started, capacity, true).0;
+                assert!(
+                    fresh || cached,
+                    "{shown} reported without a fresh listing at {:?}; answers: {:#?}",
+                    started - epoch,
+                    questions
+                        .iter()
+                        .filter(|q| &q.name == name)
+                        .map(|q| (q.asked - epoch, q.arrived - epoch, &q.outcome, q.setting))
+                        .collect::<Vec<_>>()
+                );
             }
             reported += hits.len();
             // And every listing is reported.
@@ -859,7 +1202,9 @@ async fn analyzer_run(seed: u64, steps: usize) {
             if capacity == 1_000 {
                 for (shown, name) in &names {
                     let asked_now = mine.iter().any(|q| &q.name == name);
-                    if !asked_now && cached_view(&questions, name, started, capacity).1 {
+                    let surely = cached_view(&questions, name, started, capacity, false).1
+                        && cached_view(&questions, name, started, capacity, true).1;
+                    if !asked_now && surely {
                         assert!(
                             hits.contains(shown),
                             "{shown} is listed in the cache but not reported"

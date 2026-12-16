@@ -173,10 +173,11 @@ pub struct Prepared {
     allowlist: HashSet<String>,
 }
 
+/// Domains as the settings allow them (`Bücher.example.`), in the form
+/// links have: ASCII, lower case, no trailing dot.
 fn lower_set<'a>(list: impl IntoIterator<Item = &'a String>) -> HashSet<String> {
     list.into_iter()
-        .map(|d| d.trim().trim_end_matches('.').to_ascii_lowercase())
-        .filter(|d| !d.is_empty())
+        .filter_map(|d| crate::url::normalize_domain(d))
         .collect()
 }
 
@@ -192,8 +193,9 @@ impl Prepared {
         let mut brand_of: HashMap<String, Vec<usize>> = HashMap::new();
         let mut spoof_tokens = HashSet::new();
         let add = |domain: &str, protected: &mut BTreeSet<String>| {
-            let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
-            if let Some(reg) = registrable_domain(&domain) {
+            if let Some(reg) =
+                crate::url::normalize_domain(domain).and_then(|domain| registrable_domain(&domain))
+            {
                 protected.insert(reg);
             }
         };
@@ -208,8 +210,9 @@ impl Prepared {
         for (at, brand) in phishing.brands.iter().enumerate() {
             for domain in &brand.domains {
                 add(domain, &mut protected);
-                let domain = domain.trim().to_ascii_lowercase();
-                brand_of.entry(domain).or_default().push(at);
+                if let Some(domain) = crate::url::normalize_domain(domain) {
+                    brand_of.entry(domain).or_default().push(at);
+                }
             }
             let token: String = brand
                 .name

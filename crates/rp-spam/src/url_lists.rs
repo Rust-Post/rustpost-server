@@ -17,10 +17,12 @@
 //!    [`REFUSED_COOLDOWN`]. A question that gets no answer within
 //!    [`LOOKUP_TIMEOUT`] leaves the zone alone for [`TIMEOUT_COOLDOWN`].
 //!    A cooldown is only ever extended, never shortened, by a later
-//!    failure. Cached answers keep counting while a zone cools down.
-//! 4. Every question has a time limit, and dropping the analysis (the
-//!    engine's own time limit) cancels the questions in flight; an answer
-//!    that never arrives changes nothing.
+//!    failure, and it is checked again right before each question is
+//!    sent. Cached answers keep counting while a zone cools down.
+//! 4. Every question has a time limit, shorter than the engine's limit
+//!    for the analyzer. Dropping the analysis (the engine's own limit)
+//!    cancels the questions in flight, and each one cancelled before its
+//!    answer counts as a timeout of its zone.
 //!
 //! Rules the [`Cache`] keeps:
 //!
@@ -38,13 +40,15 @@
 //!    stored (lifetime zero) still removes the older one. An answer slower
 //!    than the longest wait (`max_late`) is ignored, which bounds how long
 //!    the cache remembers what it let go of.
-//! 6. The clock is injected ([`Clock`]), so all of this is tested with a
+//! 6. Time never goes back inside the cache: a put judges lateness,
+//!    pruning and expiry by the latest time any put brought.
+//! 7. The clock is injected ([`Clock`]), so all of this is tested with a
 //!    fake one.
 
 use crate::catalog;
 use crate::engine::{BoxFuture, Failure, Hit, Input, Kind, Output, SpamAnalyzer, join_all};
 use crate::metrics::{CacheStats, Metrics};
-use crate::url::registrable_domain;
+use crate::url::{normalize_domain, registrable_domain};
 use rp_antispam::Resolver;
 use rp_antispam::dnsbl::{domain_query_name, query_name, valid_zone};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -130,6 +134,9 @@ struct Inner {
     /// older answer could still arrive (rule 5).
     forgotten: HashMap<String, Instant>,
     forgotten_by_age: BTreeSet<(Instant, String)>,
+    /// The latest `now` any put brought: a put whose clock was read
+    /// before another's took the lock never judges by an older time.
+    latest: Option<Instant>,
     tick: u64,
     hits: u64,
     misses: u64,
@@ -244,10 +251,9 @@ impl Cache {
         let Ok(mut inner) = self.inner.lock() else {
             return;
         };
+        let now = inner.latest.map_or(now, |latest| latest.max(now));
+        inner.latest = Some(now);
         let late = now.saturating_duration_since(asked) > max_late;
-        if let Some(oldest) = now.checked_sub(max_late) {
-            inner.prune(oldest);
-        }
         // Rule 5: an answer to an older question than one already known
         // changes nothing.
         let older = late || inner.known(name).is_some_and(|known| known > asked);
@@ -260,6 +266,10 @@ impl Cache {
         }
         // Rule 2, also when the capacity just shrank.
         inner.fit(if store { capacity - 1 } else { capacity }, now);
+        // After the evictions, which may forget old answers too.
+        if let Some(oldest) = now.checked_sub(max_late) {
+            inner.prune(oldest);
+        }
         if !store {
             return;
         }
@@ -295,6 +305,14 @@ impl Cache {
                 misses: i.misses,
             },
         )
+    }
+
+    /// When the oldest answer the cache still remembers letting go of was
+    /// asked.
+    #[cfg(test)]
+    fn oldest_forgotten(&self) -> Option<Instant> {
+        let inner = self.inner.lock().unwrap();
+        inner.forgotten_by_age.first().map(|(asked, _)| *asked)
     }
 
     /// The names that would be returned at `now`, without touching their
@@ -363,16 +381,30 @@ impl Subject {
     }
 }
 
-fn public_ip(ip: IpAddr) -> bool {
+/// Whether an address can be on a public list: not private, loopback,
+/// link-local, shared (100.64/10), multicast, reserved or unspecified.
+pub fn public_ip(ip: IpAddr) -> bool {
     match ip.to_canonical() {
         IpAddr::V4(ip) => {
+            let [a, b, ..] = ip.octets();
             !(ip.is_private()
                 || ip.is_loopback()
                 || ip.is_link_local()
                 || ip.is_unspecified()
-                || ip.is_broadcast())
+                || ip.is_broadcast()
+                || ip.is_multicast()
+                || (a == 100 && (64..128).contains(&b))
+                || a >= 240
+                || a == 0)
         }
-        IpAddr::V6(ip) => !(ip.is_loopback() || ip.is_unspecified()),
+        IpAddr::V6(ip) => {
+            let first = ip.segments()[0];
+            !(ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || (first & 0xfe00) == 0xfc00
+                || (first & 0xffc0) == 0xfe80)
+        }
     }
 }
 
@@ -402,7 +434,7 @@ impl UrlLists {
     fn cool(&self, zone: &str, how_long: Duration) {
         let now = self.clock.now();
         if let Ok(mut cooling) = self.cooling.lock() {
-            cooling.retain(|_, until| now < *until);
+            // One entry per zone ever configured: at most a few dozen.
             let until = cooling.entry(zone.to_owned()).or_insert(now);
             *until = (*until).max(now + how_long);
         }
@@ -413,20 +445,19 @@ impl UrlLists {
     /// (rule 1).
     fn subjects(input: &Input, ips: bool) -> Vec<Subject> {
         let settings = &input.settings;
-        let mut skip: HashSet<String> = settings
+        // Entries as the settings allow them (`Bücher.example.`), in the
+        // form links have: ASCII, lower case, registrable.
+        let registrable =
+            |domain: &String| normalize_domain(domain).and_then(|d| registrable_domain(&d));
+        let skip: HashSet<String> = settings
             .urls
             .allowlist
             .iter()
-            .map(|d| d.to_ascii_lowercase())
+            .chain(&settings.phishing.protected_domains)
+            .chain(settings.phishing.brands.iter().flat_map(|b| &b.domains))
+            .chain(input.local_domains.iter())
+            .filter_map(registrable)
             .collect();
-        for brand in &settings.phishing.brands {
-            skip.extend(brand.domains.iter().map(|d| d.to_ascii_lowercase()));
-        }
-        for domain in input.local_domains.iter() {
-            if let Some(reg) = registrable_domain(domain) {
-                skip.insert(reg);
-            }
-        }
         let mut seen = HashSet::new();
         let mut out = Vec::new();
         for link in &input.view.links {
@@ -527,14 +558,29 @@ impl UrlLists {
         // Each answer takes effect when it arrives (cooldown, cache), not
         // when the slowest question of the message is done.
         let cache_size = urls.cache_size;
+        // Rule 4: the question's own limit must end before the engine's,
+        // so a list that does not answer is seen to fail.
+        let engine_limit = Duration::from_millis(input.settings.limits.analyzer_timeout_ms);
+        let limit = self.lookup_timeout.min(engine_limit * 3 / 4);
         let answered = join_all(
             questions
                 .into_iter()
                 .map(|(subject, zone, name)| async move {
+                    // Rule 3: another question's refusal may have arrived
+                    // since the plan was made.
                     let asked = self.clock.now();
-                    let answer = tokio::time::timeout(self.lookup_timeout, self.dns.ipv4(&name))
+                    if self.cooling(&zone, asked) {
+                        return None;
+                    }
+                    let mut pending = Pending {
+                        lists: self,
+                        zone: &zone,
+                        answered: false,
+                    };
+                    let answer = tokio::time::timeout(limit, self.dns.ipv4(&name))
                         .await
                         .unwrap_or(Err(()));
+                    pending.answered = true;
                     let listing = self.take(&zone, &name, answer, asked, setting, cache_size);
                     listing.then(|| format!("{} ({zone})", subject.shown()))
                 })
@@ -557,6 +603,22 @@ impl UrlLists {
             );
         }
         Ok(output)
+    }
+}
+
+/// A question in flight. Dropped before its answer (the engine's time
+/// limit ran out first), it counts as a list that did not answer.
+struct Pending<'a> {
+    lists: &'a UrlLists,
+    zone: &'a str,
+    answered: bool,
+}
+
+impl Drop for Pending<'_> {
+    fn drop(&mut self) {
+        if !self.answered {
+            self.lists.cool(self.zone, TIMEOUT_COOLDOWN);
+        }
     }
 }
 

@@ -256,16 +256,21 @@ What keeps the heuristics quiet on ordinary mail (`heuristics.rs`):
 - URL DNS lists (`urls.dnsbl`, e.g. `dbl.spamhaus.org`, `multi.uribl.com`)
   are a separate analyzer, `url-lists` (`URL_DNSBL`), the only URL check
   that waits on the network. It asks about registrable domains and IPs
-  only (never allowlisted, brand or local domains), at most
-  `urls.maxLookups` questions per message, each with a 2 s limit. An
-  answer in 127.255.255.0/24 or 127.0.0.1 is a refusal, never a listing:
-  the zone is left alone for 5 minutes (1 minute after a timeout), and a
-  later failure only ever extends that.
+  only (never allowlisted, protected, brand or local domains, never
+  private or reserved addresses), at most `urls.maxLookups` questions per
+  message, each limited to 2 s or three quarters of
+  `limits.analyzerTimeoutMs`, whichever is shorter. An answer in
+  127.255.255.0/24 or 127.0.0.1 is a refusal, never a listing: the zone
+  is left alone for 5 minutes (1 minute after a timeout, or after a
+  question the engine's time limit cut short), a later failure only ever
+  extends that, and the cooldown is checked again right before each
+  question goes out.
 - Results are cached in a bounded LRU with TTL (`urls.cacheSize`,
   `urls.cacheTtlSeconds`, shorter when the record's TTL is, at most 15
-  minutes for "not listed"). The cache's rules are in `url_lists.rs`; an
-  answer to an older question never replaces a newer one, even after the
-  newer one was evicted.
+  minutes for "not listed"; the negative TTL of a list's SOA record is
+  not seen). The cache's rules are in `url_lists.rs`; an answer to an
+  older question never replaces a newer one, even after the newer one
+  was evicted.
 
 ### bayes (Io, Phase 3)
 
