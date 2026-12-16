@@ -1,0 +1,26 @@
+Received: from mail.santander-clientes.example (mail.santander-clientes.example [198.51.100.199])
+	by mx.rustpost.test (RustPost) with ESMTPS id 4F2a9b
+	for <ana@rustpost.test>; Tue, 15 Dec 2026 06:40:00 +0000
+Authentication-Results: mx.rustpost.test;
+	spf=softfail smtp.mailfrom=santander-clientes.example;
+	dkim=none;
+	dmarc=none header.from=santander-clientes.example
+From: Banco Santander <avisos@santander-clientes.example>
+To: ana@rustpost.test
+Subject: =?UTF-8?B?QXZpc28gZGUgc2VndXJpZGFkOiBzdSBjdWVudGEgc2Vyw6EgYmxvcXVlYWRh?=
+Date: Tue, 15 Dec 2026 07:39:55 +0100
+Message-ID: <aviso-77812@santander-clientes.example>
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+Content-Transfer-Encoding: 8bit
+
+<html><body style="font-family:Arial,sans-serif">
+<p>Estimado cliente:</p>
+<p>Hemos detectado <b>actividad sospechosa</b> en su banca online. Por su seguridad, su cuenta
+será bloqueada en las próximas 24 horas si no verifica su identidad.</p>
+<p>Para evitar el bloqueo, acceda al siguiente enlace, verifique sus datos y confirme la
+operación con su clave de firma:</p>
+<p><a href="http://santander-clientes.example/acceso/iniciar-sesion?id=77812">Acceder a mi cuenta</a></p>
+<p>Si no completa la verificación, perderá el acceso a su cuenta.</p>
+<p>Atentamente,<br>Servicio de Atención al Cliente</p>
+</body></html>

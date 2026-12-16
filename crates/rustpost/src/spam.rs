@@ -57,6 +57,21 @@ impl SpamParts {
             metrics.clone(),
         ));
         let mut analyzers = rp_spam::offline_analyzers();
+        // URL DNS lists ask with the same name servers as the inbound
+        // filter; skipped while no list is configured.
+        let servers = config.antispam.nameservers()?;
+        let resolver = if servers.is_empty() {
+            rp_antispam::Resolver::system()
+        } else {
+            rp_antispam::Resolver::with_nameservers(&servers)
+        };
+        match resolver {
+            Ok(resolver) => analyzers.push(rp_spam::url_lists(
+                Arc::new(resolver),
+                Some(metrics.clone()),
+            )),
+            Err(error) => tracing::warn!(%error, "no DNS resolver: URL DNS lists are off"),
+        }
         analyzers.push(Arc::new(rp_spam::reputation::ReputationAnalyzer::new(
             reputation.clone(),
         )));

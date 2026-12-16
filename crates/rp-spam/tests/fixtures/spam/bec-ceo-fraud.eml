@@ -1,0 +1,28 @@
+Received: from smtp.mail-relay.example (smtp.mail-relay.example [203.0.113.66])
+	by mx.rustpost.test (RustPost) with ESMTPS id 4F2a9b
+	for <ana@rustpost.test>; Fri, 18 Dec 2026 08:12:00 +0000
+Authentication-Results: mx.rustpost.test;
+	spf=pass smtp.mailfrom=mail-relay.example;
+	dkim=pass header.d=mail-relay.example;
+	dmarc=pass header.from=mail-relay.example
+From: "carlos.ruiz@northwind-traders.example" <exec.office@mail-relay.example>
+Reply-To: Carlos Ruiz <carlos.ruiz.ceo@gmail.com>
+To: ana@rustpost.test
+Subject: Quick request
+Date: Fri, 18 Dec 2026 09:11:58 +0100
+Message-ID: <CAK1x8bec00@mail-relay.example>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+Ana,
+
+Are you at your desk? I am in a meeting with the board and can't talk on
+the phone. I need you to process a payment to a new supplier today; it is
+confidential until the acquisition is announced, so keep it between us.
+
+Please respond immediately with your direct number. The transfer has to
+be done within 24 hours or we lose the deal.
+
+Carlos Ruiz
+CEO, Northwind Traders
+Sent from my phone

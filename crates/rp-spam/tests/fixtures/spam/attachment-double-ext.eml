@@ -1,0 +1,45 @@
+Received: from pc-8812.dsl.isp.example (pc-8812.dsl.isp.example [198.51.100.212])
+	by mx.rustpost.test (RustPost) with ESMTPS id 4F2a9b
+	for <ana@rustpost.test>; Sat, 19 Dec 2026 10:20:00 +0000
+Authentication-Results: mx.rustpost.test;
+	spf=softfail smtp.mailfrom=invoices-online.example;
+	dkim=none;
+	dmarc=none header.from=invoices-online.example
+From: Accounts Receivable <billing@invoices-online.example>
+To: ana@rustpost.test
+Subject: Overdue invoice INV-2024-0042
+Date: Sat, 19 Dec 2026 11:19:58 +0100
+Message-ID: <inv-0042@invoices-online.example>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="inv-0042"
+
+--inv-0042
+Content-Type: text/plain; charset=utf-8
+
+Hello,
+
+Please find attached the overdue invoice INV-2024-0042 and the scanned
+delivery notes. Payment is due by Monday.
+
+Regards,
+Accounts Receivable
+
+--inv-0042
+Content-Type: application/pdf; name="INV-2024-0042.pdf.exe"
+Content-Disposition: attachment; filename="INV-2024-0042.pdf.exe"
+Content-Transfer-Encoding: base64
+
+TVqQAAMAAAAEAAAA//8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAFRoaXMgcHJvZ3JhbSBjYW5ub3QgYmUgcnVuIGluIERPUyBtb2RlLg0K
+--inv-0042
+Content-Type: application/zip; name="delivery-notes.zip"
+Content-Disposition: attachment; filename="delivery-notes.zip"
+Content-Transfer-Encoding: base64
+
+UEsDBBQAAAAAAFmGj11dneobQAAAAEAAAAARAAAAc2Nhbl8wMDQyLnBkZi5leGVNWpAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAUEsD
+BBQAAAAAAFmGj12GphA2BQAAAAUAAAAKAAAAcmVhZG1lLnR4dGhlbGxvUEsBAhQDFAAAAAAAWYaP
+XV2d6htAAAAAQAAAABEAAAAAAAAAAAAAAIABAAAAAHNjYW5fMDA0Mi5wZGYuZXhlUEsBAhQDFAAA
+AAAAWYaPXYamEDYFAAAABQAAAAoAAAAAAAAAAAAAAIABbwAAAHJlYWRtZS50eHRQSwUGAAAAAAIA
+AgB3AAAAnAAAAAAA
+--inv-0042--

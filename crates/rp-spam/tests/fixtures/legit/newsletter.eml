@@ -1,0 +1,71 @@
+Received: from mta7.esp-mailer.example (mta7.esp-mailer.example [203.0.113.77])
+	by mx.rustpost.test (RustPost) with ESMTPS id 4F2a9b
+	for <ana@rustpost.test>; Mon, 14 Dec 2026 07:00:03 +0000
+Authentication-Results: mx.rustpost.test;
+	spf=pass smtp.mailfrom=devnews.example;
+	dkim=pass header.d=devnews.example;
+	dmarc=pass header.from=devnews.example
+From: Dev News Weekly <weekly@devnews.example>
+To: ana@rustpost.test
+Subject: Dev News Weekly #312: async traits, pocket profilers
+Date: Mon, 14 Dec 2026 07:00:00 +0000
+Message-ID: <312.weekly@devnews.example>
+List-Id: Dev News Weekly <weekly.devnews.example>
+List-Unsubscribe: <https://devnews.example/unsubscribe?u=8812ab>, <mailto:unsubscribe@devnews.example?subject=8812ab>
+List-Unsubscribe-Post: List-Unsubscribe=One-Click
+Precedence: bulk
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="nl-312"
+
+--nl-312
+Content-Type: text/plain; charset=utf-8
+
+DEV NEWS WEEKLY #312
+
+Async traits land in stable
+After years of design work, async functions in traits are stable. We look
+at what changes for library authors and what still needs a workaround.
+Read more: https://click.esp-mailer.example/c/312/a1
+
+A profiler that fits in your pocket
+A tiny sampling profiler that runs on a single-board computer and streams
+flame graphs to your browser.
+Read more: https://click.esp-mailer.example/c/312/a2
+
+Reading list
+- Designing data structures for cache locality
+- A gentle introduction to property testing
+- What we learned running Postgres on ARM for a year
+
+You receive this because you subscribed at devnews.example.
+Unsubscribe: https://devnews.example/unsubscribe?u=8812ab
+
+--nl-312
+Content-Type: text/html; charset=utf-8
+
+<!DOCTYPE html><html><head><style>.btn{background:#0b5;color:#fff} .dark{background:#111}</style></head>
+<body style="margin:0;background:#f4f4f4">
+<span style="display:none;max-height:0;overflow:hidden;mso-hide:all">This week: async traits land, a profiler that fits in your pocket, and our reading list.&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;</span>
+<table width="600" align="center" bgcolor="#ffffff"><tr><td class="dark" style="color:#ffffff;padding:16px">
+<img src="https://cdn.devnews.example/logo-white.png" width="180" height="40" alt="Dev News"> <span style="color:#ffffff">Weekly #312</span></td></tr>
+<tr><td style="padding:16px">
+<h2>Async traits land in stable</h2>
+<p>After years of design work, async functions in traits are stable. We look at what changes for
+library authors and what still needs a workaround.</p>
+<p><a class="btn" href="https://click.esp-mailer.example/c/312/a1">Read more</a></p>
+<img src="https://cdn.devnews.example/312/profiler.jpg" width="560" height="280" alt="">
+<h2>A profiler that fits in your pocket</h2>
+<p>A tiny sampling profiler that runs on a single-board computer and streams flame graphs to your browser.</p>
+<p><a class="btn" href="https://click.esp-mailer.example/c/312/a2">Read more</a></p>
+<h3>Reading list</h3>
+<ul><li><a href="https://click.esp-mailer.example/c/312/r1">Designing data structures for cache locality</a></li>
+<li><a href="https://click.esp-mailer.example/c/312/r2">A gentle introduction to property testing</a></li>
+<li><a href="https://click.esp-mailer.example/c/312/r3">What we learned running Postgres on ARM for a year</a></li></ul>
+</td></tr>
+<tr><td style="font-size:11px;color:#777;padding:16px">You receive this because you subscribed at
+<a href="https://click.esp-mailer.example/c/312/home">devnews.example</a>.
+<a href="https://devnews.example/unsubscribe?u=8812ab">Unsubscribe</a></td></tr></table>
+<img src="https://open.esp-mailer.example/o/312/8812ab.gif" width="1" height="1" alt="">
+</body></html>
+
+--nl-312--

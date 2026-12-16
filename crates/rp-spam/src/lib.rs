@@ -18,8 +18,10 @@ pub mod engine;
 pub mod evaluate;
 pub mod feedback;
 pub mod headers;
+pub mod heuristics;
 pub mod html;
 pub mod lexicon;
+pub mod links;
 pub mod message;
 pub mod metrics;
 pub mod reputation;
@@ -27,7 +29,11 @@ pub mod rspamd;
 pub mod score;
 pub mod settings;
 pub mod simhash;
+#[cfg(test)]
+mod test_support;
+pub mod unicode;
 pub mod url;
+pub mod url_lists;
 
 pub use catalog::{Category, RULES, RuleDef};
 pub use decide::{Decision, Disposition, DomainPolicy, Policy, Sensitivity, UserPreference};
@@ -37,13 +43,16 @@ pub use engine::{
 };
 pub use evaluate::{Evaluation, RecipientResult, evaluate};
 pub use feedback::{Label, Source, Trained, TrainingListener};
+pub use heuristics::heuristics;
+pub use links::urls;
 pub use message::MessageView;
 pub use metrics::Metrics;
 pub use score::{ContentScore, Plan, Side, Signal};
 pub use settings::{Mode, Settings};
+pub use url_lists::url_lists;
 
 /// The analyzers that need nothing but the message: no database, no
 /// network. What the evaluation tool and the console's offline checks run.
 pub fn offline_analyzers() -> Vec<std::sync::Arc<dyn SpamAnalyzer>> {
-    Vec::new()
+    vec![heuristics(), urls()]
 }

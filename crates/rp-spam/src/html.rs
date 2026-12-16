@@ -186,6 +186,9 @@ struct Reader {
     in_word: bool,
     markup_since_letter: bool,
     base: Option<String>,
+    /// A `<style>` element was seen: classes may set backgrounds this
+    /// reader does not know.
+    stylesheet: bool,
 }
 
 impl Reader {
@@ -198,6 +201,7 @@ impl Reader {
             in_word: false,
             markup_since_letter: false,
             base: None,
+            stylesheet: false,
         }
     }
 
@@ -350,6 +354,14 @@ impl Reader {
         let mut style = parent;
         if tag.attr("hidden").is_some() {
             style.hidden = true;
+        }
+        if name == "style" {
+            self.stylesheet = true;
+        }
+        // A background this reader cannot see (a class of a style sheet,
+        // an image) makes the text's contrast unknown: never "same color".
+        if (self.stylesheet && tag.attr("class").is_some()) || tag.attr("background").is_some() {
+            style.background = None;
         }
         if let Some(bg) = tag.attr("bgcolor").and_then(parse_color) {
             style.background = Some(bg);
@@ -799,10 +811,11 @@ fn apply_css(css: &str, style: &mut Style) {
                 // first that is a color.
                 if let Some(color) = value.split_whitespace().find_map(parse_color) {
                     style.background = Some(color);
-                } else if property == "background-color" {
+                } else if property == "background-color" || value.contains("url(") {
                     style.background = None;
                 }
             }
+            "background-image" if value.contains("url(") => style.background = None,
             "text-indent" if css_size(&value).is_some_and(|s| s <= -999.0) => style.hidden = true,
             "position"
                 if value == "absolute" && (css.contains("-9999") || css.contains("-999px")) =>

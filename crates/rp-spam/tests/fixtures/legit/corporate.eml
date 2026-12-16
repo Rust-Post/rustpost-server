@@ -1,0 +1,70 @@
+Received: from mail.northwind-traders.example (mail.northwind-traders.example [198.51.100.20])
+	by mx.rustpost.test (RustPost) with ESMTPS id 4F2a9b
+	for <ana@rustpost.test>; Thu, 10 Dec 2026 08:00:12 +0000
+Authentication-Results: mx.rustpost.test;
+	spf=pass smtp.mailfrom=northwind-traders.example;
+	dkim=pass header.d=northwind-traders.example;
+	dmarc=pass header.from=northwind-traders.example
+From: Northwind HR <hr@northwind-traders.example>
+To: All staff <staff@northwind-traders.example>
+Cc: ana@rustpost.test
+Subject: Updated remote work policy from January
+Date: Thu, 10 Dec 2026 09:00:05 +0100
+Message-ID: <hr-2026-12-10-001@northwind-traders.example>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="=_mixed_8812"
+
+--=_mixed_8812
+Content-Type: multipart/alternative; boundary="=_alt_8812"
+
+--=_alt_8812
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: 8bit
+
+Dear colleagues,
+
+From 1 January the updated remote work policy applies to every team. The
+main changes are:
+
+  - up to three remote days a week, agreed with your manager;
+  - a yearly allowance for home office equipment;
+  - core hours from 10:00 to 15:00 for meetings.
+
+The full policy is attached and also available on the intranet:
+https://intranet.northwind-traders.example/policies/remote-work
+
+If you have questions, the HR team holds an open session on Friday 18
+December at 11:00 in the main meeting room, and online.
+
+Kind regards,
+Marta Gil
+Human Resources, Northwind Traders
+
+--=_alt_8812
+Content-Type: text/html; charset=utf-8
+Content-Transfer-Encoding: 8bit
+
+<html><body style="font-family:Arial,sans-serif;font-size:14px;color:#222">
+<p>Dear colleagues,</p>
+<p>From 1 January the updated remote work policy applies to every team. The main changes are:</p>
+<ul><li>up to three remote days a week, agreed with your manager;</li>
+<li>a yearly allowance for home office equipment;</li>
+<li>core hours from 10:00 to 15:00 for meetings.</li></ul>
+<p>The full policy is attached and also available on the
+<a href="https://intranet.northwind-traders.example/policies/remote-work">intranet</a>.</p>
+<p>If you have questions, the HR team holds an open session on Friday 18 December at 11:00
+in the main meeting room, and online.</p>
+<p>Kind regards,<br>Marta Gil<br>Human Resources, Northwind Traders</p>
+</body></html>
+
+--=_alt_8812--
+
+--=_mixed_8812
+Content-Type: application/pdf; name="remote-work-policy-2027.pdf"
+Content-Disposition: attachment; filename="remote-work-policy-2027.pdf"
+Content-Transfer-Encoding: base64
+
+JVBERi0xLjQKMSAwIG9iaiA8PCAvVHlwZSAvQ2F0YWxvZyAvUGFnZXMgMiAwIFIgPj4gZW5kb2Jq
+CjIgMCBvYmogPDwgL1R5cGUgL1BhZ2VzIC9LaWRzIFtdIC9Db3VudCAwID4+IGVuZG9iagp0cmFp
+bGVyIDw8IC9Sb290IDEgMCBSID4+CiUlRU9GCg==
+--=_mixed_8812--

@@ -85,10 +85,15 @@ pub struct RuleDef {
 }
 
 /// The analyzers, in the order the console lists them.
-pub const ANALYZERS: [&str; 7] = [HEURISTICS, URLS, BAYES, ML, CAMPAIGN, REPUTATION, RSPAMD];
+pub const ANALYZERS: [&str; 8] = [
+    HEURISTICS, URLS, URL_LISTS, BAYES, ML, CAMPAIGN, REPUTATION, RSPAMD,
+];
 
 pub const HEURISTICS: &str = "heuristics";
 pub const URLS: &str = "urls";
+/// The DNS lists of link domains (`urls.dnsbl`): the only part of the URL
+/// checks that waits on the network, so it is an analyzer of its own.
+pub const URL_LISTS: &str = "url-lists";
 pub const BAYES: &str = "bayes";
 pub const ML: &str = "ml";
 pub const CAMPAIGN: &str = "campaign";
@@ -503,7 +508,7 @@ pub static RULES: &[RuleDef] = &[
     ),
     rule(
         "URL_DNSBL",
-        URLS,
+        URL_LISTS,
         C::Url,
         4.0,
         Some("url-list"),
