@@ -10,9 +10,20 @@ CREATE TABLE spam_feedback_tell (
     listener TEXT NOT NULL,
     -- Failed tries so far.
     attempts INTEGER NOT NULL,
+    -- Rounds the message could not be read to tell it (store, blobs): no
+    -- fact about the learner, but bounded too.
+    stalls INTEGER NOT NULL DEFAULT 0,
     -- Not before this time (Unix seconds).
     next_try BIGINT NOT NULL,
     error TEXT,
     PRIMARY KEY (feedback_id, listener)
 );
 CREATE INDEX spam_feedback_tell_due ON spam_feedback_tell (next_try);
+
+-- What each learner was told again and given up, cluster-wide, since the
+-- installation began: for the console (any node reads it).
+CREATE TABLE spam_learner_count (
+    listener TEXT PRIMARY KEY,
+    retold BIGINT NOT NULL DEFAULT 0,
+    given_up BIGINT NOT NULL DEFAULT 0
+);

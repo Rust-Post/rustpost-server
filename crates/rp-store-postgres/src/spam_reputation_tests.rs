@@ -45,6 +45,10 @@ fn report(reporter: &str, digest: u8, org: &str, label: &str, at: i64) -> SpamRe
         org: org.into(),
         label: label.into(),
         at,
+        // As rp_spam::Given::secs(at).key().
+        order: ((u128::from(at as u64) * 1000) << 80)
+            .to_be_bytes()
+            .to_vec(),
     }
 }
 

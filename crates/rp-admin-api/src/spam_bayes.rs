@@ -56,6 +56,7 @@ pub(crate) fn routes() -> Router<Admin> {
         BayesStats,
         BayesKind,
         BayesScope,
+        LearnerStatus,
         ResetBayes,
         TrainMailbox,
         Job,
@@ -134,6 +135,27 @@ pub struct BayesStats {
     pub tokens: u64,
     /// Feedback rows waiting for the worker.
     pub pending_feedback: u64,
+    /// The learners told of feedback (Rspamd, the model corpus,
+    /// reputation, campaigns), cluster-wide: what each is still to be told
+    /// again after failing, and what it was told again and given up for.
+    pub learners: Vec<LearnerStatus>,
+}
+
+/// One learner's retellings (docs/spam-engine.md 8, queue rule 6).
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct LearnerStatus {
+    /// Its name: `rspamd`, `ml-corpus`, `reputation`, `campaign`.
+    pub learner: String,
+    /// Events still to tell it again.
+    pub retrying: u64,
+    /// Of those, ones whose message could not be read lately.
+    pub stalled: u64,
+    /// Events it took after failing them, ever.
+    pub retold: u64,
+    /// Events it was given up for (12 failures, or its message unreadable
+    /// for about a day), ever.
+    pub given_up: u64,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -239,7 +261,8 @@ fn accepted(job: SpamJobRecord) -> Response {
 )]
 pub async fn stats(State(admin): State<Admin>, authz: Authz) -> Result<Json<BayesStats>> {
     authz.require_server_admin()?;
-    let stats = bayes(&admin)?.stats(TOP_SCOPES).await?;
+    let bayes = bayes(&admin)?;
+    let stats = bayes.stats(TOP_SCOPES).await?;
     let mut top = Vec::with_capacity(stats.top.len());
     for scope in stats.top {
         let address = match scope.scope.kind.as_str() {
@@ -274,6 +297,18 @@ pub async fn stats(State(admin): State<Admin>, authz: Authz) -> Result<Json<Baye
         top,
         tokens: stats.tokens,
         pending_feedback: stats.pending_feedback,
+        learners: bayes
+            .learner_stats()
+            .await?
+            .into_iter()
+            .map(|l| LearnerStatus {
+                learner: l.listener,
+                retrying: l.retrying,
+                stalled: l.stalled,
+                retold: l.retold,
+                given_up: l.given_up,
+            })
+            .collect(),
     }))
 }
 

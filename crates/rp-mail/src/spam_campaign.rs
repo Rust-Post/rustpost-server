@@ -188,8 +188,9 @@ impl CampaignTrainer {
             digest: event.view.digest.to_vec(),
             org,
             label: event.label.as_str().to_owned(),
-            // When the label was given (queue rule 6).
-            at: event.given_at,
+            // When the label was given (queue rule 10).
+            at: event.given.at,
+            order: event.given.key().to_vec(),
         };
         let max_distance = self.engine.settings().0.campaign.max_distance;
         Ok(self

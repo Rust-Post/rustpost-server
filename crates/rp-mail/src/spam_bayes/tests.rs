@@ -4,6 +4,7 @@
 use super::*;
 use crate::Mail;
 use rp_blob::FsBlobStore;
+use rp_spam::Given;
 use rp_spam::bayes::BayesAnalyzer;
 use rp_spam::engine::{Envelope, Input, Purpose, Recipient, SpamAnalyzer};
 use rp_spam::metrics::Metrics;
@@ -899,7 +900,13 @@ async fn time_passes(w: &World, bayes: &SpamBayes) -> Vec<(String, i32)> {
     let spam = w.mail.store.spam();
     let due = spam.due_spam_tells(i64::MAX, 100).await.unwrap();
     for d in &due {
-        spam.settle_spam_tell(&d.feedback.id, &d.listener, Some((d.attempts, 0, "")))
+        let due_now = rp_store::spam::SpamTellOutcome::Again {
+            attempts: d.attempts,
+            stalls: d.stalls,
+            next_try: 0,
+            error: String::new(),
+        };
+        spam.settle_spam_tell(&d.feedback.id, &d.listener, due_now)
             .await
             .unwrap();
         bayes.learners.lock().unwrap().told(&d.listener);
@@ -1132,7 +1139,13 @@ async fn records_due(w: &World) -> Vec<(String, i32, i64)> {
     let spam = w.mail.store.spam();
     let due = spam.due_spam_tells(i64::MAX, 100).await.unwrap();
     for d in &due {
-        spam.settle_spam_tell(&d.feedback.id, &d.listener, Some((d.attempts, 0, "")))
+        let due_now = rp_store::spam::SpamTellOutcome::Again {
+            attempts: d.attempts,
+            stalls: d.stalls,
+            next_try: 0,
+            error: String::new(),
+        };
+        spam.settle_spam_tell(&d.feedback.id, &d.listener, due_now)
             .await
             .unwrap();
     }
@@ -1176,19 +1189,18 @@ fn unruly(failures: usize) -> Arc<Unruly> {
     })
 }
 
-/// Review finding D3: Ana and Cid, of one organization, mark the same
-/// newsletter. Ana's lesson is told again after Cid's, which came later:
-/// the event carries when Ana gave her label, so a learner that keeps the
-/// last label (the corpus) keeps Cid's.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_retold_label_carries_when_it_was_given() {
+/// Ana and Cid, of one organization, mark the same newsletter: Ana spam
+/// at `ana_at`, Cid ham at `cid_at`, Cid's row made after Ana's. Ana's
+/// lesson is told again after Cid's; returns what a learner that keeps
+/// the last label given (as the corpus does) keeps, and what it heard.
+async fn retold_across_an_organization(ana_at: i64, cid_at: i64) -> (Label, Vec<Label>) {
     use std::sync::Mutex as Lock;
-    /// Fails its first event; keeps (label, given_at) per digest as the
+    /// Fails its first event; keeps (label, given) per digest as the
     /// corpus does, and everything it heard.
     struct Corpus {
         failed: std::sync::atomic::AtomicBool,
-        kept: Lock<HashMap<[u8; 32], (Label, i64)>>,
-        heard: Lock<Vec<(Label, i64)>>,
+        kept: Lock<HashMap<[u8; 32], (Label, Given)>>,
+        heard: Lock<Vec<Label>>,
     }
     impl TrainingListener for Corpus {
         fn name(&self) -> &'static str {
@@ -1202,16 +1214,13 @@ async fn a_retold_label_carries_when_it_was_given() {
                 if !self.failed.swap(true, std::sync::atomic::Ordering::SeqCst) {
                     return Err("blip".into());
                 }
-                self.heard
-                    .lock()
-                    .unwrap()
-                    .push((event.label, event.given_at));
+                self.heard.lock().unwrap().push(event.label);
                 let mut kept = self.kept.lock().unwrap();
                 let entry = kept
                     .entry(event.view.digest)
-                    .or_insert((event.label, event.given_at));
-                if entry.1 <= event.given_at {
-                    *entry = (event.label, event.given_at);
+                    .or_insert((event.label, event.given));
+                if entry.1 <= event.given {
+                    *entry = (event.label, event.given);
                 }
                 Ok(())
             })
@@ -1242,6 +1251,11 @@ async fn a_retold_label_carries_when_it_was_given() {
     let newsletter = message(7, true);
     let a = w.mail.deliver(&w.ana, newsletter.clone()).await.unwrap();
     let c = w.mail.deliver(&cid, newsletter.clone()).await.unwrap();
+    // Ids as Mail::spam_feedback makes them: UUIDv7, Cid's after Ana's.
+    let (ana_id, cid_id) = (
+        uuid::Uuid::now_v7().simple().to_string(),
+        uuid::Uuid::now_v7().simple().to_string(),
+    );
     let row = |id: &str, account: &Account, email, label: &str, at| SpamFeedbackRecord {
         id: id.into(),
         account: account.id,
@@ -1256,33 +1270,51 @@ async fn a_retold_label_carries_when_it_was_given() {
         previous: None,
         processed_at: None,
     };
-    let now = unix_now();
     // 1. Ana marks it spam; the corpus blips.
     w.mail
         .store
         .spam()
-        .add_spam_feedback(vec![row("01", &w.ana, a.email_id, "spam", now - 120)])
+        .add_spam_feedback(vec![row(&ana_id, &w.ana, a.email_id, "spam", ana_at)])
         .await
         .unwrap();
     bayes.run_feedback().await.unwrap();
-    // 2. Her back-off ends; Cid marks it ham, later.
+    // 2. Her back-off ends; Cid marks it ham.
     time_passes(&w, &bayes).await;
     w.mail
         .store
         .spam()
-        .add_spam_feedback(vec![row("02", &cid, c.email_id, "ham", now - 10)])
+        .add_spam_feedback(vec![row(&cid_id, &cid, c.email_id, "ham", cid_at)])
         .await
         .unwrap();
     // 3. Cid's row is told first, then Ana's again.
     bayes.run_feedback().await.unwrap();
-    let heard = corpus.heard.lock().unwrap().clone();
-    assert_eq!(heard, [(Label::Ham, now - 10), (Label::Spam, now - 120)]);
+    // Bayes ends where the queue does: Cid's ham in the domain.
+    let domain = key_of(&Scope::Domain("example.org".into()));
+    assert_eq!(totals(&w, &domain).await, (0, 1));
     let view = MessageView::parse(&newsletter, &rp_spam::settings::Limits::default());
-    assert_eq!(
-        corpus.kept.lock().unwrap()[&view.digest],
-        (Label::Ham, now - 10),
-        "the organization's last label is Cid's"
-    );
+    let kept = corpus.kept.lock().unwrap()[&view.digest].0;
+    let heard = corpus.heard.lock().unwrap().clone();
+    (kept, heard)
+}
+
+/// Review finding D3: Ana's spam, told again late, does not replace Cid's
+/// later ham: the event carries when Ana gave her label.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retold_label_carries_when_it_was_given() {
+    let now = unix_now();
+    let (kept, heard) = retold_across_an_organization(now - 120, now - 10).await;
+    assert_eq!(heard, [Label::Ham, Label::Spam]);
+    assert_eq!(kept, Label::Ham, "the organization's last label is Cid's");
+}
+
+/// Review finding D3, ties: given in the same second, the labels still
+/// compare as their rows do in the queue, so Cid's, made later, is kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn labels_given_in_one_second_compare_as_their_rows() {
+    let now = unix_now();
+    let (kept, heard) = retold_across_an_organization(now - 120, now - 120).await;
+    assert_eq!(heard, [Label::Ham, Label::Spam]);
+    assert_eq!(kept, Label::Ham, "Cid's row came later");
 }
 
 /// Review finding (a): an error reading the message to tell again is no
@@ -1431,4 +1463,47 @@ async fn learners_told_again_and_given_up_are_counted() {
     }
     let snapshot = w.engine.metrics().snapshot();
     assert_eq!(snapshot.learner_given_up.get("unruly"), Some(&1));
+}
+
+/// Review: a message that can never be read again is not retried every
+/// minute until its row is purged: each stall waits longer, and after
+/// MAX_STALLS the learner is given up for it, and counted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retelling_whose_message_stays_unreadable_is_given_up() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let listener = unruly(1);
+    let (w, bayes) = with_listener(listener.clone()).await;
+    let lost = message(1, true);
+    let m = w.mail.deliver(&w.ana, lost.clone()).await.unwrap();
+    w.mail
+        .spam_feedback(w.ana.id, &[m.email_id], Label::Spam, None)
+        .await;
+    bayes.run_feedback().await.unwrap();
+    damage(&w, &lost);
+    let mut waits = Vec::new();
+    for stall in 1..feedback::MAX_STALLS {
+        time_passes(&w, &bayes).await;
+        let before = unix_now();
+        bayes.run_feedback().await.unwrap();
+        let left = records(&w).await;
+        assert_eq!(left.len(), 1, "stall {stall}");
+        waits.push(left[0].2 - before);
+    }
+    assert!(waits.windows(2).all(|w| w[0] <= w[1]), "{waits:?}");
+    assert!(
+        waits[0] < 120 && *waits.last().unwrap() >= 3000,
+        "{waits:?}"
+    );
+    time_passes(&w, &bayes).await;
+    bayes.run_feedback().await.unwrap();
+    assert!(records(&w).await.is_empty());
+    assert_eq!(
+        listener.told.load(SeqCst),
+        1,
+        "never asked while unreadable"
+    );
+    let snapshot = w.engine.metrics().snapshot();
+    assert_eq!(snapshot.learner_given_up.get("unruly"), Some(&1));
+    let stats = bayes.learner_stats().await.unwrap();
+    assert_eq!((stats[0].given_up, stats[0].retrying), (1, 0));
 }

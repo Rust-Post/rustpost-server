@@ -763,19 +763,31 @@ seeded model test):
    learned, or found superseded, limited or gone, in that round unless
    the store or the blobs failed, and a listener that is down costs the
    queue at most one time limit per back-off. A failure to read the
-   message to tell again (store, blobs) is no fact about the listener: it
-   spends no try and backs nobody off. A round that stops at a failing row
+   message to tell again (store, blobs, or a panic there) is no fact about
+   the listener: it spends no try and backs nobody off; the record
+   stalls, waits a back-off growing from 60 s to an hour, and is given up
+   after 30 stalls (about a day), counted as given up. Retellings and
+   give-ups are also counted in the store per learner
+   (`spam_learner_count`), so the console of any node shows them
+   (`learners` in `GET /antispam/engine/bayes`). A round that stops at a failing row
    still tells listeners again. Delivery is at least once (a crash after
    telling tells again), so listeners must accept an event twice.
 
-   Every event carries when its label was given (`given_at`, the row's
-   `created_at`, kept when told again), because retelling reorders
+   Every event carries when its label was given (`Trained::given`: the
+   row's UUIDv7 id as a number, so labels compare exactly as the queue
+   orders rows, even within one second; kept when told again; a job's
+   labels take a fresh UUIDv7), because retelling reorders
    events: Ana's spam, told again late, can arrive after Cid's ham for
    the same newsletter. Where a listener keeps one label per message, the
    label given last wins whatever the order of arrival: the model corpus
    (per organization and digest) and the reputation and campaign reports
-   (per reporter and digest) replace a label only with one given at the
-   same second or later. Counts across reporters do not depend on order.
+   (per reporter and copy or campaign) replace a label only with one given later in
+   that order (both store the 16-byte key, in `spam_corpus.label_order`
+   and `spam_report.label_order`). Counts across reporters do not depend
+   on order. The ids
+   come from the clock of the node that ran the move, so two moves of one
+   message on two nodes within their clock skew may be ordered wrongly,
+   by the queue and the learners alike.
    Rspamd's own learning does: it keeps what it was told last, so a late
    retelling can undo a newer label there (a known limit). The Bayes
    scopes are not listeners: they learn in the queue's order (rule 2) and
@@ -833,7 +845,8 @@ jobs (`spam_job`) with progress. `rustpost antispam train` does the same from th
 - 0033 `spam_model`, `spam_corpus`.
 - 0034 `spam_classify_queue` (lane F, [classify.md](classify.md)).
 - 0035 `spam_feedback_tell` (listeners still to be told of a learned
-  feedback row, queue rule 6).
+  feedback row, queue rule 6) and `spam_learner_count` (retellings and
+  give-ups per learner).
 
 Every change to the settings, domain policies or models bumps
 `antispam_settings.revision`, so nodes follow the existing 30-second poll

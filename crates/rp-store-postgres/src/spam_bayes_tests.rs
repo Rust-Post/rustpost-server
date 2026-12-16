@@ -873,10 +873,16 @@ async fn learners_to_tell_again_are_kept_per_row_and_superseded() {
         ("02", 8)
     );
     // Told again later, or settled.
-    spam.settle_spam_tell("02", "model", Some((2, 500, "still down")))
+    let again = rp_store::spam::SpamTellOutcome::Again {
+        attempts: 2,
+        stalls: 0,
+        next_try: 500,
+        error: "still down".into(),
+    };
+    spam.settle_spam_tell("02", "model", again).await.unwrap();
+    spam.settle_spam_tell("02", "rspamd", rp_store::spam::SpamTellOutcome::Told)
         .await
         .unwrap();
-    spam.settle_spam_tell("02", "rspamd", None).await.unwrap();
     let due = spam.due_spam_tells(1000, 10).await.unwrap();
     assert_eq!(due.len(), 1);
     assert_eq!((due[0].attempts, due[0].next_try), (2, 500));
@@ -900,7 +906,7 @@ async fn an_older_label_told_late_never_replaces_a_newer_one() {
     use rp_store::spam::{CorpusSample, ReportChange, SpamReport};
     let store = testing::store().await;
     let spam = store.spam();
-    let sample = |label: &str, at: i64| CorpusSample {
+    let sample = |label: &str, at: i64, order: u16| CorpusSample {
         digest: vec![9; 32],
         label: label.into(),
         source: "user".into(),
@@ -909,6 +915,7 @@ async fn an_older_label_told_late_never_replaces_a_newer_one() {
         org: None,
         account: None,
         created_at: at,
+        label_order: order.to_be_bytes().to_vec(),
     };
     let kept = || async {
         let mut labels = Vec::new();
@@ -919,33 +926,55 @@ async fn an_older_label_told_late_never_replaces_a_newer_one() {
         }
         labels
     };
-    spam.put_corpus_sample(sample("ham", 20)).await.unwrap();
-    spam.put_corpus_sample(sample("spam", 10)).await.unwrap();
+    spam.put_corpus_sample(sample("ham", 20, 2000))
+        .await
+        .unwrap();
+    spam.put_corpus_sample(sample("spam", 10, 1000))
+        .await
+        .unwrap();
     assert_eq!(kept().await, [("ham".to_owned(), 20)]);
-    spam.put_corpus_sample(sample("spam", 20)).await.unwrap();
+    // The same second, but given before: still older (review D3, ties).
+    spam.put_corpus_sample(sample("spam", 20, 1999))
+        .await
+        .unwrap();
+    assert_eq!(kept().await, [("ham".to_owned(), 20)]);
+    spam.put_corpus_sample(sample("spam", 20, 2001))
+        .await
+        .unwrap();
     assert_eq!(kept().await, [("spam".to_owned(), 20)]);
 
-    let report = |label: &str, at: i64| SpamReport {
+    // Order keys as rp_spam::Given makes them: milliseconds on top, then
+    // the row's own bits, so two labels of one second still compare.
+    let report = |label: &str, at: i64, tie: u128| SpamReport {
         reporter: "ana".into(),
         digest: vec![9; 32],
         org: "org".into(),
         label: label.into(),
         at,
+        order: (((u128::from(at as u64) * 1000) << 80) | tie)
+            .to_be_bytes()
+            .to_vec(),
     };
     let mut conn = store.pool.acquire().await.unwrap();
     let mut changes = Vec::new();
-    for (label, at) in [("ham", 20), ("spam", 10), ("spam", 30)] {
+    for (label, at, tie) in [
+        ("ham", 20, 5),
+        ("spam", 10, 9),
+        ("spam", 20, 3),
+        ("spam", 30, 0),
+    ] {
         let claim =
-            crate::spam_reputation::claim_report(&mut conn, "test", &report(label, at), None)
+            crate::spam_reputation::claim_report(&mut conn, "test", &report(label, at, tie), None)
                 .await
                 .unwrap();
         changes.push(claim.map(|c| c.change));
     }
-    // The older spam, told late, is ignored.
+    // The older spam, told late, is ignored, even in the same second.
     assert_eq!(
         changes,
         [
             Some(ReportChange::Added),
+            None,
             None,
             Some(ReportChange::Corrected)
         ]
@@ -990,4 +1019,68 @@ async fn finishing_an_earlier_row_keeps_later_rows_records() {
     let due = spam.due_spam_tells(100, 10).await.unwrap();
     assert_eq!(due.len(), 1);
     assert_eq!(due[0].feedback.id, "02");
+}
+
+/// What each learner is still to be told and was told again or given up
+/// for is kept in the store, so any node can show it.
+#[tokio::test]
+async fn learner_retellings_are_counted_in_the_store() {
+    use rp_store::spam::{SpamLearnerStats, SpamTellOutcome, SpamTellRetry};
+    let store = testing::store().await;
+    let spam = store.spam();
+    let ana = account(&store, "ana").await;
+    let user = BayesScopeKey::new("user", &ana.id.to_string());
+    for (id, email) in [("01", 1), ("02", 2), ("03", 3)] {
+        spam.add_spam_feedback(vec![feedback(id, ana.id, email, "spam")])
+            .await
+            .unwrap();
+        let mut t = training(email as u8, "spam", &[1], 10);
+        t.feedback = Some(id.into());
+        t.scopes = vec![user.clone()];
+        spam.bayes_train(t).await.unwrap();
+        let retries = ["corpus", "rspamd"]
+            .map(|l| SpamTellRetry {
+                listener: l.into(),
+                error: "down".into(),
+                next_try: 0,
+            })
+            .to_vec();
+        spam.finish_spam_feedback(id, retries, 10).await.unwrap();
+    }
+    spam.settle_spam_tell("01", "corpus", SpamTellOutcome::Told)
+        .await
+        .unwrap();
+    spam.settle_spam_tell("02", "corpus", SpamTellOutcome::GivenUp)
+        .await
+        .unwrap();
+    spam.settle_spam_tell("03", "rspamd", SpamTellOutcome::Dropped)
+        .await
+        .unwrap();
+    let stalled = SpamTellOutcome::Again {
+        attempts: 1,
+        stalls: 2,
+        next_try: 99,
+        error: "unreadable".into(),
+    };
+    spam.settle_spam_tell("01", "rspamd", stalled)
+        .await
+        .unwrap();
+    // Settling a record that is gone counts nothing.
+    spam.settle_spam_tell("01", "corpus", SpamTellOutcome::Told)
+        .await
+        .unwrap();
+    let stats = |listener: &str, retrying, stalled, retold, given_up| SpamLearnerStats {
+        listener: listener.into(),
+        retrying,
+        stalled,
+        retold,
+        given_up,
+    };
+    assert_eq!(
+        spam.spam_learner_stats().await.unwrap(),
+        [stats("corpus", 1, 0, 1, 1), stats("rspamd", 2, 1, 0, 0)]
+    );
+    let due = spam.due_spam_tells(1000, 10).await.unwrap();
+    let rspamd = due.iter().find(|d| d.feedback.id == "01").unwrap();
+    assert_eq!((rspamd.attempts, rspamd.stalls), (1, 2));
 }

@@ -257,6 +257,7 @@ impl World {
                         org: None,
                         account: None,
                         created_at: i64::from(10 - i),
+                        label_order: Vec::new(),
                     })
                     .collect()
             } else {

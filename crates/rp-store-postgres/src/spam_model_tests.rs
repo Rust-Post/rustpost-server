@@ -33,6 +33,7 @@ fn sample(digest: u8, label: &str, at: i64) -> CorpusSample {
         org: None,
         account: None,
         created_at: at,
+        label_order: Vec::new(),
     }
 }
 

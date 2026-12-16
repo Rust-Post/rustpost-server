@@ -323,7 +323,41 @@ pub struct SpamTellDue {
     pub listener: String,
     /// Failed tries so far.
     pub attempts: i32,
+    /// Rounds the message could not be read so far.
+    pub stalls: i32,
     pub next_try: i64,
+}
+
+/// What became of a learner due to be told again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SpamTellOutcome {
+    /// It took the event: the record goes, counted as told again.
+    Told,
+    /// Too many tries or stalls: the record goes, counted as given up.
+    GivenUp,
+    /// Nothing is left to tell (the message or the row went).
+    Dropped,
+    /// Tell it again at `next_try`.
+    Again {
+        attempts: i32,
+        stalls: i32,
+        next_try: i64,
+        error: String,
+    },
+}
+
+/// A learner's retellings, cluster-wide.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SpamLearnerStats {
+    pub listener: String,
+    /// Events still to tell it again.
+    pub retrying: u64,
+    /// Of those, ones whose message could not be read lately.
+    pub stalled: u64,
+    /// Events it took after failing them, ever.
+    pub retold: u64,
+    /// Events it was given up for, ever.
+    pub given_up: u64,
 }
 
 /// A scope's numbers for the console.
@@ -436,14 +470,16 @@ pub trait BayesStore: Send + Sync + 'static {
     ) -> Result<bool>;
     /// Learners due to be told again at `now`, soonest first.
     async fn due_spam_tells(&self, now: i64, limit: i64) -> Result<Vec<SpamTellDue>>;
-    /// `None`: the learner was told, or is given up; its record goes.
-    /// `Some((attempts, next_try, error))`: tell it again then.
+    /// Records what became of a learner due to be told again (and counts
+    /// it, for [`Self::spam_learner_stats`]), in one transaction.
     async fn settle_spam_tell(
         &self,
         id: &str,
         listener: &str,
-        again: Option<(i32, i64, &str)>,
+        outcome: SpamTellOutcome,
     ) -> Result<()>;
+    /// Every learner with something to tell again or a count, by name.
+    async fn spam_learner_stats(&self) -> Result<Vec<SpamLearnerStats>>;
     /// Rows of `account` learned (`trained` or `done`) since `since`.
     async fn spam_feedback_learned_since(&self, account: AccountId, since: i64) -> Result<u64>;
     /// Deletes finished rows created before `before`.
@@ -512,7 +548,13 @@ pub struct SpamReport {
     pub org: String,
     /// spam or ham.
     pub label: String,
+    /// When the label was given, Unix seconds (expiry, decay).
     pub at: i64,
+    /// Where the label falls in the order labels were given
+    /// (`rp_spam::Given::key`, 16 bytes; empty sorts first): a
+    /// reporter's label is replaced only by one given at the same point or
+    /// later (docs/spam-engine.md 8, queue rule 10).
+    pub order: Vec<u8>,
 }
 
 /// What a report changed: `None` when it was a repeat.
@@ -738,6 +780,11 @@ pub struct CorpusSample {
     pub account: Option<AccountId>,
     /// When it was (last) labelled.
     pub created_at: i64,
+    /// Where that label falls in the order labels were given
+    /// (`rp_spam::Given::key`, 16 bytes; empty sorts first): a label
+    /// replaces the stored one only if given at the same point or later
+    /// (docs/spam-engine.md 8, queue rule 10).
+    pub label_order: Vec<u8>,
 }
 
 impl CorpusSample {

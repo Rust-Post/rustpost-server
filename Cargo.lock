@@ -4176,6 +4176,7 @@ dependencies = [
  "unicode-normalization",
  "unicode-security",
  "url",
+ "uuid",
 ]
 
 [[package]]

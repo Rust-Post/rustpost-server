@@ -662,7 +662,8 @@ impl TrainingListener for CorpusListener {
                 account: event.account.and_then(|a| a.parse::<AccountId>().ok()),
                 // When the label was given: a retelling never replaces a
                 // newer label of the organization (queue rule 6).
-                created_at: event.given_at,
+                created_at: event.given.at,
+                label_order: event.given.key().to_vec(),
             };
             timed(CALL_TIMEOUT, self.store.spam().put_corpus_sample(sample))
                 .await

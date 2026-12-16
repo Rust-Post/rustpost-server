@@ -571,7 +571,7 @@ impl SpamBayes {
             account: owner.account.as_deref(),
             org: owner.org.as_deref(),
             domain: owner.domain.as_deref(),
-            given_at: unix_now(),
+            given: rp_spam::Given::now(),
         })
         .await
         .map_err(|error| {
@@ -618,6 +618,12 @@ impl SpamBayes {
     /// the `top` scopes with the most messages.
     pub async fn stats(&self, top: i64) -> Result<BayesStats> {
         Ok(self.store().spam().bayes_stats(top).await?)
+    }
+
+    /// Each learner's retellings, cluster-wide (queue rule 6): what is
+    /// still to tell it, and what it was told again and given up for.
+    pub async fn learner_stats(&self) -> Result<Vec<rp_store::spam::SpamLearnerStats>> {
+        Ok(self.store().spam().spam_learner_stats().await?)
     }
 
     /// Forgets what a scope learned, or everything. Returns how many

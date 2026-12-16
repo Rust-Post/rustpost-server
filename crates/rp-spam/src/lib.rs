@@ -47,7 +47,7 @@ pub use engine::{
     Report, Request, SpamAnalyzer, Status,
 };
 pub use evaluate::{Evaluation, RecipientResult, evaluate};
-pub use feedback::{Label, Source, Trained, TrainingListener};
+pub use feedback::{Given, Label, Source, Trained, TrainingListener};
 pub use heuristics::heuristics;
 pub use links::urls;
 pub use message::MessageView;

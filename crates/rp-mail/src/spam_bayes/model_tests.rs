@@ -25,7 +25,8 @@
 //! `RUSTPOST_MODEL_SEEDS=<n>` sets how many run.
 
 use super::feedback::{
-    CatchPanic, DAY, FeedbackIo, Learners, Loaded, MAX_ATTEMPTS, MAX_TELLS, Policy, Prepared, round,
+    CatchPanic, DAY, FeedbackIo, Learners, Loaded, MAX_ATTEMPTS, MAX_STALLS, MAX_TELLS, Policy,
+    Prepared, round,
 };
 use super::{Owner, key_of};
 use crate::{MailError, Result};
@@ -39,7 +40,7 @@ use rp_store::StoreError;
 use rp_store::spam::{
     BayesScopeKey, BayesScopeOutcome, BayesTrainOutcome, BayesTraining, FEEDBACK_DONE,
     FEEDBACK_FAILED, FEEDBACK_GONE, FEEDBACK_LIMITED, FEEDBACK_PENDING, FEEDBACK_SUPERSEDED,
-    FEEDBACK_TRAINED, SpamFeedbackRecord, SpamTellDue, SpamTellRetry,
+    FEEDBACK_TRAINED, SpamFeedbackRecord, SpamTellDue, SpamTellOutcome, SpamTellRetry,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
@@ -119,7 +120,7 @@ struct World {
     /// Rules broken inside an effect, reported by the next check.
     violations: Vec<String>,
     /// Listeners to tell again: (row, listener) -> (attempts, next try).
-    tells: BTreeMap<(String, String), (i32, i64)>,
+    tells: BTreeMap<(String, String), (i32, i32, i64)>,
     /// The learner fails every call until then (it is down).
     learner_down_until: i64,
     /// Rows whose learner was given up, or whose telling a later row
@@ -130,7 +131,9 @@ struct World {
     reads: HashMap<usize, Vec<String>>,
     /// What the learner keeps per (organization, digest): every account
     /// is in one organization here. Label and when it was given.
-    corpus: HashMap<Vec<u8>, (String, i64)>,
+    corpus: HashMap<Vec<u8>, (String, u128)>,
+    /// Reading any message panics (a direct test sets it).
+    load_panics: bool,
 }
 
 fn raw_of(account: usize, email: EmailId) -> Vec<u8> {
@@ -213,6 +216,7 @@ impl World {
             superseded_tells: BTreeSet::new(),
             reads: HashMap::new(),
             corpus: HashMap::new(),
+            load_panics: false,
         }
     }
 
@@ -413,10 +417,14 @@ impl World {
             }
         }
         // A learner is told again a bounded number of times (rule 6).
-        if let Some(((id, _), (attempts, _))) =
-            self.tells.iter().find(|(_, (a, _))| *a >= MAX_TELLS)
+        if let Some(((id, _), (attempts, stalls, _))) = self
+            .tells
+            .iter()
+            .find(|(_, (a, s, _))| *a >= MAX_TELLS || *s >= MAX_STALLS)
         {
-            return Err(format!("{id} was tried {attempts} times, over {MAX_TELLS}"));
+            return Err(format!(
+                "{id} was tried {attempts} times and stalled {stalls}, over {MAX_TELLS}/{MAX_STALLS}"
+            ));
         }
         // Indexes, so each check stays linear.
         let told: BTreeSet<&str> = self.events.iter().map(|e| e.0.as_str()).collect();
@@ -767,7 +775,7 @@ impl FeedbackIo for FakeIo {
         {
             let mut w = self.world.lock().unwrap();
             let panics = w.panics;
-            load.panics = w.rng.chance(panics);
+            load.panics = w.load_panics || w.rng.chance(panics);
         }
         Box::pin(load)
     }
@@ -860,7 +868,7 @@ impl FeedbackIo for FakeIo {
             row.email,
             event.label.as_str().to_owned(),
         );
-        let (digest, given_at) = (event.view.digest.to_vec(), event.given_at);
+        let (digest, given_at) = (event.view.digest.to_vec(), event.given.order);
         let me = self.worker;
         // The learner fails, loses its answer and panics like any
         // request, and is down for hours at a time.
@@ -940,7 +948,7 @@ impl FeedbackIo for FakeIo {
             // Finished once: the row has no records yet.
             for retry in retries {
                 w.tells
-                    .insert((id.clone(), retry.listener), (1, retry.next_try));
+                    .insert((id.clone(), retry.listener), (1, 0, retry.next_try));
             }
             w.log(format!("  -> {id} done"));
             Ok(true)
@@ -952,12 +960,13 @@ impl FeedbackIo for FakeIo {
             let mut due: Vec<SpamTellDue> = w
                 .tells
                 .iter()
-                .filter(|(_, (_, next))| *next <= w.now)
-                .filter_map(|((id, listener), (attempts, next))| {
+                .filter(|(_, (_, _, next))| *next <= w.now)
+                .filter_map(|((id, listener), (attempts, stalls, next))| {
                     Some(SpamTellDue {
                         feedback: w.rows.get(id)?.clone(),
                         listener: listener.clone(),
                         attempts: *attempts,
+                        stalls: *stalls,
                         next_try: *next,
                     })
                 })
@@ -972,7 +981,7 @@ impl FeedbackIo for FakeIo {
         &'a self,
         id: &'a str,
         listener: &'a str,
-        again: Option<(i32, i64, String)>,
+        outcome: SpamTellOutcome,
     ) -> BoxFuture<'a, Result<()>> {
         let key = (id.to_owned(), listener.to_owned());
         Box::pin(op(
@@ -981,21 +990,29 @@ impl FeedbackIo for FakeIo {
             "settle tell",
             true,
             move |w| {
-                match again {
-                    None => {
+                match outcome {
+                    SpamTellOutcome::Again {
+                        attempts,
+                        stalls,
+                        next_try,
+                        ..
+                    } => {
+                        if let Some(entry) = w.tells.get_mut(&key) {
+                            *entry = (attempts, stalls, next_try);
+                        }
+                        w.log(format!(
+                            "  -> {} again at {next_try}, try {attempts}, stall {stalls}",
+                            key.0
+                        ));
+                    }
+                    outcome => {
                         if w.tells.remove(&key).is_some() {
                             let told = w.events.iter().any(|e| e.0 == key.0);
                             if !told {
                                 w.gave_up.insert(key.0.clone());
                             }
-                            w.log(format!("  -> {} settled (told: {told})", key.0));
+                            w.log(format!("  -> {} settled {outcome:?} (told: {told})", key.0));
                         }
-                    }
-                    Some((attempts, next, _)) => {
-                        if let Some(entry) = w.tells.get_mut(&key) {
-                            *entry = (attempts, next);
-                        }
-                        w.log(format!("  -> {} again at {next}, try {attempts}", key.0));
                     }
                 }
                 Ok(())
@@ -1279,4 +1296,63 @@ fn the_feedback_queue_keeps_its_rules_in_any_order() {
     for seed in seeds() {
         run(seed);
     }
+}
+
+/// A panic while preparing a retelling, before the learner is asked, is no
+/// fact about the learner: it spends no try and backs it off nowhere; the
+/// record stalls and waits (queue rule 6).
+#[test]
+fn a_panic_before_the_learner_is_asked_spends_no_try() {
+    quiet_listener_panics();
+    let world: Shared = Arc::new(Mutex::new(World::new(2)));
+    let (policy, now) = {
+        let mut w = world.lock().unwrap();
+        w.failures = 0;
+        w.panics = 0;
+        w.load_panics = true;
+        let account = w.accounts[0].0;
+        let id = "00000001".to_owned();
+        let row = SpamFeedbackRecord {
+            id: id.clone(),
+            account,
+            email: 1,
+            label: "spam".into(),
+            source: "user".into(),
+            mailbox_role: None,
+            created_at: w.now,
+            state: FEEDBACK_DONE.into(),
+            attempts: 0,
+            error: None,
+            previous: None,
+            processed_at: Some(w.now),
+        };
+        w.rows.insert(id.clone(), row);
+        w.tells.insert((id, LEARNER.to_owned()), (1, 0, 0));
+        (w.policy, w.now)
+    };
+    let io = FakeIo {
+        world: world.clone(),
+        worker: 0,
+    };
+    let metrics = Metrics::default();
+    let mut learners = Learners::default();
+    let mut round: Pin<Box<dyn Future<Output = Result<super::FeedbackRun>> + Send + '_>> =
+        Box::pin(round(&io, policy, &metrics, &mut learners));
+    let waker = std::task::Waker::noop();
+    let mut context = Context::from_waker(waker);
+    let run = loop {
+        if let Poll::Ready(run) = round.as_mut().poll(&mut context) {
+            break run;
+        }
+    };
+    drop(round);
+    assert_eq!(run.unwrap().told_again, 0);
+    let w = world.lock().unwrap();
+    let (attempts, stalls, next) = w.tells[&("00000001".to_owned(), LEARNER.to_owned())];
+    assert_eq!((attempts, stalls), (1, 1), "no try spent, one stall");
+    assert!(next > now, "it waits");
+    assert!(
+        learners.ready(LEARNER, now),
+        "the learner is not backed off"
+    );
 }

@@ -182,8 +182,8 @@ pub(crate) async fn claim_report(
         return Err(StoreError::Backend("a report is spam or ham".into()));
     }
     let inserted = sqlx::query(
-        "INSERT INTO spam_report (area, reporter, digest, org_id, label, target, at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7) \
+        "INSERT INTO spam_report (area, reporter, digest, org_id, label, target, at, \
+         label_order) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
          ON CONFLICT (area, reporter, digest) DO NOTHING",
     )
     .bind(area)
@@ -193,6 +193,7 @@ pub(crate) async fn claim_report(
     .bind(&report.label)
     .bind(target)
     .bind(report.at)
+    .bind(&report.order)
     .execute(&mut *conn)
     .await
     .map_err(map_err)?
@@ -207,7 +208,7 @@ pub(crate) async fn claim_report(
     // There is one, committed: a concurrent insert of the same report made
     // ours wait and do nothing.
     let row = sqlx::query(
-        "SELECT label, target, at FROM spam_report \
+        "SELECT label, target, at, label_order FROM spam_report \
          WHERE area = $1 AND reporter = $2 AND digest = $3 FOR UPDATE",
     )
     .bind(area)
@@ -219,15 +220,18 @@ pub(crate) async fn claim_report(
     let label: String = row.try_get("label").map_err(map_err)?;
     let old_target: Option<i64> = row.try_get("target").map_err(map_err)?;
     let old_at: i64 = row.try_get("at").map_err(map_err)?;
+    let old_order: Vec<u8> = row.try_get("label_order").map_err(map_err)?;
     // The same label, or an older one told late: nothing changes. A
-    // reporter's last label is the one given last (docs/spam-engine.md 8,
-    // queue rule 6), whatever order the events arrive in.
-    if label == report.label || report.at < old_at {
+    // reporter's last label is the one given last, in the order labels
+    // were given (rp_spam::Given, exactly the queue's order;
+    // docs/spam-engine.md 8, queue rule 10), whatever order the events
+    // arrive in.
+    if label == report.label || report.order < old_order {
         return Ok(None);
     }
     sqlx::query(
-        "UPDATE spam_report SET label = $4, at = $5, target = coalesce(target, $6) \
-         WHERE area = $1 AND reporter = $2 AND digest = $3",
+        "UPDATE spam_report SET label = $4, at = $5, label_order = $7, \
+         target = coalesce(target, $6) WHERE area = $1 AND reporter = $2 AND digest = $3",
     )
     .bind(area)
     .bind(&report.reporter)
@@ -235,6 +239,7 @@ pub(crate) async fn claim_report(
     .bind(&report.label)
     .bind(report.at)
     .bind(target)
+    .bind(&report.order)
     .execute(&mut *conn)
     .await
     .map_err(map_err)?;

@@ -59,6 +59,9 @@ CREATE TABLE spam_corpus (
     -- The account it was learned for; none for imported files.
     account_id TEXT REFERENCES account (id) ON DELETE CASCADE,
     created_at BIGINT NOT NULL,
+    -- Where the label falls in the order labels were given (rp_spam::Given):
+    -- one told late never replaces one given after it.
+    label_order BYTEA NOT NULL DEFAULT '\x'::BYTEA,
     PRIMARY KEY (org_key, digest),
     CHECK (org_key = COALESCE(org_id, ''))
 );
