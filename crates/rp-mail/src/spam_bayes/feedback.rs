@@ -31,8 +31,12 @@
 //!    learning or other rows: every row a round reads is learned (or found
 //!    superseded, limited, gone) in that round unless the store or the
 //!    blobs failed, and a listener that is down costs at most one time
-//!    limit per back-off. A failure to read the message to tell again is
-//!    no fact about the listener: it spends no try and backs nobody off.
+//!    limit per back-off. A failure to read the message to tell again (or
+//!    a panic there) is no fact about the listener: it spends no try and
+//!    backs nobody off; the record stalls instead, waits a back-off that
+//!    grows from 60 s to an hour, and is given up (counted) after
+//!    [`MAX_STALLS`] stalls, about a day. Retellings and give-ups are
+//!    counted in the store per listener, for the console of any node.
 //!    Delivery is at least once (a crash after telling tells again), so
 //!    listeners must accept an event twice.
 //! 7. Only the node that holds the queue's lease works; it checks the
@@ -47,14 +51,20 @@
 //!    other panic while processing a row is a failed try of that row. It
 //!    never leaves the worker, and the row ends `failed` after the limit
 //!    instead of panicking every round.
-//! 10. Every event carries when its label was given (`given_at`: the
-//!     row's `created_at`, kept when it is told again), because retelling
+//! 10. Every event carries when its label was given ([`Given`]: the
+//!     row's UUIDv7 id as a number, so labels compare exactly as the queue
+//!     orders rows, even within one millisecond; kept when told again),
+//!     because retelling
 //!     reorders events: Ana's spam, told again, can arrive after Cid's ham
 //!     for the same message. Where a listener keeps one label per message,
 //!     the label given last wins whatever the order of arrival: the corpus
 //!     (per organization and digest) and the reputation and campaign
 //!     reports (per reporter and digest) replace a label only with one
-//!     given at the same second or later. Counts of different reporters
+//!     given later in that order (the corpus stores the 16-byte key; the
+//!     reports compare its seconds until they store the key too). The
+//!     ids come from the clock of the node that ran the move: two moves
+//!     of one message on two nodes within their clock skew may be ordered
+//!     wrongly, by the queue and the learners alike. Counts of different reporters
 //!     are order-independent. Rspamd's own learning is not: it keeps
 //!     whatever it was told last, so a late retelling can undo a newer
 //!     label there. The Bayes scopes are not listeners: they learn in the
@@ -66,12 +76,12 @@ use rp_core::{AccountId, EmailId};
 use rp_spam::bayes::Scope;
 use rp_spam::engine::BoxFuture;
 use rp_spam::metrics::Metrics;
-use rp_spam::{Label, MessageView, Source, Trained};
+use rp_spam::{Given, Label, MessageView, Source, Trained};
 use rp_store::StoreError;
 use rp_store::spam::{
     BayesScopeOutcome, BayesTrainOutcome, BayesTraining, FEEDBACK_FAILED, FEEDBACK_GONE,
     FEEDBACK_LIMITED, FEEDBACK_PENDING, FEEDBACK_TRAINED, SpamFeedbackRecord, SpamTellDue,
-    SpamTellRetry,
+    SpamTellOutcome, SpamTellRetry,
 };
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -86,6 +96,9 @@ pub(crate) const MAX_ATTEMPTS: i32 = 20;
 /// first back-off and its ceiling, in seconds, and how many retries a
 /// round looks at.
 pub(crate) const MAX_TELLS: i32 = 12;
+/// Rounds a retelling may find its message unreadable before it is given
+/// up, waiting a back-off longer each time (about a day in all).
+pub(crate) const MAX_STALLS: i32 = 30;
 const TELL_BACKOFF: i64 = 60;
 const TELL_BACKOFF_MAX: i64 = 3600;
 const TELL_BATCH: i64 = 20;
@@ -151,12 +164,12 @@ pub(crate) trait FeedbackIo: Send + Sync {
     ) -> BoxFuture<'a, Result<bool>>;
     /// Listeners due to be told again.
     fn due_tells(&self, limit: i64) -> BoxFuture<'_, Result<Vec<SpamTellDue>>>;
-    /// `None`: told or given up; `Some`: again at `next_try`.
+    /// What became of a listener due to be told again.
     fn settle_tell<'a>(
         &'a self,
         id: &'a str,
         listener: &'a str,
-        again: Option<(i32, i64, String)>,
+        outcome: SpamTellOutcome,
     ) -> BoxFuture<'a, Result<()>>;
 }
 
@@ -324,12 +337,13 @@ async fn tell_again(
         let now = io.now();
         if !learners.ready(name, now) {
             // Still backing off: no try spent.
-            let again = (
-                due.attempts,
-                learners.until(name, now),
-                "backing off".to_owned(),
-            );
-            io.settle_tell(id, name, Some(again)).await?;
+            let again = SpamTellOutcome::Again {
+                attempts: due.attempts,
+                stalls: due.stalls,
+                next_try: learners.until(name, now),
+                error: "backing off".to_owned(),
+            };
+            io.settle_tell(id, name, again).await?;
             continue;
         }
         let shared = &mut *learners;
@@ -337,33 +351,43 @@ async fn tell_again(
             Box::pin(retell(io, &due));
         // A listener's own failure (and its panic) comes back as its
         // answer; anything else that went wrong (reading the message, the
-        // store) is no fact about the listener: no try is spent and it is
-        // not backed off (rule 6).
-        let result = match CatchPanic(work).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(error)) => {
+        // store, a panic there) is no fact about the listener: no try is
+        // spent and it is not backed off, but the record stalls, waiting
+        // longer each time, and is given up after MAX_STALLS (rule 6).
+        let stalled = match CatchPanic(work).await {
+            Ok(Ok(result)) => Ok(result),
+            Ok(Err(error)) => Err(error.to_string()),
+            Err(panic) => Err(format!("panicked: {panic}")),
+        };
+        let result = match stalled {
+            Ok(result) => result,
+            Err(error) => {
                 tracing::warn!(row = id, listener = name, %error,
                     "telling a learner again failed before it was asked");
-                let again = (due.attempts, now + TELL_BACKOFF, error.to_string());
-                io.settle_tell(id, name, Some(again)).await?;
-                continue;
-            }
-            Err(panic) => {
-                tracing::warn!(row = id, listener = name, %panic,
-                    "telling a learner again panicked before it was asked");
-                let again = (due.attempts, now + TELL_BACKOFF, panic);
-                io.settle_tell(id, name, Some(again)).await?;
+                let stalls = due.stalls + 1;
+                let outcome = if stalls >= MAX_STALLS {
+                    metrics.learner_given_up(name);
+                    SpamTellOutcome::GivenUp
+                } else {
+                    SpamTellOutcome::Again {
+                        attempts: due.attempts,
+                        stalls,
+                        next_try: now + backoff(due.stalls.max(0) as u32),
+                        error,
+                    }
+                };
+                io.settle_tell(id, name, outcome).await?;
                 continue;
             }
         };
         match result {
             // Nothing left to tell (the message or the label is gone).
-            None => io.settle_tell(id, name, None).await?,
+            None => io.settle_tell(id, name, SpamTellOutcome::Dropped).await?,
             Some(Ok(())) => {
                 shared.told(name);
                 told += 1;
                 metrics.learner_retold(name);
-                io.settle_tell(id, name, None).await?;
+                io.settle_tell(id, name, SpamTellOutcome::Told).await?;
             }
             Some(Err(error)) => {
                 let until = shared.failed(name, now);
@@ -372,10 +396,15 @@ async fn tell_again(
                     tracing::warn!(row = id, listener = name, %error,
                         "a learner was given up for a feedback row");
                     metrics.learner_given_up(name);
-                    io.settle_tell(id, name, None).await?;
+                    io.settle_tell(id, name, SpamTellOutcome::GivenUp).await?;
                 } else {
-                    io.settle_tell(id, name, Some((attempts, until, error)))
-                        .await?;
+                    let again = SpamTellOutcome::Again {
+                        attempts,
+                        stalls: due.stalls,
+                        next_try: until,
+                        error,
+                    };
+                    io.settle_tell(id, name, again).await?;
                 }
             }
         }
@@ -407,7 +436,7 @@ async fn retell(
         org: loaded.owner.org.as_deref(),
         domain: loaded.owner.domain.as_deref(),
         // Rule 6: a retelling carries the time of the user's action.
-        given_at: row.created_at,
+        given: Given::of_row(&row.id, row.created_at),
     };
     let only = [due.listener.clone()];
     let answer = io.tell(row, &event, &only).await.pop().map(|(_, r)| r);
@@ -526,7 +555,7 @@ async fn finish(
         account: loaded.owner.account.as_deref(),
         org: loaded.owner.org.as_deref(),
         domain: loaded.owner.domain.as_deref(),
-        given_at: row.created_at,
+        given: Given::of_row(&row.id, row.created_at),
     };
     let now = io.now();
     let (ready, waiting): (Vec<String>, Vec<String>) = io
@@ -827,12 +856,11 @@ impl FeedbackIo for StoreIo<'_> {
         &'b self,
         id: &'b str,
         listener: &'b str,
-        again: Option<(i32, i64, String)>,
+        outcome: SpamTellOutcome,
     ) -> BoxFuture<'b, Result<()>> {
         let store = self.bayes.store().clone();
         Box::pin(timed(STORE_TIMEOUT, "recording a learner", async move {
-            let again = again.as_ref().map(|(a, n, e)| (*a, *n, e.as_str()));
-            Ok(store.spam().settle_spam_tell(id, listener, again).await?)
+            Ok(store.spam().settle_spam_tell(id, listener, outcome).await?)
         }))
     }
 }

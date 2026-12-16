@@ -215,7 +215,7 @@ impl Env {
             account: Some(&id),
             org: Some(&org),
             domain: None,
-            given_at: crate::unix_now(),
+            given: rp_spam::Given::secs(crate::unix_now()),
         };
         ReputationTrainer::with_hasher(
             self.store.clone(),
@@ -242,7 +242,7 @@ impl Env {
             account: Some(&account),
             org: Some(&org),
             domain: Some("two.test"),
-            given_at: crate::unix_now(),
+            given: rp_spam::Given::secs(crate::unix_now()),
         };
         let trainer = ReputationTrainer::with_hasher(
             self.store.clone(),

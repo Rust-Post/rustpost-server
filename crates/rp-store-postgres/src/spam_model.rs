@@ -62,6 +62,7 @@ fn sample_row(row: &PgRow) -> Result<CorpusSample> {
             })
             .transpose()?,
         created_at: row.try_get("created_at").map_err(map_err)?,
+        label_order: row.try_get("label_order").map_err(map_err)?,
     })
 }
 
@@ -209,10 +210,11 @@ impl rp_store::ModelStore for PostgresStore {
     async fn put_corpus_sample(&self, sample: CorpusSample) -> Result<()> {
         sqlx::query(
             "INSERT INTO spam_corpus (org_key, digest, label, source, feature_space, features, \
-             org_id, account_id, created_at) VALUES ($9, $1, $2, $3, $4, $5, $6, $7, $8) \
+             org_id, account_id, created_at, label_order) \
+             VALUES ($9, $1, $2, $3, $4, $5, $6, $7, $8, $10) \
              ON CONFLICT (org_key, digest) DO UPDATE SET label = $2, source = $3, \
-             feature_space = $4, features = $5, account_id = $7, created_at = $8 \
-             WHERE spam_corpus.created_at <= EXCLUDED.created_at",
+             feature_space = $4, features = $5, account_id = $7, created_at = $8, \
+             label_order = $10 WHERE spam_corpus.label_order <= EXCLUDED.label_order",
         )
         .bind(&sample.digest)
         .bind(&sample.label)
@@ -223,6 +225,7 @@ impl rp_store::ModelStore for PostgresStore {
         .bind(sample.account.map(|a| a.to_string()))
         .bind(sample.created_at)
         .bind(sample.org_key())
+        .bind(&sample.label_order)
         .execute(&self.pool)
         .await
         .map_err(map_err)?;
@@ -258,7 +261,7 @@ impl rp_store::ModelStore for PostgresStore {
             None => (None, None, None),
         };
         sqlx::query(
-            "SELECT digest, label, source, feature_space, features, org_id, account_id, created_at \
+            "SELECT digest, label, source, feature_space, features, org_id, account_id, created_at, label_order \
              FROM spam_corpus WHERE label = $1 AND feature_space = $2 \
              AND ($3::BIGINT IS NULL OR (created_at, digest, org_key) < ($3, $4, $6)) \
              ORDER BY created_at DESC, digest DESC, org_key DESC LIMIT $5",

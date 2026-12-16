@@ -24,7 +24,8 @@ use rp_store::spam::{
     BayesKindStats, BayesMailboxMessage, BayesScopeKey, BayesScopeOutcome, BayesScopeStats,
     BayesStats, BayesTokenCount, BayesTrainOutcome, BayesTraining, FEEDBACK_DONE, FEEDBACK_FAILED,
     FEEDBACK_PENDING, FEEDBACK_SUPERSEDED, FEEDBACK_TRAINED, JOB_FAILED, JOB_QUEUED, JOB_RUNNING,
-    SpamFeedbackRecord, SpamJobRecord, SpamTellDue, SpamTellRetry,
+    SpamFeedbackRecord, SpamJobRecord, SpamLearnerStats, SpamTellDue, SpamTellOutcome,
+    SpamTellRetry,
 };
 use rp_store::{Result, StoreError};
 use sqlx::Row;
@@ -815,7 +816,7 @@ impl rp_store::BayesStore for PostgresStore {
             .collect::<Vec<_>>()
             .join(", ");
         let sql = format!(
-            "SELECT {columns}, t.listener, t.attempts AS tell_attempts, t.next_try FROM spam_feedback_tell t \
+            "SELECT {columns}, t.listener, t.attempts AS tell_attempts, t.stalls, t.next_try FROM spam_feedback_tell t \
              JOIN spam_feedback f ON f.id = t.feedback_id \
              WHERE t.next_try <= $1 ORDER BY t.next_try, t.feedback_id, t.listener LIMIT $2"
         );
@@ -831,6 +832,7 @@ impl rp_store::BayesStore for PostgresStore {
                     feedback: feedback_row(row)?,
                     listener: row.try_get("listener").map_err(map_err)?,
                     attempts: row.try_get("tell_attempts").map_err(map_err)?,
+                    stalls: row.try_get("stalls").map_err(map_err)?,
                     next_try: row.try_get("next_try").map_err(map_err)?,
                 })
             })
@@ -841,31 +843,93 @@ impl rp_store::BayesStore for PostgresStore {
         &self,
         id: &str,
         listener: &str,
-        again: Option<(i32, i64, &str)>,
+        outcome: SpamTellOutcome,
     ) -> Result<()> {
-        match again {
-            None => sqlx::query(
-                "DELETE FROM spam_feedback_tell WHERE feedback_id = $1 AND listener = $2",
-            )
-            .bind(id)
-            .bind(listener)
-            .execute(&self.pool)
-            .await
-            .map_err(map_err)?,
-            Some((attempts, next_try, error)) => sqlx::query(
-                "UPDATE spam_feedback_tell SET attempts = $3, next_try = $4, error = $5 \
-                 WHERE feedback_id = $1 AND listener = $2",
-            )
-            .bind(id)
-            .bind(listener)
-            .bind(attempts)
-            .bind(next_try)
-            .bind(error)
-            .execute(&self.pool)
-            .await
-            .map_err(map_err)?,
+        let mut tx = self.pool.begin().await.map_err(map_err)?;
+        let (retold, given_up) = match &outcome {
+            SpamTellOutcome::Again {
+                attempts,
+                stalls,
+                next_try,
+                error,
+            } => {
+                sqlx::query(
+                    "UPDATE spam_feedback_tell SET attempts = $3, stalls = $4, next_try = $5, \
+                     error = $6 WHERE feedback_id = $1 AND listener = $2",
+                )
+                .bind(id)
+                .bind(listener)
+                .bind(attempts)
+                .bind(stalls)
+                .bind(next_try)
+                .bind(error)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_err)?;
+                (0, 0)
+            }
+            other => {
+                let gone = sqlx::query(
+                    "DELETE FROM spam_feedback_tell WHERE feedback_id = $1 AND listener = $2",
+                )
+                .bind(id)
+                .bind(listener)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_err)?
+                .rows_affected();
+                match (other, gone > 0) {
+                    (SpamTellOutcome::Told, true) => (1i64, 0i64),
+                    (SpamTellOutcome::GivenUp, true) => (0, 1),
+                    _ => (0, 0),
+                }
+            }
         };
+        if retold + given_up > 0 {
+            sqlx::query(
+                "INSERT INTO spam_learner_count (listener, retold, given_up) VALUES ($1, $2, $3) \
+                 ON CONFLICT (listener) DO UPDATE SET \
+                 retold = spam_learner_count.retold + EXCLUDED.retold, \
+                 given_up = spam_learner_count.given_up + EXCLUDED.given_up",
+            )
+            .bind(listener)
+            .bind(retold)
+            .bind(given_up)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_err)?;
+        }
+        tx.commit().await.map_err(map_err)?;
         Ok(())
+    }
+
+    async fn spam_learner_stats(&self) -> Result<Vec<SpamLearnerStats>> {
+        sqlx::query(
+            "SELECT COALESCE(c.listener, t.listener) AS listener, \
+             COALESCE(t.retrying, 0) AS retrying, COALESCE(t.stalled, 0) AS stalled, \
+             COALESCE(c.retold, 0) AS retold, COALESCE(c.given_up, 0) AS given_up \
+             FROM spam_learner_count c FULL JOIN \
+             (SELECT listener, COUNT(*) AS retrying, COUNT(*) FILTER (WHERE stalls > 0) AS stalled \
+              FROM spam_feedback_tell GROUP BY listener) t ON t.listener = c.listener \
+             ORDER BY 1",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_err)?
+        .iter()
+        .map(|row| {
+            let n = |name: &str| -> Result<u64> {
+                Ok(row.try_get::<i64, _>(name).map_err(map_err)?.max(0) as u64)
+            };
+            Ok(SpamLearnerStats {
+                listener: row.try_get("listener").map_err(map_err)?,
+                retrying: n("retrying")?,
+                stalled: n("stalled")?,
+                retold: n("retold")?,
+                given_up: n("given_up")?,
+            })
+        })
+        .collect()
     }
 
     async fn spam_feedback_learned_since(&self, account: AccountId, since: i64) -> Result<u64> {

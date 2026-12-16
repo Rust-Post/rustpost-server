@@ -550,7 +550,7 @@ impl ReputationTrainer {
             org,
             label: event.label.as_str().to_owned(),
             // When the label was given (queue rule 6).
-            at: event.given_at,
+            at: event.given.at,
         };
         let lives = half_lives(&self.engine.settings().0);
         Ok(self
@@ -829,7 +829,7 @@ mod tests {
             account: Some("acct"),
             org: Some("org1"),
             domain: Some("ours.test"),
-            given_at: crate::unix_now(),
+            given: rp_spam::Given::secs(crate::unix_now()),
         };
         assert_eq!(
             reporter(&event(Source::User)),

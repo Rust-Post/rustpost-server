@@ -120,7 +120,7 @@ async fn learn(listener: &dyn TrainingListener, raw: &str, label: Label, source:
         account: None,
         org: None,
         domain: None,
-        given_at: crate::unix_now(),
+        given: rp_spam::Given::secs(crate::unix_now()),
     };
     listener.trained(&event).await.unwrap();
 }
@@ -571,6 +571,7 @@ impl Port for ScriptPort {
                 org: None,
                 account: None,
                 created_at: at,
+                label_order: Vec::new(),
             })
             .collect();
         ready(page)
@@ -952,6 +953,7 @@ async fn a_failed_training_waits_a_period_before_it_is_queued_again() {
                     org: None,
                     account: None,
                     created_at: now,
+                    label_order: Vec::new(),
                 })
                 .await
                 .unwrap();
@@ -1159,7 +1161,7 @@ async fn corpus_rows_go_with_the_account_and_expire_after_corpus_days() {
             account: Some(&account),
             org: Some(&org),
             domain: Some("example.org"),
-            given_at: crate::unix_now(),
+            given: rp_spam::Given::secs(crate::unix_now()),
         })
         .await
         .unwrap();
@@ -1209,7 +1211,7 @@ async fn learn_for(
             account: None,
             org: Some(org),
             domain: None,
-            given_at: crate::unix_now(),
+            given: rp_spam::Given::secs(crate::unix_now()),
         })
         .await
         .unwrap();
@@ -1260,4 +1262,38 @@ async fn two_organizations_label_one_message_each_in_its_own_row() {
     let mut both = vec![a, b];
     both.sort();
     assert_eq!(ham, both);
+}
+
+/// Docs/spam-engine.md 8, queue rule 10: the corpus keeps the label given
+/// last, whatever order the events arrive in. An older label told late
+/// (a retelling) never replaces a newer one, even within one second.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_corpus_keeps_the_label_given_last() {
+    let env = env(5).await;
+    let listener = env.models.corpus_listener();
+    let message = raw(9, false);
+    let view = view(&message);
+    let now = unix_now();
+    let tell = |label, given| Trained {
+        view: &view,
+        raw: message.as_bytes(),
+        label,
+        previous: None,
+        source: Source::Admin,
+        account: None,
+        org: None,
+        domain: None,
+        given,
+    };
+    let ana = rp_spam::Given::of_row(&uuid::Uuid::now_v7().simple().to_string(), now);
+    let cid = rp_spam::Given::of_row(&uuid::Uuid::now_v7().simple().to_string(), now);
+    assert!(ana < cid);
+    // Cid's ham is told first; Ana's spam, given before, arrives late.
+    listener.trained(&tell(Label::Ham, cid)).await.unwrap();
+    listener.trained(&tell(Label::Spam, ana)).await.unwrap();
+    assert_eq!(counts(&env).await, (0, 1));
+    // A label given later does replace it.
+    let later = rp_spam::Given::of_row(&uuid::Uuid::now_v7().simple().to_string(), now);
+    listener.trained(&tell(Label::Spam, later)).await.unwrap();
+    assert_eq!(counts(&env).await, (1, 0));
 }

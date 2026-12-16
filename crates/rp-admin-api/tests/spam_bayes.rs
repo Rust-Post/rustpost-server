@@ -484,3 +484,65 @@ async fn other_kinds_of_jobs_are_not_found() {
     let job = env.store.spam().spam_job("model-1").await.unwrap().unwrap();
     assert_eq!(job.state, rp_store::spam::JOB_QUEUED);
 }
+
+/// The Bayes numbers show each learner's retellings, from the store, so
+/// any node answers the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn learners_still_to_tell_are_shown() {
+    use rp_store::Store;
+    use rp_store::spam::{
+        BayesScopeKey, BayesTraining, SpamFeedbackRecord, SpamTellOutcome, SpamTellRetry,
+    };
+    let env = env(true).await;
+    assert_eq!(env.get("/bayes").await.ok()["learners"], json!([]));
+    let root = env
+        .mail
+        .lookup_recipient("root@example.org")
+        .await
+        .unwrap()
+        .unwrap();
+    let spam = env.store.spam();
+    for (id, email) in [("01", 1), ("02", 2)] {
+        spam.add_spam_feedback(vec![SpamFeedbackRecord {
+            id: id.into(),
+            account: root.id,
+            email,
+            label: "spam".into(),
+            source: "user".into(),
+            mailbox_role: None,
+            created_at: 1,
+            state: "pending".into(),
+            attempts: 0,
+            error: None,
+            previous: None,
+            processed_at: None,
+        }])
+        .await
+        .unwrap();
+        spam.bayes_train(BayesTraining {
+            scopes: vec![BayesScopeKey::new("user", &root.id.to_string())],
+            digest: vec![email as u8; 32],
+            label: "spam".into(),
+            source: "user".into(),
+            hashes: vec![1],
+            now: 1,
+            feedback: Some(id.into()),
+        })
+        .await
+        .unwrap();
+        let retry = SpamTellRetry {
+            listener: "rspamd".into(),
+            error: "down".into(),
+            next_try: 0,
+        };
+        spam.finish_spam_feedback(id, vec![retry], 1).await.unwrap();
+    }
+    spam.settle_spam_tell("01", "rspamd", SpamTellOutcome::GivenUp)
+        .await
+        .unwrap();
+    let stats = env.get("/bayes").await.ok();
+    assert_eq!(
+        stats["learners"],
+        json!([{ "learner": "rspamd", "retrying": 1, "stalled": 0, "retold": 0, "givenUp": 1 }])
+    );
+}

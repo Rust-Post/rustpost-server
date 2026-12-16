@@ -647,7 +647,11 @@ server runs without it.
       "lastTrained": "2026-12-15T10:00:00Z" }
   ],
   "tokens": 52011,
-  "pendingFeedback": 3
+  "pendingFeedback": 3,
+  "learners": [
+    { "learner": "rspamd", "retrying": 4, "stalled": 0, "retold": 17,
+      "givenUp": 1 }
+  ]
 }
 ```
 
@@ -655,6 +659,14 @@ server runs without it.
   lists the 20 scopes with the most messages learned, with their token
   rows. A scope is used for a recipient only once it holds `minSpam` and
   `minHam` messages.
+- `learners`, cluster-wide (from the store, so every node answers the
+  same): per learner told of feedback (`rspamd`, `ml-corpus`,
+  `reputation`, `campaign`), `retrying` events still to tell it again
+  after it failed, `stalled` those of them whose message could not be
+  read lately, `retold` events it took after failing them and `givenUp`
+  events it was given up for (12 failures, or the message unreadable for
+  about a day), both since the installation began. Learners with nothing
+  to show are left out.
 - Reset `scope`: `all`, `global`, `domain:<name>` or `user:<address>`.
   Without `"confirm": "RESET"`: 422 `confirm.required` on `confirm`; an
   unknown form: `scope.invalid`; an unknown user: `user.unknown`.
