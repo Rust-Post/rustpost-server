@@ -630,3 +630,60 @@ async fn the_key_is_read_without_being_made() {
     let made = spam.spam_token_key(&[4; 16]).await.unwrap();
     assert_eq!(spam.bayes_token_key().await.unwrap(), Some(made));
 }
+
+/// Rule 3 of the store: the later-row check runs after the scopes are
+/// locked. A trigger holds the first training back just before its first
+/// lock; meanwhile the user acts again and another worker learns that
+/// newer row. Checked before the locks, the older row would then
+/// overwrite it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_newer_row_learned_while_an_older_one_waits_for_its_lock_wins() {
+    let store = Arc::new(testing::store().await);
+    let ana = account(&store, "ana").await;
+    let user = BayesScopeKey::new("user", &ana.id.to_string());
+    store
+        .execute_sql(
+            "CREATE SEQUENCE hold_once; \
+             CREATE FUNCTION hold_first() RETURNS trigger AS $$ BEGIN \
+               IF nextval('hold_once') = 1 THEN PERFORM pg_sleep(1); END IF; \
+               RETURN NEW; END $$ LANGUAGE plpgsql; \
+             CREATE TRIGGER hold_first BEFORE INSERT ON spam_bayes_scope \
+               FOR EACH ROW EXECUTE FUNCTION hold_first();",
+        )
+        .await;
+    store
+        .spam()
+        .add_spam_feedback(vec![feedback("01", ana.id, 7, "spam")])
+        .await
+        .unwrap();
+    let guarded = |id: &str, label: &str| BayesTraining {
+        scopes: vec![user.clone(), domain()],
+        digest: vec![7; 32],
+        label: label.into(),
+        source: "user".into(),
+        hashes: vec![1],
+        now: 50,
+        feedback: Some(id.into()),
+    };
+    let older = {
+        let store = store.clone();
+        let training = guarded("01", "spam");
+        tokio::spawn(async move { store.spam().bayes_train(training).await.unwrap() })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    store
+        .spam()
+        .add_spam_feedback(vec![feedback("02", ana.id, 7, "ham")])
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .spam()
+            .bayes_train(guarded("02", "ham"))
+            .await
+            .unwrap(),
+        BayesTrainOutcome::Trained(vec![O::Added, O::Added])
+    );
+    assert_eq!(older.await.unwrap(), BayesTrainOutcome::Superseded);
+    assert_eq!(counts(&store, &user, &[1]).await, [(0, 1)]);
+}

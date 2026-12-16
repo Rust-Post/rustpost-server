@@ -97,6 +97,14 @@ struct World {
     events: Vec<(String, AccountId, EmailId, String)>,
     policy: Policy,
     trace: Vec<String>,
+    /// Counts effects, to order them.
+    seq: u64,
+    /// When each worker last found the lease its own.
+    lease_ok: HashMap<usize, u64>,
+    /// When each worker last trained.
+    last_train: HashMap<usize, u64>,
+    /// Rules broken inside an effect, reported by the next check.
+    violations: Vec<String>,
 }
 
 fn raw_of(account: usize, email: EmailId) -> Vec<u8> {
@@ -141,10 +149,11 @@ impl World {
         }
         let policy = Policy {
             batch: 1 + rng.below(4) as i64,
-            daily_limit: 2 + rng.below(5),
+            daily_limit: 1 + rng.below(4),
             global: rng.chance(50),
         };
-        let theft = rng.chance(50);
+        // Half the seeds let workers take the lease from each other.
+        let theft = seed % 2 == 1;
         let failures = rng.below(8);
         Self {
             rng,
@@ -166,6 +175,10 @@ impl World {
             events: Vec::new(),
             policy,
             trace: Vec::new(),
+            seq: 0,
+            lease_ok: HashMap::new(),
+            last_train: HashMap::new(),
+            violations: Vec::new(),
         }
     }
 
@@ -304,6 +317,9 @@ impl World {
     /// at a time (no lease theft).
     fn check(&self) -> std::result::Result<(), String> {
         let strict = !self.shared;
+        if let Some(why) = self.violations.first() {
+            return Err(why.clone());
+        }
         // Consistency: tokens and totals are what the trainings say.
         let mut want_tokens: HashMap<(&BayesScopeKey, u64), (i64, i64)> = HashMap::new();
         let mut want_totals: HashMap<&BayesScopeKey, (i64, i64)> = HashMap::new();
@@ -433,8 +449,10 @@ impl World {
                     }
                 }
             }
-            // The daily limit (rule 3), with one worker at a time.
-            if strict {
+            // The daily limit (rule 3). Two workers that each counted
+            // before the other trained may pass it by one.
+            {
+                let slack = u64::from(!strict);
                 let learned = self
                     .rows
                     .values()
@@ -444,7 +462,7 @@ impl World {
                             && r.processed_at.is_some_and(|at| at >= self.now - DAY)
                     })
                     .count() as u64;
-                if learned > self.policy.daily_limit {
+                if learned > self.policy.daily_limit + slack {
                     return Err(format!(
                         "{account} learned {learned} in a day, over {}",
                         self.policy.daily_limit
@@ -569,6 +587,11 @@ impl FeedbackIo for FakeIo {
                 w.log(format!("worker {me} takes the lease"));
                 w.lease = Some(me);
             }
+            w.seq += 1;
+            if held {
+                let seq = w.seq;
+                w.lease_ok.insert(me, seq);
+            }
             Ok(held)
         }))
     }
@@ -639,7 +662,19 @@ impl FeedbackIo for FakeIo {
     }
 
     fn train(&self, training: BayesTraining) -> BoxFuture<'_, Result<BayesTrainOutcome>> {
+        let me = self.worker;
         Box::pin(op(&self.world, &self.who(), "train", true, move |w| {
+            // Rule 7: a worker that lost the lease trains at most the row
+            // it had checked the lease for.
+            w.seq += 1;
+            let checked = w.lease_ok.get(&me).copied().unwrap_or(0);
+            let trained = w.last_train.get(&me).copied();
+            if w.lease != Some(me) && trained.is_some_and(|t| checked < t) {
+                let why = format!("worker {me} trained again after losing the lease");
+                w.violations.push(why);
+            }
+            let seq = w.seq;
+            w.last_train.insert(me, seq);
             let outcome = w.train(&training);
             let line = format!(
                 "  -> {:?} {} {outcome:?}",
@@ -698,7 +733,16 @@ impl FeedbackIo for FakeIo {
             row.email,
             event.label.as_str().to_owned(),
         );
+        let me = self.worker;
         let op = op(&self.world, &self.who(), "emit", false, move |w| {
+            // Rule 7: a worker that lost the lease tells only what it
+            // checked the lease for after learning it.
+            let checked = w.lease_ok.get(&me).copied().unwrap_or(0);
+            let trained = w.last_train.get(&me).copied().unwrap_or(0);
+            if w.lease != Some(me) && checked < trained {
+                let why = format!("worker {me} told {id} after losing the lease, unchecked");
+                w.violations.push(why);
+            }
             w.log(format!("  -> told {id} {label}"));
             w.events.push((id, account, email, label));
             Ok(())
@@ -739,7 +783,7 @@ fn user(world: &Shared, name: &'static str) -> Actor {
                 } else {
                     w.rng.below(EMAILS as u64) as i64
                 };
-                let action = w.rng.below(10);
+                let action = w.rng.below(40);
                 // The id is made when the request is, as in Mail::spam_feedback.
                 w.next_id += 1;
                 (action, account, email, format!("{:08}", w.next_id))
@@ -754,7 +798,7 @@ fn user(world: &Shared, name: &'static str) -> Actor {
                     .await
                 }
                 _ => {
-                    let label = if action < 6 { "spam" } else { "ham" };
+                    let label = if action < 20 { "spam" } else { "ham" };
                     op(&world, name, "queue", true, move |w| {
                         let account_id = w.accounts[account].0;
                         let now = w.now;
@@ -827,9 +871,9 @@ fn run(seed: u64) {
     for step in 0..STEPS {
         let pick = world.lock().unwrap().rng.below(100);
         match pick {
-            0..=34 => poll(&mut workers[0]),
-            35..=59 => poll(&mut workers[1]),
-            60..=84 => {
+            0..=39 => poll(&mut workers[0]),
+            40..=71 => poll(&mut workers[1]),
+            72..=84 => {
                 let at = (pick % 2) as usize;
                 poll(&mut users[at]);
             }
@@ -843,7 +887,7 @@ fn run(seed: u64) {
             }
             88..=91 => {
                 let mut w = world.lock().unwrap();
-                let jump = w.rng.below(6 * 3600) as i64;
+                let jump = w.rng.below(3 * 3600) as i64;
                 w.now += jump;
                 w.log(format!("step {step}: clock +{jump}s"));
             }
