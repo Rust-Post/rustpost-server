@@ -591,9 +591,13 @@ impl Queue {
         // the Authentication-Results field that says who sent it: the
         // envelope sender is an address of the submitting account
         // (`Mail::submit` checks). Fields that claim to come from us were
-        // forged by the sender; they go first (docs/calendar.md 6.6).
+        // forged by the sender; they go first (docs/calendar.md 6.6). So
+        // do the content filter's fields, as inbound SMTP removes them: a
+        // copied `X-Spam-Copy` field must not reach a mailbox
+        // (docs/spam-engine.md 5, "reputation").
         let host = &self.config.authserv_id;
         let (raw, _) = rp_antispam::strip_forged_results(raw, host);
+        let raw = rp_mail::spam_reputation::strip_spam_fields(&raw);
         let mut copy = format!(
             "Return-Path: <{0}>\r\nAuthentication-Results: {host}; auth=pass smtp.mailfrom={0}\r\n",
             message.mail_from
