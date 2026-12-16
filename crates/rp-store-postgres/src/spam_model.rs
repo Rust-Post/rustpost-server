@@ -179,7 +179,8 @@ async fn activate(
         .execute(&mut *conn)
         .await
         .map_err(map_err)?;
-    let updated = sqlx::query(
+    // The version's row is locked above, so it is still there.
+    sqlx::query(
         "UPDATE spam_model SET active = TRUE, activated_at = $2, \
          activation = nextval('spam_model_activation') WHERE id = $1",
     )
@@ -187,14 +188,7 @@ async fn activate(
     .bind(now)
     .execute(&mut *conn)
     .await
-    .map_err(map_err)?
-    .rows_affected();
-    if updated != 1 {
-        // An error rolls the transaction back.
-        return Err(StoreError::Backend(
-            "the version vanished while it was activated".into(),
-        ));
-    }
+    .map_err(map_err)?;
     sqlx::query("UPDATE antispam_settings SET revision = revision + 1 WHERE id = 1")
         .execute(&mut *conn)
         .await
