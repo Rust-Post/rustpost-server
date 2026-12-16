@@ -439,7 +439,9 @@ endpoints answer 409 `engine.unavailable`.
 recipient has the same), `recipients` (`rcpt`, `disposition`, `decision`
 with `reason`, `authScore`, `contentScore`, `total` and the `policy`
 thresholds, `positive`, `negative`, `categories`, `capped`, and `shadow`
-in shadow mode) and `disagreements`.
+in shadow mode) and `disagreements`. With the content filter on, the trace's
+`spamScore` is the highest total over the recipients and `verdict.action`
+the strictest disposition: `accept`, `junk`, `quarantine` or `reject`.
 
 ```json
 // EngineRule

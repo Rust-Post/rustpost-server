@@ -257,6 +257,12 @@ async fn content_junks_but_never_refuses_by_default() {
     assert!(stored(&server, &server.ana, "INBOX").await.is_empty());
     let snapshot = server.runtime.metrics().snapshot();
     assert_eq!(snapshot.messages.get("junk"), Some(&2));
+    // The trace shows the decision's total, not the inbound filter's alone.
+    let trace = last_trace(&server.mail).await;
+    let score = trace.summary.spam_score.unwrap();
+    assert!(score >= 40.0, "{score}");
+    let verdict: Value = serde_json::from_str(trace.verdict.as_deref().unwrap()).unwrap();
+    assert_eq!(verdict["action"], "junk");
 }
 
 #[tokio::test(flavor = "multi_thread")]

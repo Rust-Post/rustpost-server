@@ -675,6 +675,28 @@ impl Session {
             .await;
         let evaluation = rp_spam::evaluate(&analysis, &checked.verdict, &policies);
         verdict.engine = Some(evaluation.trace(&analysis, &envelope.addresses));
+        // The trace's score and action are the decision's: the highest
+        // total and the strictest disposition over the recipients.
+        if let Some(top) = evaluation
+            .recipients
+            .iter()
+            .map(|r| r.decision.total)
+            .reduce(f64::max)
+        {
+            verdict.score = top;
+        }
+        if let Some(worst) = (0..recipients.len())
+            .map(|at| evaluation.disposition(at))
+            .max()
+        {
+            verdict.action = match worst {
+                rp_spam::Disposition::Inbox => "accept",
+                rp_spam::Disposition::Junk => "junk",
+                rp_spam::Disposition::Quarantine => "quarantine",
+                rp_spam::Disposition::Reject => "reject",
+            }
+            .into();
+        }
         let metrics = runtime.metrics();
         tracing::info!(
             peer = %self.peer,
