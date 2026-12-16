@@ -114,6 +114,9 @@ mod spam_model_tests;
 mod spam_reputation;
 #[cfg(test)]
 mod spam_reputation_tests;
+mod tls;
+#[cfg(test)]
+mod tls_tests;
 
 #[async_trait]
 impl Store for PostgresStore {
@@ -130,6 +133,10 @@ impl Store for PostgresStore {
     }
 
     fn spam(&self) -> &dyn rp_store::SpamStore {
+        self
+    }
+
+    fn tls(&self) -> &dyn rp_store::TlsStore {
         self
     }
 

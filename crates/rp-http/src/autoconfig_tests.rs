@@ -63,7 +63,14 @@ async fn env_with(autoconfig: Option<Autoconfig>, per_minute: u32) -> Env {
     let mut config = Config::new();
     config.allow_insecure_http = true;
     config.hostname = "mail.rustpost.org".into();
-    config.tls_names = vec!["mail.rustpost.org".into(), "*.example.test".into()];
+    let names = ["mail.rustpost.org".to_owned(), "*.example.test".to_owned()];
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    config.certificates = Some(std::sync::Arc::new(
+        rp_net::CertStore::self_signed(&names, now, 30).unwrap(),
+    ));
     config.autoconfig = autoconfig;
     config.autoconfig_per_minute = per_minute;
     let router = router(mail, &config).unwrap();

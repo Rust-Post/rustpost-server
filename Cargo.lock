@@ -1068,6 +1068,9 @@ name = "deranged"
 version = "0.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
+dependencies = [
+ "serde_core",
+]
 
 [[package]]
 name = "derive-new"
@@ -1914,6 +1917,8 @@ dependencies = [
  "hyper",
  "hyper-util",
  "rustls",
+ "rustls-native-certs",
+ "rustls-platform-verifier",
  "tokio",
  "tokio-rustls",
  "tower-service",
@@ -2135,10 +2140,35 @@ dependencies = [
 ]
 
 [[package]]
-name = "inventory"
-version = "0.3.25"
+name = "instant-acme"
+version = "0.8.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6928282826c822ad91bf1c9a1cb90a30ba1c26770749929b4656cd6be829cd7c"
+checksum = "b6960de33c1f8e1e4915a6fdf070c5c31d3befda6524a8f518b6e9a478e2f76e"
+dependencies = [
+ "async-trait",
+ "aws-lc-rs",
+ "base64 0.22.1",
+ "bytes",
+ "http",
+ "http-body",
+ "http-body-util",
+ "httpdate",
+ "hyper-rustls",
+ "rcgen",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "time",
+ "tokio",
+ "x509-parser",
+]
+
+[[package]]
+name = "inventory"
+version = "0.3.26"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2f6a34cdc93c0207f6866c9d06c997c5d1dba66f39aac2866d351f5911f67da1"
 dependencies = [
  "rustversion",
 ]
@@ -3570,6 +3600,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "rp-acme"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "aws-lc-rs",
+ "base64 0.22.1",
+ "bytes",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
+ "instant-acme",
+ "rcgen",
+ "rp-store",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror",
+ "time",
+ "tokio",
+ "tracing",
+ "webpki-roots",
+ "x509-cert",
+]
+
+[[package]]
 name = "rp-admin-api"
 version = "0.1.0"
 dependencies = [
@@ -3579,6 +3637,7 @@ dependencies = [
  "hickory-resolver",
  "http-body-util",
  "rcgen",
+ "rp-acme",
  "rp-antispam",
  "rp-blob",
  "rp-classify",
@@ -3587,12 +3646,14 @@ dependencies = [
  "rp-dane",
  "rp-http",
  "rp-mail",
+ "rp-net",
  "rp-spam",
  "rp-store",
  "rp-store-postgres",
  "serde",
  "serde_json",
  "serde_path_to_error",
+ "sha2 0.10.9",
  "tempfile",
  "time",
  "tokio",
@@ -3791,6 +3852,7 @@ dependencies = [
  "hyper-util",
  "percent-encoding",
  "rcgen",
+ "rp-acme",
  "rp-admin-api",
  "rp-blob",
  "rp-bus",
@@ -4007,10 +4069,18 @@ name = "rp-net"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
+ "rcgen",
+ "rp-acme",
+ "rp-store",
  "rustls",
  "rustls-pki-types",
+ "sha2 0.10.9",
+ "thiserror",
+ "time",
  "tokio",
  "tokio-rustls",
+ "tracing",
 ]
 
 [[package]]
@@ -4315,6 +4385,7 @@ dependencies = [
  "http-body-util",
  "rcgen",
  "reqwest",
+ "rp-acme",
  "rp-admin-api",
  "rp-antispam",
  "rp-blob",

@@ -1,9 +1,19 @@
 //! Transport shared by the protocol servers: plain TCP that can upgrade to
-//! TLS, using one crypto stack (`aws-lc-rs`).
+//! TLS, using one crypto stack (`aws-lc-rs`); the certificate every
+//! listener serves ([`CertStore`]); and the answers to ACME challenges
+//! ([`Challenges`], docs/acme.md).
 
-use anyhow::Context;
-use rustls_pki_types::pem::PemObject;
-use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+mod acme;
+mod certs;
+#[cfg(test)]
+mod tests;
+
+pub use acme::{
+    ACME_TLS_ALPN, Accepted, ChallengeLookup, Challenges, HttpsAcceptor, LOOKUP_TIMEOUT, NoLookup,
+    StoreChallenges, challenge_config,
+};
+pub use certs::{CertError, CertStore, Clock, InstallError, Served, names_cover};
+
 use std::io;
 use std::path::Path;
 use std::pin::Pin;
@@ -73,7 +83,8 @@ impl AsyncWrite for Stream {
     }
 }
 
-/// Loads a PEM certificate chain and key. ACME replaces this at M5.
+/// Loads a PEM certificate chain and key, for a listener of its own. The
+/// server's listeners share one [`CertStore`] instead.
 pub fn load_tls(cert: &Path, key: &Path) -> anyhow::Result<TlsAcceptor> {
     load_tls_alpn(cert, key, Vec::new())
 }
@@ -85,18 +96,5 @@ pub fn load_tls_alpn(
     key: &Path,
     protocols: Vec<Vec<u8>>,
 ) -> anyhow::Result<TlsAcceptor> {
-    let chain = CertificateDer::pem_file_iter(cert)
-        .with_context(|| format!("reading {}", cert.display()))?
-        .collect::<Result<Vec<_>, _>>()
-        .with_context(|| format!("parsing {}", cert.display()))?;
-    let key =
-        PrivateKeyDer::from_pem_file(key).with_context(|| format!("reading {}", key.display()))?;
-    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()?
-    .with_no_client_auth()
-    .with_single_cert(chain, key)?;
-    config.alpn_protocols = protocols;
-    Ok(TlsAcceptor::from(Arc::new(config)))
+    Ok(Arc::new(CertStore::from_files(cert, key)?).acceptor_alpn(protocols)?)
 }

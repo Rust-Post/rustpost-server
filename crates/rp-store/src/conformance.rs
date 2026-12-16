@@ -167,6 +167,39 @@ where
     oauth::grants_are_listed_touched_and_deleted_per_account(make().await).await;
     oauth::account_changes_end_grants(make().await).await;
     oauth::purge_removes_what_expired_and_was_abandoned(make().await).await;
+    run_tls(&make).await;
+}
+
+/// The checks of the TLS store (`crate::tls`), part of [`run_all`].
+pub async fn run_tls<F, Fut>(make: &F)
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = Arc<dyn Store>>,
+{
+    use crate::tls_conformance as tls;
+    tls::settings_changes_bump_the_epoch(make().await).await;
+    tls::a_key_switch_needs_a_staged_key(make().await).await;
+    tls::guarded_writes_need_the_epoch_and_the_lease(make().await).await;
+    tls::guarded_writes_need_settings(make().await).await;
+    tls::guarded_writes_need_a_lease(make().await).await;
+    tls::generations_only_grow(make().await).await;
+    tls::concurrent_installs_get_distinct_generations(make().await).await;
+    tls::a_settings_change_racing_guarded_writes_wins_for_good(make().await).await;
+    tls::a_lease_takeover_racing_a_save_wins_for_good(make().await).await;
+    tls::the_first_account_credentials_win(make().await).await;
+    tls::one_current_key_and_one_next_key(make().await).await;
+    tls::a_dropped_key_in_use_is_retired(make().await).await;
+    tls::admin_changes_commit_only_against_their_baseline(make().await).await;
+    tls::a_kept_binding_is_the_stored_one(make().await).await;
+    tls::keys_are_staged_and_switched_only_under_acme(make().await).await;
+    tls::a_settings_save_is_compare_and_set(make().await).await;
+    tls::a_switch_needs_its_sighting_and_asks_for_renewal(make().await).await;
+    tls::a_forgotten_sighting_starts_again(make().await).await;
+    tls::uploads_and_saves_write_all_or_nothing(make().await).await;
+    tls::challenge_answers_follow_epoch_and_expiry(make().await).await;
+    tls::a_renewal_request_needs_settings(make().await).await;
+    tls::the_placeholder_goes_only_into_an_empty_store(make().await).await;
+    tls::guarded_withdrawals_need_the_lease(make().await).await;
 }
 
 async fn lookups_ignore_case(store: Arc<dyn Store>) {

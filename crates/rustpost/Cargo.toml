@@ -17,6 +17,8 @@ getrandom.workspace = true
 rcgen.workspace = true
 # `rustpost models fetch` (docs/classify.md).
 reqwest.workspace = true
+# The setup wizard reads the ACME directory it is given.
+rp-acme = { workspace = true, features = ["client"] }
 rp-admin-api.workspace = true
 rp-antispam.workspace = true
 rp-spam.workspace = true

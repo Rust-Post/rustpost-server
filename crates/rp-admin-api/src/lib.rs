@@ -25,6 +25,7 @@ mod spam_engine;
 mod spam_models;
 mod spam_reputation;
 mod spam_rspamd;
+mod tls;
 mod tracking;
 
 pub use auth::Caller;
@@ -36,6 +37,7 @@ pub use resolve::{DnsError, DnsResolver, RecordKind, Status, SystemResolver, rev
 /// The inbound filter, as the antispam endpoints use it.
 pub use rp_antispam::Filter as AntispamFilter;
 pub use spam_rspamd::SpamSettingsSource;
+pub use tls::TlsMode;
 
 use axum::Router;
 use axum::routing::{delete, get, patch, post, put};
@@ -63,11 +65,11 @@ pub struct Admin {
     logs: LogBuffer,
     /// OpenPGP and S/MIME. `None`: the crypto endpoints answer 404.
     crypto: Option<rp_crypto::Crypto>,
-    /// The names of the server's TLS certificate (the WKD DNS check).
-    tls_names: Vec<String>,
-    /// The chain the server serves, server certificate first, and the
-    /// file it came from, read again for each check (the DANE entries).
-    tls_chain: Arc<[Vec<u8>]>,
+    /// The certificate the server serves, read at each check: its names
+    /// (the WKD DNS check) and its chain (the DANE entries). `None`: no TLS.
+    certificates: Option<Arc<rp_net::CertStore>>,
+    /// The `[tls] cert` file, read again for each check: the next key's
+    /// TLSA entry (docs/dane.md 5). `None` unless `[tls]` names files.
     tls_cert_path: Option<PathBuf>,
     /// This node's `[managesieve] listen`, shown on the filter settings.
     sieve_listener: Option<String>,
@@ -88,6 +90,8 @@ pub struct Admin {
     /// The content filter's statistical model. `None`: its endpoints
     /// answer 409.
     spam_models: Option<rp_mail::spam_model::Models>,
+    /// The certificate routes (docs/acme.md 11).
+    tls: tls::TlsConfig,
 }
 
 impl Admin {
@@ -101,8 +105,7 @@ impl Admin {
             antispam: None,
             logs: LogBuffer::new(hostname, DEFAULT_LOG_LINES),
             crypto: None,
-            tls_names: Vec::new(),
-            tls_chain: Arc::new([]),
+            certificates: None,
             tls_cert_path: None,
             sieve_listener: None,
             spam: None,
@@ -110,7 +113,58 @@ impl Admin {
             classify: None,
             spam_bayes: None,
             spam_models: None,
+            tls: tls::TlsConfig::default(),
         }
+    }
+
+    /// Where the served certificate comes from. `Files` (the default) when
+    /// `[tls]` names a certificate and a key: the certificate routes show
+    /// it (from [`Admin::with_tls_certificate`]) and change nothing.
+    /// `Managed` with `[tls] managed = true`: they need
+    /// [`Admin::with_tls_store`].
+    pub fn with_tls_mode(mut self, mode: TlsMode) -> Self {
+        self.tls.mode = mode;
+        self
+    }
+
+    /// The store of the certificate, its keys and the ACME settings.
+    pub fn with_tls_store(mut self, store: Arc<dyn rp_store::TlsStore>) -> Self {
+        self.tls.store = Some(store);
+        self
+    }
+
+    /// Opens ACME accounts: `PUT /tls/acme` reads the directory through it
+    /// before it stores the settings (`rp_acme::client::AcmeClient`).
+    /// Without it the directory is not checked.
+    pub fn with_acme(mut self, authorities: Arc<dyn rp_acme::Authorities>) -> Self {
+        self.tls.authorities = Some(authorities);
+        self
+    }
+
+    /// Called after every change to the certificate settings, the keys or
+    /// the certificate, to wake the ACME controller.
+    pub fn on_tls_change(mut self, hook: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.tls.on_change = hook;
+        self
+    }
+
+    /// `[http] acme_listen` is set, so HTTP-01 can be chosen.
+    /// How long `PUT /tls/acme` waits for the authority (tests).
+    pub fn with_acme_open_limit(mut self, limit: std::time::Duration) -> Self {
+        self.tls.open_limit = limit;
+        self
+    }
+
+    pub fn with_http_challenge(mut self, available: bool) -> Self {
+        self.tls.http_challenge = available;
+        self
+    }
+
+    /// Replaces the clock of the certificate routes (Unix seconds), for
+    /// tests.
+    pub fn with_tls_clock(mut self, clock: Arc<dyn Fn() -> i64 + Send + Sync>) -> Self {
+        self.tls.clock = clock;
+        self
     }
 
     /// The content filter's runtime and its local models
@@ -142,25 +196,102 @@ impl Admin {
         self
     }
 
-    /// The DNS names the server's TLS certificate covers, from
-    /// `rp_crypto::x509::dns_names`.
-    pub fn with_tls_names(mut self, names: Vec<String>) -> Self {
-        self.tls_names = names;
-        self
-    }
-
-    /// The certificate chain the server serves (DER, server certificate
-    /// first) and its PEM file, for the TLSA entries of the DNS check.
-    pub fn with_tls_certificate(mut self, chain: Vec<Vec<u8>>, path: Option<PathBuf>) -> Self {
-        self.tls_chain = chain.into();
+    /// The certificate the server serves, and the `[tls] cert` file it was
+    /// read from, if any, for the DNS check (WKD names, TLSA entries).
+    pub fn with_certificates(
+        mut self,
+        certificates: Option<Arc<rp_net::CertStore>>,
+        path: Option<PathBuf>,
+    ) -> Self {
+        self.certificates = certificates;
         self.tls_cert_path = path;
         self
     }
 
-    /// The served chain, and what the certificate file holds now (the
-    /// served chain again when it cannot be read).
-    fn certificates(&self) -> Certificates {
-        let served = self.tls_chain.to_vec();
+    /// The DNS names of the served certificate, lowercase.
+    pub(crate) fn tls_names(&self) -> Vec<String> {
+        self.certificates
+            .as_ref()
+            .map(|certificates| certificates.names())
+            .unwrap_or_default()
+    }
+
+    /// The served chain, and what is to be served: in managed mode a
+    /// stored certificate the listener has not loaded yet and the keys a
+    /// future certificate may carry, otherwise what the certificate file
+    /// holds now.
+    async fn certificates(&self) -> Certificates {
+        let now = self.now();
+        // The chain and its generation from one snapshot: read apart, a
+        // reload in between could pair one certificate's chain with the
+        // next one's generation.
+        let (served, serving) = self
+            .certificates
+            .as_ref()
+            .map(|certificates| {
+                let current = certificates.current();
+                (current.chain.clone(), current.generation)
+            })
+            .unwrap_or_default();
+        // Managed: every key a future certificate may carry that is not
+        // served yet (docs/acme.md 6): the current key after a switch, while
+        // the served certificate still has the old one, and the staged key.
+        // Both at once when a key is staged before the switched one is
+        // served. Shown through a throwaway certificate that carries it.
+        if let (tls::TlsMode::Managed, Some(store)) = (self.tls.mode, &self.tls.store) {
+            let mut incomplete = false;
+            let keys = store.tls_keys().await.unwrap_or_else(|error| {
+                tracing::warn!(%error, "cannot read the certificate keys");
+                incomplete = true;
+                Vec::new()
+            });
+            // A newer certificate stored but not served yet: its real chain,
+            // so that a DANE-TA record of its issuer (`2 1 1`), or one for
+            // the served certificate only (`3 0 1`), is judged as it will
+            // be once it is served, also when it keeps the served key.
+            let pending = match store.current_certificate().await {
+                Ok(stored) => stored.filter(|c| c.generation > serving),
+                Err(error) => {
+                    tracing::warn!(%error, "cannot read the stored certificate");
+                    incomplete = true;
+                    None
+                }
+            };
+            let pending_chain = pending.as_ref().and_then(|c| {
+                rp_crypto::x509::pem_chain(c.chain_pem.as_bytes())
+                    .ok()
+                    .filter(|chain| !chain.is_empty())
+            });
+            let chain_of = |pkcs8: &[u8]| {
+                let names = [self.hostname.to_string()];
+                rp_acme::x509::self_signed(pkcs8, &names, now, 1)
+                    .ok()
+                    .and_then(|pem| rp_crypto::x509::pem_chain(pem.as_bytes()).ok())
+                    .filter(|chain| !chain.is_empty())
+            };
+            // The served key is left out by dns::tlsa_entries; a key with
+            // the pending certificate is shown through that one.
+            let pending_key = pending
+                .as_ref()
+                .filter(|_| pending_chain.is_some())
+                .map(|c| c.key_id);
+            let upcoming = [
+                rp_store::tls::KeyState::Current,
+                rp_store::tls::KeyState::Next,
+            ]
+            .into_iter()
+            .filter_map(|wanted| keys.iter().find(|key| key.state == wanted))
+            .filter(|key| Some(key.id) != pending_key)
+            .filter_map(|key| chain_of(&key.pkcs8))
+            .collect();
+            return Certificates {
+                served,
+                pending: pending_chain,
+                upcoming,
+                now,
+                incomplete,
+            };
+        }
         let on_disk = self
             .tls_cert_path
             .as_ref()
@@ -171,9 +302,31 @@ impl Admin {
                     None
                 }
             })
-            .filter(|chain| !chain.is_empty())
-            .unwrap_or_else(|| served.clone());
-        Certificates { served, on_disk }
+            .filter(|chain| !chain.is_empty());
+        Certificates {
+            served,
+            pending: on_disk,
+            upcoming: Vec::new(),
+            now,
+            incomplete: false,
+        }
+    }
+
+    /// `rustpost tls import`: stores a certificate and its key (PEM) as an
+    /// uploaded certificate, with the checks of `PUT /api/admin/tls/upload`
+    /// (docs/acme.md 1). Unlike the route it also works while `[tls]` names
+    /// files, which is when an installation moves to managed certificates.
+    /// Needs [`Admin::with_tls_store`]. Returns the generation, or the
+    /// problem's code and detail.
+    pub async fn import_certificate(
+        &self,
+        cert_pem: &str,
+        key_pem: &str,
+        confirm_key_change: bool,
+    ) -> Result<i64, String> {
+        tls::import(self, cert_pem, key_pem, confirm_key_change)
+            .await
+            .map_err(|error| error.describe())
     }
 
     /// What `GET /api/admin/domains/{name}/dns` lists, for the command
@@ -187,9 +340,21 @@ impl Admin {
     }
 
     /// The records about the server itself to publish: its TLSA records.
-    pub fn server_dns_records(&self) -> Vec<DnsRecord> {
-        let certificates = self.certificates();
-        dns::tlsa_records(&self.hostname, &certificates.served, &certificates.on_disk)
+    /// An error when the keys to come could not be read, so that a partial
+    /// list is never taken for the whole one.
+    pub async fn server_dns_records(&self) -> Result<Vec<DnsRecord>, String> {
+        let certificates = self.certificates().await;
+        if certificates.incomplete {
+            return Err("the certificate keys could not be read: the TLSA records \
+                        are incomplete"
+                .into());
+        }
+        Ok(dns::tlsa_records(
+            &self.hostname,
+            &certificates.served,
+            certificates.pending.as_deref(),
+            &certificates.upcoming,
+        ))
     }
 
     /// The live DNS check of a domain, for the command line; `Ok(None)`
@@ -391,6 +556,13 @@ pub fn router<S: Clone + Send + Sync + 'static>(admin: Admin) -> Router<S> {
         )
         .route("/crypto/roots/{id}", delete(crypto::delete_root))
         .merge(spam_bayes::routes())
+        .route("/tls", get(tls::get_tls))
+        .route("/tls/acme", put(tls::put_acme))
+        .route("/tls/acme/renew", post(tls::renew))
+        .route("/tls/preflight", post(tls::preflight))
+        .route("/tls/upload", put(tls::upload))
+        .route("/tls/key/next", post(tls::stage_key).delete(tls::drop_key))
+        .route("/tls/key/switch", post(tls::switch_key))
         .route("/openapi.json", get(openapi_json))
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
@@ -503,6 +675,14 @@ impl Modify for Security {
         crypto::list_roots,
         crypto::create_root,
         crypto::delete_root,
+        tls::get_tls,
+        tls::put_acme,
+        tls::renew,
+        tls::preflight,
+        tls::upload,
+        tls::stage_key,
+        tls::switch_key,
+        tls::drop_key,
     ),
     components(schemas(
         model::GrantDto,
@@ -612,6 +792,22 @@ impl Modify for Security {
         crypto::CreateTrustRoot,
         crypto::UpdateDomain,
         crypto::UserKeys,
+        tls::TlsStatus,
+        tls::ServedCertificate,
+        tls::AcmeStatus,
+        tls::AcmeLastError,
+        tls::LeftOutName,
+        tls::TlsKeys,
+        tls::CurrentKey,
+        tls::NextKey,
+        tls::NameCandidates,
+        tls::PutAcme,
+        tls::EabInput,
+        tls::PreflightRequest,
+        tls::Preflight,
+        tls::PreflightResult,
+        tls::UploadCertificate,
+        tls::StagedKeyChoice,
     )),
     modifiers(&Security),
     security(("session" = [])),
@@ -627,6 +823,7 @@ impl Modify for Security {
         (name = "tracking", description = "What happened to each message"),
         (name = "logs", description = "Recent log lines of the node that answers"),
         (name = "crypto", description = "OpenPGP and S/MIME: policy, escrow, counts, trust roots"),
+        (name = "tls", description = "The server's certificate: ACME, uploads, key changes"),
     )
 )]
 struct ApiDoc;
@@ -636,4 +833,78 @@ pub fn openapi() -> utoipa::openapi::OpenApi {
     let mut doc = ApiDoc::openapi();
     doc.merge(<spam_bayes::BayesApi as OpenApi>::openapi());
     doc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rp_store::TlsStore;
+    use rp_store::tls::{CertSource, KeyState, KeyType, NewCertificate};
+
+    const HOST: &str = "mail.example.test";
+
+    /// CodeRabbit 4934783134: a stored certificate the listener does not
+    /// serve yet is checked with its real chain (an issuer's `2 1 1`
+    /// record covers it through the intermediate), not with a throwaway
+    /// certificate of its key.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pending_certificate_is_checked_with_its_real_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(rp_store_postgres::testing::store().await);
+        let mail = Mail::new(
+            store.clone(),
+            Arc::new(rp_blob::FsBlobStore::new(dir.path().join("b"))),
+        );
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let served =
+            Arc::new(rp_net::CertStore::self_signed(&[HOST.to_owned()], now - 60, 30).unwrap());
+        // An issuer, and a leaf it signed.
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let mut ca = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_cert = ca.self_signed(&ca_key).unwrap();
+        let issuer = rcgen::Issuer::new(ca, ca_key);
+        let leaf_key = rcgen::KeyPair::generate().unwrap();
+        let leaf = rcgen::CertificateParams::new(vec![HOST.to_owned()])
+            .unwrap()
+            .signed_by(&leaf_key, &issuer)
+            .unwrap();
+        let key = store
+            .add_tls_key(
+                KeyType::EcdsaP256,
+                &leaf_key.serialize_der(),
+                KeyState::Current,
+                now,
+            )
+            .await
+            .unwrap();
+        store
+            .install_certificate(
+                NewCertificate {
+                    source: CertSource::Uploaded,
+                    key_id: key.id,
+                    chain_pem: format!("{}{}", leaf.pem(), ca_cert.pem()),
+                    names: vec![HOST.to_owned()],
+                    not_before: now - 60,
+                    not_after: now + 86_400,
+                },
+                now,
+            )
+            .await
+            .unwrap();
+        let admin = Admin::new(mail, HOST)
+            .with_certificates(Some(served), None)
+            .with_tls_mode(TlsMode::Managed)
+            .with_tls_store(store);
+        let certificates = admin.certificates().await;
+        assert!(!certificates.incomplete);
+        assert!(
+            certificates.upcoming.is_empty(),
+            "the key once, by its chain"
+        );
+        assert_eq!(
+            certificates.pending.as_deref(),
+            Some(&[leaf.der().to_vec(), ca_cert.der().to_vec()][..])
+        );
+    }
 }

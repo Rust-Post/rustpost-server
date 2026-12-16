@@ -236,7 +236,7 @@ async fn clean_mail_gets_our_fields_and_loses_forged_ones() {
     let raw = &inbox[0];
     assert!(raw.contains("X-Spam-Status: No, score="), "{raw}");
     assert!(raw.contains("X-Spam-Score: "), "{raw}");
-    assert!(!raw.contains("-100"));
+    assert!(!raw.contains("X-Spam-Score: -100"), "{raw}");
     assert!(!raw.contains("X-Spam-Flag"));
     let trace = last_trace(&server.mail).await;
     let verdict: Value = serde_json::from_str(trace.verdict.as_deref().unwrap()).unwrap();

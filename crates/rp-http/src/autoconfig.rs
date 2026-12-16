@@ -97,8 +97,8 @@ pub(crate) struct Settings {
     pub smtp: Vec<Endpoint>,
     pub https_port: u16,
     pub autodiscover_host: Option<String>,
-    /// The certificate's names, lowercase.
-    pub tls_names: Vec<String>,
+    /// The served certificate, whose names are read at each request.
+    pub certificates: Option<std::sync::Arc<rp_net::CertStore>>,
     pub calendars: bool,
     pub contacts: bool,
 }
@@ -118,11 +118,21 @@ impl Settings {
 
     /// Autodiscover v2's `Url` for a domain (docs/autoconfig.md 3).
     pub fn v1_url(&self, domain: &str) -> String {
+        let names = self
+            .certificates
+            .as_ref()
+            .map(|certificates| certificates.names())
+            .unwrap_or_default();
+        self.v1_url_with(domain, &names)
+    }
+
+    /// [`Settings::v1_url`] with the certificate's names, lowercase.
+    fn v1_url_with(&self, domain: &str, tls_names: &[String]) -> String {
         let host = match &self.autodiscover_host {
             Some(host) => host.clone(),
             None => {
                 let wanted = format!("autodiscover.{domain}");
-                if self.tls_names.iter().any(|name| name_covers(name, &wanted)) {
+                if tls_names.iter().any(|name| name_covers(name, &wanted)) {
                     wanted
                 } else {
                     self.hostname.clone()
@@ -982,7 +992,7 @@ mod tests {
             ],
             https_port: 443,
             autodiscover_host: None,
-            tls_names: vec!["mail.rustpost.org".into()],
+            certificates: None,
             calendars: true,
             contacts: true,
         }
@@ -1256,30 +1266,65 @@ mod tests {
     #[test]
     fn v2_url_host() {
         let mut s = settings();
+        let mut names = vec!["mail.rustpost.org".to_owned()];
         assert_eq!(
-            s.v1_url("rustpost.org"),
+            s.v1_url_with("rustpost.org", &names),
             "https://mail.rustpost.org/autodiscover/autodiscover.xml"
         );
-        s.tls_names.push("autodiscover.rustpost.org".into());
+        names.push("autodiscover.rustpost.org".into());
         assert_eq!(
-            s.v1_url("rustpost.org"),
+            s.v1_url_with("rustpost.org", &names),
             "https://autodiscover.rustpost.org/autodiscover/autodiscover.xml"
         );
         assert_eq!(
-            s.v1_url("other.org"),
+            s.v1_url_with("other.org", &names),
             "https://mail.rustpost.org/autodiscover/autodiscover.xml"
         );
-        s.tls_names = vec!["*.other.org".into()];
+        let names = vec!["*.other.org".to_owned()];
         assert_eq!(
-            s.v1_url("other.org"),
+            s.v1_url_with("other.org", &names),
             "https://autodiscover.other.org/autodiscover/autodiscover.xml"
         );
         assert!(!name_covers("*.org", "autodiscover.other.org"));
         s.autodiscover_host = Some("ad.example.net".into());
         s.https_port = 8443;
         assert_eq!(
-            s.v1_url("other.org"),
+            s.v1_url_with("other.org", &names),
             "https://ad.example.net:8443/autodiscover/autodiscover.xml"
+        );
+    }
+
+    /// The names come from the served certificate at each request, so a
+    /// new certificate changes the answer without a restart.
+    #[test]
+    fn v2_url_follows_the_served_certificate() {
+        use rustls_pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+        let key = rcgen::KeyPair::generate().unwrap();
+        let issue = |names: Vec<String>| {
+            let cert = rcgen::CertificateParams::new(names)
+                .unwrap()
+                .self_signed(&key)
+                .unwrap();
+            vec![cert.der().clone()]
+        };
+        let pkcs8 = || PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
+        let store = std::sync::Arc::new(
+            rp_net::CertStore::new(1, issue(vec!["mail.rustpost.org".into()]), pkcs8()).unwrap(),
+        );
+        let mut s = settings();
+        s.certificates = Some(store.clone());
+        assert_eq!(
+            s.v1_url("rustpost.org"),
+            "https://mail.rustpost.org/autodiscover/autodiscover.xml"
+        );
+        let names = vec![
+            "mail.rustpost.org".into(),
+            "autodiscover.rustpost.org".into(),
+        ];
+        store.install(2, issue(names), pkcs8()).unwrap();
+        assert_eq!(
+            s.v1_url("rustpost.org"),
+            "https://autodiscover.rustpost.org/autodiscover/autodiscover.xml"
         );
     }
 

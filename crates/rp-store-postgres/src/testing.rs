@@ -122,6 +122,23 @@ impl PostgresStore {
         let _ = conn.close().await;
     }
 
+    /// A connection of its own to the store's schema, inside a transaction
+    /// that the test commits: for holding locks at a chosen step.
+    #[cfg(test)]
+    pub(crate) async fn begin_alone(&self) -> sqlx::PgConnection {
+        let schema = self
+            .schema
+            .as_ref()
+            .expect("begin_alone is for stores made by testing::store");
+        let mut conn = schema
+            .options()
+            .connect()
+            .await
+            .unwrap_or_else(|error| panic!("cannot connect to {}: {error}", schema.name));
+        sqlx::raw_sql("BEGIN").execute(&mut conn).await.unwrap();
+        conn
+    }
+
     /// Takes the lock of an account's row on a connection of its own and
     /// keeps it (see [`HeldAccount`]).
     pub async fn hold_account(&self, account: AccountId) -> HeldAccount {
@@ -195,6 +212,24 @@ impl PostgresStore {
         .unwrap();
     }
 
+    /// An upload under way, stopped before it commits: the settings row
+    /// made or changed (source `uploaded`, a new epoch) on a connection of
+    /// its own, with its locks held (see [`HeldSettings`]).
+    pub async fn hold_upload(&self) -> HeldSettings {
+        let schema = self
+            .schema
+            .as_ref()
+            .expect("hold_upload is for stores made by testing::store");
+        let mut conn = schema
+            .options()
+            .connect()
+            .await
+            .unwrap_or_else(|error| panic!("cannot connect to {}: {error}", schema.name));
+        sqlx::raw_sql("BEGIN").execute(&mut conn).await.unwrap();
+        crate::tls::hold_upload(&mut conn).await.unwrap();
+        HeldSettings { conn }
+    }
+
     /// Takes the OAuth token table for itself on a connection of its own
     /// and keeps it (see [`HeldTable`]): a lookup of a token waits.
     pub async fn hold_oauth_tokens(&self) -> HeldTable {
@@ -225,6 +260,29 @@ impl PostgresStore {
     }
 }
 
+/// A settings change stopped before its commit: what needs the settings
+/// waits here, as it would for an upload on another node.
+pub struct HeldSettings {
+    conn: sqlx::PgConnection,
+}
+
+impl HeldSettings {
+    /// Returns once another connection waits for the held settings.
+    /// Panics after ten seconds.
+    pub async fn wait_for_waiter(&mut self) {
+        wait_for_waiter(&mut self.conn, "nothing waited for the settings").await;
+    }
+
+    /// Commits the change and lets the waiting one go on.
+    pub async fn commit(mut self) {
+        sqlx::raw_sql("COMMIT")
+            .execute(&mut self.conn)
+            .await
+            .unwrap();
+        let _ = self.conn.close().await;
+    }
+}
+
 /// A table locked against every reader. A lookup in it waits here, as it
 /// waits for a database connection on a busy server; the test can then
 /// move the clock while it waits, which is otherwise a matter of luck.
@@ -249,21 +307,32 @@ impl HeldTable {
     }
 }
 
-/// Returns once another connection waits for a lock `conn` holds. Panics
-/// after ten seconds, saying `what` never came.
+/// How many backends of the same test store wait for a lock `conn` holds.
+pub(crate) async fn waiters_of_this_store(conn: &mut sqlx::PgConnection) -> i64 {
+    // `pg_locks` is read afresh each time; `pg_stat_activity` only after
+    // the transaction's snapshot of it is cleared.
+    sqlx::query("SELECT pg_stat_clear_snapshot()")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid \
+         WHERE NOT l.granted AND pg_backend_pid() = ANY(pg_blocking_pids(l.pid)) \
+         AND a.application_name = current_setting('application_name')",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap()
+}
+
+/// Returns once another connection of the same test store waits for a
+/// lock `conn` holds. Panics after ten seconds, saying `what` never came.
+/// Advisory locks are database-wide, so a backend of another test may wait
+/// for one too: only backends with this store's `application_name` count.
 pub(crate) async fn wait_for_waiter(conn: &mut sqlx::PgConnection, what: &str) {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     loop {
-        // `pg_locks` is read afresh each time, unlike `pg_stat_activity`,
-        // which a transaction sees as it was at its first look.
-        let waiting: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM pg_locks \
-             WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))",
-        )
-        .fetch_one(&mut *conn)
-        .await
-        .unwrap();
-        if waiting > 0 {
+        if waiters_of_this_store(conn).await > 0 {
             return;
         }
         assert!(std::time::Instant::now() < deadline, "{what}");
@@ -428,8 +497,13 @@ pub(crate) struct Schema {
 }
 
 impl Schema {
+    /// Every connection of the schema's store is named after it, so that
+    /// [`wait_for_waiter`] counts only this test's backends.
     fn options(&self) -> PgConnectOptions {
-        self.base.clone().options([("search_path", &self.name)])
+        self.base
+            .clone()
+            .options([("search_path", &self.name)])
+            .application_name(&self.name)
     }
 }
 
