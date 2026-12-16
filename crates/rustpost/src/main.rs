@@ -4,6 +4,7 @@ mod blobs;
 mod config;
 mod directory;
 mod setup;
+mod spam;
 mod sts;
 
 use anyhow::{Context, bail};
@@ -355,27 +356,6 @@ impl rp_bus::Bus for MailBus {
 /// Deletes message traces older than `retention`, now and then every
 /// [`TRACE_CLEANUP_EVERY`]. Every node runs this; the job's lease in the
 /// database lets one of them at a time do the work.
-/// The content filter's analyzers on this node (docs/spam-engine.md 5).
-fn spam_analyzers(_config: &Config) -> anyhow::Result<Vec<Arc<dyn rp_spam::SpamAnalyzer>>> {
-    Ok(Vec::new())
-}
-
-/// How often expired quarantine and old disagreements are removed.
-const SPAM_HOUSEKEEPING_EVERY: Duration = Duration::from_secs(3600);
-
-/// Removes expired quarantine entries and old disagreements, forever.
-async fn spam_housekeeping(mail: Mail, hostname: String) -> anyhow::Result<()> {
-    let node = format!("{hostname}/{}", std::process::id());
-    loop {
-        match mail.spam_housekeeping(&node).await {
-            Ok(0) => {}
-            Ok(removed) => tracing::info!(removed, "removed expired quarantine and disagreements"),
-            Err(error) => tracing::warn!(%error, "content filter housekeeping failed"),
-        }
-        tokio::time::sleep(SPAM_HOUSEKEEPING_EVERY).await;
-    }
-}
-
 async fn expire_traces(mail: Mail, hostname: String, retention: Duration) -> anyhow::Result<()> {
     let node = format!("{hostname}/{}", std::process::id());
     let retention = i64::try_from(retention.as_secs()).unwrap_or(i64::MAX);
@@ -836,12 +816,30 @@ async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<
         tracing::warn!("[contacts] is disabled: CardDAV answers 404");
         None
     };
+    // The content filter's parts, before the observers: it records who
+    // users write to (docs/spam-engine.md 5, reputation).
+    let mut spam_parts = if config.antispam.content_filter {
+        Some(spam::SpamParts::build(&config, postgres.clone() as Arc<dyn rp_store::Store>).await?)
+    } else {
+        None
+    };
     // Every accepted submission (web, SMTP, iMIP) records its recipients
-    // for suggestions (docs/contacts.md 2.10). This comes before anything
-    // else takes a copy of the mail domain, so every copy reports.
-    let mail = match &contacts {
-        Some(contacts) => mail.with_submit_observer(Arc::new(contacts.clone())),
-        None => mail,
+    // for suggestions (docs/contacts.md 2.10), and for the content
+    // filter's correspondents. This comes before anything else takes a
+    // copy of the mail domain, so every copy reports.
+    let mut observers: Vec<Arc<dyn rp_mail::SubmitObserver>> = Vec::new();
+    if let Some(contacts) = &contacts {
+        observers.push(Arc::new(contacts.clone()));
+    }
+    if let Some(parts) = &spam_parts {
+        observers.extend(parts.observers.iter().cloned());
+    }
+    let mail = match observers.len() {
+        0 => mail,
+        1 => mail.with_submit_observer(observers.remove(0)),
+        _ => mail.with_submit_observer(Arc::new(rp_mail::spam_reputation::SubmitObservers(
+            observers,
+        ))),
     };
     let crypto = if config.crypto.enabled {
         Some(open_crypto(&config, &mail, postgres.clone(), contacts.as_ref()).await?)
@@ -888,33 +886,27 @@ async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<
     let mut smtp = rp_smtp::Config::new(config.hostname.clone());
     smtp.tls = tls.clone();
     let filter = inbound_filter(&config, &mail).await?;
-    let spam = if config.antispam.content_filter && filter.is_some() {
-        let runtime = Arc::new(rp_mail::spam::SpamRuntime::new(spam_analyzers(&config)?));
-        let revision = mail
-            .load_spam(&runtime)
-            .await
-            .context("reading the content filter settings")?;
-        let (settings, _) = runtime.engine.settings();
-        tracing::info!(
-            mode = settings.mode.as_str(),
-            analyzers = runtime.engine.analyzers().len(),
-            "content filter enabled"
-        );
-        tasks.spawn({
-            let sync =
-                mail.clone()
-                    .sync_spam(runtime.clone(), revision, rp_mail::antispam::ANTISPAM_POLL);
-            async move {
-                sync.await;
-                Ok(())
-            }
-        });
-        tasks.spawn(spam_housekeeping(mail.clone(), config.hostname.clone()));
-        smtp.spam = Some(runtime.clone());
-        Some(runtime)
-    } else {
-        tracing::warn!("the content filter is off on this node");
-        None
+    let spam = match spam_parts.as_mut() {
+        Some(parts) if filter.is_some() => {
+            let runtime = parts.runtime.clone();
+            let revision = mail
+                .load_spam(&runtime)
+                .await
+                .context("reading the content filter settings")?;
+            let (settings, _) = runtime.engine.settings();
+            tracing::info!(
+                mode = settings.mode.as_str(),
+                analyzers = runtime.engine.analyzers().len(),
+                "content filter enabled"
+            );
+            parts.start(&mut tasks, &mail, &config.hostname, revision);
+            smtp.spam = Some(runtime.clone());
+            Some(runtime)
+        }
+        _ => {
+            tracing::warn!("the content filter is off on this node");
+            None
+        }
     };
     if let Some((filter, revision)) = &filter {
         smtp.filter = Some(filter.clone());
@@ -1069,6 +1061,9 @@ async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<
             tracing::info!(signal, "shutting down");
             // Trace records still in memory; not worth a long wait.
             let _ = tokio::time::timeout(Duration::from_secs(2), mail.flush_traces()).await;
+            if let Some(parts) = &spam_parts {
+                parts.shutdown().await;
+            }
             Ok(())
         }
     }
