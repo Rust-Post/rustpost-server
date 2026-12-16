@@ -158,6 +158,10 @@ dnsbl_action = "reject"
 # conservative, and content never refuses mail unless you turn that on
 # there. false switches it off on this node.
 content_filter = true
+# A bearer token for GET /metrics (the content filter's Prometheus
+# metrics, per node). Absent: no /metrics. The admin console's
+# /api/admin/antispam/engine/metrics needs no token but a session.
+# metrics_token = "a long random string"
 
 # Signals and their default weights. Uncomment the table and a line to
 # change one; 0 turns a signal off.

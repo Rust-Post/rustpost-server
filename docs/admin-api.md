@@ -429,7 +429,7 @@ endpoints answer 409 `engine.unavailable`.
 | `POST /api/admin/antispam/engine/import` `{ "document", "expectedVersion" }` | `{ "version", "domainPolicies", "skippedDomains", "senders" }`; 422 `format.unknown` or field errors under `settings.` and `domainPolicies[i]`. Senders are returned for the console to add one by one |
 | `POST /api/admin/antispam/engine/analyze` `{ "raw", "envelope"?: { "clientIp"?, "helo"?, "mailFrom"?, "rcpt"?: [] }, "verifySender"?, "compare"? }` | `{ "auth", "engine", "message" }`; 422 `raw.empty`, `raw.too_large` (10 MiB), `ip.invalid`, `rcpt.unknown`. Nothing is delivered, learned or counted in reputation. `verifySender` checks SPF, DKIM and DMARC with live DNS; `compare` asks Rspamd too (shadow mode for this test) |
 | `GET /api/admin/antispam/engine/stats` | `EngineStats` of this node since it started |
-| `GET /api/admin/antispam/engine/metrics` | the same as Prometheus text (format 0.0.4) |
+| `GET /api/admin/antispam/engine/metrics` | the same as Prometheus text (format 0.0.4). For a scraper, `GET /metrics` with `Authorization: Bearer <[antispam] metrics_token>` gives the same text; without that setting the path does not exist |
 | `GET /api/admin/antispam/engine/disagreements?after=&limit=` | `{ "items": [Disagreement], "next" }`, newest first (shadow mode) |
 
 `engine` in the analysis is the same object the message trace keeps under

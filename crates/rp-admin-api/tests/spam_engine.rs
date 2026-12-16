@@ -124,6 +124,7 @@ async fn env(with_engine: bool) -> Env {
         let runtime = Arc::new(SpamRuntime::new(vec![Arc::new(Fake)]));
         mail.load_spam(&runtime).await.unwrap();
         config.spam = Some(runtime);
+        config.metrics_token = Some("scrape-token".into());
     }
     let router = rp_http::router(mail.clone(), &config).unwrap();
     let mut env = Env {
@@ -604,4 +605,52 @@ async fn users_set_their_own_spam_preferences() {
     assert!(bad.status.is_client_error(), "{}", bad.text);
     let anonymous = env.send("GET", path, None, "").await;
     assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn prometheus_scrapes_with_the_token_only() {
+    let with = env(true).await;
+    let off = env(false).await;
+    let env = with;
+    let scrape = |token: Option<&'static str>| {
+        let mut request = Request::builder().uri("/metrics").header("host", HOST);
+        if let Some(token) = token {
+            request = request.header("authorization", format!("Bearer {token}"));
+        }
+        let mut request = request.body(Body::empty()).unwrap();
+        request
+            .extensions_mut()
+            .insert(rp_http::Peer("192.0.2.1:50000".parse().unwrap()));
+        env.router.clone().oneshot(request)
+    };
+    assert_eq!(
+        scrape(None).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        scrape(Some("scrape-tokeX")).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let ok = scrape(Some("scrape-token")).await.unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+    let text = ok.into_body().collect().await.unwrap().to_bytes();
+    assert!(String::from_utf8_lossy(&text).contains("rustpost_spam_messages_total"));
+    // Without the filter (or a token) the path is the webmail's, like any
+    // other: no metrics, and nothing that tells it apart.
+    let get = |path: &'static str| {
+        let mut request = Request::builder()
+            .uri(path)
+            .header("host", HOST)
+            .body(Body::empty())
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(rp_http::Peer("192.0.2.1:50000".parse().unwrap()));
+        off.router.clone().oneshot(request)
+    };
+    let metrics = get("/metrics").await.unwrap();
+    let other = get("/no-such-page").await.unwrap();
+    assert_eq!(metrics.status(), other.status());
+    let body = metrics.into_body().collect().await.unwrap().to_bytes();
+    assert!(!String::from_utf8_lossy(&body).contains("rustpost_spam"));
 }

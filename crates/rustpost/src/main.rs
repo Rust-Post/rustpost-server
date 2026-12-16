@@ -1015,6 +1015,7 @@ async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<
         web.allow_insecure_http = http.allow_insecure_http;
         web.antispam = filter.as_ref().map(|(filter, _)| filter.clone());
         web.spam = spam.clone();
+        web.metrics_token = config.antispam.metrics_token.clone();
         web.calendars = calendars.clone();
         web.crypto = crypto.clone();
         web.tls_names = tls_names(&config);

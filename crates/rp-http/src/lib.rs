@@ -87,6 +87,8 @@ pub struct Config {
     pub antispam: Option<Arc<rp_admin_api::AntispamFilter>>,
     /// The content filter of this node (docs/spam-engine.md).
     pub spam: Option<Arc<rp_mail::spam::SpamRuntime>>,
+    /// The bearer token of `GET /metrics`; `None` or empty: no such path.
+    pub metrics_token: Option<String>,
     /// The buffer behind the admin console's log page, filled by the
     /// process's log layer. `None` leaves the page empty.
     pub admin_logs: Option<rp_admin_api::LogBuffer>,
@@ -179,6 +181,7 @@ impl Config {
             admin_dns: None,
             antispam: None,
             spam: None,
+            metrics_token: None,
             admin_logs: None,
             calendars: None,
             crypto: None,
@@ -236,6 +239,9 @@ pub(crate) struct Inner {
     pub autoconfig_limiter: rp_mail::MemoryRateLimiter,
     /// The MCP endpoint and its authorization server; `None` when off.
     pub mcp: Option<oauth::McpState>,
+    /// The content filter's metrics for `GET /metrics`, with the bearer
+    /// token a scraper must send; `None`: the path is not there.
+    pub spam_metrics: Option<(Arc<rp_mail::spam::SpamRuntime>, String)>,
 }
 
 impl App {
@@ -265,6 +271,10 @@ impl App {
         Ok(Self {
             mail,
             inner: Arc::new(Inner {
+                spam_metrics: config
+                    .spam
+                    .clone()
+                    .zip(config.metrics_token.clone().filter(|t| !t.is_empty())),
                 secure: config.tls.is_some(),
                 web_root,
                 admin_root,

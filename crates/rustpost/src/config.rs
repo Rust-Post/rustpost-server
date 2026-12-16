@@ -576,6 +576,10 @@ pub struct AntispamConfig {
     /// console; this only switches it off on this node.
     #[serde(default = "enabled")]
     pub content_filter: bool,
+    /// The bearer token Prometheus sends to `GET /metrics` for the content
+    /// filter's metrics. Absent or empty: there is no `/metrics`.
+    #[serde(default)]
+    pub metrics_token: Option<String>,
 }
 
 fn default_junk_threshold() -> f64 {
@@ -597,6 +601,7 @@ impl Default for AntispamConfig {
             dnsbl_action: DnsblAction::default(),
             nameservers: Vec::new(),
             content_filter: true,
+            metrics_token: None,
         }
     }
 }

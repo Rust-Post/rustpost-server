@@ -28,6 +28,7 @@ pub(crate) fn routes() -> Router<App> {
         .route("/api/auth/login", post(login))
         .route("/api/auth/logout", post(logout))
         .route("/api/auth/me", get(me))
+        .route("/metrics", get(metrics))
         .route(
             "/api/spam/preferences",
             get(spam_preferences).put(save_spam_preferences),
@@ -42,6 +43,44 @@ pub(crate) fn routes() -> Router<App> {
 }
 
 /// A request with a live session.
+/// The content filter's metrics in the Prometheus text format, for a
+/// scraper with `Authorization: Bearer <[antispam] metrics_token>`. Without
+/// a token configured the path is the webmail's (a 404).
+async fn metrics(State(app): State<App>, method: Method, uri: Uri, headers: HeaderMap) -> Response {
+    let Some((runtime, token)) = &app.inner.spam_metrics else {
+        return webmail(&app, &method, &uri).await;
+    };
+    let given = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or("");
+    if !same_secret(given.as_bytes(), token.as_bytes()) {
+        let mut response = Problem::auth_required().into_response();
+        response
+            .headers_mut()
+            .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        return response;
+    }
+    runtime.publish();
+    (
+        [
+            (
+                header::CONTENT_TYPE,
+                "text/plain; version=0.0.4; charset=utf-8",
+            ),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        runtime.metrics().prometheus(),
+    )
+        .into_response()
+}
+
+/// Compares two secrets in time that depends only on their lengths.
+fn same_secret(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
 /// The signed-in user's spam preferences (docs/web-api.md, "Spam
 /// preferences"; docs/spam-engine.md 6): how sensitive the filter is for
 /// them and whether quarantine applies.
