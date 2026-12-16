@@ -1044,3 +1044,270 @@ async fn a_label_told_late_never_replaces_one_given_later() {
         "Cy's last label is ham"
     );
 }
+
+/// `who` labels `raw` from its mailbox at `given`: reputation and campaign.
+async fn tell(
+    env: &Env,
+    raw: &str,
+    label: Label,
+    source: Source,
+    who: &crate::Account,
+    given: rp_spam::Given,
+) {
+    let view = rp_spam::MessageView::parse(raw.as_bytes(), &Limits::default());
+    let (org, account) = (who.org_id.to_string(), who.id.to_string());
+    let event = Trained {
+        view: &view,
+        raw: raw.as_bytes(),
+        label,
+        previous: None,
+        source,
+        account: Some(&account),
+        org: Some(&org),
+        domain: None,
+        given,
+    };
+    ReputationTrainer::with_hasher(
+        env.store.clone(),
+        env.engine.clone(),
+        env.hasher.clone(),
+        HOST,
+    )
+    .trained(&event)
+    .await
+    .unwrap();
+    CampaignTrainer::new(env.store.clone(), env.engine.clone())
+        .trained(&event)
+        .await
+        .unwrap();
+}
+
+/// A label given now, ordered after every earlier one.
+fn given_now() -> rp_spam::Given {
+    rp_spam::Given::of_row(
+        &uuid::Uuid::now_v7().simple().to_string(),
+        crate::unix_now(),
+    )
+}
+
+/// Review (third round) D1: Cy holds two presentations of one copy (Bo's,
+/// and Mallory's DKIM replay); Dee reported the replay. Cy reports Bo's
+/// presentation as spam, then labels the replay ham: her correction moves
+/// her own report, on the keys it was counted on, and never takes Dee's
+/// off the replayer's network.
+#[tokio::test]
+async fn a_correction_of_another_presentation_moves_only_the_reporters_own() {
+    let env = env().await;
+    let text = format!(
+        "From: Bo <bo@partner.test>\r\nSubject: hi\r\nMessage-ID: <r1@partner.test>\r\n\r\n{BODY}\r\n"
+    );
+    let bos = env
+        .analyze_copy(
+            &text,
+            "bo@partner.test",
+            "198.51.100.7",
+            Some("partner.test"),
+        )
+        .await;
+    let replay = env
+        .analyze_copy(
+            &text,
+            "bo@partner.test",
+            "203.0.113.9",
+            Some("partner.test"),
+        )
+        .await;
+    env.flush().await;
+    let dee = env
+        .store
+        .create_account(env.cy.org_id, "dee@two.test", "Dee")
+        .await
+        .unwrap();
+    tell(&env, &replay, Label::Spam, Source::User, &dee, given_now()).await;
+    tell(&env, &bos, Label::Spam, Source::User, &env.cy, given_now()).await;
+    assert!((spam_of(&env, "203.0.113.9").await - 1.0).abs() < 0.01);
+    assert!((spam_of(&env, "198.51.100.7").await - 1.0).abs() < 0.01);
+    tell(
+        &env,
+        &replay,
+        Label::Ham,
+        Source::User,
+        &env.cy,
+        given_now(),
+    )
+    .await;
+    let (bo_net, mallory_net) = (
+        spam_of(&env, "198.51.100.7").await,
+        spam_of(&env, "203.0.113.9").await,
+    );
+    assert!(
+        (mallory_net - 1.0).abs() < 0.01 && bo_net.abs() < 0.01,
+        "Dee's spam on the replayer's network stays, Cy's own goes: replayer {mallory_net}, Bo {bo_net}"
+    );
+}
+
+/// Review (third round) D2: Cy labels a copy spam (g1), ham (g3) and spam
+/// again (g5); the ham's telling failed and comes after the second spam.
+/// Her last label is spam, for reputation and for the campaign.
+#[tokio::test]
+async fn a_late_label_does_not_beat_a_later_repeat_of_the_other() {
+    let env = env().await;
+    env.analyze("m1", true, Purpose::Delivery).await;
+    env.flush().await;
+    let raw = env.mailbox.lock().unwrap()["m1"].clone();
+    let (g1, g3, g5) = (given_now(), given_now(), given_now());
+    assert!(g1 < g3 && g3 < g5);
+    tell(&env, &raw, Label::Spam, Source::User, &env.cy, g1).await;
+    tell(&env, &raw, Label::Spam, Source::User, &env.cy, g5).await;
+    tell(&env, &raw, Label::Ham, Source::User, &env.cy, g3).await;
+    let org = env.cy.org_id.to_string();
+    let mail = Mail::new(
+        env.store.clone(),
+        Arc::new(rp_blob::FsBlobStore::new(std::env::temp_dir())),
+    );
+    let entries = mail
+        .spam_reputation(&parse_key("ip", "198.51.100.7").unwrap())
+        .await
+        .unwrap();
+    let cy = entries.iter().find(|e| e.org == org).unwrap();
+    assert!(
+        (cy.counters.spam - 1.0).abs() < 0.01 && cy.counters.ham.abs() < 0.01,
+        "reputation: {cy:?}"
+    );
+    let campaigns = mail
+        .spam_campaigns(rp_store::spam::CampaignOrder::Reports, 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        (campaigns[0].spam_reports, campaigns[0].ham_reports),
+        (1, 0)
+    );
+}
+
+/// Review (third round) D3: an administrator trains the same copy from
+/// Ana's mailbox (organization one) and from Cy's (two): one copy, one
+/// reporter, the global counters count it once.
+#[tokio::test]
+async fn an_administrator_reports_one_copy_once_across_organizations() {
+    let env = env().await;
+    let analysis = env.analyze("m1", true, Purpose::Delivery).await;
+    env.flush().await;
+    let cys = env.mailbox.lock().unwrap()["m1"].clone();
+    let anas = stored(
+        &message("m1", true),
+        "bo@partner.test",
+        "198.51.100.7",
+        &analysis,
+        0,
+    );
+    tell(
+        &env,
+        &anas,
+        Label::Spam,
+        Source::Admin,
+        &env.ana,
+        rp_spam::Given::now(),
+    )
+    .await;
+    tell(
+        &env,
+        &cys,
+        Label::Spam,
+        Source::Admin,
+        &env.cy,
+        rp_spam::Given::now(),
+    )
+    .await;
+    let mail = Mail::new(
+        env.store.clone(),
+        Arc::new(rp_blob::FsBlobStore::new(std::env::temp_dir())),
+    );
+    let entries = mail
+        .spam_reputation(&parse_key("domain", "partner.test").unwrap())
+        .await
+        .unwrap();
+    let global = entries.iter().find(|e| e.org.is_empty()).unwrap();
+    assert!((global.counters.spam - 1.0).abs() < 0.01, "{global:?}");
+}
+
+/// Two senders' copies of one text with one Message-ID (one digest) are
+/// two copies: a reporter who reports both reports both senders (the claim
+/// is the copy, not the digest).
+#[tokio::test]
+async fn one_reporter_reports_two_senders_of_one_text() {
+    let env = env().await;
+    let text = |who: &str| {
+        format!("From: {who}\r\nSubject: hi\r\nMessage-ID: <same@x.test>\r\n\r\n{BODY}\r\n")
+    };
+    let bos = env
+        .analyze_copy(
+            &text("bo@partner.test"),
+            "bo@partner.test",
+            "198.51.100.7",
+            None,
+        )
+        .await;
+    let eves = env
+        .analyze_copy(
+            &text("bo@partner.test"),
+            "eve@elsewhere.test",
+            "203.0.113.9",
+            None,
+        )
+        .await;
+    env.flush().await;
+    assert_eq!(digest_of(&bos), digest_of(&eves));
+    tell(&env, &bos, Label::Spam, Source::User, &env.cy, given_now()).await;
+    tell(&env, &eves, Label::Spam, Source::User, &env.cy, given_now()).await;
+    assert!((spam_of(&env, "198.51.100.7").await - 1.0).abs() < 0.01);
+    assert!((spam_of(&env, "203.0.113.9").await - 1.0).abs() < 0.01);
+}
+
+/// One presentation's network spliced into another's token names nothing:
+/// the MAC covers the network.
+#[tokio::test]
+async fn a_token_with_another_presentations_network_names_nothing() {
+    let env = env().await;
+    let text = format!(
+        "From: Bo <bo@partner.test>\r\nSubject: hi\r\nMessage-ID: <r1@partner.test>\r\n\r\n{BODY}\r\n"
+    );
+    let bos = env
+        .analyze_copy(
+            &text,
+            "bo@partner.test",
+            "198.51.100.7",
+            Some("partner.test"),
+        )
+        .await;
+    let replay = env
+        .analyze_copy(
+            &text,
+            "bo@partner.test",
+            "203.0.113.9",
+            Some("partner.test"),
+        )
+        .await;
+    let token = |raw: &str| {
+        raw.lines()
+            .find_map(|l| l.strip_prefix("X-Spam-Copy: "))
+            .unwrap()
+            .to_owned()
+    };
+    let (b, r) = (token(&bos), token(&replay));
+    let b: Vec<&str> = b.split('.').collect();
+    let r: Vec<&str> = r.split('.').collect();
+    assert_eq!(b[0], r[0], "one copy");
+    assert_ne!(b[1], r[1], "two networks");
+    let spliced = format!("{}.{}.{}", b[0], r[1], b[2]);
+    let org = env.cy.org_id.to_string();
+    assert!(
+        env.hasher
+            .verify(&token(&bos), &org, &digest_of(&bos))
+            .is_some()
+    );
+    assert!(
+        env.hasher
+            .verify(&spliced, &org, &digest_of(&bos))
+            .is_none()
+    );
+}

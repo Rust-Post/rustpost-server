@@ -903,7 +903,7 @@ async fn learners_to_tell_again_are_kept_per_row_and_superseded() {
 /// and in a reporter's report (one per reporter and digest).
 #[tokio::test]
 async fn an_older_label_told_late_never_replaces_a_newer_one() {
-    use rp_store::spam::{CorpusSample, ReportChange, SpamReport};
+    use rp_store::spam::{CorpusSample, ReportChange, ReportClaim, SpamReport};
     let store = testing::store().await;
     let spam = store.spam();
     let sample = |label: &str, at: i64, order: u16| CorpusSample {
@@ -963,11 +963,17 @@ async fn an_older_label_told_late_never_replaces_a_newer_one() {
         ("spam", 20, 3),
         ("spam", 30, 0),
     ] {
-        let claim =
-            crate::spam_reputation::claim_report(&mut conn, "test", &report(label, at, tie), None)
-                .await
-                .unwrap();
-        changes.push(claim.map(|c| c.change));
+        let report = report(label, at, tie);
+        let incoming = ReportClaim {
+            label: report.label.clone(),
+            order: report.order.clone(),
+            at: report.at,
+            ..ReportClaim::default()
+        };
+        let decision = crate::spam_reputation::claim_report(&mut conn, "test", &report, incoming)
+            .await
+            .unwrap();
+        changes.push(decision.and_then(|d| d.change));
     }
     // The older spam, told late, is ignored, even in the same second.
     assert_eq!(

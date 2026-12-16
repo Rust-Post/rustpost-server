@@ -54,7 +54,13 @@
 //!    organization with the same fields share a stored copy; it is the
 //!    scope deliveries are recorded and counted in anyway.
 //! 3. One reporter reports one copy once, whatever messages carry it and
-//!    however often: the claim is the copy's reference, not the message.
+//!    however often: the claim is the copy's reference, not the message
+//!    (an administrator's: the message's digest, so one copy counts once
+//!    in the global counters). The claim is the only record of what was
+//!    counted, on which keys (`rp_store::spam::decide_claim`): a
+//!    correction takes the reporter's own label back on those keys and
+//!    counts the new one there, never on another presentation's network,
+//!    and a label told late never beats one given after it, even a repeat.
 //!    A message that was not delivered (appended, imported, written by
 //!    the user, or older than the window) changes no sender's reputation
 //!    (rule 9), and a report reaches only the sender of the copy reported,
@@ -453,22 +459,21 @@ pub fn message_keys(raw: &[u8], view: &rp_spam::MessageView, hostname: &str) -> 
 
 /// The copy reference and presenting network that the stored message's
 /// `X-Spam-Copy` fields name for the organization `org` (rule 2): exactly
-/// one distinct verifying field, in this very message (its digest). Inbound
-/// SMTP writes one; several that verify were put there by someone else.
+/// one verifying field, in this very message (its digest). Inbound SMTP
+/// writes one; several that verify (even the same one twice) were put
+/// there by someone else.
 pub fn reported_copy(
     hasher: &SpamHasher,
     view: &rp_spam::MessageView,
     org: &str,
 ) -> Option<([u8; token::PART_BYTES], [u8; token::PART_BYTES])> {
     let name = reputation::COPY_FIELD.to_ascii_lowercase();
-    let mut verified: Vec<_> = view
+    let verified: Vec<_> = view
         .fields
         .iter()
         .filter(|f| f.name == name)
         .filter_map(|f| hasher.verify(&f.value, org, &view.digest))
         .collect();
-    verified.sort();
-    verified.dedup();
     match verified.as_slice() {
         [one] => Some(*one),
         _ => None,
@@ -572,9 +577,13 @@ impl ReputationTrainer {
                 .map(|keys| (reference, keys)),
             None => None,
         };
-        // One reporter reports one copy once, whatever message carries it
-        // (rule 2): the claim is the copy's reference.
+        // The claim key (rule 3, `decide_claim` rule 4): a user's is the
+        // organization's reference to the copy, so one reporter reports one
+        // copy once whatever message carries it; an administrator's is the
+        // message's digest, which no organization changes, so one copy
+        // counts once in the global counters.
         let (claim, hashed): (Vec<u8>, Vec<(String, Vec<u8>)>) = match delivered {
+            Some((_, keys)) if event.source.is_admin() => (event.view.digest.to_vec(), keys),
             Some((reference, keys)) => (reference.to_vec(), keys),
             // Rule 4.
             None if event.source.is_admin() => (

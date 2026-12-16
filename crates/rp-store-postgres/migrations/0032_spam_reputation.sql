@@ -100,10 +100,17 @@ CREATE TABLE spam_fingerprint_report (
     PRIMARY KEY (fingerprint, org_id)
 );
 
--- Reports already applied, so the feedback worker may repeat one (rule 6):
--- per area (reputation, campaign), reporter (an account, or admin) and
--- message digest, the label it counted as and, for campaigns, the
--- fingerprint it went to.
+-- Report claims: the only record of what a reporter's reports counted
+-- (rp_store::spam::decide_claim). Per area (reputation, campaign), reporter
+-- (an account, or admin) and claim key (`digest`: the organization's
+-- reference to the copy for a user, the message digest for an
+-- administrator or an import, the fingerprint for a campaign): the label
+-- counted, where it falls in the order labels were given (one told late
+-- never replaces one given after it), when it was given, and what it was
+-- counted on, fixed by the first report: the keys (`kinds`, `keys`, in
+-- parallel) for reputation, the fingerprint (`target`) for a campaign. A
+-- correction takes the old label back and counts the new one on those, so
+-- every counter is the sum over the claims of their stored keys.
 CREATE TABLE spam_report (
     area TEXT NOT NULL,
     reporter TEXT NOT NULL,
@@ -111,12 +118,25 @@ CREATE TABLE spam_report (
     org_id TEXT NOT NULL,
     label TEXT NOT NULL,
     target BIGINT,
+    kinds TEXT[] NOT NULL DEFAULT '{}',
+    keys BYTEA[] NOT NULL DEFAULT '{}',
     at BIGINT NOT NULL,
     -- Where the label falls in the order labels were given
     -- (rp_spam::Given): one told late never replaces one given after it.
     label_order BYTEA NOT NULL DEFAULT '\x'::BYTEA,
     PRIMARY KEY (area, reporter, digest)
 );
+-- A reporter's earlier claim of a campaign is found by the fingerprint's
+-- bands (two fingerprints within distance 3 share one), not by reading
+-- every claim of the reporter: an administrator's imports make many.
+CREATE INDEX spam_report_campaign_band0 ON spam_report (reporter, spam_band(target, 0))
+    WHERE area = 'campaign';
+CREATE INDEX spam_report_campaign_band1 ON spam_report (reporter, spam_band(target, 1))
+    WHERE area = 'campaign';
+CREATE INDEX spam_report_campaign_band2 ON spam_report (reporter, spam_band(target, 2))
+    WHERE area = 'campaign';
+CREATE INDEX spam_report_campaign_band3 ON spam_report (reporter, spam_band(target, 3))
+    WHERE area = 'campaign';
 CREATE INDEX spam_report_at ON spam_report (at);
 
 -- The keys each delivered copy had, per organization and the

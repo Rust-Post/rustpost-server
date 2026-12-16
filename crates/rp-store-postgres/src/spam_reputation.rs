@@ -12,7 +12,8 @@ use crate::{PostgresStore, map_err};
 use async_trait::async_trait;
 use rp_core::AccountId;
 use rp_store::spam::{
-    DeliveryRecord, HalfLives, ReportChange, ReputationRecord, ReputationStore, SpamReport,
+    ClaimDecision, DeliveryRecord, HalfLives, ReportChange, ReportClaim, ReputationRecord,
+    ReputationStore, SpamReport, decide_claim,
 };
 use rp_store::{Result, StoreError};
 use sqlx::postgres::PgRow;
@@ -159,106 +160,110 @@ async fn upsert(conn: &mut Conn, mut updates: Vec<Update>, half_lives: HalfLives
     Ok(())
 }
 
-/// What a report does (see [`claim_report`]).
-pub(crate) struct Claim {
-    pub change: ReportChange,
-    /// The fingerprint the first report went to, or the one given.
-    pub target: Option<i64>,
-    /// For a correction: when the label it replaces was given.
-    pub replaced_at: Option<i64>,
-}
-
-/// What a report does, once per `(area, reporter, digest)` (rule 6): the
-/// change and, for a correction, the target the first report went to and
-/// when the label it replaces was given. `target` is stored with a first
-/// report.
-pub(crate) async fn claim_report(
+/// The claim stored for `(area, reporter, claim key)`, locked until the
+/// transaction ends.
+async fn locked_claim(
     conn: &mut Conn,
     area: &str,
     report: &SpamReport,
-    target: Option<i64>,
-) -> Result<Option<Claim>> {
-    if report.label != "spam" && report.label != "ham" {
-        return Err(StoreError::Backend("a report is spam or ham".into()));
-    }
-    let inserted = sqlx::query(
-        "INSERT INTO spam_report (area, reporter, digest, org_id, label, target, at, \
-         label_order) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
-         ON CONFLICT (area, reporter, digest) DO NOTHING",
-    )
-    .bind(area)
-    .bind(&report.reporter)
-    .bind(&report.digest)
-    .bind(&report.org)
-    .bind(&report.label)
-    .bind(target)
-    .bind(report.at)
-    .bind(&report.order)
-    .execute(&mut *conn)
-    .await
-    .map_err(map_err)?
-    .rows_affected();
-    if inserted == 1 {
-        return Ok(Some(Claim {
-            change: ReportChange::Added,
-            target,
-            replaced_at: None,
-        }));
-    }
-    // There is one, committed: a concurrent insert of the same report made
-    // ours wait and do nothing.
+) -> Result<Option<ReportClaim>> {
     let row = sqlx::query(
-        "SELECT label, target, at, label_order FROM spam_report \
+        "SELECT label, label_order, at, kinds, keys, target FROM spam_report \
          WHERE area = $1 AND reporter = $2 AND digest = $3 FOR UPDATE",
     )
     .bind(area)
     .bind(&report.reporter)
     .bind(&report.digest)
-    .fetch_one(&mut *conn)
+    .fetch_optional(&mut *conn)
     .await
     .map_err(map_err)?;
-    let label: String = row.try_get("label").map_err(map_err)?;
-    let old_target: Option<i64> = row.try_get("target").map_err(map_err)?;
-    let old_at: i64 = row.try_get("at").map_err(map_err)?;
-    let old_order: Vec<u8> = row.try_get("label_order").map_err(map_err)?;
-    // The same label, or an older one told late: nothing changes. A
-    // reporter's last label is the one given last, in the order labels
-    // were given (rp_spam::Given, exactly the queue's order;
-    // docs/spam-engine.md 8, queue rule 10), whatever order the events
-    // arrive in.
-    if label == report.label || report.order < old_order {
+    let Some(row) = row else {
         return Ok(None);
+    };
+    let kinds: Vec<String> = row.try_get("kinds").map_err(map_err)?;
+    let keys: Vec<Vec<u8>> = row.try_get("keys").map_err(map_err)?;
+    Ok(Some(ReportClaim {
+        label: row.try_get("label").map_err(map_err)?,
+        order: row.try_get("label_order").map_err(map_err)?,
+        at: row.try_get("at").map_err(map_err)?,
+        keys: kinds.into_iter().zip(keys).collect(),
+        target: row.try_get("target").map_err(map_err)?,
+    }))
+}
+
+/// Decides a report against its stored claim ([`decide_claim`], which
+/// holds every rule), with the claim row locked, and stores the claim it
+/// decides. The caller applies the decision's counts in the same
+/// transaction. `incoming` carries the report's label, order, time and,
+/// for a first report, the keys or target the claim is counted on.
+pub(crate) async fn claim_report(
+    conn: &mut Conn,
+    area: &str,
+    report: &SpamReport,
+    incoming: ReportClaim,
+) -> Result<Option<ClaimDecision>> {
+    if incoming.label != "spam" && incoming.label != "ham" {
+        return Err(StoreError::Backend("a report is spam or ham".into()));
     }
+    let mut stored = locked_claim(conn, area, report).await?;
+    if stored.is_none() {
+        let (kinds, keys): (Vec<String>, Vec<Vec<u8>>) = incoming.keys.iter().cloned().unzip();
+        let inserted = sqlx::query(
+            "INSERT INTO spam_report (area, reporter, digest, org_id, label, target, kinds, \
+               keys, at, label_order) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+             ON CONFLICT (area, reporter, digest) DO NOTHING",
+        )
+        .bind(area)
+        .bind(&report.reporter)
+        .bind(&report.digest)
+        .bind(&report.org)
+        .bind(&incoming.label)
+        .bind(incoming.target)
+        .bind(kinds)
+        .bind(keys)
+        .bind(incoming.at)
+        .bind(&incoming.order)
+        .execute(&mut *conn)
+        .await
+        .map_err(map_err)?
+        .rows_affected();
+        if inserted == 1 {
+            return Ok(decide_claim(None, &incoming));
+        }
+        // A concurrent first report of the same claim made ours wait; it
+        // is committed now.
+        stored = locked_claim(conn, area, report).await?;
+    }
+    let Some(decision) = decide_claim(stored.as_ref(), &incoming) else {
+        return Ok(None);
+    };
     sqlx::query(
-        "UPDATE spam_report SET label = $4, at = $5, label_order = $7, \
-         target = coalesce(target, $6) WHERE area = $1 AND reporter = $2 AND digest = $3",
+        "UPDATE spam_report SET label = $4, label_order = $5, at = $6 \
+         WHERE area = $1 AND reporter = $2 AND digest = $3",
     )
     .bind(area)
     .bind(&report.reporter)
     .bind(&report.digest)
-    .bind(&report.label)
-    .bind(report.at)
-    .bind(target)
-    .bind(&report.order)
+    .bind(&decision.claim.label)
+    .bind(&decision.claim.order)
+    .bind(decision.claim.at)
     .execute(&mut *conn)
     .await
     .map_err(map_err)?;
-    Ok(Some(Claim {
-        change: ReportChange::Corrected,
-        target: old_target.or(target),
-        replaced_at: Some(old_at),
-    }))
+    Ok(Some(decision))
 }
 
-/// `(spam, ham)` a report adds: one of its label, and one of the other
-/// label less for a correction.
-pub(crate) fn report_counts(label: &str, change: ReportChange) -> (i64, i64) {
-    let undo = i64::from(change == ReportChange::Corrected);
-    if label == "spam" {
-        (1, -undo)
-    } else {
-        (-undo, 1)
+/// `(spam, ham)` a decision changes a count by.
+pub(crate) fn decision_counts(decision: &ClaimDecision) -> (i64, i64) {
+    let mut counts = (0, 0);
+    for (label, by) in [(&decision.undo, -1), (&decision.apply, 1)] {
+        match label.as_ref().map(|(l, _)| l.as_str()) {
+            Some("spam") => counts.0 += by,
+            Some(_) => counts.1 += by,
+            None => {}
+        }
     }
+    counts
 }
 
 fn record(row: &PgRow) -> Result<ReputationRecord> {
@@ -374,43 +379,56 @@ impl ReputationStore for PostgresStore {
         half_lives: HalfLives,
     ) -> Result<Option<ReportChange>> {
         let report = report.clone();
-        let keys = keys.to_vec();
+        let incoming = ReportClaim {
+            label: report.label.clone(),
+            order: report.order.clone(),
+            at: report.at,
+            keys: keys.to_vec(),
+            target: None,
+        };
         write!(self, |c| async move {
-            let Some(claim) = claim_report(c, "reputation", &report, None).await? else {
+            let Some(decision) = claim_report(c, "reputation", &report, incoming).await? else {
                 return Ok::<_, StoreError>(None);
             };
-            let spam = report.label == "spam";
-            if let Some(at) = claim.replaced_at {
-                let (kinds, hashes): (Vec<String>, Vec<Vec<u8>>) = keys.iter().cloned().unzip();
+            // Exactly the decision's counts, on the claim's stored keys.
+            let (kinds, hashes): (Vec<String>, Vec<Vec<u8>>) =
+                decision.claim.keys.iter().cloned().unzip();
+            if let Some((label, at)) = &decision.undo {
+                let spam = label == "spam";
                 sqlx::query(UNDO)
                     .bind(&report.org)
-                    .bind(kinds)
-                    .bind(hashes)
+                    .bind(&kinds)
+                    .bind(&hashes)
                     .bind(at)
-                    .bind(if spam { 0.0 } else { 1.0 })
                     .bind(if spam { 1.0 } else { 0.0 })
+                    .bind(if spam { 0.0 } else { 1.0 })
                     .bind(half_lives.long)
                     .bind(half_lives.short)
                     .execute(&mut *c)
                     .await
                     .map_err(map_err)?;
             }
-            let updates = keys
-                .into_iter()
-                .map(|(kind, key)| Update {
-                    org: report.org.clone(),
-                    kind,
-                    key,
-                    messages: 0.0,
-                    spam: if spam { 1.0 } else { 0.0 },
-                    ham: if spam { 0.0 } else { 1.0 },
-                    short: 0.0,
-                    first_seen: report.at,
-                    at: report.at,
-                })
-                .collect();
-            upsert(c, updates, half_lives).await?;
-            Ok(Some(claim.change))
+            if let Some((label, at)) = &decision.apply {
+                let spam = label == "spam";
+                let updates = decision
+                    .claim
+                    .keys
+                    .iter()
+                    .map(|(kind, key)| Update {
+                        org: report.org.clone(),
+                        kind: kind.clone(),
+                        key: key.clone(),
+                        messages: 0.0,
+                        spam: if spam { 1.0 } else { 0.0 },
+                        ham: if spam { 0.0 } else { 1.0 },
+                        short: 0.0,
+                        first_seen: *at,
+                        at: *at,
+                    })
+                    .collect();
+                upsert(c, updates, half_lives).await?;
+            }
+            Ok(decision.change)
         })
     }
 

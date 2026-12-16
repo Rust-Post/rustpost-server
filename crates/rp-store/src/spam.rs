@@ -542,7 +542,9 @@ pub struct HalfLives {
 pub struct SpamReport {
     /// The reporting account, or `admin`.
     pub reporter: String,
-    /// The message's digest (SHA-256 of its Message-ID and body).
+    /// The claim key ([`decide_claim`] rule 4): the organization's
+    /// reference to the copy for a user, the message's digest for an
+    /// administrator or an import, the fingerprint for a campaign report.
     pub digest: Vec<u8>,
     /// The organization the report counts for, "" for everyone.
     pub org: String,
@@ -555,6 +557,102 @@ pub struct SpamReport {
     /// reporter's label is replaced only by one given at the same point or
     /// later (docs/spam-engine.md 8, queue rule 10).
     pub order: Vec<u8>,
+}
+
+/// One reporter's claim on a copy or a campaign: the only record of what
+/// their reports counted (docs/spam-engine.md 8, "reputation").
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReportClaim {
+    /// spam or ham.
+    pub label: String,
+    /// Where the label falls in the order labels were given
+    /// (`rp_spam::Given::key`; empty sorts first).
+    pub order: Vec<u8>,
+    /// When the counted label was given, Unix seconds: what taking it back
+    /// decays by.
+    pub at: i64,
+    /// The keys `(kind, key hash)` it was counted on (reputation).
+    pub keys: Vec<(String, Vec<u8>)>,
+    /// The fingerprint it was counted on (campaigns).
+    pub target: Option<i64>,
+}
+
+/// What [`decide_claim`] says to do, all in one transaction with the
+/// claim locked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClaimDecision {
+    /// The claim to store.
+    pub claim: ReportClaim,
+    /// Take back one of this label, given at this time, on the claim's
+    /// keys (or target).
+    pub undo: Option<(String, i64)>,
+    /// Count one of this label, given at this time, on the claim's keys
+    /// (or target).
+    pub apply: Option<(String, i64)>,
+    pub change: Option<ReportChange>,
+}
+
+/// Decides every report, from the claim stored for its reporter and claim
+/// key (or none) and the incoming report: the claim to store and the
+/// counts to change. `None`: nothing to write. Rules:
+///
+/// 1. A report whose order is below the stored claim's changes nothing:
+///    a label told late never replaces one given after it.
+/// 2. A report whose order is at or after the stored claim's, with the
+///    same label, only advances the stored order: it counts nothing, and
+///    a later label of the other kind told late (rule 1) then loses to it.
+/// 3. A report whose order is at or after the stored claim's, with the
+///    other label, takes the stored label back on the stored keys (as of
+///    when it was given) and counts the new label on the stored keys,
+///    never on the report's own keys.
+/// 4. The claim key is the caller's: a user's report claims the
+///    organization's reference to the copy (one reporter, one copy, whatever
+///    message carries it); an administrator's or an import's claims the
+///    message's digest, which no organization changes (one copy counts once
+///    in the global counters); a campaign report claims the fingerprint.
+/// 5. A claim's keys (or target) are fixed by its first report. A later
+///    report of the same claim from another presentation of the copy
+///    (another network) does only rules 1 to 3, on the stored keys.
+pub fn decide_claim(stored: Option<&ReportClaim>, report: &ReportClaim) -> Option<ClaimDecision> {
+    let Some(stored) = stored else {
+        return Some(ClaimDecision {
+            claim: report.clone(),
+            undo: None,
+            apply: Some((report.label.clone(), report.at)),
+            change: Some(ReportChange::Added),
+        });
+    };
+    // Rule 1.
+    if report.order < stored.order {
+        return None;
+    }
+    // Rule 2.
+    if report.label == stored.label {
+        if report.order == stored.order {
+            return None;
+        }
+        return Some(ClaimDecision {
+            claim: ReportClaim {
+                order: report.order.clone(),
+                ..stored.clone()
+            },
+            undo: None,
+            apply: None,
+            change: None,
+        });
+    }
+    // Rule 3, on the stored keys (rule 5).
+    Some(ClaimDecision {
+        claim: ReportClaim {
+            label: report.label.clone(),
+            order: report.order.clone(),
+            at: report.at,
+            ..stored.clone()
+        },
+        undo: Some((stored.label.clone(), stored.at)),
+        apply: Some((report.label.clone(), report.at)),
+        change: Some(ReportChange::Corrected),
+    })
 }
 
 /// What a report changed: `None` when it was a repeat.
@@ -953,4 +1051,172 @@ impl<T> SpamStore for T where
         + ModelStore
         + crate::spam_classify::ClassifyStore
 {
+}
+
+#[cfg(test)]
+mod claim_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn claim(label: &str, order: u8, keys: &[u8]) -> ReportClaim {
+        ReportClaim {
+            label: label.into(),
+            order: vec![order],
+            at: i64::from(order),
+            keys: keys.iter().map(|k| ("ip".to_owned(), vec![*k])).collect(),
+            target: None,
+        }
+    }
+
+    /// Every stored state against every incoming label and order.
+    #[test]
+    fn every_case() {
+        let other = |label: &str| if label == "spam" { "ham" } else { "spam" };
+        for incoming in ["spam", "ham"] {
+            let first = decide_claim(None, &claim(incoming, 5, &[1])).unwrap();
+            assert_eq!(first.claim, claim(incoming, 5, &[1]));
+            assert_eq!(first.apply, Some((incoming.to_owned(), 5)));
+            assert_eq!(
+                (first.undo, first.change),
+                (None, Some(ReportChange::Added))
+            );
+            for stored_label in ["spam", "ham"] {
+                let stored = claim(stored_label, 5, &[1]);
+                for order in [4u8, 5, 6] {
+                    // The incoming report comes from another presentation.
+                    let report = claim(incoming, order, &[2]);
+                    let decision = decide_claim(Some(&stored), &report);
+                    let case = format!("stored {stored_label}@5, incoming {incoming}@{order}");
+                    if order < 5 || (order == 5 && incoming == stored_label) {
+                        assert_eq!(decision, None, "{case}");
+                    } else if incoming == stored_label {
+                        let d = decision.unwrap();
+                        // Only the order moves: the counted label keeps
+                        // when it was given.
+                        assert_eq!(
+                            d.claim,
+                            ReportClaim {
+                                order: vec![order],
+                                ..claim(stored_label, 5, &[1])
+                            },
+                            "{case}"
+                        );
+                        assert_eq!((d.undo, d.apply, d.change), (None, None, None), "{case}");
+                    } else {
+                        let d = decision.unwrap();
+                        assert_eq!(
+                            d.claim,
+                            ReportClaim {
+                                at: i64::from(order),
+                                ..claim(incoming, order, &[1])
+                            },
+                            "{case}: the stored keys stay"
+                        );
+                        assert_eq!(d.undo, Some((other(incoming).to_owned(), 5)), "{case}");
+                        assert_eq!(
+                            d.apply,
+                            Some((incoming.to_owned(), i64::from(order))),
+                            "{case}"
+                        );
+                        assert_eq!(d.change, Some(ReportChange::Corrected), "{case}");
+                    }
+                }
+            }
+        }
+    }
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            (z ^ (z >> 31)) % n
+        }
+    }
+
+    /// Several reporters label several copies, each copy presented from
+    /// several networks, in any order: told late, repeated, corrected, from
+    /// another presentation. After every step, every key's counters are the
+    /// sum over the current claims of their stored keys, and each claim
+    /// holds its reporter's last label.
+    #[test]
+    fn counters_are_the_sum_of_the_claims() {
+        for seed in 0..300u64 {
+            let mut rng = Rng(seed);
+            let mut claims: BTreeMap<(u64, u64), ReportClaim> = BTreeMap::new();
+            // The last label each reporter gave each claim, by order.
+            let mut given: BTreeMap<(u64, u64), (Vec<u8>, String)> = BTreeMap::new();
+            let mut counters: BTreeMap<(String, Vec<u8>), (i64, i64)> = BTreeMap::new();
+            let mut trace = Vec::new();
+            for step in 0..200 {
+                let reporter = rng.below(3);
+                let copy = rng.below(3);
+                // A copy's keys: its address, and the presenting network.
+                let network = rng.below(3) as u8;
+                let keys = vec![
+                    ("address".to_owned(), vec![copy as u8]),
+                    ("ip".to_owned(), vec![100 + copy as u8 * 10 + network]),
+                ];
+                let label = if rng.below(2) == 0 { "spam" } else { "ham" };
+                let order = vec![rng.below(20) as u8, step as u8];
+                let report = ReportClaim {
+                    label: label.into(),
+                    order: order.clone(),
+                    at: step,
+                    keys,
+                    target: None,
+                };
+                trace.push(format!(
+                    "{reporter} {label} copy {copy} net {network} order {order:?}"
+                ));
+                let key = (reporter, copy);
+                if let Some(d) = decide_claim(claims.get(&key), &report) {
+                    let mut change = |label: &str, by: i64| {
+                        for k in &d.claim.keys {
+                            let c = counters.entry(k.clone()).or_default();
+                            if label == "spam" {
+                                c.0 += by;
+                            } else {
+                                c.1 += by;
+                            }
+                        }
+                    };
+                    if let Some((label, _)) = &d.undo {
+                        change(label, -1);
+                    }
+                    if let Some((label, _)) = &d.apply {
+                        change(label, 1);
+                    }
+                    claims.insert(key, d.claim);
+                }
+                let last = given.entry(key).or_insert((order.clone(), label.into()));
+                if order >= last.0 {
+                    *last = (order, label.into());
+                }
+                // Every key's counters are the sum over the claims.
+                let mut expect: BTreeMap<(String, Vec<u8>), (i64, i64)> = BTreeMap::new();
+                for c in claims.values() {
+                    for k in &c.keys {
+                        let e = expect.entry(k.clone()).or_default();
+                        if c.label == "spam" {
+                            e.0 += 1;
+                        } else {
+                            e.1 += 1;
+                        }
+                    }
+                }
+                counters.retain(|_, v| *v != (0, 0));
+                assert_eq!(counters, expect, "seed {seed}: {trace:#?}");
+                for (key, c) in &claims {
+                    assert_eq!(
+                        c.label, given[key].1,
+                        "seed {seed}, claim {key:?}: {trace:#?}"
+                    );
+                }
+            }
+        }
+    }
 }
