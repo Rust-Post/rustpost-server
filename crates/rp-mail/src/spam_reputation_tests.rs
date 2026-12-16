@@ -215,6 +215,7 @@ impl Env {
             account: Some(&id),
             org: Some(&org),
             domain: None,
+            given_at: crate::unix_now(),
         };
         ReputationTrainer::with_hasher(
             self.store.clone(),
