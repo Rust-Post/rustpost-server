@@ -29,6 +29,14 @@ const MAX_CONNECTIONS: u32 = 3;
 
 static SWEPT: AtomicBool = AtomicBool::new(false);
 
+/// How many schemas one test process migrates or drops at a time. Each of
+/// those transactions locks every object of a schema (about 350), and the
+/// server's lock table is shared by every connection: with PostgreSQL's
+/// defaults (64 locks per transaction, 100 connections) a dozen at once
+/// can exhaust it ("out of shared memory") on a machine with many cores.
+const SCHEMA_WORK: usize = 4;
+static SCHEMA_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(SCHEMA_WORK);
+
 /// The parsed `RUSTPOST_TEST_POSTGRES_URL`. Panics if it is missing or
 /// malformed.
 pub fn base_options() -> PgConnectOptions {
@@ -52,6 +60,10 @@ pub async fn store() -> PostgresStore {
         .await
         .unwrap_or_else(|error| panic!("cannot connect to {URL_VAR}: {error}"));
     if !SWEPT.swap(true, Ordering::SeqCst) {
+        let _gate = SCHEMA_GATE
+            .acquire()
+            .await
+            .expect("the gate is never closed");
         sweep(&mut admin).await;
     }
     let name = format!(
@@ -67,9 +79,14 @@ pub async fn store() -> PostgresStore {
 
     // From here on, a panic drops the schema again.
     let schema = Schema { base, name };
+    let gate = SCHEMA_GATE
+        .acquire()
+        .await
+        .expect("the gate is never closed");
     let mut store = PostgresStore::connect(schema.options(), MAX_CONNECTIONS, false)
         .await
         .unwrap_or_else(|error| panic!("cannot open a store in {}: {error}", schema.name));
+    drop(gate);
     store.schema = Some(schema);
     store
 }
@@ -518,6 +535,7 @@ impl Drop for Schema {
                 .build()
                 .map_err(|error| error.to_string())?;
             runtime.block_on(async {
+                let _gate = SCHEMA_GATE.acquire().await.map_err(|e| e.to_string())?;
                 let mut conn = base.connect().await.map_err(|e| e.to_string())?;
                 // Never hang a test run on a lock; a schema left behind is
                 // swept by a later run.
