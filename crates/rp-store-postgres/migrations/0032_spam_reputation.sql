@@ -116,30 +116,35 @@ CREATE TABLE spam_report (
 );
 CREATE INDEX spam_report_at ON spam_report (at);
 
--- The keys each delivered message had, per organization and keyed hash
--- of the message digest (SHA-256 of Message-ID and body): what the
--- analyzer authenticated at delivery (docs/spam-engine.md rule 9). A
--- user's report of the message uses these keys and nothing its header
--- fields claim, so a message a user wrote or appended changes no sender's
--- reputation. It is also what counts a message once: the counters grow
--- only by the rows inserted here, so a message presented again (a retry
--- after a temporary failure, another node, a batch sent again) adds
--- nothing. Kept 30 days.
+-- The keys each delivered copy had, per organization and keyed copy id.
+-- A copy is one sender's presentation of one message: a hash of the
+-- message digest (SHA-256 of Message-ID and body), the envelope sender,
+-- the client network and the From author (rp_spam::reputation::copy_id).
+-- A sending server retrying after a temporary failure presents the same
+-- copy; other senders sending the same text present copies of their own.
+-- The keys are what the analyzer authenticated at delivery
+-- (docs/spam-engine.md rule 9): a user's report of a stored copy uses
+-- these and nothing its header fields claim, so a message a user wrote or
+-- appended changes no sender's reputation, and a report reaches the sender
+-- of the copy reported. It is also what counts a copy once: the counters
+-- grow only by the rows inserted here, so a copy presented again (a retry,
+-- another node, a batch sent again) adds nothing. Kept 30 days.
 CREATE TABLE spam_delivery (
     org_id TEXT NOT NULL,
-    digest BYTEA NOT NULL,
+    copy BYTEA NOT NULL,
     kind TEXT NOT NULL,
     key BYTEA NOT NULL,
     at BIGINT NOT NULL,
-    PRIMARY KEY (org_id, digest, kind)
+    PRIMARY KEY (org_id, copy, kind)
 );
 CREATE INDEX spam_delivery_at ON spam_delivery (at);
 
--- Messages already counted for campaigns, by keyed digest: a message
--- presented again (a retry after a temporary failure, another node, a batch
--- sent again) counts once. Kept 30 days, like spam_delivery.
+-- Copies already counted for campaigns, by keyed copy id (see
+-- spam_delivery): a copy presented again (a retry after a temporary
+-- failure, another node, a batch sent again) counts once; other senders'
+-- copies of the same text count each. Kept 30 days, like spam_delivery.
 CREATE TABLE spam_campaign_sighting (
-    digest BYTEA PRIMARY KEY,
+    copy BYTEA PRIMARY KEY,
     at BIGINT NOT NULL
 );
 CREATE INDEX spam_campaign_sighting_at ON spam_campaign_sighting (at);

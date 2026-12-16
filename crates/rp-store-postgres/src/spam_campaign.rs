@@ -74,17 +74,17 @@ fn reports_of(orgs: &str) -> String {
 /// message a concurrent transaction inserted first waits for it and then
 /// counts nothing. Returns how many messages counted.
 const SIGHT: &str = "WITH input AS ( \
-       SELECT DISTINCT ON (digest) * FROM unnest($1::bytea[], $2::int8[], $3::int8[], \
-         $4::bool[], $5::int8[]) AS u(digest, hash, sender, authenticated, at) \
-       ORDER BY digest, at, hash), \
+       SELECT DISTINCT ON (copy) * FROM unnest($1::bytea[], $2::int8[], $3::int8[], \
+         $4::bool[], $5::int8[]) AS u(copy, hash, sender, authenticated, at) \
+       ORDER BY copy, at, hash), \
      new AS ( \
-       INSERT INTO spam_campaign_sighting (digest, at) \
-       SELECT digest, at FROM input ORDER BY digest \
-       ON CONFLICT (digest) DO NOTHING RETURNING digest), \
+       INSERT INTO spam_campaign_sighting (copy, at) \
+       SELECT copy, at FROM input ORDER BY copy \
+       ON CONFLICT (copy) DO NOTHING RETURNING copy), \
      fresh AS ( \
        SELECT i.hash, i.sender, i.authenticated, i.at, \
          CASE WHEN i.authenticated THEN 0 ELSE floor(i.at::numeric / 86400)::int8 END AS day \
-       FROM input i JOIN new USING (digest)), \
+       FROM input i JOIN new USING (copy)), \
      days AS ( \
        SELECT fresh.*, max(day) OVER (PARTITION BY hash) AS bday FROM fresh), \
      agg AS ( \
@@ -182,7 +182,7 @@ impl CampaignStore for PostgresStore {
         }
         let mut columns = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for row in rows {
-            columns.0.push(row.digest.clone());
+            columns.0.push(row.copy.clone());
             columns.1.push(row.hash);
             columns.2.push(row.sender);
             columns.3.push(row.authenticated);

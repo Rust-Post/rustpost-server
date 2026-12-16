@@ -60,10 +60,12 @@ fn candidate(record: &FingerprintRecord) -> Candidate {
 /// authenticated)`.
 type Seen = First<(u64, u32, bool)>;
 
-/// What the campaign analyzer reads and records through. A delivered
-/// message is buffered by its keyed digest and counted once by the store
-/// however often it is presented (a retry after a temporary failure,
-/// another node, a batch sent again).
+/// What the campaign analyzer reads and records through. A delivered copy
+/// (one sender's presentation of one message,
+/// `rp_spam::reputation::copy_id`) is buffered by its keyed copy id and
+/// counted once by the store however often it is presented (a retry after
+/// a temporary failure, another node, a batch sent again); other senders'
+/// copies of the same text are sightings of their own.
 pub struct CampaignSource {
     store: Arc<dyn Store>,
     hasher: Arc<SpamHasher>,
@@ -94,7 +96,7 @@ impl CampaignSource {
                         .map(|(digest, seen)| {
                             let (hash, sender, authenticated) = seen.value;
                             SightingRecord {
-                                digest: digest.clone(),
+                                copy: digest.clone(),
                                 hash: hash as i64,
                                 sender: i64::from(sender),
                                 authenticated,
@@ -154,7 +156,7 @@ impl CampaignData for CampaignSource {
     fn sighting(&self, sighting: Sighting) {
         let sender = self.hasher.sender(&sighting.sender);
         self.writer.record(
-            self.hasher.message(&sighting.digest),
+            self.hasher.copy(&sighting.copy),
             First::new(
                 sighting.at,
                 (sighting.target, sender, sighting.authenticated),

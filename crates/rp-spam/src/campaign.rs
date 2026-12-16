@@ -91,9 +91,11 @@ pub struct Query {
 /// One delivered message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sighting {
-    /// The message's digest (SHA-256 of its Message-ID and body): a message
-    /// presented again (a retry after a temporary failure) counts once.
-    pub digest: [u8; 32],
+    /// Which sender's copy of which message this is
+    /// ([`crate::reputation::copy_id`]): a copy presented again (a retry
+    /// after a temporary failure) counts once; other senders' copies of
+    /// the same text count each.
+    pub copy: [u8; 32],
     /// The fingerprint it counts for: the nearest match, or its own.
     pub target: u64,
     /// Who sent it (From address, else the envelope sender, else the IP),
@@ -346,7 +348,7 @@ impl SpamAnalyzer for CampaignAnalyzer {
             let output = judge(input, &fingerprint, &matched, now);
             if input.purpose == Purpose::Delivery {
                 self.data.sighting(Sighting {
-                    digest: input.view.digest,
+                    copy: crate::reputation::copy_of(input),
                     target: matched.first().map_or(fingerprint.hash, |c| c.hash),
                     sender: sender_of(input),
                     authenticated: input.authenticated(),

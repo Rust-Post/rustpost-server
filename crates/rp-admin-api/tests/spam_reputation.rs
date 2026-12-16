@@ -173,7 +173,7 @@ impl Env {
         let deliveries: Vec<DeliveryRecord> = (0..10u8)
             .map(|m| DeliveryRecord {
                 org: self.org.clone(),
-                digest: vec![m; 16],
+                copy: vec![m; 16],
                 kind: "address".into(),
                 key: address.clone(),
                 at: NOW,
@@ -206,7 +206,7 @@ impl Env {
         // Two campaigns: one seen often, one reported.
         let sightings: Vec<SightingRecord> = (0..43u32)
             .map(|m| SightingRecord {
-                digest: m.to_be_bytes().to_vec(),
+                copy: m.to_be_bytes().to_vec(),
                 hash: if m < 40 { 0x00ff } else { -2 },
                 sender: 7,
                 authenticated: false,

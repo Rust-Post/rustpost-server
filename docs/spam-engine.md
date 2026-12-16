@@ -412,9 +412,9 @@ distance 3 always share a band; with a larger `maxDistance` a match is
 found only when a band agrees. A delivered message counts as a sighting of
 the nearest match (or of its own fingerprint, which then becomes one).
 
-Each fingerprint counts sightings (a message once, however often it is
-presented: `spam_campaign_sighting` remembers messages by keyed digest for
-30 days), a bottom-64 sketch of its senders'
+Each fingerprint counts sightings (each sender's copy once, however
+often it is presented; see "copies" under reputation), a bottom-64 sketch
+of its senders'
 keyed 32-bit hashes (an estimate of distinct senders within about 13%),
 the sketch of the unauthenticated senders of the latest day with such
 sightings, and spam/ham reports per organization. Score comes only from
@@ -452,11 +452,20 @@ Each counter (messages, spam, ham) is stored as of its last update and
 decays exponentially with `halfLifeDays` (30); a short counter of messages
 decays with a one-day half-life. Adding an update made at `t` to a counter
 as of `T` gives the counter as of `max(t, T)` whatever the order, so nodes
-may write in any order. A delivered message counts once per organization
-and key however often it is presented (the sending server retrying after a
-temporary failure such as a 451, another node, a batch sent again after a
-lost answer): sightings are buffered per node by organization and keyed
-message digest, keeping the first presentation, and written in batches
+may write in any order.
+
+Copies: a delivered copy is one sender's presentation of one message,
+identified by the message digest (SHA-256 of Message-ID and body), the
+envelope sender, the client network (/24, /64) and the From author. A
+sending server retrying after a temporary failure (a 451) keeps all four
+and presents the same copy; other senders sending the same text, with or
+without the same Message-ID, present copies of their own, each counted for
+its own sender and as a sighting of its own (so `CAMPAIGN_BURST` counts
+exact copies from many senders). A copy counts once per organization and
+key however often it is presented (a retry, another node, a batch sent
+again after a lost answer): sightings are buffered per node by
+organization and keyed copy id, keeping the first presentation, and
+written in batches
 every 5 seconds or 500 messages (bounded at 20 000); the store records each
 delivery and adds to the counters in one statement, only for deliveries it
 did not already have (`spam_delivery`, 30 days). A crash loses what was
@@ -486,11 +495,16 @@ drop below a threshold seconds after reaching it.
   list or automated mail (rule 10).
 
 Feedback reports reach exactly the keys the analyzer authenticated when
-the message was delivered to the reporter's organization: each delivery
-records them per organization and keyed message digest (kept 30 days). A
-message that was not delivered there (appended, imported, written by the
-user, or older) changes no sender's reputation, whatever its header fields
-claim. Administrator training of a message without such a record falls
+the reported copy was delivered to the reporter's organization: each
+delivery records them per organization and keyed copy id (kept 30 days).
+The copy of a stored message is read from it: its digest, the envelope
+sender of our leading `Return-Path` field, the client address of our first
+`Received` field, its From. A report of one sender's copy therefore reaches
+that sender and not another who sent the same text. A message that was not
+delivered there (appended, imported, written by the user, or older)
+changes no sender's reputation, whatever its header fields claim: a forged
+field can only name a copy really delivered, with the same text from the
+same sender. Administrator training of a message without such a record falls
 back to this server's own `Authentication-Results` field (the address and
 domain only when it says the From domain authenticated, the network from
 its `policy.iprev`).
@@ -751,8 +765,8 @@ jobs (`spam_job`) with progress. `rustpost antispam train` does the same from th
 - 0032 `spam_reputation`, `spam_correspondent`, `spam_fingerprint`,
   `spam_fingerprint_report`, `spam_report` (reports applied, for
   idempotence), `spam_delivery` (the keys of delivered messages, for
-  reports, and to count a message once), `spam_campaign_sighting` (to
-  count a message once for campaigns), and the SQL
+  reports, and to count each sender's copy once), `spam_campaign_sighting`
+  (the same for campaigns), and the SQL
   functions `spam_decay`, `spam_sketch` and `spam_band`.
 - 0033 `spam_model`, `spam_corpus`.
 - 0034 `spam_classify_queue` (lane F, [classify.md](classify.md)).

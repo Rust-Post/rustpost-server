@@ -284,6 +284,59 @@ impl Counters {
     }
 }
 
+/// Which sender's copy of which message a presentation is: the message's
+/// digest (SHA-256 of its Message-ID and body) with the envelope sender,
+/// the client's network ([`ip_prefix`]) and the From author. A sending
+/// server retrying after a temporary failure presents the same copy (it
+/// keeps all four); other senders sending the same text, with or without
+/// the same Message-ID, present other copies, each counted for its own
+/// sender (docs/spam-engine.md rules 9, 10). The trainer finds the copy of
+/// a stored message from the same four: its digest, our `Return-Path` and
+/// `Received` fields, its From.
+pub fn copy_id(
+    digest: &[u8; 32],
+    mail_from: &str,
+    client_ip: Option<IpAddr>,
+    author: Option<&str>,
+) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(b"rp-spam copy\0");
+    hash.update(digest);
+    // As our `Return-Path` field writes it: anything but printable ASCII
+    // becomes `?`.
+    let envelope: String = mail_from
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_graphic() {
+                c.to_ascii_lowercase()
+            } else {
+                '?'
+            }
+        })
+        .collect();
+    for part in [
+        envelope,
+        client_ip.map(ip_prefix).unwrap_or_default(),
+        author.unwrap_or_default().trim().to_lowercase(),
+    ] {
+        hash.update((part.len() as u64).to_be_bytes());
+        hash.update(part.as_bytes());
+    }
+    hash.finalize().into()
+}
+
+/// The copy an analysed message is ([`copy_id`]).
+pub fn copy_of(input: &Input) -> [u8; 32] {
+    copy_id(
+        &input.view.digest,
+        &input.envelope.mail_from,
+        input.envelope.client_ip,
+        input.view.author().and_then(|a| a.address.as_deref()),
+    )
+}
+
 /// A decayed count in whole messages, for thresholds (rule 4).
 fn whole(count: f64) -> f64 {
     count.round()
@@ -325,10 +378,12 @@ pub struct Found {
 pub struct Sighting {
     /// The recipients' organizations; never empty.
     pub orgs: Vec<String>,
-    /// The message's digest (SHA-256 of its Message-ID and body): the
-    /// store remembers which keys a delivered message had, so a report of
-    /// it later uses those and nothing its header fields claim.
-    pub digest: [u8; 32],
+    /// Which sender's copy of which message this is ([`copy_id`]): the
+    /// store remembers which keys a delivered copy had, so a report of it
+    /// later reaches that sender and nothing its header fields claim, and
+    /// a copy presented again (a retry after a temporary failure) counts
+    /// once.
+    pub copy: [u8; 32],
     pub keys: Vec<Key>,
     pub at: i64,
     /// `reputation.halfLifeDays` of the settings the message was analysed
@@ -490,7 +545,7 @@ pub fn sighting(input: &Input, sender: &Sender, now: i64) -> Option<Sighting> {
     }
     Some(Sighting {
         orgs: orgs.into_iter().collect(),
-        digest: input.view.digest,
+        copy: copy_of(input),
         keys,
         at: now,
         half_life_days: input.settings.reputation.half_life_days,
