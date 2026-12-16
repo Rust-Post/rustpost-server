@@ -823,10 +823,17 @@ impl Session {
             worst = worst.max(decision.disposition);
             let content = evaluation.recipients.get(at).map(|r| &r.content);
             let mut added = checked.authentication_results.clone();
+            let allowed = checked
+                .verdict
+                .sender_rule
+                .as_ref()
+                .filter(|rule| rule.action == Action::Accept)
+                .map(|rule| rule.kind);
             added.push_str(&rp_spam::headers::render(
                 &decision,
                 content,
                 &auth_tests,
+                allowed,
                 &settings.headers,
             ));
             let keys: Vec<(&str, rp_spam::Disposition)> =

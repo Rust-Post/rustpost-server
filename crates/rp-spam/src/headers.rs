@@ -68,6 +68,7 @@ pub fn render(
     decision: &Decision,
     content: Option<&ContentScore>,
     auth_tests: &[&str],
+    allowed: Option<&str>,
     settings: &Headers,
 ) -> String {
     let mut out = String::new();
@@ -88,8 +89,14 @@ pub fn render(
             decision.total,
             decision.policy.junk_threshold,
         );
-        if decision.reason != "none" {
-            status.push_str(&format!(" reason={}", decision.reason));
+        // As the inbound filter writes it: an allowed sender names the
+        // kind of entry that allowed it, and has no reason.
+        match allowed {
+            Some(kind) => status.push_str(&format!(" allow={}", safe(kind))),
+            None if decision.reason != "none" => {
+                status.push_str(&format!(" reason={}", decision.reason))
+            }
+            None => {}
         }
         out.push_str(&fold(&status));
     }
@@ -113,17 +120,33 @@ pub fn render(
     out
 }
 
-/// Folds a field at commas or spaces so no line passes 78 characters.
+/// Folds a field before spaces, so unfolding (removing the CRLFs, RFC
+/// 5322 2.2.3) gives the field back exactly; lists such as `tests=` are
+/// never broken. A single word longer than the 998-character line limit is
+/// cut at its last comma that fits and ends in `...`.
 fn fold(field: &str) -> String {
+    const SOFT: usize = 76;
+    const WORD: usize = 900;
     let mut out = String::new();
     let mut line = 0;
-    for (i, piece) in field.split_inclusive([',', ' ']).enumerate() {
-        if i > 0 && line + piece.len() > 76 {
-            out.push_str("\r\n\t");
-            line = 1;
+    for (i, word) in field.split(' ').enumerate() {
+        let word = if word.len() > WORD {
+            let cut = &word[..crate::url::cut(word, WORD).len()];
+            let end = cut.rfind(',').unwrap_or(cut.len());
+            format!("{}...", &word[..end])
+        } else {
+            word.to_owned()
+        };
+        if i > 0 {
+            if line + 1 + word.len() > SOFT {
+                out.push_str("\r\n");
+                line = 0;
+            }
+            out.push(' ');
+            line += 1;
         }
-        out.push_str(piece);
-        line += piece.len();
+        out.push_str(&word);
+        line += word.len();
     }
     out.push_str("\r\n");
     out
@@ -180,8 +203,8 @@ mod tests {
             report: true,
             ..Headers::default()
         };
-        let text = render(&decision, Some(&content), &["NO_DKIM"], &all);
-        let unfolded = text.replace("\r\n\t", "");
+        let text = render(&decision, Some(&content), &["NO_DKIM"], None, &all);
+        let unfolded = text.replace("\r\n ", " ");
         assert!(unfolded.starts_with("X-Spam-Status: Yes, score=6.5 required=5.0 tests=NO_DKIM,URL_LOOKALIKE reason=score\r\n"), "{text}");
         for field in [
             "X-Spam-Score: 6.5\r\n",
@@ -190,6 +213,19 @@ mod tests {
         ] {
             assert!(text.contains(field), "{text}");
         }
+        // An allowed sender: the entry's kind, no reason (as the inbound
+        // filter writes it).
+        let allowed = Decision {
+            disposition: Disposition::Inbox,
+            reason: "allowed",
+            total: 0.0,
+            ..decision.clone()
+        };
+        let text = render(&allowed, None, &[], Some("ip"), &Headers::default());
+        assert!(
+            text.starts_with("X-Spam-Status: No, score=0.0 required=5.0 tests=none allow=ip\r\n"),
+            "{text}"
+        );
         let none = Headers {
             status: false,
             score: false,
@@ -197,7 +233,7 @@ mod tests {
             report: false,
             strip_incoming: true,
         };
-        assert_eq!(render(&decision, Some(&content), &[], &none), "");
+        assert_eq!(render(&decision, Some(&content), &[], None, &none), "");
     }
 
     #[test]
@@ -207,7 +243,20 @@ mod tests {
             vec!["SOME_LONG_RULE_NAME"; 20].join(",")
         );
         let folded = fold(&long);
+        assert!(folded.lines().all(|l| l.len() <= 998), "{folded}");
+        // Unfolding gives the field back exactly: the list is never broken.
+        assert_eq!(folded.replace("\r\n ", " "), format!("{long}\r\n"));
+        let words = format!("X-Spam-Report: {}", vec!["RULE=1.00"; 30].join(" "));
+        let folded = fold(&words);
         assert!(folded.lines().all(|l| l.len() <= 78), "{folded}");
-        assert_eq!(folded.replace("\r\n\t", ""), format!("{long}\r\n"));
+        assert_eq!(folded.replace("\r\n ", " "), format!("{words}\r\n"));
+        // A list past the line limit is cut at a comma.
+        let huge = format!(
+            "X-Spam-Status: No, tests={}",
+            vec!["RULE_NAME_X"; 200].join(",")
+        );
+        let folded = fold(&huge);
+        assert!(folded.lines().all(|l| l.len() <= 998), "{folded}");
+        assert!(folded.contains(",RULE_NAME_X...") || folded.contains("RULE_NAME_X..."));
     }
 }

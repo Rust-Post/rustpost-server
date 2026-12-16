@@ -259,8 +259,10 @@ pub fn decide(auth: &Verdict, content: Option<&ContentScore>, policy: &Policy) -
     } else {
         (Disposition::Inbox, "none")
     };
+    // The policy's Junk stands, with its reason, unless the content asks
+    // for more (quarantine or, with contentReject, refusal).
     match floor {
-        Some(reason) if disposition == Disposition::Inbox => {
+        Some(reason) if disposition <= Disposition::Junk => {
             decision(Disposition::Junk, reason, total)
         }
         _ => decision(disposition, reason, total),
@@ -357,6 +359,30 @@ mod tests {
         assert_eq!(
             (d.disposition, d.reason),
             (Disposition::Junk, "dmarc-quarantine")
+        );
+    }
+
+    #[test]
+    fn a_policy_junk_keeps_its_reason_when_the_score_agrees() {
+        let mut auth = auth();
+        auth.score = 3.0;
+        auth.action = Action::Junk;
+        auth.reason = Some(Reason::DmarcQuarantine);
+        let d = decide(&auth, Some(&content(4.0)), &global());
+        assert_eq!(
+            (d.disposition, d.reason),
+            (Disposition::Junk, "dmarc-quarantine")
+        );
+        // Content asking for more than Junk still gets it.
+        let settings = Settings {
+            quarantine_threshold: Some(6.0),
+            ..Settings::default()
+        };
+        let p = policy(5.0, 12.0, &settings, None, None);
+        let d = decide(&auth, Some(&content(4.0)), &p);
+        assert_eq!(
+            (d.disposition, d.reason),
+            (Disposition::Quarantine, "score")
         );
     }
 

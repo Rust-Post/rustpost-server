@@ -712,9 +712,13 @@ def test_inbound_protection(server):
     check(len(results) == 2, "another server's Authentication-Results is kept")
     check("spf=pass smtp.mailfrom=eva@remote.test" in ours[0], "SPF pass is recorded")
     check("iprev=pass" in ours[0], "reverse DNS is recorded")
-    check(parsed["X-Spam-Status"].startswith("No, score=2.0 required=5.0"),
-          "X-Spam-Status explains the score")
-    check("tests=NO_DKIM,MISSING_DATE" in parsed["X-Spam-Status"], "and names the tests")
+    # The inbound filter's 2.0 (no DKIM, no Date) plus what the content
+    # filter adds for a sender seen for the first time (docs/spam-engine.md).
+    status = " ".join(parsed["X-Spam-Status"].split())
+    check(status.startswith("No, score=2.3 required=5.0"), "X-Spam-Status explains the score")
+    tests = status.split("tests=")[1].split()[0].split(",")
+    check({"NO_DKIM", "MISSING_DATE", "FIRST_TIME_SENDER"} <= set(tests), "and names the tests")
+    check(float(parsed["X-Spam-Score"]) == 2.3, "X-Spam-Score gives the same score")
 
     try:
         send(server, "spoofed-reject", sender="ceo@strict.test")
