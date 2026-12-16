@@ -519,13 +519,19 @@ async fn one_of_many_nodes_claims_a_model_job() {
 }
 
 #[tokio::test]
-async fn the_generic_claimer_leaves_model_jobs_alone() {
+async fn the_bayes_claimer_leaves_model_jobs_alone() {
     let store = testing::store().await;
     let spam = store.spam();
     spam.create_spam_job(job("t1", JOB_TRAIN_MODEL, 1))
         .await
         .unwrap();
-    assert_eq!(spam.claim_spam_job("generic", 5, 100).await.unwrap(), None);
+    let bayes = ["train-mailbox", "train-file"];
+    assert_eq!(
+        spam.claim_spam_job_of(&bayes, "bayes", 5, 100)
+            .await
+            .unwrap(),
+        None
+    );
     assert!(spam.claim_model_job("n1", 5, 100).await.unwrap().is_some());
 }
 

@@ -343,7 +343,13 @@ async fn jobs_are_claimed_once_and_reclaimed_after_their_lease() {
         .iter()
         .map(|owner| {
             let store = store.clone();
-            tokio::spawn(async move { store.spam().claim_spam_job(owner, 10, 100).await.unwrap() })
+            tokio::spawn(async move {
+                store
+                    .spam()
+                    .claim_spam_job_of(&["train-file"], owner, 10, 100)
+                    .await
+                    .unwrap()
+            })
         })
         .collect();
     let mut taken = Vec::new();
@@ -372,7 +378,11 @@ async fn jobs_are_claimed_once_and_reclaimed_after_their_lease() {
     );
     // Once its lease ran out another node takes the oldest over; the old
     // owner can no longer write.
-    let again = spam.claim_spam_job("n9", 300, 400).await.unwrap().unwrap();
+    let again = spam
+        .claim_spam_job_of(&["train-file"], "n9", 300, 400)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(
         (again.id.as_str(), again.state.as_str()),
         ("j1", JOB_RUNNING)
@@ -403,7 +413,7 @@ async fn jobs_are_claimed_once_and_reclaimed_after_their_lease() {
     );
     assert_eq!(spam.spam_jobs(10).await.unwrap().len(), 2);
     assert!(
-        spam.claim_spam_job("n9", 1000, 1100)
+        spam.claim_spam_job_of(&["train-file"], "n9", 1000, 1100)
             .await
             .unwrap()
             .is_none()
