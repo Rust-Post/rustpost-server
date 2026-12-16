@@ -19,6 +19,7 @@ mod model;
 mod resolve;
 mod routes;
 mod sieve;
+mod spam_classify;
 mod tracking;
 
 pub use auth::Caller;
@@ -64,6 +65,12 @@ pub struct Admin {
     tls_cert_path: Option<PathBuf>,
     /// This node's `[managesieve] listen`, shown on the filter settings.
     sieve_listener: Option<String>,
+    /// The content filter and its local models. `None`: the classify
+    /// endpoints answer 409.
+    classify: Option<(
+        Arc<rp_mail::spam::SpamRuntime>,
+        Arc<rp_mail::classify::ClassifyRuntime>,
+    )>,
 }
 
 impl Admin {
@@ -81,7 +88,19 @@ impl Admin {
             tls_chain: Arc::new([]),
             tls_cert_path: None,
             sieve_listener: None,
+            classify: None,
         }
+    }
+
+    /// The content filter's runtime and its local models
+    /// (docs/classify.md).
+    pub fn with_classify(
+        mut self,
+        spam: Arc<rp_mail::spam::SpamRuntime>,
+        classify: Arc<rp_mail::classify::ClassifyRuntime>,
+    ) -> Self {
+        self.classify = Some((spam, classify));
+        self
     }
 
     /// The crypto domain (docs/crypto.md 6).
@@ -231,6 +250,8 @@ pub fn router<S: Clone + Send + Sync + 'static>(admin: Admin) -> Router<S> {
             get(antispam::list_senders).post(antispam::create_sender),
         )
         .route("/antispam/senders/{id}", delete(antispam::delete_sender))
+        .route("/antispam/engine/classify", get(spam_classify::status))
+        .route("/antispam/engine/classify/test", post(spam_classify::test))
         .route(
             "/sieve/settings",
             get(sieve::get_settings).patch(sieve::update_settings),
@@ -325,6 +346,8 @@ impl Modify for Security {
         antispam::list_senders,
         antispam::create_sender,
         antispam::delete_sender,
+        spam_classify::status,
+        spam_classify::test,
         sieve::get_settings,
         sieve::update_settings,
         sieve::get_domain,
@@ -381,6 +404,14 @@ impl Modify for Security {
         antispam::SenderEntry,
         antispam::SenderEntryList,
         antispam::CreateSenderEntry,
+        spam_classify::ClassifyStatus,
+        spam_classify::ModelStatus,
+        spam_classify::QueueStatus,
+        spam_classify::WorkerError,
+        spam_classify::ClassifyTestRequest,
+        spam_classify::ClassifyTest,
+        spam_classify::CategoryScore,
+        spam_classify::PhishingScore,
         sieve::SieveSettings,
         sieve::UpdateSieveSettings,
         sieve::DomainSieveSettings,
