@@ -11,6 +11,7 @@
 pub mod buffer;
 pub mod campaign;
 pub mod catalog;
+pub mod dataset;
 pub mod decide;
 pub mod engine;
 pub mod evaluate;
@@ -38,3 +39,9 @@ pub use message::MessageView;
 pub use metrics::Metrics;
 pub use score::{ContentScore, Plan, Side, Signal};
 pub use settings::{Mode, Settings};
+
+/// The analyzers that need nothing but the message: no database, no
+/// network. What the evaluation tool and the console's offline checks run.
+pub fn offline_analyzers() -> Vec<std::sync::Arc<dyn SpamAnalyzer>> {
+    Vec::new()
+}
