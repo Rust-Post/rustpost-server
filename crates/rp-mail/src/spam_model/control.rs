@@ -44,7 +44,9 @@ use rp_spam::features::FeatureKey;
 use rp_spam::metrics::Metrics;
 use rp_spam::ml::{Evaluation, LogisticModel, MlAnalyzer, Model, Sample, TrainConfig, TrainError};
 use rp_spam::{Label, features};
-use rp_store::spam::{Activation, ActiveGuard, CorpusCounts, CorpusSample, JobFence, ModelRecord};
+use rp_store::spam::{
+    Activation, ActiveGuard, CorpusCounts, CorpusCursor, CorpusSample, JobFence, ModelRecord,
+};
 use std::fmt;
 use std::sync::Arc;
 
@@ -128,7 +130,7 @@ pub trait Port: Send + Sync {
     fn page(
         &self,
         label: Label,
-        after: Option<(i64, Vec<u8>)>,
+        after: Option<CorpusCursor>,
         limit: i64,
     ) -> BoxFuture<'_, PortResult<Vec<CorpusSample>>>;
     /// Trains on the blocking pool.
@@ -414,7 +416,7 @@ async fn load(
     for label in [Label::Spam, Label::Ham] {
         let mut used = 0usize;
         let mut count = 0u64;
-        let mut after: Option<(i64, Vec<u8>)> = None;
+        let mut after: Option<CorpusCursor> = None;
         let mut pages = 0u32;
         'pages: loop {
             let page = port.page(label, after.clone(), options.page).await?;
@@ -425,7 +427,7 @@ async fn load(
             let Some(last) = page.last() else {
                 break;
             };
-            after = Some((last.created_at, last.digest.clone()));
+            after = Some(last.cursor());
             let last_page = (page.len() as i64) < options.page;
             for stored in page {
                 if count >= options.max_per_class {

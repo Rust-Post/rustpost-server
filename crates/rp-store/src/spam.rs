@@ -707,11 +707,17 @@ pub trait CampaignStore: Send + Sync + 'static {
 /// The job kind of a model training.
 pub const JOB_TRAIN_MODEL: &str = "train-model";
 
-/// One labelled message of the model corpus. The digest identifies it: a
-/// message labelled again replaces its row (a correction flips the label).
+/// Where a corpus page continues: after `(created_at, digest, org key)`.
+pub type CorpusCursor = (i64, Vec<u8>, String);
+
+/// One labelled message of the model corpus. The organization and the
+/// digest identify it: each organization's label of a message is its own
+/// sample, and the same organization labelling it again replaces its row
+/// (a correction flips that organization's label only).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CorpusSample {
-    /// SHA-256 of Message-ID and body.
+    /// The message digest (SHA-256 of Message-ID and body) hashed again
+    /// under a key derived from the installation secret.
     pub digest: Vec<u8>,
     /// `spam` or `ham`.
     pub label: String,
@@ -729,6 +735,18 @@ pub struct CorpusSample {
     pub account: Option<AccountId>,
     /// When it was (last) labelled.
     pub created_at: i64,
+}
+
+impl CorpusSample {
+    /// The organization part of the row's key: its id, or "" for imports.
+    pub fn org_key(&self) -> String {
+        self.org.map(|o| o.to_string()).unwrap_or_default()
+    }
+
+    /// The cursor that continues a page after this sample.
+    pub fn cursor(&self) -> CorpusCursor {
+        (self.created_at, self.digest.clone(), self.org_key())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -816,7 +834,7 @@ pub trait ModelStore: Send + Sync + 'static {
         &self,
         label: &str,
         feature_space: i64,
-        after: Option<(i64, Vec<u8>)>,
+        after: Option<CorpusCursor>,
         limit: i64,
     ) -> Result<Vec<CorpusSample>>;
     /// Deletes the oldest samples of `label` beyond the newest `keep`, and
