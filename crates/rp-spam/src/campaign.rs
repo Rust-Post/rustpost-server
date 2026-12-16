@@ -12,8 +12,9 @@
 //!    reports only when `campaign.shareReports` is on (rule 7).
 //! 3. `CAMPAIGN_BURST` needs `burstSenders` distinct unauthenticated
 //!    senders of the campaign in the latest day with sightings (that day or
-//!    the one before), and never fires for authenticated mail that says it
-//!    is a list, bulk or a machine's.
+//!    the one before), and fires only for an unauthenticated message: the
+//!    copies' senders are claims anybody can make, so they never count
+//!    against mail authenticated for its sender, bulk or not (rule 10).
 //! 4. Messages with fewer than [`crate::simhash::MIN_SHINGLES`] shingles
 //!    are not fingerprinted, looked up or recorded.
 //! 5. Analysing a message for a test records nothing. A delivered message
@@ -271,8 +272,7 @@ pub fn judge(input: &Input, fingerprint: &Fingerprint, matched: &[Candidate], no
         }
     }
 
-    let bulk = input.authenticated() && (input.view.is_bulk() || input.view.is_automated());
-    if !bulk && burst_senders >= settings.burst_senders {
+    if !input.authenticated() && burst_senders >= settings.burst_senders {
         output.hits.push(
             Hit::new(
                 "CAMPAIGN_BURST",
@@ -546,6 +546,19 @@ mod tests {
         );
         let (output, _) = run(vec![seen.clone()], &list).await;
         assert_eq!(output.hits, []);
+        // Authenticated and personal: the copies' senders are claims.
+        let personal = input(TEXT, true, "", Settings::default());
+        let (output, _) = run(vec![seen.clone()], &personal).await;
+        assert_eq!(output.hits, []);
+        // A list header proves nothing without authentication.
+        let unauthenticated_list = input(
+            TEXT,
+            false,
+            "List-Id: <news.sender.test>\r\n",
+            Settings::default(),
+        );
+        let (output, _) = run(vec![seen.clone()], &unauthenticated_list).await;
+        assert_eq!(output.hits.len(), 1);
         // A burst two days old is over.
         seen.burst_day = day(NOW) - 2;
         let (output, _) = run(vec![seen], &unauthenticated).await;
