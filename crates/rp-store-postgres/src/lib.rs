@@ -109,6 +109,8 @@ mod spam_engine;
 #[cfg(test)]
 mod spam_engine_tests;
 mod spam_model;
+#[cfg(test)]
+mod spam_model_tests;
 mod spam_reputation;
 #[cfg(test)]
 mod spam_reputation_tests;

@@ -666,9 +666,159 @@ pub trait CampaignStore: Send + Sync + 'static {
     async fn purge_fingerprints(&self, before: i64, limit: i64) -> Result<u64>;
 }
 
+/// The job kind of a model training.
+pub const JOB_TRAIN_MODEL: &str = "train-model";
+
+/// One labelled message of the model corpus. The digest identifies it: a
+/// message labelled again replaces its row (a correction flips the label).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CorpusSample {
+    /// SHA-256 of Message-ID and body.
+    pub digest: Vec<u8>,
+    /// `spam` or `ham`.
+    pub label: String,
+    /// `user`, `admin` or `import`.
+    pub source: String,
+    pub extractor_version: i64,
+    /// `u32` hash and `f32` value pairs, little-endian.
+    pub features: Vec<u8>,
+    pub org: Option<OrgId>,
+    /// When it was (last) labelled.
+    pub created_at: i64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CorpusCounts {
+    pub spam: i64,
+    pub ham: i64,
+    /// When the newest sample was labelled.
+    pub newest: Option<i64>,
+}
+
+/// A stored model version, without its weights.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelRecord {
+    pub id: String,
+    /// Assigned by the store, growing.
+    pub version: i64,
+    pub created_at: i64,
+    pub dimension_bits: i64,
+    pub extractor_version: i64,
+    /// JSON.
+    pub metrics: String,
+    pub samples: i64,
+    pub active: bool,
+    pub activated_at: Option<i64>,
+    /// Unique per activation, growing: set each time the version becomes
+    /// the active one, so a version activated again is told apart.
+    pub activation: Option<i64>,
+    pub created_by: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewModel {
+    pub id: String,
+    pub created_at: i64,
+    pub dimension_bits: i64,
+    pub extractor_version: i64,
+    pub weights: Vec<u8>,
+    pub metrics: String,
+    pub samples: i64,
+    pub created_by: String,
+}
+
+/// What an activation requires of the model active when it happens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ActiveGuard {
+    /// Whatever is active (an administrator's choice).
+    Any,
+    /// Only if the activation with this number, or none, is still the
+    /// current one (a training that compared its model against it). A
+    /// version activated away and back again has a new number.
+    Expect(Option<i64>),
+}
+
+/// The job a write is made for: the store refuses the write when the job
+/// is not running for `owner` when it acts (taken over or cancelled).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobFence {
+    pub job: String,
+    pub owner: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Activation {
+    /// The model is active now (it may have been already).
+    Activated,
+    NotFound,
+    /// The guard failed: this one is active instead.
+    Changed {
+        active: Option<String>,
+    },
+    /// The fence's job is no longer its owner's; nothing changed.
+    Fenced,
+}
+
 /// Statistical models and their corpus (docs/spam-engine.md 5 ml). Lane E.
 #[async_trait]
-pub trait ModelStore: Send + Sync + 'static {}
+pub trait ModelStore: Send + Sync + 'static {
+    /// Adds the sample, or replaces the one with its digest.
+    async fn put_corpus_sample(&self, sample: CorpusSample) -> Result<()>;
+    /// Samples per label of this extractor version.
+    async fn corpus_counts(&self, extractor_version: i64) -> Result<CorpusCounts>;
+    /// Samples of one label and extractor version, newest first, after
+    /// `(created_at, digest)` when given.
+    async fn corpus_page(
+        &self,
+        label: &str,
+        extractor_version: i64,
+        after: Option<(i64, Vec<u8>)>,
+        limit: i64,
+    ) -> Result<Vec<CorpusSample>>;
+    /// Deletes the oldest samples of `label` beyond the newest `keep`, and
+    /// samples of other extractor versions than `extractor_version`.
+    async fn trim_corpus(&self, label: &str, keep: i64, extractor_version: i64) -> Result<u64>;
+
+    /// Stores a new, inactive version and returns it with its number;
+    /// `None` when `fence` fails.
+    async fn insert_model(
+        &self,
+        model: NewModel,
+        fence: Option<JobFence>,
+    ) -> Result<Option<ModelRecord>>;
+    /// Every version, newest first.
+    async fn models(&self) -> Result<Vec<ModelRecord>>;
+    async fn model(&self, id: &str) -> Result<Option<ModelRecord>>;
+    async fn active_model(&self) -> Result<Option<ModelRecord>>;
+    async fn model_weights(&self, id: &str) -> Result<Option<Vec<u8>>>;
+    /// Makes `id` the only active version if `guard` holds, and bumps the
+    /// antispam revision when that changed anything. Activations are
+    /// serialized: of two racing ones with the same `Expect` guard, one
+    /// sees the other's result.
+    async fn activate_model(
+        &self,
+        id: &str,
+        guard: ActiveGuard,
+        fence: Option<JobFence>,
+        now: i64,
+    ) -> Result<Activation>;
+    /// Deletes inactive versions other than the newest `keep` ones.
+    async fn prune_models(&self, keep: i64) -> Result<u64>;
+
+    /// Like [`SpamEngineStore::claim_spam_job`], for jobs of kind
+    /// [`JOB_TRAIN_MODEL`] only.
+    async fn claim_model_job(
+        &self,
+        owner: &str,
+        now: i64,
+        lease_until: i64,
+    ) -> Result<Option<SpamJobRecord>>;
+    /// Whether a training job is queued, or running with a lease that has
+    /// not run out at `now`.
+    async fn model_job_pending(&self, now: i64) -> Result<bool>;
+    /// When the newest training job that ended (done or failed) ended.
+    async fn last_model_job_end(&self) -> Result<Option<i64>>;
+}
 
 /// Everything the engine stores.
 pub trait SpamStore:

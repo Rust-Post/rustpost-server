@@ -1050,6 +1050,10 @@ async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<
             .zip(spam_parts.as_ref().map(|parts| parts.classify.clone()));
         web.metrics_token = config.antispam.metrics_token.clone();
         web.spam_bayes = spam_parts.as_ref().and_then(|parts| parts.bayes.clone());
+        web.spam_models = spam
+            .as_ref()
+            .and(spam_parts.as_ref())
+            .map(|parts| parts.models.clone());
         web.calendars = calendars.clone();
         web.crypto = crypto.clone();
         web.tls_names = tls_names(&config);

@@ -22,6 +22,7 @@ mod sieve;
 mod spam_bayes;
 mod spam_classify;
 mod spam_engine;
+mod spam_models;
 mod spam_reputation;
 mod spam_rspamd;
 mod tracking;
@@ -84,6 +85,9 @@ pub struct Admin {
     )>,
     /// The Bayesian classifier's learning. `None`: its endpoints answer 409.
     spam_bayes: Option<Arc<rp_mail::spam_bayes::SpamBayes>>,
+    /// The content filter's statistical model. `None`: its endpoints
+    /// answer 409.
+    spam_models: Option<rp_mail::spam_model::Models>,
 }
 
 impl Admin {
@@ -105,6 +109,7 @@ impl Admin {
             spam_settings: None,
             classify: None,
             spam_bayes: None,
+            spam_models: None,
         }
     }
 
@@ -122,6 +127,12 @@ impl Admin {
     /// The content filter's Bayesian classifier (docs/spam-engine.md 8).
     pub fn with_spam_bayes(mut self, bayes: Arc<rp_mail::spam_bayes::SpamBayes>) -> Self {
         self.spam_bayes = Some(bayes);
+        self
+    }
+
+    /// The content filter's model service of this node.
+    pub fn with_spam_models(mut self, models: rp_mail::spam_model::Models) -> Self {
+        self.spam_models = Some(models);
         self
     }
 
@@ -343,6 +354,15 @@ pub fn router<S: Clone + Send + Sync + 'static>(admin: Admin) -> Router<S> {
             "/antispam/engine/rspamd/test",
             post(spam_rspamd::test_rspamd),
         )
+        .route("/antispam/engine/models", get(spam_models::list_models))
+        .route(
+            "/antispam/engine/models/train",
+            post(spam_models::train_model),
+        )
+        .route(
+            "/antispam/engine/models/{id}/activate",
+            post(spam_models::activate_model),
+        )
         .route(
             "/sieve/settings",
             get(sieve::get_settings).patch(sieve::update_settings),
@@ -462,6 +482,9 @@ impl Modify for Security {
         spam_rspamd::test_rspamd,
         spam_classify::status,
         spam_classify::test,
+        spam_models::list_models,
+        spam_models::train_model,
+        spam_models::activate_model,
         sieve::get_settings,
         sieve::update_settings,
         sieve::get_domain,
@@ -553,6 +576,10 @@ impl Modify for Security {
         spam_classify::ClassifyTest,
         spam_classify::CategoryScore,
         spam_classify::PhishingScore,
+        spam_models::ModelVersion,
+        spam_models::ModelList,
+        spam_models::Corpus,
+        spam_models::ModelJob,
         sieve::SieveSettings,
         sieve::UpdateSieveSettings,
         sieve::DomainSieveSettings,

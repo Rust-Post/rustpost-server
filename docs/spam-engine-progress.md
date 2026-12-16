@@ -53,8 +53,10 @@ D Rspamd, E logistic regression, F local models, W web console.
 - [ ] Wiring in `rustpost` (sources, writers' run and shutdown, listeners, submit observer, daily purge)
 
 ## Phase 5: logistic regression (lane E)
-- [ ] Features, SGD training, validation metrics, model versions, rollback, reload
-- [ ] Migration 0033, corpus
+- [x] Features, SGD training, validation metrics, model versions, rollback, reload
+- [x] Migration 0033, corpus
+- [x] Admin API: model versions, training, activation (docs/admin-api.md)
+- [ ] Wiring (integrator): `Models` per node, corpus listener in the feedback worker, `run_jobs` and `run_scheduler` spawned, `reload_model` on every antispam sync tick, `Admin::with_spam_models`
 
 ## Lane F: local models ([classify.md](classify.md), branch `feature/spam-classify`)
 - [x] rp-classify: tokenizer (matches the reference library), tract inference behind `onnx`

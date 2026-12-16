@@ -32,6 +32,8 @@ pub struct SpamParts {
     pub runtime: Arc<SpamRuntime>,
     /// The optional local models (docs/classify.md).
     pub classify: Arc<rp_mail::classify::ClassifyRuntime>,
+    /// The statistical model's service on this node.
+    pub models: rp_mail::spam_model::Models,
     /// The feedback queue, training jobs and Bayes cleanup, once started.
     pub bayes: Option<Arc<rp_mail::spam_bayes::SpamBayes>>,
     /// Told about every message learned (docs/spam-engine.md 8).
@@ -89,6 +91,8 @@ impl SpamParts {
             campaigns.clone(),
         )));
         analyzers.push(rspamd.clone());
+        let ml = Arc::new(rp_spam::ml::MlAnalyzer::new());
+        analyzers.push(ml.clone());
         let classify = Arc::new(rp_mail::classify::ClassifyRuntime::new());
         analyzers.push(classify.analyzer());
         let publish = rspamd.clone();
@@ -100,6 +104,8 @@ impl SpamParts {
             publishers,
         ));
         let engine = runtime.engine.clone();
+        let node = format!("{}/{}", config.hostname, std::process::id());
+        let models = rp_mail::spam_model::Models::new(mail, engine.clone(), ml, node.clone());
         let listeners: Vec<Arc<dyn TrainingListener>> = vec![
             Arc::new(
                 ReputationTrainer::new(store.clone(), engine.clone(), &config.hostname)
@@ -107,6 +113,7 @@ impl SpamParts {
                     .context("setting up reputation feedback")?,
             ),
             Arc::new(CampaignTrainer::new(store.clone(), engine.clone())),
+            models.corpus_listener(),
             Arc::new(rp_spam::rspamd::RspamdLearner::new(
                 rspamd_client,
                 metrics,
@@ -146,11 +153,32 @@ impl SpamParts {
                 Box::pin(async move { stop.shutdown(WRITER_SHUTDOWN).await })
             }));
         }
-        let node = format!("{}/{}", config.hostname, std::process::id());
         starts.push(Box::pin(purge_loop(store, engine, node)));
+        // The statistical model: trainings, the retraining schedule, and
+        // loading the active version (docs/spam-engine.md 5, ml).
+        for run in [
+            Box::pin({
+                let models = models.clone();
+                async move {
+                    models.run_jobs().await;
+                    Ok(())
+                }
+            }) as Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>>,
+            Box::pin({
+                let models = models.clone();
+                async move {
+                    models.run_scheduler().await;
+                    Ok(())
+                }
+            }),
+            Box::pin(reload_loop(models.clone())),
+        ] {
+            starts.push(run);
+        }
         Ok(Self {
             runtime,
             classify,
+            models,
             bayes: None,
             listeners,
             observers,
@@ -225,6 +253,19 @@ async fn housekeeping(mail: Mail, hostname: String) -> anyhow::Result<()> {
             Err(error) => tracing::warn!(%error, "content filter housekeeping failed"),
         }
         tokio::time::sleep(HOUSEKEEPING_EVERY).await;
+    }
+}
+
+/// How often the active model version is checked; one row read when
+/// nothing changed.
+const MODEL_RELOAD_EVERY: Duration = Duration::from_secs(10);
+
+async fn reload_loop(models: rp_mail::spam_model::Models) -> anyhow::Result<()> {
+    loop {
+        if let Err(error) = models.reload_model().await {
+            tracing::warn!(%error, "could not load the content filter's model");
+        }
+        tokio::time::sleep(MODEL_RELOAD_EVERY).await;
     }
 }
 

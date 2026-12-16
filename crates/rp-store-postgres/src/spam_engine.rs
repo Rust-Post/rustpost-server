@@ -4,7 +4,7 @@
 use crate::{PostgresStore, map_err};
 use async_trait::async_trait;
 use rp_core::{AccountId, BlobHash};
-use rp_store::spam::{JOB_CANCELLED, JOB_QUEUED, JOB_RUNNING};
+use rp_store::spam::{JOB_CANCELLED, JOB_QUEUED, JOB_RUNNING, JOB_TRAIN_MODEL};
 use rp_store::{
     DisagreementRecord, QuarantineQuery, QuarantineRecord, Result, SpamEngineStore, SpamJobRecord,
     SpamPolicyRecord, SpamSettingsRecord, StoreError,
@@ -492,8 +492,8 @@ impl SpamEngineStore for PostgresStore {
     ) -> Result<Option<SpamJobRecord>> {
         let sql = format!(
             "UPDATE spam_job SET state = '{JOB_RUNNING}', owner = $1, lease_until = $2, updated_at = $3 \
-             WHERE id = (SELECT id FROM spam_job \
-                 WHERE state = '{JOB_QUEUED}' OR (state = '{JOB_RUNNING}' AND lease_until < $3) \
+             WHERE id = (SELECT id FROM spam_job WHERE kind <> '{JOB_TRAIN_MODEL}' AND \
+                 (state = '{JOB_QUEUED}' OR (state = '{JOB_RUNNING}' AND lease_until < $3)) \
                  ORDER BY created_at, id LIMIT 1 FOR UPDATE SKIP LOCKED) \
              RETURNING {JOB_COLUMNS}"
         );
