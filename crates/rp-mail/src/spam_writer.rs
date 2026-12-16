@@ -89,6 +89,15 @@ impl<K: Ord + Send + 'static, V: Merge + Send + 'static> Writer<K, V> {
         let Some(batch) = self.buffer().next(self.now(), closing) else {
             return false;
         };
+        // A step dropped before its answer (a caller's time limit, an
+        // aborted task) reports the batch failed, or it would stay in
+        // flight for good and nothing would be written again.
+        let mut pending = InFlight {
+            writer: self,
+            id: &batch.id,
+            attempt: batch.attempt,
+            armed: true,
+        };
         let write = (self.sink)(batch.id.clone(), batch.entries.clone());
         let answer = match tokio::time::timeout(self.timeout, write).await {
             Ok(Ok(_)) => Answer::Applied,
@@ -101,6 +110,7 @@ impl<K: Ord + Send + 'static, V: Merge + Send + 'static> Writer<K, V> {
                 Answer::Failed
             }
         };
+        pending.armed = false;
         let outcome = self
             .buffer()
             .done(&batch.id, batch.attempt, answer, self.now());
@@ -132,6 +142,26 @@ impl<K: Ord + Send + 'static, V: Merge + Send + 'static> Writer<K, V> {
         let flushed = tokio::time::timeout(limit, async { while self.step(true).await {} }).await;
         if flushed.is_err() {
             tracing::warn!(writer = self.name, "counters not written before shutdown");
+        }
+    }
+}
+
+/// The batch a step has in flight, until its answer.
+struct InFlight<'a, K: Ord + Send + 'static, V: Merge + Send + 'static> {
+    writer: &'a Writer<K, V>,
+    id: &'a str,
+    attempt: u32,
+    armed: bool,
+}
+
+impl<K: Ord + Send + 'static, V: Merge + Send + 'static> Drop for InFlight<'_, K, V> {
+    fn drop(&mut self) {
+        if self.armed {
+            let now = self.writer.now();
+            self.writer
+                .buffer()
+                .done(self.id, self.attempt, Answer::Failed, now);
+            tracing::warn!(writer = self.writer.name, batch = %self.id, "writing counters was cancelled");
         }
     }
 }
@@ -237,6 +267,8 @@ mod tests {
             sink(written.clone(), 0, 0),
         ));
         tokio::spawn(writer.clone().run());
+        // The task is asleep when the buffer fills: only the wake-up sends.
+        tokio::time::sleep(Duration::from_millis(1)).await;
         for key in 0..10 {
             writer.record(key, Count(1));
         }
@@ -247,5 +279,35 @@ mod tests {
         let log = written.lock().unwrap().clone();
         assert_eq!(log.len(), 2);
         assert_eq!(log[1].1, [(42, 1)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_write_does_not_wedge_the_writer() {
+        let written: Written = Arc::default();
+        // The first write hangs past the shutdown's time limit.
+        let writer = Arc::new(
+            Writer::new("test", config(), 1, sink(written.clone(), 0, 1))
+                .with_timeout(Duration::from_secs(60)),
+        );
+        writer.record(1, Count(1));
+        writer.shutdown(Duration::from_secs(1)).await;
+        assert!(written.lock().unwrap().is_empty());
+        tokio::spawn(writer.clone().run());
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let log = written.lock().unwrap().clone();
+        assert_eq!(log.len(), 1, "{log:?}");
+        assert_eq!(writer.stats().applied, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_retries_until_everything_is_written() {
+        let written: Written = Arc::default();
+        let writer = Writer::new("test", config(), 1, sink(written.clone(), 1, 0));
+        writer.record(1, Count(1));
+        writer.shutdown(Duration::from_secs(5)).await;
+        // The first write reached the store but its answer was lost; the
+        // retry is recognised.
+        assert_eq!(written.lock().unwrap().len(), 1);
+        assert_eq!(writer.stats().applied, 1);
     }
 }

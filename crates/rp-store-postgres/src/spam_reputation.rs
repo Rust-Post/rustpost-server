@@ -12,7 +12,8 @@ use crate::{PostgresStore, map_err};
 use async_trait::async_trait;
 use rp_core::AccountId;
 use rp_store::spam::{
-    HalfLives, ReportChange, ReputationDelta, ReputationRecord, ReputationStore, SpamReport,
+    DeliveryRecord, HalfLives, ReportChange, ReputationDelta, ReputationRecord, ReputationStore,
+    SpamReport,
 };
 use rp_store::{Result, StoreError};
 use sqlx::postgres::PgRow;
@@ -23,7 +24,8 @@ type Conn = sqlx::PgConnection;
 /// Batch ids are kept this long; a node gives a batch up within minutes.
 const BATCH_RETENTION: i64 = 86_400;
 
-/// Adds `rows` to the counters (see the module's comment).
+/// Adds `rows` to the counters (see the module's comment). Only [`UNDO`]
+/// subtracts, so only it needs to stop at zero.
 const UPSERT: &str = "INSERT INTO spam_reputation AS r \
        (org_id, kind, key, messages, spam, ham, short, first_seen, updated_at) \
      SELECT * FROM unnest($1::text[], $2::text[], $3::bytea[], $4::float8[], $5::float8[], \
@@ -44,6 +46,21 @@ const UPSERT: &str = "INSERT INTO spam_reputation AS r \
          ELSE r.short + spam_decay(EXCLUDED.short, (r.updated_at - EXCLUDED.updated_at)::float8, $11) END, \
        first_seen = LEAST(r.first_seen, EXCLUDED.first_seen), \
        updated_at = GREATEST(r.updated_at, EXCLUDED.updated_at)";
+
+/// Takes back a report's label as of when it was given: one `label`
+/// (decayed since `at`) less on the keys' rows that exist, never below 0.
+const UNDO: &str = "UPDATE spam_reputation AS r SET \
+       spam = greatest(0, CASE WHEN $4 >= r.updated_at \
+         THEN spam_decay(r.spam, ($4 - r.updated_at)::float8, $7) - $5 \
+         ELSE r.spam - spam_decay($5, (r.updated_at - $4)::float8, $7) END), \
+       ham = greatest(0, CASE WHEN $4 >= r.updated_at \
+         THEN spam_decay(r.ham, ($4 - r.updated_at)::float8, $7) - $6 \
+         ELSE r.ham - spam_decay($6, (r.updated_at - $4)::float8, $7) END), \
+       messages = spam_decay(r.messages, ($4 - r.updated_at)::float8, $7), \
+       short = spam_decay(r.short, ($4 - r.updated_at)::float8, $8), \
+       updated_at = GREATEST(r.updated_at, $4) \
+     FROM unnest($2::text[], $3::bytea[]) AS k(kind, key) \
+     WHERE r.org_id = $1 AND r.kind = k.kind AND r.key = k.key";
 
 /// One counter update: `(org, kind, key, messages, spam, ham, short,
 /// first_seen, at)`.
@@ -107,12 +124,14 @@ async fn upsert(conn: &mut Conn, mut updates: Vec<Update>, half_lives: HalfLives
 }
 
 /// Records the batch id; `false` when it was applied before.
-pub(crate) async fn claim_batch(conn: &mut Conn, batch: &str, now: i64) -> Result<bool> {
+/// The database's clock: batch ids expire by it, so a node whose clock is
+/// off cannot make an id expire before its retries end.
+pub(crate) async fn claim_batch(conn: &mut Conn, batch: &str) -> Result<bool> {
     let inserted = sqlx::query(
-        "INSERT INTO spam_batch (id, applied_at) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING",
+        "INSERT INTO spam_batch (id, applied_at) \
+         VALUES ($1, extract(epoch FROM clock_timestamp())::int8) ON CONFLICT (id) DO NOTHING",
     )
     .bind(batch)
-    .bind(now)
     .execute(&mut *conn)
     .await
     .map_err(map_err)?
@@ -120,15 +139,25 @@ pub(crate) async fn claim_batch(conn: &mut Conn, batch: &str, now: i64) -> Resul
     Ok(inserted == 1)
 }
 
+/// What a report does (see [`claim_report`]).
+pub(crate) struct Claim {
+    pub change: ReportChange,
+    /// The fingerprint the first report went to, or the one given.
+    pub target: Option<i64>,
+    /// For a correction: when the label it replaces was given.
+    pub replaced_at: Option<i64>,
+}
+
 /// What a report does, once per `(area, reporter, digest)` (rule 6): the
-/// change and, for a correction, the target the first report went to.
-/// `target` is stored with a first report.
+/// change and, for a correction, the target the first report went to and
+/// when the label it replaces was given. `target` is stored with a first
+/// report.
 pub(crate) async fn claim_report(
     conn: &mut Conn,
     area: &str,
     report: &SpamReport,
     target: Option<i64>,
-) -> Result<Option<(ReportChange, Option<i64>)>> {
+) -> Result<Option<Claim>> {
     if report.label != "spam" && report.label != "ham" {
         return Err(StoreError::Backend("a report is spam or ham".into()));
     }
@@ -149,12 +178,16 @@ pub(crate) async fn claim_report(
     .map_err(map_err)?
     .rows_affected();
     if inserted == 1 {
-        return Ok(Some((ReportChange::Added, target)));
+        return Ok(Some(Claim {
+            change: ReportChange::Added,
+            target,
+            replaced_at: None,
+        }));
     }
     // There is one, committed: a concurrent insert of the same report made
     // ours wait and do nothing.
     let row = sqlx::query(
-        "SELECT label, target FROM spam_report \
+        "SELECT label, target, at FROM spam_report \
          WHERE area = $1 AND reporter = $2 AND digest = $3 FOR UPDATE",
     )
     .bind(area)
@@ -165,6 +198,7 @@ pub(crate) async fn claim_report(
     .map_err(map_err)?;
     let label: String = row.try_get("label").map_err(map_err)?;
     let old_target: Option<i64> = row.try_get("target").map_err(map_err)?;
+    let old_at: i64 = row.try_get("at").map_err(map_err)?;
     if label == report.label {
         return Ok(None);
     }
@@ -181,7 +215,11 @@ pub(crate) async fn claim_report(
     .execute(&mut *conn)
     .await
     .map_err(map_err)?;
-    Ok(Some((ReportChange::Corrected, old_target.or(target))))
+    Ok(Some(Claim {
+        change: ReportChange::Corrected,
+        target: old_target.or(target),
+        replaced_at: Some(old_at),
+    }))
 }
 
 /// `(spam, ham)` a report adds: one of its label, and one of the other
@@ -219,7 +257,6 @@ impl ReputationStore for PostgresStore {
         batch: &str,
         rows: &[ReputationDelta],
         half_lives: HalfLives,
-        now: i64,
     ) -> Result<bool> {
         let updates: Vec<Update> = rows
             .iter()
@@ -237,7 +274,7 @@ impl ReputationStore for PostgresStore {
             .collect();
         let batch = batch.to_owned();
         write!(self, |c| async move {
-            if !claim_batch(c, &batch, now).await? {
+            if !claim_batch(c, &batch).await? {
                 return Ok::<_, StoreError>(false);
             }
             upsert(c, updates, half_lives).await?;
@@ -269,6 +306,66 @@ impl ReputationStore for PostgresStore {
         rows.iter().map(record).collect()
     }
 
+    async fn record_deliveries(&self, batch: &str, rows: &[DeliveryRecord]) -> Result<bool> {
+        let mut rows = rows.to_vec();
+        rows.sort_by(|a, b| (&a.org, &a.digest, &a.kind).cmp(&(&b.org, &b.digest, &b.kind)));
+        let mut columns = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for row in rows {
+            columns.0.push(row.org);
+            columns.1.push(row.digest);
+            columns.2.push(row.kind);
+            columns.3.push(row.key);
+            columns.4.push(row.at);
+        }
+        let batch = batch.to_owned();
+        write!(self, |c| async move {
+            if !claim_batch(c, &batch).await? {
+                return Ok::<_, StoreError>(false);
+            }
+            sqlx::query(
+                "INSERT INTO spam_delivery (org_id, digest, kind, key, at) \
+                 SELECT * FROM unnest($1::text[], $2::bytea[], $3::text[], $4::bytea[], \
+                   $5::int8[]) \
+                 ON CONFLICT (org_id, digest, kind) DO NOTHING",
+            )
+            .bind(columns.0)
+            .bind(columns.1)
+            .bind(columns.2)
+            .bind(columns.3)
+            .bind(columns.4)
+            .execute(&mut *c)
+            .await
+            .map_err(map_err)?;
+            Ok(true)
+        })
+    }
+
+    async fn delivery_keys(
+        &self,
+        org: &str,
+        digest: &[u8],
+    ) -> Result<Option<Vec<(String, Vec<u8>)>>> {
+        let rows = sqlx::query(
+            "SELECT kind, key FROM spam_delivery WHERE org_id = $1 AND digest = $2 ORDER BY kind",
+        )
+        .bind(org)
+        .bind(digest)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_err)?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let mut keys = Vec::new();
+        for row in rows {
+            keys.push((
+                row.try_get("kind").map_err(map_err)?,
+                row.try_get("key").map_err(map_err)?,
+            ));
+        }
+        Ok(Some(keys))
+    }
+
     async fn report_reputation(
         &self,
         report: &SpamReport,
@@ -278,10 +375,25 @@ impl ReputationStore for PostgresStore {
         let report = report.clone();
         let keys = keys.to_vec();
         write!(self, |c| async move {
-            let Some((change, _)) = claim_report(c, "reputation", &report, None).await? else {
+            let Some(claim) = claim_report(c, "reputation", &report, None).await? else {
                 return Ok::<_, StoreError>(None);
             };
-            let (spam, ham) = report_counts(&report.label, change);
+            let spam = report.label == "spam";
+            if let Some(at) = claim.replaced_at {
+                let (kinds, hashes): (Vec<String>, Vec<Vec<u8>>) = keys.iter().cloned().unzip();
+                sqlx::query(UNDO)
+                    .bind(&report.org)
+                    .bind(kinds)
+                    .bind(hashes)
+                    .bind(at)
+                    .bind(if spam { 0.0 } else { 1.0 })
+                    .bind(if spam { 1.0 } else { 0.0 })
+                    .bind(half_lives.long)
+                    .bind(half_lives.short)
+                    .execute(&mut *c)
+                    .await
+                    .map_err(map_err)?;
+            }
             let updates = keys
                 .into_iter()
                 .map(|(kind, key)| Update {
@@ -289,15 +401,15 @@ impl ReputationStore for PostgresStore {
                     kind,
                     key,
                     messages: 0.0,
-                    spam: spam as f64,
-                    ham: ham as f64,
+                    spam: if spam { 1.0 } else { 0.0 },
+                    ham: if spam { 0.0 } else { 1.0 },
                     short: 0.0,
                     first_seen: report.at,
                     at: report.at,
                 })
                 .collect();
             upsert(c, updates, half_lives).await?;
-            Ok(Some(change))
+            Ok(Some(claim.change))
         })
     }
 
@@ -400,6 +512,7 @@ impl ReputationStore for PostgresStore {
     async fn purge_reputation(
         &self,
         before: i64,
+        deliveries_before: i64,
         now: i64,
         half_lives: HalfLives,
         negligible: f64,
@@ -446,10 +559,21 @@ impl ReputationStore for PostgresStore {
         .map_err(map_err)?
         .rows_affected();
         purged += sqlx::query(
-            "DELETE FROM spam_batch WHERE id IN ( \
-               SELECT id FROM spam_batch WHERE applied_at < $1 LIMIT $2)",
+            "DELETE FROM spam_delivery WHERE (org_id, digest, kind) IN ( \
+               SELECT org_id, digest, kind FROM spam_delivery WHERE at < $1 LIMIT $2)",
         )
-        .bind(now - BATCH_RETENTION)
+        .bind(deliveries_before)
+        .bind(limit)
+        .execute(&self.pool)
+        .await
+        .map_err(map_err)?
+        .rows_affected();
+        purged += sqlx::query(
+            "DELETE FROM spam_batch WHERE id IN ( \
+               SELECT id FROM spam_batch \
+               WHERE applied_at < extract(epoch FROM now())::int8 - $1 LIMIT $2)",
+        )
+        .bind(BATCH_RETENTION)
         .bind(limit)
         .execute(&self.pool)
         .await

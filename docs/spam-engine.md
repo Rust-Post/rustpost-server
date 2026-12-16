@@ -270,8 +270,11 @@ visible text, URLs reduced to their host, numbers collapsed, lower case,
 quoted reply lines starting with `>` dropped); the distinct shingles are
 hashed with SipHash-1-3 under a fixed key, so fingerprints agree across
 nodes. Texts with fewer than 20 distinct shingles are not fingerprinted.
-Lookup by LSH: four 16-bit bands indexed separately; candidates within
-Hamming distance `campaign.maxDistance` (3) match. Two fingerprints within
+Lookup by LSH: four 16-bit bands indexed separately; of the fingerprints
+sharing a band, the 256 nearest are read (nearest first, so a flood of new
+fingerprints in a band cannot push a close one out), and those within
+Hamming distance `campaign.maxDistance` (3) match. A report goes to the
+fingerprint the analyzer would match, chosen the same way. Two fingerprints within
 distance 3 always share a band; with a larger `maxDistance` a match is
 found only when a band agrees. A delivered message counts as a sighting of
 the nearest match (or of its own fingerprint, which then becomes one).
@@ -286,8 +289,9 @@ kind. Reports count for the recipient's organization plus the global ones
 of administrator training; other organizations' only with
 `campaign.shareReports`. `CAMPAIGN_BURST` needs `burstSenders` distinct
 unauthenticated senders on the latest day with unauthenticated sightings,
-when that is today or yesterday, and never fires for authenticated mail
-that is bulk, a list or automated. Fingerprints expire after `ttlDays`
+when that is today or yesterday, and fires only for an unauthenticated
+message: the copies' senders are claims anybody can make, so they never
+count against authenticated mail, bulk or not. Fingerprints expire after `ttlDays`
 (30) without a sighting. The trace's facts carry the fingerprint (hex),
 match distance, sightings, sender estimates and reports per recipient.
 
@@ -306,25 +310,32 @@ and domain are looked up for `FIRST_TIME_SENDER` alone.
 
 Reputation belongs to an organization (rule 7): counters are kept per
 recipient organization, and a recipient's verdict reads its organization's
-counters plus the global ones, which only administrator training writes.
+counters plus the global ones, which only administrator training writes. A
+recipient without an organization reads the global counters only and adds
+to none.
 Each counter (messages, spam, ham) is stored as of its last update and
 decays exponentially with `halfLifeDays` (30); a short counter of messages
 decays with a one-day half-life. Adding an update made at `t` to a counter
 as of `T` gives the counter as of `max(t, T)` whatever the order, so nodes
 may write in any order. Sightings are buffered per node and written in
 batches every 5 seconds or 500 keys (bounded at 20 000 keys); a batch keeps
-its id across retries and the store applies an id once, so a lost answer
-never counts twice; a crash loses what was buffered. Reports from feedback
-go to the store directly, once per reporter and message; a correction moves
-the count.
+its id across retries and the store applies an id once (ids are kept a day
+by the database's clock), so a lost answer never counts twice; a crash
+loses what was buffered, and a write cancelled by a time limit counts as
+failed and is retried. Reports from feedback go to the store directly,
+once per reporter and message; a correction takes back the first label as
+it decayed since it was given, and spam and ham never go below zero.
+Thresholds compare counts in whole messages (rounded), so a count does not
+drop below a threshold seconds after reaching it.
 
 - `REP_BAD`: spam reports per message seen ≥ `badRatio` (0.3), seen at
   least `minMessages` (5) times (reports count as sightings, so senders
   known only from training files qualify); the address first, then the
   domain. `REP_IP_BAD` likewise for the network.
 - `REP_GOOD`: `goodMessages` (20) messages with a spam ratio below a quarter
-  of `badRatio`; the address, or the domain unless it is a free mail domain
-  (`phishing.freeMailDomains`).
+  of `badRatio`; the address, or the domain. A free mail domain
+  (`phishing.freeMailDomains`) is never judged, good or bad: it says nothing
+  about one of its users.
 - `KNOWN_CONTACT`: the authenticated address is in one of the recipient's
   own address books. `CORRESPONDENT`: the recipient sent mail to it
   (recorded at submission as a keyed hash). Per recipient.
@@ -335,11 +346,15 @@ the count.
   max(2 × `minMessages`, 10) recent messages; never for authenticated bulk,
   list or automated mail (rule 10).
 
-Feedback reports reach reputation through the stored message's own
-`Authentication-Results` field written by this server: the address and
-domain only when it says the From domain authenticated (DMARC pass, or
-aligned SPF/DKIM without a DMARC policy), the network from its
-`policy.iprev`.
+Feedback reports reach exactly the keys the analyzer authenticated when
+the message was delivered to the reporter's organization: each delivery
+records them per organization and keyed message digest (kept 30 days). A
+message that was not delivered there (appended, imported, written by the
+user, or older) changes no sender's reputation, whatever its header fields
+claim. Administrator training of a message without such a record falls
+back to this server's own `Authentication-Results` field (the address and
+domain only when it says the From domain authenticated, the network from
+its `policy.iprev`).
 
 ### rspamd (Io, Phase 1)
 
@@ -470,8 +485,9 @@ antispam evaluate` do the same from the command line.
 - 0031 `spam_bayes_scope`, `spam_token`, `spam_training`, `spam_feedback`.
 - 0032 `spam_reputation`, `spam_correspondent`, `spam_fingerprint`,
   `spam_fingerprint_report`, `spam_report` (reports applied, for
-  idempotence), `spam_batch` (batch ids applied, kept a day), and the SQL
-  functions `spam_decay` and `spam_sketch`.
+  idempotence), `spam_delivery` (the keys of delivered messages, for
+  reports), `spam_batch` (batch ids applied, kept a day), and the SQL
+  functions `spam_decay`, `spam_sketch` and `spam_band`.
 - 0033 `spam_model`, `spam_corpus`.
 
 Every change to the settings, domain policies or models bumps

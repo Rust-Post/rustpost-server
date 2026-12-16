@@ -434,7 +434,7 @@ fingerprints, never addresses in clear, text or subjects.
       "recentMessages": 1.2,         // decayed with a one-day half-life
       "spamRatio": 0.4,              // spam reports per message seen
       "bad": true,                   // REP_BAD / REP_IP_BAD
-      "good": false,                 // REP_GOOD (never for free mail domains)
+      "good": false,                 // REP_GOOD (a free mail domain is never judged)
       "firstSeen": "2026-12-01T10:00:00Z",
       "updatedAt": "2026-12-15T09:30:00Z" } ] }
 

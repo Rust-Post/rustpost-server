@@ -10,7 +10,8 @@ use crate::spam_reputation::{claim_batch, claim_report, report_counts};
 use crate::{PostgresStore, map_err};
 use async_trait::async_trait;
 use rp_store::spam::{
-    CampaignOrder, CampaignStore, FingerprintDelta, FingerprintRecord, ReportChange, SpamReport,
+    CampaignOrder, CampaignStore, FINGERPRINT_CANDIDATES, FingerprintDelta, FingerprintRecord,
+    ReportChange, SpamReport,
 };
 use rp_store::{Result, StoreError};
 use sqlx::postgres::PgRow;
@@ -86,50 +87,46 @@ async fn ensure(conn: &mut Conn, hash: i64, at: i64) -> Result<()> {
     Ok(())
 }
 
-/// The stored fingerprint nearest `hash` within `max_distance` among those
-/// sharing a band, nearest then smallest first.
+/// Which fingerprints a lookup reads, and in what order: those sharing a
+/// band with `$1`, nearest first, then by the hash as an unsigned number
+/// (the sign bit flipped makes signed order unsigned), at most `$2`. The
+/// analyzer and the reports choose among the same rows the same way.
+const CANDIDATES: &str = "(f.band0 = spam_band($1, 0) OR f.band1 = spam_band($1, 1) \
+       OR f.band2 = spam_band($1, 2) OR f.band3 = spam_band($1, 3)) \
+     ORDER BY bit_count((f.hash # $1)::bit(64)), f.hash # (-9223372036854775807 - 1) \
+     LIMIT $2";
+
+/// The stored fingerprint nearest `hash` within `max_distance`: the first
+/// candidate, as the analyzer would match it.
 async fn nearest(conn: &mut Conn, hash: i64, max_distance: u32) -> Result<Option<i64>> {
-    let [b0, b1, b2, b3] = bands(hash);
-    let hashes: Vec<i64> = sqlx::query_scalar(
-        "SELECT hash FROM spam_fingerprint \
-         WHERE band0 = $1 OR band1 = $2 OR band2 = $3 OR band3 = $4 \
-         ORDER BY last_seen DESC LIMIT 1000",
-    )
-    .bind(b0)
-    .bind(b1)
-    .bind(b2)
-    .bind(b3)
+    let hashes: Vec<i64> = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT f.hash FROM spam_fingerprint f WHERE {CANDIDATES}"
+    )))
+    .bind(hash)
+    .bind(FINGERPRINT_CANDIDATES)
     .fetch_all(&mut *conn)
     .await
     .map_err(map_err)?;
     Ok(hashes
         .into_iter()
-        .map(|h| (((h ^ hash) as u64).count_ones(), h))
-        .filter(|(d, _)| *d <= max_distance)
-        .min()
-        .map(|(_, h)| h))
+        .find(|h| ((h ^ hash) as u64).count_ones() <= max_distance))
 }
 
 #[async_trait]
 impl CampaignStore for PostgresStore {
     async fn fingerprint_candidates(
         &self,
-        bands: [i32; 4],
+        hash: i64,
         orgs: &[String],
         limit: i64,
     ) -> Result<Vec<FingerprintRecord>> {
         let rows = sqlx::query(AssertSqlSafe(format!(
-            "SELECT {COLUMNS}, rep.* FROM spam_fingerprint f {} \
-             WHERE f.band0 = $1 OR f.band1 = $2 OR f.band2 = $3 OR f.band3 = $4 \
-             ORDER BY f.last_seen DESC, f.hash LIMIT $6",
-            reports_of("$5")
+            "SELECT {COLUMNS}, rep.* FROM spam_fingerprint f {} WHERE {CANDIDATES}",
+            reports_of("$3")
         )))
-        .bind(bands[0])
-        .bind(bands[1])
-        .bind(bands[2])
-        .bind(bands[3])
-        .bind(orgs)
+        .bind(hash)
         .bind(limit)
+        .bind(orgs)
         .fetch_all(&self.pool)
         .await
         .map_err(map_err)?;
@@ -141,7 +138,6 @@ impl CampaignStore for PostgresStore {
         batch: &str,
         rows: &[FingerprintDelta],
         sketch: i64,
-        now: i64,
     ) -> Result<bool> {
         let mut rows = rows.to_vec();
         rows.sort_by_key(|r| r.hash);
@@ -164,7 +160,7 @@ impl CampaignStore for PostgresStore {
         );
         let batch = batch.to_owned();
         write!(self, |c| async move {
-            if !claim_batch(c, &batch, now).await? {
+            if !claim_batch(c, &batch).await? {
                 return Ok::<_, StoreError>(false);
             }
             if rows.is_empty() {
@@ -208,11 +204,10 @@ impl CampaignStore for PostgresStore {
         let report = report.clone();
         write!(self, |c| async move {
             let target = nearest(c, hash, max_distance).await?.unwrap_or(hash);
-            let Some((change, target)) = claim_report(c, "campaign", &report, Some(target)).await?
-            else {
+            let Some(claim) = claim_report(c, "campaign", &report, Some(target)).await? else {
                 return Ok::<_, StoreError>(None);
             };
-            let target = target.unwrap_or(hash);
+            let (change, target) = (claim.change, claim.target.unwrap_or(hash));
             ensure(c, target, report.at).await?;
             let (spam, ham) = report_counts(&report.label, change);
             sqlx::query(

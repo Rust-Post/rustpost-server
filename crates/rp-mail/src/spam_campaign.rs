@@ -7,10 +7,11 @@
 //!
 //! ```ignore
 //! let campaigns = CampaignSource::new(store.clone()).await?;
-//! tokio::spawn(campaigns.writer().run());
+//! tokio::spawn(campaigns.clone().run());
 //! analyzers.push(Arc::new(CampaignAnalyzer::new(campaigns.clone())));
 //! listeners.push(Arc::new(CampaignTrainer::new(store.clone(), engine.clone())));
-//! // on shutdown: campaigns.writer().shutdown(Duration::from_secs(2)).await
+//! // on shutdown, with at least WRITE_TIMEOUT to spare:
+//! // campaigns.shutdown(Duration::from_secs(6)).await
 //! ```
 
 use crate::spam_reputation::{SpamHasher, reporter};
@@ -23,12 +24,10 @@ use rp_spam::feedback::{Trained, TrainingListener};
 use rp_spam::{Engine, simhash};
 use rp_store::Store;
 pub use rp_store::spam::CampaignOrder;
-use rp_store::spam::{FingerprintDelta, FingerprintRecord, ReportChange, SpamReport};
+use rp_store::spam::{
+    FINGERPRINT_CANDIDATES, FingerprintDelta, FingerprintRecord, ReportChange, SpamReport,
+};
 use std::sync::Arc;
-
-/// Candidates read per message: fingerprints sharing a band, most
-/// recently seen first.
-const CANDIDATES: i64 = 256;
 
 fn to_u32s(values: &[i64]) -> Vec<u32> {
     values
@@ -101,7 +100,7 @@ impl CampaignSource {
                         .collect();
                     store
                         .spam()
-                        .apply_fingerprint_batch(&id, &rows, SKETCH as i64, unix_now())
+                        .apply_fingerprint_batch(&id, &rows, SKETCH as i64)
                         .await
                         .map_err(|e| e.to_string())
                 })
@@ -114,9 +113,19 @@ impl CampaignSource {
         })
     }
 
-    /// The buffered writer: spawn its `run`, call its `shutdown` on stop.
-    pub fn writer(&self) -> Arc<Writer<u64, Delta>> {
-        self.writer.clone()
+    /// Writes buffered sightings as they fall due, forever.
+    pub async fn run(self: Arc<Self>) {
+        self.writer.clone().run().await;
+    }
+
+    /// Writes everything still buffered, within `limit` (a clean stop).
+    pub async fn shutdown(&self, limit: std::time::Duration) {
+        self.writer.shutdown(limit).await;
+    }
+
+    /// Sightings accepted, written and dropped.
+    pub fn stats(&self) -> rp_spam::buffer::Stats {
+        self.writer.stats()
     }
 }
 
@@ -126,11 +135,11 @@ impl CampaignData for CampaignSource {
         query: &'a Query,
     ) -> BoxFuture<'a, std::result::Result<Vec<Candidate>, String>> {
         Box::pin(async move {
-            let bands = query.bands.map(i32::from);
+            // The nearest first, as the store chooses for reports.
             let records = self
                 .store
                 .spam()
-                .fingerprint_candidates(bands, &query.orgs, CANDIDATES)
+                .fingerprint_candidates(query.hash as i64, &query.orgs, FINGERPRINT_CANDIDATES)
                 .await
                 .map_err(|e| e.to_string())?;
             Ok(records.iter().map(candidate).collect())
@@ -161,7 +170,9 @@ impl CampaignTrainer {
         let Some(fingerprint) = simhash::fingerprint(event.view) else {
             return Ok(None);
         };
-        let (reporter, org) = reporter(event);
+        let Some((reporter, org)) = reporter(event) else {
+            return Ok(None);
+        };
         let report = SpamReport {
             reporter,
             digest: event.view.digest.to_vec(),
