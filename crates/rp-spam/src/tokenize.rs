@@ -446,8 +446,13 @@ mod tests {
         // message (the paper's appendix).
         let key: [u8; 16] = core::array::from_fn(|i| i as u8);
         assert_eq!(hash(&key, ""), 0x726f_db47_dd0e_0e31);
+        // The key is derived from the installation secret, never the
+        // secret itself, and the same secret always gives the same key.
         assert_eq!(super::key(&[1; 15]), None);
-        assert_eq!(super::key(&[1; 16]), Some([1; 16]));
+        let derived = super::key(&[1; 32]).unwrap();
+        assert_ne!(derived, [1; 16]);
+        assert_eq!(super::key(&[1; 32]), Some(derived));
+        assert_ne!(super::key(&[2; 32]), Some(derived));
     }
 
     #[test]
