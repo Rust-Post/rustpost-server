@@ -16,6 +16,7 @@ pub mod note;
 mod oauth;
 pub mod sieve;
 pub mod spam;
+pub mod spam_classify;
 mod trace;
 
 pub use antispam::{
@@ -39,6 +40,7 @@ pub use spam::{
     ReputationStore, SpamEngineStore, SpamJobRecord, SpamPolicyRecord, SpamSettingsRecord,
     SpamStore,
 };
+pub use spam_classify::ClassifyStore;
 pub use trace::{
     NewTrace, TRACE_BOUNCED, TRACE_DEFERRED, TRACE_DELIVERED, TRACE_DISCARDED, TRACE_INBOUND,
     TRACE_JUNK, TRACE_OUTBOUND, TRACE_QUEUED, TRACE_REJECTED, Trace, TraceEvent, TracePage,

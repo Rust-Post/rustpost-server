@@ -219,11 +219,21 @@ pub trait ModelStore: Send + Sync + 'static {}
 
 /// Everything the engine stores.
 pub trait SpamStore:
-    SpamEngineStore + BayesStore + ReputationStore + CampaignStore + ModelStore
+    SpamEngineStore
+    + BayesStore
+    + ReputationStore
+    + CampaignStore
+    + ModelStore
+    + crate::spam_classify::ClassifyStore
 {
 }
 
 impl<T> SpamStore for T where
-    T: SpamEngineStore + BayesStore + ReputationStore + CampaignStore + ModelStore
+    T: SpamEngineStore
+        + BayesStore
+        + ReputationStore
+        + CampaignStore
+        + ModelStore
+        + crate::spam_classify::ClassifyStore
 {
 }
