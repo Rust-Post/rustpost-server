@@ -1483,15 +1483,21 @@ async fn a_retelling_whose_message_stays_unreadable_is_given_up() {
     let mut waits = Vec::new();
     for stall in 1..feedback::MAX_STALLS {
         time_passes(&w, &bayes).await;
+        // The wall clock may tick during the round (CI is slow), so each
+        // wait is known only between the times read before and after it.
         let before = unix_now();
         bayes.run_feedback().await.unwrap();
+        let after = unix_now();
         let left = records(&w).await;
         assert_eq!(left.len(), 1, "stall {stall}");
-        waits.push(left[0].2 - before);
+        waits.push((left[0].2 - after, left[0].2 - before));
     }
-    assert!(waits.windows(2).all(|w| w[0] <= w[1]), "{waits:?}");
     assert!(
-        waits[0] < 120 && *waits.last().unwrap() >= 3000,
+        waits.windows(2).all(|w| w[0].0 <= w[1].1),
+        "the waits never shrink: {waits:?}"
+    );
+    assert!(
+        waits[0].0 < 120 && waits.last().unwrap().1 >= 3000,
         "{waits:?}"
     );
     time_passes(&w, &bayes).await;
