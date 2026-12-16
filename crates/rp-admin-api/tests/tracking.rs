@@ -167,6 +167,7 @@ async fn seed(env: &Env) -> String {
         dkim: vec![auth("pass", Some("s1"), None)],
         dmarc: auth("fail", None, Some("quarantine")),
         dnsbl: None,
+        engine: None,
     };
     let both = ["Ana@example.org".to_owned(), "otto@other.org".to_owned()];
     mail.trace_inbound(InboundTrace {

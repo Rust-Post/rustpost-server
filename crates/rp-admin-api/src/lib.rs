@@ -64,6 +64,9 @@ pub struct Admin {
     tls_cert_path: Option<PathBuf>,
     /// This node's `[managesieve] listen`, shown on the filter settings.
     sieve_listener: Option<String>,
+    /// The content filter (docs/spam-engine.md). `None`: its endpoints
+    /// answer 409 `engine.unavailable`.
+    spam: Option<Arc<rp_mail::spam::SpamRuntime>>,
 }
 
 impl Admin {
@@ -81,6 +84,7 @@ impl Admin {
             tls_chain: Arc::new([]),
             tls_cert_path: None,
             sieve_listener: None,
+            spam: None,
         }
     }
 
@@ -152,6 +156,12 @@ impl Admin {
     /// The address the ManageSieve listener of this node is bound to.
     pub fn with_sieve_listener(mut self, listen: Option<String>) -> Self {
         self.sieve_listener = listen;
+        self
+    }
+
+    /// The content filter this node runs.
+    pub fn with_spam(mut self, runtime: Arc<rp_mail::spam::SpamRuntime>) -> Self {
+        self.spam = Some(runtime);
         self
     }
 

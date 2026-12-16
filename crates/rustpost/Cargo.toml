@@ -17,6 +17,7 @@ getrandom.workspace = true
 rcgen.workspace = true
 rp-admin-api.workspace = true
 rp-antispam.workspace = true
+rp-spam.workspace = true
 rp-blob.workspace = true
 rp-bus.workspace = true
 rp-calendar.workspace = true

@@ -85,6 +85,8 @@ pub struct Config {
     /// The inbound filter, so the admin API can test blocklists and look
     /// addresses up through its resolver. `None`: those two answer 409.
     pub antispam: Option<Arc<rp_admin_api::AntispamFilter>>,
+    /// The content filter of this node (docs/spam-engine.md).
+    pub spam: Option<Arc<rp_mail::spam::SpamRuntime>>,
     /// The buffer behind the admin console's log page, filled by the
     /// process's log layer. `None` leaves the page empty.
     pub admin_logs: Option<rp_admin_api::LogBuffer>,
@@ -176,6 +178,7 @@ impl Config {
             limiter: Arc::new(MemoryLimiter::new(LoginLimits::default())),
             admin_dns: None,
             antispam: None,
+            spam: None,
             admin_logs: None,
             calendars: None,
             crypto: None,
@@ -383,6 +386,9 @@ pub fn router(mail: Mail, config: &Config) -> anyhow::Result<Router> {
     }
     if let Some(filter) = &config.antispam {
         admin = admin.with_antispam(filter.clone());
+    }
+    if let Some(spam) = &config.spam {
+        admin = admin.with_spam(spam.clone());
     }
     admin = admin.with_sieve_listener(config.managesieve_listen.clone());
     if let Some(logs) = &config.admin_logs {
