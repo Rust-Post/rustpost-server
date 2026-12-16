@@ -766,7 +766,9 @@ seeded model test):
    message to tell again (store, blobs, or a panic there) is no fact about
    the listener: it spends no try and backs nobody off; the record
    stalls, waits a back-off growing from 60 s to an hour, and is given up
-   after 30 stalls (about a day), counted as given up. Retellings and
+   after 30 stalls in a row (about a day), counted as given up. Once the
+   message is read again its stalls start over, so `stalled` in the
+   console means unreadable at the last try. Retellings and
    give-ups are also counted in the store per learner
    (`spam_learner_count`), so the console of any node shows them
    (`learners` in `GET /antispam/engine/bayes`). A round that stops at a failing row

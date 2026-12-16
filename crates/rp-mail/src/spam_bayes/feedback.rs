@@ -35,7 +35,9 @@
 //!    a panic there) is no fact about the listener: it spends no try and
 //!    backs nobody off; the record stalls instead, waits a back-off that
 //!    grows from 60 s to an hour, and is given up (counted) after
-//!    [`MAX_STALLS`] stalls, about a day. Retellings and give-ups are
+//!    [`MAX_STALLS`] stalls in a row, about a day. Stalls count in a row:
+//!    once the message is read again they start over, so "stalled" in the
+//!    console means unreadable at the last try. Retellings and give-ups are
 //!    counted in the store per listener, for the console of any node.
 //!    Delivery is at least once (a crash after telling tells again), so
 //!    listeners must accept an event twice.
@@ -397,9 +399,11 @@ async fn tell_again(
                     metrics.learner_given_up(name);
                     io.settle_tell(id, name, SpamTellOutcome::GivenUp).await?;
                 } else {
+                    // The message was read: whatever stalled it is over
+                    // (stalls count in a row).
                     let again = SpamTellOutcome::Again {
                         attempts,
-                        stalls: due.stalls,
+                        stalls: 0,
                         next_try: until,
                         error,
                     };
