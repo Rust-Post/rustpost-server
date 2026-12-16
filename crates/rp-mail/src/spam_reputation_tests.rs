@@ -1311,3 +1311,175 @@ async fn a_token_with_another_presentations_network_names_nothing() {
             .is_none()
     );
 }
+
+/// Global (administrator) counters of a network.
+async fn global_of(env: &Env, ip: &str) -> (f64, f64) {
+    let mail = Mail::new(
+        env.store.clone(),
+        Arc::new(rp_blob::FsBlobStore::new(std::env::temp_dir())),
+    );
+    mail.spam_reputation(&parse_key("ip", ip).unwrap())
+        .await
+        .unwrap()
+        .iter()
+        .find(|e| e.org.is_empty())
+        .map_or((0.0, 0.0), |e| (e.counters.spam, e.counters.ham))
+}
+
+/// Review 4 A1: an administrator trains Bo's copy ham and Eve's copy spam
+/// (same text and Message-ID: one digest, two senders' copies). Eve's
+/// report reaches Eve's network and never turns Bo's ham into spam: the
+/// administrator's claim names the copy, not the text.
+#[tokio::test]
+async fn an_administrator_reports_two_senders_of_one_text() {
+    let env = env().await;
+    let text = |who: &str| {
+        format!("From: {who}\r\nSubject: hi\r\nMessage-ID: <same@x.test>\r\n\r\n{BODY}\r\n")
+    };
+    let bos = env
+        .analyze_copy(
+            &text("bo@partner.test"),
+            "bo@partner.test",
+            "198.51.100.7",
+            None,
+        )
+        .await;
+    let eves = env
+        .analyze_copy(
+            &text("bo@partner.test"),
+            "eve@elsewhere.test",
+            "203.0.113.9",
+            None,
+        )
+        .await;
+    env.flush().await;
+    assert_eq!(digest_of(&bos), digest_of(&eves));
+    tell(&env, &bos, Label::Ham, Source::Admin, &env.cy, given_now()).await;
+    tell(
+        &env,
+        &eves,
+        Label::Spam,
+        Source::Admin,
+        &env.cy,
+        given_now(),
+    )
+    .await;
+    let bo = global_of(&env, "198.51.100.7").await;
+    let eve = global_of(&env, "203.0.113.9").await;
+    assert!(
+        (eve.0 - 1.0).abs() < 0.01 && bo.0.abs() < 0.01 && (bo.1 - 1.0).abs() < 0.01,
+        "Eve's copy reported spam, Bo's ham: Bo (spam, ham) {bo:?}, Eve {eve:?}"
+    );
+}
+
+/// Review 4 G3: the same verifying X-Spam-Copy field twice names nothing
+/// (inbound SMTP writes one).
+#[tokio::test]
+async fn a_repeated_copy_field_names_nothing() {
+    let env = env().await;
+    let text = format!("From: Bo <bo@partner.test>\r\nSubject: hi\r\n\r\n{BODY}\r\n");
+    let bos = env
+        .analyze_copy(&text, "bo@partner.test", "198.51.100.7", None)
+        .await;
+    let field = bos
+        .lines()
+        .find(|l| l.starts_with("X-Spam-Copy: "))
+        .unwrap()
+        .to_owned();
+    let twice = format!("{field}\r\n{bos}");
+    let org = env.cy.org_id.to_string();
+    let view = |raw: &str| rp_spam::MessageView::parse(raw.as_bytes(), &Limits::default());
+    assert!(reported_copy(&env.hasher, &view(&bos), &org).is_some());
+    assert!(reported_copy(&env.hasher, &view(&twice), &org).is_none());
+}
+
+/// An authenticated copy is one copy from any network (a DKIM replay
+/// presents it again): an administrator who reports both presentations
+/// reports the copy once.
+#[tokio::test]
+async fn an_administrator_reports_a_replayed_authenticated_copy_once() {
+    let env = env().await;
+    let text = format!(
+        "From: Bo <bo@partner.test>\r\nSubject: hi\r\nMessage-ID: <r@partner.test>\r\n\r\n{BODY}\r\n"
+    );
+    let first = env
+        .analyze_copy(
+            &text,
+            "bo@partner.test",
+            "198.51.100.7",
+            Some("partner.test"),
+        )
+        .await;
+    let replayed = env
+        .analyze_copy(
+            &text,
+            "bo@partner.test",
+            "203.0.113.9",
+            Some("partner.test"),
+        )
+        .await;
+    env.flush().await;
+    tell(
+        &env,
+        &first,
+        Label::Spam,
+        Source::Admin,
+        &env.cy,
+        given_now(),
+    )
+    .await;
+    tell(
+        &env,
+        &replayed,
+        Label::Spam,
+        Source::Admin,
+        &env.cy,
+        given_now(),
+    )
+    .await;
+    let mail = Mail::new(
+        env.store.clone(),
+        Arc::new(rp_blob::FsBlobStore::new(std::env::temp_dir())),
+    );
+    let entries = mail
+        .spam_reputation(&parse_key("domain", "partner.test").unwrap())
+        .await
+        .unwrap();
+    let global = entries.iter().find(|e| e.org.is_empty()).unwrap();
+    assert!((global.counters.spam - 1.0).abs() < 0.01, "{global:?}");
+}
+
+/// Administrator training of messages without a delivery record (rule 4)
+/// claims the copy too: two senders of one text, as our own
+/// `Authentication-Results` names them, are two claims.
+#[tokio::test]
+async fn an_administrator_trains_two_senders_of_one_text_without_deliveries() {
+    let env = env().await;
+    let text = |ip: &str| {
+        format!(
+            "Authentication-Results: {HOST};\r\n\tspf=fail smtp.mailfrom=bo@partner.test;\r\n\
+             \tdkim=none;\r\n\tdmarc=fail (p=reject) header.from=partner.test;\r\n\
+             \tiprev=pass policy.iprev={ip}\r\n\
+             From: Bo <bo@partner.test>\r\nSubject: hi\r\nMessage-ID: <same@x.test>\r\n\r\n{BODY}\r\n"
+        )
+    };
+    let bos = text("198.51.100.7");
+    let eves = text("203.0.113.9");
+    assert_eq!(digest_of(&bos), digest_of(&eves));
+    tell(&env, &bos, Label::Ham, Source::Admin, &env.cy, given_now()).await;
+    tell(
+        &env,
+        &eves,
+        Label::Spam,
+        Source::Admin,
+        &env.cy,
+        given_now(),
+    )
+    .await;
+    let bo = global_of(&env, "198.51.100.7").await;
+    let eve = global_of(&env, "203.0.113.9").await;
+    assert!(
+        (eve.0 - 1.0).abs() < 0.01 && bo.0.abs() < 0.01 && (bo.1 - 1.0).abs() < 0.01,
+        "Bo (spam, ham) {bo:?}, Eve {eve:?}"
+    );
+}
