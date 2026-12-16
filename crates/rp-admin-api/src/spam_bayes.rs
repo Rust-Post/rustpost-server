@@ -138,6 +138,7 @@ pub struct BayesStats {
     /// The learners told of feedback (Rspamd, the model corpus,
     /// reputation, campaigns), cluster-wide: what each is still to be told
     /// again after failing, and what it was told again and given up for.
+    /// Empty, with the error logged, when they cannot be read.
     pub learners: Vec<LearnerStatus>,
 }
 
@@ -149,7 +150,7 @@ pub struct LearnerStatus {
     pub learner: String,
     /// Events still to tell it again.
     pub retrying: u64,
-    /// Of those, ones whose message could not be read lately.
+    /// Of those, ones whose message could not be read at their last try.
     pub stalled: u64,
     /// Events it took after failing them, ever.
     pub retold: u64,
@@ -297,9 +298,15 @@ pub async fn stats(State(admin): State<Admin>, authz: Authz) -> Result<Json<Baye
         top,
         tokens: stats.tokens,
         pending_feedback: stats.pending_feedback,
+        // Secondary: when the learners cannot be read, the Bayes numbers
+        // are still shown, with no learners, and the error is logged.
         learners: bayes
             .learner_stats()
-            .await?
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "reading the learners' retellings failed");
+                Vec::new()
+            })
             .into_iter()
             .map(|l| LearnerStatus {
                 learner: l.listener,

@@ -352,7 +352,7 @@ pub struct SpamLearnerStats {
     pub listener: String,
     /// Events still to tell it again.
     pub retrying: u64,
-    /// Of those, ones whose message could not be read lately.
+    /// Of those, ones whose message could not be read at their last try.
     pub stalled: u64,
     /// Events it took after failing them, ever.
     pub retold: u64,

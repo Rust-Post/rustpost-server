@@ -663,10 +663,11 @@ server runs without it.
   same): per learner told of feedback (`rspamd`, `ml-corpus`,
   `reputation`, `campaign`), `retrying` events still to tell it again
   after it failed, `stalled` those of them whose message could not be
-  read lately, `retold` events it took after failing them and `givenUp`
+  read at their last try, `retold` events it took after failing them and `givenUp`
   events it was given up for (12 failures, or the message unreadable for
   about a day), both since the installation began. Learners with nothing
-  to show are left out.
+  to show are left out; when they cannot be read the list is empty and
+  the error is logged, and the rest of the answer stands.
 - Reset `scope`: `all`, `global`, `domain:<name>` or `user:<address>`.
   Without `"confirm": "RESET"`: 422 `confirm.required` on `confirm`; an
   unknown form: `scope.invalid`; an unknown user: `user.unknown`.

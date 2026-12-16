@@ -1513,3 +1513,47 @@ async fn a_retelling_whose_message_stays_unreadable_is_given_up() {
     let stats = bayes.learner_stats().await.unwrap();
     assert_eq!((stats[0].given_up, stats[0].retrying), (1, 0));
 }
+
+/// Review: once its message reads again and only the learner fails, a
+/// record is no longer shown as stalled; stalls count in a row.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_readable_retelling_is_not_counted_stalled() {
+    let listener = unruly(5);
+    let (w, bayes) = with_listener(listener.clone()).await;
+    let raw = message(1, true);
+    let m = w.mail.deliver(&w.ana, raw.clone()).await.unwrap();
+    w.mail
+        .spam_feedback(w.ana.id, &[m.email_id], Label::Spam, None)
+        .await;
+    bayes.run_feedback().await.unwrap();
+    damage(&w, &raw);
+    time_passes(&w, &bayes).await;
+    bayes.run_feedback().await.unwrap();
+    let stats = bayes.learner_stats().await.unwrap();
+    assert_eq!((stats[0].retrying, stats[0].stalled), (1, 1), "it stalled");
+    // Repaired: the message reads again, the learner still fails.
+    let mut stack = vec![w._dir.path().join("blobs")];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if std::fs::read(&path).unwrap() == b"damaged" {
+                std::fs::write(path, raw.as_slice()).unwrap();
+            }
+        }
+    }
+    time_passes(&w, &bayes).await;
+    bayes.run_feedback().await.unwrap();
+    assert_eq!(
+        listener.told.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "asked again"
+    );
+    let stats = bayes.learner_stats().await.unwrap();
+    assert_eq!(
+        (stats[0].retrying, stats[0].stalled),
+        (1, 0),
+        "read fine, the learner failed: not stalled"
+    );
+}
