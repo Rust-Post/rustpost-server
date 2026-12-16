@@ -15,7 +15,7 @@ fn new_model(id: &str, at: i64) -> NewModel {
         id: id.into(),
         created_at: at,
         dimension_bits: 18,
-        extractor_version: 1,
+        feature_space: 1,
         weights: vec![1, 2, 3, id.len() as u8],
         metrics: format!("{{\"id\":\"{id}\"}}"),
         samples: 1000,
@@ -28,9 +28,10 @@ fn sample(digest: u8, label: &str, at: i64) -> CorpusSample {
         digest: vec![digest; 32],
         label: label.into(),
         source: "admin".into(),
-        extractor_version: 1,
+        feature_space: 1,
         features: vec![digest, 0, 0, 0, 0, 0, 128, 63],
         org: None,
+        account: None,
         created_at: at,
     }
 }
@@ -290,7 +291,7 @@ async fn corpus_samples_are_replaced_by_digest_paged_newest_first_and_trimmed() 
 
     // Samples of another extractor are neither counted nor kept by a trim.
     let mut old = sample(20, "spam", 100);
-    old.extractor_version = 0;
+    old.feature_space = 0;
     spam.put_corpus_sample(old).await.unwrap();
     assert_eq!(spam.corpus_counts(1).await.unwrap().spam, 4);
     assert_eq!(spam.trim_corpus("spam", 2, 1).await.unwrap(), 3);
@@ -537,7 +538,7 @@ async fn corpus_pages_neither_skip_samples_of_one_second_nor_mix_extractors() {
         spam.put_corpus_sample(sample(i, "spam", 50)).await.unwrap();
     }
     let mut other = sample(99, "spam", 50);
-    other.extractor_version = 2;
+    other.feature_space = 2;
     spam.put_corpus_sample(other).await.unwrap();
     let mut seen = Vec::new();
     let mut after = None;
@@ -570,4 +571,56 @@ async fn the_last_training_end_is_known() {
         .await
         .unwrap();
     assert_eq!(spam.last_model_job_end().await.unwrap(), Some(42));
+}
+
+#[tokio::test]
+async fn corpus_rows_go_with_their_account_and_organization_and_expire() {
+    let store = testing::store().await;
+    let org = store.create_org("o").await.unwrap();
+    store.add_domain(org, "example.org").await.unwrap();
+    let ana = store
+        .create_account(org, "ana@example.org", "ana")
+        .await
+        .unwrap();
+    let other = store.create_org("p").await.unwrap();
+    let spam = store.spam();
+    let mut of_ana = sample(1, "spam", 10);
+    of_ana.org = Some(org);
+    of_ana.account = Some(ana.id);
+    spam.put_corpus_sample(of_ana.clone()).await.unwrap();
+    let mut of_org = sample(2, "spam", 10);
+    of_org.org = Some(other);
+    spam.put_corpus_sample(of_org).await.unwrap();
+    for (digest, at) in [(3, 10), (4, 500)] {
+        spam.put_corpus_sample(sample(digest, "ham", at))
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        spam.corpus_page("spam", 1, None, 10).await.unwrap()[1..],
+        [of_ana]
+    );
+
+    // The account's rows go with the account.
+    store.delete_account(ana.id).await.unwrap();
+    let left: Vec<u8> = spam
+        .corpus_page("spam", 1, None, 10)
+        .await
+        .unwrap()
+        .iter()
+        .map(|s| s.digest[0])
+        .collect();
+    assert_eq!(left, [2]);
+    // An organization's rows go with the organization.
+    sqlx::query("DELETE FROM org WHERE id = $1")
+        .bind(other.to_string())
+        .execute(&store.pool)
+        .await
+        .unwrap();
+    assert_eq!(spam.corpus_counts(1).await.unwrap().spam, 0);
+    // Old rows expire.
+    assert_eq!(spam.expire_corpus(100).await.unwrap(), 1);
+    let ham = spam.corpus_page("ham", 1, None, 10).await.unwrap();
+    assert_eq!(ham.len(), 1);
+    assert_eq!(ham[0].digest[0], 4);
 }

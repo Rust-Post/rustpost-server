@@ -17,7 +17,8 @@
 //!    only once it runs, so a slow reload never installs what a later one
 //!    already replaced.
 //! 4. A node installs only what strict loading accepts (size, checksum,
-//!    format, dimension bits, feature extractor).
+//!    format, dimension bits, feature extractor, and features hashed with
+//!    this installation's key).
 //! 5. A training activates its model only if the activation it read
 //!    before it trained, and compared against, is still the current one:
 //!    any activation that landed in between wins, an administrator's or
@@ -39,6 +40,7 @@
 //!    of time is dropped, which cancels everything it has not done yet.
 
 use rp_spam::engine::BoxFuture;
+use rp_spam::features::FeatureKey;
 use rp_spam::metrics::Metrics;
 use rp_spam::ml::{Evaluation, LogisticModel, MlAnalyzer, Model, Sample, TrainConfig, TrainError};
 use rp_spam::{Label, features};
@@ -65,7 +67,8 @@ pub struct Head {
     pub id: String,
     pub version: i64,
     pub bits: i64,
-    pub extractor_version: i64,
+    /// The feature extractor and key it was trained with.
+    pub feature_space: i64,
     /// The number of its activation, when it is active.
     pub activation: Option<i64>,
 }
@@ -76,7 +79,7 @@ impl From<&ModelRecord> for Head {
             id: record.id.clone(),
             version: record.version,
             bits: record.dimension_bits,
-            extractor_version: record.extractor_version,
+            feature_space: record.feature_space,
             activation: record.activation,
         }
     }
@@ -87,6 +90,8 @@ pub struct FitRequest {
     /// The active version, to be judged on the same validation split.
     pub active: Option<Arc<LogisticModel>>,
     pub config: TrainConfig,
+    /// What the samples' features are hashed with.
+    pub key: FeatureKey,
 }
 
 /// A trained model and how it and the active one did on its split.
@@ -115,6 +120,9 @@ pub trait Port: Send + Sync {
     fn active(&self) -> BoxFuture<'_, PortResult<Option<Head>>>;
     fn head<'a>(&'a self, id: &'a str) -> BoxFuture<'a, PortResult<Option<Head>>>;
     fn weights<'a>(&'a self, id: &'a str) -> BoxFuture<'a, PortResult<Option<Vec<u8>>>>;
+    /// The installation's feature key (rule 4); counts and pages are of
+    /// samples hashed with it.
+    fn key(&self) -> BoxFuture<'_, PortResult<FeatureKey>>;
     fn counts(&self) -> BoxFuture<'_, PortResult<CorpusCounts>>;
     /// Newest first, after the cursor.
     fn page(
@@ -209,7 +217,8 @@ impl Node {
             // active now.
             return Err(PortError(format!("version {} vanished", head.version)));
         };
-        match LogisticModel::from_bytes(&bytes, head.version) {
+        let key = port.key().await?;
+        match LogisticModel::from_bytes(&bytes, head.version, &key) {
             Ok(model) => {
                 *refused = None;
                 self.install(Some(Arc::new(model)));
@@ -255,7 +264,8 @@ pub async fn activate(
     let Some(bytes) = port.weights(id).await? else {
         return Ok(Err(Refusal::NotFound));
     };
-    if let Err(error) = LogisticModel::from_bytes(&bytes, head.version) {
+    let key = port.key().await?;
+    if let Err(error) = LogisticModel::from_bytes(&bytes, head.version, &key) {
         return Ok(Err(Refusal::Unusable(error.to_string())));
     }
     match port.activate(id, ActiveGuard::Any, None).await? {
@@ -460,6 +470,7 @@ pub async fn train(
             min,
         });
     }
+    let key = port.key().await?;
     // What this training competes with, read before it trains (rule 5).
     let snapshot = port.active().await?;
     let active_model = match &snapshot {
@@ -472,7 +483,7 @@ pub async fn train(
                 ))));
             };
             // A version that does not load is no competition.
-            LogisticModel::from_bytes(&bytes, head.version)
+            LogisticModel::from_bytes(&bytes, head.version, &key)
                 .ok()
                 .map(Arc::new)
         }
@@ -496,6 +507,7 @@ pub async fn train(
             samples,
             active: active_model.clone(),
             config: options.config.clone(),
+            key,
         })
         .await?
         .map_err(TrainFailure::Train)?;

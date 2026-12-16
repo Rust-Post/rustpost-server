@@ -24,9 +24,9 @@ use control::{
     Fit, FitRequest, Head, Lease, NewVersion, Node, Port, PortError, PortResult, Refusal,
     TrainFailure, TrainOptions, TrainReport,
 };
-use rp_core::OrgId;
+use rp_core::{AccountId, OrgId};
 use rp_spam::engine::BoxFuture;
-use rp_spam::features::{self, AuthFacts, EXTRACTOR_VERSION};
+use rp_spam::features::{self, AuthFacts, FeatureKey};
 use rp_spam::ml::{MlAnalyzer, TrainConfig, TrainError, evaluate, train};
 use rp_spam::{Engine, Label, Source, Trained, TrainingListener};
 use rp_store::spam::{
@@ -104,6 +104,33 @@ pub struct ModelOverview {
 /// [`control::Port`] over the store.
 struct StorePort {
     store: Arc<dyn Store>,
+    key: Arc<KeySource>,
+}
+
+/// The feature key, derived once from the installation secret
+/// (docs/spam-engine.md 5 "ml": the corpus and the weights hold keyed
+/// hashes only).
+struct KeySource {
+    store: Arc<dyn Store>,
+    key: tokio::sync::OnceCell<FeatureKey>,
+}
+
+impl KeySource {
+    async fn get(&self) -> PortResult<FeatureKey> {
+        let key = self
+            .key
+            .get_or_try_init(|| async {
+                // Stored by whoever asks first; every node gets the same.
+                let mut candidate = [0u8; rp_spam::tokenize::SECRET_LEN];
+                getrandom::fill(&mut candidate)
+                    .map_err(|e| PortError(format!("no random numbers: {e}")))?;
+                let secret =
+                    timed(CALL_TIMEOUT, self.store.spam().spam_token_key(&candidate)).await?;
+                Ok::<_, PortError>(FeatureKey::from_secret(&secret))
+            })
+            .await?;
+        Ok(key.clone())
+    }
 }
 
 async fn timed<T>(
@@ -136,13 +163,15 @@ impl Port for StorePort {
         Box::pin(timed(CALL_TIMEOUT, self.store.spam().model_weights(id)))
     }
 
+    fn key(&self) -> BoxFuture<'_, PortResult<FeatureKey>> {
+        Box::pin(self.key.get())
+    }
+
     fn counts(&self) -> BoxFuture<'_, PortResult<CorpusCounts>> {
-        Box::pin(timed(
-            CALL_TIMEOUT,
-            self.store
-                .spam()
-                .corpus_counts(i64::from(EXTRACTOR_VERSION)),
-        ))
+        Box::pin(async move {
+            let space = self.key.get().await?.space();
+            timed(CALL_TIMEOUT, self.store.spam().corpus_counts(space)).await
+        })
     }
 
     fn page(
@@ -156,7 +185,7 @@ impl Port for StorePort {
                 CALL_TIMEOUT,
                 self.store.spam().corpus_page(
                     label.as_str(),
-                    i64::from(EXTRACTOR_VERSION),
+                    self.key.get().await?.space(),
                     after,
                     limit,
                 ),
@@ -189,7 +218,7 @@ impl Port for StorePort {
                         id: uuid::Uuid::now_v7().to_string(),
                         created_at: unix_now(),
                         dimension_bits: version.bits,
-                        extractor_version: i64::from(EXTRACTOR_VERSION),
+                        feature_space: self.key.get().await?.space(),
                         weights: version.weights,
                         metrics: version.metrics,
                         samples: version.samples,
@@ -220,7 +249,7 @@ impl Port for StorePort {
 
 /// The training itself, on the blocking pool.
 fn fit(request: FitRequest) -> Result<Fit, TrainError> {
-    let trained = train(&request.samples, &request.config)?;
+    let trained = train(&request.samples, &request.config, &request.key)?;
     let active_validation = request
         .active
         .as_ref()
@@ -306,6 +335,10 @@ impl Models {
                 mail: mail.clone(),
                 port: StorePort {
                     store: mail.store.clone(),
+                    key: Arc::new(KeySource {
+                        store: mail.store.clone(),
+                        key: tokio::sync::OnceCell::new(),
+                    }),
                 },
                 engine,
                 node,
@@ -328,6 +361,7 @@ impl Models {
         Arc::new(CorpusListener {
             store: self.store().clone(),
             engine: self.inner.engine.clone(),
+            key: self.inner.port.key.clone(),
         })
     }
 
@@ -355,7 +389,7 @@ impl Models {
         let settings = self.settings();
         Ok(ModelOverview {
             versions: call(spam.models()).await?,
-            corpus: call(spam.corpus_counts(i64::from(EXTRACTOR_VERSION))).await?,
+            corpus: call(spam.corpus_counts(self.inner.port.key.get().await?.space())).await?,
             installed: self.inner.node.analyzer().version(),
             min_samples: settings.min_samples,
             dimension_bits: settings.dimension_bits,
@@ -540,11 +574,15 @@ impl Models {
         }
         let settings = self.settings();
         let spam = self.store().spam();
+        let space = self.inner.port.key.get().await?.space();
+        // Samples older than ml.corpusDays go, whoever labelled them.
+        let days = i64::try_from(settings.corpus_days).unwrap_or(i64::MAX);
+        call(spam.expire_corpus(now.saturating_sub(days.saturating_mul(86_400)))).await?;
         let keep = i64::try_from(settings.max_corpus).unwrap_or(i64::MAX);
         for label in [Label::Spam, Label::Ham] {
-            call(spam.trim_corpus(label.as_str(), keep, i64::from(EXTRACTOR_VERSION))).await?;
+            call(spam.trim_corpus(label.as_str(), keep, space)).await?;
         }
-        let counts = call(spam.corpus_counts(i64::from(EXTRACTOR_VERSION))).await?;
+        let counts = call(spam.corpus_counts(space)).await?;
         // A failed training counts as an attempt too, or it would be
         // queued again every round.
         let last_version = call(spam.models()).await?.first().map(|m| m.created_at);
@@ -585,6 +623,7 @@ impl Models {
 struct CorpusListener {
     store: Arc<dyn Store>,
     engine: Arc<Engine>,
+    key: Arc<KeySource>,
 }
 
 impl TrainingListener for CorpusListener {
@@ -599,14 +638,16 @@ impl TrainingListener for CorpusListener {
                 return Ok(());
             }
             let auth = AuthFacts::from_view(event.view);
-            let features = features::extract(event.view, Some(&auth));
+            let key = self.key.get().await.map_err(|e| e.to_string())?;
+            let features = features::extract(event.view, Some(&auth), &key);
             let sample = CorpusSample {
                 digest: event.view.digest.to_vec(),
                 label: event.label.as_str().into(),
                 source: event.source.as_str().into(),
-                extractor_version: i64::from(EXTRACTOR_VERSION),
+                feature_space: key.space(),
                 features: features.to_bytes(),
                 org: event.org.and_then(|o| o.parse::<OrgId>().ok()),
+                account: event.account.and_then(|a| a.parse::<AccountId>().ok()),
                 created_at: unix_now(),
             };
             timed(CALL_TIMEOUT, self.store.spam().put_corpus_sample(sample))

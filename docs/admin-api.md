@@ -759,9 +759,13 @@ engine answers 409 `antispam.engine_unavailable`.
   deleted after each training.
 - With `ml.retrainHours` above 0, a new version is trained that often when
   samples arrived since the last one (`createdBy: "scheduler"`).
-- The corpus holds features of messages, never their text: what
-  administrators trained and imported, and what users moved into or out of
-  Junk only with `ml.learnFromFeedback`.
+- The corpus holds features of messages as hashes keyed with the
+  installation secret, never their text: what administrators trained and
+  imported, and what users moved into or out of Junk only with
+  `ml.learnFromFeedback`. Its rows go with their account and organization
+  and expire after `ml.corpusDays` (365). `extractorVersion` of a version
+  is the feature extractor it was trained with; a version trained before
+  the installation secret changed is `model.unusable`.
 
 ### Mail filters
 

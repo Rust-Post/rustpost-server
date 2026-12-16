@@ -690,10 +690,16 @@ pub struct CorpusSample {
     pub label: String,
     /// `user`, `admin` or `import`.
     pub source: String,
-    pub extractor_version: i64,
-    /// `u32` hash and `f32` value pairs, little-endian.
+    /// The feature extractor's version and the key's id
+    /// (`rp_spam::features::FeatureKey::space`).
+    pub feature_space: i64,
+    /// `u32` keyed hash and `f32` value pairs, little-endian.
     pub features: Vec<u8>,
+    /// The row goes when the organization does.
     pub org: Option<OrgId>,
+    /// The account it was learned for; the row goes when the account
+    /// does.
+    pub account: Option<AccountId>,
     /// When it was (last) labelled.
     pub created_at: i64,
 }
@@ -714,7 +720,7 @@ pub struct ModelRecord {
     pub version: i64,
     pub created_at: i64,
     pub dimension_bits: i64,
-    pub extractor_version: i64,
+    pub feature_space: i64,
     /// JSON.
     pub metrics: String,
     pub samples: i64,
@@ -731,7 +737,7 @@ pub struct NewModel {
     pub id: String,
     pub created_at: i64,
     pub dimension_bits: i64,
-    pub extractor_version: i64,
+    pub feature_space: i64,
     pub weights: Vec<u8>,
     pub metrics: String,
     pub samples: i64,
@@ -775,20 +781,22 @@ pub enum Activation {
 pub trait ModelStore: Send + Sync + 'static {
     /// Adds the sample, or replaces the one with its digest.
     async fn put_corpus_sample(&self, sample: CorpusSample) -> Result<()>;
-    /// Samples per label of this extractor version.
-    async fn corpus_counts(&self, extractor_version: i64) -> Result<CorpusCounts>;
-    /// Samples of one label and extractor version, newest first, after
+    /// Samples per label of this feature space.
+    async fn corpus_counts(&self, feature_space: i64) -> Result<CorpusCounts>;
+    /// Samples of one label and feature space, newest first, after
     /// `(created_at, digest)` when given.
     async fn corpus_page(
         &self,
         label: &str,
-        extractor_version: i64,
+        feature_space: i64,
         after: Option<(i64, Vec<u8>)>,
         limit: i64,
     ) -> Result<Vec<CorpusSample>>;
     /// Deletes the oldest samples of `label` beyond the newest `keep`, and
-    /// samples of other extractor versions than `extractor_version`.
-    async fn trim_corpus(&self, label: &str, keep: i64, extractor_version: i64) -> Result<u64>;
+    /// samples of other feature spaces than `feature_space`.
+    async fn trim_corpus(&self, label: &str, keep: i64, feature_space: i64) -> Result<u64>;
+    /// Deletes samples labelled before `before`.
+    async fn expire_corpus(&self, before: i64) -> Result<u64>;
 
     /// Stores a new, inactive version and returns it with its number;
     /// `None` when `fence` fails.

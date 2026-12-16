@@ -22,17 +22,88 @@
 //! 5. body words and word bigrams (the first 64 KiB of the body text);
 //! 6. character 3-5-grams of the first 2 KiB of the body text.
 //!
-//! Extraction is deterministic: the same message gives the same bytes on
-//! every platform. It is bounded: at most `MAX_BODY_WORDS` body words, 64
-//! links, 2 KiB of text for character n-grams and `MAX_FEATURES` features.
+//! Every feature is hashed with a secret [`FeatureKey`] (SipHash-1-3), so
+//! what is stored (the corpus, the weights) holds no words: without the
+//! key, a dictionary cannot tell which hash is which word or n-gram. The
+//! key is derived from the installation secret with
+//! [`crate::tokenize::derive_key`] and the purpose [`KEY_PURPOSE`]; a
+//! model and the samples it learns from carry the key's
+//! [`FeatureKey::id`], and nothing of another key is used.
+//!
+//! Extraction is deterministic: the same message and key give the same
+//! bytes on every platform. It is bounded: at most `MAX_BODY_WORDS` body
+//! words, 64 links, 2 KiB of text for character n-grams and
+//! `MAX_FEATURES` features.
 
 use crate::message::MessageView;
 use rp_antispam::{AuthResults, Outcome};
+use sha2::{Digest, Sha256};
+use siphasher::sip::SipHasher13;
 use std::collections::HashMap;
+use std::hash::Hasher;
 
 /// Bumped whenever a change to this module would give a stored message
-/// other features.
-pub const EXTRACTOR_VERSION: u32 = 1;
+/// other features. 2: hashes keyed with the installation secret.
+pub const EXTRACTOR_VERSION: u32 = 2;
+/// What the feature key is derived for.
+pub const KEY_PURPOSE: &str = "ml-features";
+
+/// The secret that features are hashed with.
+#[derive(Clone, PartialEq, Eq)]
+pub struct FeatureKey {
+    k0: u64,
+    k1: u64,
+    id: u32,
+}
+
+impl std::fmt::Debug for FeatureKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "FeatureKey(id {:08x})", self.id)
+    }
+}
+
+impl FeatureKey {
+    pub fn new(key: [u8; 32]) -> Self {
+        let word = |at: usize| {
+            let mut bytes = [0u8; 8];
+            bytes.copy_from_slice(&key[at..at + 8]);
+            u64::from_le_bytes(bytes)
+        };
+        // The id says which key, without telling anything about it.
+        let mut hasher = Sha256::new();
+        hasher.update(b"rustpost ml key id\0");
+        hasher.update(key);
+        let digest = hasher.finalize();
+        Self {
+            k0: word(0),
+            k1: word(8),
+            id: u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]]),
+        }
+    }
+
+    /// The model's key from the installation secret
+    /// ([`crate::tokenize::derive_key`] with [`KEY_PURPOSE`]).
+    pub fn from_secret(secret: &[u8]) -> Self {
+        Self::new(crate::tokenize::derive_key(secret, KEY_PURPOSE))
+    }
+
+    /// Names the key in stored models and samples.
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
+    /// The feature space of this extractor under this key: the extractor
+    /// version in the high 32 bits, the key's id in the low ones. Stored
+    /// samples and models of another space are not used.
+    pub fn space(&self) -> i64 {
+        (i64::from(EXTRACTOR_VERSION) << 32) | i64::from(self.id)
+    }
+}
+
+/// The extractor version of a feature space.
+pub fn space_extractor(space: i64) -> i64 {
+    space >> 32
+}
 /// Distinct features per message; later ones are dropped.
 pub const MAX_FEATURES: usize = 4000;
 /// Body text read for words, from its start.
@@ -236,34 +307,32 @@ pub fn mask(bits: u8) -> u32 {
     }
 }
 
-/// A feature's 64-bit hash: FNV-1a over the namespace and the key, then
-/// the SplitMix64 finaliser so the low bits are well mixed.
-fn hash(namespace: u8, key: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in std::iter::once(namespace).chain(key.iter().copied()) {
-        h ^= u64::from(byte);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    h ^ (h >> 31)
+/// A feature's 64-bit hash under `key`: SipHash-1-3 of the namespace and
+/// the feature's text.
+fn hash(key: &FeatureKey, namespace: u8, text: &[u8]) -> u64 {
+    let mut hasher = SipHasher13::new_with_keys(key.k0, key.k1);
+    hasher.write_u8(namespace);
+    hasher.write(text);
+    hasher.finish()
 }
 
 /// Counts features in the order they are added, up to the cap.
-struct Counter {
+struct Counter<'k> {
+    key: &'k FeatureKey,
     /// hash → (count, weight)
     counts: HashMap<u64, (u32, f32)>,
 }
 
-impl Counter {
-    fn new() -> Self {
+impl<'k> Counter<'k> {
+    fn new(key: &'k FeatureKey) -> Self {
         Self {
+            key,
             counts: HashMap::with_capacity(1024),
         }
     }
 
-    fn add(&mut self, namespace: u8, key: &[u8], weight: f32) {
-        let h = hash(namespace, key);
+    fn add(&mut self, namespace: u8, text: &[u8], weight: f32) {
+        let h = hash(self.key, namespace, text);
         if let Some((count, _)) = self.counts.get_mut(&h) {
             *count = count.saturating_add(1);
         } else if self.counts.len() < MAX_FEATURES {
@@ -549,8 +618,8 @@ fn urls(counter: &mut Counter, view: &MessageView) {
 /// The features of a message. `auth` is what verification found, when
 /// known: [`AuthFacts::from_results`] at delivery,
 /// [`AuthFacts::from_view`] for a stored message.
-pub fn extract(view: &MessageView, auth: Option<&AuthFacts>) -> Features {
-    let mut counter = Counter::new();
+pub fn extract(view: &MessageView, auth: Option<&AuthFacts>, key: &FeatureKey) -> Features {
+    let mut counter = Counter::new(key);
     let body = view.body_text();
     let body_words = words(prefix(body, BODY_WORD_BYTES), MAX_BODY_WORDS);
 
@@ -589,6 +658,39 @@ mod tests {
         MessageView::parse(raw.as_bytes(), &Limits::default())
     }
 
+    fn key() -> FeatureKey {
+        FeatureKey::from_secret(&[3; 32])
+    }
+
+    #[test]
+    fn features_depend_on_the_key_and_are_reproducible_under_one() {
+        let message = view(PLAIN);
+        let a = extract(&message, None, &FeatureKey::from_secret(&[3; 32]));
+        let again = extract(&message, None, &FeatureKey::from_secret(&[3; 32]));
+        assert_eq!(a.to_bytes(), again.to_bytes());
+        let b = extract(&message, None, &FeatureKey::from_secret(&[4; 32]));
+        assert_eq!(a.len(), b.len());
+        // Under another key, no hash is the same: the stored vector says
+        // nothing to whoever lacks the key.
+        let shared = b
+            .entries()
+            .iter()
+            .filter(|(h, _)| a.entries().binary_search_by_key(h, |e| e.0).is_ok())
+            .count();
+        assert!(shared <= 1, "{shared}");
+        // Keys are named apart, and the name is not the key.
+        let (k3, k4) = (
+            FeatureKey::from_secret(&[3; 32]),
+            FeatureKey::from_secret(&[4; 32]),
+        );
+        assert_ne!(k3.id(), k4.id());
+        assert_ne!(k3.space(), k4.space());
+        assert_eq!(space_extractor(k3.space()), i64::from(EXTRACTOR_VERSION));
+        assert!(!format!("{k3:?}").contains("030303"));
+        // The key is the derived one, not the secret itself.
+        assert_ne!(FeatureKey::from_secret(&[3; 32]), FeatureKey::new([3; 32]));
+    }
+
     const PLAIN: &str = "From: Ana <ana@example.org>\r\nTo: b@example.net\r\n\
         Subject: Lunch on Friday?\r\nMessage-ID: <1@example.org>\r\n\
         Date: Mon, 1 Dec 2025 10:00:00 +0000\r\n\r\n\
@@ -597,8 +699,8 @@ mod tests {
     #[test]
     fn extraction_is_deterministic_normalised_and_sorted() {
         let message = view(PLAIN);
-        let a = extract(&message, None);
-        let b = extract(&message, None);
+        let a = extract(&message, None, &key());
+        let b = extract(&message, None, &key());
         assert_eq!(a.to_bytes(), b.to_bytes());
         assert!(!a.is_empty());
         assert!(a.entries().windows(2).all(|w| w[0].0 < w[1].0));
@@ -611,12 +713,12 @@ mod tests {
     fn the_same_text_in_subject_and_body_gives_different_features() {
         let subject = view("Subject: winner prize\r\n\r\n");
         let body = view("Subject: \r\n\r\nwinner prize\r\n");
-        let s: Vec<u32> = extract(&subject, None)
+        let s: Vec<u32> = extract(&subject, None, &key())
             .entries()
             .iter()
             .map(|e| e.0)
             .collect();
-        let b = extract(&body, None);
+        let b = extract(&body, None, &key());
         let shared = b.entries().iter().filter(|e| s.contains(&e.0)).count();
         // Only the structural and authentication features are common.
         assert!(shared < 12, "{shared}");
@@ -634,7 +736,7 @@ mod tests {
             body.push(' ');
         }
         let message = view(&format!("Subject: s\r\n\r\n{body}"));
-        let features = extract(&message, None);
+        let features = extract(&message, None, &key());
         assert!(features.len() <= MAX_FEATURES);
         assert!(features.len() > MAX_FEATURES - 100);
     }
@@ -692,8 +794,8 @@ mod tests {
         let plain = view(PLAIN);
         assert_eq!(AuthFacts::from_view(&plain), AuthFacts::default());
         assert_ne!(
-            extract(&plain, Some(&AuthFacts::from_results(&auth))),
-            extract(&plain, None)
+            extract(&plain, Some(&AuthFacts::from_results(&auth)), &key()),
+            extract(&plain, None, &key())
         );
     }
 

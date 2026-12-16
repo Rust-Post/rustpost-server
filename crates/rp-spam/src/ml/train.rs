@@ -7,7 +7,7 @@
 
 use super::eval::Evaluation;
 use super::{LogisticModel, MAX_BITS, MIN_BITS, Model, log_loss, sigmoid};
-use crate::features::Features;
+use crate::features::{FeatureKey, Features};
 use crate::settings::Ml;
 use std::fmt;
 
@@ -172,9 +172,13 @@ pub fn evaluate(model: &dyn Model, samples: &[Sample]) -> Evaluation {
     Evaluation::from_predictions(&predictions)
 }
 
-/// Trains a model on `samples`. Refuses below `config.min_samples` of
-/// either class.
-pub fn train(samples: &[Sample], config: &TrainConfig) -> Result<Trained, TrainError> {
+/// Trains a model on `samples`, whose features were hashed with `key`.
+/// Refuses below `config.min_samples` of either class.
+pub fn train(
+    samples: &[Sample],
+    config: &TrainConfig,
+    key: &FeatureKey,
+) -> Result<Trained, TrainError> {
     let spam = samples.iter().filter(|s| s.spam).count() as u64;
     let ham = samples.len() as u64 - spam;
     if spam < config.min_samples || ham < config.min_samples {
@@ -269,7 +273,7 @@ pub fn train(samples: &[Sample], config: &TrainConfig) -> Result<Trained, TrainE
         }
     }
     let (weights, bias, best_epoch) = best;
-    let model = LogisticModel::from_parts(bits, bias as f32, weights);
+    let model = LogisticModel::from_parts(bits, bias as f32, weights, key);
     let evaluation = evaluate(&model, samples);
     Ok(Trained {
         model,
@@ -333,26 +337,26 @@ mod tests {
     fn training_refuses_below_the_minimum_per_class() {
         let samples = separable(40);
         assert_eq!(
-            train(&samples, &config(21)).unwrap_err(),
+            train(&samples, &config(21), &FeatureKey::new([1; 32])).unwrap_err(),
             TrainError::NotEnoughSamples {
                 spam: 20,
                 ham: 20,
                 min: 21
             }
         );
-        assert!(train(&samples, &config(20)).is_ok());
+        assert!(train(&samples, &config(20), &FeatureKey::new([1; 32])).is_ok());
     }
 
     #[test]
     fn a_separable_set_is_learned_and_training_is_deterministic() {
         let samples = separable(400);
-        let a = train(&samples, &config(10)).unwrap();
+        let a = train(&samples, &config(10), &FeatureKey::new([1; 32])).unwrap();
         assert!(a.validation.accuracy > 0.95, "{:?}", a.validation);
         assert!(a.validation.roc_auc.unwrap() > 0.99);
         // Input order does not matter.
         let mut reversed = samples.clone();
         reversed.reverse();
-        let b = train(&reversed, &config(10)).unwrap();
+        let b = train(&reversed, &config(10), &FeatureKey::new([1; 32])).unwrap();
         assert_eq!(a.model.to_bytes(), b.model.to_bytes());
         assert_eq!(a.validation, b.validation);
         assert_eq!(
@@ -370,7 +374,7 @@ mod tests {
             n += 1;
             !s.spam || n % 8 == 1
         });
-        let trained = train(&samples, &config(10)).unwrap();
+        let trained = train(&samples, &config(10), &FeatureKey::new([1; 32])).unwrap();
         assert!(trained.validation.recall > 0.8, "{:?}", trained.validation);
     }
 

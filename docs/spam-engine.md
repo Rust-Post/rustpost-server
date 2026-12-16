@@ -326,19 +326,23 @@ Logistic regression over hashed features (`ml.dimensionBits`, default
   same-colour text, bulk and automation header fields, subject shape, MIME
   problems) and authentication outcomes (SPF, DKIM, DMARC: from the
   verification at delivery, from the topmost `Authentication-Results`
-  field for a stored message). Each feature is hashed to 64 bits (FNV-1a
-  with a SplitMix64 finaliser); the top bit signs it and the low 32 bits
-  are kept, so a sample does not depend on the model's size. Values are
-  `weight × (1 + ln count)`, the vector is L2-normalised, at most 4000
-  features per message. `EXTRACTOR_VERSION` (1) changes with anything that
-  would give a stored message other features; samples and models of
-  another version are not used.
+  field for a stored message). Each feature is hashed to 64 bits with
+  SipHash-1-3 under a secret key, derived from the installation secret
+  (`spam_engine_settings.token_key`) with
+  `rp_spam::tokenize::derive_key(secret, "ml-features")`; the top bit
+  signs it and the low 32 bits are kept, so a sample does not depend on
+  the model's size. Values are `weight × (1 + ln count)`, the vector is
+  L2-normalised, at most 4000 features per message. A sample and a model
+  belong to a feature space: `EXTRACTOR_VERSION` (2) in the high 32 bits
+  and the key's id in the low ones. Samples and models of another space
+  (another extractor, or a changed installation secret) are not used.
 - Model: `p = sigmoid(bias + w · x)` over the features folded onto
-  `2^bits` weights. The stored form is `RPLR`, a format version, the
-  dimension bits, the extractor version, the bias and the weights (f32
-  little-endian), then a SHA-256 of all that; loading refuses any other
-  size, checksum, format, bits outside 10–24, extractor or a weight that is
-  not finite. The `Model` trait lets a later ONNX model replace it.
+  `2^bits` weights. The stored form is `RPLR`, format version 2, the
+  dimension bits, the extractor version, the feature key's id, the bias and
+  the weights (f32 little-endian), then a SHA-256 of all that; loading
+  refuses any other size, checksum, format, bits outside 10–24, extractor,
+  key or a weight that is not finite. The model extracts its own features
+  (`Model::features`), so a later ONNX model can replace it.
 - Training (a `train-model` job, on the blocking pool): AdaGrad with L2,
   each class weighing as much as the other, a seeded shuffle, at most
   `ml.epochs` epochs with early stopping on the validation log loss
@@ -366,10 +370,26 @@ Logistic regression over hashed features (`ml.dimensionBits`, default
 - Scheduling: with `ml.retrainHours` above 0, one node at a time (a
   `job_lease`) queues a training when the last version or the last ended
   training is that old and samples arrived since.
-- Corpus (`spam_corpus`): features only, one row per message digest, the
-  last label wins; administrator training and imports always, user
-  feedback only with `ml.learnFromFeedback`; trimmed to `ml.maxCorpus` per
-  class, oldest first.
+- Corpus (`spam_corpus`), one row per message digest, the last label
+  wins. What a row holds:
+  - the digest (SHA-256 of Message-ID and body), the label, the source
+    (`user`, `admin`, `import`), the feature space and when it was
+    labelled;
+  - the features as keyed hashes and their weights. There is no text,
+    and without the key a dictionary of words or n-grams cannot be
+    matched against the hashes. The key is in the same database
+    (`spam_engine_settings.token_key`), so whoever reads both can test
+    guesses: a database dump is to be protected like mail;
+  - the organization and the account the training was for (none for
+    imported files). The row is deleted with the account
+    and with the organization (foreign keys).
+
+  Administrator training and imports always add rows; user feedback only
+  with `ml.learnFromFeedback`. Rows older than `ml.corpusDays` (default
+  365) are deleted by the scheduler's round, and each class is trimmed to
+  `ml.maxCorpus`, oldest first. Model weights are sums over many messages
+  under the same keyed hashes; they are kept until ten newer versions
+  exist, and are not traced back to accounts.
 
 ### campaign (Io, Phase 4)
 

@@ -18,7 +18,7 @@ pub use train::{Sample, TrainConfig, TrainError, Trained, evaluate, is_validatio
 
 use crate::catalog;
 use crate::engine::{BoxFuture, Failure, Hit, Input, Kind, Output, SpamAnalyzer};
-use crate::features::{self, AuthFacts, EXTRACTOR_VERSION, Features};
+use crate::features::{self, AuthFacts, EXTRACTOR_VERSION, FeatureKey, Features};
 use crate::message::MessageView;
 use crate::settings::Ml;
 use sha2::{Digest, Sha256};
@@ -34,6 +34,8 @@ pub trait Model: Send + Sync + 'static {
     fn version(&self) -> i64;
     /// The feature extractor it was trained with.
     fn extractor_version(&self) -> u32;
+    /// The message's features as this model reads them (with its key).
+    fn features(&self, view: &MessageView, auth: Option<&AuthFacts>) -> Features;
     /// The probability that the message is spam, in `[0, 1]`.
     fn predict(&self, features: &Features) -> f64;
 }
@@ -70,7 +72,12 @@ pub enum LoadError {
     Format(u16),
     DimensionBits(u8),
     Extractor(u32),
-    Size { expected: usize, actual: usize },
+    /// Trained with features hashed under another key.
+    Key(u32),
+    Size {
+        expected: usize,
+        actual: usize,
+    },
     Checksum,
     NotFinite,
 }
@@ -84,6 +91,10 @@ impl fmt::Display for LoadError {
             LoadError::Extractor(v) => write!(
                 f,
                 "trained with feature extractor {v}, this server has {EXTRACTOR_VERSION}"
+            ),
+            LoadError::Key(id) => write!(
+                f,
+                "trained with features of another key ({id:08x}): the installation secret changed"
             ),
             LoadError::Size { expected, actual } => {
                 write!(f, "{actual} bytes where {expected} were expected")
@@ -107,6 +118,8 @@ pub struct LogisticModel {
     version: i64,
     bits: u8,
     extractor_version: u32,
+    /// What its features are hashed with; its id is in the binary form.
+    key: FeatureKey,
     bias: f32,
     weights: Box<[f32]>,
 }
@@ -117,6 +130,7 @@ impl fmt::Debug for LogisticModel {
             .field("version", &self.version)
             .field("bits", &self.bits)
             .field("extractor_version", &self.extractor_version)
+            .field("key", &self.key)
             .field("bias", &self.bias)
             .finish_non_exhaustive()
     }
@@ -127,37 +141,40 @@ impl fmt::Debug for LogisticModel {
 /// | bytes | content |
 /// |---|---|
 /// | 4 | `RPLR` |
-/// | 2 | format version, 1 (LE) |
+/// | 2 | format version, 2 (LE) |
 /// | 1 | dimension bits |
 /// | 1 | 0 |
 /// | 4 | feature extractor version (LE) |
+/// | 4 | feature key id (LE) |
 /// | 4 | bias, f32 LE |
 /// | 4 × 2^bits | weights, f32 LE |
 /// | 32 | SHA-256 of everything before |
 const MAGIC: [u8; 4] = *b"RPLR";
-const FORMAT: u16 = 1;
-const HEADER: usize = 4 + 2 + 1 + 1 + 4 + 4;
+const FORMAT: u16 = 2;
+const HEADER: usize = 4 + 2 + 1 + 1 + 4 + 4 + 4;
 const CHECKSUM: usize = 32;
 
 impl LogisticModel {
     /// All weights zero: predicts 0.5 for everything.
-    pub fn zeros(bits: u8) -> Self {
+    pub fn zeros(bits: u8, key: &FeatureKey) -> Self {
         let bits = bits.clamp(MIN_BITS, MAX_BITS);
         Self {
             version: 0,
             bits,
             extractor_version: EXTRACTOR_VERSION,
+            key: key.clone(),
             bias: 0.0,
             weights: vec![0.0; 1usize << bits].into_boxed_slice(),
         }
     }
 
-    pub(crate) fn from_parts(bits: u8, bias: f32, weights: Vec<f32>) -> Self {
+    pub(crate) fn from_parts(bits: u8, bias: f32, weights: Vec<f32>, key: &FeatureKey) -> Self {
         debug_assert_eq!(weights.len(), 1usize << bits);
         Self {
             version: 0,
             bits,
             extractor_version: EXTRACTOR_VERSION,
+            key: key.clone(),
             bias,
             weights: weights.into_boxed_slice(),
         }
@@ -215,6 +232,7 @@ impl LogisticModel {
         out.push(self.bits);
         out.push(0);
         out.extend_from_slice(&self.extractor_version.to_le_bytes());
+        out.extend_from_slice(&self.key.id().to_le_bytes());
         out.extend_from_slice(&self.bias.to_le_bytes());
         for w in self.weights.iter() {
             out.extend_from_slice(&w.to_le_bytes());
@@ -227,8 +245,9 @@ impl LogisticModel {
     /// Reads [`LogisticModel::to_bytes`]'s output, refusing anything else:
     /// another magic or format, unsupported bits, a size that does not
     /// match the bits, a bad checksum, a weight that is not finite, or
-    /// another feature extractor than this server's.
-    pub fn from_bytes(bytes: &[u8], version: i64) -> Result<Self, LoadError> {
+    /// another feature extractor than this server's, or features hashed
+    /// under another key than `key`.
+    pub fn from_bytes(bytes: &[u8], version: i64, key: &FeatureKey) -> Result<Self, LoadError> {
         if bytes.len() < HEADER + CHECKSUM || bytes[..4] != MAGIC {
             return Err(LoadError::Magic);
         }
@@ -257,7 +276,11 @@ impl LogisticModel {
         }
         let f32_at =
             |at: usize| f32::from_le_bytes([body[at], body[at + 1], body[at + 2], body[at + 3]]);
-        let bias = f32_at(12);
+        let key_id = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+        if key_id != key.id() {
+            return Err(LoadError::Key(key_id));
+        }
+        let bias = f32_at(16);
         let weights: Box<[f32]> = body[HEADER..]
             .as_chunks::<4>()
             .0
@@ -271,6 +294,7 @@ impl LogisticModel {
             version,
             bits,
             extractor_version,
+            key: key.clone(),
             bias,
             weights,
         })
@@ -288,6 +312,10 @@ impl Model for LogisticModel {
 
     fn extractor_version(&self) -> u32 {
         self.extractor_version
+    }
+
+    fn features(&self, view: &MessageView, auth: Option<&AuthFacts>) -> Features {
+        features::extract(view, auth, &self.key)
     }
 
     fn predict(&self, features: &Features) -> f64 {
@@ -346,7 +374,7 @@ impl MlAnalyzer {
                 "the model was trained with another feature extractor".into(),
             ));
         }
-        let features = features::extract(view, auth);
+        let features = model.features(view, auth);
         let p = model.predict(&features);
         if !p.is_finite() {
             return Err(Failure::Error("the model gave no probability".into()));
@@ -403,6 +431,10 @@ mod tests {
     use super::*;
     use crate::settings::Limits;
 
+    fn key() -> FeatureKey {
+        FeatureKey::new([7; 32])
+    }
+
     fn trained_like(bits: u8) -> LogisticModel {
         let mut state = 0x1234_5678_9abc_def0u64;
         let weights = (0..1usize << bits)
@@ -413,7 +445,7 @@ mod tests {
                 (state as i64 as f64 / i64::MAX as f64) as f32
             })
             .collect();
-        LogisticModel::from_parts(bits, -0.25, weights)
+        LogisticModel::from_parts(bits, -0.25, weights, &key())
     }
 
     #[test]
@@ -434,7 +466,7 @@ mod tests {
         let model = trained_like(12).with_version(7);
         let bytes = model.to_bytes();
         assert_eq!(bytes.len(), HEADER + 4 * 4096 + CHECKSUM);
-        let loaded = LogisticModel::from_bytes(&bytes, 7).unwrap();
+        let loaded = LogisticModel::from_bytes(&bytes, 7, &key()).unwrap();
         assert_eq!(loaded, model);
         assert_eq!(loaded.to_bytes(), bytes);
     }
@@ -443,7 +475,7 @@ mod tests {
     fn loading_is_strict() {
         let bytes = trained_like(10).to_bytes();
         assert_eq!(
-            LogisticModel::from_bytes(&bytes[..bytes.len() - 1], 1),
+            LogisticModel::from_bytes(&bytes[..bytes.len() - 1], 1, &key()),
             Err(LoadError::Size {
                 expected: bytes.len(),
                 actual: bytes.len() - 1
@@ -452,42 +484,53 @@ mod tests {
         let mut extra = bytes.clone();
         extra.push(0);
         assert!(matches!(
-            LogisticModel::from_bytes(&extra, 1),
+            LogisticModel::from_bytes(&extra, 1, &key()),
             Err(LoadError::Size { .. })
         ));
         let mut flipped = bytes.clone();
         flipped[HEADER + 10] ^= 1;
         assert_eq!(
-            LogisticModel::from_bytes(&flipped, 1),
+            LogisticModel::from_bytes(&flipped, 1, &key()),
             Err(LoadError::Checksum)
         );
         let mut magic = bytes.clone();
         magic[0] = b'X';
-        assert_eq!(LogisticModel::from_bytes(&magic, 1), Err(LoadError::Magic));
-        let mut format = bytes.clone();
-        format[4] = 2;
         assert_eq!(
-            LogisticModel::from_bytes(&format, 1),
-            Err(LoadError::Format(2))
+            LogisticModel::from_bytes(&magic, 1, &key()),
+            Err(LoadError::Magic)
+        );
+        let mut format = bytes.clone();
+        format[4] = 3;
+        assert_eq!(
+            LogisticModel::from_bytes(&format, 1, &key()),
+            Err(LoadError::Format(3))
+        );
+        let other_key = FeatureKey::new([8; 32]);
+        assert_eq!(
+            LogisticModel::from_bytes(&bytes, 1, &other_key),
+            Err(LoadError::Key(key().id()))
         );
         let mut bits = bytes.clone();
         bits[6] = 30;
         assert_eq!(
-            LogisticModel::from_bytes(&bits, 1),
+            LogisticModel::from_bytes(&bits, 1, &key()),
             Err(LoadError::DimensionBits(30))
         );
         let other = trained_like(10).with_extractor_version(EXTRACTOR_VERSION + 1);
         assert_eq!(
-            LogisticModel::from_bytes(&other.to_bytes(), 1),
+            LogisticModel::from_bytes(&other.to_bytes(), 1, &key()),
             Err(LoadError::Extractor(EXTRACTOR_VERSION + 1))
         );
         let mut nan = trained_like(10);
         nan.weights[3] = f32::NAN;
         assert_eq!(
-            LogisticModel::from_bytes(&nan.to_bytes(), 1),
+            LogisticModel::from_bytes(&nan.to_bytes(), 1, &key()),
             Err(LoadError::NotFinite)
         );
-        assert_eq!(LogisticModel::from_bytes(&[], 1), Err(LoadError::Magic));
+        assert_eq!(
+            LogisticModel::from_bytes(&[], 1, &key()),
+            Err(LoadError::Magic)
+        );
     }
 
     fn input(raw: &str) -> MessageView {
@@ -515,7 +558,8 @@ mod tests {
             (-5.0, Some("ML_HAM")),
             (0.0, None),
         ] {
-            let model = LogisticModel::from_parts(10, bias, vec![0.0; 1024]).with_version(3);
+            let model =
+                LogisticModel::from_parts(10, bias, vec![0.0; 1024], &key()).with_version(3);
             analyzer.set_model(Some(Arc::new(model)));
             let output = analyzer.score(&view, None, &settings).unwrap();
             let facts = output.facts.as_ref().unwrap();
@@ -538,7 +582,7 @@ mod tests {
     #[test]
     fn a_model_of_another_extractor_is_skipped() {
         let analyzer = MlAnalyzer::new();
-        let model = LogisticModel::zeros(10).with_extractor_version(EXTRACTOR_VERSION + 1);
+        let model = LogisticModel::zeros(10, &key()).with_extractor_version(EXTRACTOR_VERSION + 1);
         analyzer.set_model(Some(Arc::new(model)));
         let view = input("Subject: x\r\n\r\nhello\r\n");
         assert!(matches!(
