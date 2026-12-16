@@ -202,14 +202,13 @@ struct WireError {
     error: String,
 }
 
-/// A symbol name as Rspamd writes them; anything else is dropped, so a
+/// A symbol name as Rspamd writes them, in the characters a suppress
+/// pattern and a rule override can name; anything else is dropped, so a
 /// name can go into a rule id and a header field.
 fn valid_symbol(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 128
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 /// Parses a `checkv2` answer (a JSON object).
@@ -230,13 +229,10 @@ pub fn parse_reply(body: &[u8], host: &str, latency: Duration) -> Result<Reply, 
     let (Some(score), Some(action)) = (wire.score, wire.action) else {
         return Err(malformed("no score or no action".into()));
     };
-    if !score.is_finite() || wire.required_score.is_some_and(|s| !s.is_finite()) {
-        return Err(malformed("a score is not a number".into()));
-    }
     let mut symbols: Vec<Symbol> = wire
         .symbols
         .into_iter()
-        .filter(|(name, symbol)| valid_symbol(name) && symbol.score.is_finite())
+        .filter(|(name, _)| valid_symbol(name))
         .map(|(name, symbol)| Symbol {
             name,
             score: symbol.score,
@@ -300,8 +296,7 @@ pub fn endpoint(base: &str, path: &str) -> Result<url::Url, Error> {
         let with_slash = format!("{}/", url.path());
         url.set_path(&with_slash);
     }
-    url.set_query(None);
-    url.set_fragment(None);
+    // Joining a path drops the base's query and fragment.
     url.join(path).map_err(|e| Error::Url(e.to_string()))
 }
 
@@ -402,10 +397,12 @@ impl Client {
         Ok(client)
     }
 
-    /// Asks Rspamd about one message.
+    /// Asks Rspamd about one message, within `timeout`
+    /// ([`analyzer::request_timeout`]).
     pub async fn check(
         &self,
         rspamd: &settings::Rspamd,
+        timeout: Duration,
         raw: Arc<Vec<u8>>,
         envelope: &Envelope,
     ) -> Result<Reply, Error> {
@@ -415,7 +412,7 @@ impl Client {
         let mut request = self
             .http(rspamd, &host)?
             .post(url)
-            .timeout(Duration::from_millis(rspamd.timeout_ms))
+            .timeout(timeout)
             .body(reqwest::Body::from(bytes::Bytes::from_owner(Shared(raw))));
         for (name, value) in check_headers(rspamd, envelope) {
             request = request.header(name, value);
@@ -492,10 +489,26 @@ impl Client {
         }
     }
 
-    /// Whether Rspamd answers, how fast, and which version it is.
+    /// Whether Rspamd answers, how fast, and which version it is. The
+    /// worker and the controller are asked at once, so the whole check
+    /// takes at most `timeoutMs`.
     pub async fn ping(&self, rspamd: &settings::Rspamd) -> Ping {
-        let started = Instant::now();
-        let mut ping = match self.ping_worker(rspamd).await {
+        let check_controller =
+            !rspamd.controller_url.is_empty() && (rspamd.learn || !rspamd.password.is_empty());
+        let worker = async {
+            let started = Instant::now();
+            let result = self.ping_worker(rspamd).await;
+            (result, started.elapsed())
+        };
+        let controller = async {
+            if check_controller {
+                Some(self.ping_controller(rspamd).await)
+            } else {
+                None
+            }
+        };
+        let ((worker, latency), controller) = tokio::join!(worker, controller);
+        let mut ping = match worker {
             Ok(version) => Ping {
                 ok: true,
                 version,
@@ -506,24 +519,22 @@ impl Client {
                 ..Ping::default()
             },
         };
-        ping.latency = started.elapsed();
-        if !rspamd.controller_url.is_empty() && (rspamd.learn || !rspamd.password.is_empty()) {
-            ping.controller = Some(match self.ping_controller(rspamd).await {
-                Ok(version) => {
-                    if ping.version.is_none() {
-                        ping.version = version;
-                    }
-                    ControllerPing {
-                        ok: true,
-                        error: None,
-                    }
+        ping.latency = latency;
+        ping.controller = controller.map(|result| match result {
+            Ok(version) => {
+                if ping.version.is_none() {
+                    ping.version = version;
                 }
-                Err(error) => ControllerPing {
-                    ok: false,
-                    error: Some(error.to_string()),
-                },
-            });
-        }
+                ControllerPing {
+                    ok: true,
+                    error: None,
+                }
+            }
+            Err(error) => ControllerPing {
+                ok: false,
+                error: Some(error.to_string()),
+            },
+        });
         ping
     }
 

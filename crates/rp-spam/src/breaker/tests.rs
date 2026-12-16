@@ -96,12 +96,17 @@ impl Model {
         self.current.clear();
     }
 
-    fn ask(&mut self, now: u64, id: u64) -> Option<bool> {
+    /// `None` refused; `Some(Granted | Probe | Detached)`.
+    fn ask(&mut self, now: u64, id: u64, target: u64) -> Option<Grant> {
         self.expire(now);
+        if target != self.config.target {
+            // Rule 7: neither refused nor counted.
+            return Some(Grant::Detached);
+        }
         match self.phase {
             ModelPhase::Closed { .. } => {
                 self.current.insert(id);
-                Some(false)
+                Some(Grant::Granted)
             }
             ModelPhase::Open { until } if now < until => None,
             ModelPhase::Open { .. } => {
@@ -110,18 +115,31 @@ impl Model {
                 self.phase = ModelPhase::Probing {
                     deadline: now + Self::ms(self.config.probe_limit),
                 };
-                Some(true)
+                Some(Grant::Probe)
             }
             ModelPhase::Probing { .. } => None,
         }
     }
 
-    /// Whether the answer counted.
-    fn answer(&mut self, now: u64, id: u64, success: bool) -> bool {
+    /// Whether the answer was current.
+    fn answer(&mut self, now: u64, id: u64, outcome: Outcome) -> bool {
         self.expire(now);
         if !self.current.remove(&id) {
             return false;
         }
+        let success = match outcome {
+            Outcome::Success => true,
+            Outcome::Failure => false,
+            // Rule 8: a cancellation says nothing about Rspamd; a cancelled
+            // probe frees its place.
+            Outcome::Cancelled => {
+                if let ModelPhase::Probing { .. } = self.phase {
+                    self.phase = ModelPhase::Open { until: now };
+                    self.current.clear();
+                }
+                return true;
+            }
+        };
         match self.phase {
             ModelPhase::Closed { failures } => {
                 if success {
@@ -167,6 +185,23 @@ impl Model {
             ModelPhase::Open { until } if now < until => State::Open,
             _ => State::HalfOpen,
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Grant {
+    Granted,
+    Probe,
+    Detached,
+}
+
+fn grant_of(permit: &Permit) -> Grant {
+    if permit.is_detached() {
+        Grant::Detached
+    } else if permit.is_probe() {
+        Grant::Probe
+    } else {
+        Grant::Granted
     }
 }
 
@@ -240,21 +275,27 @@ fn run_model(seed: u64, steps: usize) {
         } else if roll < 58 {
             next_id += 1;
             let id = next_id;
-            let real = breaker.ask();
-            let expected = model.ask(now, id);
+            // Mostly the current target; sometimes a message still
+            // analyzed with older settings.
+            let target = if rng.chance(15) {
+                1 + rng.below(3)
+            } else {
+                model.config.target
+            };
+            let before = breaker.debug();
+            let real = breaker.ask(target);
+            let expected = model.ask(now, id, target);
+            let got = real.as_ref().map(grant_of);
             run.trace.push(format!(
-                "{step}: t={now} ask #{id} -> {}",
-                match &real {
-                    None => "refused".to_owned(),
-                    Some(p) if p.is_probe() => "probe".to_owned(),
-                    Some(_) => "granted".to_owned(),
-                }
+                "{step}: t={now} ask #{id} for target {target} -> {got:?}"
             ));
-            let got = real.as_ref().map(Permit::is_probe);
             if got != expected {
                 run.fail(format!(
-                    "rules 1-3: ask #{id} gave {got:?} (Some(probe?)), the rules say {expected:?}"
+                    "rules 1-3, 7: ask #{id} gave {got:?}, the rules say {expected:?}"
                 ));
+            }
+            if got == Some(Grant::Detached) && breaker.debug() != before {
+                run.fail(format!("rule 7: a detached ask changed {before:?}"));
             }
             if let Some(permit) = real {
                 flights.push(Flight {
@@ -270,13 +311,19 @@ fn run_model(seed: u64, steps: usize) {
             let success = rng.chance(50);
             let how = rng.below(10);
             let before = breaker.debug();
-            let counted = model.answer(now, flight.id, success && how < 8);
-            answered = counted;
-            let verb = match how {
-                0..=7 if success => "succeeds",
-                0..=7 => "fails",
-                // The engine's time limit drops the request (rule 7).
-                _ => "is dropped",
+            let outcome = match how {
+                0..=7 if success => Outcome::Success,
+                0..=7 => Outcome::Failure,
+                // The engine's deadline or a closed session (rule 8).
+                _ => Outcome::Cancelled,
+            };
+            let counted = model.answer(now, flight.id, outcome);
+            // A cancellation is no answer: thresholds apply from the next.
+            answered = counted && outcome != Outcome::Cancelled;
+            let verb = match outcome {
+                Outcome::Success => "succeeds",
+                Outcome::Failure => "fails",
+                Outcome::Cancelled => "is cancelled",
             };
             run.trace.push(format!(
                 "{step}: t={now} #{}{} {verb}{}",
@@ -284,10 +331,10 @@ fn run_model(seed: u64, steps: usize) {
                 if flight.probe { " (probe)" } else { "" },
                 if counted { "" } else { " (stale)" }
             ));
-            match how {
-                0..=7 if success => flight.permit.succeeded(),
-                0..=7 => flight.permit.failed(),
-                _ => drop(flight.permit),
+            match outcome {
+                Outcome::Success => flight.permit.succeeded(),
+                Outcome::Failure => flight.permit.failed(),
+                Outcome::Cancelled => drop(flight.permit),
             }
             if !counted && breaker.debug() != before {
                 run.fail(format!(
@@ -399,78 +446,78 @@ fn breaker(failures: u32) -> (Arc<Breaker>, Arc<FakeClock>) {
 #[test]
 fn consecutive_failures_open_it_and_a_success_resets_the_count() {
     let (breaker, _) = breaker(3);
-    breaker.ask().unwrap().failed();
-    breaker.ask().unwrap().failed();
-    breaker.ask().unwrap().succeeded();
-    breaker.ask().unwrap().failed();
-    breaker.ask().unwrap().failed();
+    breaker.ask(1).unwrap().failed();
+    breaker.ask(1).unwrap().failed();
+    breaker.ask(1).unwrap().succeeded();
+    breaker.ask(1).unwrap().failed();
+    breaker.ask(1).unwrap().failed();
     assert_eq!(breaker.state(), State::Closed);
-    breaker.ask().unwrap().failed();
+    breaker.ask(1).unwrap().failed();
     assert_eq!(breaker.state(), State::Open);
-    assert!(breaker.ask().is_none());
+    assert!(breaker.ask(1).is_none());
 }
 
 #[test]
 fn half_open_lets_exactly_one_probe_out() {
     let (breaker, clock) = breaker(1);
-    breaker.ask().unwrap().failed();
+    breaker.ask(1).unwrap().failed();
     clock.advance(29_999);
-    assert!(breaker.ask().is_none(), "rule 2");
+    assert!(breaker.ask(1).is_none(), "rule 2");
     clock.advance(1);
     assert_eq!(breaker.state(), State::HalfOpen);
-    let probe = breaker.ask().unwrap();
+    let probe = breaker.ask(1).unwrap();
     assert!(probe.is_probe());
-    assert!(breaker.ask().is_none(), "rule 3");
+    assert!(breaker.ask(1).is_none(), "rule 3");
     probe.succeeded();
     assert_eq!(breaker.state(), State::Closed);
-    assert!(!breaker.ask().unwrap().is_probe());
+    assert!(!breaker.ask(1).unwrap().is_probe());
 }
 
 #[test]
 fn a_failed_probe_opens_it_for_another_period_from_the_failure() {
     let (breaker, clock) = breaker(1);
-    breaker.ask().unwrap().failed();
+    breaker.ask(1).unwrap().failed();
     clock.advance(30_000);
-    let probe = breaker.ask().unwrap();
+    let probe = breaker.ask(1).unwrap();
     clock.advance(1_000);
     probe.failed();
     assert_eq!(breaker.state(), State::Open);
     clock.advance(29_999);
-    assert!(breaker.ask().is_none());
+    assert!(breaker.ask(1).is_none());
     clock.advance(1);
-    assert!(breaker.ask().unwrap().is_probe());
+    assert!(breaker.ask(1).unwrap().is_probe());
 }
 
 #[test]
 fn a_lost_probe_fails_at_its_time_limit_and_its_late_answer_is_ignored() {
     let (breaker, clock) = breaker(1);
-    breaker.ask().unwrap().failed();
+    breaker.ask(1).unwrap().failed();
     clock.advance(30_000);
-    let probe = breaker.ask().unwrap();
+    let probe = breaker.ask(1).unwrap();
     clock.advance(4_999);
-    assert!(breaker.ask().is_none());
+    assert!(breaker.ask(1).is_none());
     clock.advance(1);
     // Open again for 30 s from the end of the probe's 5 s.
     assert_eq!(breaker.state(), State::Open);
     probe.succeeded();
     assert_eq!(breaker.state(), State::Open, "rule 5");
     clock.advance(30_000);
-    assert!(breaker.ask().unwrap().is_probe());
+    assert!(breaker.ask(1).unwrap().is_probe());
 }
 
 #[test]
 fn answers_from_before_the_breaker_opened_change_nothing() {
     let (breaker, clock) = breaker(2);
-    let early = breaker.ask().unwrap();
-    let late_failure = breaker.ask().unwrap();
-    breaker.ask().unwrap().failed();
-    breaker.ask().unwrap().failed();
+    let early = breaker.ask(1).unwrap();
+    let late_failure = breaker.ask(1).unwrap();
+    breaker.ask(1).unwrap().failed();
+    breaker.ask(1).unwrap().failed();
     assert_eq!(breaker.state(), State::Open);
     // A request of the closed period answers while open: still open.
     early.succeeded();
     assert_eq!(breaker.state(), State::Open);
     clock.advance(30_000);
-    let probe = breaker.ask().unwrap();
+    let probe = breaker.ask(1).unwrap();
     probe.succeeded();
     // A failure of the old closed period does not count against the new.
     late_failure.failed();
@@ -480,26 +527,100 @@ fn answers_from_before_the_breaker_opened_change_nothing() {
 #[test]
 fn a_request_from_before_the_probe_does_not_close_it() {
     let (breaker, clock) = breaker(1);
-    let old = breaker.ask().unwrap();
-    breaker.ask().unwrap().failed();
+    let old = breaker.ask(1).unwrap();
+    breaker.ask(1).unwrap().failed();
     clock.advance(30_000);
-    let probe = breaker.ask().unwrap();
+    let probe = breaker.ask(1).unwrap();
     old.succeeded();
     assert_eq!(breaker.state(), State::HalfOpen);
-    assert!(breaker.ask().is_none());
+    assert!(breaker.ask(1).is_none());
     probe.failed();
     assert_eq!(breaker.state(), State::Open);
 }
 
 #[test]
-fn a_dropped_permit_counts_as_a_failure() {
+fn a_cancelled_request_does_not_count_and_a_cancelled_probe_frees_its_place() {
     let (breaker, clock) = breaker(2);
-    drop(breaker.ask().unwrap());
-    drop(breaker.ask().unwrap());
+    breaker.ask(1).unwrap().failed();
+    drop(breaker.ask(1).unwrap());
+    drop(breaker.ask(1).unwrap());
+    assert_eq!(breaker.debug().0, Phase::Closed { failures: 1 });
+    breaker.ask(1).unwrap().failed();
     assert_eq!(breaker.state(), State::Open);
     clock.advance(30_000);
-    drop(breaker.ask().unwrap());
+    let probe = breaker.ask(1).unwrap();
+    assert!(breaker.ask(1).is_none());
+    drop(probe);
+    assert_eq!(breaker.state(), State::HalfOpen);
+    let probe = breaker.ask(1).unwrap();
+    assert!(probe.is_probe());
+    probe.succeeded();
+    assert_eq!(breaker.state(), State::Closed);
+}
+
+#[test]
+fn a_request_for_another_target_is_neither_refused_nor_counted() {
+    let (breaker, clock) = breaker(1);
+    breaker.ask(1).unwrap().failed();
     assert_eq!(breaker.state(), State::Open);
+    // A message still analyzed with the old URL is not held back...
+    let old = breaker.ask(7).unwrap();
+    assert!(old.is_detached());
+    old.succeeded();
+    assert_eq!(breaker.state(), State::Open);
+    clock.advance(30_000);
+    // ...and does not take the probe or answer for the current target.
+    let other = breaker.ask(7).unwrap();
+    let probe = breaker.ask(1).unwrap();
+    assert!(probe.is_probe());
+    other.failed();
+    probe.succeeded();
+    assert_eq!(breaker.state(), State::Closed);
+    breaker.ask(7).unwrap().failed();
+    assert_eq!(breaker.state(), State::Closed);
+}
+
+#[test]
+fn the_configuration_follows_the_settings() {
+    let mut settings = crate::settings::Settings::default();
+    settings.rspamd.breaker.failures = 4;
+    settings.rspamd.breaker.open_seconds = 12;
+    settings.rspamd.timeout_ms = 1_000;
+    settings.limits.analyzer_timeout_ms = 3_000;
+    let first = Config::from_settings(&settings);
+    assert_eq!(first.failures, 4);
+    assert_eq!(first.open, Duration::from_secs(12));
+    assert_eq!(first.probe_limit, Duration::from_secs(3));
+    settings.rspamd.timeout_ms = 9_000;
+    assert_eq!(
+        Config::from_settings(&settings).probe_limit,
+        Duration::from_secs(9)
+    );
+    settings.rspamd.password = "changed".into();
+    assert_eq!(Config::from_settings(&settings).target, first.target);
+    settings.rspamd.insecure_tls = true;
+    assert_ne!(Config::from_settings(&settings).target, first.target);
+    settings.rspamd.insecure_tls = false;
+    settings.rspamd.url = "http://10.0.0.2:11333".into();
+    assert_ne!(Config::from_settings(&settings).target, first.target);
+}
+
+#[test]
+fn publishing_follows_time_and_the_mode() {
+    let clock = FakeClock::new();
+    let metrics = Arc::new(Metrics::default());
+    let breaker = Breaker::with_clock(
+        config(1, 1_000, 500, 1),
+        clock.clone(),
+        Some(metrics.clone()),
+    );
+    breaker.ask(1).unwrap().failed();
+    assert_eq!(metrics.snapshot().breaker_state, 2);
+    clock.advance(1_000);
+    breaker.publish(true);
+    assert_eq!(metrics.snapshot().breaker_state, 1);
+    breaker.publish(false);
+    assert_eq!(metrics.snapshot().breaker_state, 0);
 }
 
 #[test]
@@ -508,18 +629,18 @@ fn older_settings_never_replace_newer_ones() {
     breaker.configure(5, config(3, 30_000, 5_000, 1));
     breaker.configure(4, config(1, 30_000, 5_000, 2));
     // Revision 4 neither reset the target nor lowered the threshold.
-    breaker.ask().unwrap().failed();
-    breaker.ask().unwrap().failed();
+    breaker.ask(1).unwrap().failed();
+    breaker.ask(1).unwrap().failed();
     assert_eq!(breaker.state(), State::Closed);
-    breaker.ask().unwrap().failed();
+    breaker.ask(1).unwrap().failed();
     assert_eq!(breaker.state(), State::Open);
 }
 
 #[test]
 fn a_new_target_closes_it_and_old_answers_do_not_count() {
     let (breaker, _) = breaker(1);
-    let old = breaker.ask().unwrap();
-    breaker.ask().unwrap().failed();
+    let old = breaker.ask(1).unwrap();
+    breaker.ask(1).unwrap().failed();
     assert_eq!(breaker.state(), State::Open);
     breaker.configure(2, config(1, 30_000, 5_000, 9));
     assert_eq!(breaker.state(), State::Closed);
@@ -530,11 +651,11 @@ fn a_new_target_closes_it_and_old_answers_do_not_count() {
 #[test]
 fn new_thresholds_apply_from_the_next_answer() {
     let (breaker, _) = breaker(5);
-    breaker.ask().unwrap().failed();
-    breaker.ask().unwrap().failed();
+    breaker.ask(1).unwrap().failed();
+    breaker.ask(1).unwrap().failed();
     breaker.configure(2, config(2, 30_000, 5_000, 1));
     assert_eq!(breaker.state(), State::Closed);
-    breaker.ask().unwrap().failed();
+    breaker.ask(1).unwrap().failed();
     assert_eq!(breaker.state(), State::Open);
 }
 
@@ -548,10 +669,10 @@ fn the_gauge_follows_the_state() {
         Some(metrics.clone()),
     );
     assert_eq!(metrics.snapshot().breaker_state, 0);
-    breaker.ask().unwrap().failed();
+    breaker.ask(1).unwrap().failed();
     assert_eq!(metrics.snapshot().breaker_state, 2);
     clock.advance(1_000);
-    let probe = breaker.ask().unwrap();
+    let probe = breaker.ask(1).unwrap();
     assert_eq!(metrics.snapshot().breaker_state, 1);
     probe.succeeded();
     assert_eq!(metrics.snapshot().breaker_state, 0);

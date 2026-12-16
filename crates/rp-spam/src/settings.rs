@@ -430,6 +430,13 @@ impl Default for Rspamd {
     }
 }
 
+impl Rspamd {
+    /// Whether `other` sends to the same worker and controller.
+    pub fn same_hosts(&self, other: &Rspamd) -> bool {
+        self.url == other.url && self.controller_url == other.controller_url
+    }
+}
+
 /// Rspamd symbols that duplicate native checks: authentication, DNS
 /// blocklists and Bayes. A trailing `*` matches a prefix.
 pub const DEFAULT_SUPPRESS: &[&str] = &[
@@ -583,6 +590,17 @@ impl Settings {
             settings.rspamd.password = previous
                 .map(|p| p.rspamd.password.clone())
                 .unwrap_or_default();
+            // A saved password goes only where it was saved for: a new
+            // host needs it typed again.
+            if let Some(previous) = previous
+                && !previous.rspamd.password.is_empty()
+                && !previous.rspamd.same_hosts(&settings.rspamd)
+            {
+                return Err(vec![FieldError {
+                    field: "rspamd.password".into(),
+                    code: "value.required",
+                }]);
+            }
         }
         let errors = settings.validate();
         if errors.is_empty() {
@@ -799,6 +817,9 @@ impl Settings {
         if !s.controller_url.is_empty() && !valid_http_url(&s.controller_url) {
             bad("rspamd.controllerUrl".into(), "url.invalid");
         }
+        if s.learn && s.controller_url.is_empty() {
+            bad("rspamd.controllerUrl".into(), "value.required");
+        }
         if s.password.len() > 256 || s.password.chars().any(char::is_control) {
             bad("rspamd.password".into(), "value.invalid");
         }
@@ -901,6 +922,38 @@ mod tests {
         assert_eq!(back, settings);
         assert_eq!(back.rule("HTML_ONLY"), (false, 2.0));
         assert_eq!(back.rule("URL_IP"), (true, 1.5));
+    }
+
+    #[test]
+    fn a_saved_password_is_kept_only_for_the_same_hosts() {
+        let mut saved = Settings::default();
+        saved.rspamd.password = "s3cret".into();
+        let mut shown = saved.to_json(true);
+        assert_eq!(
+            Settings::from_json(shown.clone(), Some(&saved))
+                .unwrap()
+                .rspamd
+                .password,
+            "s3cret"
+        );
+        shown["rspamd"]["url"] = json!("http://elsewhere.example:11333");
+        let errors = Settings::from_json(shown.clone(), Some(&saved)).unwrap_err();
+        assert_eq!(errors[0].field, "rspamd.password");
+        assert_eq!(errors[0].code, "value.required");
+        shown["rspamd"]["password"] = json!("typed again");
+        let back = Settings::from_json(shown, Some(&saved)).unwrap();
+        assert_eq!(back.rspamd.password, "typed again");
+    }
+
+    #[test]
+    fn learning_needs_a_controller() {
+        let errors = Settings::from_json(
+            json!({ "rspamd": { "learn": true, "controllerUrl": "" } }),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(errors[0].field, "rspamd.controllerUrl");
+        assert_eq!(errors[0].code, "value.required");
     }
 
     #[test]

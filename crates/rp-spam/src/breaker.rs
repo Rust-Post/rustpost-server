@@ -30,8 +30,16 @@
 //!    (URL or TLS policy) closes the breaker in a new generation, so
 //!    answers about the old target do not count; new thresholds apply from
 //!    the next answer, and an open period keeps the end it was given.
-//! 7. A permit dropped without an answer (the engine's time limit dropped
-//!    the request) counts as a failure.
+//! 7. A request for another target than the current one (a message still
+//!    analyzed with older settings) is neither refused nor counted: its
+//!    permit is detached.
+//! 8. A permit dropped without an answer was cancelled here (the engine's
+//!    deadline, a closed session), which says nothing about Rspamd: it
+//!    does not count, and a cancelled probe frees the probe's place, so
+//!    the next ask is the probe. The analyzer's own time limit is shorter
+//!    than the engine's, so Rspamd's slowness arrives as a failure.
+//! 9. Only an answer counts. The caller decides what is one: a message
+//!    Rspamd rejected or answered oddly still proves it is up.
 
 use crate::metrics::Metrics;
 use crate::settings;
@@ -67,29 +75,38 @@ pub struct Config {
     pub failures: u32,
     /// How long an open breaker refuses (rule 2).
     pub open: Duration,
-    /// How long the probe may take (rule 4).
+    /// How long the probe may take (rule 4): at least as long as the
+    /// engine lets an analyzer run.
     pub probe_limit: Duration,
     /// Identifies what requests go to: a change resets (rule 6).
     pub target: u64,
 }
 
 impl Config {
-    pub fn from_settings(rspamd: &settings::Rspamd) -> Self {
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        rspamd.url.hash(&mut hasher);
-        rspamd.insecure_tls.hash(&mut hasher);
+    pub fn from_settings(settings: &settings::Settings) -> Self {
+        let rspamd = &settings.rspamd;
         Self {
-            failures: rspamd.breaker.failures.max(1),
+            failures: rspamd.breaker.failures,
             open: Duration::from_secs(rspamd.breaker.open_seconds),
-            probe_limit: Duration::from_millis(rspamd.timeout_ms),
-            target: hasher.finish(),
+            probe_limit: Duration::from_millis(
+                rspamd.timeout_ms.max(settings.limits.analyzer_timeout_ms),
+            ),
+            target: target(rspamd),
         }
     }
 }
 
+/// What requests go to and how: the worker's URL and the TLS policy.
+pub fn target(rspamd: &settings::Rspamd) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    rspamd.url.hash(&mut hasher);
+    rspamd.insecure_tls.hash(&mut hasher);
+    hasher.finish()
+}
+
 impl Default for Config {
     fn default() -> Self {
-        Self::from_settings(&settings::Rspamd::default())
+        Self::from_settings(&settings::Settings::default())
     }
 }
 
@@ -113,7 +130,14 @@ impl Clock for SystemClock {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Phase {
+enum Outcome {
+    Success,
+    Failure,
+    Cancelled,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Phase {
     Closed {
         failures: u32,
     },
@@ -222,17 +246,18 @@ impl Breaker {
         });
     }
 
-    /// A permit to send one request, or `None` when the breaker refuses
-    /// (rules 1 to 3).
-    pub fn ask(self: &Arc<Self>) -> Option<Permit> {
+    /// A permit to send one request to `target`, or `None` when the
+    /// breaker refuses (rules 1 to 3, 7).
+    pub fn ask(self: &Arc<Self>, target: u64) -> Option<Permit> {
         let granted = self.with(|inner, now| match inner.phase {
-            Phase::Closed { .. } => Some((inner.generation, false)),
+            _ if target != inner.config.target => Some((None, false)),
+            Phase::Closed { .. } => Some((Some(inner.generation), false)),
             Phase::Open { until } if now < until => None,
             Phase::Open { .. } => {
                 inner.phase = Phase::Probing {
                     deadline: now + inner.config.probe_limit,
                 };
-                Some((inner.generation, true))
+                Some((Some(inner.generation), true))
             }
             Phase::Probing { .. } => None,
         });
@@ -244,12 +269,23 @@ impl Breaker {
         })
     }
 
-    fn answer(&self, generation: u64, success: bool) {
+    fn answer(&self, generation: Option<u64>, outcome: Outcome) {
         self.with(|inner, now| {
-            // Rule 5.
-            if generation != inner.generation {
+            // Rules 5 and 7.
+            if generation != Some(inner.generation) {
                 return;
             }
+            let success = match outcome {
+                Outcome::Success => true,
+                Outcome::Failure => false,
+                // Rule 8.
+                Outcome::Cancelled => {
+                    if let Phase::Probing { .. } = inner.phase {
+                        inner.phase = Phase::Open { until: now };
+                    }
+                    return;
+                }
+            };
             match inner.phase {
                 Phase::Closed { failures } => {
                     if success {
@@ -281,18 +317,30 @@ impl Breaker {
         self.with(|inner, now| inner.state(now))
     }
 
+    /// Shows the state to the metrics again: the gauge follows time (open
+    /// becomes half-open) and the mode (`active: false` when the mode does
+    /// not use Rspamd, which shows closed). Call it before the metrics are
+    /// read and when the settings change.
+    pub fn publish(&self, active: bool) {
+        if active {
+            self.state();
+        } else if let Some(metrics) = &self.metrics {
+            metrics.breaker(State::Closed.gauge());
+        }
+    }
+
     #[cfg(test)]
-    fn debug(&self) -> (Phase, u64) {
+    pub(crate) fn debug(&self) -> (Phase, u64) {
         self.with(|inner, _| (inner.phase, inner.generation))
     }
 }
 
 /// Leave to send one request. Report the answer with [`Permit::succeeded`]
-/// or [`Permit::failed`]; dropping it unanswered counts as a failure
-/// (rule 7).
+/// or [`Permit::failed`]; dropping it unanswered is a cancellation (rule 8).
 pub struct Permit {
     breaker: Arc<Breaker>,
-    generation: u64,
+    /// `None`: detached, for another target (rule 7).
+    generation: Option<u64>,
     probe: bool,
     answered: bool,
 }
@@ -302,21 +350,26 @@ impl Permit {
         self.probe
     }
 
+    /// Whether the answer will count (rule 7).
+    pub fn is_detached(&self) -> bool {
+        self.generation.is_none()
+    }
+
     pub fn succeeded(mut self) {
         self.answered = true;
-        self.breaker.answer(self.generation, true);
+        self.breaker.answer(self.generation, Outcome::Success);
     }
 
     pub fn failed(mut self) {
         self.answered = true;
-        self.breaker.answer(self.generation, false);
+        self.breaker.answer(self.generation, Outcome::Failure);
     }
 }
 
 impl Drop for Permit {
     fn drop(&mut self) {
         if !self.answered {
-            self.breaker.answer(self.generation, false);
+            self.breaker.answer(self.generation, Outcome::Cancelled);
         }
     }
 }

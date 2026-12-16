@@ -28,6 +28,10 @@ fn rspamd_settings(url: &str) -> settings::Rspamd {
     }
 }
 
+fn limit(settings: &settings::Rspamd) -> Duration {
+    Duration::from_millis(settings.timeout_ms)
+}
+
 fn settings_for(mode: Mode, url: &str) -> Settings {
     Settings {
         mode,
@@ -104,7 +108,12 @@ async fn check_sends_the_message_and_the_envelope() {
     let mut settings = rspamd_settings(&fake.url());
     settings.password = "s3cret".into();
     let reply = Client::new()
-        .check(&settings, Arc::new(RAW.as_bytes().to_vec()), &envelope())
+        .check(
+            &settings,
+            limit(&settings),
+            Arc::new(RAW.as_bytes().to_vec()),
+            &envelope(),
+        )
         .await
         .unwrap();
     assert_eq!(reply.score, -0.5);
@@ -227,7 +236,7 @@ async fn failures_are_told_apart_and_name_only_the_host() {
     let client = Client::new();
     let raw = Arc::new(RAW.as_bytes().to_vec());
     let envelope = envelope();
-    let check = || client.check(&settings, raw.clone(), &envelope);
+    let check = || client.check(&settings, limit(&settings), raw.clone(), &envelope);
     let host = fake.url().trim_start_matches("http://").to_owned();
 
     fake.push(
@@ -274,7 +283,7 @@ async fn failures_are_told_apart_and_name_only_the_host() {
 
     let refused = rspamd_settings(&refused_url().await);
     let error = client
-        .check(&refused, raw.clone(), &envelope)
+        .check(&refused, limit(&refused), raw.clone(), &envelope)
         .await
         .unwrap_err();
     assert!(matches!(error, Error::Connect { .. }), "{error:?}");
@@ -298,6 +307,7 @@ async fn redirects_are_not_followed() {
     let error = Client::new()
         .check(
             &rspamd_settings(&fake.url()),
+            Duration::from_secs(2),
             Arc::new(RAW.as_bytes().to_vec()),
             &envelope(),
         )
@@ -481,6 +491,14 @@ fn suppress_patterns_match_exactly_or_by_prefix() {
     assert!(analyzer::suppressed(&patterns, "PHISHING"));
     assert!(!analyzer::suppressed(&patterns, "PHISHING_X"));
     assert!(!analyzer::suppressed(&patterns, "R_SPF"));
+    // `*` anywhere, as the settings validation accepts it.
+    let patterns = ["R_*_ALLOW".to_owned(), "*_FAIL".to_owned(), "**".to_owned()];
+    assert!(analyzer::suppressed(&patterns[..2], "R_DKIM_ALLOW"));
+    assert!(analyzer::suppressed(&patterns[..2], "R_SPF_DKIM_ALLOW"));
+    assert!(analyzer::suppressed(&patterns[..2], "DBL_FAIL"));
+    assert!(!analyzer::suppressed(&patterns[..2], "R_DKIM_ALLOWED"));
+    assert!(!analyzer::suppressed(&patterns[..2], "FAIL"));
+    assert!(analyzer::suppressed(&patterns[2..], "ANYTHING"));
 }
 
 #[tokio::test]
@@ -896,4 +914,310 @@ async fn hybrid_mode_adds_rspamds_symbols_to_the_native_score() {
     assert_eq!(plan.primary, Side::Both);
     // 4.0 native + FUZZY_DENIED 4.0 + PHISHING 2.5 − MIME_GOOD 0.1.
     assert!((primary - 10.4).abs() < 1e-9, "{primary}");
+}
+
+// --- cases found in review ----------------------------------------------
+
+/// Review D1: a message still analyzed with the old URL fails against it
+/// after the URL changed; that must not open the new URL's breaker.
+#[tokio::test]
+async fn a_late_message_for_the_old_url_does_not_count_for_the_new_one() {
+    let dead = refused_url().await;
+    let new = FakeRspamd::start().await;
+    let (analyzer, clock, _) = analyzer_with_clock();
+    let mut before = settings_for(Mode::Rspamd, &dead);
+    before.rspamd.breaker.failures = 1;
+    let mut after = before.clone();
+    after.rspamd.url = new.url();
+    assert!(
+        analyzer
+            .analyze(&input(after.clone(), 2, Purpose::Delivery))
+            .await
+            .is_ok()
+    );
+    let old = analyzer
+        .analyze(&input(before.clone(), 1, Purpose::Delivery))
+        .await;
+    assert!(matches!(old, Err(Failure::Error(_))), "{old:?}");
+    assert_eq!(analyzer.breaker().state(), State::Closed);
+
+    // Nor may it take the new URL's probe.
+    new.push("/checkv2", Answer::Json(500, "{}".into()));
+    assert!(
+        analyzer
+            .analyze(&input(after.clone(), 2, Purpose::Delivery))
+            .await
+            .is_err()
+    );
+    assert_eq!(analyzer.breaker().state(), State::Open);
+    clock.0.fetch_add(30_000, Ordering::SeqCst);
+    let _ = analyzer.analyze(&input(before, 1, Purpose::Delivery)).await;
+    assert_eq!(analyzer.breaker().state(), State::HalfOpen);
+    assert!(
+        analyzer
+            .analyze(&input(after, 2, Purpose::Delivery))
+            .await
+            .is_ok(),
+        "the probe was still there"
+    );
+    assert_eq!(analyzer.breaker().state(), State::Closed);
+}
+
+/// Review D2: waiting for the engine's gate shortens what is left for
+/// Rspamd; the engine dropping the request then is our cancellation, not
+/// Rspamd's failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn our_own_load_does_not_open_the_breaker() {
+    let fake = FakeRspamd::start().await;
+    fake.set(
+        "/checkv2",
+        Answer::Slow(
+            Duration::from_millis(150),
+            Box::new(Answer::ok(ham_reply())),
+        ),
+    );
+    let metrics = Arc::new(Metrics::default());
+    let rspamd = Arc::new(RspamdAnalyzer::new(
+        Arc::new(Client::new()),
+        metrics.clone(),
+    ));
+    let mut cpu = Fake::new("heuristics", Kind::Cpu, "HTML_ONLY");
+    cpu.sleep = Duration::from_millis(950);
+    let mut settings = settings_for(Mode::Rspamd, &fake.url());
+    settings.rspamd.breaker.failures = 1;
+    settings.limits.max_concurrent = 1;
+    settings.limits.analyzer_timeout_ms = 1_000;
+    settings.limits.total_timeout_ms = 1_000;
+    let engine = Arc::new(Engine::new(
+        settings,
+        1,
+        vec![Arc::new(cpu), rspamd.clone()],
+        metrics,
+    ));
+    let first = {
+        let engine = engine.clone();
+        tokio::spawn(async move { engine.analyze(delivery()).await })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let second = engine.analyze(delivery()).await;
+    let first = first.await.unwrap();
+    assert_eq!(first.report(catalog_rspamd()).unwrap().status, Status::Ok);
+    assert_eq!(
+        second.report(catalog_rspamd()).unwrap().status,
+        Status::Timeout,
+        "the engine's deadline cut the second message short"
+    );
+    assert_eq!(rspamd.breaker().state(), State::Closed);
+}
+
+/// Review: a message Rspamd answers oddly (a 4xx, too large, unreadable)
+/// must not open the breaker for all mail; an outage (5xx, no connection,
+/// no answer in time) must.
+#[tokio::test]
+async fn only_outages_count_for_the_breaker() {
+    let fake = FakeRspamd::start().await;
+    let (analyzer, _, _) = analyzer_with_clock();
+    let mut settings = settings_for(Mode::Rspamd, &fake.url());
+    settings.rspamd.breaker.failures = 1;
+    let run = |answer: Answer| {
+        fake.push("/checkv2", answer);
+        let input = input(settings.clone(), 1, Purpose::Delivery);
+        let analyzer = &analyzer;
+        async move { analyzer.analyze(&input).await }
+    };
+    for odd in [
+        Answer::Json(400, r#"{"error":"bad message"}"#.into()),
+        Answer::Malformed,
+        Answer::Huge {
+            bytes: MAX_RESPONSE_BYTES + 1,
+            declared: true,
+        },
+    ] {
+        assert!(run(odd).await.is_err());
+        assert_eq!(analyzer.breaker().state(), State::Closed);
+    }
+    assert!(run(Answer::Json(503, "{}".into())).await.is_err());
+    assert_eq!(analyzer.breaker().state(), State::Open);
+    for (error, outage) in [
+        (Error::Timeout { host: "h".into() }, true),
+        (Error::Connect { host: "h".into() }, true),
+        (Error::Request { host: "h".into() }, true),
+        (
+            Error::Status {
+                host: "h".into(),
+                status: 500,
+                error: None,
+            },
+            true,
+        ),
+        (
+            Error::Status {
+                host: "h".into(),
+                status: 401,
+                error: None,
+            },
+            false,
+        ),
+        (Error::Url("x".into()), false),
+    ] {
+        assert_eq!(error.is_outage(), outage, "{error:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_slow_rspamd_is_a_timeout_within_the_engines_limit() {
+    let fake = FakeRspamd::start().await;
+    fake.set(
+        "/checkv2",
+        Answer::Slow(Duration::from_secs(5), Box::new(Answer::ok(ham_reply()))),
+    );
+    let (analyzer, _, _) = analyzer_with_clock();
+    let mut settings = settings_for(Mode::Rspamd, &fake.url());
+    settings.rspamd.timeout_ms = 300;
+    let started = Instant::now();
+    let result = analyzer
+        .analyze(&input(settings, 1, Purpose::Delivery))
+        .await;
+    assert_eq!(result, Err(Failure::Timeout));
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn the_request_ends_before_the_engine_gives_up() {
+    let mut settings = Settings::default();
+    assert_eq!(
+        analyzer::request_timeout(&settings),
+        Duration::from_millis(2_800)
+    );
+    settings.rspamd.timeout_ms = 1_000;
+    assert_eq!(
+        analyzer::request_timeout(&settings),
+        Duration::from_millis(1_000)
+    );
+    settings.limits.analyzer_timeout_ms = 500;
+    assert_eq!(
+        analyzer::request_timeout(&settings),
+        Duration::from_millis(450)
+    );
+}
+
+#[tokio::test]
+async fn hybrid_symbols_are_weighed_once_by_the_rspamd_weight() {
+    let modes = Modes::new().await;
+    let mut settings = settings_for(Mode::Hybrid, &modes.fake.url());
+    settings.rspamd.weight = 0.5;
+    let (_, primary, _) = modes.run(settings).await;
+    // 4.0 native + (4.0 + 2.5 − 0.1) × 0.5.
+    assert!((primary - 7.2).abs() < 1e-9, "{primary}");
+}
+
+#[test]
+fn explanations_fall_back_to_the_symbol_name() {
+    let reply = parse_reply(
+        json!({"score": 3.0, "action": "no action", "symbols": {
+            "EMPTY": {"score": 1.0, "description": ""},
+            "LONG": {"score": 2.0, "description": format!("a\nb{}", "x".repeat(500))}
+        }})
+        .to_string()
+        .as_bytes(),
+        "h",
+        Duration::ZERO,
+    )
+    .unwrap();
+    let output = analyzer::output(&settings_for(Mode::Hybrid, "http://h"), &reply);
+    let explanation = |rule: &str| {
+        output
+            .hits
+            .iter()
+            .find(|h| h.rule == rule)
+            .unwrap()
+            .explanation
+            .clone()
+    };
+    assert_eq!(explanation("RSPAMD:EMPTY"), "EMPTY");
+    let long = explanation("RSPAMD:LONG");
+    assert!(long.len() <= 200 && !long.contains('\n'), "{long}");
+}
+
+#[tokio::test]
+async fn the_gauge_shows_closed_once_the_mode_stops_using_rspamd() {
+    let fake = FakeRspamd::start().await;
+    fake.set("/checkv2", Answer::Json(500, "{}".into()));
+    let (analyzer, _, metrics) = analyzer_with_clock();
+    let mut settings = settings_for(Mode::Rspamd, &fake.url());
+    settings.rspamd.breaker.failures = 1;
+    let _ = analyzer
+        .analyze(&input(settings.clone(), 1, Purpose::Delivery))
+        .await;
+    assert_eq!(metrics.snapshot().breaker_state, 2);
+    settings.mode = Mode::Native;
+    analyzer.publish(&settings);
+    assert_eq!(metrics.snapshot().breaker_state, 0);
+}
+
+#[tokio::test]
+async fn ping_and_learning_keep_their_time_limits() {
+    let fake = FakeRspamd::start().await;
+    let mut settings = rspamd_settings(&fake.url());
+    settings.timeout_ms = 300;
+    settings.password = "s3cret".into();
+    fake.set(
+        "/ping",
+        Answer::Slow(
+            Duration::from_secs(5),
+            Box::new(Answer::Text("pong".into())),
+        ),
+    );
+    fake.set(
+        "/stat",
+        Answer::Slow(Duration::from_secs(5), Box::new(Answer::ok(json!({})))),
+    );
+    let started = Instant::now();
+    let ping = Client::new().ping(&settings).await;
+    assert!(!ping.ok && !ping.controller.unwrap().ok);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    // Learning takes longer than a check; it gets at least 10 s.
+    fake.set(
+        "/learnspam",
+        Answer::Slow(
+            Duration::from_millis(600),
+            Box::new(Answer::ok(json!({"success": true}))),
+        ),
+    );
+    assert_eq!(
+        Client::new()
+            .learn(&settings, RAW.as_bytes(), Label::Spam)
+            .await,
+        Ok(Learned::Done)
+    );
+}
+
+#[test]
+fn errors_do_not_quote_the_answer() {
+    let error = parse_reply(
+        b"{\"score\": \"secret words\", \"action\": 1}",
+        "h",
+        Duration::ZERO,
+    )
+    .unwrap_err();
+    assert!(!error.to_string().contains("secret"), "{error}");
+    let long_name = "A".repeat(129);
+    let reply = parse_reply(
+        json!({"score": 1.0, "action": "x", "symbols": {long_name: {"score": 1.0}, "OK_1": {"score": 1.0}}})
+            .to_string()
+            .as_bytes(),
+        "h",
+        Duration::ZERO,
+    )
+    .unwrap();
+    let names: Vec<&str> = reply.symbols.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["OK_1"]);
+    assert_eq!(
+        endpoint("http://h:1/p?q=1#f", "ping").unwrap().as_str(),
+        "http://h:1/p/ping"
+    );
 }

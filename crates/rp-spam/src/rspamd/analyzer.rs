@@ -4,19 +4,27 @@
 //!    call it in `native` mode (`Settings::analyzer_enabled`).
 //! 2. A delivery asks the circuit breaker first; when the breaker refuses,
 //!    the analyzer reports `Skipped("circuit open")` without contacting
-//!    Rspamd, and `score::plan` applies the failure policy. Every answer,
-//!    failure and time limit is reported to the breaker on the permit.
-//! 3. A test from the console (`Purpose::Test`) asks Rspamd without the
+//!    Rspamd, and `score::plan` applies the failure policy.
+//! 3. Only an outage counts as a failure for the breaker: no connection,
+//!    no answer in time, a broken connection, HTTP 5xx. Anything else
+//!    Rspamd sent (a 4xx, an answer too large or unreadable) proves it is
+//!    up, so one odd message cannot open the breaker for all mail.
+//! 4. The request's own time limit is shorter than the engine's limit for
+//!    an analyzer (`limits.analyzerTimeoutMs`), so a slow Rspamd ends in
+//!    the client's timeout, which counts. When the engine drops the
+//!    request earlier (its total deadline after waiting for parsing, or a
+//!    closed session), that is our cancellation and does not count.
+//! 5. A test from the console (`Purpose::Test`) asks Rspamd without the
 //!    breaker: it neither waits for it nor changes it.
-//! 4. In `hybrid` mode each symbol with a score, except those matching
-//!    `rspamd.suppress`, is one hit `RSPAMD:<SYMBOL>` whose factor is the
-//!    symbol's score (`Settings::rule` weighs it with `rspamd.weight`).
-//!    When a pre-result decided (GTUBE, a settings rule), the symbols do
-//!    not add up to the score, so Rspamd's total is used as in the other
-//!    modes.
-//! 5. In the other modes one hit `RSPAMD_SCORE` carries Rspamd's total
+//! 6. In `hybrid` mode each symbol with a score, except those matching
+//!    `rspamd.suppress` (`*` matches any run of characters), is one hit
+//!    `RSPAMD:<SYMBOL>` whose factor is the symbol's score
+//!    (`Settings::rule` weighs it with `rspamd.weight`). When a pre-result
+//!    decided (GTUBE, a settings rule), the symbols do not add up to the
+//!    score, so Rspamd's total is used as in the other modes.
+//! 7. In the other modes one hit `RSPAMD_SCORE` carries Rspamd's total
 //!    times `rspamd.weight`.
-//! 6. The trace gets the score, required score, action and each symbol's
+//! 8. The trace gets the score, required score, action and each symbol's
 //!    score; never Rspamd's options, which may quote the message.
 
 use super::{Client, Error, Reply};
@@ -27,6 +35,7 @@ use crate::metrics::Metrics;
 use crate::settings::{Mode, Settings};
 use std::borrow::Cow;
 use std::sync::Arc;
+use std::time::Duration;
 
 pub struct RspamdAnalyzer {
     client: Arc<Client>,
@@ -54,6 +63,33 @@ impl RspamdAnalyzer {
     pub fn client(&self) -> &Arc<Client> {
         &self.client
     }
+
+    /// Shows the breaker's state to the metrics again; closed when the
+    /// mode does not use Rspamd. Call it before the metrics are read and
+    /// when the settings change.
+    pub fn publish(&self, settings: &Settings) {
+        self.breaker.publish(settings.mode.uses_rspamd());
+    }
+}
+
+/// The time limit of one check (rule 4): `rspamd.timeoutMs`, but always
+/// shorter than the engine's limit for an analyzer, by a tenth of it (at
+/// most 200 ms).
+pub fn request_timeout(settings: &Settings) -> Duration {
+    let engine = settings.limits.analyzer_timeout_ms;
+    let margin = (engine / 10).min(200);
+    Duration::from_millis(settings.rspamd.timeout_ms.min(engine - margin).max(1))
+}
+
+impl Error {
+    /// Whether this says Rspamd is unavailable (rule 3).
+    pub fn is_outage(&self) -> bool {
+        match self {
+            Error::Timeout { .. } | Error::Connect { .. } | Error::Request { .. } => true,
+            Error::Status { status, .. } => *status >= 500,
+            Error::Url(_) | Error::TooLarge { .. } | Error::Malformed { .. } => false,
+        }
+    }
 }
 
 impl SpamAnalyzer for RspamdAnalyzer {
@@ -73,11 +109,10 @@ impl SpamAnalyzer for RspamdAnalyzer {
             }
             let permit = match input.purpose {
                 Purpose::Delivery => {
-                    self.breaker.configure(
-                        input.revision,
-                        breaker::Config::from_settings(&settings.rspamd),
-                    );
-                    match self.breaker.ask() {
+                    let config = breaker::Config::from_settings(settings);
+                    let target = config.target;
+                    self.breaker.configure(input.revision, config);
+                    match self.breaker.ask(target) {
                         Some(permit) => Some(permit),
                         None => return Err(Failure::Skipped("circuit open".into())),
                     }
@@ -86,7 +121,12 @@ impl SpamAnalyzer for RspamdAnalyzer {
             };
             let result = self
                 .client
-                .check(&settings.rspamd, input.raw.clone(), &input.envelope)
+                .check(
+                    &settings.rspamd,
+                    request_timeout(settings),
+                    input.raw.clone(),
+                    &input.envelope,
+                )
                 .await;
             match result {
                 Ok(reply) => {
@@ -97,7 +137,11 @@ impl SpamAnalyzer for RspamdAnalyzer {
                 }
                 Err(error) => {
                     if let Some(permit) = permit {
-                        permit.failed();
+                        if error.is_outage() {
+                            permit.failed();
+                        } else {
+                            permit.succeeded();
+                        }
                     }
                     Err(match error {
                         Error::Timeout { .. } => Failure::Timeout,
@@ -109,18 +153,38 @@ impl SpamAnalyzer for RspamdAnalyzer {
     }
 }
 
-/// Whether `symbol` matches one of `patterns` (a trailing `*` matches a
-/// prefix).
+/// Whether `symbol` matches one of `patterns`, where `*` matches any run
+/// of characters (`R_SPF_*`, `*_FAIL`, `R_*_ALLOW`), as the settings
+/// validation accepts it anywhere.
 pub fn suppressed(patterns: &[String], symbol: &str) -> bool {
     patterns
         .iter()
-        .any(|pattern| match pattern.strip_suffix('*') {
-            Some(prefix) => symbol.starts_with(prefix),
-            None => symbol == pattern,
-        })
+        .any(|pattern| glob(pattern.as_bytes(), symbol.as_bytes()))
 }
 
-/// The hits and facts of one answer (rules 4 to 6).
+/// Wildcard match with `*` only; linear backtracking on the last star.
+fn glob(pattern: &[u8], text: &[u8]) -> bool {
+    let (mut p, mut t) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while t < text.len() {
+        if p < pattern.len() && pattern[p] == b'*' {
+            star = Some((p, t));
+            p += 1;
+        } else if p < pattern.len() && pattern[p] == text[t] {
+            p += 1;
+            t += 1;
+        } else if let Some((at, from)) = star {
+            p = at + 1;
+            t = from + 1;
+            star = Some((at, from + 1));
+        } else {
+            return false;
+        }
+    }
+    pattern[p..].iter().all(|&c| c == b'*')
+}
+
+/// The hits and facts of one answer (rules 6 to 8).
 pub fn output(settings: &Settings, reply: &Reply) -> Output {
     let symbols: serde_json::Map<String, serde_json::Value> = reply
         .symbols

@@ -17,6 +17,7 @@ use rp_spam::rspamd::fake::{Answer, FakeRspamd, refused_url};
 use rp_spam::settings::REDACTED;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use tower::ServiceExt;
 
@@ -163,7 +164,11 @@ async fn the_saved_settings_are_tested() {
 async fn unsaved_settings_can_be_tested_and_the_redacted_password_is_kept() {
     let env = env().await;
     let fake = FakeRspamd::start().await;
-    env.save(|s| s.rspamd.password = "s3cret".into());
+    env.save(|s| {
+        s.rspamd.password = "s3cret".into();
+        s.rspamd.url = fake.url();
+        s.rspamd.controller_url = fake.url();
+    });
     let (status, body) = env
         .post(Some(json!({ "rspamd": {
             "url": fake.url(), "controllerUrl": fake.url(), "password": REDACTED
@@ -272,4 +277,70 @@ fn the_endpoint_is_in_the_openapi_document() {
     let operation = &doc["paths"]["/api/admin/antispam/engine/rspamd/test"]["post"];
     assert!(operation.is_object(), "{doc}");
     assert!(doc["components"]["schemas"]["RspamdTest"].is_object());
+}
+
+/// Review D3: the saved password must not follow a new host.
+#[tokio::test]
+async fn the_saved_password_is_not_sent_to_a_new_host() {
+    let env = env().await;
+    let saved = FakeRspamd::start().await;
+    let other = FakeRspamd::start().await;
+    env.save(|s| {
+        s.rspamd.password = "s3cret".into();
+        s.rspamd.url = saved.url();
+        s.rspamd.controller_url = saved.url();
+    });
+    for (url, controller) in [(other.url(), saved.url()), (saved.url(), other.url())] {
+        let (status, body) = env
+            .post(Some(json!({ "rspamd": {
+                "url": url, "controllerUrl": controller, "password": REDACTED
+            }})))
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(
+            fields(&body),
+            [("rspamd.password".to_owned(), "value.required".to_owned())]
+        );
+    }
+    assert!(other.requests().is_empty());
+    assert!(saved.requests().is_empty());
+}
+
+/// Review D4: the console waits for one time limit, not one per request.
+#[tokio::test]
+async fn the_worker_and_the_controller_are_asked_at_once() {
+    let env = env().await;
+    let fake = FakeRspamd::start().await;
+    let slow = |answer: Answer| Answer::Slow(Duration::from_millis(900), Box::new(answer));
+    fake.set("/ping", slow(Answer::Text("pong".into())));
+    fake.set("/stat", slow(Answer::ok(json!({"version": "3.13.2"}))));
+    let started = Instant::now();
+    let (status, body) = env
+        .post(Some(json!({ "rspamd": {
+            "url": fake.url(), "controllerUrl": fake.url(), "password": "p", "timeoutMs": 1000
+        }})))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["controller"]["ok"], true);
+    assert!(
+        started.elapsed() < Duration::from_millis(1_700),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+/// Saved settings invalid elsewhere (an older version's document) do not
+/// stop the Rspamd test.
+#[tokio::test]
+async fn other_sections_do_not_block_the_test() {
+    let env = env().await;
+    let fake = FakeRspamd::start().await;
+    env.save(|s| {
+        s.rspamd.url = fake.url();
+        s.limits.max_urls = 0;
+    });
+    let (status, body) = env.post(None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], true);
 }

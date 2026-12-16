@@ -12,6 +12,7 @@ use rp_spam::settings::{self, Mode, Settings};
 use rp_spam::{Metrics, catalog};
 use std::sync::Arc;
 
+const LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
 const GTUBE: &str = "XJS*C4JDBQADN1.NSBN3*2IDNEN*GTUBE-STANDARD-ANTI-UBE-TEST-EMAIL*C.34X";
 
 fn rspamd() -> settings::Rspamd {
@@ -89,7 +90,7 @@ async fn ping_reports_the_version_and_the_controller() {
 #[ignore = "needs a real Rspamd: interop/rspamd.py"]
 async fn gtube_is_rejected_and_scored_by_its_total() {
     let reply = Client::new()
-        .check(&rspamd(), message("gtube", GTUBE), &envelope())
+        .check(&rspamd(), LIMIT, message("gtube", GTUBE), &envelope())
         .await
         .unwrap();
     assert_eq!(reply.action, "reject");
@@ -112,6 +113,7 @@ async fn an_ordinary_message_is_parsed_with_its_symbols() {
     let reply = Client::new()
         .check(
             &rspamd(),
+            LIMIT,
             message(&unique(), "Shall we meet for lunch tomorrow at noon?"),
             &envelope(),
         )

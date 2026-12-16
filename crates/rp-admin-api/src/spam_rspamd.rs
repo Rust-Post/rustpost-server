@@ -5,7 +5,8 @@
 //! The test reaches the URL the administrator typed, from the server, and
 //! answers with what happened. It never sends a message: `GET /ping` on the
 //! worker and, when the controller will be used (learning on or a password
-//! set), `GET /stat` on the controller.
+//! set), `GET /stat` on the controller, both at once and for at most 10 s.
+//! A saved password is sent only to the hosts it was saved for.
 
 use crate::Admin;
 use crate::auth::Authz;
@@ -20,6 +21,9 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 type Result<T> = std::result::Result<T, ApiError>;
+
+/// The longest the test waits for Rspamd, whatever `timeoutMs` says.
+const MAX_TEST_MS: u64 = 10_000;
 
 /// Where the content filter's saved settings come from (`rp-mail`'s
 /// persistence of `spam_engine_settings`).
@@ -42,7 +46,9 @@ fn unavailable() -> ApiError {
 pub struct RspamdTestRequest {
     /// The whole `rspamd` section of the engine settings, as the console
     /// is about to save it. Fields left out take their defaults; a
-    /// `password` of `"********"` keeps the saved password.
+    /// `password` of `"********"` keeps the saved password, but only with
+    /// the saved `url` and `controllerUrl` (else `rspamd.password`
+    /// `value.required`).
     #[serde(default)]
     #[schema(value_type = Option<Object>)]
     pub rspamd: Option<serde_json::Value>,
@@ -100,6 +106,10 @@ fn candidate(
             )
         })?;
     if rspamd.password == REDACTED {
+        // The saved password goes only to the hosts it was saved for.
+        if !saved.password.is_empty() && !saved.same_hosts(&rspamd) {
+            return Err(ApiError::field("rspamd.password", "value.required"));
+        }
         rspamd.password = saved.password.clone();
     }
     Ok(rspamd)
@@ -158,6 +168,10 @@ pub async fn test_rspamd(
     if !errors.is_empty() {
         return Err(ApiError::invalid(errors));
     }
+    // The console waits for this answer: each request gets at most
+    // MAX_TEST_MS, and the worker and the controller are asked at once.
+    let mut rspamd = rspamd;
+    rspamd.timeout_ms = rspamd.timeout_ms.min(MAX_TEST_MS);
     let ping = rp_spam::rspamd::Client::new().ping(&rspamd).await;
     Ok(Json(RspamdTest {
         ok: ping.ok,
