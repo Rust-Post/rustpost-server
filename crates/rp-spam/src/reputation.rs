@@ -400,11 +400,12 @@ pub mod token {
     }
 
     /// The presenting network as the organization names it, from its
-    /// stored key (`None`: no network).
+    /// stored key; zeros for a presentation without one (it has no network
+    /// key to find, and the MAC covers this part either way).
     pub fn network(key: &[u8; 32], ip_key: Option<&[u8]>, org: &str) -> [u8; PART_BYTES] {
         match ip_key {
             Some(ip) => keyed(key, "copy network", &[ip, org.as_bytes()]),
-            None => keyed(key, "copy network", &[b"none", org.as_bytes()]),
+            None => [0; PART_BYTES],
         }
     }
 
@@ -488,7 +489,8 @@ pub fn copy_field(analysis: &crate::engine::Analysis, at: usize) -> Option<Strin
         .facts
         .as_ref()?;
     let token = facts.get("copyFields")?.get(at)?.as_str()?;
-    // Tokens are base64url and dots; anything else is no token of ours.
+    // Tokens are lower-case hexadecimal and dots; anything else is no
+    // token of ours.
     token
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))

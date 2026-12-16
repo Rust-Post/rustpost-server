@@ -7,12 +7,12 @@
 //! hashes (`spam_sketch`), the burst sketch is the latest day's. All of it
 //! commutes, so batches of several nodes may be applied in any order.
 
-use crate::spam_reputation::{claim_report, report_counts};
+use crate::spam_reputation::{claim_report, decision_counts};
 use crate::{PostgresStore, map_err};
 use async_trait::async_trait;
 use rp_store::spam::{
     CampaignOrder, CampaignStore, FINGERPRINT_CANDIDATES, FingerprintRecord, ReportChange,
-    SightingRecord, SpamReport,
+    ReportClaim, SightingRecord, SpamReport,
 };
 use rp_store::{Result, StoreError};
 use sqlx::postgres::PgRow;
@@ -213,13 +213,18 @@ impl CampaignStore for PostgresStore {
         write!(self, |c| async move {
             // One reporter reports one campaign once, whatever messages of
             // it they report: the claim is the campaign's fingerprint, the
-            // one their earlier report of it went to if there is one (a
-            // correction goes there), else the nearest.
+            // one their earlier claim of it went to if there is one (found
+            // by the fingerprint's bands, indexed), else the nearest.
             let claimed: Vec<i64> = sqlx::query_scalar(
                 "SELECT target FROM spam_report \
-                 WHERE area = 'campaign' AND reporter = $1 AND target IS NOT NULL",
+                 WHERE area = 'campaign' AND reporter = $1 AND target IS NOT NULL \
+                   AND (spam_band(target, 0) = spam_band($2, 0) \
+                     OR spam_band(target, 1) = spam_band($2, 1) \
+                     OR spam_band(target, 2) = spam_band($2, 2) \
+                     OR spam_band(target, 3) = spam_band($2, 3))",
             )
             .bind(&report.reporter)
+            .bind(hash)
             .fetch_all(&mut *c)
             .await
             .map_err(map_err)?;
@@ -235,26 +240,36 @@ impl CampaignStore for PostgresStore {
             };
             let mut report = report;
             report.digest = target.to_be_bytes().to_vec();
-            let Some(claim) = claim_report(c, "campaign", &report, Some(target)).await? else {
+            let incoming = ReportClaim {
+                label: report.label.clone(),
+                order: report.order.clone(),
+                at: report.at,
+                keys: Vec::new(),
+                target: Some(target),
+            };
+            let Some(decision) = claim_report(c, "campaign", &report, incoming).await? else {
                 return Ok::<_, StoreError>(None);
             };
-            let (change, target) = (claim.change, claim.target.unwrap_or(hash));
+            // Exactly the decision's counts, on the claim's stored target.
+            let target = decision.claim.target.unwrap_or(target);
             ensure(c, target, report.at).await?;
-            let (spam, ham) = report_counts(&report.label, change);
-            sqlx::query(
-                "INSERT INTO spam_fingerprint_report AS r (fingerprint, org_id, spam, ham) \
-                 VALUES ($1, $2, GREATEST($3, 0), GREATEST($4, 0)) \
-                 ON CONFLICT (fingerprint, org_id) DO UPDATE SET \
-                   spam = GREATEST(r.spam + $3, 0), ham = GREATEST(r.ham + $4, 0)",
-            )
-            .bind(target)
-            .bind(&report.org)
-            .bind(spam)
-            .bind(ham)
-            .execute(&mut *c)
-            .await
-            .map_err(map_err)?;
-            Ok(Some(change))
+            let (spam, ham) = decision_counts(&decision);
+            if (spam, ham) != (0, 0) {
+                sqlx::query(
+                    "INSERT INTO spam_fingerprint_report AS r (fingerprint, org_id, spam, ham) \
+                     VALUES ($1, $2, GREATEST($3, 0), GREATEST($4, 0)) \
+                     ON CONFLICT (fingerprint, org_id) DO UPDATE SET \
+                       spam = GREATEST(r.spam + $3, 0), ham = GREATEST(r.ham + $4, 0)",
+                )
+                .bind(target)
+                .bind(&report.org)
+                .bind(spam)
+                .bind(ham)
+                .execute(&mut *c)
+                .await
+                .map_err(map_err)?;
+            }
+            Ok(decision.change)
         })
     }
 

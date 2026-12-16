@@ -483,8 +483,8 @@ every 5 seconds or 500 messages (bounded at 20 000); the store records each
 delivery and adds to the counters in one statement, only for deliveries it
 did not already have (`spam_delivery`, 30 days). A crash loses what was
 buffered, and a write cancelled by a time limit counts as failed and is
-retried. Reports from feedback go to the store directly,
-once per reporter and copy (see below); a correction takes back the first label as
+retried. Reports from feedback go to the store directly, through a
+claim per reporter (see below); a correction takes back the first label as
 it decayed since it was given, and spam and ham never go below zero.
 Thresholds compare counts in whole messages (rounded), so a count does not
 drop below a threshold seconds after reaching it.
@@ -525,7 +525,25 @@ it names nothing, and exactly one distinct field must verify. It is never
 derived again from other header fields, which the client writes (a HELO
 can put any address in our `Received` field) or which change once stored.
 Inbound SMTP and local delivery remove the `X-Spam-*` fields a sender
-wrote. One reporter reports one copy once, whatever messages carry it,
+wrote.
+
+Claims: a report claims, per reporter, a claim key: the organization's
+reference to the copy for a user, the message digest for an administrator
+or an import (which no organization changes, so a copy trained from two
+organizations' mailboxes counts once in the global counters), the
+fingerprint for a campaign. The claim is the only record of what the
+reporter's reports counted: the label, where it falls in the order labels
+were given, when it was given, and the keys (or fingerprint) it was
+counted on, fixed by its first report. One function decides every report
+from the stored claim (`rp_store::spam::decide_claim`): a label given
+before the stored one changes nothing; a later one of the same label only
+advances the stored order, so a label of the other kind told late still
+loses to it; a later one of the other label takes the stored label back on
+the stored keys and counts the new label there, never on the keys of the
+presentation reported now (another network that presented the same copy
+keeps what other reporters gave it). The store applies exactly those
+counts in the transaction that locks the claim, so every counter is the
+sum over the claims of their stored keys. One reporter reports one copy once, whatever messages carry it,
 and one campaign once, whatever messages of it they report. A report of
 one sender's copy therefore reaches that sender (and that presentation's
 network) and not another who sent or replayed the same text, and a

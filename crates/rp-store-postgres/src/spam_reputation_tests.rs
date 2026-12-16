@@ -864,3 +864,31 @@ async fn one_reporter_reports_one_campaign_once() {
         .unwrap()[0];
     assert_eq!(found.reports, [("o".to_owned(), 1, 1)]);
 }
+
+/// A correction is applied to the keys the claim was counted on, never to
+/// the keys of the report that corrects it (another presentation of the
+/// copy, another network).
+#[tokio::test]
+async fn a_correction_moves_the_claim_on_its_stored_keys() {
+    let store = testing::store().await;
+    let spam = store.spam();
+    let hl = half_lives();
+    let first = [("ip".to_owned(), b"n1".to_vec())];
+    let other = [("ip".to_owned(), b"n2".to_vec())];
+    // Another reporter's spam on the second network.
+    spam.report_reputation(&report("dee", 1, "o", "spam", NOW), &other, hl)
+        .await
+        .unwrap();
+    spam.report_reputation(&report("cy", 1, "o", "spam", NOW), &first, hl)
+        .await
+        .unwrap();
+    let ham = report("cy", 1, "o", "ham", NOW + 1);
+    assert_eq!(
+        spam.report_reputation(&ham, &other, hl).await.unwrap(),
+        Some(ReportChange::Corrected)
+    );
+    let n1 = &spam.reputation(&["o".into()], &first).await.unwrap()[0];
+    let n2 = &spam.reputation(&["o".into()], &other).await.unwrap()[0];
+    assert!(close(n1.spam, 0.0) && close(n1.ham, 1.0), "{n1:?}");
+    assert!(close(n2.spam, 1.0) && close(n2.ham, 0.0), "{n2:?}");
+}
