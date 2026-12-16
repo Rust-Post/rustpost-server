@@ -9,6 +9,7 @@
 //! through traits implemented in `rp-mail`.
 
 pub mod catalog;
+pub mod classify;
 pub mod decide;
 pub mod engine;
 pub mod evaluate;
