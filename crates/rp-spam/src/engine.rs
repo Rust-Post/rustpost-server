@@ -13,6 +13,9 @@
 //! 4. A failing analyzer reports its failure and contributes nothing; it
 //!    never fails the analysis (docs/spam-engine.md rule 4).
 //! 5. A disabled analyzer is not called.
+//! 6. Settings never go back: an older revision never replaces a newer one.
+//! 7. CPU work of an `Io` analyzer goes through [`cpu`], under the same
+//!    gate as the `Cpu` analyzers (rule 2).
 
 use crate::catalog;
 use crate::message::MessageView;
@@ -274,18 +277,23 @@ impl Engine {
     }
 
     /// Replaces the settings; messages already being analyzed keep theirs.
-    pub fn set_settings(&self, settings: Settings, revision: i64) {
+    /// Settings of an older revision than the current ones never replace
+    /// them (rule 6); returns whether these were taken.
+    pub fn set_settings(&self, settings: Settings, revision: i64) -> bool {
         let wanted = settings.limits.max_concurrent;
         {
             let mut current = match self.current.write() {
                 Ok(c) => c,
                 Err(poisoned) => poisoned.into_inner(),
             };
+            if revision < current.revision {
+                return false;
+            }
             current.settings = Arc::new(settings);
             current.revision = revision;
         }
         let Ok(mut size) = self.gate_size.lock() else {
-            return;
+            return true;
         };
         if wanted > *size {
             self.gate.add_permits(wanted - *size);
@@ -301,6 +309,7 @@ impl Engine {
                 }
             });
         }
+        true
     }
 
     /// Analyzes one message. Never fails; see the module's rules.
@@ -384,10 +393,12 @@ impl Engine {
         let io_tasks = io.iter().map(|analyzer| {
             let input = input.clone();
             let analyzer = analyzer.clone();
+            let gate = self.gate.clone();
             async move {
                 let started = Instant::now();
                 let limit = per_analyzer.min(deadline.saturating_duration_since(started));
-                let result = match tokio::time::timeout(limit, analyzer.analyze(&input)).await {
+                let work = CPU_GATE.scope(gate, analyzer.analyze(&input));
+                let result = match tokio::time::timeout(limit, work).await {
                     Ok(result) => result,
                     Err(_) => Err(Failure::Timeout),
                 };
@@ -520,6 +531,28 @@ fn skipped(name: &'static str, why: &str) -> Report {
         duration_ms: 0.0,
         output: Output::default(),
     }
+}
+
+tokio::task_local! {
+    /// The gate of the engine running the current analysis (rule 7).
+    static CPU_GATE: Arc<Semaphore>;
+}
+
+/// Runs CPU-heavy `work` of an `Io` analyzer on the blocking pool, under
+/// the engine's gate when called inside an analysis (rule 7); outside one
+/// (a test, a training job) on the blocking pool alone. `None` if the work
+/// panicked or the gate closed.
+pub async fn cpu<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let permit = match CPU_GATE.try_with(Arc::clone) {
+        Ok(gate) => Some(gate.acquire_owned().await.ok()?),
+        Err(_) => None,
+    };
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    })
+    .await
+    .ok()
 }
 
 /// Polls a future that must be ready at once (a CPU analyzer's).

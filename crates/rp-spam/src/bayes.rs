@@ -343,9 +343,9 @@ impl BayesAnalyzer {
         };
         let view = input.view.clone();
         let max_tokens = settings.max_tokens;
-        let hashes = tokio::task::spawn_blocking(move || tokenize::hashes(&view, max_tokens, &key))
+        let hashes = crate::engine::cpu(move || tokenize::hashes(&view, max_tokens, &key))
             .await
-            .map_err(|e| Failure::Error(format!("tokenizing failed: {e}")))?;
+            .ok_or_else(|| Failure::Error("tokenizing failed".into()))?;
         let read: Vec<Scope> = used.iter().map(|&at| scopes[at].clone()).collect();
         let counts = self
             .data

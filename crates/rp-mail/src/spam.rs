@@ -73,6 +73,9 @@ pub type Publisher = Box<dyn Fn(&Settings) + Send + Sync>;
 /// The engine of this node with what it needs from the database at hand.
 pub struct SpamRuntime {
     pub engine: Arc<Engine>,
+    /// The revision the engine, domain policies and hosted domains were
+    /// last applied at; they change together and never go back (rule 3).
+    applied: std::sync::Mutex<i64>,
     /// Called with the settings whenever they load, and before metrics
     /// are read, for gauges that depend on them (the Rspamd breaker).
     publishers: Vec<Publisher>,
@@ -93,6 +96,7 @@ impl SpamRuntime {
     ) -> Self {
         Self {
             engine: Arc::new(Engine::new(Settings::default(), 0, analyzers, metrics)),
+            applied: std::sync::Mutex::new(i64::MIN),
             publishers,
             domains: RwLock::new(Arc::new(HashMap::new())),
             local_domains: RwLock::new(Arc::new(Vec::new())),
@@ -101,6 +105,35 @@ impl SpamRuntime {
 
     pub fn metrics(&self) -> &Arc<Metrics> {
         self.engine.metrics()
+    }
+
+    /// Applies what was read at `revision`, unless something newer was
+    /// applied already; returns the revision in effect.
+    fn apply(
+        &self,
+        revision: i64,
+        settings: Settings,
+        domains: HashMap<String, DomainPolicy>,
+        local: Vec<String>,
+    ) -> i64 {
+        let mut applied = match self.applied.lock() {
+            Ok(applied) => applied,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if revision < *applied {
+            return *applied;
+        }
+        *applied = revision;
+        self.engine.set_settings(settings, revision);
+        if let Ok(mut slot) = self.domains.write() {
+            *slot = Arc::new(domains);
+        }
+        if let Ok(mut slot) = self.local_domains.write() {
+            *slot = Arc::new(local);
+        }
+        drop(applied);
+        self.publish();
+        revision
     }
 
     /// Brings the gauges up to date with the settings in effect.
@@ -483,7 +516,8 @@ impl Mail {
     }
 
     /// Loads settings, domain policies and the hosted domains into the
-    /// runtime; returns the antispam revision they were read at.
+    /// runtime; returns the antispam revision in effect after it (a reload
+    /// that finishes after a newer one changes nothing).
     pub async fn load_spam(&self, runtime: &SpamRuntime) -> crate::Result<i64> {
         // The revision first: a change in between reloads again next time.
         let revision = self.store.antispam_revision().await?;
@@ -507,15 +541,7 @@ impl Mail {
                 _ => break,
             }
         }
-        runtime.engine.set_settings(settings.settings, revision);
-        runtime.publish();
-        if let Ok(mut slot) = runtime.domains.write() {
-            *slot = Arc::new(domains);
-        }
-        if let Ok(mut slot) = runtime.local_domains.write() {
-            *slot = Arc::new(local);
-        }
-        Ok(revision)
+        Ok(runtime.apply(revision, settings.settings, domains, local))
     }
 
     /// Keeps the runtime in step with the database, forever (rule 3).

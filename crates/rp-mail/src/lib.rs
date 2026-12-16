@@ -19,6 +19,8 @@ pub mod spam_bayes;
 pub mod spam_campaign;
 pub mod spam_model;
 pub mod spam_reputation;
+#[cfg(test)]
+mod spam_tests;
 pub mod spam_writer;
 mod submit;
 pub mod trace;

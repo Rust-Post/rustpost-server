@@ -37,6 +37,7 @@ uuid.workspace = true
 workspace = true
 
 [dev-dependencies]
+sqlx.workspace = true
 rp-store-postgres = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

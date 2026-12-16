@@ -322,7 +322,11 @@ impl SpamAnalyzer for CampaignAnalyzer {
 
     fn analyze<'a>(&'a self, input: &'a Input) -> BoxFuture<'a, Result<Output, Failure>> {
         Box::pin(async move {
-            let Some(fingerprint) = simhash::fingerprint(&input.view) else {
+            let view = input.view.clone();
+            let fingerprint = crate::engine::cpu(move || simhash::fingerprint(&view))
+                .await
+                .ok_or_else(|| Failure::Error("fingerprinting failed".into()))?;
+            let Some(fingerprint) = fingerprint else {
                 return Ok(Output {
                     facts: Some(json!({"fingerprint": null, "reason": "too little text"})),
                     ..Output::default()
