@@ -9,7 +9,7 @@
 //! requests that fail before or after they took effect. Every request is a
 //! future that takes effect at a random poll and answers at a later one;
 //! a crash drops it in between. Listeners fail, lose their answer and
-//! panic like any request. The store's training applies rule 2 of the
+//! panic like any request, and so does reading a message. The store's training applies rule 2 of the
 //! queue exactly as the SQL does (pending, and no later row).
 //!
 //! The learner also goes down for hours at a time: rows behind it must
@@ -690,7 +690,7 @@ impl FeedbackIo for FakeIo {
     }
 
     fn load(&self, account: AccountId, email: EmailId) -> BoxFuture<'_, Result<Option<Loaded>>> {
-        Box::pin(op(&self.world, &self.who(), "load", true, move |w| {
+        let mut load = op(&self.world, &self.who(), "load", true, move |w| {
             let index = w.account_index(account);
             if email == POISON {
                 return Err(backend("this message can never be read"));
@@ -708,7 +708,14 @@ impl FeedbackIo for FakeIo {
                         domain: Some(domain),
                     },
                 }))
-        }))
+        });
+        // Any code may panic, not only a learner (queue rule 9).
+        {
+            let mut w = self.world.lock().unwrap();
+            let panics = w.panics;
+            load.panics = w.rng.chance(panics);
+        }
+        Box::pin(load)
     }
 
     fn prepare(&self, raw: Arc<Vec<u8>>) -> BoxFuture<'_, Result<Prepared>> {
