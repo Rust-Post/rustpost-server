@@ -592,13 +592,25 @@ async fn users_set_their_own_spam_preferences() {
         .send(
             "PUT",
             path,
-            Some(json!({ "sensitivity": "high", "quarantine": false, "accountId": "ignored" })),
+            Some(json!({ "sensitivity": "high", "quarantine": false, "accountId": ana_id })),
             &env.ana,
         )
         .await
         .ok();
     assert_eq!(saved["sensitivity"], "high");
     assert_eq!(env.send("GET", path, None, &env.ana).await.ok(), saved);
+    // A page loaded for another account never writes to this one.
+    let other = env
+        .send("PUT", path, Some(json!({ "sensitivity": "low", "quarantine": true, "accountId": "0193-someone-else" })), &env.ana)
+        .await;
+    assert_eq!(
+        (other.status, other.code()),
+        (StatusCode::CONFLICT, "preferences.account_changed")
+    );
+    assert_eq!(
+        env.send("GET", path, None, &env.ana).await.ok()["sensitivity"],
+        "high"
+    );
     // Dana's are her own.
     assert_eq!(
         env.send("GET", path, None, &env.dana).await.ok()["sensitivity"],

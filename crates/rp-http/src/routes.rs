@@ -98,11 +98,21 @@ async fn save_spam_preferences(
     authed: Authed,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, Problem> {
-    // `accountId` names whose preferences the page shows; it is not part
-    // of them.
+    // `accountId` names whose preferences the page showed; it is not part
+    // of them. A page loaded for another sign-in must not write these
+    // (409, nothing saved).
     let body = match body {
         Value::Object(mut fields) => {
-            fields.remove("accountId");
+            match fields.remove("accountId") {
+                Some(Value::String(id)) if id != authed.account.id.to_string() => {
+                    return Err(Problem::new(
+                        StatusCode::CONFLICT,
+                        "preferences.account_changed",
+                        "The signed-in account changed",
+                    ));
+                }
+                _ => {}
+            }
             Value::Object(fields)
         }
         other => other,

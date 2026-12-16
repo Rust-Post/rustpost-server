@@ -346,7 +346,10 @@ the signed-in user's content filter preferences (docs/spam-engine.md 6):
 
 A domain policy may forbid preferences (`allowUserPreferences: false`);
 they are then saved but not used. A preference never makes a message be
-refused. 400 `request.invalid` for anything else.
+refused. A PUT may carry the `accountId` the page was loaded for; if it is
+not the signed-in account (another sign-in replaced the session), the
+answer is 409 `preferences.account_changed` and nothing is saved. 400
+`request.invalid` for anything else.
 
 ## Connected apps (AI access)
 
