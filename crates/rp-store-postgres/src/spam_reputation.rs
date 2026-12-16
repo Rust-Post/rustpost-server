@@ -52,7 +52,7 @@ const UPSERT: &str = "INSERT INTO spam_reputation AS r \
 const DELIVER: &str = "WITH new AS ( \
        INSERT INTO spam_delivery (org_id, copy, kind, key, at) \
        SELECT * FROM unnest($1::text[], $2::bytea[], $3::text[], $4::bytea[], $5::int8[]) \
-       ON CONFLICT (org_id, copy, kind) DO NOTHING \
+       ON CONFLICT (org_id, copy, kind, key) DO NOTHING \
        RETURNING org_id, kind, key, at), \
      latest AS ( \
        SELECT org_id, kind, key, max(at) AS t, min(at) AS f FROM new \
@@ -285,7 +285,9 @@ impl ReputationStore for PostgresStore {
         }
         let mut rows = rows.to_vec();
         // Sorted, two nodes lock the rows they share in the same order.
-        rows.sort_by(|a, b| (&a.org, &a.copy, &a.kind).cmp(&(&b.org, &b.copy, &b.kind)));
+        rows.sort_by(|a, b| {
+            (&a.org, &a.copy, &a.kind, &a.key).cmp(&(&b.org, &b.copy, &b.kind, &b.key))
+        });
         let mut columns = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for row in rows {
             columns.0.push(row.org);
@@ -340,7 +342,7 @@ impl ReputationStore for PostgresStore {
         copy: &[u8],
     ) -> Result<Option<Vec<(String, Vec<u8>)>>> {
         let rows = sqlx::query(
-            "SELECT kind, key FROM spam_delivery WHERE org_id = $1 AND copy = $2 ORDER BY kind",
+            "SELECT kind, key FROM spam_delivery WHERE org_id = $1 AND copy = $2 ORDER BY kind, key",
         )
         .bind(org)
         .bind(copy)
@@ -553,8 +555,8 @@ impl ReputationStore for PostgresStore {
         .map_err(map_err)?
         .rows_affected();
         purged += sqlx::query(
-            "DELETE FROM spam_delivery WHERE (org_id, copy, kind) IN ( \
-               SELECT org_id, copy, kind FROM spam_delivery WHERE at < $1 LIMIT $2)",
+            "DELETE FROM spam_delivery WHERE (org_id, copy, kind, key) IN ( \
+               SELECT org_id, copy, kind, key FROM spam_delivery WHERE at < $1 LIMIT $2)",
         )
         .bind(deliveries_before)
         .bind(limit)

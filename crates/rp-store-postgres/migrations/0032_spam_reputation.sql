@@ -116,26 +116,30 @@ CREATE TABLE spam_report (
 );
 CREATE INDEX spam_report_at ON spam_report (at);
 
--- The keys each delivered copy had, per organization and keyed copy id.
--- A copy is one sender's presentation of one message: a hash of the
--- message digest (SHA-256 of Message-ID and body), the envelope sender,
--- the client network and the From author (rp_spam::reputation::copy_id).
--- A sending server retrying after a temporary failure presents the same
--- copy; other senders sending the same text present copies of their own.
--- The keys are what the analyzer authenticated at delivery
--- (docs/spam-engine.md rule 9): a user's report of a stored copy uses
--- these and nothing its header fields claim, so a message a user wrote or
--- appended changes no sender's reputation, and a report reaches the sender
--- of the copy reported. It is also what counts a copy once: the counters
--- grow only by the rows inserted here, so a copy presented again (a retry,
--- another node, a batch sent again) adds nothing. Kept 30 days.
+-- The keys each delivered copy had, per organization and the
+-- organization's reference to the copy (rp_spam::reputation::token). A
+-- copy is one sender's presentation of one message: a hash of the message
+-- digest (SHA-256 of Message-ID and whole body), the envelope sender, the
+-- From author and the authenticated domain or, unauthenticated, the client
+-- network (rp_spam::reputation::copy_id). A sending server retrying after a
+-- temporary failure presents the same copy; other senders sending the same
+-- text present copies of their own. The keys are what the analyzer
+-- authenticated at delivery (docs/spam-engine.md rule 9): a user's report
+-- of a stored copy uses these and nothing its header fields claim. It is
+-- also what counts a copy once: the counters grow only by the rows
+-- inserted here. The address and domain of a copy are one row each; its
+-- network one row per network that presented it (a DKIM-signed copy can be
+-- replayed from anywhere), so a retry adds nothing, a replay from another
+-- network counts for that network, and a report reaches the network of the
+-- presentation reported. Kept 30 days: a copy released from quarantine
+-- later than that can no longer be reported.
 CREATE TABLE spam_delivery (
     org_id TEXT NOT NULL,
     copy BYTEA NOT NULL,
     kind TEXT NOT NULL,
     key BYTEA NOT NULL,
     at BIGINT NOT NULL,
-    PRIMARY KEY (org_id, copy, kind)
+    PRIMARY KEY (org_id, copy, kind, key)
 );
 CREATE INDEX spam_delivery_at ON spam_delivery (at);
 

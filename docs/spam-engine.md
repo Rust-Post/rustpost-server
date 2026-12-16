@@ -425,7 +425,8 @@ keyed 32-bit hashes (an estimate of distinct senders within about 13%),
 the sketch of the unauthenticated senders of the latest day with such
 sightings, and spam/ham reports per organization. Score comes only from
 reports (rule 10): `CAMPAIGN_SPAM` or `CAMPAIGN_HAM` with `minReports` (3)
-reports of one kind, more than of the other, strength the share of that
+reports of one kind (one reporter counts once per campaign, whatever
+messages of it they report), more than of the other, strength the share of that
 kind. Reports count for the recipient's organization plus the global ones
 of administrator training; other organizations' only with
 `campaign.shareReports`. `CAMPAIGN_BURST` needs `burstSenders` distinct
@@ -466,20 +467,24 @@ body), the envelope sender, the From author and, for an authenticated
 copy, the authenticated domain, for an unauthenticated one the client
 network (/24, /64). A sending server retrying after a temporary failure (a
 451) presents the same copy; an authenticated sender may retry from
-another network, and a spoofer cannot authenticate as it. Other senders sending the same text, with or
+another network. Other senders sending the same text, with or
 without the same Message-ID, present copies of their own, each counted for
 its own sender and as a sighting of its own (so `CAMPAIGN_BURST` counts
-exact copies from many senders). A copy counts once per organization and
-key however often it is presented (a retry, another node, a batch sent
-again after a lost answer): sightings are buffered per node by
-organization and keyed copy id, keeping the first presentation, and
+exact copies from many senders). A copy's address and domain count once
+per organization however often it is presented (a retry, another node, a
+batch sent again after a lost answer); its network once per network that
+presented it, so a retry from another egress network, or a DKIM-signed
+copy replayed by someone else, counts for the network it came from and
+never moves another network's count. Sightings are buffered per node by
+organization, the organization's copy reference and the presenting
+network, keeping the first presentation, and
 written in batches
 every 5 seconds or 500 messages (bounded at 20 000); the store records each
 delivery and adds to the counters in one statement, only for deliveries it
 did not already have (`spam_delivery`, 30 days). A crash loses what was
 buffered, and a write cancelled by a time limit counts as failed and is
 retried. Reports from feedback go to the store directly,
-once per reporter and message; a correction takes back the first label as
+once per reporter and copy (see below); a correction takes back the first label as
 it decayed since it was given, and spam and ham never go below zero.
 Thresholds compare counts in whole messages (rounded), so a count does not
 drop below a threshold seconds after reaching it.
@@ -503,24 +508,32 @@ drop below a threshold seconds after reaching it.
   list or automated mail (rule 10).
 
 Feedback reports reach exactly the keys the analyzer authenticated when
-the reported copy was delivered to the reporter's organization: each
-delivery records them per organization and keyed copy id (kept 30 days).
-Which copy a stored message is comes from the `X-Spam-Copy` field inbound
-SMTP writes for each recipient: the keyed copy id with a MAC
-(HMAC-SHA-256, a key derived from the installation secret for this alone)
-over the copy and the recipient's organization, the scope a delivery is
-recorded and counted in. It is never derived again from
-other header fields, which the client writes (a HELO can put any address
-in our `Received` field) or which change once stored. A missing, forged or
-tampered field names no copy; a field copied from another message names
-only a copy delivered to the reporting mailbox's own organization. A report of one
-sender's copy therefore reaches that sender and not another who sent the
-same text, and a message that was not delivered there (appended,
-imported, written by the user, or older) changes no sender's reputation.
-Recipients of one organization with the same fields share one stored
-copy. Past the copy budget of inbound SMTP, when recipients of several
-organizations share one, a recipient whose copy names another organization
-reports nothing.
+the reported presentation was delivered to the reporter's organization:
+the copy's address and domain, and the network that presented that stored
+copy. Each delivery records them per organization and the organization's
+reference to the copy (kept 30 days; a copy released from quarantine
+later cannot be reported); the address and domain once per copy, the
+network once per network that presented it, since a DKIM-signed copy can
+be replayed from anywhere. Which presentation a stored message is comes
+from the `X-Spam-Copy` field inbound SMTP writes for each recipient
+organization: the organization's reference to the copy, the presenting
+network, and a MAC (HMAC-SHA-256, a key derived from the installation
+secret for this alone) over both, the organization and the message's
+digest. It verifies only for that organization and in that very message:
+moved into another message, such as a user's own text appended over IMAP,
+it names nothing, and exactly one distinct field must verify. It is never
+derived again from other header fields, which the client writes (a HELO
+can put any address in our `Received` field) or which change once stored.
+Inbound SMTP and local delivery remove the `X-Spam-*` fields a sender
+wrote. One reporter reports one copy once, whatever messages carry it,
+and one campaign once, whatever messages of it they report. A report of
+one sender's copy therefore reaches that sender (and that presentation's
+network) and not another who sent or replayed the same text, and a
+message that was not delivered there (appended, imported, written by the
+user, or older) changes no sender's reputation. Recipients of one
+organization with the same fields share one stored copy. Past the copy
+budget of inbound SMTP, when recipients of several organizations share
+one, a recipient whose copy names another organization reports nothing.
 Administrator training of a message without such a record falls
 back to this server's own `Authentication-Results` field (the address and
 domain only when it says the From domain authenticated, the network from

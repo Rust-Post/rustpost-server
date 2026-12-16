@@ -697,18 +697,25 @@ async fn deliveries_remember_their_keys_once_per_organization() {
     ];
     assert_eq!(spam.apply_deliveries(&first, hl).await.unwrap(), 3);
     assert_eq!(spam.apply_deliveries(&first, hl).await.unwrap(), 0);
-    // The first record of a message stays.
-    assert_eq!(
-        spam.apply_deliveries(&[row("o", 1, "address", 9, NOW + 5)], hl)
-            .await
-            .unwrap(),
-        0
-    );
+    // The copy presented again later, from the same network: nothing.
+    // From another network (a DKIM-signed copy replayed): its address
+    // counts nothing, the new network counts for itself.
+    let again = [
+        row("o", 1, "address", 1, NOW + 5),
+        row("o", 1, "ip", 2, NOW + 5),
+    ];
+    assert_eq!(spam.apply_deliveries(&again, hl).await.unwrap(), 0);
+    let replay = [
+        row("o", 1, "address", 1, NOW + 9),
+        row("o", 1, "ip", 3, NOW + 9),
+    ];
+    assert_eq!(spam.apply_deliveries(&replay, hl).await.unwrap(), 1);
     assert_eq!(
         spam.delivery_keys("o", &[1; 16]).await.unwrap(),
         Some(vec![
             ("address".to_owned(), vec![1; 16]),
             ("ip".to_owned(), vec![2; 16]),
+            ("ip".to_owned(), vec![3; 16]),
         ])
     );
     assert_eq!(
@@ -725,7 +732,11 @@ async fn deliveries_remember_their_keys_once_per_organization() {
         .await
         .unwrap();
     assert_eq!(purged, 4, "three deliveries, one campaign sighting");
-    assert_eq!(spam.delivery_keys("o", &[1; 16]).await.unwrap(), None);
+    // The replay came after the cut-off: its row stays.
+    assert_eq!(
+        spam.delivery_keys("o", &[1; 16]).await.unwrap(),
+        Some(vec![("ip".to_owned(), vec![3; 16])])
+    );
     // Past the window, the message would count again.
     assert_eq!(
         spam.apply_sightings(&[sighting(5, 42, 1, false, NOW)], 64)
@@ -815,4 +826,37 @@ async fn a_report_decays_the_counters_it_finds() {
     assert!(close(row.short, 0.5), "{row:?}");
     assert!(close(row.messages, decay(1.0, DAY, hl.long)), "{row:?}");
     assert!(close(row.spam, 1.0), "{row:?}");
+}
+
+#[tokio::test]
+async fn one_reporter_reports_one_campaign_once() {
+    let store = testing::store().await;
+    let spam = store.spam();
+    let hash = 0x0000_4444_5555_6666i64;
+    spam.apply_sightings(&[sighting(1, hash, 1, false, NOW)], 64)
+        .await
+        .unwrap();
+    // Five messages of the campaign (five digests), one reporter.
+    for digest in 1..=5 {
+        let change = spam
+            .report_fingerprint(&report("u", digest, "o", "spam", NOW), hash ^ 1, 3)
+            .await
+            .unwrap();
+        assert_eq!(change.is_some(), digest == 1, "message {digest}");
+    }
+    // Another reporter counts; the first changes their mind once.
+    spam.report_fingerprint(&report("v", 9, "o", "spam", NOW), hash, 3)
+        .await
+        .unwrap();
+    assert_eq!(
+        spam.report_fingerprint(&report("u", 3, "o", "ham", NOW + 1), hash, 3)
+            .await
+            .unwrap(),
+        Some(ReportChange::Corrected)
+    );
+    let found = &spam
+        .fingerprint_candidates(hash, &["o".into()], 1)
+        .await
+        .unwrap()[0];
+    assert_eq!(found.reports, [("o".to_owned(), 1, 1)]);
 }

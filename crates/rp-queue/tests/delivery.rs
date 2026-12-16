@@ -339,6 +339,29 @@ async fn local_copies_carry_our_authentication_results_only() {
     assert!(messages[0].ends_with(MESSAGE));
 }
 
+/// A sender's `X-Spam-*` fields never reach a local mailbox: a copied
+/// `X-Spam-Copy` field could otherwise name another copy
+/// (docs/spam-engine.md 5, "reputation").
+#[tokio::test(flavor = "multi_thread")]
+async fn local_copies_lose_the_senders_spam_fields() {
+    let env = env().await;
+    let mut queue_config = Config::new("out.example.org", Arc::new(StaticResolver::default()));
+    queue_config.authserv_id = "mail.example.org".into();
+    let queue = Queue::new(env.mail.clone(), queue_config);
+    let envelope = SubmitEnvelope {
+        mail_from: "ana@example.org".into(),
+        rcpt_to: vec!["bob@example.org".into()],
+    };
+    let forged = "X-Spam-Copy: 00.00.00\r\nX-Spam-Status: No\r\n";
+    let raw = Arc::new(format!("{forged}{MESSAGE}").into_bytes());
+    env.mail.submit(&env.ana, envelope, raw).await.unwrap();
+    assert_eq!(queue.run_once(now()).await.unwrap(), 1);
+    let messages = inbox(&env, &env.bob).await;
+    assert_eq!(messages.len(), 1);
+    assert!(!messages[0].contains("X-Spam-"), "{}", messages[0]);
+    assert!(messages[0].ends_with(MESSAGE));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn recipient_of_a_crashed_worker_is_redelivered_after_its_lease() {
     let env = env().await;

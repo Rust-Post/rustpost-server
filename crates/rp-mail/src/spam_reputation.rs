@@ -28,31 +28,40 @@
 //! Rules this module keeps (with those of `rp_spam::reputation`):
 //!
 //! 1. A user's report changes the reputation of exactly the keys the
-//!    analyzer authenticated when the reported copy was delivered to the
-//!    user's organization, remembered by copy ([`reputation::copy_id`])
-//!    for [`DELIVERY_DAYS`].
-//! 2. The reported copy is the one the stored message's
-//!    `X-Spam-Copy` field names ([`SpamHasher::stamp`]): written by inbound
-//!    SMTP for each recipient, its token is the keyed copy id with a MAC
-//!    (HMAC-SHA-256 under a key derived from the installation secret for
-//!    this purpose alone) over the copy and the recipient's organization.
-//!    It is never derived again from other header fields: the client
-//!    writes them (`EHLO x([198.51.100.7])` puts an address in our
-//!    `Received` field), and they change once stored. A missing or forged
-//!    field names no copy; a field copied from another message names only
-//!    a copy delivered to the reporting mailbox's own organization, the
-//!    scope deliveries are recorded and counted in anyway. Binding the
+//!    analyzer authenticated when the reported presentation was delivered
+//!    to the user's organization: the copy's address and domain, and the
+//!    network that presented this stored copy (not another that presented
+//!    the same copy, as a DKIM replay can), remembered for
+//!    [`DELIVERY_DAYS`]. A copy released from quarantine after that can no
+//!    longer be reported.
+//! 2. The reported presentation is the one the stored message's
+//!    `X-Spam-Copy` field names ([`SpamHasher::stamp`], `rp_spam::reputation::token`):
+//!    inbound SMTP writes one per recipient organization: the
+//!    organization's reference to the copy, the presenting network, and a
+//!    MAC (HMAC-SHA-256 under a key derived from the installation secret
+//!    for this purpose alone) over both, the organization and the
+//!    message's digest. So it verifies only for that organization and in
+//!    that very message: moved into another message (a user's own text,
+//!    appended) it names nothing. It is never derived again from other
+//!    header fields: the client writes them (`EHLO x([198.51.100.7])`
+//!    puts an address in our `Received` field), and they change once
+//!    stored. Exactly one distinct field must verify; several that do were
+//!    put there by someone else, and the message names nothing. Inbound
+//!    SMTP and local delivery ([`strip_spam_fields`]) remove the
+//!    `X-Spam-*` fields a sender wrote; one that stays (stripping switched
+//!    off) still verifies only in the message it was made for. Binding the
 //!    organization, not the account, lets the recipients of one
-//!    organization with the same fields share a stored copy.
-//!    Incoming fields of that name are removed with the other `X-Spam-*`
-//!    fields; one that stays (stripping switched off) cannot verify.
-//!    A message that was not delivered (appended, imported, written by the
-//!    user, or older than the window) changes no sender's reputation (rule
-//!    9), and a report reaches only the sender of the copy reported, not
-//!    another who sent the same text.
-//! 3. Past the copy budget of inbound SMTP (recipients of several
-//!    organizations sharing one stored copy), a recipient whose copy names
-//!    another organization reports nothing: never the wrong sender.
+//!    organization with the same fields share a stored copy; it is the
+//!    scope deliveries are recorded and counted in anyway.
+//! 3. One reporter reports one copy once, whatever messages carry it and
+//!    however often: the claim is the copy's reference, not the message.
+//!    A message that was not delivered (appended, imported, written by
+//!    the user, or older than the window) changes no sender's reputation
+//!    (rule 9), and a report reaches only the sender of the copy reported,
+//!    not another who sent the same text. Past the copy budget of inbound
+//!    SMTP (recipients of several organizations sharing one stored copy),
+//!    a recipient whose copy names another organization reports nothing:
+//!    never the wrong sender.
 //! 4. Administrator training without a delivery record falls back to our
 //!    own `Authentication-Results` field: the administrator chose the
 //!    messages.
@@ -63,12 +72,11 @@
 use crate::spam_writer::{Writer, node_nonce};
 use crate::{Mail, MailError, Result, SentRecipient, SubmitObserver, unix_now};
 use async_trait::async_trait;
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rp_core::AccountId;
 use rp_spam::buffer::{Config, First};
 use rp_spam::engine::BoxFuture;
 use rp_spam::feedback::{Source, Trained, TrainingListener};
+use rp_spam::reputation::token;
 use rp_spam::reputation::{
     self, Counters, Found, Lookup, ReputationData, SHORT_HALF_LIFE_DAYS, Sighting,
 };
@@ -104,29 +112,6 @@ pub struct SpamHasher {
     stamp_key: [u8; 32],
 }
 
-/// HMAC-SHA-256 (RFC 2104).
-fn hmac(key: &[u8; 32], message: &[&[u8]]) -> [u8; 32] {
-    let mut inner = Sha256::new();
-    let mut outer = Sha256::new();
-    let mut ipad = [0x36u8; 64];
-    let mut opad = [0x5cu8; 64];
-    for (i, byte) in key.iter().enumerate() {
-        ipad[i] ^= byte;
-        opad[i] ^= byte;
-    }
-    inner.update(ipad);
-    for part in message {
-        inner.update(part);
-    }
-    outer.update(opad);
-    outer.update(inner.finalize());
-    outer.finalize().into()
-}
-
-/// Bytes of the copy id and of the MAC in a token.
-const COPY_BYTES: usize = 16;
-const TAG_BYTES: usize = 16;
-
 impl SpamHasher {
     /// With the installation's classifier key, made now if there is none.
     pub async fn load(store: &dyn Store) -> Result<Self> {
@@ -146,34 +131,46 @@ impl SpamHasher {
         Self { key, stamp_key }
     }
 
-    /// The token of `copy` for the organization `org`: the keyed copy id
-    /// and a MAC over it and the organization, base64url, joined by a dot
-    /// (rule 2).
-    pub fn stamp(&self, copy: &[u8; 32], org: &str) -> String {
-        let keyed = self.copy(copy);
-        let tag = hmac(&self.stamp_key, &[&keyed, org.as_bytes()]);
-        format!(
-            "{}.{}",
-            URL_SAFE_NO_PAD.encode(&keyed),
-            URL_SAFE_NO_PAD.encode(&tag[..TAG_BYTES])
+    /// The organization's reference to a copy ([`token::reference`]):
+    /// what its delivery records are keyed by.
+    pub fn reference(&self, copy: &[u8; 32], org: &str) -> [u8; token::PART_BYTES] {
+        token::reference(&self.stamp_key, copy, org)
+    }
+
+    /// The presenting network as the organization names it, from the
+    /// network's stored key hash ([`token::network`]).
+    pub fn network(&self, ip_key: Option<&[u8]>, org: &str) -> [u8; token::PART_BYTES] {
+        token::network(&self.stamp_key, ip_key, org)
+    }
+
+    /// The token of `copy`, presented from `network`, for the organization
+    /// `org` in the message with `digest` (rule 2).
+    pub fn stamp(
+        &self,
+        copy: &[u8; 32],
+        network: Option<&Key>,
+        org: &str,
+        digest: &[u8; 32],
+    ) -> String {
+        let ip = network.map(|k| self.key(k));
+        token::stamp(
+            &self.stamp_key,
+            &self.reference(copy, org),
+            &self.network(ip.as_deref(), org),
+            org,
+            digest,
         )
     }
 
-    /// The keyed copy id a token names, if it was made for `org`.
-    pub fn verify(&self, token: &str, org: &str) -> Option<Vec<u8>> {
-        let (copy, tag) = token.trim().split_once('.')?;
-        let copy = URL_SAFE_NO_PAD.decode(copy).ok()?;
-        let tag = URL_SAFE_NO_PAD.decode(tag).ok()?;
-        if copy.len() != COPY_BYTES || tag.len() != TAG_BYTES {
-            return None;
-        }
-        let expected = hmac(&self.stamp_key, &[&copy, org.as_bytes()]);
-        // In constant time.
-        let differ = expected[..TAG_BYTES]
-            .iter()
-            .zip(&tag)
-            .fold(0u8, |acc, (a, b)| acc | (a ^ b));
-        (differ == 0).then_some(copy)
+    /// The reference and network a token names, if it was made for `org`
+    /// in the message with `digest`.
+    pub fn verify(
+        &self,
+        token: &str,
+        org: &str,
+        digest: &[u8; 32],
+    ) -> Option<([u8; token::PART_BYTES], [u8; token::PART_BYTES])> {
+        token::verify(&self.stamp_key, token, org, digest)
     }
 
     fn digest(&self, domain: &str, parts: &[&str]) -> [u8; 32] {
@@ -236,8 +233,10 @@ fn counters(record: &ReputationRecord) -> Counters {
     }
 }
 
-/// `(org, keyed copy id)`.
-type DeliveryKey = (String, Vec<u8>);
+/// `(org, the organization's copy reference, the presenting network's key
+/// hash or empty)`: one entry per presentation network, so a copy's
+/// network counts once per network that presented it.
+type DeliveryKey = (String, Vec<u8>, Vec<u8>);
 
 /// The first presentation of a copy to an organization: its keys
 /// `(kind, key hash)`.
@@ -290,7 +289,7 @@ impl ReputationSource {
                 Box::pin(async move {
                     let rows: Vec<DeliveryRecord> = entries
                         .iter()
-                        .flat_map(|((org, digest), delivered)| {
+                        .flat_map(|((org, digest, _), delivered)| {
                             delivered.value.iter().map(|(kind, key)| DeliveryRecord {
                                 org: org.clone(),
                                 copy: digest.clone(),
@@ -382,8 +381,14 @@ impl ReputationData for ReputationSource {
         })
     }
 
-    fn stamp(&self, copy: &[u8; 32], org: &str) -> Option<String> {
-        Some(self.hasher.stamp(copy, org))
+    fn stamp(
+        &self,
+        copy: &[u8; 32],
+        network: Option<&Key>,
+        org: &str,
+        digest: &[u8; 32],
+    ) -> Option<String> {
+        Some(self.hasher.stamp(copy, network, org, digest))
     }
 
     fn sighting(&self, sighting: Sighting) {
@@ -397,10 +402,15 @@ impl ReputationData for ReputationSource {
             .map(|key| (key.kind.as_str().to_owned(), self.hasher.key(key)))
             .collect();
         keys.sort();
-        let digest = self.hasher.copy(&sighting.copy);
+        let network = keys
+            .iter()
+            .find(|(kind, _)| kind == KeyKind::Ip.as_str())
+            .map(|(_, key)| key.clone())
+            .unwrap_or_default();
         for org in &sighting.orgs {
+            let reference = self.hasher.reference(&sighting.copy, org).to_vec();
             self.deliveries.record(
-                (org.clone(), digest.clone()),
+                (org.clone(), reference, network.clone()),
                 First::new(sighting.at, keys.clone()),
             );
         }
@@ -441,18 +451,34 @@ pub fn message_keys(raw: &[u8], view: &rp_spam::MessageView, hostname: &str) -> 
     keys
 }
 
-/// The keyed copy the stored message's `X-Spam-Copy` fields name for the
-/// organization `org` (rule 2): the first whose token verifies for it.
+/// The copy reference and presenting network that the stored message's
+/// `X-Spam-Copy` fields name for the organization `org` (rule 2): exactly
+/// one distinct verifying field, in this very message (its digest). Inbound
+/// SMTP writes one; several that verify were put there by someone else.
 pub fn reported_copy(
     hasher: &SpamHasher,
     view: &rp_spam::MessageView,
     org: &str,
-) -> Option<Vec<u8>> {
+) -> Option<([u8; token::PART_BYTES], [u8; token::PART_BYTES])> {
     let name = reputation::COPY_FIELD.to_ascii_lowercase();
-    view.fields
+    let mut verified: Vec<_> = view
+        .fields
         .iter()
         .filter(|f| f.name == name)
-        .find_map(|f| hasher.verify(&f.value, org))
+        .filter_map(|f| hasher.verify(&f.value, org, &view.digest))
+        .collect();
+    verified.sort();
+    verified.dedup();
+    match verified.as_slice() {
+        [one] => Some(*one),
+        _ => None,
+    }
+}
+
+/// The message without the `X-Spam-*` and `X-Rspamd-*` header fields a
+/// sender wrote: local delivery calls it, as inbound SMTP does (rule 2).
+pub fn strip_spam_fields(raw: &[u8]) -> Vec<u8> {
+    rp_spam::headers::strip_incoming(raw).0
 }
 
 fn authserv_id(value: &str) -> Option<String> {
@@ -523,30 +549,49 @@ impl ReputationTrainer {
             return Ok(None);
         };
         // Rules 1 and 2: the keys the copy named for the mailbox's
-        // organization had when it was delivered there.
-        let mailbox_org = event.org.filter(|o| !o.is_empty());
-        let copy = mailbox_org.and_then(|org| reported_copy(&self.hasher, event.view, org));
-        let delivered = match (mailbox_org, copy) {
-            (Some(mailbox_org), Some(copy)) => {
-                self.store.spam().delivery_keys(mailbox_org, &copy).await?
-            }
-            _ => None,
+        // organization had when that presentation was delivered there.
+        let copy = event
+            .org
+            .and_then(|org| Some((org, reported_copy(&self.hasher, event.view, org)?)));
+        let delivered = match copy {
+            Some((mailbox_org, (reference, network))) => self
+                .store
+                .spam()
+                .delivery_keys(mailbox_org, &reference)
+                .await?
+                .map(|keys| {
+                    // The address and domain of the copy, and the network
+                    // that presented this stored copy, not another.
+                    keys.into_iter()
+                        .filter(|(kind, key)| {
+                            kind != KeyKind::Ip.as_str()
+                                || self.hasher.network(Some(key), mailbox_org) == network
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .map(|keys| (reference, keys)),
+            None => None,
         };
-        let hashed: Vec<(String, Vec<u8>)> = match delivered {
-            Some(keys) => keys,
+        // One reporter reports one copy once, whatever message carries it
+        // (rule 2): the claim is the copy's reference.
+        let (claim, hashed): (Vec<u8>, Vec<(String, Vec<u8>)>) = match delivered {
+            Some((reference, keys)) => (reference.to_vec(), keys),
             // Rule 4.
-            None if event.source.is_admin() => message_keys(event.raw, event.view, &self.hostname)
-                .iter()
-                .map(|k| (k.kind.as_str().to_owned(), self.hasher.key(k)))
-                .collect(),
-            None => Vec::new(),
+            None if event.source.is_admin() => (
+                event.view.digest.to_vec(),
+                message_keys(event.raw, event.view, &self.hostname)
+                    .iter()
+                    .map(|k| (k.kind.as_str().to_owned(), self.hasher.key(k)))
+                    .collect(),
+            ),
+            None => return Ok(None),
         };
         if hashed.is_empty() {
             return Ok(None);
         }
         let report = SpamReport {
             reporter,
-            digest: event.view.digest.to_vec(),
+            digest: claim,
             org,
             label: event.label.as_str().to_owned(),
             // When the label was given (queue rule 6).
