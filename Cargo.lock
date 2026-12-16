@@ -3912,6 +3912,7 @@ dependencies = [
  "rp-antispam",
  "rp-blob",
  "rp-bus",
+ "rp-classify",
  "rp-core",
  "rp-identity",
  "rp-mailauth",

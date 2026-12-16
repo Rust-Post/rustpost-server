@@ -4,6 +4,7 @@
 
 pub mod admin;
 pub mod antispam;
+pub mod classify;
 mod compose;
 mod dkim;
 pub mod keyword;
