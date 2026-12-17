@@ -145,7 +145,7 @@ revision 1 only if none exists; later saves update it only where
   "blockEncrypted": false,
   "defaults": ["ade", "adp", ...],      // the built-in list, sorted
   "revision": 0,                        // 0 until the first save
-  "updatedAt": null }                   // unix seconds of the last save
+  "updatedAt": null }                   // RFC 3339 time of the last save
 
 // UpdateAttachmentPolicy
 { "enabled": true,

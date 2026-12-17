@@ -148,7 +148,11 @@ async fn a_domain_starts_with_the_defaults_and_follows_them() {
     assert_eq!(saved["useDefaults"], true);
     assert_eq!(saved["blockEncrypted"], true);
     assert_eq!(saved["revision"], 1);
-    assert!(saved["updatedAt"].as_i64().unwrap() > 1_700_000_000);
+    let updated = saved["updatedAt"].as_str().unwrap();
+    assert!(
+        updated.starts_with("20") && updated.ends_with('Z'),
+        "{updated}"
+    );
     // Unknown domain.
     let (status, problem) = env
         .send(

@@ -479,7 +479,7 @@ section 6.
   "blockEncrypted": false,
   "defaults": ["ade", "adp", ...],      // the built-in list, sorted
   "revision": 0,                        // 0 until the first save
-  "updatedAt": null }                   // unix seconds of the last save
+  "updatedAt": null }                   // RFC 3339 time of the last save
 
 // UpdateAttachmentPolicy: every field but extensions is required
 { "enabled": true,

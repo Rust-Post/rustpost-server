@@ -38,8 +38,9 @@ pub struct AttachmentPolicy {
     pub defaults: Vec<&'static str>,
     /// 0 until the first save; send it back as `expectedRevision`.
     pub revision: i64,
-    /// Unix seconds of the last save; null before the first.
-    pub updated_at: Option<i64>,
+    /// When it was last saved (RFC 3339); null before the first save.
+    #[schema(example = "2026-12-17T09:00:00Z")]
+    pub updated_at: Option<String>,
 }
 
 impl From<PolicyRecord> for AttachmentPolicy {
@@ -52,7 +53,7 @@ impl From<PolicyRecord> for AttachmentPolicy {
             block_encrypted: r.block_encrypted,
             defaults: DEFAULT_BLOCKED.to_vec(),
             revision: r.revision,
-            updated_at: r.updated_at,
+            updated_at: r.updated_at.map(crate::model::timestamp),
         }
     }
 }
