@@ -127,15 +127,35 @@ wsc wsf wsh xll
 ## 3. Replies
 
 `<name>` is the file name, made header safe (control characters removed)
-and cut to 64 characters. For an entry of an archive it is
-`<archive> (contains <entry>)`, each name cut on its own, and inside a
-nested archive `<archive> (contains <inner> (contains <entry>))`. An
-archive recognised by its bytes in a part without a name is
-`unnamed attachment`; when the message itself could not be read through
-(a limit of the MIME parser, or the part limit), `<name>` is
-`the message`. SMTP replies and DSNs carry the text in US-ASCII, with `?`
-for any other character. JMAP's `description` is the text alone, without
-the SMTP code and as it is (`attachment type not allowed: run.exe`).
+and cut to 64 characters; a cut name ends with `...`, so a cut never looks
+like a whole name with another extension. An empty name (or one made only
+of control characters) is `unnamed attachment`, as is an archive
+recognised by its bytes in a part without a name. For an entry of an
+archive it is `<archive> (contains <entry>)`, each name cut on its own,
+and inside a nested archive `<archive> (contains <inner> (contains
+<entry>))`. When the message itself could not be read through (a limit of
+the MIME parser, the part limit, a doubtful MIME structure of rule 4),
+`<name>` is `the message`. SMTP replies and DSNs carry the text in
+US-ASCII, with `?` for any other character. This text is for people: it
+can be ambiguous (a name may contain ` (contains `), and programs must not
+parse it.
+
+JMAP's `forbiddenToSend` SetError carries the text alone as
+`description` (without the SMTP code, as it is), and the same refusal as
+data in the extra property `attachmentRefusal`:
+
+```jsonc
+{ "type": "forbiddenToSend",
+  "description": "attachment type not allowed: photos.zip (contains run.js)",
+  "attachmentRefusal": {
+    "reason": "type",                 // type | encrypted | unchecked
+    "path": ["photos.zip", "run.js"]  // outermost first; [] = the message itself
+  } }
+```
+
+Each element of `path` is the name as found (control characters removed,
+not cut, at most 255 characters, `""` for a part or entry without a name).
+Clients name files from `path`, never from `description`.
 
 | Where | Reply |
 |---|---|
