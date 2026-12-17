@@ -537,19 +537,40 @@ impl ReputationStore for PostgresStore {
                 .await
                 .map_err(map_err)?;
             // Claims first, as reports lock them first.
-            sqlx::query(
+            let emptied: Vec<(String, Vec<u8>)> = sqlx::query_as(
                 "UPDATE spam_report SET (kinds, keys) = ( \
                    SELECT coalesce(array_agg(k ORDER BY i), '{}'), \
                      coalesce(array_agg(v ORDER BY i), '{}') \
                    FROM unnest(kinds, keys) WITH ORDINALITY AS u (k, v, i) \
                    WHERE NOT (k = $1 AND v = $2)) \
-                 WHERE area = 'reputation' AND keys @> ARRAY[$2::bytea]",
+                 WHERE area = 'reputation' AND keys @> ARRAY[$2::bytea] \
+                 RETURNING reporter, digest, cardinality(keys) = 0 AS empty",
             )
             .bind(&kind)
             .bind(&key)
-            .execute(&mut *c)
+            .fetch_all(&mut *c)
             .await
-            .map_err(map_err)?;
+            .map_err(map_err)?
+            .into_iter()
+            .filter_map(|(reporter, digest, empty): (String, Vec<u8>, bool)| {
+                empty.then_some((reporter, digest))
+            })
+            .collect();
+            // A claim left with no key stands for no count: it goes, so
+            // its reporter's next report is a first one (decide_claim
+            // rule 6).
+            if !emptied.is_empty() {
+                let (reporters, digests): (Vec<String>, Vec<Vec<u8>>) = emptied.into_iter().unzip();
+                sqlx::query(
+                    "DELETE FROM spam_report WHERE area = 'reputation' \
+                       AND (reporter, digest) IN (SELECT * FROM unnest($1::text[], $2::bytea[]))",
+                )
+                .bind(reporters)
+                .bind(digests)
+                .execute(&mut *c)
+                .await
+                .map_err(map_err)?;
+            }
             Ok::<_, StoreError>(
                 sqlx::query("DELETE FROM spam_reputation WHERE kind = $1 AND key = $2")
                     .bind(&kind)
@@ -571,8 +592,11 @@ impl ReputationStore for PostgresStore {
         negligible: f64,
         limit: i64,
     ) -> Result<u64> {
-        // The conditions are checked again on each row as it is deleted:
-        // one a delivery or a report just wrote stays.
+        // Housekeeping never waits for a writer: a row a report, a
+        // delivery or a reset holds is skipped until the next run (so a
+        // purge takes part in no lock cycle). Locking a row checks its
+        // conditions again on its latest version: one written meanwhile
+        // stays.
         const NEGLIGIBLE: &str = "updated_at < $1 \
              AND abs(spam_decay(messages, ($2 - updated_at)::float8, $3)) < $5 \
              AND abs(spam_decay(spam, ($2 - updated_at)::float8, $3)) < $5 \
@@ -580,8 +604,8 @@ impl ReputationStore for PostgresStore {
              AND abs(spam_decay(short, ($2 - updated_at)::float8, $4)) < $5";
         let mut purged = sqlx::query(AssertSqlSafe(format!(
             "DELETE FROM spam_reputation WHERE (org_id, kind, key) IN ( \
-               SELECT org_id, kind, key FROM spam_reputation WHERE {NEGLIGIBLE} LIMIT $6) \
-               AND {NEGLIGIBLE}"
+               SELECT org_id, kind, key FROM spam_reputation WHERE {NEGLIGIBLE} LIMIT $6 \
+                 FOR UPDATE SKIP LOCKED)"
         )))
         .bind(before)
         .bind(now)
@@ -601,8 +625,8 @@ impl ReputationStore for PostgresStore {
              AND spam_decay(1, ($2 - at)::float8, $3) < $4";
         purged += sqlx::query(AssertSqlSafe(format!(
             "DELETE FROM spam_report WHERE (area, reporter, digest) IN ( \
-               SELECT area, reporter, digest FROM spam_report WHERE {SPENT} LIMIT $5) \
-               AND {SPENT}"
+               SELECT area, reporter, digest FROM spam_report WHERE {SPENT} LIMIT $5 \
+                 FOR UPDATE SKIP LOCKED)"
         )))
         .bind(before)
         .bind(now)
@@ -615,7 +639,8 @@ impl ReputationStore for PostgresStore {
         .rows_affected();
         purged += sqlx::query(
             "DELETE FROM spam_correspondent WHERE (account_id, address_hash) IN ( \
-               SELECT account_id, address_hash FROM spam_correspondent WHERE last_at < $1 LIMIT $2)",
+               SELECT account_id, address_hash FROM spam_correspondent WHERE last_at < $1 LIMIT $2 \
+                 FOR UPDATE SKIP LOCKED)",
         )
         .bind(before)
         .bind(limit)
@@ -625,7 +650,8 @@ impl ReputationStore for PostgresStore {
         .rows_affected();
         purged += sqlx::query(
             "DELETE FROM spam_delivery WHERE (org_id, copy, kind, key) IN ( \
-               SELECT org_id, copy, kind, key FROM spam_delivery WHERE at < $1 LIMIT $2)",
+               SELECT org_id, copy, kind, key FROM spam_delivery WHERE at < $1 LIMIT $2 \
+                 FOR UPDATE SKIP LOCKED)",
         )
         .bind(deliveries_before)
         .bind(limit)
@@ -635,7 +661,8 @@ impl ReputationStore for PostgresStore {
         .rows_affected();
         purged += sqlx::query(
             "DELETE FROM spam_campaign_sighting WHERE copy IN ( \
-               SELECT copy FROM spam_campaign_sighting WHERE at < $1 LIMIT $2)",
+               SELECT copy FROM spam_campaign_sighting WHERE at < $1 LIMIT $2 \
+                 FOR UPDATE SKIP LOCKED)",
         )
         .bind(deliveries_before)
         .bind(limit)

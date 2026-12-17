@@ -111,26 +111,40 @@ const SIGHT: &str = "WITH input AS ( \
      SELECT count(*) FROM new";
 
 /// Creates the fingerprint if there is none (a report of a message whose
-/// campaign was never seen, or was purged), and locks it until the
-/// transaction ends: a purge waits for the report, then deletes the
-/// fingerprint with every claim and count of it, or none of them.
+/// campaign was never seen, or was purged), and holds it (`FOR KEY SHARE`,
+/// which sightings do not wait for) until the transaction ends: a purge
+/// skips it while the report runs, so the fingerprint goes with every
+/// claim and count of it, or none of them. No write when it exists.
 async fn ensure(conn: &mut Conn, hash: i64, at: i64) -> Result<()> {
     let [b0, b1, b2, b3] = bands(hash);
-    sqlx::query(
-        "INSERT INTO spam_fingerprint (hash, band0, band1, band2, band3, first_seen, last_seen) \
-         VALUES ($1, $2, $3, $4, $5, $6, $6) \
-         ON CONFLICT (hash) DO UPDATE SET last_seen = spam_fingerprint.last_seen",
-    )
-    .bind(hash)
-    .bind(b0)
-    .bind(b1)
-    .bind(b2)
-    .bind(b3)
-    .bind(at)
-    .execute(&mut *conn)
-    .await
-    .map_err(map_err)?;
-    Ok(())
+    // A purge may delete it between the two statements: then again.
+    for _ in 0..3 {
+        sqlx::query(
+            "INSERT INTO spam_fingerprint (hash, band0, band1, band2, band3, first_seen, last_seen) \
+             VALUES ($1, $2, $3, $4, $5, $6, $6) ON CONFLICT (hash) DO NOTHING",
+        )
+        .bind(hash)
+        .bind(b0)
+        .bind(b1)
+        .bind(b2)
+        .bind(b3)
+        .bind(at)
+        .execute(&mut *conn)
+        .await
+        .map_err(map_err)?;
+        let held: Option<i64> =
+            sqlx::query_scalar("SELECT hash FROM spam_fingerprint WHERE hash = $1 FOR KEY SHARE")
+                .bind(hash)
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(map_err)?;
+        if held.is_some() {
+            return Ok(());
+        }
+    }
+    Err(StoreError::Backend(
+        "the fingerprint kept being purged".into(),
+    ))
 }
 
 /// Which fingerprints a lookup reads, and in what order: those sharing a
@@ -304,13 +318,14 @@ impl CampaignStore for PostgresStore {
     async fn purge_fingerprints(&self, before: i64, limit: i64) -> Result<u64> {
         Ok(sqlx::query(
             // With its reports and its claims, by the foreign keys: a
-            // claim lives as long as the counts it stands for. The age is
-            // checked again on the row as it is deleted (one a sighting
-            // just saw stays); a report in progress holds the row, and its
-            // claim and counts go with it once it commits.
+            // claim lives as long as the counts it stands for. A
+            // fingerprint a report or a sighting holds is skipped until
+            // the next run (housekeeping never waits for a writer, so it
+            // takes part in no lock cycle); locking a row checks its age
+            // again on its latest version.
             "DELETE FROM spam_fingerprint WHERE hash IN ( \
-               SELECT hash FROM spam_fingerprint WHERE last_seen < $1 LIMIT $2) \
-               AND last_seen < $1",
+               SELECT hash FROM spam_fingerprint WHERE last_seen < $1 LIMIT $2 \
+                 FOR UPDATE SKIP LOCKED)",
         )
         .bind(before)
         .bind(limit)

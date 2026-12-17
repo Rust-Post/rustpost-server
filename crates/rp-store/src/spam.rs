@@ -609,18 +609,21 @@ pub struct ClaimDecision {
 /// 4. The claim key is the caller's: a user's report claims the
 ///    organization's reference to the copy (one reporter, one copy, whatever
 ///    message carries it); an administrator's or an import's claims the
-///    copy without an organization: the message's digest with the sender's
-///    keys (address and domain if authenticated, else the network), so one
-///    copy counts once in the global counters and two senders of one text
-///    are two claims; a campaign report claims the fingerprint.
+///    copy without an organization, a function of the stored message alone
+///    whatever path supplies the keys counted: the message's digest with
+///    the sender its receiving server's own authentication results name
+///    (address and domain if authenticated, else the network), so one copy
+///    counts once in the global counters and two senders of one text are
+///    two claims; a campaign report claims the fingerprint.
 /// 5. A claim's keys (or target) are fixed by its first report. A later
 ///    report of the same claim from another presentation of the copy
 ///    (another network) does only rules 1 to 3, on the stored keys.
 /// 6. A claim lives exactly as long as the counts it stands for (the
 ///    store's purges and resets keep this): a campaign claim as long as
 ///    its fingerprint, a reputation claim until what it counted is
-///    negligible, and a reset key leaves every claim counted on it. A
-///    report whose claim is gone is a first report again.
+///    negligible; a reset key leaves every claim counted on it, and a claim
+///    left with no key goes. A report whose claim is gone is a first
+///    report again.
 pub fn decide_claim(stored: Option<&ReportClaim>, report: &ReportClaim) -> Option<ClaimDecision> {
     let Some(stored) = stored else {
         return Some(ClaimDecision {
@@ -733,8 +736,8 @@ pub trait ReputationStore: Send + Sync + 'static {
     async fn reputation_entries(&self, kind: &str, key: &[u8]) -> Result<Vec<ReputationRecord>>;
     /// Deletes every organization's counters of one key, and removes the
     /// key from every claim counted on it in the same transaction (a later
-    /// correction takes nothing back from the fresh counters); returns how
-    /// many counters.
+    /// correction takes nothing back from the fresh counters), deleting a
+    /// claim left with no key; returns how many counters.
     async fn reset_reputation(&self, kind: &str, key: &[u8]) -> Result<u64>;
     /// Deletes counters not updated since `before` whose values decayed
     /// below `negligible` at `now`, reputation claims given before `before`
@@ -743,7 +746,8 @@ pub trait ReputationStore: Send + Sync + 'static {
     /// correspondents not written to since `before`, and the deliveries and
     /// campaign sightings recorded before `deliveries_before` (after which
     /// a message presented again would count again). At most `limit` rows
-    /// of each; returns how many went.
+    /// of each; a row a writer holds is skipped until the next run (a purge
+    /// never waits for one). Returns how many went.
     async fn purge_reputation(
         &self,
         before: i64,

@@ -530,11 +530,15 @@ wrote.
 
 Claims: a report claims, per reporter, a claim key: the organization's
 reference to the copy for a user; for an administrator or an import, the
-copy named without an organization (the message digest with the sender's
-keys: address and domain when authenticated, else the network), so a copy
-trained from two organizations' mailboxes counts once in the global
-counters while two senders of one text are two claims; the fingerprint
-for a campaign. The claim is the only record of what the
+copy named without an organization, computed from the stored message
+alone whether the keys counted come from the delivery record or from the
+fallback below: the message digest with the sender this server's own
+`Authentication-Results` field names (address and domain when the
+analyzer's own authentication function, applied to that field, finds the
+From domain authenticated; else the network). So a copy trained from two
+organizations' mailboxes, or once through each path in any order, counts
+once in the global counters, while two senders of one text are two
+claims; the fingerprint for a campaign. The claim is the only record of what the
 reporter's reports counted: the label, where it falls in the order labels
 were given, when it was given, and the keys (or fingerprint) it was
 counted on, fixed by its first report. One function decides every report
@@ -554,7 +558,14 @@ counts do not decay; a reputation claim goes once one message given when
 it was has decayed below the amount the counters' own purge drops; a
 reset of a key removes the key from every claim counted on it, in the
 transaction that deletes its counters, so a later correction of an older
-report takes nothing back from the fresh counters. One reporter reports one copy once, whatever messages carry it,
+report takes nothing back from the fresh counters, and deletes a claim
+left with no key, so its reporter's next report counts as a first one.
+Purges never wait for a writer: a row a report, a delivery or a reset
+holds is skipped until the next run, so a purge takes part in no lock
+cycle. A known limit: a reset rewrites every claim counted on its key
+under a lock that reputation reports share, so resetting a very popular
+key (a big free-mail network) holds reputation reports back until it
+commits. One reporter reports one copy once, whatever messages carry it,
 and one campaign once, whatever messages of it they report. A report of
 one sender's copy therefore reaches that sender (and that presentation's
 network) and not another who sent or replayed the same text, and a
@@ -564,9 +575,11 @@ organization with the same fields share one stored copy. Past the copy
 budget of inbound SMTP, when recipients of several organizations share
 one, a recipient whose copy names another organization reports nothing.
 Administrator training of a message without such a record falls
-back to this server's own `Authentication-Results` field (the address and
-domain only when it says the From domain authenticated, the network from
-its `policy.iprev`). A user can write such a field into a message they append, so
+back to this server's own `Authentication-Results` field, read back into
+the results inbound SMTP wrote it from and judged by the analyzer's own
+authentication function, so the fallback and the delivery agree (the
+address and domain only when the From domain authenticated, the network
+from its `policy.iprev`). A user can write such a field into a message they append, so
 this fallback is only as good as the mailbox it trains from: an
 administrator should train global reputation only from mailboxes whose
 messages arrived by delivery (for example a shared spam trap), not from a
