@@ -144,6 +144,7 @@ fn token_of(m: u64, net: u8) -> String {
         &TOKEN_KEY,
         &copy_key(m),
         &token::network(&TOKEN_KEY, Some(&[network_key(net)]), ORG),
+        1_800_000_000 + m as i64,
         ORG,
         &digest(m),
     )
@@ -594,6 +595,7 @@ impl World {
             reference,
             network,
             identity,
+            delivered,
         }) = token::verify(&TOKEN_KEY, &token_of(m, net), ORG, &digest(m))
         else {
             self.fail(format!("the token of copy {m} from {net} does not verify"));
@@ -607,7 +609,10 @@ impl World {
             .filter(|(copy, _)| token::identity(&TOKEN_KEY, copy) == identity)
             .map(|(_, m)| *m)
             .collect();
-        if identity != token::identity(&TOKEN_KEY, &copy_key(m)) || same != [m] {
+        if identity != token::identity(&TOKEN_KEY, &copy_key(m))
+            || same != [m]
+            || delivered != 1_800_000_000 + m as i64
+        {
             self.fail(format!(
                 "the token of copy {m} from {net} names the identity of copies {same:?}"
             ));

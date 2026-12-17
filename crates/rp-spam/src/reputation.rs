@@ -43,8 +43,9 @@
 //!    replayed from anywhere, so the network is a fact of the
 //!    presentation, not of the copy). Each recipient's stored copy names
 //!    what it received in a [`COPY_FIELD`] field ([`token`]): the
-//!    organization's reference to the copy, the presenting network, and a
-//!    MAC over both, the organization and the message's digest. It only
+//!    organization's reference to the copy, the presenting network, the
+//!    copy's identity (masked), when it was delivered, and a MAC over all
+//!    four, the organization and the message's digest. It only
 //!    verifies for that organization and in that message; a report finds
 //!    its copy through it alone, never by deriving it again from other
 //!    header fields (which the client writes, or which change once
@@ -359,9 +360,13 @@ pub fn copy_of(input: &Input) -> [u8; 32] {
 ///    are keyed by);
 /// 2. the presenting network, as the organization names it;
 /// 3. the copy's identity without any organization ([`identity`]: what
-///    every report claims, per reporter), masked for the organization so
-///    tokens of two organizations cannot be linked;
-/// 4. a MAC over all three, the organization and the message's digest.
+///    every report claims, per reporter), masked with the reference (which
+///    binds the organization) so tokens of two organizations cannot be
+///    linked;
+/// 4. when the presentation was delivered (Unix seconds): a report that
+///    finds no delivery record can tell one not written yet from one
+///    purged;
+/// 5. a MAC over all four, the organization and the message's digest.
 ///
 /// Nothing a report needs is parsed or looked up again later, so a copy
 /// is the same copy on every node, after any rename and once its delivery
@@ -369,7 +374,8 @@ pub fn copy_of(input: &Input) -> [u8; 32] {
 pub mod token {
     use sha2::{Digest, Sha256};
 
-    /// Bytes of each part of a token: reference, network, identity, tag.
+    /// Bytes of each keyed part of a token: reference, network, identity,
+    /// tag. The delivery time is 8.
     pub const PART_BYTES: usize = 16;
 
     /// What a verified token names.
@@ -381,6 +387,8 @@ pub mod token {
         pub network: [u8; PART_BYTES],
         /// The copy's identity, the same in every organization.
         pub identity: [u8; PART_BYTES],
+        /// When the presentation was delivered, Unix seconds.
+        pub delivered: i64,
     }
 
     /// HMAC-SHA-256 (RFC 2104) with a 32-byte key.
@@ -431,9 +439,10 @@ pub mod token {
         keyed(key, "copy identity", &[copy])
     }
 
-    /// What the identity is masked with in the organization's token.
-    fn mask(key: &[u8; 32], reference: &[u8], org: &str) -> [u8; PART_BYTES] {
-        keyed(key, "copy identity mask", &[reference, org.as_bytes()])
+    /// What the identity is masked with in the organization's token: the
+    /// reference binds the organization already.
+    fn mask(key: &[u8; 32], reference: &[u8]) -> [u8; PART_BYTES] {
+        keyed(key, "copy identity mask", &[reference])
     }
 
     fn xor(a: &[u8; PART_BYTES], b: &[u8; PART_BYTES]) -> [u8; PART_BYTES] {
@@ -459,13 +468,21 @@ pub mod token {
         reference: &[u8],
         network: &[u8],
         carried: &[u8],
+        delivered: i64,
         org: &str,
         digest: &[u8; 32],
     ) -> [u8; PART_BYTES] {
         keyed(
             key,
             "copy tag",
-            &[reference, network, carried, org.as_bytes(), digest],
+            &[
+                reference,
+                network,
+                carried,
+                &delivered.to_be_bytes(),
+                org.as_bytes(),
+                digest,
+            ],
         )
     }
 
@@ -484,24 +501,26 @@ pub mod token {
         Some(out)
     }
 
-    /// `reference.network.identity.tag`, lower-case hexadecimal: the token
-    /// of `copy` presented from `network`, for the organization `org`, in
-    /// the message with `digest`.
+    /// `reference.network.identity.delivered.tag`, lower-case hexadecimal:
+    /// the token of `copy` presented from `network` at `delivered`, for the
+    /// organization `org`, in the message with `digest`.
     pub fn stamp(
         key: &[u8; 32],
         copy: &[u8; 32],
         network: &[u8; PART_BYTES],
+        delivered: i64,
         org: &str,
         digest: &[u8; 32],
     ) -> String {
         let reference = reference(key, copy, org);
-        let carried = xor(&identity(key, copy), &mask(key, &reference, org));
-        let tag = tag(key, &reference, network, &carried, org, digest);
+        let carried = xor(&identity(key, copy), &mask(key, &reference));
+        let tag = tag(key, &reference, network, &carried, delivered, org, digest);
         format!(
-            "{}.{}.{}.{}",
+            "{}.{}.{}.{}.{}",
             hex(&reference),
             hex(network),
             hex(&carried),
+            hex(&delivered.to_be_bytes()),
             hex(&tag)
         )
     }
@@ -511,11 +530,13 @@ pub mod token {
     pub fn verify(key: &[u8; 32], token: &str, org: &str, digest: &[u8; 32]) -> Option<Named> {
         let mut parts = token.trim().split('.');
         let mut part = || unhex(parts.next()?);
-        let (reference, network, carried, given) = (part()?, part()?, part()?, part()?);
+        let (reference, network, carried) = (part()?, part()?, part()?);
+        let delivered = parts.next().and_then(unhex_time)?;
+        let given = parts.next().and_then(unhex)?;
         if parts.next().is_some() {
             return None;
         }
-        let expected = tag(key, &reference, &network, &carried, org, digest);
+        let expected = tag(key, &reference, &network, &carried, delivered, org, digest);
         // In constant time.
         let differ = expected
             .iter()
@@ -524,8 +545,16 @@ pub mod token {
         (differ == 0).then(|| Named {
             reference,
             network,
-            identity: xor(&carried, &mask(key, &reference, org)),
+            identity: xor(&carried, &mask(key, &reference)),
+            delivered,
         })
+    }
+
+    fn unhex_time(text: &str) -> Option<i64> {
+        if text.len() != 16 || !text.is_ascii() {
+            return None;
+        }
+        u64::from_str_radix(text, 16).ok().map(|t| t as i64)
     }
 }
 
@@ -614,17 +643,18 @@ pub trait ReputationData: Send + Sync + 'static {
     /// Counts a delivered message; buffered, never waits.
     fn sighting(&self, sighting: Sighting);
     /// The token naming, in the [`COPY_FIELD`] of the organization `org`'s
-    /// stored copies, the copy `copy` as presented from `network` in the
-    /// message with `digest` (rule 7, [`token`]). `None`: reports of it
-    /// reach no sender.
+    /// stored copies, the copy `copy` as presented from `network` at
+    /// `delivered` in the message with `digest` (rule 7, [`token`]).
+    /// `None`: reports of it reach no sender.
     fn stamp(
         &self,
         copy: &[u8; 32],
         network: Option<&Key>,
+        delivered: i64,
         org: &str,
         digest: &[u8; 32],
     ) -> Option<String> {
-        let _ = (copy, network, org, digest);
+        let _ = (copy, network, delivered, org, digest);
         None
     }
 }
@@ -1005,8 +1035,13 @@ impl SpamAnalyzer for ReputationAnalyzer {
                     .iter()
                     .map(|r| {
                         let org = org_of(r)?;
-                        self.data
-                            .stamp(&sighting.copy, network, &org, &input.view.digest)
+                        self.data.stamp(
+                            &sighting.copy,
+                            network,
+                            sighting.at,
+                            &org,
+                            &input.view.digest,
+                        )
                     })
                     .collect();
                 self.data.sighting(sighting);
@@ -1084,14 +1119,16 @@ mod tests {
         let digest = [2u8; 32];
         let reference = token::reference(&key, &copy, "o");
         let network = token::network(&key, Some(b"net"), "o");
-        let made = token::stamp(&key, &copy, &network, "o", &digest);
+        let delivered = 1_800_000_123;
+        let made = token::stamp(&key, &copy, &network, delivered, "o", &digest);
         let identity = token::identity(&key, &copy);
         assert_eq!(
             token::verify(&key, &made, "o", &digest),
             Some(token::Named {
                 reference,
                 network,
-                identity
+                identity,
+                delivered,
             })
         );
         assert_eq!(token::verify(&key, &made, "p", &digest), None);
@@ -1100,7 +1137,7 @@ mod tests {
         // so does every part its token shows; the identity it names is
         // the same.
         assert_ne!(token::reference(&key, &copy, "p"), reference);
-        let theirs = token::stamp(&key, &copy, &network, "p", &digest);
+        let theirs = token::stamp(&key, &copy, &network, delivered, "p", &digest);
         let shown = |t: &str| t.split('.').map(str::to_owned).collect::<Vec<_>>();
         assert_ne!(shown(&theirs)[2], shown(&made)[2]);
         assert_eq!(
@@ -1109,7 +1146,7 @@ mod tests {
         );
         assert_ne!(token::identity(&key, &[9; 32]), identity);
         // Every part is covered by the tag.
-        for i in 0..3 {
+        for i in 0..4 {
             let mut parts = shown(&made);
             let flipped = if parts[i].starts_with('0') { "1" } else { "0" };
             parts[i].replace_range(0..1, flipped);
