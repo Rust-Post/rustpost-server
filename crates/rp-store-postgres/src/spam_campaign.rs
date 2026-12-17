@@ -264,6 +264,7 @@ impl CampaignStore for PostgresStore {
                 label: report.label.clone(),
                 order: report.order.clone(),
                 at: report.at,
+                ordered_at: report.at,
                 keys: Vec::new(),
                 target: Some(target),
             };

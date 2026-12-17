@@ -118,7 +118,9 @@ CREATE TABLE spam_fingerprint_report (
 -- foreign key below), and never by age while the fingerprint exists:
 -- campaign counts do not decay. A reputation claim stays until what it
 -- counted has decayed below the amount the counters' own purge drops
--- (spam_decay of one message since `at`), and a reset of a key removes the
+-- (spam_decay of one message since `at`) and the label at its latest order
+-- (`ordered_at`) is older than the purge window, so no label told late
+-- outlives the claim that would refuse it; a reset of a key removes the
 -- key from every claim in the transaction that deletes its counters; a
 -- claim left with no key stays, counting nothing but keeping its order,
 -- and is purged by its `at` like any other. A first report with nothing
@@ -136,6 +138,9 @@ CREATE TABLE spam_report (
     -- Where the label falls in the order labels were given
     -- (rp_spam::Given): one told late never replaces one given after it.
     label_order BYTEA NOT NULL DEFAULT '\x'::BYTEA,
+    -- When the label at label_order was given: a repeat moves it, not
+    -- `at`; the claim outlives it (rule 6).
+    ordered_at BIGINT NOT NULL DEFAULT 0,
     PRIMARY KEY (area, reporter, digest)
 );
 -- A reporter's earlier claim of a campaign is found by the fingerprint's

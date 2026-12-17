@@ -173,7 +173,7 @@ async fn locked_claim(
     report: &SpamReport,
 ) -> Result<Option<ReportClaim>> {
     let row = sqlx::query(
-        "SELECT label, label_order, at, kinds, keys, target FROM spam_report \
+        "SELECT label, label_order, at, ordered_at, kinds, keys, target FROM spam_report \
          WHERE area = $1 AND reporter = $2 AND digest = $3 FOR UPDATE",
     )
     .bind(area)
@@ -191,6 +191,7 @@ async fn locked_claim(
         label: row.try_get("label").map_err(map_err)?,
         order: row.try_get("label_order").map_err(map_err)?,
         at: row.try_get("at").map_err(map_err)?,
+        ordered_at: row.try_get("ordered_at").map_err(map_err)?,
         keys: kinds.into_iter().zip(keys).collect(),
         target: row.try_get("target").map_err(map_err)?,
     }))
@@ -220,7 +221,8 @@ pub(crate) async fn claim_report(
         let (kinds, keys): (Vec<String>, Vec<Vec<u8>>) = incoming.keys.iter().cloned().unzip();
         let inserted = sqlx::query(
             "INSERT INTO spam_report (area, reporter, digest, org_id, label, target, kinds, \
-               keys, at, label_order) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+               keys, at, label_order, ordered_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
              ON CONFLICT (area, reporter, digest) DO NOTHING",
         )
         .bind(area)
@@ -233,6 +235,7 @@ pub(crate) async fn claim_report(
         .bind(keys)
         .bind(incoming.at)
         .bind(&incoming.order)
+        .bind(incoming.ordered_at)
         .execute(&mut *conn)
         .await
         .map_err(map_err)?
@@ -250,7 +253,8 @@ pub(crate) async fn claim_report(
     // The keys change only for a claim a reset emptied (rule 6).
     let (kinds, keys): (Vec<String>, Vec<Vec<u8>>) = decision.claim.keys.iter().cloned().unzip();
     sqlx::query(
-        "UPDATE spam_report SET label = $4, label_order = $5, at = $6, kinds = $7, keys = $8 \
+        "UPDATE spam_report SET label = $4, label_order = $5, at = $6, kinds = $7, keys = $8, \
+           ordered_at = $9 \
          WHERE area = $1 AND reporter = $2 AND digest = $3",
     )
     .bind(area)
@@ -261,6 +265,7 @@ pub(crate) async fn claim_report(
     .bind(decision.claim.at)
     .bind(kinds)
     .bind(keys)
+    .bind(decision.claim.ordered_at)
     .execute(&mut *conn)
     .await
     .map_err(map_err)?;
@@ -397,6 +402,7 @@ impl ReputationStore for PostgresStore {
             label: report.label.clone(),
             order: report.order.clone(),
             at: report.at,
+            ordered_at: report.at,
             keys: keys.to_vec(),
             target: None,
         };
@@ -608,9 +614,11 @@ impl ReputationStore for PostgresStore {
         .rows_affected();
         // A reputation claim goes once what it counted is negligible, as
         // the counters do (a repeat of its label keeps `at`, rule 2, and
-        // what it counted decays from there); a campaign claim only with
-        // its fingerprint (purge_fingerprints).
-        const SPENT: &str = "area = 'reputation' AND at < $1 \
+        // what it counted decays from there), and the label at its latest
+        // order is older than the window too (a repeat moves that, so a
+        // label told late never outlives the claim that would refuse it);
+        // a campaign claim only with its fingerprint (purge_fingerprints).
+        const SPENT: &str = "area = 'reputation' AND at < $1 AND ordered_at < $1 \
              AND spam_decay(1, ($2 - at)::float8, $3) < $4";
         purged += sqlx::query(AssertSqlSafe(format!(
             "DELETE FROM spam_report WHERE (area, reporter, digest) IN ( \
@@ -638,9 +646,15 @@ impl ReputationStore for PostgresStore {
         .map_err(map_err)?
         .rows_affected();
         purged += sqlx::query(
-            "DELETE FROM spam_delivery WHERE (org_id, copy, kind, key) IN ( \
-               SELECT org_id, copy, kind, key FROM spam_delivery WHERE at < $1 LIMIT $2 \
-                 FOR UPDATE SKIP LOCKED)",
+            // A copy's records go together, once its last presentation is
+            // older than the window: a report never finds only some keys
+            // (the address and domain stay with the first presentation's
+            // time, a later network with its own).
+            "DELETE FROM spam_delivery d WHERE (d.org_id, d.copy) IN ( \
+               SELECT org_id, copy FROM spam_delivery WHERE at < $1 LIMIT $2 \
+                 FOR UPDATE SKIP LOCKED) \
+               AND NOT EXISTS (SELECT 1 FROM spam_delivery n \
+                 WHERE n.org_id = d.org_id AND n.copy = d.copy AND n.at >= $1)",
         )
         .bind(deliveries_before)
         .bind(limit)

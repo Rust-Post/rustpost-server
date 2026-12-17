@@ -737,12 +737,17 @@ async fn deliveries_remember_their_keys_once_per_organization() {
         .purge_reputation(0, NOW + 1, NOW, hl, 0.01, 100)
         .await
         .unwrap();
-    assert_eq!(purged, 4, "three deliveries, one campaign sighting");
-    // The replay came after the cut-off: its row stays.
+    assert_eq!(purged, 2, "p's delivery, one campaign sighting");
+    // The replay came after the cut-off: the copy's records stay together.
     assert_eq!(
         spam.delivery_keys("o", &[1; 16]).await.unwrap(),
-        Some(vec![("ip".to_owned(), vec![3; 16])])
+        Some(vec![
+            ("address".to_owned(), vec![1; 16]),
+            ("ip".to_owned(), vec![2; 16]),
+            ("ip".to_owned(), vec![3; 16]),
+        ])
     );
+    assert_eq!(spam.delivery_keys("p", &[1; 16]).await.unwrap(), None);
     // Past the window, the message would count again.
     assert_eq!(
         spam.apply_sightings(&[sighting(5, 42, 1, false, NOW)], 64)
@@ -1642,10 +1647,11 @@ async fn a_correction_never_takes_a_counter_below_zero() {
     assert!(row.spam >= 0.0 && close(row.ham, 2.0), "{row:?}");
 }
 
-/// Review 5 D2: a reset that leaves a claim with no key deletes it (it
-/// stands for no count), so its reporter's next report is a first one.
+/// Review 5 D2: a claim a reset leaves with no key does not block its
+/// reporter: it keeps only its order, so the reporter's next report, given
+/// later, is a first one (decide_claim rule 6).
 #[tokio::test]
-async fn a_claim_a_reset_leaves_with_no_key_goes() {
+async fn a_claim_a_reset_emptied_does_not_block_its_reporter() {
     let store = testing::store().await;
     let spam = store.spam();
     let hl = half_lives();
@@ -1887,4 +1893,97 @@ async fn a_first_report_without_keys_makes_no_claim() {
             .unwrap(),
         Some(ReportChange::Added)
     );
+}
+
+/// A copy's delivery records go together, once its last presentation is
+/// older than the window: a report of a later presentation never finds
+/// only part of the keys (the address and domain recorded once, by the
+/// first presentation, gone; the later network still there).
+#[tokio::test]
+async fn a_copys_delivery_records_go_together() {
+    let store = testing::store().await;
+    let spam = store.spam();
+    let hl = half_lives();
+    let record = |kind: &str, key: &[u8], at: i64| DeliveryRecord {
+        org: "o".into(),
+        copy: b"copy".to_vec(),
+        kind: kind.into(),
+        key: key.to_vec(),
+        at,
+    };
+    spam.apply_deliveries(
+        &[
+            record("address", b"a", NOW),
+            record("domain", b"d", NOW),
+            record("ip", b"n1", NOW),
+        ],
+        hl,
+    )
+    .await
+    .unwrap();
+    // Presented again 20 days later, from another network.
+    spam.apply_deliveries(&[record("ip", b"n2", NOW + 20 * DAY)], hl)
+        .await
+        .unwrap();
+    spam.purge_reputation(NOW - 400 * DAY, NOW + 10 * DAY, NOW + 10 * DAY, hl, 0.01, 1)
+        .await
+        .unwrap();
+    let mut keys = spam.delivery_keys("o", b"copy").await.unwrap().unwrap();
+    keys.sort();
+    assert_eq!(keys.len(), 4, "{keys:?}");
+    spam.purge_reputation(NOW - 400 * DAY, NOW + 30 * DAY, NOW + 30 * DAY, hl, 0.01, 1)
+        .await
+        .unwrap();
+    assert_eq!(spam.delivery_keys("o", b"copy").await.unwrap(), None);
+}
+
+/// Review 7 F1: the feedback worker tells an event again that the trainer
+/// already committed (a timeout after the commit). A reset between the two
+/// does not let the retelling count again: the same label at the same
+/// order is the same event (decide_claim rule 6).
+#[tokio::test]
+async fn a_retold_report_does_not_count_again_after_a_reset() {
+    let store = testing::store().await;
+    let spam = store.spam();
+    let hl = half_lives();
+    let keys = [("address".to_owned(), b"q".to_vec())];
+    let r = report("r", 3, "o", "spam", NOW);
+    assert_eq!(
+        spam.report_reputation(&r, &keys, hl).await.unwrap(),
+        Some(ReportChange::Added)
+    );
+    spam.reset_reputation("address", b"q").await.unwrap();
+    let again = spam.report_reputation(&r, &keys, hl).await.unwrap();
+    let rows = spam.reputation(&["o".into()], &keys).await.unwrap();
+    assert!(
+        again.is_none() && rows.iter().all(|row| close(row.spam, 0.0)),
+        "a retold report counted again after the reset: {again:?} {rows:?}"
+    );
+}
+
+/// Review 7 F3: a repeat of the same label moves a claim's order but not
+/// its `at` (rule 2). The purge keeps the claim while the label at its
+/// latest order is within the window, so a label given before that order,
+/// told late, still changes nothing (rule 1).
+#[tokio::test]
+async fn a_purge_keeps_a_claim_whose_order_a_repeat_advanced() {
+    let store = testing::store().await;
+    let spam = store.spam();
+    let hl = half_lives();
+    let keys = [("address".to_owned(), b"p".to_vec())];
+    spam.report_reputation(&report("r", 7, "o", "spam", NOW), &keys, hl)
+        .await
+        .unwrap();
+    spam.report_reputation(&report("r", 7, "o", "spam", NOW + 395 * DAY), &keys, hl)
+        .await
+        .unwrap();
+    let late = NOW + 401 * DAY;
+    spam.purge_reputation(late - 400 * DAY, late - 30 * DAY, late, hl, 0.01, 100)
+        .await
+        .unwrap();
+    let change = spam
+        .report_reputation(&report("r", 7, "o", "ham", NOW + 390 * DAY), &keys, hl)
+        .await
+        .unwrap();
+    assert_eq!(change, None, "a label given before the last one counted");
 }
