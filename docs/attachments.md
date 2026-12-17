@@ -27,16 +27,26 @@ and 7z archives (only their password protection is judged).
    MIME part with a name, at any depth, including the parts of attached
    messages: every `filename` and `name` parameter of the part, all of
    them when a parameter is repeated or given both plain and in RFC 2231
-   form, encoded words decoded. A `message/rfc822` part's own name is not
-   checked (clients save it as a message; its content is scanned). Every
-   entry of a ZIP archive among them is a file too, under every name it
-   has: the central directory's, the Info-ZIP Unicode path in the central
-   and in the local extra field, and the local header's. Entries are found
-   both through the central directory (every end-of-directory record that
-   leads to one) and by walking the local headers, so that an entry only
-   one kind of extractor finds is still seen. A ZIP stored uncompressed in
-   another shows its own end record through it, and its entries are then
-   read as the outer archive's as well. A ZIP inside a ZIP is opened
+   form, encoded words decoded. A `message/rfc822` part's own name is
+   checked like any other (a subject that ends like an extension is
+   refused; every reading wins), and its content is scanned. A part is
+   read the way every client reads it only when its structure is not in
+   doubt: rule 4 lists what is. Every entry of a ZIP archive among them is
+   a file too, under every name it has. The scan does not follow any one
+   extractor's way through the archive (end record, directory, raw
+   offsets, local headers skipped by their sizes, which extractors do
+   differently): it sweeps the archive's bytes once for every local
+   (`PK\x03\x04`) and central (`PK\x01\x02`) header signature, at any
+   offset, and every header that parses within the bytes gives its names
+   (the header's and its Info-ZIP Unicode path), its encryption flag and
+   its method. A header that is really compressed data and happens to
+   parse only adds names to check; its encryption flag counts only when
+   its method is one ZIP defines, so that chance bytes do not refuse a
+   message for a password. The structure (end records, and the offsets
+   they give, also read as raw offsets) is used only to find an entry's
+   data, to open an archive inside it; so are the local headers the sweep
+   finds. A ZIP stored uncompressed in another is swept with it, and its
+   headers are read as the outer archive's as well. A ZIP inside a ZIP is opened
    too (one level), and so is a RAR or 7z inside a ZIP for rule 3; a ZIP
    inside that is not opened, and counts as a file that cannot be checked
    (rule 4). A ZIP, RAR or 7z is recognised by its name, by its
@@ -52,11 +62,15 @@ and 7z archives (only their password protection is judged).
 4. The scan fails closed. When a policy could refuse something (its list
    is not empty, or it has `blockEncrypted`), a message the scan cannot
    finish is refused as "could not be checked": the MIME parser stopped at
-   one of its limits; a limit of section 4 was reached; a part that may be
+   one of its limits; a part gives `Content-Type`, `Content-Disposition`
+   or `Content-Transfer-Encoding` more than once (readers take the first
+   or the last); a multipart has more than one `boundary` parameter, or a
+   body with something in it where its boundary never appears; a limit of
+   section 4 was reached; a part that may be
    an archive (any part but a text part without a name) has a transfer
-   encoding the scan cannot decode; an archive
-   (by name, type or bytes) where neither the central directory nor the
-   local headers can be read, a ZIP entry known by its name to be an
+   encoding the scan cannot decode; an archive (by name, type or bytes) in
+   which no header and no end record parses, a ZIP entry known by its
+   name to be an
    archive but packed with a method the scan does not inflate among them;
    a ZIP nested deeper than rule 2 opens (a RAR or 7z there too under
    `blockEncrypted`); and,
@@ -139,16 +153,25 @@ Limits bound the work the scan does, not only what it outputs; reaching
 any of them refuses the message under rule 4. Per message:
 
 - 1000 MIME parts, and the MIME parser's own depth and nesting limits;
-- 10 000 archive entries in all archives together: every central
-  directory entry counts, and so does every local header the walk finds
-  that no directory entry points at, and every RAR header; an entry whose
-  local header was already read (two directory entries pointing at one
-  header) counts again but is not read again;
+- 10 000 archive entries in all archives together: every central header
+  the sweep finds counts, and so does every local header no central
+  header points at, and every RAR header; a local header several central
+  headers point at is read once (each of them counts);
 - 128 MiB of decompressed output in all, 32 MiB for any one nested ZIP or
   7z header;
 - 64 MiB of compressed input fed to decoders in all, so that blocks that
   produce nothing (empty deflate blocks, LZMA2 chunks that reset state)
-  still spend the budget; a 7z header may hold at most 4096 LZMA2 chunks.
+  still spend the budget; a 7z header may hold at most 4096 LZMA2 chunks;
+- 256 MiB searched in all: the sweep of every archive, the search for a
+  RAR or 7z signature after a stub, every MIME header block, a
+  multipart's body up to its first boundary, and each place a ZIP64 end
+  record is looked for (only where its locator says, and right before
+  the locator).
+
+Work is charged as it is done, by the loop that does it, and also when it
+fails: a decoder that runs out of input stops there and its input and
+output count; a search is charged before it runs and is not made past
+the limit.
 
 The transfer encoding of a part is decoded in full (within the message
 size) before its first bytes are judged, so the bytes judged are those a
