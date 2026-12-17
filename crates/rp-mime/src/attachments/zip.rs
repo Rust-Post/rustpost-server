@@ -86,10 +86,7 @@ struct Sweep {
 fn sweep(data: &[u8]) -> Sweep {
     let mut found = Sweep::default();
     let mut at = 0;
-    while let Some(i) = data
-        .get(at..)
-        .and_then(|rest| rest.iter().position(|&b| b == b'P'))
-    {
+    while let Some(i) = data.get(at..).and_then(|rest| memchr::memchr(b'P', rest)) {
         let p = at + i;
         at = p + 1;
         let Some(signature) = data.get(p..p + 4) else {
@@ -117,6 +114,9 @@ pub struct Entry {
     /// paths included); they may repeat each other.
     pub names: Vec<String>,
     pub encrypted: bool,
+    /// A central header lists it: the archive says it is there, so data
+    /// that cannot be found is a fault, not chance bytes.
+    pub listed: bool,
     method: u16,
     /// Where its compressed data starts in the archive's bytes, and how
     /// many bytes it may take; `None` when no local header was found.
@@ -188,6 +188,7 @@ impl<'a> Archive<'a> {
                 Some(entry) => merge(entry, header, data),
                 None => lost.push(Entry {
                     encrypted: header.encrypted(),
+                    listed: true,
                     names: header.names,
                     method: header.method,
                     data: None,
@@ -275,6 +276,7 @@ impl<'a> Archive<'a> {
 fn merge(entry: &mut Entry, header: Header, data: &[u8]) {
     let local_names = std::mem::take(&mut entry.names);
     entry.encrypted |= header.encrypted();
+    entry.listed = true;
     entry.names.extend(header.names);
     entry.names.extend(local_names);
     entry.method = header.method;
@@ -425,6 +427,7 @@ fn local_entry(data: &[u8], at: usize, signatures: &[usize]) -> Option<Entry> {
     let fits = start.checked_add(len).is_some_and(|end| end <= data.len());
     Some(Entry {
         names,
+        listed: false,
         encrypted: encrypted(flags, method),
         method,
         data: fits.then_some((start, len)),

@@ -103,6 +103,8 @@ struct Z<'a> {
     /// The local header's method and compressed size, when they differ.
     local_method: Option<u16>,
     local_size: Option<u32>,
+    /// The central header's local header offset, when it differs.
+    central_local: Option<u32>,
     /// Extra field of the central directory entry.
     extra: Vec<u8>,
 }
@@ -158,7 +160,7 @@ fn zip_after(prefix: &[u8], entries: &[Z<'_>]) -> Vec<u8> {
         central.extend_from_slice(&(z.name.len() as u16).to_le_bytes());
         central.extend_from_slice(&(z.extra.len() as u16).to_le_bytes());
         central.extend_from_slice(&[0; 10]); // comment, disk, attributes
-        central.extend_from_slice(&local.to_le_bytes());
+        central.extend_from_slice(&z.central_local.unwrap_or(local).to_le_bytes());
         central.extend_from_slice(z.name.as_bytes());
         central.extend_from_slice(&z.extra);
     }
@@ -480,19 +482,21 @@ fn equal_effects_compare_equal() {
 
 #[test]
 fn the_reason_names_the_file_safely_and_briefly() {
-    let r = Refusal {
-        kind: RefusalKind::Type,
-        name: "a.exe".into(),
-    };
+    let r = Refusal::new(RefusalKind::Type, vec!["a.exe".into()]);
     assert_eq!(r.text(), "attachment type not allowed: a.exe");
-    let r = Refusal {
-        kind: RefusalKind::Encrypted,
-        name: "a.zip".into(),
-    };
+    let r = Refusal::new(RefusalKind::Encrypted, vec!["a.zip".into()]);
     assert_eq!(r.text(), "password-protected archive not allowed: a.zip");
-    let long = format!("{}.exe", "x".repeat(100));
-    let got = scan_one(&long, b"MZ", &Policy::builtin()).unwrap().1;
-    assert_eq!(got.chars().count(), 64);
+    let r = Refusal::new(RefusalKind::Unchecked, vec![]);
+    assert_eq!(r.text(), "attachment could not be checked: the message");
+    // Cut to 64 characters, marked with "...", so a cut never looks like
+    // a whole name; the path keeps the name up to 255 characters.
+    let long = format!("{}.exe", "x".repeat(300));
+    let refusal = scan(&message(&[(&named(&long), b"MZ")]), &Policy::builtin()).unwrap();
+    assert_eq!(refusal.name, format!("{}...", "x".repeat(61)));
+    assert_eq!(refusal.path, [long.chars().take(255).collect::<String>()]);
+    // Empty names, or names of control characters only, are unnamed.
+    let r = Refusal::new(RefusalKind::Type, vec!["a.zip".into(), "".into()]);
+    assert_eq!(r.name, "a.zip (contains unnamed attachment)");
     let raw = message(&[(
         "Content-Type: application/octet-stream; name=\"=?UTF-8?Q?a=0D=0Ab=C3=A9.exe?=\"",
         b"MZ",
@@ -748,10 +752,7 @@ fn an_archive_that_cannot_be_read_cannot_be_checked() {
     assert_eq!(scan_one("a.exe", b"not a zip", &p), blocked("a.exe"));
     let raw = message(&[(&named("a.zip"), b"junk"), (&named("run.exe"), b"MZ")]);
     assert_eq!(kind_name(scan(&raw, &p)), blocked("run.exe"));
-    let text = Refusal {
-        kind: RefusalKind::Unchecked,
-        name: "a.zip".into(),
-    };
+    let text = Refusal::new(RefusalKind::Unchecked, vec!["a.zip".into()]);
     assert_eq!(text.text(), "attachment could not be checked: a.zip");
 }
 
@@ -946,42 +947,48 @@ fn the_total_inflated_is_bounded() {
 }
 
 #[test]
-fn a_zip_deeper_than_one_level_cannot_be_checked() {
+fn zips_are_opened_four_levels_deep() {
     let p = Policy::builtin();
     // Deflated, so that no end record of an inner archive shows through.
-    let packed = |name, data| Z {
-        deflate: true,
-        ..file(name, data)
+    let packed = |name: &str, data: &[u8]| {
+        zip(&[Z {
+            deflate: true,
+            ..file(name, data)
+        }])
     };
     let innermost = zip(&[file("run.exe", b"MZ")]);
-    let middle = zip(&[packed("inner.zip", &innermost)]);
-    let outer = zip(&[packed("middle.zip", &middle)]);
+    // Four levels: the attachment and three inside; the .exe in the
+    // fourth is seen.
+    let two = packed("l2.zip", &packed("l3.zip", &packed("l4.zip", &innermost)));
     assert_eq!(
-        scan_one("outer.zip", &outer, &p),
-        unchecked("outer.zip (contains middle.zip (contains inner.zip))")
+        scan_one("l1.zip", &two, &p),
+        blocked("l1.zip (contains l2.zip (contains l3.zip (contains l4.zip (contains run.exe))))")
     );
-    // Known by its bytes alone, too.
-    let middle = zip(&[packed("data.bin", &innermost)]);
-    let outer = zip(&[packed("middle.zip", &middle)]);
+    // A fifth cannot be checked, by its name or by its bytes.
     assert_eq!(
-        scan_one("outer.zip", &outer, &p),
-        unchecked("outer.zip (contains middle.zip (contains data.bin))")
+        scan_one("l0.zip", &packed("l1.zip", &two), &p),
+        unchecked("l0.zip (contains l1.zip (contains l2.zip (contains l3.zip (contains l4.zip))))")
     );
-    // Stored, its end record is one of the outer archive's: read there.
-    let middle = zip(&[file("inner.zip", &innermost)]);
-    let outer = zip(&[file("middle.zip", &middle)]);
+    let renamed = packed(
+        "l1.zip",
+        &packed("l2.zip", &packed("l3.zip", &packed("data.bin", &innermost))),
+    );
     assert_eq!(
-        scan_one("outer.zip", &outer, &p),
-        blocked("outer.zip (contains run.exe)")
+        scan_one("l0.zip", &renamed, &p),
+        unchecked(
+            "l0.zip (contains l1.zip (contains l2.zip (contains l3.zip (contains data.bin))))"
+        )
     );
-    // A RAR there matters only for passwords.
+    // A RAR at that depth matters only for passwords.
     let rar = rar5(false, false);
-    let middle = zip(&[packed("x.rar", &rar)]);
-    let outer = zip(&[packed("middle.zip", &middle)]);
-    assert_eq!(scan_one("outer.zip", &outer, &p), None);
+    let deep = packed(
+        "l1.zip",
+        &packed("l2.zip", &packed("l3.zip", &packed("x.rar", &rar))),
+    );
+    assert_eq!(scan_one("l0.zip", &deep, &p), None);
     assert_eq!(
-        scan_one("outer.zip", &outer, &strict()),
-        unchecked("outer.zip (contains middle.zip (contains x.rar))")
+        scan_one("l0.zip", &deep, &strict()),
+        unchecked("l0.zip (contains l1.zip (contains l2.zip (contains l3.zip (contains x.rar))))")
     );
 }
 
@@ -1423,10 +1430,11 @@ fn rar_and_7z_known_by_name_are_found_after_a_stub() {
     let stub = vec![b'M'; 5000];
     let rar = [stub.clone(), rar5(true, false)].concat();
     assert_eq!(scan_one("a.rar", &rar, &p), locked("a.rar"));
-    assert_eq!(scan_one("a.bin", &rar, &p), None);
+    // By its bytes, whatever the name (rule 2).
+    assert_eq!(scan_one("a.bin", &rar, &p), locked("a.bin"));
     let seven = [stub, fixture("lzma-header-aes.7z")].concat();
     assert_eq!(scan_one("a.7z", &seven, &p), locked("a.7z"));
-    assert_eq!(scan_one("a.bin", &seven, &p), None);
+    assert_eq!(scan_one("a.bin", &seven, &p), locked("a.bin"));
     // Past the stub's limit it is not looked for.
     let far = [vec![0; MAX_STUB + 1], rar5(true, false)].concat();
     assert_eq!(scan_one("a.rar", &far, &p), unchecked("a.rar"));
@@ -2434,4 +2442,273 @@ fn a_stored_copy_stays_within_the_input_budget() {
         Err(Fail::Limit)
     );
     assert_eq!(nearly.input, MAX_INPUT_TOTAL - 10);
+}
+
+// --- The fourth review: every reading of names, kinds and structure -------
+
+/// The review's messages in `fixtures/review/<dir>`, by file name.
+fn review(dir: &str) -> Vec<(String, Vec<u8>)> {
+    let path = format!(
+        "{}/src/attachments/fixtures/review/{dir}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let mut files: Vec<(String, Vec<u8>)> = std::fs::read_dir(&path)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .map(|p| {
+            (
+                p.file_name().unwrap().to_string_lossy().into_owned(),
+                std::fs::read(&p).unwrap(),
+            )
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+#[test]
+fn every_name_a_header_block_can_give_is_read() {
+    // Each message carries evil.exe in a form some reader takes as the
+    // attachment's name: RFC 2231 in any order or with gaps, encoded words
+    // anywhere, folds inside a value, fields split by a bare CR, a missing
+    // `;`, parameters in either field or after a comma, Content-Name,
+    // X-Sun-Data-Name, Content-Location.
+    let p = Policy::builtin();
+    let not_names = [
+        // Prose, which no reader saves a file under.
+        "description.eml",
+        // `na me=` is no parameter, and a message that starts with a blank
+        // line has no header at all: every reader shows text.
+        "19_ct_param_ws_name.eml",
+        "45_leading_blank_line.eml",
+    ];
+    let files = review("names");
+    assert!(files.len() > 70);
+    for (name, raw) in files {
+        let refusal = scan(&raw, &p);
+        if not_names.contains(&name.as_str()) {
+            assert_eq!(refusal, None, "{name}");
+        } else {
+            assert_eq!(refusal.map(|r| r.kind), Some(RefusalKind::Type), "{name}");
+        }
+    }
+}
+
+#[test]
+fn a_part_whose_end_depends_on_the_reader_cannot_be_checked() {
+    // A delimiter in the middle of a line (quoted-printable, and base64
+    // with a boundary of characters base64 ignores): mail-parser ends the
+    // part there, an RFC 2046 reader at the end of the message.
+    for (name, raw) in review("structure") {
+        assert_eq!(
+            kind_name(scan(&raw, &Policy::builtin())),
+            unchecked("the message"),
+            "{name}"
+        );
+    }
+    // A missing close delimiter where the last part runs to the end is
+    // read the same by everyone.
+    let raw = eml(
+        "MIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=b0\n\n\
+         --b0\nContent-Type: text/plain\n\nhello\n",
+    );
+    assert_eq!(scan(&raw, &Policy::builtin()), None);
+}
+
+#[test]
+fn an_archive_is_known_by_its_bytes_not_its_name() {
+    // A ZIP after junk, sent as .rar, .7z, .tar, .tgz, .gz, .zipx and .bin:
+    // unzip and bsdtar list evil.exe in each.
+    for (name, raw) in review("kinds") {
+        let refusal = scan(&raw, &Policy::builtin()).expect(&name);
+        assert_eq!(refusal.kind, RefusalKind::Type, "{name}");
+        assert!(
+            refusal.name.ends_with("(contains evil.exe)"),
+            "{name}: {}",
+            refusal.name
+        );
+    }
+}
+
+#[test]
+fn ordinary_mail_is_clean() {
+    // Office documents (ZIPs with ZIPs inside), ZIPs of ZIPs, PDFs, images,
+    // forwarded messages, invitations, newsletters.
+    let files = review("clean");
+    assert!(files.len() >= 10);
+    for (name, raw) in files {
+        assert_eq!(scan(&raw, &Policy::builtin()), None, "{name}");
+        assert_eq!(scan(&raw, &strict()), None, "{name}");
+    }
+}
+
+// --- Boundaries, guards and paths (the fourth review) -----------------------
+
+#[test]
+fn a_long_boundary_cannot_be_checked_and_costs_nothing() {
+    // 4 MiB of dashes under a boundary of 200 000: a quadratic search of
+    // it took seconds; a boundary over 70 characters is refused unread.
+    let boundary = "-".repeat(200_000);
+    let raw = format!(
+        "MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"{boundary}\"\r\n\r\n{}\r\n",
+        "-".repeat(4 << 20)
+    );
+    let (refusal, work) = scan_counted(raw.as_bytes(), &[Policy::builtin()]);
+    assert_eq!(kind_name(refusal), unchecked("the message"));
+    assert!(work.searched < 1 << 20, "{work:?}");
+    // 70 characters are fine, 71 are not.
+    for (len, sound) in [(70, true), (71, false)] {
+        let b = "b".repeat(len);
+        let raw = format!(
+            "MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"{b}\"\r\n\r\n\
+             --{b}\r\nContent-Type: text/plain\r\n\r\nhi\r\n--{b}--\r\n"
+        );
+        assert_eq!(
+            scan(raw.as_bytes(), &Policy::builtin()).is_none(),
+            sound,
+            "{len}"
+        );
+    }
+}
+
+#[test]
+fn the_boundary_search_stops_at_the_search_bound() {
+    let raw = b"Content-Type: multipart/mixed; boundary=b\r\n\r\npreamble preamble\r\n--b\r\n\r\nx\r\n--b--\r\n";
+    let meta = crate::parse(raw);
+    let mut nearly = Budget {
+        searched: MAX_SEARCHED - 5,
+        ..Budget::default()
+    };
+    assert_eq!(
+        sound_multipart(raw, &meta.body, &mut nearly),
+        Err(Fail::Limit)
+    );
+    assert!(nearly.searched <= MAX_SEARCHED);
+    assert_eq!(sound_multipart(raw, &meta.body, &mut fresh()), Ok(true));
+}
+
+#[test]
+fn a_named_text_part_in_an_unknown_encoding_cannot_be_checked() {
+    let raw = "Content-Type: multipart/mixed; boundary=o\r\n\r\n--o\r\n\
+               Content-Type: text/plain; name=\"notes.txt\"\r\nContent-Transfer-Encoding: x-uuencode\r\n\r\n\
+               begin 644 notes.txt\r\n`\r\nend\r\n--o--\r\n";
+    assert_eq!(
+        kind_name(scan(raw.as_bytes(), &Policy::builtin())),
+        unchecked("notes.txt")
+    );
+}
+
+#[test]
+fn an_earlier_end_record_still_gives_its_offsets() {
+    // After a stub, the inner ZIP is found only through the end record's
+    // offsets; a broken end record in the comment comes last.
+    let inner = zip(&[file("run.exe", b"MZ")]);
+    let archive = zip_after(
+        &[b'M'; 777],
+        &[Z {
+            deflate: true,
+            local_size: Some(0),
+            ..file("inner.zip", &inner)
+        }],
+    );
+    let archive = with_comment(
+        archive,
+        b"PK\x05\x06\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff",
+    );
+    assert_eq!(
+        scan_one("a.zip", &archive, &Policy::builtin()),
+        blocked("a.zip (contains inner.zip (contains run.exe))")
+    );
+}
+
+#[test]
+fn a_zip64_extra_field_gives_the_local_header_offset() {
+    let inner = zip(&[file("run.exe", b"MZ")]);
+    let mut extra = 1u16.to_le_bytes().to_vec();
+    extra.extend_from_slice(&8u16.to_le_bytes());
+    extra.extend_from_slice(&0u64.to_le_bytes());
+    let archive = zip_after(
+        &[b'M'; 50],
+        &[Z {
+            deflate: true,
+            local_size: Some(0),
+            central_local: Some(u32::MAX),
+            extra,
+            ..file("inner.zip", &inner)
+        }],
+    );
+    assert_eq!(
+        scan_one("a.zip", &archive, &Policy::builtin()),
+        blocked("a.zip (contains inner.zip (contains run.exe))")
+    );
+}
+
+#[test]
+fn rar5_headers_are_counted() {
+    let mut budget = fresh();
+    assert_eq!(rar::encrypted(&rar5(false, false), &mut budget), Ok(false));
+    assert_eq!(budget.entries, 3);
+}
+
+#[test]
+fn a_deflate_header_that_errors_after_its_size_is_unreadable() {
+    let mut plain = vec![0x01, 0x04];
+    plain.extend_from_slice(&streams_with(&[0x01, 0x04, 0x06, 0xF1, 0x07, 0x01], 1));
+    plain.push(0x00);
+    let mut compress = flate2::Compress::new(flate2::Compression::default(), false);
+    let mut packed = Vec::with_capacity(plain.len() + 64);
+    compress
+        .compress_vec(&plain, &mut packed, flate2::FlushCompress::Sync)
+        .unwrap();
+    packed.push(0x07); // a block of the reserved type
+    let (p, n) = (packed.len() as u8, plain.len() as u8);
+    let encoded = [
+        &[
+            0x17, 0x06, 0x00, 0x01, 0x09, p, 0x00, 0x07, 0x0B, 0x01, 0x00,
+        ][..],
+        &[0x01, 0x03, 0x04, 0x01, 0x08],
+        &[0x0C, n, 0x00, 0x00],
+    ]
+    .concat();
+    let mut archive = b"7z\xbc\xaf\x27\x1c\x00\x04\0\0\0\0".to_vec();
+    archive.extend_from_slice(&(packed.len() as u64).to_le_bytes());
+    archive.extend_from_slice(&(encoded.len() as u64).to_le_bytes());
+    archive.extend_from_slice(&[0; 4]);
+    archive.extend_from_slice(&packed);
+    archive.extend_from_slice(&encoded);
+    assert_eq!(
+        sevenz::encrypted(&archive, &mut fresh()),
+        Err(Fail::Unreadable)
+    );
+}
+
+#[test]
+fn a_refusal_carries_the_path_as_found() {
+    let inner = zip(&[file("run\u{7}.exe", b"MZ")]);
+    let outer = zip(&[Z {
+        deflate: true,
+        ..file("inner.zip", &inner)
+    }]);
+    let refusal = scan(
+        &message(&[(&named("outer.zip"), &outer)]),
+        &Policy::builtin(),
+    )
+    .unwrap();
+    assert_eq!(refusal.path, ["outer.zip", "inner.zip", "run.exe"]);
+    assert_eq!(refusal.kind.as_str(), "type");
+    // A part without a name is "" in the path, "unnamed attachment" for
+    // people; the message itself is no path at all.
+    let raw = message(&[(
+        "Content-Type: application/octet-stream",
+        &zip(&[file("a.js", b"x")]),
+    )]);
+    let refusal = scan(&raw, &Policy::builtin()).unwrap();
+    assert_eq!(refusal.path, ["", "a.js"]);
+    assert_eq!(refusal.name, "unnamed attachment (contains a.js)");
+    let raw = eml(&String::from_utf8(fixture("dup_boundary.eml")).unwrap());
+    let refusal = scan(&raw, &Policy::builtin()).unwrap();
+    assert_eq!(
+        (refusal.kind.as_str(), refusal.path.len()),
+        ("unchecked", 0)
+    );
 }

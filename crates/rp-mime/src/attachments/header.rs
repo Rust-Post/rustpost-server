@@ -1,0 +1,412 @@
+//! Every name a part's header block can give a reader (docs/attachments.md
+//! rule 2), read lexically from the raw bytes rather than through one
+//! parser's idea of the syntax: clients disagree on fields split by a
+//! bare CR, on folds inside a value, on parameters after a comma or
+//! without a `;`, on RFC 2231 sections out of order or with gaps, on
+//! encoded words where RFC 2047 does not allow them, and on fields other
+//! than `Content-Type` and `Content-Disposition`. Every reading is
+//! returned; checking more names can only refuse more.
+//!
+//! Read: every `name` and `filename` parameter of any field, in its plain,
+//! RFC 2231 (`name*`) and continued (`name*0`, `name*0*`, ...) forms,
+//! quoted or not; `Content-Name`, `X-Sun-Data-Name`, and the last path
+//! segment of `Content-Location`. Not read: `Content-Description`, which
+//! is prose.
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD_NO_PAD;
+use std::collections::BTreeMap;
+
+/// A field: its name and its value, as two readings of the folds: line
+/// breaks removed (the white space after them kept, as RFC 5322 unfolds)
+/// and with that white space removed too.
+struct Field {
+    name: String,
+    values: [String; 2],
+}
+
+/// The fields of a header block, with lines split at CRLF and LF, or also
+/// at a bare CR.
+fn fields(header: &[u8], bare_cr: bool) -> Vec<Field> {
+    let text = String::from_utf8_lossy(header);
+    let mut lines: Vec<&str> = Vec::new();
+    let mut rest: &str = &text;
+    while !rest.is_empty() {
+        let end = rest
+            .char_indices()
+            .find(|&(i, c)| {
+                c == '\n' || (c == '\r' && (bare_cr || rest[i + 1..].starts_with('\n')))
+            })
+            .map(|(i, _)| i);
+        match end {
+            Some(i) => {
+                lines.push(&rest[..i]);
+                let skip = if rest[i..].starts_with("\r\n") { 2 } else { 1 };
+                rest = &rest[i + skip..];
+            }
+            None => {
+                lines.push(rest);
+                rest = "";
+            }
+        }
+    }
+    let mut out: Vec<(String, String, String)> = Vec::new();
+    for line in lines {
+        let folded = line.starts_with([' ', '\t']);
+        match out.last_mut() {
+            Some((_, kept, removed)) if folded => {
+                kept.push_str(line);
+                removed.push_str(line.trim_start_matches([' ', '\t']));
+            }
+            _ => {
+                let Some((name, value)) = line.split_once(':') else {
+                    continue;
+                };
+                out.push((name.trim().to_ascii_lowercase(), value.into(), value.into()));
+            }
+        }
+    }
+    out.into_iter()
+        .map(|(name, kept, removed)| Field {
+            name,
+            values: [kept, removed],
+        })
+        .collect()
+}
+
+/// The names of the fields, lower case, with lines split at CRLF and LF
+/// or also at a bare CR.
+pub fn field_names(header: &[u8], bare_cr: bool) -> Vec<String> {
+    fields(header, bare_cr)
+        .into_iter()
+        .map(|f| f.name)
+        .collect()
+}
+
+/// Every name the header block gives, in every reading.
+pub fn names(header: &[u8]) -> Vec<String> {
+    let mut found = Vec::new();
+    for bare_cr in [false, true] {
+        for field in fields(header, bare_cr) {
+            for value in &field.values {
+                match field.name.as_str() {
+                    "content-description" => continue,
+                    "content-name" | "x-sun-data-name" => {
+                        found.push(decode_words(unquote(value.trim())));
+                    }
+                    "content-location" => {
+                        let value = unquote(value.trim());
+                        let last = value.rsplit(['/', '\\']).next().unwrap_or(&value);
+                        found.push(decode_words(last.to_owned()));
+                    }
+                    _ => {}
+                }
+                found.extend(parameters(value));
+            }
+        }
+    }
+    let mut unique = Vec::new();
+    for name in found {
+        if !name.is_empty() && !unique.contains(&name) {
+            unique.push(name);
+        }
+    }
+    unique
+}
+
+fn unquote(value: &str) -> String {
+    let value = value.trim();
+    match value.strip_prefix('"') {
+        Some(inner) => quoted(inner).0,
+        None => value.to_owned(),
+    }
+}
+
+/// A quoted string's content after its opening quote, with `\` escapes
+/// removed, up to the closing quote or the end; and the bytes it took.
+fn quoted(text: &str) -> (String, usize) {
+    let mut out = String::new();
+    let mut escaped = false;
+    for (i, c) in text.char_indices() {
+        match c {
+            _ if escaped => {
+                out.push(c);
+                escaped = false;
+            }
+            '\\' => escaped = true,
+            '"' => return (out, i + 1),
+            _ => out.push(c),
+        }
+    }
+    (out, text.len())
+}
+
+/// One `name` or `filename` parameter found in a value.
+struct Parameter {
+    base: &'static str,
+    /// The RFC 2231 section, for `name*0`, `name*1`, ...
+    section: Option<u32>,
+    /// `*` at the end: the value is RFC 2231 encoded.
+    extended: bool,
+    value: String,
+}
+
+/// Every `name` and `filename` parameter in a field value, wherever it is
+/// (after `;`, `,`, white space or anything else that is not part of a
+/// longer parameter name), and the names they make.
+fn parameters(value: &str) -> Vec<String> {
+    let lower = value.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut found = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let rest = &lower[at..];
+        let base = if rest.starts_with("filename") {
+            "filename"
+        } else if rest.starts_with("name") {
+            "name"
+        } else {
+            at += rest.chars().next().map_or(1, char::len_utf8);
+            continue;
+        };
+        let before = lower[..at].chars().next_back();
+        if before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            at += base.len();
+            continue;
+        }
+        let mut pos = at + base.len();
+        let mut section = None;
+        let mut extended = false;
+        if bytes.get(pos) == Some(&b'*') {
+            pos += 1;
+            let digits = lower[pos..].bytes().take_while(u8::is_ascii_digit).count();
+            if digits > 0 {
+                section = lower[pos..pos + digits].parse().ok();
+                pos += digits;
+                if bytes.get(pos) == Some(&b'*') {
+                    extended = true;
+                    pos += 1;
+                }
+            } else {
+                extended = true;
+            }
+        }
+        while bytes.get(pos).is_some_and(|b| b.is_ascii_whitespace()) {
+            pos += 1;
+        }
+        if bytes.get(pos) != Some(&b'=') {
+            at += base.len();
+            continue;
+        }
+        pos += 1;
+        while bytes.get(pos).is_some_and(|b| b.is_ascii_whitespace()) {
+            pos += 1;
+        }
+        // From the original value, which the lower-case copy mirrors byte
+        // for byte (ASCII lower-casing keeps every length).
+        let (text, used) = if value[pos..].starts_with('"') {
+            let (text, used) = quoted(&value[pos + 1..]);
+            (text, used + 1)
+        } else {
+            let end = value[pos..].find(';').unwrap_or(value.len() - pos);
+            (value[pos..pos + end].trim().to_owned(), end)
+        };
+        // An unquoted value read to `;`, and also to a `,` before it.
+        if let Some((cut, _)) = text.split_once(',') {
+            found.push(Parameter {
+                base,
+                section,
+                extended,
+                value: cut.trim().to_owned(),
+            });
+        }
+        found.push(Parameter {
+            base,
+            section,
+            extended,
+            value: text,
+        });
+        at = pos + used.max(1);
+    }
+    names_of(found)
+}
+
+/// The names the parameters make: each value alone, decoded, and each
+/// parameter's sections joined in order.
+fn names_of(parameters: Vec<Parameter>) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut sections: BTreeMap<&str, BTreeMap<u32, (bool, String)>> = BTreeMap::new();
+    for p in parameters {
+        match p.section {
+            Some(n) => {
+                sections
+                    .entry(p.base)
+                    .or_default()
+                    .insert(n, (p.extended, p.value));
+            }
+            None if p.extended => names.push(extended(&p.value)),
+            None => names.push(decode_words(p.value)),
+        }
+    }
+    for parts in sections.values() {
+        let mut joined = Vec::new();
+        let mut charset = None;
+        for (i, (extended, value)) in parts.values().enumerate() {
+            if *extended {
+                let value = if i == 0 {
+                    let (cs, rest) = charset_of(value);
+                    charset = cs;
+                    rest
+                } else {
+                    value.as_str()
+                };
+                joined.extend(percent_decoded(value));
+            } else {
+                joined.extend_from_slice(value.as_bytes());
+            }
+        }
+        let text = decode_charset(charset.as_deref(), &joined);
+        names.push(decode_words(text));
+    }
+    names
+}
+
+/// `charset'language'rest`: the charset, and the rest; a value without
+/// the two quotes has no charset.
+fn charset_of(value: &str) -> (Option<String>, &str) {
+    let mut parts = value.splitn(3, '\'');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(charset), Some(_), Some(rest)) => (Some(charset.to_ascii_lowercase()), rest),
+        _ => (None, value),
+    }
+}
+
+/// An RFC 2231 value: charset, language, then percent-encoded bytes.
+fn extended(value: &str) -> String {
+    let (charset, rest) = charset_of(value);
+    decode_charset(charset.as_deref(), &percent_decoded(rest))
+}
+
+fn percent_decoded(value: &str) -> Vec<u8> {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = bytes
+            .get(i + 1..i + 3)
+            .and_then(|h| std::str::from_utf8(h).ok())
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        match (bytes[i], hex) {
+            (b'%', Some(byte)) => {
+                out.push(byte);
+                i += 3;
+            }
+            (byte, _) => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Bytes in a charset: UTF-16 in either order and Latin-1 as such,
+/// anything else as UTF-8 with replacement characters.
+fn decode_charset(charset: Option<&str>, bytes: &[u8]) -> String {
+    let units = |le: bool| -> String {
+        let units: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| {
+                if le {
+                    u16::from_le_bytes(pair)
+                } else {
+                    u16::from_be_bytes(pair)
+                }
+            })
+            .collect();
+        String::from_utf16_lossy(&units)
+    };
+    match charset.map(str::to_ascii_lowercase).as_deref() {
+        Some("utf-16le") => units(true),
+        Some("utf-16" | "utf-16be") => units(false),
+        Some("iso-8859-1" | "latin1" | "latin-1" | "windows-1252" | "cp1252") => {
+            bytes.iter().map(|&b| char::from(b)).collect()
+        }
+        _ => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
+/// The value with every RFC 2047 encoded word decoded, wherever it is
+/// (inside quotes and parameters too, which RFC 2047 does not allow but
+/// clients read); white space between two encoded words goes.
+pub fn decode_words(value: String) -> String {
+    if !value.contains("=?") {
+        return value;
+    }
+    let mut out = String::new();
+    let mut rest = value.as_str();
+    let mut after_word = false;
+    while let Some(start) = rest.find("=?") {
+        let (before, word) = rest.split_at(start);
+        match encoded_word(word) {
+            Some((text, used)) => {
+                if !(after_word && before.trim().is_empty()) {
+                    out.push_str(before);
+                }
+                out.push_str(&text);
+                rest = &word[used..];
+                after_word = true;
+            }
+            None => {
+                out.push_str(before);
+                out.push_str("=?");
+                rest = &word[2..];
+                after_word = false;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `=?charset?B|Q?text?=` at the start of `word`: its text, and its length.
+fn encoded_word(word: &str) -> Option<(String, usize)> {
+    let inner = word.strip_prefix("=?")?;
+    let (charset, inner) = inner.split_once('?')?;
+    let (encoding, inner) = inner.split_once('?')?;
+    let end = inner.find("?=")?;
+    let text = &inner[..end];
+    let bytes = match encoding.to_ascii_lowercase().as_str() {
+        "b" => STANDARD_NO_PAD.decode(text.trim_end_matches('=')).ok()?,
+        "q" => {
+            let replaced = text.replace('_', " ");
+            let mut out = Vec::new();
+            let raw = replaced.as_bytes();
+            let mut i = 0;
+            while i < raw.len() {
+                let hex = raw
+                    .get(i + 1..i + 3)
+                    .and_then(|h| std::str::from_utf8(h).ok())
+                    .and_then(|h| u8::from_str_radix(h, 16).ok());
+                match (raw[i], hex) {
+                    (b'=', Some(byte)) => {
+                        out.push(byte);
+                        i += 3;
+                    }
+                    (byte, _) => {
+                        out.push(byte);
+                        i += 1;
+                    }
+                }
+            }
+            out
+        }
+        _ => return None,
+    };
+    let used = 2 + charset.len() + 1 + encoding.len() + 1 + end + 2;
+    // `charset*language` (RFC 2231 section 5).
+    let charset = charset.split('*').next().unwrap_or(charset);
+    Some((decode_charset(Some(charset), &bytes), used))
+}

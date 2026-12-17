@@ -394,29 +394,45 @@ pub fn parse(raw: &[u8]) -> MessageMeta {
     }
 }
 
-/// [`parse`], and whether the parser stopped anywhere at one of its
-/// limits (depth, part count, nesting of encoded messages): then some of
-/// the message was not read as MIME, which the attachment scan must know
-/// (docs/attachments.md rule 4).
+/// [`parse`], and whether the message's structure is in doubt for the
+/// attachment scan (docs/attachments.md rule 4): the parser stopped at one
+/// of its limits (depth, part count, nesting of encoded messages), or a
+/// part's end depends on the reader: a delimiter found in the middle of a
+/// line, or a missing delimiter or close delimiter where the part does not
+/// run to the end of its message as an RFC 2046 reader would read it.
 pub(crate) fn parse_checked(raw: &[u8]) -> (MessageMeta, bool) {
     match MessageParser::new().parse(raw) {
         Some(message) => {
             let mut meta = meta_of(message.root_part().message());
             meta.protection = protection(raw, &meta);
-            (meta, limit_reached(message.root_part()))
+            let root = message.root_part();
+            let end = root.offset_end();
+            (meta, doubtful(root, end))
         }
         None => (parse(raw), false),
     }
 }
 
-fn limit_reached(part: MessagePart<'_>) -> bool {
+/// Bytes a part may stop short of its message's end and still be taken to
+/// run to it: a final line break.
+const TRAILING: u32 = 4;
+
+/// Whether `part` or a part under it is in doubt; `end` is where its
+/// message ends, in the bytes its offsets count in.
+fn doubtful(part: MessagePart<'_>, end: u32) -> bool {
     let flags = part.flags();
+    let open =
+        flags.contains(PartFlags::MISSING_DELIMITER) || flags.contains(PartFlags::UNTERMINATED);
     flags.contains(PartFlags::LIMIT_REACHED)
         || flags.contains(PartFlags::NESTING_LIMIT)
-        || part.children().any(limit_reached)
-        || part
-            .nested()
-            .is_some_and(|message| limit_reached(message.root_part()))
+        || flags.contains(PartFlags::FALLBACK_DELIMITER)
+        || (open && part.offset_end().saturating_add(TRAILING) < end)
+        || part.children().any(|child| doubtful(child, end))
+        || part.nested().is_some_and(|message| {
+            let root = message.root_part();
+            let end = root.offset_end();
+            doubtful(root, end)
+        })
 }
 
 pub fn encode_meta(meta: &MessageMeta) -> String {

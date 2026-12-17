@@ -8,23 +8,27 @@
 //!    case, after removing trailing dots and white space; a name with a
 //!    NUL is read whole and cut at the NUL. A message is refused when an
 //!    extension of one of its files is on the list.
-//! 2. Every reading readers may make is checked: every `filename` and
-//!    `name` of a part (not a `message/rfc822` part's own), at any depth;
-//!    every name of every ZIP entry, found through every end-of-directory
-//!    record and by walking the local headers. A ZIP inside a ZIP is
-//!    opened, one level, and so is a RAR or 7z inside a ZIP for rule 3.
+//! 2. Every reading readers may make is checked: every name a part's
+//!    header block gives (mail-parser's reading and a lexical sweep of the
+//!    raw block, [`header::names`]), at any depth; every name of every ZIP
+//!    header a sweep of the bytes finds. A part is an archive by what its
+//!    bytes hold, never by its name alone: every part but a text body
+//!    without a name is swept for ZIP headers, and under `block_encrypted`
+//!    for a RAR or 7z signature. ZIPs are opened four levels deep.
 //! 3. With `block_encrypted`, an archive protected by a password refuses
 //!    the message: a ZIP with an encrypted entry, a RAR 4 or 5 with
 //!    encrypted headers or files, a 7z whose coders include AES.
 //! 4. The scan fails closed: whatever it cannot finish (a parser limit, a
-//!    limit of section 4, an encoding it cannot undo, an archive it cannot
-//!    read, a ZIP nested deeper than rule 2 opens) refuses the message as
-//!    "could not be checked", unless a definite reason was found.
+//!    doubtful structure, a limit of section 4, an encoding it cannot
+//!    undo, an archive its name or type claims that it cannot read, a ZIP
+//!    nested deeper than rule 2 opens) refuses the message as "could not
+//!    be checked", unless a definite reason was found.
 //!
 //! The outcome is decided in one place, [`Scanner::outcome`]: a definite
 //! refusal, else the first thing that could not be checked, else clean.
 //! Work is counted in [`Budget`] (section 4), on input as well as output.
 
+mod header;
 mod lzma;
 mod rar;
 mod sevenz;
@@ -34,6 +38,7 @@ mod zip;
 mod tests;
 
 use crate::BodyNode;
+use memchr::memmem;
 use std::collections::BTreeSet;
 
 /// The built-in list, sorted (docs/attachments.md 2).
@@ -126,6 +131,14 @@ pub const MAX_LZMA2_CHUNKS: usize = 4096;
 pub const MAX_SEARCHED: usize = 256 << 20;
 /// Characters of a file name in a reply.
 const MAX_NAME_CHARS: usize = 64;
+/// Characters of a name in a refusal's path (docs/attachments.md 3).
+const MAX_PATH_CHARS: usize = 255;
+/// ZIP levels opened: the attachment and three inside it.
+pub const MAX_NESTING: usize = 4;
+/// The longest multipart boundary (RFC 2046 section 5.1.1).
+const MAX_BOUNDARY: usize = 70;
+/// The name a refusal gives when the message itself could not be read.
+const MESSAGE: &str = "the message";
 
 /// A domain's policy in the scanner's terms.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -211,16 +224,40 @@ pub enum RefusalKind {
     Unchecked,
 }
 
-/// Why a message is refused: the reason of section 3, without the code.
+impl RefusalKind {
+    /// The `reason` JMAP clients get (docs/attachments.md 3).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RefusalKind::Type => "type",
+            RefusalKind::Encrypted => "encrypted",
+            RefusalKind::Unchecked => "unchecked",
+        }
+    }
+}
+
+/// Why a message is refused (docs/attachments.md 3).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Refusal {
     pub kind: RefusalKind,
-    /// The file, made safe and cut (section 3); for an entry of an archive
-    /// `<archive> (contains <entry>)`.
+    /// The file for people: each name made safe and cut, as
+    /// `<archive> (contains <entry>)`; `the message` for the message.
     pub name: String,
+    /// The file for programs: each name as found (control characters
+    /// removed, at most 255 characters, `""` without a name), outermost
+    /// first; empty for the message itself.
+    pub path: Vec<String>,
 }
 
 impl Refusal {
+    fn new(kind: RefusalKind, path: Vec<String>) -> Self {
+        let name = if path.is_empty() {
+            MESSAGE.to_owned()
+        } else {
+            label(&path)
+        };
+        Self { kind, name, path }
+    }
+
     /// `attachment type not allowed: <name>`, `password-protected archive
     /// not allowed: <name>` or `attachment could not be checked: <name>`.
     pub fn text(&self) -> String {
@@ -335,34 +372,46 @@ impl Budget {
     }
 }
 
-/// A file name made header safe (control characters removed) and cut to
-/// 64 characters (section 3).
-fn display(name: &str) -> String {
+/// A name as found, for a path: control characters removed, at most 255
+/// characters.
+fn found(name: &str) -> String {
     name.chars()
         .filter(|c| !c.is_control())
-        .take(MAX_NAME_CHARS)
+        .take(MAX_PATH_CHARS)
         .collect()
 }
 
-/// The name of a file inside archives: `path` is the attachment's display
-/// name, then each entry's name, outermost first. `a (contains b
-/// (contains c))`.
+/// A path element for people (section 3): `unnamed attachment` when it
+/// is empty, else cut to 64 characters, ending with `...` when cut.
+fn display(name: &str) -> String {
+    if name.is_empty() {
+        return "unnamed attachment".to_owned();
+    }
+    if name.chars().count() <= MAX_NAME_CHARS {
+        return name.to_owned();
+    }
+    let mut cut: String = name.chars().take(MAX_NAME_CHARS - 3).collect();
+    cut.push_str("...");
+    cut
+}
+
+/// The name of a file inside archives: `a (contains b (contains c))`.
 fn label(path: &[String]) -> String {
     let mut out = String::new();
     for (i, name) in path.iter().enumerate() {
         if i > 0 {
             out.push_str(" (contains ");
         }
-        out.push_str(name);
+        out.push_str(&display(name));
     }
     out.push_str(&")".repeat(path.len().saturating_sub(1)));
     out
 }
 
-/// `path` with `entry` (made safe) added.
+/// `path` with `entry` added.
 fn within(path: &[String], entry: &str) -> Vec<String> {
     let mut path = path.to_vec();
-    path.push(display(entry));
+    path.push(found(entry));
     path
 }
 
@@ -372,7 +421,7 @@ fn readings(name: &str) -> impl Iterator<Item = &str> {
     std::iter::once(name).chain(cut)
 }
 
-/// What an attachment is, from its name, type and first bytes.
+/// What a file is, by its name, type or first bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     Zip,
@@ -385,23 +434,18 @@ const RAR_MAGIC: &[u8] = b"Rar!\x1a\x07";
 const SEVENZ_MAGIC: &[u8] = b"7z\xbc\xaf\x27\x1c";
 /// Bytes needed to recognise any of the kinds.
 const MAGIC_LEN: usize = 8;
-/// How far into an archive known by its name or type its signature is
-/// looked for: a self-extractor's code comes first, and RAR and 7z
-/// extractors find the archive after it. A ZIP is found from its end and
-/// by its local headers instead.
+/// How far into a file a RAR or 7z signature is looked for: a
+/// self-extractor's code comes first, and their extractors find the
+/// archive after it. ZIP headers are swept for in all of it.
 const MAX_STUB: usize = 1 << 20;
-/// The name a refusal gives when the message itself could not be read.
-const MESSAGE: &str = "the message";
 
 /// Where `signature` starts in the first [`MAX_STUB`] bytes of `data`;
-/// the bytes searched are charged first.
+/// the bytes searched are charged first. `Unreadable` when it is not
+/// there.
 fn find_signature(data: &[u8], signature: &[u8], budget: &mut Budget) -> Result<usize, Fail> {
     let window = &data[..data.len().min(MAX_STUB + signature.len())];
     budget.search(window.len())?;
-    window
-        .windows(signature.len())
-        .position(|w| w == signature)
-        .ok_or(Fail::Unreadable)
+    memmem::find(window, signature).ok_or(Fail::Unreadable)
 }
 
 /// The fields a part must give once: readers that take the first and
@@ -412,30 +456,20 @@ const SINGLE_FIELDS: [&str; 3] = [
     "content-transfer-encoding",
 ];
 
-/// Whether the header block gives one of [`SINGLE_FIELDS`] twice.
+/// Whether the header block gives one of [`SINGLE_FIELDS`] twice, with
+/// lines split at CRLF and LF or also at a bare CR.
 fn doubled_field(header: &[u8]) -> bool {
-    let mut seen = [0usize; SINGLE_FIELDS.len()];
-    for line in header.split(|&b| b == b'\n') {
-        // Continuation lines start with white space.
-        let Some(colon) = line.iter().position(|&b| b == b':') else {
-            continue;
-        };
-        if line.first().is_none_or(|b| b.is_ascii_whitespace()) {
-            continue;
-        }
-        let name = line[..colon].trim_ascii();
-        for (field, count) in SINGLE_FIELDS.iter().zip(&mut seen) {
-            if name.eq_ignore_ascii_case(field.as_bytes()) {
-                *count += 1;
-            }
-        }
-    }
-    seen.iter().any(|&n| n > 1)
+    [false, true].into_iter().any(|bare_cr| {
+        let names = header::field_names(header, bare_cr);
+        SINGLE_FIELDS
+            .iter()
+            .any(|field| names.iter().filter(|n| n.as_str() == *field).count() > 1)
+    })
 }
 
 /// Whether a multipart's structure can be trusted: one `boundary`
-/// parameter, and a body that holds it unless it is empty. The bytes
-/// looked at are charged as the search goes.
+/// parameter of at most 70 characters, and a body that holds it unless it
+/// is empty. The search is linear, and charged for the bytes it reads.
 fn sound_multipart(raw: &[u8], node: &BodyNode, budget: &mut Budget) -> Result<bool, Fail> {
     let mut boundaries = node
         .params
@@ -444,16 +478,16 @@ fn sound_multipart(raw: &[u8], node: &BodyNode, budget: &mut Budget) -> Result<b
     let (Some((_, boundary)), None) = (boundaries.next(), boundaries.next()) else {
         return Ok(false);
     };
+    if boundary.is_empty() || boundary.chars().count() > MAX_BOUNDARY {
+        return Ok(false);
+    }
     let body = raw
         .get(node.offset_body as usize..node.offset_end as usize)
         .unwrap_or_default();
     let delimiter = format!("--{boundary}");
-    let window = &body[..body.len().min(MAX_SEARCHED.saturating_sub(budget.searched))];
-    let found = window
-        .windows(delimiter.len())
-        .position(|w| w == delimiter.as_bytes());
-    let blank = || body.iter().all(u8::is_ascii_whitespace);
-    match found {
+    let left = MAX_SEARCHED.saturating_sub(budget.searched);
+    let window = &body[..body.len().min(left)];
+    match memmem::find(window, delimiter.as_bytes()) {
         Some(at) => {
             budget.search(at + delimiter.len())?;
             Ok(true)
@@ -463,7 +497,7 @@ fn sound_multipart(raw: &[u8], node: &BodyNode, budget: &mut Budget) -> Result<b
             if window.len() < body.len() {
                 return Err(Fail::Limit);
             }
-            Ok(blank())
+            Ok(body.iter().all(u8::is_ascii_whitespace))
         }
     }
 }
@@ -516,8 +550,8 @@ struct Scanner<'p> {
     budget: Budget,
     /// MIME parts read so far.
     parts: usize,
-    /// The first thing that could not be checked.
-    unchecked: Option<String>,
+    /// The path of the first thing that could not be checked.
+    unchecked: Option<Vec<String>>,
 }
 
 impl Scanner<'_> {
@@ -527,20 +561,18 @@ impl Scanner<'_> {
         if let Err(Halt::Refused(refusal)) = flow {
             return Some(refusal);
         }
-        self.unchecked.map(|name| Refusal {
-            kind: RefusalKind::Unchecked,
-            name,
-        })
+        self.unchecked
+            .map(|path| Refusal::new(RefusalKind::Unchecked, path))
     }
 
-    fn unchecked(&mut self, name: String) {
-        self.unchecked.get_or_insert(name);
+    fn unchecked(&mut self, path: &[String]) {
+        self.unchecked.get_or_insert_with(|| path.to_vec());
     }
 
     /// Notes that what `path` names could not be checked; a limit stops
     /// the scan, damage only this file.
     fn fail(&mut self, path: &[String], fail: Fail) -> Flow {
-        self.unchecked(label(path));
+        self.unchecked(path);
         match fail {
             Fail::Unreadable => Ok(()),
             Fail::Limit => Err(Halt::Exhausted),
@@ -557,19 +589,19 @@ impl Scanner<'_> {
             let blocked = extension(reading)
                 .is_some_and(|ext| self.policies.iter().any(|p| p.extensions.contains(&ext)));
             if blocked {
-                return Err(Halt::Refused(Refusal {
-                    kind: RefusalKind::Type,
-                    name: label(&within(path, name)),
-                }));
+                return Err(Halt::Refused(Refusal::new(
+                    RefusalKind::Type,
+                    within(path, name),
+                )));
             }
         }
         Ok(())
     }
 
     fn message(&mut self, raw: &[u8]) -> Flow {
-        let (meta, limited) = crate::parse_checked(raw);
-        if limited {
-            self.unchecked(MESSAGE.to_owned());
+        let (meta, doubtful) = crate::parse_checked(raw);
+        if doubtful {
+            self.unchecked(&[]);
         }
         self.node(raw, &meta.body)
     }
@@ -579,33 +611,36 @@ impl Scanner<'_> {
     fn node(&mut self, raw: &[u8], node: &BodyNode) -> Flow {
         self.parts += 1;
         if self.parts > MAX_PARTS {
-            self.unchecked(MESSAGE.to_owned());
+            self.unchecked(&[]);
             return Err(Halt::Exhausted);
         }
-        let names = part_names(node);
-        for name in &names {
-            self.check(&[], name)?;
-        }
-        let path = [names
-            .first()
-            .map_or_else(|| "unnamed attachment".to_owned(), |n| display(n))];
-        // The header block is searched, and a multipart's body for its
-        // boundary.
+        // The header block is searched: for names, for fields given twice,
+        // and a multipart's body for its boundary.
         let header = raw
             .get(node.offset_header as usize..node.offset_body as usize)
             .unwrap_or_default();
         if let Err(fail) = self.budget.search(header.len()) {
-            return self.fail(&path, fail);
+            return self.fail(&[], fail);
         }
+        let mut names: Vec<String> = part_names(node).into_iter().map(str::to_owned).collect();
+        for name in header::names(header) {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        for name in &names {
+            self.check(&[], name)?;
+        }
+        let path = [names.first().map_or_else(String::new, |n| found(n))];
         let sound = match node.is_multipart() {
             true => sound_multipart(raw, node, &mut self.budget),
             false => Ok(true),
         };
         match sound {
             Ok(true) if !doubled_field(header) => {}
-            Ok(_) if node.is_multipart() => self.unchecked(MESSAGE.to_owned()),
-            Ok(_) => self.unchecked(label(&path)),
-            Err(fail) => return self.fail(&path, fail),
+            Ok(_) if node.is_multipart() => self.unchecked(&[]),
+            Ok(_) => self.unchecked(&path),
+            Err(fail) => return self.fail(&[], fail),
         }
         if node.is_multipart() {
             for child in &node.children {
@@ -617,72 +652,101 @@ impl Scanner<'_> {
             let source = crate::nested_source(raw, node);
             return self.node(&source, &nested.body);
         }
+        // A text body without a name is a body; anything else may be an
+        // archive, whatever its name says.
+        let body = node.is_text() && names.is_empty();
         let Some(data) = crate::transfer_decoded(raw, node) else {
-            // Any part may be an archive by its bytes, which the encoding
-            // hides; a text part without a name is a body.
-            if !node.is_text() || !names.is_empty() {
-                self.unchecked(label(&path));
+            if !body {
+                self.unchecked(&path);
             }
             return Ok(());
         };
-        let named = names
+        if body {
+            return Ok(());
+        }
+        let claimed = names
             .iter()
             .find_map(|n| kind_by_name(n))
             .or_else(|| kind_by_type(node));
-        match kind_by_bytes(&data).or(named) {
-            Some(kind) => self.archive(&path, kind, &data, 0),
-            None => Ok(()),
-        }
+        self.contents(&path, &data, claimed, 0)
     }
 
-    /// An archive at `depth` (0 for an attachment, 1 inside a ZIP).
-    fn archive(&mut self, path: &[String], kind: Kind, data: &[u8], depth: usize) -> Flow {
-        if kind != Kind::Zip && !self.blocks_encrypted() {
+    /// What a file holds (rule 2): ZIP headers anywhere in it, and with
+    /// passwords mattering a RAR or 7z signature in its first MiB. What
+    /// its name, type or first bytes `claimed` and cannot be read cannot
+    /// be checked; what nothing claimed and holds nothing is clean. `depth`
+    /// is 0 for an attachment.
+    fn contents(
+        &mut self,
+        path: &[String],
+        data: &[u8],
+        claimed: Option<Kind>,
+        depth: usize,
+    ) -> Flow {
+        match zip::Archive::read(data, &mut self.budget) {
+            Ok(archive) => self.zip(path, &archive, depth)?,
+            Err(Fail::Unreadable) if claimed == Some(Kind::Zip) => self.unchecked(path),
+            Err(Fail::Unreadable) => {}
+            Err(Fail::Limit) => return self.fail(path, Fail::Limit),
+        }
+        if !self.blocks_encrypted() {
             return Ok(());
         }
-        let result = match kind {
-            Kind::Zip => return self.zip(path, data, depth),
-            Kind::Rar => find_signature(data, RAR_MAGIC, &mut self.budget)
-                .and_then(|start| rar::encrypted(&data[start..], &mut self.budget)),
-            Kind::SevenZ => find_signature(data, SEVENZ_MAGIC, &mut self.budget)
-                .and_then(|start| sevenz::encrypted(&data[start..], &mut self.budget)),
-        };
-        match result {
-            Ok(true) => Err(Halt::Refused(Refusal {
-                kind: RefusalKind::Encrypted,
-                name: label(path),
-            })),
-            Ok(false) => Ok(()),
-            Err(fail) => self.fail(path, fail),
+        for (kind, magic) in [(Kind::Rar, RAR_MAGIC), (Kind::SevenZ, SEVENZ_MAGIC)] {
+            let start = match find_signature(data, magic, &mut self.budget) {
+                Ok(start) => start,
+                Err(Fail::Unreadable) if claimed == Some(kind) => {
+                    self.unchecked(path);
+                    continue;
+                }
+                Err(Fail::Unreadable) => continue,
+                Err(Fail::Limit) => return self.fail(path, Fail::Limit),
+            };
+            let read = match kind {
+                Kind::Rar => rar::encrypted(&data[start..], &mut self.budget),
+                _ => sevenz::encrypted(&data[start..], &mut self.budget),
+            };
+            match read {
+                Ok(true) => {
+                    return Err(Halt::Refused(Refusal::new(
+                        RefusalKind::Encrypted,
+                        path.to_vec(),
+                    )));
+                }
+                Ok(false) => {}
+                Err(fail) => self.fail(path, fail)?,
+            }
         }
+        Ok(())
     }
 
-    fn zip(&mut self, path: &[String], data: &[u8], depth: usize) -> Flow {
-        let archive = match zip::Archive::read(data, &mut self.budget) {
-            Ok(archive) => archive,
-            Err(fail) => return self.fail(path, fail),
-        };
+    /// A ZIP's entries: their names, their encryption, and the archives in
+    /// them, opened to [`MAX_NESTING`] levels.
+    fn zip(&mut self, path: &[String], archive: &zip::Archive<'_>, depth: usize) -> Flow {
         for entry in &archive.entries {
             for name in &entry.names {
                 self.check(path, name)?;
             }
         }
         if self.blocks_encrypted() && archive.entries.iter().any(|e| e.encrypted) {
-            return Err(Halt::Refused(Refusal {
-                kind: RefusalKind::Encrypted,
-                name: label(path),
-            }));
+            return Err(Halt::Refused(Refusal::new(
+                RefusalKind::Encrypted,
+                path.to_vec(),
+            )));
         }
         for entry in &archive.entries {
             let inner = within(path, entry.names.first().map_or("", String::as_str));
-            let named = entry.names.iter().find_map(|n| kind_by_name(n));
             if entry.encrypted {
                 // Refused above when passwords matter; otherwise accepted
                 // unseen, by the administrator's choice, and not opened.
                 continue;
             }
+            let named = entry.names.iter().find_map(|n| kind_by_name(n));
             let head = match archive.extract(entry, Some(MAGIC_LEN), &mut self.budget) {
                 Ok(head) => head,
+                // A local header no central header lists, whose data is
+                // not there, is as likely chance bytes as an entry.
+                Err(Fail::Unreadable) if !entry.listed && named.is_none() => continue,
                 Err(fail) => {
                     self.fail(&inner, fail)?;
                     continue;
@@ -691,16 +755,16 @@ impl Scanner<'_> {
             let Some(kind) = kind_by_bytes(&head).or(named) else {
                 continue;
             };
-            if depth > 0 {
+            if depth + 1 >= MAX_NESTING {
                 // Deeper than rule 2 opens: a ZIP is unchecked, and so is
                 // a RAR or 7z when passwords matter.
                 if kind == Kind::Zip || self.blocks_encrypted() {
-                    self.unchecked(label(&inner));
+                    self.unchecked(&inner);
                 }
                 continue;
             }
             match archive.extract(entry, None, &mut self.budget) {
-                Ok(content) => self.archive(&inner, kind, &content, depth + 1)?,
+                Ok(content) => self.contents(&inner, &content, Some(kind), depth + 1)?,
                 Err(fail) => self.fail(&inner, fail)?,
             }
         }
@@ -708,8 +772,8 @@ impl Scanner<'_> {
     }
 }
 
-/// Every name the part gives itself: each `filename` of its disposition
-/// and each `name` of its type, repeated or not (rule 2).
+/// The names mail-parser reads for the part: each `filename` of its
+/// disposition and each `name` of its type.
 fn part_names(node: &BodyNode) -> Vec<&str> {
     let disposition = node.disposition.iter().flat_map(|(_, params)| params);
     disposition
