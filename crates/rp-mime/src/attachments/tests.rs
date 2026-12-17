@@ -95,6 +95,9 @@ struct Z<'a> {
     local_name: Option<&'a str>,
     /// The local header's flags, when they differ.
     local_flags: Option<u16>,
+    /// The local header's method and compressed size, when they differ.
+    local_method: Option<u16>,
+    local_size: Option<u32>,
     /// Extra field of the central directory entry.
     extra: Vec<u8>,
 }
@@ -130,9 +133,9 @@ fn zip_after(prefix: &[u8], entries: &[Z<'_>]) -> Vec<u8> {
         out.extend_from_slice(b"PK\x03\x04");
         out.extend_from_slice(&20u16.to_le_bytes());
         out.extend_from_slice(&z.local_flags.unwrap_or(z.flags).to_le_bytes());
-        out.extend_from_slice(&method.to_le_bytes());
+        out.extend_from_slice(&z.local_method.unwrap_or(method).to_le_bytes());
         out.extend_from_slice(&[0; 8]); // time, date, crc
-        out.extend_from_slice(&(packed.len() as u32).to_le_bytes());
+        out.extend_from_slice(&z.local_size.unwrap_or(packed.len() as u32).to_le_bytes());
         out.extend_from_slice(&(z.data.len() as u32).to_le_bytes());
         out.extend_from_slice(&(local_name.len() as u16).to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
@@ -1871,4 +1874,165 @@ fn the_parser_limits_are_each_read() {
         kind_name(scan(&inner, &Policy::builtin())),
         unchecked("the message")
     );
+}
+
+// --- More guards (the second seeded-bug run) --------------------------------
+
+/// `archive` with `comment` as the comment of its end record.
+fn with_comment(mut archive: Vec<u8>, comment: &[u8]) -> Vec<u8> {
+    let at = archive.len() - 2;
+    archive[at..].copy_from_slice(&(comment.len() as u16).to_le_bytes());
+    archive.extend_from_slice(comment);
+    archive
+}
+
+#[test]
+fn every_end_record_is_tried() {
+    // The directory names an .exe, the local header something else; a
+    // broken record in the comment comes last and is tried first.
+    let archive = zip(&[Z {
+        local_name: Some("notes.txt"),
+        ..file("run.exe", b"MZ")
+    }]);
+    let archive = with_comment(
+        archive,
+        b"xxPK\x05\x06\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff",
+    );
+    assert_eq!(
+        scan_one("a.zip", &archive, &Policy::builtin()),
+        blocked("a.zip (contains run.exe)")
+    );
+}
+
+#[test]
+fn the_directory_says_how_an_entry_is_stored() {
+    let p = Policy::builtin();
+    let inner = zip(&[file("run.exe", b"MZ")]);
+    let want = blocked("a.zip (contains inner.zip (contains run.exe))");
+    // Deflated, though the local header says stored.
+    let archive = zip(&[Z {
+        deflate: true,
+        local_method: Some(0),
+        ..file("inner.zip", &inner)
+    }]);
+    assert_eq!(scan_one("a.zip", &archive, &p), want);
+    // Its size, where the local header gives none.
+    let archive = zip(&[Z {
+        deflate: true,
+        local_size: Some(0),
+        ..file("inner.zip", &inner)
+    }]);
+    assert_eq!(scan_one("a.zip", &archive, &p), want);
+}
+
+#[test]
+fn an_aes_entry_only_the_local_headers_show() {
+    let archive = zip(&[Z {
+        method: Some(99),
+        ..file("b.txt", b"x")
+    }]);
+    let local_only = &archive[..archive.len() - 22];
+    assert_eq!(scan_one("a.zip", local_only, &strict()), locked("a.zip"));
+}
+
+#[test]
+fn an_entry_whose_data_cannot_be_found_cannot_be_checked() {
+    // The directory points nowhere and the local header is broken.
+    let mut archive = zip(&[file("notes.dat", b"PK\x03\x04")]);
+    archive[0..4].copy_from_slice(b"XX\x03\x04");
+    assert_eq!(
+        scan_one("a.zip", &archive, &Policy::builtin()),
+        unchecked("a.zip (contains notes.dat)")
+    );
+}
+
+#[test]
+fn the_first_thing_unchecked_is_named() {
+    let raw = message(&[(&named("a.zip"), b"junk"), (&named("b.zip"), b"junk")]);
+    assert_eq!(
+        kind_name(scan(&raw, &Policy::builtin())),
+        unchecked("a.zip")
+    );
+}
+
+#[test]
+fn the_entry_limit_is_exact() {
+    let names: Vec<String> = (0..MAX_ENTRIES / 2).map(|i| format!("{i}.txt")).collect();
+    let entries: Vec<Z<'_>> = names.iter().map(|n| file(n, b"")).collect();
+    let full = zip(&entries);
+    // One more entry, through a local header only.
+    let one = &zip(&[file("notes.txt", b"x")])[..30 + 9 + 1];
+    let raw = message(&[(&named("a.zip"), &full), (&named("b.zip"), one)]);
+    assert_eq!(
+        kind_name(scan(&raw, &Policy::builtin())),
+        unchecked("b.zip")
+    );
+    let raw = message(&[(&named("a.zip"), &full)]);
+    assert_eq!(scan(&raw, &Policy::builtin()), None);
+}
+
+#[test]
+fn a_packed_7z_header_of_two_coders_is_not_unpacked() {
+    // The packed stream is a plain header with an AES folder, described
+    // by an encoded header of two stored coders bound together.
+    let mut plain = vec![0x01, 0x04];
+    plain.extend_from_slice(&streams_with(&[0x01, 0x04, 0x06, 0xF1, 0x07, 0x01], 1));
+    plain.push(0x00);
+    let n = plain.len() as u8;
+    let mut encoded = vec![
+        0x17, 0x06, 0x00, 0x01, 0x09, n, 0x00, 0x07, 0x0B, 0x01, 0x00,
+    ];
+    encoded.extend_from_slice(&[0x02, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00]);
+    encoded.extend_from_slice(&[0x0C, n, n, 0x00, 0x00]);
+    let mut archive = b"7z\xbc\xaf\x27\x1c\x00\x04\0\0\0\0".to_vec();
+    archive.extend_from_slice(&(plain.len() as u64).to_le_bytes());
+    archive.extend_from_slice(&(encoded.len() as u64).to_le_bytes());
+    archive.extend_from_slice(&[0; 4]);
+    archive.extend_from_slice(&plain);
+    archive.extend_from_slice(&encoded);
+    assert_eq!(
+        sevenz::encrypted(&archive, &mut fresh()),
+        Err(Fail::Unreadable)
+    );
+    // With one coder it is read.
+    let one = [&encoded[..11], &[0x01, 0x01, 0x00], &[0x0C, n, 0x00, 0x00]].concat();
+    let mut archive = archive[..32 + plain.len()].to_vec();
+    archive[20..28].copy_from_slice(&(one.len() as u64).to_le_bytes());
+    archive.extend_from_slice(&one);
+    assert_eq!(sevenz::encrypted(&archive, &mut fresh()), Ok(true));
+}
+
+#[test]
+fn seven_zip_folders_past_the_coder_limits() {
+    let read = |archive: Vec<u8>| sevenz::encrypted(&archive, &mut fresh());
+    // A well-formed folder of n stored coders chained by n - 1 bind pairs.
+    let chain = |n: u8| {
+        let mut folder = vec![n];
+        for _ in 0..n {
+            folder.extend_from_slice(&[0x01, 0x00]);
+        }
+        for i in 1..n {
+            folder.extend_from_slice(&[i, i - 1]);
+        }
+        plain_7z(&streams_with(&folder, usize::from(n)))
+    };
+    assert_eq!(read(chain(64)), Ok(false));
+    assert_eq!(read(chain(65)), Err(Fail::Unreadable));
+    // One complex coder of n inputs, each a packed stream, listed.
+    let inputs = |n: u8| {
+        let mut folder = vec![0x01, 0x11, 0x00, n, 0x01];
+        folder.extend(0..n);
+        plain_7z(&streams_with(&folder, 1))
+    };
+    assert_eq!(read(inputs(64)), Ok(false));
+    assert_eq!(read(inputs(65)), Err(Fail::Unreadable));
+}
+
+#[test]
+fn an_lzma2_chunk_that_does_not_decode_is_counted_whole() {
+    let mut packed = fixture("text.lzma2");
+    let compressed = usize::from(u16::from_be_bytes([packed[3], packed[4]])) + 1;
+    packed[6] = 1; // the range coder's first byte
+    let (out, used) = lzma::lzma2(&packed, fixture("text.bin").len(), 8);
+    assert_eq!((out, used), (None, 6 + compressed));
 }

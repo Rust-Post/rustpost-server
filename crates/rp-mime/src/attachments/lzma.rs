@@ -276,10 +276,8 @@ impl Model {
                 continue;
             }
             let len;
+            // A rep at the start fails the checked reads below.
             if rc.bit(&mut self.is_rep[state]) != 0 {
-                if pos == 0 {
-                    return None;
-                }
                 if rc.bit(&mut self.is_rep_g0[state]) == 0 {
                     if rc.bit(&mut self.is_rep0_long[(state << POS_BITS_MAX) + pos_state]) == 0 {
                         self.state = if state < 7 { 9 } else { 11 };
