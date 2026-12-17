@@ -194,14 +194,17 @@ content_filter = true
 # 1). They need about 2 GB of memory, so a cluster keeps them on one or two
 # "AI nodes" and the other nodes ask those. Their settings (classify.*,
 # analyzers.llm) are the cluster's, in the admin console; this only says
-# where they run. Absent: this node holds no models and asks no AI node.
+# where they run. Absent: this node holds the models itself, as a single
+# server does.
 # [classify]
 # On an AI node: load the models here, and answer the other nodes on an
-# address only the cluster reaches (never a public listener).
+# address only the cluster reaches (never a public listener). `models`
+# may be left out: a node that lists no ai_nodes holds them.
 # models = true
 # listen = "10.0.0.5:8091"
 # On every other node: the AI nodes to ask, by a name their certificate
-# covers. When none answers, mail goes on without the phishing model.
+# covers; such a node holds no models. When none answers, mail goes on
+# without the phishing model.
 # ai_nodes = ["https://ai1.example.org:8091", "https://ai2.example.org:8091"]
 
 # The message trace behind the admin console's tracking center: one record

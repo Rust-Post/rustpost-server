@@ -116,9 +116,11 @@ impl SpamParts {
         let publish = rspamd.clone();
         let mut publishers: Vec<rp_mail::spam::Publisher> =
             vec![Box::new(move |settings| publish.publish(settings))];
-        let classify = if config.classify.models {
+        let classify = if config.classify.holds_models() {
             tracing::info!("this node holds the local models (an AI node)");
-            if !rp_classify::available() {
+            // Only a node told to hold models is warned: unset is the
+            // default of every server, most of them built without models.
+            if config.classify.models == Some(true) && !rp_classify::available() {
                 tracing::warn!(
                     "[classify] models = true, but this server was built without model \
                      support (cargo feature `onnx`): no model will load"

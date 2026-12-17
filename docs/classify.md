@@ -16,7 +16,8 @@ process:
 
 Everything is off by default. The server works without the model files and
 never downloads anything itself. The models run only on the nodes whose
-bootstrap config says so (`[classify] models = true`, the "AI nodes"); the
+bootstrap config says so (the "AI nodes": `[classify] models = true`, or
+no `[classify]` section at all, as on a single server); the
 other nodes send the text the phishing model reads to an AI node of the same
 cluster. Message text travels only between nodes of the same cluster, over
 their internal endpoint, and never leaves it.
@@ -324,13 +325,17 @@ models live; it is read at start.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `models` | `false` | This node is an AI node: it loads the models the settings want, runs the phishing model for its own mail and for other nodes, and works the category queue. |
+| `models` | unset | This node is an AI node: it loads the models the settings want, runs the phishing model for its own mail and for other nodes, and works the category queue. Unset: `true` when `ai_nodes` is empty, `false` when it lists AI nodes. |
 | `listen` | absent | AI nodes only: `ip:port` of the internal endpoint (section 1). Absent: no other node can ask this one. Bind it to an internal address. |
-| `ai_nodes` | `[]` | Nodes without models only: the AI nodes to ask, `https://name:port` (or `http://` on a network only the cluster reaches), at most 16. Empty: the `llm` analyzer reports itself skipped on this node. |
+| `ai_nodes` | `[]` | Nodes without models only: the AI nodes to ask, `https://name:port` (or `http://` on a network only the cluster reaches), at most 16. |
 
-`models = true` with `ai_nodes`, or `listen` without `models = true`, is a
-configuration error. A single-node installation that wants the models sets
-`models = true` and nothing else.
+So a node without a `[classify]` section holds the models, as every node
+did before AI nodes existed, and a single server needs nothing. A node
+that lists `ai_nodes` holds none. `models = true` with `ai_nodes`, or
+`listen` on a node without models, is a configuration error. `models =
+false` without `ai_nodes` is a node that neither holds nor asks: its `llm`
+analyzer reports itself skipped, with one warning a minute naming
+`[classify]`.
 
 ### Engine settings
 
@@ -551,15 +556,14 @@ mail flowing without the phishing signal, one warning a minute per node,
 and `rustpost_spam_ai_unavailable_total` counting the messages.
 
 Without the `onnx` feature a node can still be a node without models: it
-asks the AI nodes as above.
+asks the AI nodes as above. A node built without it that says
+`models = true` warns at start and loads nothing; one with `models` unset
+reports, as before, that it was built without model support.
 
-**Upgrading** from a version where every node loaded the models: a node
-now holds them only with `models = true`. Until one node has it, the `llm`
-analyzer reports itself skipped (one warning a minute, naming
-`[classify]`) and delivered mail waits in the category queue; give the
-nodes their `[classify]` section before or with the upgrade. A single
-server sets `models = true`. A node built without it that says
-`models = true` warns at start and loads nothing.
+**Upgrading** from a version where every node loaded the models needs no
+change: without a `[classify]` section a node still holds them. To move
+a cluster to AI nodes, give the mail nodes `ai_nodes` (and the AI nodes
+`listen`); each node changes role when it restarts with its new section.
 
 ## 9. Limitations
 

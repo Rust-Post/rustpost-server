@@ -42,7 +42,7 @@ pub struct Config {
     #[serde(default)]
     pub antispam: AntispamConfig,
     /// Where the content filter's local models live (docs/classify.md 1).
-    /// Absent: this node holds none and asks no AI node.
+    /// Absent: this node holds the models itself, as a single server does.
     #[serde(default)]
     pub classify: ClassifyConfig,
     /// The message trace behind the admin console's tracking center.
@@ -646,12 +646,13 @@ pub struct AntispamConfig {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClassifyConfig {
-    /// This node is an AI node: it loads the models the settings want,
-    /// scores its own mail and the requests of nodes without models, and
-    /// files delivered mail into categories. Off by default: the models
-    /// need about 2 GB of memory (docs/classify.md 7).
+    /// Whether this node is an AI node: it loads the models the settings
+    /// want, scores its own mail and the requests of nodes without models,
+    /// and files delivered mail into categories. Unset: it is one unless it
+    /// lists `ai_nodes`, so a single server, and an installation upgraded
+    /// from before AI nodes, keeps its models ([`ClassifyConfig::holds_models`]).
     #[serde(default)]
-    pub models: bool,
+    pub models: Option<bool>,
     /// AI nodes only: where the internal endpoint listens, `ip:port`. Bind
     /// it to an address only the cluster's nodes reach; it is never served
     /// on the public listeners. HTTPS with the node's certificate when
@@ -659,8 +660,8 @@ pub struct ClassifyConfig {
     pub listen: Option<String>,
     /// Nodes without models: the AI nodes to ask, as
     /// `https://name:port`, the name one the AI node's certificate covers
-    /// (or `http://` on a private network). Empty: the `llm` analyzer
-    /// reports itself skipped on this node.
+    /// (or `http://` on a private network). Given, `models` defaults to
+    /// false.
     #[serde(default)]
     pub ai_nodes: Vec<String>,
 }
@@ -669,17 +670,26 @@ pub struct ClassifyConfig {
 const MAX_AI_NODES: usize = 16;
 
 impl ClassifyConfig {
+    /// Whether this node holds the models: `models` as written, or, unset,
+    /// unless it lists AI nodes to ask.
+    pub fn holds_models(&self) -> bool {
+        self.models.unwrap_or(self.ai_nodes.is_empty())
+    }
+
     /// What is wrong with the section.
     pub fn check(&self) -> anyhow::Result<()> {
-        if self.models && !self.ai_nodes.is_empty() {
+        if self.models == Some(true) && !self.ai_nodes.is_empty() {
             bail!(
                 "[classify] ai_nodes is for nodes without models; this node has models = true \
                  and runs them itself"
             );
         }
         if let Some(listen) = &self.listen {
-            if !self.models {
-                bail!("[classify] listen needs models = true: only an AI node answers requests");
+            if !self.holds_models() {
+                bail!(
+                    "[classify] listen needs a node with models (models = true, or no \
+                     ai_nodes): only an AI node answers requests"
+                );
             }
             listen
                 .parse::<SocketAddr>()
@@ -1001,24 +1011,45 @@ mod tests {
             let text = format!("{SAMPLE}\n[classify]\n{section}\n");
             Config::parse(&text).map(|c| c.classify)
         };
-        // Absent: no models, no AI node.
+        // Absent, or `models` unset without AI nodes: the node holds the
+        // models, as before AI nodes existed.
         let none = Config::parse(SAMPLE).unwrap().classify;
-        assert!(!none.models && none.listen.is_none() && none.ai_nodes.is_empty());
+        assert!(none.models.is_none() && none.listen.is_none() && none.ai_nodes.is_empty());
+        assert!(none.holds_models());
         none.check().unwrap();
+        let unset = with("listen = \"10.0.0.5:8091\"").unwrap();
+        assert!(unset.holds_models());
+        unset.check().unwrap();
 
+        // Explicit, as written.
         let ai = with("models = true\nlisten = \"10.0.0.5:8091\"").unwrap();
-        assert!(ai.models);
+        assert!(ai.holds_models());
         ai.check().unwrap();
+        let off = with("models = false").unwrap();
+        assert!(!off.holds_models());
+        off.check().unwrap();
 
         let client = with(
             "ai_nodes = [\"https://ai1.example.org:8091\", \"http://10.0.0.6:8091\", \"http://127.0.0.1:8091\"]",
         )
         .unwrap();
+        // `models` unset with AI nodes: none here.
+        assert!(client.models.is_none() && !client.holds_models());
         client.check().unwrap();
         assert_eq!(client.plaintext_nodes(), vec!["http://10.0.0.6:8091"]);
+        let explicit = with("models = false\nai_nodes = [\"https://ai1.example.org\"]").unwrap();
+        assert!(!explicit.holds_models());
+        explicit.check().unwrap();
 
         let error = |section: &str| format!("{:#}", with(section).unwrap().check().unwrap_err());
-        assert!(error("listen = \"10.0.0.5:8091\"").contains("needs models = true"));
+        assert!(
+            error("models = false\nlisten = \"10.0.0.5:8091\"")
+                .contains("needs a node with models")
+        );
+        assert!(
+            error("listen = \"10.0.0.5:8091\"\nai_nodes = [\"https://a.example\"]")
+                .contains("needs a node with models")
+        );
         assert!(
             error("models = true\nai_nodes = [\"https://a.example\"]").contains("without models")
         );

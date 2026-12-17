@@ -533,7 +533,7 @@ impl SpamAnalyzer for RemoteLlmAnalyzer {
                 None => Instant::now() + longest,
             };
             if self.dispatcher.is_empty() {
-                let why = "this node has no models and no AI node is configured \
+                let why = "this node has models = false and no ai_nodes \
                            ([classify] in rustpost.toml)";
                 if input.purpose == Purpose::Delivery {
                     self.dispatcher.unavailable(why);
