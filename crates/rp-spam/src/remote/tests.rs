@@ -260,11 +260,12 @@ async fn with_one_node_open_the_other_gets_the_whole_budget() {
     let net = Scripted::new(vec![Node::Refuse, Node::Score(0.2)]);
     let d = dispatcher(net.clone(), 2, clock);
     // Open node 0's breaker.
-    while d.status()[0].breaker != "open" {
+    for _ in 0..2 * BREAKER_FAILURES {
         d.score(&question(), BUDGET, BUDGET, Purpose::Delivery, 1)
             .await
             .unwrap();
     }
+    assert_eq!(d.status()[0].breaker, "open");
     // Node 1 now answers in 700 ms: more than half the budget.
     net.set(1, Node::Slow(700, 0.4));
     for _ in 0..4 {
