@@ -512,22 +512,36 @@ Feedback reports reach exactly the keys the analyzer authenticated when
 the reported presentation was delivered to the reporter's organization:
 the copy's address and domain, and the network that presented that stored
 copy. Each delivery records them per organization and the organization's
-reference to the copy (kept 30 days; a copy released from quarantine
-later cannot be reported); the address and domain once per copy, the
-network once per network that presented it, since a DKIM-signed copy can
-be replayed from anywhere. Which presentation a stored message is comes
+reference to the copy (kept 30 days after the copy's last presentation,
+and purged together, so a report never finds only some of its keys; a
+copy released from quarantine later cannot be reported); the address and
+domain once per copy, the network once per network that presented it,
+since a DKIM-signed copy can be replayed from anywhere. No record is a
+hint, not a fact: one may still be on its way from a node's write buffer.
+While it could still come (30 minutes after the delivery the token
+records), the trainer answers "not yet" and the feedback queue tells the
+report again with its back-off; after that, a first report without a
+record counts nothing. Which presentation a stored message is comes
 from the `X-Spam-Copy` field inbound SMTP writes for each recipient
 organization: the organization's reference to the copy, the presenting
-network, the copy's identity without an organization (masked per
-organization, so tokens of two organizations cannot be linked), and a MAC
-(HMAC-SHA-256, a key derived from the installation secret for this alone)
-over all three, the organization and the message's digest. It verifies only for that organization and in that very message:
+network, the copy's identity without an organization (masked with the
+reference, so tokens of two organizations cannot be linked), when the
+presentation was delivered, and a MAC (HMAC-SHA-256, a key derived from
+the installation secret for this alone) over all four, the organization
+and the message's digest. It verifies only for that organization and in that very message:
 moved into another message, such as a user's own text appended over IMAP,
 it names nothing, and exactly one distinct field must verify. It is never
 derived again from other header fields, which the client writes (a HELO
 can put any address in our `Received` field) or which change once stored.
 Inbound SMTP and local delivery remove the `X-Spam-*` fields a sender
-wrote.
+wrote. Two known limits follow from binding the token to the organization
+and the copy to its authentication. A user can copy a stored message to
+other accounts of the same organization, and each account counts as a
+reporter of it; that reaches only the organization's own counters, as the
+token verifies nowhere else. And a copy whose authentication failed in one
+delivery and passed in another (a DKIM key that did not resolve for a
+moment) is two copies with two identities, so an administrator who
+reports both counts its network twice.
 
 Claims: a report claims, per reporter, a claim key fixed when the copy
 was delivered and read from its token, never parsed or looked up later:
@@ -554,13 +568,16 @@ the counts it stands for: a campaign claim goes with its fingerprint (in
 the statement that deletes it; a report holds the fingerprint until it
 commits) and never by age while the fingerprint exists, as campaign
 counts do not decay; a reputation claim goes once one message given when
-it was has decayed below the amount the counters' own purge drops; a
-reset of a key removes the key from every claim counted on it, in the
-transaction that deletes its counters, so a later correction of an older
-report takes nothing back from the fresh counters; a claim left with no
-key counts nothing but keeps its order, so its reporter's next report
-counts as a first one and a label told late that an earlier one
-superseded counts nothing.
+it was has decayed below the amount the counters' own purge drops and the
+label at its latest order (which a repeat of the same label moves) is
+older than the window too, so no label told late outlives the claim that
+would refuse it; a reset of a key removes the key from every claim
+counted on it, in the transaction that deletes its counters, so a later
+correction of an older report takes nothing back from the fresh counters;
+a claim left with no key counts nothing but keeps its order, so its
+reporter's next report, given later, counts as a first one, while the
+same report told again (the same order) and a label told late that an
+earlier one superseded count nothing.
 Purges never wait for a writer: a row a report, a delivery or a reset
 holds is skipped until the next run, so a purge takes part in no lock
 cycle. A known limit: a reset rewrites every claim counted on its key

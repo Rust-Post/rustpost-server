@@ -571,6 +571,10 @@ pub struct ReportClaim {
     /// When the counted label was given, Unix seconds: what taking it back
     /// decays by.
     pub at: i64,
+    /// When the label at `order` was given, Unix seconds: the claim must
+    /// outlive it (rule 6), even where a repeat moved the order and not
+    /// `at`. For an incoming report, its own `at`.
+    pub ordered_at: i64,
     /// The keys `(kind, key hash)` it was counted on (reputation).
     pub keys: Vec<(String, Vec<u8>)>,
     /// The fingerprint it was counted on (campaigns).
@@ -616,14 +620,18 @@ pub struct ClaimDecision {
 /// 5. A claim's keys (or target) are fixed by its first report. A later
 ///    report of the same claim from another presentation of the copy
 ///    (another network) does only rules 1 to 3, on the stored keys.
-/// 6. A claim lives exactly as long as the counts it stands for (the
-///    store's purges and resets keep this): a campaign claim as long as
-///    its fingerprint, a reputation claim until what it counted is
-///    negligible. A reset key leaves every claim counted on it; a claim
-///    left with no key counts nothing but keeps its order, so a report at
-///    or after that order is a first report on its own keys and an older
-///    one changes nothing (rule 1). A report whose claim is gone is a
-///    first report again.
+/// 6. A claim lives exactly as long as the counts it stands for and its
+///    order (the store's purges and resets keep this): a campaign claim as
+///    long as its fingerprint; a reputation claim until what it counted is
+///    negligible and the label at its latest order (`ordered_at`, which a
+///    repeat moves and `at` does not) is older than the purge window, so
+///    no label told late outlives the claim that would refuse it. A reset
+///    key leaves every claim counted on it; a claim left with no key
+///    counts nothing but keeps its order: a report with a strictly later
+///    order is a first report on its own keys, one at the same order is
+///    the same event told again and changes nothing, an older one changes
+///    nothing (rule 1). A report whose claim is gone is a first report
+///    again.
 /// 7. A first report with nothing to count on (no keys, no target: its
 ///    delivery record is gone) counts nothing and makes no claim.
 pub fn decide_claim(stored: Option<&ReportClaim>, report: &ReportClaim) -> Option<ClaimDecision> {
@@ -647,19 +655,20 @@ pub fn decide_claim(stored: Option<&ReportClaim>, report: &ReportClaim) -> Optio
     if report.order < stored.order {
         return None;
     }
-    // Rule 6: a claim a reset emptied.
+    // Rule 6: a claim a reset emptied. The same order is the same event.
     if counts_on_nothing(stored) {
+        if report.order == stored.order {
+            return None;
+        }
         if !counts_on_nothing(report) {
             return first();
         }
-        if report.order == stored.order && report.label == stored.label {
-            return None;
-        }
+        // Nothing counted, so no `at` to keep: only the order moves.
         return Some(ClaimDecision {
             claim: ReportClaim {
                 label: report.label.clone(),
                 order: report.order.clone(),
-                at: report.at,
+                ordered_at: report.ordered_at,
                 ..stored.clone()
             },
             undo: None,
@@ -675,6 +684,7 @@ pub fn decide_claim(stored: Option<&ReportClaim>, report: &ReportClaim) -> Optio
         return Some(ClaimDecision {
             claim: ReportClaim {
                 order: report.order.clone(),
+                ordered_at: report.ordered_at,
                 ..stored.clone()
             },
             undo: None,
@@ -688,6 +698,7 @@ pub fn decide_claim(stored: Option<&ReportClaim>, report: &ReportClaim) -> Optio
             label: report.label.clone(),
             order: report.order.clone(),
             at: report.at,
+            ordered_at: report.ordered_at,
             ..stored.clone()
         },
         undo: Some((stored.label.clone(), stored.at)),
@@ -734,7 +745,7 @@ pub trait ReputationStore: Send + Sync + 'static {
     ) -> Result<Vec<ReputationRecord>>;
     /// Applies a report to the counters of `keys` (kind, key hash) in the
     /// report's organization, once per reporter and `report.digest` (the
-    /// copy's reference: one reporter reports one copy once). A correction
+    /// copy's identity: one reporter reports one copy once). A correction
     /// takes back the first label as of when it was given (decayed since),
     /// and spam and ham never go below zero.
     async fn report_reputation(
@@ -1112,6 +1123,7 @@ mod claim_tests {
             label: label.into(),
             order: vec![order],
             at: i64::from(order),
+            ordered_at: i64::from(order),
             keys: keys.iter().map(|k| ("ip".to_owned(), vec![*k])).collect(),
             target: None,
         }
@@ -1146,6 +1158,7 @@ mod claim_tests {
                             d.claim,
                             ReportClaim {
                                 order: vec![order],
+                                ordered_at: i64::from(order),
                                 ..claim(stored_label, 5, &[1])
                             },
                             "{case}"
@@ -1187,23 +1200,32 @@ mod claim_tests {
         let emptied = claim("ham", 5, &[]);
         // Older: nothing (rule 1).
         assert_eq!(decide_claim(Some(&emptied), &claim("spam", 4, &[1])), None);
-        // At or after: a first report on its own keys.
-        for order in [5, 6] {
-            let d = decide_claim(Some(&emptied), &claim("spam", order, &[1])).unwrap();
-            assert_eq!(d.claim, claim("spam", order, &[1]));
-            assert_eq!(
-                (d.undo, d.apply, d.change),
-                (
-                    None,
-                    Some(("spam".to_owned(), i64::from(order))),
-                    Some(ReportChange::Added)
-                )
-            );
+        // Strictly after: a first report on its own keys.
+        let d = decide_claim(Some(&emptied), &claim("spam", 6, &[1])).unwrap();
+        assert_eq!(d.claim, claim("spam", 6, &[1]));
+        assert_eq!(
+            (d.undo, d.apply, d.change),
+            (
+                None,
+                Some(("spam".to_owned(), 6)),
+                Some(ReportChange::Added)
+            )
+        );
+        // Review 7 F1: at the same order, the same event told again (after
+        // the reset that emptied its claim): nothing, whatever it carries.
+        for label in ["ham", "spam"] {
+            assert_eq!(decide_claim(Some(&emptied), &claim(label, 5, &[1])), None);
         }
         // Without keys of its own: only the order and the label move.
         assert_eq!(decide_claim(Some(&emptied), &claim("ham", 5, &[])), None);
         let d = decide_claim(Some(&emptied), &claim("spam", 6, &[])).unwrap();
-        assert_eq!(d.claim, claim("spam", 6, &[]));
+        assert_eq!(
+            d.claim,
+            ReportClaim {
+                at: 5,
+                ..claim("spam", 6, &[])
+            }
+        );
         assert_eq!((d.undo, d.apply, d.change), (None, None, None));
         // A correction without keys of its own acts on the stored ones.
         let d = decide_claim(Some(&claim("spam", 5, &[1])), &claim("ham", 6, &[])).unwrap();
@@ -1223,66 +1245,141 @@ mod claim_tests {
         }
     }
 
-    /// Several reporters label several copies, each copy presented from
-    /// several networks, in any order: told late, repeated, corrected, from
-    /// another presentation, without a delivery record, and keys reset
-    /// meanwhile. After every step, every key's counters are the sum over
-    /// the current claims of their stored keys, and each claim holds its
-    /// reporter's last label, a reset notwithstanding.
+    /// What a reporter's labels of a copy must have counted, from the
+    /// labels alone (not from [`decide_claim`]): the label given latest
+    /// (by order) among those told, counted on the keys of the first one
+    /// told with keys, or of a later one with keys once a reset left none.
+    /// A copy first told without keys has nothing counted.
+    #[derive(Clone, Debug)]
+    struct Expected {
+        latest: (Vec<u8>, String, i64),
+        keys: Vec<(String, Vec<u8>)>,
+    }
+
+    /// Several reporters label several copies, each presented from several
+    /// networks: labels given in any order and told late (by at most
+    /// `LATE` steps), told again (the same event), without keys (the
+    /// delivery record is gone), keys reset, and purges of claims whose
+    /// latest label is older than `WINDOW` steps (with what they counted,
+    /// as it has decayed by then). After every step the claims and counters
+    /// must be what the labels alone say ([`Expected`]); and every report
+    /// with keys given after every label told before for its copy must be
+    /// counted (liveness, from the model's own history).
     #[test]
-    fn counters_are_the_sum_of_the_claims() {
-        for seed in 0..300u64 {
+    fn counters_follow_the_labels() {
+        const LATE: i64 = 10;
+        const WINDOW: i64 = 40;
+        let seeds: u64 = std::env::var("RP_MODEL_SEEDS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(300);
+        for seed in 0..seeds {
             let mut rng = Rng(seed);
             let mut claims: BTreeMap<(u64, u64), ReportClaim> = BTreeMap::new();
-            // The last label each reporter gave each claim, by order.
-            let mut given: BTreeMap<(u64, u64), (Vec<u8>, String)> = BTreeMap::new();
             let mut counters: BTreeMap<(String, Vec<u8>), (i64, i64)> = BTreeMap::new();
+            let mut expected: BTreeMap<(u64, u64), Expected> = BTreeMap::new();
+            // Every report told: (reporter, copy), the claim it was.
+            let mut told: Vec<((u64, u64), ReportClaim)> = Vec::new();
             let mut trace = Vec::new();
-            for step in 0..200 {
-                // A reset of a key: it leaves every claim, and its
-                // counters go (rule 6).
-                if rng.below(12) == 0 {
-                    let key = if rng.below(2) == 0 {
-                        ("address".to_owned(), vec![rng.below(3) as u8])
-                    } else {
-                        (
-                            "ip".to_owned(),
-                            vec![100 + rng.below(3) as u8 * 10 + rng.below(3) as u8],
-                        )
-                    };
-                    trace.push(format!("reset {key:?}"));
-                    for c in claims.values_mut() {
-                        c.keys.retain(|k| *k != key);
-                    }
-                    counters.remove(&key);
-                    continue;
-                }
-                let reporter = rng.below(3);
-                let copy = rng.below(3);
-                // A copy's keys: its address, and the presenting network;
-                // none once its delivery record is gone (rule 7).
-                let network = rng.below(3) as u8;
-                let keys = if rng.below(5) == 0 {
-                    Vec::new()
-                } else {
-                    vec![
-                        ("address".to_owned(), vec![copy as u8]),
-                        ("ip".to_owned(), vec![100 + copy as u8 * 10 + network]),
-                    ]
+            let mut seq = 0u16;
+            for step in 0..300i64 {
+                let now = 100 + step;
+                let fail = |what: String, trace: &[String]| -> ! {
+                    panic!("seed {seed}, step {step}: {what}\n{trace:#?}")
                 };
-                let label = if rng.below(2) == 0 { "spam" } else { "ham" };
-                let order = vec![rng.below(20) as u8, step as u8];
-                let report = ReportClaim {
-                    label: label.into(),
-                    order: order.clone(),
-                    at: step,
-                    keys,
-                    target: None,
+                match rng.below(14) {
+                    // A reset of a key: it leaves every claim, its counters
+                    // go.
+                    0 => {
+                        let key = if rng.below(2) == 0 {
+                            ("address".to_owned(), vec![rng.below(3) as u8])
+                        } else {
+                            (
+                                "ip".to_owned(),
+                                vec![100 + rng.below(3) as u8 * 10 + rng.below(3) as u8],
+                            )
+                        };
+                        trace.push(format!("reset {key:?}"));
+                        for c in claims.values_mut() {
+                            c.keys.retain(|k| *k != key);
+                        }
+                        counters.remove(&key);
+                        for e in expected.values_mut() {
+                            e.keys.retain(|k| *k != key);
+                        }
+                        continue;
+                    }
+                    // The daily purge: claims whose latest label is older
+                    // than the window go, with what they counted (decayed
+                    // to nothing by then).
+                    1 => {
+                        let before = now - WINDOW;
+                        trace.push(format!("purge before {before}"));
+                        claims.retain(|_, c| {
+                            let spent = c.at < before && c.ordered_at < before;
+                            if spent {
+                                for k in &c.keys {
+                                    let n = counters.entry(k.clone()).or_default();
+                                    if c.label == "spam" {
+                                        n.0 -= 1;
+                                    } else {
+                                        n.1 -= 1;
+                                    }
+                                }
+                            }
+                            !spent
+                        });
+                        expected.retain(|_, e| e.latest.2 >= before);
+                        continue;
+                    }
+                    _ => {}
+                }
+                // A report: a new one, or one told before told again (not
+                // later than LATE after it was given).
+                let retold: Vec<&((u64, u64), ReportClaim)> =
+                    told.iter().filter(|(_, r)| r.at >= now - LATE).collect();
+                let (key, report) = if !retold.is_empty() && rng.below(5) == 0 {
+                    retold[rng.below(retold.len() as u64) as usize].clone()
+                } else {
+                    let reporter = rng.below(3);
+                    let copy = rng.below(3);
+                    let network = rng.below(3) as u8;
+                    let keys = if rng.below(5) == 0 {
+                        Vec::new()
+                    } else {
+                        vec![
+                            ("address".to_owned(), vec![copy as u8]),
+                            ("ip".to_owned(), vec![100 + copy as u8 * 10 + network]),
+                        ]
+                    };
+                    // Mostly the same label as before, so repeats run long.
+                    let label = if rng.below(3) == 0 { "ham" } else { "spam" };
+                    let at = now - rng.below(LATE as u64 + 1) as i64;
+                    seq += 1;
+                    let mut order = (at as u16).to_be_bytes().to_vec();
+                    order.extend(seq.to_be_bytes());
+                    let report = ReportClaim {
+                        label: label.into(),
+                        order,
+                        at,
+                        ordered_at: at,
+                        keys,
+                        target: None,
+                    };
+                    ((reporter, copy), report)
                 };
                 trace.push(format!(
-                    "{reporter} {label} copy {copy} net {network} order {order:?}"
+                    "{key:?} {} order {:?} keys {:?}",
+                    report.label, report.order, report.keys
                 ));
-                let key = (reporter, copy);
+                // Liveness, from the history alone.
+                let newest = !report.keys.is_empty()
+                    && told
+                        .iter()
+                        .filter(|(k, _)| *k == key)
+                        .all(|(_, r)| r.order < report.order);
+                told.push((key, report.clone()));
+                // The implementation.
                 if let Some(d) = decide_claim(claims.get(&key), &report) {
                     let mut change = |label: &str, by: i64| {
                         for k in &d.claim.keys {
@@ -1302,32 +1399,65 @@ mod claim_tests {
                     }
                     claims.insert(key, d.claim);
                 }
-                // A report counts once it has a claim to stand in: one
-                // with nothing to count on and no claim is lost (rule 7).
-                if claims.contains_key(&key) {
-                    let last = given.entry(key).or_insert((order.clone(), label.into()));
-                    if order >= last.0 {
-                        *last = (order, label.into());
+                // What the labels say.
+                let entry = (report.order.clone(), report.label.clone(), report.at);
+                match expected.get_mut(&key) {
+                    None if report.keys.is_empty() => {}
+                    None => {
+                        expected.insert(
+                            key,
+                            Expected {
+                                latest: entry,
+                                keys: report.keys.clone(),
+                            },
+                        );
+                    }
+                    Some(e) if report.order > e.latest.0 => {
+                        if e.keys.is_empty() {
+                            e.keys = report.keys.clone();
+                        }
+                        e.latest = entry;
+                    }
+                    Some(_) => {}
+                }
+                if newest {
+                    match claims.get(&key) {
+                        Some(c) if c.label == report.label && !c.keys.is_empty() => {}
+                        other => fail(
+                            format!("the newest report with keys was not counted: {other:?}"),
+                            &trace,
+                        ),
                     }
                 }
-                // Every key's counters are the sum over the claims.
-                let mut expect: BTreeMap<(String, Vec<u8>), (i64, i64)> = BTreeMap::new();
-                for c in claims.values() {
-                    for k in &c.keys {
-                        let e = expect.entry(k.clone()).or_default();
-                        if c.label == "spam" {
-                            e.0 += 1;
+                // Claims and counters are what the labels say.
+                for (k, e) in &expected {
+                    match claims.get(k) {
+                        Some(c) if c.label == e.latest.1 && c.keys == e.keys => {}
+                        other => fail(
+                            format!("claim {k:?} is {other:?}, the labels say {e:?}"),
+                            &trace,
+                        ),
+                    }
+                }
+                if let Some(k) = claims.keys().find(|k| !expected.contains_key(k)) {
+                    fail(format!("claim {k:?} stands for no label"), &trace);
+                }
+                let mut want: BTreeMap<(String, Vec<u8>), (i64, i64)> = BTreeMap::new();
+                for e in expected.values() {
+                    for k in &e.keys {
+                        let n = want.entry(k.clone()).or_default();
+                        if e.latest.1 == "spam" {
+                            n.0 += 1;
                         } else {
-                            e.1 += 1;
+                            n.1 += 1;
                         }
                     }
                 }
                 counters.retain(|_, v| *v != (0, 0));
-                assert_eq!(counters, expect, "seed {seed}: {trace:#?}");
-                for (key, c) in &claims {
-                    assert_eq!(
-                        c.label, given[key].1,
-                        "seed {seed}, claim {key:?}: {trace:#?}"
+                if counters != want {
+                    fail(
+                        format!("counters {counters:?}, the labels say {want:?}"),
+                        &trace,
                     );
                 }
             }

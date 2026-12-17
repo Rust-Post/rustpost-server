@@ -33,8 +33,14 @@
 //!    mailbox's organization: the copy's address and domain, and the
 //!    network that presented this stored copy (not another that presented
 //!    the same copy, as a DKIM replay can), remembered for
-//!    [`DELIVERY_DAYS`]. Without that delivery record a first report
-//!    counts nothing and makes no claim, an administrator's included.
+//!    [`DELIVERY_DAYS`]. No record is a hint, not a fact: the token says
+//!    when the presentation was delivered, and while a record could still
+//!    be written (within [`RECORD_GRACE_SECS`] of that, as the writer
+//!    gives up on a batch long before), the report is not applied but
+//!    answered "not yet" ([`NOT_YET`]), so the feedback queue tells it
+//!    again with its back-off. After that, without the record (purged, or
+//!    lost with a node), a first report counts nothing and makes no
+//!    claim, an administrator's included.
 //! 2. The reported presentation is the one the stored message's
 //!    `X-Spam-Copy` field names ([`SpamHasher::stamp`], `rp_spam::reputation::token`):
 //!    inbound SMTP writes one per recipient organization: the
@@ -111,6 +117,26 @@ const PURGE_CHUNK: i64 = 1000;
 const NEGLIGIBLE: f64 = 0.01;
 /// How long a delivered message's keys are remembered for reports.
 pub const DELIVERY_DAYS: i64 = 30;
+
+/// How long after a delivery its record may still be written: the writer
+/// writes within seconds and gives up on a batch after
+/// `rp_spam::buffer::Config::max_attempts` tries, minutes at most (rule 1).
+pub const RECORD_GRACE_SECS: i64 = 30 * 60;
+
+/// What the trainer answers for a report whose delivery record is not
+/// written yet but may still be (rule 1): the feedback queue tells it
+/// again later.
+pub const NOT_YET: &str = "the delivery record of the reported copy is not written yet";
+
+/// What became of a report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reported {
+    /// Applied: what it changed (`None`: nothing, as for a repeat or a
+    /// message without a token).
+    Applied(Option<ReportChange>),
+    /// Its delivery record may still be written: tell it again later.
+    NotYet,
+}
 /// The longest the correspondent recorder holds a submission up.
 pub const OBSERVER_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -153,12 +179,13 @@ impl SpamHasher {
         token::network(&self.stamp_key, ip_key, org)
     }
 
-    /// The token of `copy`, presented from `network`, for the organization
-    /// `org` in the message with `digest` (rule 2).
+    /// The token of `copy`, presented from `network` at `delivered`, for the
+    /// organization `org` in the message with `digest` (rule 2).
     pub fn stamp(
         &self,
         copy: &[u8; 32],
         network: Option<&Key>,
+        delivered: i64,
         org: &str,
         digest: &[u8; 32],
     ) -> String {
@@ -167,6 +194,7 @@ impl SpamHasher {
             &self.stamp_key,
             copy,
             &self.network(ip.as_deref(), org),
+            delivered,
             org,
             digest,
         )
@@ -390,10 +418,11 @@ impl ReputationData for ReputationSource {
         &self,
         copy: &[u8; 32],
         network: Option<&Key>,
+        delivered: i64,
         org: &str,
         digest: &[u8; 32],
     ) -> Option<String> {
-        Some(self.hasher.stamp(copy, network, org, digest))
+        Some(self.hasher.stamp(copy, network, delivered, org, digest))
     }
 
     fn sighting(&self, sighting: Sighting) {
@@ -470,6 +499,7 @@ pub struct ReputationTrainer {
     store: Arc<dyn Store>,
     engine: Arc<Engine>,
     hasher: Arc<SpamHasher>,
+    clock: reputation::Clock,
 }
 
 impl ReputationTrainer {
@@ -487,30 +517,43 @@ impl ReputationTrainer {
             store,
             engine,
             hasher,
+            clock: reputation::system_clock(),
         }
     }
 
-    pub async fn train(&self, event: &Trained<'_>) -> Result<Option<ReportChange>> {
+    /// The same, reading the time from `clock` (tests).
+    pub fn with_clock(mut self, clock: reputation::Clock) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    pub async fn train(&self, event: &Trained<'_>) -> Result<Reported> {
+        let nothing = Ok(Reported::Applied(None));
         let Some((reporter, org)) = reporter(event) else {
-            return Ok(None);
+            return nothing;
         };
         // Rule 4: the copy the token names for the mailbox's organization,
         // or nothing.
         let Some(mailbox_org) = event.org.filter(|o| !o.is_empty()) else {
-            return Ok(None);
+            return nothing;
         };
         let Some(named) = reported_copy(&self.hasher, event.view, mailbox_org) else {
-            return Ok(None);
+            return nothing;
         };
         // Rule 1: the keys delivery recorded for that presentation: the
         // address and domain of the copy, and the network that presented
-        // this stored copy, not another. None once the record is gone:
-        // then only a correction of a living claim counts (rule 3).
-        let keys: Vec<(String, Vec<u8>)> = self
+        // this stored copy, not another. No record while one may still be
+        // written: not yet. None once it is gone: then only a correction
+        // of a living claim counts (rule 3).
+        let record = self
             .store
             .spam()
             .delivery_keys(mailbox_org, &named.reference)
-            .await?
+            .await?;
+        if record.is_none() && (self.clock)() < named.delivered.saturating_add(RECORD_GRACE_SECS) {
+            return Ok(Reported::NotYet);
+        }
+        let keys: Vec<(String, Vec<u8>)> = record
             .unwrap_or_default()
             .into_iter()
             .filter(|(kind, key)| {
@@ -531,11 +574,12 @@ impl ReputationTrainer {
             order: event.given.key().to_vec(),
         };
         let lives = half_lives(&self.engine.settings().0);
-        Ok(self
-            .store
-            .spam()
-            .report_reputation(&report, &keys, lives)
-            .await?)
+        Ok(Reported::Applied(
+            self.store
+                .spam()
+                .report_reputation(&report, &keys, lives)
+                .await?,
+        ))
     }
 }
 
@@ -549,10 +593,13 @@ impl TrainingListener for ReputationTrainer {
         event: &'a Trained<'a>,
     ) -> BoxFuture<'a, std::result::Result<(), String>> {
         Box::pin(async move {
-            self.train(event)
-                .await
-                .map(|_| ())
-                .map_err(|e| e.to_string())
+            match self.train(event).await {
+                Ok(Reported::Applied(_)) => Ok(()),
+                // Rule 1: the feedback queue tells it again with its
+                // back-off.
+                Ok(Reported::NotYet) => Err(NOT_YET.to_owned()),
+                Err(e) => Err(e.to_string()),
+            }
         })
     }
 }

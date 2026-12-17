@@ -37,6 +37,8 @@ struct Env {
     /// What Cy's mailbox holds of each message delivered through
     /// [`Env::analyze`], by id: as inbound SMTP stores it.
     mailbox: std::sync::Mutex<std::collections::HashMap<String, String>>,
+    /// How far the trainers' clock runs ahead (see [`records_go`]).
+    ahead: Arc<std::sync::atomic::AtomicI64>,
 }
 
 async fn env() -> Env {
@@ -88,10 +90,20 @@ fn node(
         ana,
         cy,
         mailbox: Default::default(),
+        ahead: Default::default(),
     }
 }
 
 impl Env {
+    /// A reputation trainer whose clock runs [`Env::ahead`].
+    fn trainer(&self) -> ReputationTrainer {
+        let ahead = self.ahead.clone();
+        ReputationTrainer::with_hasher(self.store.clone(), self.engine.clone(), self.hasher.clone())
+            .with_clock(Arc::new(move || {
+                unix_now() + ahead.load(std::sync::atomic::Ordering::Relaxed)
+            }))
+    }
+
     /// Another node over the same store.
     fn other_node(&self) -> Env {
         node(
@@ -260,14 +272,7 @@ impl Env {
             domain: None,
             given: rp_spam::Given::secs(crate::unix_now()),
         };
-        ReputationTrainer::with_hasher(
-            self.store.clone(),
-            self.engine.clone(),
-            self.hasher.clone(),
-        )
-        .trained(&event)
-        .await
-        .unwrap();
+        self.trainer().trained(&event).await.unwrap();
     }
 
     /// Cy, or an administrator training from her mailbox, reports `raw`.
@@ -286,11 +291,7 @@ impl Env {
             domain: Some("two.test"),
             given: rp_spam::Given::secs(crate::unix_now()),
         };
-        let trainer = ReputationTrainer::with_hasher(
-            self.store.clone(),
-            self.engine.clone(),
-            self.hasher.clone(),
-        );
+        let trainer = self.trainer();
         trainer.trained(&event).await.unwrap();
         // Twice: the feedback worker may repeat an event.
         trainer.trained(&event).await.unwrap();
@@ -1015,8 +1016,7 @@ async fn a_label_told_late_never_replaces_one_given_later() {
     let earlier = rp_spam::Given::of_row(&uuid::Uuid::now_v7().simple().to_string(), now);
     let later = rp_spam::Given::of_row(&uuid::Uuid::now_v7().simple().to_string(), now);
     assert!(earlier < later);
-    let reputation =
-        ReputationTrainer::with_hasher(env.store.clone(), env.engine.clone(), env.hasher.clone());
+    let reputation = env.trainer();
     let campaign = CampaignTrainer::new(env.store.clone(), env.engine.clone());
     // Her ham, given later, is told first; her spam, given before it,
     // arrives late.
@@ -1081,10 +1081,7 @@ async fn tell(
         domain: None,
         given,
     };
-    ReputationTrainer::with_hasher(env.store.clone(), env.engine.clone(), env.hasher.clone())
-        .trained(&event)
-        .await
-        .unwrap();
+    env.trainer().trained(&event).await.unwrap();
     CampaignTrainer::new(env.store.clone(), env.engine.clone())
         .trained(&event)
         .await
@@ -1497,8 +1494,13 @@ fn undelivered(copy: &str) -> String {
 }
 
 /// The delivery records go, as after [`DELIVERY_DAYS`] (the analyzer's
-/// clock may run an hour late).
+/// clock may run an hour late), and the trainers' clock moves on past
+/// them: a missing record is no longer one not written yet.
 async fn records_go(env: &Env) {
+    env.ahead.store(
+        (DELIVERY_DAYS + 1) * 86_400,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     let now = crate::unix_now();
     let lives = half_lives(&env.engine.settings().0);
     while env
@@ -1620,10 +1622,7 @@ async fn tell_on(env: &Env, host: &str, raw: &str, label: Label) {
         domain: None,
         given: given_now(),
     };
-    ReputationTrainer::with_hasher(env.store.clone(), env.engine.clone(), env.hasher.clone())
-        .trained(&event)
-        .await
-        .unwrap();
+    env.trainer().trained(&event).await.unwrap();
 }
 
 /// Review 6 D1, timeline A: an administrator on another node trains Bo's
@@ -1813,4 +1812,65 @@ async fn reports_keep_one_claim_per_copy_and_reporter() {
             }
         }
     }
+}
+
+/// Cy's event for her stored copy of message `id`.
+fn cys_event<'a>(
+    env: &'a Env,
+    view: &'a rp_spam::MessageView,
+    raw: &'a str,
+    ids: &'a (String, String),
+) -> Trained<'a> {
+    let _ = env;
+    Trained {
+        view,
+        raw: raw.as_bytes(),
+        label: Label::Spam,
+        previous: None,
+        source: Source::User,
+        account: Some(&ids.1),
+        org: Some(&ids.0),
+        domain: Some("two.test"),
+        given: rp_spam::Given::secs(crate::unix_now()),
+    }
+}
+
+/// Review 7 F2: Cy reports a message seconds after it was delivered,
+/// before the delivery buffer wrote its record. No record is a hint: the
+/// trainer answers "not yet", and the event, told again once the record is
+/// there, counts.
+#[tokio::test]
+async fn a_report_before_its_delivery_record_is_told_again() {
+    let env = env().await;
+    env.analyze("early", true, Purpose::Delivery).await;
+    let raw = env.mailbox.lock().unwrap()["early"].clone();
+    let view = rp_spam::MessageView::parse(raw.as_bytes(), &Limits::default());
+    let ids = (env.cy.org_id.to_string(), env.cy.id.to_string());
+    let event = cys_event(&env, &view, &raw, &ids);
+    assert_eq!(env.trainer().trained(&event).await, Err(NOT_YET.to_owned()));
+    env.flush().await;
+    env.trainer().trained(&event).await.unwrap();
+    let two = env.cy.org_id.to_string();
+    assert!(spam_in(&env, &two).await > 0.9, "the early report was lost");
+}
+
+/// Rule 1: once a record could no longer be written (the writer gives up
+/// within minutes), its absence is final: the report counts nothing and is
+/// not told again.
+#[tokio::test]
+async fn a_report_whose_record_never_came_ends() {
+    let env = env().await;
+    env.analyze("lost", true, Purpose::Delivery).await;
+    let raw = env.mailbox.lock().unwrap()["lost"].clone();
+    let view = rp_spam::MessageView::parse(raw.as_bytes(), &Limits::default());
+    let ids = (env.cy.org_id.to_string(), env.cy.id.to_string());
+    let event = cys_event(&env, &view, &raw, &ids);
+    // The analyzers' clock runs an hour late; past it and the grace.
+    env.ahead.store(
+        3600 + RECORD_GRACE_SECS,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    env.trainer().trained(&event).await.unwrap();
+    let two = env.cy.org_id.to_string();
+    assert_eq!(spam_in(&env, &two).await, 0.0);
 }
