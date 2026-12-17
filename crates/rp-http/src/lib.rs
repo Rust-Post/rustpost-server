@@ -595,6 +595,29 @@ pub async fn serve_router(
     tls: Option<HttpsAcceptor>,
     max_connections: usize,
 ) -> anyhow::Result<()> {
+    serve_connections(listener, router, tls, max_connections, false).await
+}
+
+/// As [`serve_router`], but HTTP/1.1 only: a client that speaks HTTP/2
+/// (prior knowledge, or over TLS whatever ALPN said) gets no answer. For
+/// internal listeners, where one connection must not carry hundreds of
+/// concurrent requests (the AI node endpoint, docs/classify.md 1).
+pub async fn serve_router_http1(
+    listener: TcpListener,
+    router: Router,
+    tls: Option<HttpsAcceptor>,
+    max_connections: usize,
+) -> anyhow::Result<()> {
+    serve_connections(listener, router, tls, max_connections, true).await
+}
+
+async fn serve_connections(
+    listener: TcpListener,
+    router: Router,
+    tls: Option<HttpsAcceptor>,
+    max_connections: usize,
+    http1_only: bool,
+) -> anyhow::Result<()> {
     let slots = Arc::new(Semaphore::new(max_connections));
     let mut connections = tokio::task::JoinSet::new();
     loop {
@@ -629,16 +652,26 @@ pub async fn serve_router(
                 request.extensions_mut().insert(Peer(peer));
                 router.clone().oneshot(request)
             });
-            let mut builder = auto::Builder::new(TokioExecutor::new());
-            builder
-                .http1()
-                .timer(TokioTimer::new())
-                .header_read_timeout(HEADER_TIMEOUT);
-            builder.http2().timer(TokioTimer::new());
-            if let Err(error) = builder
-                .serve_connection(TokioIo::new(stream), service)
-                .await
-            {
+            let result = if http1_only {
+                hyper::server::conn::http1::Builder::new()
+                    .timer(TokioTimer::new())
+                    .header_read_timeout(HEADER_TIMEOUT)
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await
+                    .map_err(|e| e.to_string())
+            } else {
+                let mut builder = auto::Builder::new(TokioExecutor::new());
+                builder
+                    .http1()
+                    .timer(TokioTimer::new())
+                    .header_read_timeout(HEADER_TIMEOUT);
+                builder.http2().timer(TokioTimer::new());
+                builder
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await
+                    .map_err(|e| e.to_string())
+            };
+            if let Err(error) = result {
                 tracing::debug!(%peer, %error, "http connection ended with error");
             }
         });

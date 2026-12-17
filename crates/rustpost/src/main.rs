@@ -1230,7 +1230,8 @@ async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<
             .await
             .with_context(|| format!("binding the AI node endpoint on {addr}"))?;
         tracing::info!(%addr, tls = tls.is_some(), "ai node endpoint listening");
-        tasks.spawn(rp_http::serve_router(
+        // HTTP/1.1 only: one request per connection at a time.
+        tasks.spawn(rp_http::serve_router_http1(
             listener,
             router,
             tls,

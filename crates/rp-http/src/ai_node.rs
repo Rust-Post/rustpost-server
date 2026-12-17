@@ -10,7 +10,11 @@
 //!    from this node's clock, is refused (401) before its body is read.
 //!    The body is read up to `MAX_REQUEST_BYTES` and no further (413),
 //!    within [`BODY_TIMEOUT`] (408), so a slow sender cannot hold the
-//!    listener's connections.
+//!    listener's connections. At most [`MAX_BODY_READS`] bodies are read
+//!    at once on the whole listener, before anything is authenticated;
+//!    one more is refused at once (503). The listener speaks HTTP/1.1 only
+//!    (`serve_router_http1`), so one connection carries one request at a
+//!    time, never hundreds of streams.
 //! 2. Requests without a valid MAC of the key derived from the
 //!    installation secret are refused (401) before the body is parsed.
 //! 3. The model runs on the blocking pool under the same bound as this
@@ -33,12 +37,17 @@ use std::sync::Arc;
 
 /// How long the body of a request may take to arrive.
 pub const BODY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Bodies read at once, before their MAC is checked: at most this many
+/// times `MAX_REQUEST_BYTES` in memory for unauthenticated requests.
+pub const MAX_BODY_READS: usize = 32;
 
 #[derive(Clone)]
 struct Node {
     spam: Arc<SpamRuntime>,
     classify: Arc<ClassifyRuntime>,
     key: [u8; 32],
+    /// Rule 1: the body reads in flight.
+    reads: Arc<tokio::sync::Semaphore>,
 }
 
 /// The endpoint's routes; any other path is a 404. `key` is
@@ -52,6 +61,7 @@ pub fn ai_node_router(
         spam,
         classify,
         key,
+        reads: Arc::new(tokio::sync::Semaphore::new(MAX_BODY_READS)),
     })
 }
 
@@ -71,6 +81,9 @@ async fn phishing(State(node): State<Node>, headers: HeaderMap, body: Body) -> R
     if let Err(refusal) = precheck(now, text(TIME_HEADER), text(MAC_HEADER)) {
         return refused(refusal.status());
     }
+    let Ok(reading) = node.reads.clone().try_acquire_owned() else {
+        return refused(503);
+    };
     let body = match tokio::time::timeout(BODY_TIMEOUT, to_bytes(body, MAX_REQUEST_BYTES)).await {
         Ok(Ok(body)) => body,
         Ok(Err(_)) => return refused(413),
@@ -81,6 +94,9 @@ async fn phishing(State(node): State<Node>, headers: HeaderMap, body: Body) -> R
         Ok(verified) => verified,
         Err(refusal) => return refused(refusal.status()),
     };
+    // Authenticated: the body no longer counts against rule 1's bound.
+    drop(reading);
+    drop(body);
     // Rule 3: the same bound as this node's own messages.
     let settings = node.spam.engine.settings().0;
     let llm = node.classify.local().clone();
@@ -241,7 +257,7 @@ mod tests {
         let router = ai_node_router(spam, classify, key(&secret));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(crate::serve_router(listener, router, None, 16));
+        let server = tokio::spawn(crate::serve_router_http1(listener, router, None, 16));
         let ask = |secret: [u8; 32]| {
             let url = url.clone();
             async move {
@@ -309,7 +325,7 @@ mod tests {
         let secret = [7u8; 32];
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(crate::serve_router(
+        let server = tokio::spawn(crate::serve_router_http1(
             listener,
             ai_node_router(spam, classify, key(&secret)),
             None,
@@ -399,7 +415,7 @@ mod tests {
         let router = ai_node_router(spam, classify, key(&[3u8; 32]));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(crate::serve_router(listener, router, None, 4));
+        let server = tokio::spawn(crate::serve_router_http1(listener, router, None, 4));
         // Announces a body it never sends, without the headers.
         let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
         tcp.write_all(
@@ -413,6 +429,101 @@ mod tests {
             .expect("answered without waiting for the body")
             .unwrap();
         assert_eq!(&answer, b"HTTP/1.1 401");
+        server.abort();
+    }
+
+    /// Review D1: HTTP/2 would let one connection hold hundreds of
+    /// unauthenticated bodies. The listener speaks HTTP/1.1 only: an h2
+    /// client with prior knowledge gets no request through.
+    #[tokio::test]
+    async fn the_endpoint_does_not_speak_http2() {
+        let (spam, classify) = ai_node(0.5).await;
+        let router = ai_node_router(spam, classify, key(&[3u8; 32]));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(crate::serve_router_http1(listener, router, None, 16));
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let attempt = async {
+            let (mut client, connection) = h2::client::handshake(tcp).await.ok()?;
+            tokio::spawn(connection);
+            let request = axum::http::Request::post(format!("http://ai{PATH}"))
+                .header(TIME_HEADER, now().to_string())
+                .header(MAC_HEADER, "0".repeat(64))
+                .body(())
+                .unwrap();
+            let (response, _stream) = client.send_request(request, false).ok()?;
+            response.await.ok()
+        };
+        let answered = tokio::time::timeout(Duration::from_secs(5), attempt)
+            .await
+            .expect("the attempt ended");
+        assert!(
+            answered.is_none(),
+            "an h2 request was answered: {answered:?}"
+        );
+        server.abort();
+    }
+
+    /// Review D1: at most `MAX_BODY_READS` unauthenticated bodies are read
+    /// at once on the whole listener; one more is refused at once, and the
+    /// places come back when those senders go.
+    #[tokio::test]
+    async fn body_reads_before_authentication_are_bounded() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (spam, classify) = ai_node(0.5).await;
+        let router = ai_node_router(spam, classify, key(&[3u8; 32]));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(crate::serve_router_http1(listener, router, None, 256));
+        // Headers that pass the first look, and a body that never ends.
+        let head = || {
+            format!(
+                "POST {PATH} HTTP/1.1\r\nhost: ai\r\n{TIME_HEADER}: {}\r\n{MAC_HEADER}: {}\r\n\
+                 content-length: 60000\r\n\r\npartial",
+                now(),
+                "0".repeat(64)
+            )
+        };
+        let mut held = Vec::new();
+        for _ in 0..MAX_BODY_READS {
+            let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+            tcp.write_all(head().as_bytes()).await.unwrap();
+            held.push(tcp);
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let status = |mut tcp: tokio::net::TcpStream| async move {
+            tcp.write_all(head().as_bytes()).await.unwrap();
+            let mut answer = [0u8; 12];
+            tokio::time::timeout(Duration::from_secs(2), tcp.read_exact(&mut answer))
+                .await
+                .map(|r| r.map(|_| String::from_utf8_lossy(&answer).into_owned()))
+        };
+        let extra = tokio::net::TcpStream::connect(addr).await.unwrap();
+        assert_eq!(
+            status(extra).await.expect("refused at once").unwrap(),
+            "HTTP/1.1 503"
+        );
+        // The senders go: their places come back.
+        drop(held);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        tcp.write_all(
+            format!(
+                "POST {PATH} HTTP/1.1\r\nhost: ai\r\n{TIME_HEADER}: {}\r\n{MAC_HEADER}: {}\r\n\
+                 content-length: 2\r\n\r\n{{}}",
+                now(),
+                "0".repeat(64)
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut answer = [0u8; 12];
+        tokio::time::timeout(Duration::from_secs(2), tcp.read_exact(&mut answer))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&answer, b"HTTP/1.1 401", "a whole body with a wrong MAC");
         server.abort();
     }
 }

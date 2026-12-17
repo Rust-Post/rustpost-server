@@ -134,7 +134,11 @@ node not on loopback.
 
 1. A request without the time and MAC headers, or with a time too far
    off, is refused (401) before its body is read; a body over 64 KiB is
-   refused (413), and one that takes over 10 seconds to arrive (408).
+   refused (413), and one that takes over 10 seconds to arrive (408). At
+   most 32 bodies are read at once on the listener before their MAC is
+   checked (2 MiB at most); one more is refused at once (503). The
+   listener speaks HTTP/1.1 only, so a connection carries one request at
+   a time, and at most 256 connections are open.
 2. Every request carries the time and an HMAC-SHA-256 over the time, the
    path and the body, with a key derived from the installation secret
    (the one in PostgreSQL that the learners derive their keys from) for
