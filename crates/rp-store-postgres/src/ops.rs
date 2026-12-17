@@ -439,8 +439,13 @@ pub async fn delete_domain(conn: &mut Conn, domain: String) -> Result<()> {
         .map_err(map_err)?;
     // The signing keys go with the domain, including the table
     // nodes of the previous version still read, and so do its filter
-    // overrides.
-    for table in ["dkim_signing_key", "dkim_key", "sieve_domain_settings"] {
+    // overrides and its attachment policy.
+    for table in [
+        "dkim_signing_key",
+        "dkim_key",
+        "sieve_domain_settings",
+        "attachment_policy",
+    ] {
         let sql = format!("DELETE FROM {table} WHERE domain = $1");
         sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(&info.name)

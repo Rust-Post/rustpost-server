@@ -7,6 +7,7 @@
 //! Only `rp-mail` may call the mutating methods.
 
 mod antispam;
+mod attachments;
 pub mod calendar;
 mod compose;
 pub mod conformance;
@@ -24,6 +25,7 @@ pub use antispam::{
     AntispamSenderRecord, AntispamSettingsRecord, AntispamSettingsUpdate, CONFLICT_ANTISPAM_SENDER,
     CONFLICT_ANTISPAM_ZONE,
 };
+pub use attachments::AttachmentPolicyRecord;
 pub use calendar::CalendarStore;
 pub use compose::{IdentityRecord, NewSubmission, NewUpload, Submission, Upload};
 pub use contacts::{ContactStore, DirectoryFields, DirectoryUpdate};
@@ -1081,6 +1083,21 @@ pub trait Store: Send + Sync + 'static {
     /// `Conflict(CONFLICT_ANTISPAM_SENDER)` when `(kind, value)` exists.
     async fn add_antispam_sender(&self, sender: AntispamSenderRecord) -> Result<()>;
     async fn delete_antispam_sender(&self, id: &str) -> Result<()>;
+
+    // Blocked attachment types (docs/attachments.md). Domains are passed
+    // normalised.
+
+    /// The stored policies of those of `domains` that have one.
+    async fn attachment_policies(&self, domains: &[String]) -> Result<Vec<AttachmentPolicyRecord>>;
+    /// Saves `record` as revision `expected + 1`, only if the stored
+    /// revision is `expected` (0: none stored), in one statement, and
+    /// returns what was saved; `None` when the revision was another.
+    /// `NotFound` for an unknown domain. `record.revision` is ignored.
+    async fn save_attachment_policy(
+        &self,
+        record: AttachmentPolicyRecord,
+        expected: i64,
+    ) -> Result<Option<AttachmentPolicyRecord>>;
 
     async fn blob_refs(&self, org: OrgId, hash: &BlobHash) -> Result<i64>;
 
