@@ -55,9 +55,9 @@
 //!    analyses since the last warning, so an outage does not flood the
 //!    log.
 //! 10. A breaker's probe may take as long as any attempt can
-//!    ([`settled_budget`] of the settings, not one message's remaining
-//!    budget), so a probe that answers within its share is never settled
-//!    as failed first.
+//!     ([`settled_budget`] of the settings, not one message's remaining
+//!     budget), so a probe that answers within its share is never settled
+//!     as failed first.
 //!
 //! The protocol ([`serve`]): requests are authenticated with a key
 //! derived from the installation secret for this purpose alone

@@ -39,8 +39,8 @@
 //!    [`Role::Client`] never loads a model or claims a row; its `llm`
 //!    analyzer asks the AI nodes (`rp_spam::remote`).
 //! 10. Every node writes its role and its view of the models to
-//!    `spam_classify_nodes` every [`TICK`], so the status endpoint of any
-//!    node shows the whole cluster.
+//!     `spam_classify_nodes` every [`TICK`], so the status endpoint of any
+//!     node shows the whole cluster.
 
 use crate::spam::SpamRuntime;
 use crate::{Mail, unix_now};
