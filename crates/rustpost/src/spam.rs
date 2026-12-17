@@ -118,7 +118,7 @@ impl SpamParts {
         let models = rp_mail::spam_model::Models::new(mail, engine.clone(), ml, node.clone());
         let listeners: Vec<Arc<dyn TrainingListener>> = vec![
             Arc::new(
-                ReputationTrainer::new(store.clone(), engine.clone(), &config.hostname)
+                ReputationTrainer::new(store.clone(), engine.clone())
                     .await
                     .context("setting up reputation feedback")?,
             ),

@@ -518,9 +518,10 @@ network once per network that presented it, since a DKIM-signed copy can
 be replayed from anywhere. Which presentation a stored message is comes
 from the `X-Spam-Copy` field inbound SMTP writes for each recipient
 organization: the organization's reference to the copy, the presenting
-network, and a MAC (HMAC-SHA-256, a key derived from the installation
-secret for this alone) over both, the organization and the message's
-digest. It verifies only for that organization and in that very message:
+network, the copy's identity without an organization (masked per
+organization, so tokens of two organizations cannot be linked), and a MAC
+(HMAC-SHA-256, a key derived from the installation secret for this alone)
+over all three, the organization and the message's digest. It verifies only for that organization and in that very message:
 moved into another message, such as a user's own text appended over IMAP,
 it names nothing, and exactly one distinct field must verify. It is never
 derived again from other header fields, which the client writes (a HELO
@@ -528,17 +529,16 @@ can put any address in our `Received` field) or which change once stored.
 Inbound SMTP and local delivery remove the `X-Spam-*` fields a sender
 wrote.
 
-Claims: a report claims, per reporter, a claim key: the organization's
-reference to the copy for a user; for an administrator or an import, the
-copy named without an organization, computed from the stored message
-alone whether the keys counted come from the delivery record or from the
-fallback below: the message digest with the sender this server's own
-`Authentication-Results` field names (address and domain when the
-analyzer's own authentication function, applied to that field, finds the
-From domain authenticated; else the network). So a copy trained from two
-organizations' mailboxes, or once through each path in any order, counts
-once in the global counters, while two senders of one text are two
-claims; the fingerprint for a campaign. The claim is the only record of what the
+Claims: a report claims, per reporter, a claim key fixed when the copy
+was delivered and read from its token, never parsed or looked up later:
+the organization's reference to the copy for a user; the copy's identity
+without an organization for an administrator or an import, so a copy
+trained from two organizations' mailboxes, on any node, after any rename
+and once its delivery records are gone, counts once in the global
+counters, while two senders of one text are two copies; the fingerprint
+for a campaign. A first report counts on the delivery record's keys;
+without that record it counts nothing and makes no claim. A correction is
+honoured while its claim lives, with or without the record. The claim is the only record of what the
 reporter's reports counted: the label, where it falls in the order labels
 were given, when it was given, and the keys (or fingerprint) it was
 counted on, fixed by its first report. One function decides every report
@@ -558,8 +558,10 @@ counts do not decay; a reputation claim goes once one message given when
 it was has decayed below the amount the counters' own purge drops; a
 reset of a key removes the key from every claim counted on it, in the
 transaction that deletes its counters, so a later correction of an older
-report takes nothing back from the fresh counters, and deletes a claim
-left with no key, so its reporter's next report counts as a first one.
+report takes nothing back from the fresh counters; a claim left with no
+key counts nothing but keeps its order, so its reporter's next report
+counts as a first one and a label told late that an earlier one
+superseded counts nothing.
 Purges never wait for a writer: a row a report, a delivery or a reset
 holds is skipped until the next run, so a purge takes part in no lock
 cycle. A known limit: a reset rewrites every claim counted on its key
@@ -574,16 +576,10 @@ user, or older) changes no sender's reputation. Recipients of one
 organization with the same fields share one stored copy. Past the copy
 budget of inbound SMTP, when recipients of several organizations share
 one, a recipient whose copy names another organization reports nothing.
-Administrator training of a message without such a record falls
-back to this server's own `Authentication-Results` field, read back into
-the results inbound SMTP wrote it from and judged by the analyzer's own
-authentication function, so the fallback and the delivery agree (the
-address and domain only when the From domain authenticated, the network
-from its `policy.iprev`). A user can write such a field into a message they append, so
-this fallback is only as good as the mailbox it trains from: an
-administrator should train global reputation only from mailboxes whose
-messages arrived by delivery (for example a shared spam trap), not from a
-user's own folder.
+A message without a verifying token changes no sender's reputation for
+anyone, administrators included: no header field a user can write stands
+in for it, so an administrator may train global reputation from any
+mailbox.
 
 ### llm (Cpu, lane F)
 

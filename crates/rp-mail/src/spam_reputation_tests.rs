@@ -264,7 +264,6 @@ impl Env {
             self.store.clone(),
             self.engine.clone(),
             self.hasher.clone(),
-            HOST,
         )
         .trained(&event)
         .await
@@ -291,7 +290,6 @@ impl Env {
             self.store.clone(),
             self.engine.clone(),
             self.hasher.clone(),
-            HOST,
         );
         trainer.trained(&event).await.unwrap();
         // Twice: the feedback worker may repeat an event.
@@ -469,8 +467,8 @@ async fn reputation_and_campaigns_end_to_end() {
 
 /// A message that was never delivered to the reporter's organization (one
 /// she appended or wrote herself) changes no sender's reputation, whatever
-/// its `Authentication-Results` claims; an administrator's training of it
-/// falls back to that field.
+/// its `Authentication-Results` claims, for anyone: an administrator's
+/// training of it counts nothing either (rule 4).
 #[tokio::test]
 async fn reports_of_messages_never_delivered_change_no_reputation() {
     let env = env().await;
@@ -507,8 +505,7 @@ async fn reports_of_messages_never_delivered_change_no_reputation() {
         .spam_reputation(&parse_key("domain", "bank.test").unwrap())
         .await
         .unwrap();
-    assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].org, "", "administrator training is global");
+    assert!(entries.is_empty(), "{entries:?}");
 }
 
 #[tokio::test]
@@ -1018,12 +1015,8 @@ async fn a_label_told_late_never_replaces_one_given_later() {
     let earlier = rp_spam::Given::of_row(&uuid::Uuid::now_v7().simple().to_string(), now);
     let later = rp_spam::Given::of_row(&uuid::Uuid::now_v7().simple().to_string(), now);
     assert!(earlier < later);
-    let reputation = ReputationTrainer::with_hasher(
-        env.store.clone(),
-        env.engine.clone(),
-        env.hasher.clone(),
-        HOST,
-    );
+    let reputation =
+        ReputationTrainer::with_hasher(env.store.clone(), env.engine.clone(), env.hasher.clone());
     let campaign = CampaignTrainer::new(env.store.clone(), env.engine.clone());
     // Her ham, given later, is told first; her spam, given before it,
     // arrives late.
@@ -1088,15 +1081,10 @@ async fn tell(
         domain: None,
         given,
     };
-    ReputationTrainer::with_hasher(
-        env.store.clone(),
-        env.engine.clone(),
-        env.hasher.clone(),
-        HOST,
-    )
-    .trained(&event)
-    .await
-    .unwrap();
+    ReputationTrainer::with_hasher(env.store.clone(), env.engine.clone(), env.hasher.clone())
+        .trained(&event)
+        .await
+        .unwrap();
     CampaignTrainer::new(env.store.clone(), env.engine.clone())
         .trained(&event)
         .await
@@ -1470,123 +1458,6 @@ async fn an_administrator_reports_a_replayed_authenticated_copy_once() {
     assert!((global.counters.spam - 1.0).abs() < 0.01, "{global:?}");
 }
 
-/// Administrator training of messages without a delivery record (rule 4)
-/// claims the copy too: two senders of one text, as our own
-/// `Authentication-Results` names them, are two claims.
-#[tokio::test]
-async fn an_administrator_trains_two_senders_of_one_text_without_deliveries() {
-    let env = env().await;
-    let text = |ip: &str| {
-        format!(
-            "Authentication-Results: {HOST};\r\n\tspf=fail smtp.mailfrom=bo@partner.test;\r\n\
-             \tdkim=none;\r\n\tdmarc=fail (p=reject) header.from=partner.test;\r\n\
-             \tiprev=pass policy.iprev={ip}\r\n\
-             From: Bo <bo@partner.test>\r\nSubject: hi\r\nMessage-ID: <same@x.test>\r\n\r\n{BODY}\r\n"
-        )
-    };
-    let bos = text("198.51.100.7");
-    let eves = text("203.0.113.9");
-    assert_eq!(digest_of(&bos), digest_of(&eves));
-    tell(&env, &bos, Label::Ham, Source::Admin, &env.cy, given_now()).await;
-    tell(
-        &env,
-        &eves,
-        Label::Spam,
-        Source::Admin,
-        &env.cy,
-        given_now(),
-    )
-    .await;
-    let bo = global_of(&env, "198.51.100.7").await;
-    let eve = global_of(&env, "203.0.113.9").await;
-    assert!(
-        (eve.0 - 1.0).abs() < 0.01 && bo.0.abs() < 0.01 && (bo.1 - 1.0).abs() < 0.01,
-        "Bo (spam, ham) {bo:?}, Eve {eve:?}"
-    );
-}
-
-/// Review 5 D1: the analyzer authenticates a relaxed-aligned SPF pass.
-/// The administrator's spam, while the delivery is recorded, and the ham
-/// after the delivery window (rule 4's fallback) claim the same copy:
-/// the ham takes the spam back.
-#[tokio::test]
-async fn an_administrators_correction_after_the_delivery_window_takes_the_label_back() {
-    let env = env().await;
-    let raw = format!(
-        "Authentication-Results: {HOST};\r\n\tspf=pass smtp.mailfrom=bounce@mail.partner.test;\r\n\
-         \tdkim=none;\r\n\tdmarc=none header.from=partner.test;\r\n\
-         \tiprev=pass policy.iprev=198.51.100.7\r\n\
-         From: Bo <bo@partner.test>\r\nSubject: hi\r\nMessage-ID: <d1@partner.test>\r\n\r\n{BODY}\r\n"
-    );
-    let view = rp_spam::MessageView::parse(raw.as_bytes(), &Limits::default());
-    let mut auth = rp_antispam::AuthResults::temp_error();
-    auth.spf.result = rp_antispam::Outcome::Pass;
-    auth.spf.domain = "mail.partner.test".into();
-    auth.dmarc.result = rp_antispam::Outcome::None;
-    let analyzer = rp_spam::engine::authenticated_domain(&auth, &view);
-    assert_eq!(analyzer.as_deref(), Some("partner.test"));
-    // Our own field says the same: the fallback judges authentication
-    // with the analyzer's function.
-    assert!(
-        message_keys(raw.as_bytes(), &view, HOST)
-            .iter()
-            .any(|k| k.kind == KeyKind::Domain)
-    );
-    let stamped = env
-        .analyze_copy(
-            &raw,
-            "bounce@mail.partner.test",
-            "198.51.100.7",
-            analyzer.as_deref(),
-        )
-        .await;
-    env.flush().await;
-    tell(
-        &env,
-        &stamped,
-        Label::Spam,
-        Source::Admin,
-        &env.cy,
-        given_now(),
-    )
-    .await;
-    // The delivery window passes (the analyzer's clock runs an hour late).
-    let now = crate::unix_now();
-    let lives = half_lives(&env.engine.settings().0);
-    while env
-        .store
-        .spam()
-        .purge_reputation(0, now + 2 * 86_400, now, lives, 0.01, 1000)
-        .await
-        .unwrap()
-        > 0
-    {}
-    tell(
-        &env,
-        &stamped,
-        Label::Ham,
-        Source::Admin,
-        &env.cy,
-        given_now(),
-    )
-    .await;
-    let mail = Mail::new(
-        env.store.clone(),
-        Arc::new(rp_blob::FsBlobStore::new(std::env::temp_dir())),
-    );
-    let domain = mail
-        .spam_reputation(&parse_key("domain", "partner.test").unwrap())
-        .await
-        .unwrap();
-    let g = domain.iter().find(|e| e.org.is_empty()).unwrap();
-    let ip = global_of(&env, "198.51.100.7").await;
-    assert!(
-        g.counters.spam.abs() < 0.01 && ip.0.abs() < 0.01,
-        "the correction took the spam back: domain {:?}, ip (spam, ham) {ip:?}",
-        g.counters
-    );
-}
-
 /// Global (administrator) counters of a key, `(spam, ham)`.
 async fn global(env: &Env, kind: &str, key: &str) -> (f64, f64) {
     let mail = Mail::new(
@@ -1601,24 +1472,23 @@ async fn global(env: &Env, kind: &str, key: &str) -> (f64, f64) {
         .map_or((0.0, 0.0), |e| (e.counters.spam, e.counters.ham))
 }
 
-/// A stored copy of `raw` from Bo's server whose own
-/// `Authentication-Results` the analyzer judges as inbound SMTP would.
-async fn delivered_copy(env: &Env, raw: &str) -> String {
-    let view = rp_spam::MessageView::parse(raw.as_bytes(), &Limits::default());
-    let (auth, _) = our_results(raw.as_bytes(), HOST).unwrap();
-    let authenticated = rp_spam::engine::authenticated_domain(&auth, &view);
-    env.analyze_copy(
-        raw,
-        "bounce@mail.partner.test",
-        "198.51.100.7",
-        authenticated.as_deref(),
-    )
-    .await
+/// Cy's organization's counters of a key, `(spam, ham)`.
+async fn own(env: &Env, kind: &str, key: &str) -> (f64, f64) {
+    let mail = Mail::new(
+        env.store.clone(),
+        Arc::new(rp_blob::FsBlobStore::new(std::env::temp_dir())),
+    );
+    let org = env.cy.org_id.to_string();
+    mail.spam_reputation(&parse_key(kind, key).unwrap())
+        .await
+        .unwrap()
+        .iter()
+        .find(|e| e.org == org)
+        .map_or((0.0, 0.0), |e| (e.counters.spam, e.counters.ham))
 }
 
 /// The same stored message without its `X-Spam-Copy` field: it names no
-/// delivery (an import, a stamp that does not verify), so an
-/// administrator's report of it takes rule 4's path.
+/// copy (an import, a message appended or written by the user).
 fn undelivered(copy: &str) -> String {
     copy.split("\r\n")
         .filter(|line| !line.starts_with("X-Spam-Copy:"))
@@ -1626,93 +1496,202 @@ fn undelivered(copy: &str) -> String {
         .join("\r\n")
 }
 
-/// Bo's message with our field saying `results`.
-fn with_results(id: &str, results: &str) -> String {
-    format!(
-        "Authentication-Results: {HOST};\r\n\t{results};\r\n\
-         \tiprev=pass policy.iprev=198.51.100.7\r\n\
-         From: Bo <bo@partner.test>\r\nSubject: hi\r\nMessage-ID: <{id}@partner.test>\r\n\r\n{BODY}\r\n"
-    )
+/// The delivery records go, as after [`DELIVERY_DAYS`] (the analyzer's
+/// clock may run an hour late).
+async fn records_go(env: &Env) {
+    let now = crate::unix_now();
+    let lives = half_lives(&env.engine.settings().0);
+    while env
+        .store
+        .spam()
+        .purge_reputation(0, now + 2 * 86_400, now, lives, 0.01, 1000)
+        .await
+        .unwrap()
+        > 0
+    {}
 }
 
-/// Review 5 D1, the class: an administrator's report of one copy is one
-/// claim whichever path supplies the keys (the delivery record, or our
-/// own field without one) and in either order: authenticated by DMARC,
-/// by a relaxed-aligned SPF pass without DMARC, and not at all.
+/// Bo's authenticated copy, delivered to Cy.
+async fn bos_copy(env: &Env, id: &str) -> String {
+    let text = format!(
+        "From: Bo <bo@partner.test>\r\nSubject: hi\r\nMessage-ID: <{id}@partner.test>\r\n\r\n{BODY}\r\n"
+    );
+    env.analyze_copy(
+        &text,
+        "bo@partner.test",
+        "198.51.100.7",
+        Some("partner.test"),
+    )
+    .await
+}
+
+/// Rule 3: a correction is honoured while its claim lives, once the
+/// delivery record is gone too, for an administrator and for a user: it
+/// takes the label back on the claim's keys and counts the new one there.
 #[tokio::test]
-async fn an_administrator_reports_a_copy_once_through_either_path() {
-    let cases = [
-        (
-            "pass",
-            "spf=pass smtp.mailfrom=bo@partner.test;\r\n\tdkim=none;\r\n\tdmarc=pass (p=reject) header.from=partner.test",
-            true,
-        ),
-        (
-            "none",
-            "spf=pass smtp.mailfrom=bounce@mail.partner.test;\r\n\tdkim=none;\r\n\tdmarc=none header.from=partner.test",
-            true,
-        ),
-        (
-            "fail",
-            "spf=fail smtp.mailfrom=bo@partner.test;\r\n\tdkim=none;\r\n\tdmarc=fail (p=reject) header.from=partner.test",
-            false,
-        ),
-    ];
-    for (name, results, authenticated) in cases {
-        for delivered_first in [true, false] {
-            let env = env().await;
-            let copy = delivered_copy(&env, &with_results(name, results)).await;
-            env.flush().await;
-            let (first, second) = if delivered_first {
-                (copy.clone(), undelivered(&copy))
-            } else {
-                (undelivered(&copy), copy.clone())
-            };
-            tell(
-                &env,
-                &first,
-                Label::Spam,
-                Source::Admin,
-                &env.cy,
-                given_now(),
-            )
-            .await;
-            tell(
-                &env,
-                &second,
-                Label::Ham,
-                Source::Admin,
-                &env.cy,
-                given_now(),
-            )
-            .await;
-            let ip = global(&env, "ip", "198.51.100.7").await;
-            let domain = global(&env, "domain", "partner.test").await;
-            let case = format!("{name}, delivered first: {delivered_first}");
-            assert!(
-                ip.0.abs() < 0.01 && (ip.1 - 1.0).abs() < 0.01,
-                "{case}: ip {ip:?}"
-            );
-            if authenticated {
-                assert!(
-                    domain.0.abs() < 0.01 && (domain.1 - 1.0).abs() < 0.01,
-                    "{case}: domain {domain:?}"
-                );
-            } else {
-                assert_eq!(domain, (0.0, 0.0), "{case}");
+async fn a_correction_after_the_delivery_window_takes_the_label_back() {
+    for source in [Source::Admin, Source::User] {
+        let env = env().await;
+        let copy = bos_copy(&env, "late").await;
+        env.flush().await;
+        tell(&env, &copy, Label::Spam, source, &env.cy, given_now()).await;
+        records_go(&env).await;
+        tell(&env, &copy, Label::Ham, source, &env.cy, given_now()).await;
+        let counters = |kind: &'static str, key: &'static str| {
+            let env = &env;
+            async move {
+                if source.is_admin() {
+                    global(env, kind, key).await
+                } else {
+                    own(env, kind, key).await
+                }
             }
+        };
+        for (kind, key) in [("domain", "partner.test"), ("ip", "198.51.100.7")] {
+            let (spam, ham) = counters(kind, key).await;
+            assert!(
+                spam.abs() < 0.01 && (ham - 1.0).abs() < 0.01,
+                "{source:?}: {kind} (spam, ham) ({spam}, {ham})"
+            );
         }
     }
 }
 
-/// An administrator's reports, against a model of their claims: copies
-/// of one text from two senders (one authenticated, one not) and another
-/// authenticated copy, reported spam or ham at random through either path
-/// with labels given in any order (some told late). After every report,
-/// every global counter is the sum over the copies of the label given
-/// last, on the keys of the copy's first report.
+/// Rule 1: without its delivery record, a first report counts nothing and
+/// makes no claim, an administrator's included; the reporter's later
+/// label counts nothing either.
 #[tokio::test]
-async fn administrator_reports_through_both_paths_keep_one_claim_per_copy() {
+async fn a_first_report_after_the_delivery_window_counts_nothing() {
+    for source in [Source::Admin, Source::User] {
+        let env = env().await;
+        let copy = bos_copy(&env, "gone").await;
+        env.flush().await;
+        records_go(&env).await;
+        tell(&env, &copy, Label::Spam, source, &env.cy, given_now()).await;
+        tell(&env, &copy, Label::Ham, source, &env.cy, given_now()).await;
+        for (kind, key) in [("domain", "partner.test"), ("ip", "198.51.100.7")] {
+            assert_eq!(
+                global(&env, kind, key).await,
+                (0.0, 0.0),
+                "{source:?} {kind}"
+            );
+            assert_eq!(own(&env, kind, key).await, (0.0, 0.0), "{source:?} {kind}");
+        }
+    }
+}
+
+/// Rule 4: a message without a verifying token changes no sender's
+/// reputation for anyone, administrators included, whatever our own
+/// `Authentication-Results` field in it says.
+#[tokio::test]
+async fn a_message_without_a_token_changes_nothing_even_for_an_administrator() {
+    let env = env().await;
+    let copy = bos_copy(&env, "untokened").await;
+    env.flush().await;
+    assert!(copy.contains("Authentication-Results: "));
+    tell(
+        &env,
+        &undelivered(&copy),
+        Label::Spam,
+        Source::Admin,
+        &env.cy,
+        given_now(),
+    )
+    .await;
+    for (kind, key) in [("domain", "partner.test"), ("ip", "198.51.100.7")] {
+        assert_eq!(global(&env, kind, key).await, (0.0, 0.0), "{kind}");
+    }
+}
+
+/// The reviewer's trainer on another node: the node's name, which no claim
+/// depends on any more (the trainer is not told it).
+async fn tell_on(env: &Env, host: &str, raw: &str, label: Label) {
+    let _node = host;
+    let view = rp_spam::MessageView::parse(raw.as_bytes(), &Limits::default());
+    let (org, account) = (env.cy.org_id.to_string(), env.cy.id.to_string());
+    let event = Trained {
+        view: &view,
+        raw: raw.as_bytes(),
+        label,
+        previous: None,
+        source: Source::Admin,
+        account: Some(&account),
+        org: Some(&org),
+        domain: None,
+        given: given_now(),
+    };
+    ReputationTrainer::with_hasher(env.store.clone(), env.engine.clone(), env.hasher.clone())
+        .trained(&event)
+        .await
+        .unwrap();
+}
+
+/// Review 6 D1, timeline A: an administrator on another node trains Bo's
+/// authenticated copy ham and Eve's unauthenticated copy of the same text
+/// spam: two copies, two claims.
+#[tokio::test]
+async fn two_senders_trained_on_another_node() {
+    let env = env().await;
+    let text = format!(
+        "From: bo@partner.test\r\nSubject: hi\r\nMessage-ID: <same@x.test>\r\n\r\n{BODY}\r\n"
+    );
+    let bos = env
+        .analyze_copy(
+            &text,
+            "bo@partner.test",
+            "198.51.100.7",
+            Some("partner.test"),
+        )
+        .await;
+    let eves = env
+        .analyze_copy(&text, "eve@elsewhere.test", "203.0.113.9", None)
+        .await;
+    env.flush().await;
+    tell_on(&env, "mx2.ours.test", &bos, Label::Ham).await;
+    tell_on(&env, "mx2.ours.test", &eves, Label::Spam).await;
+    let eve = global_of(&env, "203.0.113.9").await;
+    let bo = global(&env, "domain", "partner.test").await;
+    assert!(
+        (eve.0 - 1.0).abs() < 0.01 && bo.0.abs() < 0.01 && (bo.1 - 1.0).abs() < 0.01,
+        "Bo's domain (spam, ham) {bo:?}, Eve's network {eve:?}"
+    );
+}
+
+/// Review 6 D1, timeline B: one copy reported spam on one node and ham on
+/// another is one claim, corrected.
+#[tokio::test]
+async fn one_copy_trained_on_two_nodes() {
+    let env = env().await;
+    let text = format!(
+        "From: bo@partner.test\r\nSubject: hi\r\nMessage-ID: <one@x.test>\r\n\r\n{BODY}\r\n"
+    );
+    let bos = env
+        .analyze_copy(
+            &text,
+            "bo@partner.test",
+            "198.51.100.7",
+            Some("partner.test"),
+        )
+        .await;
+    env.flush().await;
+    tell_on(&env, HOST, &bos, Label::Spam).await;
+    tell_on(&env, "mx2.ours.test", &bos, Label::Ham).await;
+    let d = global(&env, "domain", "partner.test").await;
+    assert!(
+        d.0.abs() < 0.01 && (d.1 - 1.0).abs() < 0.01,
+        "domain (spam, ham) {d:?}"
+    );
+}
+
+/// Reports against a model of their claims: an administrator and a user
+/// label copies of one text from two senders (one authenticated, one
+/// not) and another authenticated copy, at random, with labels given in
+/// any order (some told late), while the delivery records may go. After
+/// every report, every counter is the sum over the claims of the label
+/// given last, on the keys of the claim's first report; a first report
+/// after the records went makes no claim.
+#[tokio::test]
+async fn reports_keep_one_claim_per_copy_and_reporter() {
     let seeds: u64 = std::env::var("RP_MODEL_SEEDS")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -1727,27 +1706,22 @@ async fn administrator_reports_through_both_paths_keep_one_claim_per_copy() {
             z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
             z ^ (z >> 31)
         };
-        let text = |ip: &str, results: &str| {
+        let text = |id: &str| {
             format!(
-                "Authentication-Results: {HOST};\r\n\t{results};\r\n\
-                 \tiprev=pass policy.iprev={ip}\r\n\
-                 From: Bo <bo@partner.test>\r\nSubject: hi\r\nMessage-ID: <same@x.test>\r\n\r\n{BODY}\r\n"
+                "From: Bo <bo@partner.test>\r\nSubject: hi\r\nMessage-ID: <{id}@x.test>\r\n\r\n{BODY}\r\n"
             )
         };
-        let pass = "spf=pass smtp.mailfrom=bo@partner.test;\r\n\tdkim=none;\r\n\tdmarc=none header.from=partner.test";
-        let fail = "spf=fail smtp.mailfrom=bo@partner.test;\r\n\tdkim=none;\r\n\tdmarc=fail (p=reject) header.from=partner.test";
-        // (stored copy, its keys: ip, authenticated)
+        // (stored copy, its network, authenticated)
         let mut copies = Vec::new();
-        for (ip, results, authenticated) in [
-            ("198.51.100.7", pass, true),
-            ("203.0.113.9", fail, false),
-            ("192.0.2.33", fail, false),
+        for (id, mail_from, ip, authenticated) in [
+            ("same", "bo@partner.test", "198.51.100.7", true),
+            ("same", "eve@elsewhere.test", "203.0.113.9", false),
+            ("other", "bo@partner.test", "192.0.2.33", true),
         ] {
-            let raw = text(ip, results);
             let copy = env
                 .analyze_copy(
-                    &raw,
-                    "bo@partner.test",
+                    &text(id),
+                    mail_from,
                     ip,
                     authenticated.then_some("partner.test"),
                 )
@@ -1755,111 +1729,88 @@ async fn administrator_reports_through_both_paths_keep_one_claim_per_copy() {
             copies.push((copy, ip, authenticated));
         }
         env.flush().await;
-        // Per copy: the order and label given last.
-        let mut claims: Vec<Option<(u128, Label)>> = vec![None; copies.len()];
+        // Per (reporter, copy): the order and label given last, once a
+        // claim stands.
+        let mut claims: std::collections::BTreeMap<(bool, usize), (u128, Label)> =
+            Default::default();
+        let mut records = true;
         let mut trace = Vec::new();
-        for _ in 0..12 {
+        for _ in 0..14 {
+            if records && next() % 8 == 0 {
+                records = false;
+                trace.push("the delivery records go".to_owned());
+                records_go(&env).await;
+                continue;
+            }
             let c = (next() % copies.len() as u64) as usize;
+            let admin = next() % 2 == 0;
             let label = if next() % 2 == 0 {
                 Label::Spam
             } else {
                 Label::Ham
             };
-            let delivered = next() % 2 == 0;
             let order = u128::from(next() % 1000) << 80;
             trace.push(format!(
-                "copy {c} {label:?} delivered {delivered} order {}",
+                "{} copy {c} {label:?} order {}",
+                if admin { "admin" } else { "cy" },
                 order >> 80
             ));
-            let (copy, _, _) = &copies[c];
-            let raw = if delivered {
-                copy.clone()
-            } else {
-                undelivered(copy)
-            };
             let given = rp_spam::Given {
                 order,
                 at: crate::unix_now(),
             };
-            tell(&env, &raw, label, Source::Admin, &env.cy, given).await;
-            if claims[c].is_none_or(|(o, _)| order >= o) {
-                claims[c] = Some((order, label));
+            let source = if admin { Source::Admin } else { Source::User };
+            tell(&env, &copies[c].0, label, source, &env.cy, given).await;
+            match claims.get(&(admin, c)) {
+                Some((o, _)) if order < *o => {}
+                Some(_) => {
+                    claims.insert((admin, c), (order, label));
+                }
+                None if records => {
+                    claims.insert((admin, c), (order, label));
+                }
+                None => {}
             }
-            let spam_of = |pick: &dyn Fn(usize) -> bool| -> (f64, f64) {
-                claims.iter().enumerate().filter(|(i, _)| pick(*i)).fold(
-                    (0.0, 0.0),
-                    |(s, h), (_, claim)| match claim {
-                        Some((_, Label::Spam)) => (s + 1.0, h),
-                        Some((_, Label::Ham)) => (s, h + 1.0),
-                        None => (s, h),
-                    },
-                )
+            let sum = |admin: bool, pick: &dyn Fn(usize) -> bool| -> (f64, f64) {
+                claims
+                    .iter()
+                    .filter(|((a, c), _)| *a == admin && pick(*c))
+                    .fold((0.0, 0.0), |(s, h), (_, (_, label))| match label {
+                        Label::Spam => (s + 1.0, h),
+                        Label::Ham => (s, h + 1.0),
+                    })
             };
+            let close =
+                |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 0.01 && (a.1 - b.1).abs() < 0.01;
             for (i, (_, ip, _)) in copies.iter().enumerate() {
-                let expected = spam_of(&|j| j == i);
-                let found = global(&env, "ip", ip).await;
+                for admin in [true, false] {
+                    let expected = sum(admin, &|j| j == i);
+                    let found = if admin {
+                        global(&env, "ip", ip).await
+                    } else {
+                        own(&env, "ip", ip).await
+                    };
+                    assert!(
+                        close(found, expected),
+                        "seed {seed}: {} ip {ip} {found:?}, expected {expected:?}\n{}",
+                        if admin { "global" } else { "own" },
+                        trace.join("\n")
+                    );
+                }
+            }
+            for admin in [true, false] {
+                let expected = sum(admin, &|j| copies[j].2);
+                let found = if admin {
+                    global(&env, "domain", "partner.test").await
+                } else {
+                    own(&env, "domain", "partner.test").await
+                };
                 assert!(
-                    (found.0 - expected.0).abs() < 0.01 && (found.1 - expected.1).abs() < 0.01,
-                    "seed {seed}: ip {ip} {found:?}, expected {expected:?}\n{}",
+                    close(found, expected),
+                    "seed {seed}: domain {found:?}, expected {expected:?}\n{}",
                     trace.join("\n")
                 );
             }
-            let expected = spam_of(&|j| copies[j].2);
-            let found = global(&env, "domain", "partner.test").await;
-            assert!(
-                (found.0 - expected.0).abs() < 0.01 && (found.1 - expected.1).abs() < 0.01,
-                "seed {seed}: domain {found:?}, expected {expected:?}\n{}",
-                trace.join("\n")
-            );
         }
     }
-}
-
-/// An administrator's claim is a function of the stored message alone,
-/// never of the delivery record: even where the record names more keys
-/// than our field does (the analyzer was told the copy authenticated, the
-/// field says DMARC failed), a report through the delivery and one
-/// through the fallback are one claim, and the correction takes the
-/// first report back on the keys it was counted on.
-#[tokio::test]
-async fn an_administrators_claim_does_not_follow_the_delivery_record() {
-    let env = env().await;
-    let raw = with_results(
-        "rec",
-        "spf=fail smtp.mailfrom=bo@partner.test;\r\n\tdkim=none;\r\n\tdmarc=fail (p=reject) header.from=partner.test",
-    );
-    let copy = env
-        .analyze_copy(
-            &raw,
-            "bo@partner.test",
-            "198.51.100.7",
-            Some("partner.test"),
-        )
-        .await;
-    env.flush().await;
-    tell(
-        &env,
-        &copy,
-        Label::Spam,
-        Source::Admin,
-        &env.cy,
-        given_now(),
-    )
-    .await;
-    tell(
-        &env,
-        &undelivered(&copy),
-        Label::Ham,
-        Source::Admin,
-        &env.cy,
-        given_now(),
-    )
-    .await;
-    let ip = global(&env, "ip", "198.51.100.7").await;
-    let domain = global(&env, "domain", "partner.test").await;
-    assert!(ip.0.abs() < 0.01 && (ip.1 - 1.0).abs() < 0.01, "ip {ip:?}");
-    assert!(
-        domain.0.abs() < 0.01 && (domain.1 - 1.0).abs() < 0.01,
-        "domain {domain:?}"
-    );
 }

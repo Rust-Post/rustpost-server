@@ -142,7 +142,7 @@ fn network_key(net: u8) -> u8 {
 fn token_of(m: u64, net: u8) -> String {
     token::stamp(
         &TOKEN_KEY,
-        &token::reference(&TOKEN_KEY, &copy_key(m), ORG),
+        &copy_key(m),
         &token::network(&TOKEN_KEY, Some(&[network_key(net)]), ORG),
         ORG,
         &digest(m),
@@ -590,12 +590,28 @@ impl World {
         }
         let (m, net) = delivered[self.rng.below(delivered.len() as u64) as usize];
         let reporter = self.rng.below(3);
-        let Some((reference, network)) =
-            token::verify(&TOKEN_KEY, &token_of(m, net), ORG, &digest(m))
+        let Some(token::Named {
+            reference,
+            network,
+            identity,
+        }) = token::verify(&TOKEN_KEY, &token_of(m, net), ORG, &digest(m))
         else {
             self.fail(format!("the token of copy {m} from {net} does not verify"));
             return;
         };
+        // An administrator's claim: this copy's identity from any network,
+        // and no other stored copy's.
+        let same: Vec<u64> = self
+            .stored
+            .iter()
+            .filter(|(copy, _)| token::identity(&TOKEN_KEY, copy) == identity)
+            .map(|(_, m)| *m)
+            .collect();
+        if identity != token::identity(&TOKEN_KEY, &copy_key(m)) || same != [m] {
+            self.fail(format!(
+                "the token of copy {m} from {net} names the identity of copies {same:?}"
+            ));
+        }
         // What the store finds: the copy with this reference, and of its
         // networks the one the token names.
         let copies: Vec<u64> = self
