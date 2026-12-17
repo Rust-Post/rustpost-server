@@ -181,12 +181,17 @@ fn zip(entries: &[Z<'_>]) -> Vec<u8> {
 /// The same archive with ZIP64 end records, and the classic record's
 /// values saturated.
 fn zip64(entries: &[Z<'_>]) -> Vec<u8> {
-    let mut out = zip(entries);
+    zip64_after(b"", entries)
+}
+
+/// [`zip64`] after `prefix`.
+fn zip64_after(prefix: &[u8], entries: &[Z<'_>]) -> Vec<u8> {
+    let mut out = zip_after(prefix, entries);
     let eocd = out.len() - 22;
     let size = u32::from_le_bytes(out[eocd + 12..eocd + 16].try_into().unwrap()) as u64;
     let offset = u32::from_le_bytes(out[eocd + 16..eocd + 20].try_into().unwrap()) as u64;
     out.truncate(eocd);
-    let record = out.len() as u64;
+    let record = (out.len() - prefix.len()) as u64;
     out.extend_from_slice(b"PK\x06\x06");
     out.extend_from_slice(&44u64.to_le_bytes());
     out.extend_from_slice(&[45, 0, 45, 0]);
@@ -2281,4 +2286,152 @@ fn mutated_inputs_stay_within_the_limits() {
             assert!(within, "seed {seed} step {step} ({name}): {work:?}");
         }
     }
+}
+
+// --- Guards of the sweep and the meters (the fourth seeded-bug run) -------
+
+#[test]
+fn a_truncated_lzma_stream_is_refused_to_its_last_byte() {
+    // liblzma's stream for text.bin needs 2514 of its 2519 bytes (the rest
+    // is the end marker): every shorter prefix fails, also when the byte
+    // missing is read in the last step.
+    let plain = fixture("text.bin");
+    let packed = fixture("text.lzma");
+    let props = [0x5D, 0, 0, 1, 0];
+    let decode = |n: usize| lzma::lzma(&props, &packed[..n], plain.len()).out;
+    assert_eq!(decode(2514).as_deref(), Some(&plain[..]));
+    for n in 2504..2514 {
+        assert_eq!(decode(n), None, "{n}");
+    }
+}
+
+#[test]
+fn searches_are_charged() {
+    let p = strict();
+    // The stub before a RAR.
+    let rar = [vec![b'M'; 5000], rar5(true, false)].concat();
+    let raw = message(&[(&named("a.rar"), &rar)]);
+    let (_, work) = scan_counted(&raw, std::slice::from_ref(&p));
+    assert!(work.searched >= 5000, "{work:?}");
+    // A long header block.
+    let subject = "x".repeat(20_000);
+    let raw = format!("Subject: {subject}\r\nContent-Type: text/plain\r\n\r\nhi\r\n");
+    let (_, work) = scan_counted(raw.as_bytes(), std::slice::from_ref(&p));
+    assert!(work.searched >= 20_000, "{work:?}");
+    // A preamble before the first boundary.
+    let raw = format!(
+        "Content-Type: multipart/mixed; boundary=b\r\n\r\n{}\r\n--b\r\n\r\nhi\r\n--b--\r\n",
+        "y".repeat(20_000)
+    );
+    let (_, work) = scan_counted(raw.as_bytes(), std::slice::from_ref(&p));
+    assert!(work.searched >= 20_000, "{work:?}");
+    // The sweep of an archive.
+    let archive = zip(&[file("a.txt", &[b'z'; 30_000])]);
+    let raw = message(&[(&named("a.zip"), &archive)]);
+    let (_, work) = scan_counted(&raw, std::slice::from_ref(&p));
+    assert!(work.searched >= 30_000, "{work:?}");
+    // The bound: a search past it is not made.
+    let mut nearly = Budget {
+        searched: MAX_SEARCHED - 10,
+        ..Budget::default()
+    };
+    assert_eq!(nearly.search(11), Err(Fail::Limit));
+    assert_eq!(nearly.searched, MAX_SEARCHED - 10);
+    assert_eq!(nearly.search(10), Ok(()));
+    // The ZIP64 probes too: a budget that holds the sweep and no probe.
+    let archive = zip64(&[file("a.txt", b"x")]);
+    let mut tight = Budget {
+        searched: MAX_SEARCHED - archive.len() - 2,
+        ..Budget::default()
+    };
+    assert!(matches!(
+        zip::Archive::read(&archive, &mut tight),
+        Err(Fail::Limit)
+    ));
+}
+
+#[test]
+fn a_folded_line_is_part_of_its_field() {
+    let raw = eml(
+        "MIME-Version: 1.0\nSubject: about the\n Content-Type: of a part\n\
+         Content-Type: text/plain\n\nhi\n",
+    );
+    assert_eq!(scan(&raw, &Policy::builtin()), None);
+}
+
+#[test]
+fn central_headers_alone_are_readable() {
+    let archive = zip(&[file("run.exe", b"MZ")]);
+    let central = archive.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+    let eocd = archive.len() - 22;
+    assert_eq!(
+        scan_one("a.zip", &archive[central..eocd], &Policy::builtin()),
+        blocked("a.zip (contains run.exe)")
+    );
+}
+
+/// An archive whose inner ZIP is found only through its central header:
+/// the local header gives no size.
+fn sized_by_the_directory(prefix: &[u8], zip64: bool) -> Vec<u8> {
+    let inner = zip(&[file("run.exe", b"MZ")]);
+    let entry = Z {
+        deflate: true,
+        local_size: Some(0),
+        ..file("inner.zip", &inner)
+    };
+    if zip64 {
+        zip64_after(prefix, &[entry])
+    } else {
+        zip_after(prefix, &[entry])
+    }
+}
+
+#[test]
+fn central_headers_are_matched_to_their_local_headers() {
+    let p = Policy::builtin();
+    let want = blocked("a.zip (contains inner.zip (contains run.exe))");
+    // As they are: raw offsets.
+    let mut archive = sized_by_the_directory(b"", false);
+    assert_eq!(scan_one("a.zip", &archive, &p), want);
+    // Also when the end record's size is wrong.
+    let eocd = archive.len() - 22;
+    archive[eocd + 12..eocd + 16].copy_from_slice(&3u32.to_le_bytes());
+    assert_eq!(scan_one("a.zip", &archive, &p), want);
+    // After a stub: shifted by what the end record says.
+    let stub = vec![b'M'; 777];
+    assert_eq!(
+        scan_one("a.zip", &sized_by_the_directory(&stub, false), &p),
+        want
+    );
+    // And by what a ZIP64 record before its locator says.
+    assert_eq!(
+        scan_one("a.zip", &sized_by_the_directory(&stub, true), &p),
+        want
+    );
+}
+
+#[test]
+fn chance_bytes_do_not_make_an_entry_encrypted() {
+    // Flag bit 0 on a method ZIP does not define.
+    let archive = zip(&[Z {
+        flags: 1,
+        method: Some(0x1234),
+        ..file("a.txt", b"x")
+    }]);
+    assert_eq!(scan_one("a.zip", &archive, &strict()), None);
+}
+
+#[test]
+fn a_stored_copy_stays_within_the_input_budget() {
+    let archive = zip(&[file("a.bin", &[7; 100])]);
+    let read = zip::Archive::read(&archive, &mut fresh()).unwrap();
+    let mut nearly = Budget {
+        input: MAX_INPUT_TOTAL - 10,
+        ..Budget::default()
+    };
+    assert_eq!(
+        read.extract(&read.entries[0], None, &mut nearly),
+        Err(Fail::Limit)
+    );
+    assert_eq!(nearly.input, MAX_INPUT_TOTAL - 10);
 }

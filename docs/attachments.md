@@ -165,8 +165,9 @@ any of them refuses the message under rule 4. Per message:
 - 256 MiB searched in all: the sweep of every archive, the search for a
   RAR or 7z signature after a stub, every MIME header block, a
   multipart's body up to its first boundary, and each place a ZIP64 end
-  record is looked for (only where its locator says, and right before
-  the locator).
+  record is looked for (only right before its locator: without data in
+  front, the offset the locator gives adds nothing the raw offsets do
+  not).
 
 Work is charged as it is done, by the loop that does it, and also when it
 fails: a decoder that runs out of input stops there and its input and

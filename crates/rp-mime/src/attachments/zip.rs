@@ -28,7 +28,6 @@ const EOCD64_LOCATOR: &[u8] = b"PK\x06\x07";
 const EOCD64: &[u8] = b"PK\x06\x06";
 const CENTRAL: &[u8] = b"PK\x01\x02";
 const LOCAL: &[u8] = b"PK\x03\x04";
-const DESCRIPTOR: &[u8] = b"PK\x07\x08";
 const CENTRAL_LEN: usize = 46;
 const LOCAL_LEN: usize = 30;
 /// The fixed part of a ZIP64 end record, which sits right before its
@@ -79,7 +78,8 @@ struct Sweep {
     locals: Vec<usize>,
     centrals: Vec<usize>,
     ends: Vec<usize>,
-    /// Every signature found, sorted: where data of unknown length ends.
+    /// Every header and end record found, sorted: where data of unknown
+    /// length ends (a descriptor after it is only trailing bytes).
     all: Vec<usize>,
 }
 
@@ -102,9 +102,6 @@ fn sweep(data: &[u8]) -> Sweep {
         } else if signature == EOCD {
             &mut found.ends
         } else {
-            if [DESCRIPTOR, EOCD64, EOCD64_LOCATOR].contains(&signature) {
-                found.all.push(p);
-            }
             continue;
         };
         list.push(p);
@@ -293,8 +290,7 @@ fn merge(entry: &mut Entry, header: Header, data: &[u8]) {
 /// the bytes: 0, as an archive without data in front has it (and as some
 /// extractors read it when the directory's size is wrong), and what each
 /// end record says: where its directory starts less where the record says
-/// it starts. A ZIP64 record is looked for only where its locator says,
-/// and right before the locator.
+/// it starts. A ZIP64 record is looked for only right before its locator.
 /// Also whether any end record could be read. Every place a ZIP64
 /// signature is looked for is charged as searched.
 fn shifts(data: &[u8], ends: &[usize], budget: &mut Budget) -> Result<(Vec<u64>, bool), Fail> {
@@ -325,14 +321,16 @@ fn shift(data: &[u8], eocd: usize, budget: &mut Budget) -> Result<Option<u64>, F
     if let Some(locator) = eocd.checked_sub(20)
         && probe(locator, EOCD64_LOCATOR)?
     {
-        let given = u64_at(data, locator + 8).and_then(|at| usize::try_from(at).ok());
+        // Right before the locator, where it is unless it carries
+        // extensible data. The offset the locator gives needs no probe:
+        // without data in front it equals this place or leads nowhere the
+        // raw offsets do not already reach.
         let before = locator.checked_sub(EOCD64_LEN);
         let mut record = None;
-        for at in [given, before].into_iter().flatten() {
-            if probe(at, EOCD64)? {
-                record = Some(at);
-                break;
-            }
+        if let Some(at) = before
+            && probe(at, EOCD64)?
+        {
+            record = Some(at);
         }
         if let Some(record) = record
             && let (Some(s), Some(o)) = (u64_at(data, record + 40), u64_at(data, record + 48))
