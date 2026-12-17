@@ -205,13 +205,10 @@ pub fn extension(name: &str) -> Option<String> {
 /// a leading dot), or `None` when it is not 1 to 32 characters of `a-z`,
 /// `0-9`, `-` and `_` (docs/attachments.md 6).
 pub fn normalize_extension(input: &str) -> Option<String> {
-    // Checked before lower-casing: some characters lower-case into ASCII
-    // (the Kelvin sign into `k`).
-    let value = input.trim();
-    if !value.is_ascii() {
-        return None;
-    }
-    let value = value.to_ascii_lowercase();
+    // ASCII lower-casing only: some characters lower-case into ASCII
+    // under Unicode rules (the Kelvin sign into `k`), and stay what they
+    // are here, which the check below refuses.
+    let value = input.trim().to_ascii_lowercase();
     let value = value.strip_prefix('.').unwrap_or(&value);
     let valid = (1..=MAX_EXTENSION_CHARS).contains(&value.chars().count())
         && value
@@ -628,12 +625,9 @@ impl Scanner<'_> {
         if let Err(fail) = self.budget.search(header.len()) {
             return self.fail(&[], fail);
         }
-        let mut names: Vec<String> = part_names(node).into_iter().map(str::to_owned).collect();
-        for name in header::names(header) {
-            if !names.contains(&name) {
-                names.push(name);
-            }
-        }
+        // The sweep reads every name mail-parser reads and more (a test
+        // holds it to that on every message of the corpus).
+        let names = header::names(header);
         for name in &names {
             self.check(&[], name)?;
         }
@@ -779,7 +773,9 @@ impl Scanner<'_> {
 }
 
 /// The names mail-parser reads for the part: each `filename` of its
-/// disposition and each `name` of its type.
+/// disposition and each `name` of its type. Only tests use it, to hold the
+/// sweep to being a superset of it.
+#[cfg(test)]
 fn part_names(node: &BodyNode) -> Vec<&str> {
     let disposition = node.disposition.iter().flat_map(|(_, params)| params);
     disposition

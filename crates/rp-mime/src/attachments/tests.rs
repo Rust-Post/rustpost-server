@@ -2714,3 +2714,243 @@ fn a_refusal_carries_the_path_as_found() {
         ("unchecked", 0)
     );
 }
+
+// --- The header sweep, feature by feature, and its superset ---------------
+
+#[test]
+fn the_header_sweep_reads_each_form() {
+    let names = |h: &str| header::names(h.as_bytes());
+    let has = |h: &str, n: &str| {
+        let got = names(h);
+        assert!(got.iter().any(|g| g == n), "{h:?}: {got:?}");
+    };
+    // A field split by a bare CR is a field.
+    has("X-Foo: a\rContent-Name: evil.exe\r\n", "evil.exe");
+    // A fold inside a value, kept and removed.
+    has("Content-Name: evil.\r\n exe\r\n", "evil.exe");
+    // Content-Description is prose, parameters in it too.
+    assert!(names("Content-Description: name=evil.exe\r\n").is_empty());
+    has("X-Sun-Data-Name: evil.exe\r\n", "evil.exe");
+    assert_eq!(
+        names("Content-Location: http://h/a/evil.exe\r\n"),
+        ["evil.exe"]
+    );
+    // In any field, as a whole parameter name only.
+    has("X-Attachment: name=evil.exe\r\n", "evil.exe");
+    for h in [
+        "Content-Type: a/b; xname=evil.exe\r\n",
+        "Content-Type: a/b; x-name=e.exe\r\n",
+        "Content-Type: a/b; x_name=e.exe\r\n",
+    ] {
+        assert!(names(h).is_empty(), "{h:?}");
+    }
+    // RFC 2231 sections joined in order, extended values decoded, with the
+    // first section's charset.
+    assert_eq!(
+        names("Content-Type: a/b; name*1=\"il.exe\"; name*0=\"ev\"\r\n"),
+        ["evil.exe"]
+    );
+    assert_eq!(
+        names("Content-Type: a/b; name*=utf-8''evil%2Eexe\r\n"),
+        ["evil.exe"]
+    );
+    assert_eq!(
+        names("Content-Type: a/b; name*0*=utf-8''ev%69l; name*1*=%2Eexe\r\n"),
+        ["evil.exe"]
+    );
+    assert_eq!(
+        names("Content-Type: a/b; name*=iso-8859-1''%E9vil.exe\r\n"),
+        ["\u{e9}vil.exe"]
+    );
+    assert_eq!(
+        names("Content-Type: a/b; name*=utf-16le''e%00v%00i%00l%00.%00e%00x%00e%00\r\n"),
+        ["evil.exe"]
+    );
+    // Quoted, with a `;` inside; unquoted, also cut at a comma.
+    assert_eq!(
+        names("Content-Type: a/b; name=\"a;b.exe\"\r\n"),
+        ["a;b.exe"]
+    );
+    let got = names("Content-Type: a/b; name=evil.exe, other=1\r\n");
+    assert_eq!(got, ["evil.exe", "evil.exe, other=1"]);
+    // Encoded words, wherever they are.
+    assert_eq!(
+        names("Content-Type: a/b; name=\"=?utf-8?q?evil.exe?=\"\r\n"),
+        ["evil.exe"]
+    );
+}
+
+/// Every part of a message, with the bytes its offsets count in.
+fn parts_of(raw: &[u8]) -> Vec<(Vec<u8>, BodyNode)> {
+    fn walk(raw: &[u8], node: &BodyNode, out: &mut Vec<(Vec<u8>, BodyNode)>) {
+        out.push((raw.to_vec(), node.clone()));
+        for child in &node.children {
+            walk(raw, child, out);
+        }
+        if let Some(nested) = &node.nested {
+            let source = crate::nested_source(raw, node);
+            walk(&source, &nested.body, out);
+        }
+    }
+    let meta = crate::parse(raw);
+    let mut out = Vec::new();
+    walk(raw, &meta.body, &mut out);
+    out
+}
+
+#[test]
+fn the_sweep_reads_every_name_mail_parser_reads() {
+    let mut messages: Vec<Vec<u8>> = ["names", "kinds", "clean", "structure"]
+        .iter()
+        .flat_map(|d| review(d).into_iter().map(|(_, raw)| raw))
+        .collect();
+    messages.push(message(&[(
+        "Content-Type: application/octet-stream; name=\"=?UTF-8?B?ZmFjdHVyYS5leGU=?=\"\r\n\
+         Content-Disposition: attachment; filename*0=\"fact\"; filename*1=\"ura.e\"; filename*2=\"xe\"",
+        b"MZ",
+    )]));
+    let mut checked = 0;
+    for raw in messages {
+        for (source, node) in parts_of(&raw) {
+            let header = &source[node.offset_header as usize..node.offset_body as usize];
+            let swept = header::names(header);
+            for name in part_names(&node) {
+                let found = swept.iter().any(|s| s == name || s.trim() == name.trim());
+                assert!(found, "{name:?} not in {swept:?}");
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked > 100, "{checked}");
+}
+
+// --- Kinds, searches, structure and chance bytes (fourth seeded-bug run) --
+
+#[test]
+fn what_a_type_or_name_claims_and_cannot_be_read_cannot_be_checked() {
+    for kind in [
+        "application/zip",
+        "application/x-zip",
+        "application/x-zip-compressed",
+    ] {
+        let headers = format!("Content-Type: {kind}");
+        let raw = message(&[(&headers, b"junk")]);
+        assert_eq!(
+            kind_name(scan(&raw, &Policy::builtin())),
+            unchecked("unnamed attachment"),
+            "{kind}"
+        );
+    }
+    for kind in [
+        "application/vnd.rar",
+        "application/x-rar",
+        "application/x-rar-compressed",
+        "application/x-7z-compressed",
+    ] {
+        let headers = format!("Content-Type: {kind}");
+        let raw = message(&[(&headers, b"junk")]);
+        assert_eq!(
+            kind_name(scan(&raw, &strict())),
+            unchecked("unnamed attachment"),
+            "{kind}"
+        );
+        assert_eq!(scan(&raw, &Policy::builtin()), None, "{kind}");
+    }
+    // Only application/ types claim.
+    let raw = message(&[("Content-Type: text/zip", b"junk")]);
+    assert_eq!(scan(&raw, &Policy::builtin()), None);
+    assert_eq!(scan_one("a.7z", b"junk", &strict()), unchecked("a.7z"));
+}
+
+#[test]
+fn an_entry_is_opened_when_its_first_bytes_say_rar_or_7z() {
+    for (name, data) in [
+        ("data.bin", rar5(true, false)),
+        ("data.bin", fixture("aes-plain.7z")),
+    ] {
+        let outer = zip(&[file(name, &data)]);
+        assert_eq!(
+            scan_one("a.zip", &outer, &strict()),
+            locked("a.zip (contains data.bin)")
+        );
+    }
+}
+
+#[test]
+fn the_rar_and_7z_signature_searches_are_charged() {
+    let data = [vec![b'M'; 5000], rar5(false, false)].concat();
+    let raw = message(&[(&named("a.bin"), &data)]);
+    let (_, strict_work) = scan_counted(&raw, &[strict()]);
+    let (_, plain_work) = scan_counted(&raw, &[Policy::builtin()]);
+    assert!(
+        strict_work.searched >= plain_work.searched + 2 * 5000,
+        "{strict_work:?} {plain_work:?}"
+    );
+}
+
+#[test]
+fn a_field_twice_across_a_bare_cr_cannot_be_checked() {
+    let raw = b"MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b0\r\n\r\n\
+        --b0\r\nContent-Type: text/plain\r\n\r\nhi\r\n\
+        --b0\r\nContent-Type: application/pdf\rContent-Type: application/octet-stream\r\n\
+        Content-Disposition: attachment; filename=\"a.pdf\"\r\n\r\nx\r\n--b0--\r\n";
+    assert_eq!(
+        scan(raw, &Policy::builtin()).map(|r| r.kind),
+        Some(RefusalKind::Unchecked)
+    );
+}
+
+#[test]
+fn an_unterminated_inner_multipart_cut_by_the_outer_one_cannot_be_checked() {
+    let raw = eml(
+        "MIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=b0\n\n\
+         --b0\nContent-Type: multipart/mixed; boundary=b1\n\n\
+         --b1\nContent-Type: text/plain\n\nhello\n\
+         --b0\nContent-Type: text/plain\n\nafter\n--b0--\n",
+    );
+    assert_eq!(
+        kind_name(scan(&raw, &Policy::builtin())),
+        unchecked("the message")
+    );
+}
+
+/// A local header no central header lists, whose data runs past the end.
+fn lone_local(name: &str) -> Vec<u8> {
+    let mut out = b"PK\x03\x04\x14\x00\x00\x00\x00\x00".to_vec();
+    out.extend_from_slice(&[0; 8]);
+    out.extend_from_slice(&0x00FF_FFFFu32.to_le_bytes());
+    out.extend_from_slice(&0x00FF_FFFFu32.to_le_bytes());
+    out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(b"short");
+    out
+}
+
+#[test]
+fn chance_bytes_that_look_like_a_header_are_not_unchecked() {
+    let p = Policy::builtin();
+    // In an image: chance.
+    let image = [
+        b"\xff\xd8\xff\xe0".to_vec(),
+        lone_local("x7"),
+        vec![0x11; 64],
+    ]
+    .concat();
+    assert_eq!(scan_one("photo.jpg", &image, &p), None);
+    // Named as an archive: not chance.
+    let named_zip = [b"\xff\xd8".to_vec(), lone_local("inner.zip")].concat();
+    assert_eq!(
+        scan_one("photo.jpg", &named_zip, &p),
+        unchecked("photo.jpg (contains inner.zip)")
+    );
+    // Listed by a central header whose size does not fit either.
+    let mut archive = zip(&[file("notes.bin", b"data")]);
+    let central = archive.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+    archive[central + 20..central + 24].copy_from_slice(&0x00FF_FFFFu32.to_le_bytes());
+    archive[18..22].copy_from_slice(&0x00FF_FFFFu32.to_le_bytes());
+    assert_eq!(
+        scan_one("a.zip", &archive, &p),
+        unchecked("a.zip (contains notes.bin)")
+    );
+}

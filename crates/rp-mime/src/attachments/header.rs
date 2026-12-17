@@ -92,12 +92,12 @@ pub fn names(header: &[u8]) -> Vec<String> {
                 match field.name.as_str() {
                     "content-description" => continue,
                     "content-name" | "x-sun-data-name" => {
-                        found.push(decode_words(unquote(value.trim())));
+                        found.extend(words(unquote(value.trim())));
                     }
                     "content-location" => {
                         let value = unquote(value.trim());
                         let last = value.rsplit(['/', '\\']).next().unwrap_or(&value);
-                        found.push(decode_words(last.to_owned()));
+                        found.extend(words(last.to_owned()));
                     }
                     _ => {}
                 }
@@ -244,29 +244,31 @@ fn names_of(parameters: Vec<Parameter>) -> Vec<String> {
                     .or_default()
                     .insert(n, (p.extended, p.value));
             }
-            None if p.extended => names.push(extended(&p.value)),
-            None => names.push(decode_words(p.value)),
+            None if p.extended => names.extend(extended(&p.value)),
+            None => names.extend(words(p.value)),
         }
     }
     for parts in sections.values() {
-        let mut joined = Vec::new();
-        let mut charset = None;
-        for (i, (extended, value)) in parts.values().enumerate() {
-            if *extended {
-                let value = if i == 0 {
-                    let (cs, rest) = charset_of(value);
-                    charset = cs;
-                    rest
+        for strict in [false, true] {
+            let mut joined = Vec::new();
+            let mut charset = None;
+            for (i, (extended, value)) in parts.values().enumerate() {
+                if *extended {
+                    let value = if i == 0 {
+                        let (cs, rest) = charset_of(value);
+                        charset = cs;
+                        rest
+                    } else {
+                        value.as_str()
+                    };
+                    joined.extend(percent_decoded(value, strict));
                 } else {
-                    value.as_str()
-                };
-                joined.extend(percent_decoded(value));
-            } else {
-                joined.extend_from_slice(value.as_bytes());
+                    joined.extend_from_slice(value.as_bytes());
+                }
             }
+            let text = decode_charset(charset.as_deref(), &joined);
+            names.extend(words(text));
         }
-        let text = decode_charset(charset.as_deref(), &joined);
-        names.push(decode_words(text));
     }
     names
 }
@@ -281,13 +283,18 @@ fn charset_of(value: &str) -> (Option<String>, &str) {
     }
 }
 
-/// An RFC 2231 value: charset, language, then percent-encoded bytes.
-fn extended(value: &str) -> String {
+/// An RFC 2231 value: charset, language, then percent-encoded bytes;
+/// read with a `%` that starts no escape kept, and dropped, as readers do
+/// either.
+fn extended(value: &str) -> Vec<String> {
     let (charset, rest) = charset_of(value);
-    decode_charset(charset.as_deref(), &percent_decoded(rest))
+    [false, true]
+        .map(|strict| decode_charset(charset.as_deref(), &percent_decoded(rest, strict)))
+        .into()
 }
 
-fn percent_decoded(value: &str) -> Vec<u8> {
+/// `%XX` escapes decoded; with `strict`, a `%` that starts none dropped.
+fn percent_decoded(value: &str, strict: bool) -> Vec<u8> {
     let bytes = value.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -301,6 +308,7 @@ fn percent_decoded(value: &str) -> Vec<u8> {
                 out.push(byte);
                 i += 3;
             }
+            (b'%', None) if strict => i += 1,
             (byte, _) => {
                 out.push(byte);
                 i += 1;
@@ -308,6 +316,14 @@ fn percent_decoded(value: &str) -> Vec<u8> {
         }
     }
     out
+}
+
+/// A value with its encoded words decoded, read both ways readers do:
+/// white space between two encoded words dropped (RFC 2047 6.2) and kept.
+fn words(value: String) -> Vec<String> {
+    [true, false]
+        .map(|drop| decode_words(value.clone(), drop))
+        .into()
 }
 
 /// Bytes in a charset: UTF-16 in either order and Latin-1 as such,
@@ -340,8 +356,9 @@ fn decode_charset(charset: Option<&str>, bytes: &[u8]) -> String {
 
 /// The value with every RFC 2047 encoded word decoded, wherever it is
 /// (inside quotes and parameters too, which RFC 2047 does not allow but
-/// clients read); white space between two encoded words goes.
-pub fn decode_words(value: String) -> String {
+/// clients read); with `drop_space`, white space between two encoded words
+/// goes.
+fn decode_words(value: String, drop_space: bool) -> String {
     if !value.contains("=?") {
         return value;
     }
@@ -352,7 +369,7 @@ pub fn decode_words(value: String) -> String {
         let (before, word) = rest.split_at(start);
         match encoded_word(word) {
             Some((text, used)) => {
-                if !(after_word && before.trim().is_empty()) {
+                if !(drop_space && after_word && before.trim().is_empty()) {
                     out.push_str(before);
                 }
                 out.push_str(&text);
