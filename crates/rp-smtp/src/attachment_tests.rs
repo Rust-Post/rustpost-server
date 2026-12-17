@@ -99,6 +99,10 @@ impl Client {
 }
 
 fn with_attachment(name: &str) -> String {
+    with_body(name, b"MZ")
+}
+
+fn with_body(name: &str, body: &[u8]) -> String {
     format!(
         "From: x@remote.test\r\nTo: ana@example.org\r\nSubject: Invoice\r\n\
          MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n\
@@ -106,7 +110,7 @@ fn with_attachment(name: &str) -> String {
          --b\r\nContent-Type: application/octet-stream\r\n\
          Content-Disposition: attachment; filename=\"{name}\"\r\n\
          Content-Transfer-Encoding: base64\r\n\r\n{}\r\n--b--\r\n",
-        STANDARD.encode(b"MZ")
+        STANDARD.encode(body)
     )
 }
 
@@ -273,4 +277,24 @@ async fn the_policies_are_read_again_at_the_end_of_data() {
     let reply = c.data(&with_attachment("run.exe")).await;
     assert_eq!(reply, "550 5.7.1 attachment type not allowed: run.exe");
     assert_eq!(inbox_len(&server.mail, "ana@example.org").await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_attachment_that_cannot_be_checked_is_refused() {
+    let server = server().await;
+    let mut c = Client::connect(&server).await;
+    c.send("MAIL FROM:<x@remote.test>\r\n").await;
+    assert!(c.rcpt("ana@example.org").await.starts_with("250"));
+    let reply = c.data(&with_body("a.zip", b"not a zip")).await;
+    assert_eq!(reply, "550 5.7.1 attachment could not be checked: a.zip");
+    assert_eq!(inbox_len(&server.mail, "ana@example.org").await, 0);
+    // A domain whose policy refuses nothing does not look.
+    set(&server.mail, "example.org", &[]).await;
+    c.send("MAIL FROM:<x@remote.test>\r\n").await;
+    assert!(c.rcpt("ana@example.org").await.starts_with("250"));
+    assert!(
+        c.data(&with_body("a.zip", b"not a zip"))
+            .await
+            .starts_with("250")
+    );
 }

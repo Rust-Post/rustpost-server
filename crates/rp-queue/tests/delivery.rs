@@ -646,3 +646,69 @@ async fn local_recipients_follow_their_domains_attachment_policy() {
         dsn[0]
     );
 }
+
+/// docs/attachments.md rule 4 at local delivery: an attachment the scan
+/// cannot check fails the recipient with 5.7.1 and the reason.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_local_recipient_refuses_what_cannot_be_checked() {
+    use rp_mail::attachments::AttachmentPolicyChange;
+    let env = env().await;
+    let org = env
+        .mail
+        .org_of_domain("example.org")
+        .await
+        .unwrap()
+        .unwrap();
+    env.mail.add_domain(org, "other.org").await.unwrap();
+    env.mail
+        .create_user(
+            org,
+            "carl@other.org",
+            "Carl",
+            rp_core::AccountId::generate().to_string(),
+        )
+        .await
+        .unwrap();
+    // The sender's domain refuses nothing, so it does not look.
+    env.mail
+        .update_attachment_policy(
+            "example.org",
+            AttachmentPolicyChange {
+                enabled: false,
+                use_defaults: true,
+                extensions: Vec::new(),
+                block_encrypted: false,
+                expected_revision: 0,
+            },
+        )
+        .await
+        .unwrap();
+    let fake = fake::start(Script::default()).await;
+    let queue = queue(&env, &fake, None);
+    let message = "From: Ana <ana@example.org>\r\nTo: carl@other.org\r\nSubject: Files\r\n\
+        MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n\
+        --b\r\nContent-Type: text/plain\r\n\r\nhere\r\n\
+        --b\r\nContent-Type: application/zip; name=\"a.zip\"\r\n\
+        Content-Transfer-Encoding: base64\r\n\r\nbm90IGEgemlw\r\n--b--\r\n";
+    let envelope = SubmitEnvelope {
+        mail_from: "ana@example.org".into(),
+        rcpt_to: vec!["carl@other.org".into()],
+    };
+    let id = env
+        .mail
+        .submit(&env.ana, envelope, Arc::new(message.as_bytes().to_vec()))
+        .await
+        .unwrap()
+        .id;
+    queue.run_once(now()).await.unwrap();
+    assert_eq!(
+        statuses(&env, &id).await,
+        [("carl@other.org".into(), RcptStatus::Failed, 1)]
+    );
+    let dsn = inbox(&env, &env.ana).await;
+    assert!(
+        dsn[0].contains("550 5.7.1 attachment could not be checked: a.zip"),
+        "{}",
+        dsn[0]
+    );
+}

@@ -1166,4 +1166,72 @@ mod tests {
         assert!(!queue.usable(&"0.0.0.0".parse().unwrap()));
         assert!(queue.usable(&"192.0.2.1".parse().unwrap()));
     }
+
+    /// docs/attachments.md rule 7: each local recipient is judged by its
+    /// own domain's policy, even when one call holds several domains
+    /// (jobs are grouped by domain today, which no rule requires).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_local_recipient_has_its_own_domains_verdict() {
+        use rp_mail::attachments::AttachmentPolicyChange;
+        let (_dir, queue) = queue_with(StaticResolver::default(), Vec::new()).await;
+        let mail = &queue.mail;
+        let org = mail.create_org("o").await.unwrap();
+        for domain in ["a.test", "b.test"] {
+            mail.add_domain(org, domain).await.unwrap();
+        }
+        let mut sender = None;
+        for address in ["ana@a.test", "bob@a.test", "carl@b.test"] {
+            let account = mail
+                .create_user(
+                    org,
+                    address,
+                    "x",
+                    rp_core::AccountId::generate().to_string(),
+                )
+                .await
+                .unwrap();
+            sender.get_or_insert(account);
+        }
+        let allow = AttachmentPolicyChange {
+            enabled: true,
+            use_defaults: false,
+            extensions: vec!["pdf".into()],
+            block_encrypted: false,
+            expected_revision: 0,
+        };
+        mail.update_attachment_policy("a.test", allow)
+            .await
+            .unwrap();
+        let sender = sender.unwrap();
+        let message = QueuedMessage {
+            id: "m1".into(),
+            org_id: org,
+            account_id: sender.id,
+            blob_hash: rp_core::BlobHash("unused".into()),
+            size: 0,
+            mail_from: "ana@a.test".into(),
+            created_at: 0,
+            expires_at: 0,
+            done_at: None,
+        };
+        let raw = b"From: ana@a.test\r\nMIME-Version: 1.0\r\n\
+            Content-Type: application/octet-stream; name=\"run.exe\"\r\n\r\nMZ\r\n";
+        for rcpts in [["bob@a.test", "carl@b.test"], ["carl@b.test", "bob@a.test"]] {
+            let rcpts: Vec<String> = rcpts.iter().map(|r| r.to_string()).collect();
+            let outcomes = queue.deliver_local(&message, &rcpts, raw).await;
+            let classes: Vec<(&str, Class)> = rcpts
+                .iter()
+                .map(String::as_str)
+                .zip(outcomes.iter().map(|o| o.class))
+                .collect();
+            for (rcpt, class) in classes {
+                let want = if rcpt == "bob@a.test" {
+                    Class::Success
+                } else {
+                    Class::Permanent
+                };
+                assert_eq!(class, want, "{rcpts:?}: {rcpt}");
+            }
+        }
+    }
 }
