@@ -27,10 +27,12 @@ scanner can open.
 3. When the policy has `blockEncrypted`, a message is also refused when it
    carries an archive protected by a password: a ZIP with an encrypted
    entry, a RAR (4 or 5) with encrypted headers or files, or a 7z whose
-   coders include AES. Archives are recognised by name or first bytes. A
-   7z usually keeps its coders in a packed header (`-mhc`, the default):
-   that header is unpacked (LZMA, LZMA2 or stored) and read once; when the
-   header itself is encrypted (`-mhe`), its own coders say so.
+   coders include AES. Archives are recognised by name or first bytes; a
+   RAR or 7z known by its name is looked for in its first MiB, after a
+   self-extractor's code, as their extractors do. A 7z usually keeps its
+   coders in a packed header (`-mhc`, the default): that header is
+   unpacked (LZMA, LZMA2 or stored) and read once; when the header itself
+   is encrypted (`-mhe`), its own coders say so.
 4. An archive that cannot be read (truncated, malformed, over the limits
    of section 4) is not refused for that reason alone. Its outer name is
    still checked under rule 1.

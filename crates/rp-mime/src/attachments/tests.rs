@@ -764,6 +764,32 @@ fn a_nested_zip_past_the_size_limit_is_not_opened() {
 }
 
 #[test]
+fn an_archive_past_the_size_limit_is_not_read_even_from_its_start() {
+    // A RAR's headers come first: cut at the limit it would still read.
+    let big = [rar5(true, false), vec![0; MAX_INFLATED]].concat();
+    let outer = zip(&[Z {
+        deflate: true,
+        ..file("big.rar", &big)
+    }]);
+    assert_eq!(scan_one("outer.zip", &outer, &strict()), None);
+    let small = zip(&[file("small.rar", &rar5(true, false))]);
+    assert_eq!(
+        scan_one("outer.zip", &small, &strict()),
+        locked("outer.zip (contains small.rar)")
+    );
+}
+
+#[test]
+fn entries_of_a_self_extractor_are_extracted_where_they_are() {
+    let inner = zip(&[file("run.exe", b"MZ")]);
+    let archive = zip_after(&[b'M'; 300], &[file("inner.zip", &inner)]);
+    assert_eq!(
+        scan_one("tool.zip", &archive, &Policy::builtin()),
+        blocked("tool.zip (contains inner.zip (contains run.exe))")
+    );
+}
+
+#[test]
 fn the_total_inflated_is_bounded() {
     let p = Policy::builtin();
     let clean = zip(&[file("a.txt", b"x")]);

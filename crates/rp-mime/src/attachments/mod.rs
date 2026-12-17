@@ -460,9 +460,7 @@ impl Scanner<'_> {
 /// content type's `name`, as clients read either (rule 2).
 fn part_names(node: &BodyNode) -> Vec<&str> {
     let param = |params: &[(String, String)], key: &str| -> Option<usize> {
-        params
-            .iter()
-            .position(|(k, v)| k.eq_ignore_ascii_case(key) && !v.is_empty())
+        params.iter().position(|(k, _)| k.eq_ignore_ascii_case(key))
     };
     let mut names = Vec::new();
     if let Some((_, params)) = &node.disposition
