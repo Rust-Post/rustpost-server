@@ -217,8 +217,21 @@ fn calendar_capability(may_create: bool) -> Value {
 
 /// The session's `state`: `1-<c>` with calendars, where `c` moves when a
 /// calendar is shared with the user or a share ends; with contacts
-/// `1-<c>-<a>`, where `a` does the same for address books.
+/// `1-<c>-<a>`, where `a` does the same for address books. Always followed
+/// by `-<p>`, where `p` moves when an attachment policy of the account's
+/// domains changes (docs/attachments.md 7).
 async fn session_state(mail: &Mail, domains: Domains<'_>, account: &Account) -> String {
+    let policies = mail
+        .account_attachment_state(account)
+        .await
+        .unwrap_or_else(|error| {
+            tracing::error!(%error, "reading the attachment policies for the session state failed");
+            String::new()
+        });
+    format!("{}-{policies}", shares_state(mail, domains, account).await)
+}
+
+async fn shares_state(mail: &Mail, domains: Domains<'_>, account: &Account) -> String {
     let calendar_shares = || async {
         mail.state(account.id, calendar::KIND_SHARE)
             .await

@@ -1005,6 +1005,10 @@ impl Session {
                 let text = format!("554 5.7.1 {}", header_safe_spaces(&why));
                 self.reply(&text).await
             }
+            Err(MailError::Attachment(refusal)) => {
+                let text = format!("554 5.7.1 {}", header_safe_spaces(&refusal.ascii_text()));
+                self.reply(&text).await
+            }
             Err(error) => {
                 tracing::error!(%error, "submission failed");
                 self.reply("451 4.3.0 temporary failure").await

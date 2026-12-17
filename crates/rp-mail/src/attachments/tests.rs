@@ -343,7 +343,8 @@ async fn a_custom_list_is_normalised_and_compare_and_set() {
         .unwrap();
     assert_eq!(saved.extensions, ["exe", "js"]);
     assert!(!saved.use_defaults);
-    assert_eq!(saved.revision, 1);
+    assert!(saved.revision > 0);
+    let first = saved.revision;
     assert!(saved.updated_at.is_some());
     assert_eq!(
         env.mail.attachment_policy("example.org").await.unwrap(),
@@ -359,16 +360,16 @@ async fn a_custom_list_is_normalised_and_compare_and_set() {
     // Back to the defaults: the list sent is ignored, even a bad one.
     let saved = env
         .mail
-        .update_attachment_policy("example.org", change(true, &["not ok!"], 1))
+        .update_attachment_policy("example.org", change(true, &["not ok!"], first))
         .await
         .unwrap();
     assert!(saved.use_defaults);
     assert_eq!(saved.extensions.len(), DEFAULT_BLOCKED.len());
-    assert_eq!(saved.revision, 2);
+    assert!(saved.revision > first);
     // An empty custom list is allowed.
     let saved = env
         .mail
-        .update_attachment_policy("example.org", change(false, &[], 2))
+        .update_attachment_policy("example.org", change(false, &[], saved.revision))
         .await
         .unwrap();
     assert!(saved.extensions.is_empty() && !saved.use_defaults);
@@ -434,7 +435,18 @@ async fn the_session_lists_enabled_policies_of_the_accounts_domains() {
         .unwrap();
     assert_eq!(policies.keys().collect::<Vec<_>>(), ["example.org"]);
     env.mail
-        .update_attachment_policy("other.org", change(false, &["exe"], 1))
+        .update_attachment_policy(
+            "other.org",
+            change(
+                false,
+                &["exe"],
+                env.mail
+                    .attachment_policy("other.org")
+                    .await
+                    .unwrap()
+                    .revision,
+            ),
+        )
         .await
         .unwrap();
     let policies = env
@@ -458,8 +470,11 @@ async fn submission_follows_the_senders_domain() {
     };
     let raw = Arc::new(with_attachment("factura.pdf.exe", b"MZ"));
     match env.mail.submit(&env.ana, envelope(), raw.clone()).await {
-        Err(MailError::Submission(why)) => {
-            assert_eq!(why, "attachment type not allowed: factura.pdf.exe");
+        Err(MailError::Attachment(refusal)) => {
+            assert_eq!(
+                refusal.text(),
+                "attachment type not allowed: factura.pdf.exe"
+            );
         }
         other => panic!("{other:?}"),
     }
@@ -480,9 +495,42 @@ async fn submission_follows_the_senders_domain() {
         .unwrap();
     env.mail.submit(&env.ana, envelope(), raw).await.unwrap();
     match env.mail.submit(&env.ana, envelope(), zip).await {
-        Err(MailError::Submission(why)) => {
-            assert_eq!(why, "password-protected archive not allowed: s.zip");
+        Err(MailError::Attachment(refusal)) => {
+            assert_eq!(
+                refusal.text(),
+                "password-protected archive not allowed: s.zip"
+            );
         }
         other => panic!("{other:?}"),
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_policy_that_cannot_be_read_does_not_let_a_submission_through() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(rp_store_postgres::testing::store().await);
+    let blobs = FsBlobStore::new(dir.path().join("blobs"));
+    let mail = Mail::new(store.clone(), Arc::new(blobs));
+    let org = mail.create_org("o").await.unwrap();
+    mail.add_domain(org, "example.org").await.unwrap();
+    let ana = mail
+        .create_user(
+            org,
+            "ana@example.org",
+            "Ana",
+            rp_core::AccountId::generate().to_string(),
+        )
+        .await
+        .unwrap();
+    store.break_attachment_policies().await;
+    let envelope = crate::SubmitEnvelope {
+        mail_from: "ana@example.org".into(),
+        rcpt_to: vec!["eva@remote.test".into()],
+    };
+    let raw = Arc::new(with_attachment("factura.pdf", b"%PDF"));
+    match mail.submit(&ana, envelope, raw).await {
+        Err(MailError::Store(_)) => {}
+        other => panic!("{other:?}"),
+    }
+    assert!(mail.submissions(ana.id).await.unwrap().is_empty());
 }

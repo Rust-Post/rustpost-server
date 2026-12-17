@@ -195,7 +195,7 @@ impl Mail {
         if let Some(refusal) = self.outbound_refusal(&from, &raw).await? {
             tracing::info!(login = %account.login, %from, reason = %refusal.ascii_text(),
                 "submission refused for an attachment");
-            return refuse(refusal.text());
+            return Err(MailError::Attachment(refusal));
         }
         let cost = u32::try_from(recipients.len()).unwrap_or(u32::MAX);
         if !self

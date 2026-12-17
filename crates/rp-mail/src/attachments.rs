@@ -197,19 +197,19 @@ impl Mail {
         Ok(domain)
     }
 
-    /// The policies in force now for `domains`, by domain. A domain that
-    /// saved none has the default, as has one that is not ours.
+    /// The policies in force now for `domains` (normalised, as every caller
+    /// has them from a normalised address), by domain. A domain that saved
+    /// none has the default, as has one that is not ours.
     pub async fn attachment_policies(
         &self,
         domains: &[String],
     ) -> Result<BTreeMap<String, Policy>> {
-        let domains: Vec<String> = domains.iter().map(|d| normalize_address(d)).collect();
-        let records = self.store.attachment_policies(&domains).await?;
+        let records = self.store.attachment_policies(domains).await?;
         Ok(domains
-            .into_iter()
+            .iter()
             .map(|domain| {
-                let record = records.iter().find(|r| r.domain == domain);
-                (domain, policy_of(record))
+                let record = records.iter().find(|r| r.domain == *domain);
+                (domain.clone(), policy_of(record))
             })
             .collect())
     }
@@ -256,20 +256,44 @@ impl Mail {
         &self,
         account: &Account,
     ) -> Result<BTreeMap<String, Policy>> {
-        let mut domains: BTreeSet<String> = self
+        let domains = self.account_domains(account).await?;
+        let mut policies = self.attachment_policies(&domains).await?;
+        policies.retain(|_, policy| policy.enabled);
+        Ok(policies)
+    }
+
+    /// The domains the account has an address in (its login is one of its
+    /// addresses), sorted.
+    async fn account_domains(&self, account: &Account) -> Result<Vec<String>> {
+        let domains: BTreeSet<String> = self
             .store
             .identities(account.id)
             .await?
             .iter()
             .filter_map(|identity| domain_of(&identity.address).map(normalize_address))
             .collect();
-        if let Some(domain) = domain_of(&account.login) {
-            domains.insert(normalize_address(domain));
+        Ok(domains.into_iter().collect())
+    }
+
+    /// A fingerprint of the stored policies of the account's domains, for
+    /// the JMAP session state: it changes when any of them is saved or
+    /// deleted, and when the account's domains change. FNV-1a over each
+    /// domain and its revision, the same on every node.
+    pub async fn account_attachment_state(&self, account: &Account) -> Result<String> {
+        let domains = self.account_domains(account).await?;
+        let records = self.store.attachment_policies(&domains).await?;
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for domain in &domains {
+            let revision = records
+                .iter()
+                .find(|r| r.domain == *domain)
+                .map_or(0, |r| r.revision);
+            for byte in format!("{domain}:{revision};").bytes() {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
         }
-        let domains: Vec<String> = domains.into_iter().collect();
-        let mut policies = self.attachment_policies(&domains).await?;
-        policies.retain(|_, policy| policy.enabled);
-        Ok(policies)
+        Ok(format!("{hash:016x}"))
     }
 }
 

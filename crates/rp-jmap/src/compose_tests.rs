@@ -1020,6 +1020,7 @@ async fn a_blocked_attachment_is_forbidden_to_send() {
         json!({
             "type": "forbiddenToSend",
             "description": "attachment type not allowed: Factura.PDF.exe",
+            "attachmentRefusal": { "reason": "type", "path": ["Factura.PDF.exe"] },
         }),
         "{r}"
     );
@@ -1071,4 +1072,40 @@ async fn a_blocked_attachment_is_forbidden_to_send() {
         .request(&env.ana, &[CORE, MAIL, RUSTPOST_ATTACHMENTS], json!([]))
         .await;
     assert!(r["methodResponses"].is_array(), "{r}");
+}
+
+/// docs/attachments.md 7: the capability gives blockEncrypted as stored,
+/// and the session state moves when a policy of the account's domains is
+/// saved.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_session_follows_the_attachment_policies() {
+    use rp_mail::attachments::AttachmentPolicyChange;
+    let env = Env::new().await;
+    let id = env.id();
+    let before = session(&env.mail, &env.ana).await["state"].clone();
+    env.mail
+        .update_attachment_policy(
+            "example.org",
+            AttachmentPolicyChange {
+                enabled: true,
+                use_defaults: false,
+                extensions: vec!["exe".into()],
+                block_encrypted: true,
+                expected_revision: 0,
+            },
+        )
+        .await
+        .unwrap();
+    let s = session(&env.mail, &env.ana).await;
+    assert_ne!(s["state"], before);
+    assert_eq!(
+        s["accounts"][&id]["accountCapabilities"][RUSTPOST_ATTACHMENTS],
+        json!({ "policies": { "example.org": {
+            "blockedExtensions": ["exe"], "blockEncrypted": true } } })
+    );
+    // The same state while nothing changes, in the session and in answers.
+    let again = session(&env.mail, &env.ana).await;
+    assert_eq!(again["state"], s["state"]);
+    let r = env.request(&env.ana, &[CORE, MAIL], json!([])).await;
+    assert_eq!(r["sessionState"], s["state"]);
 }

@@ -13,6 +13,7 @@ use tokio::net::TcpStream;
 
 struct Server {
     _dir: tempfile::TempDir,
+    store: Arc<rp_store_postgres::PostgresStore>,
     mail: Mail,
     addr: SocketAddr,
 }
@@ -21,9 +22,9 @@ struct Server {
 /// `third.org` with eva; one organization.
 async fn server() -> Server {
     let dir = tempfile::tempdir().unwrap();
-    let store = rp_store_postgres::testing::store().await;
+    let store = Arc::new(rp_store_postgres::testing::store().await);
     let blobs = FsBlobStore::new(dir.path().join("blobs"));
-    let mail = Mail::new(Arc::new(store), Arc::new(blobs));
+    let mail = Mail::new(store.clone(), Arc::new(blobs));
     let org = mail.create_org("o").await.unwrap();
     for domain in ["example.org", "other.org", "third.org"] {
         mail.add_domain(org, domain).await.unwrap();
@@ -49,6 +50,7 @@ async fn server() -> Server {
     tokio::spawn(serve(listener, mail.clone(), Config::new("mx.example.org")));
     Server {
         _dir: dir,
+        store,
         mail,
         addr,
     }
@@ -296,5 +298,26 @@ async fn an_attachment_that_cannot_be_checked_is_refused() {
         c.data(&with_body("a.zip", b"not a zip"))
             .await
             .starts_with("250")
+    );
+}
+
+/// The policies cannot be read: every answer is a temporary failure, and
+/// nothing is stored.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_policy_that_cannot_be_read_is_a_temporary_failure() {
+    let server = server().await;
+    let mut c = Client::connect(&server).await;
+    // At the end of DATA.
+    c.send("MAIL FROM:<x@remote.test>\r\n").await;
+    assert!(c.rcpt("ana@example.org").await.starts_with("250"));
+    server.store.break_attachment_policies().await;
+    let reply = c.data(&with_attachment("factura.pdf")).await;
+    assert_eq!(reply, "451 4.3.0 temporary failure");
+    assert_eq!(inbox_len(&server.mail, "ana@example.org").await, 0);
+    // At RCPT TO.
+    c.send("MAIL FROM:<x@remote.test>\r\n").await;
+    assert_eq!(
+        c.rcpt("ana@example.org").await,
+        "451 4.3.0 temporary failure"
     );
 }

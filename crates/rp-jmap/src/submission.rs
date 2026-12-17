@@ -425,6 +425,17 @@ async fn send_marked(
             *queued = Queued::No;
             return Ok(Err(set_error("forbiddenToSend", reason, &[])));
         }
+        // The refusal as data too (docs/attachments.md 3): clients name
+        // files from `path`, never from `description`.
+        Err(MailError::Attachment(refusal)) => {
+            *queued = Queued::No;
+            let mut error = set_error("forbiddenToSend", refusal.text(), &[]);
+            error["attachmentRefusal"] = json!({
+                "reason": refusal.kind.as_str(),
+                "path": refusal.path,
+            });
+            return Ok(Err(error));
+        }
         Err(MailError::RateLimited) => {
             *queued = Queued::No;
             let reason = "sending rate exceeded; try again later".to_owned();

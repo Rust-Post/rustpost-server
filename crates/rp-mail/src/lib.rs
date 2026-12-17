@@ -56,6 +56,10 @@ pub use rp_store::{
 pub enum MailError {
     #[error("submission refused: {0}")]
     Submission(String),
+    /// The sender's domain refuses an attachment (docs/attachments.md
+    /// rule 6): a submission refusal that carries the refusal as data.
+    #[error("submission refused: {}", .0.text())]
+    Attachment(rp_mime::attachments::Refusal),
     /// The account sent too much recently; try again later.
     #[error("sending rate limit exceeded")]
     RateLimited,

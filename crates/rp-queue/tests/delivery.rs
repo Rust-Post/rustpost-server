@@ -712,3 +712,47 @@ async fn a_local_recipient_refuses_what_cannot_be_checked() {
         dsn[0]
     );
 }
+
+/// docs/attachments.md rule 7: when the recipient's policy cannot be read
+/// the delivery is put off (4.3.0), and nothing is delivered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_local_recipients_policy_that_cannot_be_read_puts_delivery_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(rp_store_postgres::testing::store().await);
+    let blobs = FsBlobStore::new(dir.path().join("blobs"));
+    let mail = Mail::new(store.clone(), Arc::new(blobs));
+    let org = mail.create_org("o").await.unwrap();
+    mail.add_domain(org, "example.org").await.unwrap();
+    let password = rp_core::AccountId::generate().to_string();
+    let ana = mail
+        .create_user(org, "ana@example.org", "Ana", password.clone())
+        .await
+        .unwrap();
+    let bob = mail
+        .create_user(org, "bob@example.org", "Bob", password)
+        .await
+        .unwrap();
+    let env = Env {
+        _dir: dir,
+        mail,
+        ana,
+        bob,
+    };
+    let fake = fake::start(Script::default()).await;
+    let queue = queue(&env, &fake, None);
+    let id = submit(&env, &["bob@example.org"]).await;
+    store.break_attachment_policies().await;
+    queue.run_once(now()).await.unwrap();
+    let got = statuses(&env, &id).await;
+    assert_eq!(got.len(), 1);
+    assert_ne!(got[0].1, RcptStatus::Delivered);
+    assert_ne!(got[0].1, RcptStatus::Failed);
+    assert!(inbox(&env, &env.bob).await.is_empty());
+    let events = trace(&env, &id).await;
+    assert!(
+        events
+            .iter()
+            .any(|(_, detail)| detail.contains("4.3.0 attachment check failed")),
+        "{events:?}"
+    );
+}
