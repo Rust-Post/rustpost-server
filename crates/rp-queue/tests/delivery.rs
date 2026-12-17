@@ -564,3 +564,85 @@ async fn busy_host_is_backed_off() {
         "{rcpt:?}"
     );
 }
+
+/// docs/attachments.md rule 7: a local recipient whose domain's policy
+/// refuses the message fails for good with 5.7.1, and the DSN tells the
+/// sender; the others get it.
+#[tokio::test(flavor = "multi_thread")]
+async fn local_recipients_follow_their_domains_attachment_policy() {
+    use rp_mail::attachments::AttachmentPolicyChange;
+    let env = env().await;
+    let org = env
+        .mail
+        .org_of_domain("example.org")
+        .await
+        .unwrap()
+        .unwrap();
+    env.mail.add_domain(org, "other.org").await.unwrap();
+    let carl = env
+        .mail
+        .create_user(
+            org,
+            "carl@other.org",
+            "Carl",
+            rp_core::AccountId::generate().to_string(),
+        )
+        .await
+        .unwrap();
+    // The sender's domain lets programs through; other.org has the
+    // defaults.
+    env.mail
+        .update_attachment_policy(
+            "example.org",
+            AttachmentPolicyChange {
+                enabled: true,
+                use_defaults: false,
+                extensions: vec!["pdf".into()],
+                block_encrypted: false,
+                expected_revision: 0,
+            },
+        )
+        .await
+        .unwrap();
+    let fake = fake::start(Script::default()).await;
+    let queue = queue(&env, &fake, None);
+    let message = "From: Ana <ana@example.org>\r\nTo: carl@other.org\r\nSubject: Tool\r\n\
+        MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n\
+        --b\r\nContent-Type: text/plain\r\n\r\nhere\r\n\
+        --b\r\nContent-Type: application/octet-stream; name=\"run.exe\"\r\n\
+        Content-Transfer-Encoding: base64\r\n\r\nTVo=\r\n--b--\r\n";
+    let envelope = SubmitEnvelope {
+        mail_from: "ana@example.org".into(),
+        rcpt_to: vec!["carl@other.org".into(), "bob@example.org".into()],
+    };
+    let id = env
+        .mail
+        .submit(&env.ana, envelope, Arc::new(message.as_bytes().to_vec()))
+        .await
+        .unwrap()
+        .id;
+    assert_eq!(queue.run_once(now()).await.unwrap(), 2);
+    assert_eq!(
+        statuses(&env, &id).await,
+        [
+            ("bob@example.org".into(), RcptStatus::Delivered, 1),
+            ("carl@other.org".into(), RcptStatus::Failed, 1),
+        ]
+    );
+    assert!(inbox(&env, &carl).await.is_empty());
+    assert_eq!(inbox(&env, &env.bob).await.len(), 1);
+    let dsn = inbox(&env, &env.ana).await;
+    assert_eq!(dsn.len(), 1);
+    assert!(
+        dsn[0].contains(
+            "Final-Recipient: rfc822; carl@other.org\r\nAction: failed\r\nStatus: 5.7.1\r\n"
+        ),
+        "{}",
+        dsn[0]
+    );
+    assert!(
+        dsn[0].contains("550 5.7.1 attachment type not allowed: run.exe"),
+        "{}",
+        dsn[0]
+    );
+}

@@ -603,8 +603,28 @@ impl Queue {
         let copy = Arc::new(copy);
         let mut delivered = Vec::new();
         let mut outcomes = Vec::with_capacity(rcpts.len());
+        // Blocked attachment types, by each recipient's domain (docs/
+        // attachments.md rule 7); one scan per distinct policy.
+        let mut scanned: Vec<(rp_mail::attachments::Policy, Option<String>)> = Vec::new();
+        let original = Arc::new(raw.to_vec());
         for rcpt in rcpts {
-            let outcome = match self.mail.lookup_recipient(&normalize_address(rcpt)).await {
+            let address = normalize_address(rcpt);
+            match self
+                .attachment_refusal(&address, &original, &mut scanned)
+                .await
+            {
+                Ok(None) => {}
+                Ok(Some(text)) => {
+                    outcomes.push(Outcome::local(Class::Permanent, "5.7.1", &text));
+                    continue;
+                }
+                Err(error) => {
+                    tracing::error!(%error, %rcpt, "attachment check failed");
+                    outcomes.push(Outcome::temporary("4.3.0", "attachment check failed"));
+                    continue;
+                }
+            }
+            let outcome = match self.mail.lookup_recipient(&address).await {
                 // Two aliases of one account get one copy.
                 Ok(Some(account)) if delivered.contains(&account.id) => {
                     Outcome::local(Class::Success, "2.0.0", "delivered to mailbox")
@@ -630,6 +650,28 @@ impl Queue {
             outcomes.push(outcome);
         }
         outcomes
+    }
+
+    /// Why the policy of `rcpt`'s domain refuses the message, if it does,
+    /// in US-ASCII. `scanned` keeps the verdict of each policy seen.
+    async fn attachment_refusal(
+        &self,
+        rcpt: &str,
+        raw: &Arc<Vec<u8>>,
+        scanned: &mut Vec<(rp_mail::attachments::Policy, Option<String>)>,
+    ) -> rp_mail::Result<Option<String>> {
+        let domain = rp_core::domain_of(rcpt).unwrap_or_default();
+        let policy = self.mail.attachment_policy_of(domain).await?.effective();
+        if let Some((_, verdict)) = scanned.iter().find(|(p, _)| *p == policy) {
+            return Ok(verdict.clone());
+        }
+        let verdict = self
+            .mail
+            .attachment_refusal(raw.clone(), vec![policy.clone()])
+            .await?
+            .map(|refusal| refusal.ascii_text());
+        scanned.push((policy, verdict.clone()));
+        Ok(verdict)
     }
 
     /// One local recipient through its filters (docs/sieve.md 3.3). A
