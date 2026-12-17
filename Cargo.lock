@@ -3707,6 +3707,7 @@ name = "rp-mime"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "flate2",
  "mail-parser",
  "serde",
  "serde_json",

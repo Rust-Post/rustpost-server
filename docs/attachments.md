@@ -14,16 +14,23 @@ scanner can open.
 1. A message is refused when one of its files has an extension on the
    list of the policy that applies. The extension is what follows the last
    dot of the file name, lower case, after removing trailing dots and white
-   space (`Invoice.PDF.exe.` has extension `exe`).
+   space (`Invoice.PDF.exe.` has extension `exe`). A name that carries a
+   path (`C:\x\run.exe`, `bin/run.exe`) is read from its last `/` or `\`.
 2. "Its files" are every MIME part with a name (`filename` or `name`
-   parameter, RFC 2231 and encoded words decoded), at any depth, including
-   the parts of attached messages, and every entry of a ZIP archive among
-   them. A ZIP inside a ZIP is opened too (one level). A ZIP is recognised
-   by its name (`.zip`) or by its first bytes.
+   parameter, RFC 2231 and encoded words decoded; both when a part gives
+   both), at any depth, including the parts of attached messages, and
+   every entry of a ZIP archive among them. An entry's names are those of
+   the central directory, of its Info-ZIP Unicode path and of its local
+   header, as extractors read one or the other. A ZIP inside a ZIP is
+   opened too (one level), and so is a RAR or 7z inside a ZIP for rule 3.
+   A ZIP is recognised by its name (`.zip`) or by its first bytes.
 3. When the policy has `blockEncrypted`, a message is also refused when it
    carries an archive protected by a password: a ZIP with an encrypted
    entry, a RAR (4 or 5) with encrypted headers or files, or a 7z whose
-   coders include AES. Archives are recognised by name or first bytes.
+   coders include AES. Archives are recognised by name or first bytes. A
+   7z usually keeps its coders in a packed header (`-mhc`, the default):
+   that header is unpacked (LZMA, LZMA2 or stored) and read once; when the
+   header itself is encrypted (`-mhe`), its own coders say so.
 4. An archive that cannot be read (truncated, malformed, over the limits
    of section 4) is not refused for that reason alone. Its outer name is
    still checked under rule 1.
@@ -74,7 +81,11 @@ wsc wsf wsh xll
 
 `<name>` is the file name, made header safe (control characters removed)
 and cut to 64 characters. For an entry of an archive it is
-`<archive> (contains <entry>)`.
+`<archive> (contains <entry>)`, each name cut on its own, and inside a
+nested archive `<archive> (contains <inner> (contains <entry>))`. An
+archive recognised by its bytes in a part without a name is
+`unnamed attachment`. SMTP replies and DSNs carry the text in US-ASCII,
+with `?` for any other character; JMAP carries it as it is.
 
 | Where | Reply |
 |---|---|
@@ -90,8 +101,11 @@ The message trace records an inbound refusal as `Rejected` with reason
 
 The scan reads at most 1000 MIME parts, 10 000 archive entries per archive
 and decompresses a nested ZIP only up to 32 MiB. It decodes the transfer
-encoding only of parts that may be archives. Past a limit it stops looking
-in that part (rule 4).
+encoding only of parts that may be archives (it decodes the first bytes of
+every part to tell). Past a limit it stops looking in that part (rule 4).
+A 7z header is unpacked under the same 32 MiB limit, and all that one
+message makes the scan decompress is at most 128 MiB, so that many small
+bombs cannot cost more than one large one.
 
 ## 5. Storage
 

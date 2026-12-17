@@ -5,6 +5,7 @@
 //! IMAP and JMAP read without touching the blob.
 
 mod as_text;
+pub mod attachments;
 mod build;
 mod decode;
 mod protection;
