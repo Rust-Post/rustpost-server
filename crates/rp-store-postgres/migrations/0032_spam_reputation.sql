@@ -103,10 +103,10 @@ CREATE TABLE spam_fingerprint_report (
 -- Report claims: the only record of what a reporter's reports counted
 -- (rp_store::spam::decide_claim). Per area (reputation, campaign), reporter
 -- (an account, or admin) and claim key (`digest`: the organization's
--- reference to the copy for a user, the copy without an organization for
--- an administrator or an import (the message digest with the sender our own
--- Authentication-Results names, from the stored message alone), the
--- fingerprint for a campaign): the label
+-- reference to the copy for a user, the copy's identity without an
+-- organization for an administrator or an import, both fixed at delivery
+-- and read from the copy's X-Spam-Copy token, the fingerprint for a
+-- campaign): the label
 -- counted, where it falls in the order labels were given (one told late
 -- never replaces one given after it), when it was given, and what it was
 -- counted on, fixed by the first report: the keys (`kinds`, `keys`, in
@@ -120,8 +120,10 @@ CREATE TABLE spam_fingerprint_report (
 -- campaign counts do not decay. A reputation claim stays until what it
 -- counted has decayed below the amount the counters' own purge drops
 -- (spam_decay of one message since `at`), and a reset of a key removes the
--- key from every claim in the transaction that deletes its counters,
--- deleting a claim left with no key. Purges skip rows a writer holds.
+-- key from every claim in the transaction that deletes its counters; a
+-- claim left with no key stays, counting nothing but keeping its order,
+-- and is purged by its `at` like any other. A first report with nothing
+-- to count on makes no claim. Purges skip rows a writer holds.
 CREATE TABLE spam_report (
     area TEXT NOT NULL,
     reporter TEXT NOT NULL,

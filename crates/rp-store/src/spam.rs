@@ -543,9 +543,9 @@ pub struct SpamReport {
     /// The reporting account, or `admin`.
     pub reporter: String,
     /// The claim key ([`decide_claim`] rule 4): the organization's
-    /// reference to the copy for a user, the copy without an organization
-    /// for an administrator or an import, the fingerprint for a campaign
-    /// report.
+    /// reference to the copy for a user, the copy's identity without an
+    /// organization (from its token) for an administrator or an import, the
+    /// fingerprint for a campaign report.
     pub digest: Vec<u8>,
     /// The organization the report counts for, "" for everyone.
     pub org: String,
@@ -605,37 +605,69 @@ pub struct ClaimDecision {
 /// 3. A report whose order is at or after the stored claim's, with the
 ///    other label, takes the stored label back on the stored keys (as of
 ///    when it was given) and counts the new label on the stored keys,
-///    never on the report's own keys.
-/// 4. The claim key is the caller's: a user's report claims the
-///    organization's reference to the copy (one reporter, one copy, whatever
-///    message carries it); an administrator's or an import's claims the
-///    copy without an organization, a function of the stored message alone
-///    whatever path supplies the keys counted: the message's digest with
-///    the sender its receiving server's own authentication results name
-///    (address and domain if authenticated, else the network), so one copy
-///    counts once in the global counters and two senders of one text are
-///    two claims; a campaign report claims the fingerprint.
+///    never on the report's own keys. It does so while the claim lives,
+///    whether or not the report brings keys of its own (a delivery record
+///    may be gone).
+/// 4. The claim key is the caller's, fixed when the copy was delivered:
+///    a user's report claims the organization's reference to the copy
+///    (one reporter, one copy, whatever message carries it); an
+///    administrator's or an import's claims the copy's identity without
+///    an organization, carried in the copy's token (one copy counts once
+///    in the global counters, on every node; two senders of one text are
+///    two copies); a campaign report claims the fingerprint.
 /// 5. A claim's keys (or target) are fixed by its first report. A later
 ///    report of the same claim from another presentation of the copy
 ///    (another network) does only rules 1 to 3, on the stored keys.
 /// 6. A claim lives exactly as long as the counts it stands for (the
 ///    store's purges and resets keep this): a campaign claim as long as
 ///    its fingerprint, a reputation claim until what it counted is
-///    negligible; a reset key leaves every claim counted on it, and a claim
-///    left with no key goes. A report whose claim is gone is a first
-///    report again.
+///    negligible. A reset key leaves every claim counted on it; a claim
+///    left with no key counts nothing but keeps its order, so a report at
+///    or after that order is a first report on its own keys and an older
+///    one changes nothing (rule 1). A report whose claim is gone is a
+///    first report again.
+/// 7. A first report with nothing to count on (no keys, no target: its
+///    delivery record is gone) counts nothing and makes no claim.
 pub fn decide_claim(stored: Option<&ReportClaim>, report: &ReportClaim) -> Option<ClaimDecision> {
-    let Some(stored) = stored else {
-        return Some(ClaimDecision {
+    let counts_on_nothing = |claim: &ReportClaim| claim.keys.is_empty() && claim.target.is_none();
+    let first = || {
+        Some(ClaimDecision {
             claim: report.clone(),
             undo: None,
             apply: Some((report.label.clone(), report.at)),
             change: Some(ReportChange::Added),
-        });
+        })
+    };
+    let Some(stored) = stored else {
+        // Rule 7.
+        if counts_on_nothing(report) {
+            return None;
+        }
+        return first();
     };
     // Rule 1.
     if report.order < stored.order {
         return None;
+    }
+    // Rule 6: a claim a reset emptied.
+    if counts_on_nothing(stored) {
+        if !counts_on_nothing(report) {
+            return first();
+        }
+        if report.order == stored.order && report.label == stored.label {
+            return None;
+        }
+        return Some(ClaimDecision {
+            claim: ReportClaim {
+                label: report.label.clone(),
+                order: report.order.clone(),
+                at: report.at,
+                ..stored.clone()
+            },
+            undo: None,
+            apply: None,
+            change: None,
+        });
     }
     // Rule 2.
     if report.label == stored.label {
@@ -736,8 +768,9 @@ pub trait ReputationStore: Send + Sync + 'static {
     async fn reputation_entries(&self, kind: &str, key: &[u8]) -> Result<Vec<ReputationRecord>>;
     /// Deletes every organization's counters of one key, and removes the
     /// key from every claim counted on it in the same transaction (a later
-    /// correction takes nothing back from the fresh counters), deleting a
-    /// claim left with no key; returns how many counters.
+    /// correction takes nothing back from the fresh counters); a claim left
+    /// with no key stays, with its order ([`decide_claim`] rule 6). Returns
+    /// how many counters.
     async fn reset_reputation(&self, kind: &str, key: &[u8]) -> Result<u64>;
     /// Deletes counters not updated since `before` whose values decayed
     /// below `negligible` at `now`, reputation claims given before `before`
@@ -1143,6 +1176,43 @@ mod claim_tests {
         }
     }
 
+    /// Rules 6 and 7: a first report with nothing to count on makes no
+    /// claim; a claim a reset emptied keeps its order.
+    #[test]
+    fn claims_without_keys() {
+        assert_eq!(decide_claim(None, &claim("spam", 5, &[])), None);
+        let campaign = ReportClaim {
+            target: Some(7),
+            ..claim("spam", 5, &[])
+        };
+        assert!(decide_claim(None, &campaign).is_some());
+        let emptied = claim("ham", 5, &[]);
+        // Older: nothing (rule 1).
+        assert_eq!(decide_claim(Some(&emptied), &claim("spam", 4, &[1])), None);
+        // At or after: a first report on its own keys.
+        for order in [5, 6] {
+            let d = decide_claim(Some(&emptied), &claim("spam", order, &[1])).unwrap();
+            assert_eq!(d.claim, claim("spam", order, &[1]));
+            assert_eq!(
+                (d.undo, d.apply, d.change),
+                (
+                    None,
+                    Some(("spam".to_owned(), i64::from(order))),
+                    Some(ReportChange::Added)
+                )
+            );
+        }
+        // Without keys of its own: only the order and the label move.
+        assert_eq!(decide_claim(Some(&emptied), &claim("ham", 5, &[])), None);
+        let d = decide_claim(Some(&emptied), &claim("spam", 6, &[])).unwrap();
+        assert_eq!(d.claim, claim("spam", 6, &[]));
+        assert_eq!((d.undo, d.apply, d.change), (None, None, None));
+        // A correction without keys of its own acts on the stored ones.
+        let d = decide_claim(Some(&claim("spam", 5, &[1])), &claim("ham", 6, &[])).unwrap();
+        assert_eq!(d.claim.keys, claim("ham", 6, &[1]).keys);
+        assert_eq!(d.change, Some(ReportChange::Corrected));
+    }
+
     struct Rng(u64);
 
     impl Rng {
@@ -1157,9 +1227,10 @@ mod claim_tests {
 
     /// Several reporters label several copies, each copy presented from
     /// several networks, in any order: told late, repeated, corrected, from
-    /// another presentation. After every step, every key's counters are the
-    /// sum over the current claims of their stored keys, and each claim
-    /// holds its reporter's last label.
+    /// another presentation, without a delivery record, and keys reset
+    /// meanwhile. After every step, every key's counters are the sum over
+    /// the current claims of their stored keys, and each claim holds its
+    /// reporter's last label, a reset notwithstanding.
     #[test]
     fn counters_are_the_sum_of_the_claims() {
         for seed in 0..300u64 {
@@ -1170,14 +1241,37 @@ mod claim_tests {
             let mut counters: BTreeMap<(String, Vec<u8>), (i64, i64)> = BTreeMap::new();
             let mut trace = Vec::new();
             for step in 0..200 {
+                // A reset of a key: it leaves every claim, and its
+                // counters go (rule 6).
+                if rng.below(12) == 0 {
+                    let key = if rng.below(2) == 0 {
+                        ("address".to_owned(), vec![rng.below(3) as u8])
+                    } else {
+                        (
+                            "ip".to_owned(),
+                            vec![100 + rng.below(3) as u8 * 10 + rng.below(3) as u8],
+                        )
+                    };
+                    trace.push(format!("reset {key:?}"));
+                    for c in claims.values_mut() {
+                        c.keys.retain(|k| *k != key);
+                    }
+                    counters.remove(&key);
+                    continue;
+                }
                 let reporter = rng.below(3);
                 let copy = rng.below(3);
-                // A copy's keys: its address, and the presenting network.
+                // A copy's keys: its address, and the presenting network;
+                // none once its delivery record is gone (rule 7).
                 let network = rng.below(3) as u8;
-                let keys = vec![
-                    ("address".to_owned(), vec![copy as u8]),
-                    ("ip".to_owned(), vec![100 + copy as u8 * 10 + network]),
-                ];
+                let keys = if rng.below(5) == 0 {
+                    Vec::new()
+                } else {
+                    vec![
+                        ("address".to_owned(), vec![copy as u8]),
+                        ("ip".to_owned(), vec![100 + copy as u8 * 10 + network]),
+                    ]
+                };
                 let label = if rng.below(2) == 0 { "spam" } else { "ham" };
                 let order = vec![rng.below(20) as u8, step as u8];
                 let report = ReportClaim {
@@ -1210,9 +1304,13 @@ mod claim_tests {
                     }
                     claims.insert(key, d.claim);
                 }
-                let last = given.entry(key).or_insert((order.clone(), label.into()));
-                if order >= last.0 {
-                    *last = (order, label.into());
+                // A report counts once it has a claim to stand in: one
+                // with nothing to count on and no claim is lost (rule 7).
+                if claims.contains_key(&key) {
+                    let last = given.entry(key).or_insert((order.clone(), label.into()));
+                    if order >= last.0 {
+                        *last = (order, label.into());
+                    }
                 }
                 // Every key's counters are the sum over the claims.
                 let mut expect: BTreeMap<(String, Vec<u8>), (i64, i64)> = BTreeMap::new();
