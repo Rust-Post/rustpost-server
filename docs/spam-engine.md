@@ -531,12 +531,11 @@ wrote.
 
 Claims: a report claims, per reporter, a claim key fixed when the copy
 was delivered and read from its token, never parsed or looked up later:
-the organization's reference to the copy for a user; the copy's identity
-without an organization for an administrator or an import, so a copy
-trained from two organizations' mailboxes, on any node, after any rename
-and once its delivery records are gone, counts once in the global
-counters, while two senders of one text are two copies; the fingerprint
-for a campaign. A first report counts on the delivery record's keys;
+the copy's identity without an organization for reputation, so a copy
+reported from two organizations' mailboxes, on any node, after any rename
+and once its delivery records are gone, is one claim per reporter (one
+count in the global counters for administrators), while two senders of
+one text are two copies; the fingerprint for a campaign. A first report counts on the delivery record's keys;
 without that record it counts nothing and makes no claim. A correction is
 honoured while its claim lives, with or without the record. The claim is the only record of what the
 reporter's reports counted: the label, where it falls in the order labels

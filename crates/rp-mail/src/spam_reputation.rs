@@ -57,12 +57,11 @@
 //!    copy; it is the scope deliveries are recorded and counted in anyway.
 //! 3. One reporter reports one copy once, whatever messages carry it and
 //!    however often. The claim is fixed when the copy was delivered and
-//!    read from its token, never parsed or looked up later: a user's is
-//!    the organization's reference to the copy, an administrator's the
-//!    copy's identity (`rp_spam::reputation::token::identity`). So one
-//!    copy is one claim on every node, in every organization, after any
-//!    rename and once its delivery records are gone, and two senders of
-//!    one text are two copies. The claim is the only record of what was
+//!    read from its token, never parsed or looked up later: the copy's
+//!    identity (`rp_spam::reputation::token::identity`), per reporter. So
+//!    one copy is one claim on every node, in every organization, after
+//!    any rename and once its delivery records are gone, and two senders
+//!    of one text are two copies. The claim is the only record of what was
 //!    counted, on which keys (`rp_store::spam::decide_claim`): a
 //!    correction takes the reporter's own label back on those keys and
 //!    counts the new one there, never on another presentation's network,
@@ -519,12 +518,9 @@ impl ReputationTrainer {
                     || self.hasher.network(Some(key), mailbox_org) == named.network
             })
             .collect();
-        // Rule 3: the claim the token carries.
-        let claim = if event.source.is_admin() {
-            named.identity
-        } else {
-            named.reference
-        };
+        // Rule 3: the claim the token carries, the copy's identity (per
+        // reporter, so a user's and an administrator's never meet).
+        let claim = named.identity;
         let report = SpamReport {
             reporter,
             digest: claim.to_vec(),

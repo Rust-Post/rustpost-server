@@ -356,11 +356,11 @@ pub fn copy_of(input: &Input) -> [u8; 32] {
 /// names everything a report of the stored message may use, fixed then:
 ///
 /// 1. the organization's reference to the copy (what its delivery records
-///    are keyed by, and a user's claim);
+///    are keyed by);
 /// 2. the presenting network, as the organization names it;
-/// 3. the copy's identity without any organization ([`identity`]: an
-///    administrator's claim), masked for the organization so tokens of two
-///    organizations cannot be linked;
+/// 3. the copy's identity without any organization ([`identity`]: what
+///    every report claims, per reporter), masked for the organization so
+///    tokens of two organizations cannot be linked;
 /// 4. a MAC over all three, the organization and the message's digest.
 ///
 /// Nothing a report needs is parsed or looked up again later, so a copy

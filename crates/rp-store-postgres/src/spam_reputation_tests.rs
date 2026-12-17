@@ -1858,3 +1858,33 @@ async fn purges_skip_correspondents_deliveries_and_sightings_a_writer_holds() {
         assert_eq!(left, 0, "{table}: free, it goes");
     }
 }
+
+/// decide_claim rule 7, in the store: a first report with no keys (its
+/// delivery record is gone) writes no claim, so it holds no order that a
+/// later first report with keys would have to beat.
+#[tokio::test]
+async fn a_first_report_without_keys_makes_no_claim() {
+    let store = testing::store().await;
+    let spam = store.spam();
+    let hl = half_lives();
+    let keys = [("address".to_owned(), b"k".to_vec())];
+    assert_eq!(
+        spam.report_reputation(&report("r", 4, "o", "spam", NOW + 10), &[], hl)
+            .await
+            .unwrap(),
+        None
+    );
+    let mut conn = store.pool.acquire().await.unwrap();
+    let claims: i64 = sqlx::query_scalar("SELECT count(*) FROM spam_report")
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+    assert_eq!(claims, 0);
+    // An earlier label, told later with its keys, is a first report.
+    assert_eq!(
+        spam.report_reputation(&report("r", 4, "o", "ham", NOW), &keys, hl)
+            .await
+            .unwrap(),
+        Some(ReportChange::Added)
+    );
+}

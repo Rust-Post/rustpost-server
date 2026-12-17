@@ -102,11 +102,10 @@ CREATE TABLE spam_fingerprint_report (
 
 -- Report claims: the only record of what a reporter's reports counted
 -- (rp_store::spam::decide_claim). Per area (reputation, campaign), reporter
--- (an account, or admin) and claim key (`digest`: the organization's
--- reference to the copy for a user, the copy's identity without an
--- organization for an administrator or an import, both fixed at delivery
--- and read from the copy's X-Spam-Copy token, the fingerprint for a
--- campaign): the label
+-- (an account, or admin) and claim key (`digest`: the copy's identity
+-- without an organization, fixed at delivery and read from the copy's
+-- X-Spam-Copy token, for reputation; the fingerprint for a campaign): the
+-- label
 -- counted, where it falls in the order labels were given (one told late
 -- never replaces one given after it), when it was given, and what it was
 -- counted on, fixed by the first report: the keys (`kinds`, `keys`, in

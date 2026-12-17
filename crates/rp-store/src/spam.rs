@@ -542,10 +542,9 @@ pub struct HalfLives {
 pub struct SpamReport {
     /// The reporting account, or `admin`.
     pub reporter: String,
-    /// The claim key ([`decide_claim`] rule 4): the organization's
-    /// reference to the copy for a user, the copy's identity without an
-    /// organization (from its token) for an administrator or an import, the
-    /// fingerprint for a campaign report.
+    /// The claim key ([`decide_claim`] rule 4): the copy's identity (from
+    /// its token) for a reputation report, the fingerprint for a campaign
+    /// report.
     pub digest: Vec<u8>,
     /// The organization the report counts for, "" for everyone.
     pub org: String,
@@ -609,12 +608,11 @@ pub struct ClaimDecision {
 ///    whether or not the report brings keys of its own (a delivery record
 ///    may be gone).
 /// 4. The claim key is the caller's, fixed when the copy was delivered:
-///    a user's report claims the organization's reference to the copy
-///    (one reporter, one copy, whatever message carries it); an
-///    administrator's or an import's claims the copy's identity without
-///    an organization, carried in the copy's token (one copy counts once
-///    in the global counters, on every node; two senders of one text are
-///    two copies); a campaign report claims the fingerprint.
+///    a reputation report claims the copy's identity, carried in the
+///    copy's token (one reporter, one copy, whatever message carries it;
+///    one copy counts once in the global counters, on every node and in
+///    every organization; two senders of one text are two copies); a
+///    campaign report claims the fingerprint.
 /// 5. A claim's keys (or target) are fixed by its first report. A later
 ///    report of the same claim from another presentation of the copy
 ///    (another network) does only rules 1 to 3, on the stored keys.
