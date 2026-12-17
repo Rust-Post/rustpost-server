@@ -54,11 +54,14 @@
 //!    organization with the same fields share a stored copy; it is the
 //!    scope deliveries are recorded and counted in anyway.
 //! 3. One reporter reports one copy once, whatever messages carry it and
-//!    however often: the claim is the copy's reference, not the message
-//!    (an administrator's: the copy named without an organization, by the
-//!    message's digest and its sender's keys, so one copy counts once in
-//!    the global counters and two senders of one text are two copies,
-//!    [`SpamHasher::admin_claim`]). The claim is the only record of what was
+//!    however often: the claim is the copy's reference, not the message.
+//!    An administrator's claim is a function of the stored message alone
+//!    ([`admin_claim`]), whatever path supplies the keys counted (the
+//!    delivery record, or rule 4): the message's digest and the sender our
+//!    own `Authentication-Results` field names, authenticated by the
+//!    function the analyzer uses (`rp_spam::engine::authenticated_domain`).
+//!    So one copy is one claim in every organization, through either path
+//!    in any order, and two senders of one text are two. The claim is the only record of what was
 //!    counted, on which keys (`rp_store::spam::decide_claim`): a
 //!    correction takes the reporter's own label back on those keys and
 //!    counts the new one there, never on another presentation's network,
@@ -71,8 +74,11 @@
 //!    a recipient whose copy names another organization reports nothing:
 //!    never the wrong sender.
 //! 4. Administrator training without a delivery record falls back to our
-//!    own `Authentication-Results` field: the administrator chose the
-//!    messages.
+//!    own `Authentication-Results` field ([`message_keys`]): the
+//!    administrator chose the messages. It is read back into the results
+//!    inbound SMTP wrote it from ([`our_results`]) and judged by the
+//!    analyzer's own function, so the fallback and the delivery agree on
+//!    who is authenticated.
 //! 5. A user without an organization reports nothing (rule 7).
 //! 6. Recording correspondents never holds a submission up for more than
 //!    [`OBSERVER_TIMEOUT`].
@@ -216,15 +222,13 @@ impl SpamHasher {
         hash.finalize()[..16].to_vec()
     }
 
-    /// An administrator's (or an import's) claim key of a copy (rule 3):
-    /// the message's digest and the keys the copy was counted on that name
-    /// its sender, the address and the domain when the copy is
-    /// authenticated, else the network. No organization enters it, so one
-    /// copy is one claim in every organization it was delivered to, from
-    /// any network if it is authenticated; two senders of one text (one
-    /// digest) are two claims. The network of an authenticated copy stays
-    /// out, as it does in the copy itself ([`reputation::copy_id`]).
-    pub fn admin_claim(&self, digest: &[u8; 32], keys: &[(String, Vec<u8>)]) -> Vec<u8> {
+    /// The claim key of a copy from the digest and its sender's keys (as
+    /// [`admin_claim`] takes them from the message): the address and the
+    /// domain when the copy is authenticated, else the network. No
+    /// organization enters it, and neither the order nor repeats of the
+    /// keys; the network of an authenticated copy stays out, as it does in
+    /// the copy itself ([`reputation::copy_id`]).
+    fn claim_of(&self, digest: &[u8; 32], keys: &[(String, Vec<u8>)]) -> Vec<u8> {
         let authenticated = keys
             .iter()
             .any(|(kind, _)| kind == KeyKind::Domain.as_str());
@@ -459,37 +463,125 @@ impl ReputationData for ReputationSource {
 }
 
 /// The reputation keys a stored message may be judged by, from our own
-/// `Authentication-Results` field (the first one with our `hostname`,
-/// which inbound SMTP wrote after removing forged ones): the From address
-/// and domain only when that field says the From domain authenticated
-/// (rule 9), and the client's network.
+/// `Authentication-Results` field ([`our_results`]): the From address and
+/// domain only when the analyzer's own function finds the From domain
+/// authenticated (`rp_spam::engine::authenticated_domain`, rule 9), and
+/// the client's network.
 pub fn message_keys(raw: &[u8], view: &rp_spam::MessageView, hostname: &str) -> Vec<Key> {
-    let results = rp_mime::header_values(raw, "Authentication-Results");
-    let ours: Vec<String> = results
-        .iter()
-        .filter(|value| authserv_id(value).is_some_and(|id| same_host(&id, hostname)))
-        .take(1)
-        .cloned()
-        .collect();
+    let Some((auth, ip)) = our_results(raw, hostname) else {
+        return Vec::new();
+    };
     let mut keys = Vec::new();
     let author = view
         .author()
         .and_then(|a| a.address.as_deref())
         .filter(|a| a.contains('@'))
         .map(rp_core::normalize_address);
-    if let Some(address) = &author {
-        let trust = rp_mailauth::trust::evaluate(&ours, hostname, address, &[]);
-        if trust.is_trusted()
-            && let Some((_, domain)) = address.rsplit_once('@')
-        {
-            keys.push(Key::address(address));
-            keys.push(Key::domain(domain));
-        }
+    if let (Some(address), Some(domain)) =
+        (&author, rp_spam::engine::authenticated_domain(&auth, view))
+    {
+        keys.push(Key::address(address));
+        keys.push(Key::domain(&domain));
     }
-    if let Some(ip) = ours.first().and_then(|value| client_ip(value)) {
+    if let Some(ip) = ip {
         keys.push(Key::ip(ip));
     }
     keys
+}
+
+/// An administrator's claim key of the copy a stored message is (rule
+/// 3): a function of the message alone, the same whichever path supplies
+/// the keys counted. The digest and the sender [`message_keys`] names.
+pub fn admin_claim(
+    hasher: &SpamHasher,
+    raw: &[u8],
+    view: &rp_spam::MessageView,
+    hostname: &str,
+) -> Vec<u8> {
+    let sender: Vec<_> = message_keys(raw, view, hostname)
+        .iter()
+        .map(|k| (k.kind.as_str().to_owned(), hasher.key(k)))
+        .collect();
+    hasher.claim_of(&view.digest, &sender)
+}
+
+/// The authentication results and client address our own
+/// `Authentication-Results` field records: the first one with our
+/// `hostname` as authserv-id (inbound SMTP removes forged ones and writes
+/// it with `rp_antispam::authentication_results`, which this reads back).
+/// `None` without one.
+pub fn our_results(
+    raw: &[u8],
+    hostname: &str,
+) -> Option<(rp_antispam::AuthResults, Option<IpAddr>)> {
+    use rp_antispam::{Dkim, Outcome};
+    let value = rp_mime::header_values(raw, "Authentication-Results")
+        .into_iter()
+        .find(|value| authserv_id(value).is_some_and(|id| same_host(&id, hostname)))?;
+    let outcome = |text: &str| match text.to_ascii_lowercase().as_str() {
+        "pass" => Outcome::Pass,
+        "fail" => Outcome::Fail,
+        "softfail" => Outcome::SoftFail,
+        "neutral" => Outcome::Neutral,
+        "none" => Outcome::None,
+        "temperror" => Outcome::TempError,
+        _ => Outcome::PermError,
+    };
+    let domain_of = |identity: &str| {
+        identity
+            .rsplit_once('@')
+            .map_or(identity, |(_, domain)| domain)
+            .to_owned()
+    };
+    let mut auth = rp_antispam::AuthResults::temp_error();
+    auth.dkim.clear();
+    auth.spf.result = Outcome::None;
+    auth.dmarc.result = Outcome::None;
+    auth.iprev = Outcome::None;
+    let mut ip = None;
+    // Only `rp_antispam::authentication_results` writes it: its one
+    // comment, `(p=…)`, is a token no property is read from.
+    for part in value.split(';').skip(1) {
+        let mut tokens = part.split_whitespace();
+        let Some((method, result)) = tokens.next().and_then(|t| t.split_once('=')) else {
+            continue;
+        };
+        let props: Vec<(&str, &str)> = tokens.filter_map(|t| t.split_once('=')).collect();
+        let prop = |name: &str| {
+            props
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| *value)
+        };
+        match method.to_ascii_lowercase().as_str() {
+            "spf" => {
+                auth.spf.result = outcome(result);
+                auth.spf.domain = prop("smtp.mailfrom")
+                    .or_else(|| prop("smtp.helo"))
+                    .map(domain_of)
+                    .unwrap_or_default();
+            }
+            "dkim" => auth.dkim.push(Dkim {
+                result: outcome(result),
+                domain: prop("header.d").unwrap_or_default().to_owned(),
+                selector: prop("header.s").unwrap_or_default().to_owned(),
+            }),
+            "dmarc" => {
+                auth.dmarc.result = outcome(result);
+                auth.dmarc.domain = prop("header.from").unwrap_or_default().to_owned();
+            }
+            "arc" => auth.arc = outcome(result),
+            "iprev" => {
+                auth.iprev = outcome(result);
+                ip = prop("policy.iprev").and_then(|v| v.parse().ok());
+            }
+            _ => {}
+        }
+    }
+    // `dkim=none` says the message was unsigned: no entry.
+    auth.dkim
+        .retain(|d| d.result != Outcome::None || !d.domain.is_empty());
+    Some((auth, ip))
 }
 
 /// The copy reference and presenting network that the stored message's
@@ -529,14 +621,6 @@ fn authserv_id(value: &str) -> Option<String> {
 fn same_host(a: &str, b: &str) -> bool {
     a.trim_end_matches('.')
         .eq_ignore_ascii_case(b.trim_end_matches('.'))
-}
-
-/// The client address our field names (`policy.iprev=`).
-fn client_ip(value: &str) -> Option<IpAddr> {
-    value
-        .split(|c: char| c.is_whitespace() || c == ';')
-        .find_map(|token| token.strip_prefix("policy.iprev="))
-        .and_then(|ip| ip.trim_matches(['(', ')', '"']).parse().ok())
 }
 
 /// Who a report counts as, and for which organization (rule 7): a user's
@@ -614,21 +698,20 @@ impl ReputationTrainer {
         };
         // The claim key (rule 3, `decide_claim` rule 4): a user's is the
         // organization's reference to the copy, so one reporter reports one
-        // copy once whatever message carries it; an administrator's names
-        // the copy without an organization ([`SpamHasher::admin_claim`]),
-        // so one copy counts once in the global counters and another
-        // sender's copy of the same text is another claim.
+        // copy once whatever message carries it; an administrator's is a
+        // function of the message alone ([`admin_claim`]), whichever path
+        // supplies the keys counted.
         let (claim, hashed): (Vec<u8>, Vec<(String, Vec<u8>)>) = match delivered {
             Some((reference, keys)) if !event.source.is_admin() => (reference.to_vec(), keys),
-            Some((_, keys)) => (self.hasher.admin_claim(&event.view.digest, &keys), keys),
+            Some((_, keys)) => (self.admin_claim(event), keys),
             // Rule 4.
-            None if event.source.is_admin() => {
-                let keys: Vec<_> = message_keys(event.raw, event.view, &self.hostname)
+            None if event.source.is_admin() => (
+                self.admin_claim(event),
+                message_keys(event.raw, event.view, &self.hostname)
                     .iter()
                     .map(|k| (k.kind.as_str().to_owned(), self.hasher.key(k)))
-                    .collect();
-                (self.hasher.admin_claim(&event.view.digest, &keys), keys)
-            }
+                    .collect(),
+            ),
             None => return Ok(None),
         };
         if hashed.is_empty() {
@@ -649,6 +732,12 @@ impl ReputationTrainer {
             .spam()
             .report_reputation(&report, &hashed, lives)
             .await?)
+    }
+}
+
+impl ReputationTrainer {
+    fn admin_claim(&self, event: &Trained<'_>) -> Vec<u8> {
+        admin_claim(&self.hasher, event.raw, event.view, &self.hostname)
     }
 }
 
@@ -891,6 +980,113 @@ mod tests {
             message_keys(raw.as_bytes(), &view(raw), HOST),
             [Key::ip("2001:db8::5".parse().unwrap())]
         );
+    }
+
+    /// Our field read back is what inbound SMTP wrote it from, as far as
+    /// the analyzer's authentication reads it: the fallback and the
+    /// delivery judge a message alike.
+    #[test]
+    fn our_results_read_back_what_inbound_smtp_wrote() {
+        use rp_antispam::{AuthResults, Dkim, Origin, Outcome};
+        let view = view("From: Bo <bo@partner.test>\r\nSubject: x\r\n\r\nhello\r\n");
+        let dkim = |result, domain: &str| Dkim {
+            result,
+            domain: domain.into(),
+            selector: "s1".into(),
+        };
+        let mut cases = Vec::new();
+        for spf in [
+            Outcome::Pass,
+            Outcome::Fail,
+            Outcome::None,
+            Outcome::TempError,
+        ] {
+            for dmarc in [
+                Outcome::Pass,
+                Outcome::Fail,
+                Outcome::None,
+                Outcome::PermError,
+            ] {
+                for (dkims, mail_from) in [
+                    (vec![], "bounce@mail.partner.test"),
+                    (vec![dkim(Outcome::Pass, "partner.test")], "x@other.test"),
+                    (
+                        vec![
+                            dkim(Outcome::Fail, "partner.test"),
+                            dkim(Outcome::Pass, "news.partner.test"),
+                        ],
+                        "",
+                    ),
+                    (vec![dkim(Outcome::TempError, "")], "bo@partner.test"),
+                ] {
+                    let mut auth = AuthResults::temp_error();
+                    auth.spf.result = spf;
+                    auth.spf.domain = if mail_from.is_empty() {
+                        "mta.partner.test".into()
+                    } else {
+                        mail_from.rsplit_once('@').unwrap().1.into()
+                    };
+                    auth.dkim = dkims;
+                    auth.dmarc.result = dmarc;
+                    auth.dmarc.domain = "partner.test".into();
+                    cases.push((auth, mail_from));
+                }
+            }
+        }
+        let ip: IpAddr = "198.51.100.7".parse().unwrap();
+        for (auth, mail_from) in cases {
+            let origin = Origin {
+                ip,
+                helo: "mta.partner.test",
+                mail_from,
+            };
+            let field = rp_antispam::authentication_results(HOST, &origin, &auth);
+            let raw = format!("{field}From: Bo <bo@partner.test>\r\n\r\nhello\r\n");
+            let (read, read_ip) = our_results(raw.as_bytes(), HOST).unwrap();
+            assert_eq!(read_ip, Some(ip));
+            assert_eq!(
+                rp_spam::engine::authenticated_domain(&read, &view),
+                rp_spam::engine::authenticated_domain(&auth, &view),
+                "{field}"
+            );
+            assert_eq!(
+                (read.spf.result, &read.spf.domain),
+                (auth.spf.result, &auth.spf.domain)
+            );
+            assert_eq!(
+                (read.dmarc.result, &read.dmarc.domain),
+                (auth.dmarc.result, &auth.dmarc.domain)
+            );
+            let pairs = |a: &AuthResults| -> Vec<_> {
+                a.dkim
+                    .iter()
+                    .map(|d| (d.result, d.domain.clone()))
+                    .collect()
+            };
+            assert_eq!(pairs(&read), pairs(&auth), "{field}");
+        }
+    }
+
+    /// An administrator's claim does not depend on the order or repeats of
+    /// the keys it is given.
+    #[test]
+    fn a_claim_ignores_the_order_and_repeats_of_its_keys() {
+        let hasher = SpamHasher::with_key(vec![3; 16]);
+        let digest = [7; 32];
+        let a = ("address".to_owned(), vec![1]);
+        let d = ("domain".to_owned(), vec![2]);
+        let n = ("ip".to_owned(), vec![3]);
+        let one = hasher.claim_of(&digest, &[a.clone(), d.clone(), n.clone()]);
+        assert_eq!(
+            one,
+            hasher.claim_of(&digest, &[n.clone(), d.clone(), a.clone()])
+        );
+        assert_eq!(
+            one,
+            hasher.claim_of(&digest, &[d.clone(), a.clone(), d.clone(), a.clone()])
+        );
+        assert_ne!(one, hasher.claim_of(&digest, std::slice::from_ref(&a)));
+        assert_ne!(one, hasher.claim_of(&[8; 32], &[a, d]));
     }
 
     #[test]
