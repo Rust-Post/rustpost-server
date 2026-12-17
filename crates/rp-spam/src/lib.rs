@@ -28,6 +28,7 @@ pub mod links;
 pub mod message;
 pub mod metrics;
 pub mod ml;
+pub mod remote;
 pub mod reputation;
 pub mod rspamd;
 pub mod score;
