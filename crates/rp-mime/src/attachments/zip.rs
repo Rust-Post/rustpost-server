@@ -52,7 +52,7 @@ fn has(data: &[u8], at: usize, signature: &[u8]) -> bool {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Entry {
     /// The central directory's name, then the Unicode path and the local
-    /// header's name when they differ from it.
+    /// header's name, which may repeat it.
     pub names: Vec<String>,
     pub encrypted: bool,
     method: u16,
@@ -164,10 +164,7 @@ impl<'a> Archive<'a> {
                 }
                 // Version 1, the CRC of the header's name, then the name.
                 EXTRA_UNICODE_PATH if field.len() > 5 && field[0] == 1 => {
-                    let unicode = String::from_utf8_lossy(&field[5..]).into_owned();
-                    if !names.contains(&unicode) {
-                        names.push(unicode);
-                    }
+                    names.push(String::from_utf8_lossy(&field[5..]).into_owned());
                 }
                 _ => {}
             }
@@ -178,10 +175,7 @@ impl<'a> Archive<'a> {
             encrypted |= flags & FLAG_ENCRYPTED != 0;
             let len = usize::from(u16_at(data, header + 26)?);
             if let Some(name) = data.get(header + LOCAL_LEN..header + LOCAL_LEN + len) {
-                let name = String::from_utf8_lossy(name).into_owned();
-                if !names.contains(&name) {
-                    names.push(name);
-                }
+                names.push(String::from_utf8_lossy(name).into_owned());
             }
         }
         let entry = Entry {
@@ -201,8 +195,9 @@ impl<'a> Archive<'a> {
     }
 
     /// The entry's first `limit` bytes, or fewer if it is shorter, and the
-    /// bytes inflated to get them. Empty when it cannot be read: encrypted,
-    /// another method, damaged.
+    /// bytes inflated to get them. Empty when it cannot be read: another
+    /// method, damaged. An encrypted entry gives its encrypted bytes: the
+    /// caller does not ask for one.
     pub fn extract(&self, entry: &Entry, limit: usize) -> (Vec<u8>, usize) {
         let Some(compressed) = self.compressed(entry) else {
             return (Vec::new(), 0);
@@ -227,9 +222,6 @@ impl<'a> Archive<'a> {
     }
 
     fn compressed(&self, entry: &Entry) -> Option<&'a [u8]> {
-        if entry.encrypted {
-            return None;
-        }
         let header = self.local_header(entry.local)?;
         let name_len = usize::from(u16_at(self.data, header + 26)?);
         let extra_len = usize::from(u16_at(self.data, header + 28)?);

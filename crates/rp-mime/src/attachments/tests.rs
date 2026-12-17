@@ -85,6 +85,8 @@ struct Z<'a> {
     method: Option<u16>,
     /// The local header's name, when it differs.
     local_name: Option<&'a str>,
+    /// The local header's flags, when they differ.
+    local_flags: Option<u16>,
     /// Extra field of the central directory entry.
     extra: Vec<u8>,
 }
@@ -119,7 +121,7 @@ fn zip_after(prefix: &[u8], entries: &[Z<'_>]) -> Vec<u8> {
         let local_name = z.local_name.unwrap_or(z.name);
         out.extend_from_slice(b"PK\x03\x04");
         out.extend_from_slice(&20u16.to_le_bytes());
-        out.extend_from_slice(&z.flags.to_le_bytes());
+        out.extend_from_slice(&z.local_flags.unwrap_or(z.flags).to_le_bytes());
         out.extend_from_slice(&method.to_le_bytes());
         out.extend_from_slice(&[0; 8]); // time, date, crc
         out.extend_from_slice(&(packed.len() as u32).to_le_bytes());
@@ -850,4 +852,127 @@ fn decoders_survive_garbage() {
         let _ = lzma::lzma(&[0x5D, 0, 0, 1, 0], &bad, 8002);
         let _ = lzma::lzma2(&bad, 8002);
     }
+}
+
+// --- Guards the cases above do not reach ------------------------------------
+
+#[test]
+fn either_header_saying_encrypted_is_enough() {
+    let central_only = zip(&[Z {
+        flags: 1,
+        local_flags: Some(0),
+        ..file("b.txt", b"x")
+    }]);
+    assert_eq!(scan_one("a.zip", &central_only, &strict()), locked("a.zip"));
+    let local_only = zip(&[Z {
+        local_flags: Some(1),
+        ..file("b.txt", b"x")
+    }]);
+    assert_eq!(scan_one("a.zip", &local_only, &strict()), locked("a.zip"));
+}
+
+#[test]
+fn an_encrypted_entry_is_not_opened() {
+    // The test's "encryption" leaves the bytes readable; a real one would
+    // not, and the scanner must not try.
+    let inner = zip(&[file("run.exe", b"MZ")]);
+    let outer = zip(&[Z {
+        flags: 1,
+        ..file("inner.zip", &inner)
+    }]);
+    assert_eq!(scan_one("outer.zip", &outer, &Policy::builtin()), None);
+}
+
+#[test]
+fn an_empty_filename_leaves_the_name() {
+    let archive = zip_after(b"stub", &[file("run.exe", b"MZ")]);
+    let headers = "Content-Type: application/octet-stream; name=\"tool.zip\"\r\n\
+                   Content-Disposition: attachment; filename=\"\"";
+    assert_eq!(
+        kind_name(scan(&message(&[(headers, &archive)]), &Policy::builtin())),
+        blocked("tool.zip (contains run.exe)")
+    );
+}
+
+#[test]
+fn rar_and_7z_known_by_name_are_found_after_a_stub() {
+    let p = strict();
+    let stub = vec![b'M'; 5000];
+    let rar = [stub.clone(), rar5(true, false)].concat();
+    assert_eq!(scan_one("a.rar", &rar, &p), locked("a.rar"));
+    assert_eq!(scan_one("a.bin", &rar, &p), None);
+    let seven = [stub, fixture("lzma-header-aes.7z")].concat();
+    assert_eq!(scan_one("a.7z", &seven, &p), locked("a.7z"));
+    assert_eq!(scan_one("a.bin", &seven, &p), None);
+    // Past the stub's limit it is not looked for.
+    let far = [vec![0; MAX_STUB + 1], rar5(true, false)].concat();
+    assert_eq!(scan_one("a.rar", &far, &p), None);
+}
+
+#[test]
+fn rar_blocks_past_the_end_or_out_of_shape_are_not_read() {
+    // A main header 2 bytes long: read on from there, the bytes would make
+    // up an encrypted file header.
+    let mut bad = b"Rar!\x1a\x07\x00".to_vec();
+    bad.extend_from_slice(&[0, 0, 0x73, 0, 0, 2, 0]);
+    bad.extend_from_slice(&[7, 0]);
+    bad.extend_from_slice(&[0, 0, 0x74, 0x04, 0x80, 0x20, 0, 0, 0, 0, 0]);
+    bad.extend_from_slice(&[0; 40]);
+    assert!(!rar::encrypted(&bad));
+    // After the end block, nothing belongs to the archive.
+    let after = [rar4(0, 0), rar4_block(0x73, 0x0080, &[0; 6])].concat();
+    assert!(!rar::encrypted(&after));
+    let mut after = rar5(false, false);
+    after.extend(rar5_header(4, &[0, 0, 15], &[], &[]));
+    assert!(!rar::encrypted(&after));
+}
+
+/// A 7z of only a header: `header` follows the signature header.
+fn seven_z(header: &[u8]) -> Vec<u8> {
+    let mut out = b"7z\xbc\xaf\x27\x1c\x00\x04\0\0\0\0".to_vec();
+    out.extend_from_slice(&0u64.to_le_bytes());
+    out.extend_from_slice(&(header.len() as u64).to_le_bytes());
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(header);
+    out
+}
+
+#[test]
+fn a_packed_7z_header_is_unpacked_once_and_within_the_budget() {
+    // An encoded header whose packed stream is itself, stored: read once.
+    let header = [
+        0x17, 0x06, 0x00, 0x01, 0x09, 18, 0x00, 0x07, 0x0B, 0x01, 0x00, 0x01, 0x01, 0x00, 0x0C, 18,
+        0x00, 0x00,
+    ];
+    assert_eq!(header.len(), 18);
+    assert_eq!(
+        sevenz::encrypted(&seven_z(&header), MAX_INFLATED),
+        (false, 0)
+    );
+    // A header that does not fit the budget is not unpacked.
+    let archive = fixture("lzma-header-aes.7z");
+    assert_eq!(sevenz::encrypted(&archive, 10), (false, 0));
+    let (found, spent) = sevenz::encrypted(&archive, MAX_INFLATED);
+    assert!(found && spent > 10, "{spent}");
+}
+
+#[test]
+fn aes_in_additional_7z_streams_counts() {
+    // kHeader, kAdditionalStreamsInfo: one pack stream, one folder of one
+    // AES coder.
+    let mut header = vec![0x01, 0x03];
+    header.extend_from_slice(&[0x06, 0x00, 0x01, 0x09, 16, 0x00]);
+    header.extend_from_slice(&[0x07, 0x0B, 0x01, 0x00, 0x01, 0x04, 0x06, 0xF1, 0x07, 0x01]);
+    header.extend_from_slice(&[0x0C, 16, 0x00, 0x00, 0x00]);
+    assert_eq!(
+        sevenz::encrypted(&seven_z(&header), MAX_INFLATED),
+        (true, 0)
+    );
+    header[1] = 0x04; // the same as main streams
+    assert_eq!(
+        sevenz::encrypted(&seven_z(&header), MAX_INFLATED),
+        (true, 0)
+    );
+    header[8 + 7] = 0x02; // not AES
+    assert!(!sevenz::encrypted(&seven_z(&header), MAX_INFLATED).0);
 }

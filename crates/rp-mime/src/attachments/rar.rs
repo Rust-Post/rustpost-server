@@ -89,8 +89,8 @@ fn rar4(data: &[u8]) -> bool {
             .and_then(|at| at.checked_add(size)?.checked_add(added))
             .and_then(|next| usize::try_from(next).ok());
         match next {
-            Some(next) if next < data.len() => at = next,
-            _ => return false,
+            Some(next) => at = next,
+            None => return false,
         }
     }
     false
@@ -114,7 +114,7 @@ fn rar5(data: &[u8]) -> bool {
     for _ in 0..MAX_ENTRIES {
         match rar5_header(data, at) {
             Some(Header::Encrypted) => return true,
-            Some(Header::Next(next)) if next < data.len() => at = next,
+            Some(Header::Next(next)) => at = next,
             _ => return false,
         }
     }

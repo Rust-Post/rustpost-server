@@ -167,8 +167,9 @@ impl Policy {
 pub fn extension(name: &str) -> Option<String> {
     let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
     let base = base.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+    // Never empty: the trailing dots are gone.
     let (_, extension) = base.rsplit_once('.')?;
-    (!extension.is_empty()).then(|| extension.to_lowercase())
+    Some(extension.to_lowercase())
 }
 
 /// An administrator's extension, normalised (trimmed, lower case, without
@@ -286,14 +287,23 @@ enum Kind {
 }
 
 const ZIP_MAGIC: &[u8] = b"PK\x03\x04";
-const ZIP_EMPTY_MAGIC: &[u8] = b"PK\x05\x06";
 const RAR_MAGIC: &[u8] = b"Rar!\x1a\x07";
 const SEVENZ_MAGIC: &[u8] = b"7z\xbc\xaf\x27\x1c";
 /// Bytes needed to recognise any of the kinds.
 const MAGIC_LEN: usize = 8;
+/// How far into an archive known by its name its signature is looked for:
+/// a self-extractor's code comes first, and RAR and 7z extractors find the
+/// archive after it. A ZIP is found from its end instead.
+const MAX_STUB: usize = 1 << 20;
+
+/// Where `signature` starts in the first [`MAX_STUB`] bytes of `data`.
+fn find_signature(data: &[u8], signature: &[u8]) -> Option<usize> {
+    let window = &data[..data.len().min(MAX_STUB + signature.len())];
+    window.windows(signature.len()).position(|w| w == signature)
+}
 
 fn kind_of(name: Option<&str>, head: &[u8]) -> Option<Kind> {
-    if head.starts_with(ZIP_MAGIC) || head.starts_with(ZIP_EMPTY_MAGIC) {
+    if head.starts_with(ZIP_MAGIC) {
         return Some(Kind::Zip);
     }
     if head.starts_with(RAR_MAGIC) {
@@ -383,12 +393,16 @@ impl Scanner<'_> {
             name: label(path),
         };
         match kind {
-            Kind::Rar => (self.blocks_encrypted() && rar::encrypted(data)).then(encrypted),
+            Kind::Rar => {
+                let start = find_signature(data, RAR_MAGIC)?;
+                (self.blocks_encrypted() && rar::encrypted(&data[start..])).then(encrypted)
+            }
             Kind::SevenZ => {
                 if !self.blocks_encrypted() {
                     return None;
                 }
-                let (found, spent) = sevenz::encrypted(data, self.budget());
+                let start = find_signature(data, SEVENZ_MAGIC)?;
+                let (found, spent) = sevenz::encrypted(&data[start..], self.budget());
                 self.inflated += spent;
                 found.then(encrypted)
             }
@@ -456,9 +470,7 @@ fn part_names(node: &BodyNode) -> Vec<&str> {
     {
         names.push(params[i].1.as_str());
     }
-    if let Some(i) = param(&node.params, "name")
-        && !names.contains(&node.params[i].1.as_str())
-    {
+    if let Some(i) = param(&node.params, "name") {
         names.push(node.params[i].1.as_str());
     }
     names
