@@ -907,6 +907,8 @@ jobs (`spam_job`) with progress. `rustpost antispam train` does the same from th
 - 0035 `spam_feedback_tell` (listeners still to be told of a learned
   feedback row, queue rule 6) and `spam_learner_count` (retellings and
   give-ups per learner).
+- 0036 `spam_classify_nodes`: each node's role and view of the models
+  ([classify.md](classify.md) 1).
 
 Every change to the settings, domain policies or models bumps
 `antispam_settings.revision`, so nodes follow the existing 30-second poll

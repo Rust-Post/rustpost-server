@@ -14,27 +14,128 @@ process:
   shown in every mail client as IMAP keywords (`RP-Finance`, `RP-Work`, ...)
   and in JMAP as the same keywords.
 
-Everything is off by default. The server works without the model files, never
-downloads anything itself, and no message text leaves the server.
+Everything is off by default. The server works without the model files and
+never downloads anything itself. The models run only on the nodes whose
+bootstrap config says so (`[classify] models = true`, the "AI nodes"); the
+other nodes send the text the phishing model reads to an AI node of the same
+cluster. Message text travels only between nodes of the same cluster, over
+their internal endpoint, and never leaves it.
 
 ## 1. What runs where
 
-```
-SMTP DATA ──► content filter (rp_spam::Engine)
-                └─ llm analyzer (Cpu, blocking pool)
-                     phishing model on subject + body text (≤ 256 tokens)
-                     → LLM_PHISHING (P(fraud)), LLM_SPAM (P(spam))
+The models take about 2 GB of memory (section 7), the mail server alone
+about 30 MB. A cluster therefore keeps them on one or two **AI nodes** and
+scales every other node freely. Which node is which is part of each node's
+bootstrap config (`rustpost.toml`, section 5); the models' settings
+(`classify.*`, `analyzers.llm`) stay in the database, the same for the
+whole cluster.
 
-delivery to a mailbox other than Junk
-     └─► spam_classify_queue (one row per email)
-            └─ category worker (one node at a time, background)
+```
+node without models (any number)              AI node (1 or 2)
+────────────────────────────────              ─────────────────
+SMTP DATA ──► content filter                  [classify] models = true
+                └─ llm analyzer (Io) ──HTTPS──► internal endpoint
+                     subject + body text        ([classify] listen)
+                     ≤ phishingMaxTokens          └─ phishing model
+                     ◄── P(fraud), P(spam) ──────    (blocking pool,
+                     → LLM_PHISHING, LLM_SPAM         maxConcurrent)
+                                                SMTP DATA of its own:
+                                                  llm analyzer (Cpu), local
+
+delivery to a mailbox other than Junk (any node)
+     └─► spam_classify_queue (PostgreSQL, one row per email)
+            └─ category worker: AI nodes only, one at a time
                  zero-shot model, one pass per label
                  → adds up to 3 keywords to the stored email
 ```
 
-The categories are not computed on the SMTP path: the zero-shot model needs
-one inference per label (nine by default), 0.24–0.45 s per message on a fast
-CPU, which delivery must not wait for.
+| | AI node (`models = true`) | Node without models |
+|---|---|---|
+| Loads the models | the ones the settings want | never |
+| `llm` analyzer | runs the phishing model itself | asks an AI node (below) |
+| Internal endpoint | with `listen` | none |
+| Category worker | yes (job lease: one AI node at a time) | never claims a row |
+| Statistical model, Bayes, every other analyzer | yes | yes |
+
+**Categories** need no network call: every node queues delivered mail in
+PostgreSQL (`spam_classify_queue`), and only AI nodes take rows from it.
+With no AI node, rows wait until one starts. The categories are not
+computed on the SMTP path: the zero-shot model needs one inference per
+label (nine by default), 0.24–0.45 s per message on a fast CPU, which
+delivery must not wait for.
+
+**The phishing score** of a node without models comes from an AI node
+(`rp_spam::remote`). The node prepares the text exactly as the local
+analyzer would (subject and visible body text, at most
+`classify.phishingMaxTokens` tokens), and sends it to an AI node of its
+`[classify] ai_nodes` list. Rules of that client:
+
+1. A node without models never loads or runs one: its `llm` analyzer asks
+   the AI nodes of its bootstrap config, or reports itself skipped when it
+   lists none.
+2. An analysis never waits past its budget: the engine's limit for an
+   analyzer (`limits.analyzerTimeoutMs`) less a tenth of it, at most
+   200 ms. Each attempt gets an equal share of what remains for the
+   attempts that may still follow.
+3. When no AI node answers with a score in time (all down, too slow,
+   refusing, busy), the signal is simply absent, as when the analyzer times
+   out: the analyzer reports itself skipped, adds no hit, and the rest of
+   the content filter and of the antispam goes on. Mail is never held up
+   or refused because of it.
+4. Each AI node has its own circuit breaker (the one in front of Rspamd,
+   docs/spam-engine.md 7): 3 failures in a row open it for 30 seconds, then
+   one probe request decides. A node whose breaker is open is not asked.
+   One message asks at most 2 AI nodes, each at most once, so with every AI
+   node down a message costs at most 2 requests until the breakers open,
+   and none while they are open but each breaker's probe: no retry storm.
+5. Load is spread: each message starts at the next AI node in turn
+   (round robin), passing over those whose breaker is open.
+6. An authenticated answer, even "busy" or "no model loaded", proves the
+   AI node is up. No connection, no answer in time, an HTTP error, or an
+   answer too large, unreadable or not signed with the cluster's key is a
+   failure. A request abandoned because the analysis itself was dropped
+   (the engine's deadline) does not count.
+7. A score is taken only from the answer to this request: answers are
+   signed over the request's MAC, and an answer that arrives after its
+   attempt's share is never read.
+8. A test from the console asks without the breakers: it neither waits for
+   them nor changes them.
+9. A message left without the signal is logged as a warning at most once a
+   minute, with the count of messages since the last warning, so an outage
+   does not flood the log. The metrics count every request and every
+   message without the signal (section 5, "Status and metrics").
+
+The client's model test (`rp-spam/src/remote/model_tests.rs`) runs 300
+seeded interleavings of analyses against three fake AI nodes that answer in
+any order, late or never, refuse, get busy, fail and come back, with
+analyses abandoned midway, and checks these rules after every step.
+
+**The internal endpoint** of an AI node (`POST /v1/phishing` on
+`[classify] listen`) is served on its own listener, never on the public
+HTTP listener, and only by a node with `models = true`. Use HTTPS (the
+node's `[tls]` certificate, so the URL in `ai_nodes` must name a host the
+certificate covers; add the name to the nodes' `/etc/hosts` or internal
+DNS when it does not resolve to the AI node's internal address), or an
+address only the cluster reaches. The node logs a warning when it serves
+plain HTTP, and each node without models warns about every `http://` AI
+node not on loopback.
+
+1. A body over 64 KiB is refused (413) before it is read further.
+2. Every request carries the time and an HMAC-SHA-256 over the time, the
+   path and the body, with a key derived from the installation secret
+   (the one in PostgreSQL that the learners derive their keys from) for
+   this purpose alone. A request without it, with another key, or with a
+   time more than 60 seconds from the AI node's clock is refused (401)
+   before its body is parsed; MACs are compared in constant time. Keep the
+   nodes' clocks synchronized (NTP).
+3. An authenticated request that asks for more than 384 tokens or is not
+   the expected JSON is refused (400).
+4. The model runs under the same bound as the AI node's own messages
+   (`classify.maxConcurrent`): when that many inferences run, it answers
+   "skipped: busy" at once and the client tries the next AI node.
+5. Every answer is signed over the request's MAC: no answer can be
+   replayed to another request, and a node that is not the cluster's
+   cannot answer.
 
 ## 2. Getting the models
 
@@ -60,9 +161,9 @@ this document was measured with:
 | `Horizon-Labs/multilingual-zeroshot-small` | `414e20d3dcea7913b217342cb7913bfde65a6537` |
 | `Horizon-Labs/phishing-scam-detector-base` | `a2fb6db407da057a977e2c669e31c11184120f0f` |
 
-Every node that runs the content filter needs the same files at the same
-path (`classify.modelDir`). A server without internet access can copy the
-directory from another machine.
+Every AI node needs the same files at the same path (`classify.modelDir`);
+nodes without models need none. A server without internet access can copy
+the directory from another machine.
 
 ### Licences and facts (checked on the model pages, December 2026)
 
@@ -120,9 +221,12 @@ visible text), whitespace collapsed, links reduced to `scheme://host/…`,
 invisible and bidirectional control characters removed, at most
 `classify.phishingMaxTokens` tokens (256). It runs on the blocking pool with
 the other CPU analyzers, under the engine's time limits; at most
-`classify.maxConcurrent` inferences (2) run at once, and a message that
-finds them all busy skips the analyzer rather than wait. Without the model
-loaded it reports itself skipped. Nothing it says trains anything.
+`classify.maxConcurrent` inferences (2) run at once on an AI node, its own
+messages and other nodes' requests together, and a message that finds them
+all busy skips the analyzer rather than wait. Without the model loaded it
+reports itself skipped. Nothing it says trains anything. On a node without
+models the same text goes to an AI node (section 1); the thresholds and
+the hits are computed on the asking node, from the same settings.
 
 ## 4. Categories
 
@@ -195,6 +299,23 @@ one of the 15 guards of the worker and of `plan_apply` makes the tests fail.
 
 ## 5. Settings
 
+### Bootstrap config: which node holds the models
+
+The `[classify]` section of each node's `rustpost.toml` says only where the
+models live; it is read at start.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `models` | `false` | This node is an AI node: it loads the models the settings want, runs the phishing model for its own mail and for other nodes, and works the category queue. |
+| `listen` | absent | AI nodes only: `ip:port` of the internal endpoint (section 1). Absent: no other node can ask this one. Bind it to an internal address. |
+| `ai_nodes` | `[]` | Nodes without models only: the AI nodes to ask, `https://name:port` (or `http://` on a network only the cluster reaches), at most 16. Empty: the `llm` analyzer reports itself skipped on this node. |
+
+`models = true` with `ai_nodes`, or `listen` without `models = true`, is a
+configuration error. A single-node installation that wants the models sets
+`models = true` and nothing else.
+
+### Engine settings
+
 The `classify` section of the engine settings (`PUT /settings`):
 
 | Field | Default | Range |
@@ -214,19 +335,43 @@ The `classify` section of the engine settings (`PUT /settings`):
 | `maxPerMessage` | 3 | 1–5 |
 | `batchSize` | 20 | 1–200 |
 
-The phishing model is in memory only while `analyzers.llm.enabled`, the
-zero-shot model only while `classify.enabled`; a model no longer wanted is
-dropped. Models load in the background on every node within ten seconds of
-a change (`Mail::run_classify` runs on every node), one at a time; a load
-that failed is retried after five minutes or when the settings change.
+On an AI node, the phishing model is in memory only while
+`analyzers.llm.enabled`, the zero-shot model only while `classify.enabled`;
+a model no longer wanted is dropped. Models load in the background on each
+AI node within ten seconds of a change, one at a time; a load that failed
+is retried after five minutes or when the settings change. Nodes without
+models never load one, whatever the settings say.
+
+### Status and metrics
+
+`GET /api/admin/antispam/engine/classify` (docs/admin-api.md) shows, besides
+the models and the queue: `holdsModels` for the node answering, `aiNodes`
+(the AI nodes it asks and each breaker: `closed`, `halfOpen` or `open`),
+and `nodes`, every node seen in the last two minutes with its role and its
+models or AI nodes. Every node writes its row in `spam_classify_nodes`
+(migration 0036) every ten seconds.
+
+The Prometheus metrics of a node without models (`GET /metrics`):
+
+| Metric | Meaning |
+|---|---|
+| `rustpost_spam_ai_node_requests_total{node,result}` | requests to each AI node: `ok` (a score), `skipped` (busy or no model), `failed` |
+| `rustpost_spam_ai_node_breaker_state{node}` | 0 closed, 1 half-open, 2 open |
+| `rustpost_spam_ai_unavailable_total` | messages analyzed without the phishing model because no AI node answered |
+
+The `llm` analyzer's own numbers (`rustpost_spam_analyzer_seconds`,
+skipped counts) are there as on any node.
 
 ### Enabling, step by step
 
-1. Build with model support (section 6) and fetch the models (section 2).
+1. Choose the AI nodes and give them `[classify] models = true` (section
+   8). Build them with model support (section 6) and fetch the models
+   (section 2) on them.
 2. Set `classify.modelDir`, and enable `analyzers.llm` with
    `observe: true`.
-3. `GET /api/admin/antispam/engine/classify`: both slots `loaded`, no
-   `error`. Try messages with `POST .../classify/test`.
+3. `GET /api/admin/antispam/engine/classify` on an AI node: both slots
+   `loaded`, no `error`; on another node, every AI node `closed`. Try
+   messages with `POST .../classify/test`.
 4. Turn on `classify.enabled`. New mail gets keywords within seconds;
    mail already stored is not classified.
 5. After a week of traces, decide whether `LLM_PHISHING` may count
@@ -310,6 +455,21 @@ of RAM for them alone, on top of the mail server and PostgreSQL. On a 1–2
 GB machine leave both off, or enable only the zero-shot model (about
 650 MB) for categories.
 
+Memory per role, from these measurements and docs/spam-engine.md 13 (the
+mail server alone about 20 MB idle, about 31 MB at its peak while 8 SMTP
+clients delivered 800 messages):
+
+| Role | Models in memory | Plan for |
+|---|---|---|
+| Node without models | none (a pooled HTTP client to the AI nodes) | about 30 MB for RustPost, as without models |
+| AI node, phishing only | 1,571 MB peak | about 1.6 GB + 30 MB |
+| AI node, categories only | 744 MB peak | about 0.8 GB + 30 MB |
+| AI node, both (defaults) | 1,748 MB peak | about 1.8 GB + 30 MB; 2.3 GB at the largest settings |
+
+An AI node also serves the other nodes' requests: its memory grows with
+`classify.maxConcurrent` (the table above), not with the number of nodes
+asking, since requests beyond that bound are answered "busy" at once.
+
 What the samples gave (English hypotheses): every sample got its expected
 category; the English invoice also got `RP-Finance`, the Spanish work
 message also `RP-ActionRequired`. Both phishing samples scored
@@ -323,7 +483,57 @@ RUSTPOST_MODEL_DIR=/var/lib/rustpost/models cargo test -p rp-classify \
     --features onnx --release --test real_models -- --ignored
 ```
 
-## 8. Limitations
+## 8. Deployment with AI nodes
+
+A cluster of five nodes sharing one PostgreSQL: three mail nodes without
+models, and two AI nodes (two, so one can restart while the other answers;
+one is enough when a gap in the phishing signal during its restarts is
+acceptable). The AI nodes may receive mail too; here they sit on the
+internal network only.
+
+`ai1` and `ai2` (8 GB of RAM each, model files in `/var/lib/rustpost/models`,
+built with `--features onnx`):
+
+```toml
+hostname = "ai1.example.org"      # ai2.example.org on the other
+
+[tls]
+managed = true                    # the cluster's certificate covers ai1/ai2
+
+[classify]
+models = true
+listen = "10.0.0.5:8091"          # 10.0.0.6:8091 on ai2: internal only
+```
+
+`mx1`, `mx2`, `mx3` (1 GB of RAM each is plenty; no model files, no
+`onnx` feature needed):
+
+```toml
+hostname = "mx1.example.org"
+
+[classify]
+ai_nodes = ["https://ai1.example.org:8091", "https://ai2.example.org:8091"]
+```
+
+and, where the internal DNS does not already say so, `/etc/hosts` entries
+`10.0.0.5 ai1.example.org` and `10.0.0.6 ai2.example.org` on the mail nodes.
+Only the mail nodes and the AI nodes may reach port 8091 (a security group
+or a firewall rule); the endpoint refuses anything not signed with the
+cluster's key anyway.
+
+Then, in the console: set `classify.modelDir`, enable `analyzers.llm` in
+observation and, when wanted, `classify.enabled`. The AI nodes load the
+models within ten seconds; the status of any node lists all five, the
+mail nodes with both AI nodes `closed`. Stopping `ai1` sends every request
+to `ai2` within three failed requests per mail node; stopping both leaves
+mail flowing without the phishing signal, one warning a minute per node,
+and `rustpost_spam_ai_unavailable_total` counting the messages.
+
+Without the `onnx` feature a node can still be a node without models: it
+asks the AI nodes as above. A node built without it that says
+`models = true` warns at start and loads nothing.
+
+## 9. Limitations
 
 - Mail delivered before classification was switched on is not classified,
   nor is mail moved out of Junk later.
@@ -334,5 +544,9 @@ RUSTPOST_MODEL_DIR=/var/lib/rustpost/models cargo test -p rp-classify \
   observation until your traces say otherwise.
 - Only the text is read: attachments, images and the HTML structure are the
   other analyzers' business.
-- A model is loaded per node; nodes without the files report the load
-  error and skip the analyzer.
+- A model is loaded per AI node; an AI node without the files reports the
+  load error and answers other nodes "skipped".
+- Message text goes from nodes without models to the AI nodes; over plain
+  HTTP it crosses the internal network in clear (section 1).
+- The AI nodes are a static list; a node does not discover new ones until
+  it restarts with them in its config.
