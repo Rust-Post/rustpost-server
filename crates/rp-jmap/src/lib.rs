@@ -105,6 +105,9 @@ pub const VACATION_RESPONSE: &str = "urn:ietf:params:jmap:vacationresponse";
 pub const RUSTPOST_SIEVE: &str = "https://rustpost.org/ns/jmap/sieve";
 /// The notes an assistant writes over MCP (docs/virtual-folders.md 7).
 pub const RUSTPOST_NOTES: &str = "https://rustpost.org/ns/jmap/notes";
+/// The blocked attachment types of the account's domains, a hint for the
+/// composer (docs/attachments.md 7). It has no methods.
+pub const RUSTPOST_ATTACHMENTS: &str = "https://rustpost.org/ns/jmap/attachments";
 
 /// Limits announced in the session. The HTTP layer enforces the request
 /// size and concurrency ones; this crate enforces the others.
@@ -273,6 +276,30 @@ async fn crypto_capability(crypto: &dyn CryptoApi, account: &Account) -> Value {
     })
 }
 
+/// The attachment policies of the account's domains that are enabled,
+/// with the list in force (docs/attachments.md 7). A failure to read them
+/// gives none: the server enforces them anyway.
+async fn attachments_capability(mail: &Mail, account: &Account) -> Value {
+    let policies = mail
+        .account_attachment_policies(account)
+        .await
+        .unwrap_or_else(|error| {
+            tracing::error!(%error, "reading the attachment policies for the session failed");
+            Default::default()
+        });
+    let policies: Map<String, Value> = policies
+        .into_iter()
+        .map(|(domain, policy)| {
+            let value = json!({
+                "blockedExtensions": policy.extensions,
+                "blockEncrypted": policy.block_encrypted,
+            });
+            (domain, value)
+        })
+        .collect();
+    json!({ "policies": policies })
+}
+
 /// The contacts capability of one account (section 5.1).
 fn contacts_capability(may_create: bool) -> Value {
     json!({ "maxAddressBooksPerCard": 1, "mayCreateAddressBook": may_create })
@@ -345,6 +372,10 @@ pub async fn session_in(mail: &Mail, domains: Domains<'_>, account: &Account) ->
         "kinds": rp_mail::note::NOTE_KINDS.iter().map(|(kind, _)| *kind).collect::<Vec<_>>(),
     });
     session["primaryAccounts"][RUSTPOST_NOTES] = json!(&id);
+    session["capabilities"][RUSTPOST_ATTACHMENTS] = json!({});
+    session["accounts"][&id]["accountCapabilities"][RUSTPOST_ATTACHMENTS] =
+        attachments_capability(mail, account).await;
+    session["primaryAccounts"][RUSTPOST_ATTACHMENTS] = json!(&id);
     if domains.calendars.is_none() && domains.contacts.is_none() {
         return session;
     }

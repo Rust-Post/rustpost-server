@@ -987,3 +987,88 @@ async fn a_send_whose_outcome_is_unknown_keeps_its_mark() {
         .await;
     assert_eq!(r[1]["destroyed"], json!([id]), "{r}");
 }
+
+/// docs/attachments.md rule 6: a send whose attachment the sender's domain
+/// blocks is refused with `forbiddenToSend` and the reason, and nothing
+/// is queued; section 7: the session tells the composer the list.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_blocked_attachment_is_forbidden_to_send() {
+    use rp_mail::attachments::AttachmentPolicyChange;
+    let env = Env::new().await;
+    let identity = env.identity().await;
+    let blob = env.upload(b"MZ", "application/octet-stream").await["blobId"].clone();
+    let r = env
+        .create(json!({
+            "from": [address(None, "ana@example.org")],
+            "to": [address(None, "eva@example.org")],
+            "subject": "Tool",
+            "attachments": [{ "blobId": blob, "name": "Factura.PDF.exe" }],
+        }))
+        .await;
+    let draft = r[1]["created"]["d1"]["id"].as_str().unwrap().to_owned();
+    let r = env
+        .call(
+            "EmailSubmission/set",
+            json!({
+                "accountId": env.id(),
+                "create": { "s1": { "identityId": identity, "emailId": draft } },
+            }),
+        )
+        .await;
+    assert_eq!(
+        r[1]["notCreated"]["s1"],
+        json!({
+            "type": "forbiddenToSend",
+            "description": "attachment type not allowed: Factura.PDF.exe",
+        }),
+        "{r}"
+    );
+    assert!(env.mail.submissions(env.ana.id).await.unwrap().is_empty());
+
+    let s = session(&env.mail, &env.ana).await;
+    let id = env.id();
+    assert_eq!(s["capabilities"][RUSTPOST_ATTACHMENTS], json!({}));
+    assert_eq!(s["primaryAccounts"][RUSTPOST_ATTACHMENTS], json!(id));
+    let own = &s["accounts"][&id]["accountCapabilities"][RUSTPOST_ATTACHMENTS];
+    let builtin: Vec<&str> = rp_mime::attachments::DEFAULT_BLOCKED.to_vec();
+    assert_eq!(
+        own,
+        &json!({ "policies": { "example.org": {
+            "blockedExtensions": builtin, "blockEncrypted": false } } })
+    );
+
+    // Disabled: no longer in the session, and the send goes.
+    env.mail
+        .update_attachment_policy(
+            "example.org",
+            AttachmentPolicyChange {
+                enabled: false,
+                use_defaults: true,
+                extensions: Vec::new(),
+                block_encrypted: false,
+                expected_revision: 0,
+            },
+        )
+        .await
+        .unwrap();
+    let s = session(&env.mail, &env.ana).await;
+    assert_eq!(
+        s["accounts"][&id]["accountCapabilities"][RUSTPOST_ATTACHMENTS],
+        json!({ "policies": {} })
+    );
+    let r = env
+        .call(
+            "EmailSubmission/set",
+            json!({
+                "accountId": env.id(),
+                "create": { "s1": { "identityId": identity, "emailId": draft } },
+            }),
+        )
+        .await;
+    assert!(r[1]["created"]["s1"].is_object(), "{r}");
+    // A client may name the capability in `using`.
+    let r = env
+        .request(&env.ana, &[CORE, MAIL, RUSTPOST_ATTACHMENTS], json!([]))
+        .await;
+    assert!(r["methodResponses"].is_array(), "{r}");
+}
