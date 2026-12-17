@@ -57,12 +57,16 @@ and 7z archives (only their password protection is judged).
    encoding the scan cannot decode; an archive
    (by name, type or bytes) where neither the central directory nor the
    local headers can be read, a ZIP entry known by its name to be an
-   archive but encrypted or packed with a method the scan does not
-   inflate among them; a ZIP nested deeper than rule 2 opens (a RAR or 7z
-   there too under `blockEncrypted`); and,
+   archive but packed with a method the scan does not inflate among them;
+   a ZIP nested deeper than rule 2 opens (a RAR or 7z there too under
+   `blockEncrypted`); and,
    under `blockEncrypted`, a 7z header packed with a coder the scan cannot
    unpack, or a RAR whose headers cannot be walked. An attacker must not
-   be able to turn "not seen" into "allowed".
+   be able to turn "not seen" into "allowed". Encrypted content is the
+   exception the administrator chooses: without `blockEncrypted` an
+   encrypted ZIP entry is not opened, even when its name says it is an
+   archive, and the message is not refused for it (a 7z with encrypted
+   headers hides even its names, and passes too).
 5. Inbound mail (the MX listener): the policy is that of the domain of
    each envelope recipient as written in `RCPT TO` (an alias's domain, not
    its account's). One SMTP transaction only holds recipients whose
@@ -135,11 +139,11 @@ Limits bound the work the scan does, not only what it outputs; reaching
 any of them refuses the message under rule 4. Per message:
 
 - 1000 MIME parts, and the MIME parser's own depth and nesting limits;
-- 10 000 archive entries in all archives together, counting every entry
-  the central directories and the local-header walk find (so an archive
-  of more than 5000 files is past it), and every RAR header; an entry
-  whose local header was already read (two directory entries pointing at
-  one header) counts again but is not read again;
+- 10 000 archive entries in all archives together: every central
+  directory entry counts, and so does every local header the walk finds
+  that no directory entry points at, and every RAR header; an entry whose
+  local header was already read (two directory entries pointing at one
+  header) counts again but is not read again;
 - 128 MiB of decompressed output in all, 32 MiB for any one nested ZIP or
   7z header;
 - 64 MiB of compressed input fed to decoders in all, so that blocks that

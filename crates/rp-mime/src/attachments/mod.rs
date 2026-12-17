@@ -585,10 +585,8 @@ impl Scanner<'_> {
             let inner = within(path, entry.names.first().map_or("", String::as_str));
             let named = entry.names.iter().find_map(|n| kind_by_name(n));
             if entry.encrypted {
-                // Its bytes are hidden: an archive in it cannot be read.
-                if named.is_some() {
-                    self.unchecked(label(&inner));
-                }
+                // Refused above when passwords matter; otherwise accepted
+                // unseen, by the administrator's choice, and not opened.
                 continue;
             }
             let head = match archive.extract(entry, Some(MAGIC_LEN), &mut self.budget) {

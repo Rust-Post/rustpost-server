@@ -9,8 +9,9 @@
 //! every end record that leads to a directory is read, and the local
 //! headers are walked too. An entry is keyed by where its local header
 //! is: directory entries pointing at one header make one entry, whose
-//! header is read once. Every directory entry and every header walked
-//! counts against the message's entry budget.
+//! header is read once. Every directory entry counts against the
+//! message's entry budget, and so does every header the walk finds that
+//! no directory entry points at.
 
 use super::{Budget, Fail, MAX_STUB};
 use flate2::read::DeflateDecoder;
@@ -143,7 +144,10 @@ impl<'a> Archive<'a> {
             next(&data[..data.len().min(MAX_STUB + LOCAL.len())], 0, LOCAL)
         };
         while let Some(local) = at.filter(|&a| has(data, a, LOCAL)) {
-            budget.entries(1)?;
+            // A header a directory entry points at was counted there.
+            if !entries.contains_key(&local) {
+                budget.entries(1)?;
+            }
             let Some(walked) = local_entry(data, local) else {
                 break;
             };

@@ -818,26 +818,22 @@ fn the_parsers_own_limits_refuse() {
 #[test]
 fn the_entry_limit_counts_every_entry_of_every_archive() {
     let p = Policy::builtin();
-    // The directory and the local headers each count: an archive of n
-    // entries costs 2n.
-    let names: Vec<String> = (0..MAX_ENTRIES).map(|i| format!("{i}.txt")).collect();
+    // A walked header the directory points at is not counted again: an
+    // archive of n files costs n.
+    let names: Vec<String> = (0..=MAX_ENTRIES).map(|i| format!("{i}.txt")).collect();
     let build = |n: usize| {
         let entries: Vec<Z<'_>> = names[..n].iter().map(|n| file(n, b"")).collect();
-        let mut archive = zip(&entries);
-        // The classic record counts 16 bits; the reader does not use it.
-        let at = archive.len() - 12;
-        archive[at..at + 2].copy_from_slice(&[0xFF, 0xFF]);
-        archive
+        zip(&entries)
     };
-    let raw = message(&[(&named("a.zip"), &build(MAX_ENTRIES / 2))]);
+    let raw = message(&[(&named("a.zip"), &build(9000))]);
     let (refusal, work) = scan_counted(&raw, std::slice::from_ref(&p));
-    assert_eq!((refusal, work.entries), (None, MAX_ENTRIES));
+    assert_eq!((refusal, work.entries), (None, 9000));
     assert_eq!(
-        scan_one("a.zip", &build(MAX_ENTRIES / 2 + 1), &p),
+        scan_one("a.zip", &build(MAX_ENTRIES + 1), &p),
         unchecked("a.zip")
     );
     // Across archives too.
-    let half = build(MAX_ENTRIES / 4 + 1);
+    let half = build(MAX_ENTRIES / 2 + 1);
     let raw = message(&[(&named("a.zip"), &half), (&named("b.zip"), &half)]);
     assert_eq!(kind_name(scan(&raw, &p)), unchecked("b.zip"));
 }
@@ -1171,8 +1167,9 @@ fn directory_entries_sharing_a_header_read_it_once() {
     let raw = message(&[(&named("a.zip"), &outer)]);
     let (refusal, work) = scan_counted(&raw, &[Policy::builtin()]);
     assert_eq!(refusal, None);
-    // n directory entries and one header outside, 2n inside, once.
-    assert_eq!(work.entries, n + 1 + 2 * n);
+    // n directory entries outside and n inside; the headers walked are
+    // those the directories point at.
+    assert_eq!(work.entries, 2 * n);
     assert_eq!(work.input, MAGIC_LEN + inner.len());
 }
 
@@ -1363,25 +1360,21 @@ fn either_header_saying_encrypted_is_enough() {
 }
 
 #[test]
-fn an_archive_in_an_encrypted_entry_cannot_be_checked() {
+fn an_archive_in_an_encrypted_entry_is_not_opened() {
     // The test's "encryption" leaves the bytes readable; a real one would
-    // not, and the scanner must not try.
+    // not, and the scanner must not try. Without blockEncrypted encrypted
+    // content is accepted unseen; with it, it is refused.
     let inner = zip(&[file("run.exe", b"MZ")]);
     let outer = zip(&[Z {
         flags: 1,
         deflate: true,
-        ..file("inner.zip", &inner)
-    }]);
-    assert_eq!(
-        scan_one("outer.zip", &outer, &Policy::builtin()),
-        unchecked("outer.zip (contains inner.zip)")
-    );
-    let outer = zip(&[Z {
-        flags: 1,
-        deflate: true,
-        ..file("notes.txt", &inner)
+        ..file("x.zip", &inner)
     }]);
     assert_eq!(scan_one("outer.zip", &outer, &Policy::builtin()), None);
+    assert_eq!(
+        scan_one("outer.zip", &outer, &strict()),
+        locked("outer.zip")
+    );
 }
 
 #[test]
@@ -1957,7 +1950,7 @@ fn the_first_thing_unchecked_is_named() {
 
 #[test]
 fn the_entry_limit_is_exact() {
-    let names: Vec<String> = (0..MAX_ENTRIES / 2).map(|i| format!("{i}.txt")).collect();
+    let names: Vec<String> = (0..MAX_ENTRIES).map(|i| format!("{i}.txt")).collect();
     let entries: Vec<Z<'_>> = names.iter().map(|n| file(n, b"")).collect();
     let full = zip(&entries);
     // One more entry, through a local header only.
