@@ -351,11 +351,37 @@ pub fn copy_of(input: &Input) -> [u8; 32] {
 
 /// The `X-Spam-Copy` token (rule 7): pure functions, so the store, the
 /// trainer and the model test share one definition.
+///
+/// A token is written at delivery, once per recipient organization, and
+/// names everything a report of the stored message may use, fixed then:
+///
+/// 1. the organization's reference to the copy (what its delivery records
+///    are keyed by);
+/// 2. the presenting network, as the organization names it;
+/// 3. the copy's identity without any organization ([`identity`]: what
+///    every report claims, per reporter), masked for the organization so
+///    tokens of two organizations cannot be linked;
+/// 4. a MAC over all three, the organization and the message's digest.
+///
+/// Nothing a report needs is parsed or looked up again later, so a copy
+/// is the same copy on every node, after any rename and once its delivery
+/// records are gone.
 pub mod token {
     use sha2::{Digest, Sha256};
 
-    /// Bytes of each part of a token: reference, network, tag.
+    /// Bytes of each part of a token: reference, network, identity, tag.
     pub const PART_BYTES: usize = 16;
+
+    /// What a verified token names.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Named {
+        /// The organization's reference to the copy.
+        pub reference: [u8; PART_BYTES],
+        /// The presenting network, as the organization names it.
+        pub network: [u8; PART_BYTES],
+        /// The copy's identity, the same in every organization.
+        pub identity: [u8; PART_BYTES],
+    }
 
     /// HMAC-SHA-256 (RFC 2104) with a 32-byte key.
     pub fn hmac(key: &[u8; 32], message: &[&[u8]]) -> [u8; 32] {
@@ -399,6 +425,25 @@ pub mod token {
         keyed(key, "copy reference", &[copy, org.as_bytes()])
     }
 
+    /// The copy's identity without an organization ([`super::copy_id`],
+    /// keyed): the same in every organization and on every node.
+    pub fn identity(key: &[u8; 32], copy: &[u8; 32]) -> [u8; PART_BYTES] {
+        keyed(key, "copy identity", &[copy])
+    }
+
+    /// What the identity is masked with in the organization's token.
+    fn mask(key: &[u8; 32], reference: &[u8], org: &str) -> [u8; PART_BYTES] {
+        keyed(key, "copy identity mask", &[reference, org.as_bytes()])
+    }
+
+    fn xor(a: &[u8; PART_BYTES], b: &[u8; PART_BYTES]) -> [u8; PART_BYTES] {
+        let mut out = *a;
+        for (o, b) in out.iter_mut().zip(b) {
+            *o ^= b;
+        }
+        out
+    }
+
     /// The presenting network as the organization names it, from its
     /// stored key; zeros for a presentation without one (it has no network
     /// key to find, and the MAC covers this part either way).
@@ -413,13 +458,14 @@ pub mod token {
         key: &[u8; 32],
         reference: &[u8],
         network: &[u8],
+        carried: &[u8],
         org: &str,
         digest: &[u8; 32],
     ) -> [u8; PART_BYTES] {
         keyed(
             key,
             "copy tag",
-            &[reference, network, org.as_bytes(), digest],
+            &[reference, network, carried, org.as_bytes(), digest],
         )
     }
 
@@ -438,39 +484,48 @@ pub mod token {
         Some(out)
     }
 
-    /// `reference.network.tag`, lower-case hexadecimal.
+    /// `reference.network.identity.tag`, lower-case hexadecimal: the token
+    /// of `copy` presented from `network`, for the organization `org`, in
+    /// the message with `digest`.
     pub fn stamp(
         key: &[u8; 32],
-        reference: &[u8; PART_BYTES],
+        copy: &[u8; 32],
         network: &[u8; PART_BYTES],
         org: &str,
         digest: &[u8; 32],
     ) -> String {
-        let tag = tag(key, reference, network, org, digest);
-        format!("{}.{}.{}", hex(reference), hex(network), hex(&tag))
+        let reference = reference(key, copy, org);
+        let carried = xor(&identity(key, copy), &mask(key, &reference, org));
+        let tag = tag(key, &reference, network, &carried, org, digest);
+        format!(
+            "{}.{}.{}.{}",
+            hex(&reference),
+            hex(network),
+            hex(&carried),
+            hex(&tag)
+        )
     }
 
-    /// The reference and network a token names, if it was made for `org`
-    /// and the message with `digest`.
-    pub fn verify(
-        key: &[u8; 32],
-        token: &str,
-        org: &str,
-        digest: &[u8; 32],
-    ) -> Option<([u8; PART_BYTES], [u8; PART_BYTES])> {
+    /// What a token names, if it was made for `org` and the message with
+    /// `digest`.
+    pub fn verify(key: &[u8; 32], token: &str, org: &str, digest: &[u8; 32]) -> Option<Named> {
         let mut parts = token.trim().split('.');
         let mut part = || unhex(parts.next()?);
-        let (reference, network, given) = (part()?, part()?, part()?);
+        let (reference, network, carried, given) = (part()?, part()?, part()?, part()?);
         if parts.next().is_some() {
             return None;
         }
-        let expected = tag(key, &reference, &network, org, digest);
+        let expected = tag(key, &reference, &network, &carried, org, digest);
         // In constant time.
         let differ = expected
             .iter()
             .zip(&given)
             .fold(0u8, |acc, (a, b)| acc | (a ^ b));
-        (differ == 0).then_some((reference, network))
+        (differ == 0).then(|| Named {
+            reference,
+            network,
+            identity: xor(&carried, &mask(key, &reference, org)),
+        })
     }
 }
 
@@ -1029,15 +1084,41 @@ mod tests {
         let digest = [2u8; 32];
         let reference = token::reference(&key, &copy, "o");
         let network = token::network(&key, Some(b"net"), "o");
-        let made = token::stamp(&key, &reference, &network, "o", &digest);
+        let made = token::stamp(&key, &copy, &network, "o", &digest);
+        let identity = token::identity(&key, &copy);
         assert_eq!(
             token::verify(&key, &made, "o", &digest),
-            Some((reference, network))
+            Some(token::Named {
+                reference,
+                network,
+                identity
+            })
         );
         assert_eq!(token::verify(&key, &made, "p", &digest), None);
         assert_eq!(token::verify(&key, &made, "o", &[3; 32]), None);
-        // Another organization's reference to the same copy differs.
+        // Another organization's reference to the same copy differs, and
+        // so does every part its token shows; the identity it names is
+        // the same.
         assert_ne!(token::reference(&key, &copy, "p"), reference);
+        let theirs = token::stamp(&key, &copy, &network, "p", &digest);
+        let shown = |t: &str| t.split('.').map(str::to_owned).collect::<Vec<_>>();
+        assert_ne!(shown(&theirs)[2], shown(&made)[2]);
+        assert_eq!(
+            token::verify(&key, &theirs, "p", &digest).unwrap().identity,
+            identity
+        );
+        assert_ne!(token::identity(&key, &[9; 32]), identity);
+        // Every part is covered by the tag.
+        for i in 0..3 {
+            let mut parts = shown(&made);
+            let flipped = if parts[i].starts_with('0') { "1" } else { "0" };
+            parts[i].replace_range(0..1, flipped);
+            assert_eq!(
+                token::verify(&key, &parts.join("."), "o", &digest),
+                None,
+                "part {i}"
+            );
+        }
         let (front, tag) = made.rsplit_once('.').unwrap();
         for broken in [
             format!("{front}."),

@@ -212,6 +212,11 @@ pub(crate) async fn claim_report(
     }
     let mut stored = locked_claim(conn, area, report).await?;
     if stored.is_none() {
+        // A first report with nothing to count on makes no claim
+        // (decide_claim rule 7).
+        if decide_claim(None, &incoming).is_none() {
+            return Ok(None);
+        }
         let (kinds, keys): (Vec<String>, Vec<Vec<u8>>) = incoming.keys.iter().cloned().unzip();
         let inserted = sqlx::query(
             "INSERT INTO spam_report (area, reporter, digest, org_id, label, target, kinds, \
@@ -242,8 +247,10 @@ pub(crate) async fn claim_report(
     let Some(decision) = decide_claim(stored.as_ref(), &incoming) else {
         return Ok(None);
     };
+    // The keys change only for a claim a reset emptied (rule 6).
+    let (kinds, keys): (Vec<String>, Vec<Vec<u8>>) = decision.claim.keys.iter().cloned().unzip();
     sqlx::query(
-        "UPDATE spam_report SET label = $4, label_order = $5, at = $6 \
+        "UPDATE spam_report SET label = $4, label_order = $5, at = $6, kinds = $7, keys = $8 \
          WHERE area = $1 AND reporter = $2 AND digest = $3",
     )
     .bind(area)
@@ -252,6 +259,8 @@ pub(crate) async fn claim_report(
     .bind(&decision.claim.label)
     .bind(&decision.claim.order)
     .bind(decision.claim.at)
+    .bind(kinds)
+    .bind(keys)
     .execute(&mut *conn)
     .await
     .map_err(map_err)?;
@@ -536,41 +545,21 @@ impl ReputationStore for PostgresStore {
                 .execute(&mut *c)
                 .await
                 .map_err(map_err)?;
-            // Claims first, as reports lock them first.
-            let emptied: Vec<(String, Vec<u8>)> = sqlx::query_as(
+            // Claims first, as reports lock them first. A claim left with
+            // no key stays: it keeps its order (decide_claim rule 6).
+            sqlx::query(
                 "UPDATE spam_report SET (kinds, keys) = ( \
                    SELECT coalesce(array_agg(k ORDER BY i), '{}'), \
                      coalesce(array_agg(v ORDER BY i), '{}') \
                    FROM unnest(kinds, keys) WITH ORDINALITY AS u (k, v, i) \
                    WHERE NOT (k = $1 AND v = $2)) \
-                 WHERE area = 'reputation' AND keys @> ARRAY[$2::bytea] \
-                 RETURNING reporter, digest, cardinality(keys) = 0 AS empty",
+                 WHERE area = 'reputation' AND keys @> ARRAY[$2::bytea]",
             )
             .bind(&kind)
             .bind(&key)
-            .fetch_all(&mut *c)
+            .execute(&mut *c)
             .await
-            .map_err(map_err)?
-            .into_iter()
-            .filter_map(|(reporter, digest, empty): (String, Vec<u8>, bool)| {
-                empty.then_some((reporter, digest))
-            })
-            .collect();
-            // A claim left with no key stands for no count: it goes, so
-            // its reporter's next report is a first one (decide_claim
-            // rule 6).
-            if !emptied.is_empty() {
-                let (reporters, digests): (Vec<String>, Vec<Vec<u8>>) = emptied.into_iter().unzip();
-                sqlx::query(
-                    "DELETE FROM spam_report WHERE area = 'reputation' \
-                       AND (reporter, digest) IN (SELECT * FROM unnest($1::text[], $2::bytea[]))",
-                )
-                .bind(reporters)
-                .bind(digests)
-                .execute(&mut *c)
-                .await
-                .map_err(map_err)?;
-            }
+            .map_err(map_err)?;
             Ok::<_, StoreError>(
                 sqlx::query("DELETE FROM spam_reputation WHERE kind = $1 AND key = $2")
                     .bind(&kind)

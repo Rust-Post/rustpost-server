@@ -968,6 +968,8 @@ async fn an_older_label_told_late_never_replaces_a_newer_one() {
             label: report.label.clone(),
             order: report.order.clone(),
             at: report.at,
+            // A claim counts on something (decide_claim rule 7).
+            keys: vec![("address".to_owned(), b"a".to_vec())],
             ..ReportClaim::default()
         };
         let decision = crate::spam_reputation::claim_report(&mut conn, "test", &report, incoming)
