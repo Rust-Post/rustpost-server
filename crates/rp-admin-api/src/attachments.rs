@@ -64,14 +64,16 @@ impl From<PolicyRecord> for AttachmentPolicy {
 pub struct UpdateAttachmentPolicy {
     pub enabled: bool,
     pub use_defaults: bool,
-    /// Ignored when `useDefaults` is true. Trimmed, lower-cased, a leading
-    /// dot removed, duplicates dropped; each 1 to 32 characters of `a-z`,
-    /// `0-9`, `-` and `_`; at most 500.
+    /// Required when `useDefaults` is false (`value.required`), ignored
+    /// when it is true. Trimmed, lower-cased, a leading dot removed,
+    /// duplicates dropped; each 1 to 32 ASCII characters of `a-z`, `0-9`,
+    /// `-` and `_`; at most 500.
     #[serde(default)]
     #[schema(example = json!(["exe", ".JS"]))]
-    pub extensions: Vec<String>,
+    pub extensions: Option<Vec<String>>,
     pub block_encrypted: bool,
-    /// The `revision` the change was made from.
+    /// The `revision` the change was made from: an integer from 0 (422
+    /// `request.invalid` otherwise).
     pub expected_revision: u64,
 }
 
@@ -113,6 +115,7 @@ pub async fn get_policy(
     authz: Authz,
     Path(name): Path<String>,
 ) -> Result<Json<AttachmentPolicy>> {
+    let name = domain_of_path(name);
     authz.require_domain(&name)?;
     Ok(Json(admin.mail.attachment_policy(&name).await?.into()))
 }
@@ -137,7 +140,9 @@ pub async fn get_policy(
         (status = 409, description = "`attachments.changed`: saved by someone else since \
          `expectedRevision`", body = Problem, content_type = "application/problem+json"),
         (status = 422, description = "`request.invalid` with `extension.invalid` (on \
-         `extensions[i]`, the first bad one) or `value.range` (more than 500)",
+         `extensions[i]`, the first bad one), `value.range` (more than 500), \
+         `value.required` (no `extensions` with `useDefaults` false), or a body without \
+         the shape",
          body = Problem, content_type = "application/problem+json"),
     )
 )]
@@ -147,11 +152,17 @@ pub async fn update_policy(
     Path(name): Path<String>,
     JsonBody(body): JsonBody<UpdateAttachmentPolicy>,
 ) -> Result<Json<AttachmentPolicy>> {
+    let name = domain_of_path(name);
     authz.require_domain(&name)?;
+    let extensions = match (body.use_defaults, body.extensions) {
+        (true, list) => list.unwrap_or_default(),
+        (false, Some(list)) => list,
+        (false, None) => return Err(ApiError::field("extensions", "value.required")),
+    };
     let change = AttachmentPolicyChange {
         enabled: body.enabled,
         use_defaults: body.use_defaults,
-        extensions: body.extensions,
+        extensions,
         block_encrypted: body.block_encrypted,
         expected_revision: i64::try_from(body.expected_revision).unwrap_or(i64::MAX),
     };
@@ -162,4 +173,10 @@ pub async fn update_policy(
             .await?
             .into(),
     ))
+}
+
+/// The domain a path names, read the way the lookup reads it (lower case,
+/// one trailing dot dropped), so that permission and lookup agree on it.
+fn domain_of_path(name: String) -> String {
+    rp_mail::admin::normalize_domain(&name).unwrap_or(name)
 }

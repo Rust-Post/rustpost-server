@@ -468,7 +468,7 @@ section 6.
 | Request | Who | Result |
 |---|---|---|
 | `GET /api/admin/domains/{name}/attachments` | server_admin; domain_admin of it | `AttachmentPolicy`; 401 `auth.required`; 403 `admin.forbidden`; 404 `not_found` for an unknown domain |
-| `PUT /api/admin/domains/{name}/attachments` `UpdateAttachmentPolicy` | server_admin; domain_admin of it | `AttachmentPolicy`; 401 `auth.required`; 403 `admin.forbidden` (also for a domain the caller does not administer that does not exist); 404 `not_found` for an unknown domain; 409 `attachments.changed` when it was saved since `expectedRevision`; 422 `request.invalid`, with field `extensions[i]` (index in the list as sent, the first bad one) and code `extension.invalid`, or field `extensions` and code `value.range` (more than 500 after duplicates are dropped) |
+| `PUT /api/admin/domains/{name}/attachments` `UpdateAttachmentPolicy` | server_admin; domain_admin of it | `AttachmentPolicy`; 401 `auth.required`; 403 `admin.forbidden` (also for a domain the caller does not administer that does not exist); 404 `not_found` for an unknown domain; 409 `attachments.changed` when it was saved since `expectedRevision` (or `expectedRevision` is past any revision given); 422 `request.invalid`, with field `extensions[i]` (index in the list as sent, the first bad one) and code `extension.invalid`, field `extensions` and code `value.range` (more than 500 after duplicates are dropped), field `extensions` and code `value.required` (left out with `useDefaults` false), or for a body without the shape (a missing field, an `expectedRevision` that is not an integer from 0) |
 
 ```jsonc
 // AttachmentPolicy
@@ -492,6 +492,11 @@ section 6.
 - `PUT` replaces the whole policy, and only if nobody saved it since the
   `revision` the console read: send that back as `expectedRevision`. On
   409 read it again and show the administrator what changed.
+- `{name}` is read as the lookup reads it: lower case, a trailing dot
+  dropped, for the permission check too.
+- Revisions come from one sequence for every domain: a revision is never
+  given twice, not even to a domain deleted and created again.
+- Extensions must be ASCII (checked before lower-casing).
 - Extensions are trimmed, lower-cased, a leading dot removed and
   duplicates dropped; each is 1 to 32 characters of `a-z`, `0-9`, `-`
   and `_`. An empty custom list with `enabled` is allowed: then only
@@ -503,6 +508,9 @@ section 6.
 - A message the scan cannot check through (a damaged archive, a limit) is
   refused as `attachment could not be checked` (docs/attachments.md
   rule 4).
+- A refused send through JMAP is `forbiddenToSend` with the text as
+  `description` and the refusal as data in `attachmentRefusal`
+  (`reason`, `path`; docs/attachments.md section 3).
 - Changes are read by every message from the database, so they apply at
   once on every node. Refused inbound mail is traced as `rejected` with
   reason `attachment`.

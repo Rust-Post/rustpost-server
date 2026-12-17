@@ -205,7 +205,13 @@ pub fn extension(name: &str) -> Option<String> {
 /// a leading dot), or `None` when it is not 1 to 32 characters of `a-z`,
 /// `0-9`, `-` and `_` (docs/attachments.md 6).
 pub fn normalize_extension(input: &str) -> Option<String> {
-    let value = input.trim().to_lowercase();
+    // Checked before lower-casing: some characters lower-case into ASCII
+    // (the Kelvin sign into `k`).
+    let value = input.trim();
+    if !value.is_ascii() {
+        return None;
+    }
+    let value = value.to_ascii_lowercase();
     let value = value.strip_prefix('.').unwrap_or(&value);
     let valid = (1..=MAX_EXTENSION_CHARS).contains(&value.chars().count())
         && value

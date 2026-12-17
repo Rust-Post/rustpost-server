@@ -192,10 +192,9 @@ async fn a_custom_list_is_normalised_and_saved_by_compare_and_set() {
     let (status, saved) = env.send("PUT", PATH, Some(body), &dana).await;
     assert_eq!(status, StatusCode::OK, "{saved}");
     assert_eq!(saved["extensions"], json!(["appref-ms", "exe", "js"]));
-    assert_eq!(
-        (&saved["useDefaults"], &saved["revision"]),
-        (&json!(false), &json!(1))
-    );
+    assert_eq!(&saved["useDefaults"], &json!(false));
+    let first = saved["revision"].as_i64().unwrap();
+    assert!(first > 0);
     let (_, read) = env.send("GET", PATH, None, &root).await;
     assert_eq!(read, saved);
 
@@ -217,19 +216,16 @@ async fn a_custom_list_is_normalised_and_saved_by_compare_and_set() {
         .send(
             "PUT",
             PATH,
-            Some(put(true, false, json!([]), true, 1)),
+            Some(put(true, false, json!([]), true, first)),
             &root,
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{saved}");
     assert_eq!(
-        (
-            &saved["extensions"],
-            &saved["blockEncrypted"],
-            &saved["revision"]
-        ),
-        (&json!([]), &json!(true), &json!(2))
+        (&saved["extensions"], &saved["blockEncrypted"]),
+        (&json!([]), &json!(true))
     );
+    assert!(saved["revision"].as_i64().unwrap() > first);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -380,4 +376,74 @@ async fn the_openapi_document_describes_the_section() {
         );
     }
     assert!(schemas["UpdateAttachmentPolicy"]["properties"]["expectedRevision"].is_object());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_custom_list_must_be_sent_and_be_ascii() {
+    let env = env().await;
+    let root = env.login("root@example.org").await;
+    let body = json!({ "enabled": true, "useDefaults": false, "blockEncrypted": false,
+        "expectedRevision": 0 });
+    let (status, problem) = env.send("PUT", PATH, Some(body), &root).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        problem["errors"],
+        json!([{ "field": "extensions", "code": "value.required" }])
+    );
+    // The Kelvin sign would lower-case into `k`.
+    let (status, problem) = env
+        .send(
+            "PUT",
+            PATH,
+            Some(put(true, false, json!(["exe", "lin\u{212A}"]), false, 0)),
+            &root,
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        problem["errors"],
+        json!([{ "field": "extensions[1]", "code": "extension.invalid" }])
+    );
+    // A negative revision is not one.
+    let (status, _) = env
+        .send(
+            "PUT",
+            PATH,
+            Some(put(true, true, json!([]), false, -1)),
+            &root,
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revision_past_any_stored_is_stale() {
+    let env = env().await;
+    let root = env.login("root@example.org").await;
+    let body = json!({ "enabled": true, "useDefaults": true, "blockEncrypted": false,
+        "expectedRevision": u64::MAX });
+    let (status, problem) = env.send("PUT", PATH, Some(body), &root).await;
+    assert_eq!(
+        (status, &problem["code"]),
+        (StatusCode::CONFLICT, &json!("attachments.changed"))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_domain_with_a_trailing_dot_is_the_same_domain() {
+    let env = env().await;
+    let dana = env.login("dana@example.org").await;
+    let path = "/api/admin/domains/example.org./attachments";
+    let (status, read) = env.send("GET", path, None, &dana).await;
+    assert_eq!(status, StatusCode::OK, "{read}");
+    assert_eq!(read["domain"], "example.org");
+    let (status, _) = env
+        .send(
+            "PUT",
+            path,
+            Some(put(true, true, json!([]), false, 0)),
+            &dana,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
 }

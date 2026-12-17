@@ -348,6 +348,8 @@ fn administrator_extensions_are_normalised_and_checked() {
         ("..exe", None),
         ("é", None),
         ("exe;", None),
+        // The Kelvin sign lower-cases into an ASCII `k`.
+        ("lin\u{212A}", None),
     ] {
         assert_eq!(normalize_extension(input).as_deref(), expected, "{input:?}");
     }

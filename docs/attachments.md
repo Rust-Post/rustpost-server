@@ -25,54 +25,80 @@ and 7z archives (only their password protection is judged).
    extractors and clients differ.
 2. When readers disagree, every reading is checked. "Its files" are every
    MIME part with a name, at any depth, including the parts of attached
-   messages: every `filename` and `name` parameter of the part, all of
-   them when a parameter is repeated or given both plain and in RFC 2231
-   form, encoded words decoded. A `message/rfc822` part's own name is
-   checked like any other (a subject that ends like an extension is
-   refused; every reading wins), and its content is scanned. A part is
-   read the way every client reads it only when its structure is not in
-   doubt: rule 4 lists what is. Every entry of a ZIP archive among them is
-   a file too, under every name it has. The scan does not follow any one
-   extractor's way through the archive (end record, directory, raw
-   offsets, local headers skipped by their sizes, which extractors do
-   differently): it sweeps the archive's bytes once for every local
-   (`PK\x03\x04`) and central (`PK\x01\x02`) header signature, at any
-   offset, and every header that parses within the bytes gives its names
-   (the header's and its Info-ZIP Unicode path), its encryption flag and
-   its method. A header that is really compressed data and happens to
-   parse only adds names to check; its encryption flag counts only when
-   its method is one ZIP defines, so that chance bytes do not refuse a
-   message for a password. The structure (end records, and the offsets
-   they give, also read as raw offsets) is used only to find an entry's
-   data, to open an archive inside it; so are the local headers the sweep
-   finds. A ZIP stored uncompressed in another is swept with it, and its
-   headers are read as the outer archive's as well. A ZIP inside a ZIP is opened
-   too (one level), and so is a RAR or 7z inside a ZIP for rule 3; a ZIP
-   inside that is not opened, and counts as a file that cannot be checked
-   (rule 4). A ZIP, RAR or 7z is recognised by its name, by its
-   `Content-Type` or by its first bytes.
+   messages. A part's names come from two readings of its raw header
+   block: the MIME parser's, and a lexical sweep that is a superset of
+   it. The sweep reads every `name` and `filename` parameter of any field,
+   in plain, RFC 2231 (`name*`) and continued (`name*0`, `name*0*`, in any
+   order, with gaps) forms, quoted or not, wherever it stands (after `;`,
+   after a comma, without a `;`); `Content-Name`, `X-Sun-Data-Name`, and
+   the last path segment of `Content-Location`. Encoded words are decoded
+   wherever they are. Each value is read with folds kept and with folds
+   removed (`evil.` and ` exe` on two lines is `evil.exe`), and fields are
+   split at CRLF and LF and, in a second reading, at a bare CR too.
+   `Content-Description` is prose and is not read. A `message/rfc822`
+   part's own name is checked like any other (a subject that ends like an
+   extension is refused; every reading wins), and its content is scanned.
+   A part is read the way every client reads it only when its structure
+   is not in doubt: rule 4 lists what is.
+
+   A part is an archive by what its bytes hold, never by its name alone:
+   every part but a text body without a name, decoded in full, is swept
+   for ZIP headers at any offset (a ZIP after junk, sent as `.rar`,
+   `.tar` or `.bin`, is still a ZIP to unzip and bsdtar), and when a
+   policy has `blockEncrypted` for a RAR or 7z signature in its first MiB.
+   What a name, a `Content-Type` or the first bytes claim is used only to
+   tell a damaged archive (rule 4) from a file that holds none. Every
+   entry of a ZIP is a file too, under every name it has. The scan does
+   not follow any one extractor's way through the archive (end record,
+   directory, raw offsets, local headers skipped by their sizes, which
+   extractors do differently): it sweeps the archive's bytes once for
+   every local (`PK\x03\x04`) and central (`PK\x01\x02`) header
+   signature, at any offset, and every header that parses within the
+   bytes gives its names (the header's and its Info-ZIP Unicode path), its
+   encryption flag and its method. A header that is really compressed
+   data and happens to parse only adds names to check; its encryption
+   flag counts only when its method is one ZIP defines, and its data not
+   being there makes nothing unchecked unless a central header lists it
+   or its name says it is an archive, so that chance bytes do not refuse
+   a message. The structure (end records, and the offsets they give, also
+   read as raw offsets) is used only to find an entry's data, to open an
+   archive inside it; so are the local headers the sweep finds. A ZIP
+   stored uncompressed in another is swept with it, and its headers are
+   read as the outer archive's as well. An entry that its name or first
+   bytes say is an archive is opened and its content read the same way,
+   to four levels of ZIP (the attachment and three inside it: an office
+   document inside a ZIP, with a spreadsheet embedded in it, is read
+   through); a ZIP deeper than that is not opened, and counts as a file
+   that cannot be checked (rule 4), and so does a RAR or 7z there under
+   `blockEncrypted`.
 3. When the policy has `blockEncrypted`, a message is also refused when it
    carries an archive protected by a password: a ZIP with an encrypted
    entry, a RAR (4 or 5) with encrypted headers or files, or a 7z whose
-   coders include AES. A RAR or 7z known by its name or type is looked for
-   in its first MiB, after a self-extractor's code, as their extractors do.
+   coders include AES. A RAR or 7z signature is looked for in the first
+   MiB of a file, after a self-extractor's code, as their extractors do.
    A 7z usually keeps its coders in a packed header (`-mhc`, the default):
    that header is unpacked (LZMA, LZMA2 or stored) and read once; when the
    header itself is encrypted (`-mhe`), its own coders say so.
 4. The scan fails closed. When a policy could refuse something (its list
    is not empty, or it has `blockEncrypted`), a message the scan cannot
    finish is refused as "could not be checked": the MIME parser stopped at
-   one of its limits; a part gives `Content-Type`, `Content-Disposition`
-   or `Content-Transfer-Encoding` more than once (readers take the first
-   or the last); a multipart has more than one `boundary` parameter, or a
-   body with something in it where its boundary never appears; a limit of
+   one of its limits; a part's end depends on the reader (a delimiter
+   found in the middle of a line, or a missing delimiter or close
+   delimiter where the part does not run to the end of its message as an
+   RFC 2046 reader would read it); a part gives `Content-Type`,
+   `Content-Disposition` or `Content-Transfer-Encoding` more than once
+   (readers take the first or the last; also when the fields are split by
+   a bare CR); a multipart has more than one `boundary` parameter, one
+   longer than 70 characters (RFC 2046 5.1.1), or a body with something
+   in it where its boundary never appears; a limit of
    section 4 was reached; a part that may be
    an archive (any part but a text part without a name) has a transfer
-   encoding the scan cannot decode; an archive (by name, type or bytes) in
-   which no header and no end record parses, a ZIP entry known by its
-   name to be an
-   archive but packed with a method the scan does not inflate among them;
-   a ZIP nested deeper than rule 2 opens (a RAR or 7z there too under
+   encoding the scan cannot decode; a file its name, type or first bytes
+   claim is an archive in which no header and no end record parses, or
+   where no RAR or 7z signature is; an entry a central header lists whose
+   data cannot be found, and a ZIP entry known by its name to be an
+   archive but packed with a method the scan does not inflate; a ZIP
+   nested deeper than rule 2 opens (a RAR or 7z there too under
    `blockEncrypted`); and,
    under `blockEncrypted`, a 7z header packed with a coder the scan cannot
    unpack, or a RAR whose headers cannot be walked. An attacker must not
@@ -117,7 +143,7 @@ The default list, `rp_mime::attachments::DEFAULT_BLOCKED` (the same as
 Gmail's, plus a few Windows shortcut and script types):
 
 ```
-ade adp apk appref-ms application appx appxbundle bat cab chm cmd com cpl
+ade adp apk application appref-ms appx appxbundle bat cab chm cmd com cpl
 diagcab diagcfg diagpack dll dmg ex_ exe gadget hta img inf ins iso isp jar
 jnlp js jse lib lnk mde mjs msc msi msix msixbundle msp mst nsh pif ps1
 psm1 reg scf scr sct settingcontent-ms shb sys url vb vbe vbs vhd vhdx vxd
@@ -178,13 +204,14 @@ any of them refuses the message under rule 4. Per message:
   header points at, and every RAR header; a local header several central
   headers point at is read once (each of them counts);
 - 128 MiB of decompressed output in all, 32 MiB for any one nested ZIP or
-  7z header;
+  7z header; ZIPs four levels deep (rule 2);
 - 64 MiB of compressed input fed to decoders in all, so that blocks that
   produce nothing (empty deflate blocks, LZMA2 chunks that reset state)
   still spend the budget; a 7z header may hold at most 4096 LZMA2 chunks;
-- 256 MiB searched in all: the sweep of every archive, the search for a
-  RAR or 7z signature after a stub, every MIME header block, a
-  multipart's body up to its first boundary, and each place a ZIP64 end
+- 256 MiB searched in all: the sweep of every part and every entry
+  opened, the search for a RAR or 7z signature, every MIME header block,
+  a multipart's body up to its first boundary (searched linearly, and
+  only for a boundary of at most 70 characters), and each place a ZIP64 end
   record is looked for (only right before its locator: without data in
   front, the offset the locator gives adds nothing the raw offsets do
   not).
@@ -224,7 +251,10 @@ revision 1 only if none exists; later saves update it only where
 | Request | Who | Answer |
 |---|---|---|
 | `GET /api/admin/domains/{name}/attachments` | server_admin; domain_admin of it | `AttachmentPolicy`; 401 `auth.required`, 403 `admin.forbidden`, 404 `not_found` |
-| `PUT /api/admin/domains/{name}/attachments` `UpdateAttachmentPolicy` | server_admin; domain_admin of it | `AttachmentPolicy`; 401 `auth.required`; 403 `admin.forbidden` (also for a domain the caller does not administer that does not exist); 404 `not_found` for an unknown domain; 409 `attachments.changed`; 422 `request.invalid` with `extension.invalid` on `extensions[i]` or `value.range` on `extensions` |
+| `PUT /api/admin/domains/{name}/attachments` `UpdateAttachmentPolicy` | server_admin; domain_admin of it | `AttachmentPolicy`; 401 `auth.required`; 403 `admin.forbidden` (also for a domain the caller does not administer that does not exist); 404 `not_found` for an unknown domain; 409 `attachments.changed`; 422 `request.invalid` with `extension.invalid` on `extensions[i]`, `value.range` on `extensions`, `value.required` on `extensions` (left out with `useDefaults` false), or a body that does not have the shape (a missing field, an `expectedRevision` that is not an integer from 0) |
+
+`{name}` is read as the lookup reads it, lower case and without a
+trailing dot, for the permission too.
 
 ```jsonc
 // AttachmentPolicy
@@ -234,7 +264,7 @@ revision 1 only if none exists; later saves update it only where
   "extensions": ["ade", "adp", ...],    // the list in force, sorted
   "blockEncrypted": false,
   "defaults": ["ade", "adp", ...],      // the built-in list, sorted
-  "revision": 0,                        // 0 until the first save
+  "revision": 0,                        // 0 until the first save; see below
   "updatedAt": null }                   // RFC 3339 time of the last save
 
 // UpdateAttachmentPolicy
@@ -245,15 +275,24 @@ revision 1 only if none exists; later saves update it only where
   "expectedRevision": 0 }
 ```
 
-Extensions are trimmed, lower-cased, a leading dot removed, duplicates
-dropped. Each must be 1 to 32 characters of `a-z`, `0-9`, `-` and `_`:
+`revision` is 0 while no policy is stored, and every save gives a new
+one from a single sequence for all domains: a revision is never given
+twice, not even to a domain deleted and created again, so a save made
+from a revision read before that is refused with 409. An
+`expectedRevision` past any revision given is refused the same way.
+
+Extensions are trimmed, a leading dot removed, duplicates dropped. Each
+must be 1 to 32 ASCII characters (checked before lower-casing: the
+Kelvin sign would otherwise become `k`), lower-cased, of `a-z`, `0-9`,
+`-` and `_`:
 the first bad one is reported as field `extensions[i]`, where `i` is its
 index in the list as sent, with code `extension.invalid`. At most 500
 remain after duplicates are dropped; past that the field is `extensions`
 with code `value.range`. An empty custom list with `enabled` is allowed:
-then only `blockEncrypted` can refuse. Saving with `useDefaults` true
-stores no list: a custom list saved before is discarded, and the
-`extensions` sent are ignored (not even checked).
+then only `blockEncrypted` can refuse. With `useDefaults` false,
+`extensions` must be sent. Saving with `useDefaults` true stores no list:
+a custom list saved before is discarded, and the `extensions` sent are
+ignored (not even checked).
 
 ## 7. Webmail
 
@@ -267,4 +306,6 @@ capability `https://rustpost.org/ns/jmap/attachments`:
 
 It is a hint for the composer: the server enforces the rules whatever the
 client does. The composer shows the server's reason when a send is
-refused.
+refused (section 3). The session's `state` moves whenever a policy of
+one of the account's domains is saved or deleted, or the account's
+domains change, so clients fetch the session again.
