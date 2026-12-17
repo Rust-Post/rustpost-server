@@ -43,6 +43,8 @@ pub struct SpamParts {
     /// This process's name in leases: host, process and a random part,
     /// unique even for containers that share a host name and PID 1.
     pub node: String,
+    /// The node's host name, for the status of the models.
+    hostname: String,
     /// Background loops to start with the server.
     loops: Vec<Loop>,
     /// The buffered writers, which a command-line run needs too.
@@ -206,6 +208,7 @@ impl SpamParts {
             listeners,
             observers,
             node,
+            hostname: config.hostname.clone(),
             loops,
             writers,
             shutdowns,
@@ -249,17 +252,20 @@ impl SpamParts {
             }
         }));
         self.bayes = Some(bayes);
-        let (classify_mail, runtime, classify, node) = (
+        let (classify_mail, runtime, classify, node, hostname) = (
             mail.clone(),
             self.runtime.clone(),
             self.classify.clone(),
             self.node.clone(),
+            self.hostname.clone(),
         );
         self.loops.push(Loop::new("categories", move || {
-            let work =
-                classify_mail
-                    .clone()
-                    .run_classify(runtime.clone(), classify.clone(), node.clone());
+            let work = classify_mail.clone().run_classify(
+                runtime.clone(),
+                classify.clone(),
+                node.clone(),
+                hostname.clone(),
+            );
             async move {
                 work.await;
                 Ok(())
