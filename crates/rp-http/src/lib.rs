@@ -10,6 +10,7 @@
 mod acme;
 #[cfg(test)]
 mod acme_tests;
+mod ai_node;
 mod autoconfig;
 #[cfg(test)]
 mod autoconfig_tests;
@@ -33,6 +34,7 @@ mod wkd;
 mod wkd_tests;
 
 pub use acme::{acme_http_router, serve_acme_http};
+pub use ai_node::ai_node_router;
 pub use autoconfig::{Autoconfig, Endpoint, Security};
 pub use limit::{LoginLimiter, LoginLimits, MemoryLimiter};
 pub use oauth::{HttpsClientDocuments, parse_public_url, public_url_host};

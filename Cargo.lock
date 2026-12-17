@@ -3857,6 +3857,7 @@ dependencies = [
  "rp-blob",
  "rp-bus",
  "rp-calendar",
+ "rp-classify",
  "rp-contacts",
  "rp-core",
  "rp-crypto",
