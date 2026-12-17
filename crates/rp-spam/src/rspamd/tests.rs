@@ -764,7 +764,12 @@ async fn the_engines_time_limit_counts_as_a_failure() {
     ));
     let mut settings = settings_for(Mode::Rspamd, &fake.url());
     settings.rspamd.breaker.failures = 2;
-    settings.limits.analyzer_timeout_ms = 100;
+    // The client's own limit is 200 ms shorter than the engine's (rule 4),
+    // and the engine's clock starts earlier, while the message is parsed.
+    // A margin of 10 ms (with 100 ms here) was lost on a slow CI runner,
+    // where the engine's cancellation, which does not count, came first.
+    settings.limits.analyzer_timeout_ms = 2_000;
+    settings.limits.total_timeout_ms = settings.limits.total_timeout_ms.max(4_000);
     let engine = Engine::new(settings, 1, vec![analyzer.clone()], metrics.clone());
     for _ in 0..2 {
         let analysis = engine.analyze(delivery()).await;
