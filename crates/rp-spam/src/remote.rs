@@ -20,7 +20,9 @@
 //!    never has to cut it, and never more than [`settled_budget`]. The
 //!    clock is read again after every await, and every attempt gets an
 //!    equal share of what remains for the attempts that may still follow
-//!    (nodes whose breaker is not open), in whole milliseconds.
+//!    (nodes whose breaker is not open), in whole milliseconds. Waiting
+//!    for the engine's CPU gate to prepare the text spends the same
+//!    budget.
 //! 3. When no AI node answers with a score in time, the signal is absent:
 //!    the analyzer reports itself skipped and adds no hit, and the rest of
 //!    the content filter goes on. Mail is never held up or refused for it.
@@ -540,13 +542,23 @@ impl SpamAnalyzer for RemoteLlmAnalyzer {
             }
             let view = input.view.clone();
             let max_tokens = c.phishing_max_tokens;
-            // Preparing the text reads the whole body: CPU work (engine
-            // rule 7).
-            let text = crate::engine::cpu(move || {
+            // Preparing the text reads the body: CPU work under the
+            // engine's gate (engine rule 7), and waiting for the gate
+            // spends the same budget (rule 2).
+            let prepare = crate::engine::cpu(move || {
                 message_text(&view.subject, view.body_text(), max_tokens)
-            })
-            .await
-            .ok_or_else(|| Failure::Error("preparing the text failed".into()))?;
+            });
+            let wait = end.saturating_duration_since(Instant::now());
+            let text = match tokio::time::timeout(wait, prepare).await {
+                Ok(Some(text)) => text,
+                Ok(None) => return Err(Failure::Error("preparing the text failed".into())),
+                // This node's own load, not an AI node's failure.
+                Err(_) => {
+                    return Err(Failure::Skipped(
+                        "this node was too busy to prepare the text in time".into(),
+                    ));
+                }
+            };
             if text.is_empty() {
                 return Ok(Output::default());
             }

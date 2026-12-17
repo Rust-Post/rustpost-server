@@ -89,12 +89,7 @@ impl HttpTransport {
             .get(MAC_HEADER)
             .and_then(|v| v.to_str().ok())
             .and_then(unhex);
-        if response
-            .content_length()
-            .is_some_and(|n| n > MAX_ANSWER_BYTES as u64)
-        {
-            return Err(CallError::TooLarge);
-        }
+        // The length as read, whatever the header says (or does not).
         let mut answer = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|e| classify(&e))? {
             if answer.len() + chunk.len() > MAX_ANSWER_BYTES {

@@ -654,3 +654,58 @@ async fn timeouts_of_analyses_our_load_cut_short_do_not_count() {
     }
     assert_eq!(d.status()[0].breaker, "open");
 }
+
+/// Rule 2: when waiting for the engine's gate (another message's CPU work)
+/// ate most of the analysis's time, the dispatcher still ends before the
+/// engine stops waiting: the analyzer reports itself skipped rather than
+/// being cut off, and the short attempt does not count against the node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_engines_remaining_time_is_the_budget() {
+    use crate::engine::tests::Fake;
+    let net = Scripted::new(vec![Node::Hole]);
+    let dispatcher = Arc::new(Dispatcher::new(
+        vec!["https://ai0.test".into()],
+        net.clone(),
+        Arc::new(breaker::SystemClock::default()),
+        None,
+    ));
+    let mut cpu = Fake::new("heuristics", Kind::Cpu, "HTML_ONLY");
+    cpu.sleep = Duration::from_millis(700);
+    let mut settings = Settings::default();
+    settings.limits.max_concurrent = 1;
+    settings.limits.analyzer_timeout_ms = 1_000;
+    settings.limits.total_timeout_ms = 1_000;
+    settings.analyzers.insert(
+        catalog::LLM.into(),
+        crate::settings::AnalyzerSettings {
+            enabled: true,
+            observe: true,
+            ..Default::default()
+        },
+    );
+    let engine = Arc::new(crate::engine::Engine::new(
+        settings,
+        1,
+        vec![
+            Arc::new(cpu),
+            Arc::new(RemoteLlmAnalyzer::new(dispatcher.clone())),
+        ],
+        Arc::new(Metrics::default()),
+    ));
+    let raw = "Subject: Verify your account\r\n\r\nNow.";
+    let first = {
+        let engine = engine.clone();
+        tokio::spawn(async move { engine.analyze(crate::engine::tests::request(raw)).await })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // This one waits about 650 ms for the gate before it can even parse.
+    let second = engine.analyze(crate::engine::tests::request(raw)).await;
+    first.await.unwrap();
+    let report = second.report(catalog::LLM).unwrap();
+    assert!(
+        matches!(report.status, crate::engine::Status::Skipped(_)),
+        "the engine cut the analysis: {:?}",
+        report.status
+    );
+    assert_eq!(dispatcher.status()[0].breaker, "closed");
+}
