@@ -284,8 +284,8 @@ async fn put_node(conn: &mut Conn, record: ClassifyNodeRecord) -> Result<()> {
         "INSERT INTO spam_classify_nodes (node, hostname, models, status, seen_at) \
          VALUES ($1, $2, $3, $4, $5) \
          ON CONFLICT (node) DO UPDATE SET hostname = EXCLUDED.hostname, \
-         models = EXCLUDED.models, status = EXCLUDED.status, \
-         seen_at = GREATEST(spam_classify_nodes.seen_at, EXCLUDED.seen_at)",
+         models = EXCLUDED.models, status = EXCLUDED.status, seen_at = EXCLUDED.seen_at \
+         WHERE spam_classify_nodes.seen_at <= EXCLUDED.seen_at",
     )
     .bind(&record.node)
     .bind(&record.hostname)
@@ -684,21 +684,21 @@ mod tests {
             .put_classify_node(&record("mx", false, NOW))
             .await
             .unwrap();
-        // A late write does not move a row back in time.
+        // A late write moves neither the row's time nor its report back.
         store
             .put_classify_node(&record("ai", true, NOW))
             .await
             .unwrap();
-        store
-            .put_classify_node(&record("ai", true, NOW - 100))
-            .await
-            .unwrap();
+        let mut late = record("ai", false, NOW - 100);
+        late.status = "late".into();
+        store.put_classify_node(&late).await.unwrap();
         let rows = store.classify_nodes(NOW - 60).await.unwrap();
         let names: Vec<_> = rows
             .iter()
             .map(|r| (r.node.as_str(), r.models, r.seen_at))
             .collect();
         assert_eq!(names, vec![("ai", true, NOW), ("mx", false, NOW)]);
+        assert_eq!(rows[0].status, "{}");
         // The row of a node gone for a day was deleted.
         assert_eq!(store.classify_nodes(0).await.unwrap().len(), 2);
     }

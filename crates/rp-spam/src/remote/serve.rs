@@ -4,10 +4,10 @@
 //!
 //! 1. A body larger than [`MAX_REQUEST_BYTES`] is refused (413) before it
 //!    is read further.
-//! 2. A request without the time and MAC headers, with a time further than
-//!    [`MAX_SKEW_SECS`] from this node's clock, or whose MAC does not
-//!    verify (compared in constant time) is refused (401) before its body
-//!    is parsed.
+//! 2. A request without the time and MAC headers, or with a time further
+//!    than [`MAX_SKEW_SECS`] from this node's clock, is refused (401)
+//!    before its body is read ([`precheck`]); one whose MAC does not verify
+//!    (compared in constant time) before its body is parsed.
 //! 3. An authenticated request that is not a [`Question`], or asks for
 //!    more than [`MAX_TOKENS`] tokens, is refused (400).
 //! 4. Every answer to an authenticated request is signed over the
@@ -48,17 +48,13 @@ pub struct Verified {
     pub question: Question,
 }
 
-/// Checks one request (rules 1-3). `now` is Unix seconds.
-pub fn verify(
-    key: &[u8; 32],
+/// The headers' part of rule 2, before the body is read: the time and
+/// the MAC's form. Returns them.
+pub fn precheck(
     now: i64,
     time: Option<&str>,
     mac: Option<&str>,
-    body: &[u8],
-) -> Result<Verified, Refusal> {
-    if body.len() > MAX_REQUEST_BYTES {
-        return Err(Refusal::TooLarge);
-    }
+) -> Result<(i64, [u8; 32]), Refusal> {
     let (Some(time), Some(mac)) = (time, mac) else {
         return Err(Refusal::Unauthenticated);
     };
@@ -71,6 +67,21 @@ pub fn verify(
     let Some(given) = unhex(mac.trim()) else {
         return Err(Refusal::Unauthenticated);
     };
+    Ok((time, given))
+}
+
+/// Checks one request (rules 1-3). `now` is Unix seconds.
+pub fn verify(
+    key: &[u8; 32],
+    now: i64,
+    time: Option<&str>,
+    mac: Option<&str>,
+    body: &[u8],
+) -> Result<Verified, Refusal> {
+    if body.len() > MAX_REQUEST_BYTES {
+        return Err(Refusal::TooLarge);
+    }
+    let (time, given) = precheck(now, time, mac)?;
     let expected = request_mac(key, time, PATH, body);
     if !same(&given, &expected) {
         return Err(Refusal::Unauthenticated);

@@ -13,12 +13,14 @@
 //!
 //! 1. A node without models never loads or runs one: its `llm` analyzer
 //!    asks the AI nodes of its bootstrap config, or reports itself
-//!    skipped when it has none.
-//! 2. An analysis never waits past its budget ([`request_timeout`]: the
-//!    engine's limit for an analyzer less a margin, so the engine never
-//!    has to cut it). The clock is read again after every await, and
-//!    every attempt gets an equal share of what remains for the attempts
-//!    that may still follow, in whole milliseconds.
+//!    skipped when it has none (counted and warned as in rule 9).
+//! 2. An analysis never waits past its budget: what the engine gives the
+//!    analyzer ([`crate::engine::analyzer_deadline`], its own limit or the
+//!    whole analysis's, whichever ends first) less a margin, so the engine
+//!    never has to cut it, and never more than [`settled_budget`]. The
+//!    clock is read again after every await, and every attempt gets an
+//!    equal share of what remains for the attempts that may still follow
+//!    (nodes whose breaker is not open), in whole milliseconds.
 //! 3. When no AI node answers with a score in time, the signal is absent:
 //!    the analyzer reports itself skipped and adds no hit, and the rest of
 //!    the content filter goes on. Mail is never held up or refused for it.
@@ -36,18 +38,26 @@
 //!    attempt's share, an HTTP error, an answer too large, unreadable or
 //!    whose MAC does not verify, is a failure. An attempt abandoned because
 //!    the analysis itself was dropped (the engine's deadline, a closed
-//!    session) is a cancellation and does not count (breaker rule 8).
+//!    session) is a cancellation and does not count (breaker rule 8). So
+//!    is an attempt that ran out of time when the analysis had less than
+//!    half the longest budget the settings give: this node's own load
+//!    (waiting for the engine's gate) shortened it, not the AI node.
 //! 7. A score is taken only from the answer to this attempt's own request
 //!    (the answer's MAC covers the request's), and only while the attempt
 //!    is still waiting for it: an answer arriving after its share is never
 //!    read, because the request was dropped with it.
 //! 8. A test from the console (`Purpose::Test`) asks without the breakers:
 //!    it neither waits for them nor changes them, and is not counted.
-//! 9. A delivery analysis left without the signal is logged as a warning
-//!    at most once per [`WARN_EVERY`], with the count of analyses since
-//!    the last warning, so an outage does not flood the log.
+//! 9. A delivery analysis left without the signal is counted and logged as
+//!    a warning at most once per [`WARN_EVERY`], with the count of
+//!    analyses since the last warning, so an outage does not flood the
+//!    log.
+//! 10. A breaker's probe may take as long as any attempt can
+//!    ([`settled_budget`] of the settings, not one message's remaining
+//!    budget), so a probe that answers within its share is never settled
+//!    as failed first.
 //!
-//! The protocol (rule 10, [`serve`]): requests are authenticated with a key
+//! The protocol ([`serve`]): requests are authenticated with a key
 //! derived from the installation secret for this purpose alone
 //! ([`KEY_PURPOSE`]), an HMAC-SHA-256 over the time, the path and the body;
 //! answers carry an HMAC over the request's MAC and the answer, so neither
@@ -133,7 +143,10 @@ impl Answer {
 /// Why one attempt gave no answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CallError {
-    Connect,
+    /// No connection: refused, unreachable, or the TLS handshake failed
+    /// (a certificate for another name, an unknown authority). The text
+    /// says which, without the message.
+    Connect(String),
     Timeout,
     /// Any HTTP status but 200. 401: the MAC or the time was refused.
     Status(u16),
@@ -141,14 +154,15 @@ pub enum CallError {
     Malformed,
     /// The answer's MAC did not verify.
     Unverified,
-    /// Anything else on the way (TLS, a reset connection).
-    Request,
+    /// Anything else on the way (a reset connection), with the cause.
+    Request(String),
 }
 
 impl std::fmt::Display for CallError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            CallError::Connect => f.write_str("cannot connect"),
+            CallError::Connect(why) if why.is_empty() => f.write_str("cannot connect"),
+            CallError::Connect(why) => write!(f, "cannot connect: {why}"),
             CallError::Timeout => f.write_str("no answer in time"),
             CallError::Status(401) => f.write_str(
                 "the request's signature was refused (do the nodes share the database, \
@@ -158,7 +172,8 @@ impl std::fmt::Display for CallError {
             CallError::TooLarge => f.write_str("the answer is too large"),
             CallError::Malformed => f.write_str("the answer cannot be read"),
             CallError::Unverified => f.write_str("the answer's signature does not verify"),
-            CallError::Request => f.write_str("the request failed"),
+            CallError::Request(why) if why.is_empty() => f.write_str("the request failed"),
+            CallError::Request(why) => write!(f, "the request failed: {why}"),
         }
     }
 }
@@ -177,9 +192,21 @@ pub trait Transport: Send + Sync + 'static {
 /// The time one remote analysis may take (rule 2): the engine's limit for
 /// an analyzer less a tenth of it, at most 200 ms, as Rspamd's.
 pub fn request_timeout(settings: &Settings) -> Duration {
-    let engine = settings.limits.analyzer_timeout_ms;
-    let margin = (engine / 10).min(200);
-    Duration::from_millis(engine.saturating_sub(margin).max(1))
+    with_margin(Duration::from_millis(settings.limits.analyzer_timeout_ms))
+}
+
+/// The budget of an analysis that nothing on this node holds up:
+/// [`request_timeout`], within the whole analysis's limit less its margin.
+pub fn settled_budget(settings: &Settings) -> Duration {
+    request_timeout(settings).min(with_margin(Duration::from_millis(
+        settings.limits.total_timeout_ms,
+    )))
+}
+
+/// `given` less a tenth of it, at most 200 ms, at least 1 ms.
+fn with_margin(given: Duration) -> Duration {
+    let margin = (given / 10).min(Duration::from_millis(200));
+    given.saturating_sub(margin).max(Duration::from_millis(1))
 }
 
 /// One AI node.
@@ -219,12 +246,13 @@ pub struct Dispatcher {
     metrics: Option<Arc<Metrics>>,
 }
 
-fn breaker_config(budget: Duration, target: u64) -> breaker::Config {
+fn breaker_config(longest: Duration, target: u64) -> breaker::Config {
     breaker::Config {
         failures: BREAKER_FAILURES,
         open: BREAKER_OPEN,
-        // At least as long as any attempt may take (breaker rule 4).
-        probe_limit: budget,
+        // Rule 10: at least as long as any attempt may take (breaker
+        // rule 4).
+        probe_limit: longest,
         target,
     }
 }
@@ -251,14 +279,14 @@ impl Dispatcher {
         clock: Arc<dyn Clock>,
         metrics: Option<Arc<Metrics>>,
     ) -> Self {
-        let budget = request_timeout(&Settings::default());
+        let longest = request_timeout(&Settings::default());
         let nodes = names
             .into_iter()
             .map(|name| {
                 let target = target(&name);
                 Node {
                     breaker: Breaker::with_clock(
-                        breaker_config(budget, target),
+                        breaker_config(longest, target),
                         clock.clone(),
                         None,
                     ),
@@ -318,17 +346,20 @@ impl Dispatcher {
     }
 
     /// Asks the AI nodes about `question` within `budget` (rules 2-8).
-    /// `revision` is the settings' (breaker rule 6). The error is why
-    /// there is no score.
+    /// `longest` is the longest budget the settings of `revision` give an
+    /// analysis ([`request_timeout`], rule 10). The error is why there is
+    /// no score.
     pub async fn score(
         &self,
         question: &Question,
         budget: Duration,
+        longest: Duration,
         purpose: Purpose,
         revision: i64,
     ) -> Result<PhishingScore, String> {
         let counted = purpose == Purpose::Delivery;
-        let result = self.ask(question, budget, counted, revision).await;
+        let budget = budget.min(longest);
+        let result = self.ask(question, budget, longest, counted, revision).await;
         if counted && let Err(why) = &result {
             self.unavailable(why);
         }
@@ -339,6 +370,7 @@ impl Dispatcher {
         &self,
         question: &Question,
         budget: Duration,
+        longest: Duration,
         counted: bool,
         revision: i64,
     ) -> Result<PhishingScore, String> {
@@ -347,6 +379,8 @@ impl Dispatcher {
             return Err("no AI node is configured".into());
         }
         let deadline = self.clock.now() + budget;
+        // Rule 6: less than half of what the settings give.
+        let short = budget < longest / 2;
         // Rule 5: every analysis starts at the next node.
         let first = self.next.fetch_add(1, Ordering::Relaxed) % count;
         let mut attempts = 0;
@@ -359,7 +393,13 @@ impl Dispatcher {
             let node = &self.nodes[index];
             // Rule 2: what is left, read after the last await.
             let remaining = deadline.saturating_sub(self.clock.now());
-            let share = (MAX_ATTEMPTS - attempts).min(count - step) as u32;
+            // The nodes that may still be asked: this one and the later
+            // ones whose breaker is not open.
+            let open = |i: usize| counted && self.nodes[i].breaker.state() == State::Open;
+            let candidates = (step..count)
+                .filter(|s| *s == step || !open((first + s) % count))
+                .count();
+            let share = (MAX_ATTEMPTS - attempts).min(candidates).max(1) as u32;
             let limit = Duration::from_millis((remaining / share).as_millis() as u64);
             if limit < MIN_ATTEMPT {
                 reasons.push("no time left".into());
@@ -368,7 +408,7 @@ impl Dispatcher {
             // Rules 4 and 8: a refusing breaker means no request.
             let permit = if counted {
                 node.breaker
-                    .configure(revision, breaker_config(budget, node.target));
+                    .configure(revision, breaker_config(longest, node.target));
                 match node.breaker.ask(node.target) {
                     Some(permit) => Some(permit),
                     None => {
@@ -387,7 +427,15 @@ impl Dispatcher {
                 Err(_) => Err(CallError::Timeout),
             };
             // Rule 6: an answer proves the node is up; dropping the permit
-            // (this future dropped) is a cancellation.
+            // (this future dropped) is a cancellation, and so is a timeout
+            // of an analysis our own load left short.
+            let permit = match (&result, permit) {
+                (Err(CallError::Timeout), Some(permit)) if short => {
+                    drop(permit);
+                    None
+                }
+                (_, permit) => permit,
+            };
             let outcome = match &result {
                 Ok(Answer::Score(_)) => "ok",
                 Ok(Answer::Skipped(_)) => "skipped",
@@ -422,8 +470,8 @@ impl Dispatcher {
         Err(format!("no AI node answered: {}", reasons.join("; ")))
     }
 
-    /// Rule 9.
-    fn unavailable(&self, why: &str) {
+    /// Rule 9: a delivery analysis without the signal.
+    pub(crate) fn unavailable(&self, why: &str) {
         if let Some(metrics) = &self.metrics {
             metrics.ai_node_unavailable();
         }
@@ -471,13 +519,24 @@ impl SpamAnalyzer for RemoteLlmAnalyzer {
 
     fn analyze<'a>(&'a self, input: &'a Input) -> BoxFuture<'a, Result<Output, Failure>> {
         Box::pin(async move {
-            let started = Instant::now();
             let settings = &input.settings;
             let c = &settings.classify;
+            // Rule 2: end before the engine stops waiting.
+            let longest = settled_budget(settings);
+            let end = match crate::engine::analyzer_deadline() {
+                Some(deadline) => {
+                    let given = deadline.saturating_duration_since(Instant::now());
+                    Instant::now() + with_margin(given).min(longest)
+                }
+                None => Instant::now() + longest,
+            };
             if self.dispatcher.is_empty() {
-                return Err(Failure::Skipped(
-                    "this node has no models and no AI node is configured".into(),
-                ));
+                let why = "this node has no models and no AI node is configured \
+                           ([classify] in rustpost.toml)";
+                if input.purpose == Purpose::Delivery {
+                    self.dispatcher.unavailable(why);
+                }
+                return Err(Failure::Skipped(why.into()));
             }
             let view = input.view.clone();
             let max_tokens = c.phishing_max_tokens;
@@ -492,10 +551,10 @@ impl SpamAnalyzer for RemoteLlmAnalyzer {
                 return Ok(Output::default());
             }
             let question = Question { text, max_tokens };
-            let budget = request_timeout(settings).saturating_sub(started.elapsed());
+            let budget = end.saturating_duration_since(Instant::now());
             match self
                 .dispatcher
-                .score(&question, budget, input.purpose, input.revision)
+                .score(&question, budget, longest, input.purpose, input.revision)
                 .await
             {
                 Ok(score) => Ok(Output {

@@ -12,6 +12,8 @@ enum Node {
     Refuse,
     /// Never answers.
     Hole,
+    /// A score after this many milliseconds.
+    Slow(u64, f32),
 }
 
 struct Scripted {
@@ -51,7 +53,15 @@ impl Transport for Scripted {
                     legitimate: 1.0 - fraud,
                 })),
                 Node::Busy => Ok(Answer::Skipped("busy".into())),
-                Node::Refuse => Err(CallError::Connect),
+                Node::Refuse => Err(CallError::Connect(String::new())),
+                Node::Slow(ms, fraud) => {
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                    Ok(Answer::Score(PhishingScore {
+                        fraud,
+                        spam: 0.0,
+                        legitimate: 1.0 - fraud,
+                    }))
+                }
                 Node::Hole => std::future::pending().await,
             }
         })
@@ -99,7 +109,7 @@ async fn analyses_take_turns_among_the_nodes() {
     let clock = Arc::new(ManualClock(AtomicU64::new(0)));
     let d = dispatcher(net.clone(), 3, clock);
     for _ in 0..30 {
-        d.score(&question(), BUDGET, Purpose::Delivery, 1)
+        d.score(&question(), BUDGET, BUDGET, Purpose::Delivery, 1)
             .await
             .unwrap();
     }
@@ -120,7 +130,7 @@ async fn a_failing_node_is_passed_over_and_its_breaker_opens() {
     let d = dispatcher(net.clone(), 2, clock.clone());
     for _ in 0..20 {
         let score = d
-            .score(&question(), BUDGET, Purpose::Delivery, 1)
+            .score(&question(), BUDGET, BUDGET, Purpose::Delivery, 1)
             .await
             .unwrap();
         assert_eq!(score.fraud, 0.95);
@@ -135,7 +145,7 @@ async fn a_failing_node_is_passed_over_and_its_breaker_opens() {
         .0
         .fetch_add(BREAKER_OPEN.as_millis() as u64, Ordering::SeqCst);
     for _ in 0..4 {
-        d.score(&question(), BUDGET, Purpose::Delivery, 1)
+        d.score(&question(), BUDGET, BUDGET, Purpose::Delivery, 1)
             .await
             .unwrap();
     }
@@ -158,7 +168,7 @@ async fn with_every_node_down_mail_goes_on_without_a_storm() {
     .with_warn(move |text| sink.lock().unwrap().push(text));
     for _ in 0..100 {
         let error = d
-            .score(&question(), BUDGET, Purpose::Delivery, 1)
+            .score(&question(), BUDGET, BUDGET, Purpose::Delivery, 1)
             .await
             .unwrap_err();
         assert!(error.starts_with("no AI node answered"), "{error}");
@@ -178,7 +188,7 @@ async fn with_every_node_down_mail_goes_on_without_a_storm() {
     clock
         .0
         .fetch_add(WARN_EVERY.as_millis() as u64, Ordering::SeqCst);
-    d.score(&question(), BUDGET, Purpose::Delivery, 1)
+    d.score(&question(), BUDGET, BUDGET, Purpose::Delivery, 1)
         .await
         .unwrap_err();
     let all = warnings.lock().unwrap().clone();
@@ -201,7 +211,7 @@ async fn a_silent_node_costs_its_share_of_the_budget_and_no_more() {
     let d = dispatcher(net.clone(), 2, clock.clone());
     let started = tokio::time::Instant::now();
     let score = d
-        .score(&question(), BUDGET, Purpose::Delivery, 1)
+        .score(&question(), BUDGET, BUDGET, Purpose::Delivery, 1)
         .await
         .unwrap();
     assert_eq!(score.fraud, 0.5);
@@ -212,12 +222,174 @@ async fn a_silent_node_costs_its_share_of_the_budget_and_no_more() {
     let d = dispatcher(net.clone(), 2, clock);
     let started = tokio::time::Instant::now();
     assert!(
-        d.score(&question(), BUDGET, Purpose::Delivery, 1)
+        d.score(&question(), BUDGET, BUDGET, Purpose::Delivery, 1)
             .await
             .is_err()
     );
     assert!(started.elapsed() <= BUDGET);
     assert_eq!(net.calls().len(), 2);
+    // A single node gets the whole budget, not a share.
+    let clock = Arc::new(PausedClock(tokio::time::Instant::now()));
+    let net = Scripted::new(vec![Node::Slow(700, 0.4)]);
+    let d = dispatcher(net, 1, clock.clone());
+    assert!(
+        d.score(&question(), BUDGET, BUDGET, Purpose::Delivery, 1)
+            .await
+            .is_ok()
+    );
+    // With no time left for even a millisecond, nothing is asked.
+    let net = Scripted::new(vec![Node::Hole, Node::Hole]);
+    let d = dispatcher(net.clone(), 2, clock);
+    assert!(
+        d.score(
+            &question(),
+            Duration::from_millis(1),
+            BUDGET,
+            Purpose::Delivery,
+            1
+        )
+        .await
+        .is_err()
+    );
+    assert!(net.calls().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn with_one_node_open_the_other_gets_the_whole_budget() {
+    let clock = Arc::new(PausedClock(tokio::time::Instant::now()));
+    let net = Scripted::new(vec![Node::Refuse, Node::Score(0.2)]);
+    let d = dispatcher(net.clone(), 2, clock);
+    // Open node 0's breaker.
+    while d.status()[0].breaker != "open" {
+        d.score(&question(), BUDGET, BUDGET, Purpose::Delivery, 1)
+            .await
+            .unwrap();
+    }
+    // Node 1 now answers in 700 ms: more than half the budget.
+    net.set(1, Node::Slow(700, 0.4));
+    for _ in 0..4 {
+        let score = d
+            .score(&question(), BUDGET, BUDGET, Purpose::Delivery, 1)
+            .await
+            .unwrap();
+        assert_eq!(score.fraud, 0.4);
+    }
+}
+
+/// Rule 10: a probe that answers within its share closes the breaker,
+/// even when another message with a shorter budget came in between.
+#[tokio::test(start_paused = true)]
+async fn a_slow_probe_that_answers_in_time_closes_the_breaker() {
+    let clock = Arc::new(PausedClock(tokio::time::Instant::now()));
+    let net = Scripted::new(vec![Node::Refuse]);
+    let d = dispatcher(net.clone(), 1, clock);
+    let longest = Duration::from_secs(9);
+    for _ in 0..BREAKER_FAILURES {
+        d.score(&question(), longest, longest, Purpose::Delivery, 1)
+            .await
+            .unwrap_err();
+    }
+    assert_eq!(d.status()[0].breaker, "open");
+    tokio::time::advance(BREAKER_OPEN).await;
+    net.set(0, Node::Slow(5_000, 0.6));
+    let score = d
+        .score(&question(), longest, longest, Purpose::Delivery, 1)
+        .await
+        .unwrap();
+    assert_eq!(score.fraud, 0.6);
+    assert_eq!(d.status()[0].breaker, "closed");
+}
+
+/// Rule 2: the engine's own deadline, shorter than the analyzer's limit
+/// (a short `totalTimeoutMs`), is the budget, so a silent AI node ends in
+/// the dispatcher's failure, which opens the breaker and warns, rather
+/// than in the engine dropping the analysis uncounted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_short_total_limit_is_the_budget_and_failures_still_count() {
+    let net = Scripted::new(vec![Node::Hole]);
+    let warnings = Arc::new(Mutex::new(Vec::new()));
+    let sink = warnings.clone();
+    let dispatcher = Arc::new(
+        Dispatcher::new(
+            vec!["https://ai0.test".into()],
+            net.clone(),
+            Arc::new(breaker::SystemClock::default()),
+            None,
+        )
+        .with_warn(move |text| sink.lock().unwrap().push(text)),
+    );
+    let mut settings = Settings::default();
+    settings.limits.analyzer_timeout_ms = 1_000;
+    settings.limits.total_timeout_ms = 100;
+    settings.analyzers.insert(
+        catalog::LLM.into(),
+        crate::settings::AnalyzerSettings {
+            enabled: true,
+            observe: true,
+            ..Default::default()
+        },
+    );
+    let engine = crate::engine::Engine::new(
+        settings,
+        1,
+        vec![Arc::new(RemoteLlmAnalyzer::new(dispatcher.clone()))],
+        Arc::new(Metrics::default()),
+    );
+    for _ in 0..6 {
+        let analysis = engine
+            .analyze(crate::engine::tests::request(
+                "Subject: Verify your account\r\n\r\nNow.",
+            ))
+            .await;
+        let report = analysis.report(catalog::LLM).unwrap();
+        assert!(
+            matches!(report.status, crate::engine::Status::Skipped(_)),
+            "{:?}",
+            report.status
+        );
+    }
+    assert_eq!(net.calls().len() as u32, BREAKER_FAILURES);
+    assert_eq!(dispatcher.status()[0].breaker, "open");
+    assert_eq!(warnings.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn without_nodes_deliveries_are_counted_and_warned() {
+    let net = Scripted::new(vec![]);
+    let clock = Arc::new(ManualClock(AtomicU64::new(0)));
+    let metrics = Arc::new(Metrics::default());
+    let warnings = Arc::new(Mutex::new(Vec::new()));
+    let sink = warnings.clone();
+    let d = Dispatcher::new(Vec::new(), net, clock, Some(metrics.clone()))
+        .with_warn(move |text| sink.lock().unwrap().push(text));
+    let analyzer = RemoteLlmAnalyzer::new(Arc::new(d));
+    for _ in 0..3 {
+        assert!(matches!(
+            analyzer.analyze(&input(Purpose::Delivery)).await,
+            Err(Failure::Skipped(_))
+        ));
+    }
+    analyzer.analyze(&input(Purpose::Test)).await.unwrap_err();
+    assert_eq!(metrics.snapshot().ai_unavailable, 3);
+    let warnings = warnings.lock().unwrap().clone();
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].contains("[classify]"), "{warnings:?}");
+}
+
+#[test]
+fn answers_must_be_probabilities() {
+    let score = |fraud: f32| {
+        Answer::Score(PhishingScore {
+            fraud,
+            spam: 0.0,
+            legitimate: 0.0,
+        })
+    };
+    assert!(score(0.5).valid());
+    assert!(!score(f32::NAN).valid());
+    assert!(!score(1.5).valid());
+    assert!(!score(-0.1).valid());
+    assert!(!Answer::Skipped("x".repeat(201)).valid());
 }
 
 #[tokio::test]
@@ -226,7 +398,7 @@ async fn a_busy_node_sends_the_analysis_on_and_still_counts_as_up() {
     let clock = Arc::new(ManualClock(AtomicU64::new(0)));
     let d = dispatcher(net.clone(), 2, clock);
     for _ in 0..10 {
-        d.score(&question(), BUDGET, Purpose::Delivery, 1)
+        d.score(&question(), BUDGET, BUDGET, Purpose::Delivery, 1)
             .await
             .unwrap();
     }
@@ -235,7 +407,7 @@ async fn a_busy_node_sends_the_analysis_on_and_still_counts_as_up() {
     net.set(1, Node::Busy);
     let before = net.calls().len();
     let error = d
-        .score(&question(), BUDGET, Purpose::Delivery, 1)
+        .score(&question(), BUDGET, BUDGET, Purpose::Delivery, 1)
         .await
         .unwrap_err();
     assert!(error.contains("skipped (busy)"), "{error}");
@@ -247,7 +419,7 @@ async fn at_most_two_nodes_are_asked_for_one_message() {
     let net = Scripted::new(vec![Node::Refuse; 4]);
     let clock = Arc::new(ManualClock(AtomicU64::new(0)));
     let d = dispatcher(net.clone(), 4, clock);
-    d.score(&question(), BUDGET, Purpose::Delivery, 1)
+    d.score(&question(), BUDGET, BUDGET, Purpose::Delivery, 1)
         .await
         .unwrap_err();
     assert_eq!(net.calls(), vec![0, 1]);
@@ -257,23 +429,41 @@ async fn at_most_two_nodes_are_asked_for_one_message() {
 async fn console_tests_neither_wait_for_nor_change_the_breakers() {
     let net = Scripted::new(vec![Node::Refuse]);
     let clock = Arc::new(ManualClock(AtomicU64::new(0)));
-    let d = dispatcher(net.clone(), 1, clock);
+    let metrics = Arc::new(Metrics::default());
+    let warnings = Arc::new(Mutex::new(Vec::new()));
+    let sink = warnings.clone();
+    let d = Dispatcher::new(
+        vec!["https://ai0.test".into()],
+        net.clone(),
+        clock,
+        Some(metrics.clone()),
+    )
+    .with_warn(move |text| sink.lock().unwrap().push(text));
     for _ in 0..10 {
-        d.score(&question(), BUDGET, Purpose::Test, 1)
+        d.score(&question(), BUDGET, BUDGET, Purpose::Test, 1)
             .await
             .unwrap_err();
     }
     assert_eq!(net.calls().len(), 10);
     assert_eq!(d.status()[0].breaker, "closed");
+    // Not counted, not warned.
+    assert!(warnings.lock().unwrap().is_empty());
+    let snapshot = metrics.snapshot();
+    assert_eq!(snapshot.ai_unavailable, 0);
+    assert!(snapshot.ai_nodes.is_empty(), "{:?}", snapshot.ai_nodes);
     // Open it with deliveries; a test still asks.
     for _ in 0..BREAKER_FAILURES {
-        d.score(&question(), BUDGET, Purpose::Delivery, 1)
+        d.score(&question(), BUDGET, BUDGET, Purpose::Delivery, 1)
             .await
             .unwrap_err();
     }
     assert_eq!(d.status()[0].breaker, "open");
     net.set(0, Node::Score(0.3));
-    assert!(d.score(&question(), BUDGET, Purpose::Test, 1).await.is_ok());
+    assert!(
+        d.score(&question(), BUDGET, BUDGET, Purpose::Test, 1)
+            .await
+            .is_ok()
+    );
     assert_eq!(d.status()[0].breaker, "open");
 }
 
@@ -284,7 +474,7 @@ async fn an_abandoned_analysis_does_not_count_against_the_node() {
     let d = dispatcher(net.clone(), 1, clock);
     let q = question();
     for _ in 0..10 {
-        let analysis = d.score(&q, BUDGET, Purpose::Delivery, 1);
+        let analysis = d.score(&q, BUDGET, BUDGET, Purpose::Delivery, 1);
         // The engine gives up first: the future is dropped.
         assert!(
             tokio::time::timeout(Duration::from_millis(1), analysis)
@@ -397,6 +587,15 @@ fn requests_and_answers_are_signed_with_the_derived_key() {
         refused(verify(&key, now, Some(&time), Some(&header), &large)),
         Some(Refusal::TooLarge)
     );
+    // The edge of the allowed skew is still in.
+    assert!(verify(&key, now + MAX_SKEW_SECS, Some(&time), Some(&header), &body).is_ok());
+    // Authenticated but asking for nothing.
+    let zero = br#"{"text":"x","maxTokens":0}"#;
+    let zero_mac = hex(&request_mac(&key, now, PATH, zero));
+    assert_eq!(
+        refused(verify(&key, now, Some(&time), Some(&zero_mac), zero)),
+        Some(Refusal::Malformed)
+    );
     // Authenticated but not a question, or asking too much.
     let bad = br#"{"text":"x","maxTokens":4000}"#;
     let bad_mac = hex(&request_mac(&key, now, PATH, bad));
@@ -431,4 +630,26 @@ fn endpoints_keep_a_path_prefix_and_refuse_odd_urls() {
     );
     assert!(http::endpoint("ftp://ai1.example.net").is_err());
     assert!(http::endpoint("https://user:pw@ai1.example.net").is_err());
+}
+
+/// Rule 6: when this node's own load left an analysis less than half the
+/// budget the settings give, its timeouts are not the AI node's failures.
+#[tokio::test(start_paused = true)]
+async fn timeouts_of_analyses_our_load_cut_short_do_not_count() {
+    let clock = Arc::new(PausedClock(tokio::time::Instant::now()));
+    let net = Scripted::new(vec![Node::Hole]);
+    let d = dispatcher(net.clone(), 1, clock);
+    let longest = Duration::from_millis(1_000);
+    for _ in 0..5 {
+        d.score(&question(), longest / 3, longest, Purpose::Delivery, 1)
+            .await
+            .unwrap_err();
+    }
+    assert_eq!(d.status()[0].breaker, "closed");
+    for _ in 0..BREAKER_FAILURES {
+        d.score(&question(), longest / 2, longest, Purpose::Delivery, 1)
+            .await
+            .unwrap_err();
+    }
+    assert_eq!(d.status()[0].breaker, "open");
 }

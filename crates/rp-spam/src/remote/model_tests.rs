@@ -29,6 +29,8 @@ use tokio::sync::oneshot;
 
 const NODES: usize = 3;
 const STEPS: usize = 260;
+/// The settings' longest budget: the most an analysis is given.
+const LONGEST: Duration = Duration::from_millis(2_100);
 
 struct TokioClock(tokio::time::Instant);
 
@@ -189,7 +191,7 @@ impl World {
                     Fate::Answer(Err(CallError::Status(503)))
                 }
             }
-            Health::Down => Fate::Answer(Err(CallError::Connect)),
+            Health::Down => Fate::Answer(Err(CallError::Connect(String::new()))),
             Health::Hole => Fate::Lost,
             Health::Busy => Fate::Answer(Ok(Answer::Skipped("busy".into()))),
             Health::Broken => Fate::Answer(Err(CallError::Status(500))),
@@ -271,7 +273,13 @@ impl World {
         if test {
             return;
         }
-        if aborted {
+        // Rule 6: a timeout of an analysis given less than half the
+        // longest budget is a cancellation too.
+        let short = self
+            .analyses
+            .get(&analysis)
+            .is_some_and(|a| a.budget < LONGEST / 2);
+        if aborted || short {
             let track = &mut self.tracks[node];
             if track.tripped.is_some() {
                 track.cancels += 1;
@@ -534,7 +542,7 @@ fn run_seed(seed: u64) -> Result<Stats, String> {
                     tasks.insert(
                         id,
                         tokio::spawn(async move {
-                            let result = d.score(&question, budget, purpose, 1).await;
+                            let result = d.score(&question, budget, LONGEST, purpose, 1).await;
                             lock(&world).finished(id, result);
                         }),
                     );

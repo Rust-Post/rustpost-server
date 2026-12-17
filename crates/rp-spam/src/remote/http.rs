@@ -43,7 +43,9 @@ impl HttpTransport {
         let client = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
-            .pool_idle_timeout(Duration::from_secs(60))
+            // Shorter than the server's 30 s for an idle connection, so a
+            // pooled connection is not reused as the server closes it.
+            .pool_idle_timeout(Duration::from_secs(20))
             .user_agent(concat!("RustPost/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|e| format!("building the HTTP client: {e}"))?;
@@ -56,8 +58,12 @@ impl HttpTransport {
         question: &Question,
         limit: Duration,
     ) -> Result<Answer, CallError> {
-        let url = self.urls.get(node).ok_or(CallError::Request)?.clone();
-        let body = serde_json::to_vec(question).map_err(|_| CallError::Request)?;
+        let url = self
+            .urls
+            .get(node)
+            .ok_or_else(|| CallError::Request("no such node".into()))?
+            .clone();
+        let body = serde_json::to_vec(question).map_err(|e| CallError::Request(e.to_string()))?;
         let time = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
@@ -112,10 +118,27 @@ fn classify(error: &reqwest::Error) -> CallError {
     if error.is_timeout() {
         CallError::Timeout
     } else if error.is_connect() {
-        CallError::Connect
+        CallError::Connect(cause(error))
     } else {
-        CallError::Request
+        CallError::Request(cause(error))
     }
+}
+
+/// The innermost causes of a client error (a refused connection, a
+/// certificate for another name), short. reqwest's errors name the URL,
+/// never the body.
+fn cause(error: &reqwest::Error) -> String {
+    let mut causes = Vec::new();
+    let mut source = std::error::Error::source(error);
+    while let Some(error) = source {
+        causes.push(error.to_string());
+        source = error.source();
+    }
+    let text = causes.last().cloned().unwrap_or_default();
+    crate::url::cut(&text, 200)
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect()
 }
 
 impl Transport for HttpTransport {

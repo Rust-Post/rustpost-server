@@ -73,10 +73,12 @@ analyzer would (subject and visible body text, at most
 1. A node without models never loads or runs one: its `llm` analyzer asks
    the AI nodes of its bootstrap config, or reports itself skipped when it
    lists none.
-2. An analysis never waits past its budget: the engine's limit for an
-   analyzer (`limits.analyzerTimeoutMs`) less a tenth of it, at most
-   200 ms. Each attempt gets an equal share of what remains for the
-   attempts that may still follow.
+2. An analysis never waits past its budget: what the engine gives the
+   analyzer (`limits.analyzerTimeoutMs`, or less when
+   `limits.totalTimeoutMs` ends first) less a tenth of it, at most 200 ms,
+   so the engine never has to cut it. Each attempt gets an equal share of
+   what remains for the attempts that may still follow (AI nodes whose
+   breaker is not open).
 3. When no AI node answers with a score in time (all down, too slow,
    refusing, busy), the signal is simply absent, as when the analyzer times
    out: the analyzer reports itself skipped, adds no hit, and the rest of
@@ -84,7 +86,8 @@ analyzer would (subject and visible body text, at most
    or refused because of it.
 4. Each AI node has its own circuit breaker (the one in front of Rspamd,
    docs/spam-engine.md 7): 3 failures in a row open it for 30 seconds, then
-   one probe request decides. A node whose breaker is open is not asked.
+   one probe request decides; the probe may take as long as any request
+   can, so an AI node that answers slowly but in time is not kept out. A node whose breaker is open is not asked.
    One message asks at most 2 AI nodes, each at most once, so with every AI
    node down a message costs at most 2 requests until the breakers open,
    and none while they are open but each breaker's probe: no retry storm.
@@ -94,15 +97,19 @@ analyzer would (subject and visible body text, at most
    AI node is up. No connection, no answer in time, an HTTP error, or an
    answer too large, unreadable or not signed with the cluster's key is a
    failure. A request abandoned because the analysis itself was dropped
-   (the engine's deadline) does not count.
+   (the engine's deadline) does not count, nor does a timeout when this
+   node's own load (waiting for the engine's CPU gate) left the message
+   less than half the budget the settings give.
 7. A score is taken only from the answer to this request: answers are
    signed over the request's MAC, and an answer that arrives after its
    attempt's share is never read.
 8. A test from the console asks without the breakers: it neither waits for
    them nor changes them.
-9. A message left without the signal is logged as a warning at most once a
-   minute, with the count of messages since the last warning, so an outage
-   does not flood the log. The metrics count every request and every
+9. A message left without the signal (no AI node answered, or the node
+   lists none) is counted and logged as a warning at most once a minute,
+   with the count of messages since the last warning, so an outage does
+   not flood the log. The warning names each AI node's failure, including
+   the TLS error when its certificate does not match. The metrics count every request and every
    message without the signal (section 5, "Status and metrics").
 
 The client's model test (`rp-spam/src/remote/model_tests.rs`) runs 300
@@ -112,15 +119,21 @@ analyses abandoned midway, and checks these rules after every step.
 
 **The internal endpoint** of an AI node (`POST /v1/phishing` on
 `[classify] listen`) is served on its own listener, never on the public
-HTTP listener, and only by a node with `models = true`. Use HTTPS (the
-node's `[tls]` certificate, so the URL in `ai_nodes` must name a host the
-certificate covers; add the name to the nodes' `/etc/hosts` or internal
-DNS when it does not resolve to the AI node's internal address), or an
-address only the cluster reaches. The node logs a warning when it serves
+HTTP listener, and only by a node with `models = true`. Use HTTPS with
+the node's `[tls]` certificate files: the URL in `ai_nodes` must name a
+host that certificate covers, and the asking nodes must trust its issuer
+(a public authority, or an internal one added to their system trust
+store). Add the name to the nodes' `/etc/hosts` or internal DNS when it
+does not resolve to the AI node's internal address. A managed certificate
+(`[tls] managed = true`, docs/acme.md) covers only the cluster's public
+names, so it fits only when the AI nodes are reached by one of those. Or
+use plain `http://` on an address only the cluster reaches. The node logs a warning when it serves
 plain HTTP, and each node without models warns about every `http://` AI
 node not on loopback.
 
-1. A body over 64 KiB is refused (413) before it is read further.
+1. A request without the time and MAC headers, or with a time too far
+   off, is refused (401) before its body is read; a body over 64 KiB is
+   refused (413), and one that takes over 10 seconds to arrive (408).
 2. Every request carries the time and an HMAC-SHA-256 over the time, the
    path and the body, with a key derived from the installation secret
    (the one in PostgreSQL that the learners derive their keys from) for
@@ -136,6 +149,11 @@ node not on loopback.
 5. Every answer is signed over the request's MAC: no answer can be
    replayed to another request, and a node that is not the cluster's
    cannot answer.
+
+There is no nonce: whoever records a request (on a plain HTTP network)
+can send it again within the 60 seconds and make the AI node run the
+model once more. That gains them nothing they did not already see, and
+costs at most one inference under `classify.maxConcurrent`.
 
 ## 2. Getting the models
 
@@ -497,8 +515,9 @@ built with `--features onnx`):
 ```toml
 hostname = "ai1.example.org"      # ai2.example.org on the other
 
-[tls]
-managed = true                    # the cluster's certificate covers ai1/ai2
+[tls]                             # files: a certificate for ai1.example.org
+cert = "/etc/rustpost/ai1.pem"    # (and ai2), from a public or internal
+key = "/etc/rustpost/ai1.key"     # authority the mail nodes trust
 
 [classify]
 models = true
@@ -525,12 +544,21 @@ Then, in the console: set `classify.modelDir`, enable `analyzers.llm` in
 observation and, when wanted, `classify.enabled`. The AI nodes load the
 models within ten seconds; the status of any node lists all five, the
 mail nodes with both AI nodes `closed`. Stopping `ai1` sends every request
-to `ai2` within three failed requests per mail node; stopping both leaves
+to `ai2` within three failed requests per mail node (a refused connection
+fails at once; an AI node that goes silent costs each of those three
+messages half the budget, about 1.4 s, first); stopping both leaves
 mail flowing without the phishing signal, one warning a minute per node,
 and `rustpost_spam_ai_unavailable_total` counting the messages.
 
 Without the `onnx` feature a node can still be a node without models: it
-asks the AI nodes as above. A node built without it that says
+asks the AI nodes as above.
+
+**Upgrading** from a version where every node loaded the models: a node
+now holds them only with `models = true`. Until one node has it, the `llm`
+analyzer reports itself skipped (one warning a minute, naming
+`[classify]`) and delivered mail waits in the category queue; give the
+nodes their `[classify]` section before or with the upgrade. A single
+server sets `models = true`. A node built without it that says
 `models = true` warns at start and loads nothing.
 
 ## 9. Limitations

@@ -679,22 +679,25 @@ impl Mail {
         node: &str,
         hostname: &str,
     ) {
-        let report = ClassifyNodeRecord {
-            node: node.to_owned(),
-            hostname: hostname.to_owned(),
-            models: classify.holds_models(),
-            status: serde_json::to_string(&classify.report()).unwrap_or_default(),
-            seen_at: unix_now(),
-        };
-        if let Err(error) = self.store.spam().put_classify_node(&report).await {
-            tracing::debug!(%error, "could not record this node's models");
-        }
-        // Rule 9: a node without models never loads one nor claims a row.
-        if !classify.holds_models() {
-            return;
-        }
-        classify.models.sync(&spam.engine.settings().0).await;
         loop {
+            // Rule 10, also between the batches of a long backlog.
+            let report = ClassifyNodeRecord {
+                node: node.to_owned(),
+                hostname: hostname.to_owned(),
+                models: classify.holds_models(),
+                status: serde_json::to_string(&classify.report()).unwrap_or_default(),
+                seen_at: unix_now(),
+            };
+            if let Err(error) = self.store.spam().put_classify_node(&report).await {
+                tracing::debug!(%error, "could not record this node's models");
+            }
+            // Rule 9: a node without models never loads one nor claims a
+            // row.
+            if !classify.holds_models() {
+                return;
+            }
+            // The models follow the settings between batches too.
+            classify.models.sync(&spam.engine.settings().0).await;
             match worker.run_once().await {
                 Ok(round) if round.claimed > 0 && !round.stopped => {
                     tracing::debug!(?round, "categories");
@@ -841,10 +844,20 @@ async fn remote_test(
     .await
     .unwrap_or_default();
     let mut errors = vec!["categories run on the AI nodes; this node holds no models".to_owned()];
+    if text.is_empty() {
+        errors.push("phishing: the message has no text to score".into());
+        return ClassifyTest {
+            categories: Vec::new(),
+            keywords: Vec::new(),
+            phishing: None,
+            errors,
+            duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+        };
+    }
     let question = Question { text, max_tokens };
     let budget = rp_spam::remote::request_timeout(settings);
     let phishing = match dispatcher
-        .score(&question, budget, rp_spam::Purpose::Test, 0)
+        .score(&question, budget, budget, rp_spam::Purpose::Test, 0)
         .await
     {
         Ok(score) => Some(score),
