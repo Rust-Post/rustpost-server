@@ -4,6 +4,7 @@
 
 pub mod admin;
 pub mod antispam;
+pub mod attachments;
 mod compose;
 mod dkim;
 pub mod keyword;
@@ -68,6 +69,9 @@ pub enum MailError {
     CorruptMeta,
     #[error("no secure random numbers: {0}")]
     Random(String),
+    /// The attachment scan did not finish (docs/attachments.md).
+    #[error("attachment scan failed: {0}")]
+    Scan(String),
 }
 
 pub type Result<T> = std::result::Result<T, MailError>;

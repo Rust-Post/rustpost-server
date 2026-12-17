@@ -1,0 +1,488 @@
+//! Policies, their administration and rule 5's transaction, with a model
+//! test of the latter: an outside world of domains whose policies change
+//! at any step, driven by a seeded generator.
+
+use super::*;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use rp_blob::FsBlobStore;
+
+/// A message with one attachment, sent in base64.
+pub(crate) fn with_attachment(name: &str, body: &[u8]) -> Vec<u8> {
+    format!(
+        "From: ana@example.org\r\nTo: bob@example.org\r\nSubject: s\r\n\
+         MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n\
+         --b\r\nContent-Type: text/plain\r\n\r\nhello\r\n\
+         --b\r\nContent-Type: application/octet-stream\r\n\
+         Content-Disposition: attachment; filename=\"{name}\"\r\n\
+         Content-Transfer-Encoding: base64\r\n\r\n{}\r\n--b--\r\n",
+        STANDARD.encode(body)
+    )
+    .into_bytes()
+}
+
+/// A ZIP of one stored entry, encrypted or not.
+pub(crate) fn zip_of(name: &str, encrypted: bool) -> Vec<u8> {
+    let flags: u16 = if encrypted { 1 } else { 0 };
+    let data = b"data";
+    let mut out = b"PK\x03\x04\x14\0".to_vec();
+    out.extend_from_slice(&flags.to_le_bytes());
+    out.extend_from_slice(&[0; 10]);
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    out.extend_from_slice(&[0, 0]);
+    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(data);
+    let central_at = out.len() as u32;
+    let mut central = b"PK\x01\x02\x14\0\x14\0".to_vec();
+    central.extend_from_slice(&flags.to_le_bytes());
+    central.extend_from_slice(&[0; 10]);
+    central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    central.extend_from_slice(&[0; 12]);
+    central.extend_from_slice(&0u32.to_le_bytes());
+    central.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(&central);
+    out.extend_from_slice(b"PK\x05\x06\0\0\0\0\x01\0\x01\0");
+    out.extend_from_slice(&(central.len() as u32).to_le_bytes());
+    out.extend_from_slice(&central_at.to_le_bytes());
+    out.extend_from_slice(&[0, 0]);
+    out
+}
+
+fn custom(list: &[&str], enabled: bool, block_encrypted: bool) -> Policy {
+    Policy {
+        enabled,
+        extensions: list.iter().map(|e| (*e).to_owned()).collect(),
+        block_encrypted,
+    }
+}
+
+// --- Model test of rule 5 ------------------------------------------------
+
+/// A xorshift generator, so that a failing seed can be run again.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+}
+
+const DOMAINS: [&str; 4] = ["a.test", "b.test", "c.test", "d.test"];
+
+/// Policies with different effects, and different policies with the same
+/// effect (the three that refuse nothing).
+fn policy_pool() -> Vec<Policy> {
+    vec![
+        Policy::builtin(),
+        Policy {
+            block_encrypted: true,
+            ..Policy::builtin()
+        },
+        Policy::off(),
+        Policy {
+            enabled: false,
+            ..Policy::builtin()
+        },
+        custom(&[], true, false),
+        custom(&["pdf"], true, false),
+        custom(&[], true, true),
+    ]
+}
+
+fn message_pool() -> Vec<Vec<u8>> {
+    vec![
+        b"Subject: plain\r\n\r\nno attachment\r\n".to_vec(),
+        with_attachment("factura.pdf.exe", b"MZ"),
+        with_attachment("factura.pdf", b"%PDF"),
+        with_attachment("secret.zip", &zip_of("notes.txt", true)),
+        with_attachment("tools.zip", &zip_of("run.js", false)),
+    ]
+}
+
+/// The model's view of one transaction: what the rules say must hold,
+/// kept apart from the controller under test.
+#[derive(Default)]
+struct Expected {
+    /// The effect of the first admitted recipient's policy then.
+    first: Option<Policy>,
+    /// Every admitted recipient: its domain and its policy's effect then.
+    admitted: Vec<(String, Policy)>,
+}
+
+fn run_model(seed: u64, steps: usize) -> std::result::Result<(), String> {
+    let mut rng = Rng(seed.max(1));
+    let pool = policy_pool();
+    let messages = message_pool();
+    let mut world: BTreeMap<&str, Policy> = DOMAINS
+        .iter()
+        .map(|d| (*d, pool[rng.below(pool.len())].clone()))
+        .collect();
+    let mut tx = TransactionPolicies::default();
+    let mut expected = Expected::default();
+    let mut trace = Vec::new();
+    let fail = |trace: &[String], why: String| {
+        Err(format!(
+            "seed {seed}: {why}\ntrace:\n  {}",
+            trace.join("\n  ")
+        ))
+    };
+    for step in 0..steps {
+        match rng.below(10) {
+            // The outside world: an administrator saves a policy.
+            0..3 => {
+                let domain = DOMAINS[rng.below(DOMAINS.len())];
+                let index = rng.below(pool.len());
+                world.insert(domain, pool[index].clone());
+                trace.push(format!("{step}: {domain} gets policy {index}"));
+            }
+            // RCPT TO, with the policy read at that moment.
+            3..7 => {
+                let domain = DOMAINS[rng.below(DOMAINS.len())];
+                // As written: case does not matter.
+                let written = if rng.below(2) == 0 {
+                    domain.to_owned()
+                } else {
+                    domain.to_uppercase()
+                };
+                let now = world[domain].clone();
+                let admitted = tx.admit(&written, &now);
+                trace.push(format!("{step}: RCPT {written} -> admitted {admitted}"));
+                let should = expected
+                    .first
+                    .as_ref()
+                    .is_none_or(|first| *first == now.effective());
+                if admitted != should {
+                    return fail(
+                        &trace,
+                        format!("admit gave {admitted}, rule 1/2 says {should}"),
+                    );
+                }
+                if admitted {
+                    expected.first.get_or_insert_with(|| now.effective());
+                    expected.admitted.push((domain.to_owned(), now.effective()));
+                }
+                // Rule 1 after every step.
+                if let Some(first) = &expected.first
+                    && expected.admitted.iter().any(|(_, p)| p != first)
+                {
+                    return fail(&trace, "admitted policies differ".into());
+                }
+            }
+            // End of DATA: the policies read again, the message checked.
+            7..9 => {
+                if expected.admitted.is_empty() {
+                    continue;
+                }
+                let index = rng.below(messages.len());
+                let raw = &messages[index];
+                let domains = tx.domains();
+                let mut want: Vec<String> =
+                    expected.admitted.iter().map(|(d, _)| d.clone()).collect();
+                want.sort();
+                want.dedup();
+                if domains != want {
+                    return fail(
+                        &trace,
+                        format!("rule 3: domains {domains:?}, admitted {want:?}"),
+                    );
+                }
+                let now: Vec<Policy> = domains.iter().map(|d| world[d.as_str()].clone()).collect();
+                let refused = scan_all(raw, &now).is_some();
+                let should = want
+                    .iter()
+                    .any(|d| rp_mime::attachments::scan(raw, &world[d.as_str()]).is_some());
+                trace.push(format!("{step}: DATA message {index} -> refused {refused}"));
+                if refused != should {
+                    return fail(
+                        &trace,
+                        format!("DATA refused {refused}, policies now say {should}"),
+                    );
+                }
+                tx = TransactionPolicies::default();
+                expected = Expected::default();
+            }
+            // RSET, or the client goes on with a new MAIL.
+            _ => {
+                trace.push(format!("{step}: RSET"));
+                tx = TransactionPolicies::default();
+                expected = Expected::default();
+            }
+        }
+        // Keep the trace to the recent past: the failing step is last.
+        if trace.len() > 60 {
+            trace.drain(..trace.len() - 60);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn model_of_the_transaction_rules() {
+    for seed in 1..=200 {
+        if let Err(failure) = run_model(seed, 400) {
+            panic!("{failure}");
+        }
+    }
+}
+
+#[test]
+fn the_first_refused_recipient_does_not_become_the_first() {
+    let mut tx = TransactionPolicies::default();
+    assert!(tx.admit("a.test", &Policy::builtin()));
+    assert!(!tx.admit("b.test", &Policy::off()));
+    assert!(tx.admit("c.test", &Policy::builtin()));
+    assert_eq!(tx.domains(), ["a.test", "c.test"]);
+    // Same effect, different stored values: one transaction.
+    let mut tx = TransactionPolicies::default();
+    assert!(tx.admit("a.test", &Policy::off()));
+    assert!(tx.admit(
+        "B.test",
+        &Policy {
+            enabled: false,
+            ..Policy::builtin()
+        }
+    ));
+    assert!(tx.admit("c.test", &custom(&[], true, false)));
+    assert!(!tx.admit("d.test", &Policy::builtin()));
+    assert_eq!(tx.domains(), ["a.test", "b.test", "c.test"]);
+}
+
+// --- Policies in the store -------------------------------------------------
+
+struct Env {
+    _dir: tempfile::TempDir,
+    mail: Mail,
+    ana: Account,
+}
+
+async fn env() -> Env {
+    let dir = tempfile::tempdir().unwrap();
+    let store = rp_store_postgres::testing::store().await;
+    let blobs = FsBlobStore::new(dir.path().join("blobs"));
+    let mail = Mail::new(Arc::new(store), Arc::new(blobs));
+    let org = mail.create_org("o").await.unwrap();
+    mail.add_domain(org, "example.org").await.unwrap();
+    mail.add_domain(org, "other.org").await.unwrap();
+    mail.add_domain(org, "third.org").await.unwrap();
+    let ana = mail
+        .create_user(
+            org,
+            "ana@example.org",
+            "Ana",
+            rp_core::AccountId::generate().to_string(),
+        )
+        .await
+        .unwrap();
+    Env {
+        _dir: dir,
+        mail,
+        ana,
+    }
+}
+
+fn change(
+    use_defaults: bool,
+    extensions: &[&str],
+    expected_revision: i64,
+) -> AttachmentPolicyChange {
+    AttachmentPolicyChange {
+        enabled: true,
+        use_defaults,
+        extensions: extensions.iter().map(|e| (*e).to_owned()).collect(),
+        block_encrypted: false,
+        expected_revision,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_domain_without_a_policy_has_the_defaults() {
+    let env = env().await;
+    let policy = env.mail.attachment_policy("Example.ORG").await.unwrap();
+    assert_eq!(
+        policy,
+        AttachmentPolicy {
+            domain: "example.org".into(),
+            enabled: true,
+            use_defaults: true,
+            extensions: DEFAULT_BLOCKED.iter().map(|e| (*e).to_owned()).collect(),
+            block_encrypted: false,
+            revision: 0,
+            updated_at: None,
+        }
+    );
+    assert!(matches!(
+        env.mail.attachment_policy("nope.test").await,
+        Err(PolicyError::NotFound)
+    ));
+    assert!(matches!(
+        env.mail.attachment_policy("not a domain").await,
+        Err(PolicyError::NotFound)
+    ));
+    let now = env.mail.attachment_policy_of("example.org").await.unwrap();
+    assert_eq!(now, Policy::builtin());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_custom_list_is_normalised_and_compare_and_set() {
+    let env = env().await;
+    let saved = env
+        .mail
+        .update_attachment_policy("example.org", change(false, &[" .EXE", "js", "exe"], 0))
+        .await
+        .unwrap();
+    assert_eq!(saved.extensions, ["exe", "js"]);
+    assert!(!saved.use_defaults);
+    assert_eq!(saved.revision, 1);
+    assert!(saved.updated_at.is_some());
+    assert_eq!(
+        env.mail.attachment_policy("example.org").await.unwrap(),
+        saved
+    );
+    // Stale.
+    assert!(matches!(
+        env.mail
+            .update_attachment_policy("example.org", change(true, &[], 0))
+            .await,
+        Err(PolicyError::Changed)
+    ));
+    // Back to the defaults: the list sent is ignored, even a bad one.
+    let saved = env
+        .mail
+        .update_attachment_policy("example.org", change(true, &["not ok!"], 1))
+        .await
+        .unwrap();
+    assert!(saved.use_defaults);
+    assert_eq!(saved.extensions.len(), DEFAULT_BLOCKED.len());
+    assert_eq!(saved.revision, 2);
+    // An empty custom list is allowed.
+    let saved = env
+        .mail
+        .update_attachment_policy("example.org", change(false, &[], 2))
+        .await
+        .unwrap();
+    assert!(saved.extensions.is_empty() && !saved.use_defaults);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bad_lists_are_refused_before_anything_is_saved() {
+    let env = env().await;
+    let refused = env
+        .mail
+        .update_attachment_policy("example.org", change(false, &["exe", "", "a b"], 0))
+        .await;
+    assert!(
+        matches!(refused, Err(PolicyError::InvalidExtension(1))),
+        "{refused:?}"
+    );
+    let many: Vec<String> = (0..=MAX_EXTENSIONS).map(|i| format!("x{i}")).collect();
+    let refs: Vec<&str> = many.iter().map(String::as_str).collect();
+    let refused = env
+        .mail
+        .update_attachment_policy("example.org", change(false, &refs, 0))
+        .await;
+    assert!(
+        matches!(refused, Err(PolicyError::TooManyExtensions)),
+        "{refused:?}"
+    );
+    // 500 after duplicates are dropped is fine.
+    let mut fine = refs[..MAX_EXTENSIONS].to_vec();
+    fine.push("X0");
+    env.mail
+        .update_attachment_policy("example.org", change(false, &fine, 0))
+        .await
+        .unwrap();
+    assert!(matches!(
+        env.mail
+            .update_attachment_policy("nope.test", change(true, &[], 0))
+            .await,
+        Err(PolicyError::NotFound)
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_session_lists_enabled_policies_of_the_accounts_domains() {
+    let env = env().await;
+    env.mail
+        .add_alias("ana@other.org", env.ana.id)
+        .await
+        .unwrap();
+    env.mail
+        .update_attachment_policy(
+            "other.org",
+            AttachmentPolicyChange {
+                enabled: false,
+                ..change(true, &[], 0)
+            },
+        )
+        .await
+        .unwrap();
+    let policies = env
+        .mail
+        .account_attachment_policies(&env.ana)
+        .await
+        .unwrap();
+    assert_eq!(policies.keys().collect::<Vec<_>>(), ["example.org"]);
+    env.mail
+        .update_attachment_policy("other.org", change(false, &["exe"], 1))
+        .await
+        .unwrap();
+    let policies = env
+        .mail
+        .account_attachment_policies(&env.ana)
+        .await
+        .unwrap();
+    assert_eq!(
+        policies.keys().collect::<Vec<_>>(),
+        ["example.org", "other.org"]
+    );
+    assert_eq!(policies["other.org"], custom(&["exe"], true, false));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn submission_follows_the_senders_domain() {
+    let env = env().await;
+    let envelope = || crate::SubmitEnvelope {
+        mail_from: "ana@example.org".into(),
+        rcpt_to: vec!["eva@remote.test".into()],
+    };
+    let raw = Arc::new(with_attachment("factura.pdf.exe", b"MZ"));
+    match env.mail.submit(&env.ana, envelope(), raw.clone()).await {
+        Err(MailError::Submission(why)) => {
+            assert_eq!(why, "attachment type not allowed: factura.pdf.exe");
+        }
+        other => panic!("{other:?}"),
+    }
+    let zip = Arc::new(with_attachment("s.zip", &zip_of("a.txt", true)));
+    env.mail
+        .submit(&env.ana, envelope(), zip.clone())
+        .await
+        .unwrap();
+    env.mail
+        .update_attachment_policy(
+            "example.org",
+            AttachmentPolicyChange {
+                block_encrypted: true,
+                ..change(false, &[], 0)
+            },
+        )
+        .await
+        .unwrap();
+    env.mail.submit(&env.ana, envelope(), raw).await.unwrap();
+    match env.mail.submit(&env.ana, envelope(), zip).await {
+        Err(MailError::Submission(why)) => {
+            assert_eq!(why, "password-protected archive not allowed: s.zip");
+        }
+        other => panic!("{other:?}"),
+    }
+}

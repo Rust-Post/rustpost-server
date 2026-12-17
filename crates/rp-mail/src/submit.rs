@@ -190,6 +190,13 @@ impl Mail {
                 }
             }
         }
+        // Blocked attachment types, by the sender's domain (docs/attachments.md
+        // rule 6): refused before anything counts against the rate.
+        if let Some(refusal) = self.outbound_refusal(&from, &raw).await? {
+            tracing::info!(login = %account.login, %from, reason = %refusal.ascii_text(),
+                "submission refused for an attachment");
+            return refuse(refusal.text());
+        }
         let cost = u32::try_from(recipients.len()).unwrap_or(u32::MAX);
         if !self
             .policy
