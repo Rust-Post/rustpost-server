@@ -57,6 +57,10 @@ const CONTACTS_PURGE_EVERY: Duration = Duration::from_secs(3600);
 const SIEVE_RUNS_EVERY: Duration = Duration::from_secs(5);
 /// Reply records, counters and finished runs: hourly (docs/sieve.md 2.7).
 const SIEVE_PURGE_EVERY: Duration = Duration::from_secs(3600);
+/// Connections the AI node endpoint holds at once: one per request of a
+/// node without models in flight; the model's own bound is
+/// `classify.maxConcurrent`.
+const AI_NODE_CONNECTIONS: usize = 256;
 /// Connections the HTTP-01 listener holds at once (docs/acme.md 3.2).
 const ACME_HTTP_CONNECTIONS: usize = 256;
 
@@ -1201,6 +1205,37 @@ async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<
                 ACME_HTTP_CONNECTIONS,
             ));
         }
+    }
+
+    // The AI node's internal endpoint (docs/classify.md 1): its own
+    // listener, never the public one.
+    if let Some(addr) = &config.classify.listen {
+        let (Some(runtime), Some(parts)) = (spam.as_ref(), spam_parts.as_ref()) else {
+            bail!("[classify] listen needs the content filter on this node");
+        };
+        let router = rp_http::ai_node_router(runtime.clone(), parts.classify.clone(), parts.ai_key);
+        let tls = certificates
+            .as_ref()
+            .map(|store| store.acceptor_alpn(vec![b"http/1.1".to_vec()]))
+            .transpose()?
+            .map(rp_net::HttpsAcceptor::from);
+        if tls.is_none() {
+            tracing::warn!(
+                %addr,
+                "no [tls]: the AI node endpoint speaks plain HTTP; message text from other \
+                 nodes crosses the network in clear"
+            );
+        }
+        let listener = TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("binding the AI node endpoint on {addr}"))?;
+        tracing::info!(%addr, tls = tls.is_some(), "ai node endpoint listening");
+        tasks.spawn(rp_http::serve_router(
+            listener,
+            router,
+            tls,
+            AI_NODE_CONNECTIONS,
+        ));
     }
 
     tokio::select! {

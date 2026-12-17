@@ -41,6 +41,10 @@ pub struct Config {
     /// means on, with the defaults.
     #[serde(default)]
     pub antispam: AntispamConfig,
+    /// Where the content filter's local models live (docs/classify.md 1).
+    /// Absent: this node holds none and asks no AI node.
+    #[serde(default)]
+    pub classify: ClassifyConfig,
     /// The message trace behind the admin console's tracking center.
     /// Absent means on, with the defaults.
     #[serde(default)]
@@ -636,6 +640,81 @@ pub struct AntispamConfig {
     pub metrics_token: Option<String>,
 }
 
+/// This node's part in the local models (docs/classify.md 1). The models'
+/// settings (`classify.*`, `analyzers.llm`) are the cluster's, in the
+/// database; this only says where the models live.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClassifyConfig {
+    /// This node is an AI node: it loads the models the settings want,
+    /// scores its own mail and the requests of nodes without models, and
+    /// files delivered mail into categories. Off by default: the models
+    /// need about 2 GB of memory (docs/classify.md 7).
+    #[serde(default)]
+    pub models: bool,
+    /// AI nodes only: where the internal endpoint listens, `ip:port`. Bind
+    /// it to an address only the cluster's nodes reach; it is never served
+    /// on the public listeners. HTTPS with the node's certificate when
+    /// there is a `[tls]` section. Absent: no node can ask this one.
+    pub listen: Option<String>,
+    /// Nodes without models: the AI nodes to ask, as
+    /// `https://name:port`, the name one the AI node's certificate covers
+    /// (or `http://` on a private network). Empty: the `llm` analyzer
+    /// reports itself skipped on this node.
+    #[serde(default)]
+    pub ai_nodes: Vec<String>,
+}
+
+/// AI nodes one node may list.
+const MAX_AI_NODES: usize = 16;
+
+impl ClassifyConfig {
+    /// What is wrong with the section.
+    pub fn check(&self) -> anyhow::Result<()> {
+        if self.models && !self.ai_nodes.is_empty() {
+            bail!(
+                "[classify] ai_nodes is for nodes without models; this node has models = true \
+                 and runs them itself"
+            );
+        }
+        if let Some(listen) = &self.listen {
+            if !self.models {
+                bail!("[classify] listen needs models = true: only an AI node answers requests");
+            }
+            listen
+                .parse::<SocketAddr>()
+                .with_context(|| format!("[classify] listen {listen:?} is not ip:port"))?;
+        }
+        if self.ai_nodes.len() > MAX_AI_NODES {
+            bail!("[classify] ai_nodes lists more than {MAX_AI_NODES} nodes");
+        }
+        let mut seen = std::collections::HashSet::new();
+        for node in &self.ai_nodes {
+            rp_spam::remote::http::endpoint(node)
+                .map_err(|why| anyhow::anyhow!("[classify] ai_nodes {node:?}: {why}"))?;
+            if !seen.insert(node.trim().trim_end_matches('/').to_ascii_lowercase()) {
+                bail!("[classify] ai_nodes lists {node:?} twice");
+            }
+        }
+        Ok(())
+    }
+
+    /// The AI nodes asked over plain HTTP, other than on loopback: message
+    /// text crosses the network in clear to them.
+    pub fn plaintext_nodes(&self) -> Vec<&str> {
+        self.ai_nodes
+            .iter()
+            .filter(|node| {
+                rp_spam::remote::http::endpoint(node).is_ok_and(|url| {
+                    url.scheme() == "http"
+                        && !matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+                })
+            })
+            .map(String::as_str)
+            .collect()
+    }
+}
+
 fn default_junk_threshold() -> f64 {
     rp_antispam::DEFAULT_JUNK_THRESHOLD
 }
@@ -858,6 +937,10 @@ impl Config {
             }
         };
         let config = Self::parse(&text).with_context(|| format!("parsing {}", path.display()))?;
+        config
+            .classify
+            .check()
+            .with_context(|| format!("checking {}", path.display()))?;
         if !config.setup.done {
             bail!(
                 "{} says [setup] done = false: finish setup first (`rustpost serve`)",
@@ -910,6 +993,41 @@ mod tests {
         assert!(config.autoconfig().is_some());
         let mcp = config.mcp().unwrap().unwrap();
         assert!(mcp.public_url.starts_with("https://"), "{}", mcp.public_url);
+    }
+
+    #[test]
+    fn the_classify_section_says_where_the_models_live() {
+        let with = |section: &str| {
+            let text = format!("{SAMPLE}\n[classify]\n{section}\n");
+            Config::parse(&text).map(|c| c.classify)
+        };
+        // Absent: no models, no AI node.
+        let none = Config::parse(SAMPLE).unwrap().classify;
+        assert!(!none.models && none.listen.is_none() && none.ai_nodes.is_empty());
+        none.check().unwrap();
+
+        let ai = with("models = true\nlisten = \"10.0.0.5:8091\"").unwrap();
+        assert!(ai.models);
+        ai.check().unwrap();
+
+        let client = with(
+            "ai_nodes = [\"https://ai1.example.org:8091\", \"http://10.0.0.6:8091\", \"http://127.0.0.1:8091\"]",
+        )
+        .unwrap();
+        client.check().unwrap();
+        assert_eq!(client.plaintext_nodes(), vec!["http://10.0.0.6:8091"]);
+
+        let error = |section: &str| format!("{:#}", with(section).unwrap().check().unwrap_err());
+        assert!(error("listen = \"10.0.0.5:8091\"").contains("needs models = true"));
+        assert!(
+            error("models = true\nai_nodes = [\"https://a.example\"]").contains("without models")
+        );
+        assert!(error("models = true\nlisten = \"ai:8091\"").contains("not ip:port"));
+        assert!(error("ai_nodes = [\"ftp://a.example\"]").contains("ai_nodes"));
+        assert!(
+            error("ai_nodes = [\"https://a.example\", \"https://A.example/\"]").contains("twice")
+        );
+        assert!(with("model = true").is_err(), "unknown keys are refused");
     }
 
     const SAMPLE: &str = include_str!("../../../deploy/rustpost.example.toml");

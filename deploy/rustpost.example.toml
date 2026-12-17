@@ -190,6 +190,20 @@ content_filter = true
 # HELO_IP = 2.0             # client said HELO with an IP address
 # HELO_UNRESOLVED = 1.5     # client's HELO name has no address
 
+# Where the content filter's optional local models live (docs/classify.md
+# 1). They need about 2 GB of memory, so a cluster keeps them on one or two
+# "AI nodes" and the other nodes ask those. Their settings (classify.*,
+# analyzers.llm) are the cluster's, in the admin console; this only says
+# where they run. Absent: this node holds no models and asks no AI node.
+# [classify]
+# On an AI node: load the models here, and answer the other nodes on an
+# address only the cluster reaches (never a public listener).
+# models = true
+# listen = "10.0.0.5:8091"
+# On every other node: the AI nodes to ask, by a name their certificate
+# covers. When none answers, mail goes on without the phishing model.
+# ai_nodes = ["https://ai1.example.org:8091", "https://ai2.example.org:8091"]
+
 # The message trace behind the admin console's tracking center: one record
 # per message received or submitted, with what happened to it, kept in the
 # database for retention_days and then deleted. With several nodes, one of
