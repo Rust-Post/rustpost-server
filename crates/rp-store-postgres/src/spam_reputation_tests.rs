@@ -10,6 +10,7 @@ use rp_store::Store;
 use rp_store::spam::{
     CampaignOrder, DeliveryRecord, HalfLives, ReportChange, SightingRecord, SpamReport,
 };
+use sqlx::AssertSqlSafe;
 use std::sync::Arc;
 
 const NOW: i64 = 1_800_000_000;
@@ -634,8 +635,9 @@ async fn a_correction_takes_back_the_first_label_as_it_decayed() {
     assert!(close(row.messages, 4.0), "{row:?}");
     assert!(close(row.spam, 0.25), "{row:?}");
     assert!(close(row.ham, 1.0), "{row:?}");
-    // After a reset, a correction takes back nothing it cannot find and
-    // leaves nothing negative behind to swallow later reports.
+    // A reset removes the key from the claims counted on it: r2's
+    // correction of a report from before it counts nothing there, and
+    // nothing negative is left behind to swallow later reports.
     spam.reset_reputation("address", b"a").await.unwrap();
     spam.report_reputation(&report("r3", 3, "o", "ham", later), &keys, hl)
         .await
@@ -647,7 +649,7 @@ async fn a_correction_takes_back_the_first_label_as_it_decayed() {
         .await
         .unwrap();
     let row = &spam.reputation(&["o".into()], &keys).await.unwrap()[0];
-    assert!(close(row.spam, 1.0) && close(row.ham, 2.0), "{row:?}");
+    assert!(close(row.spam, 1.0) && close(row.ham, 1.0), "{row:?}");
 }
 
 #[tokio::test]
@@ -891,4 +893,733 @@ async fn a_correction_moves_the_claim_on_its_stored_keys() {
     let n2 = &spam.reputation(&["o".into()], &other).await.unwrap()[0];
     assert!(close(n1.spam, 0.0) && close(n1.ham, 1.0), "{n1:?}");
     assert!(close(n2.spam, 1.0) && close(n2.ham, 0.0), "{n2:?}");
+}
+
+/// Review 4 E1: a campaign's fingerprint is purged with its report counts
+/// and the claims that counted them. When the campaign comes back, its
+/// reporter's spam is a first report again: the counts equal the sum over
+/// the claims (1 spam).
+#[tokio::test]
+async fn a_purged_fingerprint_takes_its_claims() {
+    let store = testing::store().await;
+    let spam = store.spam();
+    let hash = 0x0000_4444_5555_6666i64;
+    spam.apply_sightings(&[sighting(1, hash, 1, false, NOW)], 64)
+        .await
+        .unwrap();
+    spam.report_fingerprint(&report("u", 1, "o", "spam", NOW), hash, 3)
+        .await
+        .unwrap();
+    assert_eq!(
+        spam.purge_fingerprints(NOW + 31 * DAY, 100).await.unwrap(),
+        1
+    );
+    let back = NOW + 40 * DAY;
+    spam.apply_sightings(&[sighting(2, hash, 1, false, back)], 64)
+        .await
+        .unwrap();
+    let change = spam
+        .report_fingerprint(&report("u", 2, "o", "spam", back), hash, 3)
+        .await
+        .unwrap();
+    let found = &spam
+        .fingerprint_candidates(hash, &["o".into()], 1)
+        .await
+        .unwrap()[0];
+    assert_eq!(
+        found.reports,
+        [("o".to_owned(), 1, 0)],
+        "u's claim is spam, the campaign shows {:?} (change {change:?})",
+        found.reports
+    );
+}
+
+/// Review 4 E2: a campaign claim never goes by age while its fingerprint
+/// exists (campaign counts do not decay). Its reporter's ham after the
+/// daily purge is a correction: one reporter, ham 1, never spam 1 and
+/// ham 1.
+#[tokio::test]
+async fn campaign_claims_never_go_by_age() {
+    let store = testing::store().await;
+    let spam = store.spam();
+    let hl = half_lives();
+    let hash = 0x0000_4444_5555_6666i64;
+    spam.apply_sightings(&[sighting(1, hash, 1, false, NOW)], 64)
+        .await
+        .unwrap();
+    spam.report_fingerprint(&report("u", 1, "o", "spam", NOW), hash, 3)
+        .await
+        .unwrap();
+    // Repeated later: rule 2, only the order moves.
+    spam.report_fingerprint(&report("u", 2, "o", "spam", NOW + 300 * DAY), hash, 3)
+        .await
+        .unwrap();
+    let late = NOW + 401 * DAY;
+    spam.apply_sightings(&[sighting(2, hash, 1, false, late)], 64)
+        .await
+        .unwrap();
+    spam.purge_reputation(late - 400 * DAY, late - 30 * DAY, late, hl, 0.01, 100)
+        .await
+        .unwrap();
+    spam.report_fingerprint(&report("u", 3, "o", "ham", late + 1), hash, 3)
+        .await
+        .unwrap();
+    let found = &spam
+        .fingerprint_candidates(hash, &["o".into()], 1)
+        .await
+        .unwrap()[0];
+    assert_eq!(
+        found.reports,
+        [("o".to_owned(), 0, 1)],
+        "one reporter, last label ham"
+    );
+}
+
+/// A reputation claim stays while what it counted is not negligible, and
+/// goes with it: a correction within that time takes the label back, one
+/// after it counts alone.
+#[tokio::test]
+async fn a_reputation_claim_lives_as_long_as_what_it_counted() {
+    let store = testing::store().await;
+    let spam = store.spam();
+    // A long half-life: after 400 days a third of the spam is left.
+    let hl = HalfLives {
+        long: half_life_secs(250.0),
+        short: half_life_secs(2.0),
+    };
+    let keys = [("address".to_owned(), b"l".to_vec())];
+    spam.report_reputation(&report("r", 1, "o", "spam", NOW), &keys, hl)
+        .await
+        .unwrap();
+    let late = NOW + 401 * DAY;
+    spam.purge_reputation(late - 400 * DAY, late - 30 * DAY, late, hl, 0.01, 100)
+        .await
+        .unwrap();
+    assert_eq!(
+        spam.report_reputation(&report("r", 1, "o", "ham", late), &keys, hl)
+            .await
+            .unwrap(),
+        Some(ReportChange::Corrected),
+        "the claim still stands for a third of a message"
+    );
+    let row = &spam.reputation(&["o".into()], &keys).await.unwrap()[0];
+    assert!(close(row.spam, 0.0) && close(row.ham, 1.0), "{row:?}");
+    // With the default half-life, 400 days leave nothing of it: the claim
+    // goes, and so would the counters.
+    let short = half_lives();
+    let other = [("address".to_owned(), b"m".to_vec())];
+    spam.report_reputation(&report("r", 2, "o", "spam", NOW), &other, short)
+        .await
+        .unwrap();
+    spam.purge_reputation(late - 400 * DAY, late - 30 * DAY, late, short, 0.01, 100)
+        .await
+        .unwrap();
+    assert_eq!(
+        spam.report_reputation(&report("r", 2, "o", "ham", late), &other, short)
+            .await
+            .unwrap(),
+        Some(ReportChange::Added)
+    );
+}
+
+/// A reset of a key removes it from the claims counted on it: a later
+/// correction takes nothing back from the fresh counters of that key, and
+/// still moves the claim's other keys.
+#[tokio::test]
+async fn a_reset_key_leaves_the_claims_counted_on_it() {
+    let store = testing::store().await;
+    let spam = store.spam();
+    let hl = half_lives();
+    let keys = [
+        ("address".to_owned(), b"a".to_vec()),
+        ("ip".to_owned(), b"n".to_vec()),
+    ];
+    spam.report_reputation(&report("r", 1, "o", "spam", NOW), &keys, hl)
+        .await
+        .unwrap();
+    assert_eq!(spam.reset_reputation("ip", b"n").await.unwrap(), 1);
+    // Another reporter's spam on the network after the reset.
+    spam.report_reputation(&report("s", 1, "o", "spam", NOW), &keys[1..], hl)
+        .await
+        .unwrap();
+    spam.report_reputation(&report("r", 1, "o", "ham", NOW + 1), &keys, hl)
+        .await
+        .unwrap();
+    let address = &spam.reputation(&["o".into()], &keys[..1]).await.unwrap()[0];
+    let network = &spam.reputation(&["o".into()], &keys[1..]).await.unwrap()[0];
+    assert!(
+        close(address.spam, 0.0) && close(address.ham, 1.0),
+        "{address:?}"
+    );
+    assert!(
+        close(network.spam, 1.0) && close(network.ham, 0.0),
+        "{network:?}"
+    );
+}
+
+/// A reset waits for a first report in progress (its claim is not visible
+/// until it commits), then removes the key from that claim too.
+#[tokio::test]
+async fn a_reset_waits_for_a_first_report_in_progress() {
+    let store = Arc::new(testing::store().await);
+    let hl = half_lives();
+    let keys = vec![("ip".to_owned(), b"w".to_vec())];
+    let mut held = store.pool.acquire().await.unwrap();
+    // A report between its claim and its counts.
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "BEGIN; SELECT pg_advisory_xact_lock_shared({}); \
+         INSERT INTO spam_report (area, reporter, digest, org_id, label, kinds, keys, at, label_order) \
+         VALUES ('reputation', 'r', decode(repeat('07', 32), 'hex'), 'o', 'spam', \
+           ARRAY['ip'], ARRAY['w'::bytea], 1800000000, \
+           decode('00000000000000000000000000000000', 'hex')); \
+         INSERT INTO spam_reputation (org_id, kind, key, spam, first_seen, updated_at) \
+         VALUES ('o', 'ip', 'w'::bytea, 1, 1800000000, 1800000000)",
+        crate::spam_reputation::REPORTS_LOCK
+    )))
+    .execute(&mut *held)
+    .await
+    .unwrap();
+    let reset = {
+        let store = store.clone();
+        tokio::spawn(async move { store.spam().reset_reputation("ip", b"w").await.unwrap() })
+    };
+    testing::wait_for_waiter(&mut held, "the reset never waited for the report").await;
+    sqlx::raw_sql("COMMIT").execute(&mut *held).await.unwrap();
+    drop(held);
+    assert_eq!(reset.await.unwrap(), 1);
+    // The claim no longer names the key: its ham counts nothing there.
+    store
+        .spam()
+        .report_reputation(&report("r", 7, "o", "ham", NOW + 1), &keys, hl)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .spam()
+            .reputation(&["o".into()], &keys)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// A purge checks a fingerprint's age again on the row it deletes: one a
+/// sighting saw while the purge waited stays, with its claims.
+#[tokio::test]
+async fn a_purge_keeps_a_fingerprint_seen_meanwhile() {
+    let store = Arc::new(testing::store().await);
+    let hash = 0x0000_4444_5555_6667i64;
+    store
+        .spam()
+        .apply_sightings(&[sighting(1, hash, 1, false, NOW)], 64)
+        .await
+        .unwrap();
+    let mut held = store.pool.acquire().await.unwrap();
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "BEGIN; UPDATE spam_fingerprint SET last_seen = {} WHERE hash = {hash}",
+        NOW + 40 * DAY
+    )))
+    .execute(&mut *held)
+    .await
+    .unwrap();
+    let purge = {
+        let store = store.clone();
+        tokio::spawn(async move {
+            store
+                .spam()
+                .purge_fingerprints(NOW + 31 * DAY, 100)
+                .await
+                .unwrap()
+        })
+    };
+    testing::wait_for_waiter(&mut held, "the purge never waited for the sighting").await;
+    sqlx::raw_sql("COMMIT").execute(&mut *held).await.unwrap();
+    drop(held);
+    assert_eq!(purge.await.unwrap(), 0);
+}
+
+/// A purge checks a counter's age again on the row it deletes: one a
+/// report wrote while the purge waited stays.
+#[tokio::test]
+async fn a_purge_keeps_a_counter_written_meanwhile() {
+    let store = Arc::new(testing::store().await);
+    let hl = half_lives();
+    store
+        .execute_sql(
+            "INSERT INTO spam_reputation (org_id, kind, key, spam, first_seen, updated_at) \
+             VALUES ('o', 'ip', 'p'::bytea, 0, 1700000000, 1700000000)",
+        )
+        .await;
+    let mut held = store.pool.acquire().await.unwrap();
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "BEGIN; UPDATE spam_reputation SET spam = 1, updated_at = {NOW} WHERE key = 'p'::bytea"
+    )))
+    .execute(&mut *held)
+    .await
+    .unwrap();
+    let purge = {
+        let store = store.clone();
+        tokio::spawn(async move {
+            store
+                .spam()
+                .purge_reputation(NOW - DAY, NOW - DAY, NOW, hl, 0.01, 100)
+                .await
+                .unwrap()
+        })
+    };
+    testing::wait_for_waiter(&mut held, "the purge never waited for the report").await;
+    sqlx::raw_sql("COMMIT").execute(&mut *held).await.unwrap();
+    drop(held);
+    purge.await.unwrap();
+    let keys = [("ip".to_owned(), b"p".to_vec())];
+    let row = &store.spam().reputation(&["o".into()], &keys).await.unwrap()[0];
+    assert!(close(row.spam, 1.0), "{row:?}");
+}
+
+/// Review 4 G1: a first report of a claim waits on a concurrent first
+/// report's uncommitted insert; once that commits, ours decides against
+/// the stored claim (a repeat: nothing), never as a second first report.
+#[tokio::test]
+async fn a_first_report_that_lost_the_insert_race_decides_on_the_winner() {
+    let store = Arc::new(testing::store().await);
+    let hl = half_lives();
+    let keys = vec![("address".to_owned(), b"g".to_vec())];
+    let mut held = store.pool.acquire().await.unwrap();
+    sqlx::raw_sql(
+        "BEGIN; INSERT INTO spam_reputation (org_id, kind, key, spam, first_seen, updated_at) \
+         VALUES ('o', 'address', 'g'::bytea, 1, 1800000000, 1800000000); \
+         INSERT INTO spam_report (area, reporter, digest, org_id, label, kinds, keys, at, label_order) \
+         VALUES ('reputation', 'acct', decode(repeat('09', 32), 'hex'), 'o', 'spam', \
+           ARRAY['address'], ARRAY['g'::bytea], 1800000000, \
+           decode('00000000000000000000000000000000', 'hex'))",
+    )
+    .execute(&mut *held)
+    .await
+    .unwrap();
+    let racing = {
+        let store = store.clone();
+        let keys = keys.clone();
+        tokio::spawn(async move {
+            store
+                .spam()
+                .report_reputation(&report("acct", 9, "o", "spam", NOW), &keys, hl)
+                .await
+                .unwrap()
+        })
+    };
+    testing::wait_for_waiter(&mut held, "the report never waited on the insert").await;
+    sqlx::raw_sql("COMMIT").execute(&mut *held).await.unwrap();
+    drop(held);
+    let change = racing.await.unwrap();
+    let row = &store.spam().reputation(&["o".into()], &keys).await.unwrap()[0];
+    assert!(
+        change.is_none() && close(row.spam, 1.0),
+        "a repeat of the winner's spam counts nothing: change {change:?}, {row:?}"
+    );
+}
+
+/// Review 4 G2: a claim corrected twice takes back each label as of when
+/// it was given. Spam at t0, ham at t0+30d, spam at t0+60d: the ham taken
+/// back is the one given at t0+30d, so nothing of it is left.
+#[tokio::test]
+async fn a_second_correction_takes_back_the_first_correction_as_given() {
+    let store = testing::store().await;
+    let spam = store.spam();
+    let hl = half_lives();
+    let keys = [("address".to_owned(), b"t".to_vec())];
+    spam.report_reputation(&report("r", 1, "o", "spam", NOW), &keys, hl)
+        .await
+        .unwrap();
+    spam.report_reputation(&report("r", 1, "o", "ham", NOW + 30 * DAY), &keys, hl)
+        .await
+        .unwrap();
+    spam.report_reputation(&report("r", 1, "o", "spam", NOW + 60 * DAY), &keys, hl)
+        .await
+        .unwrap();
+    let row = &spam.reputation(&["o".into()], &keys).await.unwrap()[0];
+    assert!(close(row.ham, 0.0) && close(row.spam, 1.0), "{row:?}");
+}
+
+/// The claims and the counts they stand for, against the store itself:
+/// reports of several reporters (labels, orders and keys at random, so
+/// repeats, corrections and labels told late), sightings, time passing,
+/// fingerprint and reputation purges and resets of keys, in any order.
+/// After every step, every campaign count is the number of claims of its
+/// fingerprint and organization with that label, and every reputation
+/// counter is the sum over the claims counted on its key of their label
+/// decayed since given (up to what the purges drop as negligible).
+#[tokio::test]
+async fn counts_are_the_sum_of_the_claims_through_purges_and_resets() {
+    use sqlx::Row;
+    let seeds: u64 = std::env::var("RP_MODEL_SEEDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(12);
+    let hl = half_lives();
+    let negligible = 0.01;
+    let hashes = [
+        0x0101_0101_0101_0101i64,
+        0x2323_2323_2323_2323,
+        0x4545_4545_4545_4545,
+    ];
+    let pool_keys = [
+        ("address".to_owned(), b"a".to_vec()),
+        ("domain".to_owned(), b"d".to_vec()),
+        ("ip".to_owned(), b"n1".to_vec()),
+        ("ip".to_owned(), b"n2".to_vec()),
+    ];
+    for seed in 0..seeds {
+        let store = testing::store().await;
+        let spam = store.spam();
+        let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x1234_5678;
+        let mut next = move || {
+            // SplitMix64.
+            x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = x;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        let mut now = NOW;
+        let mut trace = Vec::new();
+        let mut message = 0u32;
+        for _ in 0..40 {
+            let reporter = ["r1", "r2", "r3"][(next() % 3) as usize];
+            let label = if next() % 2 == 0 { "spam" } else { "ham" };
+            let mut r = report(
+                reporter,
+                (next() % 2) as u8,
+                "o",
+                label,
+                now - (next() % 5) as i64 * DAY,
+            );
+            r.order = (next() % 1000).to_be_bytes().to_vec();
+            let step = next() % 9;
+            match step {
+                0..=2 => {
+                    let keys: Vec<_> = pool_keys
+                        .iter()
+                        .filter(|_| next() % 2 == 0)
+                        .cloned()
+                        .collect();
+                    if keys.is_empty() {
+                        continue;
+                    }
+                    trace.push(format!(
+                        "reputation {reporter} {:?} {label} {:?} at {} {keys:?}",
+                        r.digest[0], r.order, r.at
+                    ));
+                    spam.report_reputation(&r, &keys, hl).await.unwrap();
+                }
+                3..=4 => {
+                    let hash = hashes[(next() % 3) as usize];
+                    trace.push(format!(
+                        "campaign {reporter} {hash:x} {label} {:?}",
+                        r.order
+                    ));
+                    spam.report_fingerprint(&r, hash, 3).await.unwrap();
+                }
+                5 => {
+                    let hash = hashes[(next() % 3) as usize];
+                    message += 1;
+                    trace.push(format!("sighting {hash:x} at {now}"));
+                    spam.apply_sightings(&[sighting(message, hash, 1, false, now)], 64)
+                        .await
+                        .unwrap();
+                }
+                6 => {
+                    now += (next() % 120) as i64 * DAY;
+                    trace.push(format!("now {now}"));
+                }
+                7 => {
+                    trace.push(format!("purge at {now}"));
+                    spam.purge_fingerprints(now - 30 * DAY, 100).await.unwrap();
+                    spam.purge_reputation(now - 10 * DAY, now - 30 * DAY, now, hl, negligible, 100)
+                        .await
+                        .unwrap();
+                }
+                _ => {
+                    let (kind, key) = &pool_keys[(next() % 4) as usize];
+                    trace.push(format!("reset {kind} {key:?}"));
+                    spam.reset_reputation(kind, key).await.unwrap();
+                }
+            }
+            let mut conn = store.pool.acquire().await.unwrap();
+            // Campaigns: the counts and the claims, both ways.
+            let differ: Vec<String> = sqlx::query_scalar(
+                "WITH counts AS (SELECT fingerprint, org_id, spam, ham FROM spam_fingerprint_report \
+                   WHERE spam <> 0 OR ham <> 0), \
+                 claims AS (SELECT target AS fingerprint, org_id, \
+                   count(*) FILTER (WHERE label = 'spam') AS spam, \
+                   count(*) FILTER (WHERE label = 'ham') AS ham \
+                   FROM spam_report WHERE area = 'campaign' GROUP BY 1, 2) \
+                 SELECT format('counted %s, claimed %s', c, k) FROM counts c \
+                   FULL JOIN claims k USING (fingerprint, org_id) \
+                 WHERE c.spam IS DISTINCT FROM k.spam OR c.ham IS DISTINCT FROM k.ham",
+            )
+            .fetch_all(&mut *conn)
+            .await
+            .unwrap();
+            assert!(
+                differ.is_empty(),
+                "seed {seed}: {differ:?}\n{}",
+                trace.join("\n")
+            );
+            // Reputation: every counter and every key a claim names, now
+            // (every label was given before). A purge drops less than
+            // `negligible` per claim and counter it deletes; a key has at
+            // most six claims (three reporters, two copies).
+            let at = now;
+            let tolerance = 7.0 * negligible;
+            let mut sums: std::collections::BTreeMap<(String, Vec<u8>), (f64, f64)> =
+                Default::default();
+            for row in sqlx::query("SELECT kind, key, spam, ham, updated_at FROM spam_reputation")
+                .fetch_all(&mut *conn)
+                .await
+                .unwrap()
+            {
+                let elapsed = at - row.get::<i64, _>("updated_at");
+                let entry = sums.entry((row.get("kind"), row.get("key"))).or_default();
+                entry.0 += decay(row.get("spam"), elapsed, hl.long);
+                entry.1 += decay(row.get("ham"), elapsed, hl.long);
+            }
+            for row in sqlx::query(
+                "SELECT label, at, kinds, keys FROM spam_report WHERE area = 'reputation'",
+            )
+            .fetch_all(&mut *conn)
+            .await
+            .unwrap()
+            {
+                let one = decay(1.0, at - row.get::<i64, _>("at"), hl.long);
+                let spam_label = row.get::<String, _>("label") == "spam";
+                let kinds: Vec<String> = row.get("kinds");
+                let keys: Vec<Vec<u8>> = row.get("keys");
+                for key in kinds.into_iter().zip(keys) {
+                    let entry = sums.entry(key).or_default();
+                    if spam_label {
+                        entry.0 -= one;
+                    } else {
+                        entry.1 -= one;
+                    }
+                }
+            }
+            for (key, (spam_left, ham_left)) in &sums {
+                assert!(
+                    spam_left.abs() < tolerance && ham_left.abs() < tolerance,
+                    "seed {seed}: {key:?} counts minus claims ({spam_left}, {ham_left})\n{}",
+                    trace.join("\n")
+                );
+            }
+        }
+    }
+}
+
+/// Backends of this test store waiting for any lock.
+async fn waiting_backends(conn: &mut sqlx::PgConnection) -> i64 {
+    sqlx::query("SELECT pg_stat_clear_snapshot()")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    sqlx::query_scalar(
+        "SELECT COUNT(DISTINCT l.pid) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid \
+         WHERE NOT l.granted AND a.application_name = current_setting('application_name')",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap()
+}
+
+/// A report holds its fingerprint from before it claims until it commits:
+/// a purge that comes meanwhile waits for it, then deletes the fingerprint
+/// with that claim and count, or neither (never a deadlock, never a claim
+/// of a deleted fingerprint).
+#[tokio::test]
+async fn a_purge_waits_for_a_report_of_its_fingerprint() {
+    let store = Arc::new(testing::store().await);
+    let hash = 0x0000_4444_5555_6668i64;
+    store
+        .spam()
+        .apply_sightings(&[sighting(1, hash, 1, false, NOW)], 64)
+        .await
+        .unwrap();
+    store
+        .spam()
+        .report_fingerprint(&report("u", 1, "o", "spam", NOW), hash, 3)
+        .await
+        .unwrap();
+    // Hold u's claim, so u's next report stops after the fingerprint.
+    let mut held = store.pool.acquire().await.unwrap();
+    sqlx::raw_sql("BEGIN; SELECT 1 FROM spam_report WHERE area = 'campaign' FOR UPDATE")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let reporting = {
+        let store = store.clone();
+        tokio::spawn(async move {
+            store
+                .spam()
+                .report_fingerprint(&report("u", 2, "o", "ham", NOW + 1), hash, 3)
+                .await
+        })
+    };
+    testing::wait_for_waiter(&mut held, "the report never waited for its claim").await;
+    let purging = {
+        let store = store.clone();
+        tokio::spawn(async move { store.spam().purge_fingerprints(NOW + 31 * DAY, 100).await })
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while waiting_backends(&mut held).await < 2 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the purge never waited"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    sqlx::raw_sql("COMMIT").execute(&mut *held).await.unwrap();
+    drop(held);
+    let reported = reporting.await.unwrap();
+    let purged = purging.await.unwrap();
+    assert!(reported.is_ok(), "{reported:?}");
+    assert_eq!(purged.unwrap(), 1);
+    let mut conn = store.pool.acquire().await.unwrap();
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM spam_report")
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+    assert_eq!(left, 0, "the claim went with its fingerprint");
+}
+
+/// A purge checks a claim's age again on the row it deletes: one a
+/// correction gave anew while the purge waited stays, with what it counts.
+#[tokio::test]
+async fn a_purge_keeps_a_claim_corrected_meanwhile() {
+    let store = Arc::new(testing::store().await);
+    let hl = half_lives();
+    let keys = [("address".to_owned(), b"q".to_vec())];
+    store
+        .spam()
+        .report_reputation(&report("r", 1, "o", "spam", NOW - 400 * DAY), &keys, hl)
+        .await
+        .unwrap();
+    // A correction, between its claim and its commit.
+    let mut held = store.pool.acquire().await.unwrap();
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "BEGIN; UPDATE spam_report SET label = 'ham', at = {NOW}, \
+           label_order = decode('ff', 'hex') WHERE reporter = 'r'"
+    )))
+    .execute(&mut *held)
+    .await
+    .unwrap();
+    let purge = {
+        let store = store.clone();
+        tokio::spawn(async move {
+            store
+                .spam()
+                .purge_reputation(NOW - DAY, NOW - DAY, NOW, hl, 0.01, 100)
+                .await
+                .unwrap()
+        })
+    };
+    testing::wait_for_waiter(&mut held, "the purge never waited for the correction").await;
+    sqlx::raw_sql("COMMIT").execute(&mut *held).await.unwrap();
+    drop(held);
+    purge.await.unwrap();
+    let mut conn = store.pool.acquire().await.unwrap();
+    let claims: i64 = sqlx::query_scalar("SELECT count(*) FROM spam_report")
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+    assert_eq!(claims, 1, "the corrected claim counts a ham given now");
+}
+
+/// A reset that comes while a first report is between its claim and its
+/// counts waits for it: afterwards the claim names the key exactly when
+/// the key has counters.
+#[tokio::test]
+async fn a_reset_and_a_first_report_leave_claims_and_counters_agreeing() {
+    let store = Arc::new(testing::store().await);
+    let hl = half_lives();
+    let keys = vec![("ip".to_owned(), b"z".to_vec())];
+    store
+        .execute_sql(
+            "INSERT INTO spam_reputation (org_id, kind, key, messages, first_seen, updated_at) \
+             VALUES ('o', 'ip', 'z'::bytea, 1, 1800000000, 1800000000)",
+        )
+        .await;
+    // Hold the counters, so the report stops after its claim.
+    let mut held = store.pool.acquire().await.unwrap();
+    sqlx::raw_sql("BEGIN; SELECT 1 FROM spam_reputation FOR UPDATE")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let reporting = {
+        let store = store.clone();
+        let keys = keys.clone();
+        tokio::spawn(async move {
+            store
+                .spam()
+                .report_reputation(&report("r", 5, "o", "spam", NOW), &keys, hl)
+                .await
+                .unwrap()
+        })
+    };
+    testing::wait_for_waiter(&mut held, "the report never waited for its counters").await;
+    let resetting = {
+        let store = store.clone();
+        tokio::spawn(async move { store.spam().reset_reputation("ip", b"z").await.unwrap() })
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while waiting_backends(&mut held).await < 2 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the reset never waited"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    sqlx::raw_sql("COMMIT").execute(&mut *held).await.unwrap();
+    drop(held);
+    reporting.await.unwrap();
+    resetting.await.unwrap();
+    let mut conn = store.pool.acquire().await.unwrap();
+    let named: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM spam_report WHERE keys @> ARRAY['z'::bytea]")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+    let counters: i64 = sqlx::query_scalar("SELECT count(*) FROM spam_reputation")
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+    assert_eq!((named, counters), (0, 0), "the reset came after the report");
+}
+
+/// A correction never takes a counter below zero. The purge deletes a
+/// counter and the claims counted on it separately, a bounded number of
+/// each per run, so a claim whose label decayed to almost nothing can
+/// outlive its counter by a run; another reporter's ham then writes the
+/// counter anew with no spam, and the late claim's correction takes its
+/// spam back from there.
+#[tokio::test]
+async fn a_correction_never_takes_a_counter_below_zero() {
+    let store = testing::store().await;
+    let spam = store.spam();
+    let hl = half_lives();
+    let keys = [("address".to_owned(), b"z".to_vec())];
+    spam.report_reputation(&report("r1", 1, "o", "spam", NOW), &keys, hl)
+        .await
+        .unwrap();
+    // 190 days on, the spam is 2^-6.3 of a message (under 0.013): its
+    // counter purged, its claim still to go.
+    let late = NOW + 190 * DAY;
+    store
+        .execute_sql("DELETE FROM spam_reputation WHERE key = 'z'::bytea")
+        .await;
+    spam.report_reputation(&report("r2", 2, "o", "ham", late), &keys, hl)
+        .await
+        .unwrap();
+    spam.report_reputation(&report("r1", 1, "o", "ham", late), &keys, hl)
+        .await
+        .unwrap();
+    let row = &spam.reputation(&["o".into()], &keys).await.unwrap()[0];
+    assert!(row.spam >= 0.0 && close(row.ham, 2.0), "{row:?}");
 }

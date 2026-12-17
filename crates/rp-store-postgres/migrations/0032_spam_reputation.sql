@@ -103,21 +103,30 @@ CREATE TABLE spam_fingerprint_report (
 -- Report claims: the only record of what a reporter's reports counted
 -- (rp_store::spam::decide_claim). Per area (reputation, campaign), reporter
 -- (an account, or admin) and claim key (`digest`: the organization's
--- reference to the copy for a user, the message digest for an
--- administrator or an import, the fingerprint for a campaign): the label
+-- reference to the copy for a user, the copy without an organization for
+-- an administrator or an import (the message digest with the sender's
+-- keys), the fingerprint for a campaign): the label
 -- counted, where it falls in the order labels were given (one told late
 -- never replaces one given after it), when it was given, and what it was
 -- counted on, fixed by the first report: the keys (`kinds`, `keys`, in
 -- parallel) for reputation, the fingerprint (`target`) for a campaign. A
 -- correction takes the old label back and counts the new one on those, so
 -- every counter is the sum over the claims of their stored keys.
+--
+-- A claim lives exactly as long as the counts it stands for. A campaign
+-- claim goes with its fingerprint, in the statement that deletes it (the
+-- foreign key below), and never by age while the fingerprint exists:
+-- campaign counts do not decay. A reputation claim stays until what it
+-- counted has decayed below the amount the counters' own purge drops
+-- (spam_decay of one message since `at`), and a reset of a key removes the
+-- key from every claim in the transaction that deletes its counters.
 CREATE TABLE spam_report (
     area TEXT NOT NULL,
     reporter TEXT NOT NULL,
     digest BYTEA NOT NULL,
     org_id TEXT NOT NULL,
     label TEXT NOT NULL,
-    target BIGINT,
+    target BIGINT REFERENCES spam_fingerprint (hash) ON DELETE CASCADE,
     kinds TEXT[] NOT NULL DEFAULT '{}',
     keys BYTEA[] NOT NULL DEFAULT '{}',
     at BIGINT NOT NULL,
@@ -127,8 +136,11 @@ CREATE TABLE spam_report (
     PRIMARY KEY (area, reporter, digest)
 );
 -- A reporter's earlier claim of a campaign is found by the fingerprint's
--- bands (two fingerprints within distance 3 share one), not by reading
--- every claim of the reporter: an administrator's imports make many.
+-- bands, not by reading every claim of the reporter: an administrator's
+-- imports make many. Two fingerprints within distance 3 always share one
+-- of the four 16-bit bands; campaign.maxDistance accepts up to 12, and
+-- beyond 3 a claim, like a lookup, nearest() and the analyzer (all limited
+-- to the bands alike), is found only when a band agrees.
 CREATE INDEX spam_report_campaign_band0 ON spam_report (reporter, spam_band(target, 0))
     WHERE area = 'campaign';
 CREATE INDEX spam_report_campaign_band1 ON spam_report (reporter, spam_band(target, 1))
@@ -137,7 +149,11 @@ CREATE INDEX spam_report_campaign_band2 ON spam_report (reporter, spam_band(targ
     WHERE area = 'campaign';
 CREATE INDEX spam_report_campaign_band3 ON spam_report (reporter, spam_band(target, 3))
     WHERE area = 'campaign';
-CREATE INDEX spam_report_at ON spam_report (at);
+CREATE INDEX spam_report_at ON spam_report (at) WHERE area = 'reputation';
+-- The claims of a fingerprint, deleted with it.
+CREATE INDEX spam_report_target ON spam_report (target) WHERE target IS NOT NULL;
+-- The claims counted on a key, which its reset removes it from.
+CREATE INDEX spam_report_keys ON spam_report USING gin (keys) WHERE area = 'reputation';
 
 -- The keys each delivered copy had, per organization and the
 -- organization's reference to the copy (rp_spam::reputation::token). A

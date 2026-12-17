@@ -55,8 +55,10 @@
 //!    scope deliveries are recorded and counted in anyway.
 //! 3. One reporter reports one copy once, whatever messages carry it and
 //!    however often: the claim is the copy's reference, not the message
-//!    (an administrator's: the message's digest, so one copy counts once
-//!    in the global counters). The claim is the only record of what was
+//!    (an administrator's: the copy named without an organization, by the
+//!    message's digest and its sender's keys, so one copy counts once in
+//!    the global counters and two senders of one text are two copies,
+//!    [`SpamHasher::admin_claim`]). The claim is the only record of what was
 //!    counted, on which keys (`rp_store::spam::decide_claim`): a
 //!    correction takes the reporter's own label back on those keys and
 //!    counts the new one there, never on another presentation's network,
@@ -212,6 +214,39 @@ impl SpamHasher {
         hash.update([0]);
         hash.update(copy);
         hash.finalize()[..16].to_vec()
+    }
+
+    /// An administrator's (or an import's) claim key of a copy (rule 3):
+    /// the message's digest and the keys the copy was counted on that name
+    /// its sender, the address and the domain when the copy is
+    /// authenticated, else the network. No organization enters it, so one
+    /// copy is one claim in every organization it was delivered to, from
+    /// any network if it is authenticated; two senders of one text (one
+    /// digest) are two claims. The network of an authenticated copy stays
+    /// out, as it does in the copy itself ([`reputation::copy_id`]).
+    pub fn admin_claim(&self, digest: &[u8; 32], keys: &[(String, Vec<u8>)]) -> Vec<u8> {
+        let authenticated = keys
+            .iter()
+            .any(|(kind, _)| kind == KeyKind::Domain.as_str());
+        let mut named: Vec<_> = keys
+            .iter()
+            .filter(|(kind, _)| !authenticated || kind != KeyKind::Ip.as_str())
+            .collect();
+        named.sort();
+        named.dedup();
+        let mut hash = Sha256::new();
+        hash.update((self.key.len() as u64).to_be_bytes());
+        hash.update(&self.key);
+        hash.update(b"rp-spam administrator claim");
+        hash.update([0]);
+        hash.update(digest);
+        for (kind, key) in named {
+            hash.update((kind.len() as u64).to_be_bytes());
+            hash.update(kind.as_bytes());
+            hash.update((key.len() as u64).to_be_bytes());
+            hash.update(key);
+        }
+        hash.finalize().to_vec()
     }
 
     /// A campaign's sender, for its sketches.
@@ -579,20 +614,21 @@ impl ReputationTrainer {
         };
         // The claim key (rule 3, `decide_claim` rule 4): a user's is the
         // organization's reference to the copy, so one reporter reports one
-        // copy once whatever message carries it; an administrator's is the
-        // message's digest, which no organization changes, so one copy
-        // counts once in the global counters.
+        // copy once whatever message carries it; an administrator's names
+        // the copy without an organization ([`SpamHasher::admin_claim`]),
+        // so one copy counts once in the global counters and another
+        // sender's copy of the same text is another claim.
         let (claim, hashed): (Vec<u8>, Vec<(String, Vec<u8>)>) = match delivered {
-            Some((_, keys)) if event.source.is_admin() => (event.view.digest.to_vec(), keys),
-            Some((reference, keys)) => (reference.to_vec(), keys),
+            Some((reference, keys)) if !event.source.is_admin() => (reference.to_vec(), keys),
+            Some((_, keys)) => (self.hasher.admin_claim(&event.view.digest, &keys), keys),
             // Rule 4.
-            None if event.source.is_admin() => (
-                event.view.digest.to_vec(),
-                message_keys(event.raw, event.view, &self.hostname)
+            None if event.source.is_admin() => {
+                let keys: Vec<_> = message_keys(event.raw, event.view, &self.hostname)
                     .iter()
                     .map(|k| (k.kind.as_str().to_owned(), self.hasher.key(k)))
-                    .collect(),
-            ),
+                    .collect();
+                (self.hasher.admin_claim(&event.view.digest, &keys), keys)
+            }
             None => return Ok(None),
         };
         if hashed.is_empty() {
