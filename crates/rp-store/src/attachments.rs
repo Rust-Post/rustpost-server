@@ -9,7 +9,9 @@ pub struct AttachmentPolicyRecord {
     /// The custom list, or `None` to use the built-in one.
     pub extensions: Option<Vec<String>>,
     pub block_encrypted: bool,
-    /// 1 at the first save, one more at each.
+    /// A new value at every save, from one sequence for every domain: it
+    /// grows, and never repeats, not even for a domain deleted and created
+    /// again.
     pub revision: i64,
     pub updated_at: i64,
 }

@@ -139,6 +139,16 @@ impl PostgresStore {
         conn
     }
 
+    /// Makes every read and write of attachment policies fail from now on,
+    /// as they would with the database down: for the temporary failures
+    /// of docs/attachments.md.
+    pub async fn break_attachment_policies(&self) {
+        sqlx::raw_sql("ALTER TABLE attachment_policy RENAME TO attachment_policy_unavailable")
+            .execute(&self.pool)
+            .await
+            .unwrap();
+    }
+
     /// Takes the lock of an account's row on a connection of its own and
     /// keeps it (see [`HeldAccount`]).
     pub async fn hold_account(&self, account: AccountId) -> HeldAccount {

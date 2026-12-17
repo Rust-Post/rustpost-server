@@ -58,13 +58,14 @@ pub async fn save(
         .map(|list| serde_json::to_string(list).unwrap_or_else(|_| "[]".into()));
     let sql = if expected == 0 {
         format!(
-            "INSERT INTO attachment_policy ({COLUMNS}) VALUES ($1, $2, $3, $4, 1, $5) \
+            "INSERT INTO attachment_policy ({COLUMNS}) \
+             VALUES ($1, $2, $3, $4, nextval('attachment_policy_revision'), $5) \
              ON CONFLICT (domain) DO NOTHING RETURNING {COLUMNS}"
         )
     } else {
         format!(
             "UPDATE attachment_policy SET enabled = $2, extensions = $3, block_encrypted = $4, \
-             revision = revision + 1, updated_at = $5 \
+             revision = nextval('attachment_policy_revision'), updated_at = $5 \
              WHERE domain = $1 AND revision = $6 RETURNING {COLUMNS}"
         )
     };

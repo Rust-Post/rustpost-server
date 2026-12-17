@@ -9,3 +9,8 @@ CREATE TABLE attachment_policy (
     revision BIGINT NOT NULL,
     updated_at BIGINT NOT NULL
 );
+
+-- Revisions come from one sequence for every domain, so a revision is
+-- never given twice: not after a domain is deleted and created again,
+-- whose missing row reads as revision 0 again.
+CREATE SEQUENCE attachment_policy_revision;

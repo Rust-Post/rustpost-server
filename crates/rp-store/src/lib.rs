@@ -1089,7 +1089,8 @@ pub trait Store: Send + Sync + 'static {
 
     /// The stored policies of those of `domains` that have one.
     async fn attachment_policies(&self, domains: &[String]) -> Result<Vec<AttachmentPolicyRecord>>;
-    /// Saves `record` as revision `expected + 1`, only if the stored
+    /// Saves `record` under a new revision, taken from one sequence for
+    /// every domain so that none is ever given twice, only if the stored
     /// revision is `expected` (0: none stored), in one statement, and
     /// returns what was saved; `None` when the revision was another.
     /// `NotFound` for an unknown domain. `record.revision` is ignored.
