@@ -458,6 +458,51 @@ docs/sieve.md section 6 is the design; the shapes are its section 6.1.
 - Folder paths and forwarding targets appear in traces (below) for the
   retention period; that is what the trace is for.
 
+### Blocked attachments
+
+Each domain's blocked attachment types: the file extensions refused in
+mail to and from it, and whether archives protected by a password are
+refused too. docs/attachments.md is the design; the shapes are its
+section 6.
+
+| Request | Who | Result |
+|---|---|---|
+| `GET /api/admin/domains/{name}/attachments` | server_admin; domain_admin of it | `AttachmentPolicy`; 404 for an unknown domain |
+| `PUT /api/admin/domains/{name}/attachments` `UpdateAttachmentPolicy` | server_admin; domain_admin of it | `AttachmentPolicy`; 404 for an unknown domain; 409 `attachments.changed` when it was saved since `expectedRevision`; 422 `request.invalid` with `extension.invalid` on `extensions[i]` (the first bad one) or `value.range` on `extensions` (more than 500) |
+
+```jsonc
+// AttachmentPolicy
+{ "domain": "example.org",
+  "enabled": true,
+  "useDefaults": true,
+  "extensions": ["ade", "adp", ...],    // the list in force, sorted
+  "blockEncrypted": false,
+  "defaults": ["ade", "adp", ...],      // the built-in list, sorted
+  "revision": 0,                        // 0 until the first save
+  "updatedAt": null }                   // unix seconds of the last save
+
+// UpdateAttachmentPolicy: every field but extensions is required
+{ "enabled": true,
+  "useDefaults": false,
+  "extensions": ["exe", ".JS"],         // ignored when useDefaults is true
+  "blockEncrypted": true,
+  "expectedRevision": 0 }
+```
+
+- `PUT` replaces the whole policy, and only if nobody saved it since the
+  `revision` the console read: send that back as `expectedRevision`. On
+  409 read it again and show the administrator what changed.
+- Extensions are trimmed, lower-cased, a leading dot removed and
+  duplicates dropped; each is 1 to 32 characters of `a-z`, `0-9`, `-`
+  and `_`. An empty custom list with `enabled` is allowed: then only
+  `blockEncrypted` can refuse.
+- `useDefaults` follows the built-in list as it changes between releases;
+  a custom list does not change by itself. Deleting the domain deletes its
+  policy.
+- Changes are read by every message from the database, so they apply at
+  once on every node. Refused inbound mail is traced as `rejected` with
+  reason `attachment`.
+
 ### Tracking center and logs
 
 The tracking center answers "what happened to this message". The server
@@ -580,7 +625,7 @@ belong to a kind are absent. Clients ignore kinds they do not know.
 | `delivered` | both | `recipient`, `mailbox` (the folder's role: `inbox`, `junk`, `trash`, `archive`, … or `other`), `path`, and `local: true` in outbound traces | stored in that folder; one event per folder. Traces written before mail filters have `inbox` or `junk` and no `path` |
 | `redirected` | both | `recipient`, `to` (addresses), `queueId` | the filter queued a redirected copy; the copy has its own outbound trace with `submitted.source: "filter"` |
 | `autoreply` | both | `recipient`, `source` (`vacation_response` \| `script`), `to`, `sent` (bool), `reason` (`not_stored`, `spam`, `null_sender`, `own_address`, `auto_submitted`, `list`, `bulk`, `automated_sender`, `not_addressed`, `recent`, `limit`; null when sent), `queueId` | an automatic reply was or was not sent; a sent one has its own outbound trace with `submitted.source: "autoreply"` and a null sender |
-| `rejected` | inbound | `recipient` (null after DATA), `stage` (`rcpt` \| `data`), `reason`, `reply` | refused with `reply`. `reason`: `unknown_recipient`, `relay_denied`, `dnsbl`, `blocked` (stage `rcpt`), `spam`, `dmarc`, `dnsbl`, `blocked`, `sieve` (stage `data`); `blocked` is the administrator's block list, `sieve` means every recipient's filter refused it |
+| `rejected` | inbound | `recipient` (null after DATA), `stage` (`rcpt` \| `data`), `reason`, `reply` | refused with `reply`. `reason`: `unknown_recipient`, `relay_denied`, `dnsbl`, `blocked` (stage `rcpt`), `attachment`, `spam`, `dmarc`, `dnsbl`, `blocked`, `sieve` (stage `data`); `attachment` is a blocked attachment type or a password-protected archive (docs/attachments.md), `blocked` is the administrator's block list, `sieve` means every recipient's filter refused it |
 | `deferred` | inbound | `recipient`, `reply` | we could not store it and answered 4xx |
 | `submitted` | outbound | `account`, `source`, `clientIp` (null for web), `tls` (bool) | a signed-in user handed it in |
 | `queued` | outbound | `queueId` | it is in the outbound queue |

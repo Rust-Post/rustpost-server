@@ -1,0 +1,379 @@
+//! The blocked attachments section of the admin API (docs/attachments.md
+//! 6) through the real web router and a disposable PostgreSQL store.
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use http_body_util::BodyExt;
+use rp_blob::FsBlobStore;
+use rp_mail::Mail;
+use rp_mail::admin::{Grant, NewUser};
+use serde_json::{Value, json};
+use std::sync::Arc;
+use tempfile::TempDir;
+use tower::ServiceExt;
+
+const HOST: &str = "mail.example.net";
+fn test_password() -> &'static str {
+    static PASSWORD: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| rp_core::AccountId::generate().to_string());
+    PASSWORD.as_str()
+}
+
+struct Env {
+    _dir: TempDir,
+    router: Router,
+    mail: Mail,
+}
+
+async fn env() -> Env {
+    let dir = tempfile::tempdir().unwrap();
+    let store = rp_store_postgres::testing::store().await;
+    let blobs = FsBlobStore::new(dir.path().join("blobs"));
+    let mail = Mail::new(Arc::new(store), Arc::new(blobs));
+    mail.create_domain("example.org").await.unwrap();
+    mail.create_domain("other.org").await.unwrap();
+    for (address, grants) in [
+        ("root@example.org", vec![Grant::server_admin()]),
+        ("dana@example.org", vec![Grant::domain_admin("example.org")]),
+        ("ana@example.org", vec![]),
+        ("otto@other.org", vec![]),
+    ] {
+        mail.add_user(NewUser {
+            address: address.into(),
+            display_name: address.split('@').next().unwrap().into(),
+            password: test_password().into(),
+            quota_bytes: None,
+            grants,
+            directory: None,
+        })
+        .await
+        .unwrap();
+    }
+    let mut config = rp_http::Config::new();
+    config.allow_insecure_http = true;
+    config.hostname = HOST.into();
+    let router = rp_http::router(mail.clone(), &config).unwrap();
+    Env {
+        _dir: dir,
+        router,
+        mail,
+    }
+}
+
+impl Env {
+    async fn send(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+        cookie: &str,
+    ) -> (StatusCode, Value) {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", HOST);
+        if method != "GET" {
+            request = request.header("x-rustpost-request", "1");
+        }
+        if body.is_some() {
+            request = request.header("content-type", "application/json");
+        }
+        if !cookie.is_empty() {
+            request = request.header("cookie", cookie);
+        }
+        let body = body.map(|b| Body::from(b.to_string())).unwrap_or_default();
+        let mut request = request.body(body).unwrap();
+        request
+            .extensions_mut()
+            .insert(rp_http::Peer("192.0.2.1:50000".parse().unwrap()));
+        let response = self.router.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let cookie = response
+            .headers()
+            .get("set-cookie")
+            .map(|v| v.to_str().unwrap().split(';').next().unwrap().to_owned());
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let mut body = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap()
+        };
+        if let Some(cookie) = cookie {
+            body = json!({ "cookie": cookie });
+        }
+        (status, body)
+    }
+
+    async fn login(&self, address: &str) -> String {
+        let body = json!({"username": address, "password": test_password()});
+        let (status, reply) = self.send("POST", "/api/auth/login", Some(body), "").await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        reply["cookie"].as_str().unwrap().to_owned()
+    }
+}
+
+fn put(enabled: bool, use_defaults: bool, extensions: Value, block: bool, revision: i64) -> Value {
+    json!({ "enabled": enabled, "useDefaults": use_defaults, "extensions": extensions,
+        "blockEncrypted": block, "expectedRevision": revision })
+}
+
+const PATH: &str = "/api/admin/domains/example.org/attachments";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_domain_starts_with_the_defaults_and_follows_them() {
+    let env = env().await;
+    let root = env.login("root@example.org").await;
+    let (status, policy) = env.send("GET", PATH, None, &root).await;
+    assert_eq!(status, StatusCode::OK, "{policy}");
+    let defaults: Vec<&str> = rp_mail::attachments::DEFAULT_BLOCKED.to_vec();
+    assert_eq!(
+        policy,
+        json!({ "domain": "example.org", "enabled": true, "useDefaults": true,
+            "extensions": defaults, "blockEncrypted": false, "defaults": defaults,
+            "revision": 0, "updatedAt": null })
+    );
+    // useDefaults keeps following the built-in list; the list sent is
+    // ignored.
+    let (status, saved) = env
+        .send(
+            "PUT",
+            PATH,
+            Some(put(true, true, json!(["not valid!"]), true, 0)),
+            &root,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["extensions"], json!(defaults));
+    assert_eq!(saved["useDefaults"], true);
+    assert_eq!(saved["blockEncrypted"], true);
+    assert_eq!(saved["revision"], 1);
+    assert!(saved["updatedAt"].as_i64().unwrap() > 1_700_000_000);
+    // Unknown domain.
+    let (status, problem) = env
+        .send(
+            "GET",
+            "/api/admin/domains/nope.test/attachments",
+            None,
+            &root,
+        )
+        .await;
+    assert_eq!(
+        (status, &problem["code"]),
+        (StatusCode::NOT_FOUND, &json!("not_found"))
+    );
+    let (status, _) = env
+        .send(
+            "PUT",
+            "/api/admin/domains/nope.test/attachments",
+            Some(put(true, true, json!([]), false, 0)),
+            &root,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_custom_list_is_normalised_and_saved_by_compare_and_set() {
+    let env = env().await;
+    let root = env.login("root@example.org").await;
+    let dana = env.login("dana@example.org").await;
+    let body = put(
+        true,
+        false,
+        json!(["exe", " .JS ", "EXE", "appref-ms"]),
+        false,
+        0,
+    );
+    let (status, saved) = env.send("PUT", PATH, Some(body), &dana).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["extensions"], json!(["appref-ms", "exe", "js"]));
+    assert_eq!(
+        (&saved["useDefaults"], &saved["revision"]),
+        (&json!(false), &json!(1))
+    );
+    let (_, read) = env.send("GET", PATH, None, &root).await;
+    assert_eq!(read, saved);
+
+    // A second administrator saving from revision 0 is told.
+    let (status, problem) = env
+        .send(
+            "PUT",
+            PATH,
+            Some(put(false, true, json!([]), false, 0)),
+            &root,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(problem["code"], "attachments.changed");
+    let (_, read) = env.send("GET", PATH, None, &root).await;
+    assert_eq!(read, saved);
+    // From the revision read, it goes through.
+    let (status, saved) = env
+        .send(
+            "PUT",
+            PATH,
+            Some(put(true, false, json!([]), true, 1)),
+            &root,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(
+        (
+            &saved["extensions"],
+            &saved["blockEncrypted"],
+            &saved["revision"]
+        ),
+        (&json!([]), &json!(true), &json!(2))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bad_lists_are_unprocessable() {
+    let env = env().await;
+    let root = env.login("root@example.org").await;
+    let body = put(true, false, json!(["exe", "e x", "/"]), false, 0);
+    let (status, problem) = env.send("PUT", PATH, Some(body), &root).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(problem["code"], "request.invalid");
+    assert_eq!(
+        problem["errors"],
+        json!([{ "field": "extensions[1]", "code": "extension.invalid" }])
+    );
+    let long = "a".repeat(33);
+    let (_, problem) = env
+        .send(
+            "PUT",
+            PATH,
+            Some(put(true, false, json!([long]), false, 0)),
+            &root,
+        )
+        .await;
+    assert_eq!(
+        problem["errors"],
+        json!([{ "field": "extensions[0]", "code": "extension.invalid" }])
+    );
+    let many: Vec<String> = (0..501).map(|i| format!("x{i}")).collect();
+    let (status, problem) = env
+        .send(
+            "PUT",
+            PATH,
+            Some(put(true, false, json!(many), false, 0)),
+            &root,
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        problem["errors"],
+        json!([{ "field": "extensions", "code": "value.range" }])
+    );
+    // Nothing was saved.
+    let (_, read) = env.send("GET", PATH, None, &root).await;
+    assert_eq!(read["revision"], 0);
+    // A field left out is a bad request body.
+    let (status, _) = env
+        .send("PUT", PATH, Some(json!({ "enabled": true })), &root)
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_admins_of_the_domain_may_read_or_change_it() {
+    let env = env().await;
+    let dana = env.login("dana@example.org").await;
+    let ana = env.login("ana@example.org").await;
+    let other = "/api/admin/domains/other.org/attachments";
+    let (status, problem) = env.send("GET", other, None, &dana).await;
+    assert_eq!(
+        (status, &problem["code"]),
+        (StatusCode::FORBIDDEN, &json!("admin.forbidden"))
+    );
+    let (status, _) = env
+        .send(
+            "PUT",
+            other,
+            Some(put(false, true, json!([]), false, 0)),
+            &dana,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // An unknown domain is not hers either: 403, not 404.
+    let (status, _) = env
+        .send(
+            "GET",
+            "/api/admin/domains/nope.test/attachments",
+            None,
+            &dana,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    for cookie in [&ana, ""] {
+        let (status, _) = env.send("GET", PATH, None, cookie).await;
+        assert!(
+            status == StatusCode::FORBIDDEN || status == StatusCode::UNAUTHORIZED,
+            "{status}"
+        );
+    }
+    let (_, read) = env
+        .send("GET", other, None, &env.login("root@example.org").await)
+        .await;
+    assert_eq!(read["revision"], 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deleting_a_domain_deletes_its_policy() {
+    let env = env().await;
+    let root = env.login("root@example.org").await;
+    env.mail.create_domain("empty.org").await.unwrap();
+    let path = "/api/admin/domains/empty.org/attachments";
+    let (status, _) = env
+        .send(
+            "PUT",
+            path,
+            Some(put(false, true, json!([]), false, 0)),
+            &root,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = env
+        .send("DELETE", "/api/admin/domains/empty.org", None, &root)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    env.mail.create_domain("empty.org").await.unwrap();
+    let (_, read) = env.send("GET", path, None, &root).await;
+    assert_eq!(
+        (&read["revision"], &read["enabled"]),
+        (&json!(0), &json!(true))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_openapi_document_describes_the_section() {
+    let env = env().await;
+    let (status, doc) = env.send("GET", "/api/admin/openapi.json", None, "").await;
+    assert_eq!(status, StatusCode::OK);
+    let operations = &doc["paths"]["/api/admin/domains/{name}/attachments"];
+    for method in ["get", "put"] {
+        assert!(
+            operations[method]["responses"]["200"].is_object(),
+            "{method}"
+        );
+    }
+    for code in ["403", "404", "409", "422"] {
+        assert!(operations["put"]["responses"][code].is_object(), "{code}");
+    }
+    let schemas = &doc["components"]["schemas"];
+    for field in [
+        "useDefaults",
+        "extensions",
+        "defaults",
+        "revision",
+        "updatedAt",
+    ] {
+        assert!(
+            schemas["AttachmentPolicy"]["properties"][field].is_object(),
+            "{field}"
+        );
+    }
+    assert!(schemas["UpdateAttachmentPolicy"]["properties"]["expectedRevision"].is_object());
+}

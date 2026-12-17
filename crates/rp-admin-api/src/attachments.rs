@@ -1,0 +1,164 @@
+//! The "Blocked attachments" section of docs/admin-api.md
+//! (docs/attachments.md 6): a domain's policy, read and saved by
+//! compare-and-set on its revision. Validation lives in
+//! `rp_mail::attachments`.
+
+use crate::Admin;
+use crate::auth::Authz;
+use crate::error::{ApiError, FieldError, Problem};
+use crate::extract::JsonBody;
+use axum::Json;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use rp_mail::attachments::{
+    AttachmentPolicy as PolicyRecord, AttachmentPolicyChange, DEFAULT_BLOCKED, PolicyError,
+};
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
+
+type Result<T> = std::result::Result<T, ApiError>;
+
+const CSRF_DESCRIPTION: &str = "Must be `1` on every request that changes state.";
+
+/// A domain's blocked attachment types.
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentPolicy {
+    pub domain: String,
+    /// Off: nothing is refused for its type or for a password.
+    pub enabled: bool,
+    /// The list is the built-in one, and follows it as it changes.
+    pub use_defaults: bool,
+    /// The list in force, sorted.
+    #[schema(example = json!(["bat", "exe", "js"]))]
+    pub extensions: Vec<String>,
+    /// Archives protected by a password are refused too.
+    pub block_encrypted: bool,
+    /// The built-in list, sorted.
+    pub defaults: Vec<&'static str>,
+    /// 0 until the first save; send it back as `expectedRevision`.
+    pub revision: i64,
+    /// Unix seconds of the last save; null before the first.
+    pub updated_at: Option<i64>,
+}
+
+impl From<PolicyRecord> for AttachmentPolicy {
+    fn from(r: PolicyRecord) -> Self {
+        Self {
+            domain: r.domain,
+            enabled: r.enabled,
+            use_defaults: r.use_defaults,
+            extensions: r.extensions,
+            block_encrypted: r.block_encrypted,
+            defaults: DEFAULT_BLOCKED.to_vec(),
+            revision: r.revision,
+            updated_at: r.updated_at,
+        }
+    }
+}
+
+/// The whole policy, saved only if it is still at `expectedRevision`.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateAttachmentPolicy {
+    pub enabled: bool,
+    pub use_defaults: bool,
+    /// Ignored when `useDefaults` is true. Trimmed, lower-cased, a leading
+    /// dot removed, duplicates dropped; each 1 to 32 characters of `a-z`,
+    /// `0-9`, `-` and `_`; at most 500.
+    #[serde(default)]
+    #[schema(example = json!(["exe", ".JS"]))]
+    pub extensions: Vec<String>,
+    pub block_encrypted: bool,
+    /// The `revision` the change was made from.
+    pub expected_revision: u64,
+}
+
+impl From<PolicyError> for ApiError {
+    fn from(error: PolicyError) -> Self {
+        match error {
+            PolicyError::NotFound => ApiError::not_found(),
+            PolicyError::InvalidExtension(i) => ApiError::invalid(vec![FieldError::new(
+                format!("extensions[{i}]"),
+                "extension.invalid",
+            )]),
+            PolicyError::TooManyExtensions => ApiError::field("extensions", "value.range"),
+            PolicyError::Changed => ApiError::new(
+                StatusCode::CONFLICT,
+                "attachments.changed",
+                "The policy changed since it was read; read it again",
+            ),
+            PolicyError::Mail(error) => ApiError::server(error),
+        }
+    }
+}
+
+/// A domain's blocked attachment types (server_admin; domain_admin of it).
+#[utoipa::path(
+    get, path = "/api/admin/domains/{name}/attachments", tag = "attachments",
+    params(("name" = String, Path, description = "The domain")),
+    responses(
+        (status = 200, body = AttachmentPolicy),
+        (status = 401, description = "`auth.required`", body = Problem,
+         content_type = "application/problem+json"),
+        (status = 403, description = "`admin.forbidden`", body = Problem,
+         content_type = "application/problem+json"),
+        (status = 404, description = "`not_found`", body = Problem,
+         content_type = "application/problem+json"),
+    )
+)]
+pub async fn get_policy(
+    State(admin): State<Admin>,
+    authz: Authz,
+    Path(name): Path<String>,
+) -> Result<Json<AttachmentPolicy>> {
+    authz.require_domain(&name)?;
+    Ok(Json(admin.mail.attachment_policy(&name).await?.into()))
+}
+
+/// Replaces a domain's blocked attachment types (server_admin;
+/// domain_admin of it), if nobody saved them since `expectedRevision`.
+#[utoipa::path(
+    put, path = "/api/admin/domains/{name}/attachments", tag = "attachments",
+    params(
+        ("name" = String, Path, description = "The domain"),
+        ("X-RustPost-Request" = String, Header, description = CSRF_DESCRIPTION),
+    ),
+    request_body = UpdateAttachmentPolicy,
+    responses(
+        (status = 200, body = AttachmentPolicy),
+        (status = 401, description = "`auth.required`", body = Problem,
+         content_type = "application/problem+json"),
+        (status = 403, description = "`admin.forbidden`", body = Problem,
+         content_type = "application/problem+json"),
+        (status = 404, description = "`not_found`", body = Problem,
+         content_type = "application/problem+json"),
+        (status = 409, description = "`attachments.changed`: saved by someone else since \
+         `expectedRevision`", body = Problem, content_type = "application/problem+json"),
+        (status = 422, description = "`request.invalid` with `extension.invalid` (on \
+         `extensions[i]`, the first bad one) or `value.range` (more than 500)",
+         body = Problem, content_type = "application/problem+json"),
+    )
+)]
+pub async fn update_policy(
+    State(admin): State<Admin>,
+    authz: Authz,
+    Path(name): Path<String>,
+    JsonBody(body): JsonBody<UpdateAttachmentPolicy>,
+) -> Result<Json<AttachmentPolicy>> {
+    authz.require_domain(&name)?;
+    let change = AttachmentPolicyChange {
+        enabled: body.enabled,
+        use_defaults: body.use_defaults,
+        extensions: body.extensions,
+        block_encrypted: body.block_encrypted,
+        expected_revision: i64::try_from(body.expected_revision).unwrap_or(i64::MAX),
+    };
+    Ok(Json(
+        admin
+            .mail
+            .update_attachment_policy(&name, change)
+            .await?
+            .into(),
+    ))
+}
