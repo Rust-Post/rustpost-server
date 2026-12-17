@@ -20,7 +20,8 @@
 //!    never has to cut it, and never more than [`settled_budget`]. The
 //!    clock is read again after every await, and every attempt gets an
 //!    equal share of what remains for the attempts that may still follow
-//!    (nodes whose breaker is not open), in whole milliseconds. Waiting
+//!    (nodes whose breaker would grant a request now), in whole
+//!    milliseconds. Waiting
 //!    for the engine's CPU gate to prepare the text spends the same
 //!    budget.
 //! 3. When no AI node answers with a score in time, the signal is absent:
@@ -396,10 +397,14 @@ impl Dispatcher {
             // Rule 2: what is left, read after the last await.
             let remaining = deadline.saturating_sub(self.clock.now());
             // The nodes that may still be asked: this one and the later
-            // ones whose breaker is not open.
-            let open = |i: usize| counted && self.nodes[i].breaker.state() == State::Open;
+            // ones whose breaker would grant a request now (not open, and
+            // no probe of theirs out).
+            let refuses = |i: usize| {
+                let node = &self.nodes[i];
+                counted && !node.breaker.would_grant(node.target)
+            };
             let candidates = (step..count)
-                .filter(|s| *s == step || !open((first + s) % count))
+                .filter(|s| *s == step || !refuses((first + s) % count))
                 .count();
             let share = (MAX_ATTEMPTS - attempts).min(candidates).max(1) as u32;
             let limit = Duration::from_millis((remaining / share).as_millis() as u64);
@@ -549,14 +554,21 @@ impl SpamAnalyzer for RemoteLlmAnalyzer {
                 message_text(&view.subject, view.body_text(), max_tokens)
             });
             let wait = end.saturating_duration_since(Instant::now());
-            let text = match tokio::time::timeout(wait, prepare).await {
+            let prepared = tokio::time::timeout(wait, prepare).await;
+            let text = match prepared {
                 Ok(Some(text)) => text,
-                Ok(None) => return Err(Failure::Error("preparing the text failed".into())),
-                // This node's own load, not an AI node's failure.
-                Err(_) => {
-                    return Err(Failure::Skipped(
-                        "this node was too busy to prepare the text in time".into(),
-                    ));
+                // Rule 9: a delivery left without the signal is counted and
+                // warned, whatever the reason. Neither is an AI node's
+                // failure: no breaker hears of it.
+                Ok(None) | Err(_) => {
+                    let why = match prepared {
+                        Ok(None) => "preparing the text failed",
+                        _ => "this node was too busy to prepare the text in time",
+                    };
+                    if input.purpose == Purpose::Delivery {
+                        self.dispatcher.unavailable(why);
+                    }
+                    return Err(Failure::Skipped(why.into()));
                 }
             };
             if text.is_empty() {

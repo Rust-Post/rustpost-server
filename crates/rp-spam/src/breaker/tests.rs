@@ -677,3 +677,42 @@ fn the_gauge_follows_the_state() {
     probe.succeeded();
     assert_eq!(metrics.snapshot().breaker_state, 0);
 }
+
+/// `would_grant` says what `ask` would do, in every phase, and changes
+/// nothing.
+#[test]
+fn would_grant_matches_ask_and_asks_nothing() {
+    let clock = FakeClock::new();
+    let breaker = Breaker::with_clock(config(2, 1_000, 500, 7), clock.clone(), None);
+    // Closed.
+    assert!(breaker.would_grant(7));
+    breaker.ask(7).unwrap().failed();
+    breaker.ask(7).unwrap().failed();
+    // Open, before its time: refuses, as ask does.
+    assert!(!breaker.would_grant(7));
+    assert!(breaker.ask(7).is_none());
+    // Another target is never refused.
+    assert!(breaker.would_grant(8));
+    clock.advance(1_000);
+    // Half-open, probe not out: grants; asking it again changes nothing.
+    assert!(breaker.would_grant(7));
+    assert!(breaker.would_grant(7));
+    assert_eq!(breaker.state(), State::HalfOpen);
+    let probe = breaker.ask(7).unwrap();
+    assert!(probe.is_probe());
+    // Half-open with the probe out: refuses, as ask does.
+    assert_eq!(breaker.state(), State::HalfOpen);
+    assert!(!breaker.would_grant(7));
+    assert!(breaker.ask(7).is_none());
+    // The probe's time limit passes: failed at that limit, open again.
+    clock.advance(500);
+    assert!(!breaker.would_grant(7));
+    assert!(breaker.ask(7).is_none());
+    clock.advance(1_000);
+    assert!(breaker.would_grant(7));
+    drop(probe);
+    let probe = breaker.ask(7).unwrap();
+    probe.succeeded();
+    assert!(breaker.would_grant(7));
+    assert_eq!(breaker.state(), State::Closed);
+}

@@ -663,12 +663,18 @@ async fn timeouts_of_analyses_our_load_cut_short_do_not_count() {
 async fn the_engines_remaining_time_is_the_budget() {
     use crate::engine::tests::Fake;
     let net = Scripted::new(vec![Node::Hole]);
-    let dispatcher = Arc::new(Dispatcher::new(
-        vec!["https://ai0.test".into()],
-        net.clone(),
-        Arc::new(breaker::SystemClock::default()),
-        None,
-    ));
+    let metrics = Arc::new(Metrics::default());
+    let warnings = Arc::new(Mutex::new(Vec::new()));
+    let sink = warnings.clone();
+    let dispatcher = Arc::new(
+        Dispatcher::new(
+            vec!["https://ai0.test".into()],
+            net.clone(),
+            Arc::new(breaker::SystemClock::default()),
+            Some(metrics.clone()),
+        )
+        .with_warn(move |text| sink.lock().unwrap().push(text)),
+    );
     let mut cpu = Fake::new("heuristics", Kind::Cpu, "HTML_ONLY");
     cpu.sleep = Duration::from_millis(700);
     let mut settings = Settings::default();
@@ -708,4 +714,43 @@ async fn the_engines_remaining_time_is_the_budget() {
         report.status
     );
     assert_eq!(dispatcher.status()[0].breaker, "closed");
+    // Review D3: left without the signal, so counted and warned (rule 9),
+    // though no AI node is to blame.
+    assert_eq!(
+        report.status,
+        crate::engine::Status::Skipped("this node was too busy to prepare the text in time".into())
+    );
+    // Both messages went without it: the first because the silent node
+    // used up its time, the second for this node's load.
+    assert_eq!(metrics.snapshot().ai_unavailable, 2);
+    // One warning a minute at most.
+    let warnings = warnings.lock().unwrap().clone();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+}
+
+/// Review: a node whose probe is out refuses every request, so it must not
+/// take half of the healthy node's time.
+#[tokio::test(start_paused = true)]
+async fn review_a_probing_node_halves_the_healthy_nodes_share() {
+    let net = Scripted::new(vec![Node::Slow(600, 0.9), Node::Hole]);
+    let d = dispatcher(
+        net.clone(),
+        2,
+        Arc::new(PausedClock(tokio::time::Instant::now())),
+    );
+    let t1 = target("https://ai1.test");
+    for _ in 0..BREAKER_FAILURES {
+        d.breaker(1).ask(t1).unwrap().failed();
+    }
+    tokio::time::advance(BREAKER_OPEN + Duration::from_secs(1)).await;
+    let _probe = d.breaker(1).ask(t1).unwrap();
+    let mut results = Vec::new();
+    for _ in 0..6 {
+        results.push(
+            d.score(&question(), BUDGET, BUDGET, Purpose::Delivery, 1)
+                .await
+                .map(|s| s.fraud),
+        );
+    }
+    assert!(results.iter().all(|r| r.is_ok()), "{results:?}");
 }
