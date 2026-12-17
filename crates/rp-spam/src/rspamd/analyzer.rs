@@ -10,8 +10,13 @@
 //!    Rspamd sent (a 4xx, an answer too large or unreadable) proves it is
 //!    up, so one odd message cannot open the breaker for all mail.
 //! 4. The request's own time limit is shorter than the engine's limit for
-//!    an analyzer (`limits.analyzerTimeoutMs`), so a slow Rspamd ends in
-//!    the client's timeout, which counts. When the engine drops the
+//!    this analyzer (`limits.analyzerTimeoutMs`, or less when
+//!    `limits.totalTimeoutMs` ends first: `engine::analyzer_deadline`), so
+//!    a slow Rspamd ends in the client's timeout, which counts, as long as
+//!    the check had at least half the time the settings give one
+//!    ([`settled_timeout`]). When this node's own load (waiting for the
+//!    engine's gate) left it less, its timeout is ours, not Rspamd's, and
+//!    does not count. When the engine drops the
 //!    request earlier (its total deadline after waiting for parsing, or a
 //!    closed session), that is our cancellation and does not count.
 //! 5. A test from the console (`Purpose::Test`) asks Rspamd without the
@@ -81,6 +86,31 @@ pub fn request_timeout(settings: &Settings) -> Duration {
     Duration::from_millis(settings.rspamd.timeout_ms.min(engine - margin).max(1))
 }
 
+/// What a check gets when nothing on this node holds it up: the configured
+/// limit, within the whole analysis's limit less its margin (rule 4).
+pub fn settled_timeout(settings: &Settings) -> Duration {
+    let total = Duration::from_millis(settings.limits.total_timeout_ms);
+    let margin = (total / 10).min(Duration::from_millis(200));
+    request_timeout(settings).min(total.saturating_sub(margin).max(Duration::from_millis(1)))
+}
+
+/// The time limit of the check about to start (rule 4):
+/// [`request_timeout`], and within an analysis never past what the engine
+/// still gives this analyzer, less a tenth of it (at most 200 ms).
+pub fn check_timeout(settings: &Settings) -> Duration {
+    let configured = request_timeout(settings);
+    match crate::engine::analyzer_deadline() {
+        Some(deadline) => {
+            let given = deadline.saturating_duration_since(std::time::Instant::now());
+            let margin = (given / 10).min(Duration::from_millis(200));
+            configured
+                .min(given.saturating_sub(margin))
+                .max(Duration::from_millis(1))
+        }
+        None => configured,
+    }
+}
+
 impl Error {
     /// Whether this says Rspamd is unavailable (rule 3).
     pub fn is_outage(&self) -> bool {
@@ -119,11 +149,15 @@ impl SpamAnalyzer for RspamdAnalyzer {
                 }
                 Purpose::Test => None,
             };
+            let timeout = check_timeout(settings);
+            // Rule 4: a timeout counts only when our own load did not
+            // shorten the check below half of what the settings give.
+            let fair = timeout >= settled_timeout(settings) / 2;
             let result = self
                 .client
                 .check(
                     &settings.rspamd,
-                    request_timeout(settings),
+                    timeout,
                     input.raw.clone(),
                     &input.envelope,
                 )
@@ -137,10 +171,11 @@ impl SpamAnalyzer for RspamdAnalyzer {
                 }
                 Err(error) => {
                     if let Some(permit) = permit {
-                        if error.is_outage() {
-                            permit.failed();
-                        } else {
-                            permit.succeeded();
+                        match &error {
+                            // Dropped unanswered: a cancellation.
+                            Error::Timeout { .. } if !fair => drop(permit),
+                            error if error.is_outage() => permit.failed(),
+                            _ => permit.succeeded(),
                         }
                     }
                     Err(match error {
