@@ -435,7 +435,12 @@ impl World {
                     _ => false,
                 };
                 if !ok {
-                    return Err(format!("{account} ({source}) trained {scope:?}"));
+                    // The case, not the account's id.
+                    let index = self.account_index(*account);
+                    return Err(format!(
+                        "account #{index} ({source}) trained a {} scope not its own",
+                        scope.kind
+                    ));
                 }
             }
         }
@@ -493,7 +498,7 @@ impl World {
                         .map(|l| l.label.clone());
                     if learned.as_deref() != Some(latest.label.as_str()) {
                         return Err(format!(
-                            "{account} email {email}: latest row {} says {}, the user scope holds {learned:?}",
+                            "account #{account_index} email {email}: latest row {} says {}, the user scope holds {learned:?}",
                             latest.id, latest.label
                         ));
                     }
@@ -538,7 +543,7 @@ impl World {
                     let heard = heard_last.get(&(*account, email)).copied();
                     if heard != Some(row.label.as_str()) {
                         return Err(format!(
-                            "{account} email {email}: learned {} last, listeners last heard {heard:?}",
+                            "account #{account_index} email {email}: learned {} last, listeners last heard {heard:?}",
                             row.label
                         ));
                     }
@@ -559,7 +564,7 @@ impl World {
                     .count() as u64;
                 if learned > self.policy.daily_limit + slack {
                     return Err(format!(
-                        "{account} learned {learned} in a day, over {}",
+                        "account #{account_index} learned {learned} in a day, over {}",
                         self.policy.daily_limit
                     ));
                 }

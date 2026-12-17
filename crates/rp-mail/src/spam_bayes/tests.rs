@@ -42,6 +42,12 @@ impl TrainingListener for Recorder {
     }
 }
 
+/// A password for a test account. Never used to sign in: generated, not
+/// written here.
+fn password() -> String {
+    rp_core::AccountId::generate().to_string()
+}
+
 struct World {
     _dir: tempfile::TempDir,
     mail: Mail,
@@ -63,11 +69,11 @@ async fn world(settings: Settings) -> World {
     let other = mail.create_org("p").await.unwrap();
     mail.add_domain(other, "other.org").await.unwrap();
     let ana = mail
-        .create_user(org, "ana@example.org", "Ana", "pw-ana-123456".into())
+        .create_user(org, "ana@example.org", "Ana", password())
         .await
         .unwrap();
     let ben = mail
-        .create_user(other, "ben@other.org", "Ben", "pw-ben-123456".into())
+        .create_user(other, "ben@other.org", "Ben", password())
         .await
         .unwrap();
     let engine = Arc::new(Engine::new(
@@ -819,7 +825,7 @@ async fn nothing_is_queued_until_the_worker_starts() {
     let org = mail.create_org("o").await.unwrap();
     mail.add_domain(org, "example.org").await.unwrap();
     let ana = mail
-        .create_user(org, "ana@example.org", "Ana", "pw-ana-123456".into())
+        .create_user(org, "ana@example.org", "Ana", password())
         .await
         .unwrap();
     let m = mail.deliver(&ana, message(1, true)).await.unwrap();
@@ -1243,12 +1249,7 @@ async fn retold_across_an_organization(ana_at: i64, cid_at: i64) -> (Label, Vec<
     );
     let cid = w
         .mail
-        .create_user(
-            w.ana.org_id,
-            "cid@example.org",
-            "Cid",
-            "pw-cid-123456".into(),
-        )
+        .create_user(w.ana.org_id, "cid@example.org", "Cid", password())
         .await
         .unwrap();
     let newsletter = message(7, true);
