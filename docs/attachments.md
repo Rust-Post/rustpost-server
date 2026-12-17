@@ -9,6 +9,11 @@ This is not a virus scanner. It looks at file names and at the inside of
 archives, and it can refuse archives protected by a password, which no
 scanner can open.
 
+It does not see, today: files a client finds inside a text body
+(uuencode, yEnc, BinHex), files inside Outlook's `winmail.dat` (TNEF),
+the inside of gzip, bzip2 or tar files, and the entry names inside RAR
+and 7z archives (only their password protection is judged).
+
 ## 1. Rules
 
 1. A message is refused when one of its files has an extension on the
@@ -16,26 +21,42 @@ scanner can open.
    dot of the file name, lower case, after removing trailing dots and white
    space (`Invoice.PDF.exe.` has extension `exe`). A name that carries a
    path (`C:\x\run.exe`, `bin/run.exe`) is read from its last `/` or `\`.
-2. "Its files" are every MIME part with a name (`filename` or `name`
-   parameter, RFC 2231 and encoded words decoded; both when a part gives
-   both), at any depth, including the parts of attached messages, and
-   every entry of a ZIP archive among them. An entry's names are those of
-   the central directory, of its Info-ZIP Unicode path and of its local
-   header, as extractors read one or the other. A ZIP inside a ZIP is
-   opened too (one level), and so is a RAR or 7z inside a ZIP for rule 3.
-   A ZIP is recognised by its name (`.zip`) or by its first bytes.
+   A name with a NUL is checked both whole and cut at its first NUL, as
+   extractors and clients differ.
+2. When readers disagree, every reading is checked. "Its files" are every
+   MIME part with a name, at any depth, including the parts of attached
+   messages: every `filename` and `name` parameter of the part, all of
+   them when a parameter is repeated or given both plain and in RFC 2231
+   form, encoded words decoded. A `message/rfc822` part's own name is not
+   checked (clients save it as a message; its content is scanned). Every
+   entry of a ZIP archive among them is a file too, under every name it
+   has: the central directory's, the Info-ZIP Unicode path in the central
+   and in the local extra field, and the local header's. Entries are found
+   both through the central directory (every end-of-directory record that
+   leads to one) and by walking the local headers, so that an entry only
+   one kind of extractor finds is still seen. A ZIP inside a ZIP is opened
+   too (one level), and so is a RAR or 7z inside a ZIP for rule 3; a ZIP
+   inside that is not opened, and counts as a file that cannot be checked
+   (rule 4). A ZIP, RAR or 7z is recognised by its name, by its
+   `Content-Type` or by its first bytes.
 3. When the policy has `blockEncrypted`, a message is also refused when it
    carries an archive protected by a password: a ZIP with an encrypted
    entry, a RAR (4 or 5) with encrypted headers or files, or a 7z whose
-   coders include AES. Archives are recognised by name or first bytes; a
-   RAR or 7z known by its name is looked for in its first MiB, after a
-   self-extractor's code, as their extractors do. A 7z usually keeps its
-   coders in a packed header (`-mhc`, the default): that header is
-   unpacked (LZMA, LZMA2 or stored) and read once; when the header itself
-   is encrypted (`-mhe`), its own coders say so.
-4. An archive that cannot be read (truncated, malformed, over the limits
-   of section 4) is not refused for that reason alone. Its outer name is
-   still checked under rule 1.
+   coders include AES. A RAR or 7z known by its name or type is looked for
+   in its first MiB, after a self-extractor's code, as their extractors do.
+   A 7z usually keeps its coders in a packed header (`-mhc`, the default):
+   that header is unpacked (LZMA, LZMA2 or stored) and read once; when the
+   header itself is encrypted (`-mhe`), its own coders say so.
+4. The scan fails closed. When a policy could refuse something (its list
+   is not empty, or it has `blockEncrypted`), a message the scan cannot
+   finish is refused as "could not be checked": the MIME parser stopped at
+   one of its limits; a limit of section 4 was reached; a part that may be
+   an archive has a transfer encoding the scan cannot decode; an archive
+   (by name, type or bytes) where neither the central directory nor the
+   local headers can be read; a ZIP nested deeper than rule 2 opens; and,
+   under `blockEncrypted`, a 7z header packed with a coder the scan cannot
+   unpack, or a RAR whose headers cannot be walked. An attacker must not
+   be able to turn "not seen" into "allowed".
 5. Inbound mail (the MX listener): the policy is that of the domain of
    each envelope recipient as written in `RCPT TO` (an alias's domain, not
    its account's). One SMTP transaction only holds recipients whose
@@ -91,7 +112,7 @@ with `?` for any other character; JMAP carries it as it is.
 
 | Where | Reply |
 |---|---|
-| Inbound, end of DATA | `550 5.7.1 attachment type not allowed: <name>` or `550 5.7.1 password-protected archive not allowed: <name>` |
+| Inbound, end of DATA | `550 5.7.1 attachment type not allowed: <name>`, `550 5.7.1 password-protected archive not allowed: <name>` or `550 5.7.1 attachment could not be checked: <name>` |
 | Inbound, RCPT with another policy | `452 4.5.3 send this recipient in another message` |
 | Submission | `554 5.7.1` + the same text; JMAP `forbiddenToSend` with it as `description` |
 | Local delivery (DSN) | `5.7.1` + the same text |
@@ -101,13 +122,24 @@ The message trace records an inbound refusal as `Rejected` with reason
 
 ## 4. Limits
 
-The scan reads at most 1000 MIME parts, 10 000 archive entries per archive
-and decompresses a nested ZIP only up to 32 MiB. It decodes the transfer
-encoding only of parts that may be archives (it decodes the first bytes of
-every part to tell). Past a limit it stops looking in that part (rule 4).
-A 7z header is unpacked under the same 32 MiB limit, and all that one
-message makes the scan decompress is at most 128 MiB, so that many small
-bombs cannot cost more than one large one.
+Limits bound the work the scan does, not only what it outputs; reaching
+any of them refuses the message under rule 4. Per message:
+
+- 1000 MIME parts, and the MIME parser's own depth and nesting limits;
+- 10 000 archive entries in all archives together, counting every entry
+  the central directories and the local-header walk find; an entry whose
+  local header was already read (two directory entries pointing at one
+  header) counts again but is not read again;
+- 128 MiB of decompressed output in all, 32 MiB for any one nested ZIP or
+  7z header;
+- 64 MiB of compressed input fed to decoders in all, so that blocks that
+  produce nothing (empty deflate blocks, LZMA2 chunks that reset state)
+  still spend the budget; a 7z header may hold at most 4096 LZMA2 chunks.
+
+The transfer encoding of a part is decoded in full (within the message
+size) before its first bytes are judged, so the bytes judged are those a
+client sees. Arithmetic on sizes and offsets read from archives is
+checked: an overflow makes the archive unreadable (rule 4), never a panic.
 
 ## 5. Storage
 
