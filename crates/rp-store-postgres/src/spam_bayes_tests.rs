@@ -836,6 +836,7 @@ async fn learners_to_tell_again_are_kept_per_row_and_superseded() {
         listener: listener.into(),
         error: "down".into(),
         next_try,
+        stalled: false,
     };
     // Only a trained row is finished.
     assert!(!spam.finish_spam_feedback("01", vec![], 10).await.unwrap());
@@ -1016,6 +1017,7 @@ async fn finishing_an_earlier_row_keeps_later_rows_records() {
         listener: "corpus".into(),
         error: "down".into(),
         next_try: 50,
+        stalled: false,
     };
     assert!(
         spam.finish_spam_feedback("02", vec![retry], 10)
@@ -1051,6 +1053,7 @@ async fn learner_retellings_are_counted_in_the_store() {
                 listener: l.into(),
                 error: "down".into(),
                 next_try: 0,
+                stalled: false,
             })
             .to_vec();
         spam.finish_spam_feedback(id, retries, 10).await.unwrap();
@@ -1091,4 +1094,50 @@ async fn learner_retellings_are_counted_in_the_store() {
     let due = spam.due_spam_tells(1000, 10).await.unwrap();
     let rspamd = due.iter().find(|d| d.feedback.id == "01").unwrap();
     assert_eq!((rspamd.attempts, rspamd.stalls), (1, 2));
+}
+
+/// A learner that answered "not yet" when a row was finished spent no
+/// try: its record starts as one stall (feedback queue rule 6); a failed
+/// one as one try.
+#[tokio::test]
+async fn a_not_yet_record_starts_as_a_stall() {
+    use rp_store::spam::SpamTellRetry;
+    let store = testing::store().await;
+    let spam = store.spam();
+    let ana = account(&store, "ana").await;
+    let user = BayesScopeKey::new("user", &ana.id.to_string());
+    spam.add_spam_feedback(vec![feedback("01", ana.id, 7, "spam")])
+        .await
+        .unwrap();
+    let mut t = training(7, "spam", &[1], 10);
+    t.feedback = Some("01".into());
+    t.scopes = vec![user];
+    spam.bayes_train(t).await.unwrap();
+    let retry = |listener: &str, stalled| SpamTellRetry {
+        listener: listener.into(),
+        error: "x".into(),
+        next_try: 50,
+        stalled,
+    };
+    assert!(
+        spam.finish_spam_feedback(
+            "01",
+            vec![retry("reputation", true), retry("corpus", false)],
+            10
+        )
+        .await
+        .unwrap()
+    );
+    let mut due: Vec<_> = spam
+        .due_spam_tells(100, 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|d| (d.listener, d.attempts, d.stalls))
+        .collect();
+    due.sort();
+    assert_eq!(
+        due,
+        [("corpus".to_owned(), 1, 0), ("reputation".to_owned(), 0, 1)]
+    );
 }

@@ -30,7 +30,7 @@ impl TrainingListener for Recorder {
     fn trained<'a>(
         &'a self,
         event: &'a Trained<'a>,
-    ) -> BoxFuture<'a, std::result::Result<(), String>> {
+    ) -> BoxFuture<'a, std::result::Result<(), rp_spam::Untaken>> {
         self.0.lock().unwrap().push((
             event.account.map(str::to_owned),
             event.label,
@@ -871,7 +871,10 @@ impl TrainingListener for Unruly {
     fn name(&self) -> &'static str {
         "unruly"
     }
-    fn trained<'a>(&'a self, _: &'a Trained<'a>) -> BoxFuture<'a, std::result::Result<(), String>> {
+    fn trained<'a>(
+        &'a self,
+        _: &'a Trained<'a>,
+    ) -> BoxFuture<'a, std::result::Result<(), rp_spam::Untaken>> {
         use std::sync::atomic::Ordering::SeqCst;
         Box::pin(async move {
             if self.panics {
@@ -881,7 +884,7 @@ impl TrainingListener for Unruly {
             let left = self.failures.load(SeqCst);
             if left > 0 {
                 self.failures.store(left - 1, SeqCst);
-                return Err("not now".to_owned());
+                return Err(rp_spam::Untaken::Failed("not now".to_owned()));
             }
             Ok(())
         })
@@ -999,7 +1002,7 @@ async fn a_learner_that_hangs_is_waited_for_once_per_back_off() {
         fn trained<'a>(
             &'a self,
             _: &'a Trained<'a>,
-        ) -> BoxFuture<'a, std::result::Result<(), String>> {
+        ) -> BoxFuture<'a, std::result::Result<(), rp_spam::Untaken>> {
             self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Box::pin(std::future::pending())
         }
@@ -1209,10 +1212,10 @@ async fn retold_across_an_organization(ana_at: i64, cid_at: i64) -> (Label, Vec<
         fn trained<'a>(
             &'a self,
             event: &'a Trained<'a>,
-        ) -> BoxFuture<'a, std::result::Result<(), String>> {
+        ) -> BoxFuture<'a, std::result::Result<(), rp_spam::Untaken>> {
             Box::pin(async move {
                 if !self.failed.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                    return Err("blip".into());
+                    return Err(rp_spam::Untaken::Failed("blip".into()));
                 }
                 self.heard.lock().unwrap().push(event.label);
                 let mut kept = self.kept.lock().unwrap();

@@ -145,6 +145,33 @@ impl Given {
     }
 }
 
+/// Why a listener did not take an event.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Untaken {
+    /// Not yet: something the event needs is still on its way (a
+    /// delivery record in another node's write buffer). A fact about this
+    /// event, not about the listener: the queue tells it again later, and
+    /// spends no try and backs the listener off nowhere for it.
+    NotYet(String),
+    /// The listener failed.
+    Failed(String),
+}
+
+impl std::fmt::Display for Untaken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotYet(why) => write!(f, "not yet: {why}"),
+            Self::Failed(why) => f.write_str(why),
+        }
+    }
+}
+
+impl From<String> for Untaken {
+    fn from(error: String) -> Self {
+        Self::Failed(error)
+    }
+}
+
 /// Something that learns from training events.
 pub trait TrainingListener: Send + Sync + 'static {
     fn name(&self) -> &'static str;
@@ -153,7 +180,7 @@ pub trait TrainingListener: Send + Sync + 'static {
     /// Events may also arrive out of order (one told again late): a
     /// learner that keeps one label per message keeps the one with the
     /// latest [`Given`].
-    fn trained<'a>(&'a self, event: &'a Trained<'a>) -> BoxFuture<'a, Result<(), String>>;
+    fn trained<'a>(&'a self, event: &'a Trained<'a>) -> BoxFuture<'a, Result<(), Untaken>>;
 }
 
 #[cfg(test)]
