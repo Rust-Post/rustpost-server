@@ -34,7 +34,9 @@ and 7z archives (only their password protection is judged).
    and in the local extra field, and the local header's. Entries are found
    both through the central directory (every end-of-directory record that
    leads to one) and by walking the local headers, so that an entry only
-   one kind of extractor finds is still seen. A ZIP inside a ZIP is opened
+   one kind of extractor finds is still seen. A ZIP stored uncompressed in
+   another shows its own end record through it, and its entries are then
+   read as the outer archive's as well. A ZIP inside a ZIP is opened
    too (one level), and so is a RAR or 7z inside a ZIP for rule 3; a ZIP
    inside that is not opened, and counts as a file that cannot be checked
    (rule 4). A ZIP, RAR or 7z is recognised by its name, by its
@@ -51,9 +53,13 @@ and 7z archives (only their password protection is judged).
    is not empty, or it has `blockEncrypted`), a message the scan cannot
    finish is refused as "could not be checked": the MIME parser stopped at
    one of its limits; a limit of section 4 was reached; a part that may be
-   an archive has a transfer encoding the scan cannot decode; an archive
+   an archive (any part but a text part without a name) has a transfer
+   encoding the scan cannot decode; an archive
    (by name, type or bytes) where neither the central directory nor the
-   local headers can be read; a ZIP nested deeper than rule 2 opens; and,
+   local headers can be read, a ZIP entry known by its name to be an
+   archive but encrypted or packed with a method the scan does not
+   inflate among them; a ZIP nested deeper than rule 2 opens (a RAR or 7z
+   there too under `blockEncrypted`); and,
    under `blockEncrypted`, a 7z header packed with a coder the scan cannot
    unpack, or a RAR whose headers cannot be walked. An attacker must not
    be able to turn "not seen" into "allowed".
@@ -107,8 +113,11 @@ and cut to 64 characters. For an entry of an archive it is
 `<archive> (contains <entry>)`, each name cut on its own, and inside a
 nested archive `<archive> (contains <inner> (contains <entry>))`. An
 archive recognised by its bytes in a part without a name is
-`unnamed attachment`. SMTP replies and DSNs carry the text in US-ASCII,
-with `?` for any other character; JMAP carries it as it is.
+`unnamed attachment`; when the message itself could not be read through
+(a limit of the MIME parser, or the part limit), `<name>` is
+`the message`. SMTP replies and DSNs carry the text in US-ASCII, with `?`
+for any other character. JMAP's `description` is the text alone, without
+the SMTP code and as it is (`attachment type not allowed: run.exe`).
 
 | Where | Reply |
 |---|---|
@@ -127,9 +136,10 @@ any of them refuses the message under rule 4. Per message:
 
 - 1000 MIME parts, and the MIME parser's own depth and nesting limits;
 - 10 000 archive entries in all archives together, counting every entry
-  the central directories and the local-header walk find; an entry whose
-  local header was already read (two directory entries pointing at one
-  header) counts again but is not read again;
+  the central directories and the local-header walk find (so an archive
+  of more than 5000 files is past it), and every RAR header; an entry
+  whose local header was already read (two directory entries pointing at
+  one header) counts again but is not read again;
 - 128 MiB of decompressed output in all, 32 MiB for any one nested ZIP or
   7z header;
 - 64 MiB of compressed input fed to decoders in all, so that blocks that
@@ -165,8 +175,8 @@ revision 1 only if none exists; later saves update it only where
 
 | Request | Who | Answer |
 |---|---|---|
-| `GET /api/admin/domains/{name}/attachments` | server_admin; domain_admin of it | `AttachmentPolicy`; 404 for an unknown domain |
-| `PUT /api/admin/domains/{name}/attachments` `UpdateAttachmentPolicy` | server_admin; domain_admin of it | `AttachmentPolicy`; 409 `attachments.changed`; 422 `request.invalid` with `extension.invalid` or `value.range` |
+| `GET /api/admin/domains/{name}/attachments` | server_admin; domain_admin of it | `AttachmentPolicy`; 401 `auth.required`, 403 `admin.forbidden`, 404 `not_found` |
+| `PUT /api/admin/domains/{name}/attachments` `UpdateAttachmentPolicy` | server_admin; domain_admin of it | `AttachmentPolicy`; 401 `auth.required`; 403 `admin.forbidden` (also for a domain the caller does not administer that does not exist); 404 `not_found` for an unknown domain; 409 `attachments.changed`; 422 `request.invalid` with `extension.invalid` on `extensions[i]` or `value.range` on `extensions` |
 
 ```jsonc
 // AttachmentPolicy
@@ -188,10 +198,14 @@ revision 1 only if none exists; later saves update it only where
 ```
 
 Extensions are trimmed, lower-cased, a leading dot removed, duplicates
-dropped. Each must be 1 to 32 characters of `a-z`, `0-9`, `-` and `_`
-(`extension.invalid` names the first bad one); at most 500
-(`value.range`). An empty custom list with `enabled` is allowed: then only
-`blockEncrypted` can refuse.
+dropped. Each must be 1 to 32 characters of `a-z`, `0-9`, `-` and `_`:
+the first bad one is reported as field `extensions[i]`, where `i` is its
+index in the list as sent, with code `extension.invalid`. At most 500
+remain after duplicates are dropped; past that the field is `extensions`
+with code `value.range`. An empty custom list with `enabled` is allowed:
+then only `blockEncrypted` can refuse. Saving with `useDefaults` true
+stores no list: a custom list saved before is discarded, and the
+`extensions` sent are ignored (not even checked).
 
 ## 7. Webmail
 

@@ -467,8 +467,8 @@ section 6.
 
 | Request | Who | Result |
 |---|---|---|
-| `GET /api/admin/domains/{name}/attachments` | server_admin; domain_admin of it | `AttachmentPolicy`; 404 for an unknown domain |
-| `PUT /api/admin/domains/{name}/attachments` `UpdateAttachmentPolicy` | server_admin; domain_admin of it | `AttachmentPolicy`; 404 for an unknown domain; 409 `attachments.changed` when it was saved since `expectedRevision`; 422 `request.invalid` with `extension.invalid` on `extensions[i]` (the first bad one) or `value.range` on `extensions` (more than 500) |
+| `GET /api/admin/domains/{name}/attachments` | server_admin; domain_admin of it | `AttachmentPolicy`; 401 `auth.required`; 403 `admin.forbidden`; 404 `not_found` for an unknown domain |
+| `PUT /api/admin/domains/{name}/attachments` `UpdateAttachmentPolicy` | server_admin; domain_admin of it | `AttachmentPolicy`; 401 `auth.required`; 403 `admin.forbidden` (also for a domain the caller does not administer that does not exist); 404 `not_found` for an unknown domain; 409 `attachments.changed` when it was saved since `expectedRevision`; 422 `request.invalid`, with field `extensions[i]` (index in the list as sent, the first bad one) and code `extension.invalid`, or field `extensions` and code `value.range` (more than 500 after duplicates are dropped) |
 
 ```jsonc
 // AttachmentPolicy
@@ -497,8 +497,12 @@ section 6.
   and `_`. An empty custom list with `enabled` is allowed: then only
   `blockEncrypted` can refuse.
 - `useDefaults` follows the built-in list as it changes between releases;
-  a custom list does not change by itself. Deleting the domain deletes its
-  policy.
+  a custom list does not change by itself. Saving with `useDefaults` true
+  discards a custom list saved before; the `extensions` sent are then
+  ignored and not checked. Deleting the domain deletes its policy.
+- A message the scan cannot check through (a damaged archive, a limit) is
+  refused as `attachment could not be checked` (docs/attachments.md
+  rule 4).
 - Changes are read by every message from the database, so they apply at
   once on every node. Refused inbound mail is traced as `rejected` with
   reason `attachment`.
