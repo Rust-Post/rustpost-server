@@ -239,9 +239,12 @@ impl Model {
     /// dictionary only there, and a stream that resets it later decodes
     /// differently here, which fails the header that holds it (rule 4).
     fn decode(&mut self, rc: &mut Range<'_>, out: &mut Vec<u8>, end: usize) -> Option<()> {
-        // Input read past its end reads as zeros and is caught at the end;
-        // the output is bounded by `end` either way.
+        // Stop as soon as the input is used up: read on, zeros would make
+        // literals up to `end` that the scan never asked for.
         while out.len() < end {
+            if rc.bad {
+                return None;
+            }
             let pos = out.len();
             let pos_state = pos & ((1 << self.pb) - 1);
             let state = self.state;
@@ -325,34 +328,61 @@ impl Model {
     }
 }
 
+/// What a decoder did: the output when it is exactly the size asked for,
+/// and the input bytes read and output bytes produced, which count either
+/// way.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Decoded {
+    pub out: Option<Vec<u8>>,
+    pub read: usize,
+    pub produced: usize,
+}
+
 /// 7z's LZMA coder: five property bytes (lc/lp/pb, then the dictionary
-/// size, which a decoder that keeps everything does not need). The output
-/// when it is exactly `size` bytes, and the input bytes read.
-pub fn lzma(props: &[u8], packed: &[u8], size: usize) -> (Option<Vec<u8>>, usize) {
+/// size, which a decoder that keeps everything does not need).
+pub fn lzma(props: &[u8], packed: &[u8], size: usize) -> Decoded {
+    let nothing = Decoded {
+        out: None,
+        read: 0,
+        produced: 0,
+    };
     let Some((lc, lp, pb)) = props.first().copied().and_then(properties) else {
-        return (None, 0);
+        return nothing;
     };
     if props.len() != 5 {
-        return (None, 0);
+        return nothing;
     }
     let mut model = Model::new(lc, lp, pb);
     let mut rc = Range::new(packed);
     let mut out = Vec::new();
     let done = model.decode(&mut rc, &mut out, size);
-    (done.map(|()| out), rc.at)
+    Decoded {
+        read: rc.at,
+        produced: out.len(),
+        out: done.map(|()| out),
+    }
 }
 
 /// 7z's LZMA2 coder: chunks of LZMA or stored data (xz's format), at most
-/// `max_chunks` of them. The output when it is exactly `size` bytes, and
-/// the input bytes read.
-pub fn lzma2(packed: &[u8], size: usize, max_chunks: usize) -> (Option<Vec<u8>>, usize) {
+/// `max_chunks` of them.
+pub fn lzma2(packed: &[u8], size: usize, max_chunks: usize) -> Decoded {
     let mut at = 0;
-    let out = lzma2_chunks(packed, size, max_chunks, &mut at);
-    (out, at)
+    let mut out = Vec::new();
+    let done = lzma2_chunks(packed, size, max_chunks, &mut at, &mut out);
+    Decoded {
+        read: at,
+        produced: out.len(),
+        out: done.map(|()| out),
+    }
 }
 
-fn lzma2_chunks(packed: &[u8], size: usize, max_chunks: usize, at: &mut usize) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
+fn lzma2_chunks(
+    packed: &[u8],
+    size: usize,
+    max_chunks: usize,
+    at: &mut usize,
+    out: &mut Vec<u8>,
+) -> Option<()> {
     let mut model: Option<Model> = None;
     let mut chunks = 0;
     loop {
@@ -411,7 +441,7 @@ fn lzma2_chunks(packed: &[u8], size: usize, max_chunks: usize, at: &mut usize) -
         // Read whether or not it decodes.
         *at += compressed;
         let mut rc = Range::new(chunk);
-        model.decode(&mut rc, &mut out, end)?;
+        model.decode(&mut rc, out, end)?;
     }
-    (out.len() == size).then_some(out)
+    (out.len() == size).then_some(())
 }

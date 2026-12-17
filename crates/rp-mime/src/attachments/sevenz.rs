@@ -154,8 +154,16 @@ impl Streams {
         let end = start.checked_add(len).ok_or(Fail::Unreadable)?;
         let packed = data.get(start..end).ok_or(Fail::Unreadable)?;
         let fed = &packed[..packed.len().min(budget.input_left())];
-        let (out, consumed) = match coder.id.as_slice() {
-            COPY => (fed.get(..size).map(<[u8]>::to_vec), size.min(fed.len())),
+        let decoded = match coder.id.as_slice() {
+            COPY => {
+                let out = fed.get(..size).map(<[u8]>::to_vec);
+                let n = size.min(fed.len());
+                lzma::Decoded {
+                    out,
+                    read: n,
+                    produced: n,
+                }
+            }
             LZMA => lzma::lzma(&coder.props, fed, size),
             LZMA2 => lzma::lzma2(fed, size, MAX_LZMA2_CHUNKS),
             DEFLATE => {
@@ -165,17 +173,21 @@ impl Streams {
                     .take(u64::try_from(size).unwrap_or(u64::MAX).saturating_add(1))
                     .read_to_end(&mut out);
                 let consumed = usize::try_from(inflater.total_in()).unwrap_or(usize::MAX);
+                let produced = out.len();
                 let whole = read.is_ok() && out.len() == size;
-                (whole.then_some(out), consumed)
+                lzma::Decoded {
+                    out: whole.then_some(out),
+                    read: consumed,
+                    produced,
+                }
             }
             _ => return Err(Fail::Unreadable),
         };
-        budget.input(consumed)?;
-        match out {
-            Some(out) => {
-                budget.output(out.len())?;
-                Ok(out)
-            }
+        // What the decoder did counts, whether or not it succeeded.
+        budget.input(decoded.read)?;
+        budget.output(decoded.produced)?;
+        match decoded.out {
+            Some(out) => Ok(out),
             // Out of input budget before the header ended.
             None if fed.len() < packed.len() => Err(Fail::Limit),
             None => Err(Fail::Unreadable),

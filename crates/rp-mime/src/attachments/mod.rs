@@ -121,6 +121,9 @@ pub const MAX_INFLATED_TOTAL: usize = 4 * MAX_INFLATED;
 pub const MAX_INPUT_TOTAL: usize = 64 << 20;
 /// LZMA2 chunks a 7z header may hold.
 pub const MAX_LZMA2_CHUNKS: usize = 4096;
+/// Bytes searched in all for one message: signature sweeps of archives,
+/// stub searches, header and boundary checks.
+pub const MAX_SEARCHED: usize = 256 << 20;
 /// Characters of a file name in a reply.
 const MAX_NAME_CHARS: usize = 64;
 
@@ -285,6 +288,8 @@ pub(crate) struct Budget {
     pub output: usize,
     /// Compressed bytes fed to decoders, and stored bytes copied.
     pub input: usize,
+    /// Bytes searched (sweeps, signatures, headers, boundaries).
+    pub searched: usize,
 }
 
 impl Budget {
@@ -307,6 +312,16 @@ impl Budget {
 
     pub(crate) fn input(&mut self, n: usize) -> Result<(), Fail> {
         Self::spend(&mut self.input, n, MAX_INPUT_TOTAL)
+    }
+
+    /// Charged before the search: a search that would pass the limit is
+    /// not made.
+    pub(crate) fn search(&mut self, n: usize) -> Result<(), Fail> {
+        if n > MAX_SEARCHED.saturating_sub(self.searched) {
+            return Err(Fail::Limit);
+        }
+        self.searched += n;
+        Ok(())
     }
 
     /// What one more archive or 7z header may decompress to.
@@ -378,10 +393,79 @@ const MAX_STUB: usize = 1 << 20;
 /// The name a refusal gives when the message itself could not be read.
 const MESSAGE: &str = "the message";
 
-/// Where `signature` starts in the first [`MAX_STUB`] bytes of `data`.
-fn find_signature(data: &[u8], signature: &[u8]) -> Option<usize> {
+/// Where `signature` starts in the first [`MAX_STUB`] bytes of `data`;
+/// the bytes searched are charged first.
+fn find_signature(data: &[u8], signature: &[u8], budget: &mut Budget) -> Result<usize, Fail> {
     let window = &data[..data.len().min(MAX_STUB + signature.len())];
-    window.windows(signature.len()).position(|w| w == signature)
+    budget.search(window.len())?;
+    window
+        .windows(signature.len())
+        .position(|w| w == signature)
+        .ok_or(Fail::Unreadable)
+}
+
+/// The fields a part must give once: readers that take the first and
+/// readers that take the last see different parts otherwise.
+const SINGLE_FIELDS: [&str; 3] = [
+    "content-type",
+    "content-disposition",
+    "content-transfer-encoding",
+];
+
+/// Whether the header block gives one of [`SINGLE_FIELDS`] twice.
+fn doubled_field(header: &[u8]) -> bool {
+    let mut seen = [0usize; SINGLE_FIELDS.len()];
+    for line in header.split(|&b| b == b'\n') {
+        // Continuation lines start with white space.
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
+            continue;
+        };
+        if line.first().is_none_or(|b| b.is_ascii_whitespace()) {
+            continue;
+        }
+        let name = line[..colon].trim_ascii();
+        for (field, count) in SINGLE_FIELDS.iter().zip(&mut seen) {
+            if name.eq_ignore_ascii_case(field.as_bytes()) {
+                *count += 1;
+            }
+        }
+    }
+    seen.iter().any(|&n| n > 1)
+}
+
+/// Whether a multipart's structure can be trusted: one `boundary`
+/// parameter, and a body that holds it unless it is empty. The bytes
+/// looked at are charged as the search goes.
+fn sound_multipart(raw: &[u8], node: &BodyNode, budget: &mut Budget) -> Result<bool, Fail> {
+    let mut boundaries = node
+        .params
+        .iter()
+        .filter(|(key, _)| key.eq_ignore_ascii_case("boundary"));
+    let (Some((_, boundary)), None) = (boundaries.next(), boundaries.next()) else {
+        return Ok(false);
+    };
+    let body = raw
+        .get(node.offset_body as usize..node.offset_end as usize)
+        .unwrap_or_default();
+    let delimiter = format!("--{boundary}");
+    let window = &body[..body.len().min(MAX_SEARCHED.saturating_sub(budget.searched))];
+    let found = window
+        .windows(delimiter.len())
+        .position(|w| w == delimiter.as_bytes());
+    let blank = || body.iter().all(u8::is_ascii_whitespace);
+    match found {
+        Some(at) => {
+            budget.search(at + delimiter.len())?;
+            Ok(true)
+        }
+        None => {
+            budget.search(window.len())?;
+            if window.len() < body.len() {
+                return Err(Fail::Limit);
+            }
+            Ok(blank())
+        }
+    }
 }
 
 fn kind_by_bytes(head: &[u8]) -> Option<Kind> {
@@ -498,15 +582,30 @@ impl Scanner<'_> {
             self.unchecked(MESSAGE.to_owned());
             return Err(Halt::Exhausted);
         }
-        // A message part's name is a subject more often than a file name;
-        // what is inside it is read below.
-        let names = if node.is_message() {
-            Vec::new()
-        } else {
-            part_names(node)
-        };
+        let names = part_names(node);
         for name in &names {
             self.check(&[], name)?;
+        }
+        let path = [names
+            .first()
+            .map_or_else(|| "unnamed attachment".to_owned(), |n| display(n))];
+        // The header block is searched, and a multipart's body for its
+        // boundary.
+        let header = raw
+            .get(node.offset_header as usize..node.offset_body as usize)
+            .unwrap_or_default();
+        if let Err(fail) = self.budget.search(header.len()) {
+            return self.fail(&path, fail);
+        }
+        let sound = match node.is_multipart() {
+            true => sound_multipart(raw, node, &mut self.budget),
+            false => Ok(true),
+        };
+        match sound {
+            Ok(true) if !doubled_field(header) => {}
+            Ok(_) if node.is_multipart() => self.unchecked(MESSAGE.to_owned()),
+            Ok(_) => self.unchecked(label(&path)),
+            Err(fail) => return self.fail(&path, fail),
         }
         if node.is_multipart() {
             for child in &node.children {
@@ -518,9 +617,6 @@ impl Scanner<'_> {
             let source = crate::nested_source(raw, node);
             return self.node(&source, &nested.body);
         }
-        let path = [names
-            .first()
-            .map_or_else(|| "unnamed attachment".to_owned(), |n| display(n))];
         let Some(data) = crate::transfer_decoded(raw, node) else {
             // Any part may be an archive by its bytes, which the encoding
             // hides; a text part without a name is a body.
@@ -546,14 +642,10 @@ impl Scanner<'_> {
         }
         let result = match kind {
             Kind::Zip => return self.zip(path, data, depth),
-            Kind::Rar => match find_signature(data, RAR_MAGIC) {
-                Some(start) => rar::encrypted(&data[start..], &mut self.budget),
-                None => Err(Fail::Unreadable),
-            },
-            Kind::SevenZ => match find_signature(data, SEVENZ_MAGIC) {
-                Some(start) => sevenz::encrypted(&data[start..], &mut self.budget),
-                None => Err(Fail::Unreadable),
-            },
+            Kind::Rar => find_signature(data, RAR_MAGIC, &mut self.budget)
+                .and_then(|start| rar::encrypted(&data[start..], &mut self.budget)),
+            Kind::SevenZ => find_signature(data, SEVENZ_MAGIC, &mut self.budget)
+                .and_then(|start| sevenz::encrypted(&data[start..], &mut self.budget)),
         };
         match result {
             Ok(true) => Err(Halt::Refused(Refusal {

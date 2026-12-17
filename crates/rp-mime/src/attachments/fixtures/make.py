@@ -311,3 +311,9 @@ write("chunks.lzma2", stream)
 d = b"a" * 200
 write("lc4lp1.lzma2", chunk(0xE0, d, lzma1(d, 3, 0, 0), (0 * 5 + 1) * 9 + 4) + b"\x00")
 write("lc4lp1.bin", d)
+
+# Kept as the third review of the scanner crafted them (not generated here):
+# descriptor-over-local.zip (bit 3 with a local size that runs over a local
+# header no central header lists), directory-size-short.zip (an end record
+# whose directory size is too small), dup_disp.eml, dup_type.eml and
+# dup_boundary.eml (fields and parameters given twice).

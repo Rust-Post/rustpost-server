@@ -50,6 +50,11 @@ fn fresh() -> Budget {
     Budget::default()
 }
 
+/// A decoder's output and the input it read.
+fn pair(decoded: lzma::Decoded) -> (Option<Vec<u8>>, usize) {
+    (decoded.out, decoded.read)
+}
+
 /// A message with one text part and one attachment per `(headers, body)`;
 /// bodies are sent in base64.
 fn message(attachments: &[(&str, &[u8])]) -> Vec<u8> {
@@ -1049,12 +1054,21 @@ fn zip_layouts_some_extractors_open_are_read() {
 }
 
 #[test]
-fn an_attached_messages_own_name_is_not_a_file() {
+fn an_attached_messages_own_name_is_a_file_too() {
+    // Every reading wins over a subject that ends like an extension.
     let p = Policy::builtin();
     let inner = message(&[]);
-    let attached = "Content-Type: message/rfc822; name=\"Order from example.com\"\r\n\
+    let attached = "Content-Type: message/rfc822; name=\"x.hta\"";
+    assert_eq!(
+        kind_name(scan(&message(&[(attached, &inner)]), &p)),
+        blocked("x.hta")
+    );
+    let attached = "Content-Type: message/rfc822\r\n\
                     Content-Disposition: attachment; filename=\"Order from example.com\"";
-    assert_eq!(scan(&message(&[(attached, &inner)]), &p), None);
+    assert_eq!(
+        kind_name(scan(&message(&[(attached, &inner)]), &p)),
+        blocked("Order from example.com")
+    );
 }
 
 #[test]
@@ -1167,9 +1181,11 @@ fn directory_entries_sharing_a_header_read_it_once() {
     let raw = message(&[(&named("a.zip"), &outer)]);
     let (refusal, work) = scan_counted(&raw, &[Policy::builtin()]);
     assert_eq!(refusal, None);
-    // n directory entries outside and n inside; the headers walked are
-    // those the directories point at.
-    assert_eq!(work.entries, 2 * n);
+    // At the outer level the sweep finds the n central headers and the
+    // inner archive's 2n headers; the inner central header that points at
+    // offset 0 resolves to the outer local header, which leaves one inner
+    // local header unpointed. Opening the inner archive adds n.
+    assert_eq!(work.entries, 3 * n + 1);
     assert_eq!(work.input, MAGIC_LEN + inner.len());
 }
 
@@ -1212,34 +1228,39 @@ fn lzma_and_lzma2_streams_of_liblzma_decode() {
     let plain = fixture("text.bin");
     let packed = fixture("text.lzma");
     let props = [0x5D, 0, 0, 1, 0];
-    let (out, used) = lzma::lzma(&props, &packed, plain.len());
+    let (out, used) = pair(lzma::lzma(&props, &packed, plain.len()));
     assert_eq!(out.as_deref(), Some(&plain[..]));
     assert!(used > packed.len() - 16 && used <= packed.len(), "{used}");
     assert_eq!(
-        lzma::lzma(&props, &packed[..packed.len() / 2], plain.len()).0,
+        pair(lzma::lzma(&props, &packed[..packed.len() / 2], plain.len())).0,
         None
     );
-    assert_eq!(lzma::lzma(&props, &packed, plain.len() + 1).0, None);
+    assert_eq!(pair(lzma::lzma(&props, &packed, plain.len() + 1)).0, None);
     assert_eq!(
-        lzma::lzma(&[0xFF, 0, 0, 1, 0], &packed, plain.len()).0,
+        pair(lzma::lzma(&[0xFF, 0, 0, 1, 0], &packed, plain.len())).0,
         None
     );
-    assert_eq!(lzma::lzma(&props[..4], &packed, plain.len()).0, None);
+    assert_eq!(pair(lzma::lzma(&props[..4], &packed, plain.len())).0, None);
 
     let packed = fixture("text.lzma2");
-    let (out, used) = lzma::lzma2(&packed, plain.len(), MAX_LZMA2_CHUNKS);
+    let (out, used) = pair(lzma::lzma2(&packed, plain.len(), MAX_LZMA2_CHUNKS));
     assert_eq!(out.as_deref(), Some(&plain[..]));
     assert_eq!(used, packed.len());
     assert_eq!(
-        lzma::lzma2(&packed, plain.len() - 1, MAX_LZMA2_CHUNKS).0,
+        pair(lzma::lzma2(&packed, plain.len() - 1, MAX_LZMA2_CHUNKS)).0,
         None
     );
     assert_eq!(
-        lzma::lzma2(&packed, plain.len() + 1, MAX_LZMA2_CHUNKS).0,
+        pair(lzma::lzma2(&packed, plain.len() + 1, MAX_LZMA2_CHUNKS)).0,
         None
     );
     assert_eq!(
-        lzma::lzma2(&packed[..packed.len() / 2], plain.len(), MAX_LZMA2_CHUNKS).0,
+        pair(lzma::lzma2(
+            &packed[..packed.len() / 2],
+            plain.len(),
+            MAX_LZMA2_CHUNKS
+        ))
+        .0,
         None
     );
 }
@@ -1255,25 +1276,28 @@ fn lzma2_chunks_are_bounded_in_number_and_counted() {
         packed.push(0);
         packed
     };
-    let (out, used) = lzma::lzma2(
+    let (out, used) = pair(lzma::lzma2(
         &chunks(MAX_LZMA2_CHUNKS),
         MAX_LZMA2_CHUNKS,
         MAX_LZMA2_CHUNKS,
-    );
+    ));
     assert_eq!(out.map(|o| o.len()), Some(MAX_LZMA2_CHUNKS));
     assert_eq!(used, 13 + 12 * (MAX_LZMA2_CHUNKS - 1) + 1);
     let packed = chunks(MAX_LZMA2_CHUNKS + 1);
-    let (out, used) = lzma::lzma2(&packed, MAX_LZMA2_CHUNKS + 1, MAX_LZMA2_CHUNKS);
+    let (out, used) = pair(lzma::lzma2(&packed, MAX_LZMA2_CHUNKS + 1, MAX_LZMA2_CHUNKS));
     assert_eq!(out, None);
     assert_eq!(used, 13 + 12 * (MAX_LZMA2_CHUNKS - 1) + 1);
     // Stored chunks, with and without a dictionary reset.
     let mut stored = vec![
         0x01, 0x00, 0x02, b'a', b'b', b'c', 0x02, 0x00, 0x00, b'd', 0x00,
     ];
-    assert_eq!(lzma::lzma2(&stored, 4, 8).0.as_deref(), Some(&b"abcd"[..]));
-    assert_eq!(lzma::lzma2(&stored, 3, 8).0, None);
+    assert_eq!(
+        pair(lzma::lzma2(&stored, 4, 8)).0.as_deref(),
+        Some(&b"abcd"[..])
+    );
+    assert_eq!(pair(lzma::lzma2(&stored, 3, 8)).0, None);
     stored[0] = 0x03;
-    assert_eq!(lzma::lzma2(&stored, 4, 8).0, None);
+    assert_eq!(pair(lzma::lzma2(&stored, 4, 8)).0, None);
 }
 
 #[test]
@@ -1315,8 +1339,8 @@ fn decoders_survive_garbage() {
     for at in 0..packed.len() {
         let mut bad = packed.clone();
         bad[at] ^= 0xA5;
-        let _ = lzma::lzma(&[0x5D, 0, 0, 1, 0], &bad, 8002);
-        let _ = lzma::lzma2(&bad, 8002, MAX_LZMA2_CHUNKS);
+        let _ = pair(lzma::lzma(&[0x5D, 0, 0, 1, 0], &bad, 8002));
+        let _ = pair(lzma::lzma2(&bad, 8002, MAX_LZMA2_CHUNKS));
     }
 }
 
@@ -1529,18 +1553,18 @@ fn aes_in_additional_7z_streams_counts() {
 fn lzma2_chunks_reset_state_and_properties() {
     let plain = fixture("chunks.bin");
     let packed = fixture("chunks.lzma2");
-    let (out, used) = lzma::lzma2(&packed, plain.len(), MAX_LZMA2_CHUNKS);
+    let (out, used) = pair(lzma::lzma2(&packed, plain.len(), MAX_LZMA2_CHUNKS));
     assert_eq!(out.as_deref(), Some(&plain[..]));
     assert_eq!(used, packed.len());
     // lc + lp over 4 is refused before the chunk is read.
     let packed = fixture("lc4lp1.lzma2");
-    let (out, used) = lzma::lzma2(&packed, fixture("lc4lp1.bin").len(), 8);
+    let (out, used) = pair(lzma::lzma2(&packed, fixture("lc4lp1.bin").len(), 8));
     assert_eq!((out, used), (None, 5));
     // A chunk that would pass the size is not read.
     let packed = fixture("text.lzma2");
-    assert_eq!(lzma::lzma2(&packed, 100, 8), (None, 1));
+    assert_eq!(pair(lzma::lzma2(&packed, 100, 8)), (None, 1));
     let stored = [0x01, 0x00, 0x02, b'a', b'b', b'c', 0x00];
-    assert_eq!(lzma::lzma2(&stored, 2, 8), (None, 1));
+    assert_eq!(pair(lzma::lzma2(&stored, 2, 8)), (None, 1));
 }
 
 #[test]
@@ -1549,7 +1573,7 @@ fn an_lzma_stream_must_start_with_a_zero_byte() {
     let mut packed = fixture("text.lzma");
     packed[0] = 1;
     assert_eq!(
-        lzma::lzma(&[0x5D, 0, 0, 1, 0], &packed, plain.len()).0,
+        pair(lzma::lzma(&[0x5D, 0, 0, 1, 0], &packed, plain.len())).0,
         None
     );
 }
@@ -2026,6 +2050,235 @@ fn an_lzma2_chunk_that_does_not_decode_is_counted_whole() {
     let mut packed = fixture("text.lzma2");
     let compressed = usize::from(u16::from_be_bytes([packed[3], packed[4]])) + 1;
     packed[6] = 1; // the range coder's first byte
-    let (out, used) = lzma::lzma2(&packed, fixture("text.bin").len(), 8);
+    let (out, used) = pair(lzma::lzma2(&packed, fixture("text.bin").len(), 8));
     assert_eq!((out, used), (None, 6 + compressed));
+}
+
+// --- The third review: one reading, work not charged ----------------------
+
+#[test]
+fn a_descriptor_entry_does_not_hide_the_local_header_after_it() {
+    // Bit 3 with a local size that runs over a second local header,
+    // run.exe, which no central header lists: the sweep sees it.
+    assert_eq!(
+        scan_one(
+            "a.zip",
+            &fixture("descriptor-over-local.zip"),
+            &Policy::builtin()
+        ),
+        blocked("a.zip (contains run.exe)")
+    );
+}
+
+#[test]
+fn a_directory_whose_size_is_wrong_is_still_read() {
+    // The end record's size is short; an extractor falls back to the
+    // offset and shows the central name, run.exe.
+    assert_eq!(
+        scan_one(
+            "a.zip",
+            &fixture("directory-size-short.zip"),
+            &Policy::builtin()
+        ),
+        blocked("a.zip (contains run.exe)")
+    );
+}
+
+fn eml(text: &str) -> Vec<u8> {
+    text.replace('\n', "\r\n").into_bytes()
+}
+
+#[test]
+fn a_part_with_a_field_twice_cannot_be_checked() {
+    let p = Policy::builtin();
+    for (field, value) in [
+        ("Content-Disposition", "attachment; filename=\"a.txt\""),
+        ("Content-Type", "application/pdf"),
+        ("Content-Transfer-Encoding", "7bit"),
+    ] {
+        let raw = eml(&format!(
+            "MIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=b0\n\n\
+             --b0\nContent-Type: text/plain\n\nhello\n\
+             --b0\nContent-Type: application/octet-stream\n\
+             Content-Disposition: attachment; filename=\"x.bin\"\n\
+             Content-Transfer-Encoding: base64\n{field}: {value}\n\nTVo=\n--b0--\n"
+        ));
+        let refusal = scan(&raw, &p);
+        assert_eq!(
+            refusal.map(|r| r.kind),
+            Some(RefusalKind::Unchecked),
+            "{field}"
+        );
+    }
+    // The review's messages.
+    for name in ["dup_disp.eml", "dup_type.eml"] {
+        let raw = eml(&String::from_utf8(fixture(name)).unwrap());
+        assert!(scan(&raw, &p).is_some(), "{name}");
+    }
+    // Other fields may repeat; a folded field is one field.
+    let raw = eml(
+        "MIME-Version: 1.0\nContent-Type: multipart/mixed;\n boundary=b0\nReceived: a\nReceived: b\n\n\
+         --b0\nContent-Type: text/plain\n\nhello\n--b0--\n",
+    );
+    assert_eq!(scan(&raw, &p), None);
+}
+
+#[test]
+fn a_multipart_whose_boundary_is_in_doubt_cannot_be_checked() {
+    let p = Policy::builtin();
+    let raw = eml(&String::from_utf8(fixture("dup_boundary.eml")).unwrap());
+    assert_eq!(kind_name(scan(&raw, &p)), unchecked("the message"));
+    // A boundary that never appears in a body with something in it.
+    let raw = eml(
+        "MIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=b0\n\n\
+         --b1\nContent-Type: application/octet-stream; name=\"run.exe\"\n\nMZ\n--b1--\n",
+    );
+    assert_eq!(kind_name(scan(&raw, &p)), unchecked("the message"));
+    // An empty multipart is fine.
+    let raw = eml("MIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=b0\n\n\n");
+    assert_eq!(scan(&raw, &p), None);
+}
+
+#[test]
+fn a_failing_7z_header_decode_stops_where_its_input_ends() {
+    // The packed header says it unpacks to 32 MiB but holds 40 bytes of
+    // LZMA: the decoder stops when they are used up.
+    let packed = [0u8; 40];
+    let (out, used) = pair(lzma::lzma(&[0x5D, 0, 0, 1, 0], &packed, MAX_INFLATED));
+    assert_eq!(out, None);
+    assert!(used <= packed.len(), "{used}");
+    let decoded = lzma::lzma(&[0x5D, 0, 0, 1, 0], &packed, MAX_INFLATED);
+    assert!(decoded.produced < 1000, "{}", decoded.produced);
+    // Through a 7z: what it did is charged though it failed.
+    let mut header = vec![
+        0x17, 0x06, 0x00, 0x01, 0x09, 40, 0x00, 0x07, 0x0B, 0x01, 0x00,
+    ];
+    header.extend_from_slice(&[0x01, 0x23, 0x03, 0x01, 0x01, 0x05, 0x5D, 0, 0, 1, 0]);
+    header.extend_from_slice(&[0x0C, 0xE2, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    let mut archive = b"7z\xbc\xaf\x27\x1c\x00\x04\0\0\0\0".to_vec();
+    archive.extend_from_slice(&40u64.to_le_bytes());
+    archive.extend_from_slice(&(header.len() as u64).to_le_bytes());
+    archive.extend_from_slice(&[0; 4]);
+    archive.extend_from_slice(&[0; 40]);
+    archive.extend_from_slice(&header);
+    let mut budget = fresh();
+    assert_eq!(
+        sevenz::encrypted(&archive, &mut budget),
+        Err(Fail::Unreadable)
+    );
+    assert!(budget.input > 0 && budget.input <= 40, "{budget:?}");
+    assert!(budget.output < 1000, "{budget:?}");
+}
+
+#[test]
+fn a_zip64_record_is_looked_for_only_where_it_should_be() {
+    // A locator that points nowhere, after 64 KiB of zip64 signatures
+    // that a back-scan would try one by one: none is read, and the
+    // archive's own entries still are.
+    let entry = file("run.exe", b"MZ");
+    let mut archive = zip(std::slice::from_ref(&entry));
+    let eocd = archive.len() - 22;
+    let mut decoys = Vec::new();
+    for _ in 0..4096 {
+        decoys.extend_from_slice(b"PK\x06\x06");
+        decoys.extend_from_slice(&[0xFF; 12]);
+    }
+    let mut locator = b"PK\x06\x07\0\0\0\0".to_vec();
+    locator.extend_from_slice(&u64::MAX.to_le_bytes());
+    locator.extend_from_slice(&1u32.to_le_bytes());
+    let tail = archive.split_off(eocd);
+    archive.extend_from_slice(&decoys);
+    archive.extend_from_slice(&locator);
+    archive.extend_from_slice(&tail);
+    let raw = message(&[(&named("a.zip"), &archive)]);
+    let (refusal, work) = scan_counted(&raw, &[Policy::builtin()]);
+    assert_eq!(kind_name(refusal), blocked("a.zip (contains run.exe)"));
+    // One sweep of the archive and the MIME headers, no more.
+    assert!(work.searched < 2 * archive.len() + raw.len(), "{work:?}");
+}
+
+// --- Seeded property test: work stays within section 4 --------------------
+
+/// Every fixture an archive or a message, mutated at random: bits
+/// flipped, cut short, size and offset fields rewritten, slices doubled.
+/// Scanned under the strict policy, no scan may panic and none may do more
+/// work than section 4 allows. A failure prints its seed and step.
+#[test]
+fn mutated_inputs_stay_within_the_limits() {
+    let dir = format!("{}/src/attachments/fixtures", env!("CARGO_MANIFEST_DIR"));
+    let mut inputs: Vec<(String, Vec<u8>)> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| [".zip", ".7z", ".eml"].iter().any(|ext| n.ends_with(ext)))
+        .map(|n| {
+            let bytes = fixture(&n);
+            (n, bytes)
+        })
+        .collect();
+    inputs.sort();
+    inputs.push(("a.rar".into(), rar4(0, 0)));
+    inputs.push(("b.rar".into(), rar5(false, true)));
+    inputs.push((
+        "nested.zip".into(),
+        zip(&[Z {
+            deflate: true,
+            ..file("inner.zip", &zip(&[file("a.txt", b"x")]))
+        }]),
+    ));
+    let p = strict();
+    for seed in 1..=6u64 {
+        let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut next = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        for step in 0..400 {
+            let (name, original) = &inputs[next() as usize % inputs.len()];
+            let mut bytes = original.clone();
+            for _ in 0..1 + next() % 3 {
+                if bytes.is_empty() {
+                    break;
+                }
+                let at = next() as usize % bytes.len();
+                match next() % 5 {
+                    0 => bytes[at] ^= 1 << (next() % 8),
+                    1 => bytes.truncate(at),
+                    2 => {
+                        let value: u32 = match next() % 4 {
+                            0 => 0,
+                            1 => u32::MAX,
+                            2 => bytes.len() as u32,
+                            _ => next() as u32,
+                        };
+                        let end = (at + 4).min(bytes.len());
+                        bytes[at..end].copy_from_slice(&value.to_le_bytes()[..end - at]);
+                    }
+                    3 => {
+                        let len = (next() as usize % 64).min(bytes.len() - at);
+                        let slice = bytes[at..at + len].to_vec();
+                        bytes.splice(at..at, slice);
+                    }
+                    _ => bytes[at] = next() as u8,
+                }
+            }
+            let raw = if name.ends_with(".eml") {
+                eml(&String::from_utf8_lossy(&bytes))
+            } else {
+                message(&[(&named(name), &bytes)])
+            };
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                scan_counted(&raw, std::slice::from_ref(&p))
+            }));
+            let Ok((_, work)) = outcome else {
+                panic!("seed {seed} step {step} ({name}): the scan panicked");
+            };
+            let within = work.entries <= MAX_ENTRIES + 1
+                && work.output <= MAX_INFLATED_TOTAL + 1
+                && work.input <= MAX_INPUT_TOTAL
+                && work.searched <= MAX_SEARCHED;
+            assert!(within, "seed {seed} step {step} ({name}): {work:?}");
+        }
+    }
 }
