@@ -42,6 +42,14 @@ fn locked(name: &str) -> Option<(RefusalKind, String)> {
     Some((RefusalKind::Encrypted, name.to_owned()))
 }
 
+fn unchecked(name: &str) -> Option<(RefusalKind, String)> {
+    Some((RefusalKind::Unchecked, name.to_owned()))
+}
+
+fn fresh() -> Budget {
+    Budget::default()
+}
+
 /// A message with one text part and one attachment per `(headers, body)`;
 /// bodies are sent in base64.
 fn message(attachments: &[(&str, &[u8])]) -> Vec<u8> {
@@ -300,7 +308,7 @@ fn extension_is_the_last_one_lower_case_without_trailing_dots_or_spaces() {
         ("SETUP.EXE", Some("exe")),
         ("C:\\Users\\x\\run.Exe", Some("exe")),
         ("folder.d/run.js", Some("js")),
-        ("folder.d/run", None),
+        ("folder.d/run", Some("d/run")),
         ("archive.tar.gz", Some("gz")),
         ("README", None),
         ("trailing.", None),
@@ -575,27 +583,30 @@ fn every_name_an_entry_gives_is_checked() {
 fn a_zip_in_a_zip_is_opened_once() {
     let p = Policy::builtin();
     let inner = zip(&[file("run.exe", b"MZ")]);
-    for deflate in [false, true] {
-        let outer = zip(&[Z {
-            deflate,
-            ..file("inner.zip", &inner)
-        }]);
-        assert_eq!(
-            scan_one("outer.zip", &outer, &p),
-            blocked("outer.zip (contains inner.zip (contains run.exe))"),
-            "deflate {deflate}"
-        );
-    }
+    let outer = zip(&[Z {
+        deflate: true,
+        ..file("inner.zip", &inner)
+    }]);
+    assert_eq!(
+        scan_one("outer.zip", &outer, &p),
+        blocked("outer.zip (contains inner.zip (contains run.exe))")
+    );
+    // Stored, the inner archive's own end record is read with the outer
+    // one's (rule 2: every end record), and refuses there.
+    let outer = zip(&[file("inner.zip", &inner)]);
+    assert_eq!(
+        kind_name(scan(&message(&[(&named("outer.zip"), &outer)]), &p)).map(|r| r.0),
+        Some(RefusalKind::Type)
+    );
     // Recognised by its bytes inside, too.
-    let outer = zip(&[file("data.bin", &inner)]);
+    let outer = zip(&[Z {
+        deflate: true,
+        ..file("data.bin", &inner)
+    }]);
     assert_eq!(
         scan_one("outer.zip", &outer, &p),
         blocked("outer.zip (contains data.bin (contains run.exe))")
     );
-    // A third level is not opened.
-    let middle = zip(&[file("inner.zip", &inner)]);
-    let outer = zip(&[file("middle.zip", &middle)]);
-    assert_eq!(scan_one("outer.zip", &outer, &p), None);
 }
 
 // --- Rule 3: archives with a password --------------------------------------
@@ -637,7 +648,10 @@ fn an_encrypted_archive_inside_a_zip_is_refused() {
         flags: 1,
         ..file("b.txt", b"x")
     }]);
-    let outer = zip(&[file("inner.zip", &inner)]);
+    let outer = zip(&[Z {
+        deflate: true,
+        ..file("inner.zip", &inner)
+    }]);
     assert_eq!(
         scan_one("outer.zip", &outer, &strict()),
         locked("outer.zip (contains inner.zip)")
@@ -687,26 +701,59 @@ fn seven_zip_archives_with_aes_are_refused() {
     }
 }
 
-// --- Rule 4: what cannot be read ---------------------------------------------
+// --- Rule 4: what cannot be read is refused --------------------------------
 
 #[test]
-fn an_unreadable_archive_is_not_refused_but_its_name_is_checked() {
+fn an_archive_that_cannot_be_read_cannot_be_checked() {
     let p = strict();
     let archive = zip(&[file("run.exe", b"MZ")]);
+    // Without its end record the local headers still give the entry.
     let truncated = &archive[..archive.len() - 10];
-    assert_eq!(scan_one("a.zip", truncated, &p), None);
-    assert_eq!(scan_one("a.zip", b"not a zip at all", &p), None);
-    assert_eq!(scan_one("a.rar", b"Rar!\x1a\x07\x01\x00\xff", &p), None);
-    assert_eq!(scan_one("a.7z", b"7z\xbc\xaf\x27\x1c\0\x04", &p), None);
+    assert_eq!(
+        scan_one("a.zip", truncated, &p),
+        blocked("a.zip (contains run.exe)")
+    );
+    assert_eq!(
+        scan_one("a.zip", b"not a zip at all", &p),
+        unchecked("a.zip")
+    );
+    assert_eq!(
+        scan_one("a.rar", b"Rar!\x1a\x07\x01\x00\xff", &p),
+        unchecked("a.rar")
+    );
+    assert_eq!(
+        scan_one("a.7z", b"7z\xbc\xaf\x27\x1c\0\x04", &p),
+        unchecked("a.7z")
+    );
     let mut seven = fixture("lzma-header-aes.7z");
     seven.truncate(seven.len() - 30);
-    assert_eq!(scan_one("a.7z", &seven, &p), None);
-    // The outer name is still a file name.
-    assert_eq!(scan_one("a.exe", truncated, &p), blocked("a.exe"));
+    assert_eq!(scan_one("a.7z", &seven, &p), unchecked("a.7z"));
+    // RAR and 7z are not read when passwords do not matter.
+    assert_eq!(scan_one("a.rar", b"junk", &Policy::builtin()), None);
+    assert_eq!(scan_one("a.7z", b"junk", &Policy::builtin()), None);
+    // The outer name is still a file name, and a definite reason wins.
+    assert_eq!(scan_one("a.exe", b"not a zip", &p), blocked("a.exe"));
+    let raw = message(&[(&named("a.zip"), b"junk"), (&named("run.exe"), b"MZ")]);
+    assert_eq!(kind_name(scan(&raw, &p)), blocked("run.exe"));
+    let text = Refusal {
+        kind: RefusalKind::Unchecked,
+        name: "a.zip".into(),
+    };
+    assert_eq!(text.text(), "attachment could not be checked: a.zip");
 }
 
 #[test]
-fn the_part_limit_stops_the_scan() {
+fn a_policy_that_refuses_nothing_checks_nothing() {
+    let raw = message(&[(&named("a.zip"), b"junk")]);
+    assert_eq!(scan(&raw, &policy(&[], false)), None);
+    assert_eq!(
+        kind_name(scan(&raw, &policy(&[], true))),
+        unchecked("a.zip")
+    );
+}
+
+#[test]
+fn the_part_limit_refuses() {
     let p = Policy::builtin();
     let build = |before: usize| {
         let mut parts: Vec<(String, &[u8])> = (0..before)
@@ -717,29 +764,83 @@ fn the_part_limit_stops_the_scan() {
         message(&refs)
     };
     // The root and the text part come first: the .exe is part 999 + 3.
-    assert!(scan(&build(MAX_PARTS - 3), &p).is_some());
-    assert!(scan(&build(MAX_PARTS - 2), &p).is_none());
+    assert_eq!(
+        kind_name(scan(&build(MAX_PARTS - 3), &p)),
+        blocked("run.exe")
+    );
+    assert_eq!(
+        kind_name(scan(&build(MAX_PARTS - 2), &p)),
+        unchecked("the message")
+    );
 }
 
 #[test]
-fn the_entry_limit_stops_reading_an_archive() {
+fn the_parsers_own_limits_refuse() {
     let p = Policy::builtin();
+    for depth in [20usize, 100] {
+        let mut raw = String::from("From: a@b\r\nMIME-Version: 1.0\r\n");
+        for i in 0..depth {
+            raw.push_str(&format!(
+                "Content-Type: multipart/mixed; boundary=b{i}\r\n\r\n--b{i}\r\n"
+            ));
+        }
+        raw.push_str("Content-Type: application/octet-stream; name=run.exe\r\n\r\nMZ\r\n");
+        for i in (0..depth).rev() {
+            raw.push_str(&format!("--b{i}--\r\n"));
+        }
+        assert!(
+            scan(raw.as_bytes(), &p).is_some(),
+            "multipart depth {depth}"
+        );
+        let mut raw = String::new();
+        for _ in 0..depth {
+            raw.push_str("From: a@b\r\nMIME-Version: 1.0\r\nContent-Type: message/rfc822\r\n\r\n");
+        }
+        raw.push_str(
+            "From: a@b\r\nContent-Type: application/octet-stream; name=run.exe\r\n\r\nMZ\r\n",
+        );
+        assert!(scan(raw.as_bytes(), &p).is_some(), "message depth {depth}");
+    }
+    // Attached messages in base64, one inside the other.
+    let mut inner = message(&[(&named("run.exe"), b"MZ")]);
+    for level in 1..=5 {
+        inner = message(&[("Content-Type: message/rfc822", &inner)]);
+        assert!(scan(&inner, &p).is_some(), "base64 levels {level}");
+    }
+    // Shallow ones are read, not refused for depth.
+    let clean = message(&[("Content-Type: message/rfc822", &message(&[]))]);
+    assert_eq!(scan(&clean, &p), None);
+}
+
+#[test]
+fn the_entry_limit_counts_every_entry_of_every_archive() {
+    let p = Policy::builtin();
+    // The directory and the local headers each count: an archive of n
+    // entries costs 2n.
     let names: Vec<String> = (0..MAX_ENTRIES).map(|i| format!("{i}.txt")).collect();
-    let build = |before: usize| {
-        let mut entries: Vec<Z<'_>> = names[..before].iter().map(|n| file(n, b"")).collect();
-        entries.push(file("run.exe", b"MZ"));
+    let build = |n: usize| {
+        let entries: Vec<Z<'_>> = names[..n].iter().map(|n| file(n, b"")).collect();
         let mut archive = zip(&entries);
         // The classic record counts 16 bits; the reader does not use it.
         let at = archive.len() - 12;
         archive[at..at + 2].copy_from_slice(&[0xFF, 0xFF]);
         archive
     };
-    assert!(scan_one("a.zip", &build(MAX_ENTRIES - 1), &p).is_some());
-    assert!(scan_one("a.zip", &build(MAX_ENTRIES), &p).is_none());
+    let raw = message(&[(&named("a.zip"), &build(MAX_ENTRIES / 2))]);
+    let (refusal, work) = scan_counted(&raw, std::slice::from_ref(&p));
+    assert_eq!((refusal, work.entries), (None, MAX_ENTRIES));
+    assert_eq!(
+        scan_one("a.zip", &build(MAX_ENTRIES / 2 + 1), &p),
+        unchecked("a.zip")
+    );
+    // Across archives too.
+    let half = build(MAX_ENTRIES / 4 + 1);
+    let raw = message(&[(&named("a.zip"), &half), (&named("b.zip"), &half)]);
+    assert_eq!(kind_name(scan(&raw, &p)), unchecked("b.zip"));
 }
 
 #[test]
-fn a_nested_zip_past_the_size_limit_is_not_opened() {
+fn a_nested_zip_past_the_size_limit_cannot_be_checked() {
     let p = Policy::builtin();
     let inner = zip(&[
         Z {
@@ -748,7 +849,6 @@ fn a_nested_zip_past_the_size_limit_is_not_opened() {
         },
         file("run.exe", b"MZ"),
     ]);
-    // Stored: the inner archive is over the limit as it is.
     let outer = zip(&[Z {
         deflate: true,
         ..file("inner.zip", &inner)
@@ -760,7 +860,10 @@ fn a_nested_zip_past_the_size_limit_is_not_opened() {
         deflate: true,
         ..file("inner.zip", &padded)
     }]);
-    assert_eq!(scan_one("outer.zip", &outer, &p), None);
+    assert_eq!(
+        scan_one("outer.zip", &outer, &p),
+        unchecked("outer.zip (contains inner.zip)")
+    );
 }
 
 #[test]
@@ -771,7 +874,10 @@ fn an_archive_past_the_size_limit_is_not_read_even_from_its_start() {
         deflate: true,
         ..file("big.rar", &big)
     }]);
-    assert_eq!(scan_one("outer.zip", &outer, &strict()), None);
+    assert_eq!(
+        scan_one("outer.zip", &outer, &strict()),
+        unchecked("outer.zip (contains big.rar)")
+    );
     let small = zip(&[file("small.rar", &rar5(true, false))]);
     assert_eq!(
         scan_one("outer.zip", &small, &strict()),
@@ -782,7 +888,13 @@ fn an_archive_past_the_size_limit_is_not_read_even_from_its_start() {
 #[test]
 fn entries_of_a_self_extractor_are_extracted_where_they_are() {
     let inner = zip(&[file("run.exe", b"MZ")]);
-    let archive = zip_after(&[b'M'; 300], &[file("inner.zip", &inner)]);
+    let archive = zip_after(
+        &[b'M'; 300],
+        &[Z {
+            deflate: true,
+            ..file("inner.zip", &inner)
+        }],
+    );
     assert_eq!(
         scan_one("tool.zip", &archive, &Policy::builtin()),
         blocked("tool.zip (contains inner.zip (contains run.exe))")
@@ -800,18 +912,297 @@ fn the_total_inflated_is_bounded() {
     };
     let last = zip(&[file("run.exe", b"MZ")]);
     // One bomb leaves room for the archive after it.
-    let outer = zip(&[bomb(), file("last.zip", &last)]);
+    let last_entry = || Z {
+        deflate: true,
+        ..file("last.zip", &last)
+    };
+    let outer = zip(&[bomb(), last_entry()]);
     assert!(outer.len() < 100_000);
     assert_eq!(
         scan_one("outer.zip", &outer, &p),
         blocked("outer.zip (contains last.zip (contains run.exe))")
     );
-    // As many as the total allows do not.
+    // As many as the total allows leave none: refused, not let through.
     let mut entries: Vec<Z<'_>> = (0..MAX_INFLATED_TOTAL / MAX_INFLATED)
         .map(|_| bomb())
         .collect();
-    entries.push(file("last.zip", &last));
-    assert_eq!(scan_one("outer.zip", &zip(&entries), &p), None);
+    entries.push(last_entry());
+    let raw = message(&[(&named("outer.zip"), &zip(&entries))]);
+    let (refusal, work) = scan_counted(&raw, std::slice::from_ref(&p));
+    assert_eq!(
+        kind_name(refusal).map(|r| r.0),
+        Some(RefusalKind::Unchecked)
+    );
+    assert!(work.output <= MAX_INFLATED_TOTAL + MAGIC_LEN, "{work:?}");
+}
+
+#[test]
+fn a_zip_deeper_than_one_level_cannot_be_checked() {
+    let p = Policy::builtin();
+    // Deflated, so that no end record of an inner archive shows through.
+    let packed = |name, data| Z {
+        deflate: true,
+        ..file(name, data)
+    };
+    let innermost = zip(&[file("run.exe", b"MZ")]);
+    let middle = zip(&[packed("inner.zip", &innermost)]);
+    let outer = zip(&[packed("middle.zip", &middle)]);
+    assert_eq!(
+        scan_one("outer.zip", &outer, &p),
+        unchecked("outer.zip (contains middle.zip (contains inner.zip))")
+    );
+    // Known by its bytes alone, too.
+    let middle = zip(&[packed("data.bin", &innermost)]);
+    let outer = zip(&[packed("middle.zip", &middle)]);
+    assert_eq!(
+        scan_one("outer.zip", &outer, &p),
+        unchecked("outer.zip (contains middle.zip (contains data.bin))")
+    );
+    // Stored, its end record is one of the outer archive's: read there.
+    let middle = zip(&[file("inner.zip", &innermost)]);
+    let outer = zip(&[file("middle.zip", &middle)]);
+    assert_eq!(
+        scan_one("outer.zip", &outer, &p),
+        blocked("outer.zip (contains run.exe)")
+    );
+    // A RAR there matters only for passwords.
+    let rar = rar5(false, false);
+    let middle = zip(&[packed("x.rar", &rar)]);
+    let outer = zip(&[packed("middle.zip", &middle)]);
+    assert_eq!(scan_one("outer.zip", &outer, &p), None);
+    assert_eq!(
+        scan_one("outer.zip", &outer, &strict()),
+        unchecked("outer.zip (contains middle.zip (contains x.rar))")
+    );
+}
+
+#[test]
+fn an_undecodable_part_that_may_be_an_archive_cannot_be_checked() {
+    let p = Policy::builtin();
+    let part = |headers: &str| {
+        format!(
+            "Content-Type: multipart/mixed; boundary=o\r\n\r\n--o\r\n{headers}\r\n\
+             Content-Transfer-Encoding: x-uuencode\r\n\r\nbegin 644 a.zip\r\n`\r\nend\r\n--o--\r\n"
+        )
+    };
+    let raw = part("Content-Type: application/zip; name=\"a.zip\"");
+    assert_eq!(kind_name(scan(raw.as_bytes(), &p)), unchecked("a.zip"));
+    let raw = part("Content-Type: application/octet-stream");
+    assert_eq!(
+        kind_name(scan(raw.as_bytes(), &p)),
+        unchecked("unnamed attachment")
+    );
+    // A text body in an odd encoding is a body.
+    let raw = part("Content-Type: text/plain");
+    assert_eq!(scan(raw.as_bytes(), &p), None);
+}
+
+// --- Rule 2: every reading -------------------------------------------------
+
+#[test]
+fn every_filename_and_name_parameter_is_read() {
+    let p = Policy::builtin();
+    for headers in [
+        "Content-Type: application/octet-stream\r\n\
+         Content-Disposition: attachment; filename=\"notes.txt\"; filename*=UTF-8''run.exe",
+        "Content-Type: application/octet-stream\r\n\
+         Content-Disposition: attachment; filename*=UTF-8''run.exe; filename=\"notes.txt\"",
+        "Content-Type: application/octet-stream\r\n\
+         Content-Disposition: attachment; filename=\"notes.txt\"; filename=\"run.exe\"",
+        "Content-Type: application/octet-stream; name=\"notes.txt\"; name=\"run.exe\"",
+        "Content-Type: application/octet-stream; name=\"notes.txt\"\r\n\
+         Content-Disposition: attachment; filename=\"a.txt\"; filename=\"run.exe\"",
+        "Content-Type: application/octet-stream\r\n\
+         Content-Disposition: attachment; filename*=UTF-8''run.exe%00.txt",
+    ] {
+        let refusal = scan(&message(&[(headers, b"MZ")]), &p);
+        assert_eq!(
+            refusal.map(|r| r.kind),
+            Some(RefusalKind::Type),
+            "{headers}"
+        );
+    }
+}
+
+#[test]
+fn a_name_is_read_whole_and_cut_at_a_nul() {
+    assert_eq!(
+        scan_one("a.zip", &fixture("nul.zip"), &Policy::builtin()),
+        blocked("a.zip (contains run.exe.txt)")
+    );
+    // Whole, too: the part after the NUL.
+    let archive = zip(&[file("notes.txt\0run.exe", b"MZ")]);
+    assert!(scan_one("a.zip", &archive, &Policy::builtin()).is_some());
+}
+
+#[test]
+fn zip_layouts_some_extractors_open_are_read() {
+    for name in [
+        "local-upath.zip",
+        "no-cd.zip",
+        "cdsize0.zip",
+        "fake-eocd-comment.zip",
+        "extra-local.zip",
+    ] {
+        let refusal = scan_one("a.zip", &fixture(name), &Policy::builtin());
+        assert_eq!(refusal, blocked("a.zip (contains run.exe)"), "{name}");
+    }
+}
+
+#[test]
+fn an_attached_messages_own_name_is_not_a_file() {
+    let p = Policy::builtin();
+    let inner = message(&[]);
+    let attached = "Content-Type: message/rfc822; name=\"Order from example.com\"\r\n\
+                    Content-Disposition: attachment; filename=\"Order from example.com\"";
+    assert_eq!(scan(&message(&[(attached, &inner)]), &p), None);
+}
+
+#[test]
+fn archives_are_known_by_their_type() {
+    let archive = zip_after(b"stub", &[file("run.exe", b"MZ")]);
+    for kind in [
+        "application/zip",
+        "application/x-zip-compressed",
+        "APPLICATION/X-ZIP",
+    ] {
+        let headers = format!("Content-Type: {kind}");
+        assert_eq!(
+            kind_name(scan(&message(&[(&headers, &archive)]), &Policy::builtin())),
+            blocked("unnamed attachment (contains run.exe)"),
+            "{kind}"
+        );
+    }
+    let rar = [vec![b'M'; 100], rar5(true, false)].concat();
+    for kind in [
+        "application/vnd.rar",
+        "application/x-rar",
+        "application/x-rar-compressed",
+    ] {
+        let headers = format!("Content-Type: {kind}");
+        assert_eq!(
+            kind_name(scan(&message(&[(&headers, &rar)]), &strict())),
+            locked("unnamed attachment"),
+            "{kind}"
+        );
+    }
+    let seven = [vec![b'M'; 100], fixture("aes-plain.7z")].concat();
+    let headers = "Content-Type: application/x-7z-compressed";
+    assert_eq!(
+        kind_name(scan(&message(&[(headers, &seven)]), &strict())),
+        locked("unnamed attachment")
+    );
+    assert_eq!(
+        scan(&message(&[("Content-Type: text/zip", &rar)]), &strict()),
+        None
+    );
+}
+
+#[test]
+fn first_bytes_are_judged_after_the_whole_body_is_decoded() {
+    // A soft line break after many spaces, then the archive.
+    let archive = zip(&[file("run.exe", b"MZ")]);
+    let mut body = format!("={}\r\n", " ".repeat(300));
+    for chunk in archive.chunks(20) {
+        for b in chunk {
+            body.push_str(&format!("={b:02X}"));
+        }
+        body.push_str("=\r\n");
+    }
+    let raw = format!(
+        "Content-Type: multipart/mixed; boundary=o\r\n\r\n--o\r\n\
+         Content-Type: application/octet-stream\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n\
+         {body}\r\n--o--\r\n"
+    );
+    assert_eq!(
+        kind_name(scan(raw.as_bytes(), &Policy::builtin())),
+        blocked("unnamed attachment (contains run.exe)")
+    );
+}
+
+// --- Section 4: work is counted, not only output ---------------------------
+
+/// An outer ZIP whose `n` directory entries all point at the one local
+/// header at 0, which holds `payload`.
+fn overlapping(n: usize, name: &str, payload: &[u8], method: u16) -> Vec<u8> {
+    let mut out = b"PK\x03\x04".to_vec();
+    out.extend_from_slice(&20u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&method.to_le_bytes());
+    out.extend_from_slice(&[0; 8]);
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(payload);
+    let mut central = Vec::new();
+    for _ in 0..n {
+        central.extend_from_slice(b"PK\x01\x02");
+        central.extend_from_slice(&[20, 0, 20, 0, 0, 0]);
+        central.extend_from_slice(&method.to_le_bytes());
+        central.extend_from_slice(&[0; 8]);
+        central.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        central.extend_from_slice(&[0; 12]);
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(name.as_bytes());
+    }
+    let offset = out.len() as u32;
+    out.extend_from_slice(&central);
+    out.extend_from_slice(b"PK\x05\x06\0\0\0\0\xFF\xFF\xFF\xFF");
+    out.extend_from_slice(&(central.len() as u32).to_le_bytes());
+    out.extend_from_slice(&offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+#[test]
+fn directory_entries_sharing_a_header_read_it_once() {
+    let n = 2000;
+    let names: Vec<String> = (0..n).map(|i| format!("{i:05}")).collect();
+    let entries: Vec<Z<'_>> = names.iter().map(|s| file(s, b"")).collect();
+    let inner = zip(&entries);
+    let outer = overlapping(n, "x.zip", &inner, 0);
+    let raw = message(&[(&named("a.zip"), &outer)]);
+    let (refusal, work) = scan_counted(&raw, &[Policy::builtin()]);
+    assert_eq!(refusal, None);
+    // n directory entries and one header outside, 2n inside, once.
+    assert_eq!(work.entries, n + 1 + 2 * n);
+    assert_eq!(work.input, MAGIC_LEN + inner.len());
+}
+
+/// A deflate stream of `n` empty stored blocks, then a final empty one.
+fn empty_blocks(n: usize) -> Vec<u8> {
+    let mut stream = Vec::new();
+    for _ in 0..n {
+        stream.extend_from_slice(&[0x00, 0x00, 0x00, 0xFF, 0xFF]);
+    }
+    stream.extend_from_slice(&[0x01, 0x00, 0x00, 0xFF, 0xFF]);
+    stream
+}
+
+#[test]
+fn input_that_inflates_to_nothing_still_spends_the_budget() {
+    let stream = empty_blocks(200_000);
+    let outer = overlapping(400, "x.bin", &stream, 8);
+    let raw = message(&[(&named("a.zip"), &outer)]);
+    let (refusal, work) = scan_counted(&raw, &[Policy::builtin()]);
+    assert_eq!(refusal, None);
+    assert_eq!(work.input, stream.len());
+    // With little budget left, reading the head stops at the limit.
+    let archive = zip::Archive::read(&outer, &mut fresh()).unwrap();
+    let mut nearly = Budget {
+        input: MAX_INPUT_TOTAL - 1000,
+        ..Budget::default()
+    };
+    let entry = &archive.entries[0];
+    assert_eq!(
+        archive.extract(entry, Some(MAGIC_LEN), &mut nearly),
+        Err(Fail::Limit)
+    );
+    assert!(nearly.input <= MAX_INPUT_TOTAL);
 }
 
 // --- The decoders ------------------------------------------------------------
@@ -821,24 +1212,68 @@ fn lzma_and_lzma2_streams_of_liblzma_decode() {
     let plain = fixture("text.bin");
     let packed = fixture("text.lzma");
     let props = [0x5D, 0, 0, 1, 0];
+    let (out, used) = lzma::lzma(&props, &packed, plain.len());
+    assert_eq!(out.as_deref(), Some(&plain[..]));
+    assert!(used > packed.len() - 16 && used <= packed.len(), "{used}");
     assert_eq!(
-        lzma::lzma(&props, &packed, plain.len()).as_deref(),
-        Some(&plain[..])
-    );
-    assert_eq!(
-        lzma::lzma(&props, &packed[..packed.len() / 2], plain.len()),
+        lzma::lzma(&props, &packed[..packed.len() / 2], plain.len()).0,
         None
     );
-    assert_eq!(lzma::lzma(&props, &packed, plain.len() + 1), None);
-    assert_eq!(lzma::lzma(&[0xFF, 0, 0, 1, 0], &packed, plain.len()), None);
+    assert_eq!(lzma::lzma(&props, &packed, plain.len() + 1).0, None);
+    assert_eq!(
+        lzma::lzma(&[0xFF, 0, 0, 1, 0], &packed, plain.len()).0,
+        None
+    );
+    assert_eq!(lzma::lzma(&props[..4], &packed, plain.len()).0, None);
 
     let packed = fixture("text.lzma2");
+    let (out, used) = lzma::lzma2(&packed, plain.len(), MAX_LZMA2_CHUNKS);
+    assert_eq!(out.as_deref(), Some(&plain[..]));
+    assert_eq!(used, packed.len());
     assert_eq!(
-        lzma::lzma2(&packed, plain.len()).as_deref(),
-        Some(&plain[..])
+        lzma::lzma2(&packed, plain.len() - 1, MAX_LZMA2_CHUNKS).0,
+        None
     );
-    assert_eq!(lzma::lzma2(&packed, plain.len() - 1), None);
-    assert_eq!(lzma::lzma2(&packed[..packed.len() / 2], plain.len()), None);
+    assert_eq!(
+        lzma::lzma2(&packed, plain.len() + 1, MAX_LZMA2_CHUNKS).0,
+        None
+    );
+    assert_eq!(
+        lzma::lzma2(&packed[..packed.len() / 2], plain.len(), MAX_LZMA2_CHUNKS).0,
+        None
+    );
+}
+
+#[test]
+fn lzma2_chunks_are_bounded_in_number_and_counted() {
+    // Chunks of one LZMA byte that each reset the state.
+    let chunks = |n: usize| {
+        let mut packed = vec![0xE0, 0x00, 0x00, 0x00, 0x06, 0x04, 0, 0, 0, 0, 0, 0, 0];
+        for _ in 1..n {
+            packed.extend_from_slice(&[0xA0, 0x00, 0x00, 0x00, 0x06, 0, 0, 0, 0, 0, 0, 0]);
+        }
+        packed.push(0);
+        packed
+    };
+    let (out, used) = lzma::lzma2(
+        &chunks(MAX_LZMA2_CHUNKS),
+        MAX_LZMA2_CHUNKS,
+        MAX_LZMA2_CHUNKS,
+    );
+    assert_eq!(out.map(|o| o.len()), Some(MAX_LZMA2_CHUNKS));
+    assert_eq!(used, 13 + 12 * (MAX_LZMA2_CHUNKS - 1) + 1);
+    let packed = chunks(MAX_LZMA2_CHUNKS + 1);
+    let (out, used) = lzma::lzma2(&packed, MAX_LZMA2_CHUNKS + 1, MAX_LZMA2_CHUNKS);
+    assert_eq!(out, None);
+    assert_eq!(used, 13 + 12 * (MAX_LZMA2_CHUNKS - 1) + 1);
+    // Stored chunks, with and without a dictionary reset.
+    let mut stored = vec![
+        0x01, 0x00, 0x02, b'a', b'b', b'c', 0x02, 0x00, 0x00, b'd', 0x00,
+    ];
+    assert_eq!(lzma::lzma2(&stored, 4, 8).0.as_deref(), Some(&b"abcd"[..]));
+    assert_eq!(lzma::lzma2(&stored, 3, 8).0, None);
+    stored[0] = 0x03;
+    assert_eq!(lzma::lzma2(&stored, 4, 8).0, None);
 }
 
 #[test]
@@ -848,7 +1283,9 @@ fn decoders_survive_garbage() {
         "lzma-header-aes.7z",
         "lzma2-header-aes.7z",
         "encrypted-header.7z",
+        "aes-deflate.7z",
         "info-zip-password.zip",
+        "local-upath.zip",
     ]
     .iter()
     .map(|n| fixture(n))
@@ -856,19 +1293,22 @@ fn decoders_survive_garbage() {
     inputs.push(rar4(0, 0));
     inputs.push(rar5(false, true));
     inputs.push(zip(&[file("a.zip", &zip(&[file("b", b"c")]))]));
+    inputs.push(zip64(&[file("a", b"b")]));
     for input in inputs {
         for end in 0..input.len() {
             let cut = &input[..end];
-            let _ = rar::encrypted(cut);
-            let _ = sevenz::encrypted(cut, MAX_INFLATED);
+            let _ = rar::encrypted(cut, &mut fresh());
+            let _ = sevenz::encrypted(cut, &mut fresh());
             let _ = scan_one("a.zip", cut, &strict());
         }
         for at in 0..input.len() {
-            let mut bad = input.clone();
-            bad[at] ^= 0x5A;
-            let _ = rar::encrypted(&bad);
-            let _ = sevenz::encrypted(&bad, MAX_INFLATED);
-            let _ = scan_one("a.zip", &bad, &strict());
+            for flip in [0x5A, 0xFF, 0x80] {
+                let mut bad = input.clone();
+                bad[at] ^= flip;
+                let _ = rar::encrypted(&bad, &mut fresh());
+                let _ = sevenz::encrypted(&bad, &mut fresh());
+                let _ = scan_one("a.zip", &bad, &strict());
+            }
         }
     }
     let packed = fixture("text.lzma");
@@ -876,8 +1316,30 @@ fn decoders_survive_garbage() {
         let mut bad = packed.clone();
         bad[at] ^= 0xA5;
         let _ = lzma::lzma(&[0x5D, 0, 0, 1, 0], &bad, 8002);
-        let _ = lzma::lzma2(&bad, 8002);
+        let _ = lzma::lzma2(&bad, 8002, MAX_LZMA2_CHUNKS);
     }
+}
+
+#[test]
+fn rar_sizes_that_overflow_are_unreadable() {
+    let mut data = b"Rar!\x1a\x07\x00".to_vec();
+    let mut block = vec![0, 0, 0x74];
+    block.extend_from_slice(&0x0100u16.to_le_bytes());
+    block.extend_from_slice(&36u16.to_le_bytes());
+    block.extend_from_slice(&0xFFFF_FFDBu32.to_le_bytes());
+    block.resize(32, 0);
+    block.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    data.extend(block);
+    assert_eq!(rar::encrypted(&data, &mut fresh()), Err(Fail::Unreadable));
+    // A RAR 5 header whose data size reaches past usize::MAX.
+    let mut header = vint(1);
+    header.extend(vint(2));
+    header.extend(vint(u64::MAX - 20));
+    let mut data = b"Rar!\x1a\x07\x01\x00".to_vec();
+    data.extend_from_slice(&[0; 4]);
+    data.extend(vint(header.len() as u64));
+    data.extend(header);
+    assert_eq!(rar::encrypted(&data, &mut fresh()), Err(Fail::Unreadable));
 }
 
 // --- Guards the cases above do not reach ------------------------------------
@@ -898,13 +1360,23 @@ fn either_header_saying_encrypted_is_enough() {
 }
 
 #[test]
-fn an_encrypted_entry_is_not_opened() {
+fn an_archive_in_an_encrypted_entry_cannot_be_checked() {
     // The test's "encryption" leaves the bytes readable; a real one would
     // not, and the scanner must not try.
     let inner = zip(&[file("run.exe", b"MZ")]);
     let outer = zip(&[Z {
         flags: 1,
+        deflate: true,
         ..file("inner.zip", &inner)
+    }]);
+    assert_eq!(
+        scan_one("outer.zip", &outer, &Policy::builtin()),
+        unchecked("outer.zip (contains inner.zip)")
+    );
+    let outer = zip(&[Z {
+        flags: 1,
+        deflate: true,
+        ..file("notes.txt", &inner)
     }]);
     assert_eq!(scan_one("outer.zip", &outer, &Policy::builtin()), None);
 }
@@ -932,11 +1404,11 @@ fn rar_and_7z_known_by_name_are_found_after_a_stub() {
     assert_eq!(scan_one("a.bin", &seven, &p), None);
     // Past the stub's limit it is not looked for.
     let far = [vec![0; MAX_STUB + 1], rar5(true, false)].concat();
-    assert_eq!(scan_one("a.rar", &far, &p), None);
+    assert_eq!(scan_one("a.rar", &far, &p), unchecked("a.rar"));
 }
 
 #[test]
-fn rar_blocks_past_the_end_or_out_of_shape_are_not_read() {
+fn rar_blocks_out_of_shape_or_past_the_end() {
     // A main header 2 bytes long: read on from there, the bytes would make
     // up an encrypted file header.
     let mut bad = b"Rar!\x1a\x07\x00".to_vec();
@@ -944,13 +1416,32 @@ fn rar_blocks_past_the_end_or_out_of_shape_are_not_read() {
     bad.extend_from_slice(&[7, 0]);
     bad.extend_from_slice(&[0, 0, 0x74, 0x04, 0x80, 0x20, 0, 0, 0, 0, 0]);
     bad.extend_from_slice(&[0; 40]);
-    assert!(!rar::encrypted(&bad));
+    assert_eq!(rar::encrypted(&bad, &mut fresh()), Err(Fail::Unreadable));
     // After the end block, nothing belongs to the archive.
     let after = [rar4(0, 0), rar4_block(0x73, 0x0080, &[0; 6])].concat();
-    assert!(!rar::encrypted(&after));
+    assert_eq!(rar::encrypted(&after, &mut fresh()), Ok(false));
     let mut after = rar5(false, false);
     after.extend(rar5_header(4, &[0, 0, 15], &[], &[]));
-    assert!(!rar::encrypted(&after));
+    assert_eq!(rar::encrypted(&after, &mut fresh()), Ok(false));
+    // Without an end, whole blocks are clean and a cut one is not.
+    let whole = rar4(0, 0);
+    let no_end = &whole[..whole.len() - 7];
+    assert_eq!(rar::encrypted(no_end, &mut fresh()), Ok(false));
+    assert_eq!(
+        rar::encrypted(&no_end[..no_end.len() - 1], &mut fresh()),
+        Err(Fail::Unreadable)
+    );
+    let whole = rar5(false, false);
+    let no_end = &whole[..whole.len() - 8];
+    assert_eq!(rar::encrypted(no_end, &mut fresh()), Ok(false));
+    assert_eq!(
+        rar::encrypted(&no_end[..no_end.len() - 1], &mut fresh()),
+        Err(Fail::Unreadable)
+    );
+    // Every header counts.
+    let mut budget = fresh();
+    rar::encrypted(&rar4(0, 0), &mut budget).unwrap();
+    assert_eq!(budget.entries, 3);
 }
 
 /// A 7z of only a header: `header` follows the signature header.
@@ -965,21 +1456,57 @@ fn seven_z(header: &[u8]) -> Vec<u8> {
 
 #[test]
 fn a_packed_7z_header_is_unpacked_once_and_within_the_budget() {
-    // An encoded header whose packed stream is itself, stored: read once.
+    // An encoded header whose packed stream is itself, stored: read once,
+    // then unreadable.
     let header = [
         0x17, 0x06, 0x00, 0x01, 0x09, 18, 0x00, 0x07, 0x0B, 0x01, 0x00, 0x01, 0x01, 0x00, 0x0C, 18,
         0x00, 0x00,
     ];
     assert_eq!(header.len(), 18);
     assert_eq!(
-        sevenz::encrypted(&seven_z(&header), MAX_INFLATED),
-        (false, 0)
+        sevenz::encrypted(&seven_z(&header), &mut fresh()),
+        Err(Fail::Unreadable)
     );
     // A header that does not fit the budget is not unpacked.
     let archive = fixture("lzma-header-aes.7z");
-    assert_eq!(sevenz::encrypted(&archive, 10), (false, 0));
-    let (found, spent) = sevenz::encrypted(&archive, MAX_INFLATED);
-    assert!(found && spent > 10, "{spent}");
+    let mut spent = Budget {
+        output: MAX_INFLATED_TOTAL - 10,
+        ..Budget::default()
+    };
+    assert_eq!(sevenz::encrypted(&archive, &mut spent), Err(Fail::Limit));
+    assert_eq!(spent.input, 0);
+    let mut budget = fresh();
+    assert_eq!(sevenz::encrypted(&archive, &mut budget), Ok(true));
+    assert!(budget.output > 10 && budget.input > 10, "{budget:?}");
+    let mut budget = fresh();
+    assert_eq!(
+        sevenz::encrypted(&fixture("lzma2-header-aes.7z"), &mut budget),
+        Ok(true)
+    );
+    assert!(budget.output > 10 && budget.input > 10, "{budget:?}");
+}
+
+#[test]
+fn seven_zip_headers_packed_with_deflate_are_read_and_others_are_not() {
+    let p = strict();
+    assert_eq!(
+        scan_one("a.7z", &fixture("aes-plain.7z"), &p),
+        locked("a.7z")
+    );
+    assert_eq!(
+        scan_one("a.7z", &fixture("aes-deflate.7z"), &p),
+        locked("a.7z")
+    );
+    assert_eq!(scan_one("a.7z", &fixture("copy-plain.7z"), &p), None);
+    assert_eq!(scan_one("a.7z", &fixture("copy-deflate.7z"), &p), None);
+    assert_eq!(
+        scan_one("a.7z", &fixture("aes-bzip2.7z"), &p),
+        unchecked("a.7z")
+    );
+    assert_eq!(
+        scan_one("a.7z", &fixture("aes-bzip2.7z"), &Policy::builtin()),
+        None
+    );
 }
 
 #[test]
@@ -990,15 +1517,358 @@ fn aes_in_additional_7z_streams_counts() {
     header.extend_from_slice(&[0x06, 0x00, 0x01, 0x09, 16, 0x00]);
     header.extend_from_slice(&[0x07, 0x0B, 0x01, 0x00, 0x01, 0x04, 0x06, 0xF1, 0x07, 0x01]);
     header.extend_from_slice(&[0x0C, 16, 0x00, 0x00, 0x00]);
-    assert_eq!(
-        sevenz::encrypted(&seven_z(&header), MAX_INFLATED),
-        (true, 0)
-    );
+    assert_eq!(sevenz::encrypted(&seven_z(&header), &mut fresh()), Ok(true));
     header[1] = 0x04; // the same as main streams
-    assert_eq!(
-        sevenz::encrypted(&seven_z(&header), MAX_INFLATED),
-        (true, 0)
-    );
+    assert_eq!(sevenz::encrypted(&seven_z(&header), &mut fresh()), Ok(true));
     header[8 + 7] = 0x02; // not AES
-    assert!(!sevenz::encrypted(&seven_z(&header), MAX_INFLATED).0);
+    assert_eq!(
+        sevenz::encrypted(&seven_z(&header), &mut fresh()),
+        Ok(false)
+    );
+}
+
+// --- Guards, one case each (found by the seeded-bug check) -----------------
+
+#[test]
+fn lzma2_chunks_reset_state_and_properties() {
+    let plain = fixture("chunks.bin");
+    let packed = fixture("chunks.lzma2");
+    let (out, used) = lzma::lzma2(&packed, plain.len(), MAX_LZMA2_CHUNKS);
+    assert_eq!(out.as_deref(), Some(&plain[..]));
+    assert_eq!(used, packed.len());
+    // lc + lp over 4 is refused before the chunk is read.
+    let packed = fixture("lc4lp1.lzma2");
+    let (out, used) = lzma::lzma2(&packed, fixture("lc4lp1.bin").len(), 8);
+    assert_eq!((out, used), (None, 5));
+    // A chunk that would pass the size is not read.
+    let packed = fixture("text.lzma2");
+    assert_eq!(lzma::lzma2(&packed, 100, 8), (None, 1));
+    let stored = [0x01, 0x00, 0x02, b'a', b'b', b'c', 0x00];
+    assert_eq!(lzma::lzma2(&stored, 2, 8), (None, 1));
+}
+
+#[test]
+fn an_lzma_stream_must_start_with_a_zero_byte() {
+    let plain = fixture("text.bin");
+    let mut packed = fixture("text.lzma");
+    packed[0] = 1;
+    assert_eq!(
+        lzma::lzma(&[0x5D, 0, 0, 1, 0], &packed, plain.len()).0,
+        None
+    );
+}
+
+#[test]
+fn zip_entries_only_one_reader_finds() {
+    let p = Policy::builtin();
+    // A directory entry whose local header is not where it says.
+    let mut archive = zip(&[file("run.exe", b"MZ")]);
+    let central = archive.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+    archive[central + 42..central + 46].copy_from_slice(&9999u32.to_le_bytes());
+    archive[0..4].copy_from_slice(b"XX\x03\x04");
+    assert_eq!(
+        scan_one("a.zip", &archive, &p),
+        blocked("a.zip (contains run.exe)")
+    );
+    // Local headers after a self-extractor's code, without a directory.
+    let local = &zip(&[file("run.exe", b"MZ")])[..32 + 2 + 7];
+    let sfx = [vec![b'M'; 1000], local.to_vec()].concat();
+    assert_eq!(
+        scan_one("a.zip", &sfx, &p),
+        blocked("a.zip (contains run.exe)")
+    );
+    // An empty archive is readable and clean.
+    let empty = zip(&[]);
+    assert_eq!(scan_one("a.zip", &empty, &p), None);
+}
+
+#[test]
+fn zip64_and_offsets_are_followed_where_only_the_directory_tells() {
+    let p = Policy::builtin();
+    // The directory names an .exe; the local header does not.
+    let entry = Z {
+        local_name: Some("run.txt"),
+        ..file("run.exe", b"MZ")
+    };
+    let mut archive = zip64(std::slice::from_ref(&entry));
+    // Break the walk, so that only the directory can be read.
+    archive[0..4].copy_from_slice(b"XX\x03\x04");
+    assert_eq!(
+        scan_one("a.zip", &archive, &p),
+        blocked("a.zip (contains run.exe)")
+    );
+    // With data in front, the ZIP64 record is found before the locator.
+    let mut shifted = [vec![b'M'; 100], zip64(&[entry])].concat();
+    shifted[100..104].copy_from_slice(b"XX\x03\x04");
+    assert_eq!(
+        scan_one("a.zip", &shifted, &p),
+        blocked("a.zip (contains run.exe)")
+    );
+    // A stub longer than the walk looks through: only the directory's
+    // offsets, shifted, lead to the data of the inner archive.
+    let inner = zip(&[file("run.exe", b"MZ")]);
+    let big = zip_after(
+        &vec![b'M'; MAX_STUB + 100],
+        &[Z {
+            deflate: true,
+            ..file("inner.zip", &inner)
+        }],
+    );
+    assert_eq!(
+        scan_one("tool.zip", &big, &p),
+        blocked("tool.zip (contains inner.zip (contains run.exe))")
+    );
+}
+
+/// A local header with no directory: `flags` and the sizes as given, a
+/// ZIP64 extra field when `zip64`.
+fn bare_local(name: &str, data: &[u8], flags: u16, sizes: u32, zip64: bool) -> Vec<u8> {
+    let mut extra = Vec::new();
+    if zip64 {
+        extra.extend_from_slice(&1u16.to_le_bytes());
+        extra.extend_from_slice(&16u16.to_le_bytes());
+        extra.extend_from_slice(&(data.len() as u64).to_le_bytes());
+        extra.extend_from_slice(&(data.len() as u64).to_le_bytes());
+    }
+    let mut out = b"PK\x03\x04\x14\x00".to_vec();
+    out.extend_from_slice(&flags.to_le_bytes());
+    out.extend_from_slice(&8u16.to_le_bytes());
+    out.extend_from_slice(&[0; 8]);
+    out.extend_from_slice(&sizes.to_le_bytes());
+    out.extend_from_slice(&sizes.to_le_bytes());
+    out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(&extra);
+    out.extend_from_slice(data);
+    out
+}
+
+#[test]
+fn streamed_entries_are_extracted_by_their_local_headers() {
+    let p = Policy::builtin();
+    let inner = deflated(&zip(&[file("run.exe", b"MZ")]));
+    let want = blocked("a.zip (contains inner.zip (contains run.exe))");
+    // Sizes in a descriptor after the data (bit 3), zero here.
+    let streamed = [
+        bare_local("inner.zip", &inner, 0x0008, 0, false),
+        b"PK\x07\x08".to_vec(),
+        vec![0; 12],
+    ]
+    .concat();
+    assert_eq!(scan_one("a.zip", &streamed, &p), want);
+    // Sizes in a ZIP64 extra field.
+    let big = bare_local("inner.zip", &inner, 0, u32::MAX, true);
+    assert_eq!(scan_one("a.zip", &big, &p), want);
+}
+
+#[test]
+fn inflating_stops_where_it_must() {
+    // Content that inflates in full, then a block of a reserved type.
+    let inner = zip(&[file("run.exe", b"MZ")]);
+    let mut compress = flate2::Compress::new(flate2::Compression::default(), false);
+    let mut stream = Vec::with_capacity(inner.len() + 64);
+    compress
+        .compress_vec(&inner, &mut stream, flate2::FlushCompress::Sync)
+        .unwrap();
+    stream.push(0x07);
+    let outer = overlapping(1, "inner.zip", &stream, 8);
+    assert_eq!(
+        scan_one("outer.zip", &outer, &Policy::builtin()),
+        unchecked("outer.zip (contains inner.zip)")
+    );
+    // A stored entry over what is left is not copied.
+    let archive = zip::Archive::read(&inner, &mut fresh()).unwrap();
+    let mut nearly = Budget {
+        output: MAX_INFLATED_TOTAL - 1,
+        ..Budget::default()
+    };
+    let entry = &archive.entries[0];
+    assert_eq!(archive.extract(entry, None, &mut nearly), Err(Fail::Limit));
+    assert_eq!(nearly.output, MAX_INFLATED_TOTAL - 1);
+    // A method this reader does not know: nothing to judge, no refusal.
+    let unknown = zip(&[Z {
+        method: Some(12),
+        ..file("notes.txt", b"BZh9")
+    }]);
+    assert_eq!(scan_one("a.zip", &unknown, &Policy::builtin()), None);
+    let unknown = zip(&[Z {
+        method: Some(12),
+        ..file("inner.zip", b"BZh9")
+    }]);
+    assert_eq!(
+        scan_one("a.zip", &unknown, &Policy::builtin()),
+        unchecked("a.zip (contains inner.zip)")
+    );
+}
+
+#[test]
+fn copying_and_inflating_both_count() {
+    let names: Vec<String> = (0..10).map(|i| format!("{i}")).collect();
+    let entries: Vec<Z<'_>> = names.iter().map(|s| file(s, b"")).collect();
+    let inner = zip(&entries);
+    let outer = overlapping(3, "x.zip", &inner, 0);
+    let raw = message(&[(&named("a.zip"), &outer)]);
+    let (_, work) = scan_counted(&raw, &[Policy::builtin()]);
+    assert_eq!(
+        (work.input, work.output),
+        (MAGIC_LEN + inner.len(), MAGIC_LEN + inner.len())
+    );
+}
+
+#[test]
+fn rar_blocks_that_carry_data() {
+    let budget = &mut fresh();
+    // A long block (a RAR 3 subblock) with data of its own, then an
+    // encrypted file: the data is skipped by its ADD_SIZE.
+    let mut long = rar4_block(0x7a, 0x8000, &[4, 0, 0, 0]);
+    long.extend_from_slice(b"\x74\x00\x00\x00");
+    let data = [
+        b"Rar!\x1a\x07\x00".to_vec(),
+        rar4_block(0x73, 0, &[0; 6]),
+        long,
+        rar4(0, 0x0004)[7 + 13..].to_vec(),
+    ]
+    .concat();
+    assert_eq!(rar::encrypted(&data, budget), Ok(true));
+    // A large file's high size moves past the end.
+    let mut file = vec![0u8; 25];
+    file[0] = 1; // PACK_SIZE low
+    file.extend_from_slice(&1u32.to_le_bytes()); // HIGH_PACK_SIZE
+    file.extend_from_slice(&[0; 4]);
+    let data = [
+        b"Rar!\x1a\x07\x00".to_vec(),
+        rar4_block(0x73, 0, &[0; 6]),
+        rar4_block(0x74, 0x8100, &file),
+        b"x".to_vec(),
+        rar4_block(0x74, 0x8004, &[0; 25]),
+    ]
+    .concat();
+    assert_eq!(rar::encrypted(&data, &mut fresh()), Err(Fail::Unreadable));
+    // A RAR 5 service header that is encrypted.
+    let mut data = b"Rar!\x1a\x07\x01\x00".to_vec();
+    data.extend(rar5_header(1, &[0], &[], &[]));
+    data.extend(rar5_header(
+        3,
+        &[0, 0, 0, 0, 0, 3, b'C', b'M', b'T'],
+        &[(1, &[0u8; 34])],
+        b"x",
+    ));
+    data.extend(rar5_header(5, &[0], &[], &[]));
+    assert_eq!(rar::encrypted(&data, &mut fresh()), Ok(true));
+}
+
+/// 7z StreamsInfo of one pack stream of 16 bytes and the folder `folder`
+/// (its bytes after the coder count), unpacking to `outputs` streams.
+fn streams_with(folder: &[u8], outputs: usize) -> Vec<u8> {
+    let mut out = vec![0x06, 0x00, 0x01, 0x09, 16, 0x00, 0x07, 0x0B, 0x01, 0x00];
+    out.extend_from_slice(folder);
+    out.push(0x0C);
+    out.extend(std::iter::repeat_n(16u8, outputs));
+    out.extend_from_slice(&[0x00, 0x00]);
+    out
+}
+
+fn plain_7z(streams: &[u8]) -> Vec<u8> {
+    let mut header = vec![0x01, 0x04];
+    header.extend_from_slice(streams);
+    header.push(0x00);
+    seven_z(&header)
+}
+
+#[test]
+fn seven_zip_headers_out_of_shape_are_unreadable() {
+    let read = |archive: Vec<u8>| sevenz::encrypted(&archive, &mut fresh());
+    // A folder of one AES coder reads as encrypted.
+    let aes = [0x01, 0x04, 0x06, 0xF1, 0x07, 0x01];
+    assert_eq!(read(plain_7z(&streams_with(&aes, 1))), Ok(true));
+    // 65 coders.
+    let mut many = vec![65];
+    for _ in 0..65 {
+        many.extend_from_slice(&[0x01, 0x00]);
+    }
+    assert_eq!(
+        read(plain_7z(&streams_with(&many, 65))),
+        Err(Fail::Unreadable)
+    );
+    // Alternative methods (bit 7).
+    assert_eq!(
+        read(plain_7z(&streams_with(&[0x01, 0x81, 0x00], 1))),
+        Err(Fail::Unreadable)
+    );
+    // A complex coder with 65 inputs.
+    assert_eq!(
+        read(plain_7z(&streams_with(&[0x01, 0x11, 0x00, 65, 0x01], 1))),
+        Err(Fail::Unreadable)
+    );
+    // Two packed streams, listed: readable.
+    assert_eq!(
+        read(plain_7z(&streams_with(
+            &[0x01, 0x11, 0x00, 0x02, 0x01, 0x00, 0x01],
+            1
+        ))),
+        Ok(false)
+    );
+    // Folders kept elsewhere ("external").
+    let mut external = streams_with(&aes, 1);
+    external[9] = 0x01;
+    assert_eq!(read(plain_7z(&external)), Err(Fail::Unreadable));
+    // A folder count no archive has.
+    let mut huge = vec![0x06, 0x00, 0x01, 0x09, 16, 0x00, 0x07, 0x0B];
+    huge.extend_from_slice(&[0xFF; 9]);
+    assert_eq!(read(plain_7z(&huge)), Err(Fail::Unreadable));
+    // Archive properties come first and are skipped.
+    let mut header = vec![0x01, 0x02, 0x19, 0x02, 0xAA, 0xBB, 0x00, 0x04];
+    header.extend_from_slice(&streams_with(&aes, 1));
+    header.push(0x00);
+    assert_eq!(read(seven_z(&header)), Ok(true));
+    // Digests for some streams only (a bit vector), then AES.
+    let mut streams = vec![
+        0x06, 0x00, 0x02, 0x09, 8, 8, 0x0A, 0x00, 0x80, 1, 2, 3, 4, 0x00,
+    ];
+    streams.extend_from_slice(&[0x07, 0x0B, 0x01, 0x00]);
+    streams.extend_from_slice(&aes);
+    streams.extend_from_slice(&[0x0C, 16, 0x00, 0x00]);
+    assert_eq!(read(plain_7z(&streams)), Ok(true));
+}
+
+#[test]
+fn a_seven_zip_header_within_the_input_budget() {
+    let archive = fixture("lzma-header-aes.7z");
+    let mut nearly = Budget {
+        input: MAX_INPUT_TOTAL - 5,
+        ..Budget::default()
+    };
+    assert_eq!(sevenz::encrypted(&archive, &mut nearly), Err(Fail::Limit));
+    assert!(nearly.input <= MAX_INPUT_TOTAL);
+    // A Deflate header shorter than it says.
+    assert_eq!(
+        sevenz::encrypted(&fixture("aes-deflate-short.7z"), &mut fresh()),
+        Err(Fail::Unreadable)
+    );
+}
+
+#[test]
+fn the_parser_limits_are_each_read() {
+    // Depth only (no encoded nesting): LIMIT_REACHED.
+    let mut raw = String::from("From: a@b\r\nMIME-Version: 1.0\r\n");
+    for i in 0..100 {
+        raw.push_str(&format!(
+            "Content-Type: multipart/mixed; boundary=b{i}\r\n\r\n--b{i}\r\n"
+        ));
+    }
+    raw.push_str("Content-Type: text/plain\r\n\r\nhi\r\n");
+    assert_eq!(
+        kind_name(scan(raw.as_bytes(), &Policy::builtin())),
+        unchecked("the message")
+    );
+    // Encoded nesting only: NESTING_LIMIT.
+    let mut inner = message(&[]);
+    for _ in 0..5 {
+        inner = message(&[("Content-Type: message/rfc822", &inner)]);
+    }
+    assert_eq!(
+        kind_name(scan(&inner, &Policy::builtin())),
+        unchecked("the message")
+    );
 }

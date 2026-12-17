@@ -2,7 +2,8 @@
 //! of the LZMA SDK (`LzmaSpec.cpp`) and the LZMA2 chunk format of xz. It
 //! decodes into one buffer of a size known in advance, which is also the
 //! dictionary, and fails rather than guess: any input it cannot follow is
-//! `None`.
+//! `None`. Both decoders also say how many input bytes they read, which
+//! the scan counts whether or not they succeed.
 
 const PROB_BITS: u32 = 11;
 const PROB_INIT: u16 = 1 << (PROB_BITS - 1);
@@ -71,9 +72,6 @@ impl<'a> Range<'a> {
             self.code = self.code.wrapping_sub(self.range);
             let t = 0u32.wrapping_sub(self.code >> 31);
             self.code = self.code.wrapping_add(self.range & t);
-            if self.code == self.range {
-                self.bad = true;
-            }
             self.normalize();
             result = (result << 1).wrapping_add(t.wrapping_add(1));
         }
@@ -183,12 +181,25 @@ fn properties(byte: u8) -> Option<(u32, u32, u32)> {
 }
 
 impl Model {
+    /// Back to the initial probabilities and state, with new properties,
+    /// reusing the literal table's memory.
+    fn reset(&mut self, lc: u32, lp: u32, pb: u32) {
+        let mut literal = std::mem::take(&mut self.literal);
+        literal.clear();
+        literal.resize(0x300 << (lc + lp), PROB_INIT);
+        *self = Self::new_with(lc, lp, pb, literal);
+    }
+
     fn new(lc: u32, lp: u32, pb: u32) -> Self {
+        Self::new_with(lc, lp, pb, vec![PROB_INIT; 0x300 << (lc + lp)])
+    }
+
+    fn new_with(lc: u32, lp: u32, pb: u32, literal: Vec<u16>) -> Self {
         Self {
             lc,
             lp,
             pb,
-            literal: vec![PROB_INIT; 0x300 << (lc + lp)],
+            literal,
             is_match: [PROB_INIT; STATES << POS_BITS_MAX],
             is_rep: [PROB_INIT; STATES],
             is_rep_g0: [PROB_INIT; STATES],
@@ -223,20 +234,15 @@ impl Model {
         dist
     }
 
-    /// Decodes until `out` holds `end` bytes. `base` is where the
-    /// dictionary starts in `out` (its last reset).
-    fn decode(
-        &mut self,
-        rc: &mut Range<'_>,
-        out: &mut Vec<u8>,
-        base: usize,
-        end: usize,
-    ) -> Option<()> {
+    /// Decodes until `out` holds `end` bytes. The position the model
+    /// sees is the stream's, from its start: 7-Zip and xz reset the
+    /// dictionary only there, and a stream that resets it later decodes
+    /// differently here, which fails the header that holds it (rule 4).
+    fn decode(&mut self, rc: &mut Range<'_>, out: &mut Vec<u8>, end: usize) -> Option<()> {
+        // Input read past its end reads as zeros and is caught at the end;
+        // the output is bounded by `end` either way.
         while out.len() < end {
-            if rc.bad {
-                return None;
-            }
-            let pos = out.len() - base;
+            let pos = out.len();
             let pos_state = pos & ((1 << self.pb) - 1);
             let state = self.state;
             if rc.bit(&mut self.is_match[(state << POS_BITS_MAX) + pos_state]) == 0 {
@@ -305,15 +311,12 @@ impl Model {
                 self.reps[1] = self.reps[0];
                 len = self.len.decode(rc, pos_state);
                 self.state = if state < 7 { 7 } else { 10 };
-                let dist = self.distance(rc, len);
-                if dist == u32::MAX {
-                    // The end marker, where the size said more was to come.
-                    return None;
-                }
-                self.reps[0] = dist as usize;
+                // The end marker (all ones) fails the distance check below,
+                // as the size said more was to come.
+                self.reps[0] = self.distance(rc, len) as usize;
             }
             let len = len + MATCH_MIN_LEN;
-            if self.reps[0] >= pos || out.len() + len > end {
+            if self.reps[0] >= pos || out.len().checked_add(len)? > end {
                 return None;
             }
             for _ in 0..len {
@@ -325,76 +328,92 @@ impl Model {
 }
 
 /// 7z's LZMA coder: five property bytes (lc/lp/pb, then the dictionary
-/// size, which a decoder that keeps everything does not need).
-pub fn lzma(props: &[u8], packed: &[u8], size: usize) -> Option<Vec<u8>> {
-    let (lc, lp, pb) = properties(*props.first()?)?;
+/// size, which a decoder that keeps everything does not need). The output
+/// when it is exactly `size` bytes, and the input bytes read.
+pub fn lzma(props: &[u8], packed: &[u8], size: usize) -> (Option<Vec<u8>>, usize) {
+    let Some((lc, lp, pb)) = props.first().copied().and_then(properties) else {
+        return (None, 0);
+    };
     if props.len() != 5 {
-        return None;
+        return (None, 0);
     }
     let mut model = Model::new(lc, lp, pb);
     let mut rc = Range::new(packed);
     let mut out = Vec::new();
-    model.decode(&mut rc, &mut out, 0, size)?;
-    Some(out)
+    let done = model.decode(&mut rc, &mut out, size);
+    (done.map(|()| out), rc.at)
 }
 
-/// 7z's LZMA2 coder: chunks of LZMA or stored data (xz's format).
-pub fn lzma2(packed: &[u8], size: usize) -> Option<Vec<u8>> {
+/// 7z's LZMA2 coder: chunks of LZMA or stored data (xz's format), at most
+/// `max_chunks` of them. The output when it is exactly `size` bytes, and
+/// the input bytes read.
+pub fn lzma2(packed: &[u8], size: usize, max_chunks: usize) -> (Option<Vec<u8>>, usize) {
+    let mut at = 0;
+    let out = lzma2_chunks(packed, size, max_chunks, &mut at);
+    (out, at)
+}
+
+fn lzma2_chunks(packed: &[u8], size: usize, max_chunks: usize, at: &mut usize) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     let mut model: Option<Model> = None;
-    let mut base = 0;
-    let mut at = 0;
+    let mut chunks = 0;
     loop {
-        let control = *packed.get(at)?;
-        at += 1;
+        let control = *packed.get(*at)?;
+        *at += 1;
         if control == 0 {
             break;
         }
+        chunks += 1;
+        if chunks > max_chunks {
+            return None;
+        }
         let be16 = |at: usize| -> Option<usize> {
-            Some(usize::from(u16::from_be_bytes([*packed.get(at)?, *packed.get(at + 1)?])) + 1)
+            let bytes = packed.get(at..at.checked_add(2)?)?;
+            Some(usize::from(u16::from_be_bytes([bytes[0], bytes[1]])) + 1)
         };
+        // A chunk that would pass `size` is not read.
         if control == 1 || control == 2 {
-            if control == 1 {
-                base = out.len();
-            }
-            let len = be16(at)?;
-            at += 2;
-            if out.len() + len > size {
+            let len = be16(*at)?;
+            if out.len().checked_add(len)? > size {
                 return None;
             }
-            out.extend_from_slice(packed.get(at..at + len)?);
-            at += len;
+            *at += 2;
+            out.extend_from_slice(packed.get(*at..at.checked_add(len)?)?);
+            *at += len;
             continue;
         }
         if control < 0x80 {
             return None;
         }
-        let unpacked = (usize::from(control & 0x1f) << 16) + be16(at)?;
-        let compressed = be16(at + 2)?;
-        at += 4;
-        let reset = (control >> 5) & 3;
-        if reset == 3 {
-            base = out.len();
-        }
-        if reset >= 2 {
-            let (lc, lp, pb) = properties(*packed.get(at)?)?;
-            at += 1;
-            if lc + lp > 4 {
-                return None;
-            }
-            model = Some(Model::new(lc, lp, pb));
-        } else if reset == 1 {
-            let old = model.as_ref()?;
-            model = Some(Model::new(old.lc, old.lp, old.pb));
-        }
-        let model = model.as_mut()?;
+        let unpacked = (usize::from(control & 0x1f) << 16) + be16(*at)?;
+        let compressed = be16(at.checked_add(2)?)?;
         let end = out.len().checked_add(unpacked)?;
         if end > size {
             return None;
         }
-        let mut rc = Range::new(packed.get(at..at + compressed)?);
-        model.decode(&mut rc, &mut out, base, end)?;
-        at += compressed;
+        *at += 4;
+        let reset = (control >> 5) & 3;
+        if reset >= 2 {
+            let (lc, lp, pb) = properties(*packed.get(*at)?)?;
+            if lc + lp > 4 {
+                return None;
+            }
+            *at += 1;
+            match model.as_mut() {
+                Some(model) => model.reset(lc, lp, pb),
+                None => model = Some(Model::new(lc, lp, pb)),
+            }
+        } else if reset == 1 {
+            let model = model.as_mut()?;
+            let (lc, lp, pb) = (model.lc, model.lp, model.pb);
+            model.reset(lc, lp, pb);
+        }
+        let model = model.as_mut()?;
+        let chunk = packed.get(*at..at.checked_add(compressed)?)?;
+        // Read whether or not it decodes.
+        *at += compressed;
+        let mut rc = Range::new(chunk);
+        model.decode(&mut rc, &mut out, end)?;
     }
     (out.len() == size).then_some(out)
 }

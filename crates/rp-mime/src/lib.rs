@@ -27,7 +27,9 @@ pub use search::{body_text, date_day, header_text};
 
 pub use structure::{Part, Structure, has_attachment};
 
-use mail_parser::{AddressList, HeaderForm, HeaderName, MessageParser, MessagePart, MessageRef};
+use mail_parser::{
+    AddressList, HeaderForm, HeaderName, MessageParser, MessagePart, MessageRef, PartFlags,
+};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -390,6 +392,31 @@ pub fn parse(raw: &[u8]) -> MessageMeta {
             protection: Protection::None,
         },
     }
+}
+
+/// [`parse`], and whether the parser stopped anywhere at one of its
+/// limits (depth, part count, nesting of encoded messages): then some of
+/// the message was not read as MIME, which the attachment scan must know
+/// (docs/attachments.md rule 4).
+pub(crate) fn parse_checked(raw: &[u8]) -> (MessageMeta, bool) {
+    match MessageParser::new().parse(raw) {
+        Some(message) => {
+            let mut meta = meta_of(message.root_part().message());
+            meta.protection = protection(raw, &meta);
+            (meta, limit_reached(message.root_part()))
+        }
+        None => (parse(raw), false),
+    }
+}
+
+fn limit_reached(part: MessagePart<'_>) -> bool {
+    let flags = part.flags();
+    flags.contains(PartFlags::LIMIT_REACHED)
+        || flags.contains(PartFlags::NESTING_LIMIT)
+        || part.children().any(limit_reached)
+        || part
+            .nested()
+            .is_some_and(|message| limit_reached(message.root_part()))
 }
 
 pub fn encode_meta(meta: &MessageMeta) -> String {

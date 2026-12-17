@@ -3,10 +3,13 @@
 //! signature header points to. That is often an encoded header: a
 //! description of a packed stream that holds the real header. When that
 //! stream is itself encrypted (`-mhe`), its own coders say so; otherwise
-//! it is unpacked (LZMA, LZMA2 or stored) and read in turn, once.
+//! it is unpacked (stored, LZMA, LZMA2 or Deflate) and read in turn, once.
+//! Anything else, and any header that cannot be read through, is
+//! `Unreadable`: the scan fails closed.
 
-use super::MAX_ENTRIES;
-use super::lzma;
+use super::{Budget, Fail, MAX_ENTRIES, MAX_LZMA2_CHUNKS, lzma};
+use flate2::read::DeflateDecoder;
+use std::io::Read;
 
 const MAGIC: &[u8] = b"7z\xbc\xaf\x27\x1c";
 const SIGNATURE_HEADER: usize = 32;
@@ -29,20 +32,17 @@ const AES: &[u8] = &[0x06, 0xF1, 0x07, 0x01];
 const COPY: &[u8] = &[0x00];
 const LZMA: &[u8] = &[0x03, 0x01, 0x01];
 const LZMA2: &[u8] = &[0x21];
+const DEFLATE: &[u8] = &[0x04, 0x01, 0x08];
 
 /// Most coders in a folder, and streams of a coder; 7-Zip writes four at
 /// most.
 const MAX_CODERS: u64 = 64;
 
-/// Whether the archive's coders include AES, and the bytes decompressed
-/// to find out (at most `budget`).
-pub fn encrypted(data: &[u8], budget: usize) -> (bool, usize) {
-    let Some(header) = next_header(data) else {
-        return (false, 0);
-    };
-    let mut spent = 0;
-    let found = top(data, header, budget, &mut spent, true).unwrap_or(false);
-    (found, spent)
+/// Whether the archive's coders include AES. Unpacking the header counts
+/// against the budget.
+pub fn encrypted(data: &[u8], budget: &mut Budget) -> Result<bool, Fail> {
+    let header = next_header(data).ok_or(Fail::Unreadable)?;
+    top(data, header, budget, true)
 }
 
 /// The header the signature header points to.
@@ -60,46 +60,50 @@ fn next_header(data: &[u8]) -> Option<&[u8]> {
 }
 
 /// A header or an encoded header. `unpack`: the encoded header may be
-/// unpacked and read (only the first one is).
-fn top(data: &[u8], header: &[u8], budget: usize, spent: &mut usize, unpack: bool) -> Option<bool> {
+/// unpacked and read (only the first one is; 7-Zip never packs twice).
+fn top(data: &[u8], header: &[u8], budget: &mut Budget, unpack: bool) -> Result<bool, Fail> {
     let mut r = Reader::new(header);
-    match r.byte()? {
-        K_HEADER => {
-            if r.peek()? == K_ARCHIVE_PROPERTIES {
-                r.byte()?;
-                loop {
-                    if r.byte()? == K_END {
-                        break;
-                    }
-                    let size = r.number()?;
-                    r.skip(size)?;
-                }
-            }
-            if r.peek()? == K_ADDITIONAL_STREAMS_INFO {
-                r.byte()?;
-                if streams(&mut r)?.encrypted() {
-                    return Some(true);
-                }
-            }
-            if r.peek()? == K_MAIN_STREAMS_INFO {
-                r.byte()?;
-                return Some(streams(&mut r)?.encrypted());
-            }
-            Some(false)
-        }
-        K_ENCODED_HEADER => {
-            let info = streams(&mut r)?;
+    match r.byte() {
+        Some(K_HEADER) => plain_header(&mut r).ok_or(Fail::Unreadable),
+        Some(K_ENCODED_HEADER) => {
+            let info = streams(&mut r).ok_or(Fail::Unreadable)?;
             if info.encrypted() {
-                return Some(true);
+                return Ok(true);
             }
             if !unpack {
-                return None;
+                return Err(Fail::Unreadable);
             }
-            let decoded = info.unpack_first(data, budget, spent)?;
-            top(data, &decoded, budget, spent, false)
+            let decoded = info.unpack_first(data, budget)?;
+            top(data, &decoded, budget, false)
         }
-        _ => None,
+        _ => Err(Fail::Unreadable),
     }
+}
+
+/// A plain header: archive properties skipped, then the coders of the
+/// additional and the main streams.
+fn plain_header(r: &mut Reader<'_>) -> Option<bool> {
+    if r.peek()? == K_ARCHIVE_PROPERTIES {
+        r.byte()?;
+        loop {
+            if r.byte()? == K_END {
+                break;
+            }
+            let size = r.number()?;
+            r.skip(size)?;
+        }
+    }
+    if r.peek()? == K_ADDITIONAL_STREAMS_INFO {
+        r.byte()?;
+        if streams(r)?.encrypted() {
+            return Some(true);
+        }
+    }
+    if r.peek()? == K_MAIN_STREAMS_INFO {
+        r.byte()?;
+        return Some(streams(r)?.encrypted());
+    }
+    Some(false)
 }
 
 struct Coder {
@@ -128,34 +132,54 @@ impl Streams {
     }
 
     /// The first folder, unpacked, when it is one coder this decoder knows
-    /// and fits in the budget.
-    fn unpack_first(&self, data: &[u8], budget: usize, spent: &mut usize) -> Option<Vec<u8>> {
-        let folder = self.folders.first()?;
+    /// and fits in the budget. What is fed to the decoder and what comes
+    /// out both count.
+    fn unpack_first(&self, data: &[u8], budget: &mut Budget) -> Result<Vec<u8>, Fail> {
+        let unreadable = |_| Fail::Unreadable;
+        let folder = self.folders.first().ok_or(Fail::Unreadable)?;
         let [coder] = folder.coders.as_slice() else {
-            return None;
+            return Err(Fail::Unreadable);
         };
-        let size = usize::try_from(*folder.unpack_sizes.first()?).ok()?;
-        if size > budget {
-            return None;
+        let size = usize::try_from(*folder.unpack_sizes.first().ok_or(Fail::Unreadable)?)
+            .map_err(unreadable)?;
+        if size > budget.output_left() {
+            return Err(Fail::Limit);
         }
         let start = usize::try_from(self.pack_pos)
-            .ok()?
-            .checked_add(SIGNATURE_HEADER)?;
-        let end = start.checked_add(usize::try_from(*self.pack_sizes.first()?).ok()?)?;
-        let packed = data.get(start..end)?;
-        let out = match coder.id.as_slice() {
-            COPY => packed.get(..size)?.to_vec(),
-            LZMA => {
-                *spent += size;
-                lzma::lzma(&coder.props, packed, size)?
+            .map_err(unreadable)?
+            .checked_add(SIGNATURE_HEADER)
+            .ok_or(Fail::Unreadable)?;
+        let len = usize::try_from(*self.pack_sizes.first().ok_or(Fail::Unreadable)?)
+            .map_err(unreadable)?;
+        let end = start.checked_add(len).ok_or(Fail::Unreadable)?;
+        let packed = data.get(start..end).ok_or(Fail::Unreadable)?;
+        let fed = &packed[..packed.len().min(budget.input_left())];
+        let (out, consumed) = match coder.id.as_slice() {
+            COPY => (fed.get(..size).map(<[u8]>::to_vec), size.min(fed.len())),
+            LZMA => lzma::lzma(&coder.props, fed, size),
+            LZMA2 => lzma::lzma2(fed, size, MAX_LZMA2_CHUNKS),
+            DEFLATE => {
+                let mut inflater = DeflateDecoder::new(fed);
+                let mut out = Vec::new();
+                let read = (&mut inflater)
+                    .take(u64::try_from(size).unwrap_or(u64::MAX).saturating_add(1))
+                    .read_to_end(&mut out);
+                let consumed = usize::try_from(inflater.total_in()).unwrap_or(usize::MAX);
+                let whole = read.is_ok() && out.len() == size;
+                (whole.then_some(out), consumed)
             }
-            LZMA2 => {
-                *spent += size;
-                lzma::lzma2(packed, size)?
-            }
-            _ => return None,
+            _ => return Err(Fail::Unreadable),
         };
-        Some(out)
+        budget.input(consumed)?;
+        match out {
+            Some(out) => {
+                budget.output(out.len())?;
+                Ok(out)
+            }
+            // Out of input budget before the header ended.
+            None if fed.len() < packed.len() => Err(Fail::Limit),
+            None => Err(Fail::Unreadable),
+        }
     }
 }
 
@@ -220,7 +244,8 @@ fn streams(r: &mut Reader<'_>) -> Option<Streams> {
 /// A folder and the number of its output streams.
 fn folder(r: &mut Reader<'_>) -> Option<(Folder, usize)> {
     let count = r.number()?;
-    if count == 0 || count > MAX_CODERS {
+    // None is caught below: no output stream to leave unbound.
+    if count > MAX_CODERS {
         return None;
     }
     let mut coders = Vec::new();

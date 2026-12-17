@@ -99,42 +99,6 @@ pub fn transfer_decoded(raw: &[u8], node: &BodyNode) -> Option<Vec<u8>> {
     Some(encoding.decode(body(raw, node)).into_owned())
 }
 
-/// The first `n` bytes of what [`transfer_decoded`] gives, decoding only
-/// the start of the body; empty for an unknown mechanism. The decoders
-/// read the body in order, so the start of the whole and the whole of the
-/// start agree once the start holds enough input: four base64 characters
-/// per three bytes, three quoted-printable octets per byte, with room for
-/// line breaks and ignored characters.
-pub(crate) fn decoded_prefix(raw: &[u8], node: &BodyNode, n: usize) -> Vec<u8> {
-    let Some(encoding) = transfer_encoding(node) else {
-        return Vec::new();
-    };
-    let body = body(raw, node);
-    let input = match encoding {
-        Encoding::None => &body[..body.len().min(n)],
-        Encoding::QuotedPrintable => &body[..body.len().min(n * 3 + 256)],
-        Encoding::Base64 => {
-            // Through the character that completes the group holding byte
-            // `n`, plus a whole group more.
-            let wanted = n.div_ceil(3) * 4 + 4;
-            let mut seen = 0;
-            let end = body
-                .iter()
-                .position(|&b| {
-                    if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=') {
-                        seen += 1;
-                    }
-                    seen >= wanted
-                })
-                .map_or(body.len(), |i| i + 1);
-            &body[..end]
-        }
-    };
-    let mut decoded = encoding.decode(input).into_owned();
-    decoded.truncate(n);
-    decoded
-}
-
 /// The decoder for the part's Content-Transfer-Encoding: no field is 7bit,
 /// which leaves the body as it is; otherwise see [`mechanism`].
 fn transfer_encoding(node: &BodyNode) -> Option<Encoding> {
