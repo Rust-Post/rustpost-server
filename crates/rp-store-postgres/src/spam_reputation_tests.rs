@@ -1592,3 +1592,34 @@ async fn a_reset_and_a_first_report_leave_claims_and_counters_agreeing() {
         .unwrap();
     assert_eq!((named, counters), (0, 0), "the reset came after the report");
 }
+
+/// A correction never takes a counter below zero. The purge deletes a
+/// counter and the claims counted on it separately, a bounded number of
+/// each per run, so a claim whose label decayed to almost nothing can
+/// outlive its counter by a run; another reporter's ham then writes the
+/// counter anew with no spam, and the late claim's correction takes its
+/// spam back from there.
+#[tokio::test]
+async fn a_correction_never_takes_a_counter_below_zero() {
+    let store = testing::store().await;
+    let spam = store.spam();
+    let hl = half_lives();
+    let keys = [("address".to_owned(), b"z".to_vec())];
+    spam.report_reputation(&report("r1", 1, "o", "spam", NOW), &keys, hl)
+        .await
+        .unwrap();
+    // 190 days on, the spam is 2^-6.3 of a message (under 0.013): its
+    // counter purged, its claim still to go.
+    let late = NOW + 190 * DAY;
+    store
+        .execute_sql("DELETE FROM spam_reputation WHERE key = 'z'::bytea")
+        .await;
+    spam.report_reputation(&report("r2", 2, "o", "ham", late), &keys, hl)
+        .await
+        .unwrap();
+    spam.report_reputation(&report("r1", 1, "o", "ham", late), &keys, hl)
+        .await
+        .unwrap();
+    let row = &spam.reputation(&["o".into()], &keys).await.unwrap()[0];
+    assert!(row.spam >= 0.0 && close(row.ham, 2.0), "{row:?}");
+}
