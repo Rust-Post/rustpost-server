@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 async-trait.workspace = true
 rp-core.workspace = true
+rp-mime.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 uuid.workspace = true

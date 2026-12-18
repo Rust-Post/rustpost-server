@@ -298,6 +298,34 @@ pub fn scan(raw: &[u8], policy: &Policy) -> Option<Refusal> {
     scan_all(raw, std::slice::from_ref(policy))
 }
 
+/// Proof that a message went through the scan: the hash (hex SHA-256, as
+/// the blob store names blobs) of exactly the bytes scanned. Only
+/// [`checked`] makes one, so whatever asks for it (a queue row) holds the
+/// very bytes that were checked (docs/attachments.md rule 12).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Checked {
+    sha256: String,
+}
+
+impl Checked {
+    /// The hash of the bytes scanned.
+    pub fn sha256(&self) -> &str {
+        &self.sha256
+    }
+}
+
+/// Scans `raw` under `policies`: the proof that these bytes were checked
+/// when none refuses them, else the first reason one does.
+pub fn checked(raw: &[u8], policies: &[Policy]) -> Result<Checked, Refusal> {
+    use sha2::{Digest, Sha256};
+    if let Some(refusal) = scan_all(raw, policies) {
+        return Err(refusal);
+    }
+    let digest = Sha256::digest(raw);
+    let sha256 = digest.iter().map(|b| format!("{b:02x}")).collect();
+    Ok(Checked { sha256 })
+}
+
 /// The first reason any of `policies` refuses the message, if any. The
 /// message is read once whatever their number.
 pub fn scan_all(raw: &[u8], policies: &[Policy]) -> Option<Refusal> {

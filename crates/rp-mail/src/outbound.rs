@@ -4,13 +4,15 @@
 //! here in exactly the bytes that are queued against the policy its kind
 //! names, and only then counted against the sending rate and stored.
 //!
-//! Nothing else builds a queue row or calls `Store::enqueue`: a test
-//! (`only_this_module_queues`) fails when another call site appears.
+//! Nothing else can: a queue row (`rp_store::NewQueuedMessage`) is made
+//! only with the scan's proof for its blob's bytes, and a test
+//! (`only_this_module_queues`) also fails when another file builds one or
+//! calls `Store::enqueue`.
 
 use crate::{Account, Mail, MailError, Result};
 use rp_core::{domain_of, normalize_address};
 use rp_mime::attachments::Policy;
-use rp_store::NewQueuedMessage;
+use rp_store::{NewQueuedMessage, QueueRow};
 use std::sync::Arc;
 
 /// Whose policy decides what a queued message may carry (rule 6).
@@ -40,17 +42,48 @@ pub(crate) struct Draft<'a> {
     /// signed.
     pub bytes: Vec<u8>,
     pub policy: PolicyOf<'a>,
-    /// What to take from the account's sending rate once the message is
-    /// checked; `None` when the kind is not counted.
+    /// What to take from the account's sending rate; `None` when the kind
+    /// is not counted.
     pub rate: Option<u32>,
+    /// A refusal still counts against the rate (a submission: an attempt
+    /// is an attempt, and a refused message is not scanned again for
+    /// free); otherwise it is given back.
+    pub refusal_counts: bool,
     pub id: String,
     pub now: i64,
 }
 
-/// A message checked and stored, and the row that queues it.
+/// What a message took from its account's sending rate. It is given back
+/// when this is dropped, unless [`RateCharge::keep`] said the message was
+/// queued (or was refused, for a kind whose refusals count): a failure
+/// anywhere between taking it and the queue's transaction gives it back.
+pub(crate) struct RateCharge {
+    limiter: Arc<dyn crate::RateLimiter>,
+    key: String,
+    cost: u32,
+    kept: bool,
+}
+
+impl RateCharge {
+    pub(crate) fn keep(mut self) {
+        self.kept = true;
+    }
+}
+
+impl Drop for RateCharge {
+    fn drop(&mut self) {
+        if !self.kept {
+            self.limiter.refund(&self.key, self.cost);
+        }
+    }
+}
+
+/// A message checked and stored, the row that queues it, and what it took
+/// from the rate until the row is written.
 pub(crate) struct Outgoing {
     message: NewQueuedMessage,
     raw: Arc<Vec<u8>>,
+    charge: Option<RateCharge>,
 }
 
 impl Outgoing {
@@ -62,15 +95,38 @@ impl Outgoing {
     pub(crate) fn raw(&self) -> &Arc<Vec<u8>> {
         &self.raw
     }
+
+    /// The row was written: what it took from the rate stays taken.
+    pub(crate) fn queued(self) {
+        if let Some(charge) = self.charge {
+            charge.keep();
+        }
+    }
 }
 
 impl Mail {
-    /// Signs `draft`'s message, checks the signed bytes against the policy
-    /// it names (`Attachment` when refused), takes its cost from the
-    /// sending rate (`RateLimited`), and stores its blob, giving the rate
-    /// back when that fails. The row it returns is written by
-    /// [`Mail::queue_outgoing`] or in a filter's delivery transaction.
+    /// Takes `draft`'s cost from the sending rate (`RateLimited`), signs
+    /// its message, checks the signed bytes against the policy it names
+    /// (`Attachment` when refused), and stores its blob. The row it
+    /// returns is sealed by the scan's proof of those very bytes, so it
+    /// cannot be built otherwise, and is written by
+    /// [`Mail::queue_outgoing`] or in a filter's delivery transaction,
+    /// which then call [`Outgoing::queued`]. The rate is given back on any
+    /// failure, and on a refusal unless refusals count.
     pub(crate) async fn outgoing(&self, draft: Draft<'_>) -> Result<Outgoing> {
+        let mut charge = None;
+        if let Some(cost) = draft.rate {
+            let key = draft.account.id.to_string();
+            if !self.policy.limiter.try_acquire(&key, cost) {
+                return Err(MailError::RateLimited);
+            }
+            charge = Some(RateCharge {
+                limiter: self.policy.limiter.clone(),
+                key,
+                cost,
+                kept: false,
+            });
+        }
         let raw = Arc::new(self.sign_outbound(draft.bytes, draft.mail_from).await?);
         let policy = match draft.policy {
             PolicyOf::Notice => Policy::builtin(),
@@ -83,26 +139,20 @@ impl Mail {
                 self.attachment_policy_of(&domain).await?
             }
         };
-        if let Some(refusal) = self.attachment_refusal(raw.clone(), vec![policy]).await? {
-            return Err(MailError::Attachment(refusal));
-        }
-        let key = draft.account.id.to_string();
-        if let Some(cost) = draft.rate
-            && !self.policy.limiter.try_acquire(&key, cost)
-        {
-            return Err(MailError::RateLimited);
-        }
-        let blob_hash = match self.blobs.put(draft.account.org_id, raw.clone()).await {
-            Ok(hash) => hash,
-            Err(error) => {
-                if let Some(cost) = draft.rate {
-                    self.policy.limiter.refund(&key, cost);
+        let checked = match self.attachment_checked(raw.clone(), vec![policy]).await? {
+            Ok(checked) => checked,
+            Err(refusal) => {
+                if draft.refusal_counts
+                    && let Some(charge) = charge
+                {
+                    charge.keep();
                 }
-                return Err(error.into());
+                return Err(MailError::Attachment(refusal));
             }
         };
+        let blob_hash = self.blobs.put(draft.account.org_id, raw.clone()).await?;
         let retry_for = i64::try_from(self.policy.retry_for.as_secs()).unwrap_or(i64::MAX);
-        let message = NewQueuedMessage {
+        let row = QueueRow {
             id: draft.id,
             org_id: draft.account.org_id,
             account_id: draft.account.id,
@@ -113,12 +163,28 @@ impl Mail {
             expires_at: draft.now.saturating_add(retry_for),
             recipients: draft.recipients,
         };
-        Ok(Outgoing { message, raw })
+        // The blob store names a blob by the same hash of its bytes as the
+        // proof: a mismatch is a bug, not a message to queue.
+        let message = NewQueuedMessage::new(row, &checked)
+            .ok_or_else(|| MailError::Scan("the bytes stored are not those checked".into()))?;
+        Ok(Outgoing {
+            message,
+            raw,
+            charge,
+        })
     }
 
     /// Queues a submission's message: the only call of `Store::enqueue`.
-    pub(crate) async fn queue_outgoing(&self, outgoing: &Outgoing) -> Result<()> {
-        Ok(self.store.enqueue(outgoing.message.clone()).await?)
+    /// A failure leaves the rate taken: the queue may have the message.
+    pub(crate) async fn queue_outgoing(&self, outgoing: Outgoing) -> Result<Outgoing> {
+        let written = self.store.enqueue(outgoing.message.clone()).await;
+        match written {
+            Ok(()) => Ok(outgoing),
+            Err(error) => {
+                outgoing.queued();
+                Err(error.into())
+            }
+        }
     }
 }
 
@@ -143,9 +209,8 @@ mod tests {
         }
     }
 
-    /// Rule 6 is kept by construction only if every queued message comes
-    /// through `Mail::outgoing`: no other source file outside the store
-    /// builds a queue row or calls `enqueue`. Tests may.
+    /// A second line behind the sealed queue row: no other source file
+    /// outside the store makes a queue row or calls `enqueue`. Tests may.
     #[test]
     fn only_this_module_queues() {
         let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
@@ -164,7 +229,7 @@ mod tests {
         let mut found = Vec::new();
         for path in files.iter().filter(|p| !allowed(p)) {
             let text = std::fs::read_to_string(path).unwrap();
-            for needle in ["NewQueuedMessage {", ".enqueue("] {
+            for needle in ["NewQueuedMessage::new(", ".enqueue("] {
                 if text.contains(needle) {
                     found.push(format!("{}: {needle}", path.display()));
                 }

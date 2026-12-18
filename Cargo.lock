@@ -3712,6 +3712,7 @@ dependencies = [
  "memchr",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -3809,6 +3810,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "rp-core",
+ "rp-mime",
  "thiserror",
  "tokio",
  "uuid",
@@ -3820,6 +3822,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "rp-core",
+ "rp-mime",
  "rp-store",
  "serde_json",
  "sqlx",

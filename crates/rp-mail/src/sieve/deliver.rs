@@ -8,7 +8,7 @@ use super::plan::{
     MAX_REPLIES_PER_DAY, Note, TargetMailbox,
 };
 use super::{lift, store_error};
-use crate::outbound::{Draft, PolicyOf};
+use crate::outbound::{Draft, Outgoing, PolicyOf};
 use crate::{Account, Mail, MailError, Refusal, Result, SubmitOrigin, unix_now};
 use rp_core::{MailboxId, domain_of, normalize_address};
 use rp_store::sieve::{NewDelivery, ReplyClaim, ReplyWritten, ScriptErrorRecord};
@@ -37,11 +37,18 @@ fn union(a: &KeywordSet, b: &KeywordSet) -> KeywordSet {
 }
 
 /// A message queued in the delivery transaction, and what to trace for it
-/// once that commits.
+/// once that commits. What it took from the rate is given back if it is
+/// dropped before [`Outgoing::queued`]: a failure before the transaction
+/// commits, or a row the transaction did not write.
 struct Queued {
-    message: NewQueuedMessage,
-    raw: Arc<Vec<u8>>,
+    outgoing: Outgoing,
     origin: SubmitOrigin,
+}
+
+impl Queued {
+    fn message(&self) -> &NewQueuedMessage {
+        self.outgoing.message()
+    }
 }
 
 impl Mail {
@@ -91,6 +98,11 @@ impl Mail {
                         .await
                     {
                         Ok(queued) => notices.push(queued),
+                        // Unreachable today, kept as a defence: the notice
+                        // is ours, carries the refused message's header as
+                        // text (no file of its own) and is checked under
+                        // the built-in list, which nothing in it can meet.
+                        // Should that change, the notice is not sent.
                         Err(MailError::Attachment(refusal)) => {
                             tracing::warn!(account = %account.id, reason = %refusal.ascii_text(),
                                 "a filter's refusal notice was refused; not sent");
@@ -108,12 +120,12 @@ impl Mail {
             let mut queue_ids = Vec::new();
             if !notices.is_empty() {
                 let delivery = NewDelivery {
-                    notices: notices.iter().map(|q| q.message.clone()).collect(),
+                    notices: notices.iter().map(|q| q.message().clone()).collect(),
                     ..self.empty_delivery(account, now)
                 };
                 lift(self.sieve_store().deliver_planned(delivery).await)?;
                 for q in notices {
-                    queue_ids.push(q.message.id.clone());
+                    queue_ids.push(q.message().id.clone());
                     self.trace_queued(account, &q, now);
                 }
                 self.wakeup.notify_one();
@@ -374,7 +386,7 @@ impl Mail {
             account_id: account.id,
             now,
             emails,
-            redirect: redirect.as_ref().map(|q| q.message.clone()),
+            redirect: redirect.as_ref().map(|q| q.message().clone()),
             redirect_count: u32::try_from(plan.redirects.len()).unwrap_or(u32::MAX),
             redirect_fallback: if redirect.is_some() {
                 redirect_fallback
@@ -382,7 +394,9 @@ impl Mail {
                 None
             },
             max_redirects_per_day: policy.max_redirects_per_day,
-            reply: reply.as_ref().map(|(q, c)| (q.message.clone(), c.clone())),
+            reply: reply
+                .as_ref()
+                .map(|(q, c)| (q.message().clone(), c.clone())),
             max_replies_per_day: MAX_REPLIES_PER_DAY,
             notices: Vec::new(),
             script_error,
@@ -395,12 +409,16 @@ impl Mail {
         self.changed(account.id);
 
         let mut queue_ids = Vec::new();
-        if let Some(q) = &redirect {
+        if let Some(q) = redirect {
             if written.redirect_queued {
-                queue_ids.push(q.message.id.clone());
-                self.trace_queued(account, q, now);
-                trace.redirected = Some((plan.redirects.clone(), q.message.id.clone()));
+                queue_ids.push(q.message().id.clone());
+                self.trace_queued(account, &q, now);
+                trace.redirected = Some((plan.redirects.clone(), q.message().id.clone()));
+                // Written: what it took from the rate stays taken.
+                q.outgoing.queued();
             } else {
+                // Not written (the daily limit): dropped, it gives back
+                // what it took.
                 trace.notes.push(Note::RedirectDailyLimit.as_str());
             }
         }
@@ -412,7 +430,7 @@ impl Mail {
                 ReplyWritten::None => (false, None),
             };
             if sent {
-                queue_ids.push(q.message.id.clone());
+                queue_ids.push(q.message().id.clone());
                 self.trace_queued(account, q, now);
             }
             trace.autoreply = Some(AutoReplyTrace {
@@ -420,7 +438,7 @@ impl Mail {
                 to: planned.to.clone(),
                 sent,
                 reason,
-                queue_id: sent.then(|| q.message.id.clone()),
+                queue_id: sent.then(|| q.message().id.clone()),
             });
         }
         if !queue_ids.is_empty() {
@@ -530,26 +548,24 @@ impl Mail {
                 bytes,
                 policy,
                 rate,
+                // A filter's own copy, refused, costs the account nothing.
+                refusal_counts: false,
                 id: unique(),
                 now,
             })
             .await?;
-        Ok(Queued {
-            message: outgoing.message().clone(),
-            raw: outgoing.raw().clone(),
-            origin,
-        })
+        Ok(Queued { outgoing, origin })
     }
 
     fn trace_queued(&self, account: &Account, queued: &Queued, now: i64) {
-        let m = &queued.message;
+        let m = queued.message();
         self.trace_submitted(
             &m.id,
             account.org_id,
             &account.login,
             &m.mail_from,
             &m.recipients,
-            &queued.raw,
+            queued.outgoing.raw(),
             now,
             &queued.origin,
         );

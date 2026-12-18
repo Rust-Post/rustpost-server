@@ -167,7 +167,7 @@ impl Mail {
             outgoing,
         } = prepared;
         // A failure here may come after the queue took the message.
-        self.queue_outgoing(&outgoing).await?;
+        let outgoing = self.queue_outgoing(outgoing).await?;
         let message = outgoing.raw();
         let id = outgoing.message().id.clone();
         let created_at = outgoing.message().created_at;
@@ -189,6 +189,7 @@ impl Mail {
                 observer.submitted(account, sent).await;
             }
         }
+        outgoing.queued();
         Ok(Submitted {
             id,
             recipients: count,
@@ -196,9 +197,9 @@ impl Mail {
     }
 
     /// Everything [`Mail::submit_from`] does before the queue: checks the
-    /// sender and recipients, then [`Mail::outgoing`] signs, checks the
-    /// bytes that will be sent (docs/attachments.md rule 12), counts them
-    /// against the sending rate and stores them.
+    /// sender and recipients, then [`Mail::outgoing`] counts the message
+    /// against the sending rate, signs it, checks the bytes that will be
+    /// sent (docs/attachments.md rule 12) and stores them.
     async fn prepare_submission(
         &self,
         account: &Account,
@@ -249,10 +250,10 @@ impl Mail {
                 }
             }
         }
-        // Signed, then checked in the bytes that leave against the sender's
-        // domain (docs/attachments.md rules 6 and 12), then counted against
-        // the rate, then stored: a refusal costs nothing of the rate, and a
-        // failure to store gives it back.
+        // Counted against the rate, signed, checked in the bytes that leave
+        // against the sender's domain (docs/attachments.md rules 6 and 12),
+        // then stored: a refusal counts as an attempt, and a failure before
+        // the queue gives the rate back.
         let cost = u32::try_from(recipients.len()).unwrap_or(u32::MAX);
         let outgoing = self
             .outgoing(Draft {
@@ -262,6 +263,7 @@ impl Mail {
                 bytes: raw.to_vec(),
                 policy: PolicyOf::Sender(&from),
                 rate: Some(cost),
+                refusal_counts: true,
                 id: uuid::Uuid::now_v7().simple().to_string(),
                 now: unix_now(),
             })

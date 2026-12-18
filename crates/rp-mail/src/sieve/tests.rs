@@ -1374,3 +1374,88 @@ async fn a_redirect_is_checked_under_the_receiving_address() {
     let raw = String::from_utf8(mail.queued_message_raw(&queued).await.unwrap()).unwrap();
     assert!(raw.contains("name=\"run.exe\""), "{raw}");
 }
+
+/// A mail with a sending rate of one, and its store.
+async fn mail_with_rate_of_one() -> (
+    tempfile::TempDir,
+    Mail,
+    Account,
+    Arc<rp_store_postgres::PostgresStore>,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(rp_store_postgres::testing::store().await);
+    let blobs = FsBlobStore::new(dir.path().join("blobs"));
+    let policy = crate::OutboundPolicy {
+        limiter: Arc::new(crate::MemoryRateLimiter::new(
+            1,
+            std::time::Duration::from_secs(3600),
+        )),
+        ..crate::OutboundPolicy::default()
+    };
+    let mail = Mail::new(store.clone(), Arc::new(blobs)).with_outbound_policy(policy);
+    let org = mail.create_org("o").await.unwrap();
+    mail.add_domain(org, "example.org").await.unwrap();
+    let ana = mail
+        .create_user(
+            org,
+            "ana@example.org",
+            "Ana",
+            rp_core::AccountId::generate().to_string(),
+        )
+        .await
+        .unwrap();
+    (dir, mail, ana, store)
+}
+
+/// Redirects take from the account's sending rate: past it, the message
+/// is kept with a note.
+#[tokio::test(flavor = "multi_thread")]
+async fn redirects_are_rate_limited() {
+    let (_dir, mail, ana, _store) = mail_with_rate_of_one().await;
+    activate(&mail, &ana, "redirect \"bo@else.test\";\r\n").await;
+    let first = mail
+        .deliver_inbound(&ana, &inbound(TO_ANA, "eva@remote.test", "ana@example.org"))
+        .await
+        .unwrap();
+    assert!(first.trace.redirected.is_some());
+    let second = mail
+        .deliver_inbound(&ana, &inbound(TO_ANA, "eva@remote.test", "ana@example.org"))
+        .await
+        .unwrap();
+    assert!(second.trace.redirected.is_none());
+    assert!(
+        second.trace.notes.contains(&"redirect_limit"),
+        "{:?}",
+        second.trace.notes
+    );
+    assert_eq!(folder(&mail, &ana, "INBOX").await.0, 1);
+}
+
+/// A redirect whose delivery fails after its copy took from the rate
+/// gives it back: when the delivery is tried again, the redirect goes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_redirect_gives_its_rate_back_when_the_delivery_fails() {
+    let (_dir, mail, ana, store) = mail_with_rate_of_one().await;
+    activate(&mail, &ana, "redirect \"bo@else.test\";\r\n").await;
+    store
+        .execute_sql(
+            "CREATE FUNCTION refuse_queue() RETURNS trigger LANGUAGE plpgsql \
+             AS $$ BEGIN RAISE EXCEPTION 'injected failure'; END $$; \
+             CREATE TRIGGER refuse_queue BEFORE INSERT ON queue_message \
+             FOR EACH ROW EXECUTE FUNCTION refuse_queue();",
+        )
+        .await;
+    assert!(
+        mail.deliver_inbound(&ana, &inbound(TO_ANA, "eva@remote.test", "ana@example.org"))
+            .await
+            .is_err()
+    );
+    store
+        .execute_sql("DROP TRIGGER refuse_queue ON queue_message")
+        .await;
+    let again = mail
+        .deliver_inbound(&ana, &inbound(TO_ANA, "eva@remote.test", "ana@example.org"))
+        .await
+        .unwrap();
+    assert!(again.trace.redirected.is_some(), "{:?}", again.trace.notes);
+}

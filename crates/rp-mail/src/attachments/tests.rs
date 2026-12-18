@@ -569,9 +569,11 @@ async fn the_bytes_checked_are_the_bytes_queued() {
     assert!(env.mail.submissions(env.ana.id).await.unwrap().is_empty());
 }
 
-/// Rule 6: a refused message does not count against the sending rate.
+/// Rule 6: a refused submission counts against the sending rate like an
+/// accepted one: an attempt is an attempt, and a costly refused message is
+/// not scanned again and again for free.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_refused_attachment_costs_nothing_of_the_rate() {
+async fn a_refused_attachment_counts_against_the_rate() {
     let dir = tempfile::tempdir().unwrap();
     let store = rp_store_postgres::testing::store().await;
     let blobs = FsBlobStore::new(dir.path().join("blobs"));
@@ -598,21 +600,20 @@ async fn a_refused_attachment_costs_nothing_of_the_rate() {
         mail_from: "ana@example.org".into(),
         rcpt_to: vec!["eva@remote.test".into()],
     };
-    for _ in 0..3 {
-        let raw = Arc::new(with_attachment("run.exe", b"MZ"));
-        assert!(matches!(
-            mail.submit(&ana, envelope(), raw).await,
-            Err(MailError::Attachment(_))
-        ));
-    }
-    // The one send the rate allows is still there.
-    let raw = Arc::new(with_attachment("notes.txt", b"hi"));
-    mail.submit(&ana, envelope(), raw).await.unwrap();
-    let raw = Arc::new(with_attachment("notes.txt", b"hi"));
+    let raw = Arc::new(with_attachment("run.exe", b"MZ"));
     assert!(matches!(
         mail.submit(&ana, envelope(), raw).await,
-        Err(MailError::RateLimited)
+        Err(MailError::Attachment(_))
     ));
+    // The one send the rate allows went to the refused attempt, which is
+    // not scanned again: the rate refuses first.
+    for name in ["notes.txt", "run.exe"] {
+        let raw = Arc::new(with_attachment(name, b"hi"));
+        assert!(matches!(
+            mail.submit(&ana, envelope(), raw).await,
+            Err(MailError::RateLimited)
+        ));
+    }
 }
 
 #[test]
@@ -778,4 +779,22 @@ async fn addresses_without_a_domain_give_none() {
     let after = mail.account_attachments(&ana).await.unwrap();
     assert_eq!(after.policies.keys().collect::<Vec<_>>(), ["example.org"]);
     assert_eq!(after, before);
+}
+
+/// An unknown domain is not found whatever the change says: the domain is
+/// looked up before the list is read.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unknown_domain_is_not_found_before_its_list_is_read() {
+    let env = env().await;
+    let bad = change(false, &["not valid!"], 0);
+    assert!(matches!(
+        env.mail
+            .update_attachment_policy("nope.test", bad.clone())
+            .await,
+        Err(PolicyError::NotFound)
+    ));
+    assert!(matches!(
+        env.mail.update_attachment_policy("example.org", bad).await,
+        Err(PolicyError::InvalidExtension(0))
+    ));
 }

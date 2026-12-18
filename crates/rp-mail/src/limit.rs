@@ -77,14 +77,13 @@ impl RateLimiter for MemoryRateLimiter {
     }
 
     fn refund(&self, key: &str, cost: u32) {
-        let now = Instant::now();
         let Ok(mut buckets) = self.buckets.lock() else {
             return;
         };
-        if let Some((tokens, since)) = buckets.get_mut(key) {
-            // `refilled` caps what is taken next at the limit.
-            *tokens = self.refilled(*tokens, *since, now) + f64::from(cost);
-            *since = now;
+        // Added as it is: `try_acquire` refills from `since` and caps what
+        // it reads at the limit.
+        if let Some((tokens, _)) = buckets.get_mut(key) {
+            *tokens += f64::from(cost);
         }
     }
 }

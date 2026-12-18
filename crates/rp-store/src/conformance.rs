@@ -3539,11 +3539,12 @@ async fn deleting_an_account_removes_its_compose_data(store: Arc<dyn Store>) {
 
 fn queued(account: &Account, created_at: i64, count: usize) -> crate::NewQueuedMessage {
     let id = uuid::Uuid::now_v7().simple().to_string();
-    crate::NewQueuedMessage {
+    let checked = rp_mime::attachments::checked(id.as_bytes(), &[]).unwrap();
+    let row = crate::QueueRow {
         id: id.clone(),
         org_id: account.org_id,
         account_id: account.id,
-        blob_hash: BlobHash(format!("{id:0>64}")),
+        blob_hash: BlobHash(checked.sha256().to_owned()),
         size: 10,
         mail_from: account.login.clone(),
         created_at,
@@ -3551,7 +3552,8 @@ fn queued(account: &Account, created_at: i64, count: usize) -> crate::NewQueuedM
         recipients: (0..count)
             .map(|i| (format!("r{i}@remote.test"), "remote.test".to_owned()))
             .collect(),
-    }
+    };
+    crate::NewQueuedMessage::new(row, &checked).unwrap()
 }
 
 /// Claims until nothing is due, keeping only `message`'s rows.
@@ -4022,10 +4024,7 @@ async fn deleting_an_account_drops_its_queued_mail(store: Arc<dyn Store>) {
     let pending = queued(&account, T, 2);
     store.enqueue(pending.clone()).await.unwrap();
     // The same bytes queued twice hold two references.
-    let again = crate::NewQueuedMessage {
-        id: format!("{}-again", pending.id),
-        ..pending.clone()
-    };
+    let again = pending.with_id(format!("{}-again", pending.id));
     store.enqueue(again.clone()).await.unwrap();
     let refs = || store.blob_refs(account.org_id, &pending.blob_hash);
     assert_eq!(refs().await.unwrap(), 2);

@@ -376,9 +376,9 @@ pub struct Change {
     pub op: String,
 }
 
-/// A message handed to the outbound queue.
+/// What a queue row says of a message handed to the outbound queue.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NewQueuedMessage {
+pub struct QueueRow {
     pub id: String,
     pub org_id: OrgId,
     /// The account that submitted it, which receives its DSNs.
@@ -393,6 +393,41 @@ pub struct NewQueuedMessage {
     /// `(address, domain)` pairs, all due at `created_at`. The domain is
     /// what delivery routes on, lowercased.
     pub recipients: Vec<(String, String)>,
+}
+
+/// A message handed to the outbound queue. It can only be made from a
+/// [`QueueRow`] and the proof that its blob's bytes went through the
+/// attachment scan (docs/attachments.md rules 6 and 12): nothing reaches
+/// the outbound queue unchecked, and what was checked is what is queued.
+/// Its fields are read through the row and cannot change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewQueuedMessage {
+    row: QueueRow,
+}
+
+impl NewQueuedMessage {
+    /// The row, if `checked` is the proof for its blob's bytes.
+    pub fn new(row: QueueRow, checked: &rp_mime::attachments::Checked) -> Option<Self> {
+        (row.blob_hash.0 == checked.sha256()).then_some(Self { row })
+    }
+
+    /// The same checked bytes under another id (queued again).
+    pub fn with_id(&self, id: String) -> Self {
+        Self {
+            row: QueueRow {
+                id,
+                ..self.row.clone()
+            },
+        }
+    }
+}
+
+impl std::ops::Deref for NewQueuedMessage {
+    type Target = QueueRow;
+
+    fn deref(&self) -> &QueueRow {
+        &self.row
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
