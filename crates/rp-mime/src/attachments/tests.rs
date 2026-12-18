@@ -895,6 +895,17 @@ fn an_archive_past_the_size_limit_is_not_read_even_from_its_start() {
         scan_one("outer.zip", &small, &strict()),
         locked("outer.zip (contains small.rar)")
     );
+    // Past the limit the scan stops: a program in a later part is not
+    // reached, and the message is unchecked, not refused for its type.
+    let zeros = zip(&[Z {
+        deflate: true,
+        ..file("inner.zip", &vec![0; MAX_INFLATED + 1])
+    }]);
+    let raw = message(&[(&named("outer.zip"), &zeros), (&named("run.exe"), b"MZ")]);
+    assert_eq!(
+        kind_name(scan(&raw, &Policy::builtin())).map(|r| r.0),
+        Some(RefusalKind::Unchecked)
+    );
 }
 
 #[test]
@@ -4441,6 +4452,19 @@ fn a_directory_that_gives_the_right_size_makes_an_entry_whole() {
     assert_eq!(
         scan_one("a.zip", &archive, &Policy::builtin()),
         unchecked("a.zip (contains inner.zip)")
+    );
+    // Whole, a deflate stream without its final block is damaged: not
+    // read as far as it goes, as an entry cut short would be.
+    let inner = zip(&[file("evil.exe", b"MZ")]);
+    let flushed = sync_flushed(&inner);
+    let mut archive = zip(&[Z {
+        method: Some(8),
+        ..file("inner.bin", &flushed)
+    }]);
+    archive[18..22].copy_from_slice(&0x00FF_FFFFu32.to_le_bytes());
+    assert_eq!(
+        scan_one("a.zip", &archive, &Policy::builtin()),
+        unchecked("a.zip (contains inner.bin)")
     );
 }
 
