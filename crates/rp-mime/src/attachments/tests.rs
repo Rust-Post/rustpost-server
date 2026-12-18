@@ -3223,11 +3223,8 @@ fn quoted_printable_is_read_each_way_readers_read_it() {
     for body in [&b"a=K"[..], b"a= \r\n", b"a=\rb", b"a="] {
         assert!(transfer::ambiguous_qp(body), "{body:?}");
     }
-    // Readings past the parser's are charged.
-    let mut budget = Budget {
-        searched: MAX_SEARCHED - 10,
-        ..fresh()
-    };
+    // Readings past the parser's are charged: with room for the parser's
+    // decoding and less than one more pass, the first of them stops.
     let raw = encoded_part(
         &headers,
         "quoted-printable",
@@ -3235,10 +3232,16 @@ fn quoted_printable_is_read_each_way_readers_read_it() {
     );
     let meta = crate::parse(&raw);
     let part = &meta.body.children[1];
+    let body = crate::decode::body(&raw, part).len();
+    let mut budget = Budget {
+        searched: MAX_SEARCHED - body - body / 2,
+        ..fresh()
+    };
     assert!(matches!(
         transfer::readings(&raw, part, &mut budget),
         Err(Fail::Limit)
     ));
+    assert_eq!(budget.searched, MAX_SEARCHED - body / 2);
 }
 
 #[test]
@@ -3473,6 +3476,15 @@ fn every_pass_of_the_zip_sweep_is_counted_and_charged_alike() {
         assert_eq!(work, budget.searched + budget.names);
         assert!(budget.searched > archive.len());
     }
+    // Each header's name is searched as it is read: nine more bytes in
+    // both headers' names cost the sweep 18 bytes and the names 18 more.
+    let short = zip(&[file("a.txt", b"x")]);
+    let long = zip(&[file("aaaaaaaaaa.txt", b"x")]);
+    let (mut s, mut l) = (fresh(), fresh());
+    read_zip(&short, &mut s).unwrap();
+    read_zip(&long, &mut l).unwrap();
+    assert_eq!(long.len() - short.len(), 18);
+    assert_eq!(l.searched - s.searched, 36, "{s:?} {l:?}");
 }
 
 #[test]
@@ -4347,6 +4359,40 @@ fn a_message_sent_as_a_file_is_read_for_its_names() {
 }
 
 #[test]
+fn every_reading_of_a_message_file_is_read() {
+    // Quoted-printable with an `=` that is no escape: the reading that
+    // drops it names run.exe.
+    let raw = eml(
+        "MIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=b0\n\n\
+         --b0\nContent-Type: application/octet-stream; name=\"a.eml\"\n\
+         Content-Transfer-Encoding: quoted-printable\n\n\
+         Subject: x\nContent-Type: multipart/mixed; boundary=3Df\n\n\
+         --f\nContent-Type: application/octet-stream; name=3D\"run.e=xe\"\n\nMZ\n--f--\n\
+         --b0--\n",
+    );
+    assert_eq!(
+        kind_name(scan(&raw, &Policy::builtin())),
+        blocked("run.exe")
+    );
+}
+
+#[test]
+fn the_first_thing_unchecked_is_named_past_a_limit() {
+    let mut headers = String::from("Content-Type: application/octet-stream");
+    for i in 0..MAX_NAMES / 2 {
+        headers.push_str(&format!("\r\nX-Sun-Data-Name: n{i}"));
+    }
+    let raw = message(&[
+        (&named("a.zip"), b"PK\x03\x04 damaged"),
+        (&headers, b"hello"),
+    ]);
+    assert_eq!(
+        kind_name(scan(&raw, &Policy::builtin())),
+        unchecked("a.zip")
+    );
+}
+
+#[test]
 fn a_message_in_a_file_is_read_only_so_deep() {
     let p = Policy::builtin();
     let mut inner = mail_with("factura.exe", b"MZ");
@@ -4505,6 +4551,27 @@ fn a_streamed_entry_after_a_data_descriptor_is_followed() {
     stream.extend_from_slice(&[0; 12]);
     stream.extend(local("b.txt", 0x0001, b"secret"));
     assert_eq!(scan_one("a.zip", &stream, &strict()), locked("a.zip"));
+}
+
+#[test]
+fn a_stream_is_walked_only_from_a_local_header_at_the_start() {
+    // Zeros read as a header would say its data ends where an encrypted
+    // entry starts; no reader takes them for one.
+    let mut data = vec![0u8; 30];
+    data.extend_from_slice(b"PK\x03\x04\x14\x00\x01\x00");
+    data.extend_from_slice(&[0; 10]);
+    data.extend_from_slice(&6u32.to_le_bytes());
+    data.extend_from_slice(&6u32.to_le_bytes());
+    data.extend_from_slice(&5u16.to_le_bytes());
+    data.extend_from_slice(&0u16.to_le_bytes());
+    data.extend_from_slice(b"b.txt");
+    data.extend_from_slice(b"secret");
+    assert_eq!(scan_one("photo.bin", &data, &strict()), None);
+    // At the start, it is followed.
+    assert_eq!(
+        scan_one("photo.bin", &data[30..], &strict()),
+        locked("photo.bin")
+    );
 }
 
 #[test]
