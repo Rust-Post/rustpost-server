@@ -241,3 +241,31 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod sealed {
+    use rp_core::{AccountId, BlobHash, OrgId};
+    use rp_store::{NewQueuedMessage, QueueRow};
+
+    /// A queue row is made only with the proof for its blob's bytes.
+    #[test]
+    fn a_queue_row_needs_the_proof_for_its_bytes() {
+        let checked = rp_mime::attachments::checked(b"hello", &[]).unwrap();
+        let row = |hash: &str| QueueRow {
+            id: "q1".into(),
+            org_id: OrgId::generate(),
+            account_id: AccountId::generate(),
+            blob_hash: BlobHash(hash.into()),
+            size: 5,
+            mail_from: String::new(),
+            created_at: 0,
+            expires_at: 0,
+            recipients: Vec::new(),
+        };
+        assert!(NewQueuedMessage::new(row(checked.sha256()), &checked).is_some());
+        let other = rp_mime::attachments::checked(b"hellO", &[]).unwrap();
+        assert!(NewQueuedMessage::new(row(other.sha256()), &checked).is_none());
+        // The hash is the blob store's name for the same bytes.
+        assert_eq!(rp_blob::hash_of(b"hello").0, checked.sha256());
+    }
+}
