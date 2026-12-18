@@ -1,0 +1,43 @@
+Received: from vps-2231.hostcheap.example (vps-2231.hostcheap.example [203.0.113.200])
+	by mx.rustpost.test (RustPost) with ESMTPS id 4F2a9b
+	for <ana@rustpost.test>; Mon, 14 Dec 2026 03:12:44 +0000
+Authentication-Results: mx.rustpost.test;
+	spf=softfail smtp.mailfrom=paypa1-support.example;
+	dkim=none;
+	dmarc=none header.from=paypa1-support.example
+From: PayPal <service@paypa1-support.example>
+To: ana@rustpost.test
+Subject: Your account has been limited
+Date: Mon, 14 Dec 2026 03:12:40 +0000
+Message-ID: <0099aa.limited@paypa1-support.example>
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="pp-0099"
+
+--pp-0099
+Content-Type: text/plain; charset=utf-8
+
+Dear customer,
+
+We noticed unusual activity on your account and your account has been
+limited. To restore full access, confirm your identity within 24 hours:
+https://paypa1.com/signin/verify?case=PP-0099-1123
+
+If you do not confirm your identity, your account will be suspended.
+
+PayPal Security Team
+
+--pp-0099
+Content-Type: text/html; charset=utf-8
+
+<html><body style="font-family:Helvetica,Arial,sans-serif">
+<img src="https://paypal-verify-center.example/img/pp-logo.png" width="120" height="32" alt="PayPal">
+<p>Dear customer,</p>
+<p>We noticed <b>unusual activity</b> on your account and your account has been limited.
+To restore full access, confirm your identity within 24 hours:</p>
+<p><a href="https://paypa1.com/signin/verify?case=PP-0099-1123">https://www.paypal.com/signin</a></p>
+<p>You can also review the case at <a href="https://paypal.com.account-review.example/login">our resolution center</a>.</p>
+<p>If you do not confirm your identity, your account will be suspended.</p>
+<p>PayPal Security Team</p>
+</body></html>
+
+--pp-0099--

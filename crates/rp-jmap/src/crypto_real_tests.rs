@@ -82,6 +82,7 @@ impl World {
             contacts: None,
             calendars: None,
             crypto: Some(&self.crypto),
+            origin: crate::Origin::Internal,
         }
     }
 

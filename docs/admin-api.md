@@ -409,6 +409,380 @@ parallel with a 5 s limit each.
 - `GET` takes `?list=allow|block` and `?q=` (substring of `value` or
   `note`).
 
+#### Content filter: settings, test, quarantine
+
+The content filter (docs/spam-engine.md) runs after the checks above. Its
+settings are one JSON document, saved with compare-and-set: every save
+names the `version` it was based on, and a save based on an older one gets
+409 `engine.settings_changed`. Changes apply at once on the node that took
+them and within a minute on the others. Without the filter on this node
+(`[antispam] content_filter = false`, or the inbound filter missing) these
+endpoints answer 409 `engine.unavailable`.
+
+| Request | Result |
+|---|---|
+| `GET /api/admin/antispam/engine/settings` | `EngineSettings` |
+| `PUT /api/admin/antispam/engine/settings` `{ "settings", "expectedVersion" }` | `EngineSettings`; 409 `engine.settings_changed`; 422 with one error per invalid field (`limits.maxUrls`, `rules.<ID>.weight`, `rspamd.url`...) |
+| `POST /api/admin/antispam/engine/settings/reset-weights` `{ "expectedVersion" }` | `EngineSettings`: weights, analyzer multipliers and category caps back to their defaults; rules switched off stay off |
+| `GET /api/admin/antispam/engine/rules` | `{ "items": [EngineRule] }` |
+| `GET /api/admin/antispam/engine/export` | the configuration document (attachment): settings without the Rspamd password, domain policies, allowed and blocked senders |
+| `POST /api/admin/antispam/engine/import` `{ "document", "expectedVersion" }` | `{ "version", "domainPolicies", "skippedDomains", "senders", "rspamdPasswordCleared" }` (`rspamdPasswordCleared`: the document's Rspamd is another host's, so no password was kept for it; set it again); 422 `format.unknown` or field errors under `settings.` and `domainPolicies[i]`. Senders are returned for the console to add one by one |
+| `POST /api/admin/antispam/engine/analyze` `{ "raw", "envelope"?: { "clientIp"?, "helo"?, "mailFrom"?, "rcpt"?: [] }, "verifySender"?, "compare"? }` | `{ "auth", "engine", "message" }`; 422 `raw.empty`, `raw.too_large` (10 MiB), `ip.invalid`, `rcpt.unknown`. Nothing is delivered, learned or counted in reputation. `verifySender` checks SPF, DKIM and DMARC with live DNS; `compare` asks Rspamd too (shadow mode for this test) |
+| `GET /api/admin/antispam/engine/stats` | `EngineStats` of this node since it started |
+| `GET /api/admin/antispam/engine/metrics` | the same as Prometheus text (format 0.0.4). For a scraper, `GET /metrics` with `Authorization: Bearer <[antispam] metrics_token>` gives the same text; without that setting the path does not exist |
+| `GET /api/admin/antispam/engine/disagreements?after=&limit=` | `{ "items": [Disagreement], "next" }`, newest first (shadow mode) |
+
+`engine` in the analysis is the same object the message trace keeps under
+`verdict.engine`: `mode`, `plan` (`primary`, `shadow`, `tempfail`,
+`rspamdFailed`), `elapsedMs`, `truncated`, `rspamdScore`, `analyzers`
+(`analyzer`, `status`, `durationMs`, `facts`), `signals` (when every
+recipient has the same), `recipients` (`rcpt`, `disposition`, `decision`
+with `reason`, `authScore`, `contentScore`, `total` and the `policy`
+thresholds, `positive`, `negative`, `categories`, `capped`, and `shadow`
+in shadow mode) and `disagreements`. With the content filter on, the trace's
+`spamScore` is the highest total over the recipients and `verdict.action`
+the strictest disposition: `accept`, `junk`, `quarantine` or `reject`.
+
+```json
+// EngineRule
+{ "id": "URL_LOOKALIKE", "analyzer": "urls", "category": "phishing",
+  "description": "a link goes to a domain that imitates a protected one",
+  "defaultWeight": 3.0, "weight": 3.0, "enabled": true,
+  "group": "lookalike", "customized": false }
+
+// Signal (in signals)
+{ "rule": "URL_LOOKALIKE", "analyzer": "urls", "category": "phishing",
+  "score": 3.0, "explanation": "...", "evidence": ["https://paypa1.example/…"],
+  "durationMs": 0.4, "suppressed": "group" }   // suppressed: group | observe, absent when counted
+
+// EngineStats
+{ "node": "mail.example.org", "messages": { "inbox": 10, "junk": 2 },
+  "analyzers": [ { "analyzer": "bayes", "runs": 12, "errors": 0, "timeouts": 0,
+                   "skipped": 0, "p50Ms": 1.2, "p95Ms": 4.0, "p99Ms": 9.1 } ],
+  "analysisP50Ms": 3.1, "analysisP95Ms": 8.0, "analysisP99Ms": 12.5,
+  "feedback": { "fp": 1, "fn": 3 }, "training": { "bayes": 40 },
+  "disagreements": 0, "rspamdBreaker": 0, "caches": {}, "modelVersion": 0 }
+```
+
+**Domain policies** (a server_admin, or the admin of that domain):
+
+| Request | Result |
+|---|---|
+| `GET /api/admin/antispam/engine/domains` | `{ "items": [ { "domain", "policy" } ] }`, the caller's domains |
+| `GET /api/admin/antispam/engine/domains/{domain}` | `{ "domain", "policy" }`; `{}` follows the server |
+| `PUT /api/admin/antispam/engine/domains/{domain}` `{ "junkThreshold"?, "rejectThreshold"?, "quarantineThreshold"?: number \| null, "contentReject"?, "allowUserPreferences"? }` | `{ "domain", "policy" }`; 422 `threshold.range`, `threshold.order`, `value.invalid` |
+| `DELETE /api/admin/antispam/engine/domains/{domain}` | 204 |
+
+**Quarantine** (a server_admin sees everything, a domain admin the
+messages for their domains; others 404):
+
+| Request | Result |
+|---|---|
+| `GET /api/admin/antispam/engine/quarantine?domain=&after=&limit=` | `{ "items": [QuarantineEntry], "next" }`, newest first |
+| `GET /api/admin/antispam/engine/quarantine/{id}/raw` | the message, `message/rfc822`, as an attachment |
+| `POST /api/admin/antispam/engine/quarantine/{id}/release` | `QuarantineEntry`: delivered to the recipient's INBOX; a second release gets 404 or 409 `quarantine.busy` |
+| `DELETE /api/admin/antispam/engine/quarantine/{id}` | 204 |
+
+```json
+// QuarantineEntry
+{ "id": "0193…", "rcpt": "ana@example.org", "sender": "x@bad.test",
+  "subject": "Win", "score": 9.5, "reason": "score", "traceId": "0193…",
+  "size": 4211, "createdAt": "…", "expiresAt": "…", "state": "held" }
+```
+
+#### Content filter: reputation and campaigns
+
+What the content filter learned about senders and repeated messages
+(docs/spam-engine.md 5, "reputation" and "campaign"). `server_admin` only;
+anybody else gets 403 `admin.forbidden`. Nothing here shows message
+content: the server stores counters, keyed hashes of senders and 64-bit
+fingerprints, never addresses in clear, text or subjects.
+
+| Request | Result |
+|---|---|
+| `GET /api/admin/antispam/engine/reputation?kind=&key=` | `SenderReputation`; 422 `kind` `value.invalid`, `key` `value.required` or `value.invalid` |
+| `DELETE /api/admin/antispam/engine/reputation` `{ "kind", "key" }` | `{ "removed": n }`; the same 422 codes |
+| `GET /api/admin/antispam/engine/campaigns?limit=&order=` | `{ "items": [SpamCampaign] }`; 422 `limit` or `order` `value.invalid` |
+
+```json
+// SenderReputation
+{ "kind": "address",                 // address, domain or ip
+  "key": "bo@partner.test",          // as the engine normalises it
+  "items": [                         // one per organization with counters
+    { "org": "0193…",                // null: global (administrator training)
+      "messages": 10.0,              // delivered, decayed (halfLifeDays)
+      "spamReports": 4.0, "hamReports": 0.0,
+      "recentMessages": 1.2,         // decayed with a one-day half-life
+      "spamRatio": 0.4,              // spam reports per message seen
+      "bad": true,                   // REP_BAD / REP_IP_BAD
+      "good": false,                 // REP_GOOD (a free mail domain is never judged)
+      "firstSeen": "2026-12-01T10:00:00Z",
+      "updatedAt": "2026-12-15T09:30:00Z" } ] }
+
+// SpamCampaign
+{ "fingerprint": "3f1c0a77d2e45b10", // 64-bit SimHash, hex
+  "firstSeen": "…", "lastSeen": "…",
+  "sightings": 1250,
+  "senders": 830,                    // estimated distinct senders
+  "burstSenders": 412,               // estimated distinct unauthenticated senders on burstDay
+  "burstDay": "2026-12-15",          // null without unauthenticated sightings
+  "spamReports": 37, "hamReports": 0 }  // every organization's
+```
+
+- `kind` is `address`, `domain` or `ip`. `key` is an address, a domain
+  (Unicode names are looked up in ASCII), or an IP address or network: the
+  engine judges a client by its `/24` (IPv4) or `/64` (IPv6), so
+  `198.51.100.7` and `198.51.100.0/24` name the same key.
+- Reputation belongs to an organization: one organization's spam reports
+  never change another's verdicts. The global counters (`org: null`) hold
+  only administrator training, which counts for every organization.
+- Values are decayed to the moment of the request; `spamRatio` divides spam
+  reports by the larger of messages and reports, so a sender known only from
+  training files has one.
+- A reset removes the key's counters in every organization; its next message
+  is a first-time sender's. Correspondents and address books are not
+  affected.
+- `limit` is 1 to 500 (default 50). `order` is `sightings` (default) or
+  `reports` (spam plus ham reports). Fingerprints not seen for
+  `campaign.ttlDays` are deleted by the daily cleanup.
+
+### Content filter: Rspamd
+
+The content filter engine (docs/spam-engine.md) can ask an
+[Rspamd](rspamd.md) next to the server. Its settings are the `rspamd`
+section of the engine settings. This endpoint tests the connection, so the
+console can check what the administrator typed before saving it.
+`server_admin` only (a domain admin gets 403 `admin.forbidden`); 409
+`engine.unavailable` when the server runs without the engine.
+
+| Request | Result |
+|---|---|
+| `POST /api/admin/antispam/engine/rspamd/test` `{ "rspamd"? }` | `RspamdTest`; 422 field errors under `rspamd.*` |
+
+- Without a body (or without `rspamd`) the saved settings are tested. With
+  `rspamd`, the whole section as the console is about to save it: fields
+  left out take their defaults, and a `password` of `"********"` (what the
+  settings endpoint shows for a saved password) keeps the saved one, but
+  only while `url` and `controllerUrl` are the saved ones: for another host
+  the password must be typed again (`rspamd.password` `value.required`), so
+  a saved password never goes to a host it was not saved for.
+- 422: `rspamd.password` `value.required` (above), `rspamd.url`
+  `value.required` or `url.invalid` (http or https only, no user name or
+  password in the URL, no query), `rspamd.controllerUrl` `url.invalid` or
+  `value.required` (learning on without one), `rspamd.timeoutMs` and
+  `rspamd.breaker.*` `value.range`,
+  `rspamd.password` `value.invalid`, `rspamd.<name>` `field.unknown`.
+- The test sends no message. It asks the worker `GET {url}/ping` and, when
+  learning is on or a password is set, the controller
+  `GET {controllerUrl}/stat` with the `Password` header, both at once.
+  Each request has `rspamd.timeoutMs`, at most 10 s, so the console waits
+  at most that long; redirects are not followed and no proxy is used.
+- An Rspamd that does not answer is a 200 with `ok: false` and the reason;
+  errors name the host and port, never the password.
+
+```json
+// RspamdTest
+{ "ok": true,                 // the worker answered "pong"
+  "latencyMs": 3,             // how long the worker took
+  "version": "3.13.2",        // from Rspamd's Server field or /stat; optional
+  "controller": {             // only when learning is on or a password is set
+    "ok": false,
+    "error": "Rspamd at 127.0.0.1:11334 answered HTTP 401: Unauthorized" } }
+// When the worker does not answer: { "ok": false, "latencyMs": 5000,
+//   "error": "Rspamd at 127.0.0.1:11333 did not answer in time" }
+```
+#### Local models (content filter)
+
+The content filter's optional local models (docs/classify.md): the phishing
+and scam detector behind the `llm` analyzer, and the zero-shot classifier
+that sets category keywords on delivered mail. Their settings are the
+`classify` section and `analyzers.llm` of the engine settings. Both
+endpoints are for `server_admin`; a server started without the models
+runtime answers 409 `classify.unavailable`.
+
+| Request | Result |
+|---|---|
+| `GET /api/admin/antispam/engine/classify` | `ClassifyStatus` |
+| `POST /api/admin/antispam/engine/classify/test` `{ "raw" }` | `ClassifyTest`; 422 `value.required`, `value.too_long` (over 2 MiB) on `raw` |
+
+- `ClassifyStatus`: `available` (built with the `onnx` feature), `enabled`
+  (`classify.enabled`), `analyzerEnabled`, `models` (one per model:
+  `model` `phishing` or `zeroShot`, `wanted`, `loaded`, `loading`, `name`,
+  `file`, `bytes`, the model's classes as `labels`, the last load `error`),
+  `labels` (the configured keywords, as configured), `queue` (`pending`,
+  `done`, `skipped`, `failed`, `oldestPending`), and `errors` (the last ten
+  errors of this node's worker, `{ "at", "error" }`, oldest first). Models
+  and errors are this node's; the queue is the cluster's.
+- `ClassifyTest`: `categories` (`keyword`, `probability`, `chosen` for
+  every configured label), `keywords` (what the worker would set, lower
+  case, most probable first), `phishing` (`fraud`, `spam`, `legitimate`) and
+  `errors` (a model not loaded, an inference error). It uses the models
+  this node has loaded; nothing is stored, delivered or learned.
+### Content filter: Bayes and training
+
+The content filter's Bayesian classifier (docs/spam-engine.md 5 and 8):
+its statistics, resets, and training from files and mailboxes as
+background jobs. Server admins only; 409 `bayes.unavailable` when the
+server runs without it.
+
+| Request | Result |
+|---|---|
+| `GET /antispam/engine/bayes` | `BayesStats` |
+| `POST /antispam/engine/bayes/reset` `{ "scope", "confirm": "RESET" }` | 204 |
+| `POST /antispam/engine/train?label=&format=` (file or multipart form) | 202 `Job` |
+| `POST /antispam/engine/train/mailbox` `{ "account", "mailbox", "label" }` | 202 `Job` |
+| `GET /antispam/engine/jobs` | `{ "items": [Job] }`, newest first |
+| `GET /antispam/engine/jobs/{id}` | `Job` |
+| `POST /antispam/engine/jobs/{id}/cancel` | `Job`; 409 `job.ended` |
+
+```json
+{
+  "kinds": [
+    { "kind": "domain", "scopes": 1, "spam": 220, "ham": 410,
+      "lastTrained": "2026-12-15T10:00:00Z" }
+  ],
+  "top": [
+    { "kind": "user", "id": "0193…", "address": "ana@example.org",
+      "spam": 120, "ham": 300, "tokens": 18211,
+      "lastTrained": "2026-12-15T10:00:00Z" }
+  ],
+  "tokens": 52011,
+  "pendingFeedback": 3,
+  "learners": [
+    { "learner": "rspamd", "retrying": 4, "stalled": 0, "retold": 17,
+      "givenUp": 1 }
+  ],
+  "learnersUnavailable": false
+}
+```
+
+- `kinds` sums every scope of a kind (`global`, `domain`, `user`); `top`
+  lists the 20 scopes with the most messages learned, with their token
+  rows. A scope is used for a recipient only once it holds `minSpam` and
+  `minHam` messages.
+- `learners`, cluster-wide (from the store, so every node answers the
+  same): per learner told of feedback (`rspamd`, `ml-corpus`,
+  `reputation`, `campaign`), `retrying` events still to tell it again
+  after it failed, `stalled` those of them whose message could not be
+  read at their last try, `retold` events it took after failing them and `givenUp`
+  events it was given up for (12 failures, or the message unreadable for
+  about a day), both since the installation began. Learners with nothing
+  to show are left out, so `[]` means all is well. When the counts
+  cannot be read, `learners` is `null` and `learnersUnavailable` is
+  `true` (unknown, not all is well); the error is logged and the rest of
+  the answer stands.
+- Reset `scope`: `all`, `global`, `domain:<name>` or `user:<address>`.
+  Without `"confirm": "RESET"`: 422 `confirm.required` on `confirm`; an
+  unknown form: `scope.invalid`; an unknown user: `user.unknown`.
+- `train` takes the file as the body (`label=spam|ham`, `format=eml|mbox`,
+  default `eml`, in the query), or a `multipart/form-data` form with a
+  `file` field and `label` and `format` as fields or in the query. At most
+  100 MiB (413). Missing label: `value.required` on `label`; an empty
+  file: `file.empty`. The global scope learns it. The node that received
+  the file holds it in memory and works it (at most 200 MiB of files per
+  node; more is 409 `train.busy`). If that node stops before the job is
+  done, the job fails once its lease runs out: send the file again
+  (learning is idempotent, so nothing counts twice).
+- `train/mailbox` learns every message of an account's mailbox (by its
+  full name) as `label`; the global scope and the account's domain learn
+  it. Unknown account or mailbox: `account.unknown` on `account`,
+  `mailbox.unknown` on `mailbox`. Any node may run it; a node that takes
+  over a job whose holder died resumes after the last UID it recorded.
+
+`Job`:
+
+```json
+{
+  "id": "0193…", "kind": "train-mailbox", "state": "running",
+  "params": { "account": "ana@example.org", "accountId": "0193…",
+              "mailbox": "Junk", "mailboxId": 7, "label": "spam" },
+  "progress": { "processed": 150, "trained": 140, "unchanged": 8,
+                "corrected": 2, "skipped": 0, "lastUid": 151 },
+  "error": null, "createdBy": "root@example.org",
+  "createdAt": "2026-12-15T10:00:00Z", "updatedAt": "2026-12-15T10:00:05Z"
+}
+```
+
+`state` is `queued`, `running`, `done`, `failed` or `cancelled`. A file
+job's `params` hold `format`, `label`, `bytes` and `node`, and its
+`progress` a `total` once done. A cancelled job stops at its next batch
+of 50 messages.
+### Content filter: statistical model
+
+The content filter's logistic regression model (docs/spam-engine.md 5,
+"ml"): its trained versions, the corpus they learn from, training on
+request and activation of any version. `server_admin` only (403
+`admin.forbidden` otherwise). A server that runs without the content filter
+engine answers 409 `antispam.engine_unavailable`.
+
+| Request | Result |
+|---|---|
+| `GET /api/admin/antispam/engine/models` | `ModelList` |
+| `POST /api/admin/antispam/engine/models/train` | 202 `ModelJob` |
+| `POST /api/admin/antispam/engine/models/{id}/activate` | `ModelVersion`; 404 `not_found`; 409 `model.dimension_bits`, `model.unusable` |
+
+```json
+// ModelList
+{ "items": [ModelVersion],             // newest first
+  "corpus": { "spam": 812, "ham": 1430, "newest": "2026-12-15T10:00:00Z" },
+  "minSamples": 500,                   // of each class, to train at all
+  "dimensionBits": 18,                 // what a version needs to be activated
+  "installedVersion": 7 }              // what the answering node uses; null: none
+
+// ModelVersion
+{ "id": "0193…", "version": 7, "createdAt": "…", "createdBy": "root@example.org",
+  "dimensionBits": 18, "extractorVersion": 1, "samples": 2242,
+  "active": true, "activatedAt": "…",
+  "metrics": {
+    "validation": { "samples": 448, "spam": 160, "ham": 288,
+      "truePositives": 151, "falsePositives": 2, "trueNegatives": 286, "falseNegatives": 9,
+      "accuracy": 0.975, "precision": 0.987, "recall": 0.944, "f1": 0.965,
+      "falsePositiveRate": 0.007, "falseNegativeRate": 0.056,
+      "logLoss": 0.081, "rocAuc": 0.995 },
+    "activeValidation": { … },         // the version it was compared with, same split; null if none
+    "comparedWith": 6,
+    "trainingSamples": 1794, "validationSamples": 448,
+    "epochs": 5, "bestEpoch": 3,
+    "truncated": false,                // the corpus was larger than the memory bound
+    "judgement": { "activate": true,
+      "reason": "it is not worse than the active version on the same validation split" } } }
+
+// ModelJob
+{ "id": "0193…", "kind": "train-model", "state": "queued",
+  "createdBy": "root@example.org", "createdAt": "…" }
+```
+
+- **Training** runs as a background job on one node. It refuses to start
+  below `ml.minSamples` samples of either class (the job fails with "not
+  enough samples"). It loads the newest samples of each class (at most
+  `ml.maxCorpus`, and at most 256 MiB of features), holds out one sample in
+  five for validation (always the same ones, by message digest), and stores
+  the result as a new version with its metrics, whether it is activated or
+  not.
+- **Automatic activation.** A new version is activated when no version is
+  active, or when it is not worse than the active one on the same
+  validation split: its log loss at most 2% higher and its false positive
+  rate at most 0.5 points higher. It is not activated when another version
+  was activated while it trained (an administrator's choice wins). The
+  job's progress and `metrics.judgement` say what happened.
+- **Rollback and roll forward.** `activate` makes any stored version the
+  active one, older or newer. The answering node uses it at once; the
+  others within the antispam poll (30 seconds). A version whose
+  `dimensionBits` differ from the settings' is 409 `model.dimension_bits`;
+  one that does not load (corrupt, or trained by another feature extractor)
+  is 409 `model.unusable`.
+- The 10 newest versions and the active one are kept; other versions are
+  deleted after each training.
+- With `ml.retrainHours` above 0, a new version is trained that often when
+  samples arrived since the last one (`createdBy: "scheduler"`).
+- The corpus holds features of messages as hashes keyed with the
+  installation secret, never their text: what administrators trained and
+  imported, and what users moved into or out of Junk only with
+  `ml.learnFromFeedback`. Its rows go with their account and organization
+  and expire after `ml.corpusDays` (365). `extractorVersion` of a version
+  is the feature extractor it was trained with; a version trained before
+  the installation secret changed is `model.unusable`.
+
 ### Mail filters
 
 Server defaults and per-domain overrides for Sieve filters, ManageSieve

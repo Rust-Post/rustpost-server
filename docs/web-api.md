@@ -333,6 +333,24 @@ script and vacation properties need `https://rustpost.org/ns/jmap/sieve`.
 Script content is uploaded and downloaded as a blob: ids `F<n>` (script),
 `H<n>-<modseq>` (its content), `R<n>` (run), `singleton` (out of office).
 
+## Spam preferences
+
+`GET /api/spam/preferences` and `PUT /api/spam/preferences` read and save
+the signed-in user's content filter preferences (docs/spam-engine.md 6):
+
+```json
+{ "sensitivity": "normal",   // low | normal | high: moves the Junk threshold by +2, 0, -1.5
+  "quarantine": true,        // false: messages that would be quarantined go to Junk instead
+  "accountId": "0193…" }     // read-only: whose preferences these are
+```
+
+A domain policy may forbid preferences (`allowUserPreferences: false`);
+they are then saved but not used. A preference never makes a message be
+refused. A PUT may carry the `accountId` the page was loaded for; if it is
+not the signed-in account (another sign-in replaced the session), the
+answer is 409 `preferences.account_changed` and nothing is saved. 400
+`request.invalid` for anything else.
+
 ## Connected apps (AI access)
 
 Assistants reach a mailbox over the Model Context Protocol, signed in with

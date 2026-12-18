@@ -4,6 +4,7 @@
 
 pub mod admin;
 pub mod antispam;
+pub mod classify;
 mod compose;
 mod dkim;
 pub mod keyword;
@@ -13,6 +14,14 @@ pub mod oauth;
 mod organize;
 mod queue;
 pub mod sieve;
+pub mod spam;
+pub mod spam_bayes;
+pub mod spam_campaign;
+pub mod spam_model;
+pub mod spam_reputation;
+#[cfg(test)]
+mod spam_tests;
+pub mod spam_writer;
 mod submit;
 pub mod trace;
 
@@ -155,6 +164,9 @@ pub struct Mail {
     observer: Option<Arc<dyn SubmitObserver>>,
     /// Compiled Sieve scripts on this node.
     sieve_cache: Arc<sieve::Cache>,
+    /// Whether explicit moves into and out of Junk are queued for the
+    /// classifiers: on once a node runs their worker (shared by clones).
+    spam_learning: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Mail {
@@ -176,6 +188,7 @@ impl Mail {
             crypto_inbox: true,
             observer: None,
             sieve_cache: Arc::new(sieve::Cache::new()),
+            spam_learning: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 

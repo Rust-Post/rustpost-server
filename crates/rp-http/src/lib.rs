@@ -98,6 +98,21 @@ pub struct Config {
     /// The inbound filter, so the admin API can test blocklists and look
     /// addresses up through its resolver. `None`: those two answer 409.
     pub antispam: Option<Arc<rp_admin_api::AntispamFilter>>,
+    /// The content filter of this node (docs/spam-engine.md).
+    pub spam: Option<Arc<rp_mail::spam::SpamRuntime>>,
+    /// The bearer token of `GET /metrics`; `None` or empty: no such path.
+    pub metrics_token: Option<String>,
+    /// The content filter and its local models (docs/classify.md), for
+    /// the classify endpoints. `None`: they answer 409.
+    pub classify: Option<(
+        Arc<rp_mail::spam::SpamRuntime>,
+        Arc<rp_mail::classify::ClassifyRuntime>,
+    )>,
+    /// The content filter's Bayesian classifier, for the admin API's
+    /// training endpoints. `None`: those answer 409.
+    pub spam_bayes: Option<Arc<rp_mail::spam_bayes::SpamBayes>>,
+    /// The statistical model's service, for its admin endpoints.
+    pub spam_models: Option<rp_mail::spam_model::Models>,
     /// The buffer behind the admin console's log page, filled by the
     /// process's log layer. `None` leaves the page empty.
     pub admin_logs: Option<rp_admin_api::LogBuffer>,
@@ -197,6 +212,11 @@ impl Config {
             limiter: Arc::new(MemoryLimiter::new(LoginLimits::default())),
             admin_dns: None,
             antispam: None,
+            spam: None,
+            metrics_token: None,
+            classify: None,
+            spam_bayes: None,
+            spam_models: None,
             admin_logs: None,
             calendars: None,
             crypto: None,
@@ -256,6 +276,9 @@ pub(crate) struct Inner {
     pub autoconfig_limiter: rp_mail::MemoryRateLimiter,
     /// The MCP endpoint and its authorization server; `None` when off.
     pub mcp: Option<oauth::McpState>,
+    /// The content filter's metrics for `GET /metrics`, with the bearer
+    /// token a scraper must send; `None`: the path is not there.
+    pub spam_metrics: Option<(Arc<rp_mail::spam::SpamRuntime>, String)>,
 }
 
 impl App {
@@ -285,6 +308,10 @@ impl App {
         Ok(Self {
             mail,
             inner: Arc::new(Inner {
+                spam_metrics: config
+                    .spam
+                    .clone()
+                    .zip(config.metrics_token.clone().filter(|t| !t.is_empty())),
                 secure: config.tls.is_some(),
                 web_root,
                 admin_root,
@@ -340,6 +367,7 @@ impl App {
                 .crypto
                 .as_ref()
                 .map(|crypto| crypto as &dyn rp_jmap::CryptoApi),
+            origin: rp_jmap::Origin::Internal,
         }
     }
 
@@ -402,6 +430,18 @@ pub fn router(mail: Mail, config: &Config) -> anyhow::Result<Router> {
     }
     if let Some(filter) = &config.antispam {
         admin = admin.with_antispam(filter.clone());
+    }
+    if let Some(spam) = &config.spam {
+        admin = admin.with_spam(spam.clone());
+    }
+    if let Some((spam, classify)) = &config.classify {
+        admin = admin.with_classify(spam.clone(), classify.clone());
+    }
+    if let Some(models) = &config.spam_models {
+        admin = admin.with_spam_models(models.clone());
+    }
+    if let Some(bayes) = &config.spam_bayes {
+        admin = admin.with_spam_bayes(bayes.clone());
     }
     admin = admin.with_sieve_listener(config.managesieve_listen.clone());
     if let Some(logs) = &config.admin_logs {

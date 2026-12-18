@@ -1,0 +1,23 @@
+Received: from mx1.secure-id-mail.example (mx1.secure-id-mail.example [198.51.100.177])
+	by mx.rustpost.test (RustPost) with ESMTPS id 4F2a9b
+	for <ana@rustpost.test>; Fri, 18 Dec 2026 04:44:00 +0000
+Authentication-Results: mx.rustpost.test;
+	spf=softfail smtp.mailfrom=secure-id-mail.example;
+	dkim=none;
+	dmarc=none header.from=secure-id-mail.example
+From: =?UTF-8?B?0JBwcGxlIFN1cHBvcnQ=?= <support@secure-id-mail.example>
+To: ana@rustpost.test
+Subject: =?UTF-8?B?WW91ciDQkHBwbGUgSUQgaGFzIGJlZW4gbG9ja2Vk?=
+Date: Fri, 18 Dec 2026 04:44:00 +0000
+Message-ID: <id-lock-4410@secure-id-mail.example>
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+Content-Transfer-Encoding: 8bit
+
+<html><body style="font-family:-apple-system,Helvetica,sans-serif">
+<p>Dear customer,</p>
+<p>Your Аpple ID was used to sign in from a new device. For your security your
+аccount has been locked. To unlock it, confirm your pass​word and payment details.</p>
+<p><a href="https://xn--pple-43d.com/id/unlock?c=4410">Unlock my аccount</a></p>
+<p>Аpple Support</p>
+</body></html>

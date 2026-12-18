@@ -167,9 +167,11 @@ async fn seed(env: &Env) -> String {
         dkim: vec![auth("pass", Some("s1"), None)],
         dmarc: auth("fail", None, Some("quarantine")),
         dnsbl: None,
+        engine: None,
     };
     let both = ["Ana@example.org".to_owned(), "otto@other.org".to_owned()];
     mail.trace_inbound(InboundTrace {
+        id: None,
         client: client(),
         sender: "eva@remote.test",
         recipients: &both,
@@ -180,12 +182,14 @@ async fn seed(env: &Env) -> String {
             junk: true,
             delivered: 2,
             reply: "250 2.0.0 message accepted".into(),
+            fates: Vec::new(),
         },
         filters: Vec::new(),
     });
     mail.flush_traces().await;
     let otto = ["otto@other.org".to_owned()];
     mail.trace_inbound(InboundTrace {
+        id: None,
         client: client(),
         sender: "eva@remote.test",
         recipients: &otto,
@@ -196,6 +200,7 @@ async fn seed(env: &Env) -> String {
             junk: false,
             delivered: 1,
             reply: "250 2.0.0 message accepted".into(),
+            fates: Vec::new(),
         },
         filters: Vec::new(),
     });

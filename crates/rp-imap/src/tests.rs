@@ -6558,3 +6558,91 @@ async fn the_notes_folder_takes_nothing_over_imap() {
     let reply = client.run("DELETE IA").await;
     assert!(reply.contains(" OK "), "{reply}");
 }
+
+/// The labels of the spam feedback rows queued so far, with the role of
+/// the mailbox each came from.
+async fn feedback_rows(server: &Server) -> Vec<(String, Option<String>)> {
+    server
+        .store
+        .spam()
+        .open_spam_feedback(100)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.label, r.mailbox_role))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn moving_into_and_out_of_junk_queues_spam_feedback() {
+    let server = start(true).await;
+    server.mail.enable_spam_learning();
+    deliver(&server, 3).await;
+    let mut client = Client::login(server.addr).await;
+    client.run("SELECT INBOX").await;
+    // Flags alone teach nothing: a client's own filter sets $Junk.
+    let reply = client.run("STORE 1 +FLAGS ($Junk)").await;
+    assert!(reply.contains(" OK "), "{reply}");
+    assert!(feedback_rows(&server).await.is_empty());
+
+    let reply = client.run("UID MOVE 1 Junk").await;
+    assert!(reply.contains("OK MOVE completed"), "{reply}");
+    assert_eq!(
+        feedback_rows(&server).await,
+        [("spam".to_owned(), Some("inbox".to_owned()))]
+    );
+    // COPY into Junk is the same lesson.
+    let reply = client.run("COPY 1 Junk").await;
+    assert!(reply.contains("OK [COPYUID"), "{reply}");
+    assert_eq!(feedback_rows(&server).await.len(), 2);
+
+    // Out of Junk into the INBOX: ham. Into Trash: nothing.
+    client.run("SELECT Junk").await;
+    let reply = client.run("UID MOVE 1 INBOX").await;
+    assert!(reply.contains("OK MOVE completed"), "{reply}");
+    let rows = feedback_rows(&server).await;
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[2], ("ham".to_owned(), Some("junk".to_owned())));
+    let reply = client.run("MOVE 1 Trash").await;
+    assert!(reply.contains("OK MOVE completed"), "{reply}");
+    assert_eq!(feedback_rows(&server).await.len(), 3);
+
+    // From Trash into Junk: nothing either; and moves elsewhere neither.
+    client.run("SELECT Trash").await;
+    let reply = client.run("MOVE 1 Junk").await;
+    assert!(reply.contains("OK MOVE completed"), "{reply}");
+    client.run("SELECT INBOX").await;
+    let reply = client.run("MOVE 1 Archive").await;
+    assert!(reply.contains("OK MOVE completed"), "{reply}");
+    assert_eq!(feedback_rows(&server).await.len(), 3);
+
+    // The rows name the emails that moved.
+    let rows = server.store.spam().open_spam_feedback(100).await.unwrap();
+    let junk = server
+        .mail
+        .mailbox(server.account.id, "Junk")
+        .await
+        .unwrap()
+        .unwrap();
+    let in_junk = server
+        .mail
+        .messages(server.account.id, junk.id)
+        .await
+        .unwrap();
+    assert!(in_junk.iter().any(|m| m.email_id == rows[1].email));
+}
+
+/// No node runs the classifiers' worker: nothing is queued, so nothing
+/// piles up (docs/spam-engine.md 8).
+#[tokio::test(flavor = "multi_thread")]
+async fn moving_into_junk_queues_nothing_while_learning_is_off() {
+    let server = start(true).await;
+    deliver(&server, 2).await;
+    let mut client = Client::login(server.addr).await;
+    client.run("SELECT INBOX").await;
+    let reply = client.run("UID MOVE 1 Junk").await;
+    assert!(reply.contains("OK MOVE completed"), "{reply}");
+    let reply = client.run("UID COPY 2 Junk").await;
+    assert!(reply.contains("OK [COPYUID"), "{reply}");
+    assert!(feedback_rows(&server).await.is_empty());
+}

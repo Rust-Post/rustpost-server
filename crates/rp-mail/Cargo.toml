@@ -13,6 +13,8 @@ getrandom.workspace = true
 jiff = { version = "1", features = ["tzdb-bundle-always"] }
 pulldown-cmark.workspace = true
 rp-antispam.workspace = true
+rp-classify.workspace = true
+rp-spam.workspace = true
 rp-blob.workspace = true
 rp-bus.workspace = true
 rp-core.workspace = true
@@ -35,5 +37,7 @@ uuid.workspace = true
 workspace = true
 
 [dev-dependencies]
+sqlx.workspace = true
 rp-store-postgres = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

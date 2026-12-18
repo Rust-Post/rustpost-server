@@ -1,0 +1,30 @@
+Received: from smtp.correoamigo.example (smtp.correoamigo.example [192.0.2.41])
+	by mx.rustpost.test (RustPost) with ESMTPS id 4F2a9b
+	for <ana@rustpost.test>; Wed, 09 Dec 2026 09:10:11 +0000
+Authentication-Results: mx.rustpost.test;
+	spf=pass smtp.mailfrom=correoamigo.example;
+	dkim=pass header.d=correoamigo.example;
+	dmarc=pass header.from=correoamigo.example
+From: =?UTF-8?Q?Jos=C3=A9_P=C3=A9rez?= <jose.perez@correoamigo.example>
+To: Ana <ana@rustpost.test>
+Subject: =?UTF-8?B?wr9RdWVkYW1vcyBlbCBzw6FiYWRvIHBhcmEgbGEgcGFlbGxhPw==?=
+Date: Wed, 09 Dec 2026 10:10:02 +0100
+Message-ID: <a1b2c3d4@correoamigo.example>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: 8bit
+
+¡Hola, Ana!
+
+¿Qué tal la semana? Te escribo porque el sábado hacemos paella en casa de
+mis padres, en Valencia, y nos encantaría que vinieras. Empezamos sobre las
+dos, pero puedes llegar cuando quieras.
+
+Mi madre pregunta si sigues sin comer marisco; si es así, hará una parte
+solo con pollo y conejo. Dime algo antes del jueves.
+
+Por cierto, te paso la receta que me pediste:
+https://www.recetasdelabuela.example/paella-valenciana
+
+Un abrazo,
+José

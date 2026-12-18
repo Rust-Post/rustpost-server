@@ -1,0 +1,56 @@
+Received: from out-23.smtp.github.com (out-23.smtp.github.com [192.30.252.206])
+	by mx.rustpost.test (RustPost) with ESMTPS id 4F2a9b
+	for <ana@rustpost.test>; Tue, 15 Dec 2026 09:41:09 +0000
+Authentication-Results: mx.rustpost.test;
+	spf=pass smtp.mailfrom=github.com;
+	dkim=pass header.d=github.com;
+	dmarc=pass header.from=github.com
+From: Sam Okafor <notifications@github.com>
+Reply-To: rustpost/server <reply+AAB7XQ3EXAMPLE5RZ7@reply.github.com>
+To: rustpost/server <server@noreply.github.com>
+Cc: Ana Martin <ana@rustpost.test>, Review requested <review_requested@noreply.github.com>
+Subject: Re: [rustpost/server] Add the content filter's URL checks (PR #41)
+Date: Tue, 15 Dec 2026 01:41:05 -0800
+Message-ID: <rustpost/server/pull/41/review/2233445566@github.com>
+In-Reply-To: <rustpost/server/pull/41@github.com>
+References: <rustpost/server/pull/41@github.com>
+List-ID: rustpost/server <server.rustpost.github.com>
+List-Archive: https://github.com/rustpost/server
+List-Unsubscribe: <mailto:unsub+AAB7XQ3EXAMPLE@reply.github.com>, <https://github.com/notifications/unsubscribe-one-click/AAB7XQ3EXAMPLE>
+X-GitHub-Reason: review_requested
+X-GitHub-Sender: sokafor
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="--==_mimepart_675ea1"
+
+----==_mimepart_675ea1
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 7bit
+
+@sokafor commented on this pull request.
+
+> +    if link.subdomain_depth() >= 4 && !protected {
+> +        found.add("URL_DEEP_SUBDOMAIN", ...);
+
+Should this skip the allowlist too? Our CDN hosts are four levels deep.
+
+-- 
+Reply to this email directly, view it on GitHub:
+https://github.com/rustpost/server/pull/41#discussion_r1887766
+You are receiving this because your review was requested.
+
+Message ID: <rustpost/server/pull/41/review/2233445566@github.com>
+----==_mimepart_675ea1
+Content-Type: text/html; charset=UTF-8
+Content-Transfer-Encoding: 7bit
+
+<p></p>
+<p><b>@sokafor</b> commented on this pull request.</p>
+<hr>
+<p>In <a href="https://github.com/rustpost/server/pull/41#discussion_r1887766">src/links.rs</a>:</p>
+<pre style='color:#555'>&gt; +    if link.subdomain_depth() &gt;= 4 &amp;&amp; !protected {
+&gt; +        found.add("URL_DEEP_SUBDOMAIN", ...);
+</pre>
+<p>Should this skip the allowlist too? Our CDN hosts are four levels deep.</p>
+<p style="font-size:small;-webkit-text-size-adjust:none;color:#666;">&mdash;<br />Reply to this email directly, <a href="https://github.com/rustpost/server/pull/41#discussion_r1887766">view it on GitHub</a>, or <a href="https://github.com/notifications/unsubscribe-auth/AAB7XQ3EXAMPLE">unsubscribe</a>.<br />You are receiving this because your review was requested.<img src="https://github.com/notifications/beacon/AAB7XQ3EXAMPLE.gif" height="1" width="1" alt="" /></p>
+<script type="application/ld+json">[{"@context":"http://schema.org","@type":"EmailMessage","potentialAction":{"@type":"ViewAction","target":"https://github.com/rustpost/server/pull/41#discussion_r1887766","url":"https://github.com/rustpost/server/pull/41#discussion_r1887766","name":"View Pull Request"},"description":"View this Pull Request on GitHub","publisher":{"@type":"Organization","name":"GitHub","url":"https://github.com"}}]</script>
+----==_mimepart_675ea1--

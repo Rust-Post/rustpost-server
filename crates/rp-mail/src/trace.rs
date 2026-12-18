@@ -160,6 +160,22 @@ pub struct TraceVerdict {
     pub dkim: Vec<TraceAuth>,
     pub dmarc: TraceAuth,
     pub dnsbl: Option<String>,
+    /// The content filter's part (docs/spam-engine.md 12): analyzers,
+    /// signals, scores and each recipient's decision.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine: Option<serde_json::Value>,
+}
+
+/// What became of one recipient of an inbound message, when recipients
+/// fared differently (the content filter decides per recipient).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RcptFate {
+    /// Stored, in Junk or not; takes the next entry of `filters`.
+    Stored { junk: bool },
+    /// Held in quarantine.
+    Quarantined,
+    /// Not stored: the client got a 4xx.
+    Deferred,
 }
 
 /// What became of an inbound message.
@@ -172,15 +188,23 @@ pub enum InboundOutcome {
         junk: bool,
         delivered: usize,
         reply: String,
+        /// One per recipient when they fared differently; then `junk` and
+        /// `delivered` are not used.
+        fates: Vec<RcptFate>,
     },
     /// Refused after DATA. `reason` is `spam`, `dmarc`, `blocked`,
-    /// `dnsbl`, or `sieve` when every recipient's filter refused it.
+    /// `dnsbl`, `content` when every recipient's content decision was
+    /// reject (docs/spam-engine.md 6), or `sieve` when every recipient's
+    /// filter refused it.
     Rejected { reason: &'static str, reply: String },
 }
 
 /// An inbound message, complete.
 #[derive(Clone, Debug)]
 pub struct InboundTrace<'a> {
+    /// The trace's id when the caller needs it before (quarantine links to
+    /// it); `None` makes one.
+    pub id: Option<String>,
     pub client: TraceClient,
     pub sender: &'a str,
     /// The recipients accepted at RCPT, as addressed.
@@ -323,7 +347,7 @@ pub struct AttemptTrace<'a> {
     pub reply: &'a str,
 }
 
-fn cut(text: &str, max: usize) -> String {
+pub(crate) fn cut(text: &str, max: usize) -> String {
     text.chars().take(max).collect()
 }
 
@@ -361,6 +385,14 @@ fn event(at: i64, kind: &str, rcpt: &str, detail: serde_json::Value) -> TraceEve
 fn new_id() -> String {
     uuid::Uuid::now_v7().simple().to_string()
 }
+
+/// A new trace id, for a caller that needs it before the trace is written.
+pub fn new_trace_id() -> String {
+    new_id()
+}
+
+/// The status of a recipient held in quarantine (docs/spam-engine.md 6).
+pub const TRACE_QUARANTINED: &str = "quarantined";
 
 impl Mail {
     /// Turns the message trace on or off. It is on by default.
@@ -489,10 +521,84 @@ impl Mail {
                 }
                 TRACE_REJECTED
             }
+            InboundOutcome::Stored { reply, fates, .. } if !fates.is_empty() => {
+                let reply = cut(reply, MAX_REPLY);
+                let mut filters = trace.filters.iter();
+                let (mut any_junk, mut any_inbox, mut any_held, mut deferred) =
+                    (false, false, false, false);
+                for (i, rcpt) in addresses.iter().enumerate() {
+                    let status = match fates.get(i).copied().unwrap_or(RcptFate::Deferred) {
+                        RcptFate::Stored { junk } => {
+                            let stored = if junk { TRACE_JUNK } else { TRACE_DELIVERED };
+                            match filters.next() {
+                                Some(filter) => {
+                                    events.extend(filter_events(filter, at));
+                                    for (path, role) in &filter.mailboxes {
+                                        events.push(event(
+                                            at,
+                                            "delivered",
+                                            rcpt,
+                                            json!({ "mailbox": role_name(role), "path": path }),
+                                        ));
+                                    }
+                                    if filter.mailboxes.is_empty() {
+                                        TRACE_DISCARDED
+                                    } else {
+                                        stored
+                                    }
+                                }
+                                None => {
+                                    let mailbox = if junk { "junk" } else { "inbox" };
+                                    events.push(event(
+                                        at,
+                                        "delivered",
+                                        rcpt,
+                                        json!({ "mailbox": mailbox }),
+                                    ));
+                                    stored
+                                }
+                            }
+                        }
+                        RcptFate::Quarantined => {
+                            events.push(event(at, "quarantined", rcpt, json!({})));
+                            TRACE_QUARANTINED
+                        }
+                        RcptFate::Deferred => {
+                            events.push(event(at, "deferred", rcpt, json!({ "reply": reply })));
+                            TRACE_DEFERRED
+                        }
+                    };
+                    match status {
+                        TRACE_JUNK => any_junk = true,
+                        TRACE_DELIVERED => any_inbox = true,
+                        TRACE_QUARANTINED => any_held = true,
+                        TRACE_DEFERRED => deferred = true,
+                        _ => {}
+                    }
+                    recipients.push(TraceRcpt {
+                        rcpt: rcpt.clone(),
+                        status: status.into(),
+                        reply: Some(reply.clone()),
+                        next_attempt_at: None,
+                    });
+                }
+                if deferred {
+                    TRACE_DEFERRED
+                } else if any_inbox {
+                    TRACE_DELIVERED
+                } else if any_junk {
+                    TRACE_JUNK
+                } else if any_held {
+                    TRACE_QUARANTINED
+                } else {
+                    TRACE_DISCARDED
+                }
+            }
             InboundOutcome::Stored {
                 junk,
                 delivered,
                 reply,
+                ..
             } => {
                 let reply = cut(reply, MAX_REPLY);
                 let stored = if *junk { TRACE_JUNK } else { TRACE_DELIVERED };
@@ -551,7 +657,7 @@ impl Mail {
             }
         };
         self.record(TraceWrite::New(Box::new(NewTrace {
-            id: new_id(),
+            id: trace.id.clone().unwrap_or_else(new_id),
             org_id: trace.org,
             direction: TRACE_INBOUND.into(),
             at,
@@ -810,6 +916,7 @@ mod tests {
         let recipients = ["Ana@example.org".to_owned(), "luis@example.org".to_owned()];
         let raw = b"Subject: Hola\r\nMessage-ID: <1@remote.test>\r\n\r\nx\r\n";
         let inbound = |outcome| InboundTrace {
+            id: None,
             client: client(),
             sender: "Eva@Remote.test",
             recipients: &recipients,
@@ -823,11 +930,13 @@ mod tests {
             junk: true,
             delivered: 2,
             reply: "250 2.0.0 message accepted".into(),
+            fates: Vec::new(),
         }));
         mail.trace_inbound(inbound(InboundOutcome::Stored {
             junk: false,
             delivered: 1,
             reply: "451 4.3.0 temporary failure".into(),
+            fates: Vec::new(),
         }));
         mail.trace_inbound(inbound(InboundOutcome::Rejected {
             reason: "spam",

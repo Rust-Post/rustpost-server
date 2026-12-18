@@ -1,0 +1,18 @@
+Received: from srv3.promo-blast.example (srv3.promo-blast.example [203.0.113.140])
+	by mx.rustpost.test (RustPost) with ESMTPS id 4F2a9b
+	for <ana@rustpost.test>; Sun, 20 Dec 2026 13:00:00 +0000
+Authentication-Results: mx.rustpost.test;
+	spf=softfail smtp.mailfrom=promo-blast.example;
+	dkim=none;
+	dmarc=none header.from=promo-blast.example
+From: Promo <promo@promo-blast.example>
+To: ana@rustpost.test
+Subject: You won't believe this deal
+Date: Sun, 20 Dec 2026 13:00:00 +0000
+Message-ID: <img-only-140@promo-blast.example>
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+
+<html><body style="margin:0">
+<a href="http://promo-blast.example/r/140"><img src="http://cdn.promo-blast.example/140/offer.jpg" width="650" height="900" alt=""></a>
+</body></html>

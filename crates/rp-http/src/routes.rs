@@ -28,6 +28,11 @@ pub(crate) fn routes() -> Router<App> {
         .route("/api/auth/login", post(login))
         .route("/api/auth/logout", post(logout))
         .route("/api/auth/me", get(me))
+        .route("/metrics", get(metrics))
+        .route(
+            "/api/spam/preferences",
+            get(spam_preferences).put(save_spam_preferences),
+        )
         .route("/api/autoconfig/apple.mobileconfig", get(apple_profile))
         .route("/jmap/session", get(session))
         .route("/.well-known/jmap", get(well_known))
@@ -38,6 +43,97 @@ pub(crate) fn routes() -> Router<App> {
 }
 
 /// A request with a live session.
+/// The content filter's metrics in the Prometheus text format, for a
+/// scraper with `Authorization: Bearer <[antispam] metrics_token>`. Without
+/// a token configured the path is the webmail's (a 404).
+async fn metrics(State(app): State<App>, method: Method, uri: Uri, headers: HeaderMap) -> Response {
+    let Some((runtime, token)) = &app.inner.spam_metrics else {
+        return webmail(&app, &method, &uri).await;
+    };
+    let given = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or("");
+    if !same_secret(given.as_bytes(), token.as_bytes()) {
+        let mut response = Problem::auth_required().into_response();
+        response
+            .headers_mut()
+            .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        return response;
+    }
+    runtime.publish();
+    (
+        [
+            (
+                header::CONTENT_TYPE,
+                "text/plain; version=0.0.4; charset=utf-8",
+            ),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        runtime.metrics().prometheus(),
+    )
+        .into_response()
+}
+
+/// Compares two secrets in time that depends only on their lengths.
+fn same_secret(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// The signed-in user's spam preferences (docs/web-api.md, "Spam
+/// preferences"; docs/spam-engine.md 6): how sensitive the filter is for
+/// them and whether quarantine applies.
+async fn spam_preferences(State(app): State<App>, authed: Authed) -> Result<Json<Value>, Problem> {
+    let preference = app
+        .mail
+        .spam_preference(authed.account.id)
+        .await
+        .map_err(Problem::server_error)?;
+    Ok(Json(preference_json(&authed, preference)))
+}
+
+async fn save_spam_preferences(
+    State(app): State<App>,
+    authed: Authed,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, Problem> {
+    // `accountId` names whose preferences the page showed; it is not part
+    // of them. A page loaded for another sign-in must not write these
+    // (409, nothing saved).
+    let body = match body {
+        Value::Object(mut fields) => {
+            match fields.remove("accountId") {
+                Some(Value::String(id)) if id != authed.account.id.to_string() => {
+                    return Err(Problem::new(
+                        StatusCode::CONFLICT,
+                        "preferences.account_changed",
+                        "The signed-in account changed",
+                    ));
+                }
+                _ => {}
+            }
+            Value::Object(fields)
+        }
+        other => other,
+    };
+    match app.mail.put_spam_preference(authed.account.id, body).await {
+        Ok(preference) => Ok(Json(preference_json(&authed, preference))),
+        Err(rp_mail::spam::SpamError::Invalid(_)) => Err(Problem::invalid(
+            "Spam preferences are { sensitivity: low | normal | high, quarantine: boolean }",
+        )),
+        Err(error) => Err(Problem::server_error(error)),
+    }
+}
+
+/// The preferences with the account they belong to, so a page can tell
+/// when another sign-in replaced the one it was loaded for.
+fn preference_json(authed: &Authed, preference: rp_spam::UserPreference) -> Value {
+    let mut value = serde_json::to_value(preference).unwrap_or_default();
+    value["accountId"] = Value::String(authed.account.id.to_string());
+    value
+}
+
 pub(crate) struct Authed {
     pub account: Account,
     /// The session's token, for what must end with the session.
@@ -251,7 +347,13 @@ async fn api(
             )
             .with("limit", "maxSizeRequest".into()),
         })?;
-    rp_jmap::api_in(&app.mail, app.domains(), &authed.account, request)
+    // The signed-in user's own client: its moves into and out of Junk
+    // teach the classifiers (docs/spam-engine.md rule 5).
+    let domains = rp_jmap::Domains {
+        origin: rp_jmap::Origin::Client,
+        ..app.domains()
+    };
+    rp_jmap::api_in(&app.mail, domains, &authed.account, request)
         .await
         .map(Json)
         .map_err(|error| Problem::jmap(error.status, error.kind, &error.detail))
