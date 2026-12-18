@@ -1119,3 +1119,169 @@ async fn the_session_follows_the_attachment_policies() {
     let r = env.request(&env.ana, &[CORE, MAIL], json!([])).await;
     assert_eq!(r["sessionState"], s["state"]);
 }
+
+/// A ZIP with one stored entry; `flags` 1 marks it encrypted.
+fn stored_zip(name: &str, data: &[u8], flags: u16) -> Vec<u8> {
+    let (name_len, size) = (name.len() as u16, data.len() as u32);
+    let mut out = b"PK\x03\x04".to_vec();
+    for v in [20u16, flags, 0, 0, 0] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    for v in [0u32, size, size] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out.extend_from_slice(&name_len.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(data);
+    let central_at = out.len() as u32;
+    out.extend_from_slice(b"PK\x01\x02");
+    for v in [20u16, 20, flags, 0, 0, 0] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    for v in [0u32, size, size] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    for v in [name_len, 0, 0, 0, 0] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(name.as_bytes());
+    let central_len = out.len() as u32 - central_at;
+    out.extend_from_slice(b"PK\x05\x06");
+    for v in [0u16, 0, 1, 1] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out.extend_from_slice(&central_len.to_le_bytes());
+    out.extend_from_slice(&central_at.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+/// docs/attachments.md 3: the refusal as data for each reason, the path
+/// into archives, the description in Unicode (the SMTP reply is the one in
+/// US-ASCII), and the send's mark ended by the refusal.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_attachment_refusal_is_given_as_data() {
+    use rp_mail::attachments::AttachmentPolicyChange;
+    let env = Env::new().await;
+    env.mail
+        .update_attachment_policy(
+            "example.org",
+            AttachmentPolicyChange {
+                enabled: true,
+                use_defaults: true,
+                extensions: Vec::new(),
+                block_encrypted: true,
+                expected_revision: 0,
+                save_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    let identity = env.identity().await;
+    let drafts = env.mailbox(&env.ana, "drafts").await;
+    let expected = rp_mail::UnsentEmail {
+        mailboxes: vec![ids::parse_mailbox(&drafts).unwrap()],
+        keywords: rp_mail::KeywordSet::default(),
+    };
+    let cases = [
+        (
+            "photos.zip",
+            stored_zip("run.js", b"x", 0),
+            "attachment type not allowed: photos.zip (contains run.js)",
+            json!({ "reason": "type", "path": ["photos.zip", "run.js"] }),
+        ),
+        (
+            "R\u{e9}sum\u{e9}.exe",
+            b"MZ".to_vec(),
+            "attachment type not allowed: R\u{e9}sum\u{e9}.exe",
+            json!({ "reason": "type", "path": ["R\u{e9}sum\u{e9}.exe"] }),
+        ),
+        (
+            "secret.zip",
+            stored_zip("a.txt", b"x", 1),
+            "password-protected archive not allowed: secret.zip",
+            json!({ "reason": "encrypted", "path": ["secret.zip"] }),
+        ),
+        (
+            "a.zip",
+            b"not a zip".to_vec(),
+            "attachment could not be checked: a.zip",
+            json!({ "reason": "unchecked", "path": ["a.zip"] }),
+        ),
+    ];
+    for (name, bytes, description, refusal) in cases {
+        let blob = env.upload(&bytes, "application/octet-stream").await["blobId"].clone();
+        let r = env
+            .create(json!({
+                "from": [address(None, "ana@example.org")],
+                "to": [address(None, "eva@example.org")],
+                "attachments": [{ "blobId": blob, "name": name }],
+            }))
+            .await;
+        let draft = r[1]["created"]["d1"]["id"].as_str().unwrap().to_owned();
+        let r = env
+            .call(
+                "EmailSubmission/set",
+                json!({
+                    "accountId": env.id(),
+                    "create": { "s1": { "identityId": identity, "emailId": draft } },
+                }),
+            )
+            .await;
+        assert_eq!(
+            r[1]["notCreated"]["s1"],
+            json!({
+                "type": "forbiddenToSend",
+                "description": description,
+                "attachmentRefusal": refusal,
+            }),
+            "{name}: {r}"
+        );
+        // The send ended with its refusal: nothing keeps the draft.
+        let outcome = env
+            .mail
+            .destroy_unsent_email(
+                env.ana.id,
+                ids::parse_email(&draft).unwrap(),
+                expected.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome, rp_mail::UnsentDestroy::Destroyed, "{name}");
+    }
+    assert!(env.mail.submissions(env.ana.id).await.unwrap().is_empty());
+}
+
+/// docs/attachments.md 7: the capability and the state come from one
+/// read. When the policies cannot be read the session gives none and a
+/// state that says so, so a client fetches it again once they can be.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_without_its_attachment_policies_says_so_in_its_state() {
+    let env = Env::new().await;
+    let id = env.id();
+    let s = session(&env.mail, &env.ana).await;
+    let state = s["state"].as_str().unwrap().to_owned();
+    assert!(!state.ends_with("-x"), "{state}");
+    env.store
+        .execute_sql("ALTER TABLE attachment_policy RENAME TO attachment_policy_away")
+        .await;
+    let broken = session(&env.mail, &env.ana).await;
+    assert_eq!(
+        broken["accounts"][&id]["accountCapabilities"][RUSTPOST_ATTACHMENTS],
+        json!({ "policies": {} })
+    );
+    assert!(
+        broken["state"].as_str().unwrap().ends_with("-x"),
+        "{broken}"
+    );
+    let r = env.request(&env.ana, &[CORE, MAIL], json!([])).await;
+    assert_eq!(r["sessionState"], broken["state"]);
+    env.store
+        .execute_sql("ALTER TABLE attachment_policy_away RENAME TO attachment_policy")
+        .await;
+    let again = session(&env.mail, &env.ana).await;
+    assert_eq!(again["state"], json!(state));
+}

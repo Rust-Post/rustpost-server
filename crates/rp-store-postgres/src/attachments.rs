@@ -3,6 +3,7 @@
 //! `revision` in a single statement.
 
 use crate::map_err;
+use rp_core::AccountId;
 use rp_store::{AttachmentPolicyRecord, Result, StoreError};
 use sqlx::Row;
 use sqlx::postgres::PgRow;
@@ -28,6 +29,40 @@ fn record(row: &PgRow) -> Result<AttachmentPolicyRecord> {
     })
 }
 
+/// The domains of the account's addresses, each with its stored policy:
+/// one query, by the account's index and the policy's key.
+pub async fn account_policies(
+    conn: &mut Conn,
+    account: AccountId,
+) -> Result<Vec<(String, Option<AttachmentPolicyRecord>)>> {
+    let sql = format!(
+        "SELECT a.name AS account_domain, {} \
+         FROM (SELECT DISTINCT lower(btrim(substring(address FROM '@([^@]*)$'))) AS name \
+               FROM address WHERE account_id = $1) a \
+         LEFT JOIN attachment_policy p ON p.domain = a.name \
+         WHERE a.name <> ''",
+        COLUMNS
+            .split(", ")
+            .map(|c| format!("p.{c}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(account.to_string())
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(map_err)?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let domain: String = row.try_get("account_domain").map_err(map_err)?;
+        let stored: Option<String> = row.try_get("domain").map_err(map_err)?;
+        let policy = stored.is_some().then(|| record(row)).transpose()?;
+        out.push((domain, policy));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
+
 pub async fn policies(
     conn: &mut Conn,
     domains: Vec<String>,
@@ -45,7 +80,9 @@ pub async fn policies(
 /// The first save (`expected` 0) inserts a row where none is; a later one
 /// updates the row whose revision is `expected`. Either takes its revision
 /// from the sequence and is one statement, so two saves against the same
-/// revision cannot both succeed.
+/// revision cannot both succeed. A save for a domain that does not exist
+/// is `NotFound`, the insert by its foreign key, the update by a look at
+/// the domain when no row matched, in the same transaction.
 pub async fn save(
     conn: &mut Conn,
     record_in: AttachmentPolicyRecord,
@@ -88,5 +125,17 @@ pub async fn save(
         }
         Err(error) => return Err(map_err(error)),
     };
+    if row.is_none() && expected > 0 {
+        // No row at that revision: the policy changed, or the domain (and
+        // its row with it) is gone, which is not a change but `NotFound`.
+        let known = sqlx::query("SELECT 1 FROM domain WHERE name = $1")
+            .bind(&record_in.domain)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(map_err)?;
+        if known.is_none() {
+            return Err(StoreError::NotFound("domain"));
+        }
+    }
     row.as_ref().map(record).transpose()
 }

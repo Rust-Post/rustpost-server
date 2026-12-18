@@ -432,9 +432,10 @@ async fn the_session_lists_enabled_policies_of_the_accounts_domains() {
         .unwrap();
     let policies = env
         .mail
-        .account_attachment_policies(&env.ana)
+        .account_attachments(&env.ana)
         .await
-        .unwrap();
+        .unwrap()
+        .policies;
     assert_eq!(policies.keys().collect::<Vec<_>>(), ["example.org"]);
     env.mail
         .update_attachment_policy(
@@ -453,9 +454,10 @@ async fn the_session_lists_enabled_policies_of_the_accounts_domains() {
         .unwrap();
     let policies = env
         .mail
-        .account_attachment_policies(&env.ana)
+        .account_attachments(&env.ana)
         .await
-        .unwrap();
+        .unwrap()
+        .policies;
     assert_eq!(
         policies.keys().collect::<Vec<_>>(),
         ["example.org", "other.org"]

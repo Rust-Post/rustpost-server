@@ -29,6 +29,41 @@ pub struct AttachmentPolicy {
     pub save_id: Option<String>,
 }
 
+/// The policies of an account's domains as the JMAP session gives them
+/// (section 7), read once, so that its state always matches them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountAttachments {
+    /// The enabled policies, by domain.
+    pub policies: BTreeMap<String, Policy>,
+    /// A fingerprint of the stored revision of each of the account's
+    /// domains (0 for none): it changes when any of them is saved or
+    /// deleted, and when the account's domains change. FNV-1a over
+    /// `domain:revision;`, the same on every node.
+    pub state: String,
+}
+
+impl AccountAttachments {
+    fn from_rows(rows: &[(String, Option<AttachmentPolicyRecord>)]) -> Self {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut policies = BTreeMap::new();
+        for (domain, record) in rows {
+            let revision = record.as_ref().map_or(0, |r| r.revision);
+            for byte in format!("{domain}:{revision};").bytes() {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            let policy = policy_of(record.as_ref());
+            if policy.enabled {
+                policies.insert(domain.clone(), policy);
+            }
+        }
+        Self {
+            policies,
+            state: format!("{hash:016x}"),
+        }
+    }
+}
+
 /// A whole new policy, saved only over `expected_revision`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AttachmentPolicyChange {
@@ -280,50 +315,11 @@ impl Mail {
         self.attachment_refusal(raw.clone(), vec![policy]).await
     }
 
-    /// The enabled policies of the domains the account has an address in,
-    /// for the JMAP session (section 7).
-    pub async fn account_attachment_policies(
-        &self,
-        account: &Account,
-    ) -> Result<BTreeMap<String, Policy>> {
-        let domains = self.account_domains(account).await?;
-        let mut policies = self.attachment_policies(&domains).await?;
-        policies.retain(|_, policy| policy.enabled);
-        Ok(policies)
-    }
-
-    /// The domains the account has an address in (its login is one of its
-    /// addresses), sorted.
-    async fn account_domains(&self, account: &Account) -> Result<Vec<String>> {
-        let domains: BTreeSet<String> = self
-            .store
-            .identities(account.id)
-            .await?
-            .iter()
-            .filter_map(|identity| domain_of(&identity.address).map(normalize_address))
-            .collect();
-        Ok(domains.into_iter().collect())
-    }
-
-    /// A fingerprint of the stored policies of the account's domains, for
-    /// the JMAP session state: it changes when any of them is saved or
-    /// deleted, and when the account's domains change. FNV-1a over each
-    /// domain and its revision, the same on every node.
-    pub async fn account_attachment_state(&self, account: &Account) -> Result<String> {
-        let domains = self.account_domains(account).await?;
-        let records = self.store.attachment_policies(&domains).await?;
-        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        for domain in &domains {
-            let revision = records
-                .iter()
-                .find(|r| r.domain == *domain)
-                .map_or(0, |r| r.revision);
-            for byte in format!("{domain}:{revision};").bytes() {
-                hash ^= u64::from(byte);
-                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-            }
-        }
-        Ok(format!("{hash:016x}"))
+    /// What the JMAP session tells the account (section 7), from one read
+    /// of its domains and their stored policies.
+    pub async fn account_attachments(&self, account: &Account) -> Result<AccountAttachments> {
+        let rows = self.store.account_attachment_policies(account.id).await?;
+        Ok(AccountAttachments::from_rows(&rows))
     }
 }
 

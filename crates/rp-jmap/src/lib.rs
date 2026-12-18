@@ -48,6 +48,7 @@ mod vacation;
 use request::{Args, Ctx, MethodError, MethodResult, Request, Using, resolve_references};
 use rp_calendar::Calendars;
 use rp_core::BlobHash;
+use rp_mail::attachments::AccountAttachments;
 use rp_mail::{Account, Mail, MailError};
 use serde_json::{Map, Value, json};
 
@@ -218,17 +219,29 @@ fn calendar_capability(may_create: bool) -> Value {
 /// The session's `state`: `1-<c>` with calendars, where `c` moves when a
 /// calendar is shared with the user or a share ends; with contacts
 /// `1-<c>-<a>`, where `a` does the same for address books. Always followed
-/// by `-<p>`, where `p` moves when an attachment policy of the account's
-/// domains changes (docs/attachments.md 7).
-async fn session_state(mail: &Mail, domains: Domains<'_>, account: &Account) -> String {
-    let policies = mail
-        .account_attachment_state(account)
-        .await
-        .unwrap_or_else(|error| {
-            tracing::error!(%error, "reading the attachment policies for the session state failed");
-            String::new()
-        });
+/// by `-<p>`, where `p` is the fingerprint of the attachment policies the
+/// session gives (docs/attachments.md 7), or `x` when they could not be
+/// read, so that a session given without them is fetched again once they
+/// can be.
+async fn session_state(
+    mail: &Mail,
+    domains: Domains<'_>,
+    account: &Account,
+    attachments: Option<&AccountAttachments>,
+) -> String {
+    let policies = attachments.map_or("x", |a| a.state.as_str());
     format!("{}-{policies}", shares_state(mail, domains, account).await)
+}
+
+/// The attachment policies of the account's domains, read once for both
+/// the capability and the state: one query (docs/attachments.md 7).
+async fn account_attachments(mail: &Mail, account: &Account) -> Option<AccountAttachments> {
+    mail.account_attachments(account)
+        .await
+        .inspect_err(|error| {
+            tracing::error!(%error, "reading the attachment policies for the session failed");
+        })
+        .ok()
 }
 
 async fn shares_state(mail: &Mail, domains: Domains<'_>, account: &Account) -> String {
@@ -291,23 +304,18 @@ async fn crypto_capability(crypto: &dyn CryptoApi, account: &Account) -> Value {
 
 /// The attachment policies of the account's domains that are enabled,
 /// with the list in force (docs/attachments.md 7). A failure to read them
-/// gives none: the server enforces them anyway.
-async fn attachments_capability(mail: &Mail, account: &Account) -> Value {
-    let policies = mail
-        .account_attachment_policies(account)
-        .await
-        .unwrap_or_else(|error| {
-            tracing::error!(%error, "reading the attachment policies for the session failed");
-            Default::default()
-        });
-    let policies: Map<String, Value> = policies
+/// gives none, and the state says so: the server enforces them anyway.
+fn attachments_capability(attachments: Option<&AccountAttachments>) -> Value {
+    let policies: Map<String, Value> = attachments
+        .map(|a| &a.policies)
         .into_iter()
+        .flatten()
         .map(|(domain, policy)| {
             let value = json!({
                 "blockedExtensions": policy.extensions,
                 "blockEncrypted": policy.block_encrypted,
             });
-            (domain, value)
+            (domain.clone(), value)
         })
         .collect();
     json!({ "policies": policies })
@@ -327,6 +335,7 @@ pub async fn session_for(mail: &Mail, services: Services<'_>, account: &Account)
 /// The JMAP Session resource with whatever `domains` are enabled.
 pub async fn session_in(mail: &Mail, domains: Domains<'_>, account: &Account) -> Value {
     let id = account.id.to_string();
+    let attachments = account_attachments(mail, account).await;
     let mut session = json!({
         "capabilities": {
             CORE: {
@@ -371,7 +380,7 @@ pub async fn session_in(mail: &Mail, domains: Domains<'_>, account: &Account) ->
         "downloadUrl": "/jmap/download/{accountId}/{blobId}/{name}?type={type}",
         "uploadUrl": "/jmap/upload/{accountId}/",
         "eventSourceUrl": "/jmap/eventsource?types={types}&closeafter={closeafter}&ping={ping}",
-        "state": session_state(mail, domains, account).await,
+        "state": session_state(mail, domains, account, attachments.as_ref()).await,
     });
     if let Some(crypto) = domains.crypto {
         session["capabilities"][RUSTPOST_CRYPTO] = json!({});
@@ -387,7 +396,7 @@ pub async fn session_in(mail: &Mail, domains: Domains<'_>, account: &Account) ->
     session["primaryAccounts"][RUSTPOST_NOTES] = json!(&id);
     session["capabilities"][RUSTPOST_ATTACHMENTS] = json!({});
     session["accounts"][&id]["accountCapabilities"][RUSTPOST_ATTACHMENTS] =
-        attachments_capability(mail, account).await;
+        attachments_capability(attachments.as_ref());
     session["primaryAccounts"][RUSTPOST_ATTACHMENTS] = json!(&id);
     if domains.calendars.is_none() && domains.contacts.is_none() {
         return session;
@@ -638,7 +647,13 @@ pub async fn api_in(
     }
     let mut response = json!({
         "methodResponses": responses,
-        "sessionState": session_state(mail, domains, account).await,
+        "sessionState": session_state(
+            mail,
+            domains,
+            account,
+            account_attachments(mail, account).await.as_ref(),
+        )
+        .await,
     });
     // RFC 8620 §3.4: only when the request sent the map, which then also
     // holds whatever this request created.

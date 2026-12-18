@@ -100,9 +100,34 @@ async fn an_unknown_domain_is_not_found() {
         .await
         .unwrap_err();
     assert!(matches!(error, StoreError::NotFound(_)), "{error:?}");
+    let error = store
+        .save_attachment_policy(record("nope.test", None, 1), 1)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, StoreError::NotFound(_)), "{error:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_save_after_the_domain_was_deleted_is_not_found() {
+    // The caller saw the domain, then it was deleted before the save: an
+    // update from the revision read finds neither row nor domain.
+    let store = store_with(&["a.test"]).await;
+    let first = store
+        .save_attachment_policy(record("a.test", None, 1), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    store.delete_domain("a.test").await.unwrap();
+    let error = store
+        .save_attachment_policy(record("a.test", None, 2), first.revision)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, StoreError::NotFound(_)), "{error:?}");
+    // A stale revision of a domain that exists is a change, not NotFound.
+    store.create_domain("a.test").await.unwrap();
     assert_eq!(
         store
-            .save_attachment_policy(record("nope.test", None, 1), 1)
+            .save_attachment_policy(record("a.test", None, 3), first.revision)
             .await
             .unwrap(),
         None

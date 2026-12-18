@@ -1099,6 +1099,12 @@ pub trait Store: Send + Sync + 'static {
         record: AttachmentPolicyRecord,
         expected: i64,
     ) -> Result<Option<AttachmentPolicyRecord>>;
+    /// The domains of the account's addresses (lower case), sorted, each
+    /// with its stored policy if it has one, read at once.
+    async fn account_attachment_policies(
+        &self,
+        account: AccountId,
+    ) -> Result<Vec<(String, Option<AttachmentPolicyRecord>)>>;
 
     async fn blob_refs(&self, org: OrgId, hash: &BlobHash) -> Result<i64>;
 

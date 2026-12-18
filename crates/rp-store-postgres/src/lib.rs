@@ -838,6 +838,13 @@ impl Store for PostgresStore {
         write!(self, |c| attachments::save(c, record, expected))
     }
 
+    async fn account_attachment_policies(
+        &self,
+        account: AccountId,
+    ) -> Result<Vec<(String, Option<rp_store::AttachmentPolicyRecord>)>> {
+        read!(self, |c| attachments::account_policies(c, account))
+    }
+
     async fn claim_job(&self, name: &str, owner: &str, now: i64, until: i64) -> Result<bool> {
         let (name, owner) = (name.to_owned(), owner.to_owned());
         write!(self, |c| ops::claim_job(c, name, owner, now, until))
