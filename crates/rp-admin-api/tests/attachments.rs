@@ -524,3 +524,47 @@ async fn read_revision(env: &Env, cookie: &str) -> i64 {
     let (_, read) = env.send("GET", PATH, None, cookie).await;
     read["revision"].as_i64().unwrap()
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_ignored_list_must_still_be_a_list_of_strings() {
+    let env = env().await;
+    let root = env.login("root@example.org").await;
+    for (extensions, field) in [(json!([1]), "extensions[0]"), (json!("exe"), "extensions")] {
+        let (status, problem) = env
+            .send(
+                "PUT",
+                PATH,
+                Some(put(true, true, extensions, false, 0)),
+                &root,
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{problem}");
+        assert_eq!(
+            problem["errors"],
+            json!([{ "field": field, "code": "value.invalid" }])
+        );
+    }
+    // Absent or null is no list.
+    let mut revision = 0;
+    for extensions in [None, Some(json!(null))] {
+        let mut body = json!({ "enabled": true, "useDefaults": true, "blockEncrypted": false,
+            "expectedRevision": revision });
+        if let Some(value) = extensions {
+            body["extensions"] = value;
+        }
+        let (status, saved) = env.send("PUT", PATH, Some(body), &root).await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        revision = saved["revision"].as_i64().unwrap();
+    }
+    // An expectedRevision past u64 is not an integer from 0 to 2^64 - 1.
+    let body = r#"{"enabled":true,"useDefaults":true,"blockEncrypted":false,"expectedRevision":18446744073709551616}"#;
+    let (status, problem) = env
+        .send(
+            "PUT",
+            PATH,
+            Some(serde_json::from_str(body).unwrap()),
+            &root,
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{problem}");
+}

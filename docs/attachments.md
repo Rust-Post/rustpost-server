@@ -25,14 +25,16 @@ and 7z archives (only their password protection is judged).
    extractors and clients differ.
 2. When readers disagree, every reading is checked. "Its files" are every
    MIME part with a name, at any depth, including the parts of attached
-   messages. A part's names come from two readings of its raw header
-   block: the MIME parser's, and a lexical sweep that is a superset of
-   it. The sweep reads every `name` and `filename` parameter of any field,
+   messages. A part's names come from a lexical sweep of its raw header
+   block, which reads every name the MIME parser reads and more (a test
+   holds it to that on every message of the review corpus). It reads every `name` and `filename` parameter of any field,
    in plain, RFC 2231 (`name*`) and continued (`name*0`, `name*0*`, in any
    order, with gaps) forms, quoted or not, wherever it stands (after `;`,
    after a comma, without a `;`); `Content-Name`, `X-Sun-Data-Name`, and
    the last path segment of `Content-Location`. Encoded words are decoded
-   wherever they are. Each value is read with folds kept and with folds
+   wherever they are, with the white space between two of them dropped
+   and kept; RFC 2231 values with a `%` that starts no escape kept and
+   dropped. Each value is read with folds kept and with folds
    removed (`evil.` and ` exe` on two lines is `evil.exe`), and fields are
    split at CRLF and LF and, in a second reading, at a bare CR too.
    `Content-Description` is prose and is not read. A `message/rfc822`
@@ -40,6 +42,15 @@ and 7z archives (only their password protection is judged).
    extension is refused; every reading wins), and its content is scanned.
    A part is read the way every client reads it only when its structure
    is not in doubt: rule 4 lists what is.
+
+   A part's body is decoded the way every reader decodes it. Base64 must
+   be canonical (rule 4): one stray `=` makes one decoder realign and
+   another skip it, and they see different files. Quoted-printable in
+   which some `=` is neither an escape of two hex digits nor a soft line
+   break right before CRLF or LF is read each way readers read it: that
+   `=` kept or dropped, and `=` followed by blanks and a line break, or by
+   a bare CR, taken as a soft line break or not; every reading (with the
+   MIME parser's) is swept as below.
 
    A part is an archive by what its bytes hold, never by its name alone:
    every part but a text body without a name, decoded in full, is swept
@@ -93,7 +104,11 @@ and 7z archives (only their password protection is judged).
    in it where its boundary never appears; a limit of
    section 4 was reached; a part that may be
    an archive (any part but a text part without a name) has a transfer
-   encoding the scan cannot decode; a file its name, type or first bytes
+   encoding the scan cannot decode, or is in base64 that is not canonical
+   (once space, tab, CR and LF are removed: a character outside the
+   alphabet, an `=` anywhere but as one or two at the end, or a length
+   that is not a multiple of 4); an attached message in such base64, or
+   in quoted-printable whose readings (rule 2) differ; a file its name, type or first bytes
    claim is an archive in which no header and no end record parses, or
    where no RAR or 7z signature is; an entry a central header lists whose
    data cannot be found, and a ZIP entry known by its name to be an
@@ -123,8 +138,10 @@ and 7z archives (only their password protection is judged).
    `forbiddenToSend` in JMAP, with the reason of section 3.
 7. Local delivery from the queue (mail between users of this server, Sieve
    redirects to a local address) checks rule 5's policy for each local
-   recipient as well. A refused recipient fails for good with `5.7.1`, and
-   the usual DSN tells the (local, authenticated) sender.
+   recipient as well, once the recipient is known: one gone since the
+   message was queued fails with `5.1.1` whatever the message holds. A
+   refused recipient fails for good with `5.7.1`, and the usual DSN tells
+   the (local, authenticated) sender.
 8. Messages that do not travel are not checked: IMAP `APPEND`, JMAP
    `Email/import` and `Email/set` drafts, notes written over MCP.
 9. A domain without a stored policy uses the default: enabled, the
@@ -134,7 +151,9 @@ and 7z archives (only their password protection is judged).
 10. A server admin, and a domain admin of that domain, can read and change
     the policy. A change is a compare-and-set on `revision`: a save made
     against an older revision is refused with `409 attachments.changed`, so
-    two administrators never overwrite each other unknowingly.
+    two administrators never overwrite each other unknowingly. Revision 0
+    means "no policy stored": a save from 0 creates the policy of the
+    domain as it exists then, and overwrites none.
 11. Deleting a domain deletes its policy.
 
 ## 2. The built-in list
@@ -223,7 +242,9 @@ the limit.
 
 The transfer encoding of a part is decoded in full (within the message
 size) before its first bytes are judged, so the bytes judged are those a
-client sees. Arithmetic on sizes and offsets read from archives is
+client sees. Each quoted-printable reading past the MIME parser's (at most
+four, only when rule 2 says readers part ways) is charged as a search of
+the encoded body. Arithmetic on sizes and offsets read from archives is
 checked: an overflow makes the archive unreadable (rule 4), never a panic.
 
 ## 5. Storage
@@ -257,7 +278,7 @@ sets `save_id` to the one sent, or to NULL.
 | Request | Who | Answer |
 |---|---|---|
 | `GET /api/admin/domains/{name}/attachments` | server_admin; domain_admin of it | `AttachmentPolicy`; 401 `auth.required`, 403 `admin.forbidden`, 404 `not_found` |
-| `PUT /api/admin/domains/{name}/attachments` `UpdateAttachmentPolicy` | server_admin; domain_admin of it | `AttachmentPolicy`; 401 `auth.required`; 403 `admin.forbidden` (also for a domain the caller does not administer that does not exist); 404 `not_found` for an unknown domain; 409 `attachments.changed`; 422 `request.invalid` with `extension.invalid` on `extensions[i]`, `value.range` on `extensions`, `value.required` on `extensions` (left out with `useDefaults` false), `value.invalid` on `saveId`, or a body that does not have the shape (a missing field, an `expectedRevision` that is not an integer from 0) |
+| `PUT /api/admin/domains/{name}/attachments` `UpdateAttachmentPolicy` | server_admin; domain_admin of it | `AttachmentPolicy`; 401 `auth.required`; 403 `admin.forbidden` (also for a domain the caller does not administer that does not exist); 404 `not_found` for an unknown domain, also when it is deleted while the save is made; 409 `attachments.changed`; 422 `request.invalid` with `extension.invalid` on `extensions[i]`, `value.range` on `extensions`, `value.required` on `extensions` (left out with `useDefaults` false), `value.invalid` on `saveId`, or a body that does not have the shape: `value.required` on a missing field, `value.invalid` on a field of the wrong type (`extensions[i]` that is not a string, `extensions` that is not a list, an `expectedRevision` that is not an integer from 0 to 2^64 - 1) |
 
 `{name}` is read as the lookup reads it, lower case and without a
 trailing dot, for the permission too.
@@ -287,16 +308,23 @@ trailing dot, for the permission too.
 of `A-Z`, `a-z`, `0-9`, `_` and `-`, otherwise 422 `value.invalid` on
 field `saveId`. The policy keeps it with the revision that save gave and
 answers it as `saveId` until the next save; a save without one sets it
-to null, as is a policy never saved. A client that lost the answer to
-its save (a timeout, a dropped connection) reads the policy and knows by
-`saveId` whether its save landed, not by comparing content that another
-administrator may have saved the same.
+to null, as is a policy never saved. It tells a client whether the
+current revision came from its save: one that lost the answer to its
+save (a timeout, a dropped connection) reads the policy, and its own
+`saveId` means its save made the current state; another `saveId` (or
+null) with a revision past its `expectedRevision` means its save did not
+make the current state (it may have landed and been replaced since).
+Comparing content cannot tell this: another administrator may have saved
+the same.
 
-`revision` is 0 while no policy is stored, and every save gives a new
-one from a single sequence for all domains: a revision is never given
-twice, not even to a domain deleted and created again, so a save made
-from a revision read before that is refused with 409. An
-`expectedRevision` past any revision given is refused the same way.
+`revision` 0 means "no policy stored", and every save gives a new
+revision from a single sequence for all domains: a revision is never
+given twice, not even to a domain deleted and created again, so a save
+made from a revision above 0 read before that is refused with 409. A
+save from 0 creates the policy on the domain as it exists when it is
+saved: after a delete and re-create there is nothing to overwrite, and
+it is saved. An `expectedRevision` past any revision given is refused
+with 409 too.
 
 Extensions are trimmed, a leading dot removed, duplicates dropped. Each
 is lower-cased in ASCII only (the Kelvin sign stays itself rather than
@@ -309,7 +337,9 @@ with code `value.range`. An empty custom list with `enabled` is allowed:
 then only `blockEncrypted` can refuse. With `useDefaults` false,
 `extensions` must be sent. Saving with `useDefaults` true stores no list:
 a custom list saved before is discarded, and the `extensions` sent are
-ignored (not even checked).
+ignored: their values are not checked as extensions, but the field must
+still be absent, null or a list of strings (422 `value.invalid` on
+`extensions` or `extensions[i]` otherwise).
 
 ## 7. Webmail
 
@@ -323,6 +353,12 @@ capability `https://rustpost.org/ns/jmap/attachments`:
 
 It is a hint for the composer: the server enforces the rules whatever the
 client does. The composer shows the server's reason when a send is
-refused (section 3). The session's `state` moves whenever a policy of
-one of the account's domains is saved or deleted, or the account's
-domains change, so clients fetch the session again.
+refused (section 3). The session's `state` ends with `-<p>`, a
+fingerprint of the stored revision of each of the account's domains, so
+it moves whenever a policy of one of them is saved or deleted, or the
+account's domains change, and clients fetch the session again. The
+capability and `p` come from one read; when the policies cannot be read
+the capability has none and `p` is `x`, so the session is fetched again
+once they can be. That read is one query (the account's addresses by
+their index, each domain's policy by its key), made for each session and
+for each API response's `sessionState`.

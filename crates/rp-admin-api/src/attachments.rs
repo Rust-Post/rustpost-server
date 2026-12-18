@@ -70,21 +70,22 @@ pub struct UpdateAttachmentPolicy {
     pub enabled: bool,
     pub use_defaults: bool,
     /// Required when `useDefaults` is false (`value.required`), ignored
-    /// when it is true. Trimmed, lower-cased, a leading dot removed,
+    /// when it is true (but still absent, null or a list of strings). Trimmed, lower-cased, a leading dot removed,
     /// duplicates dropped; each 1 to 32 ASCII characters of `a-z`, `0-9`,
     /// `-` and `_`; at most 500.
     #[serde(default)]
     #[schema(example = json!(["exe", ".JS"]))]
     pub extensions: Option<Vec<String>>,
     pub block_encrypted: bool,
-    /// The `revision` the change was made from: an integer from 0 (422
-    /// `request.invalid` otherwise).
+    /// The `revision` the change was made from: an integer from 0 to
+    /// 2^64 - 1 (422 `value.invalid` otherwise); 0 when no policy is
+    /// stored, which creates one on the domain as it is now.
     pub expected_revision: u64,
     /// The client's id for this save: 1 to 64 characters of `A-Z`, `a-z`,
     /// `0-9`, `_` and `-` (422 `value.invalid` otherwise). The answer, and
     /// every read until the next save, carry it as `saveId`: a client that
-    /// lost the answer reads the policy and knows by it whether its save
-    /// landed. A save without one clears it.
+    /// lost the answer reads the policy and knows by it whether the current
+    /// revision came from its save. A save without one clears it.
     #[serde(default)]
     #[schema(example = "k3J9-save_01")]
     pub save_id: Option<String>,
@@ -155,8 +156,9 @@ pub async fn get_policy(
          `expectedRevision`", body = Problem, content_type = "application/problem+json"),
         (status = 422, description = "`request.invalid` with `extension.invalid` (on \
          `extensions[i]`, the first bad one), `value.range` (more than 500), \
-         `value.required` (no `extensions` with `useDefaults` false), `value.invalid` (on \
-         `saveId`), or a body without the shape",
+         `value.required` (no `extensions` with `useDefaults` false, or a missing field), \
+         `value.invalid` (on `saveId`, or a field of the wrong type, `extensions` too when \
+         `useDefaults` is true)",
          body = Problem, content_type = "application/problem+json"),
     )
 )]

@@ -468,7 +468,7 @@ section 6.
 | Request | Who | Result |
 |---|---|---|
 | `GET /api/admin/domains/{name}/attachments` | server_admin; domain_admin of it | `AttachmentPolicy`; 401 `auth.required`; 403 `admin.forbidden`; 404 `not_found` for an unknown domain |
-| `PUT /api/admin/domains/{name}/attachments` `UpdateAttachmentPolicy` | server_admin; domain_admin of it | `AttachmentPolicy`; 401 `auth.required`; 403 `admin.forbidden` (also for a domain the caller does not administer that does not exist); 404 `not_found` for an unknown domain; 409 `attachments.changed` when it was saved since `expectedRevision` (or `expectedRevision` is past any revision given); 422 `request.invalid`, with field `extensions[i]` (index in the list as sent, the first bad one) and code `extension.invalid`, field `extensions` and code `value.range` (more than 500 after duplicates are dropped), field `extensions` and code `value.required` (left out with `useDefaults` false), field `saveId` and code `value.invalid`, or for a body without the shape (a missing field, an `expectedRevision` that is not an integer from 0) |
+| `PUT /api/admin/domains/{name}/attachments` `UpdateAttachmentPolicy` | server_admin; domain_admin of it | `AttachmentPolicy`; 401 `auth.required`; 403 `admin.forbidden` (also for a domain the caller does not administer that does not exist); 404 `not_found` for an unknown domain, also one deleted while the save is made; 409 `attachments.changed` when it was saved since `expectedRevision` (or `expectedRevision` is past any revision given); 422 `request.invalid`, with field `extensions[i]` (index in the list as sent, the first bad one) and code `extension.invalid`, field `extensions` and code `value.range` (more than 500 after duplicates are dropped), field `extensions` and code `value.required` (left out with `useDefaults` false), field `saveId` and code `value.invalid`, or for a body without the shape: `value.required` on a missing field, `value.invalid` on a field of the wrong type (`extensions[i]` not a string, `extensions` not a list, also with `useDefaults` true; an `expectedRevision` that is not an integer from 0 to 2^64 - 1) |
 
 ```jsonc
 // AttachmentPolicy
@@ -493,7 +493,10 @@ section 6.
 
 - `PUT` replaces the whole policy, and only if nobody saved it since the
   `revision` the console read: send that back as `expectedRevision`. On
-  409 read it again and show the administrator what changed.
+  409 read it again and show the administrator what changed. Revision 0
+  means "no policy stored": a save from 0 creates the policy of the domain
+  as it exists then (after the domain is deleted and created again there
+  is nothing to overwrite).
 - `{name}` is read as the lookup reads it: lower case, a trailing dot
   dropped, for the permission check too.
 - Revisions come from one sequence for every domain: a revision is never
@@ -501,8 +504,11 @@ section 6.
 - `saveId` is an id the console chooses for each save, 1 to 64
   characters of `A-Z`, `a-z`, `0-9`, `_` and `-`. The policy answers the
   `saveId` of the save that gave its `revision`, null when that save had
-  none: a console that lost the answer to its save reads the policy and
-  knows by `saveId` whether its save landed, not by content.
+  none. It tells a console that lost the answer to its save whether the
+  current revision came from that save: its own `saveId` means yes;
+  another (or null) with a revision past its `expectedRevision` means its
+  save did not make the current state (it may have landed and been
+  replaced). Content cannot tell this.
 - Extensions are lower-cased in ASCII only: a character such as the
   Kelvin sign stays itself and is refused.
 - Extensions are trimmed, lower-cased, a leading dot removed and
