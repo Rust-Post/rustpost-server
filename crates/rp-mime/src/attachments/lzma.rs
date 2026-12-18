@@ -374,16 +374,17 @@ pub fn lzma(props: &[u8], packed: &[u8], size: usize) -> Decoded {
     }
 }
 
-/// 7z's LZMA2 coder: chunks of LZMA or stored data (xz's format), at most
-/// `max_chunks` of them, setting up at most `max_tables` bytes of tables
-/// (each chunk that resets the state sets its table up again). A chunk
-/// that would pass `max_tables` is not decoded, and its table counts.
-pub fn lzma2(packed: &[u8], size: usize, max_chunks: usize, max_tables: usize) -> Decoded {
+/// 7z's LZMA2 coder: chunks of LZMA or stored data (xz's format),
+/// setting up at most `max_tables` bytes of tables (each chunk that resets
+/// the state sets its table up again). A chunk that would pass
+/// `max_tables` is not decoded, and its table counts. How many chunks
+/// there are needs no limit of its own: each reads input, which the
+/// budget charges, and each table is charged.
+pub fn lzma2(packed: &[u8], size: usize, max_tables: usize) -> Decoded {
     let mut at = 0;
     let mut out = Vec::new();
     let mut tables = 0;
-    let limits = (max_chunks, max_tables);
-    let done = lzma2_chunks(packed, size, limits, &mut at, &mut out, &mut tables);
+    let done = lzma2_chunks(packed, size, max_tables, &mut at, &mut out, &mut tables);
     Decoded {
         read: at,
         produced: out.len(),
@@ -395,22 +396,17 @@ pub fn lzma2(packed: &[u8], size: usize, max_chunks: usize, max_tables: usize) -
 fn lzma2_chunks(
     packed: &[u8],
     size: usize,
-    (max_chunks, max_tables): (usize, usize),
+    max_tables: usize,
     at: &mut usize,
     out: &mut Vec<u8>,
     tables: &mut usize,
 ) -> Option<()> {
     let mut model: Option<Model> = None;
-    let mut chunks = 0;
     loop {
         let control = *packed.get(*at)?;
         *at += 1;
         if control == 0 {
             break;
-        }
-        chunks += 1;
-        if chunks > max_chunks {
-            return None;
         }
         let be16 = |at: usize| -> Option<usize> {
             let bytes = packed.get(at..at.checked_add(2)?)?;

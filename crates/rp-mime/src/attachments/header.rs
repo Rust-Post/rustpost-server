@@ -87,45 +87,74 @@ pub fn field_names(header: &[u8], bare_cr: bool, budget: &mut Budget) -> Result<
         .collect())
 }
 
-/// Every name the header block gives, in every reading, each once. Every
-/// pass over the header is charged as searched, and every name found
-/// (before duplicates are dropped) as kept.
-pub fn names(header: &[u8], budget: &mut Budget) -> Result<Vec<String>, Fail> {
+/// The names a part's header block gives, in every reading, each once.
+pub struct Swept {
+    /// From the part's own MIME fields that name a file: the `name` and
+    /// `filename` parameters of `Content-Type` and `Content-Disposition`,
+    /// `Content-Name` and `X-Sun-Data-Name`.
+    pub names: Vec<String>,
+    /// From `Content-Location`: a name to check, never a claim of what the
+    /// file is (a web page's resources are named by it too).
+    pub location: Vec<String>,
+}
+
+/// Every name the header block gives (docs/attachments.md rule 2), in
+/// every reading, each once. Only the part's own MIME fields are read:
+/// a `Subject` or any other field names no file. Every pass over the
+/// header is charged as searched, and every name found (before
+/// duplicates are dropped) as kept.
+pub fn sweep(header: &[u8], budget: &mut Budget) -> Result<Swept, Fail> {
     let mut found = Vec::new();
+    let mut located = Vec::new();
     let mut held = cost::Held::default();
     for bare_cr in [false, true] {
         for field in fields(header, bare_cr, budget)? {
             for value in &field.values {
-                let mut more = Vec::new();
-                match field.name.as_str() {
-                    "content-description" => continue,
+                let (more, into_location) = match field.name.as_str() {
+                    "content-type" | "content-disposition" => (parameters(value, budget)?, false),
                     "content-name" | "x-sun-data-name" => {
-                        more.extend(words(unquote(value.trim()), budget)?);
+                        (words(unquote(value.trim()), budget)?, false)
                     }
-                    "content-location" => {
-                        if let Some(last) = location_name(&unquote(value.trim())) {
-                            more.extend(words(last, budget)?);
-                        }
-                    }
-                    _ => {}
-                }
-                more.extend(parameters(value, budget)?);
+                    "content-location" => match location_name(&unquote(value.trim())) {
+                        Some(last) => (words(last, budget)?, true),
+                        None => continue,
+                    },
+                    _ => continue,
+                };
                 for name in &more {
                     budget.names(name.len())?;
-                    held.add(name.len());
+                    held.add(super::NAME_OVERHEAD + name.len());
                 }
-                found.extend(more);
+                if into_location {
+                    located.extend(more);
+                } else {
+                    found.extend(more);
+                }
             }
         }
     }
+    Ok(Swept {
+        names: unique(found),
+        location: unique(located),
+    })
+}
+
+/// Every name [`sweep`] gives, from `Content-Location` too.
+#[cfg(test)]
+pub fn names(header: &[u8], budget: &mut Budget) -> Result<Vec<String>, Fail> {
+    let swept = sweep(header, budget)?;
+    Ok(unique(
+        swept.names.into_iter().chain(swept.location).collect(),
+    ))
+}
+
+/// Each name once, in the order found, without empty ones.
+fn unique(names: Vec<String>) -> Vec<String> {
     let mut seen = HashSet::new();
-    let mut unique = Vec::new();
-    for name in found {
-        if !name.is_empty() && seen.insert(name.clone()) {
-            unique.push(name);
-        }
-    }
-    Ok(unique)
+    names
+        .into_iter()
+        .filter(|name| !name.is_empty() && seen.insert(name.clone()))
+        .collect()
 }
 
 /// The name a `Content-Location` gives: the last segment of its path,
@@ -241,8 +270,17 @@ fn parameters(value: &str, budget: &mut Budget) -> Result<Vec<String>, Fail> {
             let end = value[pos..].find(';').unwrap_or(value.len() - pos);
             (value[pos..pos + end].trim().to_owned(), end)
         };
-        // An unquoted value read to `;`, and also to a `,` before it; a
-        // quoted one holds its commas (`"Example.com, LLC.pdf"`).
+        // An unquoted value read to `;`, and also to white space (a comment
+        // or another parameter after it) and to a `,` before it; a quoted
+        // one holds its commas (`"Example.com, LLC.pdf"`).
+        if !quoted_value && let Some(cut) = text.split_whitespace().next().filter(|c| *c != text) {
+            found.push(Parameter {
+                base,
+                section,
+                extended,
+                value: cut.to_owned(),
+            });
+        }
         if !quoted_value && let Some((cut, _)) = text.split_once(',') {
             found.push(Parameter {
                 base,
@@ -262,28 +300,40 @@ fn parameters(value: &str, budget: &mut Budget) -> Result<Vec<String>, Fail> {
     names_of(found, budget)
 }
 
+/// A parameter's sections by number, each with every value given for it
+/// (extended or not).
+type Sections = BTreeMap<u32, Vec<(bool, String)>>;
+
 /// The names the parameters make: each value alone, decoded, and each
 /// parameter's sections joined in order.
 fn names_of(parameters: Vec<Parameter>, budget: &mut Budget) -> Result<Vec<String>, Fail> {
     let mut names = Vec::new();
-    let mut sections: BTreeMap<&str, BTreeMap<u32, (bool, String)>> = BTreeMap::new();
+    // Every value of a section given twice is kept: readers take the
+    // first or the last.
+    let mut sections: BTreeMap<&str, Sections> = BTreeMap::new();
     for p in parameters {
         match p.section {
             Some(n) => {
                 sections
                     .entry(p.base)
                     .or_default()
-                    .insert(n, (p.extended, p.value));
+                    .entry(n)
+                    .or_default()
+                    .push((p.extended, p.value));
             }
             None if p.extended => names.extend(extended(&p.value, budget)?),
             None => names.extend(words(p.value, budget)?),
         }
     }
     for parts in sections.values() {
-        for strict in [false, true] {
+        for (pick, strict) in [(0, false), (0, true), (1, false), (1, true)] {
             let mut joined = Vec::new();
             let mut charset = None;
-            for (i, (extended, value)) in parts.values().enumerate() {
+            let chosen = parts.values().map(|values| match pick {
+                0 => &values[0],
+                _ => &values[values.len() - 1],
+            });
+            for (i, (extended, value)) in chosen.enumerate() {
                 if *extended {
                     let value = if i == 0 {
                         let (cs, rest) = charset_of(value);
@@ -436,6 +486,27 @@ fn decode_words(value: String, drop_space: bool, budget: &mut Budget) -> Result<
     Ok(out)
 }
 
+/// Base64 as lax decoders read it: characters outside the alphabet
+/// skipped, and each run between `=` decoded on its own (`ZXY=aWwu` is
+/// `ev` then `il.`).
+fn lax_base64(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    for run in text.split('=') {
+        let clean: String = run
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '+' || *c == '/')
+            .collect();
+        let usable = clean.len() - clean.len() % 4
+            + if clean.len() % 4 >= 2 {
+                clean.len() % 4
+            } else {
+                0
+            };
+        out.extend(STANDARD_NO_PAD.decode(&clean[..usable]).ok()?);
+    }
+    Some(out)
+}
+
 /// `=?charset?B|Q?text?=` at the start of `word`: its text, and its length.
 fn encoded_word(word: &str) -> Option<(String, usize)> {
     let inner = word.strip_prefix("=?")?;
@@ -444,7 +515,10 @@ fn encoded_word(word: &str) -> Option<(String, usize)> {
     let end = inner.find("?=")?;
     let text = &inner[..end];
     let bytes = match encoding.to_ascii_lowercase().as_str() {
-        "b" => STANDARD_NO_PAD.decode(text.trim_end_matches('=')).ok()?,
+        "b" => match STANDARD_NO_PAD.decode(text.trim_end_matches('=')) {
+            Ok(bytes) => bytes,
+            Err(_) => lax_base64(text)?,
+        },
         "q" => {
             let replaced = text.replace('_', " ");
             let mut out = Vec::new();

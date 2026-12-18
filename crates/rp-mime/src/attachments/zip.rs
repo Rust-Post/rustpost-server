@@ -124,6 +124,8 @@ pub struct Entry {
 /// What one header (central or local) says.
 struct Header {
     names: Vec<String>,
+    /// The disk its entry is on (central headers; 0 for local ones).
+    disk: u32,
     flags: u16,
     method: u16,
     compressed: u64,
@@ -200,7 +202,12 @@ impl<'a> Archive<'a> {
         let mut readable = ends.any;
         let local_set: BTreeSet<usize> = found.locals.iter().copied().collect();
         let mut held = super::cost::Held::default();
-        let bytes = |names: &[String]| names.iter().map(String::len).sum::<usize>();
+        let bytes = |names: &[String]| {
+            names
+                .iter()
+                .map(|n| super::NAME_OVERHEAD + n.len())
+                .sum::<usize>()
+        };
         let mut count = |at: usize, budget: &mut Budget| {
             let fresh = ledger
                 .seen
@@ -219,7 +226,7 @@ impl<'a> Archive<'a> {
             readable = true;
             header.names = bytes_of.names(budget)?;
             held.add(bytes(&header.names));
-            let listed = ends.lists(at);
+            let listed = ends.lists(at, header.disk);
             let local = ends.shifts_for(at).find_map(|shift| {
                 let local = usize::try_from(offset.checked_add(shift)?).ok()?;
                 local_set.contains(&local).then_some(local)
@@ -269,6 +276,13 @@ impl<'a> Archive<'a> {
             origin,
             _held: held,
         })
+    }
+
+    /// Whether these bytes are one piece of a split archive (they start
+    /// with its marker): an entry's data may go on in the next piece, so
+    /// none missing here is a fault.
+    pub fn is_piece(&self) -> bool {
+        self.data.starts_with(b"PK\x07\x08") || self.data.starts_with(b"PK00")
     }
 
     /// Where an entry's content is when it is these bytes as they are
@@ -372,8 +386,9 @@ fn merge(entry: &mut Entry, header: Header, listed: bool, data: &[u8]) {
 /// Every end record is read, each charged. A ZIP64 record is looked for
 /// only right before its locator.
 struct Ends {
-    /// Each directory's byte range and its shift, sorted by start.
-    directories: Vec<(usize, usize, u64)>,
+    /// Each directory's byte range, its shift and its disk, sorted by
+    /// start.
+    directories: Vec<(usize, usize, u64, u32)>,
     /// The directories' byte ranges, merged and sorted.
     ranges: Vec<(usize, usize)>,
     /// Some end record could be read.
@@ -381,10 +396,25 @@ struct Ends {
 }
 
 impl Ends {
-    /// Whether a central header at `at` is inside a directory.
-    fn lists(&self, at: usize) -> bool {
+    /// Whether a central header at `at`, for an entry on disk `disk`, is
+    /// inside a directory and lists an entry of this piece: an entry on
+    /// another disk of a split archive is in another file.
+    fn lists(&self, at: usize, disk: u32) -> bool {
         let i = self.ranges.partition_point(|&(start, _)| start <= at);
-        i > 0 && at < self.ranges[i - 1].1
+        let inside = i > 0 && at < self.ranges[i - 1].1;
+        inside && self.own(at).is_none_or(|(_, this)| this == disk)
+    }
+
+    /// The directory a central header at `at` is in: the nearest one
+    /// starting before it, if it reaches it. Its shift and its disk.
+    fn own(&self, at: usize) -> Option<(u64, u32)> {
+        let i = self
+            .directories
+            .partition_point(|&(start, _, _, _)| start <= at);
+        i.checked_sub(1)
+            .map(|i| self.directories[i])
+            .filter(|&(_, end, _, _)| at < end)
+            .map(|(_, _, shift, disk)| (shift, disk))
     }
 
     /// The shifts to try for a central header at `at`: that of the
@@ -393,14 +423,7 @@ impl Ends {
     /// its local header is matters only for its names, which it gives
     /// anyway.
     fn shifts_for(&self, at: usize) -> impl Iterator<Item = u64> {
-        let i = self
-            .directories
-            .partition_point(|&(start, _, _)| start <= at);
-        let own = i
-            .checked_sub(1)
-            .map(|i| self.directories[i])
-            .filter(|&(_, end, _)| at < end)
-            .map(|(_, _, shift)| shift);
+        let own = self.own(at).map(|(shift, _)| shift);
         own.into_iter().chain(std::iter::once(0))
     }
 }
@@ -409,14 +432,14 @@ fn ends(data: &[u8], records: &[usize], budget: &mut Budget) -> Result<Ends, Fai
     let mut directories = Vec::new();
     let mut any = false;
     for &eocd in records {
-        let Some((shift, (start, end))) = shift(data, eocd, budget)? else {
+        let Some((shift, (start, end, disk))) = shift(data, eocd, budget)? else {
             continue;
         };
         any = true;
-        directories.push((start, end, shift));
+        directories.push((start, end, shift, disk));
     }
     directories.sort_unstable();
-    let ranges: Vec<(usize, usize)> = directories.iter().map(|&(s, e, _)| (s, e)).collect();
+    let ranges: Vec<(usize, usize)> = directories.iter().map(|&(s, e, _, _)| (s, e)).collect();
     let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
     for (start, end) in ranges {
         match merged.last_mut() {
@@ -432,14 +455,19 @@ fn ends(data: &[u8], records: &[usize], budget: &mut Budget) -> Result<Ends, Fai
 }
 
 /// The local headers a reader that streams the archive reaches: from the
-/// start of the bytes (stream readers do not skip what comes before), each
+/// start of the bytes, or right after a spanning marker there (stream
+/// readers do not skip anything else that comes before), each
 /// entry's data, then the next header (after a data descriptor too).
 fn walk(data: &[u8], local_set: &BTreeSet<usize>, all: &[usize]) -> BTreeSet<usize> {
     let mut followed = BTreeSet::new();
-    if !local_set.contains(&0) {
+    // A split or spanned archive starts with a marker (APPNOTE 8.5.3):
+    // `PK\x07\x08`, or `PK00` where it ended up in one piece.
+    let marker = data.starts_with(b"PK\x07\x08") || data.starts_with(b"PK00");
+    let first = if marker { 4 } else { 0 };
+    if !local_set.contains(&first) {
         return followed;
     }
-    let mut at = 0;
+    let mut at = first;
     while followed.insert(at) {
         let Some((entry, _)) = local_entry(data, at, all) else {
             break;
@@ -462,8 +490,9 @@ fn walk(data: &[u8], local_set: &BTreeSet<usize>, all: &[usize]) -> BTreeSet<usi
     followed
 }
 
-/// Where a directory is in the bytes: its start and end.
-type Directory = (usize, usize);
+/// Where a directory is in the bytes, its start and end, and the number
+/// of the disk (the piece of a split archive) it is on.
+type Directory = (usize, usize, u32);
 
 fn shift(data: &[u8], eocd: usize, budget: &mut Budget) -> Result<Option<(u64, Directory)>, Fail> {
     let mut probe = |at: usize, signature: &[u8]| -> Result<bool, Fail> {
@@ -474,6 +503,7 @@ fn shift(data: &[u8], eocd: usize, budget: &mut Budget) -> Result<Option<(u64, D
         return Ok(None);
     };
     let (mut size, mut offset) = (u64::from(size), u64::from(offset));
+    let mut disk = u32::from(u16_at(data, eocd + 4).unwrap_or(0));
     let mut end = eocd;
     if let Some(locator) = eocd.checked_sub(20)
         && probe(locator, EOCD64_LOCATOR)?
@@ -493,6 +523,7 @@ fn shift(data: &[u8], eocd: usize, budget: &mut Budget) -> Result<Option<(u64, D
             && let (Some(s), Some(o)) = (u64_at(data, record + 40), u64_at(data, record + 48))
         {
             (size, offset, end) = (s, o, record);
+            disk = u32_at(data, record + 16).unwrap_or(disk);
         }
     }
     let Some(start) = u64::try_from(end)
@@ -504,7 +535,9 @@ fn shift(data: &[u8], eocd: usize, budget: &mut Budget) -> Result<Option<(u64, D
     let Ok(begin) = usize::try_from(start) else {
         return Ok(None);
     };
-    Ok(start.checked_sub(offset).map(|shift| (shift, (begin, end))))
+    Ok(start
+        .checked_sub(offset)
+        .map(|shift| (shift, (begin, end, disk))))
 }
 
 /// A central header at `at`: what it says, and where its local header is
@@ -517,6 +550,7 @@ fn central(data: &[u8], at: usize) -> Option<(Header, u64, NameBytes<'_>)> {
     let name_len = usize::from(u16_at(data, at + 28)?);
     let extra_len = usize::from(u16_at(data, at + 30)?);
     let mut local = u64::from(u32_at(data, at + 42)?);
+    let disk = u32::from(u16_at(data, at + 34)?);
     let name_at = at.checked_add(CENTRAL_LEN)?;
     let extra_at = name_at.checked_add(name_len)?;
     let name = data.get(name_at..extra_at)?;
@@ -539,6 +573,7 @@ fn central(data: &[u8], at: usize) -> Option<(Header, u64, NameBytes<'_>)> {
     }
     let header = Header {
         names: Vec::new(),
+        disk,
         flags,
         method,
         compressed,

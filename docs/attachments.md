@@ -34,20 +34,27 @@ and 7z archives (only their password protection is judged).
    local headers from the start); a chance signature in a photo or a
    video claims nothing, so ordinary mail is not refused. "Its files" are every
    MIME part with a name, at any depth, including the parts of attached
-   messages. A part's names come from a lexical sweep of its raw header
-   block, which reads every name the MIME parser reads and more (a test
-   holds it to that on every message of the review corpus). It reads every `name` and `filename` parameter of any field,
-   in plain, RFC 2231 (`name*`) and continued (`name*0`, `name*0*`, in any
-   order, with gaps) forms, quoted or not, wherever it stands (after `;`,
-   after a comma, without a `;`; an unquoted value also cut at a comma, a
-   quoted one never); `Content-Name`, `X-Sun-Data-Name`, and the last
-   segment of the path of `Content-Location`, without query or fragment
-   (a URL without a path names nothing). Encoded words are decoded
-   wherever they are, with the white space between two of them dropped
-   and kept; RFC 2231 values with a `%` that starts no escape kept and
-   dropped. Each value is read with folds kept and with folds
-   removed (`evil.` and ` exe` on two lines is `evil.exe`), and fields are
-   split at CRLF and LF and, in a second reading, at a bare CR too.
+   messages. A part's names are those the MIME parser reads (decoded its
+   way: other charsets, lax encoded words) together with a lexical sweep
+   of the part's raw header block. The sweep reads only the part's own
+   MIME fields that name a file: every `name` and `filename` parameter of
+   `Content-Type` and `Content-Disposition`, in plain, RFC 2231 (`name*`)
+   and continued (`name*0`, `name*0*`, in any order, with gaps, a section
+   given twice read with its first and with its last value) forms, quoted
+   or not, wherever it stands (after `;`, after a comma, without a `;`;
+   an unquoted value also cut at white space and at a comma, a quoted one
+   never); `Content-Name`; `X-Sun-Data-Name`; and the last segment of the
+   path of `Content-Location`, without query or fragment (a URL without
+   a path names nothing). A `Subject` or any other field names no file. A
+   name from `Content-Location` is checked by type but claims no archive,
+   and an inline web resource (a `text/*` or `image/*` part without a
+   `Content-Disposition`, as in a saved web page) takes no name from it.
+   Encoded words are decoded wherever they are, with the white space
+   between two of them dropped and kept, base64 read leniently too;
+   RFC 2231 values with a `%` that starts no escape kept and dropped. Each
+   value is read with folds kept and with folds removed (`evil.` and
+   ` exe` on two lines is `evil.exe`), and fields are split at CRLF and LF
+   and, in a second reading, at a bare CR too.
    `Content-Description` is prose and is not read. A `message/rfc822`
    part's own name is checked like any other (a subject that ends like an
    extension is refused; every reading wins), and its content is scanned.
@@ -83,15 +90,20 @@ and 7z archives (only their password protection is judged).
    inside the directory an end record gives (every end record is read),
    the local header such a central header points at (through its own
    directory's offset, else its raw offset), or a local header a streaming
-   reader reaches
-   from the start of the bytes. Only a listed entry is refused as
+   reader reaches from the start of the bytes (or right after a split
+   archive's `PK\x07\x08` or `PK00` marker there). A central header for
+   an entry on another disk of a split archive lists nothing in this
+   piece, a directory entry has no data to miss, and in a piece of a
+   split archive (one that starts with the marker) data that goes on
+   past its end is not missing. Only a listed entry is refused as
    encrypted (with a method ZIP defines), counts as missing when its data
    is not there, or is claimed to be an archive by its name or first
    bytes; any other header (compressed data that happens to parse, a
    chance signature in a photo) only adds names, and is opened only for
    the names it may hold. AppleDouble files (`._name`, anything under
    `__MACOSX/`, or bytes starting `00 05 16 07`) are Finder metadata and
-   never claim an archive, whatever their names say. A ZIP stored
+   never claim an archive, whatever their names say; what they hold is
+   still swept for names like any other bytes. A ZIP stored
    uncompressed in another is swept with it, and its headers are read as
    the outer archive's as well, and counted once. A listed entry that
    its name or first bytes say is an archive is opened and its content
@@ -104,7 +116,7 @@ and 7z archives (only their password protection is judged).
 3. When the policy has `blockEncrypted`, a message is also refused when it
    carries an archive protected by a password: a ZIP with an encrypted
    entry, a RAR (4 or 5) with encrypted headers or files, or a 7z whose
-   coders include AES. A RAR or 7z signature is looked for in the first
+   coders include AES. Every RAR or 7z signature is looked for in the first
    MiB of a file, after a self-extractor's code, as their extractors do.
    A 7z usually keeps its coders in a packed header (`-mhc`, the default):
    that header is unpacked (LZMA, LZMA2 or stored) and read once; when the
@@ -140,7 +152,9 @@ and 7z archives (only their password protection is judged).
    nested deeper than rule 2 opens (a RAR or 7z there too under
    `blockEncrypted`); and,
    under `blockEncrypted`, a 7z header packed with a coder the scan cannot
-   unpack, or a RAR whose headers cannot be walked. An attacker must not
+   unpack, or a RAR whose headers cannot be walked (the first piece of a
+   multi-volume 7z, whose header is in the last piece, is one: it cannot
+   be checked under `blockEncrypted`). An attacker must not
    be able to turn "not seen" into "allowed". Encrypted content is the
    exception the administrator chooses: without `blockEncrypted` an
    encrypted ZIP entry is not opened, even when its name says it is an
@@ -287,8 +301,11 @@ any of them refuses the message under rule 4. Per message:
   7z header; ZIPs four levels deep (rule 2);
 - 64 MiB of compressed input fed to decoders in all, so that blocks that
   produce nothing (empty deflate blocks, LZMA2 chunks that reset state)
-  still spend the budget; a 7z header may hold at most 4096 LZMA2 chunks;
-- 16 MiB of names kept in all: every name a header block gives, in
+  still spend the budget (how many LZMA2 chunks a 7z header holds needs
+  no limit of its own: each reads input, and each reset sets a table up,
+  both charged);
+- 16 MiB of names kept in all, each name charged 32 bytes besides its
+  length, and 200 000 names: every name a header block gives, in
   every reading, before duplicates are dropped, and every name and
   Unicode path a ZIP header gives (headers may name the same bytes: each
   is charged);
@@ -322,7 +339,8 @@ attachments: each is clean under both policies.
 A test (`crates/rp-mime/tests/cost.rs`) holds the scan to this. It runs
 adversarial messages of 64 KiB to 1 MiB (messages inside messages, RAR
 and 7z signatures that lead nowhere, 7z headers asking for the largest
-LZMA tables, overlapping ZIP names, encoded
+LZMA tables, empty ZIP names sharing their bytes, overlapping ZIP names,
+encoded
 words without a close, tens of thousands of name parameters, folds and
 bare CRs, ambiguous quoted-printable, non-canonical base64, many parts, a
 body without its boundary, nested ZIPs, deflate bombs) and bounds the
@@ -330,7 +348,11 @@ work the scan counts (bytes read, compared, searched or written, tables
 set up) and the memory it holds (names, decoded readings, extracted
 entries) by a constant times the message's size plus what these limits
 allow. Work that no limit charges, or that grows faster than the
-message, fails the test instead of costing time. No clock is read.
+message, fails the test instead of costing time. No clock is read, so
+the test sees only the work the scan reports: a pass that reports
+nothing is invisible to it. As a backstop for those, a release build
+also runs each generator's 1 MiB message under a clock, generously (two
+seconds each); debug builds skip that test.
 
 The transfer encoding of a part is decoded in full (within the message
 size) before its first bytes are judged, so the bytes judged are those a

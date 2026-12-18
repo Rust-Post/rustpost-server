@@ -7,7 +7,7 @@
 //! Anything else, and any header that cannot be read through, is
 //! `Unreadable`: the scan fails closed.
 
-use super::{Budget, Fail, MAX_ENTRIES, MAX_LZMA2_CHUNKS, MAX_SEARCHED, lzma};
+use super::{Budget, Fail, MAX_ENTRIES, MAX_SEARCHED, lzma};
 use flate2::read::DeflateDecoder;
 use std::io::Read;
 
@@ -38,10 +38,12 @@ const DEFLATE: &[u8] = &[0x04, 0x01, 0x08];
 /// most.
 const MAX_CODERS: u64 = 64;
 
-/// Whether the archive's coders include AES. Unpacking the header counts
-/// against the budget.
+/// Whether the archive's coders include AES. Reading the header (each
+/// try of a signature reads one) and unpacking it count against the
+/// budget.
 pub fn encrypted(data: &[u8], budget: &mut Budget) -> Result<bool, Fail> {
     let header = next_header(data).ok_or(Fail::Unreadable)?;
+    budget.search(header.len())?;
     top(data, header, budget, true)
 }
 
@@ -176,7 +178,7 @@ impl Streams {
             }
             LZMA2 => {
                 let left = MAX_SEARCHED.saturating_sub(budget.searched);
-                lzma::lzma2(fed, size, MAX_LZMA2_CHUNKS, left)
+                lzma::lzma2(fed, size, left)
             }
             DEFLATE => {
                 let mut inflater = DeflateDecoder::new(fed);

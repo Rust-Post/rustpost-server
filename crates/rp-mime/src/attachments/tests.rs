@@ -1258,39 +1258,21 @@ fn lzma_and_lzma2_streams_of_liblzma_decode() {
     assert_eq!(pair(lzma::lzma(&props[..4], &packed, plain.len())).0, None);
 
     let packed = fixture("text.lzma2");
-    let (out, used) = pair(lzma::lzma2(
-        &packed,
-        plain.len(),
-        MAX_LZMA2_CHUNKS,
-        usize::MAX,
-    ));
+    let (out, used) = pair(lzma::lzma2(&packed, plain.len(), usize::MAX));
     assert_eq!(out.as_deref(), Some(&plain[..]));
     assert_eq!(used, packed.len());
     assert_eq!(
-        pair(lzma::lzma2(
-            &packed,
-            plain.len() - 1,
-            MAX_LZMA2_CHUNKS,
-            usize::MAX
-        ))
-        .0,
+        pair(lzma::lzma2(&packed, plain.len() - 1, usize::MAX)).0,
         None
     );
     assert_eq!(
-        pair(lzma::lzma2(
-            &packed,
-            plain.len() + 1,
-            MAX_LZMA2_CHUNKS,
-            usize::MAX
-        ))
-        .0,
+        pair(lzma::lzma2(&packed, plain.len() + 1, usize::MAX)).0,
         None
     );
     assert_eq!(
         pair(lzma::lzma2(
             &packed[..packed.len() / 2],
             plain.len(),
-            MAX_LZMA2_CHUNKS,
             usize::MAX
         ))
         .0,
@@ -1299,7 +1281,7 @@ fn lzma_and_lzma2_streams_of_liblzma_decode() {
 }
 
 #[test]
-fn lzma2_chunks_are_bounded_in_number_and_counted() {
+fn lzma2_chunks_are_counted() {
     // Chunks of one LZMA byte that each reset the state.
     let chunks = |n: usize| {
         let mut packed = vec![0xE0, 0x00, 0x00, 0x00, 0x06, 0x04, 0, 0, 0, 0, 0, 0, 0];
@@ -1309,42 +1291,30 @@ fn lzma2_chunks_are_bounded_in_number_and_counted() {
         packed.push(0);
         packed
     };
-    let decoded = lzma::lzma2(
-        &chunks(MAX_LZMA2_CHUNKS),
-        MAX_LZMA2_CHUNKS,
-        MAX_LZMA2_CHUNKS,
-        usize::MAX,
-    );
-    // Each reset sets the literal table (lc 4) up again, and counts.
+    let n = 5000;
+    let decoded = lzma::lzma2(&chunks(n), n, usize::MAX);
+    // Each reset sets the literal table (lc 4) up again, and counts; each
+    // chunk's input counts.
     let table = 2 * (0x300 << 4);
-    assert_eq!(decoded.tables, MAX_LZMA2_CHUNKS * table);
+    assert_eq!(decoded.tables, n * table);
     let (out, used) = pair(decoded);
-    assert_eq!(out.map(|o| o.len()), Some(MAX_LZMA2_CHUNKS));
-    assert_eq!(used, 13 + 12 * (MAX_LZMA2_CHUNKS - 1) + 1);
-    let packed = chunks(MAX_LZMA2_CHUNKS + 1);
-    let (out, used) = pair(lzma::lzma2(
-        &packed,
-        MAX_LZMA2_CHUNKS + 1,
-        MAX_LZMA2_CHUNKS,
-        usize::MAX,
-    ));
-    assert_eq!(out, None);
-    assert_eq!(used, 13 + 12 * (MAX_LZMA2_CHUNKS - 1) + 1);
+    assert_eq!(out.map(|o| o.len()), Some(n));
+    assert_eq!(used, 13 + 12 * (n - 1) + 1);
     // Tables past the limit are not set up: the chunk that would pass it
     // stops the decoder, and its table counts.
-    let decoded = lzma::lzma2(&chunks(100), 100, MAX_LZMA2_CHUNKS, 10 * table);
+    let decoded = lzma::lzma2(&chunks(100), 100, 10 * table);
     assert_eq!((decoded.out, decoded.tables), (None, 11 * table));
     // Stored chunks, with and without a dictionary reset.
     let mut stored = vec![
         0x01, 0x00, 0x02, b'a', b'b', b'c', 0x02, 0x00, 0x00, b'd', 0x00,
     ];
     assert_eq!(
-        pair(lzma::lzma2(&stored, 4, 8, usize::MAX)).0.as_deref(),
+        pair(lzma::lzma2(&stored, 4, usize::MAX)).0.as_deref(),
         Some(&b"abcd"[..])
     );
-    assert_eq!(pair(lzma::lzma2(&stored, 3, 8, usize::MAX)).0, None);
+    assert_eq!(pair(lzma::lzma2(&stored, 3, usize::MAX)).0, None);
     stored[0] = 0x03;
-    assert_eq!(pair(lzma::lzma2(&stored, 4, 8, usize::MAX)).0, None);
+    assert_eq!(pair(lzma::lzma2(&stored, 4, usize::MAX)).0, None);
 }
 
 #[test]
@@ -1387,7 +1357,7 @@ fn decoders_survive_garbage() {
         let mut bad = packed.clone();
         bad[at] ^= 0xA5;
         let _ = pair(lzma::lzma(&[0x5D, 0, 0, 1, 0], &bad, 8002));
-        let _ = pair(lzma::lzma2(&bad, 8002, MAX_LZMA2_CHUNKS, usize::MAX));
+        let _ = pair(lzma::lzma2(&bad, 8002, usize::MAX));
     }
 }
 
@@ -1634,12 +1604,7 @@ fn aes_in_additional_7z_streams_counts() {
 fn lzma2_chunks_reset_state_and_properties() {
     let plain = fixture("chunks.bin");
     let packed = fixture("chunks.lzma2");
-    let (out, used) = pair(lzma::lzma2(
-        &packed,
-        plain.len(),
-        MAX_LZMA2_CHUNKS,
-        usize::MAX,
-    ));
+    let (out, used) = pair(lzma::lzma2(&packed, plain.len(), usize::MAX));
     assert_eq!(out.as_deref(), Some(&plain[..]));
     assert_eq!(used, packed.len());
     // lc + lp over 4 is refused before the chunk is read.
@@ -1647,15 +1612,14 @@ fn lzma2_chunks_reset_state_and_properties() {
     let (out, used) = pair(lzma::lzma2(
         &packed,
         fixture("lc4lp1.bin").len(),
-        8,
         usize::MAX,
     ));
     assert_eq!((out, used), (None, 5));
     // A chunk that would pass the size is not read.
     let packed = fixture("text.lzma2");
-    assert_eq!(pair(lzma::lzma2(&packed, 100, 8, usize::MAX)), (None, 1));
+    assert_eq!(pair(lzma::lzma2(&packed, 100, usize::MAX)), (None, 1));
     let stored = [0x01, 0x00, 0x02, b'a', b'b', b'c', 0x00];
-    assert_eq!(pair(lzma::lzma2(&stored, 2, 8, usize::MAX)), (None, 1));
+    assert_eq!(pair(lzma::lzma2(&stored, 2, usize::MAX)), (None, 1));
 }
 
 #[test]
@@ -2142,12 +2106,7 @@ fn an_lzma2_chunk_that_does_not_decode_is_counted_whole() {
     let mut packed = fixture("text.lzma2");
     let compressed = usize::from(u16::from_be_bytes([packed[3], packed[4]])) + 1;
     packed[6] = 1; // the range coder's first byte
-    let (out, used) = pair(lzma::lzma2(
-        &packed,
-        fixture("text.bin").len(),
-        8,
-        usize::MAX,
-    ));
+    let (out, used) = pair(lzma::lzma2(&packed, fixture("text.bin").len(), usize::MAX));
     assert_eq!((out, used), (None, 6 + compressed));
 }
 
@@ -2824,8 +2783,19 @@ fn the_header_sweep_reads_each_form() {
         names("Content-Location: http://h/a/evil.exe\r\n"),
         ["evil.exe"]
     );
-    // In any field, as a whole parameter name only.
-    has("X-Attachment: name=evil.exe\r\n", "evil.exe");
+    // Only in the part's MIME fields, as a whole parameter name only: a
+    // subject or another field names no file.
+    for h in [
+        "X-Attachment: name=evil.exe\r\n",
+        "Subject: Re: name=backup.zip\r\n",
+        "Subject: see name=www.example.com\r\n",
+    ] {
+        assert!(names(h).is_empty(), "{h:?}");
+    }
+    has(
+        "Content-Disposition: attachment; name=evil.exe\r\n",
+        "evil.exe",
+    );
     for h in [
         "Content-Type: a/b; xname=evil.exe\r\n",
         "Content-Type: a/b; x-name=e.exe\r\n",
@@ -2855,13 +2825,22 @@ fn the_header_sweep_reads_each_form() {
         names("Content-Type: a/b; name*=utf-16le''e%00v%00i%00l%00.%00e%00x%00e%00\r\n"),
         ["evil.exe"]
     );
-    // Quoted, with a `;` inside; unquoted, also cut at a comma.
+    // Quoted, with a `;` inside; unquoted, also cut at white space and at
+    // a comma.
     assert_eq!(
         names("Content-Type: a/b; name=\"a;b.exe\"\r\n"),
         ["a;b.exe"]
     );
     let got = names("Content-Type: a/b; name=evil.exe, other=1\r\n");
-    assert_eq!(got, ["evil.exe", "evil.exe, other=1"]);
+    assert_eq!(got, ["evil.exe,", "evil.exe", "evil.exe, other=1"]);
+    let got = names("Content-Type: a/b; name=evil.exe (a.txt)\r\n");
+    assert_eq!(got, ["evil.exe", "evil.exe (a.txt)"]);
+    // A section given twice: the first and the last.
+    let got = names("Content-Type: a/b; name*0=\"evil.exe\"; name*0=\"a.txt\"\r\n");
+    assert!(
+        got.iter().any(|n| n == "evil.exe") && got.iter().any(|n| n == "a.txt"),
+        "{got:?}"
+    );
     // Encoded words, wherever they are.
     assert_eq!(
         names("Content-Type: a/b; name=\"=?utf-8?q?evil.exe?=\"\r\n"),
@@ -3847,11 +3826,11 @@ fn each_charge_is_made() {
     };
     // A value without names: two line splits, and each value (two
     // splits by two fold readings) searched for parameters.
-    let header = format!("X-A: {long}\r\n");
+    let header = format!("Content-Type: {long}\r\n");
     let b = charged(&header);
     assert!(b.searched >= 2 * header.len() + 4 * long.len(), "{b:?}");
     // A plain name: each found also decoded twice.
-    let header = format!("X-A: name={long}\r\n");
+    let header = format!("Content-Type: name={long}\r\n");
     let b = charged(&header);
     assert!(
         b.searched >= 2 * header.len() + 4 * long.len() + 8 * long.len(),
@@ -3859,14 +3838,14 @@ fn each_charge_is_made() {
     );
     assert!(b.names >= 4 * long.len(), "{b:?}");
     // Sections: joined twice per reading, each join decoded twice.
-    let header = format!("X-A: name*0={long}; name*1=b\r\n");
+    let header = format!("Content-Type: name*0={long}; name*1=b\r\n");
     let b = charged(&header);
     assert!(
         b.searched >= 2 * header.len() + 4 * long.len() + 24 * long.len(),
         "{b:?}"
     );
     // An extended value: percent-decoded twice per reading.
-    let header = format!("X-A: name*=utf-8''{long}\r\n");
+    let header = format!("Content-Type: name*=utf-8''{long}\r\n");
     let b = charged(&header);
     assert!(
         b.searched >= 2 * header.len() + 4 * long.len() + 8 * long.len(),
@@ -3886,4 +3865,210 @@ fn each_charge_is_made() {
     read_zip(&archive, &mut a).unwrap();
     read_zip(&broken, &mut c).unwrap();
     assert_eq!(a.searched, c.searched + 4, "{a:?} {c:?}");
+}
+
+// --- The eighth review --------------------------------------------------------
+
+/// A message whose one attachment has `headers` and the body `x`.
+fn named_by(headers: &str) -> Vec<u8> {
+    message(&[(headers, b"x")])
+}
+
+#[test]
+fn every_name_some_reader_reads_is_checked() {
+    for headers in [
+        // The value ends at white space for some readers: a comment or
+        // another parameter after it.
+        "Content-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=evil.exe (a.txt)",
+        "Content-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=evil.exe name=a.txt",
+        "Content-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=evil.exe a.txt",
+        // A section given twice: the first and the last.
+        "Content-Type: application/octet-stream\r\nContent-Disposition: attachment; filename*0=\"evil.exe\"; filename*0=\"a.txt\"",
+        "Content-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"evil.exe\"(a.txt)",
+        // A comment before the value: mail-parser drops it.
+        "Content-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=(c)evil.exe",
+        // Charsets and encoded words mail-parser decodes its own way.
+        "Content-Type: application/octet-stream\r\nContent-Disposition: attachment; filename*=utf-7''evil+AC4-exe",
+        "Content-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"=?utf-7?Q?evil+AC4-exe?=\"",
+        "Content-Type: application/octet-stream; name=\"=?utf-7?B?ZXZpbCtBQzQtZXhl?=\"",
+        "Content-Type: application/octet-stream\r\nContent-Disposition: attachment; filename*=utf-16''%FF%FEe%00v%00i%00l%00.%00e%00x%00e%00",
+        "Content-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"=?utf-8?B?ZXZp.bC5leGU=?=\"",
+        "Content-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"=?utf-8?B?ZXY=aWwuZXhl?=\"",
+    ] {
+        assert_eq!(
+            scan(&named_by(headers), &Policy::builtin()).map(|r| r.kind),
+            Some(RefusalKind::Type),
+            "{headers}"
+        );
+    }
+}
+
+#[test]
+fn only_the_parts_own_fields_name_a_file() {
+    for headers in [
+        "Content-Type: text/plain\r\nSubject: Re: your name=backup.zip",
+        "Content-Type: application/pdf; name=\"a.pdf\"\r\nX-Note: name=www.example.com",
+    ] {
+        assert_eq!(
+            scan(&named_by(headers), &Policy::builtin()),
+            None,
+            "{headers}"
+        );
+    }
+    let raw =
+        eml("MIME-Version: 1.0\nSubject: Re: name=backup.zip\nContent-Type: text/plain\n\nhi\n");
+    assert_eq!(scan(&raw, &Policy::builtin()), None);
+    // A saved web page: its script is named by its URL, and is no
+    // attachment.
+    let raw = eml(
+        "MIME-Version: 1.0\nContent-Type: multipart/related; type=\"text/html\"; boundary=b0\n\n\
+         --b0\nContent-Type: text/html\nContent-Location: https://example.com/\n\n<p>hi</p>\n\
+         --b0\nContent-Type: text/javascript\nContent-Location: https://example.com/app.js\n\n\
+         var a = 1;\n--b0--\n",
+    );
+    assert_eq!(scan(&raw, &Policy::builtin()), None);
+    // Sent as an attachment, it is one, though its location claims no
+    // archive.
+    let raw = named_by(
+        "Content-Type: application/octet-stream\r\nContent-Location: https://example.com/app.js",
+    );
+    assert_eq!(kind_name(scan(&raw, &Policy::builtin())), blocked("app.js"));
+    let raw = named_by(
+        "Content-Type: application/octet-stream\r\nContent-Location: https://example.com/a.zip",
+    );
+    assert_eq!(scan(&raw, &Policy::builtin()), None);
+}
+
+#[test]
+fn what_an_apple_double_file_holds_is_swept() {
+    let inner = zip(&[file("run.exe", b"MZ")]);
+    let fork = [
+        &b"\x00\x05\x16\x07\x00\x02\x00\x00"[..],
+        &[0; 56][..],
+        &inner[..],
+    ]
+    .concat();
+    for archive in [
+        zip(&[
+            file("docs/a.pdf", b"%PDF-1.4"),
+            file("__MACOSX/payload.zip", &inner),
+        ]),
+        zip(&[
+            file("docs/a.pdf", b"%PDF-1.4"),
+            file("docs/._payload.zip", &inner),
+        ]),
+        zip(&[file("docs/payload.zip", &fork)]),
+    ] {
+        for policy in [Policy::builtin(), strict()] {
+            assert_eq!(
+                scan_one("fotos.zip", &archive, &policy).map(|r| r.0),
+                Some(RefusalKind::Type)
+            );
+        }
+    }
+}
+
+#[test]
+fn every_rar_or_7z_signature_in_the_stub_is_tried() {
+    let aes = fixture("aes-plain.7z");
+    // A damaged 7z signature header first, then the real archive, after
+    // a self-extractor's 100 kB.
+    let mut fake = aes[..32].to_vec();
+    fake[12..20].copy_from_slice(&u64::MAX.to_le_bytes());
+    let sfx = [vec![0x4d, 0x5a], vec![0; 100_000], fake, aes.clone()].concat();
+    assert_eq!(scan_one("datos.bin", &sfx, &strict()), locked("datos.bin"));
+    // Past the first MiB, no extractor looks.
+    let far = [vec![0x4d, 0x5a], vec![0; MAX_STUB + 10], aes].concat();
+    assert_eq!(scan_one("datos.bin", &far, &strict()), None);
+}
+
+#[test]
+fn a_stream_starts_after_a_spanning_marker() {
+    let archive = zip(&[Z {
+        flags: 1,
+        ..file("a.txt", b"x")
+    }]);
+    // Without its directory: only a stream from the start reaches it.
+    let local_end = archive.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+    let local = &archive[..local_end];
+    for marker in [&b"PK\x07\x08"[..], b"PK00", b""] {
+        let data = [marker, local].concat();
+        assert_eq!(
+            scan_one("a.zip", &data, &strict()),
+            locked("a.zip"),
+            "{marker:?}"
+        );
+    }
+    let data = [&b"XXXX"[..], local].concat();
+    assert_eq!(scan_one("a.zip", &data, &strict()), None);
+}
+
+#[test]
+fn the_pieces_of_a_split_archive_are_clean() {
+    for name in ["proyecto.zip", "proyecto.z01"] {
+        let data = fixture(&format!("../fixtures/split/{name}"));
+        assert_eq!(scan_one(name, &data, &Policy::builtin()), None, "{name}");
+    }
+    // A listed directory entry has no data to miss.
+    let mut archive = zip(&[file("folder/", b"")]);
+    let local_end = archive.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+    archive.drain(..local_end);
+    let at = archive.windows(4).position(|w| w == b"PK\x05\x06").unwrap();
+    archive[at + 16..at + 20].copy_from_slice(&0u32.to_le_bytes());
+    assert_eq!(scan_one("a.zip", &archive, &Policy::builtin()), None);
+}
+
+#[test]
+fn names_are_charged_by_count_as_well_as_bytes() {
+    let mut budget = fresh();
+    for _ in 0..10 {
+        budget.names(0).unwrap();
+    }
+    assert_eq!((budget.names, budget.name_count), (10 * NAME_OVERHEAD, 10));
+    let mut full = Budget {
+        name_count: MAX_NAMES,
+        ..fresh()
+    };
+    assert_eq!(full.names(0), Err(Fail::Limit));
+}
+
+/// Local headers whose extra fields overlap one stream of empty Info-ZIP
+/// Unicode path records: each record is a name of 0 bytes.
+pub(crate) fn empty_names_zip(headers: usize, spacing_records: usize) -> Vec<u8> {
+    let mut d = vec![0u8];
+    let u = [0x75u8, 0x70, 5, 0, 1, 0, 0, 0, 0];
+    for _ in 0..headers {
+        d.extend_from_slice(&[0, 0, 34, 0]);
+        d.extend_from_slice(b"PK\x03\x04");
+        d.extend_from_slice(&[
+            20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ]);
+        d.extend_from_slice(&0u16.to_le_bytes());
+        d.extend_from_slice(&0xffffu16.to_le_bytes());
+        d.extend_from_slice(&[0, 0, 0, 0]);
+        for _ in 0..spacing_records {
+            d.extend_from_slice(&u);
+        }
+    }
+    for _ in 0..(70_000 / 9) {
+        d.extend_from_slice(&u);
+    }
+    d
+}
+
+#[test]
+fn empty_names_cost_their_place() {
+    // 0.85 MB and 2.1 MB of local headers whose extra fields share a run
+    // of empty Unicode path records.
+    for headers in [2000, 5000] {
+        let data = empty_names_zip(headers, 38);
+        cost::take_peak_held();
+        let (_, work) = scan_counted(&message(&[(&named("photos.bin"), &data)]), &[strict()]);
+        let held = cost::take_peak_held();
+        assert!(
+            work.names <= MAX_NAME_BYTES && work.name_count <= MAX_NAMES,
+            "{work:?}"
+        );
+        assert!(held <= 2 * MAX_NAME_BYTES, "{held}");
+    }
 }

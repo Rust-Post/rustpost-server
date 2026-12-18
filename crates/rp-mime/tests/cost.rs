@@ -269,13 +269,34 @@ fn lzma_tables(size: usize) -> Vec<u8> {
 
 type Generator = fn(usize) -> Vec<u8>;
 
-#[test]
-fn the_scan_costs_at_most_linear_work_and_memory() {
-    let strict = Policy {
-        block_encrypted: true,
-        ..Policy::builtin()
-    };
-    let generators: [(&str, Generator); 16] = [
+/// Local headers whose extra fields overlap one run of empty Info-ZIP
+/// Unicode path records: names of no bytes, each costing its place.
+fn empty_names(size: usize) -> Vec<u8> {
+    let blob = raw_for(size);
+    let record = [0x75u8, 0x70, 5, 0, 1, 0, 0, 0, 0];
+    let mut data = vec![0u8];
+    while data.len() + 34 + 38 * 9 < blob.saturating_sub(70_000) {
+        data.extend_from_slice(&[0, 0, 34, 0]);
+        data.extend_from_slice(b"PK\x03\x04");
+        data.extend_from_slice(&[
+            20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ]);
+        data.extend_from_slice(&0u16.to_le_bytes());
+        data.extend_from_slice(&0xffffu16.to_le_bytes());
+        data.extend_from_slice(&[0, 0, 0, 0]);
+        for _ in 0..38 {
+            data.extend_from_slice(&record);
+        }
+    }
+    while data.len() < blob {
+        data.extend_from_slice(&record);
+    }
+    message(&[attachment("photos.bin", &data)])
+}
+
+fn generators() -> Vec<(&'static str, Generator)> {
+    vec![
+        ("empty names sharing their bytes", empty_names),
         ("messages in messages, encoded", nested_messages),
         ("messages in messages, 64 deep", deep_messages),
         ("RAR and 7z signatures that lead nowhere", many_signatures),
@@ -297,9 +318,39 @@ fn the_scan_costs_at_most_linear_work_and_memory() {
             raw.splice(0..0, subject.into_bytes());
             raw
         }),
-    ];
+    ]
+}
+
+/// A backstop for work no count sees (a quadratic pass that reports
+/// nothing): in a release build, each generator's 1 MiB message scans in
+/// well under two seconds. Debug builds are too slow to say anything.
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "timing means something in release builds only"
+)]
+fn each_mebibyte_scans_quickly_in_release() {
+    let strict = Policy {
+        block_encrypted: true,
+        ..Policy::builtin()
+    };
+    for (name, generate) in generators() {
+        let raw = generate(1 << 20);
+        let start = std::time::Instant::now();
+        let _ = scan(&raw, &strict);
+        let took = start.elapsed();
+        assert!(took < std::time::Duration::from_secs(2), "{name}: {took:?}");
+    }
+}
+
+#[test]
+fn the_scan_costs_at_most_linear_work_and_memory() {
+    let strict = Policy {
+        block_encrypted: true,
+        ..Policy::builtin()
+    };
     let mut failures = Vec::new();
-    for (name, generate) in generators {
+    for (name, generate) in generators() {
         for size in [64 << 10, 256 << 10, 1 << 20] {
             let raw = generate(size);
             let len = raw.len();

@@ -128,14 +128,18 @@ pub const MAX_INFLATED_TOTAL: usize = 4 * MAX_INFLATED;
 /// Compressed bytes fed to decoders in all for one message: blocks that
 /// produce nothing still cost this.
 pub const MAX_INPUT_TOTAL: usize = 64 << 20;
-/// LZMA2 chunks a 7z header may hold.
-pub const MAX_LZMA2_CHUNKS: usize = 4096;
 /// Bytes searched in all for one message: signature sweeps of archives,
 /// stub searches, header and boundary checks.
 pub const MAX_SEARCHED: usize = 256 << 20;
 /// Bytes of names kept for one message: every name a header block or an
 /// archive header gives, in every reading, before duplicates are dropped.
 pub const MAX_NAME_BYTES: usize = 16 << 20;
+/// Names kept for one message, whatever their length: an empty name costs
+/// its place too.
+pub const MAX_NAMES: usize = 200_000;
+/// What each name kept costs besides its bytes (its place in the lists
+/// and sets that hold it), charged against [`MAX_NAME_BYTES`].
+pub const NAME_OVERHEAD: usize = 32;
 /// Characters of a file name in a reply.
 const MAX_NAME_CHARS: usize = 64;
 /// Characters of a name in a refusal's path (docs/attachments.md 3).
@@ -339,8 +343,10 @@ pub(crate) struct Budget {
     /// Bytes searched (sweeps, signatures, headers, boundaries, names
     /// read, decoder tables set up).
     pub searched: usize,
-    /// Bytes of names kept, in every reading.
+    /// Bytes of names kept, in every reading, with [`NAME_OVERHEAD`] each.
     pub names: usize,
+    /// Names kept.
+    pub name_count: usize,
 }
 
 impl Budget {
@@ -386,13 +392,16 @@ impl Budget {
         Ok(())
     }
 
-    /// Charged as each name is kept: a name past the limit is not.
+    /// Charged as each name of `n` bytes is kept, with its overhead: a
+    /// name past either limit is not.
     pub(crate) fn names(&mut self, n: usize) -> Result<(), Fail> {
-        if n > MAX_NAME_BYTES.saturating_sub(self.names) {
+        let n = n.saturating_add(NAME_OVERHEAD);
+        if n > MAX_NAME_BYTES.saturating_sub(self.names) || self.name_count >= MAX_NAMES {
             return Err(Fail::Limit);
         }
         cost::work(n);
         self.names += n;
+        self.name_count += 1;
         Ok(())
     }
 
@@ -484,13 +493,13 @@ const MAGIC_LEN: usize = 8;
 /// archive after it. ZIP headers are swept for in all of it.
 const MAX_STUB: usize = 1 << 20;
 
-/// Where `signature` starts in the first [`MAX_STUB`] bytes of `data`;
-/// the bytes searched are charged first. `Unreadable` when it is not
-/// there.
-fn find_signature(data: &[u8], signature: &[u8], budget: &mut Budget) -> Result<usize, Fail> {
+/// Every place `signature` starts in the first [`MAX_STUB`] bytes of
+/// `data`: an extractor that finds a damaged archive at the first tries
+/// the next. The bytes searched are charged first.
+fn find_signatures(data: &[u8], signature: &[u8], budget: &mut Budget) -> Result<Vec<usize>, Fail> {
     let window = &data[..data.len().min(MAX_STUB + signature.len())];
     budget.search(window.len())?;
-    memmem::find(window, signature).ok_or(Fail::Unreadable)
+    Ok(memmem::find_iter(window, signature).collect())
 }
 
 /// The fields a part must give once: readers that take the first and
@@ -706,15 +715,45 @@ impl Scanner<'_> {
             .unwrap_or_default();
         // The sweep reads every name mail-parser reads and more (a test
         // holds it to that on every message of the corpus).
-        let names = match header::names(header, &mut self.budget) {
-            Ok(names) => names,
+        let swept = match header::sweep(header, &mut self.budget) {
+            Ok(swept) => swept,
             Err(fail) => return self.fail(&[], fail),
         };
-        let _names = cost::Held::new(names.iter().map(String::len).sum());
-        for name in &names {
+        // The sweep's names and mail-parser's, which decodes what the
+        // sweep may not (other charsets, lax encoded words).
+        let mut names = swept.names;
+        let mut seen: std::collections::HashSet<String> = names.iter().cloned().collect();
+        for name in part_names(node) {
+            if !name.is_empty() && !seen.contains(name) {
+                if let Err(fail) = self.budget.names(name.len()) {
+                    return self.fail(&[], fail);
+                }
+                seen.insert(name.to_owned());
+                names.push(name.to_owned());
+            }
+        }
+        // An inline web resource (a page's script or image, named by its
+        // URL) is no attachment: its `Content-Location` names nothing.
+        let web_resource = (node.media_type.eq_ignore_ascii_case("text")
+            || node.media_type.eq_ignore_ascii_case("image"))
+            && node.disposition.is_none();
+        let location = if web_resource {
+            Vec::new()
+        } else {
+            swept.location
+        };
+        let _names = cost::Held::new(
+            names
+                .iter()
+                .chain(&location)
+                .map(|n| NAME_OVERHEAD + n.len())
+                .sum(),
+        );
+        for name in names.iter().chain(&location) {
             self.check(&[], name)?;
         }
-        let path = [names.first().map_or_else(String::new, |n| found(n))];
+        let first = names.first().or(location.first());
+        let path = [first.map_or_else(String::new, |n| found(n))];
         let sound = match node.is_multipart() {
             true => sound_multipart(raw, node, &mut self.budget),
             false => Ok(true),
@@ -763,7 +802,7 @@ impl Scanner<'_> {
         }
         // A text body without a name is a body; anything else may be an
         // archive, whatever its name says.
-        if node.is_text() && names.is_empty() {
+        if node.is_text() && names.is_empty() && location.is_empty() {
             return Ok(());
         }
         let readings = match transfer::readings(raw, node, &mut self.budget) {
@@ -816,31 +855,34 @@ impl Scanner<'_> {
             return Ok(());
         }
         for (kind, magic) in [(Kind::Rar, RAR_MAGIC), (Kind::SevenZ, SEVENZ_MAGIC)] {
-            let start = match find_signature(data, magic, &mut self.budget) {
-                Ok(start) => start,
-                Err(Fail::Unreadable) if claimed == Some(kind) => {
-                    self.unchecked(path);
-                    continue;
-                }
-                Err(Fail::Unreadable) => continue,
-                Err(Fail::Limit) => return self.fail(path, Fail::Limit),
+            let starts = match find_signatures(data, magic, &mut self.budget) {
+                Ok(starts) => starts,
+                Err(fail) => return self.fail(path, fail),
             };
-            let read = match kind {
-                Kind::Rar => rar::encrypted(&data[start..], &mut self.budget),
-                _ => sevenz::encrypted(&data[start..], &mut self.budget),
-            };
-            match read {
-                Ok(true) => {
-                    return Err(Halt::Refused(Refusal::new(
-                        RefusalKind::Encrypted,
-                        path.to_vec(),
-                    )));
+            // Each place is tried, a damaged one first included; a
+            // password anywhere refuses.
+            let mut opened = false;
+            for start in starts {
+                let read = match kind {
+                    Kind::Rar => rar::encrypted(&data[start..], &mut self.budget),
+                    _ => sevenz::encrypted(&data[start..], &mut self.budget),
+                };
+                match read {
+                    Ok(true) => {
+                        return Err(Halt::Refused(Refusal::new(
+                            RefusalKind::Encrypted,
+                            path.to_vec(),
+                        )));
+                    }
+                    Ok(false) => opened = true,
+                    // A signature no reader can open past holds no file.
+                    Err(Fail::Unreadable) => {}
+                    Err(fail) => return self.fail(path, fail),
                 }
-                Ok(false) => {}
-                // A signature no reader can open past holds no file: only
-                // what is claimed to be an archive must be one.
-                Err(Fail::Unreadable) if claimed != Some(kind) => {}
-                Err(fail) => self.fail(path, fail)?,
+            }
+            // What is claimed to be an archive must be one.
+            if !opened && claimed == Some(kind) {
+                self.unchecked(path);
             }
         }
         Ok(())
@@ -866,33 +908,54 @@ impl Scanner<'_> {
         }
         for entry in &archive.entries {
             let inner = within(path, entry.names.first().map_or("", String::as_str));
-            if entry.encrypted || entry.names.iter().any(|n| apple_double(n)) {
-                // An encrypted entry is refused above when passwords
-                // matter, and otherwise accepted unseen, by the
-                // administrator's choice. An AppleDouble file is metadata
-                // whatever its name says.
+            if entry.encrypted {
+                // Refused above when passwords matter; otherwise accepted
+                // unseen, by the administrator's choice.
                 continue;
             }
-            let named = entry.names.iter().find_map(|n| kind_by_name(n));
+            // An AppleDouble file is metadata: whatever its name or bytes
+            // say, it claims no archive, but what it holds is swept for
+            // names like any other bytes.
+            let apple_name = entry.names.iter().any(|n| apple_double(n));
+            let named = if apple_name {
+                None
+            } else {
+                entry.names.iter().find_map(|n| kind_by_name(n))
+            };
             let head = match archive.extract(entry, Some(MAGIC_LEN), &mut self.budget) {
                 Ok(head) => head,
-                Err(Fail::Unreadable) if !entry.listed => continue,
+                // A directory entry has no data to miss, and in a piece of
+                // a split archive the data may go on in the next piece.
+                Err(Fail::Unreadable)
+                    if !entry.listed
+                        || apple_name
+                        || archive.is_piece()
+                        || entry.names.iter().all(|n| n.ends_with('/')) =>
+                {
+                    continue;
+                }
                 Err(fail) => {
                     self.fail(&inner, fail)?;
                     continue;
                 }
             };
-            if head.starts_with(APPLE_DOUBLE) {
+            let apple = apple_name || head.starts_with(APPLE_DOUBLE);
+            let kind = if apple {
+                None
+            } else {
+                kind_by_bytes(&head).or(named)
+            };
+            if kind.is_none() && !apple {
                 continue;
             }
-            let Some(kind) = kind_by_bytes(&head).or(named) else {
-                continue;
-            };
-            let claimed = entry.listed.then_some(kind);
+            // What claims nothing is opened only for the names it holds.
+            let claimed = kind.filter(|_| entry.listed);
             if depth + 1 >= MAX_NESTING {
                 // Deeper than rule 2 opens: a ZIP is unchecked, and so is
                 // a RAR or 7z when passwords matter.
-                if entry.listed && (kind == Kind::Zip || self.blocks_encrypted()) {
+                if let Some(kind) = claimed
+                    && (kind == Kind::Zip || self.blocks_encrypted())
+                {
                     self.unchecked(&inner);
                 }
                 continue;
@@ -905,7 +968,7 @@ impl Scanner<'_> {
                         .unwrap_or_else(|| self.ledger.buffer());
                     self.contents(&inner, &content, claimed, depth + 1, origin)?;
                 }
-                Err(Fail::Unreadable) if !entry.listed => {}
+                Err(Fail::Unreadable) if claimed.is_none() || archive.is_piece() => {}
                 Err(fail) => self.fail(&inner, fail)?,
             }
         }
@@ -925,9 +988,7 @@ fn apple_double(name: &str) -> bool {
 }
 
 /// The names mail-parser reads for the part: each `filename` of its
-/// disposition and each `name` of its type. Only tests use it, to hold the
-/// sweep to being a superset of it.
-#[cfg(test)]
+/// disposition and each `name` of its type, decoded its way.
 fn part_names(node: &BodyNode) -> Vec<&str> {
     let disposition = node.disposition.iter().flat_map(|(_, params)| params);
     disposition
