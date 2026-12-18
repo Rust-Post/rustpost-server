@@ -12,11 +12,12 @@
 //! sending server and never bounced later. Submission is never filtered.
 //!
 //! Blocked attachment types (docs/attachments.md) are checked inbound at
-//! the end of DATA, before the filter, against the policy of every
-//! recipient's domain read again then; one transaction only holds
-//! recipients whose policies have the same effect (rule 5), which
-//! [`TransactionPolicies`] decides. Submission is checked by
-//! [`Mail::submit_from`] (rule 6).
+//! the end of DATA, after the spam filter, in the bytes that are stored
+//! (rule 12), against the policy of every recipient's domain read again
+//! then: a message the filter rejects is answered as spam, not for its
+//! attachments. One transaction only holds recipients whose policies have
+//! the same effect (rule 5), which [`TransactionPolicies`] decides.
+//! Submission is checked by [`Mail::submit_from`] (rule 6).
 
 use anyhow::Context;
 use base64::Engine;

@@ -498,7 +498,8 @@ section 6.
   as it exists then (after the domain is deleted and created again there
   is nothing to overwrite).
 - `{name}` is read as the lookup reads it: lower case, a trailing dot
-  dropped, for the permission check too.
+  dropped, for the permission check too. 403 comes first, then 404 for
+  an unknown domain whatever the body, then 422, then 409.
 - Revisions come from one sequence for every domain: a revision is never
   given twice, not even to a domain deleted and created again.
 - `saveId` is an id the console chooses for each save, 1 to 64
@@ -651,10 +652,10 @@ belong to a kind are absent. Clients ignore kinds they do not know.
 |---|---|---|---|
 | `received` | inbound | `clientIp`, `helo`, `tls` (bool) | the message came in from that host |
 | `filtered` | inbound | `action`, `score` | the filter decided; the details are in `verdict` |
-| `sieve` | both | `recipient`, `script` (name, null when none ran), `result` (`kept` \| `filed` \| `discarded` \| `rejected` \| `error` \| `skipped`), `mailboxes` (`[{ "path", "role" }]`), `notes` (`missing_mailbox`, `create_limit`, `junk_kept`, `redirect_policy`, `redirect_limit`, `redirect_daily_limit`, `redirect_junk`, `suspended`, `disabled`), `error` (`line L, column C: …` or null), `steps` | what the recipient's mail filter decided (docs/sieve.md 3.9). Outbound: for local recipients of the queue |
+| `sieve` | both | `recipient`, `script` (name, null when none ran), `result` (`kept` \| `filed` \| `discarded` \| `rejected` \| `error` \| `skipped`), `mailboxes` (`[{ "path", "role" }]`), `notes` (`missing_mailbox`, `create_limit`, `junk_kept`, `redirect_policy`, `redirect_limit`, `redirect_attachment`, `redirect_daily_limit`, `redirect_junk`, `suspended`, `disabled`), `error` (`line L, column C: …` or null), `steps` | what the recipient's mail filter decided (docs/sieve.md 3.9). Outbound: for local recipients of the queue |
 | `delivered` | both | `recipient`, `mailbox` (the folder's role: `inbox`, `junk`, `trash`, `archive`, … or `other`), `path`, and `local: true` in outbound traces | stored in that folder; one event per folder. Traces written before mail filters have `inbox` or `junk` and no `path` |
 | `redirected` | both | `recipient`, `to` (addresses), `queueId` | the filter queued a redirected copy; the copy has its own outbound trace with `submitted.source: "filter"` |
-| `autoreply` | both | `recipient`, `source` (`vacation_response` \| `script`), `to`, `sent` (bool), `reason` (`not_stored`, `spam`, `null_sender`, `own_address`, `auto_submitted`, `list`, `bulk`, `automated_sender`, `not_addressed`, `recent`, `limit`; null when sent), `queueId` | an automatic reply was or was not sent; a sent one has its own outbound trace with `submitted.source: "autoreply"` and a null sender |
+| `autoreply` | both | `recipient`, `source` (`vacation_response` \| `script`), `to`, `sent` (bool), `reason` (`not_stored`, `spam`, `null_sender`, `own_address`, `auto_submitted`, `list`, `bulk`, `automated_sender`, `not_addressed`, `recent`, `limit`, `attachment`; null when sent), `queueId` | an automatic reply was or was not sent; a sent one has its own outbound trace with `submitted.source: "autoreply"` and a null sender |
 | `rejected` | inbound | `recipient` (null after DATA), `stage` (`rcpt` \| `data`), `reason`, `reply` | refused with `reply`. `reason`: `unknown_recipient`, `relay_denied`, `dnsbl`, `blocked` (stage `rcpt`), `attachment`, `spam`, `dmarc`, `dnsbl`, `blocked`, `sieve` (stage `data`); `attachment` is a blocked attachment type or a password-protected archive (docs/attachments.md), `blocked` is the administrator's block list, `sieve` means every recipient's filter refused it |
 | `deferred` | inbound | `recipient`, `reply` | we could not store it and answered 4xx |
 | `submitted` | outbound | `account`, `source`, `clientIp` (null for web), `tls` (bool) | a signed-in user handed it in |

@@ -602,3 +602,28 @@ async fn a_domain_deleted_while_its_policy_is_saved_is_not_found() {
     let (status, _) = env.send("GET", path, None, &root).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unknown_domain_is_not_found_whatever_the_body() {
+    let env = env().await;
+    let root = env.login("root@example.org").await;
+    let path = "/api/admin/domains/nope.test/attachments";
+    for body in [
+        json!({ "enabled": true }),
+        json!({ "enabled": "yes", "useDefaults": true, "blockEncrypted": false,
+                "expectedRevision": -1 }),
+        put(true, false, json!(["not valid!"]), false, 0),
+    ] {
+        let (status, problem) = env.send("PUT", path, Some(body.clone()), &root).await;
+        assert_eq!(
+            (status, &problem["code"]),
+            (StatusCode::NOT_FOUND, &json!("not_found")),
+            "{body}"
+        );
+    }
+    // A domain that exists answers the same bodies with 422.
+    let (status, _) = env
+        .send("PUT", PATH, Some(json!({ "enabled": true })), &root)
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}

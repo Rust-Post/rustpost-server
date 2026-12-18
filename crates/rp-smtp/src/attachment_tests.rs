@@ -21,6 +21,10 @@ struct Server {
 /// `example.org` with ana, `other.org` with luis and an alias of ana,
 /// `third.org` with eva; one organization.
 async fn server() -> Server {
+    server_with(Config::new("mx.example.org")).await
+}
+
+async fn server_with(config: Config) -> Server {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(rp_store_postgres::testing::store().await);
     let blobs = FsBlobStore::new(dir.path().join("blobs"));
@@ -47,7 +51,7 @@ async fn server() -> Server {
         .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(serve(listener, mail.clone(), Config::new("mx.example.org")));
+    tokio::spawn(serve(listener, mail.clone(), config));
     Server {
         _dir: dir,
         store,
@@ -354,4 +358,52 @@ async fn the_bytes_checked_are_the_bytes_stored() {
     let reply = c.data(message).await;
     assert_eq!(reply, "550 5.7.1 attachment type not allowed: evil.exe");
     assert_eq!(inbox_len(&server.mail, "ana@example.org").await, 0);
+}
+
+/// Rule 12 with the spam filter on: the filter strips a forged
+/// `Authentication-Results` of ours, continuation and all, so the
+/// `name=evil.exe` it carried is not in the bytes stored, which are those
+/// checked: the message is accepted.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_filters_changes_are_in_the_bytes_checked() {
+    let mut config = Config::new("mx.example.org");
+    let filter = rp_antispam::Config::new("mx.example.org");
+    let dns = rp_antispam::StaticDns::new();
+    config.filter = Some(Arc::new(rp_antispam::Filter::new(
+        filter,
+        rp_antispam::Resolver::fixed(dns).unwrap(),
+    )));
+    let server = server_with(config).await;
+    let message = "Authentication-Results: mx.example.org; spf=pass\r\n name=evil.exe\r\n\
+                   From: x@remote.test\r\nTo: ana@example.org\r\nSubject: s\r\n\r\nhi\r\n";
+    let as_received = server
+        .mail
+        .attachment_refusal(
+            Arc::new(message.as_bytes().to_vec()),
+            vec![rp_mail::attachments::Policy::builtin()],
+        )
+        .await
+        .unwrap();
+    assert!(as_received.is_some());
+    let mut c = Client::connect(&server).await;
+    c.send("MAIL FROM:<x@remote.test>\r\n").await;
+    assert!(c.rcpt("ana@example.org").await.starts_with("250"));
+    let reply = c.data(message).await;
+    assert!(reply.starts_with("250"), "{reply}");
+    // Stored (in Junk, for the forged field), without the field.
+    let ana = server
+        .mail
+        .lookup_recipient("ana@example.org")
+        .await
+        .unwrap()
+        .unwrap();
+    let mut stored = Vec::new();
+    for mailbox in server.mail.mailboxes(ana.id).await.unwrap() {
+        for row in server.mail.messages(ana.id, mailbox.id).await.unwrap() {
+            stored.push(server.mail.raw(ana.org_id, &row).await.unwrap());
+        }
+    }
+    assert_eq!(stored.len(), 1);
+    let stored = String::from_utf8_lossy(&stored[0]);
+    assert!(!stored.contains("name=evil.exe"), "{stored}");
 }

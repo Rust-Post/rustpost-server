@@ -137,23 +137,47 @@ and 7z archives (only their password protection is judged).
    it in another transaction (RFC 5321 4.5.3.1.10). At the end of DATA the
    message is checked against the policy of every recipient, read again
    then; if any refuses it, the whole message is refused with `550 5.7.1`.
-   Nothing is stored and no bounce is sent by us.
-6. Outbound mail (SMTP submission, JMAP `EmailSubmission/set`, MCP send,
-   anything through `Mail::submit_from`): the policy is that of the domain
-   of the envelope sender (`MAIL FROM`, which must be one of the account's
-   addresses). A refused message is not queued and does not count
-   against the sending rate: `554 5.7.1` in SMTP, `forbiddenToSend` in
-   JMAP, with the reason of section 3. A check that fails before the
-   message is queued (a policy that cannot be read) sends nothing either:
-   `451 4.3.0` in SMTP, and in JMAP the SetError `serverFail` ("nothing
-   was sent"), never a failed method, which a client must read as "may
-   have gone out".
+   Nothing is stored and no bounce is sent by us. The check runs after
+   the spam filter, on the bytes that would be stored (rule 12): a message
+   the filter rejects is answered as spam, not for its attachments.
+6. Outbound mail: every message reaches the outbound queue through one
+   function, which checks the bytes queued (rule 12) against the policy
+   its kind names, and nothing else writes a queue row (a test fails when
+   another call site appears):
+   - submissions (SMTP submission, JMAP `EmailSubmission/set`, MCP send,
+     calendar invitations and replies, anything through
+     `Mail::submit_from`): the domain of the envelope sender (`MAIL FROM`,
+     which must be one of the account's addresses);
+   - mail the server writes for an account (out-of-office and Sieve
+     `vacation` replies, `:mime` ones included): the domain of the address
+     it is sent from, its `From`, though its envelope sender is null. A
+     refused reply is not sent; the trace says `reason: "attachment"`;
+   - Sieve redirects: the domain of the address that received the
+     message. A refused copy is not sent and the message is kept, with
+     the note `redirect_attachment`;
+   - a filter's refusal notice (a report that carries the refused
+     message's header only): the built-in list. DSNs of the queue are not
+     queued: they go to the sender's own mailbox, and carry the original
+     message's header only (`text/rfc822-headers`), so they are not
+     checked.
+
+   A refused message is not queued and does not count against the
+   sending rate: `554 5.7.1` in SMTP, `forbiddenToSend` in JMAP, with the
+   reason of section 3. A check that fails before the message is queued
+   (a policy that cannot be read, a blob that cannot be stored) sends
+   nothing either, and gives back what it took of the rate: `451 4.3.0`
+   in SMTP, and in JMAP the SetError `serverFail` ("nothing was sent"),
+   never a failed method, which a client must read as "may have gone
+   out".
 7. Local delivery from the queue (mail between users of this server, Sieve
    redirects to a local address) checks rule 5's policy for each local
    recipient as well, once the recipient is known: one gone since the
    message was queued fails with `5.1.1` whatever the message holds. A
    refused recipient fails for good with `5.7.1`, and the usual DSN tells
-   the (local, authenticated) sender.
+   the (local, authenticated) sender. Two addresses of one account get
+   one copy: when the first is delivered and the second's domain refuses
+   the message, the DSN reports the second as failed with `5.7.1` though
+   the account has the message through the first.
 8. Messages that do not travel are not checked: IMAP `APPEND`, JMAP
    `Email/import` and `Email/set` drafts, notes written over MCP.
 9. A domain without a stored policy uses the default: enabled, the
@@ -320,7 +344,10 @@ sets `save_id` to the one sent, or to NULL.
 | `PUT /api/admin/domains/{name}/attachments` `UpdateAttachmentPolicy` | server_admin; domain_admin of it | `AttachmentPolicy`; 401 `auth.required`; 403 `admin.forbidden` (also for a domain the caller does not administer that does not exist); 404 `not_found` for an unknown domain, also when it is deleted while the save is made; 409 `attachments.changed`; 422 `request.invalid` with `extension.invalid` on `extensions[i]`, `value.range` on `extensions`, `value.required` on `extensions` (left out with `useDefaults` false), `value.invalid` on `saveId`, or a body that does not have the shape: `value.required` on a missing field, `value.invalid` on a field of the wrong type (`extensions[i]` that is not a string, `extensions` that is not a list, an `expectedRevision` that is not an integer from 0 to 2^64 - 1) |
 
 `{name}` is read as the lookup reads it, lower case and without a
-trailing dot, for the permission too.
+trailing dot, for the permission too. The answers go in this order: 403
+for a domain the caller does not administer, then 404 for an unknown
+domain whatever the body says (the resource does not exist), then 422 for
+the body, then 409.
 
 ```jsonc
 // AttachmentPolicy

@@ -166,10 +166,15 @@ pub async fn update_policy(
     State(admin): State<Admin>,
     authz: Authz,
     Path(name): Path<String>,
-    JsonBody(body): JsonBody<UpdateAttachmentPolicy>,
+    body: std::result::Result<JsonBody<UpdateAttachmentPolicy>, ApiError>,
 ) -> Result<Json<AttachmentPolicy>> {
     let name = domain_of_path(name);
     authz.require_domain(&name)?;
+    // An unknown domain is 404 whatever the body says: the resource does
+    // not exist (docs/attachments.md 6). The save finds it gone too, if
+    // it is deleted after this.
+    admin.mail.attachment_policy(&name).await?;
+    let JsonBody(body) = body?;
     let extensions = match (body.use_defaults, body.extensions) {
         (true, list) => list.unwrap_or_default(),
         (false, Some(list)) => list,
