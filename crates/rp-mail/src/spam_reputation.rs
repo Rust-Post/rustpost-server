@@ -591,14 +591,15 @@ impl TrainingListener for ReputationTrainer {
     fn trained<'a>(
         &'a self,
         event: &'a Trained<'a>,
-    ) -> BoxFuture<'a, std::result::Result<(), String>> {
+    ) -> BoxFuture<'a, std::result::Result<(), rp_spam::Untaken>> {
         Box::pin(async move {
             match self.train(event).await {
                 Ok(Reported::Applied(_)) => Ok(()),
-                // Rule 1: the feedback queue tells it again with its
-                // back-off.
-                Ok(Reported::NotYet) => Err(NOT_YET.to_owned()),
-                Err(e) => Err(e.to_string()),
+                // Rule 1: a fact about this event, not the listener: the
+                // feedback queue tells it again later, spending no try and
+                // backing the listener off nowhere.
+                Ok(Reported::NotYet) => Err(rp_spam::Untaken::NotYet(NOT_YET.to_owned())),
+                Err(e) => Err(rp_spam::Untaken::Failed(e.to_string())),
             }
         })
     }

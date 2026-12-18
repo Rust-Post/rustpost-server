@@ -449,8 +449,9 @@ impl Mail {
         if !self.store.domain_exists(&domain).await? {
             return Err(SpamError::NotFound);
         }
-        let policy: DomainPolicy =
-            serde_json::from_value(document).map_err(|_| invalid("", "value.invalid"))?;
+        // Typed, then validated below; read as the admin API reads bodies.
+        let policy = <DomainPolicy as serde::Deserialize>::deserialize(document)
+            .map_err(|_| invalid("", "value.invalid"))?;
         let errors = policy.validate();
         if !errors.is_empty() {
             return Err(SpamError::Invalid(errors));
@@ -488,8 +489,9 @@ impl Mail {
         account: AccountId,
         document: Value,
     ) -> SpamResult<UserPreference> {
-        let preference: UserPreference =
-            serde_json::from_value(document).map_err(|_| invalid("", "value.invalid"))?;
+        // Typed: an enum and a flag, nothing left to validate.
+        let preference = <UserPreference as serde::Deserialize>::deserialize(document)
+            .map_err(|_| invalid("", "value.invalid"))?;
         let text = serde_json::to_string(&preference).unwrap_or_default();
         self.store
             .spam()

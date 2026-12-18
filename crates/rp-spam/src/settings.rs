@@ -892,7 +892,7 @@ fn valid_http_url(text: &str) -> bool {
 /// Deserializes, turning serde's error into one field error at the path it
 /// names (the first segment serde mentions, or the document).
 fn serde_path_to_error_free(value: serde_json::Value) -> Result<Settings, Vec<FieldError>> {
-    serde_json::from_value(value).map_err(|error| {
+    Settings::deserialize(value).map_err(|error| {
         let text = error.to_string();
         let field = text
             .split('`')

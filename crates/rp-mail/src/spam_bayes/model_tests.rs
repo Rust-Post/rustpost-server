@@ -20,6 +20,12 @@
 //! account gave it (rule 10). Each user move takes a second, so no two
 //! labels tie.
 //!
+//! A second listener, the waiter, answers "not yet" for some rows until
+//! their record appears (as reputation does before a delivery record is
+//! written): that must stall the row's record, spend no try, back the
+//! waiter off nowhere (its other rows are told on time), and the row must
+//! be told once its record is there.
+//!
 //! Every rule is checked after every step. On a failure the test prints
 //! the seed and the trace; `RUSTPOST_MODEL_SEED=<n>` replays one seed and
 //! `RUSTPOST_MODEL_SEEDS=<n>` sets how many run.
@@ -35,7 +41,7 @@ use rp_spam::bayes::Scope;
 use rp_spam::engine::BoxFuture;
 use rp_spam::metrics::Metrics;
 use rp_spam::settings::Limits;
-use rp_spam::{MessageView, Trained};
+use rp_spam::{MessageView, Trained, Untaken};
 use rp_store::StoreError;
 use rp_store::spam::{
     BayesScopeKey, BayesScopeOutcome, BayesTrainOutcome, BayesTraining, FEEDBACK_DONE,
@@ -134,6 +140,29 @@ struct World {
     corpus: HashMap<Vec<u8>, (String, u128)>,
     /// Reading any message panics (a direct test sets it).
     load_panics: bool,
+    /// When the waiter can take each row (its record appears); absent:
+    /// at once.
+    ready_at: HashMap<String, i64>,
+    /// Rows the waiter took.
+    waiter_told: BTreeSet<String>,
+    /// The waiter's last answer per row, as the worker got it.
+    waiter_answer: HashMap<String, Heard>,
+    /// Rows the waiter answered "not yet" for.
+    waiter_not_yet: BTreeSet<String>,
+    /// Per worker: the waiter failed (not "not yet") since it last took
+    /// a row, so the worker may back it off.
+    waiter_failed: HashMap<usize, bool>,
+    /// Rows whose waiter record was given up while its last answer was
+    /// "not yet".
+    waiter_gave_up_not_yet: BTreeSet<String>,
+}
+
+/// What a listener answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Heard {
+    Took,
+    NotYet,
+    Failed,
 }
 
 fn raw_of(account: usize, email: EmailId) -> Vec<u8> {
@@ -217,6 +246,12 @@ impl World {
             reads: HashMap::new(),
             corpus: HashMap::new(),
             load_panics: false,
+            ready_at: HashMap::new(),
+            waiter_told: BTreeSet::new(),
+            waiter_answer: HashMap::new(),
+            waiter_not_yet: BTreeSet::new(),
+            waiter_failed: HashMap::new(),
+            waiter_gave_up_not_yet: BTreeSet::new(),
         }
     }
 
@@ -400,7 +435,12 @@ impl World {
                     _ => false,
                 };
                 if !ok {
-                    return Err(format!("{account} ({source}) trained {scope:?}"));
+                    // The case only: nothing derived from the account,
+                    // which the trace before this message identifies.
+                    return Err(format!(
+                        "an account's {source} feedback trained a {} scope not its own",
+                        scope.kind
+                    ));
                 }
             }
         }
@@ -439,7 +479,7 @@ impl World {
                 .or_default()
                 .push(row);
         }
-        for (account_index, (account, _)) in self.accounts.iter().enumerate() {
+        for (slot, (account, _)) in self.accounts.iter().enumerate() {
             for email in (0..EMAILS).chain([POISON]) {
                 // In id order.
                 let Some(rows) = by_email.get(&(*account, email)) else {
@@ -450,7 +490,7 @@ impl World {
                 };
                 // The last explicit action wins (rule 2).
                 if latest.state == FEEDBACK_TRAINED || latest.state == FEEDBACK_DONE {
-                    let digest = self.digests[&(account_index, email)].clone();
+                    let digest = self.digests[&(slot, email)].clone();
                     let scope = key_of(&Scope::User(account.to_string()));
                     let learned = self
                         .trainings
@@ -458,13 +498,13 @@ impl World {
                         .map(|l| l.label.clone());
                     if learned.as_deref() != Some(latest.label.as_str()) {
                         return Err(format!(
-                            "{account} email {email}: latest row {} says {}, the user scope holds {learned:?}",
+                            "account #{slot} email {email}: latest row {} says {}, the user scope holds {learned:?}",
                             latest.id, latest.label
                         ));
                     }
                 }
                 // The listeners heard of every learned row (rule 6).
-                let exists = matches!(self.messages.get(&(account_index, email)), Some(Some(_)));
+                let exists = matches!(self.messages.get(&(slot, email)), Some(Some(_)));
                 for row in rows {
                     let accounted = told.contains(row.id.as_str())
                         || self.tells.keys().any(|(r, _)| *r == row.id)
@@ -503,7 +543,7 @@ impl World {
                     let heard = heard_last.get(&(*account, email)).copied();
                     if heard != Some(row.label.as_str()) {
                         return Err(format!(
-                            "{account} email {email}: learned {} last, listeners last heard {heard:?}",
+                            "account #{slot} email {email}: learned {} last, listeners last heard {heard:?}",
                             row.label
                         ));
                     }
@@ -524,7 +564,7 @@ impl World {
                     .count() as u64;
                 if learned > self.policy.daily_limit + slack {
                     return Err(format!(
-                        "{account} learned {learned} in a day, over {}",
+                        "account #{slot} learned {learned} in a day, over {}",
                         self.policy.daily_limit
                     ));
                 }
@@ -689,6 +729,131 @@ impl FakeIo {
     }
 }
 
+impl FakeIo {
+    /// The learner: fails, loses its answer and panics like any request,
+    /// and is down for hours at a time.
+    fn tell_learner<'a>(
+        &'a self,
+        row: &'a SpamFeedbackRecord,
+        event: &'a Trained<'a>,
+    ) -> BoxFuture<'a, std::result::Result<(), Untaken>> {
+        let (id, account, email, label) = (
+            row.id.clone(),
+            row.account,
+            row.email,
+            event.label.as_str().to_owned(),
+        );
+        let (digest, given_at) = (event.view.digest.to_vec(), event.given.order);
+        let me = self.worker;
+        let mut call = op(&self.world, &self.who(), "tell", true, move |w| {
+            // Rule 7: a worker that lost the lease tells only what it
+            // checked the lease for after learning it.
+            let checked = w.lease_ok.get(&me).copied().unwrap_or(0);
+            let trained = w.last_train.get(&me).copied().unwrap_or(0);
+            if w.lease != Some(me) && checked < trained {
+                let why = format!("worker {me} told {id} after losing the lease, unchecked");
+                w.violations.push(why);
+            }
+            if w.now < w.learner_down_until {
+                w.log(format!("  -> the learner is down: {id} not told"));
+                return Err(backend("the learner is down"));
+            }
+            w.log(format!("  -> told {id} {label} given at {given_at}"));
+            // As the corpus keeps it: one label per (organization, digest),
+            // replaced only by one given at the same time or later.
+            let keep = w.corpus.get(&digest).is_none_or(|(_, at)| *at <= given_at);
+            if keep {
+                w.corpus.insert(digest, (label.clone(), given_at));
+            }
+            w.events.push((id, account, email, label));
+            Ok(())
+        });
+        {
+            let mut w = self.world.lock().unwrap();
+            let panics = w.panics;
+            call.panics = w.rng.chance(panics);
+        }
+        Box::pin(async move {
+            // As the real `tell`: a learner's panic is its failure.
+            match CatchPanic(Box::pin(call)).await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(error)) => Err(Untaken::Failed(error.to_string())),
+                Err(panic) => Err(Untaken::Failed(format!("panicked: {panic}"))),
+            }
+        })
+    }
+
+    /// The waiter: answers "not yet" until the row's record appears, and
+    /// fails and loses its answer like any request.
+    fn tell_waiter<'a>(
+        &'a self,
+        row: &'a SpamFeedbackRecord,
+    ) -> BoxFuture<'a, std::result::Result<(), Untaken>> {
+        let id = row.id.clone();
+        let call = op(&self.world, &self.who(), "tell waiter", true, {
+            let id = id.clone();
+            move |w| {
+                let ready = w.ready_at.get(&id).copied().unwrap_or(0);
+                if w.now < ready {
+                    w.log(format!("  -> the waiter: {id} not yet (until {ready})"));
+                    return Ok(false);
+                }
+                w.log(format!("  -> the waiter took {id}"));
+                w.waiter_told.insert(id);
+                Ok(true)
+            }
+        });
+        let world = self.world.clone();
+        let me = self.worker;
+        Box::pin(async move {
+            let (answer, heard) = match call.await {
+                Ok(true) => (Ok(()), Heard::Took),
+                Ok(false) => (Err(Untaken::NotYet("no record".into())), Heard::NotYet),
+                Err(error) => (Err(Untaken::Failed(error.to_string())), Heard::Failed),
+            };
+            let mut w = world.lock().unwrap();
+            w.waiter_answer.insert(id.clone(), heard);
+            match heard {
+                Heard::Took => {
+                    w.waiter_failed.insert(me, false);
+                }
+                Heard::Failed => {
+                    w.waiter_failed.insert(me, true);
+                }
+                Heard::NotYet => {
+                    w.waiter_not_yet.insert(id);
+                }
+            }
+            answer
+        })
+    }
+}
+
+/// Queue rule 6: a worker backs the waiter off only after it failed, never
+/// for "not yet".
+fn check_backing_off(w: &mut World, worker: usize, listener: &str, error: &str) {
+    if listener == WAITER
+        && error == "backing off"
+        && !w.waiter_failed.get(&worker).copied().unwrap_or(false)
+    {
+        let why = format!("worker {worker} backs the waiter off, but it only answered \"not yet\"");
+        w.violations.push(why);
+    }
+}
+
+/// Queue rule 6: "not yet" spends no try. `attempts` is what the record
+/// holds after the answer, `before` what it held before (none: a first
+/// tell).
+fn check_no_try_spent(w: &mut World, id: &str, listener: &str, before: Option<i32>, attempts: i32) {
+    if listener == WAITER && w.waiter_answer.get(id) == Some(&Heard::NotYet) {
+        let spent = attempts > before.unwrap_or(0);
+        if spent {
+            let why = format!("\"not yet\" for {id} spent a try ({before:?} -> {attempts})");
+            w.violations.push(why);
+        }
+    }
+}
+
 impl FeedbackIo for FakeIo {
     fn now(&self) -> i64 {
         self.world.lock().unwrap().now
@@ -850,7 +1015,7 @@ impl FeedbackIo for FakeIo {
     }
 
     fn learners(&self) -> Vec<String> {
-        vec![LEARNER.to_owned()]
+        vec![LEARNER.to_owned(), WAITER.to_owned()]
     }
 
     fn tell<'a>(
@@ -858,56 +1023,24 @@ impl FeedbackIo for FakeIo {
         row: &'a SpamFeedbackRecord,
         event: &'a Trained<'a>,
         only: &'a [String],
-    ) -> BoxFuture<'a, Vec<(String, std::result::Result<(), String>)>> {
-        if !only.iter().any(|name| name == LEARNER) {
-            return Box::pin(async { Vec::new() });
-        }
-        let (id, account, email, label) = (
-            row.id.clone(),
-            row.account,
-            row.email,
-            event.label.as_str().to_owned(),
-        );
-        let (digest, given_at) = (event.view.digest.to_vec(), event.given.order);
-        let me = self.worker;
-        // The learner fails, loses its answer and panics like any
-        // request, and is down for hours at a time.
-        let mut call = op(&self.world, &self.who(), "tell", true, move |w| {
-            // Rule 7: a worker that lost the lease tells only what it
-            // checked the lease for after learning it.
-            let checked = w.lease_ok.get(&me).copied().unwrap_or(0);
-            let trained = w.last_train.get(&me).copied().unwrap_or(0);
-            if w.lease != Some(me) && checked < trained {
-                let why = format!("worker {me} told {id} after losing the lease, unchecked");
-                w.violations.push(why);
-            }
-            if w.now < w.learner_down_until {
-                w.log(format!("  -> the learner is down: {id} not told"));
-                return Err(backend("the learner is down"));
-            }
-            w.log(format!("  -> told {id} {label} given at {given_at}"));
-            // As the corpus keeps it: one label per (organization, digest),
-            // replaced only by one given at the same time or later.
-            let keep = w.corpus.get(&digest).is_none_or(|(_, at)| *at <= given_at);
-            if keep {
-                w.corpus.insert(digest, (label.clone(), given_at));
-            }
-            w.events.push((id, account, email, label));
-            Ok(())
-        });
-        {
-            let mut w = self.world.lock().unwrap();
-            let panics = w.panics;
-            call.panics = w.rng.chance(panics);
-        }
+    ) -> BoxFuture<'a, Vec<(String, std::result::Result<(), Untaken>)>> {
+        let learner = only
+            .iter()
+            .any(|name| name == LEARNER)
+            .then(|| self.tell_learner(row, event));
+        let waiter = only
+            .iter()
+            .any(|name| name == WAITER)
+            .then(|| self.tell_waiter(row));
         Box::pin(async move {
-            // As the real `tell`: a learner's panic is its failure.
-            let answer = match CatchPanic(Box::pin(call)).await {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(error)) => Err(error.to_string()),
-                Err(panic) => Err(format!("panicked: {panic}")),
-            };
-            vec![(LEARNER.to_owned(), answer)]
+            let mut answers = Vec::new();
+            if let Some(call) = learner {
+                answers.push((LEARNER.to_owned(), call.await));
+            }
+            if let Some(call) = waiter {
+                answers.push((WAITER.to_owned(), call.await));
+            }
+            answers
         })
     }
 
@@ -917,6 +1050,7 @@ impl FeedbackIo for FakeIo {
         retries: Vec<SpamTellRetry>,
     ) -> BoxFuture<'a, Result<bool>> {
         let id = id.to_owned();
+        let me = self.worker;
         Box::pin(op(&self.world, &self.who(), "finish row", true, move |w| {
             // As `finish_spam_feedback` does it, in one transaction.
             let Some(row) = w.rows.get(&id).cloned() else {
@@ -947,8 +1081,16 @@ impl FeedbackIo for FakeIo {
             }
             // Finished once: the row has no records yet.
             for retry in retries {
-                w.tells
-                    .insert((id.clone(), retry.listener), (1, 0, retry.next_try));
+                check_backing_off(w, me, &retry.listener, &retry.error);
+                // A listener that answered "not yet" spent no try: one
+                // stall (as `finish_spam_feedback` stores it).
+                let record = if retry.stalled {
+                    (0, 1, retry.next_try)
+                } else {
+                    (1, 0, retry.next_try)
+                };
+                check_no_try_spent(w, &id, &retry.listener, None, record.0);
+                w.tells.insert((id.clone(), retry.listener), record);
             }
             w.log(format!("  -> {id} done"));
             Ok(true)
@@ -984,6 +1126,7 @@ impl FeedbackIo for FakeIo {
         outcome: SpamTellOutcome,
     ) -> BoxFuture<'a, Result<()>> {
         let key = (id.to_owned(), listener.to_owned());
+        let me = self.worker;
         Box::pin(op(
             &self.world,
             &self.who(),
@@ -995,8 +1138,12 @@ impl FeedbackIo for FakeIo {
                         attempts,
                         stalls,
                         next_try,
-                        ..
+                        error,
                     } => {
+                        check_backing_off(w, me, &key.1, &error);
+                        if let Some(before) = w.tells.get(&key).map(|e| e.0) {
+                            check_no_try_spent(w, &key.0, &key.1, Some(before), attempts);
+                        }
                         if let Some(entry) = w.tells.get_mut(&key) {
                             *entry = (attempts, stalls, next_try);
                         }
@@ -1007,9 +1154,19 @@ impl FeedbackIo for FakeIo {
                     }
                     outcome => {
                         if w.tells.remove(&key).is_some() {
-                            let told = w.events.iter().any(|e| e.0 == key.0);
+                            let told = if key.1 == WAITER {
+                                w.waiter_told.contains(&key.0)
+                            } else {
+                                w.events.iter().any(|e| e.0 == key.0)
+                            };
                             if !told {
                                 w.gave_up.insert(key.0.clone());
+                            }
+                            if key.1 == WAITER
+                                && matches!(outcome, SpamTellOutcome::GivenUp)
+                                && w.waiter_answer.get(&key.0) == Some(&Heard::NotYet)
+                            {
+                                w.waiter_gave_up_not_yet.insert(key.0.clone());
                             }
                             w.log(format!("  -> {} settled {outcome:?} (told: {told})", key.0));
                         }
@@ -1021,8 +1178,9 @@ impl FeedbackIo for FakeIo {
     }
 }
 
-/// The model's one learner.
+/// The model's learner, and the listener that answers "not yet".
 const LEARNER: &str = "learner";
+const WAITER: &str = "waiter";
 
 type Actor = Pin<Box<dyn Future<Output = ()> + Send>>;
 
@@ -1038,6 +1196,18 @@ fn worker(world: &Shared, index: usize) -> Actor {
         let mut learners = Learners::default();
         loop {
             let run = round(&io, policy, &metrics, &mut learners).await;
+            // Rule 6: only the waiter's own failures back it off, never
+            // "not yet".
+            {
+                let mut w = io.world.lock().unwrap();
+                let failed = w.waiter_failed.get(&index).copied().unwrap_or(false);
+                if learners.is_down(WAITER) && !failed {
+                    let why = format!(
+                        "worker {index} has the waiter backed off, but it only answered \"not yet\""
+                    );
+                    w.violations.push(why);
+                }
+            }
             // Rule 6: a learner's trouble never holds a row up. A round
             // that kept its lease and met no failure of the store leaves
             // none of the rows it read open (one worker at a time).
@@ -1072,10 +1242,10 @@ fn user(world: &Shared, name: &'static str) -> Actor {
     let world = world.clone();
     Box::pin(async move {
         loop {
-            let (action, account, email, id) = {
+            let (action, slot, email, id) = {
                 let mut w = world.lock().unwrap();
-                let account = w.rng.below(ACCOUNTS as u64) as usize;
-                let email = if account == 0 && w.rng.chance(5) {
+                let slot = w.rng.below(ACCOUNTS as u64) as usize;
+                let email = if slot == 0 && w.rng.chance(5) {
                     POISON
                 } else {
                     w.rng.below(EMAILS as u64) as i64
@@ -1083,13 +1253,13 @@ fn user(world: &Shared, name: &'static str) -> Actor {
                 let action = w.rng.below(40);
                 // The id is made when the request is, as in Mail::spam_feedback.
                 w.next_id += 1;
-                (action, account, email, format!("{:08}", w.next_id))
+                (action, slot, email, format!("{:08}", w.next_id))
             };
             let result = match action {
                 0 => {
                     op(&world, name, "delete", false, move |w| {
-                        w.log(format!("  -> account {account} email {email} deleted"));
-                        w.messages.insert((account, email), None);
+                        w.log(format!("  -> account #{slot} email {email} deleted"));
+                        w.messages.insert((slot, email), None);
                         Ok(())
                     })
                     .await
@@ -1097,14 +1267,12 @@ fn user(world: &Shared, name: &'static str) -> Actor {
                 _ => {
                     let label = if action < 20 { "spam" } else { "ham" };
                     let mut queue = op(&world, name, "queue", true, move |w| {
-                        let account_id = w.accounts[account].0;
+                        let account_id = w.accounts[slot].0;
                         // A second a move: labels given at one time do
                         // not tie.
                         w.now += 1;
                         let now = w.now;
-                        w.log(format!(
-                            "  -> {id}: account {account} email {email} {label}"
-                        ));
+                        w.log(format!("  -> {id}: account #{slot} email {email} {label}"));
                         w.rows.insert(
                             id.clone(),
                             SpamFeedbackRecord {
@@ -1124,6 +1292,14 @@ fn user(world: &Shared, name: &'static str) -> Actor {
                                 processed_at: None,
                             },
                         );
+                        // Half the rows' records reach the waiter only
+                        // later (a delivery buffer), some long enough to
+                        // meet a retelling, all well within the stalls a
+                        // record may take (about a day).
+                        if w.rng.chance(50) {
+                            let ready = now + w.rng.below(6 * 3600) as i64;
+                            w.ready_at.insert(id.clone(), ready);
+                        }
                         w.history
                             .entry(id)
                             .or_default()
@@ -1256,6 +1432,39 @@ fn run(seed: u64) {
         }
     }
     check(&world, seed);
+    // Rule 6: a row the waiter answered "not yet" for is told once its
+    // record is there, unless the message went, a later row superseded
+    // it, or the waiter failed it out (its own failures, not "not yet").
+    let w = world.lock().unwrap();
+    if let Some(id) = w.waiter_gave_up_not_yet.iter().next().cloned() {
+        drop(w);
+        fail(
+            &world,
+            seed,
+            &format!("the waiter was given up on {id} while it said \"not yet\""),
+        );
+    }
+    let untold: Vec<String> = w
+        .waiter_not_yet
+        .iter()
+        .filter(|id| !w.waiter_told.contains(*id))
+        .filter(|id| !w.superseded_tells.contains(*id) && !w.gave_up.contains(*id))
+        .filter(|id| {
+            w.rows.get(*id).is_some_and(|row| {
+                let index = w.account_index(row.account);
+                row.email != POISON && matches!(w.messages.get(&(index, row.email)), Some(Some(_)))
+            })
+        })
+        .cloned()
+        .collect();
+    drop(w);
+    if !untold.is_empty() {
+        fail(
+            &world,
+            seed,
+            &format!("rows the waiter said \"not yet\" for were never told: {untold:?}"),
+        );
+    }
 }
 
 fn seeds() -> Vec<u64> {
@@ -1355,4 +1564,92 @@ fn a_panic_before_the_learner_is_asked_spends_no_try() {
         learners.ready(LEARNER, now),
         "the learner is not backed off"
     );
+}
+
+/// Runs one round of worker 0 to its end.
+fn one_round(world: &Shared, learners: &mut Learners) -> super::FeedbackRun {
+    let policy = world.lock().unwrap().policy;
+    let io = FakeIo {
+        world: world.clone(),
+        worker: 0,
+    };
+    let metrics = Metrics::default();
+    let mut round: Pin<Box<dyn Future<Output = Result<super::FeedbackRun>> + Send + '_>> =
+        Box::pin(round(&io, policy, &metrics, learners));
+    let waker = std::task::Waker::noop();
+    let mut context = Context::from_waker(waker);
+    loop {
+        if let Poll::Ready(run) = round.as_mut().poll(&mut context) {
+            return run.unwrap();
+        }
+    }
+}
+
+/// Queue rule 6: a listener that answers "not yet" says something about
+/// the row: when first told and when told again, its record stalls, no
+/// try is spent, the listener is backed off nowhere, and the row is told
+/// once it can be.
+#[test]
+fn not_yet_stalls_the_row_and_backs_nobody_off() {
+    quiet_listener_panics();
+    let world: Shared = Arc::new(Mutex::new(World::new(4)));
+    let id = "00000001".to_owned();
+    let start = {
+        let mut w = world.lock().unwrap();
+        w.failures = 0;
+        w.panics = 0;
+        w.policy.daily_limit = 10;
+        let account = w.accounts[1].0;
+        let now = w.now;
+        w.rows.insert(
+            id.clone(),
+            SpamFeedbackRecord {
+                id: id.clone(),
+                account,
+                email: 1,
+                label: "spam".into(),
+                source: "user".into(),
+                mailbox_role: None,
+                created_at: now,
+                state: FEEDBACK_PENDING.into(),
+                attempts: 0,
+                error: None,
+                previous: None,
+                processed_at: None,
+            },
+        );
+        w.history
+            .entry(id.clone())
+            .or_default()
+            .push(FEEDBACK_PENDING.into());
+        w.ready_at.insert(id.clone(), now + 1000);
+        now
+    };
+    let mut learners = Learners::default();
+    let key = (id.clone(), WAITER.to_owned());
+    // Learned and told: the waiter says "not yet".
+    one_round(&world, &mut learners);
+    {
+        let w = world.lock().unwrap();
+        let (attempts, stalls, next) = w.tells[&key];
+        assert_eq!((attempts, stalls), (0, 1), "no try spent, one stall");
+        assert!(next > start, "it waits");
+        assert!(!w.tells.contains_key(&(id.clone(), LEARNER.to_owned())));
+    }
+    assert!(!learners.is_down(WAITER), "the waiter is not backed off");
+    // Told again before its record: "not yet" again.
+    world.lock().unwrap().now = start + 100;
+    one_round(&world, &mut learners);
+    {
+        let w = world.lock().unwrap();
+        assert_eq!(w.tells[&key].0, 0, "no try spent");
+        assert_eq!(w.tells[&key].1, 2, "a second stall");
+    }
+    assert!(!learners.is_down(WAITER), "the waiter is not backed off");
+    // Once the record is there, it is told.
+    world.lock().unwrap().now = start + 2000;
+    one_round(&world, &mut learners);
+    let w = world.lock().unwrap();
+    assert!(w.waiter_told.contains(&id));
+    assert!(!w.tells.contains_key(&key));
 }

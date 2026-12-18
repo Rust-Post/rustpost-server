@@ -793,14 +793,20 @@ impl rp_store::BayesStore for PostgresStore {
             let listeners: Vec<String> = retries.iter().map(|r| r.listener.clone()).collect();
             let errors: Vec<String> = retries.iter().map(|r| r.error.clone()).collect();
             let next: Vec<i64> = retries.iter().map(|r| r.next_try).collect();
+            let stalled: Vec<bool> = retries.iter().map(|r| r.stalled).collect();
+            // A listener that answered "not yet" spent no try: its record
+            // starts as one stall.
             sqlx::query(
-                "INSERT INTO spam_feedback_tell (feedback_id, listener, attempts, next_try, error) \
-                 SELECT $1, l, 1, n, e FROM UNNEST($2::TEXT[], $3::BIGINT[], $4::TEXT[]) AS r(l, n, e)",
+                "INSERT INTO spam_feedback_tell \
+                   (feedback_id, listener, attempts, stalls, next_try, error) \
+                 SELECT $1, l, CASE WHEN s THEN 0 ELSE 1 END, CASE WHEN s THEN 1 ELSE 0 END, n, e \
+                 FROM UNNEST($2::TEXT[], $3::BIGINT[], $4::TEXT[], $5::BOOL[]) AS r(l, n, e, s)",
             )
             .bind(id)
             .bind(&listeners)
             .bind(&next)
             .bind(&errors)
+            .bind(&stalled)
             .execute(&mut *tx)
             .await
             .map_err(map_err)?;
