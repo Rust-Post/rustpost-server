@@ -37,9 +37,13 @@ fn fields(header: &[u8], bare_cr: bool, budget: &mut Budget) -> Result<Vec<Field
     while !rest.is_empty() {
         let end = rest
             .char_indices()
-            // In the first reading a CR before an LF stays at the line's
-            // end, as white space; the second splits there too.
-            .find(|&(_, c)| c == '\n' || (bare_cr && c == '\r'))
+            // CRLF ends a line in both readings: a CR kept at the end of a
+            // line would stay inside a folded value (`evil.` CRLF ` exe`
+            // read `evil.\rexe`), and the bare CR reading does not mend
+            // that when another bare CR in the field misleads it.
+            .find(|&(i, c)| {
+                c == '\n' || (c == '\r' && (bare_cr || rest[i + 1..].starts_with('\n')))
+            })
             .map(|(i, _)| i);
         match end {
             Some(i) => {

@@ -1072,12 +1072,15 @@ impl Scanner<'_> {
                 }
                 continue;
             }
-            match archive.extract(entry, None, &mut self.budget) {
-                Ok(content) => {
+            match archive.extract_whole(entry, &mut self.budget) {
+                Ok((content, whole)) => {
                     let _content = cost::Held::new(content.len());
                     let origin = archive
                         .stored_origin(entry)
                         .unwrap_or_else(|| self.ledger.buffer());
+                    // What a stream cut short gave is read for its names:
+                    // only a whole entry claims an archive.
+                    let claimed = claimed.filter(|_| whole);
                     self.contents(&inner, &content, claimed, depth + 1, origin)?;
                 }
                 Err(Fail::Unreadable) if claimed.is_none() || archive.is_piece() => {}

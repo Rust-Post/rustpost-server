@@ -109,10 +109,14 @@ whole ZIP.
    past its end is not missing. Only a listed entry is refused as
    encrypted (with a method ZIP defines) or is claimed to be an archive by
    its name or first bytes, and only one a central header lists counts as
-   missing when its data is not there: a streamed entry whose data runs
-   past the end (a document cut short, as in the returned copy of a
-   bounce) was cut short, and is checked by its names. An empty entry or
-   part holds nothing, whatever its name says. Any other header (compressed data that happens to parse, a
+   missing when its data is not there. A streamed entry whose stated size
+   runs past the end is read as streaming readers read it, from the bytes
+   that are there: a deflate stream that ends in them is the whole entry,
+   read like any other (Archive Utility extracts it); one that stops short
+   (a document cut short, as in the returned copy of a bounce), or stored
+   data cut short, gives what is there, which is read for its names and
+   claims no archive. An empty entry or part holds nothing, whatever its
+   name says. Any other header (compressed data that happens to parse, a
    chance signature in a photo) only adds names, and is opened only for
    the names it may hold. AppleDouble files (`._name`, anything under
    `__MACOSX/`, or bytes starting `00 05 16 07`) are Finder metadata and
@@ -165,7 +169,8 @@ whole ZIP.
    where no RAR or 7z signature is; an entry a central header lists whose
    data cannot be found, and a ZIP entry known by its name to be an
    archive but packed with a method the scan does not inflate (a streamed
-   entry that no central header lists is never missing: rule 2); a ZIP
+   entry that no central header lists is never missing, but is read as
+   far as its bytes go: rule 2); a ZIP
    nested deeper than rule 2 opens (a RAR or 7z there too under
    `blockEncrypted`); and,
    under `blockEncrypted`, a 7z header packed with a coder the scan cannot
@@ -221,10 +226,13 @@ whole ZIP.
    a blob that cannot be stored) sends nothing either, and gives back what
    it took of the rate: `451 4.3.0` in SMTP, and in JMAP the SetError
    `serverFail` ("nothing was sent"), never a failed method, which a
-   client must read as "may have gone out". Once the write that queues
-   the message is sent to the store, the rate stays taken, also when that
-   write fails or the client goes away meanwhile: a cancelled or failed
-   write may still have committed. Only a queue row that a filter's
+   client must read as "may have gone out". A submission's rate pays
+   for its scan: once the scan has started, a client that goes away does
+   not get it back (the scan runs to its end, and cancelling again and
+   again must not buy free scans). Once the write that queues the message
+   is sent to the store, the rate stays taken, also when that write fails
+   or the client goes away meanwhile: a cancelled or failed write may
+   still have committed. Only a queue row that a filter's
    delivery answers it did not write (the daily redirect limit) gives it
    back.
 7. Local delivery from the queue (mail between users of this server, Sieve

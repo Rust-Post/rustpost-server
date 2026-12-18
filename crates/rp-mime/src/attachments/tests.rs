@@ -4220,6 +4220,82 @@ fn a_document_cut_short_without_its_directory_is_clean() {
     );
 }
 
+/// One local header, no directory: `name` holding `packed` (`method`),
+/// with a stated compressed size `extra` bytes past what is there.
+fn streamed(name: &str, method: u16, packed: &[u8], extra: u32) -> Vec<u8> {
+    let mut out = b"PK\x03\x04\x14\x00\x00\x00".to_vec();
+    out.extend_from_slice(&method.to_le_bytes());
+    out.extend_from_slice(&[0; 8]);
+    out.extend_from_slice(&(packed.len() as u32 + extra).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(packed);
+    out
+}
+
+#[test]
+fn a_streamed_entry_past_the_end_is_read_as_far_as_it_goes() {
+    let p = Policy::builtin();
+    let inner = zip(&[file("evil.exe", b"MZ")]);
+    // Its deflate stream is whole, though the stated size is one byte
+    // more: Archive Utility extracts it, and so is it read.
+    let whole = streamed("a.zip", 8, &deflated(&inner), 1);
+    let refused = scan(&message(&[(&named("outer.zip"), &whole)]), &p).unwrap();
+    assert_eq!(refused.kind, RefusalKind::Type);
+    assert!(refused.name.contains("evil.exe"), "{}", refused.name);
+    // Stored, cut short: what is there is read for its names.
+    let stored = streamed("a.zip", 0, &inner[..inner.len() - 10], 10);
+    assert_eq!(
+        scan_one("outer.zip", &stored, &p).map(|r| r.0),
+        Some(RefusalKind::Type)
+    );
+    // A stream that stops short: what inflated is read for its names...
+    let big = zip(&[file("evil.exe", b"MZ"), file("notes.txt", &[7u8; 20_000])]);
+    let packed = deflated(&big);
+    let half = streamed("a.zip", 8, &packed[..packed.len() / 2], 1000);
+    assert_eq!(
+        scan_one("outer.zip", &half, &p).map(|r| r.0),
+        Some(RefusalKind::Type)
+    );
+    // ... and claims no archive: nothing in it named, clean.
+    let quiet = zip(&[file("a.txt", &[7u8; 20_000]), file("b.txt", b"x")]);
+    let packed = deflated(&quiet);
+    let cut = streamed("a.zip", 8, &packed[..packed.len() / 2], 1000);
+    assert_eq!(scan_one("outer.zip", &cut, &p), None);
+    // Whole, the same archive with damaged contents is unchecked.
+    let damaged = streamed("a.zip", 8, &deflated(b"PK\x03\x04 damaged"), 1);
+    assert_eq!(
+        scan_one("outer.zip", &damaged, &p).map(|r| r.0),
+        Some(RefusalKind::Unchecked)
+    );
+    // Cut short, what is there claims nothing, stored or deflated.
+    let stored = streamed("a.zip", 0, b"PK\x03\x04 damaged", 10);
+    assert_eq!(scan_one("outer.zip", &stored, &p), None);
+    let mut noise = Vec::new();
+    let mut x: u32 = 1;
+    for _ in 0..4000 {
+        x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+        noise.push((x >> 16) as u8);
+    }
+    let packed = deflated(&noise);
+    let cut = streamed("a.zip", 8, &packed[..packed.len() / 2], 1000);
+    assert_eq!(scan_one("outer.zip", &cut, &p), None);
+}
+
+#[test]
+fn a_directory_that_gives_the_right_size_makes_an_entry_whole() {
+    // The local header's size runs past the end; the listed central
+    // header's fits: the entry is whole, and what it claims counts.
+    let mut archive = zip(&[file("inner.zip", b"PK\x03\x04 damaged")]);
+    archive[18..22].copy_from_slice(&0x00FF_FFFFu32.to_le_bytes());
+    assert_eq!(
+        scan_one("a.zip", &archive, &Policy::builtin()),
+        unchecked("a.zip (contains inner.zip)")
+    );
+}
+
 #[test]
 fn an_empty_file_named_as_an_archive_holds_nothing() {
     let p = Policy::builtin();
@@ -4634,6 +4710,23 @@ fn encoded_words_in_fields_only_the_sweep_reads() {
             "{value}"
         );
     }
+    // A fold after a bare CR elsewhere in the field: the reading at CRLF
+    // and LF joins it; the bare CR reading is split by the stray CR.
+    let raw = message(&[(
+        "Content-Disposition: attachment; x=\"\r\"; filename=\"evil.\r\n exe\"",
+        b"MZ",
+    )]);
+    assert_eq!(
+        kind_name(scan(&raw, &p)).map(|r| r.0),
+        Some(RefusalKind::Type)
+    );
+    let mut b = fresh();
+    let names = header::names(
+        b"Content-Disposition: attachment; x=\"\r\"; filename=\"evil.\r\n exe\"\r\n\r\n",
+        &mut b,
+    )
+    .unwrap();
+    assert!(names.iter().any(|n| n == "evil.exe"), "{names:?}");
     // A name split by a fold: one reading joins it.
     let raw = message(&[(
         "Content-Type: application/octet-stream\r\nX-Sun-Data-Name: run.e\r\n xe",

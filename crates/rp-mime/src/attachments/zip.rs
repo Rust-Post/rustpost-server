@@ -118,6 +118,9 @@ pub struct Entry {
     /// A central header in a directory lists it: the archive says it is
     /// there, so data that cannot be found is missing, not cut short.
     pub central: bool,
+    /// A streamed entry whose stated size runs past the end of the bytes:
+    /// its data is what is there, read as a streaming reader reads it.
+    pub cut: bool,
     method: u16,
     /// Where its compressed data starts in the archive's bytes, and how
     /// many bytes it may take; `None` when no local header was found.
@@ -265,6 +268,7 @@ impl<'a> Archive<'a> {
                     encrypted: header.encrypted(),
                     listed,
                     central: listed,
+                    cut: false,
                     names: header.names,
                     method: header.method,
                     data: None,
@@ -314,6 +318,28 @@ impl<'a> Archive<'a> {
         head: Option<usize>,
         budget: &mut Budget,
     ) -> Result<Vec<u8>, Fail> {
+        self.read_entry(entry, head, budget).map(|(out, _)| out)
+    }
+
+    /// All of the entry's content, and whether it is whole. An entry cut
+    /// short ([`Entry::cut`]) gives what a streaming reader gets from the
+    /// bytes there: whole when its deflate stream ends in them, else what
+    /// inflated before they ran out (stored, never whole). Any other entry
+    /// is whole or `Unreadable`, as [`Archive::extract`] says.
+    pub fn extract_whole(
+        &self,
+        entry: &Entry,
+        budget: &mut Budget,
+    ) -> Result<(Vec<u8>, bool), Fail> {
+        self.read_entry(entry, None, budget)
+    }
+
+    fn read_entry(
+        &self,
+        entry: &Entry,
+        head: Option<usize>,
+        budget: &mut Budget,
+    ) -> Result<(Vec<u8>, bool), Fail> {
         let Some((start, len)) = entry.data else {
             return Err(Fail::Unreadable);
         };
@@ -334,7 +360,7 @@ impl<'a> Archive<'a> {
                 }
                 budget.input(out.len())?;
                 budget.output(out.len())?;
-                Ok(out.to_vec())
+                Ok((out.to_vec(), !entry.cut))
             }
             METHOD_DEFLATED => {
                 let fed = &input[..input.len().min(budget.input_left())];
@@ -351,16 +377,16 @@ impl<'a> Archive<'a> {
                 match head {
                     Some(n) if out.len() >= n => {
                         out.truncate(n);
-                        Ok(out)
+                        Ok((out, true))
                     }
                     _ if starved => Err(Fail::Limit),
-                    Some(_) => Ok(out),
+                    Some(_) => Ok((out, true)),
                     None if out.len() > cap => Err(Fail::Limit),
-                    None if read.is_err() => Err(Fail::Unreadable),
-                    None => Ok(out),
+                    None if read.is_err() && !entry.cut => Err(Fail::Unreadable),
+                    None => Ok((out, read.is_ok())),
                 }
             }
-            _ if head.is_some() => Ok(Vec::new()),
+            _ if head.is_some() => Ok((Vec::new(), true)),
             _ => Err(Fail::Unreadable),
         }
     }
@@ -377,11 +403,23 @@ fn merge(entry: &mut Entry, header: Header, listed: bool, data: &[u8]) {
     entry.names.extend(header.names);
     entry.names.extend(local_names);
     entry.method = header.method;
-    if let Some((start, _)) = entry.data
-        && let Ok(len) = usize::try_from(header.compressed)
-        && start.checked_add(len).is_some_and(|end| end <= data.len())
-    {
-        entry.data = Some((start, len));
+    let fits = |start: usize| {
+        usize::try_from(header.compressed)
+            .ok()
+            .filter(|len| start.checked_add(*len).is_some_and(|end| end <= data.len()))
+    };
+    match entry.data {
+        Some((start, _)) if let Some(len) = fits(start) => {
+            entry.data = Some((start, len));
+            entry.cut = false;
+        }
+        // The directory says the data is there in full, and it is not:
+        // missing, not cut short.
+        Some(_) if listed && entry.cut => {
+            entry.data = None;
+            entry.cut = false;
+        }
+        _ => {}
     }
 }
 
@@ -619,13 +657,21 @@ fn local_entry<'a>(
         usize::try_from(compressed).ok()?
     };
     let fits = start.checked_add(len).is_some_and(|end| end <= data.len());
+    // Past the end, the data is what is there (`start` is within the
+    // bytes: the name and extra field before it are).
+    let (data_range, cut) = if fits {
+        (Some((start, len)), false)
+    } else {
+        (Some((start, data.len() - start)), true)
+    };
     let entry = Entry {
         names: Vec::new(),
         listed: false,
         central: false,
+        cut,
         encrypted: encrypted(flags, method),
         method,
-        data: fits.then_some((start, len)),
+        data: data_range,
     };
     Some((entry, NameBytes { name, extra }))
 }
