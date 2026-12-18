@@ -1084,22 +1084,30 @@ async fn the_session_follows_the_attachment_policies() {
     let env = Env::new().await;
     let id = env.id();
     let before = session(&env.mail, &env.ana).await["state"].clone();
-    env.mail
-        .update_attachment_policy(
-            "example.org",
-            AttachmentPolicyChange {
-                enabled: true,
-                use_defaults: false,
-                extensions: vec!["exe".into()],
-                block_encrypted: true,
-                expected_revision: 0,
-                save_id: None,
-            },
-        )
+    let save = |revision: i64| AttachmentPolicyChange {
+        enabled: true,
+        use_defaults: false,
+        extensions: vec!["exe".into()],
+        block_encrypted: true,
+        expected_revision: revision,
+        save_id: None,
+    };
+    let saved = env
+        .mail
+        .update_attachment_policy("example.org", save(0))
         .await
         .unwrap();
     let s = session(&env.mail, &env.ana).await;
     assert_ne!(s["state"], before);
+    // Every save moves it, one that changes nothing too: the state follows
+    // the revision.
+    env.mail
+        .update_attachment_policy("example.org", save(saved.revision))
+        .await
+        .unwrap();
+    let later = session(&env.mail, &env.ana).await;
+    assert_ne!(later["state"], s["state"]);
+    let s = later;
     assert_eq!(
         s["accounts"][&id]["accountCapabilities"][RUSTPOST_ATTACHMENTS],
         json!({ "policies": { "example.org": {

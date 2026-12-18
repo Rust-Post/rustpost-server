@@ -2778,6 +2778,16 @@ fn the_header_sweep_reads_each_form() {
         names("Content-Type: a/b; name=\"=?utf-8?q?evil.exe?=\"\r\n"),
         ["evil.exe"]
     );
+    // The space between two encoded words dropped, and kept.
+    let got = names("Content-Type: a/b; name=\"=?utf-8?q?evil.e?= =?utf-8?q?xe?=\"\r\n");
+    assert_eq!(got, ["evil.exe", "evil.e xe"]);
+    // A `%` that starts no escape kept, and dropped, in a single value and
+    // in sections.
+    let got = names("Content-Type: a/b; name*=utf-8''evil.exe%\r\n");
+    assert_eq!(got, ["evil.exe%", "evil.exe"]);
+    let got = names("Content-Type: a/b; name*0*=utf-8''evil.ex; name*1*=e%\r\n");
+    assert!(got.iter().any(|n| n == "evil.exe"), "{got:?}");
+    assert!(got.iter().any(|n| n == "evil.exe%"), "{got:?}");
 }
 
 /// Every part of a message, with the bytes its offsets count in.
@@ -2857,8 +2867,11 @@ fn what_a_type_or_name_claims_and_cannot_be_read_cannot_be_checked() {
         assert_eq!(scan(&raw, &Policy::builtin()), None, "{kind}");
     }
     // Only application/ types claim.
-    let raw = message(&[("Content-Type: text/zip", b"junk")]);
-    assert_eq!(scan(&raw, &Policy::builtin()), None);
+    for kind in ["text/zip", "image/zip", "image/x-7z-compressed"] {
+        let headers = format!("Content-Type: {kind}");
+        let raw = message(&[(&headers, b"junk")]);
+        assert_eq!(scan(&raw, &strict()), None, "{kind}");
+    }
     assert_eq!(scan_one("a.7z", b"junk", &strict()), unchecked("a.7z"));
 }
 
