@@ -698,3 +698,40 @@ async fn a_save_on_a_domain_deleted_meanwhile_is_not_found() {
         Err(PolicyError::NotFound)
     ));
 }
+
+/// A message whose blob cannot be stored was not queued, and says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_submission_whose_blob_cannot_be_stored_was_not_queued() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = rp_store_postgres::testing::store().await;
+    // A file where the blob directory should be: every write fails.
+    let blocked = dir.path().join("blobs");
+    std::fs::write(&blocked, b"not a directory").unwrap();
+    let mail = Mail::new(
+        Arc::new(store),
+        Arc::new(FsBlobStore::new(blocked.join("x"))),
+    );
+    let org = mail.create_org("o").await.unwrap();
+    mail.add_domain(org, "example.org").await.unwrap();
+    let ana = mail
+        .create_user(
+            org,
+            "ana@example.org",
+            "Ana",
+            rp_core::AccountId::generate().to_string(),
+        )
+        .await
+        .unwrap();
+    let envelope = crate::SubmitEnvelope {
+        mail_from: "ana@example.org".into(),
+        rcpt_to: vec!["eva@remote.test".into()],
+    };
+    let raw = Arc::new(with_attachment("notes.txt", b"hi"));
+    match mail.submit(&ana, envelope, raw).await {
+        Err(MailError::NotQueued(error)) => {
+            assert!(matches!(*error, MailError::Blob(_)), "{error:?}")
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(mail.submissions(ana.id).await.unwrap().is_empty());
+}

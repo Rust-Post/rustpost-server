@@ -872,7 +872,38 @@ async fn an_unknown_local_recipient_is_unknown_whatever_its_attachments() {
 /// `Authentication-Results` field and gives it `name=evil.exe`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_local_attachment_check_reads_the_copy_delivered() {
-    let env = env().await;
+    // Unsigned, so that nothing but the copy's own fields comes before
+    // the message's first line.
+    let dir = tempfile::tempdir().unwrap();
+    let store = rp_store_postgres::testing::store().await;
+    let blobs = FsBlobStore::new(dir.path().join("blobs"));
+    let unsigned = rp_mail::OutboundPolicy {
+        dkim: false,
+        ..rp_mail::OutboundPolicy::default()
+    };
+    let mail = Mail::new(Arc::new(store), Arc::new(blobs)).with_outbound_policy(unsigned);
+    let org = mail.create_org("o").await.unwrap();
+    mail.add_domain(org, "example.org").await.unwrap();
+    let user = |address: &'static str| {
+        let mail = mail.clone();
+        async move {
+            mail.create_user(
+                org,
+                address,
+                "U",
+                rp_core::AccountId::generate().to_string(),
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let (ana, bob) = (user("ana@example.org").await, user("bob@example.org").await);
+    let env = Env {
+        _dir: dir,
+        mail,
+        ana,
+        bob,
+    };
     // The sender's domain lets programs through.
     env.mail
         .update_attachment_policy(
