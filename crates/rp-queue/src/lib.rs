@@ -609,6 +609,20 @@ impl Queue {
         let original = Arc::new(raw.to_vec());
         for rcpt in rcpts {
             let address = normalize_address(rcpt);
+            // Who the recipient is comes first: an unknown one is told
+            // 5.1.1 whatever the message holds.
+            let account = match self.mail.lookup_recipient(&address).await {
+                Ok(Some(account)) => account,
+                Ok(None) => {
+                    outcomes.push(Outcome::permanent("5.1.1", "no such user here"));
+                    continue;
+                }
+                Err(error) => {
+                    tracing::error!(%error, %rcpt, "recipient lookup failed");
+                    outcomes.push(Outcome::temporary("4.3.0", "recipient lookup failed"));
+                    continue;
+                }
+            };
             match self
                 .attachment_refusal(&address, &original, &mut scanned)
                 .await
@@ -624,27 +638,19 @@ impl Queue {
                     continue;
                 }
             }
-            let outcome = match self.mail.lookup_recipient(&address).await {
-                // Two aliases of one account get one copy.
-                Ok(Some(account)) if delivered.contains(&account.id) => {
-                    Outcome::local(Class::Success, "2.0.0", "delivered to mailbox")
-                }
-                Ok(Some(account)) => {
-                    match self.deliver_filtered(message, rcpt, &account, &copy).await {
-                        Ok(outcome) => {
-                            delivered.push(account.id);
-                            outcome
-                        }
-                        Err(error) => {
-                            tracing::error!(%error, %rcpt, "local delivery failed");
-                            Outcome::temporary("4.3.0", "local delivery failed")
-                        }
+            // Two aliases of one account get one copy.
+            let outcome = if delivered.contains(&account.id) {
+                Outcome::local(Class::Success, "2.0.0", "delivered to mailbox")
+            } else {
+                match self.deliver_filtered(message, rcpt, &account, &copy).await {
+                    Ok(outcome) => {
+                        delivered.push(account.id);
+                        outcome
                     }
-                }
-                Ok(None) => Outcome::permanent("5.1.1", "no such user here"),
-                Err(error) => {
-                    tracing::error!(%error, %rcpt, "recipient lookup failed");
-                    Outcome::temporary("4.3.0", "recipient lookup failed")
+                    Err(error) => {
+                        tracing::error!(%error, %rcpt, "local delivery failed");
+                        Outcome::temporary("4.3.0", "local delivery failed")
+                    }
                 }
             };
             outcomes.push(outcome);

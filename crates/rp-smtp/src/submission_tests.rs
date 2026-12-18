@@ -491,6 +491,27 @@ async fn a_blocked_attachment_is_refused_at_submission() {
         reply.trim_end(),
         "554 5.7.1 attachment could not be checked: a.zip"
     );
+    // The reply is US-ASCII.
+    let unicode = message.replace(
+        "name=\"run.exe\"",
+        "name=\"=?utf-8?q?R=C3=A9sum=C3=A9.exe?=\"",
+    );
+    assert!(
+        c.send("MAIL FROM:<ana@example.org>\r\n")
+            .await
+            .starts_with("250")
+    );
+    assert!(
+        c.send("RCPT TO:<eva@remote.test>\r\n")
+            .await
+            .starts_with("250")
+    );
+    assert!(c.send("DATA\r\n").await.starts_with("354"));
+    let reply = c.send(&unicode).await;
+    assert_eq!(
+        reply.trim_end(),
+        "554 5.7.1 attachment type not allowed: R?sum?.exe"
+    );
     let ana = server.mail.lookup_recipient("ana@example.org").await;
     let ana = ana.unwrap().unwrap();
     assert!(server.mail.submissions(ana.id).await.unwrap().is_empty());

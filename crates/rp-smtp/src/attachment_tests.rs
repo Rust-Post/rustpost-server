@@ -322,3 +322,16 @@ async fn a_policy_that_cannot_be_read_is_a_temporary_failure() {
         "451 4.3.0 temporary failure"
     );
 }
+
+/// The reply is US-ASCII: a name's other characters are `?`.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_reply_names_the_file_in_us_ascii() {
+    let server = server().await;
+    let mut c = Client::connect(&server).await;
+    c.send("MAIL FROM:<x@remote.test>\r\n").await;
+    assert!(c.rcpt("ana@example.org").await.starts_with("250"));
+    let reply = c
+        .data(&with_attachment("=?utf-8?q?R=C3=A9sum=C3=A9.exe?="))
+        .await;
+    assert_eq!(reply, "550 5.7.1 attachment type not allowed: R?sum?.exe");
+}
