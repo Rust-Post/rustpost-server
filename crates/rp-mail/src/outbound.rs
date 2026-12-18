@@ -68,8 +68,7 @@ pub(crate) struct Draft<'a> {
 ///    before the write (a blob that cannot be stored), or the store
 ///    saying it did not write the row. An error of the write itself
 ///    keeps it: the write may have committed.
-/// 4. A kept charge ([`RateCharge::keep`]) is never given back.
-/// 5. A charge exists only once taken: when the rate refuses, nothing is
+/// 4. A charge exists only once taken: when the rate refuses, nothing is
 ///    given back.
 ///
 /// So the rate given back implies no row and no scan a caller could have
@@ -87,7 +86,7 @@ enum Charge {
     Taken,
     /// The work it pays for has started (rules 2 and 3).
     Held,
-    /// Taken for good, or given back: nothing more to do on a drop.
+    /// Given back: nothing more to do on a drop.
     Settled,
 }
 
@@ -115,11 +114,6 @@ impl RateCharge {
     /// (rule 2).
     pub(crate) fn hold(&mut self) {
         self.state = Charge::Held;
-    }
-
-    /// Taken for good (rule 4).
-    pub(crate) fn keep(mut self) {
-        self.state = Charge::Settled;
     }
 
     /// The store answered that the row was not written (rule 3).
@@ -234,12 +228,9 @@ impl Mail {
         // nothing was written.
         let checked = match self.attachment_checked(raw.clone(), policy.clone()).await {
             Ok(Ok(checked)) => checked,
-            Ok(Err(refusal)) => {
-                if let Some(charge) = charge {
-                    charge.keep();
-                }
-                return Err(MailError::Attachment(refusal));
-            }
+            // A refusal counts: a submission's charge is held, and dropped
+            // here it stays taken (rule 2).
+            Ok(Err(refusal)) => return Err(MailError::Attachment(refusal)),
             Err(error) => return Err(give_back(charge, error)),
         };
         if let Err(error) = proof_under(&checked, &policy) {

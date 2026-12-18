@@ -4284,6 +4284,38 @@ fn a_streamed_entry_past_the_end_is_read_as_far_as_it_goes() {
     assert_eq!(scan_one("outer.zip", &cut, &p), None);
 }
 
+/// A local header whose sizes are in its ZIP64 extra field.
+fn local_zip64(name: &str, flags: u16, data: &[u8]) -> Vec<u8> {
+    let mut out = b"PK\x03\x04\x2d\x00".to_vec();
+    out.extend_from_slice(&flags.to_le_bytes());
+    out.extend_from_slice(&[0; 10]);
+    out.extend_from_slice(&[0xFF; 8]);
+    out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    out.extend_from_slice(&20u16.to_le_bytes());
+    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(&(data.len() as u64).to_le_bytes());
+    out.extend_from_slice(&(data.len() as u64).to_le_bytes());
+    out.extend_from_slice(data);
+    out
+}
+
+#[test]
+fn a_streamed_entry_takes_its_size_from_its_zip64_field() {
+    // Stored, without a directory: the size in its ZIP64 field says where
+    // it ends, and the next entry is followed from there.
+    let mut stream = local_zip64("a.txt", 0, b"hello");
+    stream.extend(local_zip64("b.txt", 0x0001, b"secret"));
+    assert_eq!(scan_one("a.zip", &stream, &strict()), locked("a.zip"));
+    // Whole, an entry named as an archive that is none cannot be checked.
+    let junk = local_zip64("inner.zip", 0, b"not an archive");
+    assert_eq!(
+        scan_one("a.zip", &junk, &Policy::builtin()),
+        unchecked("a.zip (contains inner.zip)")
+    );
+}
+
 #[test]
 fn a_directory_that_gives_the_right_size_makes_an_entry_whole() {
     // The local header's size runs past the end; the listed central
