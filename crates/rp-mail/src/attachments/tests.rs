@@ -532,9 +532,169 @@ async fn a_policy_that_cannot_be_read_does_not_let_a_submission_through() {
         rcpt_to: vec!["eva@remote.test".into()],
     };
     let raw = Arc::new(with_attachment("factura.pdf", b"%PDF"));
+    // A failure before the queue says so: nothing was queued.
     match mail.submit(&ana, envelope, raw).await {
-        Err(MailError::Store(_)) => {}
+        Err(MailError::NotQueued(error)) => {
+            assert!(matches!(*error, MailError::Store(_)), "{error:?}");
+        }
         other => panic!("{other:?}"),
     }
     assert!(mail.submissions(ana.id).await.unwrap().is_empty());
+}
+
+/// Rule 12: the bytes checked are those queued. A bare CR before a
+/// delimiter is a line end once the message is normalised for sending,
+/// so the part after it is in the message that leaves.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_bytes_checked_are_the_bytes_queued() {
+    let env = env().await;
+    let raw = b"From: ana@example.org\r\nTo: eva@remote.test\r\nSubject: s\r\n\
+        MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n\
+        --b\r\nContent-Type: text/plain\r\n\r\nhi\r--b\r\n\
+        Content-Type: application/octet-stream; name=\"x.exe\"\r\n\r\nMZ\r\n--b--\r\n";
+    // As written, mail-parser sees no second part.
+    assert_eq!(rp_mime::attachments::scan(raw, &Policy::builtin()), None);
+    let envelope = crate::SubmitEnvelope {
+        mail_from: "ana@example.org".into(),
+        rcpt_to: vec!["eva@remote.test".into()],
+    };
+    match env
+        .mail
+        .submit(&env.ana, envelope, Arc::new(raw.to_vec()))
+        .await
+    {
+        Err(MailError::Attachment(refusal)) => assert_eq!(refusal.path, ["x.exe"]),
+        other => panic!("{other:?}"),
+    }
+    assert!(env.mail.submissions(env.ana.id).await.unwrap().is_empty());
+}
+
+/// Rule 6: a refused message does not count against the sending rate.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_attachment_costs_nothing_of_the_rate() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = rp_store_postgres::testing::store().await;
+    let blobs = FsBlobStore::new(dir.path().join("blobs"));
+    let policy = crate::OutboundPolicy {
+        limiter: Arc::new(crate::MemoryRateLimiter::new(
+            1,
+            std::time::Duration::from_secs(3600),
+        )),
+        ..crate::OutboundPolicy::default()
+    };
+    let mail = Mail::new(Arc::new(store), Arc::new(blobs)).with_outbound_policy(policy);
+    let org = mail.create_org("o").await.unwrap();
+    mail.add_domain(org, "example.org").await.unwrap();
+    let ana = mail
+        .create_user(
+            org,
+            "ana@example.org",
+            "Ana",
+            rp_core::AccountId::generate().to_string(),
+        )
+        .await
+        .unwrap();
+    let envelope = || crate::SubmitEnvelope {
+        mail_from: "ana@example.org".into(),
+        rcpt_to: vec!["eva@remote.test".into()],
+    };
+    for _ in 0..3 {
+        let raw = Arc::new(with_attachment("run.exe", b"MZ"));
+        assert!(matches!(
+            mail.submit(&ana, envelope(), raw).await,
+            Err(MailError::Attachment(_))
+        ));
+    }
+    // The one send the rate allows is still there.
+    let raw = Arc::new(with_attachment("notes.txt", b"hi"));
+    mail.submit(&ana, envelope(), raw).await.unwrap();
+    let raw = Arc::new(with_attachment("notes.txt", b"hi"));
+    assert!(matches!(
+        mail.submit(&ana, envelope(), raw).await,
+        Err(MailError::RateLimited)
+    ));
+}
+
+#[test]
+fn the_session_fingerprint_follows_the_policies_not_the_rows_order() {
+    let record = |domain: &str, revision: i64, extensions: Option<Vec<String>>| {
+        Some(AttachmentPolicyRecord {
+            domain: domain.into(),
+            enabled: true,
+            extensions,
+            block_encrypted: false,
+            revision,
+            updated_at: 0,
+            save_id: None,
+        })
+    };
+    let rows = vec![
+        ("a.test".to_owned(), record("a.test", 3, None)),
+        ("b.test".to_owned(), None),
+        (
+            "c.test".to_owned(),
+            record("c.test", 5, Some(vec!["exe".into()])),
+        ),
+    ];
+    let defaults = ["exe", "js"];
+    let state = AccountAttachments::from_rows(&rows, &defaults).state;
+    let mut reversed = rows.clone();
+    reversed.reverse();
+    assert_eq!(
+        AccountAttachments::from_rows(&reversed, &defaults).state,
+        state
+    );
+    // A release that changes the built-in list moves it, through the
+    // domains that use it.
+    assert_ne!(
+        AccountAttachments::from_rows(&rows, &["exe", "js", "vbs"]).state,
+        state
+    );
+    // A domain with its own list does not follow the built-in one.
+    let own = vec![(
+        "c.test".to_owned(),
+        record("c.test", 5, Some(vec!["exe".into()])),
+    )];
+    assert_eq!(
+        AccountAttachments::from_rows(&own, &defaults).state,
+        AccountAttachments::from_rows(&own, &["vbs"]).state
+    );
+    // A revision moves it.
+    let mut saved = rows.clone();
+    saved[0].1 = record("a.test", 4, None);
+    assert_ne!(
+        AccountAttachments::from_rows(&saved, &defaults).state,
+        state
+    );
+}
+
+/// A domain deleted after the save looked it up and before the save ran:
+/// not found, not a change.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_save_on_a_domain_deleted_meanwhile_is_not_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(rp_store_postgres::testing::store().await);
+    let blobs = FsBlobStore::new(dir.path().join("blobs"));
+    let mail = Mail::new(store.clone(), Arc::new(blobs));
+    let org = mail.create_org("o").await.unwrap();
+    mail.add_domain(org, "gone.test").await.unwrap();
+    let first = mail
+        .update_attachment_policy("gone.test", change(true, &[], 0))
+        .await
+        .unwrap();
+    let mut held = store.hold_attachment_policy("gone.test").await;
+    let save = {
+        let mail = mail.clone();
+        tokio::spawn(async move {
+            mail.update_attachment_policy("gone.test", change(false, &["exe"], first.revision))
+                .await
+        })
+    };
+    held.wait_for_waiter().await;
+    held.delete_domain().await;
+    assert!(matches!(save.await.unwrap(), Err(PolicyError::NotFound)));
+    assert!(matches!(
+        mail.attachment_policy("gone.test").await,
+        Err(PolicyError::NotFound)
+    ));
 }

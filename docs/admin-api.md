@@ -524,7 +524,11 @@ section 6.
   rule 4).
 - A refused send through JMAP is `forbiddenToSend` with the text as
   `description` and the refusal as data in `attachmentRefusal`
-  (`reason`, `path`; docs/attachments.md section 3).
+  (`reason`, `path`; docs/attachments.md section 3). A send whose check
+  fails before it is queued (a policy that cannot be read) is the SetError
+  `serverFail`: nothing was sent. What is checked is what is sent: the
+  bytes queued, after line ends are normalised and the message is signed
+  (docs/attachments.md rule 12).
 - Changes are read by every message from the database, so they apply at
   once on every node. Refused inbound mail is traced as `rejected` with
   reason `attachment`.

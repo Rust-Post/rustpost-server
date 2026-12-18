@@ -1285,3 +1285,58 @@ async fn a_session_without_its_attachment_policies_says_so_in_its_state() {
     let again = session(&env.mail, &env.ana).await;
     assert_eq!(again["state"], json!(state));
 }
+
+/// docs/attachments.md 7: the capability and the state come from one read.
+/// A view gives each read of the policy another revision, and the list
+/// tells which read it was (even revisions block `exe`, odd ones `js`):
+/// the state's revision must be the one of the list the capability shows.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_attachment_capability_and_state_come_from_one_read() {
+    use rp_mail::attachments::AttachmentPolicyChange;
+    let env = Env::new().await;
+    env.mail
+        .update_attachment_policy(
+            "example.org",
+            AttachmentPolicyChange {
+                enabled: true,
+                use_defaults: false,
+                extensions: vec!["exe".into()],
+                block_encrypted: false,
+                expected_revision: 0,
+                save_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    env.store
+        .execute_sql(
+            "ALTER TABLE attachment_policy RENAME TO attachment_policy_real; \
+             CREATE SEQUENCE flip; \
+             CREATE VIEW attachment_policy AS SELECT domain, enabled, \
+             CASE WHEN n % 2 = 0 THEN '[\"exe\"]' ELSE '[\"js\"]' END AS extensions, \
+             block_encrypted, n AS revision, updated_at, save_id \
+             FROM (SELECT p.*, nextval('flip') AS n FROM attachment_policy_real p) t;",
+        )
+        .await;
+    let fingerprint = |revision: i64| {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in format!("example.org:{revision};").bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        format!("{hash:016x}")
+    };
+    let id = env.id();
+    for _ in 0..4 {
+        let s = session(&env.mail, &env.ana).await;
+        let state = s["state"].as_str().unwrap();
+        let segment = state.rsplit('-').next().unwrap();
+        let revision = (1..=64)
+            .find(|&r| fingerprint(r) == segment)
+            .unwrap_or_else(|| panic!("no revision gives {state}"));
+        let list = &s["accounts"][&id]["accountCapabilities"][RUSTPOST_ATTACHMENTS]["policies"]["example.org"]
+            ["blockedExtensions"];
+        let expected = if revision % 2 == 0 { "exe" } else { "js" };
+        assert_eq!(list, &json!([expected]), "revision {revision}");
+    }
+}

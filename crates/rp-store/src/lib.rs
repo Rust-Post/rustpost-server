@@ -1099,6 +1099,12 @@ pub trait Store: Send + Sync + 'static {
         record: AttachmentPolicyRecord,
         expected: i64,
     ) -> Result<Option<AttachmentPolicyRecord>>;
+    /// `None` when the domain does not exist, else its stored policy if it
+    /// has one: one read.
+    async fn domain_attachment_policy(
+        &self,
+        domain: &str,
+    ) -> Result<Option<Option<AttachmentPolicyRecord>>>;
     /// The domains of the account's addresses (lower case), sorted, each
     /// with its stored policy if it has one, read at once.
     async fn account_attachment_policies(

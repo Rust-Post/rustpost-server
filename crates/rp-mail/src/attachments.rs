@@ -36,19 +36,30 @@ pub struct AccountAttachments {
     /// The enabled policies, by domain.
     pub policies: BTreeMap<String, Policy>,
     /// A fingerprint of the stored revision of each of the account's
-    /// domains (0 for none): it changes when any of them is saved or
-    /// deleted, and when the account's domains change. FNV-1a over
-    /// `domain:revision;`, the same on every node.
+    /// domains (0 for none), and of the built-in list for those that use
+    /// it: it changes when any of them is saved or deleted, when the
+    /// account's domains change, and when a release changes the built-in
+    /// list. FNV-1a over `domain:revision;` (with `defaults:<list>;` after
+    /// it for a domain on the built-in list), domains sorted, the same on
+    /// every node.
     pub state: String,
 }
 
 impl AccountAttachments {
-    fn from_rows(rows: &[(String, Option<AttachmentPolicyRecord>)]) -> Self {
+    /// From the account's domains and their stored policies, in any order,
+    /// with `defaults` the built-in list.
+    fn from_rows(rows: &[(String, Option<AttachmentPolicyRecord>)], defaults: &[&str]) -> Self {
+        let mut rows: Vec<&(String, Option<AttachmentPolicyRecord>)> = rows.iter().collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
         let mut policies = BTreeMap::new();
         for (domain, record) in rows {
             let revision = record.as_ref().map_or(0, |r| r.revision);
-            for byte in format!("{domain}:{revision};").bytes() {
+            let mut entry = format!("{domain}:{revision};");
+            if record.as_ref().is_none_or(|r| r.extensions.is_none()) {
+                entry.push_str(&format!("defaults:{};", defaults.join(",")));
+            }
+            for byte in entry.bytes() {
                 hash ^= u64::from(byte);
                 hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
             }
@@ -207,12 +218,15 @@ impl Mail {
         &self,
         domain: &str,
     ) -> std::result::Result<AttachmentPolicy, PolicyError> {
-        let domain = self.known_domain(domain).await?;
-        let mut records = self
+        let domain = crate::admin::normalize_domain(domain).ok_or(PolicyError::NotFound)?;
+        // One read: a domain deleted meanwhile is not found, never a
+        // domain with the defaults.
+        let record = self
             .store
-            .attachment_policies(std::slice::from_ref(&domain))
-            .await?;
-        Ok(view(domain, records.pop().as_ref()))
+            .domain_attachment_policy(&domain)
+            .await?
+            .ok_or(PolicyError::NotFound)?;
+        Ok(view(domain, record.as_ref()))
     }
 
     /// Saves a domain's policy if it is still at `expected_revision`
@@ -319,7 +333,7 @@ impl Mail {
     /// of its domains and their stored policies.
     pub async fn account_attachments(&self, account: &Account) -> Result<AccountAttachments> {
         let rows = self.store.account_attachment_policies(account.id).await?;
-        Ok(AccountAttachments::from_rows(&rows))
+        Ok(AccountAttachments::from_rows(&rows, DEFAULT_BLOCKED))
     }
 }
 

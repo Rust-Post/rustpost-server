@@ -141,8 +141,13 @@ and 7z archives (only their password protection is judged).
 6. Outbound mail (SMTP submission, JMAP `EmailSubmission/set`, MCP send,
    anything through `Mail::submit_from`): the policy is that of the domain
    of the envelope sender (`MAIL FROM`, which must be one of the account's
-   addresses). A refused message is not queued: `554 5.7.1` in SMTP,
-   `forbiddenToSend` in JMAP, with the reason of section 3.
+   addresses). A refused message is not queued and does not count
+   against the sending rate: `554 5.7.1` in SMTP, `forbiddenToSend` in
+   JMAP, with the reason of section 3. A check that fails before the
+   message is queued (a policy that cannot be read) sends nothing either:
+   `451 4.3.0` in SMTP, and in JMAP the SetError `serverFail` ("nothing
+   was sent"), never a failed method, which a client must read as "may
+   have gone out".
 7. Local delivery from the queue (mail between users of this server, Sieve
    redirects to a local address) checks rule 5's policy for each local
    recipient as well, once the recipient is known: one gone since the
@@ -162,6 +167,12 @@ and 7z archives (only their password protection is judged).
     means "no policy stored": a save from 0 creates the policy of the
     domain as it exists then, and overwrites none.
 11. Deleting a domain deletes its policy.
+12. What is checked is what is delivered or sent: outbound, the bytes
+    queued (line ends normalised and DKIM-signed, so that a bare CR the
+    stored draft has before a delimiter is the line end the recipient
+    sees); inbound, the bytes stored, with the trace fields and the
+    filter's; local delivery, the copy delivered, with its
+    `Return-Path` and `Authentication-Results`.
 
 ## 2. The built-in list
 
@@ -382,9 +393,11 @@ capability `https://rustpost.org/ns/jmap/attachments`:
 It is a hint for the composer: the server enforces the rules whatever the
 client does. The composer shows the server's reason when a send is
 refused (section 3). The session's `state` ends with `-<p>`, a
-fingerprint of the stored revision of each of the account's domains, so
-it moves whenever a policy of one of them is saved or deleted, or the
-account's domains change, and clients fetch the session again. The
+fingerprint of the stored revision of each of the account's domains (and
+of the built-in list, for those that use it), so it moves whenever a
+policy of one of them is saved or deleted, the account's domains change,
+or a release changes the built-in list, and clients fetch the session
+again. The
 capability and `p` come from one read; when the policies cannot be read
 the capability has none and `p` is `x`, so the session is fetched again
 once they can be. That read is one query (the account's addresses by

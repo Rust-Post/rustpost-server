@@ -838,6 +838,14 @@ impl Store for PostgresStore {
         write!(self, |c| attachments::save(c, record, expected))
     }
 
+    async fn domain_attachment_policy(
+        &self,
+        domain: &str,
+    ) -> Result<Option<Option<rp_store::AttachmentPolicyRecord>>> {
+        let domain = domain.to_owned();
+        read!(self, |c| attachments::domain_policy(c, domain))
+    }
+
     async fn account_attachment_policies(
         &self,
         account: AccountId,

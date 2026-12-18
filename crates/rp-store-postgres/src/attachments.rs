@@ -30,7 +30,10 @@ fn record(row: &PgRow) -> Result<AttachmentPolicyRecord> {
 }
 
 /// The domains of the account's addresses, each with its stored policy:
-/// one query, by the account's index and the policy's key.
+/// one query, by the account's index and the policy's key. `<> ''` drops
+/// an address without `@` (whose domain reads as NULL, which no row may
+/// carry) as well as an empty domain, which validated addresses never
+/// have.
 pub async fn account_policies(
     conn: &mut Conn,
     account: AccountId,
@@ -61,6 +64,34 @@ pub async fn account_policies(
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(out)
+}
+
+/// Whether the domain exists and, if it does, its stored policy: one
+/// query, so that a domain deleted meanwhile is never read as one without
+/// a policy.
+pub async fn domain_policy(
+    conn: &mut Conn,
+    domain: String,
+) -> Result<Option<Option<AttachmentPolicyRecord>>> {
+    let sql = format!(
+        "SELECT d.name AS known, {} FROM domain d \
+         LEFT JOIN attachment_policy p ON p.domain = d.name WHERE d.name = $1",
+        COLUMNS
+            .split(", ")
+            .map(|c| format!("p.{c}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(&domain)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(map_err)?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let stored: Option<String> = row.try_get("domain").map_err(map_err)?;
+    Ok(Some(stored.is_some().then(|| record(&row)).transpose()?))
 }
 
 pub async fn policies(

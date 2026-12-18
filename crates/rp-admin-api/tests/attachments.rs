@@ -24,13 +24,14 @@ struct Env {
     _dir: TempDir,
     router: Router,
     mail: Mail,
+    store: Arc<rp_store_postgres::PostgresStore>,
 }
 
 async fn env() -> Env {
     let dir = tempfile::tempdir().unwrap();
-    let store = rp_store_postgres::testing::store().await;
+    let store = Arc::new(rp_store_postgres::testing::store().await);
     let blobs = FsBlobStore::new(dir.path().join("blobs"));
-    let mail = Mail::new(Arc::new(store), Arc::new(blobs));
+    let mail = Mail::new(store.clone(), Arc::new(blobs));
     mail.create_domain("example.org").await.unwrap();
     mail.create_domain("other.org").await.unwrap();
     for (address, grants) in [
@@ -58,6 +59,7 @@ async fn env() -> Env {
         _dir: dir,
         router,
         mail,
+        store,
     }
 }
 
@@ -567,4 +569,36 @@ async fn the_ignored_list_must_still_be_a_list_of_strings() {
         )
         .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{problem}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_domain_deleted_while_its_policy_is_saved_is_not_found() {
+    let env = env().await;
+    let root = env.login("root@example.org").await;
+    env.mail.create_domain("gone.test").await.unwrap();
+    let path = "/api/admin/domains/gone.test/attachments";
+    let (status, saved) = env
+        .send(
+            "PUT",
+            path,
+            Some(put(true, true, json!([]), false, 0)),
+            &root,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let revision = saved["revision"].as_i64().unwrap();
+    // The save looks the domain up, then waits for the policy's row; the
+    // domain goes meanwhile.
+    let mut held = env.store.hold_attachment_policy("gone.test").await;
+    let body = put(true, false, json!(["exe"]), false, revision);
+    let ((status, problem), ()) = tokio::join!(env.send("PUT", path, Some(body), &root), async {
+        held.wait_for_waiter().await;
+        held.delete_domain().await;
+    });
+    assert_eq!(
+        (status, &problem["code"]),
+        (StatusCode::NOT_FOUND, &json!("not_found"))
+    );
+    let (status, _) = env.send("GET", path, None, &root).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }

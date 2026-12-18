@@ -166,6 +166,31 @@ impl PostgresStore {
         HeldAccount { conn, account }
     }
 
+    /// Takes the lock of a domain's stored attachment policy on a
+    /// connection of its own and keeps it, so that a save of the policy
+    /// waits (see [`HeldAttachmentPolicy`]).
+    pub async fn hold_attachment_policy(&self, domain: &str) -> HeldAttachmentPolicy {
+        let schema = self
+            .schema
+            .as_ref()
+            .expect("hold_attachment_policy is for stores made by testing::store");
+        let mut conn = schema
+            .options()
+            .connect()
+            .await
+            .unwrap_or_else(|error| panic!("cannot connect to {}: {error}", schema.name));
+        sqlx::raw_sql("BEGIN").execute(&mut conn).await.unwrap();
+        sqlx::query("SELECT domain FROM attachment_policy WHERE domain = $1 FOR UPDATE")
+            .bind(domain)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        HeldAttachmentPolicy {
+            conn,
+            domain: domain.to_owned(),
+        }
+    }
+
     /// Takes the lock of a stored OAuth client's row on a connection of
     /// its own and keeps it, as a save of its document does while it runs
     /// (see [`HeldOauthClient`]).
@@ -546,5 +571,33 @@ impl Drop for Schema {
             Ok(Err(error)) => eprintln!("could not drop test schema {}: {error}", self.name),
             Err(_) => eprintln!("could not drop test schema {}", self.name),
         }
+    }
+}
+
+/// A domain's attachment policy, its row locked: a save of it waits here,
+/// after it looked the domain up, until the test deletes the domain.
+pub struct HeldAttachmentPolicy {
+    conn: sqlx::PgConnection,
+    domain: String,
+}
+
+impl HeldAttachmentPolicy {
+    /// Returns once another connection waits for the row. Panics after
+    /// ten seconds.
+    pub async fn wait_for_waiter(&mut self) {
+        wait_for_waiter(&mut self.conn, "nothing waited for the policy's row").await;
+    }
+
+    /// Deletes the domain with its policy, as an administrator does, and
+    /// lets the waiting save go on.
+    pub async fn delete_domain(mut self) {
+        crate::ops::delete_domain(&mut self.conn, self.domain.clone())
+            .await
+            .unwrap();
+        sqlx::raw_sql("COMMIT")
+            .execute(&mut self.conn)
+            .await
+            .unwrap();
+        let _ = self.conn.close().await;
     }
 }
