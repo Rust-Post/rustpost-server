@@ -84,6 +84,7 @@ struct Sweep {
 }
 
 fn sweep(data: &[u8]) -> Sweep {
+    super::cost::work(data.len());
     let mut found = Sweep::default();
     let mut at = 0;
     while let Some(i) = data.get(at..).and_then(|rest| memchr::memchr(b'P', rest)) {
@@ -145,6 +146,8 @@ impl Header {
 pub struct Archive<'a> {
     data: &'a [u8],
     pub entries: Vec<Entry>,
+    /// The names the entries keep.
+    _held: super::cost::Held,
 }
 
 impl<'a> Archive<'a> {
@@ -156,15 +159,19 @@ impl<'a> Archive<'a> {
         let found = sweep(data);
         let (shifts, mut readable) = shifts(data, &found.ends, budget)?;
         let local_set: BTreeSet<usize> = found.locals.iter().copied().collect();
+        let mut held = super::cost::Held::default();
+        let bytes = |names: &[String]| names.iter().map(String::len).sum::<usize>();
         // Central headers first: each counts, and says where its local
         // header is when a shift leads to one.
         let mut centrals = Vec::new();
         for &at in &found.centrals {
             budget.entries(1)?;
-            let Some((header, offset)) = central(data, at) else {
+            let Some((mut header, offset, bytes_of)) = central(data, at) else {
                 continue;
             };
             readable = true;
+            header.names = bytes_of.names(budget)?;
+            held.add(bytes(&header.names));
             let local = shifts.iter().find_map(|&shift| {
                 let local = usize::try_from(offset.checked_add(shift)?).ok()?;
                 local_set.contains(&local).then_some(local)
@@ -177,8 +184,10 @@ impl<'a> Archive<'a> {
             if !pointed.contains(&at) {
                 budget.entries(1)?;
             }
-            if let Some(entry) = local_entry(data, at, &found.all) {
+            if let Some((mut entry, bytes_of)) = local_entry(data, at, &found.all) {
                 readable = true;
+                entry.names = bytes_of.names(budget)?;
+                held.add(bytes(&entry.names));
                 entries.insert(at, entry);
             }
         }
@@ -203,6 +212,7 @@ impl<'a> Archive<'a> {
         Ok(Self {
             data,
             entries: list,
+            _held: held,
         })
     }
 
@@ -237,6 +247,7 @@ impl<'a> Archive<'a> {
                     return Err(Fail::Limit);
                 }
                 budget.input(out.len())?;
+                super::cost::work(out.len());
                 budget.output(out.len())?;
                 Ok(out.to_vec())
             }
@@ -249,6 +260,7 @@ impl<'a> Archive<'a> {
                     .read_to_end(&mut out);
                 let consumed = usize::try_from(inflater.total_in()).unwrap_or(usize::MAX);
                 budget.input(consumed)?;
+                super::cost::work(out.len());
                 budget.output(out.len())?;
                 // Out of input budget before the data ended.
                 let starved = fed.len() < input.len() && consumed >= fed.len();
@@ -348,7 +360,7 @@ fn shift(data: &[u8], eocd: usize, budget: &mut Budget) -> Result<Option<u64>, F
 
 /// A central header at `at`: what it says, and where its local header is
 /// in the archive's own numbering.
-fn central(data: &[u8], at: usize) -> Option<(Header, u64)> {
+fn central(data: &[u8], at: usize) -> Option<(Header, u64, NameBytes<'_>)> {
     let flags = u16_at(data, at + 8)?;
     let method = u16_at(data, at + 10)?;
     let mut compressed = u64::from(u32_at(data, at + 20)?);
@@ -360,43 +372,39 @@ fn central(data: &[u8], at: usize) -> Option<(Header, u64)> {
     let extra_at = name_at.checked_add(name_len)?;
     let name = data.get(name_at..extra_at)?;
     let extra = data.get(extra_at..extra_at.checked_add(extra_len)?)?;
-    let mut names = vec![String::from_utf8_lossy(name).into_owned()];
-    for (id, field) in extra_fields(extra) {
-        match id {
-            // Only the saturated fields are there, in this order
-            // (APPNOTE 4.5.3).
-            EXTRA_ZIP64 => {
-                let mut values = field
-                    .as_chunks::<8>()
-                    .0
-                    .iter()
-                    .map(|c| u64::from_le_bytes(*c));
-                for value in [&mut uncompressed, &mut compressed, &mut local] {
-                    if *value == SATURATED {
-                        match values.next() {
-                            Some(v) => *value = v,
-                            None => break,
-                        }
-                    }
+    // Only the saturated fields are there, in this order (APPNOTE 4.5.3).
+    for (_, field) in extra_fields(extra).filter(|(id, _)| *id == EXTRA_ZIP64) {
+        let mut values = field
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| u64::from_le_bytes(*c));
+        for value in [&mut uncompressed, &mut compressed, &mut local] {
+            if *value == SATURATED {
+                match values.next() {
+                    Some(v) => *value = v,
+                    None => break,
                 }
             }
-            EXTRA_UNICODE_PATH => names.extend(unicode_path(field)),
-            _ => {}
         }
     }
     let header = Header {
-        names,
+        names: Vec::new(),
         flags,
         method,
         compressed,
     };
-    Some((header, local))
+    Some((header, local, NameBytes { name, extra }))
 }
 
 /// The local header at `at` as an entry: its names, flags, method, and
 /// where its data is. With a descriptor and no size, the data runs to the
 /// next signature the sweep found.
-fn local_entry(data: &[u8], at: usize, signatures: &[usize]) -> Option<Entry> {
+fn local_entry<'a>(
+    data: &'a [u8],
+    at: usize,
+    signatures: &[usize],
+) -> Option<(Entry, NameBytes<'a>)> {
     let flags = u16_at(data, at + 6)?;
     let method = u16_at(data, at + 8)?;
     let mut compressed = u64::from(u32_at(data, at + 18)?);
@@ -407,15 +415,10 @@ fn local_entry(data: &[u8], at: usize, signatures: &[usize]) -> Option<Entry> {
     let start = extra_at.checked_add(extra_len)?;
     let name = data.get(name_at..extra_at)?;
     let extra = data.get(extra_at..start)?;
-    let mut names = vec![String::from_utf8_lossy(name).into_owned()];
     for (id, field) in extra_fields(extra) {
-        match id {
-            // Both sizes are there, uncompressed first (APPNOTE 4.5.3).
-            EXTRA_ZIP64 if compressed == SATURATED => {
-                compressed = u64_at(field, 8)?;
-            }
-            EXTRA_UNICODE_PATH => names.extend(unicode_path(field)),
-            _ => {}
+        // Both sizes are there, uncompressed first (APPNOTE 4.5.3).
+        if id == EXTRA_ZIP64 && compressed == SATURATED {
+            compressed = u64_at(field, 8)?;
         }
     }
     let len = if flags & FLAG_DESCRIPTOR != 0 && compressed == 0 {
@@ -425,13 +428,40 @@ fn local_entry(data: &[u8], at: usize, signatures: &[usize]) -> Option<Entry> {
         usize::try_from(compressed).ok()?
     };
     let fits = start.checked_add(len).is_some_and(|end| end <= data.len());
-    Some(Entry {
-        names,
+    let entry = Entry {
+        names: Vec::new(),
         listed: false,
         encrypted: encrypted(flags, method),
         method,
         data: fits.then_some((start, len)),
-    })
+    };
+    Some((entry, NameBytes { name, extra }))
+}
+
+/// Where a header's names are: its name and its extra field.
+struct NameBytes<'a> {
+    name: &'a [u8],
+    extra: &'a [u8],
+}
+
+impl NameBytes<'_> {
+    /// The header's name and its Info-ZIP Unicode path. The bytes read are
+    /// charged as searched before they are, and each name as kept: headers
+    /// may share the same bytes, so no name is free because another header
+    /// already read it.
+    fn names(&self, budget: &mut Budget) -> Result<Vec<String>, Fail> {
+        budget.search(self.name.len() + self.extra.len())?;
+        super::cost::work(self.name.len() + self.extra.len());
+        let mut names = Vec::new();
+        let paths = extra_fields(self.extra)
+            .filter(|(id, _)| *id == EXTRA_UNICODE_PATH)
+            .filter_map(|(_, field)| unicode_path(field));
+        for name in std::iter::once(String::from_utf8_lossy(self.name).into_owned()).chain(paths) {
+            budget.names(name.len())?;
+            names.push(name);
+        }
+        Ok(names)
+    }
 }
 
 /// The name of an Info-ZIP Unicode path field: a version, the CRC of the

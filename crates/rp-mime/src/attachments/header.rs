@@ -13,9 +13,11 @@
 //! segment of `Content-Location`. Not read: `Content-Description`, which
 //! is prose.
 
+use super::cost;
+use super::{Budget, Fail};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD_NO_PAD;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 /// A field: its name and its value, as two readings of the folds: line
 /// breaks removed (the white space after them kept, as RFC 5322 unfolds)
@@ -27,7 +29,9 @@ struct Field {
 
 /// The fields of a header block, with lines split at CRLF and LF, or also
 /// at a bare CR.
-fn fields(header: &[u8], bare_cr: bool) -> Vec<Field> {
+fn fields(header: &[u8], bare_cr: bool, budget: &mut Budget) -> Result<Vec<Field>, Fail> {
+    budget.search(header.len())?;
+    cost::work(header.len());
     let text = String::from_utf8_lossy(header);
     let mut lines: Vec<&str> = Vec::new();
     let mut rest: &str = &text;
@@ -66,52 +70,64 @@ fn fields(header: &[u8], bare_cr: bool) -> Vec<Field> {
             }
         }
     }
-    out.into_iter()
+    Ok(out
+        .into_iter()
         .map(|(name, kept, removed)| Field {
             name,
             values: [kept, removed],
         })
-        .collect()
+        .collect())
 }
 
 /// The names of the fields, lower case, with lines split at CRLF and LF
 /// or also at a bare CR.
-pub fn field_names(header: &[u8], bare_cr: bool) -> Vec<String> {
-    fields(header, bare_cr)
+pub fn field_names(header: &[u8], bare_cr: bool, budget: &mut Budget) -> Result<Vec<String>, Fail> {
+    Ok(fields(header, bare_cr, budget)?
         .into_iter()
         .map(|f| f.name)
-        .collect()
+        .collect())
 }
 
-/// Every name the header block gives, in every reading.
-pub fn names(header: &[u8]) -> Vec<String> {
+/// Every name the header block gives, in every reading, each once. Every
+/// pass over the header is charged as searched, and every name found
+/// (before duplicates are dropped) as kept.
+pub fn names(header: &[u8], budget: &mut Budget) -> Result<Vec<String>, Fail> {
     let mut found = Vec::new();
+    let mut held = cost::Held::default();
     for bare_cr in [false, true] {
-        for field in fields(header, bare_cr) {
+        for field in fields(header, bare_cr, budget)? {
             for value in &field.values {
+                let mut more = Vec::new();
                 match field.name.as_str() {
                     "content-description" => continue,
                     "content-name" | "x-sun-data-name" => {
-                        found.extend(words(unquote(value.trim())));
+                        more.extend(words(unquote(value.trim()), budget)?);
                     }
                     "content-location" => {
                         let value = unquote(value.trim());
                         let last = value.rsplit(['/', '\\']).next().unwrap_or(&value);
-                        found.extend(words(last.to_owned()));
+                        more.extend(words(last.to_owned(), budget)?);
                     }
                     _ => {}
                 }
-                found.extend(parameters(value));
+                more.extend(parameters(value, budget)?);
+                for name in &more {
+                    budget.names(name.len())?;
+                    held.add(name.len());
+                }
+                found.extend(more);
             }
         }
     }
+    let mut seen = HashSet::new();
     let mut unique = Vec::new();
     for name in found {
-        if !name.is_empty() && !unique.contains(&name) {
+        cost::work(name.len());
+        if !name.is_empty() && seen.insert(name.clone()) {
             unique.push(name);
         }
     }
-    unique
+    Ok(unique)
 }
 
 fn unquote(value: &str) -> String {
@@ -154,7 +170,9 @@ struct Parameter {
 /// Every `name` and `filename` parameter in a field value, wherever it is
 /// (after `;`, `,`, white space or anything else that is not part of a
 /// longer parameter name), and the names they make.
-fn parameters(value: &str) -> Vec<String> {
+fn parameters(value: &str, budget: &mut Budget) -> Result<Vec<String>, Fail> {
+    budget.search(value.len())?;
+    cost::work(value.len());
     let lower = value.to_ascii_lowercase();
     let bytes = lower.as_bytes();
     let mut found = Vec::new();
@@ -228,12 +246,12 @@ fn parameters(value: &str) -> Vec<String> {
         });
         at = pos + used.max(1);
     }
-    names_of(found)
+    names_of(found, budget)
 }
 
 /// The names the parameters make: each value alone, decoded, and each
 /// parameter's sections joined in order.
-fn names_of(parameters: Vec<Parameter>) -> Vec<String> {
+fn names_of(parameters: Vec<Parameter>, budget: &mut Budget) -> Result<Vec<String>, Fail> {
     let mut names = Vec::new();
     let mut sections: BTreeMap<&str, BTreeMap<u32, (bool, String)>> = BTreeMap::new();
     for p in parameters {
@@ -244,8 +262,8 @@ fn names_of(parameters: Vec<Parameter>) -> Vec<String> {
                     .or_default()
                     .insert(n, (p.extended, p.value));
             }
-            None if p.extended => names.extend(extended(&p.value)),
-            None => names.extend(words(p.value)),
+            None if p.extended => names.extend(extended(&p.value, budget)?),
+            None => names.extend(words(p.value, budget)?),
         }
     }
     for parts in sections.values() {
@@ -266,11 +284,13 @@ fn names_of(parameters: Vec<Parameter>) -> Vec<String> {
                     joined.extend_from_slice(value.as_bytes());
                 }
             }
+            budget.search(joined.len())?;
+            cost::work(joined.len());
             let text = decode_charset(charset.as_deref(), &joined);
-            names.extend(words(text));
+            names.extend(words(text, budget)?);
         }
     }
-    names
+    Ok(names)
 }
 
 /// `charset'language'rest`: the charset, and the rest; a value without
@@ -286,11 +306,13 @@ fn charset_of(value: &str) -> (Option<String>, &str) {
 /// An RFC 2231 value: charset, language, then percent-encoded bytes;
 /// read with a `%` that starts no escape kept, and dropped, as readers do
 /// either.
-fn extended(value: &str) -> Vec<String> {
+fn extended(value: &str, budget: &mut Budget) -> Result<Vec<String>, Fail> {
     let (charset, rest) = charset_of(value);
-    [false, true]
+    budget.search(2 * value.len())?;
+    cost::work(2 * value.len());
+    Ok([false, true]
         .map(|strict| decode_charset(charset.as_deref(), &percent_decoded(rest, strict)))
-        .into()
+        .into())
 }
 
 /// `%XX` escapes decoded; with `strict`, a `%` that starts none dropped.
@@ -320,10 +342,11 @@ fn percent_decoded(value: &str, strict: bool) -> Vec<u8> {
 
 /// A value with its encoded words decoded, read both ways readers do:
 /// white space between two encoded words dropped (RFC 2047 6.2) and kept.
-fn words(value: String) -> Vec<String> {
-    [true, false]
-        .map(|drop| decode_words(value.clone(), drop))
-        .into()
+fn words(value: String, budget: &mut Budget) -> Result<Vec<String>, Fail> {
+    Ok(vec![
+        decode_words(value.clone(), true, budget)?,
+        decode_words(value, false, budget)?,
+    ])
 }
 
 /// Bytes in a charset: UTF-16 in either order and Latin-1 as such,
@@ -358,34 +381,50 @@ fn decode_charset(charset: Option<&str>, bytes: &[u8]) -> String {
 /// (inside quotes and parameters too, which RFC 2047 does not allow but
 /// clients read); with `drop_space`, white space between two encoded words
 /// goes.
-fn decode_words(value: String, drop_space: bool) -> String {
-    if !value.contains("=?") {
-        return value;
-    }
+fn decode_words(value: String, drop_space: bool, budget: &mut Budget) -> Result<String, Fail> {
+    budget.search(value.len())?;
+    cost::work(value.len());
+    // No word can close past the last `?=`: once a word starts after it,
+    // none later can, and the rest is copied as it is. So each word is
+    // looked at no further than that `?=`, and what that costs is charged
+    // before it is looked at.
+    let Some(last_close) = value.rfind("?=") else {
+        return Ok(value);
+    };
     let mut out = String::new();
     let mut rest = value.as_str();
+    let mut offset = 0;
     let mut after_word = false;
     while let Some(start) = rest.find("=?") {
         let (before, word) = rest.split_at(start);
-        match encoded_word(word) {
+        let begins = offset + start;
+        if begins + 2 > last_close {
+            break;
+        }
+        let reach = last_close + 2 - begins;
+        budget.search(reach)?;
+        cost::work(reach);
+        match encoded_word(&word[..reach]) {
             Some((text, used)) => {
                 if !(drop_space && after_word && before.trim().is_empty()) {
                     out.push_str(before);
                 }
                 out.push_str(&text);
                 rest = &word[used..];
+                offset = begins + used;
                 after_word = true;
             }
             None => {
                 out.push_str(before);
                 out.push_str("=?");
                 rest = &word[2..];
+                offset = begins + 2;
                 after_word = false;
             }
         }
     }
     out.push_str(rest);
-    out
+    Ok(out)
 }
 
 /// `=?charset?B|Q?text?=` at the start of `word`: its text, and its length.

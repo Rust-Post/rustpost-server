@@ -187,10 +187,12 @@ impl Model {
         let mut literal = std::mem::take(&mut self.literal);
         literal.clear();
         literal.resize(0x300 << (lc + lp), PROB_INIT);
+        super::cost::work(2 * literal.len());
         *self = Self::new_with(lc, lp, pb, literal);
     }
 
     fn new(lc: u32, lp: u32, pb: u32) -> Self {
+        super::cost::work(2 * (0x300 << (lc + lp)));
         Self::new_with(lc, lp, pb, vec![PROB_INIT; 0x300 << (lc + lp)])
     }
 
@@ -239,6 +241,13 @@ impl Model {
     /// dictionary only there, and a stream that resets it later decodes
     /// differently here, which fails the header that holds it (rule 4).
     fn decode(&mut self, rc: &mut Range<'_>, out: &mut Vec<u8>, end: usize) -> Option<()> {
+        let start = out.len();
+        let done = self.decode_to(rc, out, end);
+        super::cost::work(out.len() - start);
+        done
+    }
+
+    fn decode_to(&mut self, rc: &mut Range<'_>, out: &mut Vec<u8>, end: usize) -> Option<()> {
         // Stop as soon as the input is used up: read on, zeros would make
         // literals up to `end` that the scan never asked for.
         while out.len() < end {
@@ -336,6 +345,15 @@ pub struct Decoded {
     pub out: Option<Vec<u8>>,
     pub read: usize,
     pub produced: usize,
+    /// Bytes of literal probability tables set up, which cost work
+    /// however little input asked for them.
+    pub tables: usize,
+}
+
+/// Bytes of the literal table the properties byte asks for.
+pub fn tables(props: u8) -> Option<usize> {
+    let (lc, lp, _) = properties(props)?;
+    Some(2 * (0x300 << (lc + lp)))
 }
 
 /// 7z's LZMA coder: five property bytes (lc/lp/pb, then the dictionary
@@ -345,6 +363,7 @@ pub fn lzma(props: &[u8], packed: &[u8], size: usize) -> Decoded {
         out: None,
         read: 0,
         produced: 0,
+        tables: 0,
     };
     let Some((lc, lp, pb)) = props.first().copied().and_then(properties) else {
         return nothing;
@@ -360,28 +379,35 @@ pub fn lzma(props: &[u8], packed: &[u8], size: usize) -> Decoded {
         read: rc.at,
         produced: out.len(),
         out: done.map(|()| out),
+        tables: 2 * model.literal.len(),
     }
 }
 
 /// 7z's LZMA2 coder: chunks of LZMA or stored data (xz's format), at most
-/// `max_chunks` of them.
-pub fn lzma2(packed: &[u8], size: usize, max_chunks: usize) -> Decoded {
+/// `max_chunks` of them, setting up at most `max_tables` bytes of tables
+/// (each chunk that resets the state sets its table up again). A chunk
+/// that would pass `max_tables` is not decoded, and its table counts.
+pub fn lzma2(packed: &[u8], size: usize, max_chunks: usize, max_tables: usize) -> Decoded {
     let mut at = 0;
     let mut out = Vec::new();
-    let done = lzma2_chunks(packed, size, max_chunks, &mut at, &mut out);
+    let mut tables = 0;
+    let limits = (max_chunks, max_tables);
+    let done = lzma2_chunks(packed, size, limits, &mut at, &mut out, &mut tables);
     Decoded {
         read: at,
         produced: out.len(),
         out: done.map(|()| out),
+        tables,
     }
 }
 
 fn lzma2_chunks(
     packed: &[u8],
     size: usize,
-    max_chunks: usize,
+    (max_chunks, max_tables): (usize, usize),
     at: &mut usize,
     out: &mut Vec<u8>,
+    tables: &mut usize,
 ) -> Option<()> {
     let mut model: Option<Model> = None;
     let mut chunks = 0;
@@ -421,6 +447,20 @@ fn lzma2_chunks(
         }
         *at += 4;
         let reset = (control >> 5) & 3;
+        if reset >= 1 {
+            let (lc, lp) = match (reset, model.as_ref()) {
+                (1, Some(model)) => (model.lc, model.lp),
+                (1, None) => return None,
+                _ => {
+                    let (lc, lp, _) = properties(*packed.get(*at)?)?;
+                    (lc, lp)
+                }
+            };
+            *tables = tables.saturating_add(2 * (0x300 << (lc + lp).min(12)));
+            if *tables > max_tables {
+                return None;
+            }
+        }
         if reset >= 2 {
             let (lc, lp, pb) = properties(*packed.get(*at)?)?;
             if lc + lp > 4 {

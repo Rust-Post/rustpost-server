@@ -29,6 +29,7 @@ pub(super) fn readings(raw: &[u8], node: &BodyNode, budget: &mut Budget) -> Resu
     };
     let body = crate::decode::body(raw, node);
     let parser = encoding.decode(body).into_owned();
+    super::cost::work(body.len());
     if matches!(encoding, Encoding::Base64) && !canonical_base64(body) {
         return Ok(Decoded::Unclear(parser));
     }
@@ -37,6 +38,7 @@ pub(super) fn readings(raw: &[u8], node: &BodyNode, budget: &mut Budget) -> Resu
         for keep_bad in [true, false] {
             for loose_break in [true, false] {
                 budget.search(body.len())?;
+                super::cost::work(body.len());
                 let reading = quoted_printable(body, keep_bad, loose_break);
                 if !all.contains(&reading) {
                     all.push(reading);

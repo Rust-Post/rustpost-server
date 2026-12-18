@@ -1257,22 +1257,40 @@ fn lzma_and_lzma2_streams_of_liblzma_decode() {
     assert_eq!(pair(lzma::lzma(&props[..4], &packed, plain.len())).0, None);
 
     let packed = fixture("text.lzma2");
-    let (out, used) = pair(lzma::lzma2(&packed, plain.len(), MAX_LZMA2_CHUNKS));
+    let (out, used) = pair(lzma::lzma2(
+        &packed,
+        plain.len(),
+        MAX_LZMA2_CHUNKS,
+        usize::MAX,
+    ));
     assert_eq!(out.as_deref(), Some(&plain[..]));
     assert_eq!(used, packed.len());
     assert_eq!(
-        pair(lzma::lzma2(&packed, plain.len() - 1, MAX_LZMA2_CHUNKS)).0,
+        pair(lzma::lzma2(
+            &packed,
+            plain.len() - 1,
+            MAX_LZMA2_CHUNKS,
+            usize::MAX
+        ))
+        .0,
         None
     );
     assert_eq!(
-        pair(lzma::lzma2(&packed, plain.len() + 1, MAX_LZMA2_CHUNKS)).0,
+        pair(lzma::lzma2(
+            &packed,
+            plain.len() + 1,
+            MAX_LZMA2_CHUNKS,
+            usize::MAX
+        ))
+        .0,
         None
     );
     assert_eq!(
         pair(lzma::lzma2(
             &packed[..packed.len() / 2],
             plain.len(),
-            MAX_LZMA2_CHUNKS
+            MAX_LZMA2_CHUNKS,
+            usize::MAX
         ))
         .0,
         None
@@ -1290,28 +1308,42 @@ fn lzma2_chunks_are_bounded_in_number_and_counted() {
         packed.push(0);
         packed
     };
-    let (out, used) = pair(lzma::lzma2(
+    let decoded = lzma::lzma2(
         &chunks(MAX_LZMA2_CHUNKS),
         MAX_LZMA2_CHUNKS,
         MAX_LZMA2_CHUNKS,
-    ));
+        usize::MAX,
+    );
+    // Each reset sets the literal table (lc 4) up again, and counts.
+    let table = 2 * (0x300 << 4);
+    assert_eq!(decoded.tables, MAX_LZMA2_CHUNKS * table);
+    let (out, used) = pair(decoded);
     assert_eq!(out.map(|o| o.len()), Some(MAX_LZMA2_CHUNKS));
     assert_eq!(used, 13 + 12 * (MAX_LZMA2_CHUNKS - 1) + 1);
     let packed = chunks(MAX_LZMA2_CHUNKS + 1);
-    let (out, used) = pair(lzma::lzma2(&packed, MAX_LZMA2_CHUNKS + 1, MAX_LZMA2_CHUNKS));
+    let (out, used) = pair(lzma::lzma2(
+        &packed,
+        MAX_LZMA2_CHUNKS + 1,
+        MAX_LZMA2_CHUNKS,
+        usize::MAX,
+    ));
     assert_eq!(out, None);
     assert_eq!(used, 13 + 12 * (MAX_LZMA2_CHUNKS - 1) + 1);
+    // Tables past the limit are not set up: the chunk that would pass it
+    // stops the decoder, and its table counts.
+    let decoded = lzma::lzma2(&chunks(100), 100, MAX_LZMA2_CHUNKS, 10 * table);
+    assert_eq!((decoded.out, decoded.tables), (None, 11 * table));
     // Stored chunks, with and without a dictionary reset.
     let mut stored = vec![
         0x01, 0x00, 0x02, b'a', b'b', b'c', 0x02, 0x00, 0x00, b'd', 0x00,
     ];
     assert_eq!(
-        pair(lzma::lzma2(&stored, 4, 8)).0.as_deref(),
+        pair(lzma::lzma2(&stored, 4, 8, usize::MAX)).0.as_deref(),
         Some(&b"abcd"[..])
     );
-    assert_eq!(pair(lzma::lzma2(&stored, 3, 8)).0, None);
+    assert_eq!(pair(lzma::lzma2(&stored, 3, 8, usize::MAX)).0, None);
     stored[0] = 0x03;
-    assert_eq!(pair(lzma::lzma2(&stored, 4, 8)).0, None);
+    assert_eq!(pair(lzma::lzma2(&stored, 4, 8, usize::MAX)).0, None);
 }
 
 #[test]
@@ -1354,7 +1386,7 @@ fn decoders_survive_garbage() {
         let mut bad = packed.clone();
         bad[at] ^= 0xA5;
         let _ = pair(lzma::lzma(&[0x5D, 0, 0, 1, 0], &bad, 8002));
-        let _ = pair(lzma::lzma2(&bad, 8002, MAX_LZMA2_CHUNKS));
+        let _ = pair(lzma::lzma2(&bad, 8002, MAX_LZMA2_CHUNKS, usize::MAX));
     }
 }
 
@@ -1519,6 +1551,22 @@ fn a_packed_7z_header_is_unpacked_once_and_within_the_budget() {
         Ok(true)
     );
     assert!(budget.output > 10 && budget.input > 10, "{budget:?}");
+    // The decoder's literal table is work too, charged as searched: with
+    // too little left, neither header is unpacked.
+    for name in ["lzma-header-aes.7z", "lzma2-header-aes.7z"] {
+        let mut budget = fresh();
+        sevenz::encrypted(&fixture(name), &mut budget).unwrap();
+        assert!(budget.searched >= 2 * 0x300, "{name}: {budget:?}");
+        let mut spent = Budget {
+            searched: MAX_SEARCHED - 100,
+            ..Budget::default()
+        };
+        assert_eq!(
+            sevenz::encrypted(&fixture(name), &mut spent),
+            Err(Fail::Limit),
+            "{name}"
+        );
+    }
 }
 
 #[test]
@@ -1568,18 +1616,28 @@ fn aes_in_additional_7z_streams_counts() {
 fn lzma2_chunks_reset_state_and_properties() {
     let plain = fixture("chunks.bin");
     let packed = fixture("chunks.lzma2");
-    let (out, used) = pair(lzma::lzma2(&packed, plain.len(), MAX_LZMA2_CHUNKS));
+    let (out, used) = pair(lzma::lzma2(
+        &packed,
+        plain.len(),
+        MAX_LZMA2_CHUNKS,
+        usize::MAX,
+    ));
     assert_eq!(out.as_deref(), Some(&plain[..]));
     assert_eq!(used, packed.len());
     // lc + lp over 4 is refused before the chunk is read.
     let packed = fixture("lc4lp1.lzma2");
-    let (out, used) = pair(lzma::lzma2(&packed, fixture("lc4lp1.bin").len(), 8));
+    let (out, used) = pair(lzma::lzma2(
+        &packed,
+        fixture("lc4lp1.bin").len(),
+        8,
+        usize::MAX,
+    ));
     assert_eq!((out, used), (None, 5));
     // A chunk that would pass the size is not read.
     let packed = fixture("text.lzma2");
-    assert_eq!(pair(lzma::lzma2(&packed, 100, 8)), (None, 1));
+    assert_eq!(pair(lzma::lzma2(&packed, 100, 8, usize::MAX)), (None, 1));
     let stored = [0x01, 0x00, 0x02, b'a', b'b', b'c', 0x00];
-    assert_eq!(pair(lzma::lzma2(&stored, 2, 8)), (None, 1));
+    assert_eq!(pair(lzma::lzma2(&stored, 2, 8, usize::MAX)), (None, 1));
 }
 
 #[test]
@@ -2065,7 +2123,12 @@ fn an_lzma2_chunk_that_does_not_decode_is_counted_whole() {
     let mut packed = fixture("text.lzma2");
     let compressed = usize::from(u16::from_be_bytes([packed[3], packed[4]])) + 1;
     packed[6] = 1; // the range coder's first byte
-    let (out, used) = pair(lzma::lzma2(&packed, fixture("text.bin").len(), 8));
+    let (out, used) = pair(lzma::lzma2(
+        &packed,
+        fixture("text.bin").len(),
+        8,
+        usize::MAX,
+    ));
     assert_eq!((out, used), (None, 6 + compressed));
 }
 
@@ -2557,7 +2620,9 @@ fn a_long_boundary_cannot_be_checked_and_costs_nothing() {
     );
     let (refusal, work) = scan_counted(raw.as_bytes(), &[Policy::builtin()]);
     assert_eq!(kind_name(refusal), unchecked("the message"));
-    assert!(work.searched < 1 << 20, "{work:?}");
+    // The 200 kB header block is read a few times by the name sweep; the
+    // 4 MiB body is not searched.
+    assert!(work.searched < 2 << 20, "{work:?}");
     // 70 characters are fine, 71 are not.
     for (len, sound) in [(70, true), (71, false)] {
         let b = "b".repeat(len);
@@ -2719,7 +2784,7 @@ fn a_refusal_carries_the_path_as_found() {
 
 #[test]
 fn the_header_sweep_reads_each_form() {
-    let names = |h: &str| header::names(h.as_bytes());
+    let names = |h: &str| header::names(h.as_bytes(), &mut fresh()).unwrap();
     let has = |h: &str, n: &str| {
         let got = names(h);
         assert!(got.iter().any(|g| g == n), "{h:?}: {got:?}");
@@ -2823,7 +2888,7 @@ fn the_sweep_reads_every_name_mail_parser_reads() {
     for raw in messages {
         for (source, node) in parts_of(&raw) {
             let header = &source[node.offset_header as usize..node.offset_body as usize];
-            let swept = header::names(header);
+            let swept = header::names(header, &mut fresh()).unwrap();
             for name in part_names(&node) {
                 let found = swept.iter().any(|s| s == name || s.trim() == name.trim());
                 assert!(found, "{name:?} not in {swept:?}");
@@ -3210,4 +3275,118 @@ fn the_names_the_review_found_untested_are_read() {
         kind_name(scan(&raw, &p)),
         blocked("a.zip (contains evil.exe)")
     );
+}
+
+#[test]
+fn a_header_block_without_its_blank_line_cannot_be_checked() {
+    let part = |rest: &str| {
+        eml(&format!(
+            "MIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=b0\n\n--b0\n\
+             Content-Type: application/octet-stream; name=a.bin\n{rest}"
+        ))
+    };
+    // A line that is no field: a reader that ends the header there reads
+    // it as the body (mail-parser reads it as header and gives no body).
+    for rest in [
+        "UEsDBBQ\nmore\n--b0--\n",
+        "UEsDBBQ\n",
+        "X-A: b\rUEsDBBQ\n--b0--\n",
+        ": no name\n--b0--\n",
+    ] {
+        assert_eq!(
+            kind_name(scan(&part(rest), &Policy::builtin())),
+            unchecked("a.bin"),
+            "{rest:?}"
+        );
+    }
+    // Only fields and folds: no reader finds a body, so nothing differs.
+    for rest in [
+        "X-A: b\n c\n--b0--\n",
+        "X-A: b\n--b0--\n",
+        "\nhello\n--b0--\n",
+    ] {
+        assert_eq!(scan(&part(rest), &Policy::builtin()), None, "{rest:?}");
+    }
+}
+
+#[test]
+fn a_name_is_also_read_without_its_ntfs_stream() {
+    let p = Policy::builtin();
+    for name in [
+        "evil.exe::$DATA",
+        "evil.exe:x",
+        "dir/evil.exe:x",
+        "C:/x/evil.exe:y.txt",
+        // In quotes `\` escapes: this is `C:xevil.exe:y.txt`, a name
+        // relative to drive C.
+        "C:\\x\\evil.exe:y.txt",
+    ] {
+        assert!(
+            matches!(scan_one(name, b"x", &p), Some((RefusalKind::Type, _))),
+            "{name}"
+        );
+    }
+    for name in ["C:\\x\\notes.txt", "notes.txt:x", "a:b.exe.txt"] {
+        assert_eq!(scan_one(name, b"x", &p), None, "{name}");
+    }
+    let archive = zip(&[file("run.js:Zone.Identifier", b"x")]);
+    assert_eq!(
+        scan_one("a.zip", &archive, &p),
+        blocked("a.zip (contains run.js:Zone.Identifier)")
+    );
+}
+
+#[test]
+fn the_names_kept_are_charged_and_capped() {
+    // ZIP headers every 30 bytes naming the same 600 kB: each name is read
+    // and kept anew, so the names budget runs out and the scan stops.
+    let name_len = 60_000usize;
+    let mut data = Vec::new();
+    while data.len() < 600_000 {
+        let mut header = vec![0u8; 30];
+        header[..4].copy_from_slice(b"PK\x03\x04");
+        header[26..28].copy_from_slice(&(name_len as u16).to_le_bytes());
+        data.extend_from_slice(&header);
+    }
+    data.resize(data.len() + name_len, b'A');
+    let (refusal, work) = scan_counted(&message(&[(&named("a.bin"), &data)]), &[strict()]);
+    assert_eq!(kind_name(refusal), unchecked("a.bin"));
+    assert!(work.names <= MAX_NAME_BYTES, "{work:?}");
+    // It stopped there: far fewer headers than the sweep found.
+    assert!(work.entries < 1_000, "{work:?}");
+}
+
+#[test]
+fn encoded_words_are_read_in_linear_work_and_charged() {
+    // No `?=` after them: nothing past the last one is looked at again.
+    let value = "=?a?q?x".repeat(30_000);
+    let raw = message(&[(
+        &format!("Content-Type: application/octet-stream; name=\"{value}\""),
+        b"hi",
+    )]);
+    cost::take_work();
+    let (refusal, work) = scan_counted(&raw, &[Policy::builtin()]);
+    assert_eq!(refusal, None);
+    assert!(cost::take_work() < 64 * raw.len() as u64);
+    assert!(work.searched < 64 * raw.len(), "{work:?}");
+    // Words that fail after a far `?=`: each is charged up to it, so the
+    // search budget stops the scan instead of a quadratic search.
+    let value = "=?a?b?!!!".repeat(30_000) + "?=";
+    let raw = message(&[(
+        &format!("Content-Type: application/octet-stream; name=\"{value}\""),
+        b"hi",
+    )]);
+    let (refusal, work) = scan_counted(&raw, &[Policy::builtin()]);
+    assert_eq!(refusal.map(|r| r.kind), Some(RefusalKind::Unchecked));
+    assert!(work.searched <= MAX_SEARCHED, "{work:?}");
+}
+
+#[test]
+fn many_names_are_kept_once_each() {
+    let value: String = (0..20_000).map(|i| format!("name=n{i}.txt;")).collect();
+    let header = format!("Content-Type: application/octet-stream; {value}\r\n");
+    cost::take_work();
+    let names = header::names(header.as_bytes(), &mut fresh()).unwrap();
+    assert_eq!(names.len(), 20_000);
+    assert!(cost::take_work() < 64 * header.len() as u64);
 }

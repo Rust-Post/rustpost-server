@@ -28,6 +28,7 @@
 //! refusal, else the first thing that could not be checked, else clean.
 //! Work is counted in [`Budget`] (section 4), on input as well as output.
 
+mod cost;
 mod header;
 mod lzma;
 mod rar;
@@ -37,6 +38,8 @@ mod zip;
 
 #[cfg(test)]
 mod tests;
+
+pub use cost::{take_peak_held, take_work};
 
 use crate::BodyNode;
 use memchr::memmem;
@@ -130,6 +133,9 @@ pub const MAX_LZMA2_CHUNKS: usize = 4096;
 /// Bytes searched in all for one message: signature sweeps of archives,
 /// stub searches, header and boundary checks.
 pub const MAX_SEARCHED: usize = 256 << 20;
+/// Bytes of names kept for one message: every name a header block or an
+/// archive header gives, in every reading, before duplicates are dropped.
+pub const MAX_NAME_BYTES: usize = 16 << 20;
 /// Characters of a file name in a reply.
 const MAX_NAME_CHARS: usize = 64;
 /// Characters of a name in a refusal's path (docs/attachments.md 3).
@@ -329,8 +335,11 @@ pub(crate) struct Budget {
     pub output: usize,
     /// Compressed bytes fed to decoders, and stored bytes copied.
     pub input: usize,
-    /// Bytes searched (sweeps, signatures, headers, boundaries).
+    /// Bytes searched (sweeps, signatures, headers, boundaries, names
+    /// read, decoder tables set up).
     pub searched: usize,
+    /// Bytes of names kept, in every reading.
+    pub names: usize,
 }
 
 impl Budget {
@@ -362,6 +371,15 @@ impl Budget {
             return Err(Fail::Limit);
         }
         self.searched += n;
+        Ok(())
+    }
+
+    /// Charged as each name is kept: a name past the limit is not.
+    pub(crate) fn names(&mut self, n: usize) -> Result<(), Fail> {
+        if n > MAX_NAME_BYTES.saturating_sub(self.names) {
+            return Err(Fail::Limit);
+        }
+        self.names += n;
         Ok(())
     }
 
@@ -419,10 +437,24 @@ fn within(path: &[String], entry: &str) -> Vec<String> {
     path
 }
 
-/// The readings of a name (rule 1): itself, and cut at its first NUL.
+/// The readings of a name (rule 1): itself, and cut at its first NUL;
+/// each also cut where an NTFS stream name starts (`evil.exe::$DATA`,
+/// `evil.exe:x`): at the first `:` of its last path segment, and at the
+/// first one after a drive (`C:evil.exe:x`). At most six readings, so a
+/// name full of `:` costs no more than another.
 fn readings(name: &str) -> impl Iterator<Item = &str> {
     let cut = name.split_once('\0').map(|(before, _)| before);
-    std::iter::once(name).chain(cut)
+    std::iter::once(name).chain(cut).flat_map(|name| {
+        let segment = name.rfind(['/', '\\']).map_or(0, |i| i + 1);
+        let stream_at = |from: usize| name[from..].find(':').map(|i| &name[..from + i]);
+        let drive = &name.as_bytes()[segment..];
+        let after_drive = (drive.len() > 2 && drive[0].is_ascii_alphabetic() && drive[1] == b':')
+            .then(|| stream_at(segment + 2))
+            .flatten();
+        std::iter::once(name)
+            .chain(stream_at(segment))
+            .chain(after_drive)
+    })
 }
 
 /// What a file is, by its name, type or first bytes.
@@ -449,6 +481,7 @@ const MAX_STUB: usize = 1 << 20;
 fn find_signature(data: &[u8], signature: &[u8], budget: &mut Budget) -> Result<usize, Fail> {
     let window = &data[..data.len().min(MAX_STUB + signature.len())];
     budget.search(window.len())?;
+    cost::work(window.len());
     memmem::find(window, signature).ok_or(Fail::Unreadable)
 }
 
@@ -462,13 +495,51 @@ const SINGLE_FIELDS: [&str; 3] = [
 
 /// Whether the header block gives one of [`SINGLE_FIELDS`] twice, with
 /// lines split at CRLF and LF or also at a bare CR.
-fn doubled_field(header: &[u8]) -> bool {
-    [false, true].into_iter().any(|bare_cr| {
-        let names = header::field_names(header, bare_cr);
-        SINGLE_FIELDS
+fn doubled_field(header: &[u8], budget: &mut Budget) -> Result<bool, Fail> {
+    for bare_cr in [false, true] {
+        let names = header::field_names(header, bare_cr, budget)?;
+        cost::work(SINGLE_FIELDS.len() * names.len());
+        let doubled = SINGLE_FIELDS
             .iter()
-            .any(|field| names.iter().filter(|n| n.as_str() == *field).count() > 1)
-    })
+            .any(|field| names.iter().filter(|n| n.as_str() == *field).count() > 1);
+        if doubled {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether readers may disagree on where the part's body starts: its
+/// header block ends without a blank line (at the next boundary or the
+/// end), and a line of it is not a field or a fold, which a reader that
+/// ends the header there reads as the start of the body. Lines are split
+/// at LF, and in a second reading at a bare CR too; both passes are
+/// charged.
+fn header_without_end(header: &[u8], budget: &mut Budget) -> Result<bool, Fail> {
+    let ended = header.is_empty() || header.ends_with(b"\n\n") || header.ends_with(b"\n\r\n");
+    if ended {
+        return Ok(false);
+    }
+    budget.search(2 * header.len())?;
+    cost::work(2 * header.len());
+    let field = |line: &[u8]| {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() || line.starts_with(b" ") || line.starts_with(b"\t") {
+            return true;
+        }
+        match line.iter().position(|&b| b == b':') {
+            Some(colon) => {
+                colon > 0
+                    && line[..colon]
+                        .iter()
+                        .all(|&b| b.is_ascii_graphic() && b != b':')
+            }
+            None => false,
+        }
+    };
+    let lf = header.split(|&b| b == b'\n').all(field);
+    let cr = header.split(|&b| b == b'\n' || b == b'\r').all(field);
+    Ok(!(lf && cr))
 }
 
 /// Whether a multipart's structure can be trusted: one `boundary`
@@ -491,7 +562,9 @@ fn sound_multipart(raw: &[u8], node: &BodyNode, budget: &mut Budget) -> Result<b
     let delimiter = format!("--{boundary}");
     let left = MAX_SEARCHED.saturating_sub(budget.searched);
     let window = &body[..body.len().min(left)];
-    match memmem::find(window, delimiter.as_bytes()) {
+    let found = memmem::find(window, delimiter.as_bytes());
+    cost::work(found.map_or(window.len(), |at| at + delimiter.len()));
+    match found {
         Some(at) => {
             budget.search(at + delimiter.len())?;
             Ok(true)
@@ -628,7 +701,11 @@ impl Scanner<'_> {
         }
         // The sweep reads every name mail-parser reads and more (a test
         // holds it to that on every message of the corpus).
-        let names = header::names(header);
+        let names = match header::names(header, &mut self.budget) {
+            Ok(names) => names,
+            Err(fail) => return self.fail(&[], fail),
+        };
+        let _names = cost::Held::new(names.iter().map(String::len).sum());
         for name in &names {
             self.check(&[], name)?;
         }
@@ -636,11 +713,13 @@ impl Scanner<'_> {
         let sound = match node.is_multipart() {
             true => sound_multipart(raw, node, &mut self.budget),
             false => Ok(true),
-        };
+        }
+        .and_then(|sound| Ok(sound && !doubled_field(header, &mut self.budget)?))
+        .and_then(|sound| Ok(sound && !header_without_end(header, &mut self.budget)?));
         match sound {
-            Ok(true) if !doubled_field(header) => {}
-            Ok(_) if node.is_multipart() => self.unchecked(&[]),
-            Ok(_) => self.unchecked(&path),
+            Ok(true) => {}
+            Ok(false) if node.is_multipart() => self.unchecked(&[]),
+            Ok(false) => self.unchecked(&path),
             Err(fail) => return self.fail(&[], fail),
         }
         if node.is_multipart() {
@@ -676,6 +755,7 @@ impl Scanner<'_> {
             }
             Err(fail) => return self.fail(&path, fail),
         };
+        let _readings = cost::Held::new(readings.iter().map(Vec::len).sum());
         let claimed = names
             .iter()
             .find_map(|n| kind_by_name(n))
@@ -779,7 +859,10 @@ impl Scanner<'_> {
                 continue;
             }
             match archive.extract(entry, None, &mut self.budget) {
-                Ok(content) => self.contents(&inner, &content, Some(kind), depth + 1)?,
+                Ok(content) => {
+                    let _content = cost::Held::new(content.len());
+                    self.contents(&inner, &content, Some(kind), depth + 1)?;
+                }
                 Err(fail) => self.fail(&inner, fail)?,
             }
         }

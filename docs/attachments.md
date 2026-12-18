@@ -22,7 +22,10 @@ and 7z archives (only their password protection is judged).
    space (`Invoice.PDF.exe.` has extension `exe`). A name that carries a
    path (`C:\x\run.exe`, `bin/run.exe`) is read from its last `/` or `\`.
    A name with a NUL is checked both whole and cut at its first NUL, as
-   extractors and clients differ.
+   extractors and clients differ; and each of those also cut where an NTFS
+   stream name starts (`evil.exe::$DATA`, `evil.exe:x`): at the first `:`
+   of its last path segment, and at the first one after a drive
+   (`C:evil.exe:x`).
 2. When readers disagree, every reading is checked. "Its files" are every
    MIME part with a name, at any depth, including the parts of attached
    messages. A part's names come from a lexical sweep of its raw header
@@ -102,7 +105,11 @@ and 7z archives (only their password protection is judged).
    a bare CR); a multipart has more than one `boundary` parameter, one
    longer than 70 characters (RFC 2046 5.1.1), or a body with something
    in it where its boundary never appears; a limit of
-   section 4 was reached; a part that may be
+   section 4 was reached; a part whose header block ends without a blank
+   line (at the next boundary or the end of the message) and holds a line
+   that is no field or fold, which a reader that ends the header there
+   reads as the start of the body (lines split at LF, and also at a bare
+   CR; a header of only fields gives no reader a body); a part that may be
    an archive (any part but a text part without a name) has a transfer
    encoding the scan cannot decode, or is in base64 that is not canonical
    (once space, tab, CR and LF are removed: a character outside the
@@ -227,8 +234,18 @@ any of them refuses the message under rule 4. Per message:
 - 64 MiB of compressed input fed to decoders in all, so that blocks that
   produce nothing (empty deflate blocks, LZMA2 chunks that reset state)
   still spend the budget; a 7z header may hold at most 4096 LZMA2 chunks;
+- 16 MiB of names kept in all: every name a header block gives, in
+  every reading, before duplicates are dropped, and every name and
+  Unicode path a ZIP header gives (headers may name the same bytes: each
+  is charged);
 - 256 MiB searched in all: the sweep of every part and every entry
-  opened, the search for a RAR or 7z signature, every MIME header block,
+  opened, the search for a RAR or 7z signature, every MIME header block
+  (each pass of the name sweep over it, each value decoded, and each
+  encoded word up to the last `?=` of its value: a word that starts after
+  it cannot close, so the rest is not looked at), the name and extra
+  field of every ZIP header read, the literal tables an LZMA or LZMA2
+  decoder sets up (each LZMA2 chunk that resets the state sets one up
+  again),
   a multipart's body up to its first boundary (searched linearly, and
   only for a boundary of at most 70 characters), and each place a ZIP64 end
   record is looked for (only right before its locator: without data in
@@ -239,6 +256,17 @@ Work is charged as it is done, by the loop that does it, and also when it
 fails: a decoder that runs out of input stops there and its input and
 output count; a search is charged before it runs and is not made past
 the limit.
+
+A test (`crates/rp-mime/tests/cost.rs`) holds the scan to this. It runs
+adversarial messages of 64 KiB to 1 MiB (overlapping ZIP names, encoded
+words without a close, tens of thousands of name parameters, folds and
+bare CRs, ambiguous quoted-printable, non-canonical base64, many parts, a
+body without its boundary, nested ZIPs, deflate bombs) and bounds the
+work the scan counts (bytes read, compared, searched or written, tables
+set up) and the memory it holds (names, decoded readings, extracted
+entries) by a constant times the message's size plus what these limits
+allow. Work that no limit charges, or that grows faster than the
+message, fails the test instead of costing time. No clock is read.
 
 The transfer encoding of a part is decoded in full (within the message
 size) before its first bytes are judged, so the bytes judged are those a

@@ -7,7 +7,7 @@
 //! Anything else, and any header that cannot be read through, is
 //! `Unreadable`: the scan fails closed.
 
-use super::{Budget, Fail, MAX_ENTRIES, MAX_LZMA2_CHUNKS, lzma};
+use super::{Budget, Fail, MAX_ENTRIES, MAX_LZMA2_CHUNKS, MAX_SEARCHED, lzma};
 use flate2::read::DeflateDecoder;
 use std::io::Read;
 
@@ -162,10 +162,22 @@ impl Streams {
                     out,
                     read: n,
                     produced: n,
+                    tables: 0,
                 }
             }
-            LZMA => lzma::lzma(&coder.props, fed, size),
-            LZMA2 => lzma::lzma2(fed, size, MAX_LZMA2_CHUNKS),
+            LZMA => {
+                // The table is charged before it is set up.
+                let tables = coder.props.first().copied().and_then(lzma::tables);
+                budget.search(tables.unwrap_or(0))?;
+                lzma::Decoded {
+                    tables: 0,
+                    ..lzma::lzma(&coder.props, fed, size)
+                }
+            }
+            LZMA2 => {
+                let left = MAX_SEARCHED.saturating_sub(budget.searched);
+                lzma::lzma2(fed, size, MAX_LZMA2_CHUNKS, left)
+            }
             DEFLATE => {
                 let mut inflater = DeflateDecoder::new(fed);
                 let mut out = Vec::new();
@@ -179,11 +191,14 @@ impl Streams {
                     out: whole.then_some(out),
                     read: consumed,
                     produced,
+                    tables: 0,
                 }
             }
             _ => return Err(Fail::Unreadable),
         };
-        // What the decoder did counts, whether or not it succeeded.
+        // What the decoder did counts, whether or not it succeeded: the
+        // tables set up as searched (past what was left, a limit).
+        budget.search(decoded.tables)?;
         budget.input(decoded.read)?;
         budget.output(decoded.produced)?;
         match decoded.out {
