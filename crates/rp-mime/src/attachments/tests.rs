@@ -3046,6 +3046,12 @@ fn base64_that_readers_decode_differently_cannot_be_checked() {
         );
     }
     // What the parser's reading holds still refuses for itself.
+    let archive = STANDARD.encode(zip(&[file("evil.exe", b"MZ")])) + "!";
+    let raw = encoded_part(&headers, "base64", &archive);
+    assert_eq!(
+        kind_name(scan(&raw, &Policy::builtin())),
+        blocked("a.bin (contains evil.exe)")
+    );
     let raw = encoded_part(
         "Content-Type: application/octet-stream; name=\"run.exe\"",
         "base64",
