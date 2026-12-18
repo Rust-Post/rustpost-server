@@ -325,6 +325,7 @@ fn shifts(data: &[u8], ends: &[usize], budget: &mut Budget) -> Result<(Vec<u64>,
 fn shift(data: &[u8], eocd: usize, budget: &mut Budget) -> Result<Option<u64>, Fail> {
     let mut probe = |at: usize, signature: &[u8]| -> Result<bool, Fail> {
         budget.search(signature.len())?;
+        super::cost::work(signature.len());
         Ok(has(data, at, signature))
     };
     let (Some(size), Some(offset)) = (u32_at(data, eocd + 12), u32_at(data, eocd + 16)) else {
@@ -458,6 +459,7 @@ impl NameBytes<'_> {
             .filter_map(|(_, field)| unicode_path(field));
         for name in std::iter::once(String::from_utf8_lossy(self.name).into_owned()).chain(paths) {
             budget.names(name.len())?;
+            super::cost::work(name.len());
             names.push(name);
         }
         Ok(names)

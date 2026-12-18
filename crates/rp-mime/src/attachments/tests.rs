@@ -2190,7 +2190,7 @@ fn a_part_with_a_field_twice_cannot_be_checked() {
     }
     // The review's messages.
     for name in ["dup_disp.eml", "dup_type.eml"] {
-        let raw = eml(&String::from_utf8(fixture(name)).unwrap());
+        let raw = fixture(name);
         assert!(scan(&raw, &p).is_some(), "{name}");
     }
     // Other fields may repeat; a folded field is one field.
@@ -2204,7 +2204,15 @@ fn a_part_with_a_field_twice_cannot_be_checked() {
 #[test]
 fn a_multipart_whose_boundary_is_in_doubt_cannot_be_checked() {
     let p = Policy::builtin();
-    let raw = eml(&String::from_utf8(fixture("dup_boundary.eml")).unwrap());
+    let raw = fixture("dup_boundary.eml");
+    assert_eq!(kind_name(scan(&raw, &p)), unchecked("the message"));
+    // mail-parser takes the first; a reader that takes the last finds a
+    // program where mail-parser sees one text part.
+    let raw = eml(
+        "MIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=b0; boundary=b1\n\n\
+         --b0\nContent-Type: text/plain\n\n--b1\n\
+         Content-Type: application/octet-stream; name=\"run.exe\"\n\nMZ\n--b1--\n--b0--\n",
+    );
     assert_eq!(kind_name(scan(&raw, &p)), unchecked("the message"));
     // A boundary that never appears in a body with something in it.
     let raw = eml(
@@ -2772,7 +2780,7 @@ fn a_refusal_carries_the_path_as_found() {
     let refusal = scan(&raw, &Policy::builtin()).unwrap();
     assert_eq!(refusal.path, ["", "a.js"]);
     assert_eq!(refusal.name, "unnamed attachment (contains a.js)");
-    let raw = eml(&String::from_utf8(fixture("dup_boundary.eml")).unwrap());
+    let raw = fixture("dup_boundary.eml");
     let refusal = scan(&raw, &Policy::builtin()).unwrap();
     assert_eq!(
         (refusal.kind.as_str(), refusal.path.len()),
@@ -3389,4 +3397,80 @@ fn many_names_are_kept_once_each() {
     let names = header::names(header.as_bytes(), &mut fresh()).unwrap();
     assert_eq!(names.len(), 20_000);
     assert!(cost::take_work() < 64 * header.len() as u64);
+}
+
+/// Headers that take every path of the sweep.
+const SWEPT_HEADERS: &[&str] = &[
+    "Content-Type: application/octet-stream; name=\"a.exe\"\r\n\r\n",
+    "Content-Type: a/b; name*0*=utf-8''ev%69l; name*1*=%2Eexe%; name*2=x\r\n",
+    "Content-Type: a/b; name*=iso-8859-1''%E9vil.exe%\r\n",
+    "Content-Disposition: attachment; filename=\"=?utf-8?q?a?= =?utf-8?b?LmV4ZQ==?=\"\r\n",
+    "Content-Disposition: attachment; filename=run.js,safe.txt\r\n",
+    "Content-Name: evil.\r\n exe\rX-Sun-Data-Name: b.exe\r\nContent-Location: http://h/a/c.exe\r\n",
+    "Content-Description: name=a.exe\r\nX-A: =?a?q?x=?a?b?!!?=\r\n",
+    "Content-Type: a/b; name=\"x?=y=?u?q?z\"\r\nUEsDBBQ\r\n",
+];
+
+#[test]
+fn every_pass_of_the_name_sweep_is_counted_and_charged_alike() {
+    // Each pass charges what it reads and counts the same: the work the
+    // sweep does is exactly what it charged (searched, and names kept).
+    for header in SWEPT_HEADERS {
+        cost::take_work();
+        let mut budget = fresh();
+        header::names(header.as_bytes(), &mut budget).unwrap();
+        let work = cost::take_work() as usize;
+        assert_eq!(work, budget.searched + budget.names, "{header:?}");
+        assert!(budget.searched >= 2 * header.len(), "{header:?}");
+        // The checks of the structure too.
+        for check in [doubled_field, header_without_end] {
+            let mut budget = fresh();
+            check(header.as_bytes(), &mut budget).unwrap();
+            assert_eq!(cost::take_work() as usize, budget.searched, "{header:?}");
+        }
+    }
+    // A header that ends with its blank line is not searched for its end.
+    let mut budget = fresh();
+    assert!(!header_without_end(SWEPT_HEADERS[0].as_bytes(), &mut budget).unwrap());
+    assert_eq!(budget.searched, 0);
+}
+
+#[test]
+fn every_pass_of_the_zip_sweep_is_counted_and_charged_alike() {
+    let mut extra = 0x7075u16.to_le_bytes().to_vec();
+    extra.extend_from_slice(&12u16.to_le_bytes());
+    extra.extend_from_slice(b"\x01\0\0\0\0run.lnk");
+    let archives = [
+        zip(&[file("a.txt", b"x"), file("b.exe", b"MZ")]),
+        zip(&[Z {
+            extra,
+            ..file("run.txt", b"x")
+        }]),
+        zip64(&[file("a", b"b")]),
+        fixture("local-upath.zip"),
+        fixture("fake-eocd-comment.zip"),
+        fixture("no-cd.zip"),
+    ];
+    for archive in archives {
+        cost::take_work();
+        let mut budget = fresh();
+        let _ = zip::Archive::read(&archive, &mut budget);
+        let work = cost::take_work() as usize;
+        assert_eq!(work, budget.searched + budget.names);
+        assert!(budget.searched > archive.len());
+    }
+}
+
+#[test]
+fn words_after_the_last_close_are_not_looked_at_again() {
+    let value = format!("?={}", "=?a?q?x".repeat(30_000));
+    let raw = message(&[(
+        &format!("Content-Type: application/octet-stream; name=\"{value}\""),
+        b"hi",
+    )]);
+    cost::take_work();
+    let (refusal, work) = scan_counted(&raw, &[Policy::builtin()]);
+    assert_eq!(refusal, None);
+    assert!(cost::take_work() < 64 * raw.len() as u64);
+    assert!(work.searched < 64 * raw.len(), "{work:?}");
 }

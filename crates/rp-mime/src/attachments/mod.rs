@@ -498,7 +498,6 @@ const SINGLE_FIELDS: [&str; 3] = [
 fn doubled_field(header: &[u8], budget: &mut Budget) -> Result<bool, Fail> {
     for bare_cr in [false, true] {
         let names = header::field_names(header, bare_cr, budget)?;
-        cost::work(SINGLE_FIELDS.len() * names.len());
         let doubled = SINGLE_FIELDS
             .iter()
             .any(|field| names.iter().filter(|n| n.as_str() == *field).count() > 1);
@@ -691,14 +690,12 @@ impl Scanner<'_> {
             self.unchecked(&[]);
             return Err(Halt::Exhausted);
         }
-        // The header block is searched: for names, for fields given twice,
-        // and a multipart's body for its boundary.
+        // The header block is searched for names, for fields given twice
+        // and for where it ends, and a multipart's body for its boundary:
+        // each search charges what it reads.
         let header = raw
             .get(node.offset_header as usize..node.offset_body as usize)
             .unwrap_or_default();
-        if let Err(fail) = self.budget.search(header.len()) {
-            return self.fail(&[], fail);
-        }
         // The sweep reads every name mail-parser reads and more (a test
         // holds it to that on every message of the corpus).
         let names = match header::names(header, &mut self.budget) {
