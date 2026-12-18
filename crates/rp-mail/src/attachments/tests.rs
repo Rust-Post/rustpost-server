@@ -302,6 +302,7 @@ fn change(
         extensions: extensions.iter().map(|e| (*e).to_owned()).collect(),
         block_encrypted: false,
         expected_revision,
+        save_id: None,
     }
 }
 
@@ -319,6 +320,7 @@ async fn a_domain_without_a_policy_has_the_defaults() {
             block_encrypted: false,
             revision: 0,
             updated_at: None,
+            save_id: None,
         }
     );
     assert!(matches!(

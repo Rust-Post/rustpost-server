@@ -1198,6 +1198,7 @@ mod tests {
             extensions: vec!["pdf".into()],
             block_encrypted: false,
             expected_revision: 0,
+            save_id: None,
         };
         mail.update_attachment_policy("a.test", allow)
             .await

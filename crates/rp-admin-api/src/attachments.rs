@@ -41,6 +41,10 @@ pub struct AttachmentPolicy {
     /// When it was last saved (RFC 3339); null before the first save.
     #[schema(example = "2026-12-17T09:00:00Z")]
     pub updated_at: Option<String>,
+    /// The `saveId` of the save that gave `revision`; null before the
+    /// first save, or when that save sent none.
+    #[schema(example = "k3J9-save_01")]
+    pub save_id: Option<String>,
 }
 
 impl From<PolicyRecord> for AttachmentPolicy {
@@ -54,6 +58,7 @@ impl From<PolicyRecord> for AttachmentPolicy {
             defaults: DEFAULT_BLOCKED.to_vec(),
             revision: r.revision,
             updated_at: r.updated_at.map(crate::model::timestamp),
+            save_id: r.save_id,
         }
     }
 }
@@ -75,6 +80,14 @@ pub struct UpdateAttachmentPolicy {
     /// The `revision` the change was made from: an integer from 0 (422
     /// `request.invalid` otherwise).
     pub expected_revision: u64,
+    /// The client's id for this save: 1 to 64 characters of `A-Z`, `a-z`,
+    /// `0-9`, `_` and `-` (422 `value.invalid` otherwise). The answer, and
+    /// every read until the next save, carry it as `saveId`: a client that
+    /// lost the answer reads the policy and knows by it whether its save
+    /// landed. A save without one clears it.
+    #[serde(default)]
+    #[schema(example = "k3J9-save_01")]
+    pub save_id: Option<String>,
 }
 
 impl From<PolicyError> for ApiError {
@@ -86,6 +99,7 @@ impl From<PolicyError> for ApiError {
                 "extension.invalid",
             )]),
             PolicyError::TooManyExtensions => ApiError::field("extensions", "value.range"),
+            PolicyError::InvalidSaveId => ApiError::field("saveId", "value.invalid"),
             PolicyError::Changed => ApiError::new(
                 StatusCode::CONFLICT,
                 "attachments.changed",
@@ -141,8 +155,8 @@ pub async fn get_policy(
          `expectedRevision`", body = Problem, content_type = "application/problem+json"),
         (status = 422, description = "`request.invalid` with `extension.invalid` (on \
          `extensions[i]`, the first bad one), `value.range` (more than 500), \
-         `value.required` (no `extensions` with `useDefaults` false), or a body without \
-         the shape",
+         `value.required` (no `extensions` with `useDefaults` false), `value.invalid` (on \
+         `saveId`), or a body without the shape",
          body = Problem, content_type = "application/problem+json"),
     )
 )]
@@ -165,6 +179,7 @@ pub async fn update_policy(
         extensions,
         block_encrypted: body.block_encrypted,
         expected_revision: i64::try_from(body.expected_revision).unwrap_or(i64::MAX),
+        save_id: body.save_id,
     };
     Ok(Json(
         admin

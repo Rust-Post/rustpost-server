@@ -600,6 +600,7 @@ async fn local_recipients_follow_their_domains_attachment_policy() {
                 extensions: vec!["pdf".into()],
                 block_encrypted: false,
                 expected_revision: 0,
+                save_id: None,
             },
         )
         .await
@@ -679,6 +680,7 @@ async fn a_local_recipient_refuses_what_cannot_be_checked() {
                 extensions: Vec::new(),
                 block_encrypted: false,
                 expected_revision: 0,
+                save_id: None,
             },
         )
         .await

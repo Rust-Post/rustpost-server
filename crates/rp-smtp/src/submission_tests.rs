@@ -429,6 +429,7 @@ async fn a_blocked_attachment_is_refused_at_submission() {
                 extensions: Vec::new(),
                 block_encrypted: false,
                 expected_revision: 0,
+                save_id: None,
             },
         )
         .await

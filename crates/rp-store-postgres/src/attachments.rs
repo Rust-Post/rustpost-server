@@ -9,7 +9,7 @@ use sqlx::postgres::PgRow;
 
 type Conn = sqlx::PgConnection;
 
-const COLUMNS: &str = "domain, enabled, extensions, block_encrypted, revision, updated_at";
+const COLUMNS: &str = "domain, enabled, extensions, block_encrypted, revision, updated_at, save_id";
 
 fn record(row: &PgRow) -> Result<AttachmentPolicyRecord> {
     let extensions: Option<String> = row.try_get("extensions").map_err(map_err)?;
@@ -24,6 +24,7 @@ fn record(row: &PgRow) -> Result<AttachmentPolicyRecord> {
         block_encrypted: row.try_get("block_encrypted").map_err(map_err)?,
         revision: row.try_get("revision").map_err(map_err)?,
         updated_at: row.try_get("updated_at").map_err(map_err)?,
+        save_id: row.try_get("save_id").map_err(map_err)?,
     })
 }
 
@@ -41,9 +42,10 @@ pub async fn policies(
     rows.iter().map(record).collect()
 }
 
-/// The first save inserts revision 1 where no row is; a later one updates
-/// the row whose revision is `expected`. Either is one statement, so two
-/// saves against the same revision cannot both succeed.
+/// The first save (`expected` 0) inserts a row where none is; a later one
+/// updates the row whose revision is `expected`. Either takes its revision
+/// from the sequence and is one statement, so two saves against the same
+/// revision cannot both succeed.
 pub async fn save(
     conn: &mut Conn,
     record_in: AttachmentPolicyRecord,
@@ -59,14 +61,14 @@ pub async fn save(
     let sql = if expected == 0 {
         format!(
             "INSERT INTO attachment_policy ({COLUMNS}) \
-             VALUES ($1, $2, $3, $4, nextval('attachment_policy_revision'), $5) \
+             VALUES ($1, $2, $3, $4, nextval('attachment_policy_revision'), $5, $6) \
              ON CONFLICT (domain) DO NOTHING RETURNING {COLUMNS}"
         )
     } else {
         format!(
             "UPDATE attachment_policy SET enabled = $2, extensions = $3, block_encrypted = $4, \
-             revision = nextval('attachment_policy_revision'), updated_at = $5 \
-             WHERE domain = $1 AND revision = $6 RETURNING {COLUMNS}"
+             revision = nextval('attachment_policy_revision'), updated_at = $5, save_id = $6 \
+             WHERE domain = $1 AND revision = $7 RETURNING {COLUMNS}"
         )
     };
     let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
@@ -74,7 +76,8 @@ pub async fn save(
         .bind(record_in.enabled)
         .bind(extensions)
         .bind(record_in.block_encrypted)
-        .bind(record_in.updated_at);
+        .bind(record_in.updated_at)
+        .bind(&record_in.save_id);
     if expected > 0 {
         query = query.bind(expected);
     }

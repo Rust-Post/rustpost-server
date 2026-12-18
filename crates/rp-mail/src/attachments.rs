@@ -24,6 +24,9 @@ pub struct AttachmentPolicy {
     /// 0 until the first save.
     pub revision: i64,
     pub updated_at: Option<i64>,
+    /// The `save_id` of the save that gave `revision`: `None` before the
+    /// first save, or when that save had none.
+    pub save_id: Option<String>,
 }
 
 /// A whole new policy, saved only over `expected_revision`.
@@ -35,6 +38,21 @@ pub struct AttachmentPolicyChange {
     pub extensions: Vec<String>,
     pub block_encrypted: bool,
     pub expected_revision: i64,
+    /// The client's id for this save, kept with the revision it gives, so
+    /// that a client that lost the answer can read whether the save landed.
+    pub save_id: Option<String>,
+}
+
+/// The longest `save_id`.
+pub const MAX_SAVE_ID_CHARS: usize = 64;
+
+/// Whether `id` can be a `save_id`: 1 to 64 characters of `A-Z`, `a-z`,
+/// `0-9`, `_` and `-`.
+pub fn valid_save_id(id: &str) -> bool {
+    (1..=MAX_SAVE_ID_CHARS).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 #[derive(Debug, Error)]
@@ -47,6 +65,9 @@ pub enum PolicyError {
     /// More than [`MAX_EXTENSIONS`] once duplicates are dropped.
     #[error("too many extensions")]
     TooManyExtensions,
+    /// The `save_id` is not one ([`valid_save_id`]).
+    #[error("invalid save id")]
+    InvalidSaveId,
     /// The policy was saved since `expected_revision` (rule 10).
     #[error("the policy changed")]
     Changed,
@@ -89,6 +110,7 @@ fn view(domain: String, record: Option<&AttachmentPolicyRecord>) -> AttachmentPo
         block_encrypted: policy.block_encrypted,
         revision: record.map_or(0, |r| r.revision),
         updated_at: record.map(|r| r.updated_at),
+        save_id: record.and_then(|r| r.save_id.clone()),
     }
 }
 
@@ -166,6 +188,13 @@ impl Mail {
         change: AttachmentPolicyChange,
     ) -> std::result::Result<AttachmentPolicy, PolicyError> {
         let domain = self.known_domain(domain).await?;
+        if change
+            .save_id
+            .as_deref()
+            .is_some_and(|id| !valid_save_id(id))
+        {
+            return Err(PolicyError::InvalidSaveId);
+        }
         let extensions = if change.use_defaults {
             None
         } else {
@@ -178,6 +207,7 @@ impl Mail {
             block_encrypted: change.block_encrypted,
             revision: 0,
             updated_at: unix_now(),
+            save_id: change.save_id,
         };
         let saved = self
             .store

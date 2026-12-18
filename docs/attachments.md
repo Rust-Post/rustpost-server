@@ -238,20 +238,26 @@ CREATE TABLE attachment_policy (
     extensions TEXT,
     block_encrypted BOOLEAN NOT NULL,
     revision BIGINT NOT NULL,
-    updated_at BIGINT NOT NULL
+    updated_at BIGINT NOT NULL,
+    -- The client's id of the save that gave this revision, if it sent one.
+    save_id TEXT
 );
+
+-- Revisions come from one sequence for every domain.
+CREATE SEQUENCE attachment_policy_revision;
 ```
 
-A missing row is revision 0. The first save inserts the row with
-revision 1 only if none exists; later saves update it only where
-`revision` equals the expected one, in one statement.
+A missing row is revision 0. The first save inserts the row only if none
+exists; later saves update it only where `revision` equals the expected
+one, in one statement. Either takes its revision from the sequence and
+sets `save_id` to the one sent, or to NULL.
 
 ## 6. Admin API
 
 | Request | Who | Answer |
 |---|---|---|
 | `GET /api/admin/domains/{name}/attachments` | server_admin; domain_admin of it | `AttachmentPolicy`; 401 `auth.required`, 403 `admin.forbidden`, 404 `not_found` |
-| `PUT /api/admin/domains/{name}/attachments` `UpdateAttachmentPolicy` | server_admin; domain_admin of it | `AttachmentPolicy`; 401 `auth.required`; 403 `admin.forbidden` (also for a domain the caller does not administer that does not exist); 404 `not_found` for an unknown domain; 409 `attachments.changed`; 422 `request.invalid` with `extension.invalid` on `extensions[i]`, `value.range` on `extensions`, `value.required` on `extensions` (left out with `useDefaults` false), or a body that does not have the shape (a missing field, an `expectedRevision` that is not an integer from 0) |
+| `PUT /api/admin/domains/{name}/attachments` `UpdateAttachmentPolicy` | server_admin; domain_admin of it | `AttachmentPolicy`; 401 `auth.required`; 403 `admin.forbidden` (also for a domain the caller does not administer that does not exist); 404 `not_found` for an unknown domain; 409 `attachments.changed`; 422 `request.invalid` with `extension.invalid` on `extensions[i]`, `value.range` on `extensions`, `value.required` on `extensions` (left out with `useDefaults` false), `value.invalid` on `saveId`, or a body that does not have the shape (a missing field, an `expectedRevision` that is not an integer from 0) |
 
 `{name}` is read as the lookup reads it, lower case and without a
 trailing dot, for the permission too.
@@ -265,15 +271,26 @@ trailing dot, for the permission too.
   "blockEncrypted": false,
   "defaults": ["ade", "adp", ...],      // the built-in list, sorted
   "revision": 0,                        // 0 until the first save; see below
-  "updatedAt": null }                   // RFC 3339 time of the last save
+  "updatedAt": null,                    // RFC 3339 time of the last save
+  "saveId": null }                      // saveId of the save that gave revision
 
 // UpdateAttachmentPolicy
 { "enabled": true,
   "useDefaults": false,
   "extensions": ["exe", ".JS"],         // ignored when useDefaults is true
   "blockEncrypted": true,
-  "expectedRevision": 0 }
+  "expectedRevision": 0,
+  "saveId": "k3J9-save_01" }            // optional
 ```
+
+`saveId` is an id the client chooses for one save: 1 to 64 characters
+of `A-Z`, `a-z`, `0-9`, `_` and `-`, otherwise 422 `value.invalid` on
+field `saveId`. The policy keeps it with the revision that save gave and
+answers it as `saveId` until the next save; a save without one sets it
+to null, as is a policy never saved. A client that lost the answer to
+its save (a timeout, a dropped connection) reads the policy and knows by
+`saveId` whether its save landed, not by comparing content that another
+administrator may have saved the same.
 
 `revision` is 0 while no policy is stored, and every save gives a new
 one from a single sequence for all domains: a revision is never given
@@ -282,9 +299,9 @@ from a revision read before that is refused with 409. An
 `expectedRevision` past any revision given is refused the same way.
 
 Extensions are trimmed, a leading dot removed, duplicates dropped. Each
-must be 1 to 32 ASCII characters (checked before lower-casing: the
-Kelvin sign would otherwise become `k`), lower-cased, of `a-z`, `0-9`,
-`-` and `_`:
+is lower-cased in ASCII only (the Kelvin sign stays itself rather than
+becoming `k`, and is refused) and must be 1 to 32 characters of `a-z`,
+`0-9`, `-` and `_`:
 the first bad one is reported as field `extensions[i]`, where `i` is its
 index in the list as sent, with code `extension.invalid`. At most 500
 remain after duplicates are dropped; past that the field is `extensions`

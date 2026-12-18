@@ -126,6 +126,7 @@ async fn set(mail: &Mail, domain: &str, extensions: &[&str]) {
             extensions: extensions.iter().map(|e| (*e).to_owned()).collect(),
             block_encrypted: false,
             expected_revision: revision,
+            save_id: None,
         },
     )
     .await

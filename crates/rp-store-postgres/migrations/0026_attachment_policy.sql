@@ -7,7 +7,9 @@ CREATE TABLE attachment_policy (
     extensions TEXT,
     block_encrypted BOOLEAN NOT NULL,
     revision BIGINT NOT NULL,
-    updated_at BIGINT NOT NULL
+    updated_at BIGINT NOT NULL,
+    -- The client's id of the save that gave this revision, if it sent one.
+    save_id TEXT
 );
 
 -- Revisions come from one sequence for every domain, so a revision is

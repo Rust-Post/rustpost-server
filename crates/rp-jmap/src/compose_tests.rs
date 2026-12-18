@@ -1048,6 +1048,7 @@ async fn a_blocked_attachment_is_forbidden_to_send() {
                 extensions: Vec::new(),
                 block_encrypted: false,
                 expected_revision: 0,
+                save_id: None,
             },
         )
         .await
@@ -1092,6 +1093,7 @@ async fn the_session_follows_the_attachment_policies() {
                 extensions: vec!["exe".into()],
                 block_encrypted: true,
                 expected_revision: 0,
+                save_id: None,
             },
         )
         .await

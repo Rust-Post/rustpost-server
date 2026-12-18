@@ -131,7 +131,7 @@ async fn a_domain_starts_with_the_defaults_and_follows_them() {
         policy,
         json!({ "domain": "example.org", "enabled": true, "useDefaults": true,
             "extensions": defaults, "blockEncrypted": false, "defaults": defaults,
-            "revision": 0, "updatedAt": null })
+            "revision": 0, "updatedAt": null, "saveId": null })
     );
     // useDefaults keeps following the built-in list; the list sent is
     // ignored.
@@ -369,13 +369,19 @@ async fn the_openapi_document_describes_the_section() {
         "defaults",
         "revision",
         "updatedAt",
+        "saveId",
     ] {
         assert!(
             schemas["AttachmentPolicy"]["properties"][field].is_object(),
             "{field}"
         );
     }
-    assert!(schemas["UpdateAttachmentPolicy"]["properties"]["expectedRevision"].is_object());
+    for field in ["expectedRevision", "saveId"] {
+        assert!(
+            schemas["UpdateAttachmentPolicy"]["properties"][field].is_object(),
+            "{field}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -446,4 +452,75 @@ async fn a_domain_with_a_trailing_dot_is_the_same_domain() {
         )
         .await;
     assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_save_id_says_which_save_gave_the_revision() {
+    let env = env().await;
+    let root = env.login("root@example.org").await;
+    let with = |revision: i64, id: Value| {
+        let mut body = put(true, true, json!([]), false, revision);
+        body["saveId"] = id;
+        body
+    };
+    let id = "aZ9-_".repeat(13)[..64].to_owned();
+    assert_eq!(id.len(), 64);
+    let (status, saved) = env.send("PUT", PATH, Some(with(0, json!(id))), &root).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["saveId"], json!(id));
+    // A client that lost that answer reads it back.
+    let (_, read) = env.send("GET", PATH, None, &root).await;
+    assert_eq!(read, saved);
+    let first = saved["revision"].as_i64().unwrap();
+
+    // Not one: nothing is saved.
+    for bad in [
+        json!(""),
+        json!("a".repeat(65)),
+        json!("a b"),
+        json!("caf\u{e9}"),
+        json!("a.b"),
+        json!("a/b"),
+    ] {
+        let (status, problem) = env
+            .send("PUT", PATH, Some(with(first, bad.clone())), &root)
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+        assert_eq!(
+            problem["errors"],
+            json!([{ "field": "saveId", "code": "value.invalid" }]),
+            "{bad}"
+        );
+    }
+    let (_, read) = env.send("GET", PATH, None, &root).await;
+    assert_eq!(read, saved);
+
+    // A save without one (absent or null) clears it.
+    for id in [None, Some(json!(null))] {
+        let revision = read_revision(&env, &root).await;
+        let mut body = put(true, true, json!([]), false, revision);
+        if let Some(id) = id {
+            body["saveId"] = id;
+        }
+        let (status, saved) = env.send("PUT", PATH, Some(body), &root).await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        assert_eq!(saved["saveId"], json!(null));
+        let (_, read) = env.send("GET", PATH, None, &root).await;
+        assert_eq!(read["saveId"], json!(null));
+        // Set again for the next round.
+        let (status, _) = env
+            .send(
+                "PUT",
+                PATH,
+                Some(with(saved["revision"].as_i64().unwrap(), json!("again"))),
+                &root,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+}
+
+async fn read_revision(env: &Env, cookie: &str) -> i64 {
+    let (_, read) = env.send("GET", PATH, None, cookie).await;
+    read["revision"].as_i64().unwrap()
 }

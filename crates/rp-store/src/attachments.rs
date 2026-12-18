@@ -14,4 +14,7 @@ pub struct AttachmentPolicyRecord {
     /// again.
     pub revision: i64,
     pub updated_at: i64,
+    /// The id the client gave the save that wrote this row, if any: set
+    /// (or cleared) by every save.
+    pub save_id: Option<String>,
 }

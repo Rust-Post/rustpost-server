@@ -16,6 +16,7 @@ fn record(domain: &str, extensions: Option<&[&str]>, at: i64) -> AttachmentPolic
         block_encrypted: at % 2 == 0,
         revision: 0,
         updated_at: at,
+        save_id: None,
     }
 }
 
@@ -186,14 +187,28 @@ async fn deleting_the_domain_deletes_its_policy() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_revision_is_never_given_twice() {
-    // A reads revision r; the domain is deleted and created again; B saves
-    // the new domain's first policy. A's save from r must not land.
+    // A reads revision r (the first one, then one of an update); the
+    // domain is deleted and created again; B saves the new domain's first
+    // policy. A's save from r must not land.
+    for updates in [0, 1, 2] {
+        a_revision_after_updates_is_never_given_again(updates).await;
+    }
+}
+
+async fn a_revision_after_updates_is_never_given_again(updates: usize) {
     let store = store_with(&["a.test"]).await;
-    let a = store
+    let mut a = store
         .save_attachment_policy(record("a.test", Some(&["exe"]), 1), 0)
         .await
         .unwrap()
         .unwrap();
+    for _ in 0..updates {
+        a = store
+            .save_attachment_policy(record("a.test", Some(&["exe"]), 1), a.revision)
+            .await
+            .unwrap()
+            .unwrap();
+    }
     store.delete_domain("a.test").await.unwrap();
     store.create_domain("a.test").await.unwrap();
     let b = store
@@ -201,7 +216,7 @@ async fn a_revision_is_never_given_twice() {
         .await
         .unwrap()
         .unwrap();
-    assert_ne!(b.revision, a.revision);
+    assert_ne!(b.revision, a.revision, "after {updates} updates");
     assert_eq!(
         store
             .save_attachment_policy(record("a.test", None, 3), a.revision)
@@ -235,4 +250,41 @@ async fn deleting_a_domain_waits_for_a_first_save_in_flight() {
         .await
         .unwrap();
     assert_eq!(rows, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_save_sets_its_save_id() {
+    let store = store_with(&["a.test"]).await;
+    let with = |id: Option<&str>, at| AttachmentPolicyRecord {
+        save_id: id.map(str::to_owned),
+        ..record("a.test", None, at)
+    };
+    let first = store
+        .save_attachment_policy(with(Some("first-1"), 1), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.save_id.as_deref(), Some("first-1"));
+    assert_eq!(stored(&store, "a.test").await, Some(first.clone()));
+    let second = store
+        .save_attachment_policy(with(Some("second_2"), 2), first.revision)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.save_id.as_deref(), Some("second_2"));
+    // A save that lost leaves the id of the one that won.
+    let lost = store
+        .save_attachment_policy(with(Some("lost"), 3), first.revision)
+        .await
+        .unwrap();
+    assert_eq!(lost, None);
+    assert_eq!(stored(&store, "a.test").await, Some(second.clone()));
+    // A save without one clears it.
+    let third = store
+        .save_attachment_policy(with(None, 4), second.revision)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(third.save_id, None);
+    assert_eq!(stored(&store, "a.test").await, Some(third));
 }
