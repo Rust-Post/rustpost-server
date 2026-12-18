@@ -65,9 +65,12 @@ pub(crate) struct Draft<'a> {
 ///    cancelled write may still commit.
 /// 3. After that, the rate goes back only on an answer that nothing was
 ///    written ([`RateCharge::not_written`]): a failure known to come
-///    before the write (a blob that cannot be stored), or the store
-///    saying it did not write the row. An error of the write itself
-///    keeps it: the write may have committed.
+///    before the write (a scan that failed, a blob that cannot be stored,
+///    a blob store that names the bytes otherwise than the proof), or the
+///    store saying it did not write the row. An error of the write itself
+///    keeps it: the write may have committed. (A proof made under another
+///    policy than the kind's can only come from a bug in this module: it
+///    fails the same way.)
 /// 4. A charge exists only once taken: when the rate refuses, nothing is
 ///    given back.
 ///
@@ -233,6 +236,8 @@ impl Mail {
             Ok(Err(refusal)) => return Err(MailError::Attachment(refusal)),
             Err(error) => return Err(give_back(charge, error)),
         };
+        // Only a bug makes these differ (rule 3): `attachment_checked` was
+        // handed this very policy.
         if let Err(error) = proof_under(&checked, &policy) {
             return Err(give_back(charge, error));
         }
@@ -269,9 +274,10 @@ impl Mail {
     }
 
     /// Queues a submission's message: the only call of `Store::enqueue`.
-    /// A submission's charge is held from its scan on ([`RateCharge`]
-    /// rule 2), so the rate stays taken whatever the write answers: the
-    /// queue may have the message.
+    /// Its caller must hold the charge: a submission's is held from its
+    /// scan on ([`RateCharge`] rule 2), so the rate stays taken whatever
+    /// the write answers, as the queue may have the message. A kind whose
+    /// charge is not held yet calls [`Outgoing::sending`] first.
     pub(crate) async fn queue_outgoing(&self, outgoing: Outgoing) -> Result<Outgoing> {
         self.store.enqueue(outgoing.message.clone()).await?;
         Ok(outgoing)

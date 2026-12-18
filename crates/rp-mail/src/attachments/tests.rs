@@ -861,6 +861,78 @@ async fn a_send_cancelled_during_its_scan_keeps_its_rate() {
     );
 }
 
+/// A scan that fails (its task panics) wrote nothing: the rate goes back
+/// (RateCharge rule 3).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scan_that_fails_gives_the_rate_back() {
+    let (_dir, mail, ana, _store, limiter) = rate_of_one(None).await;
+    let mail = mail.with_scan_hook(Arc::new(|| panic!("injected scan failure")));
+    let raw = Arc::new(with_attachment("notes.txt", b"hi"));
+    match mail.submit(&ana, to_eva(), raw).await {
+        Err(MailError::NotQueued(error)) => {
+            assert!(matches!(*error, MailError::Scan(_)), "{error:?}")
+        }
+        other => panic!("{other:?}"),
+    }
+    use crate::RateLimiter;
+    assert!(limiter.try_acquire(&ana.id.to_string(), 1));
+}
+
+/// A blob store that names the bytes otherwise than the scan's proof:
+/// nothing is queued, and the rate goes back (RateCharge rule 3).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_blob_named_otherwise_than_its_proof_is_not_queued() {
+    struct Misnamed;
+    #[async_trait::async_trait]
+    impl rp_blob::BlobStore for Misnamed {
+        async fn put(
+            &self,
+            _: rp_core::OrgId,
+            _: Arc<Vec<u8>>,
+        ) -> rp_blob::Result<rp_core::BlobHash> {
+            Ok(rp_blob::hash_of(b"other bytes"))
+        }
+        async fn get(
+            &self,
+            _: rp_core::OrgId,
+            hash: &rp_core::BlobHash,
+        ) -> rp_blob::Result<Vec<u8>> {
+            Err(rp_blob::BlobError::NotFound(hash.clone()))
+        }
+    }
+    let store = rp_store_postgres::testing::store().await;
+    let limiter = Arc::new(crate::MemoryRateLimiter::new(
+        1,
+        std::time::Duration::from_secs(3600),
+    ));
+    let policy = crate::OutboundPolicy {
+        limiter: limiter.clone(),
+        ..crate::OutboundPolicy::default()
+    };
+    let mail = Mail::new(Arc::new(store), Arc::new(Misnamed)).with_outbound_policy(policy);
+    let org = mail.create_org("o").await.unwrap();
+    mail.add_domain(org, "example.org").await.unwrap();
+    let ana = mail
+        .create_user(
+            org,
+            "ana@example.org",
+            "Ana",
+            rp_core::AccountId::generate().to_string(),
+        )
+        .await
+        .unwrap();
+    let raw = Arc::new(with_attachment("notes.txt", b"hi"));
+    match mail.submit(&ana, to_eva(), raw).await {
+        Err(MailError::NotQueued(error)) => {
+            assert!(matches!(*error, MailError::Scan(_)), "{error:?}")
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(mail.submissions(ana.id).await.unwrap().is_empty());
+    use crate::RateLimiter;
+    assert!(limiter.try_acquire(&ana.id.to_string(), 1));
+}
+
 /// A queue write that fails keeps the rate: it was sent, and a failed
 /// write may have committed (RateCharge rule 2).
 #[tokio::test(flavor = "multi_thread")]
