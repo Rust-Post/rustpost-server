@@ -12,6 +12,7 @@ mod limit;
 pub mod note;
 pub mod oauth;
 mod organize;
+mod outbound;
 mod queue;
 pub mod sieve;
 mod submit;

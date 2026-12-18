@@ -3,7 +3,7 @@
 //! them. The scan itself is `rp_mime::attachments`.
 
 use crate::{Account, Mail, MailError, Result, unix_now};
-use rp_core::{domain_of, normalize_address};
+use rp_core::normalize_address;
 use rp_mime::attachments::{MAX_EXTENSIONS, normalize_extension, scan_all};
 use rp_store::{AttachmentPolicyRecord, StoreError};
 use std::collections::{BTreeMap, BTreeSet};
@@ -313,20 +313,6 @@ impl Mail {
         tokio::task::spawn_blocking(move || scan_all(&raw, &policies))
             .await
             .map_err(|error| MailError::Scan(error.to_string()))
-    }
-
-    /// Rule 6: the policy of the envelope sender's domain refuses the
-    /// message.
-    pub(crate) async fn outbound_refusal(
-        &self,
-        from: &str,
-        raw: &Arc<Vec<u8>>,
-    ) -> Result<Option<Refusal>> {
-        let Some(domain) = domain_of(from) else {
-            return Ok(None);
-        };
-        let policy = self.attachment_policy_of(domain).await?;
-        self.attachment_refusal(raw.clone(), vec![policy]).await
     }
 
     /// What the JMAP session tells the account (section 7), from one read

@@ -1254,3 +1254,123 @@ async fn filters_file_nothing_into_the_notes_folder() {
     assert_eq!(folder(&mail, &ana, "News").await.0, 4);
     assert_eq!(news.total, 0);
 }
+
+const PROGRAM: &[u8] = b"From: eva@remote.test\r\nTo: ana@example.org\r\n\
+    Subject: Tool\r\nMessage-ID: <2@remote.test>\r\nMIME-Version: 1.0\r\n\
+    Content-Type: multipart/mixed; boundary=b\r\n\r\n\
+    --b\r\nContent-Type: text/plain\r\n\r\nhere\r\n\
+    --b\r\nContent-Type: application/octet-stream; name=\"run.exe\"\r\n\r\nMZ\r\n--b--\r\n";
+
+/// Lets programs through example.org, or not.
+async fn allow_programs(mail: &Mail, allow: bool) {
+    let revision = mail
+        .attachment_policy("example.org")
+        .await
+        .unwrap()
+        .revision;
+    mail.update_attachment_policy(
+        "example.org",
+        crate::attachments::AttachmentPolicyChange {
+            enabled: true,
+            use_defaults: !allow,
+            extensions: if allow {
+                vec!["pdf".into()]
+            } else {
+                Vec::new()
+            },
+            block_encrypted: false,
+            expected_revision: revision,
+            save_id: None,
+        },
+    )
+    .await
+    .unwrap();
+}
+
+/// docs/attachments.md rule 6: an automatic reply is checked under the
+/// policy of the address it is sent from, though its envelope sender is
+/// null; refused, it is not sent, and the trace says why.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mime_vacation_reply_is_checked_under_its_from_address() {
+    let (_dir, mail, ana) = mail().await;
+    activate(
+        &mail,
+        &ana,
+        "require \"vacation\";\r\n\
+         vacation :mime text:\r\n\
+         Content-Type: multipart/mixed; boundary=b\r\n\
+         \r\n\
+         --b\r\n\
+         Content-Type: application/octet-stream; name=\"run.exe\"\r\n\
+         \r\n\
+         MZ\r\n\
+         --b--\r\n\
+         .\r\n;\r\n",
+    )
+    .await;
+    let outcome = mail
+        .deliver_inbound(&ana, &inbound(TO_ANA, "eva@remote.test", "ana@example.org"))
+        .await
+        .unwrap();
+    let reply = outcome.trace.autoreply.clone().unwrap();
+    assert!(!reply.sent, "{reply:?}");
+    assert_eq!(reply.reason, Some("attachment"));
+    assert!(outcome.queue_ids.is_empty());
+    // The message itself is kept.
+    assert_eq!(folder(&mail, &ana, "INBOX").await.0, 1);
+    // ana's domain lets programs through: the same reply goes.
+    allow_programs(&mail, true).await;
+    let other = b"From: luis@remote.test\r\nTo: ana@example.org\r\n\
+        Subject: Hola\r\nMessage-ID: <3@remote.test>\r\n\r\nx\r\n";
+    let outcome = mail
+        .deliver_inbound(&ana, &inbound(other, "luis@remote.test", "ana@example.org"))
+        .await
+        .unwrap();
+    assert!(outcome.trace.autoreply.unwrap().sent);
+    let queued = mail
+        .queued_message(&outcome.queue_ids[0])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(queued.mail_from, "");
+    let raw = String::from_utf8(mail.queued_message_raw(&queued).await.unwrap()).unwrap();
+    assert!(raw.contains("name=\"run.exe\""), "{raw}");
+}
+
+/// docs/attachments.md rule 6: a redirect's copy is checked under the
+/// policy of the address that received the message; refused, the message
+/// is kept instead, with a note.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_redirect_is_checked_under_the_receiving_address() {
+    let (_dir, mail, ana) = mail().await;
+    activate(&mail, &ana, "redirect \"bo@else.test\";\r\n").await;
+    let outcome = mail
+        .deliver_inbound(
+            &ana,
+            &inbound(PROGRAM, "eva@remote.test", "ana@example.org"),
+        )
+        .await
+        .unwrap();
+    assert!(outcome.trace.redirected.is_none());
+    assert!(outcome.queue_ids.is_empty());
+    assert!(
+        outcome.trace.notes.contains(&"redirect_attachment"),
+        "{:?}",
+        outcome.trace.notes
+    );
+    assert_eq!(folder(&mail, &ana, "INBOX").await.0, 1);
+    // A refused copy costs nothing of the rate: the next redirect goes.
+    allow_programs(&mail, true).await;
+    let outcome = mail
+        .deliver_inbound(
+            &ana,
+            &inbound(PROGRAM, "eva@remote.test", "ana@example.org"),
+        )
+        .await
+        .unwrap();
+    let (to, id) = outcome.trace.redirected.clone().unwrap();
+    assert_eq!(to, ["bo@else.test"]);
+    let queued = mail.queued_message(&id).await.unwrap().unwrap();
+    let raw = String::from_utf8(mail.queued_message_raw(&queued).await.unwrap()).unwrap();
+    assert!(raw.contains("name=\"run.exe\""), "{raw}");
+}

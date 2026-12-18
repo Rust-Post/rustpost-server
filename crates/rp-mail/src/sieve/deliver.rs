@@ -8,11 +8,19 @@ use super::plan::{
     MAX_REPLIES_PER_DAY, Note, TargetMailbox,
 };
 use super::{lift, store_error};
-use crate::{Account, Mail, Refusal, Result, SubmitOrigin, unix_now};
+use crate::outbound::{Draft, PolicyOf};
+use crate::{Account, Mail, MailError, Refusal, Result, SubmitOrigin, unix_now};
 use rp_core::{MailboxId, domain_of, normalize_address};
 use rp_store::sieve::{NewDelivery, ReplyClaim, ReplyWritten, ScriptErrorRecord};
 use rp_store::{KeywordSet, Mailbox, NewEmail, NewQueuedMessage};
 use std::sync::Arc;
+
+/// The normalised domain of an address, for a queue row.
+fn recipient_domain(address: &str) -> String {
+    domain_of(address)
+        .map(normalize_address)
+        .unwrap_or_default()
+}
 
 fn unique() -> String {
     uuid::Uuid::now_v7().simple().to_string()
@@ -75,10 +83,20 @@ impl Mail {
                         &unique(),
                         now,
                     );
-                    notices.push(
-                        self.queued(account, "", &sender, bytes, SubmitOrigin::filter(), now)
-                            .await?,
-                    );
+                    // Headers only, from us: under the built-in list.
+                    let to = vec![(sender.clone(), recipient_domain(&sender))];
+                    let origin = SubmitOrigin::filter();
+                    match self
+                        .queued(account, "", to, bytes, PolicyOf::Notice, None, origin, now)
+                        .await
+                    {
+                        Ok(queued) => notices.push(queued),
+                        Err(MailError::Attachment(refusal)) => {
+                            tracing::warn!(account = %account.id, reason = %refusal.ascii_text(),
+                                "a filter's refusal notice was refused; not sent");
+                        }
+                        Err(error) => return Err(error),
+                    }
                     let kind = if reject.extended { "ereject" } else { "reject" };
                     trace.notice = Some((kind, sender.clone()));
                 } else {
@@ -250,36 +268,48 @@ impl Mail {
         let mut emails = emails;
         if !plan.redirects.is_empty() {
             let cost = u32::try_from(plan.redirects.len()).unwrap_or(u32::MAX);
-            if self
-                .policy
-                .limiter
-                .try_acquire(&account.id.to_string(), cost)
-            {
-                let copy = notice::redirect_copy(
-                    &inbound.raw,
-                    inbound.rcpt,
-                    &self.policy.hostname,
-                    &plan.redirects,
+            let copy = notice::redirect_copy(
+                &inbound.raw,
+                inbound.rcpt,
+                &self.policy.hostname,
+                &plan.redirects,
+                now,
+            );
+            let to = plan
+                .redirects
+                .iter()
+                .map(|to| (to.clone(), recipient_domain(to)))
+                .collect();
+            let from = plan.redirect_from.clone();
+            // The copy is checked under the policy of the address that
+            // received the message (docs/attachments.md rule 6), then
+            // counted against the account's rate.
+            let queued = self
+                .queued(
+                    account,
+                    &from,
+                    to,
+                    copy,
+                    PolicyOf::Recipient(inbound.rcpt),
+                    Some(cost),
+                    SubmitOrigin::filter(),
                     now,
-                );
-                let from = plan.redirect_from.clone();
-                let mut queued = self
-                    .queued(account, &from, "", copy, SubmitOrigin::filter(), now)
-                    .await?;
-                queued.message.recipients = plan
-                    .redirects
-                    .iter()
-                    .map(|to| {
-                        let domain = domain_of(to).map(normalize_address).unwrap_or_default();
-                        (to.clone(), domain)
-                    })
-                    .collect();
-                for to in &plan.redirects {
-                    tracing::info!(account = %account.id, to = %to, "filter redirect");
+                )
+                .await;
+            let kept = match queued {
+                Ok(queued) => {
+                    for to in &plan.redirects {
+                        tracing::info!(account = %account.id, to = %to, "filter redirect");
+                    }
+                    redirect = Some(queued);
+                    None
                 }
-                redirect = Some(queued);
-            } else {
-                trace.notes.push(Note::RedirectLimit.as_str());
+                Err(MailError::RateLimited) => Some(Note::RedirectLimit),
+                Err(MailError::Attachment(_)) => Some(Note::RedirectAttachment),
+                Err(error) => return Err(error),
+            };
+            if let Some(note) = kept {
+                trace.notes.push(note.as_str());
                 if let Some(email) = redirect_fallback.take() {
                     emails.push(email);
                 }
@@ -290,23 +320,42 @@ impl Mail {
         let mut reply = None;
         if let Some(planned) = &plan.reply {
             let bytes = notice::reply_message(planned, &self.policy.hostname, &unique(), now);
+            let to = vec![(planned.to.clone(), recipient_domain(&planned.to))];
+            // Under the policy of the address it is sent from, though its
+            // envelope sender is null (docs/attachments.md rule 6).
             let queued = self
                 .queued(
                     account,
                     "",
-                    &planned.to,
+                    to,
                     bytes,
+                    PolicyOf::Author(&planned.from),
+                    None,
                     SubmitOrigin::auto_reply(),
                     now,
                 )
-                .await?;
+                .await;
+            let queued = match queued {
+                Ok(queued) => Some(queued),
+                Err(MailError::Attachment(_)) => {
+                    trace.autoreply = Some(AutoReplyTrace {
+                        source: planned.source.as_str(),
+                        to: planned.to.clone(),
+                        sent: false,
+                        reason: Some("attachment"),
+                        queue_id: None,
+                    });
+                    None
+                }
+                Err(error) => return Err(error),
+            };
             let interval = i64::try_from(planned.interval_seconds).unwrap_or(i64::MAX);
             let claim = ReplyClaim {
                 tracking_key: planned.tracking_key.clone(),
                 recipient: planned.to.clone(),
                 expires_at: now.saturating_add(interval),
             };
-            reply = Some((queued, claim));
+            reply = queued.map(|queued| (queued, claim));
         }
 
         let script_error = match (&plan.error, plan.script) {
@@ -458,41 +507,36 @@ impl Mail {
         }
     }
 
-    /// Signs and stores an outgoing message and describes its queue row.
-    /// `from` is the envelope sender ("" for a null sender); `to` is the
-    /// single recipient, if there is one.
+    /// Queues `bytes` through [`Mail::outgoing`], which signs them and
+    /// checks them against `policy` (`Attachment` when refused). `from` is
+    /// the envelope sender ("" for a null sender).
+    #[allow(clippy::too_many_arguments)]
     async fn queued(
         &self,
         account: &Account,
         from: &str,
-        to: &str,
+        recipients: Vec<(String, String)>,
         bytes: Vec<u8>,
+        policy: PolicyOf<'_>,
+        rate: Option<u32>,
         origin: SubmitOrigin,
         now: i64,
     ) -> Result<Queued> {
-        let signed = self.sign_outbound(bytes, from).await?;
-        let raw = Arc::new(signed);
-        let blob_hash = self.blobs.put(account.org_id, raw.clone()).await?;
-        let retry_for = i64::try_from(self.policy.retry_for.as_secs()).unwrap_or(i64::MAX);
-        let recipients = if to.is_empty() {
-            Vec::new()
-        } else {
-            let domain = domain_of(to).map(normalize_address).unwrap_or_default();
-            vec![(to.to_owned(), domain)]
-        };
-        Ok(Queued {
-            message: NewQueuedMessage {
-                id: unique(),
-                org_id: account.org_id,
-                account_id: account.id,
-                blob_hash,
-                size: raw.len() as u64,
-                mail_from: from.to_owned(),
-                created_at: now,
-                expires_at: now.saturating_add(retry_for),
+        let outgoing = self
+            .outgoing(Draft {
+                account,
+                mail_from: from,
                 recipients,
-            },
-            raw,
+                bytes,
+                policy,
+                rate,
+                id: unique(),
+                now,
+            })
+            .await?;
+        Ok(Queued {
+            message: outgoing.message().clone(),
+            raw: outgoing.raw().clone(),
             origin,
         })
     }

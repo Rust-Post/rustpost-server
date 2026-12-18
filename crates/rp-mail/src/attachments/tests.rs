@@ -707,10 +707,19 @@ async fn a_submission_whose_blob_cannot_be_stored_was_not_queued() {
     // A file where the blob directory should be: every write fails.
     let blocked = dir.path().join("blobs");
     std::fs::write(&blocked, b"not a directory").unwrap();
+    let limiter = Arc::new(crate::MemoryRateLimiter::new(
+        1,
+        std::time::Duration::from_secs(3600),
+    ));
+    let policy = crate::OutboundPolicy {
+        limiter: limiter.clone(),
+        ..crate::OutboundPolicy::default()
+    };
     let mail = Mail::new(
         Arc::new(store),
         Arc::new(FsBlobStore::new(blocked.join("x"))),
-    );
+    )
+    .with_outbound_policy(policy);
     let org = mail.create_org("o").await.unwrap();
     mail.add_domain(org, "example.org").await.unwrap();
     let ana = mail
@@ -734,4 +743,39 @@ async fn a_submission_whose_blob_cannot_be_stored_was_not_queued() {
         other => panic!("{other:?}"),
     }
     assert!(mail.submissions(ana.id).await.unwrap().is_empty());
+    // Nothing went out, so the rate is as it was: its one send is left.
+    use crate::RateLimiter;
+    assert!(limiter.try_acquire(&ana.id.to_string(), 1));
+}
+
+/// An address without `@` reads as a NULL domain and one ending in `@` as
+/// an empty one; neither is a domain of the account. (Validated addresses
+/// have neither; rows written by older code might.)
+#[tokio::test(flavor = "multi_thread")]
+async fn addresses_without_a_domain_give_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(rp_store_postgres::testing::store().await);
+    let blobs = FsBlobStore::new(dir.path().join("blobs"));
+    let mail = Mail::new(store.clone(), Arc::new(blobs));
+    let org = mail.create_org("o").await.unwrap();
+    mail.add_domain(org, "example.org").await.unwrap();
+    let ana = mail
+        .create_user(
+            org,
+            "ana@example.org",
+            "Ana",
+            rp_core::AccountId::generate().to_string(),
+        )
+        .await
+        .unwrap();
+    let before = mail.account_attachments(&ana).await.unwrap();
+    store
+        .execute_sql(&format!(
+            "INSERT INTO address (address, account_id) VALUES ('nodomain', '{0}'), ('empty@', '{0}')",
+            ana.id
+        ))
+        .await;
+    let after = mail.account_attachments(&ana).await.unwrap();
+    assert_eq!(after.policies.keys().collect::<Vec<_>>(), ["example.org"]);
+    assert_eq!(after, before);
 }

@@ -2,10 +2,10 @@
 //! and delivery: callers hand over a finished message and an envelope, and
 //! the outbound engine owns it from there.
 
+use crate::outbound::{Draft, Outgoing, PolicyOf};
 use crate::{Account, Mail, MailError, Result, unix_now};
 use async_trait::async_trait;
 use rp_core::{domain_of, normalize_address};
-use rp_store::NewQueuedMessage;
 use std::sync::Arc;
 
 /// One recipient of an accepted submission, as an observer sees it.
@@ -164,45 +164,27 @@ impl Mail {
             from,
             recipients,
             own,
-            message,
+            outgoing,
         } = prepared;
-        let size = message.len() as u64;
-        let message = Arc::new(message);
-        let blob_hash = self
-            .blobs
-            .put(account.org_id, message.clone())
-            .await
-            .map_err(|error| MailError::NotQueued(Box::new(error.into())))?;
-        let created_at = unix_now();
-        let retry_for = i64::try_from(self.policy.retry_for.as_secs()).unwrap_or(i64::MAX);
-        let id = uuid::Uuid::now_v7().simple().to_string();
+        // A failure here may come after the queue took the message.
+        self.queue_outgoing(&outgoing).await?;
+        let message = outgoing.raw();
+        let id = outgoing.message().id.clone();
+        let created_at = outgoing.message().created_at;
         let count = recipients.len();
-        self.store
-            .enqueue(NewQueuedMessage {
-                id: id.clone(),
-                org_id: account.org_id,
-                account_id: account.id,
-                blob_hash,
-                size,
-                mail_from: from.clone(),
-                created_at,
-                expires_at: created_at.saturating_add(retry_for),
-                recipients: recipients.clone(),
-            })
-            .await?;
         self.trace_submitted(
             &id,
             account.org_id,
             &account.login,
             &from,
             &recipients,
-            &message,
+            message,
             created_at,
             &origin,
         );
         self.wakeup.notify_one();
         if let Some(observer) = &self.observer {
-            let sent = sent_recipients(&message, &recipients, &own);
+            let sent = sent_recipients(message, &recipients, &own);
             if !sent.is_empty() {
                 observer.submitted(account, sent).await;
             }
@@ -214,9 +196,9 @@ impl Mail {
     }
 
     /// Everything [`Mail::submit_from`] does before the queue: checks the
-    /// sender and recipients, normalises line ends and signs, checks the
-    /// attachments of the bytes that will be sent (docs/attachments.md
-    /// rule 12), and only then counts against the sending rate.
+    /// sender and recipients, then [`Mail::outgoing`] signs, checks the
+    /// bytes that will be sent (docs/attachments.md rule 12), counts them
+    /// against the sending rate and stores them.
     async fn prepare_submission(
         &self,
         account: &Account,
@@ -267,30 +249,34 @@ impl Mail {
                 }
             }
         }
-        // The bytes that leave: line ends normalised and signed. They are
-        // what is checked.
-        let message = Arc::new(self.sign_outbound(raw.to_vec(), &from).await?);
-        // Blocked attachment types, by the sender's domain (docs/attachments.md
-        // rule 6): refused before anything counts against the rate.
-        if let Some(refusal) = self.outbound_refusal(&from, &message).await? {
-            tracing::info!(login = %account.login, %from, reason = %refusal.ascii_text(),
-                "submission refused for an attachment");
-            return Err(MailError::Attachment(refusal));
-        }
+        // Signed, then checked in the bytes that leave against the sender's
+        // domain (docs/attachments.md rules 6 and 12), then counted against
+        // the rate, then stored: a refusal costs nothing of the rate, and a
+        // failure to store gives it back.
         let cost = u32::try_from(recipients.len()).unwrap_or(u32::MAX);
-        if !self
-            .policy
-            .limiter
-            .try_acquire(&account.id.to_string(), cost)
-        {
-            return Err(MailError::RateLimited);
-        }
-        let message = Arc::try_unwrap(message).unwrap_or_else(|shared| shared.to_vec());
+        let outgoing = self
+            .outgoing(Draft {
+                account,
+                mail_from: &from,
+                recipients: recipients.clone(),
+                bytes: raw.to_vec(),
+                policy: PolicyOf::Sender(&from),
+                rate: Some(cost),
+                id: uuid::Uuid::now_v7().simple().to_string(),
+                now: unix_now(),
+            })
+            .await
+            .inspect_err(|error| {
+                if let MailError::Attachment(refusal) = error {
+                    tracing::info!(login = %account.login, %from, reason = %refusal.ascii_text(),
+                        "submission refused for an attachment");
+                }
+            })?;
         Ok(Prepared {
             from,
             recipients,
             own,
-            message,
+            outgoing,
         })
     }
 
@@ -306,7 +292,7 @@ struct Prepared {
     from: String,
     recipients: Vec<(String, String)>,
     own: Vec<String>,
-    message: Vec<u8>,
+    outgoing: Outgoing,
 }
 
 /// The envelope recipients that are not `own`, each with the name the

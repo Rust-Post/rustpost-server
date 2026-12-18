@@ -125,6 +125,9 @@ pub enum Note {
     JunkKept,
     RedirectPolicy,
     RedirectLimit,
+    /// The redirect's copy carries what its recipient's attachment policy
+    /// refuses (docs/attachments.md rule 6): kept instead.
+    RedirectAttachment,
     RedirectDailyLimit,
     RedirectJunk,
     Suspended,
@@ -139,6 +142,7 @@ impl Note {
             Note::JunkKept => "junk_kept",
             Note::RedirectPolicy => "redirect_policy",
             Note::RedirectLimit => "redirect_limit",
+            Note::RedirectAttachment => "redirect_attachment",
             Note::RedirectDailyLimit => "redirect_daily_limit",
             Note::RedirectJunk => "redirect_junk",
             Note::Suspended => "suspended",
