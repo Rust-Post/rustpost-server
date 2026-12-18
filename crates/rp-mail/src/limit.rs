@@ -82,7 +82,8 @@ impl RateLimiter for MemoryRateLimiter {
             return;
         };
         if let Some((tokens, since)) = buckets.get_mut(key) {
-            *tokens = (self.refilled(*tokens, *since, now) + f64::from(cost)).min(self.capacity);
+            // `refilled` caps what is taken next at the limit.
+            *tokens = self.refilled(*tokens, *since, now) + f64::from(cost);
             *since = now;
         }
     }
