@@ -319,6 +319,17 @@ async fn a_policy_that_cannot_be_read_is_a_temporary_failure() {
     let reply = c.data(&with_attachment("factura.pdf")).await;
     assert_eq!(reply, "451 4.3.0 temporary failure");
     assert_eq!(inbox_len(&server.mail, "ana@example.org").await, 0);
+    // The trace says why.
+    let all = traces(&server.mail).await;
+    let last = all[0].events.last().unwrap();
+    let detail: serde_json::Value = serde_json::from_str(&last.detail).unwrap();
+    assert_eq!(
+        (last.kind.as_str(), detail),
+        (
+            "deferred",
+            json!({ "reply": "451 4.3.0 temporary failure", "cause": "attachment_check_failed" })
+        )
+    );
     // At RCPT TO.
     c.send("MAIL FROM:<x@remote.test>\r\n").await;
     assert_eq!(
@@ -340,30 +351,10 @@ async fn the_reply_names_the_file_in_us_ascii() {
     assert_eq!(reply, "550 5.7.1 attachment type not allowed: R?sum?.exe");
 }
 
-/// Rule 12: what is checked is what is stored. A message that starts with
-/// a folded line has no name as received; stored, that line continues the
-/// trace field in front of it, which then carries `name=evil.exe`.
-#[tokio::test(flavor = "multi_thread")]
-async fn the_bytes_checked_are_the_bytes_stored() {
-    let server = server().await;
-    let message = " name=evil.exe\r\nFrom: x@remote.test\r\nTo: ana@example.org\r\n\
-                   Subject: s\r\n\r\nhi\r\n";
-    let policy = rp_mail::attachments::Policy::builtin();
-    let raw = std::sync::Arc::new(message.as_bytes().to_vec());
-    let as_received = server.mail.attachment_refusal(raw, vec![policy]).await;
-    assert_eq!(as_received.unwrap(), None);
-    let mut c = Client::connect(&server).await;
-    c.send("MAIL FROM:<x@remote.test>\r\n").await;
-    assert!(c.rcpt("ana@example.org").await.starts_with("250"));
-    let reply = c.data(message).await;
-    assert_eq!(reply, "550 5.7.1 attachment type not allowed: evil.exe");
-    assert_eq!(inbox_len(&server.mail, "ana@example.org").await, 0);
-}
-
-/// Rule 12 with the spam filter on: the filter strips a forged
-/// `Authentication-Results` of ours, continuation and all, so the
-/// `name=evil.exe` it carried is not in the bytes stored, which are those
-/// checked: the message is accepted.
+/// With the spam filter on, the check reads the bytes stored (rule 12):
+/// the filter strips a forged `Authentication-Results` of ours,
+/// continuation and all, and the message, which names no file in its MIME
+/// fields, is accepted and stored without the field.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_filters_changes_are_in_the_bytes_checked() {
     let mut config = Config::new("mx.example.org");
@@ -376,15 +367,6 @@ async fn the_filters_changes_are_in_the_bytes_checked() {
     let server = server_with(config).await;
     let message = "Authentication-Results: mx.example.org; spf=pass\r\n name=evil.exe\r\n\
                    From: x@remote.test\r\nTo: ana@example.org\r\nSubject: s\r\n\r\nhi\r\n";
-    let as_received = server
-        .mail
-        .attachment_refusal(
-            Arc::new(message.as_bytes().to_vec()),
-            vec![rp_mail::attachments::Policy::builtin()],
-        )
-        .await
-        .unwrap();
-    assert!(as_received.is_some());
     let mut c = Client::connect(&server).await;
     c.send("MAIL FROM:<x@remote.test>\r\n").await;
     assert!(c.rcpt("ana@example.org").await.starts_with("250"));

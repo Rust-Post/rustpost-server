@@ -173,8 +173,9 @@ and 7z archives (only their password protection is judged).
    the filter rejects is answered as spam, not for its attachments.
 6. Outbound mail: every message reaches the outbound queue through one
    function, which checks the bytes queued (rule 12) against the policy
-   its kind names, and nothing else writes a queue row (a test fails when
-   another call site appears):
+   its kind names. Nothing else can write a queue row: a row is made only
+   with the scan's proof for its blob's bytes (the hash of exactly the
+   bytes scanned), and a test also fails when another file makes one:
    - submissions (SMTP submission, JMAP `EmailSubmission/set`, MCP send,
      calendar invitations and replies, anything through
      `Mail::submit_from`): the domain of the envelope sender (`MAIL FROM`,
@@ -192,11 +193,15 @@ and 7z archives (only their password protection is judged).
      message's header only (`text/rfc822-headers`), so they are not
      checked.
 
-   A refused message is not queued and does not count against the
-   sending rate: `554 5.7.1` in SMTP, `forbiddenToSend` in JMAP, with the
-   reason of section 3. A check that fails before the message is queued
-   (a policy that cannot be read, a blob that cannot be stored) sends
-   nothing either, and gives back what it took of the rate: `451 4.3.0`
+   A refused submission is not queued, and counts against the sending
+   rate like an accepted one: an attempt is an attempt, and a costly
+   message refused once is not scanned again and again for free.
+   `554 5.7.1` in SMTP, `forbiddenToSend` in JMAP, with the reason of
+   section 3. A refused redirect or reply costs the account nothing. A
+   check that fails before the message is queued (a policy that cannot be
+   read, a blob that cannot be stored), or a queue row a filter's delivery
+   does not write, sends nothing either, and gives back what it took of
+   the rate: `451 4.3.0`
    in SMTP, and in JMAP the SetError `serverFail` ("nothing was sent"),
    never a failed method, which a client must read as "may have gone
    out".

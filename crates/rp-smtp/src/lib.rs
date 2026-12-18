@@ -557,11 +557,6 @@ impl Session {
             outcome,
             filters: Vec::new(),
         };
-        let stored = |delivered, reply: &str| InboundOutcome::Stored {
-            junk: false,
-            delivered,
-            reply: reply.to_owned(),
-        };
         let (junk, added, message, verdict, spam) = match self.filter() {
             Some(filter) => {
                 let checked = self.filtered(&filter, &envelope.from, &body).await;
@@ -652,8 +647,11 @@ impl Session {
             Err(error) => {
                 tracing::error!(%error, "attachment check failed");
                 let text = "451 4.3.0 temporary failure";
-                self.mail
-                    .trace_inbound(trace(verdict.clone(), stored(0, text)));
+                let outcome = InboundOutcome::Deferred {
+                    cause: "attachment_check_failed",
+                    reply: text.to_owned(),
+                };
+                self.mail.trace_inbound(trace(verdict.clone(), outcome));
                 return self.reply(text).await;
             }
         }
