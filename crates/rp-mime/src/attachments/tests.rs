@@ -3037,6 +3037,10 @@ fn base64_that_readers_decode_differently_cannot_be_checked() {
         "a===",
         "aGVs\x0cbG8g",
         "aGVs-bG8g",
+        // Outside the alphabet in a length that is a multiple of 4.
+        "aGVsbG8gd29ybG!h",
+        "aGVs-G8g",
+        "aGVs_G8g",
     ] {
         let raw = encoded_part(&headers, "base64", encoded);
         assert_eq!(
@@ -3091,6 +3095,29 @@ fn quoted_printable_is_read_each_way_readers_read_it() {
         assert_eq!(
             kind_name(scan(&raw, &Policy::builtin())),
             blocked("a.bin (contains evil.exe)"),
+            "{what}"
+        );
+    }
+    // Only one reading finds the file. A name the encoding changes in
+    // length shifts what follows it, so its extension is lost in the
+    // readings that change it.
+    let archive = zip(&[file("a=b.exe", b"MZ")]);
+    let only_kept_and_loose = qp_encoded(&archive)
+        .replace("a=3Db", "a=b")
+        .replace("PK=", "P= \r\nK=");
+    let archive = zip(&[file("ab \r\n.exe", b"MZ")]);
+    let only_dropped_and_strict = qp_encoded(&archive).replace("=20=0D=0A", "= \r\n");
+    let archive = zip(&[file("ab= \r\n.exe", b"MZ")]);
+    let only_kept_and_strict = qp_encoded(&archive).replace("=3D=20=0D=0A", "= \r\n");
+    for (what, body) in [
+        ("kept, loose", only_kept_and_loose),
+        ("dropped, strict", only_dropped_and_strict),
+        ("kept, strict", only_kept_and_strict),
+    ] {
+        let raw = encoded_part(&headers, "quoted-printable", &body);
+        assert_eq!(
+            scan(&raw, &Policy::builtin()).map(|r| r.kind),
+            Some(RefusalKind::Type),
             "{what}"
         );
     }

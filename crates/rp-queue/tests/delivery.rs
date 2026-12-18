@@ -762,7 +762,7 @@ async fn a_local_recipients_policy_that_cannot_be_read_puts_delivery_off() {
 /// A local recipient gone since submission is told 5.1.1 before any
 /// attachment check, and a refusal's text in the DSN is US-ASCII.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_unknown_local_recipient_is_unknown_whatever_the_message_holds() {
+async fn an_unknown_local_recipient_is_unknown_whatever_its_attachments() {
     let env = env().await;
     env.mail
         .add_alias("nadie@example.org", env.bob.id)
@@ -852,4 +852,17 @@ async fn an_unknown_local_recipient_is_unknown_whatever_the_message_holds() {
         dsn[0]
     );
     assert!(inbox(&env, &env.bob).await.is_empty());
+    // The recipient's reply, as kept, is US-ASCII too.
+    let bob = env
+        .mail
+        .queued_recipients(&id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.rcpt == "bob@example.org")
+        .unwrap();
+    assert_eq!(
+        bob.last_reply.as_deref(),
+        Some("550 5.7.1 attachment type not allowed: R?sum?.exe")
+    );
 }

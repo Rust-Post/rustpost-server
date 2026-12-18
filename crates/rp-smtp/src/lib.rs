@@ -1006,7 +1006,7 @@ impl Session {
                 self.reply(&text).await
             }
             Err(MailError::Attachment(refusal)) => {
-                let text = format!("554 5.7.1 {}", header_safe_spaces(&refusal.ascii_text()));
+                let text = format!("554 5.7.1 {}", header_safe_spaces(&refusal.text()));
                 self.reply(&text).await
             }
             Err(error) => {
