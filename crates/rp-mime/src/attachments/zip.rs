@@ -208,8 +208,8 @@ impl<'a> Archive<'a> {
             if fresh { budget.entries(1) } else { Ok(()) }
         };
         // Central headers first: each counts, and says where its local
-        // header is: under its own directory's shift, else the first
-        // other shift, smallest first, that leads to one.
+        // header is: under its own directory's shift, else at its raw
+        // offset.
         let mut centrals = Vec::new();
         for &at in &found.centrals {
             count(at, budget)?;
@@ -220,7 +220,6 @@ impl<'a> Archive<'a> {
             header.names = bytes_of.names(budget)?;
             held.add(bytes(&header.names));
             let listed = ends.lists(at);
-            budget.search(ends.shifts.len())?;
             let local = ends.shifts_for(at).find_map(|shift| {
                 let local = usize::try_from(offset.checked_add(shift)?).ok()?;
                 local_set.contains(&local).then_some(local)
@@ -365,15 +364,14 @@ fn merge(entry: &mut Entry, header: Header, listed: bool, data: &[u8]) {
     }
 }
 
-/// What the end records say: what to add to a central header's local
-/// offset to find the header in the bytes (0, as an archive without data
-/// in front has it, and as some extractors read it when the directory's
-/// size is wrong; and, for each end record, where its directory starts
-/// less where the record says it starts), and where the directories are.
+/// What the end records say: where each directory is, and what to add to
+/// the local offsets its central headers give to find their headers in
+/// the bytes (where it starts less where the record says it starts; 0, as
+/// an archive without data in front has it and as some extractors read it
+/// when the directory's size is wrong, is tried after).
 /// Every end record is read, each charged. A ZIP64 record is looked for
 /// only right before its locator.
 struct Ends {
-    shifts: BTreeSet<u64>,
     /// Each directory's byte range and its shift, sorted by start.
     directories: Vec<(usize, usize, u64)>,
     /// The directories' byte ranges, merged and sorted.
@@ -389,10 +387,12 @@ impl Ends {
         i > 0 && at < self.ranges[i - 1].1
     }
 
-    /// The shifts to try for a central header at `at`: first that of the
-    /// directory it is in (the nearest one starting before it), then the
-    /// others, smallest first.
-    fn shifts_for(&self, at: usize) -> impl Iterator<Item = u64> + '_ {
+    /// The shifts to try for a central header at `at`: that of the
+    /// directory it is in (the nearest one starting before it), then 0.
+    /// A central header outside every directory is listed by none: where
+    /// its local header is matters only for its names, which it gives
+    /// anyway.
+    fn shifts_for(&self, at: usize) -> impl Iterator<Item = u64> {
         let i = self
             .directories
             .partition_point(|&(start, _, _)| start <= at);
@@ -401,12 +401,11 @@ impl Ends {
             .map(|i| self.directories[i])
             .filter(|&(_, end, _)| at < end)
             .map(|(_, _, shift)| shift);
-        own.into_iter().chain(self.shifts.iter().copied())
+        own.into_iter().chain(std::iter::once(0))
     }
 }
 
 fn ends(data: &[u8], records: &[usize], budget: &mut Budget) -> Result<Ends, Fail> {
-    let mut shifts = BTreeSet::from([0u64]);
     let mut directories = Vec::new();
     let mut any = false;
     for &eocd in records {
@@ -414,7 +413,6 @@ fn ends(data: &[u8], records: &[usize], budget: &mut Budget) -> Result<Ends, Fai
             continue;
         };
         any = true;
-        shifts.insert(shift);
         directories.push((start, end, shift));
     }
     directories.sort_unstable();
@@ -427,7 +425,6 @@ fn ends(data: &[u8], records: &[usize], budget: &mut Budget) -> Result<Ends, Fai
         }
     }
     Ok(Ends {
-        shifts,
         directories,
         ranges: merged,
         any,
@@ -468,11 +465,7 @@ fn walk(data: &[u8], local_set: &BTreeSet<usize>, all: &[usize]) -> BTreeSet<usi
 /// Where a directory is in the bytes: its start and end.
 type Directory = (usize, usize);
 
-fn shift(
-    data: &[u8],
-    eocd: usize,
-    budget: &mut Budget,
-) -> Result<Option<(u64, Directory)>, Fail> {
+fn shift(data: &[u8], eocd: usize, budget: &mut Budget) -> Result<Option<(u64, Directory)>, Fail> {
     let mut probe = |at: usize, signature: &[u8]| -> Result<bool, Fail> {
         budget.search(signature.len())?;
         Ok(has(data, at, signature))

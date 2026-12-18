@@ -3735,3 +3735,155 @@ fn limits_in_a_message_part_and_in_the_name_sweep_stop_the_scan() {
         Err(Fail::Limit)
     ));
 }
+
+/// A local header with its data, as one could be found by chance.
+fn local_with(name: &str, flags: u16, method: u16, data: &[u8]) -> Vec<u8> {
+    let mut out = b"PK\x03\x04\x14\x00".to_vec();
+    out.extend_from_slice(&flags.to_le_bytes());
+    out.extend_from_slice(&method.to_le_bytes());
+    out.extend_from_slice(&[0; 8]);
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(data);
+    out
+}
+
+#[test]
+fn what_no_reader_follows_claims_nothing() {
+    let photo = |inner: Vec<u8>| [b"\xff\xd8\xff\xe0".to_vec(), inner, vec![0x11; 32]].concat();
+    for policy in [Policy::builtin(), strict()] {
+        // Its bytes start like a ZIP and are none.
+        let fake = photo(local_with("x", 0, 0, b"PK\x03\x04\x01\x02junk"));
+        assert_eq!(scan_one("photo.jpg", &fake, &policy), None);
+        // Named as an archive, packed with a method the scan does not
+        // inflate.
+        let packed = photo(local_with("inner.zip", 0, 12, b"BZh9junk"));
+        assert_eq!(scan_one("photo.jpg", &packed, &policy), None);
+        // Encrypted, by chance.
+        let locked = photo(local_with("x", 1, 0, b"data"));
+        assert_eq!(scan_one("photo.jpg", &locked, &policy), None);
+    }
+    // A record in front that would lead a reader that does not start at
+    // the beginning to a header named as an archive, whose data is not
+    // there.
+    let mut front = vec![0u8; 30];
+    front[..4].copy_from_slice(b"\x00\x00\x00\x00");
+    front[18..22].copy_from_slice(&2u32.to_le_bytes());
+    let stray = [front, vec![0, 0], lone_local("inner.zip")].concat();
+    assert_eq!(scan_one("a.bin", &stray, &Policy::builtin()), None);
+    // A central header after the directory an end record gives.
+    let mut archive = zip(&[file("a.txt", b"x")]);
+    let mut central = b"PK\x01\x02".to_vec();
+    central.extend_from_slice(&[20, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    central.extend_from_slice(&[0; 4]);
+    central.extend_from_slice(&[0xff; 8]);
+    central.extend_from_slice(&9u16.to_le_bytes());
+    central.extend_from_slice(&[0; 12]);
+    central.extend_from_slice(&0x00ff_0000u32.to_le_bytes());
+    central.extend_from_slice(b"inner.zip");
+    archive.extend_from_slice(&central);
+    assert_eq!(scan_one("a.zip", &archive, &Policy::builtin()), None);
+}
+
+#[test]
+fn what_a_reader_follows_claims() {
+    // After a self-extractor's code, the directory lists the entry: its
+    // password counts, though no stream from the start reaches it.
+    let archive = zip(&[Z {
+        flags: 1,
+        ..file("a.txt", b"x")
+    }]);
+    let sfx = [vec![0x4d, 0x5a], vec![0x90; 100], archive].concat();
+    assert_eq!(scan_one("setup.bin", &sfx, &strict()), locked("setup.bin"));
+    // Bytes that start like a RAR are opened as one.
+    let rar = [b"Rar!\x1a\x07\x00".to_vec(), vec![0xEE; 3]].concat();
+    assert_eq!(scan_one("a.bin", &rar, &strict()), unchecked("a.bin"));
+    // An AppleDouble name claims nothing, whatever the bytes.
+    for name in ["a/._inner.zip", "__MACOSX/a/inner.zip"] {
+        let archive = zip(&[file(name, b"not a zip")]);
+        assert_eq!(
+            scan_one("a.zip", &archive, &Policy::builtin()),
+            None,
+            "{name}"
+        );
+    }
+    // A message part read in place though its field says base64 is not
+    // what readers that decode it read.
+    let raw = eml(
+        "MIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=b0\n\n--b0\n\
+         Content-Type: message/rfc822\nContent-Transfer-Encoding: =?us-ascii?q?base64?=\n\n\
+         From: a@example.org\nSubject: in\n\nhello\n--b0--\n",
+    );
+    assert_eq!(
+        scan(&raw, &Policy::builtin()).map(|r| r.kind),
+        Some(RefusalKind::Unchecked)
+    );
+}
+
+#[test]
+fn each_charge_is_made() {
+    // Every limit lets its last unit through and refuses the next.
+    let mut b = Budget {
+        output: MAX_INFLATED_TOTAL - 5,
+        input: MAX_INPUT_TOTAL - 5,
+        entries: MAX_ENTRIES - 1,
+        ..fresh()
+    };
+    assert_eq!(b.output(5), Ok(()));
+    assert_eq!(b.output(1), Err(Fail::Limit));
+    assert_eq!(b.input(5), Ok(()));
+    assert_eq!(b.input(1), Err(Fail::Limit));
+    assert_eq!(b.entries(1), Ok(()));
+    assert_eq!(b.entries(1), Err(Fail::Limit));
+    // The name sweep: each pass over the value, each decoding, each name.
+    let long = "y".repeat(1000);
+    let charged = |header: &str| {
+        let mut budget = fresh();
+        header::names(header.as_bytes(), &mut budget).unwrap();
+        budget
+    };
+    // A value without names: two line splits, and each value (two
+    // splits by two fold readings) searched for parameters.
+    let header = format!("X-A: {long}\r\n");
+    let b = charged(&header);
+    assert!(b.searched >= 2 * header.len() + 4 * long.len(), "{b:?}");
+    // A plain name: each found also decoded twice.
+    let header = format!("X-A: name={long}\r\n");
+    let b = charged(&header);
+    assert!(
+        b.searched >= 2 * header.len() + 4 * long.len() + 8 * long.len(),
+        "{b:?}"
+    );
+    assert!(b.names >= 4 * long.len(), "{b:?}");
+    // Sections: joined twice per reading, each join decoded twice.
+    let header = format!("X-A: name*0={long}; name*1=b\r\n");
+    let b = charged(&header);
+    assert!(
+        b.searched >= 2 * header.len() + 4 * long.len() + 24 * long.len(),
+        "{b:?}"
+    );
+    // An extended value: percent-decoded twice per reading.
+    let header = format!("X-A: name*=utf-8''{long}\r\n");
+    let b = charged(&header);
+    assert!(
+        b.searched >= 2 * header.len() + 4 * long.len() + 8 * long.len(),
+        "{b:?}"
+    );
+    // The end of a header block without its blank line.
+    let header = format!("X-A: {long}\r\n");
+    let mut b = fresh();
+    header_without_end(header.as_bytes(), &mut b).unwrap();
+    assert_eq!(b.searched, 2 * header.len());
+    // ZIP64: the place of its end record is probed, and charged.
+    let archive = zip64(&[file("a", b"b")]);
+    let mut broken = archive.clone();
+    let locator = broken.windows(4).rposition(|w| w == b"PK\x06\x07").unwrap();
+    broken[locator] = b'Q';
+    let (mut a, mut c) = (fresh(), fresh());
+    read_zip(&archive, &mut a).unwrap();
+    read_zip(&broken, &mut c).unwrap();
+    assert_eq!(a.searched, c.searched + 4, "{a:?} {c:?}");
+}

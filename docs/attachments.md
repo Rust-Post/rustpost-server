@@ -82,7 +82,8 @@ and 7z archives (only their password protection is judged).
    An entry is listed only when a reader follows it: a central header
    inside the directory an end record gives (every end record is read),
    the local header such a central header points at (through its own
-   directory's offset first), or a local header a streaming reader reaches
+   directory's offset, else its raw offset), or a local header a streaming
+   reader reaches
    from the start of the bytes. Only a listed entry is refused as
    encrypted (with a method ZIP defines), counts as missing when its data
    is not there, or is claimed to be an archive by its name or first
@@ -296,8 +297,8 @@ any of them refuses the message under rule 4. Per message:
   (each pass of the name sweep over it, each value decoded, and each
   encoded word up to the last `?=` of its value: a word that starts after
   it cannot close, so the rest is not looked at), the name and extra
-  field of every ZIP header read, every end record and the shifts tried
-  for each central header, the literal tables an LZMA or LZMA2
+  field of every ZIP header read, every end record, the literal tables
+  an LZMA or LZMA2
   decoder sets up (each LZMA2 chunk that resets the state sets one up
   again),
   a multipart's body up to its first boundary (searched linearly, and
