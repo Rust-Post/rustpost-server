@@ -118,8 +118,14 @@ pub const MAX_EXTENSIONS: usize = 500;
 pub const MAX_EXTENSION_CHARS: usize = 32;
 /// MIME parts read per message (section 4).
 pub const MAX_PARTS: usize = 1000;
-/// Archive entries (and RAR headers) read per message, in all archives.
-pub const MAX_ENTRIES: usize = 10_000;
+/// Archive entries (and RAR headers) read per message, in all archives:
+/// enough for a ZIP of a thousand Office documents, each opened. Each also
+/// costs [`ENTRY_BYTES`] of the search budget.
+pub const MAX_ENTRIES: usize = 50_000;
+/// What each entry counted costs besides its names, against
+/// [`MAX_SEARCHED`]: the fixed fields of its header, read whatever it
+/// names.
+pub const ENTRY_BYTES: usize = 46;
 /// Bytes one nested archive, or one 7z header, is decompressed to.
 pub const MAX_INFLATED: usize = 32 << 20;
 /// Bytes decompressed in all for one message, so that a message cannot
@@ -355,6 +361,7 @@ pub(crate) fn scan_counted(raw: &[u8], policies: &[Policy]) -> (Option<Refusal>,
         parts: 0,
         unchecked: None,
         ledger: zip::Ledger::default(),
+        hints: 0,
     };
     let flow = scanner.message(raw);
     let budget = scanner.budget;
@@ -402,14 +409,14 @@ impl Budget {
         }
     }
 
+    /// Counts `n` entries, and charges the fixed fields each one's header
+    /// has as searched.
     pub(crate) fn entries(&mut self, n: usize) -> Result<(), Fail> {
-        // Entries are counted, not bytes: no work of their own.
         self.entries = self.entries.saturating_add(n);
         if self.entries > MAX_ENTRIES {
-            Err(Fail::Limit)
-        } else {
-            Ok(())
+            return Err(Fail::Limit);
         }
+        self.search(n.saturating_mul(ENTRY_BYTES))
     }
 
     pub(crate) fn output(&mut self, n: usize) -> Result<(), Fail> {
@@ -684,6 +691,10 @@ struct Scanner<'p> {
     unchecked: Option<Vec<String>>,
     /// The archive headers counted so far, by where they are.
     ledger: zip::Ledger,
+    /// How many files read as messages (rule 2's superset reading) the
+    /// walk is inside: there, names are checked but nothing is noted as
+    /// unchecked, except a limit.
+    hints: usize,
 }
 
 impl Scanner<'_> {
@@ -697,17 +708,30 @@ impl Scanner<'_> {
             .map(|path| Refusal::new(RefusalKind::Unchecked, path))
     }
 
+    /// Notes that what `path` names could not be checked, outside a file
+    /// read as a message only for its names.
     fn unchecked(&mut self, path: &[String]) {
+        if self.hints == 0 {
+            self.unchecked.get_or_insert_with(|| path.to_vec());
+        }
+    }
+
+    /// A limit: the scan stops, and what it did not read is unchecked,
+    /// wherever it was.
+    fn exhausted(&mut self, path: &[String]) -> Flow {
         self.unchecked.get_or_insert_with(|| path.to_vec());
+        Err(Halt::Exhausted)
     }
 
     /// Notes that what `path` names could not be checked; a limit stops
     /// the scan, damage only this file.
     fn fail(&mut self, path: &[String], fail: Fail) -> Flow {
-        self.unchecked(path);
         match fail {
-            Fail::Unreadable => Ok(()),
-            Fail::Limit => Err(Halt::Exhausted),
+            Fail::Unreadable => {
+                self.unchecked(path);
+                Ok(())
+            }
+            Fail::Limit => self.exhausted(path),
         }
     }
 
@@ -743,8 +767,7 @@ impl Scanner<'_> {
     fn node(&mut self, raw: &[u8], node: &BodyNode) -> Flow {
         self.parts += 1;
         if self.parts > MAX_PARTS {
-            self.unchecked(&[]);
-            return Err(Halt::Exhausted);
+            return self.exhausted(&[]);
         }
         // The header block is searched for names, for fields given twice
         // and for where it ends, and a multipart's body for its boundary:
@@ -816,6 +839,12 @@ impl Scanner<'_> {
             // checked; a message other readers decode otherwise is not the
             // one checked.
             let source = crate::nested_source(raw, node);
+            // Decoding read the body: charged like a search.
+            if let std::borrow::Cow::Owned(_) = &source
+                && let Err(fail) = self.budget.search(crate::decode::body(raw, node).len())
+            {
+                return self.fail(&path, fail);
+            }
             let _source = match &source {
                 std::borrow::Cow::Owned(decoded) => cost::Held::new(decoded.len()),
                 std::borrow::Cow::Borrowed(_) => cost::Held::default(),
@@ -861,14 +890,55 @@ impl Scanner<'_> {
             .iter()
             .find_map(|n| kind_by_name(n))
             .or_else(|| kind_by_type(node));
+        // An AppleDouble part (RFC 1740's `application/applefile`, or its
+        // bytes) is a file's Finder data, sent under the file's name: like
+        // an AppleDouble entry of a ZIP, it claims no archive.
+        let applefile = node.media_type.eq_ignore_ascii_case("application")
+            && node.media_subtype.eq_ignore_ascii_case("applefile");
         for data in &readings {
             // What a reader opens the file as: by its name, its type, or
             // its first bytes.
-            let claimed = claimed.or_else(|| kind_by_bytes(data));
+            let claimed = if applefile || data.starts_with(APPLE_DOUBLE) {
+                None
+            } else {
+                claimed.or_else(|| kind_by_bytes(data))
+            };
             let origin = self.ledger.buffer();
             self.contents(&path, data, claimed, 0, origin)?;
         }
+        // A message sent as a file (named `.eml`, or bytes that read as a
+        // header block over a MIME structure) is opened as one by mail
+        // readers: its names are read too. A superset reading: it adds
+        // names, and notes nothing unchecked but a limit.
+        let eml = names
+            .iter()
+            .chain(&location)
+            .any(|n| self::readings(n).any(|r| extension(r).as_deref() == Some("eml")));
+        if self.hints < MAX_NESTING {
+            for data in &readings {
+                if eml || starts_with_field(data) {
+                    self.as_message(data, eml)?;
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// `data` read as a message, for its names (see [`Scanner::node`]):
+    /// when `named` says it is one, or its body has a MIME structure.
+    fn as_message(&mut self, data: &[u8], named: bool) -> Flow {
+        // Parsing reads it: charged like a search, before it runs.
+        if let Err(fail) = self.budget.search(data.len()) {
+            return self.fail(&[], fail);
+        }
+        let (meta, _) = crate::parse_checked(data);
+        if !named && !meta.body.is_multipart() && meta.body.nested.is_none() {
+            return Ok(());
+        }
+        self.hints += 1;
+        let flow = self.node(data, &meta.body);
+        self.hints -= 1;
+        flow
     }
 
     /// What a file holds (rule 2): ZIP headers anywhere in it, and with
@@ -884,6 +954,10 @@ impl Scanner<'_> {
         depth: usize,
         origin: zip::Origin,
     ) -> Flow {
+        // Empty, it holds nothing, whatever it claims.
+        if data.is_empty() {
+            return Ok(());
+        }
         match zip::Archive::read(data, &mut self.budget, &mut self.ledger, origin) {
             Ok(archive) => self.zip(path, &archive, depth)?,
             Err(Fail::Unreadable) if claimed == Some(Kind::Zip) => self.unchecked(path),
@@ -959,10 +1033,13 @@ impl Scanner<'_> {
             let named = entry.names.iter().find_map(|n| kind_by_name(n));
             let head = match archive.extract(entry, Some(MAGIC_LEN), &mut self.budget) {
                 Ok(head) => head,
-                // A directory entry has no data to miss, and in a piece of
-                // a split archive the data may go on in the next piece.
+                // Only an entry a central header lists can miss its data
+                // (a streamed one whose data runs past the end was cut
+                // short); a directory entry has none to miss, and in a
+                // piece of a split archive the data may go on in the next
+                // piece.
                 Err(Fail::Unreadable)
-                    if !entry.listed
+                    if !entry.central
                         || apple_name
                         || archive.is_piece()
                         || entry.names.iter().all(|n| n.ends_with('/')) =>
@@ -1009,6 +1086,16 @@ impl Scanner<'_> {
         }
         Ok(())
     }
+}
+
+/// Whether `data` starts with a header field (`name:`, the name printable
+/// ASCII), as a message does.
+fn starts_with_field(data: &[u8]) -> bool {
+    let line = &data[..data.len().min(1000)];
+    let line = line.split(|&b| b == b'\n').next().unwrap_or_default();
+    line.iter()
+        .position(|&b| b == b':')
+        .is_some_and(|colon| colon > 0 && line[..colon].iter().all(u8::is_ascii_graphic))
 }
 
 /// The first bytes of an AppleDouble file (RFC 1740): resource forks and

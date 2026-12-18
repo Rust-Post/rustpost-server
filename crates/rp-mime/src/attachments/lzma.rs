@@ -435,9 +435,10 @@ fn lzma2_chunks(
         *at += 4;
         let reset = (control >> 5) & 3;
         if reset >= 1 {
+            // A state reset before any properties has no model: the chunk
+            // is not decoded below.
             let (lc, lp) = match (reset, model.as_ref()) {
                 (1, Some(model)) => (model.lc, model.lp),
-                (1, None) => return None,
                 _ => {
                     let (lc, lp, _) = properties(*packed.get(*at)?)?;
                     (lc, lp)

@@ -12,7 +12,11 @@ scanner can open.
 It does not see, today: files a client finds inside a text body
 (uuencode, yEnc, BinHex), files inside Outlook's `winmail.dat` (TNEF),
 the inside of gzip, bzip2 or tar files, and the entry names inside RAR
-and 7z archives (only their password protection is judged).
+and 7z archives (only their password protection is judged). It may
+refuse, as "could not be checked", a ZIP stored in a container that
+keeps it in sectors with other data between them (an Outlook `.msg`, a
+legacy `.doc` with an embedded object): the pieces it sees are not a
+whole ZIP.
 
 ## 1. Rules
 
@@ -58,6 +62,13 @@ and 7z archives (only their password protection is judged).
    `Content-Description` is prose and is not read. A `message/rfc822`
    part's own name is checked like any other (a subject that ends like an
    extension is refused; every reading wins), and its content is scanned.
+   A message sent as a file (a part named `.eml`, or one whose bytes start
+   with a header field and parse as a message with a MIME structure, as
+   when Outlook or a webmail attaches a dragged message as
+   `application/octet-stream`) is opened as a message by mail readers: its
+   bytes are also read as one, to four levels, and its names count. That
+   reading only adds names: nothing in it is noted as unchecked, except a
+   limit of section 4, which stops the scan wherever it is reached.
    A part is read the way every client reads it only when its structure
    is not in doubt: rule 4 lists what is.
 
@@ -96,14 +107,19 @@ and 7z archives (only their password protection is judged).
    piece, a directory entry has no data to miss, and in a piece of a
    split archive (one that starts with the marker) data that goes on
    past its end is not missing. Only a listed entry is refused as
-   encrypted (with a method ZIP defines), counts as missing when its data
-   is not there, or is claimed to be an archive by its name or first
-   bytes; any other header (compressed data that happens to parse, a
+   encrypted (with a method ZIP defines) or is claimed to be an archive by
+   its name or first bytes, and only one a central header lists counts as
+   missing when its data is not there: a streamed entry whose data runs
+   past the end (a document cut short, as in the returned copy of a
+   bounce) was cut short, and is checked by its names. An empty entry or
+   part holds nothing, whatever its name says. Any other header (compressed data that happens to parse, a
    chance signature in a photo) only adds names, and is opened only for
    the names it may hold. AppleDouble files (`._name`, anything under
    `__MACOSX/`, or bytes starting `00 05 16 07`) are Finder metadata and
    never claim an archive, whatever their names say; what they hold is
-   still swept for names like any other bytes. A ZIP stored
+   still swept for names like any other bytes. So is a MIME part of type
+   `application/applefile` (or with those first bytes), which Apple Mail's
+   `multipart/appledouble` (RFC 1740) sends under the file's own name. A ZIP stored
    uncompressed in another is swept with it, and its headers are read as
    the outer archive's as well, and counted once. A listed entry that
    its name or first bytes say is an archive is opened and its content
@@ -148,7 +164,8 @@ and 7z archives (only their password protection is judged).
    claim is an archive in which no header and no end record parses, or
    where no RAR or 7z signature is; an entry a central header lists whose
    data cannot be found, and a ZIP entry known by its name to be an
-   archive but packed with a method the scan does not inflate; a ZIP
+   archive but packed with a method the scan does not inflate (a streamed
+   entry that no central header lists is never missing: rule 2); a ZIP
    nested deeper than rule 2 opens (a RAR or 7z there too under
    `blockEncrypted`); and,
    under `blockEncrypted`, a 7z header packed with a coder the scan cannot
@@ -306,9 +323,11 @@ Limits bound the work the scan does, not only what it outputs; reaching
 any of them refuses the message under rule 4. Per message:
 
 - 1000 MIME parts, and the MIME parser's own depth and nesting limits;
-- 10 000 archive entries in all archives together: every central header
-  the sweep finds counts, and so does every local header no central
-  header points at, and every RAR header; a local header several central
+- 50 000 archive entries in all archives together (a ZIP of over a
+  thousand Office documents, each opened, holds some 25 000), each also
+  charged 46 bytes searched (its header's fixed fields): every central
+  header the sweep finds counts, and so does every local header no
+  listed central header points at, and every RAR header; a local header several central
   headers point at is read once (each of them counts), and the headers of
   a ZIP stored in another, swept with it and read again when it is
   opened, count once (by where they are in the outer bytes);
@@ -324,8 +343,9 @@ any of them refuses the message under rule 4. Per message:
   every reading, before duplicates are dropped, and every name and
   Unicode path a ZIP header gives (headers may name the same bytes: each
   is charged);
-- 256 MiB searched in all: the sweep of every part and every entry
-  opened, the search for a RAR or 7z signature, every MIME header block
+- 256 MiB searched in all: the decoding of every part's body and of
+  every attached message's, the parse of every file read as a message
+  (rule 2), the sweep of every part and every entry opened, the search for a RAR or 7z signature, every MIME header block
   (each pass of the name sweep over it, each value decoded, and each
   encoded word up to the last `?=` of its value: a word that starts after
   it cannot close, so the rest is not looked at), the name and extra
@@ -352,7 +372,8 @@ Archive Utility, 7z from bsdtar in every coder, nested ZIPs) as
 attachments: each is clean under both policies.
 
 A test (`crates/rp-mime/tests/cost.rs`) holds the scan to this. It runs
-adversarial messages of 64 KiB to 1 MiB (messages inside messages, RAR
+adversarial messages of 64 KiB to 1 MiB (messages inside messages,
+messages sent as files inside each other, RAR
 and 7z signatures that lead nowhere, 7z headers asking for the largest
 LZMA tables, empty ZIP names sharing their bytes, overlapping ZIP names,
 encoded

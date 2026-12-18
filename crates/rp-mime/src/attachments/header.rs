@@ -37,9 +37,9 @@ fn fields(header: &[u8], bare_cr: bool, budget: &mut Budget) -> Result<Vec<Field
     while !rest.is_empty() {
         let end = rest
             .char_indices()
-            .find(|&(i, c)| {
-                c == '\n' || (c == '\r' && (bare_cr || rest[i + 1..].starts_with('\n')))
-            })
+            // In the first reading a CR before an LF stays at the line's
+            // end, as white space; the second splits there too.
+            .find(|&(_, c)| c == '\n' || (bare_cr && c == '\r'))
             .map(|(i, _)| i);
         match end {
             Some(i) => {

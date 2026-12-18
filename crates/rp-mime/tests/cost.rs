@@ -238,6 +238,30 @@ fn deep_messages(size: usize) -> Vec<u8> {
     inner.into_bytes()
 }
 
+/// Messages sent as files (`.eml`, unencoded) inside each other, 64
+/// deep: each level is read as a message for its names.
+fn messages_as_files(size: usize) -> Vec<u8> {
+    let filler = "x".repeat(raw_for(size) / 2);
+    let mut inner = format!("From: a@example.org\r\nSubject: in\r\n\r\n{filler}\r\n");
+    for _ in 0..64 {
+        inner = format!(
+            "From: a@example.org\r\nMIME-Version: 1.0\r\n\
+             Content-Type: multipart/mixed; boundary=m\r\n\r\n--m\r\n\
+             Content-Type: application/octet-stream; name=\"m.eml\"\r\n\r\n{inner}\r\n--m--\r\n"
+        );
+    }
+    inner.into_bytes()
+}
+
+/// Many small files that read as messages with parts.
+fn many_message_files(size: usize) -> Vec<u8> {
+    let file = "Subject: x\r\nContent-Type: multipart/mixed; boundary=f\r\n\r\n\
+                --f\r\nContent-Type: application/octet-stream; name=\"a.txt\"\r\n\r\nhi\r\n--f--\r\n";
+    let part = attachment("note.bin", file.as_bytes());
+    let count = (raw_for(size) / (part.len() + 8)).min(900);
+    message(&vec![part; count])
+}
+
 /// Parts whose bytes hold a RAR and a 7z signature that lead nowhere.
 fn many_signatures(size: usize) -> Vec<u8> {
     let mut data = b"MZ".to_vec();
@@ -299,6 +323,8 @@ fn generators() -> Vec<(&'static str, Generator)> {
         ("empty names sharing their bytes", empty_names),
         ("messages in messages, encoded", nested_messages),
         ("messages in messages, 64 deep", deep_messages),
+        ("messages sent as files, 64 deep", messages_as_files),
+        ("many files that read as messages", many_message_files),
         ("RAR and 7z signatures that lead nowhere", many_signatures),
         ("LZMA tables", lzma_tables),
         ("overlapping local names", |n| zip_names(n, false)),

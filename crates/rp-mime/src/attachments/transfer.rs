@@ -21,15 +21,16 @@ pub(super) enum Decoded {
     Readings(Vec<Vec<u8>>),
 }
 
-/// The readings of `node`'s body in `raw`. Each reading past the parser's
-/// is charged as a search of the body.
+/// The readings of `node`'s body in `raw`. Each reading, the parser's
+/// included, is charged as a search of the body.
 pub(super) fn readings(raw: &[u8], node: &BodyNode, budget: &mut Budget) -> Result<Decoded, Fail> {
     let Some(encoding) = crate::decode::transfer_encoding(node) else {
         return Ok(Decoded::Unknown);
     };
     let body = crate::decode::body(raw, node);
+    // Decoding reads the body: charged like a search, before it runs.
+    budget.search(body.len())?;
     let parser = encoding.decode(body).into_owned();
-    super::cost::work(body.len());
     if matches!(encoding, Encoding::Base64) && !canonical_base64(body) {
         return Ok(Decoded::Unclear(parser));
     }

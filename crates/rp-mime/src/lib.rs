@@ -413,10 +413,6 @@ pub(crate) fn parse_checked(raw: &[u8]) -> (MessageMeta, bool) {
     }
 }
 
-/// Bytes a part may stop short of its message's end and still be taken to
-/// run to it: a final line break.
-const TRAILING: u32 = 4;
-
 /// Whether `part` or a part under it is in doubt; `end` is where its
 /// message ends, in the bytes its offsets count in.
 fn doubtful(part: MessagePart<'_>, end: u32) -> bool {
@@ -426,7 +422,7 @@ fn doubtful(part: MessagePart<'_>, end: u32) -> bool {
     flags.contains(PartFlags::LIMIT_REACHED)
         || flags.contains(PartFlags::NESTING_LIMIT)
         || flags.contains(PartFlags::FALLBACK_DELIMITER)
-        || (open && part.offset_end().saturating_add(TRAILING) < end)
+        || (open && part.offset_end() < end)
         || part.children().any(|child| doubtful(child, end))
         || part.nested().is_some_and(|message| {
             let root = message.root_part();

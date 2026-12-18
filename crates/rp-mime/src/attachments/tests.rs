@@ -3029,10 +3029,13 @@ fn chance_bytes_that_look_like_a_header_are_not_unchecked() {
         scan_one("photo.jpg", &named_exe, &p),
         blocked("photo.jpg (contains inner.exe)")
     );
-    // At the start of the bytes a streaming reader follows it.
+    // At the start of the bytes a streaming reader follows it, but its
+    // data runs past the end: cut short, not missing (only an entry a
+    // central header lists can miss its data).
+    assert_eq!(scan_one("a.zip", &lone_local("inner.zip"), &p), None);
     assert_eq!(
-        scan_one("a.zip", &lone_local("inner.zip"), &p),
-        unchecked("a.zip (contains inner.zip)")
+        scan_one("a.zip", &lone_local("inner.exe"), &p),
+        blocked("a.zip (contains inner.exe)")
     );
     // Listed by a central header whose size does not fit either.
     let mut archive = zip(&[file("notes.bin", b"data")]);
@@ -3866,7 +3869,12 @@ fn each_charge_is_made() {
     let (mut a, mut c) = (fresh(), fresh());
     read_zip(&archive, &mut a).unwrap();
     read_zip(&broken, &mut c).unwrap();
-    assert_eq!(a.searched, c.searched + 4, "{a:?} {c:?}");
+    // Each entry counted also charges its fixed fields.
+    assert_eq!(
+        a.searched - a.entries * ENTRY_BYTES,
+        c.searched - c.entries * ENTRY_BYTES + 4,
+        "{a:?} {c:?}"
+    );
 }
 
 // --- The eighth review --------------------------------------------------------
@@ -4110,5 +4118,462 @@ fn a_limit_in_a_rar_stops_the_scan() {
     assert_eq!(
         sevenz::encrypted(&fixture("aes-plain.7z"), &mut spent),
         Err(Fail::Limit)
+    );
+}
+
+// --- The ninth review ---------------------------------------------------------
+
+/// An Office-like document: `parts` deflated entries.
+fn document(parts: usize, seed: usize) -> Vec<u8> {
+    let names: Vec<String> = (0..parts).map(|i| format!("word/part{i}.xml")).collect();
+    let bodies: Vec<Vec<u8>> = (0..parts)
+        .map(|i| format!("<xml n='{seed}-{i}'/>").into_bytes())
+        .collect();
+    let entries: Vec<Z<'_>> = names
+        .iter()
+        .zip(&bodies)
+        .map(|(name, body)| Z {
+            deflate: true,
+            ..file(name, body)
+        })
+        .collect();
+    zip(&entries)
+}
+
+/// A ZIP of `count` documents of `parts` entries each, stored.
+fn folder_of_documents(count: usize, parts: usize) -> Vec<u8> {
+    let names: Vec<String> = (0..count)
+        .map(|i| format!("cartas/carta_{i:04}.docx"))
+        .collect();
+    let docs: Vec<Vec<u8>> = (0..count).map(|i| document(parts, i)).collect();
+    let entries: Vec<Z<'_>> = names.iter().zip(&docs).map(|(n, d)| file(n, d)).collect();
+    zip(&entries)
+}
+
+#[test]
+fn a_zip_of_many_documents_is_ordinary() {
+    // 760 documents of 13 parts (Word's), and 1300 of 8 (textutil's): each
+    // one's headers are swept with the folder and read again when opened.
+    for (count, parts) in [(760, 13), (1300, 8)] {
+        let folder = folder_of_documents(count, parts);
+        for p in [Policy::builtin(), strict()] {
+            assert_eq!(
+                scan_one("cartas.zip", &folder, &p),
+                None,
+                "{count} x {parts}"
+            );
+        }
+    }
+}
+
+#[test]
+fn each_entry_counted_costs_its_fixed_fields() {
+    let archive = zip(&[file("a.txt", b"a"), file("b.txt", b"b")]);
+    let mut b = fresh();
+    read_zip(&archive, &mut b).unwrap();
+    let mut names_only = fresh();
+    // What the same archive costs without the per-entry charge: the sweep,
+    // the end record and the names.
+    names_only.search(archive.len()).unwrap();
+    assert_eq!(b.entries, 2);
+    assert!(b.searched >= archive.len() + 2 * ENTRY_BYTES, "{b:?}");
+    let mut b = fresh();
+    assert_eq!(b.entries(3), Ok(()));
+    assert_eq!(b.searched, 3 * ENTRY_BYTES);
+    let _ = names_only;
+}
+
+#[test]
+fn a_document_cut_short_without_its_directory_is_clean() {
+    // The returned copy of a bounce keeps the first lines of the original:
+    // whole base64 lines, 57 bytes each. Its last streamed entry runs past
+    // the end: cut short, not missing.
+    let doc = document(13, 1);
+    for lines in 1..doc.len() / 57 {
+        let cut = &doc[..lines * 57];
+        assert_eq!(
+            scan_one("Informe.docx", cut, &Policy::builtin()),
+            None,
+            "{lines}"
+        );
+    }
+    // An entry a central header lists still misses its data.
+    let mut archive = zip(&[file("notes.bin", b"data")]);
+    let central = archive.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+    archive[central + 20..central + 24].copy_from_slice(&0x00FF_FFFFu32.to_le_bytes());
+    archive[18..22].copy_from_slice(&0x00FF_FFFFu32.to_le_bytes());
+    assert_eq!(
+        scan_one("a.zip", &archive, &Policy::builtin()),
+        unchecked("a.zip (contains notes.bin)")
+    );
+}
+
+#[test]
+fn an_empty_file_named_as_an_archive_holds_nothing() {
+    let p = Policy::builtin();
+    let folder = zip(&[
+        file("proyecto/README.txt", b"hola"),
+        file("proyecto/backup.zip", b""),
+    ]);
+    assert_eq!(scan_one("proyecto.zip", &folder, &p), None);
+    let deflated_empty = zip(&[Z {
+        deflate: true,
+        ..file("backup.zip", b"")
+    }]);
+    assert_eq!(scan_one("proyecto.zip", &deflated_empty, &p), None);
+    assert_eq!(scan_one("vacio.zip", b"", &p), None);
+    // One byte is something, and not an archive.
+    assert_eq!(scan_one("uno.zip", b"x", &p), unchecked("uno.zip"));
+}
+
+/// Apple Mail's multipart/appledouble (RFC 1740): the Finder data under
+/// the file's name, then the file.
+fn appledouble(header_type: &str, finder: &[u8], file: &[u8]) -> Vec<u8> {
+    let b64 = |data: &[u8]| {
+        STANDARD
+            .encode(data)
+            .as_bytes()
+            .chunks(76)
+            .map(|l| format!("{}\r\n", std::str::from_utf8(l).unwrap()))
+            .collect::<String>()
+    };
+    format!(
+        "From: a@example.org\r\nTo: b@example.net\r\nSubject: fotos\r\nMIME-Version: 1.0\r\n\
+         Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\nfotos\r\n\
+         --B\r\nContent-Type: multipart/appledouble; boundary=A\r\nContent-Disposition: attachment\r\n\r\n\
+         --A\r\nContent-Type: {header_type}; name=\"Fotos.zip\"\r\n\
+         Content-Disposition: attachment; filename=\"Fotos.zip\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\
+         --A\r\nContent-Type: application/zip; name=\"Fotos.zip\"\r\n\
+         Content-Disposition: attachment; filename=\"Fotos.zip\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\
+         --A--\r\n--B--\r\n",
+        b64(finder),
+        b64(file)
+    )
+    .into_bytes()
+}
+
+#[test]
+fn an_appledouble_part_claims_no_archive() {
+    let photos = zip(&[file("IMG_0001.JPG", b"jpeg data")]);
+    let mut finder = APPLE_DOUBLE.to_vec();
+    finder.extend_from_slice(&[0, 2, 0, 0]);
+    finder.extend_from_slice(&[0; 16]);
+    finder.extend_from_slice(&1u16.to_be_bytes());
+    finder.extend_from_slice(&9u32.to_be_bytes());
+    finder.extend_from_slice(&38u32.to_be_bytes());
+    finder.extend_from_slice(&32u32.to_be_bytes());
+    finder.extend_from_slice(b"ZIP SITx");
+    finder.extend_from_slice(&[0; 24]);
+    for p in [Policy::builtin(), strict()] {
+        // By its type, and by its bytes under another type.
+        let raw = appledouble("application/applefile", &finder, &photos);
+        assert_eq!(kind_name(scan(&raw, &p)), None);
+        let raw = appledouble("application/octet-stream", &finder, &photos);
+        assert_eq!(kind_name(scan(&raw, &p)), None);
+        // By its type, whatever its bytes.
+        let raw = appledouble("application/applefile", b"Finder data", &photos);
+        assert_eq!(kind_name(scan(&raw, &p)), None);
+        // Other bytes under another type are what the name says.
+        let raw = appledouble("application/octet-stream", b"Finder data", &photos);
+        assert_eq!(kind_name(scan(&raw, &p)), unchecked("Fotos.zip"));
+    }
+    // Its names still count.
+    let program = zip(&[file("run.exe", b"MZ")]);
+    let raw = appledouble("application/applefile", &program, &photos);
+    assert_eq!(
+        kind_name(scan(&raw, &Policy::builtin())),
+        blocked("Fotos.zip (contains run.exe)")
+    );
+}
+
+/// A message with one attachment `name` holding `body`, in base64.
+fn mail_with(name: &str, body: &[u8]) -> Vec<u8> {
+    message(&[(&named(name), body)])
+}
+
+#[test]
+fn a_message_sent_as_a_file_is_read_for_its_names() {
+    let p = Policy::builtin();
+    let inner = mail_with("factura.exe", b"MZ\x90\x00 not really");
+    // Named .eml, as Outlook and webmails send a dragged message.
+    assert_eq!(
+        kind_name(scan(&mail_with("Reenvio.eml", &inner), &p)),
+        blocked("factura.exe")
+    );
+    // Under another name, by its MIME structure.
+    assert_eq!(
+        kind_name(scan(&mail_with("Reenvio.bin", &inner), &p)),
+        blocked("factura.exe")
+    );
+    // A file that starts like a header and has no MIME structure is a file.
+    let note = b"Subject: notes\r\n\r\nrun.exe is a program\r\n";
+    assert_eq!(kind_name(scan(&mail_with("notes.txt", note), &p)), None);
+    // Even one whose lines read as a part with a name: no MIME structure,
+    // no message.
+    let single = b"Note: x\r\nContent-Type: application/octet-stream; name=\"run.exe\"\r\n\r\nMZ";
+    assert_eq!(kind_name(scan(&mail_with("notes.txt", single), &p)), None);
+    // Named .eml, a message without structure is read: its names count.
+    let single =
+        b"Subject: x\r\nContent-Type: application/octet-stream; name=\"run.exe\"\r\n\r\nMZ";
+    assert_eq!(
+        kind_name(scan(&mail_with("a.eml", single), &p)),
+        blocked("run.exe")
+    );
+    // A superset reading notes nothing unchecked: a damaged ZIP in it.
+    let damaged = mail_with("fotos.zip", b"PK\x03\x04 damaged");
+    assert_eq!(
+        kind_name(scan(&mail_with("Reenvio.eml", &damaged), &p)),
+        None
+    );
+    // ... though read as an attached message it would be.
+    let attached = message(&[("Content-Type: message/rfc822", &damaged)]);
+    assert_eq!(
+        kind_name(scan(&attached, &p)).map(|r| r.0),
+        Some(RefusalKind::Unchecked)
+    );
+    // A limit inside it still refuses: the rest was not read.
+    let parts: Vec<(String, Vec<u8>)> = (0..MAX_PARTS)
+        .map(|i| (named(&format!("{i}.txt")), b"x".to_vec()))
+        .collect();
+    let refs: Vec<(&str, &[u8])> = parts
+        .iter()
+        .map(|(h, b)| (h.as_str(), b.as_slice()))
+        .collect();
+    let many = message(&refs);
+    assert_eq!(
+        kind_name(scan(&mail_with("many.eml", &many), &p)).map(|r| r.0),
+        Some(RefusalKind::Unchecked)
+    );
+}
+
+#[test]
+fn a_message_in_a_file_is_read_only_so_deep() {
+    let p = Policy::builtin();
+    let mut inner = mail_with("factura.exe", b"MZ");
+    for _ in 0..MAX_NESTING {
+        inner = mail_with("Reenvio.eml", &inner);
+    }
+    // MAX_NESTING levels are read; the next is a file.
+    assert_eq!(kind_name(scan(&inner, &p)), blocked("factura.exe"));
+    let deeper = mail_with("Reenvio.eml", &inner);
+    assert_eq!(kind_name(scan(&deeper, &p)), None);
+}
+
+#[test]
+fn all_work_is_charged() {
+    // Every unit of work the scan counts goes through the budget: what it
+    // counted is exactly what it charged.
+    let attached = message(&[("Content-Type: message/rfc822", &mail_with("a.txt", b"hi"))]);
+    let qp = eml(
+        "MIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=b0\n\n\
+         --b0\nContent-Type: application/octet-stream; name=\"a.bin\"\n\
+         Content-Transfer-Encoding: quoted-printable\n\na=3Db=\nc=ZZ\n--b0--\n",
+    );
+    let samples = [
+        mail_with("a.zip", &zip(&[file("notes.txt", b"hello")])),
+        mail_with("Reenvio.eml", &mail_with("a.txt", b"hi")),
+        attached,
+        qp,
+        folder_of_documents(3, 4),
+    ];
+    for raw in samples {
+        cost::take_work();
+        let (_, b) = scan_counted(&raw, &[strict()]);
+        let work = cost::take_work() as usize;
+        assert_eq!(work, b.searched + b.names + b.output + b.input, "{b:?}");
+    }
+}
+
+#[test]
+fn a_file_read_as_a_message_is_charged_for_its_parse() {
+    // No header field first, so only its name makes it a message.
+    let mut data = b"\r\n".to_vec();
+    data.extend(vec![b'a'; 3000]);
+    let (_, text) = scan_counted(&mail_with("a.txt", &data), &[Policy::builtin()]);
+    let (_, eml) = scan_counted(&mail_with("a.eml", &data), &[Policy::builtin()]);
+    assert!(
+        eml.searched >= text.searched + data.len(),
+        "{eml:?} {text:?}"
+    );
+}
+
+#[test]
+fn the_parsers_decoding_is_charged() {
+    // A part's body decoded, and an attached message's: each read once
+    // more, charged as searched.
+    let body = vec![b'a'; 3000];
+    let raw = mail_with("a.txt", &body);
+    let (_, b) = scan_counted(&raw, &[Policy::builtin()]);
+    let encoded = STANDARD.encode(&body).len();
+    assert!(b.searched >= encoded + body.len(), "{b:?}");
+    let attached = message(&[("Content-Type: message/rfc822", &mail_with("a.txt", &body))]);
+    let (_, nested) = scan_counted(&attached, &[Policy::builtin()]);
+    let outer = STANDARD.encode(mail_with("a.txt", &body)).len();
+    assert!(nested.searched >= b.searched + outer, "{nested:?} {b:?}");
+}
+
+// --- Guards no test missed (the ninth review's seeded bugs) --------------------
+
+#[test]
+fn an_appledouble_entry_listed_without_its_data_is_not_missing() {
+    let archive = zip(&[
+        file("a.txt", b"a"),
+        Z {
+            central_local: Some(9999),
+            ..file("__MACOSX/._fotos.zip", b"finder")
+        },
+    ]);
+    assert_eq!(scan_one("a.zip", &archive, &Policy::builtin()), None);
+    // Another name is missing.
+    let archive = zip(&[
+        file("a.txt", b"a"),
+        Z {
+            central_local: Some(9999),
+            ..file("fotos.zip", b"finder")
+        },
+    ]);
+    assert_eq!(
+        scan_one("a.zip", &archive, &Policy::builtin()),
+        unchecked("a.zip (contains fotos.zip)")
+    );
+}
+
+#[test]
+fn in_a_piece_of_a_split_archive_an_entry_may_go_on() {
+    // A deflated entry named as an archive whose stream stops early: its
+    // first bytes inflate, the rest is in the next piece.
+    let mut stream = deflated(&[b"PK\x03\x04".as_slice(), &[7u8; 4000]].concat());
+    stream.truncate(stream.len() / 2);
+    let entry = Z {
+        method: Some(8),
+        ..file("inner.zip", &stream)
+    };
+    let piece = zip_after(b"PK\x07\x08", std::slice::from_ref(&entry));
+    assert_eq!(scan_one("a.z01", &piece, &Policy::builtin()), None);
+    // Whole, it is damaged.
+    let whole = zip(&[entry]);
+    assert_eq!(
+        scan_one("a.zip", &whole, &Policy::builtin()),
+        unchecked("a.zip (contains inner.zip)")
+    );
+}
+
+#[test]
+fn a_header_line_that_is_no_field_ends_the_header_for_some_readers() {
+    let mut b = fresh();
+    let ends = |text: &str, b: &mut Budget| header_without_end(text.as_bytes(), b).unwrap();
+    assert!(!ends("Content-Type: a/b\r\nX-A: 1\r\n", &mut b));
+    assert!(!ends("Content-Type: a/b\r\n folded\r\n", &mut b));
+    assert!(ends("Content-Type: a/b\r\nnot a field: 1\r\n", &mut b));
+    assert!(ends("Content-Type: a/b\r\nX\x01Y: 1\r\n", &mut b));
+    assert!(ends("Content-Type: a/b\r\n: 1\r\n", &mut b));
+    assert!(ends("Content-Type: a/b\r\nno colon\r\n", &mut b));
+}
+
+#[test]
+fn a_header_sweep_past_its_limit_cannot_be_checked() {
+    // Names only the sweep reads (mail-parser does not read this field),
+    // past the name limit.
+    let mut headers = String::from("Content-Type: application/octet-stream");
+    for i in 0..MAX_NAMES / 2 {
+        headers.push_str(&format!("\r\nX-Sun-Data-Name: n{i}"));
+    }
+    let raw = message(&[(&headers, b"hello")]);
+    assert_eq!(
+        kind_name(scan(&raw, &Policy::builtin())).map(|r| r.0),
+        Some(RefusalKind::Unchecked)
+    );
+}
+
+#[test]
+fn a_streamed_entry_after_a_data_descriptor_is_followed() {
+    // Two local headers, no directory; the first has its descriptor.
+    let local = |name: &str, flags: u16, data: &[u8]| {
+        let mut out = b"PK\x03\x04\x14\x00".to_vec();
+        out.extend_from_slice(&flags.to_le_bytes());
+        out.extend_from_slice(&[0; 10]);
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(data);
+        out
+    };
+    let mut stream = local("a.txt", 0x0008, b"hello");
+    stream.extend_from_slice(b"PK\x07\x08");
+    stream.extend_from_slice(&[0; 12]);
+    stream.extend(local("b.txt", 0x0001, b"secret"));
+    assert_eq!(scan_one("a.zip", &stream, &strict()), locked("a.zip"));
+}
+
+#[test]
+fn a_part_that_stops_at_its_last_line_break_is_whole() {
+    // No closing delimiter: the last part runs to the end but for its
+    // final line break.
+    let raw = eml(
+        "MIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=b0\n\n\
+         --b0\nContent-Type: text/plain\n\nhello\n\
+         --b0\nContent-Type: application/octet-stream; name=\"a.txt\"\n\nhi\n",
+    );
+    assert_eq!(kind_name(scan(&raw, &Policy::builtin())), None);
+}
+
+#[test]
+fn only_unlisted_central_headers_leave_their_local_header_counted() {
+    // Without its end record no central header is listed: the local
+    // header it points at counts on its own.
+    let mut archive = zip(&[file("a.txt", b"a")]);
+    archive.truncate(archive.len() - 22);
+    let mut b = fresh();
+    read_zip(&archive, &mut b).unwrap();
+    assert_eq!(b.entries, 2);
+    let mut b = fresh();
+    read_zip(&zip(&[file("a.txt", b"a")]), &mut b).unwrap();
+    assert_eq!(b.entries, 1);
+}
+
+#[test]
+fn an_empty_name_is_no_name() {
+    // The refusal names the part by its first name that is one.
+    let raw = message(&[(
+        "Content-Disposition: attachment; filename=\"\"\r\n\
+         Content-Type: application/zip; name=\"a.zip\"",
+        b"PK\x03\x04 damaged",
+    )]);
+    assert_eq!(
+        kind_name(scan(&raw, &Policy::builtin())),
+        unchecked("a.zip")
+    );
+}
+
+#[test]
+fn encoded_words_in_fields_only_the_sweep_reads() {
+    let p = Policy::builtin();
+    for value in [
+        // `_` is a space in Q encoding, and a trailing space is trimmed.
+        "=?utf-8?q?run.exe_?=",
+        // RFC 2231 section 5: a language after the charset.
+        "=?utf-8*en?q?run.exe?=",
+        "=?utf-16le*en?b?cgB1AG4ALgBlAHgAZQA=?=",
+    ] {
+        let raw = message(&[(
+            &format!("Content-Type: application/octet-stream\r\nX-Sun-Data-Name: {value}"),
+            b"MZ",
+        )]);
+        assert_eq!(
+            kind_name(scan(&raw, &p)).map(|r| r.0),
+            Some(RefusalKind::Type),
+            "{value}"
+        );
+    }
+    // A name split by a fold: one reading joins it.
+    let raw = message(&[(
+        "Content-Type: application/octet-stream\r\nX-Sun-Data-Name: run.e\r\n xe",
+        b"MZ",
+    )]);
+    assert_eq!(
+        kind_name(scan(&raw, &p)).map(|r| r.0),
+        Some(RefusalKind::Type)
     );
 }

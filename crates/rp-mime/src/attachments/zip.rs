@@ -112,9 +112,12 @@ pub struct Entry {
     /// paths included); they may repeat each other.
     pub names: Vec<String>,
     pub encrypted: bool,
-    /// A central header lists it: the archive says it is there, so data
-    /// that cannot be found is a fault, not chance bytes.
+    /// A reader follows it: a central header in a directory lists it, or
+    /// a reader that streams the archive reaches its local header.
     pub listed: bool,
+    /// A central header in a directory lists it: the archive says it is
+    /// there, so data that cannot be found is missing, not cut short.
+    pub central: bool,
     method: u16,
     /// Where its compressed data starts in the archive's bytes, and how
     /// many bytes it may take; `None` when no local header was found.
@@ -188,8 +191,10 @@ impl<'a> Archive<'a> {
     /// listed only inside the directory an end record gives, and a local
     /// header only when a listed central header points at it or a reader
     /// that streams the archive from its first local header reaches it.
-    /// Only listed entries can be encrypted, or missing, or claimed to be
-    /// archives; the others only add names.
+    /// Only listed entries can be encrypted or claimed to be archives, and
+    /// only those a central header lists can be missing (a streamed entry
+    /// whose data runs past the end was cut short); the others only add
+    /// names.
     pub fn read(
         data: &'a [u8],
         budget: &mut Budget,
@@ -259,6 +264,7 @@ impl<'a> Archive<'a> {
                 None => lost.push(Entry {
                     encrypted: header.encrypted(),
                     listed,
+                    central: listed,
                     names: header.names,
                     method: header.method,
                     data: None,
@@ -367,6 +373,7 @@ fn merge(entry: &mut Entry, header: Header, listed: bool, data: &[u8]) {
     let local_names = std::mem::take(&mut entry.names);
     entry.encrypted |= header.encrypted();
     entry.listed |= listed;
+    entry.central |= listed;
     entry.names.extend(header.names);
     entry.names.extend(local_names);
     entry.method = header.method;
@@ -615,6 +622,7 @@ fn local_entry<'a>(
     let entry = Entry {
         names: Vec::new(),
         listed: false,
+        central: false,
         encrypted: encrypted(flags, method),
         method,
         data: fits.then_some((start, len)),
