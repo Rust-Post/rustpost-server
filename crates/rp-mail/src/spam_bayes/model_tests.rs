@@ -1242,10 +1242,10 @@ fn user(world: &Shared, name: &'static str) -> Actor {
     let world = world.clone();
     Box::pin(async move {
         loop {
-            let (action, account, email, id) = {
+            let (action, slot, email, id) = {
                 let mut w = world.lock().unwrap();
-                let account = w.rng.below(ACCOUNTS as u64) as usize;
-                let email = if account == 0 && w.rng.chance(5) {
+                let slot = w.rng.below(ACCOUNTS as u64) as usize;
+                let email = if slot == 0 && w.rng.chance(5) {
                     POISON
                 } else {
                     w.rng.below(EMAILS as u64) as i64
@@ -1253,13 +1253,13 @@ fn user(world: &Shared, name: &'static str) -> Actor {
                 let action = w.rng.below(40);
                 // The id is made when the request is, as in Mail::spam_feedback.
                 w.next_id += 1;
-                (action, account, email, format!("{:08}", w.next_id))
+                (action, slot, email, format!("{:08}", w.next_id))
             };
             let result = match action {
                 0 => {
                     op(&world, name, "delete", false, move |w| {
-                        w.log(format!("  -> account {account} email {email} deleted"));
-                        w.messages.insert((account, email), None);
+                        w.log(format!("  -> account #{slot} email {email} deleted"));
+                        w.messages.insert((slot, email), None);
                         Ok(())
                     })
                     .await
@@ -1267,14 +1267,12 @@ fn user(world: &Shared, name: &'static str) -> Actor {
                 _ => {
                     let label = if action < 20 { "spam" } else { "ham" };
                     let mut queue = op(&world, name, "queue", true, move |w| {
-                        let account_id = w.accounts[account].0;
+                        let account_id = w.accounts[slot].0;
                         // A second a move: labels given at one time do
                         // not tie.
                         w.now += 1;
                         let now = w.now;
-                        w.log(format!(
-                            "  -> {id}: account {account} email {email} {label}"
-                        ));
+                        w.log(format!("  -> {id}: account #{slot} email {email} {label}"));
                         w.rows.insert(
                             id.clone(),
                             SpamFeedbackRecord {
