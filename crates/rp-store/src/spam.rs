@@ -314,6 +314,9 @@ pub struct SpamTellRetry {
     pub error: String,
     /// Not before this time.
     pub next_try: i64,
+    /// The listener answered "not yet" for this row: the record starts as
+    /// one stall, no try spent (feedback queue rule 6).
+    pub stalled: bool,
 }
 
 /// A learner due to be told again, with the row.
@@ -459,7 +462,8 @@ pub trait BayesStore: Send + Sync + 'static {
         now: i64,
     ) -> Result<bool>;
     /// Ends a `trained` row: it becomes `done`, the learners in `retries`
-    /// are to be told again (one failed try each), and the earlier rows of
+    /// are to be told again (one failed try each, or one stall for those
+    /// that answered "not yet"), and the earlier rows of
     /// the same email have no learner left to tell (this row supersedes
     /// them). One transaction; `false` if the row was not `trained`.
     async fn finish_spam_feedback(

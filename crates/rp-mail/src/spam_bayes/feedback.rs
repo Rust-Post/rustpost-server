@@ -35,7 +35,14 @@
 //!    a panic there) is no fact about the listener: it spends no try and
 //!    backs nobody off; the record stalls instead, waits a back-off that
 //!    grows from 60 s to an hour, and is given up (counted) after
-//!    [`MAX_STALLS`] stalls in a row, about a day. Stalls count in a row:
+//!    [`MAX_STALLS`] stalls in a row, about a day. A listener that answers
+//!    "not yet" ([`Untaken::NotYet`]: something the event needs is still
+//!    on its way, as a delivery record in another node's write buffer)
+//!    says something about that row, not about itself: when first told
+//!    and when told again, the row's record stalls the same way, no try is
+//!    spent, the listener is backed off nowhere, and its other rows are
+//!    told as if nothing happened. Only a failure, a time-out or a panic
+//!    ([`Untaken::Failed`]) is the listener's own. Stalls count in a row:
 //!    once the message is read again they start over, so "stalled" in the
 //!    console means unreadable at the last try. Retellings and give-ups are
 //!    counted in the store per listener, for the console of any node.
@@ -77,7 +84,7 @@ use rp_core::{AccountId, EmailId};
 use rp_spam::bayes::Scope;
 use rp_spam::engine::BoxFuture;
 use rp_spam::metrics::Metrics;
-use rp_spam::{Given, Label, MessageView, Source, Trained};
+use rp_spam::{Given, Label, MessageView, Source, Trained, Untaken};
 use rp_store::StoreError;
 use rp_store::spam::{
     BayesScopeOutcome, BayesTrainOutcome, BayesTraining, FEEDBACK_FAILED, FEEDBACK_GONE,
@@ -155,7 +162,7 @@ pub(crate) trait FeedbackIo: Send + Sync {
         row: &'a SpamFeedbackRecord,
         event: &'a Trained<'a>,
         only: &'a [String],
-    ) -> BoxFuture<'a, Vec<(String, std::result::Result<(), String>)>>;
+    ) -> BoxFuture<'a, Vec<(String, std::result::Result<(), Untaken>)>>;
     /// Ends a `trained` row with the listeners to tell again (see
     /// `BayesStore::finish_spam_feedback`).
     fn finish_row<'a>(
@@ -203,6 +210,13 @@ impl Learners {
 
     pub fn told(&mut self, name: &str) {
         self.down.remove(name);
+    }
+
+    /// Whether a failure left the listener backed off (it was not told
+    /// since).
+    #[cfg(test)]
+    pub fn is_down(&self, name: &str) -> bool {
+        self.down.contains_key(name)
     }
 }
 
@@ -348,7 +362,7 @@ async fn tell_again(
             continue;
         }
         let shared = &mut *learners;
-        let work: BoxFuture<'_, Result<Option<std::result::Result<(), String>>>> =
+        let work: BoxFuture<'_, Result<Option<std::result::Result<(), Untaken>>>> =
             Box::pin(retell(io, &due));
         // A listener's own failure (and its panic) comes back as its
         // answer; anything else that went wrong (reading the message, the
@@ -361,10 +375,19 @@ async fn tell_again(
             Err(panic) => Err(format!("panicked: {panic}")),
         };
         let result = match stalled {
-            Ok(result) => result,
+            // "Not yet" is about the row, not the listener (rule 6): it
+            // stalls the same way.
+            Ok(Some(Err(Untaken::NotYet(why)))) => Err(format!("not yet: {why}")),
+            Ok(result) => Ok(result),
             Err(error) => {
                 tracing::warn!(row = id, listener = name, %error,
                     "telling a learner again failed before it was asked");
+                Err(error)
+            }
+        };
+        let result = match result {
+            Ok(result) => result,
+            Err(error) => {
                 let stalls = due.stalls + 1;
                 let outcome = if stalls >= MAX_STALLS {
                     metrics.learner_given_up(name);
@@ -390,7 +413,9 @@ async fn tell_again(
                 metrics.learner_retold(name);
                 io.settle_tell(id, name, SpamTellOutcome::Told).await?;
             }
+            // A failure of the listener ("not yet" stalled above).
             Some(Err(error)) => {
+                let error = error.to_string();
                 let until = shared.failed(name, now);
                 let attempts = due.attempts + 1;
                 if attempts >= MAX_TELLS {
@@ -420,7 +445,7 @@ async fn tell_again(
 async fn retell(
     io: &dyn FeedbackIo,
     due: &SpamTellDue,
-) -> Result<Option<std::result::Result<(), String>>> {
+) -> Result<Option<std::result::Result<(), Untaken>>> {
     let row = &due.feedback;
     let Some(label) = Label::parse(&row.label) else {
         return Ok(None);
@@ -572,18 +597,28 @@ async fn finish(
             next_try: learners.until(&name, now),
             listener: name,
             error: "backing off".into(),
+            stalled: false,
         })
         .collect();
     for (name, answer) in io.tell(row, &event, &ready).await {
         match answer {
             Ok(()) => learners.told(&name),
-            Err(error) => {
+            // About this row, not the listener: the record stalls, no try
+            // spent, nobody backed off (rule 6).
+            Err(Untaken::NotYet(why)) => retries.push(SpamTellRetry {
+                next_try: now + backoff(0),
+                listener: name,
+                error: format!("not yet: {why}"),
+                stalled: true,
+            }),
+            Err(Untaken::Failed(error)) => {
                 tracing::warn!(row = %row.id, listener = %name, %error,
                     "a learner failed; it will be told again");
                 retries.push(SpamTellRetry {
                     next_try: learners.failed(&name, now),
                     listener: name,
                     error,
+                    stalled: false,
                 });
             }
         }
@@ -801,7 +836,7 @@ impl FeedbackIo for StoreIo<'_> {
         _row: &'b SpamFeedbackRecord,
         event: &'b Trained<'b>,
         only: &'b [String],
-    ) -> BoxFuture<'b, Vec<(String, std::result::Result<(), String>)>> {
+    ) -> BoxFuture<'b, Vec<(String, std::result::Result<(), Untaken>)>> {
         Box::pin(async move {
             let calls = self
                 .bayes
@@ -809,7 +844,7 @@ impl FeedbackIo for StoreIo<'_> {
                 .iter()
                 .filter(|l| only.iter().any(|name| name == l.name()))
                 .map(|listener| async move {
-                    let call: BoxFuture<'_, std::result::Result<(), String>> =
+                    let call: BoxFuture<'_, std::result::Result<(), Untaken>> =
                         Box::pin(async move {
                             match tokio::time::timeout(
                                 self.bayes.listener_timeout,
@@ -818,12 +853,12 @@ impl FeedbackIo for StoreIo<'_> {
                             .await
                             {
                                 Ok(answer) => answer,
-                                Err(_) => Err("timed out".to_owned()),
+                                Err(_) => Err(Untaken::Failed("timed out".to_owned())),
                             }
                         });
                     let answer = match CatchPanic(call).await {
                         Ok(answer) => answer,
-                        Err(panic) => Err(format!("panicked: {panic}")),
+                        Err(panic) => Err(Untaken::Failed(format!("panicked: {panic}"))),
                     };
                     (listener.name().to_owned(), answer)
                 })

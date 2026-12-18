@@ -30,7 +30,7 @@ impl TrainingListener for Recorder {
     fn trained<'a>(
         &'a self,
         event: &'a Trained<'a>,
-    ) -> BoxFuture<'a, std::result::Result<(), String>> {
+    ) -> BoxFuture<'a, std::result::Result<(), rp_spam::Untaken>> {
         self.0.lock().unwrap().push((
             event.account.map(str::to_owned),
             event.label,
@@ -40,6 +40,12 @@ impl TrainingListener for Recorder {
         ));
         Box::pin(async { Ok(()) })
     }
+}
+
+/// A password for a test account. Never used to sign in: generated, not
+/// written here.
+fn password() -> String {
+    rp_core::AccountId::generate().to_string()
 }
 
 struct World {
@@ -63,11 +69,11 @@ async fn world(settings: Settings) -> World {
     let other = mail.create_org("p").await.unwrap();
     mail.add_domain(other, "other.org").await.unwrap();
     let ana = mail
-        .create_user(org, "ana@example.org", "Ana", "pw-ana-123456".into())
+        .create_user(org, "ana@example.org", "Ana", password())
         .await
         .unwrap();
     let ben = mail
-        .create_user(other, "ben@other.org", "Ben", "pw-ben-123456".into())
+        .create_user(other, "ben@other.org", "Ben", password())
         .await
         .unwrap();
     let engine = Arc::new(Engine::new(
@@ -819,7 +825,7 @@ async fn nothing_is_queued_until_the_worker_starts() {
     let org = mail.create_org("o").await.unwrap();
     mail.add_domain(org, "example.org").await.unwrap();
     let ana = mail
-        .create_user(org, "ana@example.org", "Ana", "pw-ana-123456".into())
+        .create_user(org, "ana@example.org", "Ana", password())
         .await
         .unwrap();
     let m = mail.deliver(&ana, message(1, true)).await.unwrap();
@@ -871,7 +877,10 @@ impl TrainingListener for Unruly {
     fn name(&self) -> &'static str {
         "unruly"
     }
-    fn trained<'a>(&'a self, _: &'a Trained<'a>) -> BoxFuture<'a, std::result::Result<(), String>> {
+    fn trained<'a>(
+        &'a self,
+        _: &'a Trained<'a>,
+    ) -> BoxFuture<'a, std::result::Result<(), rp_spam::Untaken>> {
         use std::sync::atomic::Ordering::SeqCst;
         Box::pin(async move {
             if self.panics {
@@ -881,7 +890,7 @@ impl TrainingListener for Unruly {
             let left = self.failures.load(SeqCst);
             if left > 0 {
                 self.failures.store(left - 1, SeqCst);
-                return Err("not now".to_owned());
+                return Err(rp_spam::Untaken::Failed("not now".to_owned()));
             }
             Ok(())
         })
@@ -999,7 +1008,7 @@ async fn a_learner_that_hangs_is_waited_for_once_per_back_off() {
         fn trained<'a>(
             &'a self,
             _: &'a Trained<'a>,
-        ) -> BoxFuture<'a, std::result::Result<(), String>> {
+        ) -> BoxFuture<'a, std::result::Result<(), rp_spam::Untaken>> {
             self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Box::pin(std::future::pending())
         }
@@ -1209,10 +1218,10 @@ async fn retold_across_an_organization(ana_at: i64, cid_at: i64) -> (Label, Vec<
         fn trained<'a>(
             &'a self,
             event: &'a Trained<'a>,
-        ) -> BoxFuture<'a, std::result::Result<(), String>> {
+        ) -> BoxFuture<'a, std::result::Result<(), rp_spam::Untaken>> {
             Box::pin(async move {
                 if !self.failed.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                    return Err("blip".into());
+                    return Err(rp_spam::Untaken::Failed("blip".into()));
                 }
                 self.heard.lock().unwrap().push(event.label);
                 let mut kept = self.kept.lock().unwrap();
@@ -1240,12 +1249,7 @@ async fn retold_across_an_organization(ana_at: i64, cid_at: i64) -> (Label, Vec<
     );
     let cid = w
         .mail
-        .create_user(
-            w.ana.org_id,
-            "cid@example.org",
-            "Cid",
-            "pw-cid-123456".into(),
-        )
+        .create_user(w.ana.org_id, "cid@example.org", "Cid", password())
         .await
         .unwrap();
     let newsletter = message(7, true);

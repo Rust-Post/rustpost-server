@@ -829,7 +829,7 @@ async fn the_learner_follows_the_settings_and_counts_trainings() {
     assert_eq!(metrics.snapshot().training["rspamd"], 1, "already learned");
     fake.push("/learnspam", Answer::Json(500, "{}".into()));
     let error = learner.trained(&event).await.unwrap_err();
-    assert!(error.contains("500"), "{error}");
+    assert!(error.to_string().contains("500"), "{error}");
 }
 
 // --- the modes end to end ----------------------------------------------

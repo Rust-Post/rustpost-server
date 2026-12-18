@@ -47,7 +47,10 @@ impl TrainingListener for RspamdLearner {
         "rspamd"
     }
 
-    fn trained<'a>(&'a self, event: &'a Trained<'a>) -> BoxFuture<'a, Result<(), String>> {
+    fn trained<'a>(
+        &'a self,
+        event: &'a Trained<'a>,
+    ) -> BoxFuture<'a, Result<(), crate::feedback::Untaken>> {
         Box::pin(async move {
             let settings = (self.settings)();
             if !settings.mode.uses_rspamd() || !settings.rspamd.learn {
@@ -63,7 +66,7 @@ impl TrainingListener for RspamdLearner {
                     Ok(())
                 }
                 Ok(Learned::Already) => Ok(()),
-                Err(error) => Err(error.to_string()),
+                Err(error) => Err(error.to_string().into()),
             }
         })
     }
