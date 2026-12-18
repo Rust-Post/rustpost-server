@@ -186,6 +186,40 @@ fn stored_zip(name: &str, data: &[u8]) -> Vec<u8> {
     out
 }
 
+/// One stored entry, a ZIP, that many central headers of one directory
+/// point at, each with its own size: each is a reading of its own.
+fn readings_of_one_entry(size: usize) -> Vec<u8> {
+    let inner = stored_zip("a.txt", &vec![b'a'; raw_for(size) / 2]);
+    let mut out = b"PK\x03\x04\x14\x00\x00\x00\x00\x00".to_vec();
+    out.extend_from_slice(&[0; 8]);
+    out.extend_from_slice(&(inner.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(inner.len() as u32).to_le_bytes());
+    out.extend_from_slice(&5u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(b"x.zip");
+    out.extend_from_slice(&inner);
+    let room = raw_for(size).saturating_sub(out.len() + 22);
+    let count = (room / 51).min(inner.len());
+    let mut central = Vec::new();
+    for i in 0..count {
+        central.extend_from_slice(b"PK\x01\x02\x14\x00\x14\x00\x00\x00\x00\x00");
+        central.extend_from_slice(&[0; 8]);
+        central.extend_from_slice(&((inner.len() - i) as u32).to_le_bytes());
+        central.extend_from_slice(&((inner.len() - i) as u32).to_le_bytes());
+        central.extend_from_slice(&5u16.to_le_bytes());
+        central.extend_from_slice(&[0; 12]);
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(b"x.zip");
+    }
+    let offset = out.len() as u32;
+    out.extend_from_slice(&central);
+    out.extend_from_slice(b"PK\x05\x06\0\0\0\0\xFF\xFF\xFF\xFF");
+    out.extend_from_slice(&(central.len() as u32).to_le_bytes());
+    out.extend_from_slice(&offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    message(&[attachment("a.zip", &out)])
+}
+
 fn nested_zips(size: usize) -> Vec<u8> {
     let mut data = vec![b'z'; raw_for(size) / 2];
     for level in 0..6 {
@@ -337,6 +371,7 @@ fn generators() -> Vec<(&'static str, Generator)> {
         ("many parts", many_parts),
         ("a body without its boundary", unbounded_body),
         ("nested ZIPs", nested_zips),
+        ("one entry read many ways", readings_of_one_entry),
         ("deflate bombs", deflate_bombs),
         ("a long subject", |n| {
             let mut raw = message(&[attachment("a.txt", b"hi")]);

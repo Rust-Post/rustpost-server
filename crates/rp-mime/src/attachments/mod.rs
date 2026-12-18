@@ -1072,7 +1072,13 @@ impl Scanner<'_> {
                 }
                 continue;
             }
-            match archive.extract(entry, None, &mut self.budget) {
+            // What claims nothing is read for its names: as far as its
+            // stream goes.
+            let content = match claimed {
+                Some(_) => archive.extract(entry, None, &mut self.budget),
+                None => archive.extract_for_names(entry, &mut self.budget),
+            };
+            match content {
                 Ok(content) => {
                     let _content = cost::Held::new(content.len());
                     let origin = archive

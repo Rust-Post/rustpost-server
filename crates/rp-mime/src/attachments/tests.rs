@@ -2478,6 +2478,199 @@ fn central_headers_are_matched_to_their_local_headers() {
 }
 
 #[test]
+fn a_central_header_no_directory_lists_changes_nothing_a_reader_follows() {
+    // data.txt is a ZIP holding run.exe; a copy of its central header,
+    // with another method or the encrypted bit, comes after the end
+    // record, where no reader looks.
+    let inner = zip(&[file("run.exe", b"MZ")]);
+    let archive = zip(&[Z {
+        deflate: true,
+        ..file("data.txt", &inner)
+    }]);
+    let central = archive.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+    let eocd = archive.len() - 22;
+    let copy = archive[central..eocd].to_vec();
+    for (at, value) in [(10, 12u16), (8, 1u16)] {
+        let mut stray = copy.clone();
+        stray[at..at + 2].copy_from_slice(&value.to_le_bytes());
+        let tampered = [archive.clone(), stray].concat();
+        assert_eq!(
+            scan_one("a.zip", &tampered, &Policy::builtin()),
+            blocked("a.zip (contains data.txt (contains run.exe))"),
+            "{at}"
+        );
+    }
+    // Its names still count.
+    let mut stray = copy.clone();
+    let name = stray.windows(8).position(|w| w == b"data.txt").unwrap();
+    stray[name..name + 8].copy_from_slice(b"data.exe");
+    let tampered = [archive.clone(), stray].concat();
+    assert_eq!(
+        scan_one("a.zip", &tampered, &Policy::builtin()),
+        blocked("a.zip (contains data.exe)")
+    );
+}
+
+#[test]
+fn each_listed_central_header_gives_its_own_reading() {
+    // Two directories, two end records: the first lists data.txt as
+    // deflated (a ZIP holding run.exe), the second, a copy, with another
+    // method. A reader may follow either.
+    let inner = zip(&[file("run.exe", b"MZ")]);
+    let archive = zip(&[Z {
+        deflate: true,
+        ..file("data.txt", &inner)
+    }]);
+    let central = archive.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+    let eocd = archive.len() - 22;
+    let mut copy = archive[central..eocd].to_vec();
+    copy[10..12].copy_from_slice(&12u16.to_le_bytes());
+    let mut record = archive[eocd..].to_vec();
+    record[16..20].copy_from_slice(&(archive.len() as u32).to_le_bytes());
+    let tampered = [archive.clone(), copy, record].concat();
+    assert_eq!(
+        scan_one("a.zip", &tampered, &Policy::builtin()),
+        blocked("a.zip (contains data.txt (contains run.exe))")
+    );
+}
+
+#[test]
+fn a_later_directory_gives_its_own_reading() {
+    // The first directory says data.txt is packed with a method no reader
+    // knows; the last, which readers use, says deflated.
+    let inner = zip(&[file("run.exe", b"MZ")]);
+    let archive = zip(&[Z {
+        deflate: true,
+        ..file("data.txt", &inner)
+    }]);
+    let central = archive.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+    let eocd = archive.len() - 22;
+    let good = archive[central..eocd].to_vec();
+    let mut bad = archive.clone();
+    bad[central + 10..central + 12].copy_from_slice(&12u16.to_le_bytes());
+    let mut record = archive[eocd..].to_vec();
+    record[16..20].copy_from_slice(&(bad.len() as u32).to_le_bytes());
+    let tampered = [bad, good, record].concat();
+    assert_eq!(
+        scan_one("a.zip", &tampered, &Policy::builtin()),
+        blocked("a.zip (contains data.txt (contains run.exe))")
+    );
+}
+
+#[test]
+fn a_directory_is_followed_header_by_header_from_its_offset() {
+    // The end record's size is wrong: readers start at its offset and read
+    // one central header after the other, so the second lists its entry
+    // (encrypted, refused under blockEncrypted).
+    let mut archive = zip(&[
+        file("a.txt", b"a"),
+        Z {
+            flags: 1,
+            ..file("b.txt", b"secret")
+        },
+    ]);
+    let eocd = archive.len() - 22;
+    archive[eocd + 12..eocd + 16].copy_from_slice(&3u32.to_le_bytes());
+    // Its local header does not say so: only the central one does.
+    let local = archive
+        .windows(9)
+        .position(|w| w == b"PK\x03\x04\x14\x00\x01\x00\x00")
+        .unwrap();
+    archive[local + 6] = 0;
+    assert_eq!(scan_one("a.zip", &archive, &strict()), locked("a.zip"));
+}
+
+#[test]
+fn an_appledouble_entry_is_swept_as_far_as_its_stream_goes() {
+    // Its deflate stream has no final block: what inflated still counts.
+    let inner = zip(&[file("run.exe", b"MZ")]);
+    let archive = zip(&[
+        file("a.txt", b"a"),
+        Z {
+            method: Some(8),
+            ..file("__MACOSX/._a.zip", &sync_flushed(&inner))
+        },
+    ]);
+    assert_eq!(
+        scan_one("a.zip", &archive, &Policy::builtin()).map(|r| r.0),
+        Some(RefusalKind::Type)
+    );
+}
+
+#[test]
+fn a_long_run_inflates_whole() {
+    // Output that comes without new input (a long run) is not taken for a
+    // stream that stopped.
+    let data = vec![0u8; 8 << 20];
+    let (out, _, ended) = zip::inflate_in_steps(&deflated(&data), usize::MAX, 64 << 10);
+    assert!(ended);
+    assert_eq!(out.len(), data.len());
+    // A byte of room at a time: most calls only finish a match.
+    let data = vec![0u8; 20_000];
+    let (out, _, ended) = zip::inflate_in_steps(&deflated(&data), usize::MAX, 1);
+    assert!(ended);
+    assert_eq!(out.len(), data.len());
+}
+
+/// An extra field: a Unicode path record naming `path`, then `cut` bytes
+/// of a record whose stated length runs past the end.
+fn unicode_then_cut(path: &str) -> Vec<u8> {
+    let mut extra = 0x7075u16.to_le_bytes().to_vec();
+    extra.extend_from_slice(&((5 + path.len()) as u16).to_le_bytes());
+    extra.push(1);
+    extra.extend_from_slice(&[0; 4]);
+    extra.extend_from_slice(path.as_bytes());
+    extra
+}
+
+#[test]
+fn a_unicode_path_before_an_extra_field_cut_by_the_end_is_read() {
+    let p = Policy::builtin();
+    // Local: a streamed header whose extra field says 40 more bytes than
+    // there are.
+    let extra = unicode_then_cut("run.exe");
+    let mut local = b"PK\x03\x04\x14\x00\x00\x00\x00\x00".to_vec();
+    local.extend_from_slice(&[0; 16]);
+    local.extend_from_slice(&5u16.to_le_bytes());
+    local.extend_from_slice(&((extra.len() + 40) as u16).to_le_bytes());
+    local.extend_from_slice(b"a.txt");
+    local.extend_from_slice(&extra);
+    assert_eq!(
+        scan_one("a.zip", &local, &p),
+        blocked("a.zip (contains run.exe)")
+    );
+    // Central: the directory's last header, its extra field past the end.
+    let mut archive = zip(&[file("a.txt", b"a")]);
+    let central = archive.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+    archive.truncate(central + 46 + 5);
+    archive[central + 30..central + 32].copy_from_slice(&((extra.len() + 40) as u16).to_le_bytes());
+    archive.extend_from_slice(&extra);
+    assert_eq!(
+        scan_one("a.zip", &archive, &p),
+        blocked("a.zip (contains run.exe)")
+    );
+}
+
+#[test]
+fn a_directory_is_walked_once_however_many_records_give_it() {
+    let names: Vec<String> = (0..100).map(|i| format!("{i}.txt")).collect();
+    let entries: Vec<Z<'_>> = names.iter().map(|n| file(n, b"")).collect();
+    let archive = zip(&entries);
+    let record = archive[archive.len() - 22..].to_vec();
+    let mut many = archive.clone();
+    for _ in 0..200 {
+        many.extend_from_slice(&record);
+    }
+    let (mut one, mut all) = (fresh(), fresh());
+    read_zip(&archive, &mut one).unwrap();
+    read_zip(&many, &mut all).unwrap();
+    // Each more record costs its own bytes and a probe or two, not a walk
+    // of the hundred headers again.
+    let more = all.searched - one.searched - (many.len() - archive.len());
+    assert!(more <= 200 * 64, "{more}");
+}
+
+#[test]
 fn chance_bytes_do_not_make_an_entry_encrypted() {
     // Flag bit 0 on a method ZIP does not define.
     let archive = zip(&[Z {
@@ -3896,10 +4089,11 @@ fn each_charge_is_made() {
     let (mut a, mut c) = (fresh(), fresh());
     read_zip(&archive, &mut a).unwrap();
     read_zip(&broken, &mut c).unwrap();
-    // Each entry counted also charges its fixed fields.
+    // Each entry counted also charges its fixed fields; the directory the
+    // record gives is also walked, one central header (4 bytes probed).
     assert_eq!(
         a.searched - a.entries * ENTRY_BYTES,
-        c.searched - c.entries * ENTRY_BYTES + 4,
+        c.searched - c.entries * ENTRY_BYTES + 4 + 4,
         "{a:?} {c:?}"
     );
 }

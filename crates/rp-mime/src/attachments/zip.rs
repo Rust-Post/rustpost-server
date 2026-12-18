@@ -259,10 +259,31 @@ impl<'a> Archive<'a> {
                 entries.insert(at, entry);
             }
         }
+        // Only a listed central header tells how its entry is read. One no
+        // directory lists is an entry of its own, for its names: it never
+        // changes the method, encryption or size of an entry a reader
+        // follows (rule 2).
+        // Several listed central headers may point at one local header, and
+        // readers follow one or another: each that reads it otherwise
+        // (another method or size) gives a reading of its own; those that
+        // agree read it once.
         let mut lost = Vec::new();
         for (header, listed, local) in centrals {
-            match local.and_then(|l| entries.get_mut(&l)) {
-                Some(entry) => merge(entry, header, listed, data),
+            match local.filter(|_| listed).and_then(|l| entries.get_mut(&l)) {
+                Some(entry) if entry.central => {
+                    let mut other = entry.clone();
+                    merge(&mut other, header, data);
+                    let same = (other.method, other.data, other.cut)
+                        == (entry.method, entry.data, entry.cut);
+                    if same {
+                        entry.encrypted = other.encrypted;
+                        entry.names = other.names;
+                    } else {
+                        held.add(bytes(&other.names));
+                        lost.push(other);
+                    }
+                }
+                Some(entry) => merge(entry, header, data),
                 None => lost.push(Entry {
                     encrypted: header.encrypted(),
                     listed,
@@ -317,7 +338,14 @@ impl<'a> Archive<'a> {
         head: Option<usize>,
         budget: &mut Budget,
     ) -> Result<Vec<u8>, Fail> {
-        self.read_entry(entry, head, budget)
+        self.read_entry(entry, head, budget, false)
+    }
+
+    /// All of the entry's content for its names only (an entry that claims
+    /// nothing): a deflate stream that stops before its end gives what
+    /// inflated, as for an entry cut short.
+    pub fn extract_for_names(&self, entry: &Entry, budget: &mut Budget) -> Result<Vec<u8>, Fail> {
+        self.read_entry(entry, None, budget, true)
     }
 
     /// See [`Archive::extract`]. A deflate stream is whole only when it
@@ -330,6 +358,7 @@ impl<'a> Archive<'a> {
         entry: &Entry,
         head: Option<usize>,
         budget: &mut Budget,
+        for_names: bool,
     ) -> Result<Vec<u8>, Fail> {
         let Some((start, len)) = entry.data else {
             return Err(Fail::Unreadable);
@@ -368,7 +397,7 @@ impl<'a> Archive<'a> {
                     _ if starved => Err(Fail::Limit),
                     Some(_) => Ok(out),
                     None if out.len() > cap => Err(Fail::Limit),
-                    None if !ended && !entry.cut => Err(Fail::Unreadable),
+                    None if !ended && !entry.cut && !for_names => Err(Fail::Unreadable),
                     None => Ok(out),
                 }
             }
@@ -382,7 +411,13 @@ impl<'a> Archive<'a> {
 /// the input read, and whether the stream reached its end. A stream that
 /// is damaged, or whose input runs out first, stops where it is.
 fn inflate(fed: &[u8], limit: usize) -> (Vec<u8>, usize, bool) {
-    const STEP: usize = 64 << 10;
+    inflate_in_steps(fed, limit, 64 << 10)
+}
+
+/// [`inflate`], giving the decoder room for `step` bytes at a time. A
+/// decoder may give output from what it already read, without reading
+/// more: that is progress too, and only a call that does neither stops.
+pub(super) fn inflate_in_steps(fed: &[u8], limit: usize, step: usize) -> (Vec<u8>, usize, bool) {
     let mut inflater = Decompress::new(false);
     let mut out = Vec::new();
     let read = |inflater: &Decompress| usize::try_from(inflater.total_in()).unwrap_or(usize::MAX);
@@ -391,7 +426,7 @@ fn inflate(fed: &[u8], limit: usize) -> (Vec<u8>, usize, bool) {
             out.truncate(limit);
             return (out, read(&inflater), false);
         }
-        out.reserve_exact(STEP.min(limit - out.len()));
+        out.reserve_exact(step.max(1).min(limit - out.len()));
         let (before_in, before_out) = (inflater.total_in(), inflater.total_out());
         let rest = fed.get(read(&inflater)..).unwrap_or_default();
         match inflater.decompress_vec(rest, &mut out, FlushDecompress::None) {
@@ -410,12 +445,13 @@ fn inflate(fed: &[u8], limit: usize) -> (Vec<u8>, usize, bool) {
 
 /// Adds what a central header says to the entry of its local header: its
 /// names, its encryption, and its method and size, which the directory
-/// knows better than a local header with a descriptor.
-fn merge(entry: &mut Entry, header: Header, listed: bool, data: &[u8]) {
+/// knows better than a local header with a descriptor. Only for a central
+/// header a directory lists.
+fn merge(entry: &mut Entry, header: Header, data: &[u8]) {
     let local_names = std::mem::take(&mut entry.names);
     entry.encrypted |= header.encrypted();
-    entry.listed |= listed;
-    entry.central |= listed;
+    entry.listed = true;
+    entry.central = true;
     entry.names.extend(header.names);
     entry.names.extend(local_names);
     entry.method = header.method;
@@ -431,7 +467,7 @@ fn merge(entry: &mut Entry, header: Header, listed: bool, data: &[u8]) {
         }
         // The directory says the data is there in full, and it is not:
         // missing, not cut short.
-        Some(_) if listed && entry.cut => {
+        Some(_) if entry.cut => {
             entry.data = None;
             entry.cut = false;
         }
@@ -452,6 +488,10 @@ struct Ends {
     directories: Vec<(usize, usize, u64, u32)>,
     /// The directories' byte ranges, merged and sorted.
     ranges: Vec<(usize, usize)>,
+    /// Central headers a reader reaches by walking a directory header by
+    /// header from the offset an end record gives, with the disk of that
+    /// end record.
+    walked: std::collections::HashMap<usize, u32>,
     /// Some end record could be read.
     any: bool,
 }
@@ -463,7 +503,10 @@ impl Ends {
     fn lists(&self, at: usize, disk: u32) -> bool {
         let i = self.ranges.partition_point(|&(start, _)| start <= at);
         let inside = i > 0 && at < self.ranges[i - 1].1;
-        inside && self.own(at).is_none_or(|(_, this)| this == disk)
+        if inside {
+            return self.own(at).is_none_or(|(_, this)| this == disk);
+        }
+        self.walked.get(&at).is_some_and(|&this| this == disk)
     }
 
     /// The directory a central header at `at` is in: the nearest one
@@ -491,13 +534,31 @@ impl Ends {
 
 fn ends(data: &[u8], records: &[usize], budget: &mut Budget) -> Result<Ends, Fail> {
     let mut directories = Vec::new();
+    let mut walked = std::collections::HashMap::new();
     let mut any = false;
     for &eocd in records {
-        let Some((shift, (start, end, disk))) = shift(data, eocd, budget)? else {
+        let Some((shift, (start, end, disk), offset)) = shift(data, eocd, budget)? else {
             continue;
         };
         any = true;
         directories.push((start, end, shift, disk));
+        // Readers find a directory by its size before the end record (its
+        // range, above), or, when that leads nowhere, by its offset: from
+        // there they read one central header after the other until
+        // something else.
+        let mut at = usize::try_from(offset).unwrap_or(usize::MAX);
+        while at < end {
+            budget.search(CENTRAL.len())?;
+            if !has(data, at, CENTRAL) {
+                break;
+            }
+            // A chain walked already goes on as it did: once is enough.
+            if walked.insert(at, disk) == Some(disk) {
+                break;
+            }
+            let lengths = [28, 30, 32].map(|f| u16_at(data, at + f).map_or(0, usize::from));
+            at = at.saturating_add(CENTRAL_LEN + lengths.iter().sum::<usize>());
+        }
     }
     directories.sort_unstable();
     let ranges: Vec<(usize, usize)> = directories.iter().map(|&(s, e, _, _)| (s, e)).collect();
@@ -511,6 +572,7 @@ fn ends(data: &[u8], records: &[usize], budget: &mut Budget) -> Result<Ends, Fai
     Ok(Ends {
         directories,
         ranges: merged,
+        walked,
         any,
     })
 }
@@ -555,7 +617,13 @@ fn walk(data: &[u8], local_set: &BTreeSet<usize>, all: &[usize]) -> BTreeSet<usi
 /// of the disk (the piece of a split archive) it is on.
 type Directory = (usize, usize, u32);
 
-fn shift(data: &[u8], eocd: usize, budget: &mut Budget) -> Result<Option<(u64, Directory)>, Fail> {
+/// Also where the record says the directory starts, in the archive's own
+/// numbering.
+fn shift(
+    data: &[u8],
+    eocd: usize,
+    budget: &mut Budget,
+) -> Result<Option<(u64, Directory, u64)>, Fail> {
     let mut probe = |at: usize, signature: &[u8]| -> Result<bool, Fail> {
         budget.search(signature.len())?;
         Ok(has(data, at, signature))
@@ -598,7 +666,7 @@ fn shift(data: &[u8], eocd: usize, budget: &mut Budget) -> Result<Option<(u64, D
     };
     Ok(start
         .checked_sub(offset)
-        .map(|shift| (shift, (begin, end, disk))))
+        .map(|shift| (shift, (begin, end, disk), offset)))
 }
 
 /// A central header at `at`: what it says, and where its local header is

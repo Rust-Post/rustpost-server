@@ -16,7 +16,14 @@ and 7z archives (only their password protection is judged). It may
 refuse, as "could not be checked", a ZIP stored in a container that
 keeps it in sectors with other data between them (an Outlook `.msg`, a
 legacy `.doc` with an embedded object): the pieces it sees are not a
-whole ZIP.
+whole ZIP. It may also refuse a truncated copy of a message, as in a
+bounce that returns only the start of the original: one whose base64
+body is followed by the bounce's note (Exim's "only the first 2000 or
+so are included") is not canonical base64 (rule 4), and one cut in the
+middle of a ZIP whose entries use data descriptors (macOS `ditto`
+archives, streamed Office documents, an empty stored entry in a
+streamed ZIP) leaves an entry claimed as an archive that does not read
+as one.
 
 ## 1. Rules
 
@@ -103,14 +110,23 @@ whole ZIP.
    saturated size, in order, as libarchive reads it.
    An entry is listed only when a reader follows it: a central header
    inside the directory an end record gives (every end record is read),
-   the local header such a central header points at (through its own
+   or one a reader reaches walking that directory header by header from
+   where the record says it starts, by its size or by its offset (readers
+   fall back to the offset when the size is wrong), the local header such
+   a central header points at (through its own
    directory's offset, else its raw offset), or a local header a streaming
    reader reaches from the start of the bytes (or right after a split
    archive's `PK\x07\x08` or `PK00` marker there). A central header for
    an entry on another disk of a split archive lists nothing in this
    piece, a directory entry has no data to miss, and in a piece of a
    split archive (one that starts with the marker) data that goes on
-   past its end is not missing. Only a listed entry is refused as
+   past its end is not missing. What no reader follows only adds names,
+   by construction: a central header no directory lists is an entry of
+   its own, for its names, and never changes the method, encryption or
+   size of an entry a reader follows. Listed central headers that point at
+   one local header and read it otherwise (another method or size, as two
+   directories may) each give a reading of their own; those that agree
+   read it once. Only a listed entry is refused as
    encrypted (with a method ZIP defines) or is claimed to be an archive by
    its name or first bytes, and only one a central header lists counts as
    missing when its data is not there. A deflate stream is whole only when
@@ -129,7 +145,8 @@ whole ZIP.
    the names it may hold. AppleDouble files (`._name`, anything under
    `__MACOSX/`, or bytes starting `00 05 16 07`) are Finder metadata and
    never claim an archive, whatever their names say; what they hold is
-   still swept for names like any other bytes. So is a MIME part of type
+   still swept for names like any other bytes, as far as their deflate
+   stream goes (as for any entry that claims nothing). So is a MIME part of type
    `application/applefile` (or with those first bytes), which Apple Mail's
    `multipart/appledouble` (RFC 1740) sends under the file's own name. A ZIP stored
    uncompressed in another is swept with it, and its headers are read as
