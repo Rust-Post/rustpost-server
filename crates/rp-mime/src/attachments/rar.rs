@@ -71,38 +71,75 @@ fn advance(at: usize, by: u64) -> Result<usize, Fail> {
 
 fn rar4(data: &[u8], budget: &mut Budget) -> Result<bool, Fail> {
     let mut at = 0usize;
-    // The archive may end without an end block, after a whole block.
+    let mut blocks = 0usize;
+    // The archive may end without an end block, or with bytes after its
+    // last block that are no block (a cut download, a tool's padding):
+    // unrar lists what came before, so once one block was read, a block
+    // that cannot be read ends the archive. A first block that cannot be
+    // read is no archive.
     while at < data.len() {
         budget.entries(1)?;
-        // HEAD_CRC (2), HEAD_TYPE (1), HEAD_FLAGS (2), HEAD_SIZE (2).
-        let kind = *data.get(at + 2).ok_or(Fail::Unreadable)?;
-        let flags = u16_at(data, at + 3)?;
-        let size = u64::from(u16_at(data, at + 5)?);
-        match kind {
-            RAR4_MAIN if flags & RAR4_MAIN_PASSWORD != 0 => return Ok(true),
-            RAR4_FILE if flags & RAR4_FILE_PASSWORD != 0 => return Ok(true),
-            RAR4_END => return Ok(false),
-            _ => {}
-        }
-        if size < RAR4_HEADER {
-            return Err(Fail::Unreadable);
-        }
-        // A file header's PACK_SIZE is its ADD_SIZE.
-        let mut added = 0u64;
-        if flags & RAR4_LONG_BLOCK != 0 || kind == RAR4_FILE {
-            added = u64::from(u32_at(data, at + 7)?);
-            if kind == RAR4_FILE && flags & RAR4_FILE_LARGE != 0 {
-                added |= u64::from(u32_at(data, at + 32)?) << 32;
+        match rar4_block(data, at) {
+            Rar4Block::Encrypted => return Ok(true),
+            Rar4Block::End => return Ok(false),
+            Rar4Block::Next(next) => {
+                blocks += 1;
+                at = next;
             }
+            Rar4Block::Broken if blocks > 0 => return Ok(false),
+            Rar4Block::Broken => return Err(Fail::Unreadable),
         }
-        let by = size.checked_add(added).ok_or(Fail::Unreadable)?;
-        at = advance(at, by)?;
-    }
-    // Past the end: the last block claimed more than there is.
-    if at > data.len() {
-        return Err(Fail::Unreadable);
     }
     Ok(false)
+}
+
+enum Rar4Block {
+    Encrypted,
+    End,
+    /// Where the next block starts.
+    Next(usize),
+    /// Not a block: out of shape, or past the end of the bytes.
+    Broken,
+}
+
+fn rar4_block(data: &[u8], at: usize) -> Rar4Block {
+    // HEAD_CRC (2), HEAD_TYPE (1), HEAD_FLAGS (2), HEAD_SIZE (2).
+    let (Some(&kind), Ok(flags), Ok(size)) =
+        (data.get(at + 2), u16_at(data, at + 3), u16_at(data, at + 5))
+    else {
+        return Rar4Block::Broken;
+    };
+    let size = u64::from(size);
+    match kind {
+        RAR4_MAIN if flags & RAR4_MAIN_PASSWORD != 0 => return Rar4Block::Encrypted,
+        RAR4_FILE if flags & RAR4_FILE_PASSWORD != 0 => return Rar4Block::Encrypted,
+        RAR4_END => return Rar4Block::End,
+        _ => {}
+    }
+    if size < RAR4_HEADER {
+        return Rar4Block::Broken;
+    }
+    // A file header's PACK_SIZE is its ADD_SIZE.
+    let mut added = 0u64;
+    if flags & RAR4_LONG_BLOCK != 0 || kind == RAR4_FILE {
+        let Ok(low) = u32_at(data, at + 7) else {
+            return Rar4Block::Broken;
+        };
+        added = u64::from(low);
+        if kind == RAR4_FILE && flags & RAR4_FILE_LARGE != 0 {
+            let Ok(high) = u32_at(data, at + 32) else {
+                return Rar4Block::Broken;
+            };
+            added |= u64::from(high) << 32;
+        }
+    }
+    let Some(by) = size.checked_add(added) else {
+        return Rar4Block::Broken;
+    };
+    match advance(at, by) {
+        Ok(next) if next <= data.len() => Rar4Block::Next(next),
+        _ => Rar4Block::Broken,
+    }
 }
 
 /// A RAR 5 variable-length integer: seven bits a byte, low first.

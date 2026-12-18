@@ -208,6 +208,65 @@ fn deflate_bombs(size: usize) -> Vec<u8> {
     message(&vec![part; count])
 }
 
+/// Messages inside messages, as deep as the size allows (at most 64),
+/// each level base64: every level is decoded and compared.
+fn nested_messages(size: usize) -> Vec<u8> {
+    let mut inner = b"From: a@example.org\r\nSubject: in\r\n\r\nhello\r\n".to_vec();
+    for _ in 0..64 {
+        let next = format!(
+            "From: a@example.org\r\nSubject: s\r\nMIME-Version: 1.0\r\n\
+             Content-Type: message/rfc822\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n",
+            base64_lines(&inner)
+        );
+        if next.len() > size {
+            break;
+        }
+        inner = next.into_bytes();
+    }
+    inner
+}
+
+/// Messages inside messages 64 deep, unencoded.
+fn deep_messages(size: usize) -> Vec<u8> {
+    let filler = "x".repeat(raw_for(size) / 2);
+    let mut inner = format!("From: a@example.org\r\nSubject: in\r\n\r\n{filler}\r\n");
+    for _ in 0..64 {
+        inner = format!(
+            "From: a@example.org\r\nMIME-Version: 1.0\r\nContent-Type: message/rfc822\r\n\r\n{inner}"
+        );
+    }
+    inner.into_bytes()
+}
+
+/// Parts whose bytes hold a RAR and a 7z signature that lead nowhere.
+fn many_signatures(size: usize) -> Vec<u8> {
+    let mut data = b"MZ".to_vec();
+    data.extend_from_slice(b"Rar!\x1a\x07\x00");
+    data.extend_from_slice(&[0xEE; 64]);
+    data.extend_from_slice(b"7z\xbc\xaf\x27\x1c");
+    data.extend_from_slice(&[0xEE; 64]);
+    let part = attachment("a.bin", &data);
+    let count = (raw_for(size) / part.len()).clamp(1, 900);
+    message(&vec![part; count])
+}
+
+/// 7z archives whose header is packed with LZMA at the largest literal
+/// table (lc 8, lp 4): each sets up 6 MiB of table, whatever its size.
+fn lzma_tables(size: usize) -> Vec<u8> {
+    let header = [
+        0x17, 0x06, 0x00, 0x01, 0x09, 26, 0x00, 0x07, 0x0B, 0x01, 0x00, 0x01, 0x23, 0x03, 0x01,
+        0x01, 0x05, 44, 0, 0, 1, 0, 0x0C, 0x10, 0x00, 0x00,
+    ];
+    let mut archive = b"7z\xbc\xaf\x27\x1c\x00\x04\0\0\0\0".to_vec();
+    archive.extend_from_slice(&0u64.to_le_bytes());
+    archive.extend_from_slice(&(header.len() as u64).to_le_bytes());
+    archive.extend_from_slice(&[0; 4]);
+    archive.extend_from_slice(&header);
+    let part = attachment("a.7z", &archive);
+    let count = (raw_for(size) / part.len()).clamp(1, 900);
+    message(&vec![part; count])
+}
+
 type Generator = fn(usize) -> Vec<u8>;
 
 #[test]
@@ -216,7 +275,11 @@ fn the_scan_costs_at_most_linear_work_and_memory() {
         block_encrypted: true,
         ..Policy::builtin()
     };
-    let generators: [(&str, Generator); 12] = [
+    let generators: [(&str, Generator); 16] = [
+        ("messages in messages, encoded", nested_messages),
+        ("messages in messages, 64 deep", deep_messages),
+        ("RAR and 7z signatures that lead nowhere", many_signatures),
+        ("LZMA tables", lzma_tables),
         ("overlapping local names", |n| zip_names(n, false)),
         ("overlapping central names", |n| zip_names(n, true)),
         ("encoded words without a close", encoded_words),

@@ -38,7 +38,6 @@ pub(super) fn readings(raw: &[u8], node: &BodyNode, budget: &mut Budget) -> Resu
         for keep_bad in [true, false] {
             for loose_break in [true, false] {
                 budget.search(body.len())?;
-                super::cost::work(body.len());
                 let reading = quoted_printable(body, keep_bad, loose_break);
                 if !all.contains(&reading) {
                     all.push(reading);
@@ -47,6 +46,45 @@ pub(super) fn readings(raw: &[u8], node: &BodyNode, budget: &mut Budget) -> Resu
         }
     }
     Ok(Decoded::Readings(all))
+}
+
+/// Whether every reader decodes `node`'s body in `raw` to `parsed`, the
+/// bytes the parser read an attached message from: the mechanism is known,
+/// base64 is canonical, and quoted-printable has one reading. One decoding
+/// is both checked and parsed, so the message walked is the one checked.
+/// Each reading compared is charged as a search of the body.
+/// `parsed` is `None` when the parser read the message in place, which is
+/// right only for a body that is not encoded.
+pub(super) fn consistent(
+    raw: &[u8],
+    node: &BodyNode,
+    parsed: Option<&[u8]>,
+    budget: &mut Budget,
+) -> Result<bool, Fail> {
+    let Some(encoding) = crate::decode::transfer_encoding(node) else {
+        return Ok(false);
+    };
+    let body = crate::decode::body(raw, node);
+    let Some(parsed) = parsed else {
+        return Ok(matches!(encoding, Encoding::None));
+    };
+    match encoding {
+        Encoding::Base64 => Ok(canonical_base64(body)),
+        Encoding::QuotedPrintable if ambiguous_qp(body) => {
+            for keep_bad in [true, false] {
+                for loose_break in [true, false] {
+                    budget.search(body.len())?;
+                    let reading = quoted_printable(body, keep_bad, loose_break);
+                    let _held = super::cost::Held::new(reading.len());
+                    if reading != parsed {
+                        return Ok(false);
+                    }
+                }
+            }
+            Ok(true)
+        }
+        _ => Ok(true),
+    }
 }
 
 /// Base64 every decoder reads the same: once space, tab, CR and LF are

@@ -31,7 +31,6 @@ struct Field {
 /// at a bare CR.
 fn fields(header: &[u8], bare_cr: bool, budget: &mut Budget) -> Result<Vec<Field>, Fail> {
     budget.search(header.len())?;
-    cost::work(header.len());
     let text = String::from_utf8_lossy(header);
     let mut lines: Vec<&str> = Vec::new();
     let mut rest: &str = &text;
@@ -104,9 +103,9 @@ pub fn names(header: &[u8], budget: &mut Budget) -> Result<Vec<String>, Fail> {
                         more.extend(words(unquote(value.trim()), budget)?);
                     }
                     "content-location" => {
-                        let value = unquote(value.trim());
-                        let last = value.rsplit(['/', '\\']).next().unwrap_or(&value);
-                        more.extend(words(last.to_owned(), budget)?);
+                        if let Some(last) = location_name(&unquote(value.trim())) {
+                            more.extend(words(last, budget)?);
+                        }
                     }
                     _ => {}
                 }
@@ -122,12 +121,25 @@ pub fn names(header: &[u8], budget: &mut Budget) -> Result<Vec<String>, Fail> {
     let mut seen = HashSet::new();
     let mut unique = Vec::new();
     for name in found {
-        cost::work(name.len());
         if !name.is_empty() && seen.insert(name.clone()) {
             unique.push(name);
         }
     }
     Ok(unique)
+}
+
+/// The name a `Content-Location` gives: the last segment of its path,
+/// without query or fragment. A URL without a path (`https://example.com`)
+/// gives none, as does a path that ends with `/`.
+fn location_name(value: &str) -> Option<String> {
+    let value = value.split(['?', '#']).next().unwrap_or(value);
+    let path = match value.split_once("://") {
+        // After the authority: what follows the first `/`.
+        Some((_, rest)) => rest.split_once('/').map(|(_, path)| path)?,
+        None => value,
+    };
+    let last = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    (!last.is_empty()).then(|| last.to_owned())
 }
 
 fn unquote(value: &str) -> String {
@@ -172,7 +184,6 @@ struct Parameter {
 /// longer parameter name), and the names they make.
 fn parameters(value: &str, budget: &mut Budget) -> Result<Vec<String>, Fail> {
     budget.search(value.len())?;
-    cost::work(value.len());
     let lower = value.to_ascii_lowercase();
     let bytes = lower.as_bytes();
     let mut found = Vec::new();
@@ -222,15 +233,17 @@ fn parameters(value: &str, budget: &mut Budget) -> Result<Vec<String>, Fail> {
         }
         // From the original value, which the lower-case copy mirrors byte
         // for byte (ASCII lower-casing keeps every length).
-        let (text, used) = if value[pos..].starts_with('"') {
+        let quoted_value = value[pos..].starts_with('"');
+        let (text, used) = if quoted_value {
             let (text, used) = quoted(&value[pos + 1..]);
             (text, used + 1)
         } else {
             let end = value[pos..].find(';').unwrap_or(value.len() - pos);
             (value[pos..pos + end].trim().to_owned(), end)
         };
-        // An unquoted value read to `;`, and also to a `,` before it.
-        if let Some((cut, _)) = text.split_once(',') {
+        // An unquoted value read to `;`, and also to a `,` before it; a
+        // quoted one holds its commas (`"Example.com, LLC.pdf"`).
+        if !quoted_value && let Some((cut, _)) = text.split_once(',') {
             found.push(Parameter {
                 base,
                 section,
@@ -285,7 +298,6 @@ fn names_of(parameters: Vec<Parameter>, budget: &mut Budget) -> Result<Vec<Strin
                 }
             }
             budget.search(joined.len())?;
-            cost::work(joined.len());
             let text = decode_charset(charset.as_deref(), &joined);
             names.extend(words(text, budget)?);
         }
@@ -309,7 +321,6 @@ fn charset_of(value: &str) -> (Option<String>, &str) {
 fn extended(value: &str, budget: &mut Budget) -> Result<Vec<String>, Fail> {
     let (charset, rest) = charset_of(value);
     budget.search(2 * value.len())?;
-    cost::work(2 * value.len());
     Ok([false, true]
         .map(|strict| decode_charset(charset.as_deref(), &percent_decoded(rest, strict)))
         .into())
@@ -383,7 +394,6 @@ fn decode_charset(charset: Option<&str>, bytes: &[u8]) -> String {
 /// goes.
 fn decode_words(value: String, drop_space: bool, budget: &mut Budget) -> Result<String, Fail> {
     budget.search(value.len())?;
-    cost::work(value.len());
     // No word can close past the last `?=`: once a word starts after it,
     // none later can, and the rest is copied as it is. So each word is
     // looked at no further than that `?=`, and what that costs is charged
@@ -403,7 +413,6 @@ fn decode_words(value: String, drop_space: bool, budget: &mut Budget) -> Result<
         }
         let reach = last_close + 2 - begins;
         budget.search(reach)?;
-        cost::work(reach);
         match encoded_word(&word[..reach]) {
             Some((text, used)) => {
                 if !(drop_space && after_word && before.trim().is_empty()) {

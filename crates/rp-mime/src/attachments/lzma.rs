@@ -187,12 +187,10 @@ impl Model {
         let mut literal = std::mem::take(&mut self.literal);
         literal.clear();
         literal.resize(0x300 << (lc + lp), PROB_INIT);
-        super::cost::work(2 * literal.len());
         *self = Self::new_with(lc, lp, pb, literal);
     }
 
     fn new(lc: u32, lp: u32, pb: u32) -> Self {
-        super::cost::work(2 * (0x300 << (lc + lp)));
         Self::new_with(lc, lp, pb, vec![PROB_INIT; 0x300 << (lc + lp)])
     }
 
@@ -241,13 +239,6 @@ impl Model {
     /// dictionary only there, and a stream that resets it later decodes
     /// differently here, which fails the header that holds it (rule 4).
     fn decode(&mut self, rc: &mut Range<'_>, out: &mut Vec<u8>, end: usize) -> Option<()> {
-        let start = out.len();
-        let done = self.decode_to(rc, out, end);
-        super::cost::work(out.len() - start);
-        done
-    }
-
-    fn decode_to(&mut self, rc: &mut Range<'_>, out: &mut Vec<u8>, end: usize) -> Option<()> {
         // Stop as soon as the input is used up: read on, zeros would make
         // literals up to `end` that the scan never asked for.
         while out.len() < end {

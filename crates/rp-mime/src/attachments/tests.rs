@@ -1196,10 +1196,11 @@ fn directory_entries_sharing_a_header_read_it_once() {
     let (refusal, work) = scan_counted(&raw, &[Policy::builtin()]);
     assert_eq!(refusal, None);
     // At the outer level the sweep finds the n central headers and the
-    // inner archive's 2n headers; the inner central header that points at
-    // offset 0 resolves to the outer local header, which leaves one inner
-    // local header unpointed. Opening the inner archive adds n.
-    assert_eq!(work.entries, 3 * n + 1);
+    // inner archive's n central headers, whose local headers each is
+    // pointed at through the inner directory's own end record; opening the
+    // inner archive, stored, reads the same bytes, and nothing counts
+    // twice.
+    assert_eq!(work.entries, 2 * n);
     assert_eq!(work.input, MAGIC_LEN + inner.len());
 }
 
@@ -1222,7 +1223,7 @@ fn input_that_inflates_to_nothing_still_spends_the_budget() {
     assert_eq!(refusal, None);
     assert_eq!(work.input, stream.len());
     // With little budget left, reading the head stops at the limit.
-    let archive = zip::Archive::read(&outer, &mut fresh()).unwrap();
+    let archive = read_zip(&outer, &mut fresh()).unwrap();
     let mut nearly = Budget {
         input: MAX_INPUT_TOTAL - 1000,
         ..Budget::default()
@@ -1490,13 +1491,30 @@ fn rar_blocks_out_of_shape_or_past_the_end() {
     let mut after = rar5(false, false);
     after.extend(rar5_header(4, &[0, 0, 15], &[], &[]));
     assert_eq!(rar::encrypted(&after, &mut fresh()), Ok(false));
-    // Without an end, whole blocks are clean and a cut one is not.
+    // Without an end block, or cut short, or with bytes after the last
+    // block, unrar lists what came before: clean, as long as the first
+    // block was one.
     let whole = rar4(0, 0);
     let no_end = &whole[..whole.len() - 7];
     assert_eq!(rar::encrypted(no_end, &mut fresh()), Ok(false));
     assert_eq!(
         rar::encrypted(&no_end[..no_end.len() - 1], &mut fresh()),
-        Err(Fail::Unreadable)
+        Ok(false)
+    );
+    let trailing = [no_end, &[0xEE; 5][..]].concat();
+    assert_eq!(rar::encrypted(&trailing, &mut fresh()), Ok(false));
+    let trailing = [&whole[..], &[0xEE; 40][..]].concat();
+    assert_eq!(rar::encrypted(&trailing, &mut fresh()), Ok(false));
+    assert_eq!(
+        scan_one("a.rar", &[no_end, &[0xEE; 5][..]].concat(), &strict()),
+        None
+    );
+    // An encrypted file after a block that cannot be read is not reached
+    // by unrar either; one before it is.
+    let locked = rar4(0, 0x0004);
+    assert_eq!(
+        rar::encrypted(&[&locked[..], &[0xEE; 5][..]].concat(), &mut fresh()),
+        Ok(true)
     );
     let whole = rar5(false, false);
     let no_end = &whole[..whole.len() - 8];
@@ -1771,7 +1789,7 @@ fn inflating_stops_where_it_must() {
         unchecked("outer.zip (contains inner.zip)")
     );
     // A stored entry over what is left is not copied.
-    let archive = zip::Archive::read(&inner, &mut fresh()).unwrap();
+    let archive = read_zip(&inner, &mut fresh()).unwrap();
     let mut nearly = Budget {
         output: MAX_INFLATED_TOTAL - 1,
         ..Budget::default()
@@ -1824,7 +1842,8 @@ fn rar_blocks_that_carry_data() {
     ]
     .concat();
     assert_eq!(rar::encrypted(&data, budget), Ok(true));
-    // A large file's high size moves past the end.
+    // A large file's high size moves past the end: the archive ends there,
+    // and the encrypted header the low size alone would reach is not read.
     let mut file = vec![0u8; 25];
     file[0] = 1; // PACK_SIZE low
     file.extend_from_slice(&1u32.to_le_bytes()); // HIGH_PACK_SIZE
@@ -1837,7 +1856,7 @@ fn rar_blocks_that_carry_data() {
         rar4_block(0x74, 0x8004, &[0; 25]),
     ]
     .concat();
-    assert_eq!(rar::encrypted(&data, &mut fresh()), Err(Fail::Unreadable));
+    assert_eq!(rar::encrypted(&data, &mut fresh()), Ok(false));
     // A RAR 5 service header that is encrypted.
     let mut data = b"Rar!\x1a\x07\x01\x00".to_vec();
     data.extend(rar5_header(1, &[0], &[], &[]));
@@ -2425,10 +2444,7 @@ fn searches_are_charged() {
         searched: MAX_SEARCHED - archive.len() - 2,
         ..Budget::default()
     };
-    assert!(matches!(
-        zip::Archive::read(&archive, &mut tight),
-        Err(Fail::Limit)
-    ));
+    assert!(matches!(read_zip(&archive, &mut tight), Err(Fail::Limit)));
 }
 
 #[test]
@@ -2505,7 +2521,7 @@ fn chance_bytes_do_not_make_an_entry_encrypted() {
 #[test]
 fn a_stored_copy_stays_within_the_input_budget() {
     let archive = zip(&[file("a.bin", &[7; 100])]);
-    let read = zip::Archive::read(&archive, &mut fresh()).unwrap();
+    let read = read_zip(&archive, &mut fresh()).unwrap();
     let mut nearly = Budget {
         input: MAX_INPUT_TOTAL - 10,
         ..Budget::default()
@@ -3024,11 +3040,20 @@ fn chance_bytes_that_look_like_a_header_are_not_unchecked() {
     ]
     .concat();
     assert_eq!(scan_one("photo.jpg", &image, &p), None);
-    // Named as an archive: not chance.
+    // Named as an archive, still chance: no reader follows a local header
+    // after other bytes without a directory that lists it, so its name is
+    // checked and nothing more.
     let named_zip = [b"\xff\xd8".to_vec(), lone_local("inner.zip")].concat();
+    assert_eq!(scan_one("photo.jpg", &named_zip, &p), None);
+    let named_exe = [b"\xff\xd8".to_vec(), lone_local("inner.exe")].concat();
     assert_eq!(
-        scan_one("photo.jpg", &named_zip, &p),
-        unchecked("photo.jpg (contains inner.zip)")
+        scan_one("photo.jpg", &named_exe, &p),
+        blocked("photo.jpg (contains inner.exe)")
+    );
+    // At the start of the bytes a streaming reader follows it.
+    assert_eq!(
+        scan_one("a.zip", &lone_local("inner.zip"), &p),
+        unchecked("a.zip (contains inner.zip)")
     );
     // Listed by a central header whose size does not fit either.
     let mut archive = zip(&[file("notes.bin", b"data")]);
@@ -3322,26 +3347,33 @@ fn a_name_is_also_read_without_its_ntfs_stream() {
     let p = Policy::builtin();
     for name in [
         "evil.exe::$DATA",
-        "evil.exe:x",
-        "dir/evil.exe:x",
-        "C:/x/evil.exe:y.txt",
-        // In quotes `\` escapes: this is `C:xevil.exe:y.txt`, a name
-        // relative to drive C.
-        "C:\\x\\evil.exe:y.txt",
+        "evil.exe:$DATA",
+        "dir/evil.exe::$data",
+        "evil.exe::$DATA\0.txt",
     ] {
         assert!(
             matches!(scan_one(name, b"x", &p), Some((RefusalKind::Type, _))),
             "{name}"
         );
     }
-    for name in ["C:\\x\\notes.txt", "notes.txt:x", "a:b.exe.txt"] {
+    // A colon is otherwise part of the name: a forwarded message named by
+    // its subject, a stream other than the data.
+    for name in [
+        "Amazon.com: Your order has shipped.eml",
+        "notes.txt:x",
+        "evil.exe:x",
+        "a:b.exe.txt",
+        "notes.txt::$DATA",
+    ] {
         assert_eq!(scan_one(name, b"x", &p), None, "{name}");
     }
-    let archive = zip(&[file("run.js:Zone.Identifier", b"x")]);
-    assert_eq!(
-        scan_one("a.zip", &archive, &p),
-        blocked("a.zip (contains run.js:Zone.Identifier)")
+    let raw = eml(
+        "MIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=b0\n\n--b0\n\
+         Content-Type: message/rfc822; name=\"Amazon.com: Your order has shipped.eml\"\n\
+         Content-Disposition: attachment; filename=\"Amazon.com: Your order has shipped.eml\"\n\n\
+         From: x@amazon.com\nSubject: Amazon.com: Your order has shipped\n\nhi\n--b0--\n",
     );
+    assert_eq!(scan(&raw, &p), None);
 }
 
 #[test]
@@ -3454,7 +3486,7 @@ fn every_pass_of_the_zip_sweep_is_counted_and_charged_alike() {
     for archive in archives {
         cost::take_work();
         let mut budget = fresh();
-        let _ = zip::Archive::read(&archive, &mut budget);
+        let _ = read_zip(&archive, &mut budget);
         let work = cost::take_work() as usize;
         assert_eq!(work, budget.searched + budget.names);
         assert!(budget.searched > archive.len());
@@ -3473,4 +3505,233 @@ fn words_after_the_last_close_are_not_looked_at_again() {
     assert_eq!(refusal, None);
     assert!(cost::take_work() < 64 * raw.len() as u64);
     assert!(work.searched < 64 * raw.len(), "{work:?}");
+}
+
+/// A ZIP read on its own, as the only buffer of its message.
+fn read_zip<'a>(data: &'a [u8], budget: &mut Budget) -> Result<zip::Archive<'a>, Fail> {
+    let mut ledger = zip::Ledger::default();
+    let origin = ledger.buffer();
+    zip::Archive::read(data, budget, &mut ledger, origin)
+}
+
+// --- Ordinary mail is clean (the seventh review) -----------------------------
+
+/// Ordinary files of many makers (Office, LibreOffice, bsdtar, Info-ZIP,
+/// Python, macOS ditto and Archive Utility, 7-Zip formats), each sent as
+/// an attachment named as it is: clean under both policies.
+#[test]
+fn an_ordinary_corpus_scans_clean() {
+    let dir = format!(
+        "{}/src/attachments/fixtures/corpus",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    files.sort();
+    assert!(files.len() >= 30);
+    for path in files {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let data = std::fs::read(&path).unwrap();
+        for policy in [Policy::builtin(), strict()] {
+            assert_eq!(scan_one(&name, &data, &policy), None, "{name}");
+        }
+    }
+}
+
+/// A chance `PK\x01\x02` in other bytes is listed by no directory: its
+/// name is checked, and nothing else is claimed.
+#[test]
+fn a_chance_central_header_only_adds_a_name() {
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut random: Vec<u8> = (0..200_000)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 24) as u8
+        })
+        .collect();
+    let mut central = b"PK\x01\x02".to_vec();
+    central.extend_from_slice(&[20, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    central.extend_from_slice(&[0; 4]);
+    central.extend_from_slice(&[0xff; 8]);
+    central.extend_from_slice(&5u16.to_le_bytes());
+    central.extend_from_slice(&[0; 12]);
+    central.extend_from_slice(&0x00ff_0000u32.to_le_bytes());
+    central.extend_from_slice(b"x.zip");
+    random[100_000..100_000 + central.len()].copy_from_slice(&central);
+    for policy in [Policy::builtin(), strict()] {
+        assert_eq!(scan_one("video.mp4", &random, &policy), None);
+    }
+    // Inside the directory an end record gives, the same header lists an
+    // entry whose data is missing, and its name claims an archive.
+    let mut listed = central.clone();
+    let size = listed.len() as u32;
+    listed.extend_from_slice(b"PK\x05\x06\0\0\0\0\x01\0\x01\0");
+    listed.extend_from_slice(&size.to_le_bytes());
+    listed.extend_from_slice(&0u32.to_le_bytes());
+    listed.extend_from_slice(&0u16.to_le_bytes());
+    assert_eq!(
+        scan_one("a.zip", &listed, &Policy::builtin()),
+        unchecked("a.zip (contains x.zip)")
+    );
+}
+
+/// AppleDouble files (`._name`, `__MACOSX/`, or bytes `00 05 16 07`) are
+/// metadata: their names are checked, they never claim an archive.
+#[test]
+fn apple_double_files_claim_no_archive() {
+    for name in ["files2-ditto-zip-in-zip.zip", "files2-ditto-7z-in-zip.zip"] {
+        let data = fixture(&format!("../fixtures/corpus/{name}"));
+        for policy in [Policy::builtin(), strict()] {
+            assert_eq!(scan_one("Downloads.zip", &data, &policy), None, "{name}");
+        }
+    }
+    let fork = [&b"\x00\x05\x16\x07\x00\x02\x00\x00"[..], &[0; 40][..]].concat();
+    let archive = zip(&[
+        file("__MACOSX/a/._inner.zip", &fork),
+        file("a/._other.zip", &fork),
+        file("a/fork.zip", &fork),
+    ]);
+    assert_eq!(scan_one("a.zip", &archive, &Policy::builtin()), None);
+    let archive = zip(&[file("__MACOSX/._run.exe", &fork)]);
+    assert_eq!(
+        scan_one("a.zip", &archive, &Policy::builtin()),
+        blocked("a.zip (contains __MACOSX/._run.exe)")
+    );
+    // An ordinary entry named as an archive that is not one still is.
+    let archive = zip(&[file("a/inner.zip", b"not a zip")]);
+    assert_eq!(
+        scan_one("a.zip", &archive, &Policy::builtin()),
+        unchecked("a.zip (contains a/inner.zip)")
+    );
+}
+
+#[test]
+fn a_quoted_name_keeps_its_commas() {
+    for name in [
+        "Salesforce.com, inc. - Order Form.pdf",
+        "Example.com, LLC - Invoice 123.pdf",
+    ] {
+        let raw = message(&[(
+            &format!("Content-Type: application/pdf; name=\"{name}\""),
+            b"%PDF",
+        )]);
+        assert_eq!(scan(&raw, &Policy::builtin()), None, "{name}");
+    }
+    // Unquoted, a reader may stop at the comma.
+    let raw = message(&[(
+        "Content-Type: application/octet-stream; name=run.js,notes.txt",
+        b"x",
+    )]);
+    assert_eq!(kind_name(scan(&raw, &Policy::builtin())), blocked("run.js"));
+}
+
+#[test]
+fn a_bundle_of_many_zips_and_a_stored_zip_of_many_entries_are_clean() {
+    let data = fixture("../fixtures/corpus/files2-infozip-70zips.zip");
+    for policy in [Policy::builtin(), strict()] {
+        assert_eq!(scan_one("bundle.zip", &data, &policy), None);
+    }
+    // 6000 entries in a ZIP stored in another: swept with the outer one
+    // and read again when opened, its headers count once.
+    let names: Vec<String> = (0..6000).map(|i| format!("{i:05}.txt")).collect();
+    let entries: Vec<Z<'_>> = names.iter().map(|s| file(s, b"")).collect();
+    let inner = zip(&entries);
+    let outer = zip(&[file("inner.zip", &inner)]);
+    let (refusal, work) = scan_counted(&message(&[(&named("a.zip"), &outer)]), &[strict()]);
+    assert_eq!(refusal, None);
+    assert!(work.entries < 2 * 6000 + 10, "{work:?}");
+}
+
+#[test]
+fn a_content_location_names_a_file_only_by_its_path() {
+    let names = |h: &str| header::names(h.as_bytes(), &mut fresh()).unwrap();
+    assert!(names("Content-Location: https://www.example.com\r\n").is_empty());
+    assert!(names("Content-Location: https://www.example.com/\r\n").is_empty());
+    assert_eq!(
+        names("Content-Location: https://x/y/run.exe?a=b#c\r\n"),
+        ["run.exe"]
+    );
+    assert_eq!(names("Content-Location: run.exe\r\n"), ["run.exe"]);
+    let raw = eml("MIME-Version: 1.0\nContent-Type: text/html\n\
+         Content-Location: https://www.example.com\n\n<p>hi</p>\n");
+    assert_eq!(scan(&raw, &Policy::builtin()), None);
+}
+
+#[test]
+fn a_message_in_pieces_cannot_be_checked() {
+    let raw = eml(
+        "MIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=b0\n\n--b0\n\
+         Content-Type: message/partial; id=\"x@y\"; number=1; total=2\n\n\
+         Content-Type: application/zip\n\nPK\n--b0--\n",
+    );
+    assert_eq!(
+        scan(&raw, &Policy::builtin()).map(|r| r.kind),
+        Some(RefusalKind::Unchecked)
+    );
+}
+
+#[test]
+fn a_name_behind_a_nul_claims_an_archive() {
+    // The name cut at its NUL says ZIP: what is not one is not checked.
+    assert_eq!(
+        scan_one("photo.jpg\0.zip", b"junk", &Policy::builtin()).map(|r| r.0),
+        Some(RefusalKind::Unchecked)
+    );
+    assert_eq!(
+        scan_one("inner.zip\0.txt", b"junk", &Policy::builtin()).map(|r| r.0),
+        Some(RefusalKind::Unchecked)
+    );
+}
+
+#[test]
+fn a_central_header_takes_its_own_directorys_shift_first() {
+    // A ZIP stored in a ZIP: each central header goes with the local
+    // header its own directory's end record leads to, though shift 0 (or
+    // a decoy end record's) would take the inner one to the outer local
+    // header.
+    let archive = zip(&[file("inner.zip", &zip(&[file("run.exe", b"MZ")]))]);
+    let inner_local = 30 + "inner.zip".len();
+    let mut decoy = archive.clone();
+    let at = decoy.len();
+    decoy.extend_from_slice(b"PK\x05\x06\0\0\0\0\x01\0\x01\0");
+    decoy.extend_from_slice(&0u32.to_le_bytes());
+    decoy.extend_from_slice(&((at - inner_local) as u32).to_le_bytes());
+    decoy.extend_from_slice(&0u16.to_le_bytes());
+    for bytes in [&archive, &decoy] {
+        let read = read_zip(bytes, &mut fresh()).unwrap();
+        let mut names: Vec<Vec<String>> = read.entries.iter().map(|e| e.names.clone()).collect();
+        names.sort();
+        assert_eq!(names, [["inner.zip", "inner.zip"], ["run.exe", "run.exe"]],);
+    }
+}
+
+#[test]
+fn limits_in_a_message_part_and_in_the_name_sweep_stop_the_scan() {
+    // A limit while the readings of an attached message are compared.
+    let inner = "From: a@example.org\r\nSubject: in=K\r\n\r\nhello";
+    let raw = encoded_part("Content-Type: message/rfc822", "quoted-printable", inner);
+    let meta = crate::parse(&raw);
+    let part = &meta.body.children[1];
+    let mut budget = Budget {
+        searched: MAX_SEARCHED - 4,
+        ..fresh()
+    };
+    let parsed = crate::decode::decoded_message(&raw, part);
+    assert!(matches!(
+        transfer::consistent(&raw, part, parsed.as_deref(), &mut budget),
+        Err(Fail::Limit)
+    ));
+    // A limit in the middle of the header sweep.
+    let mut budget = Budget {
+        searched: MAX_SEARCHED - 10,
+        ..fresh()
+    };
+    assert!(matches!(
+        header::names(b"Content-Type: a/b; name=\"x.exe\"\r\n", &mut budget),
+        Err(Fail::Limit)
+    ));
 }

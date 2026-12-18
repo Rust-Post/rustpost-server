@@ -311,6 +311,7 @@ pub(crate) fn scan_counted(raw: &[u8], policies: &[Policy]) -> (Option<Refusal>,
         budget: Budget::default(),
         parts: 0,
         unchecked: None,
+        ledger: zip::Ledger::default(),
     };
     let flow = scanner.message(raw);
     let budget = scanner.budget;
@@ -343,7 +344,11 @@ pub(crate) struct Budget {
 }
 
 impl Budget {
+    /// Charges `n` and counts it as work ([`cost::work`]): the one way
+    /// work is charged, so that what is charged and what is counted
+    /// cannot drift apart.
     fn spend(used: &mut usize, n: usize, limit: usize) -> Result<(), Fail> {
+        cost::work(n);
         *used = used.saturating_add(n);
         if *used > limit {
             Err(Fail::Limit)
@@ -353,7 +358,13 @@ impl Budget {
     }
 
     pub(crate) fn entries(&mut self, n: usize) -> Result<(), Fail> {
-        Self::spend(&mut self.entries, n, MAX_ENTRIES)
+        // Entries are counted, not bytes: no work of their own.
+        self.entries = self.entries.saturating_add(n);
+        if self.entries > MAX_ENTRIES {
+            Err(Fail::Limit)
+        } else {
+            Ok(())
+        }
     }
 
     pub(crate) fn output(&mut self, n: usize) -> Result<(), Fail> {
@@ -370,6 +381,7 @@ impl Budget {
         if n > MAX_SEARCHED.saturating_sub(self.searched) {
             return Err(Fail::Limit);
         }
+        cost::work(n);
         self.searched += n;
         Ok(())
     }
@@ -379,6 +391,7 @@ impl Budget {
         if n > MAX_NAME_BYTES.saturating_sub(self.names) {
             return Err(Fail::Limit);
         }
+        cost::work(n);
         self.names += n;
         Ok(())
     }
@@ -438,22 +451,18 @@ fn within(path: &[String], entry: &str) -> Vec<String> {
 }
 
 /// The readings of a name (rule 1): itself, and cut at its first NUL;
-/// each also cut where an NTFS stream name starts (`evil.exe::$DATA`,
-/// `evil.exe:x`): at the first `:` of its last path segment, and at the
-/// first one after a drive (`C:evil.exe:x`). At most six readings, so a
-/// name full of `:` costs no more than another.
+/// each also without an NTFS stream suffix (`::$DATA` or `:$DATA`, in any
+/// case, at the end), which Windows writes the file without. A colon
+/// elsewhere is part of the name (`Amazon.com: Your order.eml`).
 fn readings(name: &str) -> impl Iterator<Item = &str> {
     let cut = name.split_once('\0').map(|(before, _)| before);
     std::iter::once(name).chain(cut).flat_map(|name| {
-        let segment = name.rfind(['/', '\\']).map_or(0, |i| i + 1);
-        let stream_at = |from: usize| name[from..].find(':').map(|i| &name[..from + i]);
-        let drive = &name.as_bytes()[segment..];
-        let after_drive = (drive.len() > 2 && drive[0].is_ascii_alphabetic() && drive[1] == b':')
-            .then(|| stream_at(segment + 2))
-            .flatten();
-        std::iter::once(name)
-            .chain(stream_at(segment))
-            .chain(after_drive)
+        let stream = ["::$DATA", ":$DATA"].iter().find_map(|suffix| {
+            let at = name.len().checked_sub(suffix.len())?;
+            let tail = name.get(at..)?;
+            tail.eq_ignore_ascii_case(suffix).then(|| &name[..at])
+        });
+        std::iter::once(name).chain(stream)
     })
 }
 
@@ -481,7 +490,6 @@ const MAX_STUB: usize = 1 << 20;
 fn find_signature(data: &[u8], signature: &[u8], budget: &mut Budget) -> Result<usize, Fail> {
     let window = &data[..data.len().min(MAX_STUB + signature.len())];
     budget.search(window.len())?;
-    cost::work(window.len());
     memmem::find(window, signature).ok_or(Fail::Unreadable)
 }
 
@@ -520,7 +528,6 @@ fn header_without_end(header: &[u8], budget: &mut Budget) -> Result<bool, Fail> 
         return Ok(false);
     }
     budget.search(2 * header.len())?;
-    cost::work(2 * header.len());
     let field = |line: &[u8]| {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         if line.is_empty() || line.starts_with(b" ") || line.starts_with(b"\t") {
@@ -562,7 +569,6 @@ fn sound_multipart(raw: &[u8], node: &BodyNode, budget: &mut Budget) -> Result<b
     let left = MAX_SEARCHED.saturating_sub(budget.searched);
     let window = &body[..body.len().min(left)];
     let found = memmem::find(window, delimiter.as_bytes());
-    cost::work(found.map_or(window.len(), |at| at + delimiter.len()));
     match found {
         Some(at) => {
             budget.search(at + delimiter.len())?;
@@ -628,6 +634,8 @@ struct Scanner<'p> {
     parts: usize,
     /// The path of the first thing that could not be checked.
     unchecked: Option<Vec<String>>,
+    /// The archive headers counted so far, by where they are.
+    ledger: zip::Ledger,
 }
 
 impl Scanner<'_> {
@@ -726,14 +734,32 @@ impl Scanner<'_> {
             return Ok(());
         }
         if let Some(nested) = &node.nested {
-            // A message readers decode differently is not the one checked.
-            match transfer::readings(raw, node, &mut self.budget) {
-                Ok(transfer::Decoded::Readings(readings)) if readings.len() == 1 => {}
-                Ok(_) => self.unchecked(&path),
+            // The bytes the parser read the message from are the bytes
+            // checked; a message other readers decode otherwise is not the
+            // one checked.
+            let source = crate::nested_source(raw, node);
+            let _source = match &source {
+                std::borrow::Cow::Owned(decoded) => cost::Held::new(decoded.len()),
+                std::borrow::Cow::Borrowed(_) => cost::Held::default(),
+            };
+            let parsed = match &source {
+                std::borrow::Cow::Owned(decoded) => Some(decoded.as_slice()),
+                std::borrow::Cow::Borrowed(_) => None,
+            };
+            match transfer::consistent(raw, node, parsed, &mut self.budget) {
+                Ok(true) => {}
+                Ok(false) => self.unchecked(&path),
                 Err(fail) => return self.fail(&path, fail),
             }
-            let source = crate::nested_source(raw, node);
             return self.node(&source, &nested.body);
+        }
+        // A part of a message sent in pieces (RFC 2046 5.2.2): what the
+        // pieces make is not here to check.
+        if node.media_type.eq_ignore_ascii_case("message")
+            && node.media_subtype.eq_ignore_ascii_case("partial")
+        {
+            self.unchecked(&path);
+            return Ok(());
         }
         // A text body without a name is a body; anything else may be an
         // archive, whatever its name says.
@@ -758,7 +784,11 @@ impl Scanner<'_> {
             .find_map(|n| kind_by_name(n))
             .or_else(|| kind_by_type(node));
         for data in &readings {
-            self.contents(&path, data, claimed, 0)?;
+            // What a reader opens the file as: by its name, its type, or
+            // its first bytes.
+            let claimed = claimed.or_else(|| kind_by_bytes(data));
+            let origin = self.ledger.buffer();
+            self.contents(&path, data, claimed, 0, origin)?;
         }
         Ok(())
     }
@@ -774,8 +804,9 @@ impl Scanner<'_> {
         data: &[u8],
         claimed: Option<Kind>,
         depth: usize,
+        origin: zip::Origin,
     ) -> Flow {
-        match zip::Archive::read(data, &mut self.budget) {
+        match zip::Archive::read(data, &mut self.budget, &mut self.ledger, origin) {
             Ok(archive) => self.zip(path, &archive, depth)?,
             Err(Fail::Unreadable) if claimed == Some(Kind::Zip) => self.unchecked(path),
             Err(Fail::Unreadable) => {}
@@ -806,6 +837,9 @@ impl Scanner<'_> {
                     )));
                 }
                 Ok(false) => {}
+                // A signature no reader can open past holds no file: only
+                // what is claimed to be an archive must be one.
+                Err(Fail::Unreadable) if claimed != Some(kind) => {}
                 Err(fail) => self.fail(path, fail)?,
             }
         }
@@ -813,14 +847,18 @@ impl Scanner<'_> {
     }
 
     /// A ZIP's entries: their names, their encryption, and the archives in
-    /// them, opened to [`MAX_NESTING`] levels.
+    /// them, opened to [`MAX_NESTING`] levels. Every entry's names are
+    /// checked; only a listed entry (one a reader follows) is refused as
+    /// encrypted or claimed to be an archive. An entry that is not listed
+    /// is opened when its bytes hold an archive, for its names only.
     fn zip(&mut self, path: &[String], archive: &zip::Archive<'_>, depth: usize) -> Flow {
         for entry in &archive.entries {
             for name in &entry.names {
                 self.check(path, name)?;
             }
         }
-        if self.blocks_encrypted() && archive.entries.iter().any(|e| e.encrypted) {
+        let encrypted = archive.entries.iter().any(|e| e.listed && e.encrypted);
+        if self.blocks_encrypted() && encrypted {
             return Err(Halt::Refused(Refusal::new(
                 RefusalKind::Encrypted,
                 path.to_vec(),
@@ -828,29 +866,33 @@ impl Scanner<'_> {
         }
         for entry in &archive.entries {
             let inner = within(path, entry.names.first().map_or("", String::as_str));
-            if entry.encrypted {
-                // Refused above when passwords matter; otherwise accepted
-                // unseen, by the administrator's choice, and not opened.
+            if entry.encrypted || entry.names.iter().any(|n| apple_double(n)) {
+                // An encrypted entry is refused above when passwords
+                // matter, and otherwise accepted unseen, by the
+                // administrator's choice. An AppleDouble file is metadata
+                // whatever its name says.
                 continue;
             }
             let named = entry.names.iter().find_map(|n| kind_by_name(n));
             let head = match archive.extract(entry, Some(MAGIC_LEN), &mut self.budget) {
                 Ok(head) => head,
-                // A local header no central header lists, whose data is
-                // not there, is as likely chance bytes as an entry.
-                Err(Fail::Unreadable) if !entry.listed && named.is_none() => continue,
+                Err(Fail::Unreadable) if !entry.listed => continue,
                 Err(fail) => {
                     self.fail(&inner, fail)?;
                     continue;
                 }
             };
+            if head.starts_with(APPLE_DOUBLE) {
+                continue;
+            }
             let Some(kind) = kind_by_bytes(&head).or(named) else {
                 continue;
             };
+            let claimed = entry.listed.then_some(kind);
             if depth + 1 >= MAX_NESTING {
                 // Deeper than rule 2 opens: a ZIP is unchecked, and so is
                 // a RAR or 7z when passwords matter.
-                if kind == Kind::Zip || self.blocks_encrypted() {
+                if entry.listed && (kind == Kind::Zip || self.blocks_encrypted()) {
                     self.unchecked(&inner);
                 }
                 continue;
@@ -858,13 +900,28 @@ impl Scanner<'_> {
             match archive.extract(entry, None, &mut self.budget) {
                 Ok(content) => {
                     let _content = cost::Held::new(content.len());
-                    self.contents(&inner, &content, Some(kind), depth + 1)?;
+                    let origin = archive
+                        .stored_origin(entry)
+                        .unwrap_or_else(|| self.ledger.buffer());
+                    self.contents(&inner, &content, claimed, depth + 1, origin)?;
                 }
+                Err(Fail::Unreadable) if !entry.listed => {}
                 Err(fail) => self.fail(&inner, fail)?,
             }
         }
         Ok(())
     }
+}
+
+/// The first bytes of an AppleDouble file (RFC 1740): resource forks and
+/// Finder data a Mac writes next to a file, never an archive.
+const APPLE_DOUBLE: &[u8] = b"\x00\x05\x16\x07";
+
+/// Whether a ZIP entry's name is an AppleDouble file's: `._name`, or
+/// anything under `__MACOSX/`.
+fn apple_double(name: &str) -> bool {
+    let last = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    last.starts_with("._") || name.starts_with("__MACOSX/")
 }
 
 /// The names mail-parser reads for the part: each `filename` of its

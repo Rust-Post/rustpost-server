@@ -22,19 +22,27 @@ and 7z archives (only their password protection is judged).
    space (`Invoice.PDF.exe.` has extension `exe`). A name that carries a
    path (`C:\x\run.exe`, `bin/run.exe`) is read from its last `/` or `\`.
    A name with a NUL is checked both whole and cut at its first NUL, as
-   extractors and clients differ; and each of those also cut where an NTFS
-   stream name starts (`evil.exe::$DATA`, `evil.exe:x`): at the first `:`
-   of its last path segment, and at the first one after a drive
-   (`C:evil.exe:x`).
-2. When readers disagree, every reading is checked. "Its files" are every
+   extractors and clients differ; and each of those also without an NTFS
+   stream suffix `::$DATA` or `:$DATA` (any case, at the end), which
+   Windows writes the file without. A colon elsewhere is part of the name
+   (`Amazon.com: Your order has shipped.eml` is an `.eml`).
+2. When readers disagree, every reading is checked, and only to add names:
+   sweeps and extra readings only add names to check by type. That a file
+   cannot be checked, or that it is an archive, is claimed only from the
+   structure a real reader follows (a name, a type or first bytes that a
+   reader opens the file by, a directory that lists an entry, a stream of
+   local headers from the start); a chance signature in a photo or a
+   video claims nothing, so ordinary mail is not refused. "Its files" are every
    MIME part with a name, at any depth, including the parts of attached
    messages. A part's names come from a lexical sweep of its raw header
    block, which reads every name the MIME parser reads and more (a test
    holds it to that on every message of the review corpus). It reads every `name` and `filename` parameter of any field,
    in plain, RFC 2231 (`name*`) and continued (`name*0`, `name*0*`, in any
    order, with gaps) forms, quoted or not, wherever it stands (after `;`,
-   after a comma, without a `;`); `Content-Name`, `X-Sun-Data-Name`, and
-   the last path segment of `Content-Location`. Encoded words are decoded
+   after a comma, without a `;`; an unquoted value also cut at a comma, a
+   quoted one never); `Content-Name`, `X-Sun-Data-Name`, and the last
+   segment of the path of `Content-Location`, without query or fragment
+   (a URL without a path names nothing). Encoded words are decoded
    wherever they are, with the white space between two of them dropped
    and kept; RFC 2231 values with a `%` that starts no escape kept and
    dropped. Each value is read with folds kept and with folds
@@ -61,25 +69,32 @@ and 7z archives (only their password protection is judged).
    `.tar` or `.bin`, is still a ZIP to unzip and bsdtar), and when a
    policy has `blockEncrypted` for a RAR or 7z signature in its first MiB.
    What a name, a `Content-Type` or the first bytes claim is used only to
-   tell a damaged archive (rule 4) from a file that holds none. Every
+   tell a damaged archive (rule 4) from a file that holds none; a RAR or
+   7z signature further in that leads to no archive a reader could open
+   holds no file, and is clean. Every
    entry of a ZIP is a file too, under every name it has. The scan does
    not follow any one extractor's way through the archive (end record,
    directory, raw offsets, local headers skipped by their sizes, which
    extractors do differently): it sweeps the archive's bytes once for
    every local (`PK\x03\x04`) and central (`PK\x01\x02`) header
    signature, at any offset, and every header that parses within the
-   bytes gives its names (the header's and its Info-ZIP Unicode path), its
-   encryption flag and its method. A header that is really compressed
-   data and happens to parse only adds names to check; its encryption
-   flag counts only when its method is one ZIP defines, and its data not
-   being there makes nothing unchecked unless a central header lists it
-   or its name says it is an archive, so that chance bytes do not refuse
-   a message. The structure (end records, and the offsets they give, also
-   read as raw offsets) is used only to find an entry's data, to open an
-   archive inside it; so are the local headers the sweep finds. A ZIP
-   stored uncompressed in another is swept with it, and its headers are
-   read as the outer archive's as well. An entry that its name or first
-   bytes say is an archive is opened and its content read the same way,
+   bytes gives its names (the header's and its Info-ZIP Unicode path).
+   An entry is listed only when a reader follows it: a central header
+   inside the directory an end record gives (every end record is read),
+   the local header such a central header points at (through its own
+   directory's offset first), or a local header a streaming reader reaches
+   from the start of the bytes. Only a listed entry is refused as
+   encrypted (with a method ZIP defines), counts as missing when its data
+   is not there, or is claimed to be an archive by its name or first
+   bytes; any other header (compressed data that happens to parse, a
+   chance signature in a photo) only adds names, and is opened only for
+   the names it may hold. AppleDouble files (`._name`, anything under
+   `__MACOSX/`, or bytes starting `00 05 16 07`) are Finder metadata and
+   never claim an archive, whatever their names say. A ZIP stored
+   uncompressed in another is swept with it, and its headers are read as
+   the outer archive's as well, and counted once. A listed entry that
+   its name or first bytes say is an archive is opened and its content
+   read the same way,
    to four levels of ZIP (the attachment and three inside it: an office
    document inside a ZIP, with a spreadsheet embedded in it, is read
    through); a ZIP deeper than that is not opened, and counts as a file
@@ -105,7 +120,8 @@ and 7z archives (only their password protection is judged).
    a bare CR); a multipart has more than one `boundary` parameter, one
    longer than 70 characters (RFC 2046 5.1.1), or a body with something
    in it where its boundary never appears; a limit of
-   section 4 was reached; a part whose header block ends without a blank
+   section 4 was reached; a `message/partial` part (what its pieces make
+   is not there to check); a part whose header block ends without a blank
    line (at the next boundary or the end of the message) and holds a line
    that is no field or fold, which a reader that ends the header there
    reads as the start of the body (lines split at LF, and also at a bare
@@ -263,7 +279,9 @@ any of them refuses the message under rule 4. Per message:
 - 10 000 archive entries in all archives together: every central header
   the sweep finds counts, and so does every local header no central
   header points at, and every RAR header; a local header several central
-  headers point at is read once (each of them counts);
+  headers point at is read once (each of them counts), and the headers of
+  a ZIP stored in another, swept with it and read again when it is
+  opened, count once (by where they are in the outer bytes);
 - 128 MiB of decompressed output in all, 32 MiB for any one nested ZIP or
   7z header; ZIPs four levels deep (rule 2);
 - 64 MiB of compressed input fed to decoders in all, so that blocks that
@@ -278,7 +296,8 @@ any of them refuses the message under rule 4. Per message:
   (each pass of the name sweep over it, each value decoded, and each
   encoded word up to the last `?=` of its value: a word that starts after
   it cannot close, so the rest is not looked at), the name and extra
-  field of every ZIP header read, the literal tables an LZMA or LZMA2
+  field of every ZIP header read, every end record and the shifts tried
+  for each central header, the literal tables an LZMA or LZMA2
   decoder sets up (each LZMA2 chunk that resets the state sets one up
   again),
   a multipart's body up to its first boundary (searched linearly, and
@@ -290,10 +309,19 @@ any of them refuses the message under rule 4. Per message:
 Work is charged as it is done, by the loop that does it, and also when it
 fails: a decoder that runs out of input stops there and its input and
 output count; a search is charged before it runs and is not made past
-the limit.
+the limit. Charging is the one way work is counted: the budget's charge
+also counts the work, so the two cannot drift apart.
+
+Another test (`an_ordinary_corpus_scans_clean`) scans a corpus of
+ordinary files (Office and LibreOffice documents, ePub, PDF, RTF, web
+archives, tar, ZIPs from Info-ZIP, bsdtar, Python, macOS ditto and
+Archive Utility, 7z from bsdtar in every coder, nested ZIPs) as
+attachments: each is clean under both policies.
 
 A test (`crates/rp-mime/tests/cost.rs`) holds the scan to this. It runs
-adversarial messages of 64 KiB to 1 MiB (overlapping ZIP names, encoded
+adversarial messages of 64 KiB to 1 MiB (messages inside messages, RAR
+and 7z signatures that lead nowhere, 7z headers asking for the largest
+LZMA tables, overlapping ZIP names, encoded
 words without a close, tens of thousands of name parameters, folds and
 bare CRs, ambiguous quoted-printable, non-canonical base64, many parts, a
 body without its boundary, nested ZIPs, deflate bombs) and bounds the
