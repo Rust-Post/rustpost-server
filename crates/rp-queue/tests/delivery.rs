@@ -866,3 +866,70 @@ async fn an_unknown_local_recipient_is_unknown_whatever_its_attachments() {
         Some("550 5.7.1 attachment type not allowed: R?sum?.exe")
     );
 }
+
+/// Rule 12 at local delivery: what is checked is the copy delivered. The
+/// message starts with a folded line, which in the copy continues its
+/// `Authentication-Results` field and gives it `name=evil.exe`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_local_attachment_check_reads_the_copy_delivered() {
+    let env = env().await;
+    // The sender's domain lets programs through.
+    env.mail
+        .update_attachment_policy(
+            "example.org",
+            rp_mail::attachments::AttachmentPolicyChange {
+                enabled: true,
+                use_defaults: false,
+                extensions: vec!["pdf".into()],
+                block_encrypted: false,
+                expected_revision: 0,
+                save_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    let message = " name=evil.exe\r\nFrom: Ana <ana@example.org>\r\nTo: bob@example.org\r\n\
+                   Subject: s\r\n\r\nhi\r\n";
+    let id = env
+        .mail
+        .submit(
+            &env.ana,
+            SubmitEnvelope {
+                mail_from: "ana@example.org".into(),
+                rcpt_to: vec!["bob@example.org".into()],
+            },
+            Arc::new(message.as_bytes().to_vec()),
+        )
+        .await
+        .unwrap()
+        .id;
+    // Now bob's domain (the same) blocks programs again.
+    let revision = env
+        .mail
+        .attachment_policy("example.org")
+        .await
+        .unwrap()
+        .revision;
+    env.mail
+        .update_attachment_policy(
+            "example.org",
+            rp_mail::attachments::AttachmentPolicyChange {
+                enabled: true,
+                use_defaults: true,
+                extensions: Vec::new(),
+                block_encrypted: false,
+                expected_revision: revision,
+                save_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    let fake = fake::start(Script::default()).await;
+    let queue = queue(&env, &fake, None);
+    queue.run_once(now()).await.unwrap();
+    assert_eq!(
+        statuses(&env, &id).await,
+        [("bob@example.org".into(), RcptStatus::Failed, 1)]
+    );
+    assert!(inbox(&env, &env.bob).await.is_empty());
+}

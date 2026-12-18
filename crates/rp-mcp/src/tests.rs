@@ -3207,3 +3207,25 @@ async fn mail_tools_cannot_put_mail_into_the_notes_folder() {
         .await;
     assert_eq!(out["updated"], json!([written["id"]]));
 }
+
+/// The send's attachment policy cannot be read: it fails before anything
+/// is queued, and the model hears that nothing went out, not that it may
+/// have.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_send_whose_attachment_policy_cannot_be_read_says_it_was_not_sent() {
+    let env = Env::new().await;
+    env.store
+        .execute_sql("ALTER TABLE attachment_policy RENAME TO attachment_policy_away")
+        .await;
+    let message = env
+        .tool_error(
+            "send_email",
+            json!({ "to": ["eva@example.org"], "subject": "Hi", "body": "x" }),
+        )
+        .await;
+    assert!(message.starts_with("The email was not sent"), "{message}");
+    assert!(!message.contains("may have"), "{message}");
+    assert!(env.ids_in("drafts").await.is_empty(), "{message}");
+    env.nothing_queued().await;
+    assert_eq!(env.delivered_to(&env.eva).await.len(), 0);
+}

@@ -604,9 +604,9 @@ impl Queue {
         let mut delivered = Vec::new();
         let mut outcomes = Vec::with_capacity(rcpts.len());
         // Blocked attachment types, by each recipient's domain (docs/
-        // attachments.md rule 7); one scan per distinct policy.
+        // attachments.md rule 7), in the copy that is delivered (rule 12);
+        // one scan per distinct policy.
         let mut scanned: Vec<(rp_mail::attachments::Policy, Option<String>)> = Vec::new();
-        let original = Arc::new(raw.to_vec());
         for rcpt in rcpts {
             let address = normalize_address(rcpt);
             // Who the recipient is comes first: an unknown one is told
@@ -623,10 +623,7 @@ impl Queue {
                     continue;
                 }
             };
-            match self
-                .attachment_refusal(&address, &original, &mut scanned)
-                .await
-            {
+            match self.attachment_refusal(&address, &copy, &mut scanned).await {
                 Ok(None) => {}
                 Ok(Some(text)) => {
                     outcomes.push(Outcome::local(Class::Permanent, "5.7.1", &text));
@@ -667,7 +664,7 @@ impl Queue {
         scanned: &mut Vec<(rp_mail::attachments::Policy, Option<String>)>,
     ) -> rp_mail::Result<Option<String>> {
         let domain = rp_core::domain_of(rcpt).unwrap_or_default();
-        let policy = self.mail.attachment_policy_of(domain).await?.effective();
+        let policy = self.mail.attachment_policy_of(domain).await?;
         if let Some((_, verdict)) = scanned.iter().find(|(p, _)| *p == policy) {
             return Ok(verdict.clone());
         }

@@ -335,3 +335,23 @@ async fn the_reply_names_the_file_in_us_ascii() {
         .await;
     assert_eq!(reply, "550 5.7.1 attachment type not allowed: R?sum?.exe");
 }
+
+/// Rule 12: what is checked is what is stored. A message that starts with
+/// a folded line has no name as received; stored, that line continues the
+/// trace field in front of it, which then carries `name=evil.exe`.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_bytes_checked_are_the_bytes_stored() {
+    let server = server().await;
+    let message = " name=evil.exe\r\nFrom: x@remote.test\r\nTo: ana@example.org\r\n\
+                   Subject: s\r\n\r\nhi\r\n";
+    let policy = rp_mail::attachments::Policy::builtin();
+    let raw = std::sync::Arc::new(message.as_bytes().to_vec());
+    let as_received = server.mail.attachment_refusal(raw, vec![policy]).await;
+    assert_eq!(as_received.unwrap(), None);
+    let mut c = Client::connect(&server).await;
+    c.send("MAIL FROM:<x@remote.test>\r\n").await;
+    assert!(c.rcpt("ana@example.org").await.starts_with("250"));
+    let reply = c.data(message).await;
+    assert_eq!(reply, "550 5.7.1 attachment type not allowed: evil.exe");
+    assert_eq!(inbox_len(&server.mail, "ana@example.org").await, 0);
+}

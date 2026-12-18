@@ -76,6 +76,11 @@ pub enum MailError {
     /// The attachment scan did not finish (docs/attachments.md).
     #[error("attachment scan failed: {0}")]
     Scan(String),
+    /// A submission failed before anything was handed to the queue: the
+    /// message was not sent, and will not be (a failure, unlike the
+    /// refusals `Submission`, `Attachment` and `RateLimited`).
+    #[error("nothing was queued: {0}")]
+    NotQueued(Box<MailError>),
 }
 
 pub type Result<T> = std::result::Result<T, MailError>;
