@@ -21,7 +21,8 @@
 //!    run it reports itself skipped (busy) for that message.
 //! 6. Text sent to a model is bounded (subject and visible body text,
 //!    whitespace collapsed, links reduced to their host, at most
-//!    `maxTokens` tokens), and never leaves the process.
+//!    `maxTokens` tokens). It leaves the process only from a node without
+//!    models to one of the cluster's AI nodes (`remote.rs`).
 
 use crate::catalog;
 use crate::engine::{BoxFuture, Failure, Hit, Input, Kind, Output, SpamAnalyzer};
@@ -303,7 +304,7 @@ impl ClassifySettings {
 }
 
 /// The two models.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Which {
     Phishing,
@@ -351,22 +352,22 @@ struct Slot {
 }
 
 /// What a slot looks like, for the status endpoint.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SlotStatus {
     pub model: Which,
     pub wanted: bool,
     pub loaded: bool,
     pub loading: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bytes: Option<u64>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub labels: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
@@ -526,8 +527,8 @@ pub fn message_text(subject: &str, body: &str, max_tokens: usize) -> String {
 }
 
 /// What the phishing model says about a message.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PhishingScore {
     pub fraud: f32,
     pub spam: f32,
@@ -607,15 +608,43 @@ impl LlmAnalyzer {
     }
 
     fn run(&self, input: &Input) -> Result<Output, Failure> {
+        if self.models.get(Which::Phishing).is_none() {
+            return Err(Failure::Skipped("the phishing model is not loaded".into()));
+        }
+        let c = &input.settings.classify;
+        let text = message_text(
+            &input.view.subject,
+            input.view.body_text(),
+            c.phishing_max_tokens,
+        );
+        if text.is_empty() {
+            return Ok(Output::default());
+        }
+        let score = self.score_text(&text, c.phishing_max_tokens, c.max_concurrent)?;
+        Ok(Output {
+            hits: phishing_hits(&score, c.phishing_threshold),
+            scoped: Vec::new(),
+            facts: serde_json::to_value(score).ok(),
+        })
+    }
+
+    /// Runs the phishing model over prepared `text` (rules 1, 5), under the
+    /// same bound for this node's messages and the requests of nodes
+    /// without models. Blocks: call it on the blocking pool.
+    pub fn score_text(
+        &self,
+        text: &str,
+        max_tokens: usize,
+        max_concurrent: usize,
+    ) -> Result<PhishingScore, Failure> {
         let Some(model) = self.models.get(Which::Phishing) else {
             return Err(Failure::Skipped("the phishing model is not loaded".into()));
         };
-        let c = &input.settings.classify;
         // Rule 5: take a place or skip, never wait.
         let taken = self
             .running
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                (n < c.max_concurrent).then_some(n + 1)
+                (n < max_concurrent).then_some(n + 1)
             });
         if taken.is_err() {
             return Err(Failure::Skipped("busy".into()));
@@ -627,21 +656,7 @@ impl LlmAnalyzer {
             }
         }
         let _place = Place(&self.running);
-        let text = message_text(
-            &input.view.subject,
-            input.view.body_text(),
-            c.phishing_max_tokens,
-        );
-        if text.is_empty() {
-            return Ok(Output::default());
-        }
-        let score = phishing_score(&*model, &text, c.phishing_max_tokens)
-            .map_err(|e| Failure::Error(e.to_string()))?;
-        Ok(Output {
-            hits: phishing_hits(&score, c.phishing_threshold),
-            scoped: Vec::new(),
-            facts: serde_json::to_value(score).ok(),
-        })
+        phishing_score(&*model, text, max_tokens).map_err(|e| Failure::Error(e.to_string()))
     }
 }
 

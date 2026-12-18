@@ -752,6 +752,8 @@ impl Modify for Security {
         spam_classify::ModelStatus,
         spam_classify::QueueStatus,
         spam_classify::WorkerError,
+        spam_classify::AiNodeStatus,
+        spam_classify::ClusterNodeStatus,
         spam_classify::ClassifyTestRequest,
         spam_classify::ClassifyTest,
         spam_classify::CategoryScore,

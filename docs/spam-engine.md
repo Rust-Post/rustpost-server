@@ -728,8 +728,11 @@ breaker is open: `native` (use the native score; default), `accept`
    waited for the blocking pool, a closed session) says nothing about
    Rspamd and does not count; a cancelled probe frees the probe's place.
    The request's own time limit is `rspamd.timeoutMs`, but always shorter
-   than `limits.analyzerTimeoutMs` (by a tenth, at most 200 ms), so a slow
-   Rspamd ends in the client's timeout, which counts.
+   than what the engine still gives the analyzer (`limits.analyzerTimeoutMs`,
+   or less when `limits.totalTimeoutMs` ends first; shorter by a tenth, at
+   most 200 ms), so a slow Rspamd ends in the client's timeout, which
+   counts, unless this node's own load left the request less than half of
+   what the settings give it: that timeout is ours and does not count.
 
 The breaker (`rp_spam::breaker`) is a pure controller with an injectable
 clock; its model test checks these rules after every step of random
@@ -907,6 +910,8 @@ jobs (`spam_job`) with progress. `rustpost antispam train` does the same from th
 - 0035 `spam_feedback_tell` (listeners still to be told of a learned
   feedback row, queue rule 6) and `spam_learner_count` (retellings and
   give-ups per learner).
+- 0036 `spam_classify_nodes`: each node's role and view of the models
+  ([classify.md](classify.md) 1).
 
 Every change to the settings, domain policies or models bumps
 `antispam_settings.revision`, so nodes follow the existing 30-second poll
