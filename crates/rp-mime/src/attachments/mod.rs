@@ -32,6 +32,7 @@ mod header;
 mod lzma;
 mod rar;
 mod sevenz;
+mod transfer;
 mod zip;
 
 #[cfg(test)]
@@ -649,26 +650,40 @@ impl Scanner<'_> {
             return Ok(());
         }
         if let Some(nested) = &node.nested {
+            // A message readers decode differently is not the one checked.
+            match transfer::readings(raw, node, &mut self.budget) {
+                Ok(transfer::Decoded::Readings(readings)) if readings.len() == 1 => {}
+                Ok(_) => self.unchecked(&path),
+                Err(fail) => return self.fail(&path, fail),
+            }
             let source = crate::nested_source(raw, node);
             return self.node(&source, &nested.body);
         }
         // A text body without a name is a body; anything else may be an
         // archive, whatever its name says.
-        let body = node.is_text() && names.is_empty();
-        let Some(data) = crate::transfer_decoded(raw, node) else {
-            if !body {
-                self.unchecked(&path);
-            }
-            return Ok(());
-        };
-        if body {
+        if node.is_text() && names.is_empty() {
             return Ok(());
         }
+        let readings = match transfer::readings(raw, node, &mut self.budget) {
+            Ok(transfer::Decoded::Readings(readings)) => readings,
+            Ok(transfer::Decoded::Unclear(parser)) => {
+                self.unchecked(&path);
+                vec![parser]
+            }
+            Ok(transfer::Decoded::Unknown) => {
+                self.unchecked(&path);
+                return Ok(());
+            }
+            Err(fail) => return self.fail(&path, fail),
+        };
         let claimed = names
             .iter()
             .find_map(|n| kind_by_name(n))
             .or_else(|| kind_by_type(node));
-        self.contents(&path, &data, claimed, 0)
+        for data in &readings {
+            self.contents(&path, data, claimed, 0)?;
+        }
+        Ok(())
     }
 
     /// What a file holds (rule 2): ZIP headers anywhere in it, and with

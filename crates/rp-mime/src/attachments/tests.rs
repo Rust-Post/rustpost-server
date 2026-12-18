@@ -2967,3 +2967,214 @@ fn chance_bytes_that_look_like_a_header_are_not_unchecked() {
         unchecked("a.zip (contains notes.bin)")
     );
 }
+
+/// A message whose one attachment has `headers` and the body `encoded`,
+/// written as is under `cte`.
+fn encoded_part(headers: &str, cte: &str, encoded: &str) -> Vec<u8> {
+    format!(
+        "From: a@example.org\r\nTo: b@example.org\r\nSubject: s\r\nMIME-Version: 1.0\r\n\
+         Content-Type: multipart/mixed; boundary=b0\r\n\r\n--b0\r\nContent-Type: text/plain\r\n\r\n\
+         hello\r\n--b0\r\n{headers}\r\nContent-Transfer-Encoding: {cte}\r\n\r\n{encoded}\r\n--b0--\r\n"
+    )
+    .into_bytes()
+}
+
+/// Quoted-printable of `data`: letters and digits as they are, every other
+/// byte as `=XX`, soft line breaks between escapes.
+fn qp_encoded(data: &[u8]) -> String {
+    let mut out = String::new();
+    let mut line = 0;
+    for &byte in data {
+        let token = if byte.is_ascii_alphanumeric() {
+            char::from(byte).to_string()
+        } else {
+            format!("={byte:02X}")
+        };
+        if line + token.len() > 72 {
+            out.push_str("=\r\n");
+            line = 0;
+        }
+        line += token.len();
+        out.push_str(&token);
+    }
+    out
+}
+
+#[test]
+fn base64_that_readers_decode_differently_cannot_be_checked() {
+    // The review's: one stray `=` and mail-parser realigns where Python's
+    // email, unzip, bsdtar and ditto find a ZIP with evil.exe.
+    let files = review("transfer");
+    assert_eq!(files.len(), 2);
+    for (name, raw) in files {
+        let refusal = scan(&raw, &Policy::builtin());
+        assert_eq!(
+            refusal.map(|r| r.kind),
+            Some(RefusalKind::Unchecked),
+            "{name}"
+        );
+    }
+    let headers = named("a.bin");
+    // Canonical: white space and line breaks anywhere, padding at the end.
+    for encoded in [
+        "aGVsbG8gd29ybGQh",
+        "aGVs bG8g\r\nd29y\tbGQh",
+        "aGk=",
+        "aA==",
+        "",
+    ] {
+        let raw = encoded_part(&headers, "base64", encoded);
+        assert_eq!(scan(&raw, &strict()), None, "{encoded:?}");
+    }
+    for encoded in [
+        "aGVsbG8=gd29ybGQh",
+        "aGVsbG8gd29ybGQh!",
+        "aGVsbG8gd29ybGQ",
+        "aGk",
+        "aGk==",
+        "aGk=aGk=",
+        "aGk=\r\naGk=",
+        "a===",
+        "aGVs\x0cbG8g",
+        "aGVs-bG8g",
+    ] {
+        let raw = encoded_part(&headers, "base64", encoded);
+        assert_eq!(
+            kind_name(scan(&raw, &Policy::builtin())),
+            unchecked("a.bin"),
+            "{encoded:?}"
+        );
+    }
+    // What the parser's reading holds still refuses for itself.
+    let raw = encoded_part(
+        "Content-Type: application/octet-stream; name=\"run.exe\"",
+        "base64",
+        "TVo=TVo=",
+    );
+    assert_eq!(
+        kind_name(scan(&raw, &Policy::builtin())),
+        blocked("run.exe")
+    );
+    // A text body is not swept, so its base64 is not either.
+    let raw = encoded_part("Content-Type: text/plain", "base64", "aGk=aGk=");
+    assert_eq!(scan(&raw, &Policy::builtin()), None);
+}
+
+#[test]
+fn quoted_printable_is_read_each_way_readers_read_it() {
+    let archive = zip(&[file("evil.exe", b"MZ")]);
+    let encoded = qp_encoded(&archive);
+    assert!(encoded.contains("PK=03=04"));
+    let headers = named("a.bin");
+    // Plain quoted-printable: one reading.
+    let raw = encoded_part(&headers, "quoted-printable", &encoded);
+    assert_eq!(
+        kind_name(scan(&raw, &Policy::builtin())),
+        blocked("a.bin (contains evil.exe)")
+    );
+    // An `=` that starts no escape, inside every signature: a reader that
+    // drops it finds the ZIP.
+    let stray = encoded.replace("PK=", "P=K=");
+    // `=` with trailing blanks before a line break: a reader that takes it
+    // for a soft line break finds the ZIP.
+    let blanks = encoded.replace("PK=", "P= \t\r\nK=");
+    // A bare CR after the `=`.
+    let bare_cr = encoded.replace("PK=", "P=\rK=");
+    for (what, body) in [("stray", stray), ("blanks", blanks), ("bare CR", bare_cr)] {
+        let raw = encoded_part(&headers, "quoted-printable", &body);
+        assert_eq!(
+            kind_name(scan(&raw, &Policy::builtin())),
+            blocked("a.bin (contains evil.exe)"),
+            "{what}"
+        );
+    }
+    // Each reading on its own.
+    let body = b"a=K=4Ab= \r\nc=\rd=";
+    assert_eq!(
+        transfer::quoted_printable(body, true, true),
+        b"a=KJbcd=".to_vec()
+    );
+    assert_eq!(
+        transfer::quoted_printable(body, true, false),
+        b"a=KJb= \r\nc=\rd=".to_vec()
+    );
+    assert_eq!(
+        transfer::quoted_printable(body, false, true),
+        b"aKJbcd".to_vec()
+    );
+    assert_eq!(
+        transfer::quoted_printable(body, false, false),
+        b"aKJb \r\nc\rd".to_vec()
+    );
+    assert!(!transfer::ambiguous_qp(b"a=\r\nb=4A=4a\nc=\nd"));
+    for body in [&b"a=K"[..], b"a= \r\n", b"a=\rb", b"a="] {
+        assert!(transfer::ambiguous_qp(body), "{body:?}");
+    }
+    // Readings past the parser's are charged.
+    let mut budget = Budget {
+        searched: MAX_SEARCHED - 10,
+        ..fresh()
+    };
+    let raw = encoded_part(
+        &headers,
+        "quoted-printable",
+        &encoded.replace("PK=", "P=K="),
+    );
+    let meta = crate::parse(&raw);
+    let part = &meta.body.children[1];
+    assert!(matches!(
+        transfer::readings(&raw, part, &mut budget),
+        Err(Fail::Limit)
+    ));
+}
+
+#[test]
+fn a_message_part_readers_decode_differently_cannot_be_checked() {
+    let inner = "From: a@example.org\r\nSubject: in\r\n\r\nhello\r\n";
+    let canonical = STANDARD.encode(inner);
+    let raw = encoded_part("Content-Type: message/rfc822", "base64", &canonical);
+    assert_eq!(scan(&raw, &Policy::builtin()), None);
+    let stray = format!("{}={}", &canonical[..5], &canonical[5..]);
+    let raw = encoded_part("Content-Type: message/rfc822", "base64", &stray);
+    assert_eq!(
+        scan(&raw, &Policy::builtin()).map(|r| r.kind),
+        Some(RefusalKind::Unchecked)
+    );
+    let raw = encoded_part(
+        "Content-Type: message/rfc822",
+        "quoted-printable",
+        "From: a@example.org\r\nSubject: in=K\r\n\r\nhello",
+    );
+    assert_eq!(
+        scan(&raw, &Policy::builtin()).map(|r| r.kind),
+        Some(RefusalKind::Unchecked)
+    );
+}
+
+#[test]
+fn the_names_the_review_found_untested_are_read() {
+    let p = Policy::builtin();
+    // A fold right before the extension's last letters: only the reading
+    // with folds removed has `.exe`.
+    let raw = eml(
+        "MIME-Version: 1.0\nContent-Type: application/octet-stream\n\
+         Content-Disposition: attachment; filename=\"evil.e\n xe\"\n\nx\n",
+    );
+    assert_eq!(scan(&raw, &p).map(|r| r.kind), Some(RefusalKind::Type));
+    // An unquoted value cut at a comma.
+    let raw = eml(
+        "MIME-Version: 1.0\nContent-Type: application/octet-stream\n\
+         Content-Disposition: attachment; filename=run.js,safe.txt\n\nx\n",
+    );
+    assert_eq!(kind_name(scan(&raw, &p)), blocked("run.js"));
+    // The Info-ZIP Unicode path, in the central and the local header,
+    // where the plain name says safe.txt.
+    let (_, raw) = review("names")
+        .into_iter()
+        .find(|(name, _)| name == "upath.eml")
+        .unwrap();
+    assert_eq!(
+        kind_name(scan(&raw, &p)),
+        blocked("a.zip (contains evil.exe)")
+    );
+}
