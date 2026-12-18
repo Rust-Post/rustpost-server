@@ -435,10 +435,10 @@ impl World {
                     _ => false,
                 };
                 if !ok {
-                    // The case, not the account's id.
-                    let index = self.account_index(*account);
+                    // The case only: nothing derived from the account,
+                    // which the trace before this message identifies.
                     return Err(format!(
-                        "account #{index} ({source}) trained a {} scope not its own",
+                        "an account's {source} feedback trained a {} scope not its own",
                         scope.kind
                     ));
                 }
@@ -479,7 +479,7 @@ impl World {
                 .or_default()
                 .push(row);
         }
-        for (account_index, (account, _)) in self.accounts.iter().enumerate() {
+        for (slot, (account, _)) in self.accounts.iter().enumerate() {
             for email in (0..EMAILS).chain([POISON]) {
                 // In id order.
                 let Some(rows) = by_email.get(&(*account, email)) else {
@@ -490,7 +490,7 @@ impl World {
                 };
                 // The last explicit action wins (rule 2).
                 if latest.state == FEEDBACK_TRAINED || latest.state == FEEDBACK_DONE {
-                    let digest = self.digests[&(account_index, email)].clone();
+                    let digest = self.digests[&(slot, email)].clone();
                     let scope = key_of(&Scope::User(account.to_string()));
                     let learned = self
                         .trainings
@@ -498,13 +498,13 @@ impl World {
                         .map(|l| l.label.clone());
                     if learned.as_deref() != Some(latest.label.as_str()) {
                         return Err(format!(
-                            "account #{account_index} email {email}: latest row {} says {}, the user scope holds {learned:?}",
+                            "account #{slot} email {email}: latest row {} says {}, the user scope holds {learned:?}",
                             latest.id, latest.label
                         ));
                     }
                 }
                 // The listeners heard of every learned row (rule 6).
-                let exists = matches!(self.messages.get(&(account_index, email)), Some(Some(_)));
+                let exists = matches!(self.messages.get(&(slot, email)), Some(Some(_)));
                 for row in rows {
                     let accounted = told.contains(row.id.as_str())
                         || self.tells.keys().any(|(r, _)| *r == row.id)
@@ -543,7 +543,7 @@ impl World {
                     let heard = heard_last.get(&(*account, email)).copied();
                     if heard != Some(row.label.as_str()) {
                         return Err(format!(
-                            "account #{account_index} email {email}: learned {} last, listeners last heard {heard:?}",
+                            "account #{slot} email {email}: learned {} last, listeners last heard {heard:?}",
                             row.label
                         ));
                     }
@@ -564,7 +564,7 @@ impl World {
                     .count() as u64;
                 if learned > self.policy.daily_limit + slack {
                     return Err(format!(
-                        "account #{account_index} learned {learned} in a day, over {}",
+                        "account #{slot} learned {learned} in a day, over {}",
                         self.policy.daily_limit
                     ));
                 }
@@ -1242,10 +1242,10 @@ fn user(world: &Shared, name: &'static str) -> Actor {
     let world = world.clone();
     Box::pin(async move {
         loop {
-            let (action, account, email, id) = {
+            let (action, slot, email, id) = {
                 let mut w = world.lock().unwrap();
-                let account = w.rng.below(ACCOUNTS as u64) as usize;
-                let email = if account == 0 && w.rng.chance(5) {
+                let slot = w.rng.below(ACCOUNTS as u64) as usize;
+                let email = if slot == 0 && w.rng.chance(5) {
                     POISON
                 } else {
                     w.rng.below(EMAILS as u64) as i64
@@ -1253,13 +1253,13 @@ fn user(world: &Shared, name: &'static str) -> Actor {
                 let action = w.rng.below(40);
                 // The id is made when the request is, as in Mail::spam_feedback.
                 w.next_id += 1;
-                (action, account, email, format!("{:08}", w.next_id))
+                (action, slot, email, format!("{:08}", w.next_id))
             };
             let result = match action {
                 0 => {
                     op(&world, name, "delete", false, move |w| {
-                        w.log(format!("  -> account {account} email {email} deleted"));
-                        w.messages.insert((account, email), None);
+                        w.log(format!("  -> account #{slot} email {email} deleted"));
+                        w.messages.insert((slot, email), None);
                         Ok(())
                     })
                     .await
@@ -1267,14 +1267,12 @@ fn user(world: &Shared, name: &'static str) -> Actor {
                 _ => {
                     let label = if action < 20 { "spam" } else { "ham" };
                     let mut queue = op(&world, name, "queue", true, move |w| {
-                        let account_id = w.accounts[account].0;
+                        let account_id = w.accounts[slot].0;
                         // A second a move: labels given at one time do
                         // not tie.
                         w.now += 1;
                         let now = w.now;
-                        w.log(format!(
-                            "  -> {id}: account {account} email {email} {label}"
-                        ));
+                        w.log(format!("  -> {id}: account #{slot} email {email} {label}"));
                         w.rows.insert(
                             id.clone(),
                             SpamFeedbackRecord {
