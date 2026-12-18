@@ -897,8 +897,12 @@ are additions and decisions made in `rp-store`, `rp-store-postgres`,
 - *Redirects* consume the per-account submission rate limiter; when it
   refuses, the message is kept with `redirect_limit`. The copy is checked
   first under the attachment policy of the address that received the
-  message (docs/attachments.md rule 6); when that refuses it, it is kept
-  with `redirect_attachment` and nothing of the rate is spent. The copy is
+  message (docs/attachments.md rule 6), before the rate is taken; when
+  that refuses it, it is kept with `redirect_attachment` (also when the
+  rate is used up) and nothing of the rate is spent. Once the delivery's
+  transaction is sent, the rate stays taken even if it fails or is
+  cancelled; a copy the transaction did not write (the daily limit)
+  gives it back. The copy is
   signed by the same code as submission (an extra DKIM signature of ours on top;
   the sender's stays as it was). With several targets the `Received`
   field says `for <multiple recipients>`.

@@ -363,7 +363,10 @@ impl Mail {
         Ok(self.store.org_of_domain(domain).await?)
     }
 
-    /// Delivers to the account's INBOX.
+    /// Stores in the account's INBOX, unchecked: no filter, no
+    /// attachment check. For tests only (feature `test-support`); mail
+    /// arrives through inbound SMTP or the queue.
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn deliver(&self, account: &Account, raw: Arc<Vec<u8>>) -> Result<Delivered> {
         let inbox = self
             .store
@@ -622,6 +625,7 @@ struct Queues {
 
 /// Whether the message's own tree (not inside attached messages) has a
 /// `text/calendar` or `application/ics` leaf.
+#[cfg(any(test, feature = "test-support"))]
 fn has_calendar_part(node: &BodyNode) -> bool {
     if node.is_multipart() {
         return node.children.iter().any(has_calendar_part);

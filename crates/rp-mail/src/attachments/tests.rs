@@ -609,10 +609,11 @@ async fn a_refused_attachment_counts_against_the_rate() {
     // not scanned again: the rate refuses first.
     for name in ["notes.txt", "run.exe"] {
         let raw = Arc::new(with_attachment(name, b"hi"));
-        assert!(matches!(
-            mail.submit(&ana, envelope(), raw).await,
-            Err(MailError::RateLimited)
-        ));
+        let sent = mail.submit(&ana, envelope(), raw).await;
+        assert!(
+            matches!(sent, Err(MailError::RateLimited)),
+            "{name}: {sent:?}"
+        );
     }
 }
 
@@ -747,6 +748,107 @@ async fn a_submission_whose_blob_cannot_be_stored_was_not_queued() {
     // Nothing went out, so the rate is as it was: its one send is left.
     use crate::RateLimiter;
     assert!(limiter.try_acquire(&ana.id.to_string(), 1));
+}
+
+/// Ana's mail with a sending rate of one, its store, and its limiter.
+async fn rate_of_one(
+    observer: Option<Arc<dyn crate::SubmitObserver>>,
+) -> (
+    tempfile::TempDir,
+    Mail,
+    Account,
+    Arc<rp_store_postgres::PostgresStore>,
+    Arc<crate::MemoryRateLimiter>,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(rp_store_postgres::testing::store().await);
+    let limiter = Arc::new(crate::MemoryRateLimiter::new(
+        1,
+        std::time::Duration::from_secs(3600),
+    ));
+    let policy = crate::OutboundPolicy {
+        limiter: limiter.clone(),
+        ..crate::OutboundPolicy::default()
+    };
+    let mut mail = Mail::new(
+        store.clone(),
+        Arc::new(FsBlobStore::new(dir.path().join("b"))),
+    )
+    .with_outbound_policy(policy);
+    if let Some(observer) = observer {
+        mail = mail.with_submit_observer(observer);
+    }
+    let org = mail.create_org("o").await.unwrap();
+    mail.add_domain(org, "example.org").await.unwrap();
+    let ana = mail
+        .create_user(
+            org,
+            "ana@example.org",
+            "Ana",
+            rp_core::AccountId::generate().to_string(),
+        )
+        .await
+        .unwrap();
+    (dir, mail, ana, store, limiter)
+}
+
+fn to_eva() -> crate::SubmitEnvelope {
+    crate::SubmitEnvelope {
+        mail_from: "ana@example.org".into(),
+        rcpt_to: vec!["eva@remote.test".into()],
+    }
+}
+
+/// A send whose caller goes away once the message is queued (a client
+/// that disconnects while the observer runs) keeps its rate: the message
+/// will go (RateCharge rule 2). Found by review.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_send_cancelled_after_it_was_queued_keeps_its_rate() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct Hang(Arc<AtomicBool>);
+    #[async_trait::async_trait]
+    impl crate::SubmitObserver for Hang {
+        async fn submitted(&self, _: &Account, _: Vec<crate::SentRecipient>) {
+            // Called only once the message is durable in the queue.
+            self.0.store(true, Ordering::SeqCst);
+            std::future::pending::<()>().await
+        }
+    }
+    let queued = Arc::new(AtomicBool::new(false));
+    let (_dir, mail, ana, _store, limiter) =
+        rate_of_one(Some(Arc::new(Hang(queued.clone())))).await;
+    let raw = Arc::new(with_attachment("notes.txt", b"hi"));
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        mail.submit(&ana, to_eva(), raw),
+    )
+    .await;
+    assert!(out.is_err(), "not cancelled: {out:?}");
+    assert!(queued.load(Ordering::SeqCst), "the message was queued");
+    use crate::RateLimiter;
+    assert!(
+        !limiter.try_acquire(&ana.id.to_string(), 1),
+        "the message is in the queue, but its rate was given back"
+    );
+}
+
+/// A queue write that fails keeps the rate: it was sent, and a failed
+/// write may have committed (RateCharge rule 2).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_queue_write_keeps_the_rate() {
+    let (_dir, mail, ana, store, limiter) = rate_of_one(None).await;
+    store
+        .execute_sql(
+            "CREATE FUNCTION refuse_queue() RETURNS trigger LANGUAGE plpgsql \
+             AS $$ BEGIN RAISE EXCEPTION 'injected failure'; END $$; \
+             CREATE TRIGGER refuse_queue BEFORE INSERT ON queue_message \
+             FOR EACH ROW EXECUTE FUNCTION refuse_queue();",
+        )
+        .await;
+    let raw = Arc::new(with_attachment("notes.txt", b"hi"));
+    assert!(mail.submit(&ana, to_eva(), raw).await.is_err());
+    use crate::RateLimiter;
+    assert!(!limiter.try_acquire(&ana.id.to_string(), 1));
 }
 
 /// An address without `@` reads as a NULL domain and one ending in `@` as

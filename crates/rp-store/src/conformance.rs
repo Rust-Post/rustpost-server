@@ -3539,7 +3539,8 @@ async fn deleting_an_account_removes_its_compose_data(store: Arc<dyn Store>) {
 
 fn queued(account: &Account, created_at: i64, count: usize) -> crate::NewQueuedMessage {
     let id = uuid::Uuid::now_v7().simple().to_string();
-    let checked = rp_mime::attachments::checked(id.as_bytes(), &[]).unwrap();
+    let checked =
+        rp_mime::attachments::checked(id.as_bytes(), &rp_mime::attachments::Policy::off()).unwrap();
     let row = crate::QueueRow {
         id: id.clone(),
         org_id: account.org_id,

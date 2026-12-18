@@ -28,6 +28,7 @@ uuid.workspace = true
 workspace = true
 
 [dev-dependencies]
+rp-mail = { workspace = true, features = ["test-support"] }
 async-trait.workspace = true
 rp-bus.workspace = true
 rp-blob.workspace = true

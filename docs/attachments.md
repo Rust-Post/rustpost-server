@@ -197,14 +197,19 @@ and 7z archives (only their password protection is judged).
    rate like an accepted one: an attempt is an attempt, and a costly
    message refused once is not scanned again and again for free.
    `554 5.7.1` in SMTP, `forbiddenToSend` in JMAP, with the reason of
-   section 3. A refused redirect or reply costs the account nothing. A
-   check that fails before the message is queued (a policy that cannot be
-   read, a blob that cannot be stored), or a queue row a filter's delivery
-   does not write, sends nothing either, and gives back what it took of
-   the rate: `451 4.3.0`
-   in SMTP, and in JMAP the SetError `serverFail` ("nothing was sent"),
-   never a failed method, which a client must read as "may have gone
-   out".
+   section 3. A refused redirect or reply costs the account nothing: a
+   redirect's copy is checked before the rate is taken, so a refused copy
+   is noted `redirect_attachment` even when the rate is used up. A check
+   that fails before the message is queued (a policy that cannot be read,
+   a blob that cannot be stored) sends nothing either, and gives back what
+   it took of the rate: `451 4.3.0` in SMTP, and in JMAP the SetError
+   `serverFail` ("nothing was sent"), never a failed method, which a
+   client must read as "may have gone out". Once the write that queues
+   the message is sent to the store, the rate stays taken, also when that
+   write fails or the client goes away meanwhile: a cancelled or failed
+   write may still have committed. Only a queue row that a filter's
+   delivery answers it did not write (the daily redirect limit) gives it
+   back.
 7. Local delivery from the queue (mail between users of this server, Sieve
    redirects to a local address) checks rule 5's policy for each local
    recipient as well, once the recipient is known: one gone since the
@@ -233,6 +238,11 @@ and 7z archives (only their password protection is judged).
     sees); inbound, the bytes stored, with the trace fields and the
     filter's; local delivery, the copy delivered, with its
     `Return-Path` and `Authentication-Results`.
+
+    Release note: messages already in the queue when the server is
+    upgraded to this version were never checked, and the queue does not
+    check them again for remote recipients: they are delivered unchecked.
+    Local recipients are checked as rule 7 says.
 
 ## 2. The built-in list
 

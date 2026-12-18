@@ -189,7 +189,6 @@ impl Mail {
                 observer.submitted(account, sent).await;
             }
         }
-        outgoing.queued();
         Ok(Submitted {
             id,
             recipients: count,

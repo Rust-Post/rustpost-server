@@ -1274,7 +1274,9 @@ mod tests {
     }
 
     fn queued(account: &Account, id: &str, from: &str) -> NewQueuedMessage {
-        let checked = rp_mime::attachments::checked(id.as_bytes(), &[]).unwrap();
+        let checked =
+            rp_mime::attachments::checked(id.as_bytes(), &rp_mime::attachments::Policy::off())
+                .unwrap();
         let row = rp_store::QueueRow {
             id: id.into(),
             org_id: account.org_id,

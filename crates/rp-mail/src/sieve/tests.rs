@@ -10,6 +10,8 @@ use rp_sieve::{Action, Outcome, VacationAction};
 use rp_store::Mailbox;
 use std::sync::Arc;
 
+mod rate_model;
+
 async fn mail() -> (tempfile::TempDir, Mail, Account) {
     let dir = tempfile::tempdir().unwrap();
     let store = rp_store_postgres::testing::store().await;
@@ -1431,10 +1433,11 @@ async fn redirects_are_rate_limited() {
     assert_eq!(folder(&mail, &ana, "INBOX").await.0, 1);
 }
 
-/// A redirect whose delivery fails after its copy took from the rate
-/// gives it back: when the delivery is tried again, the redirect goes.
+/// A redirect whose delivery fails once its write was sent keeps what it
+/// took from the rate: the write may have committed (RateCharge rule 2).
+/// Tried again, the redirect is past the rate.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_redirect_gives_its_rate_back_when_the_delivery_fails() {
+async fn a_redirect_keeps_its_rate_when_the_delivery_fails() {
     let (_dir, mail, ana, store) = mail_with_rate_of_one().await;
     activate(&mail, &ana, "redirect \"bo@else.test\";\r\n").await;
     store
@@ -1457,5 +1460,103 @@ async fn a_redirect_gives_its_rate_back_when_the_delivery_fails() {
         .deliver_inbound(&ana, &inbound(TO_ANA, "eva@remote.test", "ana@example.org"))
         .await
         .unwrap();
-    assert!(again.trace.redirected.is_some(), "{:?}", again.trace.notes);
+    assert!(again.trace.redirected.is_none());
+    assert!(
+        again.trace.notes.contains(&"redirect_limit"),
+        "{:?}",
+        again.trace.notes
+    );
+}
+
+/// A redirect the transaction did not write (the daily limit) gives back
+/// what it took from the rate (RateCharge rule 3).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_redirect_past_the_daily_limit_gives_its_rate_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = rp_store_postgres::testing::store().await;
+    let limiter = Arc::new(crate::MemoryRateLimiter::new(
+        2,
+        std::time::Duration::from_secs(3600),
+    ));
+    let policy = crate::OutboundPolicy {
+        limiter: limiter.clone(),
+        ..crate::OutboundPolicy::default()
+    };
+    let mail = Mail::new(
+        Arc::new(store),
+        Arc::new(FsBlobStore::new(dir.path().join("b"))),
+    )
+    .with_outbound_policy(policy);
+    let org = mail.create_org("o").await.unwrap();
+    mail.add_domain(org, "example.org").await.unwrap();
+    let ana = mail
+        .create_user(
+            org,
+            "ana@example.org",
+            "Ana",
+            rp_core::AccountId::generate().to_string(),
+        )
+        .await
+        .unwrap();
+    mail.update_sieve_settings(SieveSettingsChange {
+        max_redirects_per_day: Some(1),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    activate(&mail, &ana, "redirect \"bo@else.test\";\r\n").await;
+    for expected in [None, Some("redirect_daily_limit")] {
+        let outcome = mail
+            .deliver_inbound(&ana, &inbound(TO_ANA, "eva@remote.test", "ana@example.org"))
+            .await
+            .unwrap();
+        assert_eq!(outcome.trace.redirected.is_none(), expected.is_some());
+        if let Some(note) = expected {
+            assert!(
+                outcome.trace.notes.contains(&note),
+                "{:?}",
+                outcome.trace.notes
+            );
+        }
+    }
+    // One send of the two is left: the second redirect gave its back.
+    use crate::RateLimiter;
+    assert!(limiter.try_acquire(&ana.id.to_string(), 1));
+}
+
+/// docs/sieve.md: a redirect's copy is checked before the rate is taken.
+/// A refused copy is noted `redirect_attachment` even past the rate, and
+/// costs nothing of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_redirect_is_checked_before_the_rate() {
+    let (_dir, mail, ana, _store) = mail_with_rate_of_one().await;
+    activate(&mail, &ana, "redirect \"bo@else.test\";\r\n").await;
+    // Refused with the rate free: it stays free.
+    let refused = mail
+        .deliver_inbound(
+            &ana,
+            &inbound(PROGRAM, "eva@remote.test", "ana@example.org"),
+        )
+        .await
+        .unwrap();
+    assert!(
+        refused.trace.notes.contains(&"redirect_attachment"),
+        "{:?}",
+        refused.trace.notes
+    );
+    let first = mail
+        .deliver_inbound(&ana, &inbound(TO_ANA, "eva@remote.test", "ana@example.org"))
+        .await
+        .unwrap();
+    assert!(first.trace.redirected.is_some(), "{:?}", first.trace.notes);
+    // Refused past the rate: still noted as refused.
+    let refused = mail
+        .deliver_inbound(
+            &ana,
+            &inbound(PROGRAM, "eva@remote.test", "ana@example.org"),
+        )
+        .await
+        .unwrap();
+    assert!(refused.trace.redirected.is_none());
+    assert_eq!(refused.trace.notes, ["redirect_attachment"]);
 }

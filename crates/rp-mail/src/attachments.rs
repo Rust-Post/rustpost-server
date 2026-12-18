@@ -315,14 +315,14 @@ impl Mail {
             .map_err(|error| MailError::Scan(error.to_string()))
     }
 
-    /// The scan of `raw` under `policies`, off the async workers: the
-    /// proof that these bytes were checked, or the refusal.
+    /// The scan of `raw` under `policy`, off the async workers: the proof
+    /// that these bytes were checked under it, or the refusal.
     pub(crate) async fn attachment_checked(
         &self,
         raw: Arc<Vec<u8>>,
-        policies: Vec<Policy>,
+        policy: Policy,
     ) -> Result<std::result::Result<rp_mime::attachments::Checked, Refusal>> {
-        tokio::task::spawn_blocking(move || rp_mime::attachments::checked(&raw, &policies))
+        tokio::task::spawn_blocking(move || rp_mime::attachments::checked(&raw, &policy))
             .await
             .map_err(|error| MailError::Scan(error.to_string()))
     }

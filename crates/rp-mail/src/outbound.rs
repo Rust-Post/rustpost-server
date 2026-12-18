@@ -53,33 +53,87 @@ pub(crate) struct Draft<'a> {
     pub now: i64,
 }
 
-/// What a message took from its account's sending rate. It is given back
-/// when this is dropped, unless [`RateCharge::keep`] said the message was
-/// queued (or was refused, for a kind whose refusals count): a failure
-/// anywhere between taking it and the queue's transaction gives it back.
+/// What a message took from its account's sending rate. It keeps these
+/// rules, whatever await point the future that holds it is dropped at:
+///
+/// 1. Before the write that queues the row is sent to the store, a drop
+///    or a failure gives the rate back: nothing can have been queued.
+/// 2. Once that write is sent ([`RateCharge::sent`]), the rate stays
+///    taken, on a drop and on an error alike: a cancelled or failed write
+///    may still have committed.
+/// 3. Only an answer that says the row was not written
+///    ([`RateCharge::not_written`]) gives it back after that.
+/// 4. A kept charge ([`RateCharge::keep`]) is never given back.
+/// 5. A charge exists only once taken: when the rate refuses, nothing is
+///    given back.
+///
+/// So the rate given back implies no row, and a row implies the rate
+/// taken.
 pub(crate) struct RateCharge {
     limiter: Arc<dyn crate::RateLimiter>,
     key: String,
     cost: u32,
-    kept: bool,
+    state: Charge,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Charge {
+    /// Taken; the write is not sent yet (rule 1).
+    Taken,
+    /// The write was sent (rules 2 and 3).
+    Sent,
+    /// Taken for good, or given back: nothing more to do on a drop.
+    Settled,
 }
 
 impl RateCharge {
+    /// Takes `cost` from `key`'s rate, or `None` when that would pass it.
+    pub(crate) fn take(
+        limiter: Arc<dyn crate::RateLimiter>,
+        key: String,
+        cost: u32,
+    ) -> Option<Self> {
+        // Built only when taken: a guard dropped here would give back
+        // what was never taken.
+        if !limiter.try_acquire(&key, cost) {
+            return None;
+        }
+        Some(Self {
+            limiter,
+            key,
+            cost,
+            state: Charge::Taken,
+        })
+    }
+
+    /// The write that queues the row is about to be sent: from here on the
+    /// rate stays taken (rule 2).
+    pub(crate) fn sent(&mut self) {
+        self.state = Charge::Sent;
+    }
+
+    /// Taken for good (rule 4).
     pub(crate) fn keep(mut self) {
-        self.kept = true;
+        self.state = Charge::Settled;
+    }
+
+    /// The store answered that the row was not written (rule 3).
+    pub(crate) fn not_written(mut self) {
+        self.state = Charge::Settled;
+        self.limiter.refund(&self.key, self.cost);
     }
 }
 
 impl Drop for RateCharge {
     fn drop(&mut self) {
-        if !self.kept {
+        if self.state == Charge::Taken {
             self.limiter.refund(&self.key, self.cost);
         }
     }
 }
 
 /// A message checked and stored, the row that queues it, and what it took
-/// from the rate until the row is written.
+/// from the rate.
 pub(crate) struct Outgoing {
     message: NewQueuedMessage,
     raw: Arc<Vec<u8>>,
@@ -96,37 +150,52 @@ impl Outgoing {
         &self.raw
     }
 
-    /// The row was written: what it took from the rate stays taken.
-    pub(crate) fn queued(self) {
+    /// The write that queues the row is about to be sent: the rate stays
+    /// taken from now on.
+    pub(crate) fn sending(&mut self) {
+        if let Some(charge) = self.charge.as_mut() {
+            charge.sent();
+        }
+    }
+
+    /// The store answered that the row was not written: the rate goes
+    /// back.
+    pub(crate) fn not_written(self) {
         if let Some(charge) = self.charge {
-            charge.keep();
+            charge.not_written();
         }
     }
 }
 
+/// The proof was made under the policy the message's kind names.
+fn proof_under(checked: &rp_mime::attachments::Checked, policy: &Policy) -> Result<()> {
+    if checked.policy() == policy {
+        Ok(())
+    } else {
+        Err(MailError::Scan("checked under another policy".into()))
+    }
+}
+
 impl Mail {
-    /// Takes `draft`'s cost from the sending rate (`RateLimited`), signs
-    /// its message, checks the signed bytes against the policy it names
-    /// (`Attachment` when refused), and stores its blob. The row it
-    /// returns is sealed by the scan's proof of those very bytes, so it
-    /// cannot be built otherwise, and is written by
-    /// [`Mail::queue_outgoing`] or in a filter's delivery transaction,
-    /// which then call [`Outgoing::queued`]. The rate is given back on any
-    /// failure, and on a refusal unless refusals count.
+    /// Signs `draft`'s message, checks the signed bytes against the policy
+    /// it names (`Attachment` when refused), takes its cost from the
+    /// sending rate (`RateLimited`), and stores its blob. A kind whose
+    /// refusals count (a submission) takes the rate first, so a refusal
+    /// costs it; another (a redirect) only once its copy passed. The row
+    /// it returns is sealed by the scan's proof of those very bytes under
+    /// that policy, and is written by [`Mail::queue_outgoing`] or in a
+    /// filter's delivery transaction, which call [`Outgoing::sending`]
+    /// first. Until then a failure or a drop gives the rate back.
     pub(crate) async fn outgoing(&self, draft: Draft<'_>) -> Result<Outgoing> {
-        let mut charge = None;
-        if let Some(cost) = draft.rate {
-            let key = draft.account.id.to_string();
-            if !self.policy.limiter.try_acquire(&key, cost) {
-                return Err(MailError::RateLimited);
-            }
-            charge = Some(RateCharge {
-                limiter: self.policy.limiter.clone(),
-                key,
-                cost,
-                kept: false,
-            });
-        }
+        let key = draft.account.id.to_string();
+        let take = |cost| {
+            RateCharge::take(self.policy.limiter.clone(), key.clone(), cost)
+                .ok_or(MailError::RateLimited)
+        };
+        let mut charge = match draft.rate {
+            Some(cost) if draft.refusal_counts => Some(take(cost)?),
+            _ => None,
+        };
         let raw = Arc::new(self.sign_outbound(draft.bytes, draft.mail_from).await?);
         let policy = match draft.policy {
             PolicyOf::Notice => Policy::builtin(),
@@ -139,17 +208,19 @@ impl Mail {
                 self.attachment_policy_of(&domain).await?
             }
         };
-        let checked = match self.attachment_checked(raw.clone(), vec![policy]).await? {
+        let checked = match self.attachment_checked(raw.clone(), policy.clone()).await? {
             Ok(checked) => checked,
             Err(refusal) => {
-                if draft.refusal_counts
-                    && let Some(charge) = charge
-                {
+                if let Some(charge) = charge {
                     charge.keep();
                 }
                 return Err(MailError::Attachment(refusal));
             }
         };
+        proof_under(&checked, &policy)?;
+        if let (Some(cost), None) = (draft.rate, charge.as_ref()) {
+            charge = Some(take(cost)?);
+        }
         let blob_hash = self.blobs.put(draft.account.org_id, raw.clone()).await?;
         let retry_for = i64::try_from(self.policy.retry_for.as_secs()).unwrap_or(i64::MAX);
         let row = QueueRow {
@@ -175,16 +246,12 @@ impl Mail {
     }
 
     /// Queues a submission's message: the only call of `Store::enqueue`.
-    /// A failure leaves the rate taken: the queue may have the message.
-    pub(crate) async fn queue_outgoing(&self, outgoing: Outgoing) -> Result<Outgoing> {
-        let written = self.store.enqueue(outgoing.message.clone()).await;
-        match written {
-            Ok(()) => Ok(outgoing),
-            Err(error) => {
-                outgoing.queued();
-                Err(error.into())
-            }
-        }
+    /// The rate stays taken from the moment the write is sent, whatever
+    /// comes back: the queue may have the message.
+    pub(crate) async fn queue_outgoing(&self, mut outgoing: Outgoing) -> Result<Outgoing> {
+        outgoing.sending();
+        self.store.enqueue(outgoing.message.clone()).await?;
+        Ok(outgoing)
     }
 }
 
@@ -210,7 +277,9 @@ mod tests {
     }
 
     /// A second line behind the sealed queue row: no other source file
-    /// outside the store makes a queue row or calls `enqueue`. Tests may.
+    /// outside the store names the sealed row's type or the queue row (so
+    /// a renamed import is found by its `use`), or calls `enqueue`, as a
+    /// method or as `Store::enqueue(..)`. Tests may.
     #[test]
     fn only_this_module_queues() {
         let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
@@ -229,7 +298,7 @@ mod tests {
         let mut found = Vec::new();
         for path in files.iter().filter(|p| !allowed(p)) {
             let text = std::fs::read_to_string(path).unwrap();
-            for needle in ["NewQueuedMessage::new(", ".enqueue("] {
+            for needle in ["NewQueuedMessage", "QueueRow", "enqueue("] {
                 if text.contains(needle) {
                     found.push(format!("{}: {needle}", path.display()));
                 }
@@ -247,10 +316,20 @@ mod sealed {
     use rp_core::{AccountId, BlobHash, OrgId};
     use rp_store::{NewQueuedMessage, QueueRow};
 
+    /// A proof counts only under the policy it was made under.
+    #[test]
+    fn a_proof_names_its_policy() {
+        use rp_mime::attachments::Policy;
+        let off = rp_mime::attachments::checked(b"hello", &Policy::off()).unwrap();
+        assert!(super::proof_under(&off, &Policy::off()).is_ok());
+        assert!(super::proof_under(&off, &Policy::builtin()).is_err());
+    }
+
     /// A queue row is made only with the proof for its blob's bytes.
     #[test]
     fn a_queue_row_needs_the_proof_for_its_bytes() {
-        let checked = rp_mime::attachments::checked(b"hello", &[]).unwrap();
+        let checked =
+            rp_mime::attachments::checked(b"hello", &rp_mime::attachments::Policy::off()).unwrap();
         let row = |hash: &str| QueueRow {
             id: "q1".into(),
             org_id: OrgId::generate(),
@@ -263,7 +342,8 @@ mod sealed {
             recipients: Vec::new(),
         };
         assert!(NewQueuedMessage::new(row(checked.sha256()), &checked).is_some());
-        let other = rp_mime::attachments::checked(b"hellO", &[]).unwrap();
+        let other =
+            rp_mime::attachments::checked(b"hellO", &rp_mime::attachments::Policy::off()).unwrap();
         assert!(NewQueuedMessage::new(row(other.sha256()), &checked).is_none());
         // The hash is the blob store's name for the same bytes.
         assert_eq!(rp_blob::hash_of(b"hello").0, checked.sha256());

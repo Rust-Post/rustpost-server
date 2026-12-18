@@ -12,7 +12,7 @@ use crate::outbound::{Draft, Outgoing, PolicyOf};
 use crate::{Account, Mail, MailError, Refusal, Result, SubmitOrigin, unix_now};
 use rp_core::{MailboxId, domain_of, normalize_address};
 use rp_store::sieve::{NewDelivery, ReplyClaim, ReplyWritten, ScriptErrorRecord};
-use rp_store::{KeywordSet, Mailbox, NewEmail, NewQueuedMessage};
+use rp_store::{KeywordSet, Mailbox, NewEmail};
 use std::sync::Arc;
 
 /// The normalised domain of an address, for a queue row.
@@ -37,17 +37,20 @@ fn union(a: &KeywordSet, b: &KeywordSet) -> KeywordSet {
 }
 
 /// A message queued in the delivery transaction, and what to trace for it
-/// once that commits. What it took from the rate is given back if it is
-/// dropped before [`Outgoing::queued`]: a failure before the transaction
-/// commits, or a row the transaction did not write.
+/// once that commits. What it took from the rate follows `RateCharge`'s
+/// rules (crate::outbound): given back if dropped before
+/// [`Outgoing::sending`], kept once the transaction was sent, and given
+/// back after that only by [`Outgoing::not_written`].
 struct Queued {
     outgoing: Outgoing,
     origin: SubmitOrigin,
 }
 
-impl Queued {
-    fn message(&self) -> &NewQueuedMessage {
-        self.outgoing.message()
+impl std::ops::Deref for Queued {
+    type Target = Outgoing;
+
+    fn deref(&self) -> &Outgoing {
+        &self.outgoing
     }
 }
 
@@ -401,6 +404,12 @@ impl Mail {
             notices: Vec::new(),
             script_error,
         };
+        // The write that may queue the redirect is sent: from here on its
+        // rate stays taken, unless the answer says it was not written
+        // (docs/attachments.md rule 6; a cancelled write may commit).
+        if let Some(q) = redirect.as_mut() {
+            q.outgoing.sending();
+        }
         let written = self
             .sieve_store()
             .deliver_planned(delivery)
@@ -414,11 +423,9 @@ impl Mail {
                 queue_ids.push(q.message().id.clone());
                 self.trace_queued(account, &q, now);
                 trace.redirected = Some((plan.redirects.clone(), q.message().id.clone()));
-                // Written: what it took from the rate stays taken.
-                q.outgoing.queued();
             } else {
-                // Not written (the daily limit): dropped, it gives back
-                // what it took.
+                // Not written (the daily limit): what it took goes back.
+                q.outgoing.not_written();
                 trace.notes.push(Note::RedirectDailyLimit.as_str());
             }
         }
