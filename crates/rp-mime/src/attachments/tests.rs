@@ -3029,10 +3029,14 @@ fn chance_bytes_that_look_like_a_header_are_not_unchecked() {
         scan_one("photo.jpg", &named_exe, &p),
         blocked("photo.jpg (contains inner.exe)")
     );
-    // At the start of the bytes a streaming reader follows it, but its
-    // data runs past the end: cut short, not missing (only an entry a
-    // central header lists can miss its data).
-    assert_eq!(scan_one("a.zip", &lone_local("inner.zip"), &p), None);
+    // At the start of the bytes a streaming reader follows it. Its data
+    // runs past the end: cut short, not missing, but what is there must
+    // still read as the archive its name claims (rule 4).
+    assert_eq!(
+        scan_one("a.zip", &lone_local("inner.zip"), &p),
+        unchecked("a.zip (contains inner.zip)")
+    );
+    assert_eq!(scan_one("a.zip", &lone_local("inner.txt"), &p), None);
     assert_eq!(
         scan_one("a.zip", &lone_local("inner.exe"), &p),
         blocked("a.zip (contains inner.exe)")
@@ -4259,7 +4263,8 @@ fn a_streamed_entry_past_the_end_is_read_as_far_as_it_goes() {
         scan_one("outer.zip", &half, &p).map(|r| r.0),
         Some(RefusalKind::Type)
     );
-    // ... and claims no archive: nothing in it named, clean.
+    // ... and what it gave still reads as the archive it is named: clean
+    // when it does, nothing in it being named.
     let quiet = zip(&[file("a.txt", &[7u8; 20_000]), file("b.txt", b"x")]);
     let packed = deflated(&quiet);
     let cut = streamed("a.zip", 8, &packed[..packed.len() / 2], 1000);
@@ -4270,9 +4275,14 @@ fn a_streamed_entry_past_the_end_is_read_as_far_as_it_goes() {
         scan_one("outer.zip", &damaged, &p).map(|r| r.0),
         Some(RefusalKind::Unchecked)
     );
-    // Cut short, what is there claims nothing, stored or deflated.
+    // Cut short, an entry named as an archive whose bytes read as none
+    // cannot be checked, stored or deflated: the sender chooses the size
+    // (rule 4).
     let stored = streamed("a.zip", 0, b"PK\x03\x04 damaged", 10);
-    assert_eq!(scan_one("outer.zip", &stored, &p), None);
+    assert_eq!(
+        scan_one("outer.zip", &stored, &p),
+        unchecked("outer.zip (contains a.zip)")
+    );
     let mut noise = Vec::new();
     let mut x: u32 = 1;
     for _ in 0..4000 {
@@ -4281,7 +4291,113 @@ fn a_streamed_entry_past_the_end_is_read_as_far_as_it_goes() {
     }
     let packed = deflated(&noise);
     let cut = streamed("a.zip", 8, &packed[..packed.len() / 2], 1000);
+    assert_eq!(
+        scan_one("outer.zip", &cut, &p),
+        unchecked("outer.zip (contains a.zip)")
+    );
+    // An entry that claims nothing, cut short, is read for its names only.
+    let cut = streamed("noise.bin", 8, &packed[..packed.len() / 2], 1000);
     assert_eq!(scan_one("outer.zip", &cut, &p), None);
+}
+
+/// Raw deflate of `data` flushed at a block boundary, without its final
+/// block: every byte is there, the stream never ends.
+fn sync_flushed(data: &[u8]) -> Vec<u8> {
+    let mut d = flate2::Compress::new(flate2::Compression::default(), false);
+    let mut out = Vec::with_capacity(data.len() + 1024);
+    d.compress_vec(data, &mut out, flate2::FlushCompress::Sync)
+        .unwrap();
+    out
+}
+
+#[test]
+fn an_archive_that_cannot_be_read_is_unchecked_however_its_size_is_stated() {
+    // A 7z whose header the scan cannot unpack, under blockEncrypted.
+    let seven = fixture("aes-bzip2.7z");
+    let p = strict();
+    let exact = streamed("a.7z", 0, &seven, 0);
+    assert_eq!(
+        scan_one("outer.zip", &exact, &p),
+        unchecked("outer.zip (contains a.7z)")
+    );
+    // Stated one byte past the end: cut short, still unchecked.
+    let cut = streamed("a.7z", 0, &seven, 1);
+    assert_eq!(
+        scan_one("outer.zip", &cut, &p),
+        unchecked("outer.zip (contains a.7z)")
+    );
+    // Deflated without its final block, at the exact size and past it.
+    let flushed = sync_flushed(&seven);
+    for extra in [0, 1] {
+        let entry = streamed("a.7z", 8, &flushed, extra);
+        assert_eq!(
+            scan_one("outer.zip", &entry, &p),
+            unchecked("outer.zip (contains a.7z)"),
+            "{extra}"
+        );
+    }
+    // A ZIP deflated without its final block, at the exact size: the
+    // stream never ends, so the entry is unreadable, and claimed.
+    let inner = zip(&[file("notes.txt", b"hello")]);
+    let entry = streamed("a.zip", 8, &sync_flushed(&inner), 0);
+    assert_eq!(
+        scan_one("outer.zip", &entry, &Policy::builtin()),
+        unchecked("outer.zip (contains a.zip)")
+    );
+}
+
+#[test]
+fn a_header_whose_sizes_cannot_be_read_keeps_its_names() {
+    // The second local header's ZIP64 field holds only the size that is
+    // saturated: libarchive reads it and extracts evil.exe.
+    let mut stream = local_zip64("a.txt", 0, b"hello");
+    stream.truncate(stream.len() - b"hello".len() - 16);
+    stream.extend_from_slice(&5u64.to_le_bytes());
+    stream.extend_from_slice(&5u64.to_le_bytes());
+    stream.extend_from_slice(b"hello");
+    let mut evil = b"PK\x03\x04\x2d\x00\x00\x00\x00\x00".to_vec();
+    evil.extend_from_slice(&[0; 8]);
+    evil.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    evil.extend_from_slice(&2u32.to_le_bytes());
+    evil.extend_from_slice(&8u16.to_le_bytes());
+    evil.extend_from_slice(&12u16.to_le_bytes());
+    evil.extend_from_slice(b"evil.exe");
+    evil.extend_from_slice(&[1, 0, 8, 0]);
+    evil.extend_from_slice(&2u64.to_le_bytes());
+    evil.extend_from_slice(b"MZ");
+    stream.extend_from_slice(&evil);
+    assert_eq!(
+        scan_one("a.zip", &stream, &Policy::builtin()),
+        blocked("a.zip (contains evil.exe)")
+    );
+    // The one value is the compressed size: the stream is followed past
+    // it to the next entry.
+    let mut walked = evil.clone();
+    walked[30..38].copy_from_slice(b"note.txt");
+    walked.extend(local_zip64("b.txt", 0x0001, b"secret"));
+    assert_eq!(scan_one("a.zip", &walked, &strict()), locked("a.zip"));
+    // With an empty ZIP64 field, or one cut by the end, the name stays.
+    for tail in [&[1u8, 0, 0, 0][..], &[1, 0, 8, 0, 2][..]] {
+        let mut evil = evil[..30 + 8].to_vec();
+        evil[28..30].copy_from_slice(&(tail.len() as u16 + 4).to_le_bytes());
+        evil.extend_from_slice(tail);
+        assert_eq!(
+            scan_one("a.zip", &evil, &Policy::builtin()),
+            blocked("a.zip (contains evil.exe)"),
+            "{tail:?}"
+        );
+    }
+    // A central header whose extra field runs past the end keeps its name.
+    let mut archive = zip(&[file("evil.exe", b"MZ")]);
+    let central = archive.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+    archive.truncate(central + 46 + 8);
+    archive[central + 30..central + 32].copy_from_slice(&40u16.to_le_bytes());
+    // Its local header is renamed: only the central one names evil.exe.
+    archive[30..38].copy_from_slice(b"evil.txt");
+    assert_eq!(
+        scan_one("a.zip", &archive, &Policy::builtin()),
+        blocked("a.zip (contains evil.exe)")
+    );
 }
 
 /// A local header whose sizes are in its ZIP64 extra field.

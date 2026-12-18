@@ -19,9 +19,8 @@
 //! header no central header points at.
 
 use super::{Budget, Fail};
-use flate2::read::DeflateDecoder;
+use flate2::{Decompress, FlushDecompress, Status};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::io::Read;
 
 const EOCD: &[u8] = b"PK\x05\x06";
 const EOCD64_LOCATOR: &[u8] = b"PK\x06\x07";
@@ -318,28 +317,20 @@ impl<'a> Archive<'a> {
         head: Option<usize>,
         budget: &mut Budget,
     ) -> Result<Vec<u8>, Fail> {
-        self.read_entry(entry, head, budget).map(|(out, _)| out)
+        self.read_entry(entry, head, budget)
     }
 
-    /// All of the entry's content, and whether it is whole. An entry cut
-    /// short ([`Entry::cut`]) gives what a streaming reader gets from the
-    /// bytes there: whole when its deflate stream ends in them, else what
-    /// inflated before they ran out (stored, never whole). Any other entry
-    /// is whole or `Unreadable`, as [`Archive::extract`] says.
-    pub fn extract_whole(
-        &self,
-        entry: &Entry,
-        budget: &mut Budget,
-    ) -> Result<(Vec<u8>, bool), Fail> {
-        self.read_entry(entry, None, budget)
-    }
-
+    /// See [`Archive::extract`]. A deflate stream is whole only when it
+    /// reaches its end (its final block): one that stops before it is
+    /// `Unreadable`, unless the entry is cut short ([`Entry::cut`]), which
+    /// gives what inflated before its bytes ran out, as a streaming reader
+    /// does; stored data cut short gives what is there.
     fn read_entry(
         &self,
         entry: &Entry,
         head: Option<usize>,
         budget: &mut Budget,
-    ) -> Result<(Vec<u8>, bool), Fail> {
+    ) -> Result<Vec<u8>, Fail> {
         let Some((start, len)) = entry.data else {
             return Err(Fail::Unreadable);
         };
@@ -360,16 +351,11 @@ impl<'a> Archive<'a> {
                 }
                 budget.input(out.len())?;
                 budget.output(out.len())?;
-                Ok((out.to_vec(), !entry.cut))
+                Ok(out.to_vec())
             }
             METHOD_DEFLATED => {
                 let fed = &input[..input.len().min(budget.input_left())];
-                let mut inflater = DeflateDecoder::new(fed);
-                let mut out = Vec::new();
-                let read = (&mut inflater)
-                    .take(u64::try_from(cap).unwrap_or(u64::MAX).saturating_add(1))
-                    .read_to_end(&mut out);
-                let consumed = usize::try_from(inflater.total_in()).unwrap_or(usize::MAX);
+                let (mut out, consumed, ended) = inflate(fed, cap.saturating_add(1));
                 budget.input(consumed)?;
                 budget.output(out.len())?;
                 // Out of input budget before the data ended.
@@ -377,17 +363,47 @@ impl<'a> Archive<'a> {
                 match head {
                     Some(n) if out.len() >= n => {
                         out.truncate(n);
-                        Ok((out, true))
+                        Ok(out)
                     }
                     _ if starved => Err(Fail::Limit),
-                    Some(_) => Ok((out, true)),
+                    Some(_) => Ok(out),
                     None if out.len() > cap => Err(Fail::Limit),
-                    None if read.is_err() && !entry.cut => Err(Fail::Unreadable),
-                    None => Ok((out, read.is_ok())),
+                    None if !ended && !entry.cut => Err(Fail::Unreadable),
+                    None => Ok(out),
                 }
             }
-            _ if head.is_some() => Ok((Vec::new(), true)),
+            _ if head.is_some() => Ok(Vec::new()),
             _ => Err(Fail::Unreadable),
+        }
+    }
+}
+
+/// Inflates raw deflate data into at most `limit` bytes: what came out,
+/// the input read, and whether the stream reached its end. A stream that
+/// is damaged, or whose input runs out first, stops where it is.
+fn inflate(fed: &[u8], limit: usize) -> (Vec<u8>, usize, bool) {
+    const STEP: usize = 64 << 10;
+    let mut inflater = Decompress::new(false);
+    let mut out = Vec::new();
+    let read = |inflater: &Decompress| usize::try_from(inflater.total_in()).unwrap_or(usize::MAX);
+    loop {
+        if out.len() >= limit {
+            out.truncate(limit);
+            return (out, read(&inflater), false);
+        }
+        out.reserve_exact(STEP.min(limit - out.len()));
+        let (before_in, before_out) = (inflater.total_in(), inflater.total_out());
+        let rest = fed.get(read(&inflater)..).unwrap_or_default();
+        match inflater.decompress_vec(rest, &mut out, FlushDecompress::None) {
+            Ok(Status::StreamEnd) => {
+                out.truncate(limit);
+                return (out, read(&inflater), true);
+            }
+            Ok(_) if inflater.total_in() == before_in && inflater.total_out() == before_out => {
+                return (out, read(&inflater), false);
+            }
+            Ok(_) => {}
+            Err(_) => return (out, read(&inflater), false),
         }
     }
 }
@@ -598,8 +614,12 @@ fn central(data: &[u8], at: usize) -> Option<(Header, u64, NameBytes<'_>)> {
     let disk = u32::from(u16_at(data, at + 34)?);
     let name_at = at.checked_add(CENTRAL_LEN)?;
     let extra_at = name_at.checked_add(name_len)?;
+    // A header gives its names once its fixed part and its name are in
+    // the bytes: no field after them can take them away (rule 2). An
+    // extra field cut by the end is read as far as it goes.
     let name = data.get(name_at..extra_at)?;
-    let extra = data.get(extra_at..extra_at.checked_add(extra_len)?)?;
+    let extra_end = extra_at.saturating_add(extra_len).min(data.len());
+    let extra = data.get(extra_at..extra_end).unwrap_or_default();
     // Only the saturated fields are there, in this order (APPNOTE 4.5.3).
     for (_, field) in extra_fields(extra).filter(|(id, _)| *id == EXTRA_ZIP64) {
         let mut values = field
@@ -637,28 +657,43 @@ fn local_entry<'a>(
     let flags = u16_at(data, at + 6)?;
     let method = u16_at(data, at + 8)?;
     let mut compressed = u64::from(u32_at(data, at + 18)?);
+    let mut uncompressed = u64::from(u32_at(data, at + 22)?);
     let name_len = usize::from(u16_at(data, at + 26)?);
     let extra_len = usize::from(u16_at(data, at + 28)?);
+    // A header gives its names once its fixed part and its name are in the
+    // bytes: no size, extra field or data after them can take them away
+    // (rule 2). A size that cannot be read makes the entry cut short.
     let name_at = at.checked_add(LOCAL_LEN)?;
     let extra_at = name_at.checked_add(name_len)?;
-    let start = extra_at.checked_add(extra_len)?;
     let name = data.get(name_at..extra_at)?;
-    let extra = data.get(extra_at..start)?;
-    for (id, field) in extra_fields(extra) {
-        // Both sizes are there, uncompressed first (APPNOTE 4.5.3).
-        if id == EXTRA_ZIP64 && compressed == SATURATED {
-            compressed = u64_at(field, 8)?;
+    let start = extra_at.saturating_add(extra_len).min(data.len());
+    let extra = data.get(extra_at..start).unwrap_or_default();
+    // One value per saturated size, uncompressed first (APPNOTE 4.5.3), as
+    // libarchive reads it; a value that is not there leaves the size
+    // unknown.
+    for (_, field) in extra_fields(extra).filter(|(id, _)| *id == EXTRA_ZIP64) {
+        let mut values = field
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| u64::from_le_bytes(*c));
+        for value in [&mut uncompressed, &mut compressed] {
+            if *value == SATURATED {
+                match values.next() {
+                    Some(v) => *value = v,
+                    None => break,
+                }
+            }
         }
     }
     let len = if flags & FLAG_DESCRIPTOR != 0 && compressed == 0 {
         let next = signatures.partition_point(|&s| s < start);
         signatures.get(next).copied().unwrap_or(data.len()) - start
     } else {
-        usize::try_from(compressed).ok()?
+        usize::try_from(compressed).unwrap_or(usize::MAX)
     };
     let fits = start.checked_add(len).is_some_and(|end| end <= data.len());
-    // Past the end, the data is what is there (`start` is within the
-    // bytes: the name and extra field before it are).
+    // Past the end, the data is what is there.
     let (data_range, cut) = if fits {
         (Some((start, len)), false)
     } else {

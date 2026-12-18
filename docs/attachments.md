@@ -95,8 +95,12 @@ whole ZIP.
    directory, raw offsets, local headers skipped by their sizes, which
    extractors do differently): it sweeps the archive's bytes once for
    every local (`PK\x03\x04`) and central (`PK\x01\x02`) header
-   signature, at any offset, and every header that parses within the
-   bytes gives its names (the header's and its Info-ZIP Unicode path).
+   signature, at any offset, and every header whose fixed fields and name
+   are within the bytes gives its names (the header's, and the Info-ZIP
+   Unicode path of as much of its extra field as is there), whatever its
+   sizes and extra field say: a size that cannot be read makes the entry
+   cut short or missing, never nameless. A ZIP64 field gives one value per
+   saturated size, in order, as libarchive reads it.
    An entry is listed only when a reader follows it: a central header
    inside the directory an end record gives (every end record is read),
    the local header such a central header points at (through its own
@@ -109,13 +113,17 @@ whole ZIP.
    past its end is not missing. Only a listed entry is refused as
    encrypted (with a method ZIP defines) or is claimed to be an archive by
    its name or first bytes, and only one a central header lists counts as
-   missing when its data is not there. A streamed entry whose stated size
-   runs past the end is read as streaming readers read it, from the bytes
-   that are there: a deflate stream that ends in them is the whole entry,
-   read like any other (Archive Utility extracts it); one that stops short
-   (a document cut short, as in the returned copy of a bounce), or stored
-   data cut short, gives what is there, which is read for its names and
-   claims no archive. An empty entry or part holds nothing, whatever its
+   missing when its data is not there. A deflate stream is whole only when
+   it reaches its final block: one that stops before it is damaged. A
+   streamed entry whose stated size runs past the end (one cut short) is
+   read as streaming readers read it, from the bytes that are there: its
+   deflate stream as far as it goes, or its stored bytes. What that gives
+   is read like any entry: the size is the sender's to state, so an entry
+   its name or first bytes claim is an archive must still read as one
+   (rule 4), whole or not. A cut ZIP reads as one as far as its headers
+   go; a RAR or 7z cut short does not. An entry that claims nothing (the
+   parts of a document cut short, as in the returned copy of a bounce) is
+   read for its names. An empty entry or part holds nothing, whatever its
    name says. Any other header (compressed data that happens to parse, a
    chance signature in a photo) only adds names, and is opened only for
    the names it may hold. AppleDouble files (`._name`, anything under
@@ -168,9 +176,11 @@ whole ZIP.
    claim is an archive in which no header and no end record parses, or
    where no RAR or 7z signature is; an entry a central header lists whose
    data cannot be found, and a ZIP entry known by its name to be an
-   archive but packed with a method the scan does not inflate (a streamed
-   entry that no central header lists is never missing, but is read as
-   far as its bytes go: rule 2); a ZIP
+   archive but packed with a method the scan does not inflate, or whose
+   deflate stream does not reach its end; an entry cut short (rule 2)
+   that its name or first bytes claim is an archive, and whose bytes read
+   as none (an entry cut short is never missing, and one that claims
+   nothing is never unchecked); a ZIP
    nested deeper than rule 2 opens (a RAR or 7z there too under
    `blockEncrypted`); and,
    under `blockEncrypted`, a 7z header packed with a coder the scan cannot
