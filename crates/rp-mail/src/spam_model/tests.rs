@@ -1139,7 +1139,8 @@ async fn corpus_rows_go_with_the_account_and_expire_after_corpus_days() {
         .add_user(NewUser {
             address: "ana@example.org".into(),
             display_name: "Ana".into(),
-            password: "a long enough password 1".into(),
+            // Never used to sign in: generated, not written here.
+            password: rp_core::AccountId::generate().to_string(),
             quota_bytes: None,
             grants: vec![],
             directory: None,

@@ -209,12 +209,12 @@ impl TrainingListener for CampaignTrainer {
     fn trained<'a>(
         &'a self,
         event: &'a Trained<'a>,
-    ) -> BoxFuture<'a, std::result::Result<(), String>> {
+    ) -> BoxFuture<'a, std::result::Result<(), rp_spam::Untaken>> {
         Box::pin(async move {
             self.train(event)
                 .await
                 .map(|_| ())
-                .map_err(|e| e.to_string())
+                .map_err(|e| rp_spam::Untaken::Failed(e.to_string()))
         })
     }
 }

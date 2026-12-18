@@ -1847,7 +1847,10 @@ async fn a_report_before_its_delivery_record_is_told_again() {
     let view = rp_spam::MessageView::parse(raw.as_bytes(), &Limits::default());
     let ids = (env.cy.org_id.to_string(), env.cy.id.to_string());
     let event = cys_event(&env, &view, &raw, &ids);
-    assert_eq!(env.trainer().trained(&event).await, Err(NOT_YET.to_owned()));
+    assert_eq!(
+        env.trainer().trained(&event).await,
+        Err(rp_spam::Untaken::NotYet(NOT_YET.to_owned()))
+    );
     env.flush().await;
     env.trainer().trained(&event).await.unwrap();
     let two = env.cy.org_id.to_string();

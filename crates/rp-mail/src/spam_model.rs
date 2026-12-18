@@ -641,14 +641,21 @@ impl TrainingListener for CorpusListener {
         "ml-corpus"
     }
 
-    fn trained<'a>(&'a self, event: &'a Trained<'a>) -> BoxFuture<'a, Result<(), String>> {
+    fn trained<'a>(
+        &'a self,
+        event: &'a Trained<'a>,
+    ) -> BoxFuture<'a, Result<(), rp_spam::Untaken>> {
         Box::pin(async move {
             let settings = self.engine.settings().0;
             if event.source == Source::User && !settings.ml.learn_from_feedback {
                 return Ok(());
             }
             let auth = AuthFacts::from_view(event.view);
-            let (key, corpus) = self.key.keys().await.map_err(|e| e.to_string())?;
+            let (key, corpus) = self
+                .key
+                .keys()
+                .await
+                .map_err(|e| rp_spam::Untaken::Failed(e.to_string()))?;
             let features = features::extract(event.view, Some(&auth), &key);
             let sample = CorpusSample {
                 // Each organization's label is its own row (rule 7), named by
@@ -667,7 +674,7 @@ impl TrainingListener for CorpusListener {
             };
             timed(CALL_TIMEOUT, self.store.spam().put_corpus_sample(sample))
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| rp_spam::Untaken::Failed(e.to_string()))?;
             self.engine.metrics().training("ml", 1);
             Ok(())
         })

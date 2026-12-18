@@ -915,7 +915,13 @@ mod tests {
         let org = mail.create_org("o").await.unwrap();
         mail.add_domain(org, "example.org").await.unwrap();
         let ana = mail
-            .create_user(org, "ana@example.org", "Ana", "pw-123456789".into())
+            // Never used to sign in: generated, not written here.
+            .create_user(
+                org,
+                "ana@example.org",
+                "Ana",
+                rp_core::AccountId::generate().to_string(),
+            )
             .await
             .unwrap();
         let model: Arc<dyn TextModel> = Arc::new(FakeModel::nli(|text, hypothesis| {

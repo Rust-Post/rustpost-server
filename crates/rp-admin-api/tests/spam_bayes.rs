@@ -541,6 +541,7 @@ async fn learners_still_to_tell_are_shown() {
             listener: "rspamd".into(),
             error: "down".into(),
             next_try: 0,
+            stalled: false,
         };
         spam.finish_spam_feedback(id, vec![retry], 1).await.unwrap();
     }
