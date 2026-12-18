@@ -3837,11 +3837,13 @@ fn each_charge_is_made() {
         "{b:?}"
     );
     assert!(b.names >= 4 * long.len(), "{b:?}");
-    // Sections: joined twice per reading, each join decoded twice.
+    // Sections: joined four times per reading (first and last value of a
+    // section given twice, each strict and lenient), each join decoded
+    // twice.
     let header = format!("Content-Type: name*0={long}; name*1=b\r\n");
     let b = charged(&header);
     assert!(
-        b.searched >= 2 * header.len() + 4 * long.len() + 24 * long.len(),
+        b.searched >= 2 * header.len() + 4 * long.len() + 46 * long.len(),
         "{b:?}"
     );
     // An extended value: percent-decoded twice per reading.
@@ -3948,16 +3950,21 @@ fn what_an_apple_double_file_holds_is_swept() {
         &inner[..],
     ]
     .concat();
+    // Deflated, so that only opening them finds what they hold.
+    let packed = |name, data| Z {
+        deflate: true,
+        ..file(name, data)
+    };
     for archive in [
         zip(&[
             file("docs/a.pdf", b"%PDF-1.4"),
-            file("__MACOSX/payload.zip", &inner),
+            packed("__MACOSX/payload.zip", &inner),
         ]),
         zip(&[
             file("docs/a.pdf", b"%PDF-1.4"),
-            file("docs/._payload.zip", &inner),
+            packed("docs/._payload.zip", &inner),
         ]),
-        zip(&[file("docs/payload.zip", &fork)]),
+        zip(&[packed("docs/payload.zip", &fork)]),
     ] {
         for policy in [Policy::builtin(), strict()] {
             assert_eq!(
@@ -4071,4 +4078,37 @@ fn empty_names_cost_their_place() {
         );
         assert!(held <= 2 * MAX_NAME_BYTES, "{held}");
     }
+}
+
+#[test]
+fn a_text_attachment_takes_its_name_from_its_location() {
+    let raw = named_by(
+        "Content-Type: text/plain\r\nContent-Disposition: attachment\r\n\
+         Content-Location: https://example.com/app.js",
+    );
+    assert_eq!(kind_name(scan(&raw, &Policy::builtin())), blocked("app.js"));
+}
+
+#[test]
+fn a_limit_in_a_rar_stops_the_scan() {
+    // More headers than the entry limit allows, after a self-extractor's
+    // code (so that no first bytes claim the archive).
+    let mut rar = b"MZ\0\0Rar!\x1a\x07\x00".to_vec();
+    rar.extend(rar4_block(0x73, 0, &[0; 6]));
+    for _ in 0..MAX_ENTRIES {
+        rar.extend(rar4_block(0x7a, 0, &[]));
+    }
+    assert_eq!(
+        scan_one("a.bin", &rar, &strict()).map(|r| r.0),
+        Some(RefusalKind::Unchecked)
+    );
+    // A 7z header is charged as it is read.
+    let mut spent = Budget {
+        searched: MAX_SEARCHED - 1,
+        ..fresh()
+    };
+    assert_eq!(
+        sevenz::encrypted(&fixture("aes-plain.7z"), &mut spent),
+        Err(Fail::Limit)
+    );
 }

@@ -945,11 +945,7 @@ impl Scanner<'_> {
             // say, it claims no archive, but what it holds is swept for
             // names like any other bytes.
             let apple_name = entry.names.iter().any(|n| apple_double(n));
-            let named = if apple_name {
-                None
-            } else {
-                entry.names.iter().find_map(|n| kind_by_name(n))
-            };
+            let named = entry.names.iter().find_map(|n| kind_by_name(n));
             let head = match archive.extract(entry, Some(MAGIC_LEN), &mut self.budget) {
                 Ok(head) => head,
                 // A directory entry has no data to miss, and in a piece of
