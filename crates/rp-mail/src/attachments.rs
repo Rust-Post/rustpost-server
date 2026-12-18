@@ -322,9 +322,17 @@ impl Mail {
         raw: Arc<Vec<u8>>,
         policy: Policy,
     ) -> Result<std::result::Result<rp_mime::attachments::Checked, Refusal>> {
-        tokio::task::spawn_blocking(move || rp_mime::attachments::checked(&raw, &policy))
-            .await
-            .map_err(|error| MailError::Scan(error.to_string()))
+        #[cfg(test)]
+        let hook = self.scan_hook.clone();
+        tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            if let Some(hook) = hook {
+                hook();
+            }
+            rp_mime::attachments::checked(&raw, &policy)
+        })
+        .await
+        .map_err(|error| MailError::Scan(error.to_string()))
     }
 
     /// What the JMAP session tells the account (section 7), from one read

@@ -832,6 +832,35 @@ async fn a_send_cancelled_after_it_was_queued_keeps_its_rate() {
     );
 }
 
+/// A submission whose caller goes away while its scan runs keeps its
+/// rate: the scan runs to its end anyway, and cancelling it again and
+/// again must not buy free scans (RateCharge rules 1 and 2). Found by
+/// review.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_send_cancelled_during_its_scan_keeps_its_rate() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (_dir, mail, ana, _store, limiter) = rate_of_one(None).await;
+    let started = Arc::new(AtomicBool::new(false));
+    let seen = started.clone();
+    let mail = mail.with_scan_hook(Arc::new(move || {
+        seen.store(true, Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(600));
+    }));
+    let raw = Arc::new(with_attachment("notes.txt", b"hi"));
+    let out = tokio::time::timeout(
+        std::time::Duration::from_millis(300),
+        mail.submit(&ana, to_eva(), raw),
+    )
+    .await;
+    assert!(out.is_err(), "not cancelled: {out:?}");
+    assert!(started.load(Ordering::SeqCst), "the scan started");
+    use crate::RateLimiter;
+    assert!(
+        !limiter.try_acquire(&ana.id.to_string(), 1),
+        "a cancelled scan gave its rate back"
+    );
+}
+
 /// A queue write that fails keeps the rate: it was sent, and a failed
 /// write may have committed (RateCharge rule 2).
 #[tokio::test(flavor = "multi_thread")]

@@ -169,6 +169,10 @@ pub struct Mail {
     observer: Option<Arc<dyn SubmitObserver>>,
     /// Compiled Sieve scripts on this node.
     sieve_cache: Arc<sieve::Cache>,
+    /// Called on the scan's thread as each outbound scan starts (tests:
+    /// to see that it started, and to make it take its time).
+    #[cfg(test)]
+    scan_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Mail {
@@ -190,7 +194,16 @@ impl Mail {
             crypto_inbox: true,
             observer: None,
             sieve_cache: Arc::new(sieve::Cache::new()),
+            #[cfg(test)]
+            scan_hook: None,
         }
+    }
+
+    /// See `scan_hook`.
+    #[cfg(test)]
+    pub(crate) fn with_scan_hook(mut self, hook: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.scan_hook = Some(hook);
+        self
     }
 
     /// Turns queueing delivered mail for the Autocrypt worker on or off

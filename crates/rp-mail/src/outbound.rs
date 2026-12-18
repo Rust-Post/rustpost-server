@@ -56,19 +56,24 @@ pub(crate) struct Draft<'a> {
 /// What a message took from its account's sending rate. It keeps these
 /// rules, whatever await point the future that holds it is dropped at:
 ///
-/// 1. Before the write that queues the row is sent to the store, a drop
-///    or a failure gives the rate back: nothing can have been queued.
-/// 2. Once that write is sent ([`RateCharge::sent`]), the rate stays
-///    taken, on a drop and on an error alike: a cancelled or failed write
-///    may still have committed.
-/// 3. Only an answer that says the row was not written
-///    ([`RateCharge::not_written`]) gives it back after that.
+/// 1. Before the work it pays for starts, a drop or a failure gives the
+///    rate back. That work is the attachment scan for a kind whose
+///    refusals count (a submission), and otherwise the write that queues
+///    the row.
+/// 2. Once that work has started ([`RateCharge::hold`]), a drop keeps the
+///    rate: a scan runs to its end though its caller went away, and a
+///    cancelled write may still commit.
+/// 3. After that, the rate goes back only on an answer that nothing was
+///    written ([`RateCharge::not_written`]): a failure known to come
+///    before the write (a blob that cannot be stored), or the store
+///    saying it did not write the row. An error of the write itself
+///    keeps it: the write may have committed.
 /// 4. A kept charge ([`RateCharge::keep`]) is never given back.
 /// 5. A charge exists only once taken: when the rate refuses, nothing is
 ///    given back.
 ///
-/// So the rate given back implies no row, and a row implies the rate
-/// taken.
+/// So the rate given back implies no row and no scan a caller could have
+/// cancelled for free, and a row implies the rate taken.
 pub(crate) struct RateCharge {
     limiter: Arc<dyn crate::RateLimiter>,
     key: String,
@@ -78,10 +83,10 @@ pub(crate) struct RateCharge {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Charge {
-    /// Taken; the write is not sent yet (rule 1).
+    /// Taken; the work it pays for has not started (rule 1).
     Taken,
-    /// The write was sent (rules 2 and 3).
-    Sent,
+    /// The work it pays for has started (rules 2 and 3).
+    Held,
     /// Taken for good, or given back: nothing more to do on a drop.
     Settled,
 }
@@ -106,10 +111,10 @@ impl RateCharge {
         })
     }
 
-    /// The write that queues the row is about to be sent: from here on the
-    /// rate stays taken (rule 2).
-    pub(crate) fn sent(&mut self) {
-        self.state = Charge::Sent;
+    /// The work it pays for starts: from here on a drop keeps the rate
+    /// (rule 2).
+    pub(crate) fn hold(&mut self) {
+        self.state = Charge::Held;
     }
 
     /// Taken for good (rule 4).
@@ -154,7 +159,7 @@ impl Outgoing {
     /// taken from now on.
     pub(crate) fn sending(&mut self) {
         if let Some(charge) = self.charge.as_mut() {
-            charge.sent();
+            charge.hold();
         }
     }
 
@@ -165,6 +170,15 @@ impl Outgoing {
             charge.not_written();
         }
     }
+}
+
+/// A failure known to come before the write: what the charge took goes
+/// back (rule 3), and the error goes on.
+fn give_back(charge: Option<RateCharge>, error: MailError) -> MailError {
+    if let Some(charge) = charge {
+        charge.not_written();
+    }
+    error
 }
 
 /// The proof was made under the policy the message's kind names.
@@ -185,7 +199,8 @@ impl Mail {
     /// it returns is sealed by the scan's proof of those very bytes under
     /// that policy, and is written by [`Mail::queue_outgoing`] or in a
     /// filter's delivery transaction, which call [`Outgoing::sending`]
-    /// first. Until then a failure or a drop gives the rate back.
+    /// first. What it took from the rate follows [`RateCharge`]'s rules: a
+    /// submission's charge is held from its scan on.
     pub(crate) async fn outgoing(&self, draft: Draft<'_>) -> Result<Outgoing> {
         let key = draft.account.id.to_string();
         let take = |cost| {
@@ -208,20 +223,35 @@ impl Mail {
                 self.attachment_policy_of(&domain).await?
             }
         };
-        let checked = match self.attachment_checked(raw.clone(), policy.clone()).await? {
-            Ok(checked) => checked,
-            Err(refusal) => {
+        // A kind whose refusals count pays for its scan: once dispatched,
+        // it runs to its end whether or not its caller waits (rule 2).
+        if draft.refusal_counts
+            && let Some(charge) = charge.as_mut()
+        {
+            charge.hold();
+        }
+        // From here, a failure gives the rate back explicitly (rule 3):
+        // nothing was written.
+        let checked = match self.attachment_checked(raw.clone(), policy.clone()).await {
+            Ok(Ok(checked)) => checked,
+            Ok(Err(refusal)) => {
                 if let Some(charge) = charge {
                     charge.keep();
                 }
                 return Err(MailError::Attachment(refusal));
             }
+            Err(error) => return Err(give_back(charge, error)),
         };
-        proof_under(&checked, &policy)?;
+        if let Err(error) = proof_under(&checked, &policy) {
+            return Err(give_back(charge, error));
+        }
         if let (Some(cost), None) = (draft.rate, charge.as_ref()) {
             charge = Some(take(cost)?);
         }
-        let blob_hash = self.blobs.put(draft.account.org_id, raw.clone()).await?;
+        let blob_hash = match self.blobs.put(draft.account.org_id, raw.clone()).await {
+            Ok(hash) => hash,
+            Err(error) => return Err(give_back(charge, error.into())),
+        };
         let retry_for = i64::try_from(self.policy.retry_for.as_secs()).unwrap_or(i64::MAX);
         let row = QueueRow {
             id: draft.id,
@@ -236,8 +266,10 @@ impl Mail {
         };
         // The blob store names a blob by the same hash of its bytes as the
         // proof: a mismatch is a bug, not a message to queue.
-        let message = NewQueuedMessage::new(row, &checked)
-            .ok_or_else(|| MailError::Scan("the bytes stored are not those checked".into()))?;
+        let Some(message) = NewQueuedMessage::new(row, &checked) else {
+            let error = MailError::Scan("the bytes stored are not those checked".into());
+            return Err(give_back(charge, error));
+        };
         Ok(Outgoing {
             message,
             raw,
@@ -246,10 +278,10 @@ impl Mail {
     }
 
     /// Queues a submission's message: the only call of `Store::enqueue`.
-    /// The rate stays taken from the moment the write is sent, whatever
-    /// comes back: the queue may have the message.
-    pub(crate) async fn queue_outgoing(&self, mut outgoing: Outgoing) -> Result<Outgoing> {
-        outgoing.sending();
+    /// A submission's charge is held from its scan on ([`RateCharge`]
+    /// rule 2), so the rate stays taken whatever the write answers: the
+    /// queue may have the message.
+    pub(crate) async fn queue_outgoing(&self, outgoing: Outgoing) -> Result<Outgoing> {
         self.store.enqueue(outgoing.message.clone()).await?;
         Ok(outgoing)
     }
