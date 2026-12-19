@@ -89,6 +89,40 @@ pub enum Refusal {
     /// Only notes go in the notes folder, and nothing goes under it
     /// (docs/virtual-folders.md 2, rules 1 and 2).
     NotesMailbox,
+    /// An [`QuotaCheck::Enforce`] write would take the account's usage past
+    /// its limit (docs/quota.md 1, rule 2).
+    OverQuota,
+}
+
+/// How a new email meets the account's quota (docs/quota.md 1). There is
+/// no default: every caller says which kind of write it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuotaCheck {
+    /// A write the user asked for: refused with [`Refusal::OverQuota`]
+    /// when `used + size` would pass the limit (rule 2).
+    Enforce,
+    /// Mail that must not be lost: inbound SMTP accepted at RCPT, DSNs,
+    /// the server's own notices. Stored past the limit (rule 6).
+    Exempt,
+}
+
+/// An account's mail usage and limit, read from one row at one moment
+/// (docs/quota.md 1, rule 9).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Quota {
+    /// Octets: the sum of the sizes of the account's emails.
+    pub used: u64,
+    /// Octets; `None` is unlimited.
+    pub limit: Option<u64>,
+}
+
+impl Quota {
+    /// Whether `size` more octets fit: the comparison the store makes for
+    /// [`QuotaCheck::Enforce`].
+    pub fn fits(&self, size: u64) -> bool {
+        self.limit
+            .is_none_or(|limit| self.used.checked_add(size).is_some_and(|n| n <= limit))
+    }
 }
 
 /// The hierarchy delimiter. `mailbox.name` is the full path joined with it,
@@ -242,6 +276,8 @@ pub struct NewEmail {
     /// message is queued for the worker even without the field (it moves
     /// `last_seen`). `None` everywhere else.
     pub autocrypt_from: Option<String>,
+    /// Whether the account's quota may refuse it (docs/quota.md 3).
+    pub quota: QuotaCheck,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -781,7 +817,12 @@ pub trait Store: Send + Sync + 'static {
     /// `Refused(NoMailbox)` if one of those mailboxes does not exist (any
     /// more): the caller may have looked it up just before another session
     /// deleted it.
+    /// `Refused(OverQuota)` when `email.quota` is `Enforce` and it does not
+    /// fit (docs/quota.md 1, rule 2).
     async fn deliver(&self, email: NewEmail) -> Result<Delivered>;
+    /// The account's usage and limit (docs/quota.md 1, rule 9).
+    /// `NotFound("account")` for an unknown account.
+    async fn quota(&self, account: AccountId) -> Result<Quota>;
     /// Applies `change` to `uids` and returns the rows that actually changed.
     async fn store_flags(
         &self,

@@ -40,6 +40,7 @@ fn email(account: &Account, mailbox: MailboxId, tag: &str) -> NewEmail {
         imip: false,
         crypto_inbox: false,
         autocrypt_from: None,
+        quota: crate::QuotaCheck::Enforce,
     }
 }
 

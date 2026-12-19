@@ -168,7 +168,7 @@ fn mailbox_refusal(why: Refusal) -> Value {
         ),
         Refusal::HasChild => set_error("mailboxHasChild", "the mailbox has children", None),
         Refusal::HasEmail => set_error("mailboxHasEmail", "the mailbox holds email", None),
-        Refusal::NoMailboxes | Refusal::TooManyKeywords => {
+        Refusal::NoMailboxes | Refusal::TooManyKeywords | Refusal::OverQuota => {
             set_error("invalidProperties", "not a mailbox change", None)
         }
     }

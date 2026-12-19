@@ -644,6 +644,7 @@ mod tests {
             imip,
             crypto_inbox: false,
             autocrypt_from: None,
+            quota: rp_store::QuotaCheck::Enforce,
         }
     }
 

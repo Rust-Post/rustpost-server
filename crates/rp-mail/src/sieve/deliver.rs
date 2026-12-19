@@ -229,6 +229,7 @@ impl Mail {
                 imip,
                 crypto_inbox: crypto && autocrypt_field,
                 autocrypt_from: if crypto { autocrypt_from.clone() } else { None },
+                quota: inbound.source.quota_check(),
             };
         let emails: Vec<NewEmail> = groups
             .iter()
@@ -554,6 +555,8 @@ impl Mail {
                 imip: false,
                 crypto_inbox: false,
                 autocrypt_from: None,
+                // The server's own notice (docs/quota.md 1, rule 6).
+                quota: rp_store::QuotaCheck::Exempt,
             };
             lift(
                 self.sieve_store()

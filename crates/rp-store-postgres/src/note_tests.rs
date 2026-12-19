@@ -445,6 +445,7 @@ fn new_email(account: &Account, mailbox: MailboxId, tag: u64) -> NewEmail {
         imip: false,
         crypto_inbox: false,
         autocrypt_from: None,
+        quota: rp_store::QuotaCheck::Enforce,
     }
 }
 

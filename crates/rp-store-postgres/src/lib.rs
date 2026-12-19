@@ -348,6 +348,10 @@ impl Store for PostgresStore {
         write!(self, |c| ops::deliver(c, email))
     }
 
+    async fn quota(&self, account: AccountId) -> Result<rp_store::Quota> {
+        read!(self, |c| ops::quota(c, account))
+    }
+
     async fn store_flags(
         &self,
         account: AccountId,

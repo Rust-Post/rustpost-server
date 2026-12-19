@@ -36,6 +36,7 @@ use rp_blob::{BlobError, BlobStore};
 use rp_bus::{Bus, LocalBus, Subscription};
 use rp_core::{AccountId, EmailId, MailboxId, OrgId, Seq, Uid, domain_of};
 use rp_store::{Delivered, NewEmail, Store, StoreError};
+pub use rp_store::{Quota, QuotaCheck};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -334,6 +335,11 @@ impl Mail {
             .await?)
     }
 
+    /// The account's mail usage and limit (docs/quota.md 1, rule 9).
+    pub async fn quota(&self, account: AccountId) -> Result<Quota> {
+        Ok(self.store.quota(account).await?)
+    }
+
     pub async fn lookup_recipient(&self, address: &str) -> Result<Option<Account>> {
         Ok(self.store.account_by_address(address).await?)
     }
@@ -349,7 +355,8 @@ impl Mail {
         Ok(self.store.org_of_domain(domain).await?)
     }
 
-    /// Delivers to the account's INBOX.
+    /// Delivers to the account's INBOX, as mail accepted from outside:
+    /// past the quota if need be (docs/quota.md 1, rule 6).
     pub async fn deliver(&self, account: &Account, raw: Arc<Vec<u8>>) -> Result<Delivered> {
         let inbox = self
             .store
@@ -382,7 +389,7 @@ impl Mail {
             mailbox: inbox.id,
             ..Placement::default()
         };
-        self.store_message(account, placement, raw, meta, queues)
+        self.store_message(account, placement, raw, meta, queues, QuotaCheck::Exempt)
             .await
     }
 
@@ -407,7 +414,10 @@ impl Mail {
             keywords: keyword::split([keyword::JUNK]),
             ..Placement::default()
         };
-        self.append_to(account, placement, raw).await
+        let meta = rp_mime::parse(&raw);
+        let queues = Queues::default();
+        self.store_message(account, placement, raw, meta, queues, QuotaCheck::Exempt)
+            .await
     }
 
     /// Adds a message to a mailbox. The blob is durable before metadata
@@ -438,8 +448,9 @@ impl Mail {
     /// the message without its keywords or its other mailboxes, and no
     /// change made in between can make the rest fail after the message
     /// was stored. Refused whole when a mailbox is gone
-    /// ([`Refusal::NoMailbox`]) or there are too many keywords
-    /// ([`Refusal::TooManyKeywords`]).
+    /// ([`Refusal::NoMailbox`]), there are too many keywords
+    /// ([`Refusal::TooManyKeywords`]) or it does not fit in the quota
+    /// ([`Refusal::OverQuota`], docs/quota.md 1, rule 2).
     pub async fn append_to(
         &self,
         account: &Account,
@@ -447,7 +458,8 @@ impl Mail {
         raw: Arc<Vec<u8>>,
     ) -> Result<Delivered> {
         let meta = rp_mime::parse(&raw);
-        self.store_message(account, placement, raw, meta, Queues::default())
+        let queues = Queues::default();
+        self.store_message(account, placement, raw, meta, queues, QuotaCheck::Enforce)
             .await
     }
 
@@ -458,6 +470,7 @@ impl Mail {
         raw: Arc<Vec<u8>>,
         meta: MessageMeta,
         queues: Queues,
+        quota: QuotaCheck,
     ) -> Result<Delivered> {
         let Placement {
             mailbox,
@@ -490,6 +503,7 @@ impl Mail {
                 imip: queues.imip,
                 crypto_inbox: queues.crypto_inbox,
                 autocrypt_from: queues.autocrypt_from,
+                quota,
             })
             .await?;
         self.changed(account.id);

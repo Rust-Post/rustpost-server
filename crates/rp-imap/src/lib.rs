@@ -276,6 +276,8 @@ pub(crate) fn refusal_text(why: Refusal) -> &'static str {
         Refusal::ParentCycle => "NO [CANNOT] a mailbox cannot move under itself",
         Refusal::NoMailbox | Refusal::NoMailboxes => "NO [NONEXISTENT] no such mailbox",
         Refusal::TooManyKeywords => "NO [LIMIT] too many keywords on one message",
+        // RFC 9208 4.3.1; docs/quota.md 4.
+        Refusal::OverQuota => "NO [OVERQUOTA] mailbox full",
         Refusal::NotesMailbox => {
             "NO [CANNOT] only an assistant's notes go in the notes folder, and no folder under it"
         }
