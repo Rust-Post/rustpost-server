@@ -3,7 +3,7 @@
 //! the outbound engine owns it from there.
 
 use crate::outbound::{Draft, Outgoing, PolicyOf};
-use crate::{Account, Mail, MailError, Result, unix_now};
+use crate::{Account, Mail, MailError, Result};
 use async_trait::async_trait;
 use rp_core::{domain_of, normalize_address};
 use std::sync::Arc;
@@ -264,7 +264,7 @@ impl Mail {
                 rate: Some(cost),
                 refusal_counts: true,
                 id: uuid::Uuid::now_v7().simple().to_string(),
-                now: unix_now(),
+                now: None,
             })
             .await
             .inspect_err(|error| {

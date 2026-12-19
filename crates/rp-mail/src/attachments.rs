@@ -323,6 +323,10 @@ impl Mail {
         policy: Policy,
     ) -> Result<std::result::Result<rp_mime::attachments::Checked, Refusal>> {
         #[cfg(test)]
+        if let Some(dispatched) = &self.dispatch_hook {
+            dispatched();
+        }
+        #[cfg(test)]
         let hook = self.scan_hook.clone();
         tokio::task::spawn_blocking(move || {
             #[cfg(test)]

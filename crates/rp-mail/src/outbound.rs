@@ -50,7 +50,10 @@ pub(crate) struct Draft<'a> {
     /// free); otherwise it is given back.
     pub refusal_counts: bool,
     pub id: String,
-    pub now: i64,
+    /// When the row is made, in Unix seconds: the delivery's own time for
+    /// a filter's message; `None` for a submission, whose retry interval
+    /// starts once it is signed, checked and stored.
+    pub now: Option<i64>,
 }
 
 /// What a message took from its account's sending rate. It keeps these
@@ -249,6 +252,7 @@ impl Mail {
             Err(error) => return Err(give_back(charge, error.into())),
         };
         let retry_for = i64::try_from(self.policy.retry_for.as_secs()).unwrap_or(i64::MAX);
+        let now = draft.now.unwrap_or_else(crate::unix_now);
         let row = QueueRow {
             id: draft.id,
             org_id: draft.account.org_id,
@@ -256,8 +260,8 @@ impl Mail {
             blob_hash,
             size: raw.len() as u64,
             mail_from: draft.mail_from.to_owned(),
-            created_at: draft.now,
-            expires_at: draft.now.saturating_add(retry_for),
+            created_at: now,
+            expires_at: now.saturating_add(retry_for),
             recipients: draft.recipients,
         };
         // The blob store names a blob by the same hash of its bytes as the

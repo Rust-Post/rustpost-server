@@ -173,6 +173,11 @@ pub struct Mail {
     /// to see that it started, and to make it take its time).
     #[cfg(test)]
     scan_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Called as each outbound scan is handed to its thread, in the same
+    /// poll as the charge is held (tests: where a drop stops giving the
+    /// rate back).
+    #[cfg(test)]
+    dispatch_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Mail {
@@ -196,7 +201,16 @@ impl Mail {
             sieve_cache: Arc::new(sieve::Cache::new()),
             #[cfg(test)]
             scan_hook: None,
+            #[cfg(test)]
+            dispatch_hook: None,
         }
+    }
+
+    /// See `dispatch_hook`.
+    #[cfg(test)]
+    pub(crate) fn with_dispatch_hook(mut self, hook: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.dispatch_hook = Some(hook);
+        self
     }
 
     /// See `scan_hook`.

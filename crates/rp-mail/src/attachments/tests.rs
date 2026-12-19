@@ -818,18 +818,51 @@ async fn a_send_cancelled_after_it_was_queued_keeps_its_rate() {
     let (_dir, mail, ana, _store, limiter) =
         rate_of_one(Some(Arc::new(Hang(queued.clone())))).await;
     let raw = Arc::new(with_attachment("notes.txt", b"hi"));
-    let out = tokio::time::timeout(
-        std::time::Duration::from_secs(3),
-        mail.submit(&ana, to_eva(), raw),
-    )
-    .await;
-    assert!(out.is_err(), "not cancelled: {out:?}");
-    assert!(queued.load(Ordering::SeqCst), "the message was queued");
+    // Dropped once the observer runs, whatever the time it takes to get
+    // there.
+    drop_when(Box::pin(mail.submit(&ana, to_eva(), raw)), &queued).await;
     use crate::RateLimiter;
     assert!(
         !limiter.try_acquire(&ana.id.to_string(), 1),
         "the message is in the queue, but its rate was given back"
     );
+}
+
+/// Polls `send` (boxed, so that dropping it drops the future itself)
+/// until `reached` is set, then drops it. A phase that never comes fails
+/// after a minute, saying so.
+async fn drop_when<F: std::future::Future<Output = Result<crate::Submitted>> + Unpin>(
+    mut send: F,
+    reached: &std::sync::atomic::AtomicBool,
+) {
+    let setup = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        tokio::select! {
+            out = &mut send => panic!("finished before the point to drop it: {out:?}"),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(5)) => {
+                if reached.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                assert!(tokio::time::Instant::now() < setup, "the point to drop it never came");
+            }
+        }
+    }
+    drop(send);
+}
+
+/// A submission's queue row is stamped once it is prepared: its retry
+/// interval does not shrink by the time signing and scanning took.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_submission_is_stamped_when_it_is_queued() {
+    let (_dir, mail, ana, _store, _limiter) = rate_of_one(None).await;
+    let mail = mail.with_scan_hook(Arc::new(|| {
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+    }));
+    let before = crate::unix_now();
+    let raw = Arc::new(with_attachment("notes.txt", b"hi"));
+    let sent = mail.submit(&ana, to_eva(), raw).await.unwrap();
+    let queued = mail.queued_message(&sent.id).await.unwrap().unwrap();
+    assert!(queued.created_at > before, "{} {before}", queued.created_at);
 }
 
 /// A submission whose caller goes away while its scan runs keeps its
@@ -853,19 +886,7 @@ async fn a_send_cancelled_during_its_scan_keeps_its_rate() {
         }
     }));
     let raw = Arc::new(with_attachment("notes.txt", b"hi"));
-    // Boxed, so that dropping it drops the future itself.
-    let mut submit = Box::pin(mail.submit(&ana, to_eva(), raw));
-    loop {
-        tokio::select! {
-            out = &mut submit => panic!("not cancelled: {out:?}"),
-            _ = tokio::time::sleep(std::time::Duration::from_millis(5)) => {
-                if started.load(Ordering::SeqCst) {
-                    break;
-                }
-            }
-        }
-    }
-    drop(submit);
+    drop_when(Box::pin(mail.submit(&ana, to_eva(), raw)), &started).await;
     release.store(true, Ordering::SeqCst);
     use crate::RateLimiter;
     assert!(

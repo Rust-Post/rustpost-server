@@ -1361,6 +1361,14 @@ async fn a_redirect_is_checked_under_the_receiving_address() {
         outcome.trace.notes
     );
     assert_eq!(folder(&mail, &ana, "INBOX").await.0, 1);
+    // The trace says where it was kept.
+    let kept: Vec<&str> = outcome
+        .trace
+        .mailboxes
+        .iter()
+        .map(|m| m.0.as_str())
+        .collect();
+    assert_eq!(kept, ["INBOX"]);
     // A refused copy costs nothing of the rate: the next redirect goes.
     allow_programs(&mail, true).await;
     let outcome = mail

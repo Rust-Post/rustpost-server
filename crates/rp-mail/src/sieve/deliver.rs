@@ -281,6 +281,9 @@ impl Mail {
             new_email(&[id], &t.keywords, plan.imip, false)
         });
         let mut emails = emails;
+        // What the plan stores before a redirect's fallback: a fallback
+        // stored here or by the store's daily limit comes after these.
+        let stored_count = emails.len();
         if !plan.redirects.is_empty() {
             let cost = u32::try_from(plan.redirects.len()).unwrap_or(u32::MAX);
             let copy = notice::redirect_copy(
@@ -384,7 +387,6 @@ impl Mail {
         let policy = Self::policy_of(&lift(
             self.sieve_store().sieve_delivery_context(account.id).await,
         )?);
-        let stored_count = emails.len();
         let delivery = NewDelivery {
             account_id: account.id,
             now,
@@ -558,7 +560,7 @@ impl Mail {
                 // A filter's own copy, refused, costs the account nothing.
                 refusal_counts: false,
                 id: unique(),
-                now,
+                now: Some(now),
             })
             .await?;
         Ok(Queued { outgoing, origin })

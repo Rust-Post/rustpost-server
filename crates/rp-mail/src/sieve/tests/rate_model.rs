@@ -137,7 +137,9 @@ async fn the_rate_follows_the_queue_whenever_the_caller_goes_away() {
         puts: AtomicU8::new(0),
         fail_put: AtomicU8::new(0),
     });
-    // The scan: noted when it starts, and slow on purpose.
+    // The scan: noted when it is handed to its thread (in the poll that
+    // holds the charge) and when it starts there, and slow on purpose.
+    let dispatched = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let scanned = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let scanning = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let scan_ms = Arc::new(AtomicU8::new(0));
@@ -160,7 +162,11 @@ async fn the_rate_follows_the_queue_whenever_the_caller_goes_away() {
     let mail = Mail::new(store.clone(), blobs.clone())
         .with_outbound_policy(policy)
         .with_submit_observer(Arc::new(SlowObserver(observer_ms.clone())))
-        .with_scan_hook(hook);
+        .with_scan_hook(hook)
+        .with_dispatch_hook({
+            let dispatched = dispatched.clone();
+            Arc::new(move || dispatched.store(true, Ordering::SeqCst))
+        });
     let org = mail.create_org("o").await.unwrap();
     mail.add_domain(org, "example.org").await.unwrap();
 
@@ -233,6 +239,7 @@ async fn the_rate_follows_the_queue_whenever_the_caller_goes_away() {
         blobs.puts.store(0, Ordering::SeqCst);
         blobs.fail_put.store(s.fail_put, Ordering::SeqCst);
         scanned.store(false, Ordering::SeqCst);
+        dispatched.store(false, Ordering::SeqCst);
         scan_ms.store(s.scan_ms, Ordering::SeqCst);
         if s.spent {
             assert!(limiter.try_acquire(&account.id.to_string(), 1));
@@ -264,6 +271,7 @@ async fn the_rate_follows_the_queue_whenever_the_caller_goes_away() {
         };
         let at_drop = phase.load(Ordering::SeqCst);
         let scan_started = scanned.load(Ordering::SeqCst);
+        let scan_dispatched = dispatched.load(Ordering::SeqCst);
         let in_scan = scanning.load(Ordering::SeqCst);
         // A scan the caller left runs to its end; let it, before the next
         // step resets what it notes.
@@ -275,7 +283,8 @@ async fn the_rate_follows_the_queue_whenever_the_caller_goes_away() {
         let back = given_back(&account);
         trace.push(format!(
             "{step}: {s:?} -> {outcome:?}, blob phase at drop {at_drop}, \
-             scan started {scan_started}, in a scan {in_scan}, rows {rows}, given back {back}"
+             scan dispatched {scan_dispatched}, started {scan_started}, in a scan {in_scan}, \
+             rows {rows}, given back {back}"
         ));
         let blob_failed = matches!(&outcome, Ok(Err(e)) if e.contains("injected blob"));
         if s.spent {
@@ -313,12 +322,13 @@ async fn the_rate_follows_the_queue_whenever_the_caller_goes_away() {
             }
         } else if dropped && rows == 0 {
             // A submission's rate pays for its scan: given back only when
-            // dropped before the scan started.
-            if back == scan_started {
+            // dropped before the scan was handed to its thread (whether or
+            // not the thread has started it).
+            if back == scan_dispatched {
                 fail(
                     &trace,
                     format!(
-                        "step {step}: dropped with the scan started {scan_started}, \
+                        "step {step}: dropped with the scan dispatched {scan_dispatched}, \
                          given back {back}"
                     ),
                 );
