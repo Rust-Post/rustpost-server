@@ -38,6 +38,7 @@ mod participant_identity;
 mod peer_key;
 mod pki;
 mod principal;
+mod quota;
 mod recipient;
 mod request;
 mod sieve;
@@ -103,6 +104,8 @@ pub const RUSTPOST_CRYPTO: &str = "https://rustpost.org/ns/jmap/crypto";
 pub const SIEVE: &str = "urn:ietf:params:jmap:sieve";
 pub const VACATION_RESPONSE: &str = "urn:ietf:params:jmap:vacationresponse";
 pub const RUSTPOST_SIEVE: &str = "https://rustpost.org/ns/jmap/sieve";
+/// JMAP for Quotas (RFC 9425): the account's mail quota (docs/quota.md 4).
+pub const QUOTA: &str = "urn:ietf:params:jmap:quota";
 /// The notes an assistant writes over MCP (docs/virtual-folders.md 7).
 pub const RUSTPOST_NOTES: &str = "https://rustpost.org/ns/jmap/notes";
 
@@ -345,6 +348,10 @@ pub async fn session_in(mail: &Mail, domains: Domains<'_>, account: &Account) ->
         "kinds": rp_mail::note::NOTE_KINDS.iter().map(|(kind, _)| *kind).collect::<Vec<_>>(),
     });
     session["primaryAccounts"][RUSTPOST_NOTES] = json!(&id);
+    // RFC 9425 2: an empty object in both places.
+    session["capabilities"][QUOTA] = json!({});
+    session["accounts"][&id]["accountCapabilities"][QUOTA] = json!({});
+    session["primaryAccounts"][QUOTA] = json!(&id);
     if domains.calendars.is_none() && domains.contacts.is_none() {
         return session;
     }
@@ -658,6 +665,20 @@ async fn dispatch(
     }
     if let Some(answer) = dispatch_sieve(ctx, using, name, &args).await {
         return one(answer);
+    }
+    // Before the mail check: without mail in `using` the methods exist and
+    // answer no Quota object (RFC 9425 4, docs/quota.md 4).
+    if name.starts_with("Quota/") {
+        if !using.quota {
+            return one(Err(unknown_method(name)));
+        }
+        return one(match name {
+            "Quota/get" => quota::get(ctx, &args).await,
+            "Quota/changes" => quota::changes(ctx, &args).await,
+            "Quota/query" => quota::query(ctx, &args).await,
+            "Quota/queryChanges" => cannot_calculate(ctx, &args),
+            _ => Err(unknown_method(name)),
+        });
     }
     if !using.mail {
         return one(Err(unknown_method(name)));
@@ -1069,6 +1090,8 @@ mod crypto_real_tests;
 mod crypto_tests;
 #[cfg(test)]
 mod import_tests;
+#[cfg(test)]
+mod quota_tests;
 #[cfg(test)]
 mod sieve_tests;
 #[cfg(test)]
