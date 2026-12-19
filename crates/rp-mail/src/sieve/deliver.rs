@@ -179,7 +179,9 @@ impl Mail {
         // local mail that cannot fit waits, and leaves nothing behind. The
         // store checks again in the delivery's transaction, and only its
         // answer counts (docs/quota.md 1, rules 3 and 5).
-        if needs_blob
+        // Only filings: a redirect fallback is stored only when the daily
+        // cap stops the redirect, and the store checks it then.
+        if !groups.is_empty()
             && inbound.source.quota_check() == rp_store::QuotaCheck::Enforce
             && !self
                 .store

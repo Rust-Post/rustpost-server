@@ -48,8 +48,11 @@ docs/crypto.md).
 6. **What may pass the limit, and by how much.** Only writes the user did
    not ask for and cannot be refused without losing mail: inbound SMTP
    accepted at RCPT (rule 4), DSNs to a local sender, and the server's own
-   notices (Sieve error notices). Each adds at most one message per
-   delivery, at most `max_message_size`.
+   notices (Sieve error notices). Each adds at most one copy of one
+   message, at most `max_message_size`, per recipient and per set of
+   flags its filters file it with: a filter that files the message into
+   several folders with different `:flags` stores one copy for each.
+   Sessions running at once may each pass RCPT on the same room.
 7. **Taking things away always works.** EXPUNGE, `Email/set` destroy,
    MOVE, COPY into another mailbox (the same email, no new usage), flag
    and keyword changes and mailbox deletion are never refused for quota,
@@ -90,9 +93,17 @@ docs/crypto.md).
 | Sieve error notice | `Exempt` |
 | Sieve redirect fallback, `:copy` and `fileinto` copies | as the delivery they belong to |
 
-Submission (SMTP 587/465, JMAP `EmailSubmission`) stores nothing of its
-own: a Sent copy is an APPEND or a draft the client made. An account over
-quota can still send.
+Submission stores nothing of its own. Over SMTP (587/465) an account over
+quota can still send; only the client's APPEND of a Sent copy is refused.
+Over JMAP a message must exist as an email before `EmailSubmission/set`
+can send it, so an account over quota cannot send from the webmail until
+the user frees room: the draft's `Email/set` create gets `overQuota`, and
+the submission that references it fails with it.
+
+A client that saves a draft by creating the new version and destroying
+the old one must not do both in one `Email/set`: RFC 8620 5.3 lets the
+server apply the destroy when the create was refused, and the draft is
+gone. The webmail destroys the old version only after the new one exists.
 
 ## 4. Protocols
 

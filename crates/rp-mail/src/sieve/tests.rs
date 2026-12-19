@@ -1061,6 +1061,29 @@ async fn local_mail_meets_the_quota_and_inbound_mail_does_not() {
     assert_eq!(folder(&mail, &ana, "INBOX").await.0, 2);
 }
 
+/// Rules 2 and 5 refuse a write: local mail that a full account's
+/// filter discards or only redirects stores nothing, so it goes through.
+#[tokio::test(flavor = "multi_thread")]
+async fn local_mail_that_stores_nothing_needs_no_room() {
+    let (_dir, mail, ana) = mail().await;
+    let update = crate::admin::UserUpdate {
+        quota_bytes: Some(Some(0)),
+        ..Default::default()
+    };
+    mail.update_user(None, ana.id, update).await.unwrap();
+    let local = Inbound {
+        source: InboundSource::Local,
+        ..inbound(TO_ANA, "eva@example.org", "ana@example.org")
+    };
+    activate(&mail, &ana, "redirect \"bo@else.test\";\r\n").await;
+    let outcome = mail.deliver_inbound(&ana, &local).await.unwrap();
+    assert_eq!(outcome.queue_ids.len(), 1, "the redirect went out");
+    activate(&mail, &ana, "discard;\r\n").await;
+    let outcome = mail.deliver_inbound(&ana, &local).await.unwrap();
+    assert!(outcome.discarded);
+    assert_eq!(folder(&mail, &ana, "INBOX").await.0, 0);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn out_of_office_replies_once_per_sender() {
     let (_dir, mail, ana) = mail().await;

@@ -237,7 +237,7 @@ async fn a_refusing_recipient_and_a_full_one_get_452() {
 }
 
 /// A recipient whose filter discards the message needs no room: it takes
-/// the message, so a full recipient beside it gets it too.
+/// the message, so a full recipient beside it gets it too (rules 4, 6).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_discarding_recipient_takes_the_message() {
     let (mail, mut c) = server().await;
@@ -253,12 +253,17 @@ async fn a_discarding_recipient_takes_the_message() {
         activate: true,
     };
     mail.put_script(&luis, put).await.unwrap().unwrap();
+    let password = rp_core::AccountId::generate().to_string();
+    mail.create_user(luis.org_id, "pia@example.org", "Pia", password)
+        .await
+        .unwrap();
+    // Both full for the message, not for one octet at RCPT.
     limit(&mail, "luis@example.org", 50).await;
-    limit(&mail, "ana@example.org", 50).await;
-    // Ana's filter refuses; Luis's discards; nobody stores, all is well.
+    limit(&mail, "pia@example.org", 50).await;
     let reply = c
-        .deliver("eva@sender.test", &["ana@example.org", "luis@example.org"])
+        .deliver("eva@sender.test", &["luis@example.org", "pia@example.org"])
         .await;
     assert!(reply.starts_with("250"), "{reply}");
     assert_eq!(inbox(&mail, "luis@example.org").await, 0);
+    assert_eq!(inbox(&mail, "pia@example.org").await, 1);
 }
