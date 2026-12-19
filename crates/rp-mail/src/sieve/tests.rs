@@ -1061,6 +1061,36 @@ async fn local_mail_meets_the_quota_and_inbound_mail_does_not() {
     assert_eq!(folder(&mail, &ana, "INBOX").await.0, 2);
 }
 
+/// The store decides, not the check before the bytes are written: a
+/// filter that files local mail twice with different flags stores two
+/// copies, which the check for one copy lets through and the store
+/// refuses whole (rules 2, 3 and 5).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_store_refuses_local_copies_that_do_not_fit_together() {
+    let (_dir, mail, ana) = mail().await;
+    activate(
+        &mail,
+        &ana,
+        "require [\"fileinto\", \"imap4flags\", \"mailbox\"];\r\n\
+         fileinto :create :flags \"\\\\Flagged\" \"A\";\r\n\
+         fileinto :create :flags \"$x\" \"B\";\r\n",
+    )
+    .await;
+    let size = TO_ANA.len() as u64;
+    let update = crate::admin::UserUpdate {
+        quota_bytes: Some(Some(size * 3 / 2)),
+        ..Default::default()
+    };
+    mail.update_user(None, ana.id, update).await.unwrap();
+    let local = Inbound {
+        source: InboundSource::Local,
+        ..inbound(TO_ANA, "eva@example.org", "ana@example.org")
+    };
+    let error = mail.deliver_inbound(&ana, &local).await.unwrap_err();
+    assert_eq!(error.refusal(), Some(rp_store::Refusal::OverQuota));
+    assert_eq!(mail.quota(ana.id).await.unwrap().used, 0);
+}
+
 /// Rules 2 and 5 refuse a write: local mail that a full account's
 /// filter discards or only redirects stores nothing, so it goes through.
 #[tokio::test(flavor = "multi_thread")]
