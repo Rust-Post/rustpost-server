@@ -2557,6 +2557,113 @@ fn a_later_directory_gives_its_own_reading() {
     );
 }
 
+/// A streamed local header `name` with stated size `stated` and `data`,
+/// then a directory of central headers pointing at it, one per size, and
+/// an end record.
+fn read_by(name: &str, stated: u32, data: &[u8], sizes: &[u32]) -> Vec<u8> {
+    let mut out = b"PK\x03\x04\x14\x00\x00\x00\x00\x00".to_vec();
+    out.extend_from_slice(&[0; 8]);
+    out.extend_from_slice(&stated.to_le_bytes());
+    out.extend_from_slice(&stated.to_le_bytes());
+    out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(data);
+    let mut central = Vec::new();
+    for size in sizes {
+        central.extend_from_slice(b"PK\x01\x02\x14\x00\x14\x00\x00\x00\x00\x00");
+        central.extend_from_slice(&[0; 8]);
+        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        central.extend_from_slice(&[0; 12]);
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(name.as_bytes());
+    }
+    let offset = out.len() as u32;
+    out.extend_from_slice(&central);
+    out.extend_from_slice(b"PK\x05\x06\0\0\0\0");
+    out.extend_from_slice(&(sizes.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(sizes.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(central.len() as u32).to_le_bytes());
+    out.extend_from_slice(&offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+#[test]
+fn each_reading_starts_from_the_local_header() {
+    // Stated 5000 bytes, five there: one directory entry says five (it
+    // fits), the other 5000 (missing). In either order, the same.
+    let p = Policy::builtin();
+    let fits_first = read_by("a.txt", 5000, b"hello", &[5, 5000]);
+    let missing_first = read_by("a.txt", 5000, b"hello", &[5000, 5]);
+    let want = unchecked("a.zip (contains a.txt)");
+    assert_eq!(scan_one("a.zip", &fits_first, &p), want);
+    assert_eq!(scan_one("a.zip", &missing_first, &p), want);
+}
+
+#[test]
+fn readings_that_agree_keep_every_encryption() {
+    // Two directory entries read the header alike; the second says it is
+    // encrypted.
+    let mut archive = read_by("a.txt", 5, b"hello", &[5, 5]);
+    let second = archive
+        .windows(4)
+        .rposition(|w| w == b"PK\x01\x02")
+        .unwrap();
+    archive[second + 8] = 1;
+    assert_eq!(scan_one("a.zip", &archive, &strict()), locked("a.zip"));
+}
+
+#[test]
+fn a_reading_of_its_own_holds_and_charges_its_names() {
+    // A long local name, and readings that each differ: each keeps the
+    // central header's name and the local header's again, charged to the
+    // names budget and held while the archive is.
+    let name = "n".repeat(10_000);
+    let sizes: Vec<u32> = (0..20).map(|i| 100 - i).collect();
+    let archive = read_by(&name, 100, &[b'x'; 100], &sizes);
+    let mut budget = fresh();
+    cost::take_peak_held();
+    let read = read_zip(&archive, &mut budget).unwrap();
+    let peak = cost::take_peak_held();
+    assert_eq!(read.entries.len(), 20);
+    // 20 central names, the local one, and 19 copies of it.
+    assert!(budget.names >= 40 * name.len(), "{budget:?}");
+    assert!(peak >= 40 * name.len(), "{peak}");
+}
+
+#[test]
+fn the_order_of_end_records_of_other_disks_does_not_matter() {
+    // The directory is found only by walking from the offset (its size is
+    // wrong); its second entry is encrypted. A record of disk 1 lists
+    // nothing of disk 0, before or after the record of disk 0.
+    let mut archive = zip(&[
+        file("a.txt", b"a"),
+        Z {
+            flags: 1,
+            ..file("b.txt", b"secret")
+        },
+    ]);
+    let eocd = archive.len() - 22;
+    archive[eocd + 12..eocd + 16].copy_from_slice(&3u32.to_le_bytes());
+    // Its local header does not say so: only the central one does.
+    let local = archive
+        .windows(9)
+        .position(|w| w == b"PK\x03\x04\x14\x00\x01\x00\x00")
+        .unwrap();
+    archive[local + 6] = 0;
+    let record = archive[eocd..].to_vec();
+    let mut other = record.clone();
+    other[4..6].copy_from_slice(&1u16.to_le_bytes());
+    let after = [archive.clone(), other.clone()].concat();
+    let before = [archive[..eocd].to_vec(), other, record].concat();
+    for bytes in [after, before] {
+        assert_eq!(scan_one("a.zip", &bytes, &strict()), locked("a.zip"));
+    }
+}
+
 #[test]
 fn a_directory_is_followed_header_by_header_from_its_offset() {
     // The end record's size is wrong: readers start at its offset and read

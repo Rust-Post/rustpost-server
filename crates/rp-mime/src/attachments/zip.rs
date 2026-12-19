@@ -247,6 +247,9 @@ impl<'a> Archive<'a> {
             .collect();
         let followed = walk(data, &local_set, &found.all);
         let mut entries: BTreeMap<usize, Entry> = BTreeMap::new();
+        // Each local header as it is, before any central header reads it:
+        // every reading starts from this, never from another reading.
+        let mut locals: BTreeMap<usize, Entry> = BTreeMap::new();
         for &at in &found.locals {
             if !pointed.contains(&at) {
                 count(at, budget)?;
@@ -255,7 +258,8 @@ impl<'a> Archive<'a> {
                 readable = true;
                 entry.names = bytes_of.names(budget)?;
                 entry.listed = followed.contains(&at);
-                held.add(bytes(&entry.names));
+                held.add(2 * bytes(&entry.names));
+                locals.insert(at, entry.clone());
                 entries.insert(at, entry);
             }
         }
@@ -264,27 +268,15 @@ impl<'a> Archive<'a> {
         // changes the method, encryption or size of an entry a reader
         // follows (rule 2).
         // Several listed central headers may point at one local header, and
-        // readers follow one or another: each that reads it otherwise
-        // (another method or size) gives a reading of its own; those that
-        // agree read it once.
+        // readers follow one or another. Each gives a reading of the local
+        // header as it is (never of what another reading left): readings
+        // that agree (method, data, cut short) are one entry, with every
+        // name; one that differs is an entry of its own, with its central
+        // header's names and the local header's, charged again.
         let mut lost = Vec::new();
         for (header, listed, local) in centrals {
-            match local.filter(|_| listed).and_then(|l| entries.get_mut(&l)) {
-                Some(entry) if entry.central => {
-                    let mut other = entry.clone();
-                    merge(&mut other, header, data);
-                    let same = (other.method, other.data, other.cut)
-                        == (entry.method, entry.data, entry.cut);
-                    if same {
-                        entry.encrypted = other.encrypted;
-                        entry.names = other.names;
-                    } else {
-                        held.add(bytes(&other.names));
-                        lost.push(other);
-                    }
-                }
-                Some(entry) => merge(entry, header, data),
-                None => lost.push(Entry {
+            let Some(at) = local.filter(|l| listed && entries.contains_key(l)) else {
+                lost.push(Entry {
                     encrypted: header.encrypted(),
                     listed,
                     central: listed,
@@ -292,7 +284,31 @@ impl<'a> Archive<'a> {
                     names: header.names,
                     method: header.method,
                     data: None,
-                }),
+                });
+                continue;
+            };
+            let (Some(base), Some(entry)) = (locals.get(&at), entries.get_mut(&at)) else {
+                continue;
+            };
+            let read = reading(base, &header, data);
+            if !entry.central {
+                let local_names = std::mem::take(&mut entry.names);
+                *entry = Entry {
+                    names: header.names,
+                    ..read
+                };
+                entry.names.extend(local_names);
+            } else if (read.method, read.data, read.cut) == (entry.method, entry.data, entry.cut) {
+                entry.encrypted |= read.encrypted;
+                entry.names.extend(header.names);
+            } else {
+                let mut names = header.names;
+                for name in &base.names {
+                    budget.names(name.len())?;
+                    names.push(name.clone());
+                }
+                held.add(bytes(&base.names));
+                lost.push(Entry { names, ..read });
             }
         }
         if !readable {
@@ -443,35 +459,29 @@ pub(super) fn inflate_in_steps(fed: &[u8], limit: usize, step: usize) -> (Vec<u8
     }
 }
 
-/// Adds what a central header says to the entry of its local header: its
-/// names, its encryption, and its method and size, which the directory
-/// knows better than a local header with a descriptor. Only for a central
-/// header a directory lists.
-fn merge(entry: &mut Entry, header: Header, data: &[u8]) {
-    let local_names = std::mem::take(&mut entry.names);
-    entry.encrypted |= header.encrypted();
-    entry.listed = true;
-    entry.central = true;
-    entry.names.extend(header.names);
-    entry.names.extend(local_names);
-    entry.method = header.method;
+/// How a listed central header reads the local header `base` (as it is,
+/// before any reading): its method and encryption, and its size, which
+/// the directory knows better than a local header with a descriptor; data
+/// the directory says is there in full and is not is missing. No names.
+fn reading(base: &Entry, header: &Header, data: &[u8]) -> Entry {
     let fits = |start: usize| {
         usize::try_from(header.compressed)
             .ok()
             .filter(|len| start.checked_add(*len).is_some_and(|end| end <= data.len()))
     };
-    match entry.data {
-        Some((start, _)) if let Some(len) = fits(start) => {
-            entry.data = Some((start, len));
-            entry.cut = false;
-        }
-        // The directory says the data is there in full, and it is not:
-        // missing, not cut short.
-        Some(_) if entry.cut => {
-            entry.data = None;
-            entry.cut = false;
-        }
-        _ => {}
+    let (range, cut) = match base.data {
+        Some((start, _)) if let Some(len) = fits(start) => (Some((start, len)), false),
+        Some(_) if base.cut => (None, false),
+        other => (other, base.cut),
+    };
+    Entry {
+        names: Vec::new(),
+        encrypted: base.encrypted || header.encrypted(),
+        listed: true,
+        central: true,
+        cut,
+        method: header.method,
+        data: range,
     }
 }
 
@@ -489,9 +499,10 @@ struct Ends {
     /// The directories' byte ranges, merged and sorted.
     ranges: Vec<(usize, usize)>,
     /// Central headers a reader reaches by walking a directory header by
-    /// header from the offset an end record gives, with the disk of that
-    /// end record.
-    walked: std::collections::HashMap<usize, u32>,
+    /// header from the offset an end record gives, each with the disk of
+    /// every end record that reaches it: the order of the records does not
+    /// matter.
+    walked: HashSet<(usize, u32)>,
     /// Some end record could be read.
     any: bool,
 }
@@ -506,7 +517,7 @@ impl Ends {
         if inside {
             return self.own(at).is_none_or(|(_, this)| this == disk);
         }
-        self.walked.get(&at).is_some_and(|&this| this == disk)
+        self.walked.contains(&(at, disk))
     }
 
     /// The directory a central header at `at` is in: the nearest one
@@ -534,7 +545,7 @@ impl Ends {
 
 fn ends(data: &[u8], records: &[usize], budget: &mut Budget) -> Result<Ends, Fail> {
     let mut directories = Vec::new();
-    let mut walked = std::collections::HashMap::new();
+    let mut walked = HashSet::new();
     let mut any = false;
     for &eocd in records {
         let Some((shift, (start, end, disk), offset)) = shift(data, eocd, budget)? else {
@@ -552,8 +563,9 @@ fn ends(data: &[u8], records: &[usize], budget: &mut Budget) -> Result<Ends, Fai
             if !has(data, at, CENTRAL) {
                 break;
             }
-            // A chain walked already goes on as it did: once is enough.
-            if walked.insert(at, disk) == Some(disk) {
+            // A chain walked already for this disk goes on as it did: once
+            // is enough.
+            if !walked.insert((at, disk)) {
                 break;
             }
             let lengths = [28, 30, 32].map(|f| u16_at(data, at + f).map_or(0, usize::from));

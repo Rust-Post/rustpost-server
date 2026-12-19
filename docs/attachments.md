@@ -126,7 +126,11 @@ as one.
    size of an entry a reader follows. Listed central headers that point at
    one local header and read it otherwise (another method or size, as two
    directories may) each give a reading of their own; those that agree
-   read it once. Only a listed entry is refused as
+   read it once. Each reading is of the local header as it is, never of
+   what another reading left, so their order does not matter; one of its
+   own keeps its central header's names and the local header's, charged
+   again. A central header reached by walking a directory is listed for
+   the disk of every end record that reaches it, whatever their order. Only a listed entry is refused as
    encrypted (with a method ZIP defines) or is claimed to be an archive by
    its name or first bytes, and only one a central header lists counts as
    missing when its data is not there. A deflate stream is whole only when

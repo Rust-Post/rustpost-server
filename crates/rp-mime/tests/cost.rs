@@ -220,6 +220,71 @@ fn readings_of_one_entry(size: usize) -> Vec<u8> {
     message(&[attachment("a.zip", &out)])
 }
 
+/// One stored local header of 1000 bytes and as many central headers as
+/// fit, all pointing at it and named `a`: the first half with its size,
+/// the second half each with a size of its own (or all agreeing).
+fn central_readings(size: usize, differ: bool) -> Vec<u8> {
+    let data = vec![b'x'; 1000];
+    let mut out = b"PK\x03\x04\x14\x00\x00\x00\x00\x00".to_vec();
+    out.extend_from_slice(&[0; 8]);
+    out.extend_from_slice(&1000u32.to_le_bytes());
+    out.extend_from_slice(&1000u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(b"a");
+    out.extend_from_slice(&data);
+    let count = raw_for(size).saturating_sub(out.len() + 22) / 47;
+    let mut central = Vec::new();
+    for i in 0..count {
+        let len = if differ && i >= count / 2 {
+            1000 - (i - count / 2) % 1000
+        } else {
+            1000
+        } as u32;
+        central.extend_from_slice(b"PK\x01\x02\x14\x00\x14\x00\x00\x00\x00\x00");
+        central.extend_from_slice(&[0; 8]);
+        central.extend_from_slice(&len.to_le_bytes());
+        central.extend_from_slice(&len.to_le_bytes());
+        central.extend_from_slice(&1u16.to_le_bytes());
+        central.extend_from_slice(&[0; 12]);
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(b"a");
+    }
+    let offset = out.len() as u32;
+    out.extend_from_slice(&central);
+    out.extend_from_slice(b"PK\x05\x06\0\0\0\0\xFF\xFF\xFF\xFF");
+    out.extend_from_slice(&(central.len() as u32).to_le_bytes());
+    out.extend_from_slice(&offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    message(&[attachment("a.zip", &out)])
+}
+
+/// A directory of as many central headers as half the size holds, and as
+/// many end records as fit, their disks alternating: each disk walks the
+/// directory once.
+fn alternating_disks(size: usize) -> Vec<u8> {
+    let mut central = Vec::new();
+    while central.len() < raw_for(size) / 2 {
+        central.extend_from_slice(b"PK\x01\x02\x14\x00\x14\x00\x00\x00\x00\x00");
+        central.extend_from_slice(&[0; 16]);
+        central.extend_from_slice(&1u16.to_le_bytes());
+        central.extend_from_slice(&[0; 16]);
+        central.extend_from_slice(b"a");
+    }
+    let mut out = central.clone();
+    let mut disk = 0u16;
+    while out.len() + 22 < raw_for(size) {
+        out.extend_from_slice(b"PK\x05\x06");
+        out.extend_from_slice(&disk.to_le_bytes());
+        out.extend_from_slice(&[0; 6]);
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        disk ^= 1;
+    }
+    message(&[attachment("a.zip", &out)])
+}
+
 fn nested_zips(size: usize) -> Vec<u8> {
     let mut data = vec![b'z'; raw_for(size) / 2];
     for level in 0..6 {
@@ -372,6 +437,13 @@ fn generators() -> Vec<(&'static str, Generator)> {
         ("a body without its boundary", unbounded_body),
         ("nested ZIPs", nested_zips),
         ("one entry read many ways", readings_of_one_entry),
+        ("central headers that agree, then differ", |n| {
+            central_readings(n, true)
+        }),
+        ("central headers that all agree", |n| {
+            central_readings(n, false)
+        }),
+        ("end records of alternating disks", alternating_disks),
         ("deflate bombs", deflate_bombs),
         ("a long subject", |n| {
             let mut raw = message(&[attachment("a.txt", b"hi")]);
