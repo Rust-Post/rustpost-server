@@ -101,7 +101,7 @@ struct Step {
     cancel_ms: u64,
 }
 
-const STEPS: usize = 48;
+const STEPS: usize = 64;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_rate_follows_the_queue_whenever_the_caller_goes_away() {
@@ -156,6 +156,9 @@ async fn the_rate_follows_the_queue_whenever_the_caller_goes_away() {
         })
     };
     let prepare_ms = Arc::new(AtomicU8::new(0));
+    // Set while a message is being prepared (before its scan); a drop
+    // there leaves it set.
+    let preparing = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let observer_ms = Arc::new(AtomicU8::new(0));
     let limiter = Arc::new(crate::MemoryRateLimiter::new(1, Duration::from_secs(3600)));
     let policy = crate::OutboundPolicy {
@@ -167,10 +170,15 @@ async fn the_rate_follows_the_queue_whenever_the_caller_goes_away() {
         .with_submit_observer(Arc::new(SlowObserver(observer_ms.clone())))
         .with_scan_hook(hook)
         .with_prepare_hook({
-            let prepare_ms = prepare_ms.clone();
+            let (prepare_ms, preparing) = (prepare_ms.clone(), preparing.clone());
             Arc::new(move || {
                 let ms = prepare_ms.load(Ordering::SeqCst);
-                Box::pin(tokio::time::sleep(Duration::from_millis(u64::from(ms))))
+                let preparing = preparing.clone();
+                Box::pin(async move {
+                    preparing.store(true, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(u64::from(ms))).await;
+                    preparing.store(false, Ordering::SeqCst);
+                })
             })
         })
         .with_dispatch_hook({
@@ -201,10 +209,13 @@ async fn the_rate_follows_the_queue_whenever_the_caller_goes_away() {
     for step in 0..STEPS {
         let s = Step {
             redirect: rng.below(2) == 0,
-            reply: rng.below(2) == 0,
+            reply: rng.below(3) != 0,
             prepare_ms: [0, 30, 60][rng.below(3) as usize],
             scan_ms: [0, 30, 60][rng.below(3) as usize],
-            fail_put: if rng.below(3) == 0 {
+            // Often a put fails: in a delivery the first is the message's,
+            // the second the redirect's, the third an automatic reply's
+            // (after the redirect is built); in a submission, the first.
+            fail_put: if rng.below(2) == 0 {
                 1 + rng.below(3) as u8
             } else {
                 0
@@ -253,6 +264,7 @@ async fn the_rate_follows_the_queue_whenever_the_caller_goes_away() {
         dispatched.store(false, Ordering::SeqCst);
         scan_ms.store(s.scan_ms, Ordering::SeqCst);
         prepare_ms.store(s.prepare_ms, Ordering::SeqCst);
+        preparing.store(false, Ordering::SeqCst);
         if s.spent {
             assert!(limiter.try_acquire(&account.id.to_string(), 1));
         }
@@ -285,6 +297,7 @@ async fn the_rate_follows_the_queue_whenever_the_caller_goes_away() {
         let scan_started = scanned.load(Ordering::SeqCst);
         let scan_dispatched = dispatched.load(Ordering::SeqCst);
         let in_scan = scanning.load(Ordering::SeqCst);
+        let in_prepare = preparing.load(Ordering::SeqCst);
         // A scan the caller left runs to its end; let it, before the next
         // step resets what it notes.
         tokio::time::sleep(Duration::from_millis(u64::from(s.scan_ms))).await;
@@ -326,7 +339,7 @@ async fn the_rate_follows_the_queue_whenever_the_caller_goes_away() {
             // A redirect takes the rate after its scan, and gives it back
             // when dropped before its transaction: during any blob put or
             // scan (its own, the reply's), or before them.
-            if rows == 0 && dropped && (at_drop != PUT_DONE || in_scan) && !back {
+            if rows == 0 && dropped && (at_drop != PUT_DONE || in_scan || in_prepare) && !back {
                 fail(
                     &trace,
                     format!("step {step}: a redirect dropped before its transaction kept the rate"),
