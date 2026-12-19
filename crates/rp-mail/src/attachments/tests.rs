@@ -840,20 +840,33 @@ async fn a_send_cancelled_after_it_was_queued_keeps_its_rate() {
 async fn a_send_cancelled_during_its_scan_keeps_its_rate() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let (_dir, mail, ana, _store, limiter) = rate_of_one(None).await;
+    // The scan starts, then waits until the caller has gone away: no
+    // clock decides whether the drop came during it.
     let started = Arc::new(AtomicBool::new(false));
-    let seen = started.clone();
+    let release = Arc::new(AtomicBool::new(false));
+    let (seen, go) = (started.clone(), release.clone());
     let mail = mail.with_scan_hook(Arc::new(move || {
         seen.store(true, Ordering::SeqCst);
-        std::thread::sleep(std::time::Duration::from_millis(600));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !go.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }));
     let raw = Arc::new(with_attachment("notes.txt", b"hi"));
-    let out = tokio::time::timeout(
-        std::time::Duration::from_millis(300),
-        mail.submit(&ana, to_eva(), raw),
-    )
-    .await;
-    assert!(out.is_err(), "not cancelled: {out:?}");
-    assert!(started.load(Ordering::SeqCst), "the scan started");
+    // Boxed, so that dropping it drops the future itself.
+    let mut submit = Box::pin(mail.submit(&ana, to_eva(), raw));
+    loop {
+        tokio::select! {
+            out = &mut submit => panic!("not cancelled: {out:?}"),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(5)) => {
+                if started.load(Ordering::SeqCst) {
+                    break;
+                }
+            }
+        }
+    }
+    drop(submit);
+    release.store(true, Ordering::SeqCst);
     use crate::RateLimiter;
     assert!(
         !limiter.try_acquire(&ana.id.to_string(), 1),
